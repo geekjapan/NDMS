@@ -2,7 +2,12 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // Adapted from Nota ea4778c2d0b1048340542d955fdaec28642636e7, RhythmMachine and RhythmVoiceDsp.
 
+mod macros;
+mod tail;
+
 use std::f64::consts::TAU;
+
+use macros::{Macros, Target};
 
 use ndms_effects::{Effect, EffectObserver, Frame, ProcessContext};
 use ndms_media::Audio;
@@ -31,10 +36,6 @@ const BANK: usize = MACRO + 8;
 const BANK_SWITCH: usize = BANK + 1;
 const COUNT: usize = BANK_SWITCH + 1;
 const STATE_CHECK_RATE: f64 = 48_000.0;
-
-pub(crate) fn supports_live_parameter(index: usize) -> bool {
-    matches!(index, BANK | BANK_SWITCH | VOLUME)
-}
 
 const fn param(id: &'static str, default: f32, units: &'static str) -> Parameter {
     Parameter { id, default, units }
@@ -94,6 +95,36 @@ pub(crate) const REGISTRATION: Registration = Registration {
     parameters: PARAMETERS,
 };
 
+pub(crate) fn compatible_control_edit(
+    before: Option<&[u8]>,
+    after: Option<&[u8]>,
+) -> Result<bool, InstrumentError> {
+    fn structure(data: Option<&[u8]>) -> Result<Vec<u8>, InstrumentError> {
+        let state = State::read(data, STATE_CHECK_RATE)?;
+        let mut bytes = data.map_or_else(|| state.initial_bytes(), <[u8]>::to_vec);
+        // Compare all pattern, kit, source, routing and opaque effect bytes.
+        // Only live macro targets can move inside an otherwise identical chain.
+        for route in state.macros.iter().flatten() {
+            if let Target::Effect {
+                pad,
+                insert,
+                parameter,
+            } = route.target
+            {
+                let start = state.effects[pad][insert].offset;
+                let count = u32::from_le_bytes(bytes[start - 4..start].try_into().unwrap());
+                if parameter < count {
+                    let at = start + parameter as usize * 4;
+                    bytes[at..at + 4].fill(0);
+                }
+            }
+        }
+        bytes.drain(..4 + state.stored_parameters * 4 + 1);
+        Ok(bytes)
+    }
+    Ok(structure(before)? == structure(after)?)
+}
+
 pub(crate) fn parameter_values(data: Option<&[u8]>) -> Result<Vec<f32>, InstrumentError> {
     Ok(State::read(data, STATE_CHECK_RATE)?.values.to_vec())
 }
@@ -108,6 +139,7 @@ pub(crate) fn with_parameter_value(
     }
     let state = State::read(data, STATE_CHECK_RATE)?;
     let mut output = data.map_or_else(|| state.initial_bytes(), <[u8]>::to_vec);
+    let old_len = output.len();
     if index >= state.stored_parameters {
         let end = 4 + state.stored_parameters * 4;
         output[..4].copy_from_slice(b"RTH4");
@@ -120,7 +152,10 @@ pub(crate) fn with_parameter_value(
     }
     let offset = 4 + index * 4;
     output[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-    if index == BANK {
+    if (MACRO..BANK).contains(&index) {
+        let growth = output.len() - old_len;
+        state.write_macro(&mut output, index - MACRO, value, growth)?;
+    } else if index == BANK {
         output[4 + COUNT * 4] = (value * 3.0).round() as u8;
     }
     Ok(output)
@@ -141,6 +176,7 @@ struct State {
     pattern: Pattern,
     samples: [bool; PADS],
     effects: [Vec<VoiceInsert>; PADS],
+    macros: Macros,
 }
 
 impl State {
@@ -151,6 +187,7 @@ impl State {
             pattern: [[[Step::default(); STEPS]; PADS]; BANKS],
             samples: [false; PADS],
             effects: std::array::from_fn(|_| Vec::new()),
+            macros: Macros::default(),
         };
         let Some(data) = data else {
             for step in (0..16).step_by(4) {
@@ -222,8 +259,10 @@ impl State {
                     let kind = word(&mut bytes)?;
                     let bypassed = take::<1>(&mut bytes)?[0] != 0;
                     let count = word(&mut bytes)? as usize;
+                    let offset = data.len() - bytes.len();
                     let values = span(&mut bytes, count.saturating_mul(4))?;
                     chain.push(PadEffect {
+                        offset,
                         kind,
                         bypassed,
                         values,
@@ -233,15 +272,14 @@ impl State {
             }
             skip_text(&mut bytes, 64)?;
         }
+        let mut mappings = &[][..];
         if bytes.starts_with(b"RMC1") {
             word(&mut bytes)?;
             let count = word(&mut bytes)? as usize;
             if count > 4096 {
                 return Err(InstrumentError::Invalid("Rhythm macro map count"));
             }
-            bytes = bytes
-                .get(count * 28..)
-                .ok_or(InstrumentError::Invalid("Rhythm macro map state"))?;
+            mappings = span(&mut bytes, count * 28)?;
             for _ in 0..8 {
                 skip_text(&mut bytes, 32)?;
             }
@@ -264,8 +302,15 @@ impl State {
         for (chain, effects) in state.effects.iter_mut().zip(pad_effects) {
             for (slot, effect) in effects.into_iter().enumerate() {
                 let bypassed = effect.bypassed;
+                let kind = effect.kind;
+                let offset = effect.offset;
+                let opaque = !effect.state.is_empty();
                 match effect.prepare(sample_rate) {
-                    Ok(effect) => chain.push(VoiceInsert {
+                    Ok((effect, params)) => chain.push(VoiceInsert {
+                        params,
+                        kind,
+                        offset,
+                        opaque,
                         slot,
                         bypassed,
                         effect,
@@ -275,6 +320,7 @@ impl State {
                 }
             }
         }
+        state.macros = macros::decode(mappings, &state.effects)?;
         Ok(state)
     }
 
@@ -291,6 +337,7 @@ impl State {
 }
 
 struct PadEffect<'a> {
+    offset: usize,
     kind: u32,
     bypassed: bool,
     values: &'a [u8],
@@ -298,13 +345,17 @@ struct PadEffect<'a> {
 }
 
 struct VoiceInsert {
+    params: Vec<f32>,
+    kind: u32,
+    offset: usize,
+    opaque: bool,
     slot: usize,
     bypassed: bool,
     effect: Effect,
 }
 
 impl PadEffect<'_> {
-    fn prepare(self, sample_rate: f64) -> Result<Effect, InstrumentError> {
+    fn prepare(self, sample_rate: f64) -> Result<(Effect, Vec<f32>), InstrumentError> {
         let defaults = ndms_effects::builtin_parameters(self.kind)
             .ok_or(InstrumentError::Unsupported("Rhythm pad effect identifier"))?;
         if self.values.len() / 4 > defaults.len() {
@@ -312,7 +363,7 @@ impl PadEffect<'_> {
                 "Rhythm pad effect parameter layout",
             ));
         }
-        let params = self
+        let mut params = self
             .values
             .chunks_exact(4)
             .zip(defaults)
@@ -325,13 +376,18 @@ impl PadEffect<'_> {
                 }
             })
             .collect::<Vec<_>>();
-        Effect::prepare_with_state(
+        let effect = Effect::prepare_with_state(
             &json!({"builtinKind": self.kind, "params": params}),
             Some(self.state),
             sample_rate,
             CHUNK,
         )
-        .map_err(|_| InstrumentError::Unsupported("Rhythm pad effect state"))
+        .map_err(|_| InstrumentError::Unsupported("Rhythm pad effect state"))?;
+        params.extend(defaults[params.len()..].iter().map(|info| info.default));
+        if self.kind == 16 && self.values.len() / 4 <= 10 {
+            params[10] = 0.; // short EQ Three records use Classic mode
+        }
+        Ok((effect, params))
     }
 }
 
@@ -395,6 +451,7 @@ struct Sample {
     reverse: bool,
 }
 
+#[derive(Default)]
 struct Pad {
     voice: Voice,
     sample: Option<Sample>,
@@ -416,57 +473,38 @@ impl Pad {
         sample: Option<Audio>,
         sample_rate: f64,
     ) -> Self {
+        let mut pad = Self {
+            sample: sample.map(|audio| Sample {
+                audio,
+                rate: 1.,
+                start: 0.,
+                end: 0.,
+                reverse: false,
+            }),
+            ..Self::default()
+        };
+        pad.configure(index, values, sample_rate);
+        pad
+    }
+
+    fn configure(&mut self, index: usize, values: &[f32; COUNT], sample_rate: f64) {
         let [tune, decay, punch, tone, drive, level, pan]: [f32; 7] =
             values[index * 7..][..7].try_into().unwrap();
-        let [start, length, reverse]: [f32; 3] =
-            values[REGION + index * 3..][..3].try_into().unwrap();
         let inverse_rate = 1.0 / sample_rate;
-        let sample = sample.map(|audio| {
-            let frames = audio.frames.len() as f64;
-            let start = f64::from(start) * frames;
-            let end = (start + f64::from(length) * frames).clamp(frames.min(start + 48.0), frames);
-            let rate = (f64::from(audio.sample_rate) / sample_rate)
+        let seconds = decay_seconds(index, self.sample.is_some(), decay, punch);
+        let (hz, secondary) = if let Some(sample) = &mut self.sample {
+            sample.rate = (f64::from(sample.audio.sample_rate) / sample_rate)
                 * ((f64::from(tune) - 0.5) * 2.0).exp2();
-            Sample {
-                audio,
-                rate,
-                start,
-                end,
-                reverse: reverse >= 0.5,
-            }
-        });
-        let (hz, seconds, secondary) = if sample.is_some() {
-            (0.0, exp_map(decay, 0.05, 2.0), 0.0)
+            (0.0, 0.0)
         } else {
             match index {
-                0 => (
-                    exp_map(tune, 30.0, 120.0),
-                    exp_map(decay, 0.06, 1.2),
-                    0.03 + 0.05 * tune,
-                ),
-                1 => (
-                    exp_map(tune, 140.0, 330.0),
-                    exp_map(decay, 0.05, 0.5) * (0.4 + 0.6 * (1.0 - punch)),
-                    0.02,
-                ),
-                2 => (
-                    exp_map(tune, 700.0, 1800.0),
-                    exp_map(decay, 0.05, 0.4),
-                    0.01,
-                ),
-                3 => (
-                    exp_map(tune, 900.0, 2600.0),
-                    exp_map(decay, 0.02, 0.12),
-                    0.0,
-                ),
-                4 => (exp_map(tune, 320.0, 900.0), exp_map(decay, 0.02, 0.16), 0.0),
-                5 => (exp_map(tune, 320.0, 900.0), exp_map(decay, 0.08, 0.7), 0.0),
-                6 => (
-                    exp_map(tune, 80.0, 300.0),
-                    exp_map(decay, 0.06, 1.2),
-                    0.03 + 0.05 * tune,
-                ),
-                _ => (exp_map(tune, 200.0, 1200.0), exp_map(decay, 0.05, 0.6), 0.0),
+                0 => (exp_map(tune, 30.0, 120.0), 0.03 + 0.05 * tune),
+                1 => (exp_map(tune, 140.0, 330.0), 0.02),
+                2 => (exp_map(tune, 700.0, 1800.0), 0.01),
+                3 => (exp_map(tune, 900.0, 2600.0), 0.0),
+                4 | 5 => (exp_map(tune, 320.0, 900.0), 0.0),
+                6 => (exp_map(tune, 80.0, 300.0), 0.03 + 0.05 * tune),
+                _ => (exp_map(tune, 200.0, 1200.0), 0.0),
             }
         };
         let pan = pan * 2.0 - 1.0;
@@ -481,25 +519,21 @@ impl Pad {
         };
         let second_step =
             f64::from(hz * if index == 1 { 1.6 } else { 1.0 + tone * 2.5 }) * inverse_rate;
-        Self {
-            voice: Voice::default(),
-            sample,
-            punch,
-            tone,
-            drive,
-            level,
-            phase_step,
-            second_step,
-            pan: [1.0 - pan.max(0.0), 1.0 + pan.min(0.0)],
-            env_decay: decay_coef(seconds, sample_rate),
-            secondary_decay: decay_coef(secondary, sample_rate),
-        }
+        self.punch = punch;
+        self.tone = tone;
+        self.drive = drive;
+        self.level = level;
+        self.phase_step = phase_step;
+        self.second_step = second_step;
+        self.pan = [1.0 - pan.max(0.0), 1.0 + pan.min(0.0)];
+        self.env_decay = decay_coef(seconds, sample_rate);
+        self.secondary_decay = decay_coef(secondary, sample_rate);
     }
 
-    fn trigger(&mut self, velocity: f32) {
+    fn trigger(&mut self, velocity: f32, region: &[f32]) {
         let voice = &mut self.voice;
         voice.active = true;
-        voice.velocity = velocity;
+        voice.velocity = velocity.clamp(0., 1.);
         voice.phase = 0.0;
         voice.second_phase = 0.0;
         voice.env = 1.0;
@@ -508,7 +542,13 @@ impl Pad {
         voice.burst = 0;
         voice.burst_time = 0.0;
         voice.lowpass = [0.0; 2];
-        if let Some(sample) = &self.sample {
+        if let Some(sample) = &mut self.sample {
+            // RhythmVoiceDsp latches the region and direction only on retrigger.
+            let frames = sample.audio.frames.len() as f64;
+            sample.start = f64::from(region[0]) * frames;
+            sample.end = (sample.start + f64::from(region[1]) * frames)
+                .clamp(frames.min(sample.start + 48.0), frames);
+            sample.reverse = region[2] >= 0.5;
             voice.position = if sample.reverse {
                 sample.start.max(sample.end - 1.0)
             } else {
@@ -652,6 +692,21 @@ impl Pad {
     }
 }
 
+fn decay_seconds(index: usize, sampled: bool, decay: f32, punch: f32) -> f32 {
+    if sampled {
+        return exp_map(decay, 0.05, 2.);
+    }
+    match index {
+        0 | 6 => exp_map(decay, 0.06, 1.2),
+        1 => exp_map(decay, 0.05, 0.5) * (0.4 + 0.6 * (1.0 - punch)),
+        2 => exp_map(decay, 0.05, 0.4),
+        3 => exp_map(decay, 0.02, 0.12),
+        4 => exp_map(decay, 0.02, 0.16),
+        5 => exp_map(decay, 0.08, 0.7),
+        _ => exp_map(decay, 0.05, 0.6),
+    }
+}
+
 fn exp_map(value: f32, low: f32, high: f32) -> f32 {
     low * (high / low).powf(value)
 }
@@ -664,20 +719,15 @@ pub(crate) struct Rhythm {
     pads: [Pad; PADS],
     audition_quiet: Option<usize>,
     effects: [Vec<VoiceInsert>; PADS],
+    macros: Macros,
     effect_pads: [bool; PADS],
     part_buffers: [Option<[Vec<Frame>; 2]>; PADS],
     part_at: usize,
     frame: u64,
     pattern: Pattern,
     flashes: [f32; PADS],
-    bank: usize,
+    values: [f32; COUNT],
     play_bank: usize,
-    switch_at_pattern: bool,
-    swing: f64,
-    humanize: f32,
-    accent: f32,
-    volume: f32,
-    glue: f32,
     glue_coeffs: [f32; 3],
     glue_reduction: f32,
     glue_peak: f32,
@@ -742,6 +792,7 @@ impl Rhythm {
             values,
             pattern,
             effects,
+            macros,
             ..
         } = State::read(state, sample_rate)?;
         let mut sources: [Option<Audio>; PADS] = std::array::from_fn(|_| None);
@@ -784,19 +835,14 @@ impl Rhythm {
                 .each_ref()
                 .map(|chain| chain.iter().any(|insert| !insert.bypassed)),
             effects,
+            macros,
             part_buffers: Default::default(),
             part_at: 0,
             frame: 0,
             pattern,
             flashes: [0.0; PADS],
-            bank: (values[BANK] * 3.0).round() as usize,
+            values,
             play_bank: (values[BANK] * 3.0).round() as usize,
-            switch_at_pattern: values[BANK_SWITCH] >= 0.5,
-            swing: f64::from(values[SWING]) * 0.5,
-            humanize: values[HUMANIZE],
-            accent: 1.0 + values[ACCENT],
-            volume: values[VOLUME] * 1.2,
-            glue: values[GLUE],
             glue_coeffs,
             glue_reduction: 0.0,
             glue_peak: 0.0,
@@ -813,7 +859,29 @@ impl Rhythm {
         })
     }
 
+    // Macro values and their destinations are saved independently. A later
+    // direct edit can leave a destination different from the knob's mapping.
+    pub(crate) fn restore_controls(&mut self, next: &Self) {
+        for (index, value) in next.values.iter().copied().enumerate() {
+            self.set_control(index, value);
+        }
+        for route in next.macros.iter().flatten() {
+            if let Target::Effect {
+                pad,
+                insert,
+                parameter,
+            } = route.target
+            {
+                let value = next.effects[pad][insert].params[parameter as usize];
+                let fx = &mut self.effects[pad][insert];
+                fx.params[parameter as usize] = value;
+                fx.effect.set_parameter(parameter, value);
+            }
+        }
+    }
+
     pub(crate) fn continue_pattern_from(&mut self, previous: &Self) {
+        self.beat = previous.beat;
         self.play_bank = previous.play_bank;
         self.last_step = previous.last_step;
         self.last_triggered_step = previous.last_triggered_step;
@@ -824,10 +892,25 @@ impl Rhythm {
 
     fn trigger(&mut self, index: usize, velocity: f32) {
         self.flashes[index] = 1.0;
-        self.pads[index].trigger(velocity);
+        self.pads[index].trigger(velocity, &self.values[REGION + index * 3..]);
         if index == 4 {
             self.pads[5].voice.active = false;
         }
+    }
+
+    fn set_control(&mut self, index: usize, value: f32) {
+        if index >= COUNT || self.values[index] == value {
+            return;
+        }
+        self.values[index] = value;
+        if index < SWING {
+            let pad = index / 7;
+            self.pads[pad].configure(pad, &self.values, self.rate);
+        }
+    }
+
+    fn bank(&self) -> usize {
+        (self.values[BANK] * 3.0).round() as usize
     }
 
     fn sequence(&mut self, beat: f64) {
@@ -838,18 +921,22 @@ impl Rhythm {
             self.last_step = Some(step);
             self.armed = true;
         }
-        let delay = if column % 2 == 1 { self.swing } else { 0.0 };
+        let delay = if column % 2 == 1 {
+            f64::from(self.values[SWING]) * 0.5
+        } else {
+            0.0
+        };
         if !self.armed || position - position.floor() < delay {
             return;
         }
         self.armed = false;
         let previous = self.last_triggered_step.replace(step);
-        if !self.switch_at_pattern
+        if self.values[BANK_SWITCH] < 0.5
             || previous.is_none_or(|last| {
                 step < last || step.div_euclid(STEPS as i64) != last.div_euclid(STEPS as i64)
             })
         {
-            self.play_bank = self.bank;
+            self.play_bank = self.bank();
         }
         for index in 0..PADS {
             let event = self.pattern[self.play_bank][index][column];
@@ -858,10 +945,10 @@ impl Rhythm {
             }
             let mut velocity = f32::from(event.velocity) / 255.0;
             if event.accent {
-                velocity = (velocity * self.accent).min(1.0);
+                velocity = (velocity * (1. + self.values[ACCENT])).min(1.0);
             }
-            if self.humanize > 0.0 {
-                let jitter = (xorshift32(&mut self.rng) * 2.0 - 1.0) * self.humanize * 0.25;
+            if self.values[HUMANIZE] > 0.0 {
+                let jitter = (xorshift32(&mut self.rng) * 2.0 - 1.0) * self.values[HUMANIZE] * 0.25;
                 velocity = (velocity + jitter).clamp(0.0, 1.0);
             }
             self.trigger(index, velocity);
@@ -875,8 +962,8 @@ impl Rhythm {
         } else {
             -120.0
         };
-        let threshold = -8.0 - self.glue * 16.0;
-        let ratio = 1.5 + self.glue * 2.5;
+        let threshold = -8.0 - self.values[GLUE] * 16.0;
+        let ratio = 1.5 + self.values[GLUE] * 2.5;
         let target = (level - threshold).max(0.0) * (1.0 - 1.0 / ratio);
         let [attack, release, average] = self.glue_coeffs;
         let c = if target > self.glue_reduction {
@@ -922,19 +1009,21 @@ impl VoiceEngine for Rhythm {
     }
 
     fn set_live_parameter(&mut self, index: usize, value: f32) {
-        self.set_automated_parameter(index, value);
+        if value.is_finite() {
+            self.set_automated_parameter(index, value.clamp(0., 1.));
+        }
     }
 
     fn synth_scope(&self) -> Option<crate::SynthScope> {
         let mut values = [0.0; crate::scope::RHYTHM_SCOPE_VALUES];
         values[0] = self
-            .last_step
+            .last_triggered_step
             .filter(|_| self.playing)
             .map_or(-1.0, |step| step.rem_euclid(STEPS as i64) as f32);
-        values[1] = if self.playing && self.switch_at_pattern {
+        values[1] = if self.playing && self.values[BANK_SWITCH] >= 0.5 {
             self.play_bank
         } else {
-            self.bank
+            self.bank()
         } as f32;
         values[3] = self.active_voices().unwrap_or_default() as f32;
         values[4] = self.glue_peak;
@@ -952,11 +1041,28 @@ impl VoiceEngine for Rhythm {
     }
 
     fn set_automated_parameter(&mut self, index: usize, value: f32) {
-        match index {
-            VOLUME => self.volume = value * 1.2,
-            BANK => self.bank = (value * 3.0).round() as usize,
-            BANK_SWITCH => self.switch_at_pattern = value >= 0.5,
-            _ => {}
+        if (MACRO..BANK).contains(&index) {
+            // A direct lane may have overwritten a target since the last piece.
+            self.values[index] = value;
+            let slot = index - MACRO;
+            for i in 0..self.macros[slot].len() {
+                let mapping = self.macros[slot][i];
+                let value = mapping.value(value);
+                match mapping.target {
+                    Target::Parameter(index) => self.set_control(index, value),
+                    Target::Effect {
+                        pad,
+                        insert,
+                        parameter,
+                    } => {
+                        self.effects[pad][insert]
+                            .effect
+                            .set_parameter(parameter, value);
+                    }
+                }
+            }
+        } else {
+            self.set_control(index, value);
         }
     }
 
@@ -1089,15 +1195,18 @@ impl VoiceEngine for Rhythm {
                 }
             }
             for (frame, mut mixed) in output.iter_mut().zip(mix) {
-                if self.glue > 0.001 {
+                if self.values[GLUE] > 0.001 {
                     mixed = self.compress(mixed);
                     self.glue_peak = self.glue_peak.max(self.glue_reduction);
+                } else {
+                    self.glue_reduction = 0.;
+                    self.glue_average = 0.;
                 }
                 if self.audition_quiet.is_some() {
                     bus_peak = bus_peak.max(mixed[0].abs()).max(mixed[1].abs());
                 }
-                frame[0] += mixed[0] * self.volume;
-                frame[1] += mixed[1] * self.volume;
+                frame[0] += mixed[0] * (self.values[VOLUME] * 1.2);
+                frame[1] += mixed[1] * (self.values[VOLUME] * 1.2);
             }
             if tapping {
                 self.part_at = self.part_at.saturating_add(output.len());
@@ -1162,29 +1271,11 @@ impl VoiceEngine for Rhythm {
     }
 
     fn tail_frames(&self) -> u64 {
-        // The pinned synth pads keep advancing their noise stream even after the volume decays.
-        // -120 dB bounds the audible decay without changing that shared stream.
-        self.pads
-            .iter()
-            .zip(&self.effects)
-            .map(|(pad, effects)| {
-                ((1e-6_f64.ln() / f64::from(pad.env_decay).ln()).ceil() as u64)
-                    .saturating_add((0.024 * self.rate).ceil() as u64)
-                    .saturating_add(
-                        effects
-                            .iter()
-                            .filter(|insert| !insert.bypassed)
-                            .map(|insert| {
-                                insert
-                                    .effect
-                                    .tail_frames()
-                                    .saturating_add(insert.effect.latency_frames() as u64)
-                            })
-                            .fold(0, u64::saturating_add),
-                    )
-            })
-            .max()
-            .unwrap_or(0)
+        self.tail_frames_with_automation(&crate::AutomationBounds::new())
+    }
+
+    fn tail_frames_with_automation(&self, bounds: &crate::AutomationBounds) -> u64 {
+        self.longest_tail(bounds)
     }
 
     fn enable_rhythm_observation(&mut self, emit: &mut dyn FnMut(usize, usize, EffectObserver)) {
@@ -1216,6 +1307,13 @@ impl VoiceEngine for Rhythm {
         self.set_samples_per_beat(samples_per_beat);
         if !beat.is_finite() {
             return;
+        }
+        if !playing {
+            self.play_bank = self.bank();
+            self.last_step = None;
+            self.last_triggered_step = None;
+        } else if self.playing && (self.beat - beat).abs() * self.samples_per_beat > 2. {
+            self.last_triggered_step = None;
         }
         self.beat = beat;
         if playing {

@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -45,6 +45,7 @@ struct Shared {
     failed: AtomicBool,
     stale: AtomicU64,
     overflow: AtomicU64,
+    overrun_end: AtomicU64,
     midi_loss: AtomicU64,
     session_loss: AtomicU64,
     invalid: AtomicU64,
@@ -63,6 +64,7 @@ impl Shared {
             failed: AtomicBool::new(false),
             stale: AtomicU64::new(0),
             overflow: AtomicU64::new(0),
+            overrun_end: AtomicU64::new(0),
             midi_loss: AtomicU64::new(0),
             session_loss: AtomicU64::new(0),
             invalid: AtomicU64::new(0),
@@ -88,7 +90,7 @@ impl Shared {
     fn stats(&self) -> CaptureStats {
         CaptureStats {
             stale_callbacks: self.stale.load(Ordering::Relaxed),
-            dropped_audio_frames: self.overflow.load(Ordering::Relaxed),
+            dropped_audio_frames: self.overflow.load(Ordering::Acquire),
             dropped_midi_events: self.midi_loss.load(Ordering::Relaxed),
             dropped_session_events: self.session_loss.load(Ordering::Relaxed),
             invalid_callbacks: self.invalid.load(Ordering::Relaxed),
@@ -184,9 +186,13 @@ impl AudioInput {
             let _ = self.producer.push(packet);
         }
         if accepted < len {
+            // Publish the corrected end even when no later packet can reveal the gap.
+            self.shared
+                .overrun_end
+                .fetch_max(raw_end - self.delay, Ordering::Relaxed);
             self.shared
                 .overflow
-                .fetch_add((len - accepted) as u64, Ordering::Relaxed);
+                .fetch_add((len - accepted) as u64, Ordering::Release);
         }
         self.shared.audio_end[self.route].store(
             self.next_frame.saturating_sub(self.delay),
@@ -218,7 +224,12 @@ impl MidiInput {
         if !self.shared.arrangement_pickups || frames_before == 0 {
             return 0;
         }
-        self.push_events(generation, self.shared.begin, Some(frames_before), events)
+        self.push_events(
+            generation,
+            self.shared.bounds().start,
+            Some(frames_before),
+            events,
+        )
     }
 
     fn push_events(
@@ -379,10 +390,12 @@ impl SessionInput {
 
 pub struct Recorder {
     midi_passes: Option<crate::passes::Passes>,
+    preview_modes: std::collections::BTreeMap<u64, bool>,
     control_events: Producer<Event>,
     directory: PathBuf,
     shared: Arc<Shared>,
     worker: Option<JoinHandle<Result<LockedJournal, RecordingError>>>,
+    flush_requests: mpsc::Sender<mpsc::Sender<()>>,
     previews: Option<Arc<Mutex<Vec<TakePreview>>>>,
 }
 
@@ -402,6 +415,57 @@ impl Recorder {
 
     pub fn take_previews(&self) -> Option<Vec<TakePreview>> {
         Some(self.previews.as_ref()?.try_lock().ok()?.clone())
+    }
+
+    /// A stable playback snapshot. A missed UI poll leaves the current schedule playing.
+    pub fn midi_replay(&self, now: u64) -> Option<crate::MidiReplay> {
+        let passes = self
+            .shared
+            .rolling
+            .get()
+            .map_or(self.midi_passes, |r| r.midi_passes)?;
+        let previews = self.previews.as_ref()?.try_lock().ok()?;
+        let lanes: Vec<_> = previews
+            .iter()
+            .filter_map(|p| p.replay.clone())
+            .filter(|events| !events.is_empty())
+            .collect();
+        let latest = previews.iter().filter_map(|p| p.latest_midi(now)).max()?;
+        let held = previews
+            .iter()
+            .flat_map(TakePreview::notes)
+            .any(|n| n.start <= now && n.end.is_none_or(|end| end > now));
+        let last = passes.pass_at(if held { now } else { latest });
+        Some(crate::MidiReplay {
+            lanes,
+            passes,
+            last,
+            latest,
+            replace: self.preview_replace_start(&previews, now),
+        })
+    }
+
+    /// A Replace pass only supersedes earlier passes once a key goes down on any armed lane.
+    pub fn preview_replace_start(&self, previews: &[TakePreview], now: u64) -> Option<u64> {
+        let passes = self
+            .shared
+            .rolling
+            .get()
+            .map_or(self.midi_passes, |r| r.midi_passes)?;
+        previews
+            .iter()
+            .flat_map(TakePreview::notes)
+            .filter(|note| note.start <= now)
+            .filter_map(|note| passes.capture_start(passes.pass_at(note.start)))
+            .filter(|&frame| {
+                frame > self.shared.bounds().start
+                    && self
+                        .preview_modes
+                        .range(..=frame)
+                        .next_back()
+                        .is_some_and(|(_, replace)| *replace)
+            })
+            .max()
     }
 
     /// Persist callback acknowledgement so recovery can retain lead-in MIDI even if no
@@ -441,7 +505,9 @@ impl Recorder {
         };
         self.control_events
             .push(Event::LoopMode { frame, replace })
-            .map_err(|_| RecordingError::Worker)
+            .map_err(|_| RecordingError::Worker)?;
+        self.preview_modes.insert(frame, replace);
+        Ok(())
     }
 
     pub fn rolling_ready(&self) -> bool {
@@ -463,6 +529,16 @@ impl Recorder {
                 .audio_end
                 .iter()
                 .all(|end| end.load(Ordering::Acquire) >= stop)
+    }
+
+    /// Wait on a control thread for completed pushes to reach the journal without
+    /// stopping capture. This flushes user-space buffers and leaves disk sync to finish.
+    /// Returns false for a pending rolling placement or a failed writer. Call
+    /// `finish` to retrieve the writer error.
+    #[must_use]
+    pub fn flush(&self) -> bool {
+        let (done, completion) = mpsc::channel();
+        self.flush_requests.send(done).is_ok() && completion.recv().is_ok()
     }
 
     /// Record the parameter lanes before sealing the associated media take.
@@ -537,7 +613,13 @@ pub fn open_arrangement_with_midi_previews(
     let mut previews = config
         .midi
         .iter()
-        .map(|route| TakePreview::new(route.track, config.begin(), None))
+        .map(|route| {
+            if config.loop_frames.is_some() || resolve.is_some() {
+                TakePreview::loop_midi(route.track, config.begin())
+            } else {
+                TakePreview::new(route.track, config.begin(), None)
+            }
+        })
         .collect::<Vec<_>>();
     previews.sort_unstable_by_key(TakePreview::track);
     open_with_span(recovery_parent, config, manual_bpm, resolve, previews)
@@ -633,29 +715,44 @@ fn open_with_span(
         .loop_frames
         .filter(|_| !config.midi.is_empty())
         .map(|_| config.midi_passes());
+    let replace = config
+        .midi
+        .iter()
+        .any(|route| matches!(route.mode, crate::MidiMode::Replace));
     let (control_events, mut control_consumer) = RingBuffer::new(64);
     let writer_state = shared.clone();
     let preview_state = (!previews.is_empty()).then(|| Arc::new(Mutex::new(previews.clone())));
     let refresh_preview = Duration::from_millis(if config.midi.is_empty() { 250 } else { 16 });
     let writer_preview = preview_state.clone();
+    let (flush_requests, requests) = mpsc::channel::<mpsc::Sender<()>>();
     let worker = thread::Builder::new()
         .name("ndms-recording".into())
         .spawn(move || {
             let result = (|| {
                 let mut journaled_loss = (false, false);
+                let mut journaled_overrun = 0;
                 let mut preview_dirty = false;
                 let mut preview_at = Instant::now();
                 loop {
+                    // Take the request before inspecting losses or draining any queue.
+                    let flush = requests.try_recv().ok().filter(|_| resolve.is_none());
                     let stopped = writer_state.active.load(Ordering::Acquire) == STOPPED;
                     let stats = writer_state.stats();
                     let loss = (
                         stats.dropped_midi_events > 0,
                         stats.dropped_session_events > 0,
                     );
-                    // Each newly lost stream must survive interruption before a stop marker.
-                    if loss != journaled_loss {
-                        spool.mark_incomplete(stats)?;
+                    let new_event_loss = loss != journaled_loss;
+                    let new_overrun =
+                        resolve.is_none() && stats.dropped_audio_frames != journaled_overrun;
+                    if new_event_loss || new_overrun {
+                        let audio_end =
+                            new_overrun.then(|| writer_state.overrun_end.load(Ordering::Relaxed));
+                        spool.checkpoint_loss(stats, audio_end, new_event_loss)?;
                         journaled_loss = loss;
+                        if new_overrun {
+                            journaled_overrun = stats.dropped_audio_frames;
+                        }
                     }
                     if let Some(anchor) = &resolve {
                         if let Some(span) = anchor() {
@@ -696,6 +793,9 @@ fn open_with_span(
                             .map(|rolling| rolling.begin..rolling.end),
                         &mut previews,
                     )?;
+                    if let Some(done) = flush {
+                        let _ = done.send(());
+                    }
                     preview_dirty |= preview_changed;
                     if preview_dirty
                         && preview_at.elapsed() >= refresh_preview
@@ -726,10 +826,12 @@ fn open_with_span(
         })?;
     let recorder = Recorder {
         midi_passes,
+        preview_modes: [(0, replace)].into(),
         control_events,
         directory,
         shared,
         worker: Some(worker),
+        flush_requests,
         previews: preview_state,
     };
     Ok((stream, recorder))

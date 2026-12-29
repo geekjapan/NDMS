@@ -65,7 +65,7 @@ def source_targets(repo, cargo_options, version, selected, cargo, issues):
             "cargo_notices_missing": [f"{dep['name']} {dep['version']}" for dep in dependencies
                                       if not set(dep["notices"]) - problems.keys()],
             "declared_license_only": [f"{dep['name']} {dep['version']}" for dep in dependencies
-                                      if "declared_license_source" in dep],
+                                      if "declared_license_source" in dep and "upstream_notice_source" not in dep],
             "notice_content_issues": problems,
         }
     return results

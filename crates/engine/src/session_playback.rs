@@ -120,6 +120,29 @@ impl Renderer {
         self.queue_recording(track, scene, boundary, arrangement_running)
     }
 
+    /// Validate every lane before changing the shared Session clock or pending launches.
+    pub fn queue_recording_slots(
+        &mut self,
+        slots: impl Iterator<Item = (usize, usize)> + Clone,
+        frame: Option<u64>,
+        arrangement_running: bool,
+    ) -> Result<u64, SceneError> {
+        let midi = self.midi.as_ref().ok_or(SceneError::Unavailable)?;
+        for (track, scene) in slots.clone() {
+            self.validate_slot_track(track)?;
+            midi.player
+                .validate_slot_target(&midi.timeline, track, Some(scene))
+                .map_err(scene_error)?;
+        }
+        let boundary = frame.map_or(RecordingBoundary::Immediate, RecordingBoundary::Reserved);
+        let mut scheduled = None;
+        for (track, scene) in slots {
+            // All lanes use the same clock. A missed frame rejects the first launch.
+            scheduled = Some(self.queue_recording(track, scene, boundary, arrangement_running)?);
+        }
+        scheduled.ok_or(SceneError::Unavailable)
+    }
+
     pub fn queue_reserved_recording(
         &mut self,
         track: usize,
@@ -397,11 +420,21 @@ impl Renderer {
     }
 
     pub fn stop_slot(&mut self, track: usize) -> Result<u64, SceneError> {
+        self.stop_slot_with_transport(track, true)
+    }
+
+    pub fn stop_slot_with_transport(
+        &mut self,
+        track: usize,
+        playing: bool,
+    ) -> Result<u64, SceneError> {
         self.validate_slot_track(track)?;
-        self.midi
-            .as_mut()
-            .ok_or(SceneError::Unavailable)?
-            .stop_slot(self.position, track)
+        let midi = self.midi.as_mut().ok_or(SceneError::Unavailable)?;
+        // As for a group stop, leave the clock unselected until the first launch.
+        if !playing && !midi.player.has_active_or_pending_slots() {
+            return Ok(self.position);
+        }
+        midi.stop_slot(self.position, track)
     }
 
     /// Stop only slots of this scene on the persisted global launch grid.
@@ -760,6 +793,14 @@ impl Renderer {
             return false;
         }
 
+        self.continue_session_tempo_from(previous);
+        self.effects.continue_all_strata(&mut previous.effects);
+        true
+    }
+
+    /// Adopt the new Arrangement clock at the outgoing beat and carry compatible
+    /// Session launches across the change, including their sub-frame phase.
+    pub fn continue_session_tempo_from(&mut self, previous: &mut Self) {
         let position = self.strata_tempo_position(previous);
         self.seek_for_graph_install_with_phase(position);
         if let (Some(midi), Some(old)) = (&mut self.midi, &mut previous.midi)
@@ -768,8 +809,6 @@ impl Renderer {
             self.arrangement_running = previous.arrangement_running;
             self.continue_session_wires_at_beat(previous, true, ReplacementVoices::Chase);
         }
-        self.effects.continue_all_strata(&mut previous.effects);
-        true
     }
 
     /// Continue launches and slot phase after a same-generation mute, solo, or articulation map edit.

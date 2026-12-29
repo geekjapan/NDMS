@@ -277,3 +277,199 @@ fn f1376_xl_dock_replaces_its_owner_and_can_pop_out() {
     assert!(editor::find_text_position(&detached.shapes, "Envelope").is_some());
     assert!(editor::find_text_position(&detached.shapes, "Show XL editor above").is_none());
 }
+
+#[test]
+fn f1330_f1433_eq_sizes_move_the_single_graph_and_expand_the_detached_inspector() {
+    for (kind, index, details) in [(0, 63, "Pink target"), (13, 92, "3 ms lookahead")] {
+        let mut song = ProjectSession::new(ProjectDocument::new().with_manifest(serde_json::json!({
+            "formatVersion":39,"tracks":[{"type":0, "devices":[{"builtinKind":kind}]},{"type":0,"name":"Key bus"}]
+        })).unwrap());
+        let track = song.track_id(0).unwrap();
+        let mut dock = Dock::new();
+        dock.editor
+            .select_one(song.device_id(track, DeviceKind::Audio, 0));
+        let graph = |out: &FullOutput| {
+            let graphs = plots(out)
+                .into_iter()
+                .filter(|rect| rect.height() >= 120. && rect.width() > 100.)
+                .collect::<Vec<_>>();
+            assert_eq!(graphs.len(), 1, "{kind}: {graphs:?}");
+            graphs[0]
+        };
+        let (large, _) = dock.draw(&song, track, vec![]);
+        let l = graph(&large);
+        let (_, edits) = dock.draw(&song, track, vec![click(&large, "Small device view")]);
+        song.apply(song.stamp(), &edits).unwrap();
+        let (small, _) = dock.draw(&song, track, vec![]);
+        let s = graph(&small);
+        assert!(s.width() <= 260. && s.height() < l.height());
+        let (_, edits) = dock.draw(&song, track, vec![click(&small, "XL device view")]);
+        song.apply(song.stamp(), &edits).unwrap();
+        let saved = |song: &ProjectSession| {
+            song.document().manifest()["tracks"][0]["devices"][0]["params"][index]
+                .as_f64()
+                .unwrap()
+        };
+        assert_eq!(saved(&song), 2.);
+        song.undo(song.stamp()).unwrap();
+        assert_eq!(saved(&song), 1.);
+        song.redo(song.stamp()).unwrap();
+        let (expanded, edits) = dock.draw(&song, track, vec![]);
+        assert!(edits.is_empty());
+        let xl = graph(&expanded);
+        eprintln!(
+            "EQ {kind} S {:?} / L {:?} / XL {:?}",
+            s.size(),
+            l.size(),
+            xl.size()
+        );
+        assert!(xl.width() > l.width() + 100. && xl.height() > l.height() + 50.);
+        assert!(xl.bottom() < editor::text_position(&expanded.shapes, "Audio Effects").y);
+        let check_inspector = |out: &FullOutput, plot: Rect| {
+            for text in ["Sidechain source", details] {
+                let p = editor::text_position(&out.shapes, text);
+                assert!(
+                    p.x > plot.right() && p.x < 1050.,
+                    "{text} {p:?} vs {plot:?}"
+                );
+            }
+        };
+        check_inspector(&expanded, xl);
+        let before_route = song.document().manifest().clone();
+        let press = |out: &FullOutput, name: &str| {
+            let at = editor::text_position(&out.shapes, name);
+            vec![
+                Event::PointerMoved(at),
+                pointer(at, true),
+                pointer(at, false),
+            ]
+        };
+        dock.draw(&song, track, press(&expanded, "Internal"));
+        let (picker, _) = dock.draw(&song, track, vec![]);
+        let (_, edits) = dock.draw(&song, track, press(&picker, "Key bus"));
+        song.apply(song.stamp(), &edits).unwrap();
+        assert_eq!(
+            song.document().manifest()["tracks"][0]["devices"][0]["sidechainSource"],
+            1
+        );
+        song.undo(song.stamp()).unwrap();
+        assert_eq!(*song.document().manifest(), before_route);
+        let (expanded, _) = dock.draw(&song, track, vec![]);
+        let open = click_above(
+            &expanded,
+            "Open this device in a separate window",
+            f64::from(xl.top()),
+        );
+        let (_, edits) = dock.draw(&song, track, vec![open]);
+        song.apply(song.stamp(), &edits).unwrap();
+        assert_eq!(saved(&song), 0.);
+        dock.draw(&song, track, vec![]);
+        let (detached, edits) = dock.draw(&song, track, vec![]);
+        assert!(edits.is_empty());
+        let popout = graph(&detached);
+        eprintln!("EQ {kind} popout {:?}", popout.size());
+        check_inspector(&detached, popout);
+    }
+}
+
+#[test]
+fn f1490_lens_sizes_keep_the_saved_graph_and_restore_the_docked_analyzer() {
+    use crate::devices_editor::effect_panel::tests::{reopen, session};
+    let mut song = session(22);
+    let track = song.track_id(0).unwrap();
+    let device = song.device_id(track, DeviceKind::Audio, 0).unwrap();
+    let mut dock = Dock::new();
+    dock.editor.select_one(Some(device));
+    for (mode, control, index, value) in [
+        (0., "Peak hold", 11, 0.),
+        (0.5, "Single", 17, 1.),
+        (1., "60 s", 29, 1.),
+    ] {
+        if mode != 0. {
+            song.apply(
+                song.stamp(),
+                &[Command::SetDeviceParameter {
+                    device,
+                    index: 0,
+                    value: mode,
+                }],
+            )
+            .unwrap();
+        }
+        let before = song.document().manifest().clone();
+        let (large, _) = dock.draw(&song, track, vec![]);
+        let graph = plots(&large)[0];
+        let (_, edits) = dock.draw(&song, track, vec![click(&large, "XL device view")]);
+        song.apply(song.stamp(), &edits).unwrap();
+        let mut xl = reopen(&song);
+        assert_eq!(
+            xl.document().manifest()["tracks"][0]["devices"][0]["params"][42],
+            2.
+        );
+        let mut restored = Dock::new();
+        let xl_track = xl.track_id(0).unwrap();
+        let (expanded, edits) = restored.draw(&xl, xl_track, vec![]);
+        assert!(edits.is_empty());
+        let [plot] = plots(&expanded)[..] else {
+            panic!("expected one XL plot")
+        };
+        assert!(plot.height() > graph.height() + 50. && plot.width() > graph.width() + 100.);
+        assert!(plot.bottom() < editor::text_position(&expanded.shapes, "Audio Effects").y);
+        editor::text_position(&expanded.shapes, "Show XL editor above");
+        let pop_out = click_above(
+            &expanded,
+            "Open this device in a separate window",
+            plot.top().into(),
+        );
+        let (_, edits) = restored.draw(&xl, xl_track, vec![pop_out]);
+        assert!(matches!(
+            edits[..],
+            [Command::SetDeviceParameter {
+                index: 42,
+                value: 0.,
+                ..
+            }]
+        ));
+        xl.apply(xl.stamp(), &edits).unwrap();
+        restored.draw(&xl, xl_track, vec![]);
+        let (detached, edits) = restored.draw(&xl, xl_track, vec![]);
+        assert!(edits.is_empty());
+        assert!(editor::find_text_position(&detached.shapes, "Show XL editor above").is_none());
+        editor::text_position(&detached.shapes, "Dock device editor");
+        let (_, edits) = restored.draw(&xl, xl_track, vec![click(&detached, control)]);
+        assert!(
+            matches!(edits[..], [Command::SetDeviceParameter { index: i, value: v, .. }]
+            if i == index && v == value),
+            "{control}: {edits:?}"
+        );
+        xl.apply(xl.stamp(), &edits).unwrap();
+        xl.undo(xl.stamp()).unwrap();
+        assert_eq!(
+            xl.document().manifest()["tracks"][0]["devices"][0]["params"][0],
+            mode
+        );
+
+        let (expanded, _) = dock.draw(&song, track, vec![]);
+        let (_, edits) = dock.draw(
+            &song,
+            track,
+            vec![click_above(
+                &expanded,
+                "Small device view",
+                plot.top().into(),
+            )],
+        );
+        song.apply(song.stamp(), &edits).unwrap();
+        let (small, _) = dock.draw(&song, track, vec![]);
+        assert!(plots(&small)[0].width() <= 260.);
+        editor::text_position(&small.shapes, "Smooth %");
+        assert!(editor::find_text_position(&small.shapes, "Waterfall").is_none());
+        assert_eq!(
+            song.document().manifest()["tracks"][0]["devices"][0]["params"][0],
+            mode
+        );
+        song.undo(song.stamp()).unwrap();
+        song.undo(song.stamp()).unwrap();
+        assert_eq!(song.document().manifest(), &before);
+    }
+}

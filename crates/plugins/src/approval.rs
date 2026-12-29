@@ -15,6 +15,9 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use tempfile::TempDir;
 
+#[cfg(all(test, target_os = "linux"))]
+mod au_effect;
+
 const MAX_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_ENTRIES: usize = 8_192;
 const MAX_DEPTH: usize = 24;
@@ -43,10 +46,10 @@ pub struct ApprovedBinary {
 impl StagedBinary {
     fn source_kind(format: BinaryFormat, source: &Path) -> Result<Kind, PluginError> {
         Ok(match (format, source.extension().and_then(OsStr::to_str)) {
+            #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+            (BinaryFormat::Au, Some("component")) => Kind::Directory,
             #[cfg(target_os = "macos")]
-            (BinaryFormat::Au, Some("component")) | (BinaryFormat::Vst2, Some("vst")) => {
-                Kind::Directory
-            }
+            (BinaryFormat::Vst2, Some("vst")) => Kind::Directory,
             (BinaryFormat::Vst3, Some("vst3")) => Kind::Directory,
             (BinaryFormat::Vst2, Some("dylib" | "so" | "dll")) => Kind::File,
             _ => return Err(invalid(INVALID_ARTIFACT)),

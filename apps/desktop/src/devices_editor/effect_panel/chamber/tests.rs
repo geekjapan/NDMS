@@ -305,6 +305,14 @@ fn chamber_reports_the_prepared_ir_routing_and_trimmed_kernel() {
             |events| frame_with_request(&ctx, &song, events, 184.0, Some((48_000.0, &observer)));
         let out = current(vec![]).0;
         text_position(&out.shapes, "IR 0.200 s");
+        text_position(
+            &out.shapes,
+            match channels {
+                1 => "16 kHz · mono",
+                2 => "16 kHz · stereo",
+                _ => "16 kHz · 4-ch",
+            },
+        );
         text_position(&out.shapes, label);
         let stereo = text_position(&out.shapes, "True stereo");
         let edits = current(click(stereo)).1;
@@ -384,4 +392,42 @@ fn chamber_output_controls_edit_db_and_percent_on_all_tabs() {
         song.undo(song.stamp()).unwrap();
         assert_eq!(*song.document().manifest(), before);
     }
+}
+
+#[test]
+fn chamber_steps_through_factory_irs_without_selecting_an_empty_user_slot() {
+    let ctx = test_context();
+    let mut song = session(20);
+    let device = song
+        .device_id(song.track_id(0).unwrap(), DeviceKind::Audio, 0)
+        .unwrap();
+    song.apply(
+        song.stamp(),
+        &[Command::SetDeviceParameter {
+            device,
+            index: IR,
+            value: 0.0,
+        }],
+    )
+    .unwrap();
+    let step = |song: &ProjectSession, name| {
+        let pos = text_position(&frame(&ctx, song, vec![]).0.shapes, name);
+        frame(&ctx, song, click(pos)).1
+    };
+    assert!(step(&song, "‹").is_empty());
+    for next in 1..=15 {
+        let edits = step(&song, "›");
+        assert!(
+            matches!(&edits[..], [Command::SetDeviceParameter {index: IR, value, ..}] if *value == f64::from(next)/16.0)
+        );
+        song.apply(song.stamp(), &edits).unwrap();
+    }
+    assert!(step(&song, "›").is_empty());
+    let edits = step(&song, "‹");
+    assert!(
+        matches!(&edits[..], [Command::SetDeviceParameter {index: IR, value, ..}] if *value == 14./16.)
+    );
+    song.apply(song.stamp(), &edits).unwrap();
+    song.undo(song.stamp()).unwrap();
+    assert!(step(&song, "›").is_empty());
 }

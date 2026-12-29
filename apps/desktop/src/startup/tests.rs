@@ -228,7 +228,10 @@ fn settings_restart_only_reopens_named_projects_and_leaves_safe_mode_on_graphics
         if settings == Restart::Graphics {
             assert_eq!(
                 environment,
-                [(std::ffi::OsStr::new("NDMS_SAFE_GRAPHICS"), None)]
+                [
+                    (std::ffi::OsStr::new("NDMS_SAFE_GRAPHICS"), None),
+                    (std::ffi::OsStr::new("NOTA_SAFE_GRAPHICS"), None)
+                ]
             );
         } else {
             assert_eq!(
@@ -384,32 +387,32 @@ fn f1926_centered_card_keeps_the_heading_and_progress_clear_of_the_art() {
 
 #[test]
 fn f1926_slope_halo_horizon_and_corner_fades_reach_the_panel_behind_the_text() {
-    // SplashGround + SplashFade.FallOff at ea4778c2, composited on the NDMS dark panel.
+    // SplashGround + SplashFade.FallOff at ea4778c2, composited on the Studio Dark panel.
     for (version, day, samples) in [
         (
             "0.1.0",
             (6, 1),
-            [(40, 20, [61, 67, 63]), (30, 280, [53, 63, 68])],
+            [(40, 20, [67, 62, 75]), (30, 280, [69, 57, 66])],
         ),
         (
             "0.1.0",
             (1, 1),
-            [(180, 110, [54, 66, 75]), (80, 160, [62, 68, 62])],
+            [(180, 110, [75, 59, 67]), (80, 160, [67, 63, 77])],
         ),
         (
             "0.1.1",
             (6, 1),
-            [(410, 220, [68, 81, 84]), (150, 150, [31, 34, 38])],
+            [(410, 220, [70, 84, 70]), (150, 150, [38, 40, 44])],
         ),
         (
             "0.1.2",
             (1, 1),
-            [(210, 10, [80, 77, 74]), (210, 240, [31, 34, 38])],
+            [(210, 10, [68, 75, 95]), (210, 240, [38, 40, 44])],
         ),
         (
             "0.1.3",
             (1, 1),
-            [(10, 10, [63, 57, 65]), (410, 120, [60, 64, 55])],
+            [(10, 10, [51, 62, 76]), (410, 120, [61, 60, 74])],
         ),
     ] {
         let shapes = painted_art(version, day, false);

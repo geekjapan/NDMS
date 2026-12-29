@@ -10,6 +10,7 @@ use ndms_session::{
 use ndms_transport::TempoMap;
 use serde_json::Value;
 
+use super::automation_loop::LoopWrites;
 use crate::{Desktop, playback::GraphChange, song::array};
 
 #[derive(Clone, Copy)]
@@ -23,6 +24,7 @@ pub(crate) enum Gesture {
 pub(crate) struct TempoRecording {
     pub(crate) armed: bool,
     pub(crate) transport_armed: bool,
+    independent_paused: bool,
     drag: DragPass,
 }
 
@@ -38,6 +40,7 @@ struct Pass {
     stamp: Stamp,
     source: TempoSource,
     values: Vec<Point>,
+    playback_loop: Option<Box<LoopWrites<Vec<Point>>>>,
     last_beat: f64,
 }
 
@@ -72,12 +75,21 @@ impl TempoSource {
 }
 
 impl Pass {
+    fn advance_loop(&mut self, beat: f64) {
+        if let Some(laps) = &mut self.playback_loop
+            && let Some(start) = laps.advance(beat, &mut self.values, std::convert::identity)
+        {
+            self.last_beat = start;
+        }
+    }
+
     fn sample(&mut self, beat: f64, bpm: f64) -> Result<(), SessionError> {
         if !(0.0..=1e8).contains(&beat) || !(20.0..=300.0).contains(&bpm) {
             return Err(SessionError::InvalidEdit(
                 "invalid tempo write position or BPM",
             ));
         }
+        self.advance_loop(beat);
         if beat < self.last_beat {
             return Err(SessionError::InvalidEdit(
                 "the tempo write crossed a seek or loop",
@@ -126,7 +138,7 @@ impl Pass {
         }
         self.sample(end, bpm)?;
         let manifest = session.document().manifest();
-        let original = TempoMap::from_manifest(manifest)?;
+        let mut original = TempoMap::from_manifest(manifest)?;
         let lane = tempo_lane(manifest);
         let mut old = lane
             .map_or(&[][..], |lane| array(&lane["points"]))
@@ -139,7 +151,23 @@ impl Pass {
             .collect::<Vec<_>>();
         old.sort_by(|a, b| a.beat.total_cmp(&b.beat));
 
-        let start = self.values[0].beat;
+        if let Some(laps) = &self.playback_loop {
+            for values in laps.completed() {
+                (old, original) =
+                    Self::splice(&old, &original, values, values.last().unwrap().beat)?;
+            }
+        }
+        let (points, _) = Self::splice(&old, &original, &self.values, end)?;
+        session.apply_recorded_tempo(self.stamp, points)
+    }
+
+    fn splice(
+        old: &[Point],
+        original: &TempoMap,
+        values: &[Point],
+        end: f64,
+    ) -> Result<(Vec<Point>, TempoMap), SessionError> {
+        let start = values[0].beat;
         let prefix = old.partition_point(|p| p.beat < start);
         let suffix = old.partition_point(|p| p.beat <= end);
         let mut points = old[..prefix].to_vec();
@@ -161,15 +189,13 @@ impl Pass {
                 curve: 0.0,
             });
         }
-        points.extend_from_slice(&self.values);
+        points.extend_from_slice(values);
+        // Keep the held interval visible even on a new lane with no later point.
+        let last = *values.last().unwrap();
+        if last.beat < end {
+            points.push(Point { beat: end, ..last });
+        }
         if let Some(right) = old.get(suffix) {
-            if points.last().is_some_and(|last| last.beat < end) {
-                points.push(Point {
-                    beat: end,
-                    value: bpm,
-                    curve: 0.0,
-                });
-            }
             if let Some(left) = suffix.checked_sub(1).and_then(|index| old.get(index)) {
                 points.last_mut().unwrap().curve =
                     left.curve * (right.beat - end) / (right.beat - left.beat);
@@ -187,8 +213,7 @@ impl Pass {
                 })
                 .collect::<Vec<_>>(),
         )?;
-        if !self
-            .values
+        if !values
             .iter()
             .all(|point| compiled.change_beats().any(|beat| beat == point.beat))
         {
@@ -196,13 +221,40 @@ impl Pass {
                 "tempo write points are too close together",
             ));
         }
-        session.apply_recorded_tempo(self.stamp, points)
+        Ok((points, compiled))
     }
 }
 
 impl TempoRecording {
     pub(crate) fn write_armed(&self) -> bool {
-        self.armed || self.transport_armed
+        self.transport_armed || (self.armed && !self.independent_paused)
+    }
+
+    pub(crate) fn independent_paused(&self) -> bool {
+        self.independent_paused
+    }
+
+    pub(crate) fn toggle_independent(&mut self) {
+        self.armed = !self.armed;
+        self.independent_paused = false;
+    }
+
+    pub(super) fn resume_independent(&mut self) {
+        self.independent_paused = false;
+    }
+
+    pub(crate) fn stop_transport(&mut self) {
+        // An explicitly enabled standalone pass can span playback restarts.
+        if self.transport_armed {
+            self.end_recording();
+        }
+    }
+
+    pub(super) fn end_recording(&mut self) {
+        self.transport_armed = false;
+        // Keep the user's AUTO REC selection without restarting writes on the next Play.
+        self.independent_paused = self.armed;
+        self.cancel();
     }
 
     pub(crate) fn transport_drag_pending(&self) -> bool {
@@ -229,6 +281,7 @@ impl TempoRecording {
             });
         }
         pass.stamp = stamp;
+        pass.advance_loop(beat);
         let last_beat = pass.last_beat;
         let bpm = pass.values.last().unwrap().value;
         let after = pass.commit(session, beat.max(last_beat), bpm)?;
@@ -322,9 +375,10 @@ impl Desktop {
             || self.script_scene_capture.is_some()
             || !self.playback.tempo_write_available(&workspace.session)
         {
-            let message = self.settings.preview().ui_language().text(
-                "Tempo automation recording needs Arrangement playback without loop or count-in.",
-            );
+            let message =
+                self.settings.preview().ui_language().text(
+                    "Tempo automation recording needs Arrangement playback without count-in.",
+                );
             self.status(message);
             if !finished {
                 self.tempo_recording.drag = DragPass::Cancelled;
@@ -335,6 +389,7 @@ impl Desktop {
             stamp,
             source: TempoSource::new(&workspace.session),
             values: Vec::new(),
+            playback_loop: LoopWrites::new(&workspace.session, beat),
             last_beat: beat,
         });
         if pass.stamp != stamp {

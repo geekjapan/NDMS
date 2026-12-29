@@ -517,3 +517,39 @@ test('Insecure or denied sensors and a permission grant after screen departure s
     assert.deepEqual(h.packets('xy'), []);
   }
 });
+
+test('F0772 Learn works without a default XY pair and waits for intentional tilt on one axis', async () => {
+  let permissions = 0;
+  const h = harness({ secure: true, orientation: { requestPermission: () => {
+    permissions++;
+    return Promise.resolve('granted');
+  } } });
+  h.tab('XY');
+  h.receive({ ...h.project, access: 'control' });
+  h.receive({ ...xyState, ok: false, x: {}, y: {} });
+  assert.equal(h.button('Tilt').disabled, true);
+  h.receive({ t: 'learn', g: 7, on: true, pend: 'Master volume' });
+  assert.equal(h.button('Tilt').disabled, false);
+  assert.equal(permissions, 0);
+  await Promise.all(h.button('Tilt').emit('click'));
+  assert.equal(permissions, 1);
+  h.window.emit('deviceorientation', { beta: 10, gamma: 10 });
+  h.advance(50);
+  h.window.emit('deviceorientation', { beta: 10.2, gamma: 10.1 });
+  assert.deepEqual(h.packets('xy'), []);
+  h.advance(50);
+  h.window.emit('deviceorientation', { beta: 20, gamma: 10 });
+  assert.deepEqual(h.packets('xy'), [
+    { t: 'xy', v: .5, v2: .3, ph: 1, s: 'tilt', i: 2, g: 7 },
+  ]);
+  h.receive({ t: 'learn', g: 7, on: false });
+  h.receive({ ...xyState, ok: false, auto: true, x: {}, y: { tilt: 'Master volume' } });
+  assert.equal(h.button('Tilt').getAttribute('aria-pressed'), 'false');
+  assert.equal(h.button('Tilt').disabled, false);
+  h.advance(50);
+  h.window.emit('deviceorientation', { beta: 20, gamma: 25 });
+  assert.deepEqual(h.packets('xy'), []);
+  h.receive({ ...h.project, access: 'play' });
+  h.receive({ t: 'learn', g: 7, on: true, pend: 'Gain' });
+  assert.equal(h.button('Tilt').disabled, true);
+});

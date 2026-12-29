@@ -35,10 +35,11 @@ impl From<ImportProgress<'_>> for ImportPreview {
 pub(super) fn stage(
     source: &Path,
     root: &Path,
+    library_root: Option<&Path>,
     pending: Weak<Mutex<ImportPreview>>,
 ) -> Result<StagedImport, ImportError> {
     let mut last_waveform: Option<Instant> = None;
-    let staged = ndms_import::stage_import_with_peaks(source, root, |tick| {
+    let staged = ndms_import::stage_library_sample(source, root, library_root, |tick| {
         let progress = pending
             .upgrade()
             .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::Interrupted))?;

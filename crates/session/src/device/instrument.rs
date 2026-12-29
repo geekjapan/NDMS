@@ -48,7 +48,7 @@ pub(super) fn install_instrument(
     retire_instrument_parts(manifest, source);
     // As in DeviceOps, replacement keeps indexed controls. Only removal clears them.
     if kind == -2 {
-        clear_instrument_controls(manifest, source);
+        clear_instrument_controls(manifest, source, true);
     }
     manifest["tracks"][source]["instrument"] = instrument;
     Ok(())
@@ -137,10 +137,14 @@ fn uses_instrument_rack_routes(manifest: &Value, source: usize) -> bool {
             })
 }
 
-fn clear_instrument_controls(manifest: &mut Value, source: usize) {
+/// Rack child links always go. `direct` also clears controls on the instrument itself.
+pub(super) fn clear_instrument_controls(manifest: &mut Value, source: usize, direct: bool) {
     let track = &mut manifest["tracks"][source];
     if let Some(lanes) = track.get_mut("automation").and_then(Value::as_array_mut) {
-        lanes.retain(|lane| !super::automation_targets_instrument_slot(lane));
+        lanes.retain(|lane| {
+            !super::automation_targets_instrument_slot(lane)
+                || !direct && lane["chain"].as_u64().is_none()
+        });
     }
     if let Some(routes) = track
         .get_mut("nestedSidechains")
@@ -170,7 +174,7 @@ fn clear_instrument_controls(manifest: &mut Value, source: usize) {
     }
     let drop_cv = |owner: Option<usize>, bus: &mut Value| {
         if let Some(links) = bus.get_mut("cvLinks").and_then(Value::as_array_mut) {
-            links.retain(|link| !instrument_cv_link(link, owner, source, true));
+            links.retain(|link| !instrument_cv_link(link, owner, source, direct));
         }
     };
     if let Some(tracks) = manifest["tracks"].as_array_mut() {

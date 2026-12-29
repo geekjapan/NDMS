@@ -337,15 +337,19 @@ fn f2267_info_prioritizes_an_approved_pending_file_and_reuses_the_result() {
     let mut app = start(&ctx, &root);
     app.browser.approve_folder(&ctx, &pack).unwrap();
     app.browser.approve_folder(&ctx, &private).unwrap();
+    toggle(&mut app, &ctx, "Share folder · Pending");
+    assert_eq!(
+        call(&mut app, &ctx, "search_samples", json!({}))["error"]["code"],
+        -32602
+    );
     let start = Instant::now();
-    while !app.browser.index.analysing() {
+    while app.browser.index.worker.is_none() {
         app.browser
             .pump(&ctx, &mut app.workspace.as_mut().unwrap().session, None, 0.)
             .unwrap();
         assert!(start.elapsed() < Duration::from_secs(10));
         std::thread::yield_now();
     }
-    toggle(&mut app, &ctx, "Share folder · Pending");
     let search = read(&mut app, &ctx, "search_samples", json!({"limit":500}));
     assert!(search["stillAnalysing"].as_u64().unwrap() > 0);
     assert_eq!(
@@ -425,6 +429,7 @@ fn f2267_cached_then_requested_then_latest_pack_precede_normal_analysis() {
         paths[..7].to_vec(),
         vec![root.join("New"), root.join("Old")],
         requests,
+        std::slice::from_ref(&root),
         Some(&cache),
         &cancel,
         send,

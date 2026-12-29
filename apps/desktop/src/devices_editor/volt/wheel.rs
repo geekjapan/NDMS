@@ -96,6 +96,13 @@ pub(in crate::devices_editor) fn show(
         )
         .on_hover_text("Pitch bend · Returns to center")
         .on_disabled_hover_text("Pitch follows rack MIDI");
+    // This spring-loaded wheel follows a held pointer or key, not a stored slider value.
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        use egui::accesskit::Action;
+        for action in [Action::SetValue, Action::Increment, Action::Decrement] {
+            node.remove_action(action);
+        }
+    });
     let focused = ui.input(|input| input.focused && !input.key_pressed(egui::Key::Escape));
     let has_focus = response.has_focus();
     let pointer_down = response.is_pointer_button_down_on();

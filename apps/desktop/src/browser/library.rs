@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
 use std::path::{self, Path, PathBuf};
+use std::sync::Arc;
 
 use ndms_scripts::{LibraryDirectory, LibraryDirectoryIdentity, LibraryFileIdentity};
 use serde::{Deserialize, Serialize};
@@ -28,6 +29,8 @@ pub(super) struct Preferences {
     pub(super) favorites: Vec<PathBuf>,
     pub(super) tags: BTreeMap<PathBuf, Vec<String>>,
     pub(super) recent: Vec<PathBuf>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub(super) older_sources: Arc<BTreeSet<String>>,
     pub(super) favorites_only: bool,
     pub(super) show_waveform: Option<bool>,
     pub(super) sample_player: super::sample_player::Preferences,
@@ -151,6 +154,22 @@ impl SettingsLocation {
 }
 
 impl Preferences {
+    pub(super) fn remember_import(&mut self, path: &str, state: Option<&Path>) {
+        const RECENT_LIMIT: usize = 20;
+        self.recent.retain(|file| file != Path::new(path));
+        self.recent.insert(0, path.into());
+        let older = Arc::make_mut(&mut self.older_sources);
+        older.remove(path);
+        if self.recent.len() > RECENT_LIMIT {
+            older.extend(
+                self.recent
+                    .drain(RECENT_LIMIT..)
+                    .filter(|file| super::is_original_source(file, None, state))
+                    .filter_map(|file| file.into_os_string().into_string().ok()),
+            );
+        }
+    }
+
     pub(super) fn load(path: &Path) -> Result<Self, String> {
         let mut location = SettingsLocation::resolve(path)?;
         let directory = match LibraryDirectory::open(location.folder(), false) {
@@ -341,7 +360,7 @@ impl Entry {
     }
 
     pub(super) fn playable(&self) -> bool {
-        supported(&self.path) || is_midi(&self.path)
+        supported(&self.path) || is_midi(&self.path) || super::mosaic::supported(&self.path)
     }
 
     pub(super) fn matches(&self, terms: &[&str], tags: &[String]) -> bool {
@@ -472,7 +491,7 @@ fn read_directory(root: &Path, recursive: bool) -> io::Result<Scan> {
             let bytes = metadata
                 .filter(fs::Metadata::is_file)
                 .map(|info| info.len());
-            if supported(&path) || is_midi(&path) {
+            if supported(&path) || is_midi(&path) || super::mosaic::supported(&path) {
                 let detail = folder.strip_prefix(&root).unwrap_or(&folder);
                 let detail = if detail.as_os_str().is_empty() {
                     root.file_name()

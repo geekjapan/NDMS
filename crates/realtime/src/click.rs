@@ -216,6 +216,7 @@ impl Audio {
         };
         let rate = renderer.sample_rate();
         let (destination, gain) = self.output(renderer);
+        let cue_gain = renderer.cue_gain();
         let sounds = renderer.click_sounds();
         let phase_step = pattern.bpm / (60.0 * rate * pattern.beats_per_bar);
         for (index, frame) in main.iter_mut().enumerate() {
@@ -234,8 +235,8 @@ impl Audio {
             if destination != ClickDestination::Main
                 && let Some(cue) = &mut cue
             {
-                cue[index][0] += left;
-                cue[index][1] += right;
+                cue[index][0] += left * cue_gain;
+                cue[index][1] += right * cue_gain;
             }
             self.phase += phase_step;
             if self.phase >= 1.0 - 1e-10 {

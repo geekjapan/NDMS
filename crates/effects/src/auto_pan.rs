@@ -316,10 +316,15 @@ impl Processor for AutoPan {
     }
 
     fn device_action(&mut self, id: u32, _index: i32, _value: f32) -> bool {
-        if id != 0 {
-            return false;
+        match id {
+            0 => self.restart_pending = true,
+            1 => {
+                if let Some(meter) = &mut self.meter {
+                    meter.peaks = [0.; 3];
+                }
+            }
+            _ => return false,
         }
-        self.restart_pending = true;
         true
     }
 

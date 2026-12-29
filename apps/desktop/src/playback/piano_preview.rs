@@ -8,7 +8,7 @@ use ndms_realtime::{Control, GraphStamp, PublishError};
 use ndms_session::{AutomationTarget, ClipId, Command, ProjectSession};
 use ndms_transport::TempoMap;
 
-use crate::editor::AutomationPreview;
+use crate::editor::{AutomationChange, AutomationPreview};
 
 use super::stamp;
 
@@ -22,6 +22,11 @@ struct Key {
 #[derive(Clone, Copy, PartialEq)]
 enum Edit {
     Piano(u64),
+    SlotNotes {
+        track: usize,
+        scene: usize,
+        edit: u64,
+    },
     Clip {
         target: WarpClipId,
         clip: ClipId,
@@ -29,9 +34,32 @@ enum Edit {
     },
     Automation {
         gesture: (eframe::egui::Id, u64),
-        shift: f64,
-        mixer: Option<MixTarget>,
+        change: AutomationChange,
+        source: AutomationSource,
     },
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum AutomationSource {
+    Mixer(MixTarget),
+    Controller,
+    Device {
+        node: NodeId,
+        lane: usize,
+        parameter: usize,
+    },
+}
+
+impl Edit {
+    fn is_device(self) -> bool {
+        matches!(
+            self,
+            Self::Automation {
+                source: AutomationSource::Device { .. },
+                ..
+            }
+        )
+    }
 }
 
 impl Key {
@@ -39,10 +67,25 @@ impl Key {
         self.graph == other.graph
             && self.rate == other.rate
             && match (self.edit, other.edit) {
-                (Edit::Automation { gesture: a, .. }, Edit::Automation { gesture: b, .. }) => {
-                    a == b
-                }
+                (
+                    Edit::Automation {
+                        gesture: a, source, ..
+                    },
+                    Edit::Automation {
+                        gesture: b,
+                        source: next,
+                        ..
+                    },
+                ) => a == b && source == next,
                 (Edit::Clip { clip: a, .. }, Edit::Clip { clip: b, .. }) => a == b,
+                (
+                    Edit::SlotNotes {
+                        track: a, scene: x, ..
+                    },
+                    Edit::SlotNotes {
+                        track: b, scene: y, ..
+                    },
+                ) => (a, x) == (b, y),
                 _ => false,
             }
     }
@@ -56,9 +99,20 @@ pub(crate) struct Request<'a> {
 
 impl<'a> Request<'a> {
     pub(super) fn piano(session: &'a ProjectSession, edit: u64, commands: &'a [Command]) -> Self {
+        let edit = if let [Command::EditSessionClip { track, scene, .. }] = commands
+            && let Some(track) = session.track_index(*track)
+        {
+            Edit::SlotNotes {
+                track,
+                scene: *scene,
+                edit,
+            }
+        } else {
+            Edit::Piano(edit)
+        };
         Self {
             session,
-            edit: Edit::Piano(edit),
+            edit,
             commands,
         }
     }
@@ -97,22 +151,39 @@ impl<'a> Request<'a> {
                 .any(|lane| strip["automation"][lane]["target"].as_i64().unwrap_or(0) == target))
             .then_some(node)
         };
-        let mixer = match preview.target {
+        let device = |parameter| {
+            let (node, lane) = preview.device_lane?;
+            Some(AutomationSource::Device {
+                node,
+                lane,
+                parameter,
+            })
+        };
+        let source = match preview.target {
             AutomationTarget::Volume { track } => {
-                Some(MixTarget::Volume(automated(Some(track), 0)?))
+                AutomationSource::Mixer(MixTarget::Volume(automated(Some(track), 0)?))
             }
-            AutomationTarget::Pan { track } => Some(MixTarget::Pan(automated(Some(track), 1)?)),
-            AutomationTarget::MasterVolume => Some(MixTarget::Volume(NodeId::Master)),
-            AutomationTarget::MasterPan => Some(MixTarget::Pan(automated(None, 1)?)),
-            AutomationTarget::MidiController { .. } => None,
+            AutomationTarget::Pan { track } => {
+                AutomationSource::Mixer(MixTarget::Pan(automated(Some(track), 1)?))
+            }
+            AutomationTarget::MasterVolume => {
+                AutomationSource::Mixer(MixTarget::Volume(NodeId::Master))
+            }
+            AutomationTarget::MasterPan => {
+                AutomationSource::Mixer(MixTarget::Pan(automated(None, 1)?))
+            }
+            AutomationTarget::MidiController { .. } => AutomationSource::Controller,
+            AutomationTarget::Device { param, .. }
+            | AutomationTarget::MasterDevice { param, .. } => device(param)?,
+            AutomationTarget::RackCustom { control, .. } => device(usize::from(control.parameter))?,
             _ => return None,
         };
         Some(Self {
             session,
             edit: Edit::Automation {
                 gesture: preview.gesture,
-                shift: preview.shift,
-                mixer,
+                change: preview.change,
+                source,
             },
             commands: &preview.commands,
         })
@@ -141,12 +212,15 @@ impl PianoPreview {
         };
         let audio = control.snapshot();
         let request = request.filter(|request| {
+            if request.edit.is_device() && !audio.playing {
+                return false;
+            }
             let session_clip = matches!(
                 request.edit,
                 Edit::Clip {
                     target: WarpClipId::Session { .. },
                     ..
-                }
+                } | Edit::SlotNotes { .. }
             );
             audio.stamp == stamp(request.session)
                 && !control.count_in_pending()
@@ -198,8 +272,14 @@ impl PianoPreview {
                 }
             }
         }
-        if self.submitted.is_some() && control.midi_preview_rejected() {
+        if let Some(submitted) = self.submitted
+            && control.midi_preview_rejected()
+        {
             control.cancel_midi_preview();
+            // CV or a missing approval can leave a valid device lane with no curve to audition.
+            if submitted.edit.is_device() {
+                return Ok(());
+            }
             return Err(
                 "Playback preview is unavailable for the current graph or transport state.".into(),
             );
@@ -238,6 +318,14 @@ impl PianoPreview {
                         .map_err(|error| error.to_string())
                         .and_then(|candidate| {
                             match key.edit {
+                                Edit::SlotNotes { track, scene, .. } => {
+                                    MidiPreview::prepare_slot_notes(
+                                        candidate.document(),
+                                        key.rate,
+                                        track,
+                                        scene,
+                                    )
+                                }
                                 Edit::Clip { target, .. } => {
                                     MidiPreview::prepare_clip_envelopes_at(
                                         candidate.document(),
@@ -246,20 +334,36 @@ impl PianoPreview {
                                     )
                                 }
                                 Edit::Automation {
-                                    mixer: Some(target),
+                                    source: AutomationSource::Mixer(target),
                                     ..
                                 } => MidiPreview::prepare_track_automation(
                                     candidate.document(),
                                     key.rate,
                                     target,
                                 ),
-                                Edit::Automation { mixer: None, .. } => {
-                                    MidiPreview::prepare_controller_automation(
-                                        candidate.document(),
-                                        key.rate,
-                                        manual_tempo,
-                                    )
-                                }
+                                Edit::Automation {
+                                    source:
+                                        AutomationSource::Device {
+                                            node,
+                                            lane,
+                                            parameter,
+                                        },
+                                    ..
+                                } => MidiPreview::prepare_device_automation(
+                                    candidate.document(),
+                                    key.rate,
+                                    node,
+                                    lane,
+                                    parameter,
+                                ),
+                                Edit::Automation {
+                                    source: AutomationSource::Controller,
+                                    ..
+                                } => MidiPreview::prepare_controller_automation(
+                                    candidate.document(),
+                                    key.rate,
+                                    manual_tempo,
+                                ),
                                 _ if let Some(bpm) = manual_tempo => TempoMap::constant(bpm)
                                     .map_err(ndms_engine::RenderError::from)
                                     .and_then(|tempo| {

@@ -7,7 +7,7 @@ use ndms_effects::{EffectObserver, ParameterInfo};
 use ndms_session::{Command, Stamp};
 
 use super::{Card, kind, parameters::Parameter};
-use crate::theme::{LINE, WELL};
+use crate::theme::{LINE, WELL, color, role_color};
 
 mod auto_filter;
 mod auto_shift;
@@ -27,10 +27,14 @@ mod levels;
 mod modulation;
 mod orbit;
 mod physical;
+mod preview;
+pub(crate) use preview::take_effect_previews;
 mod prism;
 mod reverb;
 mod shifter;
 pub(super) mod shutter;
+mod space;
+mod spectral;
 mod strata;
 #[cfg(test)]
 pub(super) mod tests;
@@ -40,9 +44,10 @@ mod vintage;
 mod vocoder;
 
 pub(super) use compact::view as compact_view;
+pub(super) use utility::master_gain_match;
 
 pub(super) fn supports_compact(kind: i32) -> bool {
-    u32::try_from(kind).ok().and_then(compact::layout).is_some()
+    matches!(kind, 0 | 13) || u32::try_from(kind).ok().and_then(compact::layout).is_some()
 }
 
 pub(super) fn is_compact(card: Card<'_>, modular_small: Option<bool>) -> bool {
@@ -56,7 +61,12 @@ pub(crate) enum Request {
     ExportWavePrepared(&'static str, PrepareWave),
     ExportMono(&'static str, u32, Vec<f32>),
     DeviceAction(ndms_effects::DeviceAction),
+    MasterUtilityGain(ndms_effects::UtilityGain),
     LoadIr(Option<std::path::PathBuf>),
+    LoadRackIr(
+        ndms_session::PreparedSampleTarget,
+        Option<std::path::PathBuf>,
+    ),
     LoadGrain(std::path::PathBuf),
 }
 
@@ -96,7 +106,11 @@ fn renderer(kind: u32) -> Option<fn(&mut Ui, &mut Panel<'_>)> {
     })
 }
 
-pub(super) enum View {
+pub(super) enum View<'a> {
+    RackChamber(
+        ndms_session::PreparedSampleTarget,
+        Option<&'a ndms_effects::ChamberIrPreview>,
+    ),
     Compact(bool),
     Xl(f32),
 }
@@ -108,7 +122,7 @@ pub(super) fn show(
     params: &[Parameter],
     commands: &mut Vec<Command>,
     live: Option<(f64, &EffectObserver)>,
-    view: Option<View>,
+    view: Option<View<'_>>,
 ) -> Option<Request> {
     let kind = kind(card).and_then(|code| u32::try_from(code).ok())?;
     let draw = renderer(kind)?;
@@ -152,16 +166,22 @@ pub(super) fn show(
     let modular_small = match view {
         Some(View::Compact(small)) => Some(small),
         Some(View::Xl(_)) => Some(false),
-        None => None,
+        Some(View::RackChamber(..)) | None => None,
     };
     let compact = is_compact(card, modular_small);
     ui.push_id(("effect-panel", kind, stamp.generation, card.id), |ui| {
         let response = ui
             .scope(|ui| {
-                if kind == 19 {
+                if matches!(kind, 0 | 13) {
+                    equalizer::show_as(ui, &mut panel, view.as_ref());
+                } else if let (20, Some(View::RackChamber(destination, ir))) = (kind, &view) {
+                    chamber::rack(ui, &mut panel, destination.clone(), *ir, compact);
+                } else if kind == 19 {
                     shutter::show(ui, &mut panel, modular_small);
                 } else if let (7, Some(View::Xl(height))) = (kind, view.as_ref()) {
                     auto_filter::show_at_height(ui, &mut panel, Some(*height));
+                } else if let (22, Some(View::Xl(height))) = (kind, view.as_ref()) {
+                    lens::show_at_height(ui, &mut panel, *height);
                 } else if let Some(draw) = compact::layout(kind).filter(|_| compact) {
                     ui.push_id("compact", |ui| {
                         ui.set_max_width(ui.available_width().min(260.0));
@@ -171,7 +191,9 @@ pub(super) fn show(
                 } else {
                     draw(ui, &mut panel);
                 }
-                live_actions(ui, kind, &mut panel, compact);
+                if kind != 2 {
+                    live_actions(ui, kind, &mut panel, compact);
+                }
             })
             .response;
         if live.is_some() && ui.is_rect_visible(response.rect) {
@@ -186,7 +208,7 @@ fn live_actions(ui: &mut Ui, kind: u32, panel: &mut Panel<'_>, compact: bool) {
     let descriptions = ndms_effects::builtin_actions(kind);
     if panel.observer.is_none()
         || panel.card.value["bypassed"] == true
-        || kind == 18
+        || matches!(kind, 4 | 14 | 18)
         || descriptions.is_empty()
     {
         return;
@@ -206,9 +228,8 @@ fn live_actions(ui: &mut Ui, kind: u32, panel: &mut Panel<'_>, compact: bool) {
                 (7, 1) => "Reset env",
                 (7 | 9 | 23..=25, 0) => "Restart",
                 (11, 1) => "Trigger",
-                (14, 0) => "Peaks",
-                (14, 1) => "Loudness",
                 (23..=25, 1) => "Clear",
+                (9, 1) | (23..=25, 2) => "Reset meters",
                 _ => "Reset",
             };
             if ui.button(label).on_hover_text(*description).clicked() {
@@ -372,6 +393,8 @@ impl Panel<'_> {
         }
         if gesture.commit {
             self.set(index, value);
+        } else {
+            self.preview(index, value);
         }
         value
     }
@@ -389,8 +412,13 @@ impl Panel<'_> {
         let response = response
             .on_hover_cursor(egui::CursorIcon::Crosshair)
             .on_hover_text(label);
-        ui.painter()
-            .rect(rect, 3, WELL, Stroke::new(1.0, LINE), StrokeKind::Inside);
+        ui.painter().rect(
+            rect,
+            3,
+            color(WELL),
+            Stroke::new(1.0, role_color("GraphBorder", color(LINE))),
+            StrokeKind::Inside,
+        );
         Some(Plot {
             rect,
             response,

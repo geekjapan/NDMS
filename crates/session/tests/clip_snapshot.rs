@@ -509,6 +509,38 @@ fn paste_remaps_a_copied_audio_take_after_the_source_track_was_deleted() {
 }
 
 #[test]
+fn changed_stem_after_preview_prevents_all_four_tracks_from_committing() {
+    let mut session = fixture(json!([{"type":0, "audioClips":[
+        {"sample":"source.wav","startBeat":0,"lengthFrames":64,"active":true}
+    ]}]));
+    let initial = session.document().manifest().clone();
+    let stamp = session.stamp();
+    let work = session
+        .prepare_audio_clip_analysis(stamp, session.track_id(0).unwrap(), 0)
+        .unwrap();
+    let stems = std::array::from_fn(|_| {
+        ndms_project::PreparedAudio::stage(
+            std::sync::Arc::new(Audio {
+                sample_rate: 48_000,
+                frames: vec![[0.125; 2]; 64],
+            }),
+            2,
+        )
+        .unwrap()
+        .streamed()
+        .unwrap()
+    });
+    let paths = stems.each_ref().map(|asset| asset.path().to_owned());
+    let preview = work.prepare_stems(stems).unwrap();
+    fs::write(&paths[2], b"truncated").unwrap();
+    assert!(preview.commit(&mut session).is_err());
+    assert_eq!(session.stamp(), stamp);
+    assert_eq!(session.document().manifest(), &initial);
+    assert!(!session.can_undo());
+    assert!(paths.iter().all(|path| !path.exists()));
+}
+
+#[test]
 fn separated_take_stems_can_be_copied_without_changing_the_source_comp() {
     use ndms_project::PreparedAudio;
     use ndms_session::AudioAnalysisReceipt;
@@ -541,7 +573,12 @@ fn separated_take_stems_can_be_copied_without_changing_the_source_comp() {
     let work = session
         .prepare_audio_clip_analysis(session.stamp(), source, 0)
         .unwrap();
-    let stems = std::array::from_fn(|_| PreparedAudio::stage(audio.clone(), 2).unwrap());
+    let stems = std::array::from_fn(|_| {
+        PreparedAudio::stage(audio.clone(), 2)
+            .unwrap()
+            .streamed()
+            .unwrap()
+    });
     let result = work.prepare_stems(stems).unwrap();
     let AudioAnalysisReceipt::Stems { tracks, .. } = result.receipt() else {
         unreachable!()

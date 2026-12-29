@@ -297,6 +297,79 @@ fn chance(value: &Value) -> Option<u8> {
         .or_else(|| value.as_u64().map(|_| 100))
 }
 
+// As in the launcher UI, clearing and filling a destination share a single
+// checked transaction. A failed conversion must leave the old clip in place.
+fn transfer(
+    session: &mut ProjectSession,
+    stamp: Stamp,
+    track: TrackId,
+    scene: usize,
+    command: Command,
+) -> Result<Value, String> {
+    let same_slot = matches!(&command, Command::CopySessionSlot { source_track, source_scene, .. }
+        if (*source_track, *source_scene) == (track, scene));
+    if !same_slot && session.session_clip_id(track, scene).is_some() {
+        session.apply(
+            stamp,
+            &[Command::ClearSessionSlot { track, scene }, command],
+        )
+    } else {
+        session.apply(stamp, &[command])
+    }
+    .map_err(session_error)?;
+    Ok(json!(true))
+}
+
+fn set_notes(session: &mut ProjectSession, stamp: Stamp, args: &Value) -> Result<Value, String> {
+    let (track, node) = track_at(session, args)?;
+    let scene = index(args, "scene")?;
+    let notes = parse_notes(&args["notes"]).map_err(|_| "Invalid Session note fields")?;
+    let clip = session
+        .session_clip_id(track, scene)
+        .ok_or("Unknown Session clip")?;
+    let ids = session.note_ids(clip).ok_or("Unknown Session notes")?;
+    let previous = row_at(node, scene).ok_or("Unknown Session slot")?;
+    // Use the piano roll's expression retiming for shortened notes. Only this
+    // destructive tool authorizes deleting omitted rows with extra metadata.
+    let changes: Vec<_> = ids
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &id)| match notes.get(i) {
+            None => Some((id, None)),
+            Some(note)
+                if previous["notes"][i]["length"]
+                    .as_f64()
+                    .is_some_and(|length| note.length < length) =>
+            {
+                Some((id, Some(*note)))
+            }
+            _ => None,
+        })
+        .collect();
+    let replace = Command::ReplaceSessionNotes {
+        track,
+        scene,
+        notes,
+    };
+    if changes.is_empty() {
+        session.apply(stamp, &[replace])
+    } else {
+        let transform = Command::EditSessionClip {
+            track,
+            scene,
+            clip,
+            edits: vec![Command::TransformMidiNotes {
+                clip,
+                changes,
+                additions: Vec::new(),
+            }],
+        };
+        session.apply(stamp, &[transform, replace])
+    }
+    .map_err(session_error)?;
+    Ok(Value::Null)
+}
+
 pub(super) fn edit(
     name: &str,
     args: &Value,
@@ -304,6 +377,7 @@ pub(super) fn edit(
     stamp: Stamp,
 ) -> Result<Value, String> {
     let (command, result) = match name {
+        "set_session_notes" => return set_notes(session, stamp, args),
         "set_launch_quant" => (
             Command::SetSessionLaunchQuant {
                 beats: number(&args["beats"], 0.).max(0.),
@@ -422,18 +496,20 @@ pub(super) fn edit(
             },
             Value::Null,
         ),
-        "copy_session_slot" => (
-            Command::CopySessionSlot {
+        "copy_session_slot" => {
+            let track = serde_json::from_value(args["dstTrackId"].clone())
+                .map_err(|_| "Invalid destination track id")?;
+            let scene = index(args, "dstScene")?;
+            let command = Command::CopySessionSlot {
                 source_track: serde_json::from_value(args["srcTrackId"].clone())
                     .map_err(|_| "Invalid source track id")?,
                 source_scene: index(args, "srcScene")?,
-                track: serde_json::from_value(args["dstTrackId"].clone())
-                    .map_err(|_| "Invalid destination track id")?,
-                scene: index(args, "dstScene")?,
+                track,
+                scene,
                 move_slot: args["move"] == true,
-            },
-            json!(true),
-        ),
+            };
+            return transfer(session, stamp, track, scene, command);
+        }
         _ => {
             let (track, node) = track_at(session, args)?;
             let scene = index(args, "scene")?;
@@ -490,18 +566,6 @@ pub(super) fn edit(
                     Value::Null,
                 ),
                 "clear_session_slot" => (Command::ClearSessionSlot { track, scene }, json!(true)),
-                "set_session_notes" => {
-                    let notes =
-                        parse_notes(&args["notes"]).map_err(|_| "Invalid Session note fields")?;
-                    (
-                        Command::ReplaceSessionNotes {
-                            track,
-                            scene,
-                            notes,
-                        },
-                        Value::Null,
-                    )
-                }
                 "set_session_slot_length" => (
                     Command::SetSessionSlotLength {
                         track,
@@ -530,10 +594,13 @@ pub(super) fn edit(
                 "arrangement_clip_to_session" => {
                     let (kind, index, _) = clip_at(node, args)?;
                     let clip = session.clip_id(track, kind, index).ok_or("Unknown clip")?;
-                    (
+                    return transfer(
+                        session,
+                        stamp,
+                        track,
+                        scene,
                         Command::ArrangementClipToSession { clip, scene },
-                        json!(true),
-                    )
+                    );
                 }
                 _ => return Err("Unknown Session clip edit".into()),
             }

@@ -39,7 +39,8 @@ pub(super) fn read_saved(document: &ProjectDocument, bytes: &[u8]) -> Result<Sto
     let state = SavedState::from_bytes(bytes).map_err(|error| error.to_string())?;
     let fingerprint = ProgramDigest::from_bytes(*state.source_fingerprint()).to_string();
     let expected = format!("custom/{fingerprint}.js");
-    let reference = reference(document, "devices", &fingerprint, &expected)?;
+    let reference =
+        reference(document, "devices", &fingerprint, &expected)?.ok_or(MISSING_SOURCE)?;
     let bytes = asset(document, reference, SOURCE_LIMIT)?;
     let identity = BundleIdentity {
         program: *state.source_fingerprint(),
@@ -59,19 +60,21 @@ fn reference<'a>(
     collection: &str,
     fingerprint: &str,
     expected: &str,
-) -> Result<&'a str, String> {
-    let mut matches = document.manifest()["scripting"][collection]
+) -> Result<Option<&'a str>, String> {
+    let rows = &document.manifest()["scripting"][collection];
+    if !rows.is_null() && !rows.is_array() {
+        return Err(format!(
+            "Invalid embedded custom asset list for {expected}."
+        ));
+    }
+    let mut matches = rows
         .as_array()
         .into_iter()
         .flatten()
         .filter(|row| row["fingerprint"].as_str() == Some(fingerprint));
-    let row = matches.next().ok_or_else(|| {
-        if collection == "devices" {
-            MISSING_SOURCE.to_owned()
-        } else {
-            format!("Missing embedded custom asset {expected}.")
-        }
-    })?;
+    let Some(row) = matches.next() else {
+        return Ok(None);
+    };
     if matches.next().is_some() {
         return Err(format!("Ambiguous embedded custom asset {expected}."));
     }
@@ -79,7 +82,7 @@ fn reference<'a>(
         .as_str()
         .filter(|value| *value == expected)
         .ok_or_else(|| format!("Unexpected bundle path for {expected}."))?;
-    Ok(path)
+    Ok(Some(path))
 }
 
 fn asset(document: &ProjectDocument, reference: &str, limit: usize) -> Result<Vec<u8>, String> {
@@ -142,12 +145,20 @@ fn open_sample(
     document: &ProjectDocument,
     digest: ProgramDigest,
     budget: usize,
-) -> Result<(File, usize), String> {
+) -> Result<Option<(File, usize)>, String> {
+    use ndms_project::ProjectError;
     let expected = format!("custom/samples/{digest}.wav");
-    let reference = reference(document, "samples", &digest.to_string(), &expected)?;
-    let path = document
-        .resolve_bundle_file(reference)
-        .map_err(|e| e.to_string())?;
+    let Some(reference) = reference(document, "samples", &digest.to_string(), &expected)? else {
+        return Ok(None);
+    };
+    let path = match document.resolve_bundle_file(reference) {
+        Ok(path) => path,
+        Err(ProjectError::MissingSample(_)) => return Ok(None),
+        Err(ProjectError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error.to_string()),
+    };
     let file = open_regular(&path).map_err(|e| format!("{reference}: {e}"))?;
     let metadata = file.metadata().map_err(|e| format!("{reference}: {e}"))?;
     if !metadata.is_file() || metadata.len() > (budget + WAV_HEADER) as u64 {
@@ -155,40 +166,62 @@ fn open_sample(
             "{reference}: expected a regular WAV within the remaining sample budget."
         ));
     }
-    Ok((file, metadata.len() as usize))
+    Ok(Some((file, metadata.len() as usize)))
 }
 
-// Read the header once for the card. Approval still checks every frame and fingerprint.
-pub(super) fn sample_info(
-    document: &ProjectDocument,
-    fingerprint: [u8; 32],
-) -> Option<(usize, f64)> {
-    let (mut file, size) = open_sample(
-        document,
-        ProgramDigest::from_bytes(fingerprint),
-        ndms_custom::MAX_SAMPLE_PCM_BYTES,
-    )
-    .ok()?;
-    let bytes = size.checked_sub(WAV_HEADER)?;
+#[derive(Clone, Copy)]
+pub(super) enum SampleInfo {
+    Empty,
+    Missing,
+    Invalid,
+    Audio { bytes: usize, seconds: f64 },
+}
+
+pub(super) fn sample_info(document: &ProjectDocument, fingerprint: [u8; 32]) -> SampleInfo {
+    if fingerprint == [0; 32] {
+        return SampleInfo::Empty;
+    }
+    let digest = ProgramDigest::from_bytes(fingerprint);
+    let (mut file, size) = match open_sample(document, digest, SAMPLE_BYTES) {
+        Ok(Some(sample)) => sample,
+        Ok(None) => return SampleInfo::Missing,
+        Err(_) => return SampleInfo::Invalid,
+    };
+    let bytes = size.saturating_sub(WAV_HEADER);
     let mut header = [0; WAV_HEADER];
-    file.read_exact(&mut header).ok()?;
-    let rate = ndms_custom::sample_wav::sample_rate(&header, bytes)?;
-    Some((bytes, (bytes / 4) as f64 / f64::from(rate)))
+    if file.read_exact(&mut header).is_ok()
+        && let Some(rate) = ndms_custom::sample_wav::sample_rate(&header, bytes)
+    {
+        SampleInfo::Audio {
+            bytes,
+            seconds: (bytes / 4) as f64 / f64::from(rate),
+        }
+    } else {
+        SampleInfo::Invalid
+    }
 }
 
 pub(super) fn samples(
     document: &ProjectDocument,
-    wanted: &[[u8; 32]; 8],
+    review: &super::Review,
     available: usize,
 ) -> Result<[Option<CustomSample>; 8], String> {
     let mut result = std::array::from_fn(|_| None);
     let mut remaining = available.min(ndms_custom::MAX_SAMPLE_PCM_BYTES);
-    for (fingerprint, slot) in wanted.iter().zip(&mut result) {
-        if *fingerprint == [0; 32] {
+    for (i, slot) in result.iter_mut().enumerate() {
+        let fingerprint = review.samples[i];
+        if fingerprint == [0; 32] {
             continue;
         }
-        let digest = ProgramDigest::from_bytes(*fingerprint);
-        let (file, size) = open_sample(document, digest, remaining)?;
+        let digest = ProgramDigest::from_bytes(fingerprint);
+        let opened = open_sample(document, digest, remaining)?;
+        if opened.is_none() != review.missing_samples[i] {
+            return Err(format!(
+                "Sample {} changed. Review the current device.",
+                i + 1
+            ));
+        }
+        let Some((file, size)) = opened else { continue };
         let (rate, data) = ndms_custom::sample_wav::read_verified(file, size, digest)
             .map_err(|e| format!("custom/samples/{digest}.wav: {e}"))?;
         remaining -= size_of_val(data.as_ref());
@@ -196,7 +229,7 @@ pub(super) fn samples(
             rate,
             channels: 1,
             data,
-            fingerprint: *fingerprint,
+            fingerprint,
         });
     }
     Ok(result)
@@ -209,7 +242,8 @@ pub(super) fn package_sample(
 ) -> Result<Vec<u8>, String> {
     let digest = ProgramDigest::from_bytes(fingerprint);
     let expected = format!("custom/samples/{digest}.wav");
-    let reference = reference(document, "samples", &digest.to_string(), &expected)?;
+    let reference = reference(document, "samples", &digest.to_string(), &expected)?
+        .ok_or_else(|| format!("Missing embedded custom asset {expected}."))?;
     let wav = asset(document, reference, *remaining + WAV_HEADER)?;
     if ProgramDigest::of(&wav) != digest {
         return Err(format!(

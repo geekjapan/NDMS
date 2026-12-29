@@ -148,6 +148,8 @@ impl BinaryInspector {
                     item.instrument,
                     self.approval_revision,
                 )
+                .map(|plugin| plugin.with_sidechain(item.sidechain.is_some()))
+                .map(|entry| entry.with_metadata(item.vendor.as_deref(), item.category.as_deref()))
             })
             .collect()
     }
@@ -726,6 +728,8 @@ fn scan(
                     if descriptors.is_empty() {
                         return Err(if expected.is_some() {
                             "The selected binary does not supply the plug-in saved in this project."
+                        } else if binary.format() == BinaryFormat::Au {
+                            "No supported Audio Unit was found in the selected bundle."
                         } else {
                             "No VST plug-in was found in the selected binary."
                         }
@@ -1087,12 +1091,19 @@ mod tests {
             assert_eq!(devices[1]["bypassed"], true);
         };
         check(&app, false);
-        for label in ["First", "Allow and enable this plug-in"] {
-            let (shapes, _) = frame(&ctx, &mut app.device_editor, session, track, None);
-            let point = text_position(&shapes, label);
-            let (_, commands) = frame(&ctx, &mut app.device_editor, session, track, Some(point));
-            assert!(commands.is_empty());
-        }
+        assert!(app.devices_detail_visible);
+        assert_eq!(
+            app.workspace.as_ref().unwrap().selected_track(),
+            Some(track)
+        );
+        assert_eq!(
+            app.device_editor.palette_anchor(session, track),
+            Some(device)
+        );
+        let (shapes, _) = frame(&ctx, &mut app.device_editor, session, track, None);
+        let point = text_position(&shapes, "Allow and enable this plug-in");
+        let (_, commands) = frame(&ctx, &mut app.device_editor, session, track, Some(point));
+        assert!(commands.is_empty());
         check(&app, false);
         let mut actions = Vec::new();
         app.poll_plugin_editor(&ctx, &mut actions);
@@ -1111,8 +1122,52 @@ mod tests {
         app.device_editor
             .sync_hosted_loading(&ctx, Some(session), &mut app.playback);
         assert!(!app.playback.hosted_plan(session).unwrap().is_active());
+        let restored = session.stamp();
+        let press = |app: &mut Desktop, label| {
+            let session = &app.workspace.as_ref().unwrap().session;
+            let (shapes, _) = frame(&ctx, &mut app.device_editor, session, track, None);
+            let point = text_position(&shapes, label);
+            frame(&ctx, &mut app.device_editor, session, track, Some(point));
+            let mut actions = Vec::new();
+            app.poll_plugin_editor(&ctx, &mut actions);
+            app.dispatch_frame_actions(&ctx, actions);
+            let session = &app.workspace.as_ref().unwrap().session;
+            app.device_editor
+                .sync_hosted_loading(&ctx, Some(session), &mut app.playback);
+            assert_eq!(session.stamp(), restored);
+            app.playback.hosted_plan(session).unwrap().is_active()
+        };
+        assert!(press(&mut app, "Allow this plug-in to process audio"));
+        let session = &app.workspace.as_ref().unwrap().session;
+        app.device_editor.plugins.playback_loads.insert(
+            (track, device),
+            crate::playback::hosted_loading::Status::Failed("Selected plug-in changed.".into()),
+        );
         let (shapes, _) = frame(&ctx, &mut app.device_editor, session, track, None);
-        text_position(&shapes, "Allow this plug-in to process audio");
+        text_position(&shapes, "Choose VST2 plug-in…");
+        text_position(&shapes, "Try again");
+        let replacement = StagedBinary::stage(BinaryFormat::Vst2, &path)
+            .unwrap()
+            .approve();
+        app.device_editor
+            .plugins
+            .binaries
+            .approved
+            .get_mut(&plugin)
+            .unwrap()
+            .1 = replacement;
+        app.poll_plugin_editor(&ctx, &mut Vec::new());
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert!(!app.playback.hosted_plan(session).unwrap().is_active());
+        assert!(app.playback.hosted_load_status(session).is_empty());
+        assert!(press(&mut app, "Allow this plug-in to process audio"));
+        assert!(!press(&mut app, "Revoke processing approval"));
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert!(app.playback.hosted_load_status(session).is_empty());
+        assert_eq!(
+            session.document().manifest()["tracks"][1]["devices"][0]["bypassed"],
+            false
+        );
     }
 
     #[test]
@@ -1509,6 +1564,99 @@ mod tests {
         assert!(native);
         assert!(target.matches(&session, &inspector.binaries, &inspector.rack_approved));
         assert!(inspector.allowed.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires the self-built mixed AUv2 bundle and scanner on macOS"]
+    fn f1666_au_effect_review_registers_the_selected_class_for_the_editor() {
+        use super::super::{Card, HostedApproval, PluginInspector};
+        use ndms_session::DeviceKind;
+        use std::time::Instant;
+
+        let fixture = PathBuf::from(std::env::var_os("NDMS_TEST_AU_INSTRUMENT_FIXTURE").unwrap());
+        let worker = PathBuf::from(std::env::var_os("NDMS_TEST_AU_SCANNER").unwrap());
+        let plugin: PluginId = "au:aufx:NDN1:Ndms".parse().unwrap();
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        session
+            .apply(
+                session.stamp(),
+                &[Command::CreateTrack {
+                    kind: TrackKind::Audio,
+                    name: "Review".into(),
+                }],
+            )
+            .unwrap();
+        let track = session.track_id(0).unwrap();
+        let ctx = Context::default();
+        let mut inspector = PluginInspector::default();
+        inspector.binaries.poll(&ctx, Some(&session));
+        inspector.select_discovered_plugin(&session, BinaryFormat::Au, fixture.clone());
+        let (request, selected) = inspector.take_binary_selection_request().unwrap();
+        assert_eq!(selected.as_ref(), Some(&fixture));
+        let staged = StagedBinary::stage(request.format, &fixture).unwrap();
+        inspector.set_binary_candidate(request, Ok(staged), Some(&session));
+        inspector
+            .binaries
+            .poll_with_worker(&ctx, Some(&session), || panic!("unapproved scan"));
+        let catalog =
+            |inspector: &PluginInspector| inspector.browser_catalog(session.stamp().generation);
+        assert!(catalog(&inspector).is_empty());
+        inspector.binaries.confirmed = true;
+        inspector
+            .binaries
+            .poll_with_worker(&ctx, Some(&session), || Ok(worker));
+        let deadline = Instant::now() + WORKER_TIMEOUT;
+        while inspector.binaries.scanner.is_some() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(POLL);
+            inspector
+                .binaries
+                .poll_with_worker(&ctx, Some(&session), || panic!("second scan"));
+        }
+        let found = catalog(&inspector);
+        assert_eq!(found.len(), 3, "{:?}", inspector.binaries.notice);
+        let effect = found.iter().find(|item| item.id == plugin).unwrap();
+        assert!(!effect.instrument);
+        session
+            .apply(
+                session.stamp(),
+                &[Command::InsertNamedHostedPlugin {
+                    track,
+                    index: Some(0),
+                    plugin_id: plugin,
+                    name: effect.name.clone(),
+                }],
+            )
+            .unwrap();
+        let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+        let (_, value) = session.hosted_device(track, device, plugin).unwrap();
+        assert_eq!(value["bypassed"], true);
+        let card = Card {
+            id: device,
+            stage: DeviceKind::Audio,
+            slot: 0,
+            value,
+        };
+        assert!(!inspector.processing_allowed(&session, card));
+        assert!(inspector.open_inserted(&session, track, device, plugin));
+        let (target, native) = inspector.pending_open.take().unwrap();
+        assert!(native);
+        assert!(target.matches(&session, &inspector.binaries, &inspector.rack_approved));
+        assert!(inspector.allowed.is_empty());
+        inspector.confirm_processing(&HostedApproval {
+            stamp: session.stamp(),
+            track,
+            device,
+            plugin_id: plugin,
+            binary: target.binary.clone(),
+        });
+        assert_eq!(
+            inspector.processing_allowed(&session, card),
+            cfg!(target_os = "macos")
+        );
+        inspector.binaries.poll(&ctx, None);
+        assert!(!inspector.processing_allowed(&session, card));
+        assert!(!target.matches(&session, &inspector.binaries, &inspector.rack_approved));
     }
 
     #[test]

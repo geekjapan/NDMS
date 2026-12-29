@@ -3,7 +3,7 @@
 mod input;
 
 pub(super) use input::Input;
-use input::enqueue;
+
 use ndms_engine::{MixTarget, NodeId};
 use ndms_realtime::Control;
 use ndms_remote::{Fader, HostCapabilities, RemoteEvent};
@@ -53,10 +53,27 @@ impl Playback {
         }
     }
 
-    pub(crate) fn remote_input(&mut self, session: &ProjectSession, event: &RemoteEvent) {
-        if let Some(output) = &mut self.output
-            && let Err(error) = enqueue(&mut self.remote_input, output.control(), session, event)
-        {
+    pub(crate) fn remote_input(
+        &mut self,
+        session: &ProjectSession,
+        event: &RemoteEvent,
+        recording: &mut crate::record::RecordingState,
+    ) {
+        let control = self.output.as_mut().map(|output| output.control());
+        let result = input::route(
+            &mut self.remote_input,
+            control,
+            |wire| {
+                #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+                if recording.capturing() {
+                    let time = event.host_time.unwrap_or_else(ndms_io::midi_host_time);
+                    recording.record_virtual_midi(time, wire);
+                }
+            },
+            session,
+            event,
+        );
+        if let Err(error) = result {
             self.error = Some(format!("Remote MIDI input was dropped. {error}"));
         }
     }
@@ -83,7 +100,7 @@ impl Playback {
     }
 }
 
-fn preview_mix(
+pub(crate) fn preview_mix(
     control: &mut Control,
     session: &ProjectSession,
     touches: &[(Fader, f64)],
@@ -114,6 +131,15 @@ mod tests {
     use ndms_realtime::{AudioEndpoint, LiveMidiSubmitError, connect};
     use ndms_remote::HostAction;
     use serde_json::json;
+
+    fn enqueue(
+        input: &mut Input,
+        control: &mut Control,
+        session: &ProjectSession,
+        event: &RemoteEvent,
+    ) -> Result<(), LiveMidiSubmitError> {
+        input::route(input, Some(control), |_| {}, session, event)
+    }
 
     fn setup() -> (ProjectSession, Control, AudioEndpoint) {
         let session = ProjectSession::new(
@@ -148,6 +174,7 @@ mod tests {
             &mut control,
             &session,
             &RemoteEvent {
+                host_time: None,
                 connection: 1,
                 generation: session.stamp().generation,
                 action: HostAction::NoteOn {
@@ -205,6 +232,7 @@ mod tests {
                 control,
                 &session,
                 &RemoteEvent {
+                    host_time: None,
                     connection: 1,
                     generation: session.stamp().generation,
                     action,
@@ -236,6 +264,7 @@ mod tests {
                 control,
                 &session,
                 &RemoteEvent {
+                    host_time: None,
                     connection,
                     generation: session.stamp().generation,
                     action,
@@ -303,6 +332,7 @@ mod tests {
         control.play();
         let mut input = Input::default();
         let event = |action| RemoteEvent {
+            host_time: None,
             connection: 1,
             generation: initial.generation,
             action,
@@ -366,6 +396,7 @@ mod tests {
         let mut input = Input::default();
         let track = session.track_id(0).unwrap();
         let mut event = RemoteEvent {
+            host_time: None,
             connection: 1,
             generation: session.stamp().generation,
             action: HostAction::NoteOn {

@@ -177,18 +177,24 @@ fn device_rail_inserts_in_order_without_replacing_existing_and_preserves_search(
     frame(vec![click(&output, "Dynamics")]);
     let output = frame(Vec::new());
     let compressor = text_position(&output, "Compressor").unwrap();
-    frame(pointer(compressor, egui::PointerButton::Primary, true));
-    frame(pointer(compressor, egui::PointerButton::Primary, false));
+    for _ in 0..2 {
+        frame(pointer(compressor, egui::PointerButton::Primary, true));
+        frame(pointer(compressor, egui::PointerButton::Primary, false));
+    }
     let output = frame(Vec::new());
     let prism = text_position(&output, "Prism").unwrap();
-    frame(pointer(prism, egui::PointerButton::Primary, true));
-    frame(pointer(prism, egui::PointerButton::Primary, false));
+    for _ in 0..2 {
+        frame(pointer(prism, egui::PointerButton::Primary, true));
+        frame(pointer(prism, egui::PointerButton::Primary, false));
+    }
     let output = frame(Vec::new());
     frame(vec![click(&output, "MIDI Effects")]);
     let output = frame(Vec::new());
     let arp = text_position(&output, "Arp").unwrap();
-    frame(pointer(arp, egui::PointerButton::Primary, true));
-    frame(pointer(arp, egui::PointerButton::Primary, false));
+    for _ in 0..2 {
+        frame(pointer(arp, egui::PointerButton::Primary, true));
+        frame(pointer(arp, egui::PointerButton::Primary, false));
+    }
     let output = frame(Vec::new());
     frame(vec![click(&output, "Instruments")]);
     let output = frame(Vec::new());
@@ -1649,18 +1655,32 @@ fn f2402_patch_rows_add_with_double_click_and_drop_on_matching_chain() {
         assert!(!browser.pump(&ctx, &mut session, Some(track), 0.0).unwrap());
         output
     };
-    let open_confirmation = |frame: &mut dyn FnMut(Vec<Event>) -> egui::FullOutput| {
+    let open_confirmation = |frame: &mut dyn FnMut(Vec<Event>) -> egui::FullOutput, label: &str| {
         let output = frame(vec![]);
         let row = text_position(&output, "Saved Fixture").unwrap();
         let secondary = egui::PointerButton::Secondary;
         frame(pointer(row, secondary, true));
         frame(pointer(row, secondary, false));
         let menu = frame(vec![]);
-        frame(vec![click(&menu, "Move to Trash…")]);
+        frame(vec![click(&menu, label)]);
         frame(vec![])
     };
 
-    let modal = open_confirmation(&mut frame);
+    let output = root.join("Saved patch.notadevice");
+    std::fs::write(&output, "before").unwrap();
+    for action in ["Cancel export", "Replace"] {
+        crate::files::TEST_DESTINATION.with_borrow_mut(|path| *path = Some(output.clone()));
+        let modal = open_confirmation(&mut frame, "Export…");
+        assert_eq!(std::fs::read(&output).unwrap(), b"before");
+        frame(vec![click(&modal, action)]);
+        assert_eq!(std::fs::read(&live).unwrap(), bytes);
+    }
+    let package: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap();
+    assert_eq!(package["source"], source);
+    assert_eq!(package["id"], "cb188481-6179-457a-a53b-cd1c824961c0");
+
+    let modal = open_confirmation(&mut frame, "Move to Trash…");
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     assert!(control(&modal, "Move to System Trash", accesskit::Action::Click).is_some());
     assert_eq!(std::fs::read(&live).unwrap(), bytes);
@@ -1669,7 +1689,7 @@ fn f2402_patch_rows_add_with_double_click_and_drop_on_matching_chain() {
     assert_eq!(std::fs::read(&live).unwrap(), bytes);
     assert!(!trashed.exists());
 
-    let modal = open_confirmation(&mut frame);
+    let modal = open_confirmation(&mut frame, "Move to Trash…");
     frame(vec![click(&modal, "Move to Library Trash")]);
     assert!(!live.exists());
     assert_eq!(std::fs::read(&trashed).unwrap(), bytes);
@@ -1709,7 +1729,7 @@ fn f2402_patch_rows_add_with_double_click_and_drop_on_matching_chain() {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let mock = trashed.with_extension("mock-trash");
-        let modal = open_confirmation(&mut frame);
+        let modal = open_confirmation(&mut frame, "Move to Trash…");
         assert!(!mock.exists());
         frame(vec![click(&modal, "Move to System Trash")]);
         assert!(!live.exists());
@@ -1783,7 +1803,7 @@ fn f2402_patch_rows_add_with_double_click_and_drop_on_matching_chain() {
     let output = frame(vec![]);
     assert!(control(&output, "First library page", accesskit::Action::Click).is_some());
     assert!(text_position(&output, "Saved Fixture").is_some());
-    let modal = open_confirmation(&mut frame);
+    let modal = open_confirmation(&mut frame, "Move to Trash…");
     frame(vec![click(&modal, "Move to Library Trash")]);
     assert!(!live.exists());
     assert_eq!(std::fs::read(&trashed).unwrap(), bytes);

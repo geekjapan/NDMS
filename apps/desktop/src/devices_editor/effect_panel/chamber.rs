@@ -15,7 +15,8 @@ use crate::{
 use eframe::egui::{
     self, Align2, Button, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui,
 };
-use ndms_session::Stamp;
+use ndms_effects::ChamberIrPreview;
+use ndms_session::{PreparedSampleTarget, Stamp};
 
 const IR: usize = 6;
 const START: usize = 7;
@@ -28,49 +29,58 @@ const DAMPING: usize = 19;
 const FREEZE: usize = 24;
 const EQ_POSITION: usize = 36;
 const EQ_POSITIONS: [&str; 3] = ["Input", "Tail", "Output"];
-const IR_NAMES: [&str; 17] = [
-    "Concert Hall Wide",
-    "Stone Vault",
-    "Cathedral",
-    "Scoring Stage",
-    "Wood Chamber",
-    "Live Room",
-    "Drum Room",
-    "Tiled Bathroom",
-    "Vocal Plate",
-    "Bright Plate",
-    "Spring Tank",
-    "Car Park",
-    "Stairwell",
-    "Forest Clearing",
-    "Gated Room",
-    "Metal Tank",
-    "User IR",
-];
+const USER: usize = 16;
+
+mod panel;
+
+struct IrSlot<'a> {
+    target: Option<PreparedSampleTarget>,
+    stored: Option<&'a ChamberIrPreview>,
+}
+
+impl IrSlot<'_> {
+    fn track(panel: &Panel<'_>) -> Self {
+        let device = panel.card.id;
+        Self {
+            target: panel
+                .session
+                .device_order()
+                .any(|id| id == device)
+                .then_some(PreparedSampleTarget::Chamber { device }),
+            stored: None,
+        }
+    }
+
+    fn selected(&self, panel: &Panel<'_>) -> Option<&ChamberIrPreview> {
+        self.stored
+            .filter(|_| choice(panel.value(IR), USER) == USER)
+    }
+}
 
 pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
-    let controls = Controls::new(panel);
-    match tabs(ui, &["Convolution", "Algorithm", "EQ · Mod", "Mix"]) {
-        0 => {
-            convolution(ui, panel);
-            convolution_controls(ui, panel, &controls);
-        }
-        1 => decay(ui, panel),
-        2 => tail_eq(ui, panel),
-        _ => mix(ui, panel),
+    panel::large(ui, panel, IrSlot::track(panel));
+}
+
+pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, c: &Controls) {
+    panel::mini(ui, panel, IrSlot::track(panel), c);
+}
+
+pub(super) fn rack(
+    ui: &mut Ui,
+    panel: &mut Panel<'_>,
+    destination: PreparedSampleTarget,
+    stored: Option<&ChamberIrPreview>,
+    small: bool,
+) {
+    let slot = IrSlot {
+        target: Some(destination),
+        stored,
+    };
+    if small {
+        panel::mini(ui, panel, slot, &Controls::new(panel));
+    } else {
+        panel::large(ui, panel, slot);
     }
-    ui.horizontal_wrapped(|ui| {
-        controls.number(ui, panel, 4, ("Dry dB", "db"), Scale::ChamberDry, 1);
-        controls.number(ui, panel, 1, ("Dry/wet %", "%"), PERCENT, 0);
-        controls.number(
-            ui,
-            panel,
-            39,
-            ("Output dB", "db"),
-            Scale::Linear(36.0, -24.0),
-            1,
-        );
-    });
 }
 
 fn choice(value: f64, last: usize) -> usize {
@@ -209,41 +219,64 @@ fn wave(ui: &Ui, rect: Rect, ink: Color32, height: impl Fn(f64) -> f32) {
     }
 }
 
-fn convolution_controls(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
+fn convolution(ui: &mut Ui, panel: &mut Panel<'_>, slot: &IrSlot<'_>, c: &Controls) {
+    let ir = choice(panel.value(IR), USER);
+    let target = &slot.target;
+    let stored = slot.selected(panel);
+    let user = slot
+        .stored
+        .map(|ir| ir.name.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("User IR");
+    let has_user = scope(panel, 16).map_or_else(
+        || panel.card.value["state"].is_string() || slot.stored.is_some(),
+        |v| v >= 0.5,
+    );
     ui.horizontal_wrapped(|ui| {
-        for (index, label) in [
-            (2, "Conv on"),
-            (TRUE_STEREO, "True stereo"),
-            (REVERSE, "Reverse IR"),
-            (12, "Sync predelay"),
-        ] {
-            let enabled = panel.value(index) >= 0.5;
-            let response = ui.selectable_label(enabled, label);
-            controls.automation(ui, panel, index, &response, None);
+        let last = if has_user { USER } else { USER - 1 };
+        let step = |ui: &mut Ui, panel: &mut Panel<'_>, name, tip: &str, index: usize| {
+            let response = ui.small_button(name).on_hover_text(tip);
+            c.automation(ui, panel, IR, &response, None);
             if response.clicked() {
-                panel.set(index, f64::from(!enabled));
+                panel.set(IR, index.min(last) as f64 / USER as f64);
             }
-        }
-    });
-    controls.segments(ui, panel, 42, "Quality", &["Eco", "Mid", "High"]);
-}
-
-fn convolution(ui: &mut Ui, panel: &mut Panel<'_>) {
-    let has_track_device = panel.session.device_order().any(|id| id == panel.card.id);
-    let ir = choice(panel.value(IR), IR_NAMES.len() - 1);
-    ui.horizontal_wrapped(|ui| {
-        egui::ComboBox::from_id_salt("chamber-ir-preset")
-            .width(ui.available_width().min(156.0))
+        };
+        step(ui, panel, "‹", "Previous IR", ir.saturating_sub(1));
+        let picker = egui::ComboBox::from_id_salt("chamber-ir-preset")
+            .width((ui.max_rect().width() - 72.).clamp(48., 156.))
             .truncate()
-            .selected_text(IR_NAMES[ir])
+            .selected_text(ChamberIrPreview::builtin(ir).map_or(user, |entry| entry.0))
             .show_ui(ui, |ui| {
-                for (i, name) in IR_NAMES.iter().enumerate() {
-                    if ui.selectable_label(i == ir, *name).clicked() {
-                        panel.set(IR, i as f64 / (IR_NAMES.len() - 1) as f64);
+                let mut group = "";
+                for i in 0..USER {
+                    let Some((name, category, length)) = ChamberIrPreview::builtin(i) else {
+                        continue;
+                    };
+                    if group != category {
+                        ui.weak(category);
+                        group = category;
+                    }
+                    if ui
+                        .selectable_label(i == ir, format!("{name}   {length:.1} s"))
+                        .clicked()
+                    {
+                        panel.set(IR, i as f64 / USER as f64);
                     }
                 }
+                ui.separator();
+                if ui
+                    .add_enabled(has_user, Button::selectable(ir == USER, user))
+                    .clicked()
+                {
+                    panel.set(IR, 1.0);
+                }
+                if target.is_some() && ui.button("Load impulse response…").clicked() {
+                    panel.load_ir(None);
+                }
             });
-        if has_track_device && ui.button("Load IR…").clicked() {
+        c.automation(ui, panel, IR, &picker.response, None);
+        step(ui, panel, "›", "Next IR", ir + 1);
+        if target.is_some() && ui.button("Load IR…").clicked() {
             panel.load_ir(None);
         }
     });
@@ -256,33 +289,31 @@ fn convolution(ui: &mut Ui, panel: &mut Panel<'_>) {
         return;
     };
     let rect = plot.rect;
-    let gesture = plot.drag(ui);
-    if has_track_device {
-        ClipSample::drop_on(
-            ui,
-            rect,
-            ndms_session::PreparedSampleTarget::Chamber {
-                device: panel.card.id,
-            },
-        );
+    let gesture = plot
+        .drag(ui)
+        .filter(|_| !egui::DragAndDrop::has_any_payload(ui.ctx()));
+    if let Some(target) = target {
+        ClipSample::drop_on(ui, rect, target.clone());
+        if let Some((
+            crate::browser::AudioDrop::File(path) | crate::browser::AudioDrop::Library(path),
+            _,
+        )) = crate::browser::take_audio_drop(ui, rect)
+        {
+            panel.load_ir(Some(path));
+        }
         let response = ui.interact(rect, ui.id().with("chamber-ir-drop"), Sense::hover());
         if response.dnd_hover_payload::<BrowserAudio>().is_some() {
             ui.painter()
                 .rect_stroke(rect, 3, Stroke::new(2.0, AMBER), StrokeKind::Inside);
-            if let Some(payload) = response.dnd_release_payload::<BrowserAudio>() {
-                panel.load_ir(Some(payload.0.clone()));
-            }
         }
     }
 
-    let missing_user_ir = ir == IR_NAMES.len() - 1
-        && (scope(panel, 16).is_some_and(|v| v < 0.5)
-            || (panel.observer.is_none() && panel.card.value["state"].is_null()));
+    let missing_user_ir = ir == USER && !has_user;
     if missing_user_ir {
         ui.painter().with_clip_rect(rect).text(
             rect.center(),
             Align2::CENTER_CENTER,
-            if has_track_device {
+            if target.is_some() {
                 "Drop an audio file here"
             } else {
                 "User IR unavailable"
@@ -310,7 +341,19 @@ fn convolution(ui: &mut Ui, panel: &mut Panel<'_>) {
     }
 
     let reverse = panel.value(REVERSE) >= 0.5;
-    let observed = observed_ir(ui, panel);
+    let size = exp(panel.value(SIZE), 0.5, 2.0);
+    let max_seconds = [3.0, 6.0, 10.0][choice(panel.value(42), 2)];
+    let observed = observed_ir(ui, panel).or_else(|| {
+        let ir = stored?;
+        Some(ObservedIr {
+            stamp: panel.stamp,
+            generation: None,
+            seconds: ir.seconds,
+            kernel_seconds: ((end - start).max(0.) * ir.seconds * size).min(max_seconds),
+            source: ir.peaks,
+            shaped: None,
+        })
+    });
     let painter = ui.painter();
     if let Some(ir) = &observed {
         painter.hline(
@@ -321,10 +364,8 @@ fn convolution(ui: &mut Ui, panel: &mut Panel<'_>) {
         wave(ui, source_rect, SOLO.gamma_multiply(0.35), |x| {
             peak(&ir.source, x)
         });
-        let size = exp(panel.value(SIZE), 0.5, 2.0);
         let end = end.max(start);
         let selected_seconds = (end - start) * ir.seconds * size;
-        let max_seconds = [3.0, 6.0, 10.0][choice(panel.value(42), 2)];
         let kernel_seconds = if gesture.is_some() {
             selected_seconds.min(max_seconds)
         } else {
@@ -393,7 +434,21 @@ fn convolution(ui: &mut Ui, panel: &mut Panel<'_>) {
         }
         if let Some(ir) = &observed {
             ui.small(format!("IR {:.3} s", ir.seconds));
-            if let Some(channels) = scope(panel, 11).filter(|&n| matches!(n, 1.0 | 2.0 | 4.0)) {
+            if let Some(channels) = scope(panel, 11)
+                .or_else(|| stored.map(|s| s.channels as f64))
+                .filter(|&n| matches!(n, 1.0 | 2.0 | 4.0))
+            {
+                if let Some(rate) = scope(panel, 10)
+                    .or_else(|| stored.map(|s| s.sample_rate))
+                    .filter(|rate| *rate > 0.)
+                {
+                    let source = match channels {
+                        4. => "4-ch",
+                        2. => "stereo",
+                        _ => "mono",
+                    };
+                    ui.small(format!("{} kHz · {source}", rate / 1000.));
+                }
                 let routing = if panel.value(TRUE_STEREO) < 0.5 || channels == 1.0 {
                     "stereo"
                 } else if channels == 4.0 {
@@ -604,14 +659,6 @@ fn tail_eq(ui: &mut Ui, panel: &mut Panel<'_>) {
     for p in points(bands) {
         ui.painter().circle_filled(p, 3.5, AMBER);
     }
-    let placement = choice(panel.value(EQ_POSITION), 2);
-    ui.horizontal_wrapped(|ui| {
-        for (i, label) in EQ_POSITIONS.into_iter().enumerate() {
-            if ui.selectable_label(i == placement, label).clicked() {
-                panel.set(EQ_POSITION, i as f64 / 2.0);
-            }
-        }
-    });
     let nodes = points(bands);
     let hit = plot
         .response
@@ -673,14 +720,6 @@ fn eq_db([[low, low_gain], [high, high_gain]]: [[f64; 2]; 2], rate: f64, hz: f64
 fn mix(ui: &mut Ui, panel: &mut Panel<'_>) {
     let serial = panel.value(5) >= 0.5;
     let position = choice(panel.value(EQ_POSITION), 2);
-    ui.horizontal_wrapped(|ui| {
-        for (mode, name) in [(false, "Parallel"), (true, "Serial")] {
-            if ui.selectable_label(serial == mode, name).clicked() {
-                panel.set(5, f64::from(u8::from(mode)));
-            }
-        }
-    });
-
     let (_, outer) = ui.allocate_space(egui::vec2(ui.available_width(), 84.0));
     if !ui.is_rect_visible(outer) || outer.width() < 90.0 {
         return;
@@ -757,7 +796,7 @@ fn mix(ui: &mut Ui, panel: &mut Panel<'_>) {
 
     let blend = panel.value(0) * 100.0;
     ui.horizontal_wrapped(|ui| {
-        ui.small(format!("Conv {:.0}% · Algo {blend:.0}%", 100.0 - blend));
+        ui.small(format!("Conv : Algo  {:.0}:{blend:.0}", 100.0 - blend));
         ui.small(format!("Width {:.0}%", panel.value(40) * 200.0));
         let bass_mono = panel.value(41);
         if bass_mono > 0.001 {

@@ -372,6 +372,53 @@ fn mono(ui: &mut Ui, panel: &mut Panel<'_>) {
     });
 }
 
+fn gain_match(
+    ui: &mut Ui,
+    scope: &[f32],
+    mode: usize,
+    target: Option<f32>,
+) -> Option<ndms_effects::UtilityGain> {
+    let gain = scope
+        .get(..36)
+        .filter(|s| s[24] == mode as f32)
+        .and_then(|s| ndms_effects::UtilityGain::measured(target.unwrap_or(s[18]), s[35]));
+    ui.add_enabled(gain.is_some(), egui::Button::new("Gain match"))
+        .on_hover_text("Set Gain once using the last 3 s before Gain and Level match")
+        .clicked()
+        .then_some(gain)
+        .flatten()
+}
+
+pub(in crate::devices_editor) fn master_gain_match(
+    ui: &mut Ui,
+    card: super::Card<'_>,
+    observer: Option<&ndms_effects::EffectObserver>,
+) -> Option<ndms_effects::UtilityGain> {
+    let info = ndms_effects::builtin_parameters(4)?;
+    let value = |index: usize| {
+        let p = info[index];
+        card.value["params"][index]
+            .as_f64()
+            .map_or(p.default, |v| v as f32)
+            .clamp(p.minimum, p.maximum)
+    };
+    let mut header = [0.0; HEADER];
+    let count = observer
+        .filter(|_| card.value["bypassed"] != true)
+        .map_or(0, |o| o.read_desktop_scope(&mut header));
+    ui.horizontal_wrapped(|ui| {
+        let gain = gain_match(
+            ui,
+            &header[..count],
+            value(14).round() as usize,
+            (value(12) >= 0.5).then(|| value(13)),
+        );
+        ui.label(format!("Gain {:+.1} dB", value(0)));
+        gain
+    })
+    .inner
+}
+
 fn levels(ui: &mut Ui, panel: &mut Panel<'_>) {
     let Some(plot) = panel.plot(
         ui,
@@ -472,6 +519,42 @@ fn levels(ui: &mut Ui, panel: &mut Panel<'_>) {
             ui.label(format!("True peak {db:.1} dBTP"));
         }
     });
+    let live = panel.observer.is_some() && panel.card.value["bypassed"] != true;
+    ui.horizontal_wrapped(|ui| {
+        if let Some(gain) = gain_match(
+            ui,
+            if live { panel.scope } else { &[] },
+            mode,
+            target_mode.then(|| panel.value(13) as f32),
+        ) {
+            panel.set(0, f64::from(gain.db()));
+        }
+        if ui
+            .button("Reset")
+            .on_hover_text("Return Gain to 0 dB and reset meters")
+            .clicked()
+        {
+            if live {
+                panel.device_action(1, 0, 0.0);
+            } else {
+                panel.set(0, 0.0);
+            }
+        }
+        ui.label(format!("Gain {:+.1} dB", panel.value(0)));
+    });
+    if live && let Some(s) = panel.scope.get(..18) {
+        ui.horizontal_wrapped(|ui| {
+            if s[16] > -119.0 && s[17] > -119.0 {
+                ui.label(format!("Δ {:+.1} dB", s[17] - s[16]));
+            }
+            if panel.value(11) >= 0.5 {
+                ui.label(format!("Level match {:+.1} dB", s[14]));
+            }
+            if panel.value(15) >= 0.5 {
+                ui.label(format!("TP reduction {:.1} dB", s[15]));
+            }
+        });
+    }
 }
 
 fn history_segment(p: &Painter, points: Vec<Pos2>, color: egui::Color32) {
@@ -696,6 +779,185 @@ mod tests {
                 "{slope} {measured} {}",
                 curve.at(hz)
             );
+        }
+    }
+
+    #[test]
+    fn master_utility_card_matches_the_selected_insert_and_rejects_stale_clicks() {
+        use crate::{Desktop, Workspace, playback::DeviceMeters, settings::Language};
+        use ndms_project::{PreparedAudio, ProjectDocument};
+        use serde_json::json;
+
+        let ctx = editor::test_context();
+        let mut app = Desktop::empty(None, vec![]);
+        let clip = PreparedAudio::stage(
+            std::sync::Arc::new(ndms_media::Audio {
+                sample_rate: 48_000,
+                frames: vec![[0.25; 2]; 96_000],
+            }),
+            2,
+        )
+        .unwrap();
+        let mut doc = ProjectDocument::new()
+            .with_prepared_audio_asset(clip.clone())
+            .unwrap();
+        let mut manifest = doc.manifest().clone();
+        manifest["tracks"] = json!([{"type":0,"audioClips":[{"sample":clip.path(),"startBeat":0,"lengthFrames":96_000}]}]);
+        manifest["master"] = json!({"devices":[{"builtinKind":3,"bypassed":true},
+            {"builtinKind":4,"params":[3,0,100,0,120,0,0,0,0,0,0,0,1,-6.0206,1]}]});
+        doc = doc.with_manifest(manifest).unwrap();
+        app.workspace = Some(Workspace::new(doc, &ctx, false));
+        let session = &app.workspace.as_ref().unwrap().session;
+        let before = session.document().manifest().clone();
+        let stamp = session.stamp();
+        let mut renderer = ndms_engine::Renderer::prepare(session.document(), 48_000).unwrap();
+        app.device_editor.device_meters = DeviceMeters::observe(
+            &mut renderer,
+            ndms_realtime::GraphStamp {
+                generation: stamp.generation,
+                revision: stamp.revision,
+            },
+        )
+        .unwrap();
+        let press = |app: &mut Desktop, name: &str| {
+            let mut draw = |events| {
+                ctx.run(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            Pos2::ZERO,
+                            egui::vec2(320.0, 600.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        CentralPanel::default().show(ctx, |ui| {
+                            app.device_editor.show_master_chain(
+                                ui,
+                                &app.workspace.as_ref().unwrap().session,
+                                Language::English,
+                                &mut vec![],
+                            );
+                        });
+                    },
+                )
+            };
+            let pos = editor::text_position(&draw(vec![]).shapes, name);
+            draw(click(pos));
+            app.device_editor.effect_request.take()
+        };
+        assert!(press(&mut app, "Utility").is_none());
+        assert!(press(&mut app, "Gain match").is_none());
+        renderer.process(&mut vec![[0.0; 2]; 48_000]);
+        let request = press(&mut app, "Gain match").unwrap();
+        let stale = press(&mut app, "Gain match").unwrap();
+        app.card_request(&ctx, request).unwrap();
+        assert!(app.card_request(&ctx, stale).is_err());
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        let after = session.document().manifest().clone();
+        let master = &after["master"]["devices"];
+        assert_eq!(master[0], before["master"]["devices"][0]);
+        assert!((master[1]["params"][0].as_f64().unwrap() - 9.0309).abs() < 0.001);
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &after);
+    }
+
+    #[test]
+    fn gain_match_reads_three_seconds_before_gain_and_is_one_saved_edit() {
+        for (mode, to_target, amplitude, expected) in [
+            (0, false, 0.25, 6.0206),
+            (1, true, 0.5, 0.0),
+            (2, true, 0.25, 6.0206),
+            (2, true, 0.001, 24.0),
+        ] {
+            let ctx = editor::test_context();
+            let mut song = session(4);
+            let device = song
+                .device_id(song.track_id(0).unwrap(), DeviceKind::Audio, 0)
+                .unwrap();
+            let settings = [
+                (0, 3.0),
+                (2, if to_target { 100.0 } else { 50.0 }),
+                (12, f64::from(to_target)),
+                (13, -6.0206),
+                (14, f64::from(mode)),
+            ];
+            song.apply(
+                song.stamp(),
+                &settings.map(|(index, value)| Command::SetDeviceParameter {
+                    device,
+                    index,
+                    value,
+                }),
+            )
+            .unwrap();
+            let original = song.document().manifest().clone();
+            let mut effect =
+                Effect::prepare(&original["tracks"][0]["devices"][0], 48_000, 256).unwrap();
+            let observer = effect.enable_observation().unwrap();
+            let press = |song: &ProjectSession, label| {
+                let draw = |events| {
+                    panel::tests::frame_with_request(
+                        &ctx,
+                        song,
+                        events,
+                        248.0,
+                        Some((48_000.0, &observer)),
+                    )
+                };
+                let at = editor::text_position(&draw(vec![]).0.shapes, label);
+                draw(click(at))
+            };
+            press(&song, "Levels");
+            assert!(press(&song, "Gain match").1.is_empty());
+            process(&mut effect, |_| [0.0001; 2], 600);
+            assert!(press(&song, "Gain match").1.is_empty());
+            process(
+                &mut effect,
+                |t| {
+                    let value = if mode == 0 {
+                        amplitude * (2.0 * PI * 1000.0 * t).sin() as f32
+                    } else if mode == 1 && t > 1.0 {
+                        0.125
+                    } else {
+                        amplitude
+                    };
+                    [value, -value]
+                },
+                600,
+            );
+            let (_, edits, request) = press(&song, "Gain match");
+            assert!(request.is_none());
+            let (_, reset_edits, reset) = press(&song, "Reset");
+            assert!(reset_edits.is_empty());
+            assert!(matches!(reset, Some(panel::Request::DeviceAction(action)) if action.id == 1));
+            assert!(
+                matches!(edits.as_slice(), [Command::SetDeviceParameter { index: 0, value, .. }]
+                if (*value - expected).abs() < 0.001),
+                "{mode}: {edits:?}"
+            );
+            song.apply(song.stamp(), &edits).unwrap();
+            let matched = song.document().manifest().clone();
+            song.undo(song.stamp()).unwrap();
+            assert_eq!(song.document().manifest(), &original);
+            song.redo(song.stamp()).unwrap();
+            assert_eq!(song.document().manifest(), &matched);
+            let reopened = panel::tests::reopen(&song);
+            let saved = &reopened.document().manifest()["tracks"][0]["devices"][0];
+            assert_eq!(
+                saved["params"],
+                matched["tracks"][0]["devices"][0]["params"]
+            );
+            let mut restored = Effect::prepare(saved, 48_000, 256).unwrap();
+            let frames = process(&mut restored, |_| [0.25, -0.25], 1);
+            let out = if to_target {
+                0.25 * 10_f32.powf(expected as f32 / 20.0)
+            } else {
+                0.25
+            };
+            assert!((frames[0][0] - out).abs() < 1e-4);
         }
     }
 

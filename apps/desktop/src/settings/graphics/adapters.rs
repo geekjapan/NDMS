@@ -89,6 +89,11 @@ impl Adapters {
             available.methods.push(Rendering::Glx);
         }
 
+        #[cfg(windows)]
+        if super::native::angle_available() {
+            available.methods.push(Rendering::Angle);
+        }
+
         let backends = wgpu::Instance::enabled_backend_features();
         if backends.is_empty() {
             return available;
@@ -101,12 +106,10 @@ impl Adapters {
         for adapter in instance.enumerate_adapters(backends) {
             let info = adapter.get_info();
             let method = match info.backend {
-                wgpu::Backend::Gl => Rendering::Egl,
+                wgpu::Backend::Gl if cfg!(target_os = "linux") => Rendering::Egl,
                 wgpu::Backend::Vulkan => Rendering::Vulkan,
                 wgpu::Backend::Metal => Rendering::Metal,
-                wgpu::Backend::Dx12 if info.device_type == wgpu::DeviceType::Cpu => {
-                    Rendering::Software
-                }
+                wgpu::Backend::Dx12 if info.device_type == wgpu::DeviceType::Cpu => continue,
                 wgpu::Backend::Dx12 => {
                     integrated |= info.device_type == wgpu::DeviceType::IntegratedGpu;
                     discrete |= info.device_type == wgpu::DeviceType::DiscreteGpu;

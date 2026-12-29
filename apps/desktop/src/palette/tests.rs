@@ -4,8 +4,24 @@ use super::*;
 use egui::accesskit::{Action as AccessAction, ActionRequest, Node, NodeId};
 use serde_json::json;
 
+mod commands;
 mod replacement;
 mod session;
+
+#[derive(Default)]
+struct Storage(std::collections::HashMap<String, String>);
+
+impl eframe::Storage for Storage {
+    fn get_string(&self, key: &str) -> Option<String> {
+        self.0.get(key).cloned()
+    }
+
+    fn set_string(&mut self, key: &str, value: String) {
+        self.0.insert(key.into(), value);
+    }
+
+    fn flush(&mut self) {}
+}
 
 fn desktop(ctx: &Context) -> Desktop {
     theme::install_offscreen(ctx, false);
@@ -117,6 +133,59 @@ fn open(app: &mut Desktop, ctx: &Context) {
 }
 
 #[test]
+fn f0268_grid_palette_finds_all_ids_and_aliases_and_uses_the_live_binding() {
+    let ctx = Context::default();
+    let mut app = desktop(&ctx);
+    app.settings.current = serde_json::from_value(json!({
+        "shortcuts": {"grid.snap": egui::KeyboardShortcut::new(Modifiers::NONE, Key::F6)}
+    }))
+    .unwrap();
+    let stamp = app.workspace.as_ref().unwrap().session.stamp();
+    let initial_clip = app.settings.current.clip_grid;
+    for (query, title, step, snap) in [
+        ("grid.narrower", "Narrow grid", 0.25, true),
+        ("grid.wider", "Widen grid", 0.5, true),
+        ("grid.triplets", "Triplets", 2. / 3., true),
+        ("grid.snap", "Snap to grid", 2. / 3., false),
+        ("grid.adaptive", "Adaptive grid", 2. / 3., false),
+        ("magnet free", "Snap to grid", 2. / 3., true),
+        ("finer smaller", "Narrow grid", 1. / 3., true),
+    ] {
+        open(&mut app, &ctx);
+        let (nodes, _) = frame(&mut app, &ctx, vec![egui::Event::Text(format!(">{query}"))]);
+        let caption = format!("{title}   ·   Grid");
+        let hit = nodes
+            .iter()
+            .find_map(|(_, result)| {
+                result
+                    .label()
+                    .is_some_and(|label| label.starts_with(&caption))
+                    .then_some(result)
+            })
+            .unwrap_or_else(|| panic!("missing {caption} for {query}"));
+        assert!(!hit.is_disabled());
+        if query == "grid.snap" {
+            assert!(hit.label().unwrap().ends_with("F6"));
+        }
+        let (_, actions) = frame(&mut app, &ctx, vec![key(Key::Enter, Modifiers::NONE)]);
+        assert_eq!(actions.len(), 1, "{query}");
+        for action in actions {
+            app.dispatch(action, &ctx);
+        }
+        let prefs = &app.settings.current;
+        let grid = crate::edit_grid::EditGrid {
+            meter: &ndms_transport::MeterMap::default(),
+            settings: prefs.arrangement_grid,
+            zoom: 32.,
+        };
+        assert!((grid.step(0.) - step).abs() < 1e-9, "{query}");
+        assert_eq!(grid.settings.snap, snap, "{query}");
+        assert_eq!(prefs.clip_grid, initial_clip);
+        assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+    }
+}
+
+#[test]
 fn search_opens_existing_randomize_controls_only_for_the_selected_midi_clip() {
     let ctx = Context::default();
     let mut app = desktop(&ctx);
@@ -147,7 +216,7 @@ fn search_opens_existing_randomize_controls_only_for_the_selected_midi_clip() {
     let (_, actions) = frame(&mut app, &ctx, vec![key(Key::Enter, Modifiers::NONE)]);
     assert!(matches!(
         actions.as_slice(),
-        [Action::OpenPaletteTransform(_, _, "Randomize")]
+        [Action::RunPaletteCommand(Shortcut::RollRandomize, ..)]
     ));
     for action in actions {
         app.dispatch(action, &ctx);
@@ -614,9 +683,7 @@ fn palette_fade_at_splits_commits_one_edit_to_both_sides() {
     );
     assert!(!node(&nodes, "Fade at splits   ·   Arrangement").is_disabled());
     let (_, actions) = frame(&mut app, &ctx, vec![key(Key::Enter, Modifiers::NONE)]);
-    assert!(
-        matches!(actions.as_slice(), [Action::PanelCommands(_, commands)] if commands.len() == 2)
-    );
+    assert_eq!(actions.len(), 1);
     for action in actions {
         app.dispatch(action, &ctx);
     }
@@ -891,21 +958,6 @@ fn f1880_palette_semantic_search_explains_english_and_russian_matches() {
 fn f1880_palette_user_preset_usage_ranks_browser_hits_and_restores_recent() {
     use crate::browser::device_drop::{Request, Source, Target};
     use ndms_session::{Command, DeviceKind, preset};
-
-    #[derive(Default)]
-    struct Storage(std::collections::HashMap<String, String>);
-
-    impl eframe::Storage for Storage {
-        fn get_string(&self, key: &str) -> Option<String> {
-            self.0.get(key).cloned()
-        }
-
-        fn set_string(&mut self, key: &str, value: String) {
-            self.0.insert(key.into(), value);
-        }
-
-        fn flush(&mut self) {}
-    }
 
     let ctx = Context::default();
     let mut app = desktop(&ctx);
@@ -1550,4 +1602,38 @@ fn f1880_palette_pages_through_results_and_stops_at_the_list_ends() {
     assert_eq!(step(Key::PageDown), last);
     assert_eq!(step(Key::Home), 0);
     assert_eq!(step(Key::PageUp), 0);
+}
+
+#[test]
+fn f0100_palette_finds_the_save_version_command_and_checks_history_settings() {
+    let ctx = Context::default();
+    let mut app = desktop(&ctx);
+    let label = format!(
+        "Save version with note…   ·   File {}",
+        app.settings
+            .current
+            .label(&ctx, Shortcut::SaveVersionWithNote)
+    );
+    for enabled in [false, true] {
+        app.settings.current.record_version_history = enabled;
+        open(&mut app, &ctx);
+        let (nodes, _) = frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Text(">file.saveVersion".into())],
+        );
+        assert_eq!(node(&nodes, &label).is_disabled(), !enabled);
+        let (_, actions) = frame(&mut app, &ctx, vec![key(Key::Enter, Modifiers::NONE)]);
+        if enabled {
+            assert_eq!(actions.len(), 1);
+            for action in actions {
+                app.dispatch(action, &ctx);
+            }
+            assert!(matches!(app.modal, Some(crate::Modal::VersionNote { .. })));
+        } else {
+            assert!(actions.is_empty());
+            frame(&mut app, &ctx, vec![key(Key::Escape, Modifiers::NONE)]);
+            assert!(app.modal.is_none());
+        }
+    }
 }

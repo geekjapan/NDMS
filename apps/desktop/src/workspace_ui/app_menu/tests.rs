@@ -51,7 +51,14 @@ impl Harness {
             });
             self.app.settings_window(ctx, true, &mut self.actions);
             for action in std::mem::take(&mut self.actions) {
-                assert!(matches!(action, Action::ToggleFullscreen));
+                assert!(matches!(
+                    action,
+                    Action::ToggleFullscreen
+                        | Action::WindowCommand(_)
+                        | Action::ToggleMetronome
+                        | Action::Grid(..)
+                        | Action::ClipEdit(..)
+                ));
                 self.app.dispatch(action, ctx);
             }
         });
@@ -153,6 +160,45 @@ fn accesskit(tree: &TreeUpdate, label: &str, action: egui::accesskit::Action) ->
             .0,
         data: None,
     })
+}
+
+#[test]
+fn f0268_edit_grid_lists_the_five_commands_and_runs_the_current_binding() {
+    let mut ui = Harness::new();
+    ui.app.settings.current = serde_json::from_value(serde_json::json!({
+        "shortcuts": {"grid.snap": egui::KeyboardShortcut::new(Modifiers::NONE, Key::F6)}
+    }))
+    .unwrap();
+    let bar = ui.idle();
+    ui.click_pointer(&bar, "Menu");
+    let popup = ui.idle();
+    ui.click(&popup, "Edit");
+    let edit = ui.idle();
+    ui.click(&edit, "Grid");
+    let grid = ui.idle();
+    // The toggles show a check mark and join the shortcut with two spaces.
+    for (label, key) in [
+        ("Narrow grid", Key::Num1),
+        ("Widen grid", Key::Num2),
+        ("Triplets ", Key::Num3),
+        ("Adaptive grid ", Key::Num5),
+    ] {
+        let binding = ui
+            .ctx
+            .format_shortcut(&egui::KeyboardShortcut::new(Modifiers::COMMAND, key));
+        assert!(
+            labeled(&grid, &format!("{label} {binding}")).is_some(),
+            "{label}"
+        );
+    }
+    ui.click(&grid, "Snap to grid  F6");
+    assert!(!ui.app.settings.current.arrangement_grid.snap);
+    assert!(ui.app.settings.current.clip_grid.snap);
+    assert!(!ui.app.workspace.as_ref().unwrap().session.can_undo());
+    ui.ctx.memory_mut(|m| m.request_focus(Id::new(ENTRY)));
+    ui.idle();
+    ui.press(Key::F6);
+    assert!(!ui.app.settings.current.arrangement_grid.snap);
 }
 
 #[test]
@@ -306,4 +352,170 @@ fn f1946_keyboard_focus_alt_chords_and_ime_keep_text_editing() {
     ui.app.settings.open();
     ui.press(Key::F10);
     assert!(labeled(&ui.idle(), "File").is_none());
+}
+
+#[test]
+fn f1946_collapsed_and_full_menus_run_mixer_and_transport_and_reflect_the_state() {
+    for bar in [false, true] {
+        let mut ui = Harness::new();
+        ui.app.settings.current.show_menu_bar = bar;
+        ui.app.show_welcome = false;
+        ui.app.show_mixer = false;
+        let submenu = |ui: &mut Harness, name: &str| {
+            ui.idle();
+            if !bar {
+                ui.press(Key::F10);
+            }
+            let top = ui.idle();
+            ui.click(&top, name);
+            ui.idle()
+        };
+        let view = submenu(&mut ui, "View");
+        let mixer = format!(
+            "Show mixer  {}",
+            ui.app.settings.current.label(&ui.ctx, Shortcut::ShowMixer)
+        );
+        assert!(labeled(&view, "MIDI routes").is_some());
+        ui.click(&view, &mixer);
+        assert!(ui.app.show_mixer);
+        let transport = submenu(&mut ui, "Transport");
+        for (title, id) in [
+            ("Record", Shortcut::Record),
+            ("Loop", Shortcut::Loop),
+            ("Metronome", Shortcut::Metronome),
+        ] {
+            let label = format!("{title}  {}", ui.app.settings.current.label(&ui.ctx, id));
+            assert!(labeled(&transport, &label).is_some(), "{label}");
+        }
+        let click = format!(
+            "Metronome  {}",
+            ui.app.settings.current.label(&ui.ctx, Shortcut::Metronome)
+        );
+        ui.click(&transport, &click);
+        let manifest = |app: &Desktop| {
+            app.workspace
+                .as_ref()
+                .unwrap()
+                .session
+                .document()
+                .manifest()["transport"]["metronomeOn"]
+                .as_bool()
+                .unwrap_or(false)
+        };
+        assert!(manifest(&ui.app));
+        let transport = submenu(&mut ui, "Transport");
+        assert_eq!(
+            labeled(&transport, &click).unwrap().1.toggled(),
+            Some(egui::accesskit::Toggled::True)
+        );
+        ui.press(Key::Escape);
+        ui.app.dispatch(Action::Undo, &ui.ctx);
+        assert!(!manifest(&ui.app));
+        ui.app.dispatch(Action::Redo, &ui.ctx);
+        assert!(manifest(&ui.app));
+    }
+}
+
+#[test]
+fn f1946_both_edit_menus_show_the_changed_key_and_duplicate_the_selected_clip() {
+    for bar in [false, true] {
+        let mut ui = Harness::new();
+        let project = ndms_project::ProjectDocument::new().with_manifest(serde_json::json!({
+            "formatVersion":39,
+            "tracks":[{"type":1,"midiClips":[{"startBeat":1,"lengthBeats":4,"notes":[{"pitch":60,"start":0.5,"length":1.}]}]}]
+        })).unwrap();
+        let mut ws = Workspace::new(project, &ui.ctx, false);
+        let before = ws.session.document().manifest().clone();
+        ws.arrangement.selection = Some(crate::arrangement::Selection {
+            track: ws.session.track_id(0).unwrap(),
+            clip: Some(0),
+        });
+        ui.app.workspace = Some(ws);
+        let chord = egui::KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::ALT, Key::K);
+        ui.app.settings.current =
+            serde_json::from_value(serde_json::json!({"shortcuts":{"edit.duplicate":chord}}))
+                .unwrap();
+        ui.app.settings.current.language = Language::English;
+        ui.app.settings.current.show_menu_bar = bar;
+        ui.app.show_welcome = false;
+        ui.idle();
+        if !bar {
+            ui.press(Key::F10);
+        }
+        let top = ui.idle();
+        ui.click(&top, "Edit");
+        let tree = ui.idle();
+        let label = |title, id| format!("{title} {}", ui.app.settings.current.label(&ui.ctx, id));
+        assert!(
+            labeled(&tree, &label("Insert silence", Shortcut::EditInsertSilence))
+                .unwrap()
+                .1
+                .is_disabled()
+        );
+        assert!(
+            !labeled(&tree, &label("Split at playhead", Shortcut::EditSplit))
+                .unwrap()
+                .1
+                .is_disabled()
+        );
+        ui.click(
+            &tree,
+            &format!("Duplicate clips {}", ui.ctx.format_shortcut(&chord)),
+        );
+        assert_eq!(
+            ui.app.workspace.as_ref().unwrap().song.tracks[0]
+                .clips
+                .len(),
+            2
+        );
+        ui.app.dispatch(Action::Undo, &ui.ctx);
+        assert_eq!(
+            ui.app
+                .workspace
+                .as_ref()
+                .unwrap()
+                .session
+                .document()
+                .manifest(),
+            &before
+        );
+        ui.app.dispatch(Action::Redo, &ui.ctx);
+        assert_eq!(
+            ui.app.workspace.as_ref().unwrap().song.tracks[0]
+                .clips
+                .len(),
+            2
+        );
+    }
+}
+
+#[test]
+fn f1946_grid_menu_shows_the_saved_binding_and_checks_the_actual_setting() {
+    let mut ui = Harness::new();
+    let key = egui::KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::ALT, Key::K);
+    ui.app.settings.current =
+        serde_json::from_value(serde_json::json!({"shortcuts":{"grid.snap":key}})).unwrap();
+    ui.app.settings.current.language = Language::English;
+    ui.app.settings.current.show_menu_bar = true;
+    ui.app.show_welcome = false;
+    let grid_menu = |ui: &mut Harness| {
+        let bar = ui.idle();
+        ui.click(&bar, "Edit");
+        let edit = ui.idle();
+        ui.click(&edit, "Grid");
+        ui.idle()
+    };
+    let grid = grid_menu(&mut ui);
+    let snap = format!("Snap to grid  {}", ui.ctx.format_shortcut(&key));
+    assert_eq!(
+        labeled(&grid, &snap).unwrap().1.toggled(),
+        Some(egui::accesskit::Toggled::True)
+    );
+    ui.click(&grid, &snap);
+    assert!(!ui.app.settings.current.arrangement_grid.snap);
+    let grid = grid_menu(&mut ui);
+    assert_eq!(
+        labeled(&grid, &snap).unwrap().1.toggled(),
+        Some(egui::accesskit::Toggled::False)
+    );
 }

@@ -15,7 +15,10 @@ use ndms_mcp::{
 };
 use ndms_media::Audio;
 
-use super::{AnalysisPanel, jobs::SampleProfile};
+use super::{
+    AnalysisPanel, Completed, Selection, Task,
+    jobs::{self, SampleProfile},
+};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Grant {
@@ -41,7 +44,7 @@ pub(super) struct Sharing {
     sample_metadata: bool,
     sample_requests: bool,
     candidates: BTreeMap<String, Arc<SampleCandidate>>,
-    error: Option<String>,
+    pub(super) error: Option<String>,
 }
 
 pub(crate) struct SampleCandidate {
@@ -120,6 +123,22 @@ pub(crate) fn detect_root(file_name: &str) -> Option<u8> {
 }
 
 impl AnalysisPanel {
+    pub(crate) fn prepare_mcp_samples(
+        &mut self,
+        ctx: &egui::Context,
+        paths: Vec<std::path::PathBuf>,
+    ) {
+        self.invalidate_sample_sharing();
+        if matches!(self.output.as_deref(), Some(jobs::Output::Matches { .. })) {
+            self.output = None;
+        }
+        self.start(ctx, Task::McpSamples, move |job| {
+            jobs::selected_samples(&paths, job)
+                .map(Completed::McpSamples)
+                .map_err(|error| error.to_string())
+        });
+    }
+
     pub(crate) fn mcp_sharing(
         &mut self,
         ui: &mut Ui,
@@ -169,25 +188,59 @@ impl AnalysisPanel {
             && browser.show_mcp_sample_folders(ui, server);
         if samples && !sharing_folders {
             ui.label("Candidates share generated IDs, labels, and durations. Similarity uses their timbre profiles.");
+            if self.sharing.samples != Grant::Published {
+                if ui
+                    .add_enabled(
+                        self.worker.is_none() && self.dialog.is_none(),
+                        egui::Button::new("Choose samples for MCP…"),
+                    )
+                    .clicked()
+                {
+                    self.open_dialog(ui.ctx(), async {
+                        crate::chooser::AsyncFileDialog::new()
+                            .set_title("Choose local samples for review")
+                            .add_filter("Audio", &["wav", "flac", "mp3", "aif", "aiff"])
+                            .pick_files()
+                            .await
+                            .map(|files| {
+                                Selection::McpSamples(
+                                    files
+                                        .into_iter()
+                                        .map(|file| file.path().to_owned())
+                                        .collect(),
+                                )
+                            })
+                    });
+                }
+                ui.small(format!(
+                    "Choose up to {} files and {} million frames in total. Review them before sharing.",
+                    McpServer::MAX_SAMPLE_REFERENCES,
+                    ndms_project::PreparedAudio::MAX_VERIFIED_FRAMES / 1_000_000
+                ));
+            }
+            if self
+                .worker
+                .as_ref()
+                .is_some_and(|w| matches!(w.task, Task::McpSamples))
+            {
+                self.show_progress(ui, &ui.ctx().clone());
+            }
             if let Some(profiles) = &self.latest_samples {
-                ui.collapsing(
-                    format!("{} candidates from the last comparison", profiles.len()),
-                    |ui| {
-                        egui::ScrollArea::vertical()
-                            .id_salt("mcp-sample-share-labels")
-                            .max_height(132.0)
-                            .show(ui, |ui| {
-                                for (index, profile) in profiles.iter().enumerate() {
-                                    ui.label(format!(
-                                        "{} · {} · {:.3} s",
-                                        shared_name(index),
-                                        profile.name,
-                                        profile.duration_sec
-                                    ));
-                                }
-                            });
-                    },
-                );
+                ui.collapsing(format!("{} selected candidates", profiles.len()), |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("mcp-sample-share-labels")
+                        .max_height(132.0)
+                        .show(ui, |ui| {
+                            for (index, profile) in profiles.iter().enumerate() {
+                                ui.label(format!(
+                                    "{} · {} · {:.3} s",
+                                    shared_name(index),
+                                    profile.name,
+                                    profile.duration_sec
+                                ));
+                            }
+                        });
+                });
             }
             ui.horizontal_wrapped(|ui| {
                 if self.sharing.samples == Grant::Published {
@@ -195,13 +248,9 @@ impl AnalysisPanel {
                     if ui.button("Revoke candidates").clicked() {
                         self.revoke_sample_sharing();
                     }
-                } else if self.latest_samples.is_some() {
-                    if ui.button("Share candidates").clicked() {
-                        self.sharing.error =
-                            self.share_samples(server).err().map(|err| err.to_string());
-                    }
-                } else {
-                    ui.label("Compare local samples in Audio analysis to prepare candidates.");
+                } else if self.latest_samples.is_some() && ui.button("Share candidates").clicked() {
+                    self.sharing.error =
+                        self.share_samples(server).err().map(|err| err.to_string());
                 }
             });
         }
@@ -230,6 +279,13 @@ impl AnalysisPanel {
 
     /// Forget grants once their local MCP server has been stopped.
     pub(crate) fn clear_mcp(&mut self) {
+        if let Some(worker) = self
+            .worker
+            .as_ref()
+            .filter(|w| matches!(w.task, Task::McpSamples))
+        {
+            worker.cancellation.cancel();
+        }
         self.clear_analysis_requests();
         self.sharing = Sharing::default();
     }
@@ -328,7 +384,7 @@ impl AnalysisPanel {
         let profiles = self
             .latest_samples
             .as_deref()
-            .ok_or_else(|| io::Error::other("Compare local samples first"))?;
+            .ok_or_else(|| io::Error::other("Choose local samples first"))?;
         let (catalog, candidates) = sample_catalog(profiles)?;
         server.set_sample_catalog(Some(catalog))?;
         self.sharing.candidates = candidates;

@@ -9,9 +9,6 @@ mod level;
 
 use super::{DeviceRef, Value, builtin_kind, identity, json, state};
 
-const RESTART_DESCRIPTION: &str =
-    "Restart a Nota Arp's pattern from step 1 (like its Restart button).";
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Command {
     Numbered(DeviceAction),
@@ -49,6 +46,10 @@ pub enum DeviceActionTarget {
 pub enum DeviceActionReadback {
     State {
         live: bool,
+    },
+    UtilityGain {
+        live: bool,
+        gain: Option<ndms_effects::UtilityGain>,
     },
     Level {
         live: bool,
@@ -157,16 +158,81 @@ impl DeviceActionRequest {
         self,
         session: &mut ProjectSession,
         readback: DeviceActionReadback,
+        request: &crate::HostRequest,
     ) -> Result<Value, String> {
         let (target, node) = self.resolve(session)?;
         let (family, kind) = match target {
             DeviceActionTarget::Audio { kind, .. } => (DeviceKind::Audio, kind as i32),
-            DeviceActionTarget::RestartArp { .. } => (DeviceKind::Midi, 0),
+            DeviceActionTarget::RestartArp { .. } => {
+                let DeviceActionReadback::State { live } = readback else {
+                    return Err("Expected an Arp restart receipt".into());
+                };
+                let host = request
+                    .publications
+                    .lock()
+                    .expect("MCP catalog lock")
+                    .host
+                    .clone();
+                return super::resolve(self.device, session)?
+                    .observe_midi(session, host.midi_effects.as_ref())
+                    .state(
+                        false,
+                        crate::TransportView {
+                            playing: live,
+                            ..Default::default()
+                        },
+                        &[],
+                        None,
+                        session,
+                        &host,
+                    );
+            }
             DeviceActionTarget::MatchLevel { .. } => (DeviceKind::Audio, 18),
         };
         let mut description = identity(family, kind, node["name"].as_str());
         let _ = profile(&mut description, family, kind);
         match (target, readback) {
+            (
+                DeviceActionTarget::Audio {
+                    track,
+                    slot,
+                    kind: 4,
+                    action: DeviceAction { id: 0, .. },
+                },
+                DeviceActionReadback::UtilityGain { live, gain },
+            ) => {
+                let gain = gain.ok_or("Nota Utility has no measurement above −70 dB to match")?;
+                let id = session
+                    .device_id(self.device.track, DeviceKind::Audio, slot)
+                    .ok_or("The measured Nota Utility is no longer present")?;
+                if track.is_none() {
+                    session
+                        .set_master_utility_gain(session.stamp(), id, gain)
+                        .map_err(super::session_error)?;
+                } else if node["params"][0].as_f64().unwrap_or_default() as f32 != gain.db() {
+                    session
+                        .apply(
+                            session.stamp(),
+                            &[Edit::SetDeviceParameter {
+                                device: id,
+                                index: 0,
+                                value: f64::from(gain.db()),
+                            }],
+                        )
+                        .map_err(super::session_error)?;
+                }
+                let resolved = super::resolve(self.device, session)?;
+                let mut device = state(description, None, live);
+                super::text::read(
+                    &mut device,
+                    &resolved,
+                    session.document(),
+                    session,
+                    &[],
+                    None,
+                );
+                Ok(device)
+            }
             (
                 DeviceActionTarget::MatchLevel { track, slot },
                 DeviceActionReadback::Level { live, measurement },
@@ -222,7 +288,16 @@ impl DeviceActionRequest {
                     Ok(device)
                 }
             }
-            (DeviceActionTarget::MatchLevel { .. }, _)
+            (
+                DeviceActionTarget::Audio {
+                    kind: 4,
+                    action: DeviceAction { id: 0, .. },
+                    ..
+                },
+                _,
+            )
+            | (_, DeviceActionReadback::UtilityGain { .. })
+            | (DeviceActionTarget::MatchLevel { .. }, _)
             | (_, DeviceActionReadback::Level { .. }) => {
                 Err("The owner did not return the requested device action receipt".into())
             }
@@ -244,7 +319,7 @@ impl crate::HostRequest {
         } else if let crate::HostAction::DeviceAction(action) = self.action() {
             outcome
                 .map_err(|error| error.message().to_owned())
-                .and_then(|readback| action.finish(session, readback))
+                .and_then(|readback| action.finish(session, readback, &self))
         } else {
             Err(crate::HostRequestError::Denied.message().into())
         };
@@ -273,7 +348,6 @@ fn integer(args: &Value, key: &str) -> Result<Option<i32>, String> {
 
 pub(super) fn profile(identity: &mut Value, family: DeviceKind, kind: i32) -> Value {
     let (slug, name, description) = match (family, kind) {
-        (DeviceKind::Midi, 0) => ("nota-arp", "restart", RESTART_DESCRIPTION),
         (DeviceKind::Audio, 18) => ("nota-level", "match", level::MATCH_DESCRIPTION),
         _ => return Value::Null,
     };

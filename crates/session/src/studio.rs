@@ -134,9 +134,7 @@ fn read_link(
             }
             CvSource::Modulator { id }
         }
-        1 => CvSource::Parameter(
-            parameter(manifest, ids, owner, 0, row, "sourceDevice", "sourceParam")?.0,
-        ),
+        1 => CvSource::Parameter(parameter(manifest, ids, owner, row, Port::Source)?.0),
         _ => return None,
     };
     let destination = match integer(row, "targetTrack", -1)? {
@@ -147,15 +145,7 @@ fn read_link(
     if !(0..=2).contains(&mode) {
         return None;
     }
-    let (target, info) = parameter(
-        manifest,
-        ids,
-        destination,
-        integer(row, "targetKind", 0)?,
-        row,
-        "device",
-        "param",
-    )?;
+    let (target, info) = parameter(manifest, ids, destination, row, Port::Target)?;
     if source == CvSource::Parameter(target) {
         return None;
     }
@@ -176,15 +166,23 @@ fn channel(manifest: &Value, index: Option<usize>) -> Option<&Value> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Port {
+    Source,
+    Target,
+}
+
 fn parameter(
     manifest: &Value,
     ids: &Identities,
     track: Option<usize>,
-    kind: i64,
     row: &Value,
-    device_key: &str,
-    parameter_key: &str,
+    port: Port,
 ) -> Option<(CvParameter, ParameterInfo)> {
+    let (kind, device_key, parameter_key) = match port {
+        Port::Source => (0, "sourceDevice", "sourceParam"),
+        Port::Target => (integer(row, "targetKind", 0)?, "device", "param"),
+    };
     let slot = integer(row, device_key, -1)?;
     let (kind, index) = match kind {
         0 => (DeviceKind::Audio, usize::try_from(slot).ok()?),
@@ -206,7 +204,7 @@ fn parameter(
         },
         None => return None,
     };
-    let info = cv_edit::locate_device(manifest, ids, device)?.parameter(parameter, false)?;
+    let info = cv_edit::locate_device(manifest, ids, device)?.parameter(parameter, port, false)?;
     Some((CvParameter { device, parameter }, info))
 }
 

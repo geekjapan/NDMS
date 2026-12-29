@@ -30,6 +30,8 @@ use input::Input;
 
 pub(super) use demo::{Demo, SampleInput};
 
+pub(super) const DEFAULT_RHYTHM_KIT: &str = "kompakt";
+
 #[derive(Clone, PartialEq)]
 pub(super) struct DevicePreview {
     pub(super) name: String,
@@ -134,7 +136,7 @@ impl DevicePreview {
             return None;
         }
         if kind == DeviceKind::Instrument && matches!(builtin_kind, 4 | 12) {
-            return Some(Self::kit(name, "kompakt", builtin_kind == 12));
+            return Some(Self::kit(name, DEFAULT_RHYTHM_KIT, builtin_kind == 12));
         }
         let defaults = kind.builtin_parameter_defaults(builtin_kind)?;
         let patch = PresetPatch::from_values(kind, builtin_kind, &defaults)?;
@@ -503,6 +505,17 @@ fn render_excerpt(
 
 const SAMPLE_RATE: u32 = 48_000;
 
+pub(super) fn render_mosaic(
+    path: &std::path::Path,
+    cancelled: &AtomicBool,
+) -> Result<Audio, String> {
+    let document =
+        crate::devices_editor::MosaicFileImport::preview(path, || cancelled.load(Relaxed))?;
+    let renderer =
+        ndms_engine::Renderer::prepare(&document, SAMPLE_RATE).map_err(|e| e.to_string())?;
+    render_pcm(renderer, SAMPLE_RATE as usize, cancelled)
+}
+
 pub(super) fn render_midi(path: &std::path::Path, cancelled: &AtomicBool) -> Result<Audio, String> {
     const MAX_MIDI_PREVIEW_FRAMES: u64 = 60 * SAMPLE_RATE as u64;
     if cancelled.load(Relaxed) {
@@ -640,6 +653,27 @@ fn preset_phrase(
     preset_notes(patch, notes, bpm, None, cancelled)
 }
 
+// Control values from Nota PresetAudition.MidiHostPatch at ea4778c2.
+fn midi_host_patch() -> Option<PresetPatch> {
+    let controls = [
+        ("wave", 0.667),
+        ("attack", 0.0),
+        ("decay", 0.55),
+        ("sustain", 0.5),
+        ("release", 0.35),
+        ("cutoff", 0.7),
+        ("resonance", 0.1),
+        ("filenv", 0.4),
+        ("velamp", 0.8),
+        ("gain", 0.8),
+    ];
+    let named = controls
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value))
+        .collect();
+    PresetPatch::factory(DeviceKind::Instrument, 0, &named, true)
+}
+
 fn preset_notes(
     patch: PresetPatch,
     notes: Vec<ndms_session::SessionNote>,
@@ -677,7 +711,24 @@ fn preset_notes(
                 index: 0,
             }],
         )?;
-        prepare_instrument_source(&mut session, track, builtin_kind, mosaic, cancelled)?;
+        if cancelled.load(Relaxed) {
+            return Err("Audition cancelled.".into());
+        }
+        if patch.kind == DeviceKind::Midi {
+            session.apply(
+                session.stamp(),
+                &[Command::ApplyDevicePreset {
+                    target: PresetTarget::InPlace { track, index: 0 },
+                    patch: midi_host_patch().ok_or("MIDI preview sound unavailable.")?,
+                    tag: None,
+                }],
+            )?;
+        } else if patch
+            .sampler()
+            .is_none_or(|sampler| sampler.source.is_none())
+        {
+            prepare_instrument_source(&mut session, track, builtin_kind, mosaic, cancelled)?;
+        }
         session.apply(
             session.stamp(),
             &[
@@ -1383,6 +1434,67 @@ mod tests {
     }
 
     #[test]
+    fn mosaic_row_preview_matches_the_preset_loaded_on_a_track() {
+        let cancelled = AtomicBool::new(false);
+        let row = ndms_session::preset::browser_factory_catalog()
+            .find(|preset| preset.id == "mosaic/Warm Pad")
+            .unwrap();
+        let preview = rows::Item::Factory(row).preview(&[]).unwrap();
+        let preview = Plan::new(preview, Demo::Auto, None)
+            .render(&cancelled)
+            .unwrap();
+
+        let sound = factory_mosaic_presets()
+            .iter()
+            .find(|preset| preset.name == "Warm Pad")
+            .unwrap();
+        let preset = PreparedFactoryMosaicPreset::prepare(sound, || false).unwrap();
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        let create = Command::CreateTrack {
+            kind: TrackKind::Instrument,
+            name: "Loaded".into(),
+        };
+        session
+            .apply(session.stamp(), &[Command::SetTempo { bpm: 120.0 }, create])
+            .unwrap();
+        let track = session.track_id(0).unwrap();
+        session
+            .apply(
+                session.stamp(),
+                &[
+                    Command::InsertDevice {
+                        track,
+                        kind: DeviceKind::Instrument,
+                        builtin_kind: 17,
+                        index: 0,
+                    },
+                    Command::LoadFactoryMosaicPreset {
+                        track,
+                        chain: None,
+                        preset,
+                    },
+                    Command::SetVolume { track, value: 0.4 },
+                    Command::CreateMidiClip {
+                        track,
+                        start_beat: 0.0,
+                        length_beats: 4.0,
+                    },
+                    Command::AppendMidiNotes {
+                        track,
+                        index: 0,
+                        notes: Input::Pad.notes(),
+                    },
+                ],
+            )
+            .unwrap();
+        let loaded = Excerpt {
+            document: session.document().clone(),
+            duration: Duration::from_secs(2),
+        };
+        assert!(preview.frames == render(loaded, &cancelled).unwrap().frames);
+    }
+
+    #[test]
     fn arpeggiator_renders_a_bounded_audible_excerpt() {
         let patch = patch(DevicePreview::builtin("Arp", DeviceKind::Midi, 0).unwrap());
         let pcm = render_excerpt(patch, Input::Held, None, &AtomicBool::new(false)).unwrap();
@@ -1516,6 +1628,7 @@ pub(super) struct Preferences {
 #[derive(Default)]
 pub(super) struct Panel {
     pub(super) selected: Option<egui::Id>,
+    pub(super) last_click: Option<(egui::Id, f64)>,
     pub(super) scroll: Option<egui::Id>,
     pub(super) generation: Option<u64>,
     pub(super) current: Option<Result<Plan, &'static str>>,
@@ -1544,6 +1657,7 @@ impl Panel {
 
     pub(super) fn reset_selection(&mut self) {
         self.selected = None;
+        self.last_click = None;
         self.scroll = None;
         self.current = None;
         self.next = None;

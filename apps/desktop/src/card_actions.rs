@@ -20,13 +20,20 @@ use crate::{
     files,
 };
 
+pub(crate) mod rack_sample;
+pub(crate) mod rhythm;
 mod strata;
 pub(super) use strata::Capture;
 
 pub(super) struct Job {
     storing_loop: bool,
-    rack_sampler: Option<PreparedSampleTarget>,
+    rack_sample: Option<PreparedSampleTarget>,
     result: Receiver<Result<Completed, String>>,
+}
+
+enum SampleInput {
+    Clip(ndms_session::ClipId),
+    File(PathBuf),
 }
 
 enum Completed {
@@ -62,13 +69,16 @@ impl EffectTarget {
     }
 }
 
-fn load_sample(assignment: PreparedSampleAssignment, path: &Path) -> Result<EditPreview, String> {
+fn decode_sample(path: &Path) -> Result<PreparedAudio, String> {
     let input = ndms_import::decode_preview(path, PreparedAudio::MAX_VERIFIED_FRAMES, || false)
         .map_err(|error| error.to_string())?;
-    let asset = PreparedAudio::stage(Arc::new(input.audio), input.metadata.channels)
-        .map_err(|error| error.to_string())?;
+    PreparedAudio::stage(Arc::new(input.audio), input.metadata.channels)
+        .map_err(|error| error.to_string())
+}
+
+fn load_sample(assignment: PreparedSampleAssignment, path: &Path) -> Result<EditPreview, String> {
     assignment
-        .prepare(asset)
+        .prepare(decode_sample(path)?)
         .map(|(edit, _)| edit)
         .map_err(|error| error.to_string())
 }
@@ -145,7 +155,7 @@ impl Desktop {
         self.card_job = Some(Job {
             result,
             storing_loop,
-            rack_sampler: None,
+            rack_sample: None,
         });
         Ok(())
     }
@@ -251,10 +261,33 @@ impl Desktop {
         Ok(())
     }
 
-    fn begin_clip_sample(
+    fn rack_sample_target(
+        &self,
+        session: &ProjectSession,
+        target: &PreparedSampleTarget,
+    ) -> Result<Option<PreparedSampleTarget>, String> {
+        if !matches!(
+            target,
+            PreparedSampleTarget::RackSamplerPopup { .. }
+                | PreparedSampleTarget::RackChamber { .. }
+        ) {
+            return Ok(None);
+        }
+        if !self
+            .device_editor
+            .matches_rack_sample_popup(session, target)
+        {
+            return Err("The rack device changed. Select it again.".into());
+        }
+        Ok(Some(target.clone()))
+    }
+
+    fn begin_sample_drop(
         &mut self,
         ctx: &Context,
-        drop: crate::browser::ClipSampleDrop,
+        stamp: Stamp,
+        target: PreparedSampleTarget,
+        input: SampleInput,
     ) -> Result<(), String> {
         self.check_card_file_edit()?;
         if self.card_job.is_some() || self.strata_capture.is_some() {
@@ -265,34 +298,37 @@ impl Desktop {
             .as_ref()
             .ok_or("The project has closed.")?
             .session;
-        let stamp = drop.source.stamp;
-        let rack_sampler = if matches!(drop.target, PreparedSampleTarget::RackSamplerPopup { .. }) {
-            if !self
-                .device_editor
-                .matches_rack_sampler_popup(session, &drop.target)
-            {
-                return Err("The rack Sampler changed. Select it again.".into());
+        let rack_sample = self.rack_sample_target(session, &target)?;
+        let prepare: Box<dyn FnOnce() -> Result<EditPreview, String> + Send> = match input {
+            SampleInput::Clip(clip) => {
+                let prepare = session
+                    .prepare_clip_sample(stamp, clip, target)
+                    .map_err(|error| error.to_string())?;
+                Box::new(move || prepare().map_err(|error| error.to_string()))
             }
-            Some(drop.target.clone())
-        } else {
-            None
+            SampleInput::File(path) => {
+                if self.browser.importing_audio() {
+                    return Err("Another audio file is still being processed.".into());
+                }
+                let assignment = session
+                    .prepare_sample_assignment(stamp, target, 60, "Sample 1")
+                    .map_err(|error| error.to_string())?;
+                Box::new(move || load_sample(assignment, &path))
+            }
         };
-        let prepare = session
-            .prepare_clip_sample(stamp, drop.source.clip, drop.target)
-            .map_err(|error| error.to_string())?;
         self.start_card_job(ctx, false, move || {
-            let edit = prepare().map_err(|error| error.to_string())?;
+            let edit = prepare()?;
             Ok(Completed::Edit {
                 expected: stamp,
                 applied_to: None,
-                label: "clip sample",
+                label: "sample",
                 edit: Box::new(edit),
             })
         })?;
         if let Some(job) = &mut self.card_job {
-            job.rack_sampler = rack_sampler;
+            job.rack_sample = rack_sample;
         }
-        self.status("Preparing the clip sample…");
+        self.status("Preparing the sample…");
         Ok(())
     }
 
@@ -315,6 +351,7 @@ impl Desktop {
             .session;
         let stamp = drop.source.stamp;
         let sound = drop.source.sound;
+        let rack_sample = self.rack_sample_target(session, &drop.target)?;
         let assignment = session
             .prepare_sample_assignment(stamp, drop.target, sound.note(), "Sample 1")
             .map_err(|error| error.to_string())?;
@@ -329,7 +366,58 @@ impl Desktop {
                 edit: Box::new(edit),
             })
         })?;
+        if let Some(job) = &mut self.card_job {
+            job.rack_sample = rack_sample;
+        }
         self.status(format!("Preparing {}…", sound.name()));
+        Ok(())
+    }
+
+    fn begin_chamber_ir(
+        &mut self,
+        ctx: &Context,
+        stamp: Stamp,
+        destination: PreparedSampleTarget,
+        slot: usize,
+        path: Option<PathBuf>,
+    ) -> Result<(), String> {
+        if self.card_job.is_some() || self.strata_capture.is_some() {
+            return Err("Another device file is still being processed.".into());
+        }
+        let session = &self
+            .workspace
+            .as_ref()
+            .ok_or("The project has closed.")?
+            .session;
+        if stamp != session.stamp() {
+            return Err("The device changed. Select it again.".into());
+        }
+        let rack_sample = self.rack_sample_target(session, &destination)?;
+        let Some(path) = path.or_else(|| {
+            crate::chooser::FileDialog::new()
+                .set_title("Load a Chamber impulse response")
+                .add_filter("Audio", &["wav", "aif", "aiff", "flac", "mp3"])
+                .pick_file()
+        }) else {
+            return Ok(());
+        };
+        // Keep the local filename out of the shareable project state.
+        let name = format!("Sample {}", slot + 1);
+        let assignment = session
+            .prepare_sample_assignment(stamp, destination, 60, &name)
+            .map_err(|error| error.to_string())?;
+        self.start_card_job(ctx, false, move || {
+            load_chamber_ir(assignment, &path).map(|edit| Completed::Edit {
+                expected: stamp,
+                applied_to: None,
+                label: "Chamber impulse response",
+                edit: Box::new(edit),
+            })
+        })?;
+        if let Some(job) = &mut self.card_job {
+            job.rack_sample = rack_sample;
+        }
+        self.status("Preparing the Chamber impulse response…");
         Ok(())
     }
 
@@ -344,6 +432,31 @@ impl Desktop {
             .as_ref()
             .ok_or("The project has closed.")?
             .session;
+        if let EffectRequest::LoadRackIr(destination, path) = target.request {
+            let PreparedSampleTarget::RackChamber { rack, slot, .. } = destination else {
+                return Err("Select a rack Chamber effect.".into());
+            };
+            if target.device != rack
+                || ![DeviceKind::Audio, DeviceKind::Instrument]
+                    .into_iter()
+                    .any(|stage| session.device_id(target.track, stage, target.slot) == Some(rack))
+            {
+                return Err("The rack changed. Select it again.".into());
+            }
+            return self.begin_chamber_ir(ctx, target.stamp, destination, slot, path);
+        }
+        if let EffectRequest::MasterUtilityGain(gain) = target.request {
+            if target.track != ndms_session::TrackId::MASTER
+                || target.stamp != session.stamp()
+                || session.master_audio_device_id(target.slot) != Some(target.device)
+            {
+                return Err("The device changed. Select it again.".into());
+            }
+            self.edit(ctx, |session| {
+                session.set_master_utility_gain(target.stamp, target.device, gain)
+            });
+            return Ok(());
+        }
         let (track, kind) = target
             .resolve(session)
             .ok_or("The device changed. Select it again.")?;
@@ -351,11 +464,27 @@ impl Desktop {
             if kind == 15 {
                 return self.strata_action(ctx, &target, track, *action);
             }
-            return self
-                .playback
+            self.playback
                 .submit_card_action(session, track, target.slot, kind, *action)
-                .map(|_| ())
-                .map_err(str::to_owned);
+                .map_err(str::to_owned)?;
+            // Queue the meter reset against the current graph before editing Gain changes its stamp.
+            if (kind, action.id) == (4, 1) {
+                let row = &session.document().manifest()["tracks"][track]["devices"][target.slot];
+                if row["params"][0].as_f64().unwrap_or_default() == 0.0 {
+                    return Ok(());
+                }
+                self.edit_device_commands(
+                    ctx,
+                    Some(target.stamp),
+                    &[ndms_session::Command::SetDeviceParameter {
+                        device: target.device,
+                        index: 0,
+                        value: 0.0,
+                    }],
+                    true,
+                );
+            }
+            return Ok(());
         }
         if self.card_job.is_some() || self.strata_capture.is_some() {
             return Err("Another device file is still being processed.".into());
@@ -390,39 +519,15 @@ impl Desktop {
                 self.status("Preparing the Grain sample…");
                 Ok(())
             }
-            (20, EffectRequest::LoadIr(path)) => {
-                let Some(path) = path.or_else(|| {
-                    crate::chooser::FileDialog::new()
-                        .set_title("Load a Chamber impulse response")
-                        .add_filter("Audio", &["wav", "aif", "aiff", "flac", "mp3"])
-                        .pick_file()
-                }) else {
-                    return Ok(());
-                };
-                // Keep the local filename out of the shareable project state.
-                let name = format!("Sample {}", target.slot + 1);
-                let stamp = target.stamp;
-                let assignment = session
-                    .prepare_sample_assignment(
-                        stamp,
-                        PreparedSampleTarget::Chamber {
-                            device: target.device,
-                        },
-                        60,
-                        &name,
-                    )
-                    .map_err(|error| error.to_string())?;
-                self.start_card_job(ctx, false, move || {
-                    load_chamber_ir(assignment, &path).map(|edit| Completed::Edit {
-                        expected: stamp,
-                        applied_to: None,
-                        label: "Chamber impulse response",
-                        edit: Box::new(edit),
-                    })
-                })?;
-                self.status("Preparing the Chamber impulse response…");
-                Ok(())
-            }
+            (20, EffectRequest::LoadIr(path)) => self.begin_chamber_ir(
+                ctx,
+                target.stamp,
+                PreparedSampleTarget::Chamber {
+                    device: target.device,
+                },
+                target.slot,
+                path,
+            ),
             (15, EffectRequest::ExportWave(name, audio)) => {
                 self.export_card_wave(ctx, name, 2, move || Some(audio))
             }
@@ -442,10 +547,29 @@ impl Desktop {
     }
 
     pub(super) fn tick_card_job(&mut self, ctx: &Context) {
+        if let Err(error) = self.begin_rhythm_sample(ctx, rhythm::choose) {
+            self.error("Could not load the Rhythm sample", error);
+        }
+        if let Some(drop) = rack_sample::RackSample::take(ctx)
+            && let Err(error) = self.begin_rack_sample(ctx, drop)
+        {
+            self.error("Could not load the rack sample", error);
+        }
         if let Some(drop) = crate::browser::ClipSampleDrop::take(ctx)
-            && let Err(error) = self.begin_clip_sample(ctx, drop)
+            && let Err(error) = self.begin_sample_drop(
+                ctx,
+                drop.source.stamp,
+                drop.target,
+                SampleInput::Clip(drop.source.clip),
+            )
         {
             self.error("Could not use the clip as a sample", error);
+        }
+        if let Some(drop) = devices_editor::SamplerFileDrop::take(ctx)
+            && let Err(error) =
+                self.begin_sample_drop(ctx, drop.stamp, drop.target, SampleInput::File(drop.path))
+        {
+            self.error("Could not load the Sampler file", error);
         }
         if let Some(drop) = crate::browser::kit_samples::Drop::take(ctx)
             && let Err(error) = self.begin_factory_sample(ctx, drop)
@@ -458,7 +582,7 @@ impl Desktop {
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => Err("Device file processing stopped.".into()),
         };
-        let rack_sampler = self.card_job.take().and_then(|job| job.rack_sampler);
+        let rack_sample = self.card_job.take().and_then(|job| job.rack_sample);
         match result {
             Ok(Completed::Wave(path)) => self.status(format!("Exported {}", path.display())),
             Ok(Completed::Edit {
@@ -471,10 +595,10 @@ impl Desktop {
                     return;
                 };
                 if workspace.session.stamp() != expected
-                    || rack_sampler.as_ref().is_some_and(|target| {
+                    || rack_sample.as_ref().is_some_and(|target| {
                         !self
                             .device_editor
-                            .matches_rack_sampler_popup(&workspace.session, target)
+                            .matches_rack_sample_popup(&workspace.session, target)
                     })
                     || self.recording.busy()
                     || self.pending_project_save.is_some()
@@ -505,14 +629,14 @@ impl Desktop {
                     (false, Some(_)) => crate::GraphChange::PreserveRender,
                     (false, None) => crate::GraphChange::Replace,
                 };
-                let previous = rack_sampler.map(|_| workspace.session.document_identity());
+                let previous = rack_sample.map(|_| workspace.session.document_identity());
                 let routing = (change == crate::GraphChange::Replace && self.playback.has_graph())
                     .then(|| crate::RoutingEdit::before(&workspace.session));
                 match workspace.session.commit_preview(*edit) {
                     Ok(after) => {
                         if let Some(previous) = previous {
                             self.device_editor
-                                .finish_rack_sampler_assignment(&workspace.session, &previous);
+                                .finish_rack_sample_assignment(&workspace.session, &previous);
                         }
                         if after != expected {
                             let change = if routing.is_some_and(|before| {

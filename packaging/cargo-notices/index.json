@@ -222,6 +222,20 @@
     "repository": "emilk/egui"
   },
   {
+    "commit": "e91a5debc10c395b36db7721dfff6326d697a1e2",
+    "files": {
+      "LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    },
+    "packages": [
+      {
+        "manifest": "spirv/Cargo.toml",
+        "name": "spirv",
+        "version": "0.3.0+sdk-1.3.268.0"
+      }
+    ],
+    "repository": "gfx-rs/rspirv"
+  },
+  {
     "commit": "4fc083f1c6d6784577e38b0ee8dbd344481e2fd2",
     "files": {
       "LICENSE.txt": "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5"
@@ -477,5 +491,69 @@
       }
     ],
     "repository": "rustaudio/sample"
+  },
+  {
+    "commit": "61020bdcb4eb04fca6bbf748aeb9570e859236e0",
+    "files": {
+      "COPYING": "12121dfa588677007848ab922a45a1e3248868f6ff063598fceb3141d7897314",
+      "license/APACHE": "58317934bf818c379e4215fad7e8dfb6812edff32c9557b8b039343f69711e08",
+      "license/MIT": "f774bf68151714985324d90adbd59e8f271b7ba518608d871b6ba16464692879"
+    },
+    "packages": [
+      {
+        "manifest": "gpu-alloc/Cargo.toml",
+        "name": "gpu-alloc",
+        "version": "0.6.2"
+      }
+    ],
+    "repository": "zakarumych/gpu-alloc"
+  },
+  {
+    "commit": "7ddd1fe576fcfc503347eb97e476a47581479f22",
+    "files": {
+      "COPYING": "12121dfa588677007848ab922a45a1e3248868f6ff063598fceb3141d7897314",
+      "license/APACHE": "58317934bf818c379e4215fad7e8dfb6812edff32c9557b8b039343f69711e08",
+      "license/MIT": "f774bf68151714985324d90adbd59e8f271b7ba518608d871b6ba16464692879"
+    },
+    "packages": [
+      {
+        "manifest": "types/Cargo.toml",
+        "name": "gpu-alloc-types",
+        "version": "0.3.1"
+      }
+    ],
+    "repository": "zakarumych/gpu-alloc"
+  },
+  {
+    "commit": "bb28b4e55b742e0ea3e7a0968e7ee6287ba0e06a",
+    "files": {
+      "COPYING": "f72143f7e9d9fb8bd336b139fa22f825a299591c29f2f7338c5566347b137613",
+      "license/APACHE": "6bec8c944a6d4251be50ac86bb4ca360bcce5aea472505dee2800e160bf1cdbf",
+      "license/MIT": "5226e27d5fbc683db56c52853cdb9d15b69abadb525a60f95c862c2dbd77cdc8"
+    },
+    "packages": [
+      {
+        "manifest": "gpu-descriptor/Cargo.toml",
+        "name": "gpu-descriptor",
+        "version": "0.3.2"
+      }
+    ],
+    "repository": "zakarumych/gpu-descriptor"
+  },
+  {
+    "commit": "9f2fb9546591322e7b77ee1e79385e01effd85e4",
+    "files": {
+      "COPYING": "f72143f7e9d9fb8bd336b139fa22f825a299591c29f2f7338c5566347b137613",
+      "license/APACHE": "6bec8c944a6d4251be50ac86bb4ca360bcce5aea472505dee2800e160bf1cdbf",
+      "license/MIT": "5226e27d5fbc683db56c52853cdb9d15b69abadb525a60f95c862c2dbd77cdc8"
+    },
+    "packages": [
+      {
+        "manifest": "types/Cargo.toml",
+        "name": "gpu-descriptor-types",
+        "version": "0.2.0"
+      }
+    ],
+    "repository": "zakarumych/gpu-descriptor"
   }
 ]

@@ -13,6 +13,35 @@ pub use ndms_racks::{
     },
 };
 
+pub fn instrument_supports_mpe(document: &ndms_project::ProjectDocument, track: usize) -> bool {
+    fn builtin(kind: i64) -> bool {
+        matches!(kind, 0 | 1 | 2 | 5 | 6 | 9 | 14 | 16 | 17 | 18 | 19 | 20)
+    }
+
+    fn any_chain(rack: &RackState) -> bool {
+        rack.chains.iter().any(|chain| {
+            let child = &chain.instrument;
+            builtin(i64::from(child.kind)) || child.payload.rack().is_some_and(any_chain)
+        })
+    }
+
+    let instrument = &document.manifest()["tracks"][track]["instrument"];
+    match instrument["kind"].as_i64() {
+        Some(3 | 4) => {
+            let position = crate::identity::DevicePosition {
+                track,
+                kind: crate::DeviceKind::Instrument,
+                index: 0,
+            };
+            crate::rack_edit::read_at(document, instrument, position)
+                .as_ref()
+                .is_ok_and(any_chain)
+        }
+        Some(kind) => builtin(kind),
+        None => false,
+    }
+}
+
 /// A detached rack layout containing only readback metadata.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

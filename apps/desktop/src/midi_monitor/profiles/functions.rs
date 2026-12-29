@@ -141,15 +141,15 @@ pub(super) const FUNCTIONS: &[Function] = &[
 ];
 
 impl Action {
-    pub(in crate::midi_monitor) fn palette_command(
-        self,
-    ) -> Option<crate::palette::StandardCommand> {
-        use crate::palette::StandardCommand;
+    pub(in crate::midi_monitor) fn palette_command(self) -> Option<crate::settings::Shortcut> {
+        use crate::{View, settings::Shortcut};
         match self {
-            ShowView(view) => Some(StandardCommand::ShowView(view)),
-            ShowPlayhead => Some(StandardCommand::ShowPlayhead),
-            AudioSettings => Some(StandardCommand::AudioSettings),
-            ShortcutSettings => Some(StandardCommand::ShortcutSettings),
+            ShowView(View::Arrangement) => Some(Shortcut::ShowArrangement),
+            ShowView(View::Session) => Some(Shortcut::ShowSession),
+            ShowView(View::Modular) => Some(Shortcut::ShowModular),
+            ShowPlayhead => Some(Shortcut::ShowPlayhead),
+            AudioSettings => Some(Shortcut::AudioSettings),
+            ShortcutSettings => Some(Shortcut::KeySettings),
             _ => None,
         }
     }

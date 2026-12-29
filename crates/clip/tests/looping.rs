@@ -208,3 +208,32 @@ fn pitch_preserving_loop_wraps_at_the_same_cached_frame_on_direct_seek() {
         assert!((a - b).abs() < 1e-6);
     }
 }
+
+#[test]
+fn reversing_a_retained_warp_slice_stays_inside_its_source_window() {
+    let audio = source((0..1000).map(|i| [i as f32, 0.]).collect());
+    let tempo = TempoMap::constant(120.).unwrap();
+    for (beat, from) in [(1., 0.), (1.5, 0.5)] {
+        let mut shape = json!({
+            "warpEnabled":1, "warpMode":5, "warpBeats":1.,
+            "warpPlayStart":from,"warpPlayEnd":from+0.5,
+            "retainedTiming":{
+                "originalStartBeat":beat,"flatBpm":60.,
+                "startSeconds":beat,"endSeconds":beat+0.5,
+                "warpSource":{"originalStartBeat":1.,"startSeconds":1.,"playStart":0.,"playEnd":1.}
+            }
+        });
+        for reverse in [false, true] {
+            shape["reversed"] = json!(reverse);
+            let clip = Clip::prepare(&shape, Arc::clone(&audio), 1000, &tempo, true).unwrap();
+            let frame = (beat * 1000.) as u64 + 100;
+            let mut pcm = [[0.; 2]];
+            clip.mix(&mut pcm, frame..frame + 1);
+            let expected = (from * 1000.) as f32 + if reverse { 399. } else { 100. };
+            assert!(
+                (pcm[0][0] - expected).abs() < 1e-3,
+                "{from} reverse={reverse} {pcm:?}"
+            );
+        }
+    }
+}

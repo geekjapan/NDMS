@@ -110,11 +110,21 @@ fn check_card(stage: DeviceKind, kind: i32, title: &str) {
         (DeviceKind::Instrument, 8) => Some(("Rate (%)", "rate", -100.0, 100.0)),
         (DeviceKind::Instrument, 10) => Some(("Size", "grainsize", 4.0, 400.0)),
         (DeviceKind::Instrument, 11) => Some(("Vector X", "vecx", 0.0, 1.0)),
+        (DeviceKind::Instrument, 14) => Some(("Mod Wheel", "modwheel", 0.0, 1.0)),
         _ => None,
     };
     let audio_scaled = match (stage, kind) {
-        (DeviceKind::Audio, 19) => Some(("Floor dB", 5, -120.0, 0.0)),
-        (DeviceKind::Audio, 20) => Some(("Output dB", 39, -24.0, 12.0)),
+        (DeviceKind::Audio, 2) => Some(("Decay s", 0, 0.2, 12.0, 1.0)),
+        (DeviceKind::Audio, 6) => Some(("Output dB", 6, -12.0, 12.0, 10.0)),
+        (DeviceKind::Audio, 8) => Some(("Tone", 2, -5.0, 5.0, 1.0)),
+        (DeviceKind::Audio, 16) => Some(("Output", 9, -24.0, 24.0, 1.0)),
+        (DeviceKind::Audio, 17) => Some(("Amount dB", 0, 0.0, 30.0, 1.0)),
+        (DeviceKind::Audio, 19) => Some(("Floor dB", 5, -120.0, 0.0, 1.0)),
+        (DeviceKind::Audio, 20) => Some(("Output dB", 39, -24.0, 12.0, 1.0)),
+        (DeviceKind::Audio, 21) => Some(("Output dB", 1, -24.0, 24.0, 1.0)),
+        (DeviceKind::Audio, 22) => Some(("Smooth %", 7, 0.0, 100.0, 1.0)),
+        (DeviceKind::Audio, 26) => Some(("Bands", 0, 8.0, 32.0, 1.0)),
+        (DeviceKind::Audio, 29) => Some(("A gain dB", 0, -24.0, 24.0, 1.0)),
         _ => None,
     };
     let midi_scaled = match (stage, kind) {
@@ -177,13 +187,13 @@ fn check_card(stage: DeviceKind, kind: i32, title: &str) {
             "{title}: {edits:?}"
         );
         f64::from(wanted as f32 / factor)
-    } else if let Some((_, index, low, high)) = audio_scaled {
+    } else if let Some((_, index, low, high, raw_max)) = audio_scaled {
         assert_eq!((min, max), (low, high), "{title}");
         assert!(matches!(
             &edits[..],
             [Command::SetDeviceParameter { index: edited, .. }] if *edited == index
         ));
-        if wanted == max { 1.0 } else { 0.0 }
+        if wanted == max { raw_max } else { 0.0 }
     } else {
         wanted
     };
@@ -360,7 +370,7 @@ fn external_midi_card_starts_unassigned_and_saves_a_role_with_undo() {
     tests::text_position(&shapes, "No output assigned");
     tests::text_position(&shapes, "Channel 1");
 
-    assert!(click(&mut editor, &session, "Choose output role").is_empty());
+    assert!(click(&mut editor, &session, "Choose output").is_empty());
     let edit = click(&mut editor, &session, "Stage Synth");
     assert_eq!(edit.len(), 1);
     session.apply_manual(session.stamp(), &edit).unwrap();
@@ -381,5 +391,5 @@ fn external_midi_card_starts_unassigned_and_saves_a_role_with_undo() {
     assert_eq!(*session.document().manifest(), original);
     let (shapes, commands) = tests::frame(&ctx, &mut editor, &session, track, None);
     assert!(commands.is_empty());
-    tests::text_position(&shapes, "Choose output role");
+    tests::text_position(&shapes, "Choose output");
 }

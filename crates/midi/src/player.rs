@@ -227,14 +227,14 @@ pub struct MidiPlayer {
     repeats: Vec<Option<Repetition>>,
     return_tracks: Vec<Option<bool>>,
     chase: Vec<bool>,
-    resized: Vec<bool>,
+    edited_channels: Vec<u16>,
     scratch: Vec<Scheduled>,
     held: Vec<reconcile::Held>,
     changes_at_edit: Vec<(usize, MidiEvent)>,
     pending_edit: Option<u64>,
     articulation: articulation::State,
     indexed_seam: Option<u64>,
-    session_seam: bool,
+    arrangement_seam: bool,
     restore_articulation: bool,
     changes: Vec<(SlotChange, Option<SlotCapture>)>,
     position: u64,
@@ -273,14 +273,14 @@ impl MidiPlayer {
             repeats: vec![None; count],
             return_tracks: vec![None; count],
             chase: vec![false; count],
-            resized: vec![false; count],
+            edited_channels: vec![0; count],
             scratch: Vec::with_capacity(MAX_BLOCK_EVENTS),
             held: Vec::with_capacity(MAX_BLOCK_EVENTS),
             changes_at_edit: Vec::with_capacity(MAX_BLOCK_EVENTS),
             pending_edit: None,
             articulation,
             indexed_seam: None,
-            session_seam: false,
+            arrangement_seam: false,
             restore_articulation: false,
             changes: Vec::with_capacity(count.saturating_mul(4)),
             position: 0,
@@ -415,7 +415,42 @@ impl MidiPlayer {
         Some((slot.scene, position.saturating_sub(clock.frame(cycle, 0.0))))
     }
 
-    /// Rebind a graph whose only authored difference is one Session slot's length.
+    /// Exchange just the edited notes. The same operation rolls back the preview.
+    pub fn swap_slot_notes(
+        &mut self,
+        timeline: &mut MidiTimeline,
+        edit: &mut crate::SlotNotes,
+    ) -> bool {
+        use std::mem::swap;
+
+        if self.timeline_identity != timeline.identity {
+            return false;
+        }
+        let (track, scene) = edit.target();
+        let Some(row) = timeline.tracks.get_mut(track) else {
+            return false;
+        };
+        let Some(index) = slot_index(row, scene) else {
+            return false;
+        };
+        let SlotContent::Midi(clip) = &mut row.slots[index].content else {
+            return false;
+        };
+        if clip.length != edit.length || clip.loop_region.is_some() != edit.looped {
+            return false;
+        }
+        if matches!(self.sources[track], Source::Slot { index: active, .. } if index == active) {
+            self.edited_channels[track] |= row.channels;
+            self.chase[track] = true;
+        }
+        swap(&mut clip.notes, &mut edit.notes);
+        swap(&mut clip.max_shift_ms, &mut edit.max_shift_ms);
+        swap(&mut clip.tail, &mut edit.tail);
+        swap(&mut row.channels, &mut edit.channels);
+        true
+    }
+
+    /// Rebind after editing one Session slot's length or MIDI notes.
     pub fn rebind_resized_slot(
         &mut self,
         old: &MidiTimeline,
@@ -503,8 +538,9 @@ impl MidiPlayer {
                 let new_index = slot_after(track, *index).expect("validated active slot");
                 let before = &old.tracks[track].slots[*index];
                 let after = &next.tracks[track].slots[new_index];
-                if before.length() != after.length() {
-                    self.resized[track] = before.midi().is_some();
+                if resized_slot == Some((track, before.scene)) && before.midi().is_some() {
+                    self.edited_channels[track] |= old.tracks[track].channels;
+                    self.chase[track] = true;
                 }
                 if before.rules.bypass && !after.rules.bypass {
                     let interval = follow_length(after);
@@ -1211,7 +1247,7 @@ impl MidiPlayer {
 
     pub fn seek_with_phase(&mut self, frame: u64, phase: f64) {
         self.indexed_seam = None;
-        self.session_seam = false;
+        self.arrangement_seam = false;
         self.restore_articulation = false;
         self.return_to_arrangement();
         self.reset = Some(Reset::Seek);
@@ -1228,7 +1264,10 @@ impl MidiPlayer {
         phase: f64,
         indexed_seam: Option<u64>,
     ) {
-        self.seek_with_phase(landing, phase);
+        self.return_to_arrangement();
+        self.set_arrangement_position(landing, phase);
+        self.restore_articulation = false;
+        self.arrangement_seam = true;
         self.indexed_seam = indexed_seam;
     }
 
@@ -1347,7 +1386,7 @@ impl MidiPlayer {
         if let Some(follow) = &mut self.scene_follow {
             follow.beat += delta;
         }
-        self.session_seam = true;
+        self.arrangement_seam = true;
         (beat, delta)
     }
 
@@ -1372,6 +1411,7 @@ impl MidiPlayer {
         self.chase.fill(false);
         self.articulation.clear();
         self.indexed_seam = None;
+        self.arrangement_seam = false;
         self.restore_articulation = true;
         self.reset = None;
         self.set_arrangement_position(frame, phase);
@@ -1565,14 +1605,17 @@ impl MidiPlayer {
             }
 
             for (index, track) in timeline.tracks.iter().enumerate() {
-                if std::mem::take(&mut self.resized[index]) {
-                    // The old loop's note-offs may no longer occur on the new loop's clock.
-                    flush(track, self.position, &mut self.scratch)?;
-                    self.chase[index] = true;
+                // A cleared slot no longer lists the channels whose voices we must release.
+                let channels = std::mem::take(&mut self.edited_channels[index]);
+                if channels != 0 {
+                    flush_channels(track, channels, self.position, &mut self.scratch)?;
                 }
             }
 
-            if std::mem::take(&mut self.session_seam) {
+            let seam = std::mem::take(&mut self.arrangement_seam);
+            if seam {
+                self.articulation
+                    .end_pass(|track| matches!(self.sources[track], Source::Arrangement));
                 for (source, chase) in self.sources.iter().zip(&mut self.chase) {
                     *chase |= matches!(source, Source::Arrangement);
                 }
@@ -1793,6 +1836,9 @@ impl MidiPlayer {
                 match self.sources[index] {
                     Source::Silence => {}
                     Source::Arrangement => {
+                        if !seam {
+                            track.schedule_loop_resets(&clock, &mut sink)?;
+                        }
                         if chase
                             && track.arrangements.iter().any(|clip| {
                                 clip.active && clip.start <= beat && beat < clip.start + clip.length
@@ -2079,9 +2125,18 @@ struct ScheduleCallbacks<'a> {
 }
 
 fn flush(track: &Track, frame: u64, output: &mut Vec<Scheduled>) -> Result<(), MidiError> {
+    flush_channels(track, track.channels, frame, output)
+}
+
+fn flush_channels(
+    track: &Track,
+    channels: u16,
+    frame: u64,
+    output: &mut Vec<Scheduled>,
+) -> Result<(), MidiError> {
     let mut sink = Sink::new(output, MAX_BLOCK_EVENTS, frame..frame.saturating_add(1));
     let mut result = Ok(());
-    track.release_events(|event| {
+    track.release_events(channels, |event| {
         if result.is_ok() {
             result = sink.put(frame, event);
         }

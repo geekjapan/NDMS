@@ -239,12 +239,9 @@ impl DeviceKind {
     }
 
     pub fn accepts_processor_command(kind: u32, id: u32, index: i32, value: f32) -> bool {
-        // Level match needs a measurement and a separate persistent edit.
-        (kind, id) != (18, 1)
-            && ndms_effects::accepts_builtin_action(
-                kind,
-                ndms_effects::DeviceAction { id, index, value },
-            )
+        let action = ndms_effects::DeviceAction { id, index, value };
+        ndms_effects::accepts_builtin_action(kind, action)
+            && ndms_effects::accepts_live_action(kind, action)
     }
 
     pub fn builtin_sidechain(kind: i32) -> bool {
@@ -325,6 +322,17 @@ pub struct NoteLiltEdit {
     pub layers: [Option<Vec<[f64; 2]>>; 4],
 }
 
+/// A piano-roll copy retains the complete source note, including private extensions
+/// that can differ between linked clips. Only the destination geometry is editable.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NoteSnapshot {
+    pub start: f64,
+    pub length: f64,
+    pub pitch: u8,
+    pub(crate) generation: u64,
+    pub(crate) originals: std::sync::Arc<[(ClipId, serde_json::Value)]>,
+}
+
 /// Authored properties of a Session MIDI note.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -372,11 +380,29 @@ pub enum AutomationTarget {
         device: DeviceId,
         param: usize,
     },
+    RackMidi {
+        rack: DeviceId,
+        chain: usize,
+        slot: usize,
+        param: usize,
+    },
     MasterVolume,
     MasterPan,
     MasterDevice {
         index: usize,
         param: usize,
+    },
+    #[serde(skip)]
+    RackCustom {
+        rack: DeviceId,
+        control: crate::RackCustomParameter,
+    },
+    /// A local lane bound to the session identity of an installed plug-in.
+    #[serde(skip)]
+    HostedDevice {
+        device: DeviceId,
+        plugin: crate::PluginId,
+        parameter: u32,
     },
     HostedEffect {
         effect: HostedEffect,
@@ -837,6 +863,15 @@ pub enum Command {
         length: f64,
         velocity: f64,
     },
+    /// Pattern rows inherit mute at insertion, before the note has an ID.
+    #[serde(skip)]
+    CreateMutedNote {
+        clip: ClipId,
+        pitch: u8,
+        start: f64,
+        length: f64,
+        velocity: f64,
+    },
     /// Append authored notes to an arrangement MIDI clip in the current candidate.
     AppendMidiNotes {
         track: TrackId,
@@ -862,6 +897,12 @@ pub enum Command {
         clip: ClipId,
         changes: Vec<(NoteId, Option<SessionNote>)>,
         additions: Vec<(Option<NoteId>, SessionNote)>,
+    },
+    #[serde(skip)]
+    PasteNotes {
+        clip: ClipId,
+        notes: Vec<NoteSnapshot>,
+        duplicate: bool,
     },
     MoveNote {
         note: NoteId,
@@ -893,6 +934,11 @@ pub enum Command {
     SplitNote {
         note: NoteId,
         beat: f64,
+    },
+    #[serde(skip)]
+    SetNoteBendRoute {
+        note: NoteId,
+        route: ndms_engine::BendRoute,
     },
     SetNoteExpression {
         note: NoteId,
@@ -973,6 +1019,12 @@ pub enum Command {
         clip: ClipId,
         length_beats: f64,
     },
+    #[serde(skip)]
+    StretchMidiClip {
+        clip: ClipId,
+        start_beat: f64,
+        length_beats: f64,
+    },
     TrimMidiClipStart {
         clip: ClipId,
         start_beat: f64,
@@ -981,6 +1033,11 @@ pub enum Command {
         clip: ClipId,
         source_offset_frames: f64,
         length_frames: u64,
+    },
+    #[serde(skip)]
+    SplitMidiClipAtBeat {
+        clip: ClipId,
+        beat: f64,
     },
     SplitAudioClip {
         clip: ClipId,
@@ -1277,6 +1334,13 @@ pub enum Command {
         sample: String,
         start_beat: f64,
     },
+    /// Replace one existing lane after matching its position and resolved target.
+    #[serde(skip)]
+    ReplaceAutomationPoints {
+        target: AutomationTarget,
+        index: usize,
+        points: Vec<crate::AutomationBreakpoint>,
+    },
     SetAutomationPoint {
         target: AutomationTarget,
         beat: f64,
@@ -1439,6 +1503,12 @@ pub enum Command {
         plugin_id: ndms_plugins::PluginId,
         name: String,
     },
+    /// Append a scanned effect to the Master, initially bypassed.
+    #[serde(skip)]
+    AppendMasterHostedEffect {
+        plugin_id: ndms_plugins::PluginId,
+        name: String,
+    },
     /// Replace a track's instrument with a fresh, bypassed plug-in.
     #[serde(skip)]
     ReplaceNamedHostedInstrument {
@@ -1455,6 +1525,18 @@ pub enum Command {
     SetTrackFreeze {
         track: TrackId,
         state: Option<ndms_engine::freeze_blob::FrozenState>,
+    },
+    /// Insert a bypassed plug-in or recall a preset on an exact existing card.
+    /// An absent index addresses the instrument. No processing permission is granted.
+    #[serde(skip)]
+    ApplyHostedPreset {
+        track: TrackId,
+        index: Option<usize>,
+        existing: Option<DeviceId>,
+        plugin_id: ndms_plugins::PluginId,
+        plugin_name: String,
+        preset_name: String,
+        bytes: Vec<u8>,
     },
     #[serde(skip)]
     SetHostedPluginState {

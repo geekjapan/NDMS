@@ -30,6 +30,10 @@ pub enum MidiOutputRoleEdit {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "target", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ExternalMidiDestination {
+    None,
+    Channel {
+        channel: u8,
+    },
     Port {
         uid: String,
         name: String,
@@ -85,7 +89,23 @@ pub(crate) fn assign(
         ));
     }
     let settings = &node["instrument"]["externalMidi"];
+    let channel = settings["channel"]
+        .as_u64()
+        .filter(|channel| *channel <= 16)
+        .unwrap_or(1);
     let (uid, name, role_id, channel) = match destination {
+        ExternalMidiDestination::None => ("", "", "", channel),
+        ExternalMidiDestination::Channel { channel } => {
+            if *channel > 16 {
+                return Err(SessionError::InvalidEdit("Invalid External MIDI channel"));
+            }
+            let settings = &mut manifest["tracks"][track]["instrument"]["externalMidi"];
+            if settings.is_null() {
+                *settings = json!({});
+            }
+            object(settings, "External MIDI settings")?.insert("channel".into(), json!(channel));
+            return Ok(());
+        }
         ExternalMidiDestination::Port { uid, name, channel } => {
             if *channel > 16 || uid.is_empty() {
                 return Err(SessionError::InvalidEdit(
@@ -102,10 +122,7 @@ pub(crate) fn assign(
                 role["outputUid"].as_str().unwrap_or(""),
                 role["outputName"].as_str().unwrap_or(""),
                 id.as_str(),
-                settings["channel"]
-                    .as_u64()
-                    .filter(|channel| *channel <= 16)
-                    .unwrap_or(1),
+                channel,
             )
         }
     };
@@ -121,18 +138,23 @@ pub(crate) fn assign(
 }
 
 impl ProjectSession {
+    pub fn new_midi_output_role_id(&self) -> Result<String, SessionError> {
+        let roles = rows(self.document().manifest())?;
+        loop {
+            let id = format!("ndms-role-{}", next_id());
+            if role_index(roles, &id).is_none() {
+                return Ok(id);
+            }
+        }
+    }
+
     /// Create an unbound role without selecting or activating an output.
     pub fn create_midi_output_role(
         &mut self,
         expected: Stamp,
         name: &str,
     ) -> Result<String, SessionError> {
-        let id = loop {
-            let id = format!("ndms-role-{}", next_id());
-            if role_index(rows(self.document().manifest())?, &id).is_none() {
-                break id;
-            }
-        };
+        let id = self.new_midi_output_role_id()?;
         self.apply(
             expected,
             &[Command::EditMidiOutputRole {

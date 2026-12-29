@@ -134,6 +134,81 @@ fn disk_overview_matches_eager_bins_of_large_sparse_wav() {
 }
 
 #[test]
+fn f0904_long_waveform_seeks_to_the_visible_range_and_reuses_it_on_redraw() {
+    use eframe::egui;
+    use std::io::{Seek, SeekFrom, Write};
+
+    const TOTAL: usize = 67_108_864;
+    const START: usize = 50_331_648;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("long-detail.wav");
+    let mut file = File::create(&path).unwrap();
+    Audio::write_wav_header(&mut file, EXPORT_RATE, TOTAL, 2).unwrap();
+    let header = file.stream_position().unwrap();
+    file.set_len(header + TOTAL as u64 * 8).unwrap();
+    // An invalid frame outside the requested slice would break a full decode.
+    file.write_all(&f32::NAN.to_le_bytes()).unwrap();
+    let mut overview = Waveform::empty(EXPORT_RATE, TOTAL);
+    overview.peaks.fill([0.; 2]);
+    for (at, level) in [(START + 1000, 1_f32), (START + 7000, 0.75)] {
+        file.seek(SeekFrom::Start(header + at as u64 * 8)).unwrap();
+        file.write_all(&level.to_le_bytes()).unwrap();
+        overview.add_frames(at, &[[level, 0.]]);
+    }
+    drop(file);
+    let overview = Arc::new(overview);
+    std::fs::write(
+        dir.path().join("project.json"),
+        serde_json::json!({
+            "formatVersion":39,"tracks":[{"type":0,"audioClips":[{"sample":"long-detail.wav"}]}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let session = ProjectSession::new(ProjectDocument::open(dir.path()).unwrap());
+    let ctx = Context::default();
+    let mut detail = crate::editor::audio_tools::Detail::default();
+    let mut draw = || {
+        let mut samples = [[0.; 3]; 3];
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200., 120.));
+            let painter = ctx
+                .layer_painter(egui::LayerId::background())
+                .with_clip_rect(area);
+            let (wave, base) = detail.visible_source(
+                &session,
+                "long-detail.wav",
+                &overview,
+                &painter,
+                area,
+                |x| START as f64 + f64::from(x) * 1000.,
+            );
+            samples = [1000, 4000, 7000].map(|offset| {
+                let point = (START + offset) as f64 - base;
+                wave.statistics(point as usize, point as usize + 1)
+            });
+        });
+        samples
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let samples = draw();
+        if samples[0][1] == 1. && samples[1][1] == 0. && samples[2][1] == 0.75 {
+            assert!((samples[0][2] - (1_f32 / (2. * 147.)).sqrt()).abs() < 1e-6);
+            for _ in 0..10 {
+                assert_eq!(draw(), samples);
+            }
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "independent peaks missing: {samples:?}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
 fn assets_discards_pending_validation_when_storage_mode_changes() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("tone.wav");

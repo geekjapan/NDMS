@@ -2,21 +2,166 @@
 
 pub(crate) mod performance;
 
+use std::{path::Path, sync::Arc};
+
 use ndms_project::ProjectDocument;
 use serde_json::Value;
 
 use crate::edit::{object, validate_span};
 use crate::identity::{ClipIdentity, Identities, items};
-use crate::{NoteId, RecordedPass, SessionError};
+use crate::{
+    CommandSnapshot, EditPreview, History, NoteId, ProjectSession, RecordedPass, SessionError,
+    Snapshot, Stamp,
+};
+
+pub(super) struct Projection {
+    pub(super) before: Snapshot,
+    pub(super) projection: ProjectDocument,
+    pub(super) baseline: Value,
+    pub(super) ids: Identities,
+}
+
+pub(super) enum Assets<'a> {
+    Bundle,
+    Journal {
+        root: &'a Path,
+        document: &'a mut ProjectDocument,
+    },
+}
+
+impl Snapshot {
+    pub(super) fn inspect_recording(
+        &self,
+        expected: Stamp,
+        document: &ProjectDocument,
+        pass: &RecordedPass,
+        assets: Assets<'_>,
+    ) -> Result<Projection, SessionError> {
+        let saved = matches!(assets, Assets::Bundle);
+        let mut before = self.clone();
+        let mut parameter_base = pass
+            .parameters
+            .as_ref()
+            .map(|parameters| parameters.project(expected).map(std::borrow::Cow::Borrowed))
+            .transpose()?;
+        if let Some(bpm) = pass.opening_bpm {
+            let manifest = before.document.manifest();
+            let map = ndms_transport::TempoMap::from_manifest(manifest)
+                .map_err(|_| SessionError::SavedDocumentMismatch)?;
+            if map.has_tempo_lane() || !(1.0..=999.0).contains(&bpm) {
+                return Err(SessionError::SavedDocumentMismatch);
+            }
+            if map.bpm_at(0.0) != bpm {
+                if !manifest["transport"].is_null() && !manifest["transport"].is_object() {
+                    return Err(SessionError::SavedDocumentMismatch);
+                }
+                let apply_opening = |document: &ProjectDocument| {
+                    let mut manifest = document.manifest().clone();
+                    manifest["transport"]["bpm"] = serde_json::json!(bpm);
+                    document.with_manifest(manifest)
+                };
+                before.document = Arc::new(apply_opening(&before.document)?);
+                if let Some(document) = &mut parameter_base {
+                    *document = std::borrow::Cow::Owned(apply_opening(document)?);
+                }
+            }
+        }
+        let mut ids = (*before.ids).clone();
+        let parameter_base = parameter_base.as_deref().unwrap_or(&before.document);
+        let projection = pass.project(parameter_base, saved.then_some(document), &mut ids)?;
+        let (baseline, ids) = inspect(
+            &projection,
+            document,
+            ids,
+            projection.manifest() != before.document.manifest(),
+            assets,
+        )?;
+        Ok(Projection {
+            before,
+            projection,
+            baseline,
+            ids,
+        })
+    }
+}
+
+impl CommandSnapshot {
+    /// Prepare a take without rebasing the song or granting access to the journal directory.
+    pub fn preview_recording(
+        &self,
+        document: &ProjectDocument,
+        pass: &RecordedPass,
+        journal: &Path,
+    ) -> Result<EditPreview, SessionError> {
+        let root = journal.canonicalize()?;
+        let mut base = (*self.current.document).clone();
+        let Projection {
+            projection,
+            baseline,
+            ids,
+            ..
+        } = self.current.inspect_recording(
+            self.stamp,
+            document,
+            pass,
+            Assets::Journal {
+                root: &root,
+                document: &mut base,
+            },
+        )?;
+        if &baseline != projection.manifest() {
+            return Err(SessionError::SavedDocumentMismatch);
+        }
+        self.current.build_preview(
+            self.stamp,
+            |edit| {
+                edit.document = std::borrow::Cow::Owned(base);
+                edit.manifest = document.manifest().clone();
+                *edit.ids = ids;
+                if let Some(parameters) = &pass.parameters {
+                    edit.automation_resumes
+                        .extend(parameters.targets.iter().cloned());
+                }
+                Ok(())
+            },
+            false,
+        )
+    }
+
+    /// A different selection in the same review replaces only its own last unsaved edit.
+    pub fn commit_recording(
+        &self,
+        session: &mut ProjectSession,
+        mut edit: EditPreview,
+        previous: Option<Stamp>,
+    ) -> Result<Stamp, SessionError> {
+        self.stamp.check(edit.stamp)?;
+        if let Some(stamp) = previous {
+            session.check_stamp(stamp)?;
+            if session.is_saved_revision()
+                || !matches!(session.undo.back(),
+                Some(History::Snapshot(before, _)) if Arc::ptr_eq(&before.document, &self.current.document))
+            {
+                return Err(SessionError::InvalidEdit("recording history changed"));
+            }
+            edit.stamp = stamp;
+        }
+        session.commit_preview_with_history(edit, previous.is_some())
+    }
+}
 
 /// Project the recording back onto the old DTO shape so Save As can verify and rebase its assets.
-pub(crate) fn inspect(
+fn inspect(
     current: &ProjectDocument,
     saved: &ProjectDocument,
     mut ids: Identities,
     mut changed: bool,
+    mut assets: Assets<'_>,
 ) -> Result<(Value, Identities), SessionError> {
-    if saved.root().as_os_str().is_empty() || saved.root() == current.root() {
+    if match assets {
+        Assets::Bundle => saved.root().as_os_str().is_empty() || saved.root() == current.root(),
+        Assets::Journal { .. } => saved.root() != current.root(),
+    } {
         return Err(SessionError::SavedDocumentMismatch);
     }
     let old = items(&current.manifest()["tracks"]);
@@ -36,7 +181,15 @@ pub(crate) fn inspect(
                         return Err(SessionError::SavedDocumentMismatch);
                     }
                     for clip in &items(&next[key])[count..] {
-                        validate_recorded_audio(saved, clip, key)?;
+                        match &mut assets {
+                            Assets::Bundle => {
+                                validate_recorded_audio(saved, clip, key, saved.root())?;
+                            }
+                            Assets::Journal { root, document } => {
+                                let path = validate_recorded_audio(saved, clip, key, root)?;
+                                **document = document.with_sample_file(root, &path)?;
+                            }
+                        }
                         if key == "audioClips" {
                             ids.audio.push(ClipIdentity::from_clip(clip));
                         }
@@ -203,14 +356,15 @@ fn validate_recorded_audio(
     document: &ProjectDocument,
     geometry: &Value,
     key: &str,
-) -> Result<(), SessionError> {
+    root: &Path,
+) -> Result<std::path::PathBuf, SessionError> {
     let sample = geometry["sample"]
         .as_str()
         .ok_or(SessionError::MalformedField("sample"))?;
     let path = document.resolve_sample(sample)?;
-    if !path.starts_with(document.root()) {
+    if !path.starts_with(root) {
         return Err(SessionError::InvalidEdit(
-            "recorded audio is outside its saved bundle",
+            "recorded audio is outside its approved directory",
         ));
     }
     let time = if key == "takes" {
@@ -232,7 +386,7 @@ fn validate_recorded_audio(
     {
         return Err(SessionError::InvalidEdit("invalid recorded audio geometry"));
     }
-    Ok(())
+    Ok(path)
 }
 
 fn validate_midi_clip(clip: &Value) -> Result<(), SessionError> {

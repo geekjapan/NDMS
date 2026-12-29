@@ -248,18 +248,25 @@ impl DeviceEditor {
         }
     }
 
-    pub(crate) fn matches_rack_sampler_popup(
+    pub(crate) fn matches_rack_sample_popup(
         &self,
         session: &ProjectSession,
         destination: &ndms_session::PreparedSampleTarget,
     ) -> bool {
-        let ndms_session::PreparedSampleTarget::RackSamplerPopup {
-            rack,
-            outer_chain,
-            chain,
-        } = *destination
-        else {
-            return false;
+        use ndms_session::PreparedSampleTarget;
+        let (rack, outer_chain, chain, stage, slot) = match *destination {
+            PreparedSampleTarget::RackSamplerPopup {
+                rack,
+                outer_chain,
+                chain,
+            } => (rack, outer_chain, chain, DeviceKind::Instrument, 0),
+            PreparedSampleTarget::RackChamber {
+                rack,
+                outer_chain,
+                chain,
+                slot,
+            } => (rack, outer_chain, chain, DeviceKind::Audio, slot),
+            _ => return false,
         };
         let EditorLocation::Detached { target, .. } = self.location else {
             return false;
@@ -269,8 +276,8 @@ impl DeviceEditor {
                 == Some(ChildAddress::Rack {
                     outer_chain,
                     chain,
-                    stage: DeviceKind::Instrument,
-                    slot: 0,
+                    stage,
+                    slot,
                 })
             && target.resolve(session).is_some()
             && self
@@ -279,7 +286,7 @@ impl DeviceEditor {
                 .is_some_and(|child| child.tracks_document(session.document()))
     }
 
-    pub(crate) fn finish_rack_sampler_assignment(
+    pub(crate) fn finish_rack_sample_assignment(
         &mut self,
         session: &ProjectSession,
         previous: &std::sync::Weak<ndms_project::ProjectDocument>,
@@ -385,6 +392,7 @@ impl DeviceEditor {
         let width = match view {
             Some((_, true)) => 280.0,
             Some((_, false)) => 720.0,
+            None if stage == DeviceKind::Audio && matches!(builtin, 0 | 13) => 960.0,
             None => 480.0,
         };
         let title = format!("{name} · {track_name}");
@@ -412,12 +420,14 @@ impl DeviceEditor {
         let mut restore = false;
         let mut dock = false;
         let id = target.viewport();
-        ctx.show_viewport_immediate(
+        crate::window_chrome::MAIN_CHROME.secondary(
+            ctx,
             id,
             ViewportBuilder::default()
                 .with_title(&title)
                 .with_inner_size([width, 600.0])
                 .with_min_inner_size([280.0, 240.0]),
+            language,
             |ctx, class| {
                 let has_dialog =
                     self.racks.has_confirmation() || self.instrument_transfer.is_some();
@@ -440,8 +450,14 @@ impl DeviceEditor {
                             button.request_focus();
                         }
                         dock = button.clicked();
-                        ui.add(egui::Label::new(theme::strong(&title, 13.0)).truncate())
-                            .on_hover_text(&title);
+                        if class == ViewportClass::Embedded
+                            || crate::window_chrome::MAIN_CHROME
+                                == crate::window_chrome::Chrome::Native
+                            || ctx.input(|input| input.viewport().fullscreen == Some(true))
+                        {
+                            ui.add(egui::Label::new(theme::strong(&title, 13.0)).truncate())
+                                .on_hover_text(&title);
+                        }
                     });
                     if dock {
                         return;
@@ -607,51 +623,23 @@ impl DeviceEditor {
                                 if let Some(open) = open {
                                     self.open_child(ui.ctx(), card, chain, open);
                                 }
-                            } else if mode == PageMode::Gui
-                                && let Some((outer_chain, index, params)) = page.mosaic()
-                            {
-                                let mut scope = [0.0; ndms_instruments::GRAIN_SCOPE_VALUES];
-                                let count = self
-                                    .device_meters
-                                    .as_ref()
-                                    .and_then(|meters| {
-                                        meters.rack(
-                                            session,
-                                            chain.track,
-                                            outer_chain.map_or(
-                                                ndms_engine::RackAddress::Instrument,
-                                                ndms_engine::RackAddress::Drum,
-                                            ),
-                                        )
-                                    })
-                                    .map_or(0, |rack| rack.instrument_scope(index, &mut scope));
-                                self.mosaic.show(
-                                    ui,
-                                    session,
-                                    super::mosaic::Target::Rack {
-                                        rack: card.id,
-                                        outer_chain,
-                                        chain: index,
-                                    },
-                                    params,
-                                    edits,
-                                    &scope[..count],
-                                );
                             } else {
                                 page.show(
                                     ui,
                                     mode,
                                     child::Context {
+                                        effect_request: &mut self.effect_request,
                                         address,
                                         chain,
                                         parent: card,
-                                        rack: self.device_meters.as_ref().and_then(|meters| {
-                                            address.instrument_readback(chain, meters)
-                                        }),
+                                        meters: self.device_meters.as_ref(),
                                     },
                                     edits,
-                                    aurora,
-                                    &mut self.sampler,
+                                    child::Editors {
+                                        aurora,
+                                        sampler: &mut self.sampler,
+                                        mosaic: &mut self.mosaic,
+                                    },
                                 );
                             }
                         } else {

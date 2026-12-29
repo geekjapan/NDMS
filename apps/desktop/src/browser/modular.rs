@@ -96,7 +96,9 @@ impl Browser {
         if track.is_none() {
             ui.label(secondary("Select an editable track to add nodes."));
         } else {
-            ui.label(secondary("Double-click or press Enter to add a node."));
+            ui.label(secondary(
+                "Drag to the track diagram, double-click or press Enter to add a node.",
+            ));
         }
         let mut list = egui::ScrollArea::vertical().id_salt("modular-nodes");
         if search.changed() {
@@ -110,8 +112,11 @@ impl Browser {
                 } else {
                     name.to_owned()
                 };
-                let response =
-                    ui.add(Button::selectable(self.selected == Some(kind), caption).wrap());
+                let response = ui.add(
+                    Button::selectable(self.selected == Some(kind), caption)
+                        .wrap()
+                        .sense(egui::Sense::click_and_drag()),
+                );
                 let response = project_focus(ui, response.on_hover_text(description));
                 ui.label(secondary(description));
                 if response.clicked() {
@@ -119,15 +124,18 @@ impl Browser {
                 }
                 let activate = response.double_clicked()
                     || (response.clicked() && !response.clicked_by(PointerButton::Primary));
-                if activate
-                    && !target.blocked
+                if !target.blocked
                     && let Some(track) = track
                 {
-                    self.insert = Some(Insert {
+                    let insert = Insert {
                         stamp: session.stamp(),
                         track,
                         kind,
-                    });
+                    };
+                    response.dnd_set_drag_payload(insert);
+                    if activate {
+                        self.insert = Some(insert);
+                    }
                 }
             }
         });

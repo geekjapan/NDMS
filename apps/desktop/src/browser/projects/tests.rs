@@ -227,6 +227,7 @@ fn project_tab_renders_and_remembers_sort_and_preserves_unsaved_switches() {
         generation: app.workspace.as_ref().unwrap().session.stamp().generation,
         source: current.clone(),
         cancelled: false,
+        note: None,
         destination: SaveDestination::Copy {
             path: copy.clone(),
             version: false,

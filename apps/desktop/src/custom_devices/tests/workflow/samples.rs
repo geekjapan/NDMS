@@ -38,6 +38,146 @@ fn pick(editor: &mut Editor, path: &Path) {
 }
 
 #[test]
+fn f2392_reinspection_distinguishes_an_empty_slot_from_a_returned_wav() {
+    use super::super::{Action, Approvals, inspect};
+    use std::fs;
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap().join("source.nota");
+    let (session, _) = project(&root);
+    let wav = mono_wav();
+    let file = root.join(format!("custom/samples/{}.wav", ProgramDigest::of(&wav)));
+    let stamp = session.stamp();
+    let stage = DeviceKind::Instrument;
+    let mut approvals = Approvals::default();
+    let approve = |a: &mut Approvals, review| a.apply(&session, Action::Approve { stamp, review });
+
+    fs::remove_file(&file).unwrap();
+    let partial = inspect(&mut approvals, &session, stage);
+    fs::write(&file, &wav).unwrap();
+    assert!(approve(&mut approvals, partial.clone()).is_err());
+    assert!(approvals.telemetry(&partial, stamp).is_none());
+    fs::remove_file(&file).unwrap();
+    approve(&mut approvals, partial.clone()).unwrap();
+    let old = approvals.telemetry(&partial, stamp).unwrap().clone();
+
+    // Files may return without a project edit or a change in the saved state.
+    fs::write(&file, &wav).unwrap();
+    let restored = inspect(&mut approvals, &session, stage);
+    assert_eq!(partial.state.to_bytes(), restored.state.to_bytes());
+    assert!(approvals.telemetry(&restored, stamp).is_none());
+    fs::write(&file, b"invalid").unwrap();
+    assert!(approve(&mut approvals, restored.clone()).is_err());
+    assert!(Arc::ptr_eq(
+        approvals.telemetry(&partial, stamp).unwrap(),
+        &old
+    ));
+    fs::write(&file, wav).unwrap();
+    approve(&mut approvals, restored.clone()).unwrap();
+    assert!(!Arc::ptr_eq(
+        approvals.telemetry(&restored, stamp).unwrap(),
+        &old
+    ));
+}
+
+#[test]
+fn f2392_missing_wav_keeps_the_other_slot_audible_and_can_be_repaired() {
+    use crate::custom_devices::Review;
+    use ndms_session::Command;
+    use std::fs;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (mut session, _) = project(&root.join("input.nota"));
+    let stage = DeviceKind::Instrument;
+    let id = device(&session, stage).id;
+    let mut wav = mono_wav();
+    wav[44..48].copy_from_slice(&0.25_f32.to_le_bytes());
+    let restore = |device| Command::SetCustomDeviceSample {
+        device,
+        slot: 1,
+        wav: Some(wav.clone()),
+    };
+    session
+        .apply(
+            session.stamp(),
+            &[
+                Command::SetCustomDeviceSource {
+                    device: id,
+                    source: "const a=sample(); const b=sample();
+                export default device({kind:'instrument',voice:{process(){
+                    return [a.read(0), b.read(0)];
+                }}});"
+                        .into(),
+                },
+                restore(id),
+            ],
+        )
+        .unwrap();
+    let path = root.join("pair.nota");
+    crate::files::save_copy(session.document(), &path, false).unwrap();
+    let file = format!("custom/samples/{}.wav", ProgramDigest::of(&wav));
+    let manifest = fs::read(path.join("project.json")).unwrap();
+    let read = |e: &Editor| Review::read(e.session(), device(e.session(), stage)).unwrap();
+    let approve = |e: &mut Editor| {
+        e.click("Custom Instrument");
+        e.click("Inspect saved source");
+        e.click("Approve this version");
+        e.frame(vec![]);
+        assert!(e.approved(stage, 0));
+    };
+    let mut full = Editor::open(&path);
+    let saved = read(&full).state.to_bytes();
+    approve(&mut full);
+    let pan = std::f32::consts::FRAC_1_SQRT_2;
+    let expected = [[pan, pan * 0.25]; 128];
+    assert_eq!(full.render(), expected);
+    fs::rename(path.join(&file), root.join("detached.wav")).unwrap();
+    // The running grant still owns the PCM that was verified at approval.
+    assert_eq!(full.render(), expected);
+    let mut editor = Editor::open(&path);
+    assert_eq!(editor.render(), [[0.0; 2]; 128]);
+    approve(&mut editor);
+    editor.click("Sample slots");
+    let shapes = editor.frame(vec![]);
+    assert!(
+        super::text_positions(&shapes, "b · Missing WAV")
+            .next()
+            .is_some()
+    );
+    assert_eq!(editor.render(), [[pan, 0.0]; 128]);
+    assert_eq!(read(&editor).state.to_bytes(), saved);
+    let incomplete = root.join("incomplete.nota");
+    assert!(crate::files::save_copy(editor.session().document(), &incomplete, false).is_err());
+    assert!(!incomplete.exists());
+    assert_eq!(fs::read(path.join("project.json")).unwrap(), manifest);
+    let target = device(editor.session(), stage);
+    editor.app.dispatch(
+        crate::Action::Commands(vec![restore(target.id)]),
+        &editor.ctx,
+    );
+    assert!(!editor.approved(stage, 0));
+    editor.app.dispatch(crate::Action::Undo, &editor.ctx);
+    assert_eq!(read(&editor).state.to_bytes(), saved);
+    assert!(read(&editor).sample_labels[1].contains("Missing WAV"));
+    editor.app.dispatch(crate::Action::Redo, &editor.ctx);
+    assert_eq!(read(&editor).state.to_bytes(), saved);
+    assert_eq!(read(&editor).sample_labels[1], "b · 0.00 s");
+    assert!(!editor.approved(stage, 0));
+    let recovered = root.join("recovered.nota");
+    assert!(editor.app.save_to(&editor.ctx, &recovered, false));
+    assert_eq!(fs::read(path.join("project.json")).unwrap(), manifest);
+    assert!(!path.join(&file).exists());
+    assert_eq!(fs::read(recovered.join(file)).unwrap(), wav);
+    let mut reopened = Editor::open(&recovered);
+    assert!(!reopened.approved(stage, 0));
+    assert_eq!(read(&reopened).state.to_bytes(), saved);
+    approve(&mut reopened);
+    assert_eq!(reopened.render(), expected);
+}
+
+#[test]
 fn f2392_named_sample_row_accepts_file_library_and_factory_drops() {
     use crate::browser::{BrowserAudio, kit_samples};
     use eframe::egui::{self, Event};
@@ -228,7 +368,7 @@ fn f2392_picking_a_long_wav_is_one_edit_and_a_stale_job_cannot_replace_the_newer
             editor.session().stamp(),
             device(editor.session(), kind),
             Some(&source),
-            &package,
+            &crate::custom_devices::export::Destination::new(&package),
         )
         .unwrap();
     let other = root.join("other.nota");

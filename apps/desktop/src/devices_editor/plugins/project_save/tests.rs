@@ -1386,3 +1386,35 @@ fn f1706_picture_does_not_hide_a_changed_automation_override() {
     assert_eq!(session.automation_override_count(), 1);
     assert!(!before.presentation_only(session));
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn f0100_note_stays_with_the_pending_editor_save_and_cannot_leak_after_cancellation() {
+    let mut fixture = Fixture::new();
+    for cancel in [true, false] {
+        let note = if cancel { "discard" } else { "capture" };
+        fixture
+            .app
+            .save_project(&fixture.ctx, None, Some(note.into()));
+        let (_, reply) = fixture.reply_channel();
+        assert!(
+            ndms_history::read_history(&fixture.source)
+                .unwrap()
+                .versions
+                .is_empty()
+        );
+        if cancel {
+            fixture.app.pending_project_save.as_mut().unwrap().cancelled = true;
+        }
+        let state = snapshot(if cancel { 1 } else { 2 });
+        fixture.finish_native_capture(reply, Ok(state.changed_since(None, &[])));
+        fixture.assert_reopens();
+    }
+    let index = ndms_history::read_history(&fixture.source).unwrap();
+    assert_eq!(index.versions.len(), 1);
+    assert_eq!(index.versions[0].note.as_deref(), Some("capture"));
+    assert_eq!(
+        saved_state(&fixture.source).as_deref(),
+        Some(snapshot(2).state.as_bytes())
+    );
+}

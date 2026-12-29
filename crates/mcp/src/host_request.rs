@@ -55,6 +55,7 @@ pub enum RecorderAction {
     RecordScene { scene: usize },
     StopSlot { track: TrackId },
     Stop,
+    StopTransport,
 }
 
 impl RecorderAction {
@@ -124,13 +125,27 @@ pub enum ExportDepth {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExportRequest {
     pub kind: ExportKind,
-    /// Display-only suggestion. The owner must independently select the output destination.
+    /// A single name for the owner's picker. It never identifies a destination on its own.
     pub suggested_name: String,
     pub start_beat: f64,
     pub total_beats: f64,
     pub format: ExportFormat,
     pub depth: ExportDepth,
     pub bitrate_kbps: u16,
+}
+
+impl ExportRequest {
+    /// The mix picker adds the selected format's extension.
+    pub fn mix_title(&self) -> &str {
+        if let Some((title, ext)) = self.suggested_name.rsplit_once('.')
+            && ["wav", "flac", "mp3"]
+                .iter()
+                .any(|known| ext.eq_ignore_ascii_case(known))
+        {
+            return title;
+        }
+        &self.suggested_name
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, serde::Deserialize)]
@@ -352,6 +367,7 @@ pub enum HostAction {
     MosaicPack(crate::MosaicPackAction),
     ScriptDraft(crate::ScriptDraft),
     PluginEditor(crate::PluginEditorAction),
+    PluginParameters(Box<crate::PluginParameterRequest>),
     Controller(crate::ControllerAction),
 }
 
@@ -393,6 +409,7 @@ pub enum HostRequestError {
     NoAnalysisNotes,
     NoLevelMeasurement,
     PresetLibraryFull,
+    TakeNotAdded,
     Failed,
 }
 
@@ -409,13 +426,40 @@ impl HostRequestError {
             Self::NoAnalysisNotes => "No notes were found in that audio clip",
             Self::NoLevelMeasurement => "Nota Level has no measurement to match yet",
             Self::PresetLibraryFull => "The shared Browser preset library is full",
+            Self::TakeNotAdded => {
+                "Playback stopped, but the take was not added to the project. The owner can review its recovery journal."
+            }
             Self::Failed => "The project owner could not complete the request",
         }
     }
 }
 
+type MidiEffectReader = dyn Fn(
+        &ndms_session::ProjectSession,
+        TrackId,
+        usize,
+    ) -> Option<ndms_midi_effects::MidiEffectObserver>
+    + Send
+    + Sync;
+
+pub(crate) type MidiEffectView = (Stamp, Arc<MidiEffectReader>);
+
+type InstrumentReader = dyn Fn(&ndms_session::ProjectSession, TrackId) -> Option<ndms_instruments::InstrumentScope>
+    + Send
+    + Sync;
+
+/// Scopes of the top-level instruments in the running graph.
+#[derive(Clone)]
+pub(crate) struct InstrumentView {
+    pub stamp: Stamp,
+    pub playing: bool,
+    pub read: Arc<InstrumentReader>,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct HostPublications {
+    pub midi_effects: Option<MidiEffectView>,
+    pub instruments: Option<InstrumentView>,
     pub version: u64,
     pub live_lease: Arc<()>,
     pub midi_edit_lease: Arc<()>,
@@ -426,6 +470,7 @@ pub(crate) struct HostPublications {
     pub script_controllers: Option<u64>,
     pub script_output: Option<(u64, crate::SelectedMidiOutput, crate::ScriptMidiAccess)>,
     pub controllers: crate::ControllerGrants,
+    pub effect_readings: Option<Arc<crate::tools::device::EffectReadings>>,
     pub device_actions_generation: Option<u64>,
     pub session: BTreeSet<SessionActionKind>,
     pub analysis_generation: Option<u64>,
@@ -525,7 +570,7 @@ impl HostPublications {
         if let Some(kind) = SessionActionKind::from_tool(name) {
             return self.session.contains(&kind);
         }
-        if matches!(name, "retry_take" | "set_loop_record_mode") {
+        if matches!(name, "retry_take" | "set_loop_record_mode" | "stop") {
             return self.take_controls;
         }
         if let Some(kind) = crate::AnalysisKind::tool(name) {
@@ -599,6 +644,7 @@ impl HostPublications {
 }
 
 pub struct HostRequest {
+    pub(crate) analysis: crate::server::AnalysisStart,
     pub(crate) rpc_id: Value,
     pub(crate) tool: &'static str,
     pub(crate) action: HostAction,
@@ -620,13 +666,36 @@ impl HostRequest {
 
     /// Check before queuing playback, opening an approval prompt and finalizing approved work.
     pub fn is_cancelled(&self) -> bool {
-        if self.reply.is_closed() {
-            return true;
-        }
         let published = self.publications.lock().expect("MCP catalog lock");
-        published.host.version != self.version
-            || !published.host.enabled(self.tool)
-            || *self.owner_stamp.lock().expect("MCP stamp lock") != Some(self.stamp)
+        let owner_stamp = *self.owner_stamp.lock().expect("MCP stamp lock");
+        !self.active(&published.host, owner_stamp)
+    }
+
+    fn active(&self, published: &HostPublications, owner_stamp: Option<Stamp>) -> bool {
+        !self.reply.is_closed()
+            && published.version == self.version
+            && published.enabled(self.tool)
+            && owner_stamp == Some(self.stamp)
+    }
+
+    /// Answer approved work that may have moved the project to a newer revision.
+    pub fn finish_at(self, outcome: Result<HostOutcome, HostRequestError>, stamp: Stamp) {
+        // The waiting client gives up when the revision moves, so reply before releasing it.
+        let published = self.publications.lock().expect("MCP catalog lock");
+        let mut owner_stamp = self.owner_stamp.lock().expect("MCP stamp lock");
+        let result = if stamp.generation == self.stamp.generation
+            && self.active(&published.host, *owner_stamp)
+        {
+            *owner_stamp = Some(stamp);
+            outcome
+                .map_err(|error| error.message().to_owned())
+                .and_then(|outcome| encode_outcome(&self.action, outcome))
+        } else {
+            Err(HostRequestError::Disconnected.message().into())
+        };
+        let _ = self
+            .reply
+            .send(protocol::tool_response(self.rpc_id, result, Some(stamp)));
     }
 
     pub fn finish(self, outcome: Result<HostOutcome, HostRequestError>, stamp: Stamp) {
@@ -830,14 +899,40 @@ fn session_action(
     })
 }
 
+fn export_name(name: &str) -> bool {
+    if !display_name(name, 128)
+        || name.trim() != name
+        || name.ends_with('.')
+        || name.contains(['<', '>', '"', '|', '?', '*'])
+        || name.contains(|ch| matches!(ch, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+    {
+        return false;
+    }
+    // Device names are special even with an audio extension on Windows.
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap()
+        .trim_end()
+        .to_ascii_uppercase();
+    !matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) && !matches!(
+        stem.strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT")),
+        Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+    )
+}
+
 fn export_action(name: &str, args: &Value) -> Result<ExportRequest, String> {
     let (kind, display_field) = if name == "export_master" {
         (ExportKind::Master, "path")
     } else {
         (ExportKind::Stems, "folder")
     };
-    let suggested_name = args[display_field].as_str().filter(|name| display_name(name, 128))
-        .ok_or("Provide a display name without a directory. The project owner selects the destination.")?;
+    let suggested_name = args[display_field].as_str().filter(|name| export_name(name))
+        .ok_or("Suggest one file or folder name without a path. The project owner selects the destination.")?;
     let format = match args["format"]
         .as_str()
         .unwrap_or("wav")
@@ -939,6 +1034,7 @@ fn encode_outcome(action: &HostAction, outcome: HostOutcome) -> Result<Value, St
                 RecorderAction::RecordSlot { .. }
                 | RecorderAction::StopSlot { .. }
                 | RecorderAction::Stop
+                | RecorderAction::StopTransport
                 | RecorderAction::SetLoopRecordMode { .. },
             ),
             HostOutcome::RecorderDone,

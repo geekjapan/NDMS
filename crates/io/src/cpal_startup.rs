@@ -45,7 +45,7 @@ pub(super) fn try_layouts<C: Copy, T, S>(
     layouts: &[C],
     mut renderer: T,
     mut start: impl FnMut(C, Arc<Counters>, T) -> Result<S, (IoError, Option<T>)>,
-) -> Result<S, IoError> {
+) -> Result<S, (IoError, Option<T>)> {
     let mut failure = IoError::UnsupportedOutputConfig;
     for &layout in layouts {
         match start(layout, Arc::new(Counters::default()), renderer) {
@@ -54,10 +54,10 @@ pub(super) fn try_layouts<C: Copy, T, S>(
                 failure = error;
                 renderer = owned_renderer;
             }
-            Err((error, None)) => return Err(error),
+            Err((error, None)) => return Err((error, None)),
         }
     }
-    Err(failure)
+    Err((failure, Some(renderer)))
 }
 
 #[cfg(test)]

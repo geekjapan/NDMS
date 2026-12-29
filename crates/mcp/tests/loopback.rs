@@ -17,6 +17,8 @@ mod skills;
 
 #[path = "loopback/automation_controls.rs"]
 mod automation_controls;
+#[path = "loopback/bulk_edits.rs"]
+mod bulk_edits;
 
 #[path = "loopback/instrument_automation.rs"]
 mod instrument_automation;
@@ -26,8 +28,14 @@ mod kit_tools;
 
 #[path = "loopback/device_actions.rs"]
 mod device_actions;
+#[path = "loopback/device_transfer.rs"]
+mod device_transfer;
+#[path = "loopback/midi_profiles.rs"]
+mod midi_profiles;
 #[path = "loopback/mosaic_import.rs"]
 mod mosaic_import;
+#[path = "loopback/mosaic_profile.rs"]
+mod mosaic_profile;
 #[path = "loopback/prepared_samples.rs"]
 mod prepared_samples;
 
@@ -90,6 +98,15 @@ fn owner<R: Send>(
     session: &mut ProjectSession,
     scenario: impl FnOnce(Client) -> R + Send,
 ) -> R {
+    owner_at(server, session, true, scenario)
+}
+
+fn owner_at<R: Send>(
+    server: &mut McpServer,
+    session: &mut ProjectSession,
+    playing: bool,
+    scenario: impl FnOnce(Client) -> R + Send,
+) -> R {
     let client = Client(server.local_addr());
     thread::scope(|scope| {
         let handle = scope.spawn(move || scenario(client));
@@ -98,7 +115,7 @@ fn owner<R: Send>(
             server.poll_with_transport(
                 session,
                 TransportView {
-                    playing: true,
+                    playing,
                     position_beats: 2.5,
                 },
             );
@@ -1790,6 +1807,9 @@ fn local_library_requires_approval_and_never_resolves_paths() {
     );
 }
 
+#[path = "loopback/session_replacement.rs"]
+mod session_replacement;
+
 #[test]
 fn session_slot_edits_are_atomic_and_runtime_snapshot_is_opt_in() {
     use ndms_mcp::{SessionRuntimeView, SessionSlotState, SessionSlotView};
@@ -1833,9 +1853,10 @@ fn session_slot_edits_are_atomic_and_runtime_snapshot_is_opt_in() {
             true
         );
         assert_eq!(
-            client.tool("copy_session_slot", copy(1, true), None)["result"]["isError"],
+            result(&client.tool("copy_session_slot", copy(1, true), None)),
             true
         );
+        assert_eq!(result(&client.tool("undo", json!({}), None)), true);
         assert_eq!(
             result(&client.tool(
                 "clear_session_slot",
@@ -3158,7 +3179,7 @@ fn device_transfer_reports_cleared_self_key_and_moves_or_copies_atomically() {
         let saved = client.tool("get_overview", json!({}), None);
         let stamp = recent(&saved).clone();
         let mut invalid = args(false);
-        invalid["atIndex"] = json!(99);
+        invalid["index"] = json!(99);
         let error = client.tool("move_device_to_track", invalid, Some(&stamp));
         assert_eq!(error["result"]["isError"], true);
         assert_eq!(recent(&error), &stamp);
@@ -3441,7 +3462,10 @@ fn consolidation_returns_appended_placements_for_whole_and_partial_midi_ranges()
     let mut session=ProjectSession::new(ProjectDocument::new().with_manifest(json!({
         "formatVersion":39,
         "tracks":[{"type":1,"name":"Synthetic MIDI","instrument":{"kind":6},"midiClips":[
-            {"startBeat":2,"lengthBeats":4,"notes":[
+            {"startBeat":2,"lengthBeats":4,"controllers":[
+                {"ctl":64,"beats":[0.5],"values":[0.625]},
+                {"ctl":128,"beats":[0,2],"values":[-0.75,0.25]}
+            ],"notes":[
                 {"pitch":60,"start":0.5,"length":1,"velocity":0.5},
                 {"pitch":61,"start":1.5,"length":2,"velocity":0.5},
                 {"pitch":62,"start":3,"length":0.5,"velocity":0.5}
@@ -3483,6 +3507,16 @@ fn consolidation_returns_appended_placements_for_whole_and_partial_midi_ranges()
         assert_eq!(notes[0]["pitch"], 60);
         assert_eq!(notes[3]["pitch"], 64);
         assert_eq!(notes[3]["start"].as_f64(), Some(4.));
+        let lanes = result(&client.tool(
+            "get_clip_controllers",
+            json!({"trackId":track,"clipIndex":1}),
+            None,
+        ));
+        assert_eq!(lanes[0]["ctl"], 64);
+        assert_eq!(
+            lanes[0]["points"],
+            json!([{"beat":0.5,"value":0.625},{"beat":4.,"value":0.}])
+        );
         assert_eq!(
             client.tool("consolidate_clips", args(2., 7.), Some(&stamp))["result"]["isError"],
             true
@@ -3526,6 +3560,16 @@ fn consolidation_returns_appended_placements_for_whole_and_partial_midi_ranges()
         assert_eq!(notes[0]["pitch"], 61);
         assert_eq!(notes[0]["start"].as_f64(), Some(0.5));
         assert_eq!(notes[0]["length"].as_f64(), Some(1.5));
+        let lanes = result(&client.tool(
+            "get_clip_controllers",
+            json!({"trackId":track,"clipIndex":4}),
+            None,
+        ));
+        assert_eq!(lanes[1]["ctl"], 128);
+        assert_eq!(
+            lanes[1]["points"],
+            json!([{"beat":0.,"value":-0.25},{"beat":1.,"value":0.25},{"beat":2.,"value":0.}])
+        );
     });
 }
 
@@ -4459,6 +4503,10 @@ mod library_presets;
 mod device_contract;
 #[path = "loopback/device_ops.rs"]
 mod device_ops;
+#[path = "loopback/instrument_profiles.rs"]
+mod instrument_profiles;
+#[path = "loopback/keys.rs"]
+mod keys;
 
 #[path = "loopback/script_tools.rs"]
 mod script_tools;
@@ -4772,3 +4820,6 @@ fn track_send_clamps_at_the_mcp_boundary_and_keeps_track_history() {
         assert_eq!(read(), 0.25);
     });
 }
+
+#[path = "loopback/master.rs"]
+mod master;

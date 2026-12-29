@@ -13,6 +13,7 @@ mod keys;
 mod monolith;
 mod mosaic;
 mod operator;
+pub use operator::{RATIOS as OPERATOR_RATIOS, preview_operator_modulation};
 mod pedals;
 mod pendulum;
 mod pentad;
@@ -26,17 +27,19 @@ mod sampler;
 mod sampler_program;
 mod synth;
 mod twin;
+pub mod units;
 pub use twin::authoring as twin_authoring;
 
 mod scope;
 pub mod soundfont;
 mod volt;
 
-pub use scope::InstrumentScope;
+pub use scope::{InstrumentScope, TWIN_SCOPE_VALUES};
 use scope::{ScopeTiming, SynthScope};
 
 pub use aurora::{AURORA_BEND_FRAMES, aurora_table_hash, authoring as aurora_authoring};
 pub use grain::GRAIN_SCOPE_VALUES;
+pub use keys::authoring as keys_authoring;
 pub use mosaic::sfz as mosaic_sfz;
 pub use mosaic::{
     MOSAIC_SAMPLE_PREFIX, MosaicActivity, MosaicAddress, MosaicGroupLayout, MosaicLayout,
@@ -117,8 +120,6 @@ impl Default for LfoPlayback {
 pub fn supports_live_parameter(kind: i32, index: usize) -> bool {
     match kind {
         1 => index < sampler::PARAMETERS.len(),
-        12 => rhythm::supports_live_parameter(index),
-        18 => twin::supports_live_parameter(index),
         _ => named_automation_parameter(kind, index).is_some(),
     }
 }
@@ -133,10 +134,9 @@ pub fn named_automation_parameter(kind: i32, index: usize) -> Option<&'static st
         .id;
     match (kind, id) {
         (0 | 16 | 17, _) if id != "view" => Some(id),
-        (1 | 2 | 5 | 8 | 9 | 11 | 13 | 14 | 15, _) => Some(id),
+        (1 | 2 | 5 | 8..=15, _) => Some(id),
         (6, _) if volt::automatable(index) => Some(id),
         (7, _) if bass::automatable(index) => Some(id),
-        (12, "bank" | "bank_switch" | "volume") => Some(id),
         (18, _) if twin_authoring::twin_automation_parameter_supported(index) => Some(id),
         _ => None,
     }
@@ -165,6 +165,7 @@ pub fn automation_release_frames(kind: i32, index: usize, peak: f32, sample_rate
                 .saturating_add((3. * sample_rate).ceil() as u64);
         }
         (6 | 7, Some("release")) => (0.002, 5.0),
+        (10, Some("release")) => (0.003, 6.0),
         (8, Some(id @ ("notelen" | "release"))) => {
             // Curves are bounded independently. Either part can outlive the other lane.
             let peak = peak.clamp(0., 1.);
@@ -205,7 +206,8 @@ pub fn cv_parameter_id(kind: i32, index: usize) -> Option<&'static str> {
             (kind, *id),
             (5, "bend" | "cutoff")
                 | (6, "fil1freq")
-                | (12 | 18, _)
+                | (12, "bank" | "bank_switch" | "volume")
+                | (18, _)
                 | (16, "sym" | "dist" | "tremdepth")
         )
     })
@@ -289,6 +291,7 @@ pub(crate) trait VoiceEngine: Send {
     fn synth_scope(&self) -> Option<SynthScope> {
         None
     }
+    fn publish_operator_scope(&self, _: &operator::Readback) {}
     fn pendulum_scope(&self) -> [f32; PENDULUM_SCOPE_VALUES] {
         [0.0; PENDULUM_SCOPE_VALUES]
     }
@@ -379,6 +382,7 @@ register_instruments! {
 }
 
 pub struct Instrument {
+    kind: Option<i32>,
     device: Option<Box<dyn VoiceEngine>>,
     // Initially authored values, then the last values applied by the timeline. A graph
     // arriving without a former lane must restore its authored value on the held voice.
@@ -415,6 +419,7 @@ impl Instrument {
             .and_then(VoiceEngine::mosaic_readback)
             .cloned();
         Self {
+            kind: None,
             device,
             control_values: Box::default(),
             actions: None,
@@ -534,7 +539,10 @@ impl Instrument {
         let sample_rate = sample_rate.into();
         validate_processing_rate(sample_rate)?;
         let grain = grain::Grain::prepare_sample(state, sample_rate, audio, root.clamp(0, 127))?;
-        Ok(Self::with_device(Some(Box::new(grain))))
+        let controls = Box::new(grain.params);
+        let mut instrument = Self::with_device(Some(Box::new(grain)));
+        instrument.control_values = controls;
+        Ok(instrument)
     }
 
     /// Returns the Grain sample synthesized after creating a fresh instrument.
@@ -590,7 +598,13 @@ impl Instrument {
         };
         let node = instrument;
         let mut instrument = Self::with_device(Some(device));
-        if matches!(state_source, StateSource::Bundle) && supports_control_edits(registration.kind)
+        instrument.kind = Some(registration.kind);
+        if registration.kind == grain::REGISTRATION.kind {
+            instrument.control_values =
+                Box::new(grain::Grain::parameters(&node["sampler"], state)?);
+        } else if matches!(state_source, StateSource::Bundle)
+            && supports_control_edits(registration.kind)
+            && registration.kind != rhythm::REGISTRATION.kind
         {
             instrument.control_values = if registration.kind == sampler::REGISTRATION.kind {
                 sampler::read_parameter_values(&node["sampler"], state)?
@@ -740,9 +754,13 @@ impl Instrument {
             actions.drain(|action| old.apply_action(action));
         }
         old.set_live_parameter(index, value);
+        self.swap_voices(previous);
+        true
+    }
+
+    fn swap_voices(&mut self, previous: &mut Self) {
         std::mem::swap(&mut self.device, &mut previous.device);
         std::mem::swap(&mut self.pedals, &mut previous.pedals);
-        true
     }
 
     /// Whether the device has no observer writers that would follow its voice state.
@@ -760,7 +778,15 @@ impl Instrument {
         }
         // Repeated gestures may supersede a prepared graph before audio receives it.
         // Compare against the graph actually playing and leave MIDI-driven values alone.
-        if let Some(device) = &mut previous.device {
+        if let (Some(next), Some(old)) = (
+            self.device.as_deref_mut().and_then(VoiceEngine::rhythm_mut),
+            previous
+                .device
+                .as_deref_mut()
+                .and_then(VoiceEngine::rhythm_mut),
+        ) {
+            old.restore_controls(next);
+        } else if let Some(device) = &mut previous.device {
             for (index, (&next, &old)) in self
                 .control_values
                 .iter()
@@ -772,8 +798,7 @@ impl Instrument {
                 }
             }
         }
-        std::mem::swap(&mut self.device, &mut previous.device);
-        std::mem::swap(&mut self.pedals, &mut previous.pedals);
+        self.swap_voices(previous);
     }
 
     /// Fill the next Aurora block with normalized bend values, one per frame.
@@ -892,6 +917,9 @@ impl Instrument {
         self.clear_seek_actions();
         if let Some(device) = &mut self.device {
             device.release_for_playback_seek();
+            if let Some(scope) = &mut self.scope {
+                scope.reset(device.as_ref());
+            }
         }
     }
 
@@ -907,7 +935,8 @@ impl Instrument {
     pub fn observe_synth_scope(&mut self) -> Option<InstrumentScope> {
         if self.scope.is_none() {
             let device = self.device.as_mut()?;
-            self.scope = Some(ScopeTiming::new(device.synth_scope()?, device.as_ref()));
+            let scope = device.synth_scope()?;
+            self.scope = Some(ScopeTiming::new(self.kind, scope, device.as_ref()));
         }
         Some(self.scope.as_ref()?.readback())
     }
@@ -1077,6 +1106,11 @@ pub fn sampler_parameter_values(sampler: &Value) -> Result<Vec<f32>, InstrumentE
     sampler::read_parameter_values(sampler, None)
 }
 
+/// Resolve legacy inline Grain controls over the binary state, as in playback.
+pub fn grain_controls(sampler: &Value, state: Option<&[u8]>) -> Result<Vec<f32>, InstrumentError> {
+    Ok(grain::Grain::parameters(sampler, state)?.to_vec())
+}
+
 pub fn grain_parameter_state(sampler: &Value, state: &[u8]) -> Result<Vec<u8>, InstrumentError> {
     let values = grain::Grain::parameters(sampler, Some(state))?;
     Ok(values.into_iter().flat_map(f32::to_le_bytes).collect())
@@ -1187,7 +1221,7 @@ pub fn instrument_mod_fx_preview(
 
 /// True if prepared graphs can transfer held voices for compatible control edits.
 pub fn supports_control_edits(kind: i32) -> bool {
-    matches!(kind, 0..=2 | 5..=9 | 11 | 13..=17)
+    matches!(kind, 0..=2 | 5..=18)
 }
 
 /// Validate the state portion of an otherwise identical track instrument on the control thread.
@@ -1201,6 +1235,15 @@ pub fn compatible_control_edit(
     }
     let old = load_state(before.0, before.1)?;
     let next = load_state(after.0, after.1)?;
+    if kind == twin::REGISTRATION.kind {
+        return twin_authoring::same_patterns(old.as_deref(), next.as_deref());
+    }
+    if kind == rhythm::REGISTRATION.kind {
+        if before.1["voiceSamples"] != after.1["voiceSamples"] {
+            return Ok(false);
+        }
+        return rhythm::compatible_control_edit(old.as_deref(), next.as_deref());
+    }
     let (old, next) = if kind == sampler::REGISTRATION.kind {
         let sampler = |node: &Value, bytes: Option<&[u8]>| {
             let data = &node["sampler"];
@@ -1216,6 +1259,11 @@ pub fn compatible_control_edit(
             return Ok(false);
         }
         (values.to_vec(), new_values.to_vec())
+    } else if kind == grain::REGISTRATION.kind {
+        (
+            grain_controls(&before.1["sampler"], old.as_deref())?,
+            grain_controls(&after.1["sampler"], next.as_deref())?,
+        )
     } else {
         if parameter_state(kind, old.as_deref())?.1 != parameter_state(kind, next.as_deref())?.1 {
             return Ok(false);
@@ -1243,6 +1291,9 @@ pub fn read_parameter_values(
     let state = load_state(doc, instrument)?;
     if kind == sampler::REGISTRATION.kind {
         return sampler::read_parameter_values(&instrument["sampler"], state.as_deref());
+    }
+    if kind == grain::REGISTRATION.kind {
+        return grain_controls(&instrument["sampler"], state.as_deref());
     }
     parameter_values(kind, state.as_deref())
 }

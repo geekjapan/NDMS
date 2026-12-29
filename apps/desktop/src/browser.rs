@@ -15,6 +15,7 @@ mod import_progress_tests;
 pub(crate) mod kit_samples;
 mod library;
 mod modular;
+pub(crate) mod mosaic;
 mod navigation;
 mod presets;
 mod projects;
@@ -38,7 +39,7 @@ pub(crate) use projects::{ProjectAction, ProjectTarget};
 pub(crate) use track::{Controls as TrackInspectorControls, record_input_menu};
 
 use std::cell::OnceCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
@@ -127,14 +128,36 @@ impl ClipSampleDrop {
     }
 }
 
+pub(crate) enum ImportedClip {
+    Arrangement(TrackId, usize, ClipId),
+    Session(TrackId, usize, ClipId),
+}
+
 pub(crate) enum AudioDrop {
     Clip(ClipSample),
     Factory(kit_samples::Drag),
     Library(PathBuf),
     File(PathBuf),
+    Files(Vec<PathBuf>),
 }
 
 pub(crate) fn take_audio_drop(ui: &Ui, rect: egui::Rect) -> Option<(AudioDrop, egui::Pos2)> {
+    take_audio_drop_at(ui, rect, None)
+}
+
+pub(crate) fn take_arrangement_audio_drop(
+    ui: &Ui,
+    lane: egui::Rect,
+    row: egui::Rect,
+) -> Option<(AudioDrop, egui::Pos2)> {
+    take_audio_drop_at(ui, lane, Some(row))
+}
+
+fn take_audio_drop_at(
+    ui: &Ui,
+    rect: egui::Rect,
+    row: Option<egui::Rect>,
+) -> Option<(AudioDrop, egui::Pos2)> {
     if !ui.is_enabled() {
         return None;
     }
@@ -153,21 +176,40 @@ pub(crate) fn take_audio_drop(ui: &Ui, rect: egui::Rect) -> Option<(AudioDrop, e
             return Some((drop, point));
         }
     }
-    let has_audio = ui.input(|input| match input.raw.dropped_files.as_slice() {
-        [file] => file.path.as_deref().is_some_and(supported),
-        _ => false,
-    });
-    if !has_audio {
+    let is_audio = |file: &egui::DroppedFile| file.path.as_deref().is_some_and(supported);
+    if !ui.input(|input| {
+        let files = &input.raw.dropped_files;
+        (row.is_some() || files.len() == 1) && files.iter().any(is_audio)
+    }) {
         return None;
     }
-    let point = crate::midi_drop::external_drop_position(ui)?;
-    if !ui.clip_rect().intersect(rect).contains(point)
+    let mut point = crate::midi_drop::external_drop_position(ui)?;
+    if !ui
+        .clip_rect()
+        .intersect(row.unwrap_or(rect))
+        .contains(point)
         || ui.ctx().layer_id_at(point) != Some(ui.layer_id())
     {
         return None;
     }
-    let path = ui.input_mut(|input| input.raw.dropped_files.pop()?.path)?;
-    Some((AudioDrop::File(path), point))
+    // Dropping on either header starts at the visible left edge.
+    if !rect.contains(point) {
+        point.x = rect.left();
+    }
+    let mut paths: Vec<_> = ui.input_mut(|input| {
+        input
+            .raw
+            .dropped_files
+            .extract_if(.., |file| is_audio(file))
+            .filter_map(|file| file.path)
+            .collect()
+    });
+    let drop = if paths.len() == 1 {
+        AudioDrop::File(paths.pop()?)
+    } else {
+        AudioDrop::Files(paths)
+    };
+    Some((drop, point))
 }
 
 pub(crate) struct BrowserTarget<'a> {
@@ -205,6 +247,7 @@ enum Request {
     SavedDevice(devices::SavedAction),
     Folder(folders::Action),
     RevealFile(PathBuf),
+    DropFiles(Vec<PathBuf>, Destination),
     Prepare {
         source: PathBuf,
         from_library: bool,
@@ -218,6 +261,7 @@ struct Pending {
     original_source: Option<PathBuf>,
     destination: Destination,
     progress: Arc<Mutex<ImportPreview>>,
+    remaining: std::vec::IntoIter<PathBuf>,
 }
 
 pub(crate) struct PendingAudioTrack<'a> {
@@ -250,6 +294,7 @@ impl CommittedAudioImport {
 #[derive(Default)]
 pub(crate) struct ArrangementAudioImports<'a> {
     pub(crate) placeholder: Option<PendingAudioTrack<'a>>,
+    pub(crate) queued: Vec<PendingAudioTrack<'a>>,
     pub(crate) processing_tracks: Vec<TrackId>,
 }
 
@@ -283,6 +328,7 @@ pub(crate) struct Controls<'a> {
 #[derive(Clone)]
 pub(crate) struct OriginPaths {
     recent: Vec<PathBuf>,
+    older_sources: Arc<BTreeSet<String>>,
     roots: Vec<PathBuf>,
     state: Option<PathBuf>,
 }
@@ -299,6 +345,7 @@ impl OriginPaths {
                 .recent
                 .iter()
                 .any(|file| file.as_os_str() == path.as_os_str())
+                || self.older_sources.contains(reference)
                 || self
                     .roots
                     .iter()
@@ -346,6 +393,7 @@ pub(crate) struct BrowserState {
     settings_error: Option<String>,
     dirty: bool,
     library: Vec<Entry>,
+    mosaic_rows: Vec<usize>,
     index: sample_index::Index,
     scanned_directories: BTreeMap<PathBuf, Vec<PathBuf>>,
     files: Files,
@@ -358,7 +406,7 @@ pub(crate) struct BrowserState {
     requests: Vec<Request>,
     midi_open: Option<PathBuf>,
     pending: Option<Pending>,
-    imported_clip: Option<(TrackId, usize, ClipId)>,
+    imported_clip: Option<ImportedClip>,
     committed_audio_imports: Vec<CommittedAudioImport>,
     import_graph_notice: Option<ImportGraphNotice>,
     relink: Option<RelinkJob>,
@@ -539,8 +587,7 @@ impl BrowserState {
             roots
                 .iter()
                 .filter(|root| !self.pack_roots.contains(root))
-                .cloned()
-                .collect(),
+                .cloned(),
         );
         self.pack_roots = roots;
         self.prune_folders();
@@ -570,6 +617,7 @@ impl BrowserState {
     pub(crate) fn origin_paths(&self) -> OriginPaths {
         OriginPaths {
             recent: self.preferences.recent.clone(),
+            older_sources: self.preferences.older_sources.clone(),
             roots: self.roots().cloned().collect(),
             state: self.state_root.clone(),
         }
@@ -667,11 +715,17 @@ impl BrowserState {
     }
 
     fn rebuild_files(&mut self) {
-        self.index.reset();
+        self.index.reset(self.roots().cloned().collect());
         self.rebuild_navigation();
     }
 
     fn rebuild_navigation(&mut self) {
+        self.mosaic_rows = self
+            .library
+            .iter()
+            .enumerate()
+            .filter_map(|(i, entry)| mosaic::supported(&entry.path).then_some(i))
+            .collect();
         let mut roots = self.preferences.roots.clone();
         let mut packs = Vec::new();
         for pack in &self.pack_roots {
@@ -767,6 +821,11 @@ impl BrowserState {
         let (source, from_library) = match drop {
             AudioDrop::Library(path) => (path, true),
             AudioDrop::File(path) => (path, false),
+            AudioDrop::Files(paths) => {
+                self.requests
+                    .push(Request::DropFiles(paths, Destination { stamp, target }));
+                return;
+            }
             AudioDrop::Clip(_) | AudioDrop::Factory(_) => return,
         };
         self.requests.push(Request::Prepare {
@@ -818,8 +877,21 @@ impl BrowserState {
         &self,
         session: &ProjectSession,
     ) -> ArrangementAudioImports<'_> {
+        let placeholder = self.pending_audio_track(session.stamp());
+        let mut queued = Vec::new();
+        if let (Some(first), Some(pending)) = (&placeholder, &self.pending) {
+            queued.extend(pending.remaining.as_slice().iter().filter_map(|path| {
+                Some(PendingAudioTrack {
+                    track: None,
+                    name: path.file_name()?.to_string_lossy(),
+                    beat: first.beat,
+                    preview: ImportPreview::default(),
+                })
+            }));
+        }
         ArrangementAudioImports {
-            placeholder: self.pending_audio_track(session.stamp()),
+            placeholder,
+            queued,
             processing_tracks: self
                 .committed_audio_imports
                 .iter()
@@ -879,7 +951,7 @@ impl BrowserState {
         ctx.request_repaint();
     }
 
-    pub(crate) fn take_imported_clip(&mut self) -> Option<(TrackId, usize, ClipId)> {
+    pub(crate) fn take_imported_clip(&mut self) -> Option<ImportedClip> {
         self.imported_clip.take()
     }
 
@@ -926,6 +998,7 @@ impl BrowserState {
                     | Request::UseDefaultProjectsFolder
                     | Request::SavedDevice(_)
                     | Request::Prepare { .. }
+                    | Request::DropFiles(..)
             )
         });
         self.pending = None;
@@ -982,7 +1055,16 @@ impl BrowserState {
         }
     }
 
+    fn preview_row_focused(&self, ctx: &Context) -> bool {
+        self.preset_preview
+            .selected
+            .is_some_and(|row| ctx.memory(|memory| memory.has_focus(row)))
+    }
+
     pub(crate) fn tool_has_focus(&self, ctx: &Context) -> bool {
+        if self.preview_row_focused(ctx) {
+            return true;
+        }
         self.tool_bounds
             .zip(
                 ctx.memory(|memory| memory.focused())
@@ -1126,7 +1208,7 @@ impl BrowserState {
                         Tab::Instruments | Tab::AudioEffects | Tab::MidiEffects | Tab::Presets
                     );
                     let mut preview_rows =
-                        audition::rows::Rows::new(self.preset_preview.scroll.take());
+                        audition::rows::Rows::begin(ui, &mut self.preset_preview);
                     let (source_changed, playing) = if preview_tab
                         && (self.preset_preview.current.is_some() || self.audition.is_some())
                     {
@@ -1226,6 +1308,12 @@ impl BrowserState {
                         }
                         Tab::History => self.history.show(ui, session, controls.history),
                         Tab::Instruments | Tab::AudioEffects | Tab::MidiEffects => {
+                            if self.tab == Tab::Instruments && !self.mosaic_rows.is_empty() {
+                                self.show_mosaic_files(ui, session.stamp(), target.blocked);
+                                if self.tab == Tab::Files {
+                                    return;
+                                }
+                            }
                             let stage = match self.tab {
                                 Tab::Instruments => DeviceKind::Instrument,
                                 Tab::AudioEffects => DeviceKind::Audio,
@@ -1258,7 +1346,11 @@ impl BrowserState {
                     if self.tab != Tab::TrackInspector {
                         commands.extend(self.track_inspector.finish_name(&target));
                     }
-                    if preview_tab && !target.blocked && commands.is_empty() {
+                    if preview_tab
+                        && !target.blocked
+                        && commands.is_empty()
+                        && !preview_rows.dismiss
+                    {
                         self.select_preview_row(
                             ui,
                             preview_rows,
@@ -1296,21 +1388,16 @@ impl BrowserState {
                     .push(Request::Folder(folders::Action::Add(folders)));
             }
             if self.tab == Tab::Files {
-                files.retain(|path| !is_midi(path));
-                match files.len() {
-                    1 => {
-                        self.requests.push(Request::Prepare {
-                            source: files.pop().expect("one dropped file"),
-                            from_library: false,
-                            intent: Intent::Insert(Self::destination(
-                                session,
-                                selected_track,
-                                start_beat,
-                            )),
-                        });
-                    }
-                    0 => {}
-                    _ => self.notice = Some(Err("Drop one audio file at a time.".into())),
+                files.retain(|path| supported(path) || mosaic::supported(path));
+                if files.len() == 1 && mosaic::supported(&files[0]) {
+                    mosaic::Instrument::external(files.remove(0), session.stamp()).queue(ui.ctx());
+                } else if files.iter().any(|path| mosaic::supported(path)) {
+                    self.notice = Some(Err("Drop one Mosaic instrument at a time.".into()));
+                } else if !files.is_empty() {
+                    self.requests.push(Request::DropFiles(
+                        files,
+                        Self::destination(session, selected_track, start_beat),
+                    ));
                 }
             }
         }
@@ -1394,7 +1481,7 @@ impl BrowserState {
                                 ui.painter().vline(
                                     x,
                                     response.rect.y_range().shrink(2.0),
-                                    Stroke::new(2.0, theme::AMBER),
+                                    Stroke::new(2.0, theme::color(theme::AMBER)),
                                 );
                             }
                             if response.clicked() {
@@ -1703,7 +1790,10 @@ impl BrowserState {
                 {
                     toggle = Some(row.path.to_owned());
                 }
-                Some(KeyAction::Enter) if Some(row.path) != project_file && is_midi(row.path) => {
+                Some(KeyAction::Enter)
+                    if Some(row.path) != project_file
+                        && (is_midi(row.path) || mosaic::supported(row.path)) =>
+                {
                     insert = Some(row.path.to_owned());
                 }
                 Some(KeyAction::Audition)
@@ -1959,6 +2049,8 @@ impl BrowserState {
                             }
                             let kind = if row.file.is_none() {
                                 "Folder"
+                            } else if mosaic::supported(row.path) {
+                                "Mosaic instrument"
                             } else if is_midi(row.path) {
                                 "MIDI file"
                             } else {
@@ -2003,7 +2095,9 @@ impl BrowserState {
                                 folder_action = Some(folders::Action::Reveal(row.path.to_owned()));
                                 ui.close();
                             }
-                            if facts.is_some()
+                            if row.file.is_some()
+                                && supported(row.path)
+                                && self.in_approved_folder(row.path)
                                 && row.path.to_str().is_some()
                                 && ui.button("Show similar sounds").clicked()
                             {
@@ -2026,6 +2120,11 @@ impl BrowserState {
                                         sound,
                                         stamp: session.stamp(),
                                     });
+                                } else if mosaic::supported(&entry.path) {
+                                    response.dnd_set_drag_payload(mosaic::Instrument::new(
+                                        &entry.path,
+                                        session.stamp(),
+                                    ));
                                 } else if is_midi(&entry.path) {
                                     response.dnd_set_drag_payload(BrowserMidi(entry.path.clone()));
                                 } else {
@@ -2102,7 +2201,11 @@ impl BrowserState {
         self.files.scroll_to_cursor = false;
         self.files.scroll_to_top = false;
         if let Some(path) = similar {
+            if self.index.facts(&path).is_none() && !self.index.analysing() {
+                self.index.reset(self.roots().cloned().collect());
+            }
             self.index.find_similar(path);
+            ui.ctx().request_repaint();
             self.files.scroll_to_top = true;
             self.query.clear();
         }
@@ -2131,7 +2234,9 @@ impl BrowserState {
             });
         }
         if let Some(path) = insert {
-            if is_midi(&path) {
+            if mosaic::supported(&path) {
+                mosaic::Instrument::new(&path, session.stamp()).queue(ui.ctx());
+            } else if is_midi(&path) {
                 self.midi_open = Some(path);
             } else {
                 self.insert_sample(
@@ -2179,7 +2284,8 @@ impl BrowserState {
             .as_ref()
             .filter(|path| {
                 kit_samples::Sound::find(path).is_some()
-                    || (supported(path) || is_midi(path)) && self.can_read_browser_file(path)
+                    || (supported(path) || is_midi(path) || mosaic::supported(path))
+                        && self.can_read_browser_file(path)
             })
             .cloned();
         self.sample_player.select(selection, auto);
@@ -2510,7 +2616,11 @@ impl BrowserState {
                 .then_some(&mut self.preferences.preset_preview.spectrum),
         );
         ui.horizontal_wrapped(|ui| {
-            if is_midi(&path) {
+            if mosaic::supported(&path) {
+                if ui.add(theme::primary_button("Open in Mosaic…")).clicked() {
+                    mosaic::Instrument::new(&path, session.stamp()).queue(ui.ctx());
+                }
+            } else if is_midi(&path) {
                 if ui.add(theme::primary_button("Add MIDI track")).clicked() {
                     self.midi_open = Some(path.clone());
                 }
@@ -2667,13 +2777,9 @@ impl BrowserState {
     }
 
     fn show_preset_preview(&mut self, ui: &mut Ui, generation: u64, blocked: bool) -> (bool, bool) {
-        let row_focused = self
-            .preset_preview
-            .selected
-            .is_some_and(|row| ui.memory(|memory| memory.has_focus(row)));
-        let space = row_focused
+        let space = self.preview_row_focused(ui.ctx())
             && !blocked
-            && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Space));
+            && ui.input_mut(audition::rows::take_space);
         let current = self
             .preset_preview
             .current
@@ -2787,6 +2893,7 @@ impl BrowserState {
         generation: u64,
         restart: bool,
     ) {
+        self.preset_preview.last_click = rows.click;
         let movement = rows.movement(ui);
         let selected = rows
             .manual
@@ -2990,7 +3097,14 @@ impl BrowserState {
                 return Err(error);
             }
         }
-        changed |= self.factory_kits.pump(ctx, session)?;
+        // A browser kit either replaces an existing kit or appends a new instrument track.
+        let next_track = crate::song::array(&session.document().manifest()["tracks"]).len();
+        if self.factory_kits.pump(ctx, session)? {
+            if let Some(added) = session.track_id(next_track) {
+                self.remember_instrument_track(session.stamp(), added);
+            }
+            changed = true;
+        }
         if changed {
             self.dismiss_device_audition();
         }
@@ -3102,17 +3216,11 @@ impl BrowserState {
                                     .import(&path)
                                     .map(|()| "Custom device imported.")
                             }),
-                        devices::SavedAction::Export(entry) => crate::files::choose_destination(
-                            "Export saved device",
-                            "Custom device",
-                            "notadevice",
-                            None,
-                        )
-                        .map(|path| {
+                        devices::SavedAction::Export(entry, path) => Some(
                             self.saved_devices
                                 .export(&path, &entry)
-                                .map(|()| "Saved device exported.")
-                        }),
+                                .map(|()| "Saved device exported."),
+                        ),
                         devices::SavedAction::ConfirmTrash(entry) => {
                             self.devices.confirm_trash(entry);
                             ctx.request_repaint();
@@ -3168,7 +3276,7 @@ impl BrowserState {
                     self.check_existing_folders();
                     if self.selected.as_deref().is_some_and(|path| {
                         kit_samples::Sound::find(path).is_none()
-                            && (supported(path) || is_midi(path))
+                            && (supported(path) || is_midi(path) || mosaic::supported(path))
                             && (!self.in_approved_folder(path)
                                 || sample_index::signature(path).is_none())
                     }) {
@@ -3199,6 +3307,9 @@ impl BrowserState {
                     } else {
                         Err("The file is no longer in an approved Browser folder.".to_owned())
                     }
+                }
+                Request::DropFiles(paths, destination) => {
+                    self.prepare_dropped_files(session, paths.into_iter(), destination)
                 }
                 Request::Prepare {
                     source,
@@ -3252,7 +3363,23 @@ impl BrowserState {
         }
         self.scans = scans;
         if index_changed {
+            // Another folder can finish scanning after a row's context menu was used.
+            // Only the current scan can authorize retaining the query.
+            let anchor = self
+                .index
+                .similar_anchor()
+                .filter(|path| {
+                    self.in_approved_folder(path)
+                        && self
+                            .library
+                            .binary_search_by(|entry| entry.path.as_path().cmp(path))
+                            .is_ok()
+                })
+                .map(Path::to_owned);
             self.rebuild_files();
+            if let Some(path) = anchor {
+                self.index.find_similar(path);
+            }
         }
         if let Some(path) = &self.pending_clip_location
             && !self.scans.iter().any(|(root, _)| path.starts_with(root))
@@ -3297,23 +3424,24 @@ impl BrowserState {
                         .to_string_lossy();
                     changed = true;
                     let recent = pending.original_source.as_ref().unwrap_or(&pending.source);
-                    if recent.to_str().is_some() {
-                        self.preferences.recent.retain(|path| path != recent);
-                        self.preferences.recent.insert(0, recent.clone());
-                        self.preferences.recent.truncate(20);
+                    if let Some(path) = recent.to_str() {
+                        self.preferences
+                            .remember_import(path, self.state_root.as_deref());
                         self.dirty = true;
                     }
-                    if !matches!(
-                        pending.destination.target,
-                        AudioImportTarget::Session { .. }
-                    ) && let Some(index) = session.track_index(track)
+                    if let AudioImportTarget::Session { scene, .. } = pending.destination.target {
+                        self.imported_clip = session
+                            .session_clip_id(track, scene)
+                            .map(|clip| ImportedClip::Session(track, scene, clip));
+                    } else if let Some(index) = session.track_index(track)
                         && let Some(clips) =
                             session.document().manifest()["tracks"][index]["audioClips"].as_array()
                         && let Some(data) = clips.last()
                         && let Some(clip) =
                             session.clip_id(track, ndms_session::ClipKind::Audio, clips.len() - 1)
                     {
-                        self.imported_clip = Some((track, clips.len() - 1, clip));
+                        self.imported_clip =
+                            Some(ImportedClip::Arrangement(track, clips.len() - 1, clip));
                         if data["warpEnabled"] == 1
                             || data["pitchSemitones"]
                                 .as_i64()
@@ -3331,7 +3459,17 @@ impl BrowserState {
                     self.notice = Some(Ok(format!("Added {name}")));
                     Ok(())
                 });
-            if let Err(error) = result {
+            let next = if pending.remaining.len() > 0
+                && (result.is_ok() || pending.destination.stamp == session.stamp())
+            {
+                let destination =
+                    Self::destination(session, None, pending.destination.target.beat());
+                self.prepare_dropped_files(session, pending.remaining, destination)
+            } else {
+                Ok(())
+            };
+            if let Err(error) = result.and(next) {
+                ctx.request_repaint();
                 self.notice = Some(Err(error.clone()));
                 return Err(error);
             }
@@ -3403,6 +3541,36 @@ impl BrowserState {
         });
     }
 
+    // Each file owns its preview and undo step. Only start the next decoder after
+    // the previous file settles, so it sees the revision produced by that edit.
+    fn prepare_dropped_files(
+        &mut self,
+        session: &ProjectSession,
+        mut paths: std::vec::IntoIter<PathBuf>,
+        mut destination: Destination,
+    ) -> Result<(), String> {
+        let mut outcome = Ok(());
+        while let Some(source) = paths.next() {
+            match self.prepare(session, source, false, Intent::Insert(destination)) {
+                Ok(()) => {
+                    self.pending
+                        .as_mut()
+                        .expect("pending audio insert")
+                        .remaining = paths;
+                    break;
+                }
+                Err(error) => {
+                    if self.pending.is_some() || destination.stamp != session.stamp() {
+                        return Err(error);
+                    }
+                    outcome = Err(error);
+                    destination = Self::destination(session, None, destination.target.beat());
+                }
+            }
+        }
+        outcome
+    }
+
     fn prepare(
         &mut self,
         session: &ProjectSession,
@@ -3416,7 +3584,10 @@ impl BrowserState {
             }
             return Ok(());
         }
-        if !(supported(&source) || matches!(intent, Intent::Audition) && is_midi(&source)) {
+        if !(supported(&source)
+            || matches!(intent, Intent::Audition)
+                && (is_midi(&source) || mosaic::supported(&source)))
+        {
             return Err("Choose a WAV, AIFF, FLAC or MP3 file.".into());
         }
         let canonical = source
@@ -3465,11 +3636,20 @@ impl BrowserState {
         let progress = Arc::new(Mutex::new(ImportPreview::default()));
         let worker_progress = Arc::downgrade(&progress);
         let worker_source = original_source.clone();
+        let library_root = self
+            .roots()
+            .find(|root| canonical.starts_with(root))
+            .cloned();
         let job = std::thread::Builder::new()
             .name("ndms-audio-import".into())
             .spawn(move || {
-                let staged = import_progress::stage(&canonical, &root, worker_progress)
-                    .map_err(|error| format!("Audio import failed: {error}"))?;
+                let staged = import_progress::stage(
+                    &canonical,
+                    &root,
+                    library_root.as_deref(),
+                    worker_progress,
+                )
+                .map_err(|error| format!("Audio import failed: {error}"))?;
                 let (tempo, transpose) = staged.facts.adjustments(warp_loops, project_key);
                 snapshot
                     .preview_local_audio(
@@ -3493,6 +3673,7 @@ impl BrowserState {
             original_source,
             destination,
             progress,
+            remaining: Default::default(),
         });
         Ok(())
     }
@@ -4612,6 +4793,8 @@ mod tests {
         );
     }
 
+    include!("browser/mosaic_tests.rs");
+
     #[test]
     fn factory_sound_drag_publishes_one_pad_as_audio_and_sampler_input() {
         let ctx = Context::default();
@@ -5015,7 +5198,7 @@ mod tests {
         let state = root.join("State");
         Audio {
             sample_rate: 48_000,
-            frames: vec![[0.125, -0.125]; 512],
+            frames: vec![[0.125, -0.125]; 48_000],
         }
         .write_wav(&source)
         .unwrap();
@@ -5052,7 +5235,7 @@ mod tests {
         );
 
         let mut app = crate::Desktop::empty(None, Vec::new());
-        app.browser.configure(Some(state));
+        app.browser.configure(Some(state.clone()));
         let origins = app.browser.origin_paths();
         let mut forged = clip.clone();
         forged["source"] = serde_json::json!(other);
@@ -5081,13 +5264,117 @@ mod tests {
         app.dispatch(locate(), &ctx);
         assert!(!app.browser_visible);
         app.browser.preferences.roots.push(root.clone());
-        assert_eq!(
-            app.browser.origin_paths().resolve(&reference),
-            Some(source.clone())
+        let folder_grant = app.browser.origin_paths();
+        assert_eq!(folder_grant.resolve(&reference), Some(source.clone()));
+
+        let before = session.document().manifest().clone();
+        session.undo(session.stamp()).unwrap();
+        assert!(session.document().manifest()["tracks"][0]["audioClips"][0].is_null());
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+        for i in 0..20 {
+            let path = root.join(format!("Next {i}.wav"));
+            Audio {
+                sample_rate: 48_000,
+                frames: vec![[0.25, -0.25]; 512],
+            }
+            .write_wav(&path)
+            .unwrap();
+            browser.request_drop(
+                AudioDrop::File(path),
+                session.stamp(),
+                AudioImportTarget::Arrangement {
+                    track,
+                    beat: 4. + i as f64 * 4.,
+                },
+            );
+            while !browser.pump(&ctx, &mut session, Some(track), 0.).unwrap() {
+                assert!(Instant::now() < deadline, "sample import timed out");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        let mut app = crate::Desktop::empty(None, Vec::new());
+        app.browser.configure(Some(state));
+        assert_eq!(app.browser.preferences.recent.len(), 20);
+        assert!(!app.browser.preferences.recent.contains(&source));
+        let origins = app.browser.origin_paths();
+        assert_eq!(origins.resolve(&reference), Some(source.clone()));
+        assert!(origins.resolve(other.to_str().unwrap()).is_none());
+        assert!(
+            origins
+                .resolve(root.join("./Original.wav").to_str().unwrap())
+                .is_none()
         );
+        let reopened = ProjectDocument::open(&project).unwrap();
+        let original = reopened.manifest().clone();
+        app.workspace = Some(crate::Workspace::new(reopened, &ctx, false));
+        ctx.enable_accesskit();
+        ctx.style_mut(|style| style.animation_time = 0.);
+        app.browser_visible = false;
+        app.show_mixer = false;
+        app.show_inspector = false;
+        for (label, button) in [
+            ("Original", egui::PointerButton::Secondary),
+            ("Locate ⏵", egui::PointerButton::Primary),
+            ("In browser", egui::PointerButton::Primary),
+        ] {
+            let tree = desktop_frame(&ctx, &mut app, vec![])
+                .platform_output
+                .accesskit_update
+                .unwrap();
+            let bounds = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(label))
+                .unwrap_or_else(|| panic!("Missing {label}"))
+                .1
+                .bounds()
+                .unwrap();
+            let pos = pos2(
+                (bounds.x0 + bounds.x1) as f32 / 2.,
+                (bounds.y0 + bounds.y1) as f32 / 2.,
+            );
+            let pointer = |pressed| egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            desktop_frame(
+                &ctx,
+                &mut app,
+                vec![egui::Event::PointerMoved(pos), pointer(true)],
+            );
+            desktop_frame(&ctx, &mut app, vec![pointer(false)]);
+        }
+        assert!(app.browser_visible);
+        assert!(app.browser.files.mode == Mode::Browse);
+        assert_eq!(app.browser.files.cursor.as_ref(), Some(&source));
+        assert!(!app.browser.in_approved_folder(&source));
+        let files = desktop_frame(&ctx, &mut app, vec![]);
+        assert!(label_position(&files, "Neighbor.wav").is_none());
+        assert!(
+            files
+                .platform_output
+                .accesskit_update
+                .unwrap()
+                .nodes
+                .iter()
+                .any(|(_, node)| {
+                    node.label().or(node.value()) == Some("Original.wav")
+                        && node
+                            .description()
+                            .is_some_and(|s| s.starts_with("Source of the selected audio clip"))
+                })
+        );
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(session.document().manifest(), &original);
+        assert!(!session.can_undo());
+        assert!(!app.playback.playing);
         fs::remove_file(&source).unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(&other, &source).unwrap();
+        assert!(folder_grant.resolve(&reference).is_none());
         assert!(app.browser.origin_paths().resolve(&reference).is_none());
     }
 
@@ -5291,7 +5578,7 @@ mod tests {
             .iter()
             .find_map(|paint| match &paint.shape {
                 egui::Shape::LineSegment { points, stroke }
-                    if stroke.color == theme::AMBER
+                    if stroke.color == theme::color(theme::AMBER)
                         && points[0].x == points[1].x
                         && (points[0].y..=points[1].y).contains(&lane.y) =>
                 {

@@ -84,11 +84,12 @@ impl Studio {
         self.frame(vec![click(&output, label)]);
     }
 
-    fn activate(&mut self, row: &str) {
+    fn double_click(&mut self, row: &str) {
         self.wait(row, |studio| studio.shows(row));
         let center = text_position(&self.frame(Vec::new()), row).unwrap();
-        self.frame(pointer(center, egui::PointerButton::Primary, true));
-        self.frame(pointer(center, egui::PointerButton::Primary, false));
+        for pressed in [true, false, true, false] {
+            self.frame(pointer(center, egui::PointerButton::Primary, pressed));
+        }
     }
 
     fn select_track(&mut self) {
@@ -195,7 +196,7 @@ fn f1748_earlier_scans_fill_the_categories_but_a_review_comes_before_use() {
     assert!(studio.approved().is_empty());
     assert!(!studio.app.settings.is_open());
 
-    studio.activate("Suite Hall");
+    studio.double_click("Suite Hall");
     assert!(studio.app.settings.is_open());
     studio.wait("the review", |studio| {
         labels(&studio.frame(Vec::new())).contains("Approve and scan")
@@ -207,7 +208,7 @@ fn f1748_earlier_scans_fill_the_categories_but_a_review_comes_before_use() {
     studio.approve(suite());
     assert_eq!(studio.approved().len(), 3);
     assert_eq!(studio.session().document().manifest(), &before);
-    studio.activate("Suite Hall");
+    studio.double_click("Suite Hall");
     assert!(!studio.app.settings.is_open());
     let after = studio.session().document().manifest().clone();
     let device = &after["tracks"][0]["devices"][0];
@@ -226,7 +227,7 @@ fn f1748_earlier_scans_fill_the_categories_but_a_review_comes_before_use() {
     let reopened = studio.session().document().manifest().clone();
     assert_eq!(reopened["tracks"], after["tracks"]);
     assert!(studio.approved().is_empty());
-    studio.activate("Suite Hall");
+    studio.double_click("Suite Hall");
     assert!(studio.app.settings.is_open());
     assert_eq!(studio.session().document().manifest(), &reopened);
 }
@@ -293,7 +294,7 @@ fn f1748_a_file_picked_by_hand_stays_listed_after_its_review() {
     let bundle = staged(BinaryFormat::Vst3, &path);
     studio.record(&bundle, false, &suite());
     studio.press(REVERB);
-    studio.activate("Suite Hall");
+    studio.double_click("Suite Hall");
     studio.approve(suite());
     // The scanner thread saves what it found for the settings page.
     studio.record(&bundle, true, &suite());
@@ -313,7 +314,7 @@ fn f1748_a_discarded_review_changes_no_record() {
     let before = records(root.path());
     assert_eq!(before.len(), 1);
     studio.press(REVERB);
-    studio.activate("Suite Hall");
+    studio.double_click("Suite Hall");
     studio.press("Discard selection");
     studio.press("Cancel");
     assert!(studio.approved().is_empty());

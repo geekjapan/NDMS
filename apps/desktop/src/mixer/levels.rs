@@ -9,6 +9,13 @@ use ndms_session::TrackId;
 use crate::theme::*;
 use crate::workspace_ui::project_focus;
 
+#[derive(Clone, Copy, Hash)]
+pub(super) enum Bus {
+    Track(TrackId),
+    Master,
+    Cue,
+}
+
 #[derive(Clone, Copy, Default)]
 struct PeakHold {
     peak: [f32; 2],
@@ -19,7 +26,7 @@ pub(super) fn meter(
     ui: &mut Ui,
     rect: Rect,
     rails: [Rect; 2],
-    identity: (u64, Option<TrackId>),
+    identity: (u64, Bus),
     name: &str,
     reading: Option<MixerLevel>,
     playing: bool,
@@ -39,7 +46,7 @@ pub(super) fn meter(
 pub(super) fn paint(
     ui: &Ui,
     rails: [Rect; 2],
-    identity: (u64, Option<TrackId>),
+    identity: (u64, Bus),
     reading: Option<MixerLevel>,
     playing: bool,
     clear_hold: bool,
@@ -54,10 +61,14 @@ pub(super) fn paint(
         std::array::from_fn(|channel| previous.peak[channel].max(values.peak[channel]))
     };
     ui.data_mut(|data| data.insert_temp(id, PeakHold { peak, playing }));
+    let safe = role_color("MeterSafe", GREEN);
+    let caution = role_color("MeterHot", WARNING);
+    let over = role_color("MeterOver", DANGER);
+    let well = role_color("Well", color(WELL));
     for (i, rail) in rails.into_iter().enumerate() {
         let value = |level| coordinate(rail, horizontal, level);
         let painter = ui.painter();
-        painter.rect_filled(rail, radius(RadiusStep::ValueBar, 2), WELL);
+        painter.rect_filled(rail, radius(RadiusStep::ValueBar, 2), well);
         let fill = |from, to, color| {
             if to > from {
                 let filled = if horizontal {
@@ -71,16 +82,16 @@ pub(super) fn paint(
         let level = fraction(values.peak[i]);
         let hot = db_fraction(-6.0);
         let clip = db_fraction(0.0);
-        fill(0.0, level.min(hot), role_color("MeterSafe", GREEN));
-        fill(hot, level.min(clip), role_color("MeterHot", WARNING));
-        fill(clip, level, role_color("MeterOver", DANGER));
+        fill(0.0, level.min(hot), safe);
+        fill(hot, level.min(clip), caution);
+        fill(clip, level, over);
         if values.rms[i] > 0.0 {
             mark(
                 ui,
                 rail.shrink2(vec2(1.0, 1.0)),
                 horizontal,
                 fraction(values.rms[i]),
-                INK,
+                color(INK),
             );
         }
         if values.true_peak[i] > values.peak[i] {
@@ -90,14 +101,22 @@ pub(super) fn paint(
                 horizontal,
                 fraction(values.true_peak[i]),
                 if values.true_peak[i] >= 1.0 {
-                    DANGER
+                    over
                 } else {
-                    AMBER
+                    color(AMBER)
                 },
             );
         }
         if peak[i] > 0.0 {
-            mark(ui, rail, horizontal, fraction(peak[i]), INK);
+            let hold = fraction(peak[i]);
+            let ink = if hold >= clip {
+                over
+            } else if hold >= hot {
+                caution
+            } else {
+                safe
+            };
+            mark(ui, rail, horizontal, hold, ink);
         }
     }
     readings(reading, peak)
@@ -172,6 +191,57 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn f1898_studio_light_uses_distinct_meter_zones_in_each_look() {
+        let ctx = egui::Context::default();
+        let appearance = Appearance {
+            color_mode: ColorMode::Light,
+            ..Default::default()
+        };
+        for (classic, expected) in [
+            (
+                false,
+                [[0x3E, 0x9E, 0x4A], [0xC9, 0x8A, 0x12], [0xC8, 0x34, 0x3A]],
+            ),
+            (
+                true,
+                [[0x22, 0x69, 0x2B], [0x7A, 0x4F, 0], [0xB3, 0x26, 0x2C]],
+            ),
+        ] {
+            apply_appearance(&ctx, classic, appearance);
+            let output = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let rail = Rect::from_min_size(pos2(20., 20.), vec2(132., 10.));
+                    paint(
+                        ui,
+                        [rail, rail.translate(vec2(0., 12.))],
+                        (0, Bus::Master),
+                        Some(MixerLevel {
+                            peak: [2., 0.],
+                            ..Default::default()
+                        }),
+                        true,
+                        false,
+                    );
+                });
+            });
+            let colors = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Rect(rect)
+                        if rect.rect.top() == 20. && rect.rect.width() < 132. =>
+                    {
+                        let [r, g, b, _] = rect.fill.to_array();
+                        Some([r, g, b])
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(colors, expected);
+        }
+    }
+
+    #[test]
     fn f1916_meter_colors_wear_and_revert_without_moving_the_db_zones() {
         let ctx = egui::Context::default();
         install_offscreen(&ctx, false);
@@ -182,7 +252,7 @@ mod tests {
                     paint(
                         ui,
                         [rail, rail.translate(vec2(0.0, 12.0))],
-                        (0, None),
+                        (0, Bus::Master),
                         Some(MixerLevel {
                             peak: [2.0, 0.0],
                             ..Default::default()
@@ -206,7 +276,12 @@ mod tests {
                     .expect("painted meter zone")
             })
         };
-        let stock = zones([GREEN, WARNING, DANGER]);
+        let studio = [
+            egui::Color32::from_rgb(0x6c, 0xc6, 0x73),
+            egui::Color32::from_rgb(0xf2, 0xb5, 0x3c),
+            egui::Color32::from_rgb(0xf0, 0x6a, 0x6e),
+        ];
+        let stock = zones(studio);
         let mut draft = templates().studio.data().clone();
         let changed = [
             (
@@ -232,6 +307,6 @@ mod tests {
         let skin = SkinPreview::apply(&ctx, AppearanceLook::New, &draft, true).unwrap();
         assert_eq!(zones(changed.map(|(_, _, color)| color)), stock);
         drop(skin);
-        assert_eq!(zones([GREEN, WARNING, DANGER]), stock);
+        assert_eq!(zones(studio), stock);
     }
 }

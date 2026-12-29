@@ -610,3 +610,555 @@ fn saved_sample_rebase_keeps_undo_redo_bytes_after_bundle_exchange() {
     assert_eq!(fs::read(destination.join(&updated_ref)).unwrap(), updated);
     assert_eq!(fs::read(source.join(&original_ref)).unwrap(), original);
 }
+
+#[test]
+fn f2372_record_take_over_resume_and_save_custom_slots() {
+    use ndms_session::{
+        AutomationBreakpoint, AutomationLaneKey, AutomationTarget, BuiltinAutomationEdit,
+    };
+
+    let point = |beat, value| AutomationBreakpoint {
+        beat,
+        value,
+        curve: 0.,
+    };
+    for (stage, kind, key, source) in [
+        (
+            DeviceKind::Midi,
+            7,
+            AutomationLaneKey(4, 0, 1),
+            "export default device({kind:'midi',params:{old:percent(0),gain:percent(50)},onNote(n){send(n);}});",
+        ),
+        (
+            DeviceKind::Instrument,
+            20,
+            AutomationLaneKey(2, -1, 1),
+            "export default device({kind:'instrument',params:{old:percent(0),gain:percent(50)},voice:{process(){return [gain,0];}}});",
+        ),
+        (DeviceKind::Audio, 28, AutomationLaneKey(2, 0, 1), AUDIO),
+    ] {
+        let mut session = new_session();
+        let track = session.track_id(0).unwrap();
+        let device = insert(&mut session, stage, kind);
+        let source_edit = |source: &str| Command::SetCustomDeviceSource {
+            device,
+            source: source.into(),
+        };
+        apply(
+            &mut session,
+            &[
+                source_edit(source),
+                source_edit(
+                    &source
+                        .replace("old:percent(0),", "")
+                        .replace("old:percent(25),", ""),
+                ),
+            ],
+        );
+        let parameter_id = inspect_bytes(&compiler::compile(source).unwrap())
+            .unwrap()
+            .parameters[1]
+            .id;
+        let change = |normalized| Command::SetCustomDeviceParameter {
+            device,
+            parameter_id,
+            normalized,
+        };
+        let edit = |action| Command::EditBuiltinAutomation {
+            track: Some(track),
+            expected: key,
+            action,
+        };
+        let target = AutomationTarget::Device { device, param: 1 };
+        assert_eq!(
+            session.recordable_parameter(&change(0.25)),
+            Some((target, 0.25)),
+            "{stage:?}"
+        );
+        assert!(
+            session
+                .apply(
+                    session.stamp(),
+                    &[Command::AddAutomationLane {
+                        target: AutomationTarget::Device { device, param: 0 }
+                    }]
+                )
+                .is_err()
+        );
+        apply(&mut session, &[edit(BuiltinAutomationEdit::Add { key })]);
+        session
+            .check_parameter_recording_start(target, 0.5, false)
+            .unwrap();
+        let writes = vec![(change(0.75), vec![point(0.5, 0.25), point(1., 0.75)])];
+        let before = session.document().manifest().clone();
+        let checkpoint = session
+            .command_snapshot()
+            .checkpoint_parameters(&[(0, writes.clone())].into())
+            .unwrap();
+        assert!(
+            checkpoint
+                .prepare(&session, session.stamp(), 0)
+                .unwrap()
+                .is_some()
+        );
+        session
+            .apply_recorded_parameters(session.stamp(), &writes)
+            .unwrap();
+        let recorded = session.document().manifest().clone();
+        let lane = &recorded["tracks"][0]["automation"][0];
+        if stage == DeviceKind::Instrument {
+            assert_eq!(lane["target"], 3);
+            assert_eq!(lane["pluginParamId"], "gain");
+            assert_eq!(lane["paramIndex"], -1);
+        } else {
+            assert_eq!(lane["target"], key.0);
+            assert_eq!(lane["paramIndex"], 1);
+        }
+        assert_eq!(lane["deviceIndex"], key.1);
+        assert_eq!(lane["points"][0]["value"], 0.5);
+        assert_eq!(
+            lane["points"].as_array().unwrap().last().unwrap()["value"],
+            0.75
+        );
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &recorded);
+        session
+            .apply_manual(session.stamp(), &[change(0.125)])
+            .unwrap();
+        assert_eq!(
+            session.playback_document().unwrap().manifest()["tracks"][0]["automation"][0]["points"],
+            json!([])
+        );
+        apply(
+            &mut session,
+            &[Command::ReenableBuiltinAutomation {
+                track: Some(track),
+                index: Some(0),
+            }],
+        );
+        assert!(!session.has_automation_overrides());
+        apply(
+            &mut session,
+            &[edit(BuiltinAutomationEdit::Replace {
+                index: 0,
+                points: vec![point(0., 0.375)],
+            })],
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("automation.nota");
+        ndms_storage::save_as(session.document(), &path).unwrap();
+        let reopened = ProjectDocument::open(&path).unwrap();
+        assert_eq!(
+            reopened.manifest()["tracks"][0]["automation"][0]["points"][0]["value"],
+            0.375
+        );
+        let row = &reopened.manifest()["tracks"][0];
+        let node = match stage {
+            DeviceKind::Audio => &row["devices"][0],
+            DeviceKind::Midi => &row["midiEffects"][0],
+            DeviceKind::Instrument => &row["instrument"],
+        };
+        assert_eq!(
+            authored_state(&reopened, node).values(),
+            &[(parameter_id, 0.125)]
+        );
+        apply(
+            &mut session,
+            &[edit(BuiltinAutomationEdit::Remove { index: 0 })],
+        );
+        assert_eq!(
+            session.document().manifest()["tracks"][0]["automation"],
+            json!([])
+        );
+    }
+}
+
+#[test]
+fn f2372_master_edits_preserve_rack_lane_ids_and_external_state_on_disk() {
+    use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
+    use ndms_session::{AutomationPoint, AutomationTarget};
+
+    let mut session = new_session();
+    let id = insert(&mut session, DeviceKind::Audio, 28);
+    apply(
+        &mut session,
+        &[Command::SetCustomDeviceSource {
+            device: id,
+            source: AUDIO.into(),
+        }],
+    );
+    let mut manifest = session.document().manifest().clone();
+    let device = manifest["tracks"][0]["devices"][0].clone();
+    let bytes = authored_state(session.document(), &device).to_bytes();
+    let mut rack = RackState::empty(RackKind::Audio);
+    rack.chains.push(Chain {
+        effects: vec![Child {
+            kind: 28,
+            payload: Payload::Bytes(bytes.clone()),
+            ..Child::default()
+        }],
+        ..Chain::default()
+    });
+    let blob = rack.encode().unwrap();
+    let (doc, path) = session.document().with_plugin_state(&blob).unwrap();
+    manifest["tracks"][0]["devices"] = json!([{"builtinKind":5,"state":path}]);
+    let lanes = json!([{"target":2,"deviceIndex":0,"chain":0,"slot":0,"chainUid":1234,
+        "paramIndex":1,"points":[{"beat":0,"value":0.125}],"future":{"keep":42}}]);
+    manifest["tracks"][0]["automation"] = lanes.clone();
+    manifest["master"]["devices"] = json!([device]);
+    let mut session = ProjectSession::new(doc.with_manifest(manifest).unwrap());
+    let before = session.document().manifest().clone();
+    apply(
+        &mut session,
+        &[Command::SetAutomationPoint {
+            target: AutomationTarget::MasterDevice { index: 0, param: 1 },
+            beat: 1.,
+            point: Some(AutomationPoint {
+                value: 0.625,
+                curve: 0.,
+            }),
+        }],
+    );
+    let after = session.document().manifest().clone();
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &after);
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("master.nota");
+    ndms_storage::save_as(session.document(), &out).unwrap();
+    let saved = ProjectDocument::open(&out).unwrap();
+    let root = saved.manifest();
+    let master = &root["master"];
+    let lane = &master["automation"][0];
+    assert_eq!(lane["target"], 2);
+    assert_eq!(lane["deviceIndex"], 0);
+    assert_eq!(lane["paramIndex"], 1);
+    assert_eq!(lane["points"][0]["value"], 0.625);
+    assert_eq!(
+        authored_state(&saved, &master["devices"][0]).to_bytes(),
+        bytes
+    );
+    let owner = &root["tracks"][0];
+    assert_eq!(owner["automation"], lanes);
+    let state = owner["devices"][0]["state"].as_str().unwrap();
+    assert_eq!(
+        fs::read(saved.resolve_bundle_file(state).unwrap()).unwrap(),
+        blob
+    );
+}
+
+fn rack_project() -> (ProjectSession, DeviceId) {
+    let mut session = new_session();
+    let rack = insert(&mut session, DeviceKind::Audio, 5);
+    let edit = |edit| Command::EditRack { rack, edit };
+    let add = edit(ndms_session::RackEdit::AddChild {
+        chain: 0,
+        kind: DeviceKind::Audio,
+        builtin_kind: 28,
+    });
+    apply(
+        &mut session,
+        &[
+            edit(ndms_session::RackEdit::AddChain {
+                instrument_kind: None,
+            }),
+            add.clone(),
+            add,
+        ],
+    );
+    (session, rack)
+}
+
+fn rack_state(session: &ProjectSession, rack: DeviceId, slot: usize) -> SavedState {
+    let root = session.rack_state(rack).unwrap();
+    SavedState::from_bytes(root.chains[0].effects[slot].payload.bytes().unwrap()).unwrap()
+}
+
+#[test]
+fn f2356_rack_source_keeps_sibling_state_and_rejects_stale_or_conflicting_edits() {
+    use ndms_session::RackEdit;
+    let (mut session, rack) = rack_project();
+    let edit = |edit| Command::EditRack { rack, edit };
+    let original = rack_state(&session, rack, 1);
+    let replace = |source: &str| {
+        edit(RackEdit::SetCustomSource {
+            chain: 0,
+            slot: 1,
+            expected: Some(*original.source_fingerprint()),
+            source: source.into(),
+        })
+    };
+    apply(
+        &mut session,
+        &[edit(RackEdit::SetCustomParameter {
+            chain: 0,
+            slot: 1,
+            parameter: 0,
+            normalized: 0.375,
+        })],
+    );
+    assert_eq!(rack_state(&session, rack, 1).values()[0].1, 0.375);
+    let before = session.rack_state(rack).unwrap();
+    assert!(session.apply(session.stamp(), &[replace(MIDI)]).is_err());
+    apply(&mut session, &[replace(NEW_AUDIO)]);
+    let changed = rack_state(&session, rack, 1);
+    assert_ne!(changed.source_fingerprint(), original.source_fingerprint());
+    assert!(changed.values().contains(&(original.values()[0].0, 0.375)));
+    assert_eq!(rack_state(&session, rack, 0), original);
+    assert!(session.apply(session.stamp(), &[replace(AUDIO)]).is_err());
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap(), before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(rack_state(&session, rack, 1), changed);
+    let bytes = compiler::compile_with_slots(AUDIO, &[original.values()[0].0]).unwrap();
+    let fingerprint =
+        ProgramDigest::from_bytes(inspect_bytes(&bytes).unwrap().source_fingerprint).to_string();
+    session.undo(session.stamp()).unwrap();
+    let doc = session
+        .document()
+        .with_custom_source(&fingerprint, "preserve this source")
+        .unwrap();
+    let mut conflict = ProjectSession::new(doc);
+    let rack = conflict
+        .device_id(conflict.track_id(0).unwrap(), DeviceKind::Audio, 0)
+        .unwrap();
+    let stamp = conflict.stamp();
+    assert!(
+        conflict
+            .apply(
+                stamp,
+                &[Command::EditRack {
+                    rack,
+                    edit: RackEdit::SetCustomSource {
+                        chain: 0,
+                        slot: 1,
+                        expected: Some(*original.source_fingerprint()),
+                        source: AUDIO.into()
+                    }
+                }]
+            )
+            .is_err()
+    );
+    assert_eq!(conflict.stamp(), stamp);
+    assert_eq!(
+        conflict
+            .document()
+            .read_custom_source(&fingerprint)
+            .unwrap()
+            .as_deref(),
+        Some("preserve this source")
+    );
+    assert_eq!(conflict.rack_state(rack).unwrap(), before);
+}
+
+#[test]
+fn f2372_custom_rack_take_isolated_from_sibling_and_parent_survives_reopen() {
+    use ndms_session::{
+        AutomationBreakpoint, AutomationPoint, AutomationTarget, RackCustomParameter,
+    };
+    let (mut session, rack) = rack_project();
+    let track = session.track_id(0).unwrap();
+    let control = RackCustomParameter {
+        outer_chain: None,
+        chain: 0,
+        slot: 1,
+        parameter: 0,
+    };
+    let target = AutomationTarget::RackCustom { rack, control };
+    let change = |v| control.command(rack, v);
+    let sibling = AutomationTarget::RackCustom {
+        rack,
+        control: RackCustomParameter { slot: 0, ..control },
+    };
+    let point = |target| Command::SetAutomationPoint {
+        target,
+        beat: 0.,
+        point: Some(AutomationPoint {
+            value: 0.375,
+            curve: 0.,
+        }),
+    };
+    apply(
+        &mut session,
+        &[point(sibling), Command::AddAutomationLane { target }],
+    );
+    let old = session.document().manifest().clone();
+    assert_eq!(
+        session.recordable_parameter(&change(0.75)),
+        Some((target, 0.75))
+    );
+    session
+        .check_parameter_recording_start(target, 0.5, false)
+        .unwrap();
+    let writes = vec![(
+        change(0.75),
+        vec![
+            AutomationBreakpoint {
+                beat: 0.5,
+                value: 0.25,
+                curve: 0.,
+            },
+            AutomationBreakpoint {
+                beat: 1.,
+                value: 0.75,
+                curve: 0.,
+            },
+        ],
+    )];
+    let checkpoint = session
+        .command_snapshot()
+        .checkpoint_parameters(&[(0, writes.clone())].into())
+        .unwrap();
+    let recovery = checkpoint
+        .prepare(&session, session.stamp(), 0)
+        .unwrap()
+        .unwrap();
+    session
+        .apply_recorded_parameters(session.stamp(), &writes)
+        .unwrap();
+    let recorded = session.document().manifest().clone();
+    let lanes = &recorded["tracks"][0]["automation"];
+    assert_eq!(
+        lanes,
+        &recovery.document().manifest()["tracks"][0]["automation"]
+    );
+    assert_eq!(lanes[0], old["tracks"][0]["automation"][0]);
+    for (key, v) in [
+        ("chain", 0),
+        ("slot", 1),
+        ("deviceIndex", 0),
+        ("target", 2),
+        ("paramIndex", 0),
+    ] {
+        assert_eq!(lanes[1][key], v);
+    }
+    assert_eq!(lanes[1]["points"][0]["value"], 1.);
+    assert_eq!(
+        lanes[1]["points"].as_array().unwrap().last().unwrap()["value"],
+        0.75
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &old);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &recorded);
+    session
+        .apply_manual(session.stamp(), &[change(0.125)])
+        .unwrap();
+    let active = session.playback_document().unwrap();
+    let playing = &active.manifest()["tracks"][0]["automation"];
+    assert_eq!(playing[0], lanes[0]);
+    assert_eq!(playing[1]["points"], json!([]));
+    apply(
+        &mut session,
+        &[Command::ReenableBuiltinAutomation {
+            track: Some(track),
+            index: Some(1),
+        }],
+    );
+    assert!(!session.has_automation_overrides());
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("custom.nota");
+    ndms_storage::save_as(session.document(), &path).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    let rack = reopened
+        .device_id(reopened.track_id(0).unwrap(), DeviceKind::Audio, 0)
+        .unwrap();
+    assert_eq!(
+        reopened.document().manifest()["tracks"][0]["automation"],
+        *lanes
+    );
+    assert_eq!(rack_state(&reopened, rack, 1).values()[0].1, 0.125);
+    assert_eq!(rack_state(&reopened, rack, 0).values()[0].1, 1.);
+}
+
+#[test]
+fn f2356_reviewed_preset_replacement_and_remove_then_insert_retire_child_approvals() {
+    use ndms_session::RackEdit;
+    let (mut session, rack) = rack_project();
+    let track = session.track_id(0).unwrap();
+    let initial = session.custom_rack_layout(rack);
+    let preset = ndms_session::preset::capture_rack(&session, track, DeviceKind::Audio, 0).unwrap();
+    let preview = session
+        .preview_rack_replacement(session.stamp(), rack, DeviceKind::Audio, 5, &preset)
+        .unwrap();
+    session.commit_preview(preview).unwrap();
+    assert_ne!(session.custom_rack_layout(rack), initial);
+    session.undo(session.stamp()).unwrap();
+    let edit = |edit| Command::EditRack { rack, edit };
+    let kind = DeviceKind::Audio;
+    apply(
+        &mut session,
+        &[
+            edit(RackEdit::RemoveChild {
+                chain: 0,
+                slot: 1,
+                kind,
+            }),
+            edit(RackEdit::RemoveChild {
+                chain: 0,
+                slot: 0,
+                kind,
+            }),
+            edit(RackEdit::AddChild {
+                chain: 0,
+                kind,
+                builtin_kind: 28,
+            }),
+        ],
+    );
+    let single = session.custom_rack_layout(rack);
+    apply(
+        &mut session,
+        &[
+            edit(RackEdit::RemoveChild {
+                chain: 0,
+                slot: 0,
+                kind,
+            }),
+            edit(RackEdit::AddChild {
+                chain: 0,
+                kind,
+                builtin_kind: 28,
+            }),
+        ],
+    );
+    assert_ne!(session.custom_rack_layout(rack), single);
+}
+
+#[test]
+fn f2356_ungroup_keeps_the_bypass_selected_inside_a_custom_rack() {
+    use ndms_session::RackEdit;
+    let mut session = new_session();
+    let track = session.track_id(0).unwrap();
+    let kind = DeviceKind::Audio;
+    apply(&mut session,&[
+        Command::InsertCustomDevice{track:Some(track),kind,index:0,
+            source:"export default device({params:{g:percent(25)},process(l,r){return [l*g,r*g];}});".into(),samples:vec![]},
+        Command::GroupDeviceCards{track,midi:(-1,0),instrument:false,effects:(0,1)}
+    ]);
+    let rack = session.device_id(track, kind, 0).unwrap();
+    let bypass = |bypassed| Command::EditRack {
+        rack,
+        edit: RackEdit::SetChildBypass {
+            chain: 0,
+            kind,
+            slot: 0,
+            bypassed,
+        },
+    };
+    assert!(session.rack_state(rack).unwrap().chains[0].effects[0].bypassed);
+    apply(&mut session, &[bypass(false)]);
+    assert!(!session.rack_state(rack).unwrap().chains[0].effects[0].bypassed);
+    apply(
+        &mut session,
+        &[bypass(true), Command::UngroupDeviceCard { rack }],
+    );
+    let row = &session.document().manifest()["tracks"][0]["devices"][0];
+    assert_eq!(row["builtinKind"], 28);
+    assert_eq!(row["bypassed"], true);
+    session.undo(session.stamp()).unwrap();
+    assert!(!session.rack_state(rack).unwrap().chains[0].effects[0].bypassed);
+}

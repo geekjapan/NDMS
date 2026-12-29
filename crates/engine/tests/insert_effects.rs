@@ -428,6 +428,64 @@ fn a_pre_insert_detector_hears_a_key_muted_by_its_own_inserts() {
 }
 
 #[test]
+fn device_preview_swaps_only_the_requested_curve_without_heap_work() {
+    use ndms_engine::{MidiPreview, NodeId};
+
+    let (_dir, doc) = bundle(
+        json!({
+            "formatVersion":39,
+            "tracks":[{
+                "audioClips":[{"sample":"samples/level.wav","startBeat":0}],
+                "devices":[{"builtinKind":4}],
+                "automation":[
+                    {"target":2,"deviceIndex":0,"paramIndex":7,"points":[{"beat":0,"value":0}]},
+                    {"target":2,"deviceIndex":0,"paramIndex":8,"points":[{"beat":0,"value":1}]}
+                ]
+            }],
+            "master":{"devices":[{"builtinKind":4}], "automation":[
+                {"target":2,"deviceIndex":0,"paramIndex":7,"points":[{"beat":0,"value":0}]}
+            ]}
+        }),
+        &[("level.wav", &[[0.25, 0.125]; 2048])],
+    );
+    let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+    let mut plain = [[0.; 2]; 128];
+    renderer.process(&mut [[0.; 2]; 256]);
+    renderer.process(&mut plain);
+    assert!(plain[0][0] > 0.1 && plain[0][1] < -0.05);
+    let preview = |node, parameter| {
+        let mut manifest = doc.manifest().clone();
+        let owner = match node {
+            NodeId::Track(track) => &mut manifest["tracks"][track],
+            NodeId::Master => &mut manifest["master"],
+        };
+        owner["automation"][0]["points"][0]["value"] = json!(1);
+        MidiPreview::prepare_device_automation(
+            &doc.with_manifest(manifest).unwrap(),
+            f64::from(RATE),
+            node,
+            0,
+            parameter,
+        )
+    };
+    assert!(preview(NodeId::Track(0), 8).is_err());
+    let mut track = preview(NodeId::Track(0), 7).unwrap();
+    let mut master = preview(NodeId::Master, 7).unwrap();
+    assert!(!track.replaces(&master));
+    for edit in [&mut track, &mut master] {
+        let mut block = [[0.; 2]; 128];
+        HEAP_OPS.set(Some(0));
+        assert!(renderer.swap_midi_preview(edit));
+        renderer.process(&mut block);
+        assert_eq!(block, plain.map(|[l, r]| [-l, r]));
+        assert!(renderer.swap_midi_preview(edit));
+        renderer.process(&mut block);
+        assert_eq!(block, plain);
+        assert_eq!(HEAP_OPS.replace(None), Some(0));
+    }
+}
+
+#[test]
 fn insert_automation_follows_fixed_grid_and_exact_breakpoints() {
     let input = [[0.25, -0.125]; 512];
     let point = |frame, value| json!({"beat":f64::from(frame) / 24_000.0,"value":value});
@@ -962,4 +1020,316 @@ fn same_revision_audio_approval_preserves_playhead_and_fades_from_dry() {
     running.process(&mut dry);
     assert_eq!(wet, dry);
     assert_eq!(telemetry.fault().0, 3);
+}
+
+#[test]
+fn auto_shift_follows_scale_on_playback_and_render_without_altering_the_project() {
+    let tone: Vec<_> = (0..8192)
+        .map(|i| [(0.3 * (std::f64::consts::TAU * 447.1 * i as f64 / RATE as f64).sin()) as f32; 2])
+        .collect();
+    let (_dir, doc) = bundle(
+        json!({
+            "formatVersion":39,
+            "tracks":[
+                {"audioClips":[{"sample":"samples/tone.wav"}],
+                 "devices":[{"builtinKind":10,"params":[0,0.25,1,0.15,0.5,1,0.3636,0,0.5,1]}]},
+                {"type":1,"instrument":{"kind":0},"midiEffects":[{"kind":2,"params":[11,10,0,1,0,0,0,0,0,0,0,0,0,0,0]}]}
+            ]
+        }),
+        &[("tone.wav", &tone)],
+    );
+    let original = doc.manifest().clone();
+    let mut manual = original.clone();
+    let params = &mut manual["tracks"][0]["devices"][0]["params"];
+    params[9] = json!(0);
+    let fallback = compare_paths(&doc.with_manifest(manual.clone()).unwrap(), tone.len());
+    // B only, expressed as Auto Shift's absolute pitch classes.
+    let mut notes: Vec<_> = ndms_effects::builtin_parameters(10)
+        .unwrap()
+        .iter()
+        .map(|p| p.default)
+        .collect();
+    notes[0] = 1.;
+    notes[17] = 1.;
+    notes[18..29].fill(0.);
+    notes[29] = 1.;
+    manual["tracks"][0]["devices"][0]["params"] = json!(notes);
+    let expected = compare_paths(&doc.with_manifest(manual).unwrap(), tone.len());
+    assert!(
+        expected
+            .iter()
+            .zip(&fallback)
+            .any(|(a, b)| (a[0] - b[0]).abs() > 0.05)
+    );
+    let actual = compare_paths(&doc, tone.len());
+    assert!(actual == expected);
+    assert_eq!(*doc.manifest(), original);
+}
+
+#[test]
+fn auto_shift_reads_an_automated_scale_at_the_detector_hop() {
+    let tone: Vec<_> = (0..8192)
+        .map(|i| [(0.3 * (std::f64::consts::TAU * 447.1 * i as f64 / RATE as f64).sin()) as f32; 2])
+        .collect();
+    // Change A to B eight samples after the hop at 4096. A 257-frame
+    // callback straddles both, while a 128-frame callback ends at the hop.
+    let (_dir, doc) = bundle(
+        json!({
+            "formatVersion":39, "transport":{"bpm":120},
+            "tracks":[
+                {"audioClips":[{"sample":"samples/tone.wav"}],
+                 "devices":[{"builtinKind":10,"params":[0,0.25,1,0.15,0.5,1,0.3636,0,0.5,1]}]},
+                {"type":1,"instrument":{"kind":0},"midiEffects":[{"kind":2,"params":[9,10,0,1,0,0,0,0,0,0,0,0,0,0,0]}],
+                 "automation":[{"target":4,"deviceIndex":0,"paramIndex":0,
+                 "points":[{"beat":0,"value":9},{"beat":0.171,"value":9},{"beat":0.171,"value":11}]}]}
+            ]
+        }),
+        &[("tone.wav", &tone)],
+    );
+    let actual = compare_paths(&doc, tone.len());
+    let mut fixed = doc.manifest().clone();
+    fixed["tracks"][1]["automation"] = json!([]);
+    let reference = compare_paths(&doc.with_manifest(fixed).unwrap(), tone.len());
+    assert!(actual[..4096] == reference[..4096]);
+    assert!(actual[6000..] != reference[6000..]);
+}
+
+#[test]
+fn auto_shift_in_a_master_rack_prefers_its_midi_track_scale_to_an_earlier_track() {
+    let tone: Vec<_> = (0..8192)
+        .map(|i| [(0.3 * (std::f64::consts::TAU * 447.1 * i as f64 / RATE as f64).sin()) as f32; 2])
+        .collect();
+    let (dir, doc) = bundle(
+        json!({
+            "formatVersion":39,
+            "tracks":[
+                {"audioClips":[{"sample":"samples/tone.wav"}]},
+                {"type":1,"instrument":{"kind":0},"midiEffects":[{"kind":2,"params":[0,0]}]},
+                {"type":1,"instrument":{"kind":0},"midiEffects":[{"kind":2,"params":[0,8]}]}
+            ],
+            "master":{
+                "devices":[{"builtinKind":5,"state":"plugin-states/rack.bin"}],
+                "nestedSidechains":[{"host":0,"chain":0,"slot":0,"source":2}]
+            }
+        }),
+        &[("tone.wav", &tone)],
+    );
+    let render = |scale, follow| {
+        write_rack(
+            &dir,
+            vec![ndms_racks::Child {
+                kind: 10,
+                params: vec![0., scale, 1., 0.15, 0.5, 1., 0.3636, 0., 0.5, follow],
+                ..Default::default()
+            }],
+        );
+        compare_paths(&doc, tone.len())
+    };
+    let followed = render(0.25, 1.);
+    assert!(followed == render(1., 0.));
+    assert!(followed != render(0.25, 0.));
+}
+
+fn shutter_map() -> Value {
+    let mut params: Vec<_> = ndms_effects::builtin_parameters(19)
+        .unwrap()
+        .iter()
+        .map(|p| p.default)
+        .collect();
+    params[5] = 1.0;
+    params[6] = 0.0;
+    params[16] = 1.0;
+    params[17] = 0.0;
+    params[18] = 0.75;
+    params[22] = 0.0;
+    params[27] = 0.125;
+    params[28] = 0.0;
+    params[29] = 1.0;
+    json!({"builtinKind":19,"params":params})
+}
+
+#[test]
+fn unpatched_pattern_out_reports_the_last_sample_even_without_cv_links() {
+    let doc = ProjectDocument::new()
+        .with_manifest(json!({"formatVersion":39, "bpm":120,
+            "tracks":[{"type":0,"devices":[shutter_map()]}]}))
+        .unwrap();
+    let mut engine = Renderer::prepare(&doc, RATE).unwrap();
+    let insert = ndms_engine::EffectId {
+        node: ndms_engine::NodeId::Track(0),
+        slot: Some(0),
+    };
+    assert_eq!(engine.cv_audio_parameter(insert, None, 27), Some(1.0));
+    engine.process(&mut [[0.0; 2]; 64]);
+    let value = engine.cv_audio_parameter(insert, None, 27).unwrap();
+    assert!((value - 0.44769758).abs() < 1e-6);
+    assert_eq!(engine.cv_audio_parameter(insert, None, 28), None);
+}
+
+#[test]
+fn shutter_pattern_out_pans_an_earlier_insert_at_control_boundaries() {
+    let frames = [[0.25; 2]; 4096];
+    let (_dir, doc) = bundle(
+        json!({
+            "formatVersion":39, "bpm":120,
+            "tracks":[{
+                "audioClips":[{"sample":"samples/level.wav"}],
+                "devices":[{"builtinKind":4}, shutter_map()],
+                "cvLinks":[{"sourceKind":1,"sourceDevice":1,"sourceParam":27,
+                             "device":0,"param":1,"base":-1.0}]
+            }]
+        }),
+        &[("level.wav", &frames)],
+    );
+    let wet = compare_paths(&doc, frames.len());
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"][0]["cvLinks"] = json!([]);
+    let dry = compare_paths(&doc.with_manifest(manifest.clone()).unwrap(), frames.len());
+    assert!(dry[63][0] > 0.0 && dry[63][0] == dry[63][1]);
+    assert_eq!(wet[63], [0.0, dry[63][1]]);
+    let smooth = 1.0 - (-1.0_f32 / (0.005 * RATE as f32)).exp();
+    assert!((wet[64][0] / dry[64][0] - smooth).abs() < 1e-6);
+    let first_right = 1.0 + (2.0 * 0.44769758 - 1.0) * smooth;
+    assert!((wet[64][1] / dry[64][1] - first_right).abs() < 1e-6);
+    assert!((wet[2048][1] / dry[2048][1] - 0.5).abs() < 0.001);
+    assert!(wet[3900][0] < 0.01 && wet[3900][1] > dry[3900][1] * 0.95);
+
+    manifest["tracks"][0]["cvLinks"] = doc.manifest()["tracks"][0]["cvLinks"].clone();
+    manifest["tracks"][0]["devices"][1]["bypassed"] = json!(true);
+    assert_eq!(
+        compare_paths(&doc.with_manifest(manifest).unwrap(), frames.len()),
+        dry
+    );
+}
+
+#[test]
+fn shutter_output_follows_all_automated_steps_across_tracks_and_master() {
+    let mut source = shutter_map();
+    source["params"][22] = json!(1.0);
+    let lanes = (0..32)
+        .map(|i| {
+            json!({
+                "target":2,"deviceIndex":0,"paramIndex":28+i,
+                "points":[{"beat":0.0, "value":(i % 2) as f32}]
+            })
+        })
+        .collect::<Vec<_>>();
+    let frames = [[0.25; 2]; 24000];
+    let (_dir, doc) = bundle(
+        json!({
+            "formatVersion":39,"bpm":120,
+            "tracks":[{"type":0,"audioClips":[{"sample":"samples/level.wav"}],
+                        "devices":[{"builtinKind":4}]},
+                      {"type":0,"devices":[source],"automation":lanes,
+                       "audioClips":[{"sample":"samples/level.wav"}],
+                       "cvLinks":[
+                         {"sourceKind":1,"sourceDevice":0,"sourceParam":27,"targetTrack":0,"device":0,"param":7},
+                         {"sourceKind":1,"sourceDevice":0,"sourceParam":27,"targetTrack":-2,"device":0,"param":8}
+                       ]}],
+            "master":{"devices":[{"builtinKind":4}]}
+        }),
+        &[("level.wav", &frames)],
+    );
+    let audio = compare_paths(&doc, frames.len());
+    for step in 0..32 {
+        let [left, right] = audio[step * 750 + 500];
+        if step % 2 == 0 {
+            assert!(left > 0.3 && right > 0.3, "step {step}: {left}, {right}");
+        } else {
+            assert!(
+                left.abs() < 1e-6 && right < -0.3,
+                "step {step}: {left}, {right}"
+            );
+        }
+    }
+}
+
+#[test]
+fn shutter_output_reads_audio_and_instrument_rack_children() {
+    use ndms_racks::{Chain, Child, RackKind, RackState};
+    let params = serde_json::from_value::<Vec<f32>>(shutter_map()["params"].clone()).unwrap();
+    for kind in [RackKind::Audio, RackKind::Instrument] {
+        let audio = kind == RackKind::Audio;
+        let mut rack = RackState::empty(kind);
+        rack.chains.push(Chain {
+            instrument: if audio {
+                Child::default()
+            } else {
+                Child {
+                    kind: 6,
+                    ..Child::default()
+                }
+            },
+            effects: vec![Child {
+                kind: 19,
+                params: params.clone(),
+                ..Child::default()
+            }],
+            ..Chain::default()
+        });
+        let (doc, state) = ProjectDocument::new()
+            .with_plugin_state(&rack.encode().unwrap())
+            .unwrap();
+        let mut track = if audio {
+            json!({"type":0,"devices":[{"builtinKind":5,"state":state},{"builtinKind":4}]})
+        } else {
+            json!({"type":1,"instrument":{"kind":3,"state":state},"devices":[{"builtinKind":4}],
+                "midiClips":[{"startBeat":0,"lengthBeats":1,
+                            "notes":[{"pitch":60,"start":0,"length":0.25,"velocity":0.75}]}]})
+        };
+        track["cvLinks"] = json!([{"sourceKind":1,"sourceDevice":if audio {0} else {-1},
+            "sourceChain":0,"sourceSlot":0,"sourceParam":27,"device":usize::from(audio),"param":7}]);
+        let doc = doc
+            .with_manifest(json!({"formatVersion":39,"tracks":[track]}))
+            .unwrap();
+        let mut engine = Renderer::prepare(&doc, RATE).unwrap();
+        let observer = engine.cv_parameter_observers().next().unwrap().clone();
+        let mut block = [[0.0; 2]; 64];
+        HEAP_OPS.set(Some(0));
+        engine.process(&mut block);
+        let insert = ndms_engine::EffectId {
+            node: ndms_engine::NodeId::Track(0),
+            slot: audio.then_some(0),
+        };
+        let output = engine.cv_audio_parameter(insert, Some((0, 0)), 27).unwrap();
+        engine.process(&mut block);
+        assert_eq!(HEAP_OPS.replace(None), Some(0));
+        let value = observer.get().unwrap();
+        assert_eq!(value, output);
+        assert!((value - 0.44769758).abs() < 1e-6, "{kind:?}: {value}");
+    }
+}
+
+#[test]
+fn shutter_output_rejects_invalid_targets_and_feedback_during_prepare() {
+    let link = |src, from, dst, to| {
+        json!({
+            "sourceKind":1,"sourceDevice":src,"sourceParam":from,"device":dst,"param":to
+        })
+    };
+    let doc = ProjectDocument::new();
+    let prepare = |links: Vec<Value>| {
+        let input = doc
+            .with_manifest(json!({"formatVersion":39,"tracks":[{
+                "devices":[shutter_map(),{"builtinKind":4},shutter_map()],"cvLinks":links
+            }]}))
+            .unwrap();
+        Renderer::prepare(&input, RATE)
+    };
+    for links in [
+        vec![link(0, 27, 0, 18)],
+        vec![link(0, 27, 1, 0), link(1, 0, 2, 59), link(2, 27, 0, 17)],
+        vec![link(0, 27, 1, 0), link(1, 0, 0, 27)],
+        vec![link(1, 0, 0, 27)],
+        vec![link(0, 61, 1, 0)],
+        vec![link(3, 27, 1, 0)],
+    ] {
+        assert!(prepare(links).is_err());
+    }
+    prepare(vec![
+        link(0, 27, 0, 0),
+        link(0, 27, 2, 18),
+        link(2, 27, 0, 25),
+    ])
+    .unwrap();
 }

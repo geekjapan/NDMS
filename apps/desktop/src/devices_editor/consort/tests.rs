@@ -10,6 +10,8 @@ use serde_json::json;
 use super::*;
 use crate::devices_editor::{DeviceEditor, tests as editor};
 
+mod synthesis;
+
 struct Harness {
     session: ProjectSession,
     editor: DeviceEditor,
@@ -50,6 +52,14 @@ impl Harness {
     }
 
     fn frame(&mut self, events: Vec<Event>) -> (egui::FullOutput, Vec<Command>) {
+        self.frame_with_preview(events, |_, _| {})
+    }
+
+    fn frame_with_preview(
+        &mut self,
+        events: Vec<Event>,
+        mut preview: impl FnMut(&Context, &ProjectSession),
+    ) -> (egui::FullOutput, Vec<Command>) {
         let modifiers = events
             .iter()
             .find_map(|event| match event {
@@ -75,6 +85,7 @@ impl Harness {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     let right = ui.max_rect().right();
                     self.editor.show(ui, &self.session, track, &mut commands);
+                    preview(ctx, &self.session);
                     assert!(
                         ui.min_rect().right() <= right + 1.0,
                         "{} exceeds {right}",

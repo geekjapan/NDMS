@@ -12,6 +12,7 @@ use std::{
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ndms_instruments::aurora_authoring::{self, KIND as AURORA, PresetTables};
+use ndms_instruments::twin_authoring::{PresetPatterns, TwinProgram};
 
 use eframe::egui::{self, Ui};
 use ndms_session::preset::{self, GrainSample, GrainSource, PresetPatch, PresetTarget, RackPreset};
@@ -28,6 +29,9 @@ use super::{
 use crate::custom_devices::SOURCE_LIMIT;
 use crate::theme;
 use crate::workspace_ui::project_focus;
+
+mod plugin;
+use plugin::PortablePlugin;
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
 enum Family {
@@ -71,9 +75,15 @@ pub(super) struct Preset {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     aurora: Option<PortableAuroraTables>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    twin: Option<PortableTwinPatterns>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     grain: Option<PortableGrain>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    sampler: Option<PortableSampler>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     rack: Option<PortableRack>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plugin: Option<PortablePlugin>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -92,25 +102,61 @@ enum PortableGrain {
 #[serde(remote = "GrainSample", rename_all = "camelCase")]
 struct GrainFile {
     root_note: u8,
-    #[serde(serialize_with = "encode_grain", deserialize_with = "decode_grain")]
+    #[serde(serialize_with = "encode_bytes", deserialize_with = "decode_wav")]
     wav: Arc<[u8]>,
 }
 
-fn encode_grain<S: Serializer>(wav: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+fn encode_bytes<S: Serializer>(wav: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
     serializer.serialize_str(&STANDARD.encode(wav))
 }
 
-fn decode_grain<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Arc<[u8]>, D::Error> {
+fn decode_bytes<'de, D: Deserializer<'de>, const LIMIT: usize>(
+    deserializer: D,
+) -> Result<Arc<[u8]>, D::Error> {
     let encoded = String::deserialize(deserializer)?;
-    let limit = ndms_project::MAX_STATE_BYTES;
-    if encoded.len() > limit.div_ceil(3) * 4 {
-        return Err(de::Error::custom("Grain preset exceeds its size limit"));
+    if encoded.len() > LIMIT.div_ceil(3) * 4 {
+        return Err(de::Error::custom("Preset data exceeds its size limit"));
     }
-    let wav = STANDARD.decode(encoded).map_err(de::Error::custom)?;
-    if wav.len() > limit {
-        return Err(de::Error::custom("Grain preset exceeds its size limit"));
+    let bytes = STANDARD.decode(encoded).map_err(de::Error::custom)?;
+    if bytes.len() > LIMIT {
+        return Err(de::Error::custom("Preset data exceeds its size limit"));
     }
-    Ok(wav.into())
+    Ok(bytes.into())
+}
+
+fn decode_wav<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Arc<[u8]>, D::Error> {
+    decode_bytes::<D, { ndms_project::MAX_STATE_BYTES }>(deserializer)
+}
+
+fn decode_sampler_state<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Arc<[u8]>, D::Error> {
+    decode_bytes::<D, { preset::MAX_SAMPLER_STATE_BYTES }>(deserializer)
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PortableSampler {
+    #[serde(
+        serialize_with = "encode_bytes",
+        deserialize_with = "decode_sampler_state"
+    )]
+    state: Arc<[u8]>,
+    source: Option<PortableSource>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct PortableSource(#[serde(with = "SamplerFile")] preset::SamplerSource);
+
+#[derive(Deserialize, Serialize)]
+#[serde(
+    remote = "preset::SamplerSource",
+    rename_all = "camelCase",
+    deny_unknown_fields
+)]
+struct SamplerFile {
+    name: String,
+    root_note: u8,
+    #[serde(serialize_with = "encode_bytes", deserialize_with = "decode_wav")]
+    wav: Arc<[u8]>,
 }
 
 #[derive(Clone)]
@@ -292,16 +338,51 @@ impl<'de> Deserialize<'de> for PortableAuroraTables {
     }
 }
 
+#[derive(Clone)]
+struct PortableTwinPatterns(PresetPatterns);
+
+impl Serialize for PortableTwinPatterns {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&STANDARD.encode(self.0.bytes()))
+    }
+}
+
+impl<'de> Deserialize<'de> for PortableTwinPatterns {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        if text.len() != PresetPatterns::SIZE.div_ceil(3) * 4 {
+            return Err(de::Error::custom("Invalid Twin preset length"));
+        }
+        let bytes = STANDARD.decode(text).map_err(de::Error::custom)?;
+        PresetPatterns::from_bytes(bytes)
+            .map(Self)
+            .map_err(de::Error::custom)
+    }
+}
+
+impl super::BrowserState {
+    pub(crate) fn twin_part_presets(&self) -> Vec<(String, PresetPatch)> {
+        self.preferences
+            .presets
+            .iter()
+            .filter(|p| p.family == Family::Instrument && p.kind == 18)
+            .filter_map(|p| Some((p.name.clone(), p.load_patch()?)))
+            .collect()
+    }
+}
+
 fn unnumbered(id: &std::cell::Cell<u64>) -> bool {
     id.get() == 0
 }
 
 impl Preset {
     pub(super) fn mcp_publication(&self) -> Option<ndms_mcp::UserPreset> {
-        if self.rack.is_some()
+        if self.plugin.is_some()
+            || self.rack.is_some()
             || self.grain.is_some()
+            || self.sampler.is_some()
             || (self.family == Family::Instrument
-                && (self.kind == i64::from(AURORA) || self.kind == 10))
+                && (self.kind == i64::from(AURORA) || matches!(self.kind, 10 | 18)))
         {
             return None;
         }
@@ -333,8 +414,11 @@ impl Preset {
             kind: i64::from(kind),
             params: values.into_iter().map(f64::from).collect(),
             aurora: None,
+            twin: None,
             grain: None,
+            sampler: None,
             rack: None,
+            plugin: None,
         };
         preset.mcp_publication()?;
         Some(preset)
@@ -360,6 +444,9 @@ impl Preset {
     }
 
     fn device_label(&self) -> String {
+        if let Some(plugin) = &self.plugin {
+            return plugin.name.clone();
+        }
         if let Some(label) = self.rack_kind() {
             return label.into();
         }
@@ -388,11 +475,41 @@ impl Preset {
     }
 
     pub(super) fn palette_patch(&self) -> Option<PresetPatch> {
-        if self.rack.is_some() {
+        if self.plugin.is_some() || self.rack.is_some() {
             return None;
         }
         preset::valid_preset_name(&self.name).then_some(())?;
         let builtin = i32::try_from(self.kind).ok()?;
+        if let Some(sampler) = &self.sampler {
+            if self.family != Family::Sampler
+                || builtin != 1
+                || self.grain.is_some()
+                || self.aurora.is_some()
+            {
+                return None;
+            }
+            return preset::SamplerPreset {
+                state: sampler.state.clone(),
+                source: sampler.source.as_ref().map(|source| source.0.clone()),
+            }
+            .patch();
+        }
+        if self.family == Family::Sampler {
+            if builtin != 1
+                || self.params.is_empty()
+                || self.grain.is_some()
+                || self.aurora.is_some()
+            {
+                return None;
+            }
+            let mut values = DeviceKind::Instrument.builtin_parameter_defaults(builtin)?;
+            values
+                .get_mut(..self.params.len())?
+                .copy_from_slice(&self.params);
+            let mut patch = PresetPatch::from_values(DeviceKind::Instrument, builtin, &values)?;
+            patch.values[self.params.len()..].fill(None);
+            return Some(patch);
+        }
         let mut patch = PresetPatch::from_values(self.family.kind(), builtin, &self.params)?;
         if let Some(grain) = &self.grain {
             if self.family != Family::Instrument || builtin != 10 || self.aurora.is_some() {
@@ -405,6 +522,12 @@ impl Preset {
                     patch.grain_source = *source;
                 }
             }
+        }
+        if let Some(patterns) = &self.twin {
+            if self.family != Family::Instrument || self.aurora.is_some() {
+                return None;
+            }
+            patch = patch.with_twin_patterns(patterns.0.clone())?;
         }
         Some(patch)
     }
@@ -471,11 +594,26 @@ impl Device<'_> {
                 kind: i64::from(self.kind),
                 params: Vec::new(),
                 aurora: None,
+                twin: None,
                 grain: None,
+                sampler: None,
                 rack: Some(PortableRack(Arc::new(rack))),
+                plugin: None,
             });
         }
-        let params = if self.shared_count.is_some() {
+        let sampler = if self.family == Family::Sampler {
+            let captured = preset::SamplerPreset::capture(session, self.track)
+                .map_err(|error| format!("Could not save Sampler preset: {error}"))?;
+            Some(PortableSampler {
+                state: captured.state,
+                source: captured.source.map(PortableSource),
+            })
+        } else {
+            None
+        };
+        let mut params: Vec<f64> = if sampler.is_some() {
+            Vec::new()
+        } else if self.shared_count.is_some() {
             preset::capture(session, self.track, self.family.kind(), self.index)
                 .map_err(|error| error.to_string())?
                 .1
@@ -489,6 +627,22 @@ impl Device<'_> {
                 .map(Value::as_f64)
                 .collect::<Option<Vec<_>>>()
                 .ok_or("Invalid device parameters")?
+        };
+        let twin = if self.family == Family::Instrument && self.kind == 18 {
+            let doc = session.document();
+            let track = session
+                .track_index(self.track)
+                .ok_or("The selected track is no longer available.")?;
+            let instrument = &doc.manifest()["tracks"][track]["instrument"];
+            let bank = TwinProgram::from_instrument(doc, instrument)
+                .and_then(|program| program.preset_patterns())
+                .map_err(|error| error.to_string())?;
+            // Editor size belongs to the destination, independent of this sound.
+            let view = ndms_instruments::twin_authoring::twin_parameter_index("view").unwrap();
+            params[view] = 0.;
+            Some(PortableTwinPatterns(bank))
+        } else {
+            None
         };
         let aurora = if self.family == Family::Instrument && self.kind == AURORA {
             let doc = session.document();
@@ -519,13 +673,19 @@ impl Device<'_> {
             kind: i64::from(self.kind),
             params,
             aurora,
+            twin,
             grain,
+            sampler,
             rack: None,
+            plugin: None,
         })
     }
 
     fn commands(&self, preset: &Preset) -> Option<Vec<Command>> {
-        if self.family != preset.family || i64::from(self.kind) != preset.kind {
+        if preset.plugin.is_some()
+            || self.family != preset.family
+            || i64::from(self.kind) != preset.kind
+        {
             return None;
         }
         if preset.rack.is_some() {
@@ -534,7 +694,7 @@ impl Device<'_> {
                 index: self.index,
             })?]);
         }
-        if self.shared_count == Some(preset.params.len()) {
+        if self.family == Family::Sampler || self.shared_count == Some(preset.params.len()) {
             let patch = preset.audition_patch()?;
             return Some(vec![Command::ApplyDevicePreset {
                 target: PresetTarget::InPlace {
@@ -627,16 +787,14 @@ impl PresetState {
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
-        &BrowserTarget {
-            session,
-            selected_track: track,
-            ..
-        }: &BrowserTarget<'_>,
+        browser: &BrowserTarget<'_>,
         (presets, preset_trash): (&[Preset], &[Preset]),
         storage_available: bool,
         preview_rows: &mut super::audition::rows::Rows,
         menu: impl FnOnce(&mut Ui),
     ) {
+        let session = browser.session;
+        let track = browser.selected_track;
         let (count_rect, search) = results::search(
             ui,
             egui::TextEdit::singleline(&mut self.query).id_salt("preset-search"),
@@ -783,11 +941,13 @@ impl PresetState {
                     row.scroll_to_me(Some(egui::Align::Center));
                     revealed = true;
                 }
-                if row.drag_started_by(egui::PointerButton::Primary)
-                    && let Some(patch) = preset.load_patch()
-                {
-                    super::device_drop::Source::User(patch, preset.name.clone())
-                        .start(&row, session.stamp());
+                if !browser.blocked && row.drag_started_by(egui::PointerButton::Primary) {
+                    if let Some(source) = preset.plugin_source(browser) {
+                        source.start(&row, session.stamp());
+                    } else if let Some(patch) = preset.load_patch() {
+                        super::device_drop::Source::User(patch, preset.name.clone())
+                            .start(&row, session.stamp());
+                    }
                 }
                 let row = project_focus(ui, row);
                 row.context_menu(|ui| {
@@ -812,6 +972,56 @@ impl PresetState {
                 }
                 if self.active != Some(index) {
                     preview_rows.record(&row, super::audition::rows::Item::Saved(index), false);
+                    return;
+                }
+                if preset.plugin.is_some() {
+                    let source = preset.plugin_source(browser);
+                    let destination = super::device_drop::Target::preset_activation(
+                        browser,
+                        preset.family.kind(),
+                    )
+                    .filter(|_| !browser.master_selected || preset.family == Family::Instrument);
+                    let mut apply = false;
+                    ui.horizontal_wrapped(|ui| {
+                        apply = ui
+                            .add_enabled(
+                                source.is_some() && destination.is_some(),
+                                theme::primary_button("Apply preset"),
+                            )
+                            .clicked();
+                        let remove =
+                            ui.add_enabled(storage_available, theme::quiet_button("Remove preset"));
+                        if project_focus(ui, remove).clicked() {
+                            self.confirm_trash(preset);
+                        }
+                    });
+                    if source.is_none() {
+                        ui.label(theme::secondary(
+                            "This preset needs a matching approved plug-in in the browser.",
+                        ));
+                    } else if destination.is_none() && !browser.blocked {
+                        ui.label(theme::secondary(
+                            "Select an unfrozen track for this effect.",
+                        ));
+                    }
+                    preview_rows.record(
+                        &row,
+                        super::audition::rows::Item::Unavailable(
+                            "Plug-in presets are unavailable for preview.",
+                        ),
+                        false,
+                    );
+                    if let (Some(source), Some(destination)) = (source, destination)
+                        && (apply
+                            || (!ui.input(|i| {
+                                i.has_accesskit_action_request(
+                                    row.id,
+                                    egui::accesskit::Action::Click,
+                                )
+                            }) && preview_rows.activation(&row).is_some()))
+                    {
+                        source.queue(ui.ctx(), session.stamp(), destination);
+                    }
                     return;
                 }
                 let mut play = false;
@@ -906,6 +1116,21 @@ impl PresetState {
                     }
                 });
                 preview_rows.record(&row, super::audition::rows::Item::Saved(index), play);
+                if row.clicked()
+                    && !ui.input(|input| {
+                        input.has_accesskit_action_request(row.id, egui::accesskit::Action::Click)
+                    })
+                    && let Some(destination) =
+                        super::device_drop::Target::preset_activation(browser, preset.family.kind())
+                    && let Some(patch) = preset.load_patch()
+                    && preview_rows.activation(&row).is_some()
+                {
+                    super::device_drop::Source::User(patch, preset.name.clone()).queue(
+                        ui.ctx(),
+                        session.stamp(),
+                        destination,
+                    );
+                }
             };
             ui.spacing_mut().indent = 12.0;
             ui.spacing_mut().item_spacing.y = 2.0;
@@ -973,7 +1198,7 @@ impl PresetState {
                     }
                     ui.label(name);
                     ui.label("This replaces the chains, their MIDI assignments and saved device state. Undo restores the previous rack.");
-                    ui.label("External plug-ins need approval again. Custom effects stay bypassed inside the rack.");
+                    ui.label("External plug-ins need approval again. Review each Custom effect and clear its bypass to enable it.");
                     ui.horizontal_wrapped(|ui| {
                         let cancel = ui.button("Cancel");
                         let confirm = ui.button("Replace rack contents");
@@ -1419,7 +1644,7 @@ fn devices(session: &ProjectSession, track: TrackId) -> Vec<Device<'_>> {
         ) {
             devices.push(device);
         }
-    } else if kind == Some(1) && instrument["state"].is_null() {
+    } else if kind == Some(1) && instrument["pluginId"].is_null() {
         if let Some(device) = device(
             session,
             track,
@@ -1427,7 +1652,7 @@ fn devices(session: &ProjectSession, track: TrackId) -> Vec<Device<'_>> {
             Family::Sampler,
             1,
             "Sampler",
-            &instrument["sampler"]["params"],
+            &Value::Null,
         ) {
             devices.push(device);
         }
@@ -1469,7 +1694,8 @@ fn device<'a>(
     let shared_count = preset::capture_target(session, track, family.kind(), index)
         .ok()
         .map(|(_, count)| count);
-    if preset::rack_preset_label(family.kind(), kind).is_none()
+    if family != Family::Sampler
+        && preset::rack_preset_label(family.kind(), kind).is_none()
         && inline.is_none()
         && shared_count.is_none()
     {
@@ -1889,3 +2115,9 @@ mod rack_tests;
 
 #[cfg(test)]
 mod storage_tests;
+
+#[cfg(test)]
+mod sampler_tests;
+
+#[cfg(test)]
+mod twin_tests;

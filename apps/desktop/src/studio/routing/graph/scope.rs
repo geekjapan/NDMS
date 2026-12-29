@@ -166,6 +166,7 @@ impl Editor {
         cv: Option<CvReadback<'_>>,
         language: Language,
         generation: u64,
+        keys: &mut detached_keys::ModularKeys<'_>,
     ) -> bool {
         self.generation = generation;
         let mut palette = false;
@@ -182,12 +183,14 @@ impl Editor {
             let wired = graph.wires.iter().any(|wire| wire.to == (id, Jack::CvA));
             let title = format!("{} · NDMS", node.title);
             let key = ("detached-cv-scope", generation, id);
-            let open = ctx.show_viewport_immediate(
+            let open = crate::window_chrome::MAIN_CHROME.secondary(
+                ctx,
                 egui::ViewportId::from_hash_of(key),
                 egui::ViewportBuilder::default()
                     .with_title(&title)
                     .with_inner_size([440.0, 235.0])
                     .with_min_inner_size([250.0, 136.0]),
+                language,
                 |ctx, class| {
                     let show = |ui: &mut Ui| {
                         let size = if class == egui::ViewportClass::Embedded {
@@ -210,9 +213,14 @@ impl Editor {
                     } else if ctx.input(|input| input.viewport().close_requested()) {
                         false
                     } else {
-                        palette |=
-                            owner == egui::ViewportId::ROOT && detached_keys::palette_shortcut(ctx);
-                        egui::CentralPanel::default().show(ctx, show);
+                        let content = || {
+                            egui::CentralPanel::default().show(ctx, show);
+                        };
+                        if owner == egui::ViewportId::ROOT {
+                            palette |= keys.show(ctx, content);
+                        } else {
+                            content();
+                        }
                         true
                     }
                 },

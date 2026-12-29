@@ -82,10 +82,11 @@ impl Rail {
         text_position(&output, label).unwrap_or_else(|| panic!("missing {label}"))
     }
 
-    fn tap(&mut self, label: &str) {
+    fn double_click(&mut self, label: &str) {
         let center = self.position(label);
-        self.frame(pointer(center, egui::PointerButton::Primary, true));
-        self.frame(pointer(center, egui::PointerButton::Primary, false));
+        for pressed in [true, false, true, false] {
+            self.frame(pointer(center, egui::PointerButton::Primary, pressed));
+        }
     }
 
     fn disable(&mut self, ids: &[PluginId]) {
@@ -198,10 +199,10 @@ fn f1748_an_unreviewed_plugin_is_filed_but_only_asks_for_a_review() {
     assert_eq!(rail.browser.take_plugin_review(), None);
 
     rail.blocked = true;
-    rail.tap("Hall Fixture");
+    rail.double_click("Hall Fixture");
     assert_eq!(rail.browser.take_plugin_review(), None);
     rail.blocked = false;
-    rail.tap("Hall Fixture");
+    rail.double_click("Hall Fixture");
     assert_eq!(rail.browser.take_plugin_review(), Some(hall));
 
     rail.press("Instruments");

@@ -30,9 +30,9 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use session::{Command as SessionCommand, SessionAudio, SessionControl};
 
 pub use session::{
-    DeviceActionPermit, SESSION_EVENT_CAPACITY, SessionEvent, SessionEventKind, SessionOutcome,
-    SessionPass, SessionPlayback, SessionReceipt, SessionRequestId, SessionSubmitError,
-    SessionTempo,
+    DeviceActionPermit, MAX_RECORDING_SLOTS, SESSION_EVENT_CAPACITY, SessionEvent,
+    SessionEventKind, SessionOutcome, SessionPass, SessionPlayback, SessionReceipt,
+    SessionRequestId, SessionSubmitError, SessionTempo,
 };
 
 const GRAPH_QUEUE_CAPACITY: usize = 4;
@@ -46,21 +46,69 @@ pub struct GraphStamp {
     pub revision: u64,
 }
 
+/// Physical indices for each stereo bus. Repeated indices fold that bus to mono.
+#[derive(Clone, Copy)]
+pub struct DeviceOutputs {
+    pub main: [usize; 2],
+    pub cue: Option<[usize; 2]>,
+}
+
+impl DeviceOutputs {
+    fn valid(self, channels: usize) -> bool {
+        self.main.iter().all(|&ch| ch < channels)
+            && self.cue.is_none_or(|cue| {
+                cue.iter()
+                    .all(|ch| *ch < channels && !self.main.contains(ch))
+            })
+    }
+}
+
 /// An interleaved callback after it has consumed the published transport commands.
 pub struct DeviceCallback<'a, T> {
     endpoint: &'a mut AudioEndpoint,
     output: &'a mut [T],
     channels: usize,
-    routes: Option<[usize; 4]>,
+    routes: DeviceOutputs,
     valid: bool,
 }
 
 impl<T: Copy> DeviceCallback<'_, T> {
+    /// Resolve the authorized route against the graph pinned for this callback.
+    pub fn monitor_track(&self, generation: u64, route: HardwareMonitorRoute) -> Option<usize> {
+        let graph = self.endpoint.active.as_ref()?;
+        if !self.valid || generation != graph.stamp.generation {
+            return None;
+        }
+        graph.renderer.hardware_monitor_track(route)
+    }
+
     pub fn render(
+        self,
+        convert: impl FnMut(f32) -> T,
+        monitor: Option<&mut MonitorHook<'_>>,
+        track_monitor: Option<DeviceTrackMonitor<'_>>,
+    ) {
+        let mut input = track_monitor.and_then(|monitor| {
+            Some((
+                self.monitor_track(monitor.generation, monitor.route)?,
+                monitor.read,
+            ))
+        });
+        let active = input.is_some();
+        let mut source = |track, _, frames: &mut [[f32; 2]]| {
+            input
+                .as_mut()
+                .is_some_and(|(index, read)| *index == track && read(frames))
+        };
+        self.render_with_sources(convert, monitor, active.then_some(&mut source));
+    }
+
+    /// Render the tracks resolved by monitor_track before applying the device mix.
+    pub fn render_with_sources(
         self,
         mut convert: impl FnMut(f32) -> T,
         monitor: Option<&mut MonitorHook<'_>>,
-        track_monitor: Option<DeviceTrackMonitor<'_>>,
+        track_monitor: Option<&mut MonitorSource<'_>>,
     ) {
         if !self.valid {
             self.output.fill(convert(0.0));
@@ -215,6 +263,7 @@ struct Graph {
     render_stamp: GraphStamp,
     renderer: Renderer,
     position: GraphPosition,
+    listener_applied: Option<Arc<AtomicBool>>,
     hosted_attach: Option<Arc<AttachClaim>>,
     external_routes_from: Option<GraphStamp>,
     notes_from: Option<GraphStamp>,
@@ -226,6 +275,7 @@ struct Graph {
 enum GraphPosition {
     Sample,
     Beat,
+    ListenerTempo,
     StrataTempo {
         source_renderer: GraphStamp,
         effect: ndms_engine::EffectId,
@@ -624,6 +674,7 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
         render_stamp: stamp,
         renderer,
         position: GraphPosition::Sample,
+        listener_applied: None,
         hosted_attach: None,
         external_routes_from: None,
         notes_from: None,
@@ -675,6 +726,7 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
             intent,
             hosted_attach: None,
             pending_hosted_attach: None,
+            listener_applied: None,
             rejected: 0,
             sample_rate: snapshot.sample_rate,
             cached: Cell::new(snapshot),
@@ -726,6 +778,7 @@ pub struct Control {
     intent: Intent,
     hosted_attach: Option<Arc<()>>,
     pending_hosted_attach: Option<PendingHostedAttach>,
+    listener_applied: Option<Arc<AtomicBool>>,
     rejected: u64,
     sample_rate: f64,
     cached: Cell<Snapshot>,
@@ -903,6 +956,55 @@ impl Control {
         self.publish_graph(stamp, renderer, GraphPosition::Beat)
     }
 
+    /// Replace a listener's temporary mix or transport on the current revision.
+    /// The caller keeps track order, devices and media unchanged. A changed loop
+    /// needs a seek at the current beat to arm the replacement window.
+    pub fn publish_listener_preview(
+        &mut self,
+        stamp: GraphStamp,
+        renderer: Renderer,
+        transport_changed: bool,
+    ) -> Result<(), PublishError> {
+        self.finish_hosted_attach();
+        self.check_current_graph(stamp)?;
+        if self.count_in_pending() {
+            return Err(PublishError::Recording);
+        }
+        let position = if transport_changed {
+            GraphPosition::ListenerTempo
+        } else {
+            GraphPosition::Routing
+        };
+        self.queue_graph(
+            stamp,
+            renderer,
+            position,
+            None,
+            Some(Arc::new(AtomicBool::new(false))),
+        )
+    }
+
+    /// A listener replacement has the same stamp as its predecessor. A recorder
+    /// needs the first completed block on the restored clock before it can arm.
+    pub fn listener_preview_pending(&self) -> bool {
+        self.listener_applied
+            .as_ref()
+            .is_some_and(|applied| !applied.load(Acquire))
+    }
+
+    /// A kept listener changes the revision. Its transport changes leave the
+    /// launched slots intact, unlike an arbitrary project edit at the same beat.
+    pub fn publish_listener_tempo(
+        &mut self,
+        stamp: GraphStamp,
+        renderer: Renderer,
+    ) -> Result<(), PublishError> {
+        if self.recording_blocks_hosted_attach() || self.count_in_pending() {
+            return Err(PublishError::Recording);
+        }
+        self.publish_graph(stamp, renderer, GraphPosition::ListenerTempo)
+    }
+
     /// Install a tempo-only edit while continuing Session and the current Strata inserts.
     pub fn publish_strata_tempo(
         &mut self,
@@ -1025,7 +1127,7 @@ impl Control {
         stamp: GraphStamp,
     ) -> Result<HostedAttachRequest, PublishError> {
         self.finish_hosted_attach();
-        self.check_hosted_attach(stamp)?;
+        self.check_current_graph(stamp)?;
         let identity = Arc::new(());
         self.hosted_attach = Some(identity.clone());
         Ok(HostedAttachRequest {
@@ -1048,7 +1150,7 @@ impl Control {
             return Err(PublishError::Stale);
         }
         self.hosted_attach = None;
-        self.check_hosted_attach(request.stamp)?;
+        self.check_current_graph(request.stamp)?;
         let receipt = HostedAttachReceipt {
             claim: Arc::new(AttachClaim {
                 outcome: AtomicU8::new(ATTACH_PENDING),
@@ -1061,6 +1163,7 @@ impl Control {
             renderer,
             GraphPosition::Sample,
             Some(receipt.clone()),
+            None,
         )?;
         Ok(receipt)
     }
@@ -1095,7 +1198,7 @@ impl Control {
                 .is_some_and(|(_, outcome)| outcome.is_none())
     }
 
-    fn check_hosted_attach(&self, stamp: GraphStamp) -> Result<(), PublishError> {
+    fn check_current_graph(&self, stamp: GraphStamp) -> Result<(), PublishError> {
         if !self.shared.accepting_graphs.load(Acquire) {
             return Err(PublishError::Closed);
         }
@@ -1126,7 +1229,7 @@ impl Control {
                 PublishError::Closed
             });
         }
-        self.queue_graph(stamp, renderer, position, None)
+        self.queue_graph(stamp, renderer, position, None, None)
     }
 
     fn queue_graph(
@@ -1135,6 +1238,7 @@ impl Control {
         renderer: Renderer,
         position: GraphPosition,
         hosted_attach: Option<HostedAttachReceipt>,
+        listener_applied: Option<Arc<AtomicBool>>,
     ) -> Result<(), PublishError> {
         let result = if !self.shared.accepting_graphs.load(Acquire) {
             Err(PublishError::Closed)
@@ -1170,6 +1274,7 @@ impl Control {
                 render_stamp,
                 renderer,
                 position,
+                listener_applied: listener_applied.clone(),
                 hosted_attach: hosted_attach
                     .as_ref()
                     .map(|receipt| Arc::clone(&receipt.claim)),
@@ -1186,6 +1291,7 @@ impl Control {
                 return Ok(());
             }
             self.pending_hosted_attach = None;
+            self.listener_applied = listener_applied;
             self.live.receipts = controllers;
             Ok(())
         } else {
@@ -1503,16 +1609,38 @@ impl Control {
         scene: usize,
         frame: Option<u64>,
     ) -> Result<SessionRequestId, SessionSubmitError> {
+        self.queue_recording_boundaries(stamp, &[(track, scene)], frame)
+    }
+
+    pub fn queue_recording_boundaries(
+        &mut self,
+        stamp: GraphStamp,
+        slots: &[(usize, usize)],
+        frame: Option<u64>,
+    ) -> Result<SessionRequestId, SessionSubmitError> {
         let id = self.submit_session(
             stamp,
             SessionCommand::QueueRecordingBoundary {
-                track,
-                scene,
+                slots: session::RecordingSlots::new(slots)?,
                 frame,
             },
         )?;
         self.recording_boundary = Some((id, None));
         Ok(id)
+    }
+
+    pub fn cancel_recording_boundaries(
+        &mut self,
+        stamp: GraphStamp,
+        slots: &[(usize, usize)],
+    ) -> Result<SessionRequestId, SessionSubmitError> {
+        if let &[(track, scene)] = slots {
+            return self.cancel_slot_if_pending(stamp, track, scene);
+        }
+        self.submit_session(
+            stamp,
+            SessionCommand::CancelRecordingBoundaries(session::RecordingSlots::new(slots)?),
+        )
     }
 
     pub fn recording_boundary_outcome(&self, id: SessionRequestId) -> Option<SessionOutcome> {
@@ -1524,7 +1652,7 @@ impl Control {
         &mut self,
         stamp: GraphStamp,
     ) -> Result<SessionRequestId, SessionSubmitError> {
-        self.submit_session(stamp, SessionCommand::CancelScene)
+        self.submit_session(stamp, SessionCommand::CancelScene(None))
     }
 
     /// Cancel only if this scene is still pending when the callback dispatches the request.
@@ -1533,14 +1661,7 @@ impl Control {
         stamp: GraphStamp,
         scene: usize,
     ) -> Result<SessionRequestId, SessionSubmitError> {
-        self.request_session_playback(
-            stamp,
-            SessionPlayback::CancelSceneIfPending {
-                scene,
-                revision: None,
-            },
-            None,
-        )
+        self.submit_session(stamp, SessionCommand::CancelScene(Some(scene)))
     }
 
     pub fn return_to_arrangement(
@@ -2002,7 +2123,7 @@ impl AudioEndpoint {
         self.process_device(output, channels, None, convert, Some(&mut monitor), None);
     }
 
-    /// Render Main L/R and Cue L/R to four distinct device channels in one pass.
+    /// Render Main and Cue in one pass. Repeated indices within a bus select mono.
     /// Input monitoring and browser previews use Main. The metronome keeps its own route.
     pub fn process_interleaved_with_cue<T: Copy>(
         &mut self,
@@ -2065,12 +2186,27 @@ impl AudioEndpoint {
         channels: usize,
         routes: Option<[usize; 4]>,
     ) -> DeviceCallback<'a, T> {
-        let valid = routes.is_none_or(|routes| {
-            routes
-                .iter()
-                .enumerate()
-                .all(|(i, channel)| *channel < channels && !routes[..i].contains(channel))
-        });
+        let routes = match routes {
+            Some([l, r, cl, cr]) => DeviceOutputs {
+                main: [l, r],
+                cue: Some([cl, cr]),
+            },
+            None => DeviceOutputs {
+                main: [0, usize::from(channels > 1)],
+                cue: None,
+            },
+        };
+        self.begin_routed_device_callback(output, channels, routes)
+    }
+
+    /// Select both output buses before rendering, including a lone Main with no Cue.
+    pub fn begin_routed_device_callback<'a, T>(
+        &'a mut self,
+        output: &'a mut [T],
+        channels: usize,
+        routes: DeviceOutputs,
+    ) -> DeviceCallback<'a, T> {
+        let valid = routes.valid(channels);
         if valid {
             self.begin_block(output.len().checked_div(channels).unwrap_or(0));
         }
@@ -2087,10 +2223,10 @@ impl AudioEndpoint {
         &mut self,
         output: &mut [T],
         channels: usize,
-        routes: Option<[usize; 4]>,
+        routes: DeviceOutputs,
         mut convert: impl FnMut(f32) -> T,
         mut monitor: Option<&mut MonitorHook<'_>>,
-        mut track_monitor: Option<DeviceTrackMonitor<'_>>,
+        mut track_monitor: Option<&mut MonitorSource<'_>>,
     ) {
         let callback_frames = output.len().checked_div(channels).unwrap_or(0);
         let hybrid_began = self.begin_hybrid_callback(callback_frames);
@@ -2121,32 +2257,45 @@ impl AudioEndpoint {
                 let frames = &mut scratch[..chunk.len() / channels];
                 self.render_frames(
                     frames,
-                    routes.map(|_| &mut cue[..frames.len()]),
+                    routes.cue.map(|_| &mut cue[..frames.len()]),
                     &mut peak,
                     &mut monitor,
-                    track_monitor.as_mut(),
+                    track_monitor.as_deref_mut(),
                 );
                 if self.faulted {
                     output.fill(silence);
                     peak = [0.0; 2];
                     break;
                 }
+                if routes.cue.is_some() {
+                    let bus = &mut cue[..frames.len()];
+                    for sample in bus.as_flattened_mut() {
+                        *sample = if sample.is_finite() {
+                            sample.clamp(-1.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                    }
+                    self.active
+                        .as_mut()
+                        .expect("active graph")
+                        .renderer
+                        .observe_device_cue(bus);
+                }
                 let mut interleaved = chunk.chunks_exact_mut(channels);
-                for (i, ([left, right], device_frame)) in
-                    frames.iter().zip(&mut interleaved).enumerate()
-                {
-                    if let Some([main_l, main_r, cue_l, cue_r]) = routes {
-                        device_frame.fill(silence);
-                        device_frame[main_l] = convert(*left);
-                        device_frame[main_r] = convert(*right);
-                        device_frame[cue_l] = convert(cue[i][0]);
-                        device_frame[cue_r] = convert(cue[i][1]);
-                    } else if channels == 1 {
-                        device_frame[0] = convert(0.5 * left + 0.5 * right);
-                    } else {
-                        device_frame[0] = convert(*left);
-                        device_frame[1] = convert(*right);
-                        device_frame[2..].fill(silence);
+                for (i, (&frame, device_frame)) in frames.iter().zip(&mut interleaved).enumerate() {
+                    device_frame.fill(silence);
+                    let mut place = |[l, r]: [usize; 2], [left, right]: [f32; 2]| {
+                        if l == r {
+                            device_frame[l] = convert(0.5 * left + 0.5 * right);
+                        } else {
+                            device_frame[l] = convert(left);
+                            device_frame[r] = convert(right);
+                        }
+                    };
+                    place(routes.main, frame);
+                    if let Some(outputs) = routes.cue {
+                        place(outputs, cue[i]);
                     }
                 }
                 interleaved.into_remainder().fill(silence);
@@ -2205,14 +2354,15 @@ impl AudioEndpoint {
             } else {
                 Ok(true)
             };
-            let cold_strata = can_defer
-                && matches!(graph.position, GraphPosition::StrataTempo { source_renderer, effect }
+            let cold_tempo = can_defer
+                && (matches!(graph.position, GraphPosition::ListenerTempo)
+                    || matches!(graph.position, GraphPosition::StrataTempo { source_renderer, effect }
                     if source_renderer == current.render_stamp
-                        && current.renderer.has_strata(effect))
+                        && current.renderer.has_strata(effect)))
                 && !graph
                     .renderer
                     .strata_tempo_session_pages_ready(&current.renderer);
-            if can_defer && (matches!(attach_ready, Ok(false)) || cold_strata) {
+            if can_defer && (matches!(attach_ready, Ok(false)) || cold_tempo) {
                 // Polling commands does not consume a device buffer.
                 self.graph_page_wait += u8::from(frames != 0);
                 break;
@@ -2386,6 +2536,13 @@ impl AudioEndpoint {
                                     !matches!(graph.position, GraphPosition::Session),
                                 );
                             }
+                        }),
+                    )),
+                    GraphPosition::ListenerTempo => Some(std::panic::catch_unwind(
+                        std::panic::AssertUnwindSafe(|| {
+                            graph
+                                .renderer
+                                .continue_session_tempo_from(&mut current.renderer);
                         }),
                     )),
                     GraphPosition::StrataTempo {
@@ -2610,25 +2767,11 @@ impl AudioEndpoint {
         mut cue: Option<&mut [[f32; 2]]>,
         peak: &mut [f32; 2],
         monitor: &mut Option<&mut MonitorHook<'_>>,
-        track_monitor: Option<&mut DeviceTrackMonitor<'_>>,
+        mut source: Option<&mut MonitorSource<'_>>,
     ) {
         let graph = self.active.as_ref().expect("active graph");
         let (stamp, position) = (graph.stamp, graph.renderer.position());
-        let mut track_monitor = track_monitor
-            .filter(|monitor| monitor.generation == stamp.generation)
-            .and_then(|monitor| {
-                let track = graph.renderer.hardware_monitor_track(monitor.route)?;
-                Some((track, &mut *monitor.read))
-            });
-        let has_track_monitor = track_monitor.is_some();
-        let mut source = |track, _, frames: &mut [[f32; 2]]| {
-            let Some((_, read)) = track_monitor.as_mut().filter(|(index, _)| *index == track)
-            else {
-                return false;
-            };
-            read(frames)
-        };
-        let mut source: Option<&mut MonitorSource<'_>> = has_track_monitor.then_some(&mut source);
+        let has_track_monitor = source.is_some();
         let prefix_len = self.count_in.prefix_len(frames.len());
         if !frames.is_empty()
             && self.count_in.is_active()
@@ -2669,12 +2812,13 @@ impl AudioEndpoint {
             }
             if let Some((destination, gain)) = click_output {
                 use ndms_engine::ClickDestination;
+                let cue_gain = graph.renderer.cue_gain();
                 for (index, frame) in prefix.iter_mut().enumerate() {
                     *frame = frame.map(|sample| sample * gain);
                     if destination != ClickDestination::Main
                         && let Some(cue) = &mut cue_prefix
                     {
-                        cue[index] = *frame;
+                        cue[index] = frame.map(|sample| sample * cue_gain);
                     }
                     if destination == ClickDestination::Cue {
                         *frame = [0.0; 2];
@@ -2688,12 +2832,9 @@ impl AudioEndpoint {
                         .as_ref()
                         .is_some_and(|graph| graph.renderer.has_live_preview()))
             {
-                self.mix_count_in_preview(prefix, cue_prefix.as_deref_mut(), source.as_deref_mut());
+                self.mix_count_in_preview(prefix, cue_prefix, source.as_deref_mut());
             }
             sanitize_and_measure(prefix, peak);
-            if let Some(cue) = cue_prefix {
-                sanitize_and_measure(cue, &mut [0.0; 2]);
-            }
             if let Some(hook) = monitor.as_deref_mut() {
                 hook(stamp, position, false, prefix);
                 sanitize_and_measure(prefix, &mut [0.0; 2]);
@@ -2850,13 +2991,9 @@ impl AudioEndpoint {
             && let Some(graph) = &self.active
             && !graph.renderer.faulted()
         {
-            self.click
-                .render(&graph.renderer, frames, cue.as_deref_mut());
+            self.click.render(&graph.renderer, frames, cue);
         }
         sanitize_and_measure(frames, peak);
-        if let Some(cue) = cue {
-            sanitize_and_measure(cue, &mut [0.0; 2]);
-        }
     }
 
     fn run_renderer(
@@ -2925,6 +3062,11 @@ impl AudioEndpoint {
         let mut snapshot = graph.snapshot(peak, self.playing, self.faulted, callback_frames);
         snapshot.session_recording_position = self.session.recording_position(snapshot.position);
         self.shared.snapshot.write(snapshot.words());
+        if let Some(applied) = &graph.listener_applied
+            && !applied.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            applied.store(true, Release);
+        }
         self.count_in.report();
         if let Some(began) = hybrid_began {
             // A stop, count-in or render fault can finish the callback without
