@@ -2828,6 +2828,11 @@ impl Desktop {
                         );
                     }
                     self.analysis.mcp_sharing(ui, server);
+                    if server.has_toolset("instruments")
+                        && let Some(workspace) = &self.workspace
+                    {
+                        self.mcp.host.sample_sharing(ui, server, &workspace.session);
+                    }
                     self.downloads.mcp_sharing(ui, server);
                 }
             });

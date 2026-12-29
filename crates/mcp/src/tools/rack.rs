@@ -11,20 +11,7 @@ use ndms_session::{
 };
 use serde_json::{Value, json};
 
-use super::{index, session_error, track_at};
-
-fn integer(args: &Value, key: &str) -> Result<i32, String> {
-    args[key]
-        .as_i64()
-        .and_then(|value| i32::try_from(value).ok())
-        .ok_or_else(|| format!("Invalid {key}"))
-}
-
-fn optional_integer(args: &Value, key: &str) -> Result<Option<i32>, String> {
-    (!args[key].is_null())
-        .then(|| integer(args, key))
-        .transpose()
-}
+use super::{index, integer, optional_integer, session_error, track_at};
 
 #[derive(Clone, Copy)]
 pub(super) struct Target {

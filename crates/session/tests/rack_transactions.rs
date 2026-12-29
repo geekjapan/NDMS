@@ -325,6 +325,62 @@ fn mixed_audio_controls_save_and_undo_as_one_typed_transaction() {
 }
 
 #[test]
+fn drum_mapping_inherits_the_previewed_curve_through_history_and_save() {
+    let mut drum = RackState::empty(RackKind::Drum);
+    drum.chains.push(Chain {
+        trigger: 36,
+        ..Chain::default()
+    });
+    drum.macro_values[0] = 0.25;
+    drum.mappings.push(macro_mapping(0, -2, 0));
+    let (mut session, rack) = rack_session(
+        drum,
+        |reference| json!([{"type":1,"instrument":{"kind":4,"state":reference}}]),
+    );
+    let before = session.rack_state(rack).unwrap();
+    let edits = commands(
+        rack,
+        vec![
+            RackEdit::SetMacroCurve {
+                index: 0,
+                curve: RackMappingCurve::Logarithmic,
+            },
+            RackEdit::AddMapping {
+                macro_index: 0,
+                target: RackMappingTarget::ChainMix {
+                    chain: 0,
+                    parameter: RackMixParameter::Pan,
+                },
+                min: 0.0,
+                max: 0.5,
+            },
+        ],
+    );
+    let preview = session.preview(session.stamp(), &edits).unwrap();
+    let after = preview.rack_state(rack).unwrap();
+    assert_eq!(
+        after.mappings[1].curve,
+        RackMappingCurve::Logarithmic as i32
+    );
+    assert_eq!(after.chains[0].pan, 0.25);
+    assert_eq!(session.rack_state(rack).unwrap(), before);
+    session.commit_preview(preview).unwrap();
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap(), before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap(), after);
+
+    let scratch = tempfile::tempdir().unwrap();
+    let bundle = scratch.path().join("Drum.nota");
+    ndms_storage::save_as(session.document(), &bundle).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&bundle).unwrap());
+    let reopened_rack = reopened
+        .device_id(reopened.track_id(0).unwrap(), DeviceKind::Instrument, 0)
+        .unwrap();
+    assert_eq!(reopened.rack_state(reopened_rack).unwrap(), after);
+}
+
+#[test]
 fn chain_removal_updates_macro_and_manifest_links_without_retargeting() {
     let mut state = RackState::empty(RackKind::Audio);
     state.chains = (0..3)

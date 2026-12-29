@@ -23,6 +23,8 @@ mod kit_tools;
 mod device_actions;
 #[path = "loopback/mosaic_import.rs"]
 mod mosaic_import;
+#[path = "loopback/prepared_samples.rs"]
+mod prepared_samples;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -4082,6 +4084,22 @@ fn sample_roots_persist_without_reopening_metadata_grants() {
             (1, 48, 48_000)
         );
     }
+    let reapproved = prepared_samples::review_sample(
+        &mut server,
+        &mut session,
+        &asset,
+        "load_sampler_sample",
+        json!({"trackId":sampler,"path":reference,"rootNote":54}),
+        true,
+    );
+    assert_eq!(result(&reapproved), true);
+    owner(&mut server, &mut session, |client| {
+        let view = result(&client.tool("get_sampler_info", json!({"trackId":sampler}), None));
+        assert_eq!(view["rootNote"], 54);
+        assert_eq!(view["frames"], 48);
+        let other = client.tool("get_grain_info", json!({"trackId":grain}), None);
+        assert_eq!(other["result"]["isError"], true);
+    });
 }
 
 #[test]
@@ -4641,4 +4659,111 @@ fn instrument_transfer_reports_replacement_and_track_removal_over_mcp() {
     });
     assert_eq!(session.document().manifest(), &before);
     assert_eq!(session.device_id(source, kind, 0), Some(instrument));
+}
+
+#[test]
+fn instrument_macro_inherits_only_a_uniform_curve_on_new_destinations() {
+    use ndms_racks::{Chain, RackKind, RackState};
+
+    let mut rack = RackState::empty(RackKind::Instrument);
+    rack.chains = vec![Chain::default(), Chain::default()];
+    let (document, state) = ProjectDocument::new()
+        .with_plugin_state(&rack.encode().unwrap())
+        .unwrap();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"] = json!([{"type":1,"instrument":{"kind":3,"state":state}}]);
+    let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    let track = session.track_id(0).unwrap();
+    let mut server = McpServer::start(0).unwrap();
+    owner(&mut server, &mut session, |client| {
+        let call = |name, mut args: Value| {
+            args["trackId"] = json!(track);
+            result(&client.tool(name, args, None))
+        };
+        let add = |knob, chain, parameter, max| {
+            call(
+                "add_macro_mapping",
+                json!({"macro":knob,"chain":chain,"deviceIndex":-2,
+                "paramIndex":parameter,"rangeMax":max}),
+            )
+        };
+        let mappings = || call("list_macro_mappings", json!({}));
+        assert_eq!(add(0, 0, 0, 1.), 0);
+        assert_eq!(mappings()[0]["curve"], "lin");
+        assert_eq!(call("set_macro_curve", json!({"macro":0,"curve":"exp"})), 1);
+        call("set_macro", json!({"macro":0,"value":0.5}));
+        assert_eq!(add(0, 0, 1, 0.5), 1);
+        assert_eq!(mappings()[1]["curve"], "exp");
+        assert_eq!(call("get_rack", json!({}))["chains"][0]["pan"], 0.125);
+        assert_eq!(result(&client.tool("undo", json!({}), None)), true);
+        assert_eq!(mappings().as_array().unwrap().len(), 1);
+        assert_eq!(result(&client.tool("redo", json!({}), None)), true);
+        assert_eq!(mappings()[1]["curve"], "exp");
+        assert_eq!(add(1, 1, 0, 0.75), 2);
+        assert_eq!(call("set_macro_curve", json!({"macro":1,"curve":"log"})), 1);
+        assert_eq!(add(0, 1, 0, 1.), 2);
+        assert_eq!(mappings()[2]["curve"], "log");
+        assert_eq!(mappings()[2]["rangeMax"], 0.75);
+        assert_eq!(call("get_macros", json!({}))[0]["curve"], "mixed");
+        assert_eq!(add(0, 1, 1, 1.), 3);
+        assert_eq!(mappings()[3]["curve"], "lin");
+    });
+}
+
+#[test]
+fn track_send_clamps_at_the_mcp_boundary_and_keeps_track_history() {
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let mut server = McpServer::start(0).unwrap();
+    owner(&mut server, &mut session, |client| {
+        let call = |name, args| result(&client.tool(name, args, None));
+        let track = call("add_audio_track", json!({}));
+        call("add_return_track", json!({}));
+        let read = || call("get_send", json!({"trackId":track,"bus":0}));
+        for (level, expected) in [(1.5, 1.), (-0.25, 0.), (0.25, 0.25)] {
+            assert_eq!(
+                call(
+                    "set_send",
+                    json!({"trackId":track,"returnBus":0,"level":level})
+                ),
+                Value::Null
+            );
+            assert_eq!(read(), expected);
+        }
+        assert_eq!(call("undo", json!({})), true);
+        assert_eq!(read(), 0.);
+        assert_eq!(call("redo", json!({})), true);
+        for invalid in [
+            json!({"returnBus":7,"level":0.5}),
+            json!({"returnBus":0,"level":"1"}),
+        ] {
+            let mut args = invalid;
+            args["trackId"] = track.clone();
+            assert_eq!(
+                client.tool("set_send", args, None)["result"]["isError"],
+                true
+            );
+            assert_eq!(read(), 0.25);
+        }
+        call("set_track_mute", json!({"trackId":track,"mute":true}));
+        assert_eq!(call("get_overview", json!({}))["tracks"][0]["muted"], true);
+        call("set_track_solo", json!({"trackId":track,"solo":true}));
+        let solo = call("get_overview", json!({}));
+        assert_eq!(solo["tracks"][0]["muted"], false);
+        assert_eq!(solo["tracks"][0]["soloed"], true);
+        call("set_track_solo", json!({"trackId":track,"solo":false}));
+        let before = call("get_overview", json!({}));
+        assert_eq!(before["tracks"][0]["muted"], true);
+        assert_eq!(before["tracks"][0]["soloed"], false);
+        assert_eq!(call("remove_track", json!({"trackId":track})), true);
+        assert_eq!(
+            call("get_overview", json!({}))["tracks"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(call("undo", json!({})), true);
+        assert_eq!(call("get_overview", json!({})), before);
+        assert_eq!(read(), 0.25);
+    });
 }

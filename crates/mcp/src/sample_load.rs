@@ -104,7 +104,7 @@ pub(crate) fn parse(
             kind,
         },
         "set_mosaic_zone" => {
-            if args["zone"].as_i64().is_none_or(|zone| zone >= 0) || args["remove"] == true {
+            if tools::integer(args, "zone")? >= 0 || args["remove"] == true {
                 return Err("sampleFile is only used when adding a Mosaic zone".into());
             }
             SampleDestination::MosaicZone {
@@ -235,7 +235,7 @@ impl SampleBacking {
 
 #[derive(Clone)]
 pub(crate) struct SampleMetadataGrant {
-    pub(crate) reference: String,
+    pub(crate) catalog_reference: Option<String>,
     kind: SampleInstrumentKind,
     instrument: DeviceId,
     backing: SampleBacking,
@@ -269,9 +269,13 @@ impl HostRequest {
         }
         let target = action.target(session, beat);
         let detected_root = detected_root.filter(|&note| note < 128);
-        let root = detected_root
-            .filter(|_| action.detect_root)
-            .unwrap_or(action.root);
+        let root = match action.destination {
+            // Mosaic starts with a one-key zone at the detected pitch, then applies root and key edits.
+            SampleDestination::MosaicZone { .. } => detected_root.unwrap_or(60),
+            _ => detected_root
+                .filter(|_| action.detect_root)
+                .unwrap_or(action.root),
+        };
         let work = target.and_then(|target| {
             session
                 .prepare_sample_assignment(stamp, target, root, &action.display_name)
@@ -510,7 +514,7 @@ impl PreparedSampleLoad {
                     && (grant.instrument != instrument || grant.backing.path != self.backing.path)
             });
             grants.push(SampleMetadataGrant {
-                reference: action.reference.clone(),
+                catalog_reference: Some(action.reference.clone()),
                 kind,
                 instrument,
                 backing: self.backing,
@@ -554,38 +558,128 @@ pub(crate) struct SharedSample<'a> {
     pub(crate) detected_root: Option<u8>,
 }
 
+struct SampleTarget<'a, 'host> {
+    kind: SampleInstrumentKind,
+    instrument: DeviceId,
+    asset: &'a PreparedAudio,
+    grant: Option<&'host SampleMetadataGrant>,
+}
+
+fn sample_target<'a, 'host>(
+    session: &'a ProjectSession,
+    published: &'host crate::host_request::HostPublications,
+    track: TrackId,
+) -> Option<SampleTarget<'a, 'host>> {
+    if !published.sample_info || published.sample_generation != Some(session.stamp().generation) {
+        return None;
+    }
+    let instrument = session.device_id(track, DeviceKind::Instrument, 0)?;
+    let node = &session.document().manifest()["tracks"][session.track_index(track)?]["instrument"];
+    let kind = match node["kind"].as_i64()? {
+        1 => SampleInstrumentKind::Sampler,
+        10 => SampleInstrumentKind::Grain,
+        _ => return None,
+    };
+    let reference = Path::new(node["sampler"]["sample"].as_str()?);
+    let asset = session.document().prepared_audio(reference)?;
+    let grant = published.sample_receipts.get(&track).and_then(|grants| {
+        grants.iter().find(|grant| {
+            grant.kind == kind
+                && grant.instrument == instrument
+                && grant.backing.matches(session.document(), reference)
+        })
+    });
+    Some(SampleTarget {
+        kind,
+        instrument,
+        asset,
+        grant,
+    })
+}
+
+impl crate::host_request::HostPublications {
+    pub(crate) fn prepared_sample_sharing(
+        &self,
+        session: &ProjectSession,
+        track: TrackId,
+    ) -> Option<(SampleInstrumentKind, bool)> {
+        let target = sample_target(session, self, track)?;
+        if target
+            .grant
+            .is_some_and(|grant| grant.catalog_reference.is_some())
+        {
+            return None;
+        }
+        Some((target.kind, target.grant.is_some()))
+    }
+
+    pub(crate) fn share_prepared_sample(
+        &mut self,
+        session: &ProjectSession,
+        track: TrackId,
+        shared: bool,
+    ) -> Result<(), &'static str> {
+        let target = sample_target(session, self, track).ok_or(METADATA_DENIED)?;
+        if target
+            .grant
+            .is_some_and(|grant| grant.catalog_reference.is_some())
+        {
+            return Err(METADATA_DENIED);
+        }
+        if shared == target.grant.is_some() {
+            return Ok(());
+        }
+        let grant = if shared {
+            target.asset.check_backing().map_err(|_| METADATA_DENIED)?;
+            session
+                .sample_instrument_info(track, target.kind)
+                .ok()
+                .flatten()
+                .ok_or(METADATA_DENIED)?;
+            Some(SampleMetadataGrant {
+                catalog_reference: None,
+                kind: target.kind,
+                instrument: target.instrument,
+                backing: SampleBacking::from_asset(target.asset, None),
+            })
+        } else {
+            None
+        };
+        self.update(|host| {
+            let receipts = Arc::make_mut(&mut host.sample_receipts);
+            let grants = receipts.entry(track).or_default();
+            grants.retain(|grant| grant.catalog_reference.is_some());
+            grants.extend(grant);
+            if grants.is_empty() {
+                receipts.remove(&track);
+            }
+            true
+        });
+        Ok(())
+    }
+}
+
 pub(crate) fn approved_sample<'a>(
     session: &'a ProjectSession,
     published: &crate::host_request::HostPublications,
     track: TrackId,
     kind: SampleInstrumentKind,
 ) -> Option<(SharedSample<'a>, PreparedSampleInfo)> {
-    if !published.sample_info || published.sample_generation != Some(session.stamp().generation) {
-        return None;
+    let target = sample_target(session, published, track)?;
+    let grant = target.grant.filter(|grant| grant.kind == kind)?;
+    target.asset.check_backing().ok()?;
+    let mut sample = session.sample_instrument_info(track, kind).ok()??;
+    if let Some(reference) = &grant.catalog_reference {
+        if published.sample_loads.get(reference)? != &sample.name {
+            return None;
+        }
+    } else {
+        sample.name.clear();
     }
-
-    let grants = published.sample_receipts.get(&track)?;
-    let instrument = session.device_id(track, DeviceKind::Instrument, 0)?;
-    let index = session.track_index(track)?;
-    let document = session.document();
-    let reference = document.manifest()["tracks"][index]["instrument"]["sampler"]["sample"]
-        .as_str()
-        .map(Path::new)?;
-    let (approved_name, detected_root) = grants.iter().find_map(|grant| {
-        (grant.kind == kind
-            && grant.instrument == instrument
-            && grant.backing.matches(document, reference))
-        .then(|| published.sample_loads.get(&grant.reference))
-        .flatten()
-        .map(|name| (name, grant.backing.detected_root))
-    })?;
-    let asset = document.prepared_audio(reference)?;
-    asset.check_backing().ok()?;
-    let sample = session.sample_instrument_info(track, kind).ok()??;
-    (&sample.name == approved_name).then_some((
+    Some((
         SharedSample {
-            asset,
-            detected_root,
+            asset: target.asset,
+            detected_root: grant.backing.detected_root,
         },
         sample,
     ))

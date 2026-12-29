@@ -12,6 +12,7 @@ use crate::analysis::AnalysisPanel;
 pub(super) struct Reviews {
     pending: Option<HostRequest>,
     staging: Option<Staging>,
+    sharing_error: Option<&'static str>,
 }
 
 struct Staging {
@@ -62,6 +63,49 @@ fn destination(session: &ProjectSession, target: SampleDestination) -> String {
                 track_name(track),
                 chain.saturating_add(1)
             )
+        }
+    }
+}
+
+impl super::Grants {
+    pub(crate) fn sample_sharing(
+        &mut self,
+        ui: &mut egui::Ui,
+        server: &mut ndms_mcp::McpServer,
+        session: &ProjectSession,
+    ) {
+        let mut first = true;
+        for (index, row) in session.document().manifest()["tracks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            let Some(track) = session.track_id(index) else {
+                continue;
+            };
+            let Some((kind, mut shared)) = server.prepared_sample_sharing(session, track) else {
+                continue;
+            };
+            if first {
+                ui.small("Share the current sample's duration, format and sound boundaries. This enables edits in seconds, trimming and zero snapping. File names and paths stay private.");
+                first = false;
+            }
+            let name = row["name"].as_str().unwrap_or("Untitled");
+            let label = format!(
+                "Share {} on track {} · {name}",
+                instrument_name(kind),
+                index + 1
+            );
+            ui.push_id((track, session.stamp().revision), |ui| {
+                if ui.checkbox(&mut shared, label).changed() {
+                    self.samples.sharing_error =
+                        server.share_prepared_sample(session, track, shared).err();
+                }
+            });
+        }
+        if let Some(error) = self.samples.sharing_error {
+            ui.colored_label(crate::theme::DANGER, error);
         }
     }
 }
@@ -202,5 +246,141 @@ impl Reviews {
             None => self.pending = Some(request),
         }
         (true, false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use eframe::egui::{
+        CentralPanel, Event, RawInput,
+        accesskit::{Action, ActionRequest},
+    };
+    use ndms_project::{PreparedAudio, ProjectDocument};
+    use ndms_session::PreparedSampleTarget;
+    use serde_json::json;
+
+    use super::*;
+    use crate::mcp_host::appearance::http_tests::{call, result, start};
+
+    fn toggle(app: &mut crate::Desktop, ctx: &Context, label: &str) {
+        let mut frame = |events| {
+            app.sync_mcp_grants().unwrap();
+            ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        let server = app.mcp.server.as_mut().unwrap();
+                        app.analysis.mcp_sharing(ui, server);
+                        app.mcp.host.sample_sharing(
+                            ui,
+                            server,
+                            &app.workspace.as_ref().unwrap().session,
+                        );
+                    });
+                },
+            )
+        };
+        let target = frame(vec![])
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .into_iter()
+            .find_map(|(id, node)| (node.label() == Some(label)).then_some(id))
+            .unwrap_or_else(|| panic!("Missing {label}"));
+        frame(vec![Event::AccessKitActionRequest(ActionRequest {
+            action: Action::Click,
+            target,
+            data: None,
+        })]);
+    }
+
+    #[test]
+    fn desktop_sampler_sharing_needs_both_checkboxes_and_is_not_saved() {
+        let fixture = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        let mut app = start(
+            &ctx,
+            fixture.path(),
+            "instruments,devices",
+            ProjectDocument::new(),
+        );
+        let asset = PreparedAudio::stage(
+            Arc::new(ndms_media::Audio {
+                sample_rate: 8000,
+                frames: vec![[0.25; 2]; 8000],
+            }),
+            1,
+        )
+        .unwrap();
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        let (_, track) = session
+            .assign_prepared_sample(
+                session.stamp(),
+                PreparedSampleTarget::NewTrack {
+                    name: "Synthetic".into(),
+                    kind: SampleInstrumentKind::Sampler,
+                },
+                asset.clone(),
+                48,
+                "Sample 1",
+            )
+            .unwrap();
+        let device = json!({"track":track,"chain":"instrument"});
+        let read = |app: &mut crate::Desktop| {
+            result(&call(
+                app,
+                &ctx,
+                "get_device_state",
+                json!({"device":device}),
+                |_| {},
+            ))
+        };
+        let metadata =
+            "Share metadata for approved instrument samples, including detected root notes";
+        let checkbox = "Share Sampler on track 1 · Synthetic";
+        assert_eq!(read(&mut app)["readouts"]["hasSample"], false);
+        toggle(&mut app, &ctx, metadata);
+        assert_eq!(read(&mut app)["readouts"]["hasSample"], false);
+        toggle(&mut app, &ctx, checkbox);
+        assert_eq!(read(&mut app)["readouts"]["durationSec"], 1.);
+        let reply = call(
+            &mut app,
+            &ctx,
+            "set_device_params",
+            json!({"device":device,
+            "values":{"startSec":0.25,"endSec":0.75,"root":"D4","gainDb":-12}}),
+            |_| {},
+        );
+        assert_eq!(result(&reply)["readouts"], read(&mut app)["readouts"]);
+        toggle(&mut app, &ctx, checkbox);
+        assert_eq!(read(&mut app)["readouts"]["hasSample"], false);
+        toggle(&mut app, &ctx, checkbox);
+        assert_eq!(read(&mut app)["readouts"]["values"]["startSec"], 0.25);
+
+        let path = fixture.path().join("Synthetic.nota");
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        ndms_storage::save_as(session.document(), &path).unwrap();
+        session.replace(ProjectDocument::open(&path).unwrap());
+        let track = session.track_id(0).unwrap();
+        let reopened = result(&call(
+            &mut app,
+            &ctx,
+            "get_device_state",
+            json!({"device":{"track":track,"chain":"instrument"},"raw":true}),
+            |_| {},
+        ));
+        assert_eq!(reopened["readouts"]["hasSample"], false);
+        assert_eq!(reopened["readouts"]["values"]["rootMidi"], 62);
+        assert_eq!(reopened["readouts"]["values"]["gainDb"], -12.);
+        assert_eq!(reopened["parameters"][4]["value"], 0.25);
+        assert_eq!(reopened["parameters"][5]["value"], 0.75);
+        app.stop_mcp();
     }
 }

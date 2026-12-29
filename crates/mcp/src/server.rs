@@ -17,7 +17,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{HeaderMap, Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use ndms_session::{ProjectSession, Stamp};
+use ndms_session::{ProjectSession, SampleInstrumentKind, Stamp, TrackId};
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 use tokio::sync::{Semaphore, mpsc, oneshot};
@@ -281,7 +281,11 @@ impl McpServer {
         let mut catalogs = self.catalogs.lock().expect("MCP catalog lock");
         catalogs.samples = catalog.map(Arc::new);
         catalogs.host.update(|host| {
-            host.sample_receipts = Arc::default();
+            // The owner may have shared a desktop instrument independently of this catalog.
+            Arc::make_mut(&mut host.sample_receipts).retain(|_, grants| {
+                grants.retain(|grant| grant.catalog_reference.is_none());
+                !grants.is_empty()
+            });
             let revoked_preview = host.file_preview.take().is_some();
             !std::mem::take(&mut host.sample_loads).is_empty() || revoked_preview
         });
@@ -341,7 +345,10 @@ impl McpServer {
                 host.sample_receipts = Arc::default();
             } else {
                 Arc::make_mut(&mut host.sample_receipts).retain(|_, grants| {
-                    grants.retain(|grant| approved.contains_key(&grant.reference));
+                    grants.retain(|grant| match &grant.catalog_reference {
+                        Some(reference) => approved.contains_key(reference),
+                        None => allow_info,
+                    });
                     !grants.is_empty()
                 });
             }
@@ -351,6 +358,33 @@ impl McpServer {
             changed
         });
         Ok(())
+    }
+
+    /// The local owner's checkbox is available only for prepared audio outside a catalog grant.
+    pub fn prepared_sample_sharing(
+        &self,
+        session: &ProjectSession,
+        track: TrackId,
+    ) -> Option<(SampleInstrumentKind, bool)> {
+        self.catalogs
+            .lock()
+            .expect("MCP catalog lock")
+            .host
+            .prepared_sample_sharing(session, track)
+    }
+
+    /// Authorize the current instrument and its exact prepared audio for this connection.
+    pub fn share_prepared_sample(
+        &mut self,
+        session: &ProjectSession,
+        track: TrackId,
+        shared: bool,
+    ) -> Result<(), &'static str> {
+        self.catalogs
+            .lock()
+            .expect("MCP catalog lock")
+            .host
+            .share_prepared_sample(session, track, shared)
     }
 
     /// Publish only catalog references with audio already approved for audition by this owner.

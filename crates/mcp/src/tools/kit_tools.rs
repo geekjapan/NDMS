@@ -5,7 +5,7 @@ use ndms_session::{
 };
 use serde_json::{Value, json};
 
-use super::{session_error, track_id};
+use super::{integer, optional_integer, session_error, track_id};
 
 pub(crate) fn midi_note(value: &str) -> Result<u8, String> {
     let value = value.trim();
@@ -38,7 +38,8 @@ pub(crate) fn midi_note(value: &str) -> Result<u8, String> {
 
 pub(crate) fn mosaic_zone(args: &Value) -> Result<MosaicZoneEdit, String> {
     let note = |field| args[field].as_str().map(midi_note).transpose();
-    let velocity = |field| args[field].as_i64().map(|value| value.clamp(0, 127) as u8);
+    let velocity =
+        |field| optional_integer(args, field).map(|value| value.map(|v| v.clamp(0, 127) as u8));
     let loop_mode = args["loop"]
         .as_str()
         .map(|value| match value.trim().to_ascii_lowercase().as_str() {
@@ -48,22 +49,17 @@ pub(crate) fn mosaic_zone(args: &Value) -> Result<MosaicZoneEdit, String> {
             _ => Err("Use Off, Fwd or Ping for loop"),
         })
         .transpose()?;
-    let group = args["group"]
-        .as_i64()
+    let group = optional_integer(args, "group")?
         .map(usize::try_from)
         .transpose()
         .map_err(|_| "Invalid Mosaic group index")?;
-    let step = args["step"]
-        .as_i64()
-        .map(|step| u32::try_from(step.max(1)))
-        .transpose()
-        .map_err(|_| "Invalid Mosaic round-robin step")?;
+    let step = optional_integer(args, "step")?.map(|step| step.max(1) as u32);
     Ok(MosaicZoneEdit {
         root: note("root")?,
         key_lo: note("keyLo")?,
         key_hi: note("keyHi")?,
-        velocity_lo: velocity("velLo"),
-        velocity_hi: velocity("velHi"),
+        velocity_lo: velocity("velLo")?,
+        velocity_hi: velocity("velHi")?,
         tune_cents: args["tuneCents"].as_f64(),
         gain_db: args["gainDb"].as_f64(),
         pan: args["pan"].as_f64(),
@@ -100,8 +96,7 @@ pub(super) fn edit(
                 name: args["name"].as_str().map(str::to_owned),
                 gain_db: args["gainDb"].as_f64(),
                 tune_cents: args["tuneCents"].as_f64(),
-                round_robin: args["roundRobin"]
-                    .as_i64()
+                round_robin: optional_integer(args, "roundRobin")?
                     .map(|value| value.clamp(1, 16) as u8),
                 mode,
             },
@@ -109,10 +104,14 @@ pub(super) fn edit(
     } else {
         let zone = ordinal(args, "zone")?
             .ok_or("Adding a Mosaic zone requires an approved sampleFile reference")?;
+        let changes = mosaic_zone(args)?;
         let changes = if args["remove"] == true {
+            if changes != MosaicZoneEdit::default() {
+                return Err("Remove a Mosaic zone separately from editing it".into());
+            }
             None
         } else {
-            Some(mosaic_zone(args)?)
+            Some(changes)
         };
         session.edit_mosaic_zone(stamp, track, zone, changes.as_ref())
     }
@@ -121,6 +120,6 @@ pub(super) fn edit(
 }
 
 fn ordinal(args: &Value, name: &str) -> Result<Option<usize>, String> {
-    let value = args[name].as_i64().ok_or("Specify a Mosaic index")?;
+    let value = integer(args, name)?;
     Ok(usize::try_from(value).ok())
 }
