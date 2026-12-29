@@ -1006,6 +1006,7 @@ mod tests {
         const RATE: f64 = 48_000.0;
         for mode in [0.0, 0.5] {
             let mut lens = Lens {
+                key_source: None,
                 params: DEFAULTS,
                 rate: RATE,
                 capture: None,
