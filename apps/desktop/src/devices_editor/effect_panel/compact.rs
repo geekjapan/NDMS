@@ -6,7 +6,8 @@ use eframe::egui::{self, Ui};
 use ndms_session::{AutomationLaneKey, AutomationTarget, Command, TrackId};
 
 use super::{
-    Panel, auto_filter, beat_repeat, compressor, delay, orbit, reverb, utility, valve, vintage,
+    Panel, auto_filter, beat_repeat, compressor, delay, forge, orbit, prism, reverb, utility,
+    valve, vintage,
 };
 use crate::devices_editor::{Card, is_plugin, kind, parameters::cv_control};
 use crate::{control_automation, mixer};
@@ -24,6 +25,8 @@ pub(super) fn layout(kind: u32) -> Option<Draw> {
         8 => vintage::small,
         9 => orbit::small,
         11 => beat_repeat::small,
+        17 => forge::small,
+        21 => prism::small,
         _ => return None,
     })
 }

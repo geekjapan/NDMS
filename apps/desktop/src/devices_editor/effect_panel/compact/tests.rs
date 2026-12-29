@@ -44,6 +44,8 @@ fn compact_cards_switch_via_header_and_edit_their_sound_control() {
         (8, 24, "Tone", 2, -2.8, 0.22),
         (9, 8, "Phase °", 4, 90.0, 0.25),
         (11, 20, "Gate /16", 5, 7.0, 0.4375),
+        (17, 36, "Amount dB", 0, 18.0, 0.6),
+        (21, 52, "Output dB", 1, -12.0, 0.25),
     ] {
         let ctx = editor::test_context();
         ctx.enable_accesskit();
@@ -86,6 +88,15 @@ fn compact_cards_switch_via_header_and_edit_their_sound_control() {
             "effect {kind}: {commands:?}"
         );
         song.apply(song.stamp(), &commands).unwrap();
+        if matches!(kind, 17 | 21) {
+            let restored = panel::reopen(&song);
+            let params = &restored.document().manifest()["tracks"][0]["devices"][0]["params"];
+            assert_eq!(params[view], 1.0);
+            assert!((params[index].as_f64().unwrap() - raw).abs() < 0.005);
+            let output = modular(&ctx, &restored, ModularCardSize::Small, 146.0);
+            node(&output, "Dry/wet %", Action::SetValue);
+            assert!(panel::plot(&output).width() <= 146.0);
+        }
         song.undo(song.stamp()).unwrap();
         assert_eq!(*song.document().manifest(), saved);
 

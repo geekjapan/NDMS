@@ -4,6 +4,7 @@
 
 use eframe::egui::{self, Color32, Pos2, Rect, Shape, Stroke, Ui, epaint::Mesh};
 
+use super::compact::{Controls, PERCENT, Scale};
 use super::{Panel, fraction, frequency, tabs};
 use crate::devices_editor::filter_graph::{SPECTRUM_SAMPLES, spectrum_bands};
 use crate::theme::{AMBER, GRID, INK, LINE, MUTED, SOLO, SUBTLE};
@@ -20,10 +21,37 @@ struct SpectrumHistory {
     layers: [Option<[f32; 128]>; 2],
 }
 
+fn output(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
+    ui.horizontal_wrapped(|ui| {
+        controls.number(ui, panel, 0, ("Amount %", "%"), PERCENT, 0);
+        controls.number(ui, panel, 12, ("Dry/wet %", "%"), PERCENT, 0);
+        controls.number(
+            ui,
+            panel,
+            1,
+            ("Output dB", "db"),
+            Scale::Linear(48., -24.),
+            1,
+        );
+    });
+}
+
+fn band_count(panel: &Panel<'_>) -> usize {
+    3 - (panel.value(2) as f32 * 2.0).round() as usize
+}
+
+pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
+    let id = ui.id().with("prism-band");
+    let mut band = ui.data(|d| d.get_temp::<usize>(id)).unwrap_or(1);
+    spectrum(ui, panel, band_count(panel), &mut band);
+    ui.data_mut(|d| d.insert_temp(id, band));
+    output(ui, panel, controls);
+}
+
 pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
     let band_id = ui.id().with("prism-band");
     let mut band = ui.data(|d| d.get_temp::<usize>(band_id)).unwrap_or(1);
-    let count = 3 - (panel.value(2) as f32 * 2.0).round() as usize;
+    let count = band_count(panel);
     let active = if count == 1 { 1..2 } else { 0..count };
     if !active.contains(&band) {
         band = 1;

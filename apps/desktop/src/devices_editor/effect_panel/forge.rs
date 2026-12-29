@@ -7,6 +7,7 @@ use std::sync::Arc;
 use eframe::egui::{self, Align2, FontId, Rect, RichText, Shape, Stroke, StrokeKind, Ui};
 use ndms_effects::{Effect, ProcessContext};
 
+use super::compact::{Controls, PERCENT, Scale};
 use super::{Panel, oversampling, tabs};
 use crate::theme::{AMBER, GRID, LINE, MUTED, SOLO, WELL};
 
@@ -24,9 +25,34 @@ const POINTS: usize = 129;
 const CURVES: usize = HEADER + 4 * HARMONICS;
 const SCOPE: usize = CURVES + 8 * POINTS;
 
+pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
+    let view = usize::from(choice(panel.value(ROUTING), 3) >= 2);
+    graph(ui, panel, view);
+    output(ui, panel, controls);
+}
+
+fn output(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
+    ui.horizontal_wrapped(|ui| {
+        controls.number(
+            ui,
+            panel,
+            AMOUNT,
+            ("Amount dB", "db"),
+            Scale::Linear(30., 0.),
+            1,
+        );
+        controls.number(ui, panel, 2, ("Dry/wet %", "%"), PERCENT, 0);
+        controls.number(ui, panel, 3, ("Out dB", "db"), Scale::Linear(48., -24.), 1);
+    });
+}
+
+fn active_stages(panel: &Panel<'_>) -> [bool; 3] {
+    [0, 1, 2].map(|stage| panel.value(STAGE_ON + stage * STAGE_STRIDE) >= 0.5)
+}
+
 pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
     let selection = oversampling(ui, panel, OVERSAMPLE, "OVERSAMPLE");
-    let active = [0, 1, 2].map(|stage| panel.value(STAGE_ON + stage * STAGE_STRIDE) >= 0.5);
+    let active = active_stages(panel);
     if selection == 0
         && active.iter().enumerate().any(|(stage, &on)| {
             on && choice(panel.value(STAGE_TYPE + stage * STAGE_STRIDE), 5) >= 4
@@ -60,6 +86,10 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
     } else {
         ui.label(["Serial", "Parallel", "Mid / Side", "Multiband"][route]);
     }
+    graph(ui, panel, view);
+}
+
+fn graph(ui: &mut Ui, panel: &mut Panel<'_>, view: usize) {
     let Some(plot) = panel.plot(ui, 108.0, "Drag ↕ amount · double-click to reset") else {
         return;
     };
@@ -85,7 +115,7 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
             plot.rect.shrink(5.0),
             scope,
             view,
-            active,
+            active_stages(panel),
             !bypassed && preview.is_none() && panel.value(LFO_DRIVE) > 0.005,
         );
         ui.label(format!("Amount +{:.1} dB", amount * 30.0));
