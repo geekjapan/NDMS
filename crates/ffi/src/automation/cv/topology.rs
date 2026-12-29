@@ -533,6 +533,19 @@ fn parameter_ports(engine: &Engine, address: NotaCvPortAddress) -> Vec<u8> {
     };
     if address.chain < 0 {
         let row = owner.view(engine.document().manifest());
+        let custom = match address.kind {
+            0 => crate::custom::cv_slots(engine, address.track, 0, -1),
+            1 => crate::custom::cv_slots(engine, address.track, 0, address.slot),
+            2 => crate::custom::cv_slots(engine, address.track, 1, address.slot),
+            _ => None,
+        };
+        if let Some(slots) = custom {
+            let flags = if address.kind == 1 { 3 } else { 1 };
+            return slots
+                .iter()
+                .map(|slot| if slot.is_some() { flags } else { 0 })
+                .collect();
+        }
         return match address.kind {
             0 => {
                 let kind = signed(&row["instrument"]["kind"], -2);

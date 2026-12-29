@@ -102,7 +102,22 @@ impl Address {
         }
     }
 
+    fn custom_slots(self, engine: &Engine) -> Option<Vec<Option<f32>>> {
+        if self.chain >= 0 {
+            return None;
+        }
+        match self.kind {
+            0 if self.device >= 0 => crate::custom::cv_slots(engine, self.track, 0, self.device),
+            1 if self.device == -1 => crate::custom::cv_slots(engine, self.track, 0, -1),
+            2 if self.device >= 0 => crate::custom::cv_slots(engine, self.track, 1, self.device),
+            _ => None,
+        }
+    }
+
     fn direct(self, engine: &Engine, param: usize) -> bool {
+        if let Some(slots) = self.custom_slots(engine) {
+            return slots.get(param).is_some_and(Option::is_some);
+        }
         let Some(owner) = Owner::resolve(engine, self.track) else {
             return false;
         };

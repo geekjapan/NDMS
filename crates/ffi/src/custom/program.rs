@@ -216,6 +216,54 @@ impl Address {
     }
 }
 
+/// A Custom address without an active, matching approval exposes no CV slots.
+/// Metadata and saved values are read on the control thread only.
+pub(crate) fn cv_slots(
+    engine: &Engine,
+    track: i32,
+    chain: i32,
+    index: i32,
+) -> Option<Vec<Option<f32>>> {
+    let address = Address::resolve(engine, track, chain, index)?;
+    let row = address.read(engine.document().manifest());
+    let verified = address
+        .data(engine)
+        .filter(|data| data.approval.is_some())
+        .and_then(|data| data.verified.as_ref())
+        .filter(|program| {
+            row[DISABLED_FIELD].as_bool() != Some(true)
+                && program.description.kind == address.kind
+                && row[DIGEST_FIELD].as_str()
+                    == Some(program.description.digest.to_string().as_str())
+        });
+    let Some(program) = verified else {
+        return Some(Vec::new());
+    };
+    let Ok(Some(state)) = address.state(engine) else {
+        return Some(Vec::new());
+    };
+    let mut slots = Vec::new();
+    for parameter in &program.description.parameters {
+        let index = usize::from(parameter.slot);
+        let value = row["params"]
+            .get(index)
+            .and_then(Value::as_f64)
+            .map(|value| value as f32)
+            .or_else(|| {
+                state
+                    .values()
+                    .iter()
+                    .find_map(|&(id, value)| (id == parameter.id).then_some(value))
+            })
+            .unwrap_or_else(|| parameter.normalized(parameter.default) as f32);
+        if slots.len() <= index {
+            slots.resize(index + 1, None);
+        }
+        slots[index] = Some(value.clamp(0.0, 1.0));
+    }
+    Some(slots)
+}
+
 fn error_code(error: &Error) -> (i32, i32) {
     match error {
         Error::Format(

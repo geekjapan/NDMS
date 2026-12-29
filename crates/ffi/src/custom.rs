@@ -48,7 +48,7 @@ mod program;
 pub(crate) use program::CustomState;
 pub use program::NotaCustomError;
 
-pub(crate) use program::{empty_row, empty_state, restore_legacy};
+pub(crate) use program::{cv_slots, empty_row, empty_state, restore_legacy};
 
 #[cfg(test)]
 pub(crate) use program::{

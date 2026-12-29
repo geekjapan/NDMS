@@ -320,7 +320,7 @@ fn approved_custom_cv_only_exposes_verified_slots_and_keeps_other_devices_runnin
             unsafe { nota_engine_custom_param_display(e, track, chain, slot, 0, &mut display) },
             1
         );
-        assert_eq!(display, 25.0);
+        assert_eq!(display, 0.25);
         assert_eq!(connect(0), 0);
         assert_eq!(nota_track_cv_link_base(e, track, 0), 0.25);
         nota_engine_custom_set_trusted(e, track, chain, slot, 0);

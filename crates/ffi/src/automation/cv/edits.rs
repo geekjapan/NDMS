@@ -45,6 +45,9 @@ impl Address {
 
     fn current(self, engine: &Engine) -> Option<f32> {
         if self.chain < 0 {
+            if let Some(slots) = self.custom_slots(engine) {
+                return *slots.get(self.param as usize)?;
+            }
             let owner = Owner::resolve(engine, self.track)?;
             let row = owner.view(engine.document().manifest());
             return match self.kind {
@@ -251,9 +254,33 @@ fn restore_direct(
     owner: Owner,
     manifest: &mut Value,
     base: f32,
+    custom: Option<&[Option<f32>]>,
 ) -> Result<(), NotaResult> {
     let row = owner.edit(manifest);
     let param = target.param as usize;
+    if let Some(slots) = custom {
+        if let Some(Some(value)) = slots.get(param)
+            && *value != base
+        {
+            let device = match target.kind {
+                0 => &mut row["devices"][target.device as usize],
+                1 => &mut row["instrument"],
+                2 => &mut row["midiEffects"][target.device as usize],
+                _ => return Err(NotaResult::InvalidArg),
+            };
+            let values = list_mut(&mut device["params"])?;
+            // Preserve the saved values of all earlier slots when adding an override.
+            values.extend(
+                slots
+                    .iter()
+                    .take(param + 1)
+                    .skip(values.len())
+                    .map(|v| json!(v.unwrap_or(0.0))),
+            );
+            values[param] = json!(base.clamp(0.0, 1.0));
+        }
+        return Ok(());
+    }
     match target.kind {
         0 => {
             let Some(device) = row["devices"].get_mut(target.device as usize) else {
@@ -367,11 +394,12 @@ fn remove(engine: &mut Engine, track: i32, index: i32) -> Result<(), NotaResult>
         );
     }
     let destination = Owner::resolve(engine, target.track);
+    let custom = target.custom_slots(engine);
     engine.edit_manifest(|manifest| {
         if target.chain < 0
             && let Some(destination) = destination
         {
-            restore_direct(target, destination, manifest, base)?;
+            restore_direct(target, destination, manifest, base, custom.as_deref())?;
         }
         remove_row(manifest)
     })
@@ -496,12 +524,13 @@ pub(super) fn set_route(
         return Err(RouteEdit::Invalid);
     }
     let old_owner = Owner::resolve(engine, old_target.track);
+    let custom = old_target.custom_slots(engine);
     engine.edit_cv_route_preserving_id(track, index, |manifest| {
         if retargeted
             && old_target.chain < 0
             && let Some(old_owner) = old_owner
         {
-            restore_direct(old_target, old_owner, manifest, old_base)?;
+            restore_direct(old_target, old_owner, manifest, old_base, custom.as_deref())?;
         }
         let row = route.row(destination, if retargeted { current } else { old_base });
         owner.edit(manifest)["cvLinks"][index] = row;
