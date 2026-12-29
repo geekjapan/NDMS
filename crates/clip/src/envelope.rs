@@ -7,14 +7,14 @@ use serde_json::Value;
 
 use crate::{ClipError, finite, invalid, list, sample_value};
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Envelopes {
     adsr: Option<Adsr>,
     volume: Vec<Point>,
     pan: Vec<Point>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Adsr {
     attack: Stage,
     decay: Stage,
@@ -22,20 +22,20 @@ struct Adsr {
     release: Stage,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Stage {
     length: f64,
     shape: Curve,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Point {
     beat: f64,
     value: f32,
     shape: Curve,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Curve {
     exponent: f64,
     denominator: f64,

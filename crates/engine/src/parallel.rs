@@ -22,7 +22,7 @@ pub use render_workers::RenderWorkers;
 
 #[path = "parallel_rt.rs"]
 pub(crate) mod realtime;
-pub(crate) use realtime::attached::{HybridClip, HybridLease};
+pub(crate) use realtime::attached::HybridLease;
 pub use realtime::attached::{HybridCounters, HybridObserver, HybridStatistics};
 pub use realtime::{
     AnticipativeControl, AnticipativeMissPolicy, AnticipativeRenderStatus, AnticipativeRenderer,
@@ -340,7 +340,7 @@ impl Job {
     fn render(&mut self, start: u64, frames: usize) {
         let pcm = &mut self.block.pcm[..frames];
         pcm.fill([0.0; 2]);
-        self.source.process_audio(start, 0.0, pcm);
+        self.source.process_audio(start, pcm);
         self.block.start = start;
         self.block.len = frames;
     }

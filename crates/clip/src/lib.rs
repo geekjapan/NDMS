@@ -43,7 +43,7 @@ pub enum ClipError {
     Unsupported(&'static str),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Clip {
     audio: ClipAudio,
     range: Range<u64>,
@@ -53,7 +53,7 @@ pub struct Clip {
     active: bool,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum ClipAudio {
     Memory(Arc<Audio>),
     Disk {
@@ -100,7 +100,7 @@ pub fn has_warp_geometry(clip: &Value) -> bool {
         || clip["warpBeats"].as_f64().is_some_and(|beats| beats > 0.0)
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum Playback {
     Varispeed {
         start: f64,
@@ -116,7 +116,7 @@ enum Playback {
     Warp(WarpPlayback),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Shape {
     envelopes: Envelopes,
     tempo: ClipTempo,

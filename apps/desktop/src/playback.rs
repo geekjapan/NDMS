@@ -4737,6 +4737,94 @@ fn channel(ui: &mut Ui, label: &str, value: &mut u16, channels: u16) {
         .labelled_by(caption.id);
 }
 
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, target_pointer_width = "64")
+))]
+#[test]
+fn lookahead_follows_saved_edits_and_stops_at_the_same_tempo_mapped_frame()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ndms_session::{ClipKind, Command};
+
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/reference/source.nota");
+    let document = ProjectDocument::open(&path)?;
+    let mut manifest = document.manifest().clone();
+    manifest["master"]["automation"] = serde_json::json!([{"target":6,"points":[
+        {"beat":0.0,"value":120.0},{"beat":1.0,"value":99.0}
+    ]}]);
+    let mut session = ProjectSession::new(document.with_manifest(manifest)?);
+    let render = |session: &ProjectSession| -> Result<_, Box<dyn std::error::Error>> {
+        let doc = session.document();
+        let mut graph = Renderer::prepare(doc, 48_000)?;
+        let observer = graph
+            .enable_device_hybrid(doc, 0, Default::default())?
+            .unwrap();
+        let mut pcm = [[0.0; 2]; 1024];
+        graph.process(&mut pcm);
+        assert_eq!(observer.stats(true).cache_misses, 0);
+        assert!(observer.stats(true).cache_hits > 0);
+        let mut serial = [[0.0; 2]; 1024];
+        Renderer::prepare(doc, 48_000)?.process(&mut serial);
+        assert_eq!(pcm, serial);
+        Ok(pcm)
+    };
+    let original = render(&session)?;
+    let clip = session
+        .clip_id(session.track_id(0).unwrap(), ClipKind::Audio, 0)
+        .unwrap();
+    session.apply(
+        session.stamp(),
+        &[Command::SetClipGain { clip, gain: 0.25 }],
+    )?;
+    let edited = render(&session)?;
+    assert_ne!(edited, original);
+    session.undo(session.stamp())?;
+    assert_eq!(render(&session)?, original);
+    session.redo(session.stamp())?;
+    assert_eq!(render(&session)?, edited);
+    let dir = tempfile::tempdir()?;
+    let saved = dir.path().join("Edited.nota");
+    ndms_storage::save_as(session.document(), &saved)?;
+    let mut session = ProjectSession::new(ProjectDocument::open(&saved)?);
+    assert_eq!(render(&session)?, edited);
+
+    let ctx = Context::default();
+    let tempo = session.playback_tempo()?;
+    let end = Renderer::prepare(session.document(), 48_000)?.duration_frames();
+    for auto in [false, true] {
+        let mut playback = Playback::default();
+        playback.set_lookahead(auto);
+        playback.prepare_test_output(&ctx, &session, Some(0.0))?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            playback.tick(&ctx, &mut session, &tempo, 99.0, Default::default(), |_| {});
+            assert_eq!(playback.error, None);
+            if playback
+                .snapshot
+                .is_some_and(|s| !s.playing && s.position == end)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "silent output failed to stop at frame {end}"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!playback.playing);
+        assert_eq!(playback.render_extent, Some((stamp(&session), end)));
+        assert_eq!(playback.beat, tempo.frame_to_beat(end, 48_000));
+        assert_eq!(playback.hybrid_observer.is_some(), auto);
+        if let Some((_, observer)) = playback.hybrid_observer {
+            assert!(observer.stats(false).cache_hits > 0);
+            assert_eq!(observer.failed_workers(), 0);
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn lookahead_buffers_only_eligible_clips_and_keeps_the_serial_mix()
 -> Result<(), Box<dyn std::error::Error>> {

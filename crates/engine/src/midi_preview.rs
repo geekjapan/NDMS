@@ -23,6 +23,7 @@ enum PreviewEdit {
     Clip {
         target: WarpClipId,
         curves: ClipEnvelopes,
+        preview: bool,
     },
     Mixer {
         target: MixTarget,
@@ -202,7 +203,11 @@ impl MidiPreview {
         let curves = ClipEnvelopes::prepare(clip)
             .map_err(|error| RenderError::InvalidSetting(error.to_string()))?;
         Ok(Self {
-            edit: PreviewEdit::Clip { target, curves },
+            edit: PreviewEdit::Clip {
+                target,
+                curves,
+                preview: true,
+            },
             sample_rate,
             tracks: tracks.as_array().map_or(0, Vec::len),
         })
@@ -270,7 +275,11 @@ impl Renderer {
                 swap(&mut self.midi_preview, &mut prepared.preview);
                 true
             }
-            PreviewEdit::Clip { target, curves } => {
+            PreviewEdit::Clip {
+                target,
+                curves,
+                preview,
+            } => {
                 let clip = match *target {
                     WarpClipId::Arrangement { track, clip } => {
                         let Some(crate::TrackSource::Clips(clips)) = self.tracks.get_mut(track)
@@ -289,7 +298,15 @@ impl Renderer {
                             Some(&mut slots[index].clip)
                         }),
                 };
-                clip.is_some_and(|clip| clip.swap_envelopes(curves))
+                if !clip.is_some_and(|clip| clip.swap_envelopes(curves)) {
+                    return false;
+                }
+                if let WarpClipId::Arrangement { track, .. } = *target
+                    && let Some(hybrid) = &mut self.hybrid
+                {
+                    hybrid.swap_clip_preview(track, preview);
+                }
+                true
             }
             PreviewEdit::Mixer {
                 target,
