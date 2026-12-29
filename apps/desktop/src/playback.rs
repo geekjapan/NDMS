@@ -7,7 +7,7 @@ mod custom_replacement;
 pub(crate) mod cv_monitors;
 mod device_actions;
 mod dsp_monitor;
-mod external_midi;
+pub(crate) mod external_midi;
 #[cfg(any(
     unix,
     all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
