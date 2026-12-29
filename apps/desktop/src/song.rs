@@ -155,10 +155,12 @@ impl Song {
         let document = session.document();
         let data = document.manifest();
         let mut warnings = document.warnings().to_vec();
-        let tempo = session.playback_tempo().unwrap_or_else(|error| {
+        let mut tempo = session.playback_tempo().unwrap_or_else(|error| {
             warnings.push(format!("Tempo map: {error}"));
             TempoMap::constant(120.0).expect("120 BPM is valid")
         });
+        // Clip ends must meet the cuts that session edits make on this clock.
+        tempo.prepare_playback();
         let meter = MeterMap::from_manifest(data).unwrap_or_else(|error| {
             warnings.push(format!("Meter map: {error}"));
             MeterMap::default()
