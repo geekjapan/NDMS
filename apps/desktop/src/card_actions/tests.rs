@@ -400,7 +400,11 @@ mod capture {
         app.playback
             .prepare_test_output(&ctx, session, Some(0.0))
             .unwrap();
-        wait(&mut app, &ctx, |a| ready(a) && a.playback.playing);
+        // The play request is visible before the first callback finishes
+        // resetting the loop and publishing its scope. Wait for clock progress.
+        wait(&mut app, &ctx, |a| {
+            ready(a) && a.playback.playing && a.playback.beat > 0.0
+        });
         (app, ctx)
     }
 
