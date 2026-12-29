@@ -132,7 +132,18 @@ fn f2392_picking_a_long_wav_is_one_edit_and_a_stale_job_cannot_replace_the_newer
         crate::custom_devices::Review::read(editor.session(), device(editor.session(), kind))
             .unwrap();
     let package = root.join("long.notadevice");
-    crate::custom_devices::package::write(&package, editor.session().document(), &source).unwrap();
+    editor
+        .app
+        .browser
+        .saved_devices
+        .export_device(
+            editor.session(),
+            editor.session().stamp(),
+            device(editor.session(), kind),
+            Some(&source),
+            &package,
+        )
+        .unwrap();
     let other = root.join("other.nota");
     project(&other);
     let mut imported = Editor::open(&other);

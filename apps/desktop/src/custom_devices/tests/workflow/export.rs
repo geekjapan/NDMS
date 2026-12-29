@@ -7,7 +7,7 @@ use ndms_session::Command;
 use serde_json::{Value, json};
 
 use super::{CASES, DeviceKind, Editor, MemoryStorage, ProgramDigest, device, mono_wav, project};
-use crate::custom_devices::{Action, Approvals, Device, import};
+use crate::custom_devices::{Approvals, Device, import, library::Library};
 
 #[test]
 fn f2402_custom_card_writes_saved_device_packages_that_import_as_untrusted_drafts() {
@@ -204,20 +204,12 @@ fn f2402_device_export_refuses_stale_missing_mismatched_and_occupied_inputs() {
     let stamp = session.stamp();
     let destination = root.join("Refused.notadevice");
     let mut approvals = Approvals::default();
-    let mut failure =
+    let library = Library::default();
+    let failure =
         |session: &ndms_session::ProjectSession, target: Device, stamp, path: &std::path::Path| {
-            approvals
-                .apply(
-                    session,
-                    Action::Export {
-                        stamp,
-                        device: target,
-                        path: path.to_owned(),
-                        reviewed: None,
-                    },
-                )
-                .err()
-                .expect("export must be refused")
+            library
+                .export_device(session, stamp, target, None, path)
+                .unwrap_err()
         };
     assert!(failure(&session, audio, original_stamp, &destination).contains("changed"));
     assert!(
@@ -308,25 +300,16 @@ fn f2402_device_export_refuses_stale_missing_mismatched_and_occupied_inputs() {
         )
         .contains("Unexpected bundle path")
     );
-    let reviewed = super::super::inspect(&mut Approvals::default(), &session, DeviceKind::Audio);
+    let reviewed = super::super::inspect(&mut approvals, &session, DeviceKind::Audio);
     let original = fs::read_to_string(&source).unwrap();
     fs::write(
         &source,
         format!("{original}\n// Text changed after inspection"),
     )
     .unwrap();
-    let changed = Approvals::default()
-        .apply(
-            &session,
-            Action::Export {
-                stamp,
-                device: audio,
-                path: destination.clone(),
-                reviewed: Some(reviewed),
-            },
-        )
-        .err()
-        .expect("stale inspection must be refused");
+    let changed = library
+        .export_device(&session, stamp, audio, Some(&reviewed), &destination)
+        .unwrap_err();
     assert!(changed.contains("saved inputs changed"));
     fs::write(&source, original).unwrap();
     assert!(!destination.exists());
@@ -397,5 +380,57 @@ fn f2402_package_replaces_all_sample_slots_but_source_edits_keep_them() {
         editor.app.dispatch(crate::Action::Redo, &editor.ctx);
         assert_eq!(read(&editor).samples[..2], expected);
         assert!(!editor.approved(stage, 0));
+    }
+}
+
+#[test]
+fn f2402_card_export_keeps_matching_metadata_but_embeds_current_slots() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    let project_path = root.join("Current.nota");
+    project(&project_path);
+    let mut editor = Editor::open(&project_path);
+    let library = &mut editor.app.browser.saved_devices;
+    library.configure(Some(&root)).unwrap();
+    let source = "const hit=sample(); export default device({name:'Test pulse',kind:'instrument',voice:{process(){return hit.read(0);}}});";
+    let original = json!({
+        "format":"nota.device", "formatVersion":1, "id":"00000000-0000-4000-8000-000000000020",
+        "kind":"instrument", "source":source, "name":"Test pulse", "version":"3",
+        "description":"A short pulse", "author":"Fixture"
+    });
+    let input = root.join("Original.notadevice");
+    fs::write(&input, original.to_string()).unwrap();
+    library.import(&input).unwrap();
+    let instrument = device(editor.session(), DeviceKind::Instrument);
+    let digest = ProgramDigest::of(&mono_wav()).to_string();
+    for (version, matches) in [("Same", true), ("Edited", false)] {
+        editor.app.dispatch(
+            crate::Action::Commands(vec![Command::SetCustomDeviceSource {
+                device: instrument.id,
+                source: if matches {
+                    source.to_owned()
+                } else {
+                    source.replace("read(0)", "read(1)")
+                },
+            }]),
+            &editor.ctx,
+        );
+        let output = root.join(format!("{version}.notadevice"));
+        editor.click("Custom Instrument");
+        editor.click("Export device…");
+        editor.picked_file = Some(output.clone());
+        editor.frame(vec![]);
+        let package: Value = serde_json::from_slice(&fs::read(output).unwrap()).unwrap();
+        assert_eq!(package["samples"], json!([digest]));
+        assert!(package["sampleData"][&digest].is_string());
+        for field in ["id", "version", "description", "author"] {
+            assert_eq!(
+                package[field] == original[field],
+                matches,
+                "{field}: {}",
+                package[field]
+            );
+        }
+        assert!(!editor.approved(DeviceKind::Instrument, 0));
     }
 }

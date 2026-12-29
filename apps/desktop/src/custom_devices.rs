@@ -433,24 +433,7 @@ impl Approvals {
                     library: library::CardLibrary::default(),
                 })
             }
-            Action::Export {
-                device,
-                path,
-                reviewed,
-                ..
-            } => {
-                let review = Review::read(session, device)?;
-                if reviewed.is_some_and(|old| {
-                    old.target != Target::Track(device) || old.identity != review.identity
-                }) {
-                    return Err(
-                        "The saved inputs changed. Inspect the current device before exporting."
-                            .into(),
-                    );
-                }
-                package::write(&path, session.document(), &review)?;
-                Ok(Notice::Exported(device))
-            }
+            Action::Export { .. } => Err("Export through the device editor.".into()),
             Action::LoadSample { .. } => Err("Load the sample through the device editor.".into()),
             Action::Library { .. } => Err("Use the local device library.".into()),
             Action::Approve { review, .. } | Action::Remember { review, .. } => {

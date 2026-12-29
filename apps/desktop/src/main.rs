@@ -2639,6 +2639,22 @@ impl Desktop {
             self.begin_custom_sample(ctx, stamp, device.id, slot, source)?;
             return Ok(None);
         }
+        if let Action::Export {
+            stamp,
+            device,
+            path,
+            reviewed,
+        } = action
+        {
+            self.browser.saved_devices.export_device(
+                session,
+                stamp,
+                device,
+                reviewed.as_deref(),
+                &path,
+            )?;
+            return Ok(Some(Notice::Exported(device)));
+        }
         if let Action::Library {
             stamp,
             device,
