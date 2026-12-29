@@ -52,6 +52,14 @@ fn display_name(section: &Section, index: usize) -> String {
     }
 }
 
+fn visibility_note(visible: bool) -> &'static str {
+    if visible {
+        "Sections lane shown."
+    } else {
+        "Sections lane hidden."
+    }
+}
+
 fn overlap_note(section: &Section, index: usize) -> String {
     format!(
         "{} overlaps another section. Separate them to move the content.",
@@ -201,14 +209,16 @@ impl Lane {
         }
     }
 
-    pub(super) fn toggle(&mut self, ui: &mut Ui, header: Rect) {
+    pub(super) fn toggle(&mut self, ui: &mut Ui, header: Rect, result: &mut ArrangementInput) {
         let button = Rect::from_center_size(header.right_center() - vec2(42., 0.), vec2(72., 20.));
         if ui
             .place(button, Button::new("Sections").selected(!self.hidden))
             .on_hover_text("Toggle sections")
             .clicked()
         {
-            self.set_visible(self.hidden);
+            let show = self.hidden;
+            self.set_visible(show);
+            result.notice = Some(visibility_note(show).into());
         }
     }
 }

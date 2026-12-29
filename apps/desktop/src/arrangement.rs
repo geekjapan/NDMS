@@ -1253,7 +1253,7 @@ impl Arrangement {
             );
         }
         let header = columns.split(overview).0;
-        self.sections.toggle(ui, header);
+        self.sections.toggle(ui, header, &mut result);
         self.lock_envelopes(ui, header, session, &mut result.commands);
         let (ruler, _) = ui.allocate_exact_size(vec2(width, RULER), Sense::hover());
         let (ruler_header, ruler_canvas) = columns.split(ruler);

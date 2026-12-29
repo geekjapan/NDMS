@@ -327,13 +327,11 @@ impl Desktop {
                     ctx.request_repaint();
                     ui.close();
                 }
-                if ui
-                    .checkbox(
-                        &mut self.settings.current.arrangement_show_sections,
-                        tr("Sections"),
-                    )
-                    .changed()
-                {
+                let mut sections = self.settings.current.arrangement_show_sections;
+                if ui.checkbox(&mut sections, tr("Sections")).changed() {
+                    actions.push(Action::ArrangementCommand(
+                        crate::arrangement::ArrangementCommand::ToggleSections,
+                    ));
                     ui.close();
                 }
                 if ui

@@ -34,9 +34,10 @@ impl ArrangementCommand {
         let stamp = workspace.session.stamp();
         match self {
             Self::ToggleSections => {
-                let visible = &mut desktop.settings.current.arrangement_show_sections;
-                *visible = !*visible;
-                workspace.arrangement.set_sections_visible(*visible);
+                let visible = !desktop.settings.current.arrangement_show_sections;
+                desktop.settings.current.arrangement_show_sections = visible;
+                workspace.arrangement.set_sections_visible(visible);
+                desktop.status(visibility_note(visible));
                 return;
             }
             Self::LockEnvelopes => {

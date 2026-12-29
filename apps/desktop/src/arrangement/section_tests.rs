@@ -679,6 +679,12 @@ fn view_and_edit_menus_share_the_section_preference_and_project_envelope_lock() 
         let point = bounds(checkbox).center();
         ui.frame(vec![Event::PointerMoved(point), pointer(point, true)]);
         ui.frame(vec![pointer(point, false)]);
+        let notice = &ui.app.notice.as_ref().unwrap().message;
+        if menu == "View" {
+            assert!(notice.contains("lane hidden"));
+        } else {
+            assert!(notice.contains("Envelopes locked"));
+        }
     }
     assert!(ui.workspace().session.automation_locked());
     assert!(!ui.app.settings.current.arrangement_show_sections);
