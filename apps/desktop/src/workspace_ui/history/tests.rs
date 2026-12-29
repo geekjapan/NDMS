@@ -297,14 +297,10 @@ fn switching_a_saved_copy_requires_confirmation_and_branches_from_that_version()
     assert!(app.modal.is_none());
     assert!(!app.dirty());
     assert_eq!(app.path(), Some(root.as_path()));
-    let backup = app
-        .notice
-        .as_ref()
-        .unwrap()
-        .message
-        .strip_prefix("Previous copy saved at ")
-        .unwrap();
-    assert_eq!(read_history(Path::new(backup)).unwrap(), before);
+    // The versions hold all of the state before the switch, so no copy stays beside it.
+    let notice = &app.notice.as_ref().unwrap().message;
+    assert!(notice.starts_with("Switched to the version of"), "{notice}");
+    assert_eq!(copies(temp.path()), 0);
     let switched = read_history(&root).unwrap();
     assert_eq!(switched.head.as_ref(), Some(&before.versions[1].id));
     assert_eq!(switched.versions, before.versions);
@@ -322,12 +318,174 @@ fn switching_a_saved_copy_requires_confirmation_and_branches_from_that_version()
     let output = draw(&mut app, vec![]);
     let output = draw(&mut app, vec![click(&output, "A")]);
     assert!(has(&output, "Open copy…"));
-    assert!(!has(&output, "Switch to this version…"));
+    // Unsaved edits do not hide the switch. They are asked about first (MainWindow.History.cs).
+    assert!(has(&output, "Switch to this version…"));
     let _ = draw(&mut app, vec![click(&output, "Close")]);
     assert!(app.save_current(&ctx));
     let saved = read_history(&root).unwrap();
     assert_eq!(saved.versions.len(), 4);
     assert_eq!(saved.versions[3].parent, switched.head);
+}
+
+/// How many complete copies saves left in this folder.
+fn copies(folder: &Path) -> usize {
+    fs::read_dir(folder)
+        .unwrap()
+        .filter(|entry| {
+            let name = entry.as_ref().unwrap().file_name();
+            name.to_string_lossy().starts_with(".ndms-previous-")
+        })
+        .count()
+}
+
+fn tempo(app: &Desktop) -> f64 {
+    let session = &app.workspace.as_ref().unwrap().session;
+    session.document().manifest()["transport"]["bpm"]
+        .as_f64()
+        .unwrap()
+}
+
+/// A song that was closed and opened again, with one unsaved edit.
+fn edited_after_opening(root: &Path, ctx: &Context) -> Desktop {
+    let mut app = Desktop::empty(None, vec![]);
+    app.perform(Transition::Open(root.to_owned()), ctx);
+    app.dispatch(
+        Action::Commands(vec![ndms_session::Command::SetTempo { bpm: 155. }]),
+        ctx,
+    );
+    assert!(app.dirty());
+    app
+}
+
+#[test]
+fn f0100_switching_with_unsaved_edits_asks_and_can_save_discard_or_cancel() {
+    for answer in ["Save", "Discard changes", "Cancel"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = branch(temp.path()).root().to_path_buf();
+        let before = read_history(&root).unwrap();
+        let ctx = context();
+        let mut app = edited_after_opening(&root, &ctx);
+        app.dispatch(Action::History, &ctx);
+        history_dialog(&mut app, &ctx, vec![]);
+        let output = history_dialog(&mut app, &ctx, vec![]);
+        let output = history_dialog(&mut app, &ctx, vec![click(&output, "B")]);
+        history_dialog(
+            &mut app,
+            &ctx,
+            vec![click(&output, "Switch to this version…")],
+        );
+        let output = history_dialog(&mut app, &ctx, vec![]);
+        history_dialog(&mut app, &ctx, vec![click(&output, "Switch version")]);
+        assert!(matches!(app.modal, Some(Modal::Changes(_))), "{answer}");
+        assert_eq!(read_history(&root).unwrap(), before);
+        history_dialog(&mut app, &ctx, vec![]);
+        let output = history_dialog(&mut app, &ctx, vec![]);
+        history_dialog(&mut app, &ctx, vec![click(&output, answer)]);
+        assert!(app.modal.is_none(), "{answer}");
+
+        let after = read_history(&root).unwrap();
+        if answer == "Cancel" {
+            assert!(app.dirty());
+            assert_eq!(tempo(&app), 155.);
+            assert_eq!(after, before);
+        } else {
+            assert!(!app.dirty(), "{answer}");
+            assert_eq!(tempo(&app), 110.);
+            assert_eq!(after.head.as_ref(), Some(&before.versions[1].id));
+            // Save keeps the edit as a version of its own before the switch.
+            assert_eq!(after.versions.len(), 3 + usize::from(answer == "Save"));
+        }
+        assert_eq!(copies(temp.path()), 0, "{answer}");
+    }
+}
+
+#[test]
+fn f0100_versions_can_be_removed_while_the_song_has_unsaved_edits() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = branch(temp.path()).root().to_path_buf();
+    let ctx = context();
+    let mut app = edited_after_opening(&root, &ctx);
+    app.dispatch(Action::History, &ctx);
+    history_dialog(&mut app, &ctx, vec![]);
+    let output = history_dialog(&mut app, &ctx, vec![]);
+    let output = history_dialog(&mut app, &ctx, vec![click(&output, "B")]);
+    history_dialog(
+        &mut app,
+        &ctx,
+        vec![click(&output, "Remove selected versions…")],
+    );
+    let output = history_dialog(&mut app, &ctx, vec![]);
+    history_dialog(&mut app, &ctx, vec![click(&output, "Remove versions")]);
+    let after = read_history(&root).unwrap();
+    assert_eq!(after.versions.len(), 2);
+    assert!(app.dirty());
+    assert_eq!(tempo(&app), 155.);
+    // The next save still knows its own project.
+    assert!(
+        app.save_current(&ctx),
+        "{:?}",
+        app.notice.as_ref().map(|n| &n.message)
+    );
+    assert_eq!(read_history(&root).unwrap().versions.len(), 3);
+}
+
+#[test]
+fn f0100_the_list_names_what_each_version_changed() {
+    let temp = tempfile::tempdir().unwrap();
+    let empty = ProjectDocument::new();
+    let first = save_version(&empty, &temp.path().join("one.nota"), None).unwrap();
+    let mut manifest = first.manifest().clone();
+    manifest["transport"]["bpm"] = 98.0.into();
+    manifest["tracks"] = serde_json::json!([{"type":1,"name":"Lead","nid":7}]);
+    let changed = first.with_manifest(manifest).unwrap();
+    let second = save_version(&changed, &temp.path().join("two.nota"), None).unwrap();
+    let ctx = context();
+    let mut app = Desktop::empty(None, vec![]);
+    app.perform(Transition::Open(second.root().to_owned()), &ctx);
+    app.dispatch(Action::History, &ctx);
+    history_dialog(&mut app, &ctx, vec![]);
+    let output = history_dialog(&mut app, &ctx, vec![]);
+    assert!(has(&output, "First save"));
+    let latest = nodes(&output)
+        .iter()
+        .filter_map(|(_, node)| node.label())
+        .find(|label| label.ends_with("Current version"))
+        .unwrap();
+    assert!(latest.contains("Lead"), "{latest}");
+    assert!(latest.contains("98"), "{latest}");
+    assert!(!has(&output, "Version 1"));
+}
+
+#[test]
+fn f0100_the_history_shows_where_a_replaced_project_is() {
+    let temp = tempfile::tempdir().unwrap();
+    let ours = branch(temp.path());
+    let other = temp.path().join("other.nota");
+    let theirs = save_version(&at_tempo(&ProjectDocument::new(), 77.), &other, None).unwrap();
+    let review = ndms_history::Replacement::review(theirs.root()).unwrap();
+    let (saved, replaced) = review.save(&ours, true, None).unwrap();
+    let ctx = context();
+    let mut app = Desktop::empty(None, vec![]);
+    app.perform(Transition::Open(saved.root().to_owned()), &ctx);
+    app.dispatch(Action::History, &ctx);
+    history_dialog(&mut app, &ctx, vec![]);
+    let output = history_dialog(&mut app, &ctx, vec![]);
+    let _ = history_dialog(
+        &mut app,
+        &ctx,
+        vec![click(&output, "Copies beside the project · 1")],
+    );
+    for _ in 0..3 {
+        history_dialog(&mut app, &ctx, vec![]);
+    }
+    let output = history_dialog(&mut app, &ctx, vec![]);
+    assert!(has(&output, &replaced.display().to_string()));
+    assert!(
+        nodes(&output)
+            .iter()
+            .filter_map(|(_, node)| node.value().or(node.label()))
+            .any(|text| text.starts_with("Replaced project · "))
+    );
 }
 
 #[test]

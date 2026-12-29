@@ -30,7 +30,7 @@ fn range(ui: &mut Ui, panel: &mut Panel<'_>, current: f64) {
             let button = ui
                 .selectable_label(current == next, name)
                 .on_hover_text("Range · Keep each gain in dB, limited to the new range");
-            cv_control(ui, &button, 10);
+            panel.automation(ui, 10, &button);
             if button.clicked() && next != current {
                 panel.set(10, f64::from(next == 24.));
                 for b in 0..3 {
@@ -276,7 +276,8 @@ fn gain(ui: &mut Ui, panel: &mut Panel<'_>, index: usize, offset: f64, knob: boo
         },
     );
     response.widget_info(|| egui::WidgetInfo::slider(response.enabled(), db, format!("{name} dB")));
-    graph_entry::show(
+    let lanes = [Controls::new(panel).lane(panel, index)];
+    graph_entry::show_automated(
         ui,
         &response,
         (panel.card.id, panel.stamp),
@@ -286,7 +287,7 @@ fn gain(ui: &mut Ui, panel: &mut Panel<'_>, index: usize, offset: f64, knob: boo
             center: rect.center(),
             initial: format!("{value:+.1} dB"),
         }],
-        Some(0),
+        (Some(0), &lanes),
         |_, edit| {
             let before = panel.commands.len();
             let db = match edit {

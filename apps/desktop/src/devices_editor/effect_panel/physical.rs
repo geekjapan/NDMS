@@ -99,13 +99,15 @@ impl Panel<'_> {
             initial: self.quantity(index).format(self.value(index)),
         });
         let stamp = self.stamp;
-        let changed = graph_entry::show(
+        let controls = Controls::new(self);
+        let lanes = fields.map(|(index, _)| controls.lane(self, index));
+        let changed = graph_entry::show_automated(
             ui,
             &plot.response,
             (self.card.id, stamp),
             plot.rect,
             &descriptions,
-            hit,
+            (hit, &lanes),
             |slot, edit| {
                 let index = fields[slot].0;
                 let before = self.commands.len();

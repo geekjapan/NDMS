@@ -142,6 +142,7 @@ fn field(ui: &mut Ui, panel: &mut Panel<'_>) {
     let rect = plot.rect.shrink(3.0);
     let mut width = panel.value(2);
     let mut balance = panel.value(1);
+    panel.automation(ui, 2, &plot.response);
     if let Some(g) = plot.gesture {
         width = drag_width(panel, g, plot.rect);
         balance = panel.edit(
@@ -288,6 +289,7 @@ fn mono(ui: &mut Ui, panel: &mut Panel<'_>) {
     let rect = plot.rect.shrink(3.0);
     let mut cutoff = panel.value(4);
     let mut width = panel.value(2);
+    panel.automation(ui, 4, &plot.response);
     if let Some(g) = plot.gesture {
         let delta = g.at - g.start;
         cutoff = panel.edit(
@@ -397,14 +399,14 @@ fn mono(ui: &mut Ui, panel: &mut Panel<'_>) {
     });
     ui.horizontal_wrapped(|ui| {
         for hz in [60, 120, 240] {
-            if ui
+            let button = ui
                 .selectable_label(
                     curve.cutoff.is_some() && (cutoff - f64::from(hz)).abs() < 0.5,
                     format!("{hz} Hz"),
                 )
-                .on_hover_text("Enable bass mono at this frequency")
-                .clicked()
-            {
+                .on_hover_text("Enable bass mono at this frequency");
+            panel.automation(ui, 4, &button);
+            if button.clicked() {
                 panel.set(4, f64::from(hz));
                 panel.set(5, 1.0);
             }
@@ -469,6 +471,7 @@ fn levels(ui: &mut Ui, panel: &mut Panel<'_>) {
     };
     let rect = plot.rect.shrink(3.0);
     let mut target = panel.value(13);
+    panel.automation(ui, 13, &plot.response);
     if let Some(g) = plot.gesture {
         target = panel.edit(
             g,

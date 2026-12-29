@@ -3,10 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use super::*;
-use crate::{
-    devices_editor::parameters::cv_control,
-    theme::{numeric, role},
-};
+use crate::theme::{numeric, role};
 use eframe::egui::{Align2, RichText, Sense, Stroke, StrokeKind, WidgetInfo, WidgetType};
 
 pub(super) fn bands(
@@ -76,7 +73,7 @@ pub(super) fn bands(
             }
             .on_hover_text(caption);
             let on = b * layout.stride;
-            cv_control(ui, &response, on);
+            panel.automation(ui, on, &response);
             if response.double_clicked() {
                 panel.set(on, f64::from(!band.on));
             }

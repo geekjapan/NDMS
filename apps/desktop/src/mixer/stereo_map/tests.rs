@@ -465,8 +465,18 @@ fn map_cloud_uses_post_fader_pcm_and_meter_stops_when_hidden() {
             .collect::<Vec<_>>()
     };
 
+    let reads = |output: &FullOutput, text: &str| {
+        let tree = output.platform_output.accesskit_update.as_ref().unwrap();
+        tree.nodes
+            .iter()
+            .any(|(_, node)| node.value() == Some(text))
+    };
+
     renderer.process(&mut frames);
-    assert!(clouds(paint(0.0)).is_empty());
+    let silent = paint(0.0);
+    // Without a reading the bar rests at mono (StereoMapView.cs:362-363).
+    assert!(reads(&silent, "Master correlation +1.00"));
+    assert!(clouds(silent).is_empty());
     assert!(stereo.measure(NodeId::Track(0)).is_none());
     assert!(stereo.measure(NodeId::Master).is_none());
     gate.set_enabled(true);
@@ -478,14 +488,7 @@ fn map_cloud_uses_post_fader_pcm_and_meter_stops_when_hidden() {
     assert!(node(&output, "Stereo Map · Room").is_some());
     assert!(node(&output, "Stereo Map · Muted").is_some());
     assert!(
-        output
-            .platform_output
-            .accesskit_update
-            .as_ref()
-            .unwrap()
-            .nodes
-            .iter()
-            .any(|(_, node)| node.value() == Some("Master correlation -1.00")),
+        reads(&output, "Master correlation -1.00"),
         "the master phase reading is exposed to accessibility",
     );
     let clouds_on_screen = clouds(output);
