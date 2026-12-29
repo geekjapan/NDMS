@@ -130,6 +130,7 @@ impl MosaicLayout {
 pub struct MosaicZoneLayout {
     pub keys: [u8; 2],
     pub velocities: [u8; 2],
+    pub velocity_fade_in: u32,
     pub root: u8,
     pub tune_cents: f32,
     pub gain_db: f32,
@@ -437,6 +438,9 @@ impl Program {
             .map(|zone| MosaicZoneLayout {
                 keys: zone.keys,
                 velocities: zone.velocities,
+                velocity_fade_in: zone.velocity_fade[1]
+                    .saturating_sub(zone.velocity_fade[0])
+                    .max(0) as u32,
                 root: zone.root as u8,
                 tune_cents: zone.tune,
                 gain_db: zone.gain_db,

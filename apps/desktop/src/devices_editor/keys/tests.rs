@@ -251,3 +251,82 @@ fn compact_pickup_and_clav_positions_use_the_saved_model() {
     assert_eq!(after[index("sym")], 1.0);
     assert_eq!(after[index("dist")], 0.0);
 }
+
+#[test]
+fn fx_reflows_in_the_dock_and_keeps_only_the_selected_cabinet_edit() {
+    let mut h = Harness::new("keys/Bark Lead");
+    h.set("cab", 0.0);
+    let before = values(&h.session);
+    let sound = h.frame(vec![]).0;
+    assert!(h.click(editor::text_position(&sound, "FX")).is_empty());
+    let fx = h.frame(vec![]).0;
+    let pre = editor::text_position(&fx, "Preamp");
+    let out = editor::text_position(&fx, "Output");
+    assert!(out.y > pre.y);
+    let combo = editor::text_position(&fx, "Combo");
+    let edits = h.click(combo);
+    assert_eq!(edits.len(), 1);
+    h.apply(&edits);
+    let mut expected = before.clone();
+    expected[index("cab")] = 2.0 / 3.0;
+    assert_eq!(values(&h.session), expected);
+    h.session.undo(h.session.stamp()).unwrap();
+    assert_eq!(values(&h.session), before);
+    h.session.redo(h.session.stamp()).unwrap();
+    assert_eq!(values(&h.session), expected);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keys.nota");
+    ndms_storage::save_as(h.session.document(), &path).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    assert_eq!(values(&reopened), expected);
+    let sound = editor::text_position(&h.frame(vec![]).0, "Sound");
+    assert!(h.click(sound).is_empty());
+    editor::text_position(&h.frame(vec![]).0, "Pickup · Tine");
+}
+
+#[test]
+fn only_tremolo_expands_between_the_fixed_fx_sections() {
+    let mut h = Harness::new("keys/Bark Lead");
+    h.set("tremon", 1.0);
+    let mut draw = |width: f32, click: Option<Pos2>| {
+        let events = click.map_or_else(Vec::new, |pos| {
+            vec![
+                Event::PointerMoved(pos),
+                button(pos, true),
+                button(pos, false),
+            ]
+        });
+        h.editor.refresh(&h.session, Some(h.track));
+        let mut commands = Vec::new();
+        let output = h.ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(width, 900.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    h.editor.show(ui, &h.session, Some(h.track), &mut commands)
+                });
+            },
+        );
+        assert!(commands.is_empty());
+        output.shapes
+    };
+    let fx = editor::text_position(&draw(720., None), "FX");
+    draw(720., Some(fx));
+    let mut layout = |width| {
+        let shapes = draw(width, None);
+        let preamp = editor::text_position(&shapes, "Preamp");
+        let output = editor::text_position(&shapes, "Output");
+        let graph = bounds(&shapes, 46.0);
+        assert!((preamp.y - output.y).abs() < 8.0);
+        assert!(preamp.x < graph.left() && graph.right() < output.x);
+        (preamp.x, graph.width(), output.x)
+    };
+    let small = layout(720.0);
+    let large = layout(940.0);
+    assert!((large.0 - small.0).abs() < 1.0);
+    assert!((large.1 - small.1 - 220.0).abs() < 1.0);
+    assert!((large.2 - small.2 - 220.0).abs() < 1.0);
+}

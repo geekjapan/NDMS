@@ -332,3 +332,65 @@ fn stale_revision_and_selected_track_cannot_receive_import_results() {
         assert!(preview(&session).iter().all(|table| table.frames == 0));
     }
 }
+
+#[test]
+fn macro_targets_and_pages_cycle_both_ways_and_only_edits_enter_history() {
+    use egui::PointerButton::{Primary, Secondary};
+
+    let mut session = session();
+    let track = session.track_id(0).unwrap();
+    let mut devices = DeviceEditor::default();
+    let ctx = editor::test_context();
+    let mut click = |session: &ProjectSession, label: &str, button| {
+        let mut draw = |events| {
+            editor::frame_with_events_at_height(&ctx, &mut devices, session, track, events, 1500.0)
+        };
+        let pos = editor::text_position(&draw(vec![]).0.shapes, label);
+        let event = |pressed| Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw(vec![Event::PointerMoved(pos), event(true), event(false)]).1
+    };
+    let values = |session: &ProjectSession| {
+        let doc = session.document();
+        ndms_instruments::read_parameter_values(doc, &doc.manifest()["tracks"][0]["instrument"])
+            .unwrap()
+    };
+    let index = ndms_instruments::REGISTRATIONS
+        .iter()
+        .find(|item| item.kind == KIND)
+        .unwrap()
+        .parameters
+        .iter()
+        .position(|p| p.id == "mac6dest")
+        .unwrap();
+    assert!(click(&session, "Aurora", Primary).is_empty());
+    assert!(click(&session, "Mod", Primary).is_empty());
+    assert!(click(&session, "M4–6 · free", Secondary).is_empty());
+    for (label, button, expected) in [
+        ("→ Pitch · off", Secondary, 1.0),
+        ("→ Pan · off", Primary, 0.0),
+        ("→ Pitch · off", Primary, 1.0 / 11.0),
+    ] {
+        let before = values(&session);
+        let edits = click(&session, label, button);
+        assert_eq!(edits.len(), 1);
+        session.apply(session.stamp(), &edits).unwrap();
+        let mut after = before.clone();
+        after[index] = expected;
+        assert_eq!(values(&session), after);
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(values(&session), before);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(values(&session), after);
+    }
+    assert!(click(&session, "M1–3 · free", Primary).is_empty());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("macro.nota");
+    ndms_storage::save_as(session.document(), &path).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    assert_eq!(values(&reopened), values(&session));
+}
