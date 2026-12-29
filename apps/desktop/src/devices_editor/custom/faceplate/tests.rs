@@ -1,0 +1,583 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use super::*;
+use crate::devices_editor::{
+    DeviceEditor,
+    tests::{frame_with_events_at_height, test_context, text_position},
+};
+use egui::{Event, Pos2};
+use ndms_project::ProjectDocument;
+use ndms_session::DeviceKind;
+
+fn button(pos: Pos2, pressed: bool) -> Event {
+    Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    }
+}
+
+struct Card {
+    ctx: egui::Context,
+    editor: DeviceEditor,
+    session: ProjectSession,
+    target: Device,
+}
+
+fn device(session: &ProjectSession) -> Device {
+    let track = session.track_id(0).unwrap();
+    let stage = DeviceKind::Audio;
+    Device {
+        track,
+        stage,
+        id: session.device_id(track, stage, 0).unwrap(),
+    }
+}
+
+fn source(session: &ProjectSession) -> Value {
+    let review = Review::read(session, device(session)).unwrap();
+    serde_json::from_str(&review.source).unwrap()
+}
+
+impl Card {
+    fn new(controls: Value) -> Self {
+        let ctx = test_context();
+        ctx.enable_accesskit();
+        let mut session = ProjectSession::new(
+            ProjectDocument::new()
+                .with_manifest(json!({
+                    "formatVersion":39, "tracks":[{"type":0,"devices":[{"builtinKind":28}]}]
+                }))
+                .unwrap(),
+        );
+        let target = device(&session);
+        let original = json!({
+            "format":"nota.patch", "formatVersion":1, "kind":"audioEffect",
+            "blocks":[{"id":"in","type":"audio.in"},{"id":"out","type":"audio.out"}],
+            "wires":[{"from":"in.out","to":"out.in"}],
+            "params":[{"id":"armed","unit":"toggle"},{"id":"gain","min":0,"max":1},
+                {"id":"mix","unit":"%","default":0.25},
+                {"id":"mode","choices":["Off","Low","High"]}],
+            "card":{"customKey":3,"controls":controls}
+        });
+        session
+            .apply(
+                session.stamp(),
+                &[Command::SetCustomDeviceSource {
+                    device: target.id,
+                    source: original.to_string(),
+                }],
+            )
+            .unwrap();
+        let mut card = Self {
+            ctx,
+            editor: DeviceEditor::default(),
+            session,
+            target,
+        };
+        card.click("Custom Audio Effect");
+        card
+    }
+
+    fn frame(&mut self, events: Vec<Event>) -> egui::FullOutput {
+        let (output, commands) = frame_with_events_at_height(
+            &self.ctx,
+            &mut self.editor,
+            &self.session,
+            self.target.track,
+            events,
+            1200.0,
+        );
+        assert!(commands.len() <= 1);
+        if !commands.is_empty() {
+            self.session.apply(self.session.stamp(), &commands).unwrap();
+        }
+        output
+    }
+
+    fn click(&mut self, label: &str) {
+        let pos = text_position(&self.frame(vec![]).shapes, label);
+        self.frame(vec![
+            Event::PointerMoved(pos),
+            button(pos, true),
+            button(pos, false),
+        ]);
+    }
+
+    fn bounds(&mut self, label: &str) -> Rect {
+        let nodes = self
+            .frame(vec![])
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes;
+        let b = nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some(label) && !n.is_disabled())
+            .unwrap_or_else(|| panic!("missing control {label}"))
+            .1
+            .bounds()
+            .unwrap();
+        Rect::from_min_max(
+            pos2(b.x0 as f32, b.y0 as f32),
+            pos2(b.x1 as f32, b.y1 as f32),
+        )
+    }
+
+    fn drag(&mut self, start: Pos2, delta: egui::Vec2) {
+        let stamp = self.session.stamp();
+        let end = start + delta;
+        self.frame(vec![Event::PointerMoved(start), button(start, true)]);
+        self.frame(vec![Event::PointerMoved(end)]);
+        assert_eq!(self.session.stamp(), stamp, "dragging stays in the preview");
+        self.frame(vec![button(end, false), Event::PointerMoved(start)]);
+    }
+
+    fn resize(&mut self, label: &str, delta: egui::Vec2) {
+        let grip = self.bounds(label).right_bottom() + vec2(3.0, 3.0);
+        self.drag(grip, delta);
+    }
+
+    fn check_history(&mut self, original: &Value, expected: &Value) {
+        assert_eq!(&source(&self.session), expected);
+        self.session.undo(self.session.stamp()).unwrap();
+        assert_eq!(&source(&self.session), original);
+        self.session.redo(self.session.stamp()).unwrap();
+        assert_eq!(&source(&self.session), expected);
+    }
+}
+
+#[test]
+fn custom_faceplate_drag_on_device_card_snaps_and_persists_with_undo() {
+    let mut card = Card::new(json!([
+        {"type":"label","text":"Signal path","x":8,"y":8,"w":112,"h":24,"future":true},
+        {"type":"switch","param":"armed","x":8,"y":80,"w":100}
+    ]));
+    let original = source(&card.session);
+    card.click("armed");
+    card.click("Edit card");
+    let start = card.bounds("Signal path").center();
+    card.drag(start, vec2(39.0, 19.0));
+    let mut moved = original.clone();
+    moved["card"]["controls"][0]["x"] = 48.0.into();
+    moved["card"]["controls"][0]["y"] = 24.0.into();
+    card.check_history(&original, &moved);
+
+    let mut invalid = moved;
+    invalid["card"]["controls"][1]["param"] = "unknown".into();
+    let stamp = card.session.stamp();
+    assert!(
+        card.session
+            .apply(
+                stamp,
+                &[Command::SetCustomDeviceSource {
+                    device: card.target.id,
+                    source: invalid.to_string(),
+                }]
+            )
+            .is_err()
+    );
+    assert_eq!(card.session.stamp(), stamp);
+    let review = Review::read(&card.session, card.target).unwrap();
+    assert_eq!(
+        review.normalized(&review.validation.as_ref().unwrap().parameters[0]),
+        1.0
+    );
+}
+
+#[test]
+fn custom_faceplate_corner_resizes_without_rewriting_other_fields_and_reopens() {
+    let mut card = Card::new(json!([
+        {"type":"label","text":"Signal path","x":8,"y":8,"w":112,"h":24,"future":true},
+        {"type":"switch","param":"armed","x":8,"y":80,"w":100}
+    ]));
+    let original = source(&card.session);
+    card.click("armed");
+    card.click("Edit card");
+    card.click("Signal path");
+    card.resize("Signal path", vec2(39.0, 19.0));
+    let mut resized = original.clone();
+    resized["card"]["controls"][0]["w"] = 152.0.into();
+    resized["card"]["controls"][0]["h"] = 40.0.into();
+    card.check_history(&original, &resized);
+    assert_eq!(card.bounds("Signal path").size(), vec2(152.0, 40.0));
+
+    let tmp = tempfile::tempdir().unwrap();
+    let destination = tmp.path().canonicalize().unwrap().join("Card.nota");
+    ndms_storage::save_as(card.session.document(), &destination).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&destination).unwrap());
+    assert_eq!(source(&reopened), resized);
+    let review = Review::read(&reopened, device(&reopened)).unwrap();
+    assert_eq!(
+        review.normalized(&review.validation.as_ref().unwrap().parameters[0]),
+        1.0
+    );
+}
+
+#[test]
+fn custom_faceplate_corner_steps_knobs_and_respects_fixed_heights_and_limits() {
+    let mut card = Card::new(json!([
+        {"type":"knob","param":"gain","x":8,"y":8,"size":34,"showValue":false},
+        {"type":"switch","param":"armed","x":8,"y":80,"w":100,"h":77},
+        {"type":"scope","x":8,"y":120,"tap":1}
+    ]));
+    card.click("Edit card");
+    card.click("gain");
+    card.resize("gain", vec2(3.0, 18.0));
+    assert_eq!(card.bounds("gain").size(), vec2(60.0, 62.0));
+    card.resize("gain", vec2(-30.0, -24.0));
+    assert_eq!(card.bounds("gain").size(), vec2(52.0, 42.0));
+    card.click("armed");
+    card.resize("armed", vec2(-150.0, 60.0));
+    assert_eq!(card.bounds("armed").size(), vec2(16.0, 30.0));
+    assert_eq!(source(&card.session)["card"]["controls"][1]["h"], 77);
+    let scope = card.bounds("Scope").center();
+    card.frame(vec![
+        Event::PointerMoved(scope),
+        button(scope, true),
+        button(scope, false),
+    ]);
+    card.resize("Scope", vec2(1000.0, 500.0));
+    let scope = &source(&card.session)["card"]["controls"][2];
+    assert_eq!(scope["w"], 680.0);
+    assert_eq!(scope["h"], 104.0);
+}
+
+impl Card {
+    fn key(&mut self, key: egui::Key, modifiers: egui::Modifiers) {
+        self.frame(
+            [true, false]
+                .map(|pressed| Event::Key {
+                    key,
+                    physical_key: None,
+                    modifiers,
+                    pressed,
+                    repeat: false,
+                })
+                .into(),
+        );
+    }
+}
+
+#[test]
+fn custom_faceplate_keyboard_nudges_delete_and_deselection_are_local_to_card() {
+    use egui::{Key, Modifiers};
+    let mut card = Card::new(json!([
+        {"type":"label","text":"Title","x":10,"y":5,"w":80,"h":24},
+        {"type":"label","text":"Subtitle","x":106,"y":40,"w":72,"h":24}
+    ]));
+    card.click("Edit card");
+    card.click("Title");
+    let start = card.bounds("Title");
+    card.key(Key::ArrowRight, Modifiers::NONE);
+    card.key(Key::ArrowDown, Modifiers::SHIFT);
+    card.key(Key::ArrowLeft, Modifiers::SHIFT);
+    card.key(Key::ArrowUp, Modifiers::NONE);
+    assert_eq!(card.bounds("Title"), start.translate(vec2(7.0, -5.0)));
+    let before = source(&card.session);
+    let mut after = before.clone();
+    after["card"]["controls"].as_array_mut().unwrap().remove(0);
+    card.key(Key::Delete, Modifiers::NONE);
+    card.check_history(&before, &after);
+    card.click("Subtitle");
+    let empty = start.center();
+    card.frame(vec![
+        Event::PointerMoved(empty),
+        button(empty, true),
+        button(empty, false),
+    ]);
+    card.key(Key::Backspace, Modifiers::NONE);
+    assert_eq!(source(&card.session), after);
+}
+
+#[test]
+fn custom_faceplate_drag_aligns_centers_and_right_edges_after_grid_snap() {
+    let mut card = Card::new(json!([
+        {"type":"label","text":"Title","x":8,"y":8,"w":72,"h":24},
+        {"type":"label","text":"Ref","x":69,"y":55,"w":47,"h":32}
+    ]));
+    card.click("Edit card");
+    let start = card.bounds("Title");
+    card.drag(start.center(), vec2(32.0, 48.0));
+    assert_eq!(card.bounds("Title").right(), card.bounds("Ref").right());
+    assert_eq!(card.bounds("Title").top(), card.bounds("Ref").top());
+    let pos = card.bounds("Title").left_center() + vec2(6.0, 0.0);
+    card.drag(pos, vec2(10.0, 40.0));
+    assert_eq!(
+        card.bounds("Title").center().x,
+        card.bounds("Ref").center().x
+    );
+}
+
+impl Card {
+    fn type_in(&mut self, old: &str, new: &str) {
+        let output = self.frame(vec![]);
+        let pos = output
+            .shapes
+            .iter()
+            .rev()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == old => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing field {old}"));
+        self.frame(vec![
+            Event::PointerMoved(pos),
+            button(pos, true),
+            button(pos, false),
+        ]);
+        let stamp = self.session.stamp();
+        self.key(egui::Key::A, egui::Modifiers::COMMAND);
+        self.frame(vec![Event::Paste(new.to_owned())]);
+        assert_eq!(stamp, self.session.stamp());
+    }
+}
+
+#[test]
+fn custom_faceplate_inspector_edits_text_and_geometry_without_losing_other_keys() {
+    use egui::{Key, Modifiers};
+    let mut card = Card::new(json!([
+        {"type":"label","text":"Signal path","x":8,"y":8,"w":112,"h":24,"future":true}
+    ]));
+    card.click("Edit card");
+    card.click("Signal path");
+    let before = source(&card.session);
+    card.type_in("112", "NaN");
+    card.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(source(&card.session), before);
+    card.type_in("112", "147");
+    card.key(Key::Enter, Modifiers::NONE);
+    let mut wider = before.clone();
+    wider["card"]["controls"][0]["w"] = 147.0.into();
+    card.check_history(&before, &wider);
+    card.type_in("Signal path", "Noise gate");
+    card.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(source(&card.session), wider);
+    card.type_in("Signal path", "入力");
+    card.click("Done editing card");
+    let mut changed = wider.clone();
+    changed["card"]["controls"][0]["text"] = "入力".into();
+    card.check_history(&wider, &changed);
+}
+
+#[test]
+fn custom_faceplate_inspector_rebinds_parameters_knobs_and_taps() {
+    let mut card = Card::new(json!([
+        {"type":"knob","param":"armed","x":8,"y":8,"label":"Level","size":36},
+        {"type":"scope","tap":1,"x":8,"y":96}
+    ]));
+    card.click("Edit card");
+    card.click("Level");
+    card.click("44");
+    card.click("Show value");
+    assert_eq!(card.bounds("Level").size(), vec2(60.0, 62.0));
+    let before = source(&card.session);
+    card.click("armed");
+    card.frame(vec![]);
+    card.click("gain");
+    let mut rebound = before.clone();
+    rebound["card"]["controls"][0]["param"] = "gain".into();
+    card.check_history(&before, &rebound);
+    let scope = card.bounds("Scope").center();
+    card.frame(vec![
+        Event::PointerMoved(scope),
+        button(scope, true),
+        button(scope, false),
+    ]);
+    card.type_in("1", "16");
+    card.key(egui::Key::Enter, egui::Modifiers::NONE);
+    assert_eq!(source(&card.session)["card"]["controls"][1]["tap"], 3);
+    card.click("Done editing card");
+    let knob = card.bounds("Reset Level");
+    card.drag(knob.center(), vec2(0.0, -75.0));
+    let review = Review::read(&card.session, card.target).unwrap();
+    let params = &review.validation.as_ref().unwrap().parameters;
+    assert_eq!(review.normalized(&params[0]), 0.0);
+    assert_eq!(review.normalized(&params[1]), 0.5);
+}
+
+#[test]
+fn custom_faceplate_percentage_and_choice_readouts_follow_the_parameter() {
+    let mut card = Card::new(json!([
+        {"type":"knob","param":"mix","x":8,"y":8},
+        {"type":"knob","param":"mode","x":80,"y":8},
+        {"type":"segments","param":"mode","x":8,"y":96,"w":168}
+    ]));
+    let output = card.frame(vec![]);
+    text_position(&output.shapes, "25\u{2009}%");
+    card.click("High");
+    let review = Review::read(&card.session, card.target).unwrap();
+    let params = &review.validation.as_ref().unwrap().parameters;
+    assert_eq!(review.normalized(&params[3]), 1.0);
+    let output = card.frame(vec![]);
+    let knob = card.bounds("Reset mode");
+    let high = text_position(&output.shapes, "High");
+    assert!(high.y < knob.bottom() + 16.0);
+    let mix = card.bounds("Reset mix");
+    card.drag(mix.center(), vec2(0.0, -75.0));
+    text_position(&card.frame(vec![]).shapes, "75\u{2009}%");
+}
+
+#[test]
+fn custom_faceplate_choices_work_for_a_toggle_without_explicit_labels() {
+    let mut card = Card::new(json!([
+        {"type":"segments","param":"armed","x":8,"y":8,"w":144},
+        {"type":"menu","param":"armed","x":8,"y":72,"w":144}
+    ]));
+    card.click("On");
+    let read = |card: &Card| {
+        let review = Review::read(&card.session, card.target).unwrap();
+        review.normalized(&review.validation.as_ref().unwrap().parameters[0])
+    };
+    assert_eq!(read(&card), 1.0);
+    let last = |card: &mut Card, label: &str| {
+        let shapes = card.frame(vec![]).shapes;
+        let pos = shapes
+            .iter()
+            .rev()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .unwrap();
+        card.frame(vec![
+            Event::PointerMoved(pos),
+            button(pos, true),
+            button(pos, false),
+        ]);
+    };
+    last(&mut card, "On");
+    card.frame(vec![]);
+    last(&mut card, "Off");
+    assert_eq!(read(&card), 0.0);
+    card.session.undo(card.session.stamp()).unwrap();
+    assert_eq!(read(&card), 1.0);
+}
+
+#[test]
+fn custom_faceplate_short_value_bar_accepts_percentage_entry_and_undo() {
+    let mut card = Card::new(json!([
+        {"type":"slider","param":"mix","x":8,"y":8,"w":168,"h":18}
+    ]));
+    card.type_in("25%", "75");
+    card.key(egui::Key::Enter, egui::Modifiers::NONE);
+    let output = card.frame(vec![]);
+    text_position(&output.shapes, "75%");
+    let value = |card: &Card| {
+        let review = Review::read(&card.session, card.target).unwrap();
+        review.normalized(&review.validation.as_ref().unwrap().parameters[2])
+    };
+    assert_eq!(value(&card), 0.75);
+    card.session.undo(card.session.stamp()).unwrap();
+    assert_eq!(value(&card), 0.25);
+}
+
+#[test]
+fn custom_faceplate_palette_places_controls_over_sections_and_filters_parameters() {
+    let mut card = Card::new(json!([
+        {"type":"section","title":"Background","x":0,"y":0,"w":688,"h":224}
+    ]));
+    card.click("Edit card");
+    let before = source(&card.session);
+    let canvas = card.bounds("Background");
+    card.click("Add control");
+    card.click("Label");
+    let mut with_label = before.clone();
+    with_label["card"]["controls"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"label","x":16.0,"y":24.0,"w":120,"h":16,"text":"Label"}));
+    card.check_history(&before, &with_label);
+    card.click("Find controls or parameters");
+    card.frame(vec![Event::Text("MiX".into())]);
+    let output = card.frame(vec![]);
+    assert!(crate::devices_editor::tests::find_text_position(&output.shapes, "Segments").is_none());
+    let at = text_position(&output.shapes, "mix");
+    card.drag(at, canvas.min + vec2(85.0, 90.0) - at);
+    let after = source(&card.session);
+    let control = &after["card"]["controls"][2];
+    assert_eq!(control["type"], "knob");
+    assert_eq!(control["param"], "mix");
+    assert_eq!(control["x"], 88.0);
+    assert_eq!(control["y"], 88.0);
+    card.check_history(&with_label, &after);
+    card.frame(vec![]);
+    card.key(egui::Key::Delete, egui::Modifiers::NONE);
+    assert_eq!(source(&card.session), with_label);
+}
+
+#[test]
+fn custom_faceplate_auto_arrange_replaces_the_layout_as_one_undoable_edit() {
+    let mut card = Card::new(json!([{"type":"meter","tap":2,"future":true}]));
+    let before = source(&card.session);
+    card.click("Edit card");
+    card.click("Arrange parameters");
+    let arranged = source(&card.session);
+    let controls = arranged["card"]["controls"].as_array().unwrap();
+    assert_eq!(controls.len(), 5);
+    assert_eq!(controls[0]["type"], "section");
+    assert_eq!(controls[1]["type"], "switch");
+    assert_eq!(controls[2]["size"], 34);
+    assert_eq!(controls[4]["type"], "segments");
+    assert_eq!(arranged["card"]["customKey"], 3);
+    card.check_history(&before, &arranged);
+}
+
+#[test]
+fn custom_faceplate_preview_shows_widgets_without_changing_their_values() {
+    let mut card = Card::new(json!([
+        {"type":"knob","param":"mix","x":8,"y":8,"size":44},
+        {"type":"segments","param":"mode","x":8,"y":100,"w":180}
+    ]));
+    card.click("Edit card");
+    let stamp = card.session.stamp();
+    let output = card.frame(vec![]);
+    text_position(&output.shapes, "25\u{2009}%");
+    card.click("High");
+    assert_eq!(card.session.stamp(), stamp);
+    let start = card.bounds("mix").center();
+    card.drag(start, vec2(24.0, 24.0));
+    let review = Review::read(&card.session, card.target).unwrap();
+    let params = &review.validation.as_ref().unwrap().parameters;
+    assert_eq!(review.normalized(&params[2]), 0.25);
+    assert_eq!(review.normalized(&params[3]), 0.0);
+    assert_eq!(source(&card.session)["card"]["controls"][0]["x"], 32.0);
+    card.click("Done editing card");
+    card.click("High");
+    let review = Review::read(&card.session, card.target).unwrap();
+    assert_eq!(review.normalized(&params[3]), 1.0);
+}
+
+#[test]
+fn custom_faceplate_segments_fit_their_height_in_the_desktop_theme() {
+    let mut card = Card::new(json!([
+        {"type":"segments","param":"mode","x":8,"y":8,"w":184}
+    ]));
+    crate::theme::install_offscreen(&card.ctx, false);
+    card.frame(vec![]);
+    let output = card.frame(vec![]);
+    let first = text_position(&output.shapes, "Off");
+    for name in ["Off", "Low", "High"] {
+        let pos = text_position(&output.shapes, name);
+        assert!(
+            (pos.y - first.y).abs() <= 1.0,
+            "{name} is at {pos:?}, first is at {first:?}"
+        );
+        let edge = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == name => {
+                    Some((t.pos.y + t.galley.size().y, s.clip_rect.bottom()))
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!(edge.0 <= edge.1 + 1.0, "{name} clipped at {edge:?}");
+    }
+}

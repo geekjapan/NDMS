@@ -1127,3 +1127,39 @@ fn f2356_missing_source_and_waiting_for_first_playback_have_distinct_recovery_te
     assert!(text_positions(&shapes, "Clear DSP fault").next().is_none());
     assert!(!editor.session().is_dirty());
 }
+
+#[test]
+fn custom_faceplate_edit_requires_fresh_approval_and_preserves_the_script() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Card.nota");
+    let script =
+        "export default device({params:{wet:percent(25)}, process(l,r){return [l*wet,r*wet];}});";
+    super::project_with_effect(&path, script);
+    let mut editor = Editor::open(&path);
+    let stage = DeviceKind::Audio;
+    let target = device(editor.session(), stage);
+    let read = |editor: &Editor| super::Review::read(editor.session(), target).unwrap();
+    editor.click("Custom Audio Effect");
+    editor.click("Inspect saved source");
+    editor.click("Approve this version");
+    editor.frame(vec![]);
+    assert!(editor.approved(stage, 0));
+    editor.click("Edit card");
+    editor.click("wet");
+    editor.click("44");
+    editor.frame(vec![]);
+    let review = read(&editor);
+    let patch: serde_json::Value = serde_json::from_str(&review.source).unwrap();
+    assert_eq!(patch["blocks"][0]["source"], script);
+    assert_eq!(patch["card"]["controls"][1]["size"], 44);
+    assert_eq!(
+        review.normalized(&review.validation.as_ref().unwrap().parameters[0]),
+        0.25
+    );
+    assert!(!editor.approved(stage, 0));
+    editor.app.dispatch(crate::Action::Undo, &editor.ctx);
+    assert_eq!(read(&editor).source, script);
+    editor.app.dispatch(crate::Action::Redo, &editor.ctx);
+    assert_eq!(read(&editor).source, review.source);
+    assert!(!editor.approved(stage, 0));
+}
