@@ -11,6 +11,7 @@ use ndms_session::{
 use super::{Card, Chain, parameters::Parameter};
 use crate::{mixer, theme};
 
+mod motion;
 mod record;
 mod sequencer;
 
@@ -113,6 +114,14 @@ impl Controls<'_> {
 }
 
 const KIND: i32 = 18;
+const EDIT_BEAT: &str = "twin-edit-beat";
+
+impl super::DeviceEditor {
+    pub(crate) fn prepare_twin(&mut self, ctx: &egui::Context, beat: f64) {
+        ctx.data_mut(|d| d.insert_temp(Id::new(EDIT_BEAT), beat));
+        motion::begin_frame(ctx);
+    }
+}
 const SLOTS: usize = 64;
 const AXES: [&str; 3] = ["padx", "pady", "padz"];
 const DEFAULT_SOURCES: &[u8] = &[1, 2, 6, 7, 13, 10, 15];
@@ -215,8 +224,8 @@ pub(super) fn show(
             commands,
         };
         ui.horizontal_wrapped(|ui| controls.number(ui, &format!("{prefix}.morph"), "Morph"));
+        let bank = if side == TwinSide::A { "a" } else { "b" };
         if compact {
-            let bank = if side == TwinSide::A { "a" } else { "b" };
             ui.horizontal_wrapped(|ui| {
                 for (id, title) in [
                     ("ldcut", "Cutoff"),
@@ -230,7 +239,7 @@ pub(super) fn show(
         }
         if tab == Tab::Seq && !compact {
             ui.push_id((side as u8, part as u8, (mode * 2.).round() as u8), |ui| {
-                sequencer::show(ui, &mut controls, live)
+                sequencer::show(ui, &mut controls, live, &format!("{prefix}.{bank}."))
             });
         } else if tab == Tab::Matrix && !compact {
             match chain.session.twin_routes(chain.track, part) {

@@ -19,7 +19,7 @@ struct Selection {
     pitch: u8,
 }
 
-pub(super) fn show(ui: &mut Ui, controls: &mut Controls<'_>, live: super::Live<'_>) {
+pub(super) fn show(ui: &mut Ui, controls: &mut Controls<'_>, live: super::Live<'_>, side: &str) {
     let arp = ui
         .horizontal_wrapped(|ui| {
             controls.toggle(ui, "seq.on", "On");
@@ -82,6 +82,22 @@ pub(super) fn show(ui: &mut Ui, controls: &mut Controls<'_>, live: super::Live<'
     let cursor = ui
         .horizontal_wrapped(|ui| {
             let input = live.reader.and_then(|(track, r)| r.twin_input(track));
+            let beat = ui
+                .data(|d| d.get_temp::<f64>(egui::Id::new(super::EDIT_BEAT)))
+                .unwrap_or_default();
+            let start_beat = (beat.max(0.) / 4.).floor() * 4.;
+            if ui
+                .button("To clip")
+                .on_hover_text(format!(
+                    "Write notes and motion at beat {start_beat} and turn off the sequencer"
+                ))
+                .clicked()
+            {
+                controls.edit(TwinEdit::PatternToClip {
+                    pattern,
+                    start_beat,
+                });
+            }
             super::record::show(ui, controls, pattern, length, input)
         })
         .inner;
@@ -123,8 +139,12 @@ pub(super) fn show(ui: &mut Ui, controls: &mut Controls<'_>, live: super::Live<'
     let scope = live.scope;
     let playing = scope
         .first()
-        .filter(|&&s| s >= 0. && scope.get(1) == Some(&f32::from(pattern)))
+        .filter(|&&s| {
+            (0.0..f32::from(length)).contains(&s) && scope.get(1) == Some(&f32::from(pattern))
+        })
         .map(|&s| s as u8);
+    let motion = super::motion::show(ui, controls, live, pattern, selection.step, playing, side);
+    let mut edit = |change| controls.edit(TwinEdit::Sequence { pattern, change });
     ui.push_id(pattern, |ui| {
         if let Some(change) = grid(
             ui,
@@ -133,6 +153,7 @@ pub(super) fn show(ui: &mut Ui, controls: &mut Controls<'_>, live: super::Live<'
             &mut selection.step,
             playing,
             cursor,
+            motion.as_ref(),
         ) {
             edit(change);
         }
@@ -214,6 +235,7 @@ fn grid(
     selected: &mut u8,
     playing: Option<u8>,
     cursor: Option<u8>,
+    motion: Option<&ndms_instruments::twin_authoring::MotionLane>,
 ) -> Option<Edit> {
     let start = *selected / 16 * 16;
     let (rect, response) = ui.allocate_exact_size(
@@ -331,6 +353,16 @@ fn grid(
                 r.left()..=r.left() + w * f32::from(gate.min(100)) / 100.,
                 r.bottom() - 8.,
                 (4., theme::color(color)),
+            );
+        }
+        if let Some(value) = motion
+            .filter(|m| m.target.is_some())
+            .and_then(|m| m.values[index])
+        {
+            painter.hline(
+                r.shrink(2.).x_range(),
+                r.bottom() - 16. - 58. * value,
+                (2., theme::color(theme::GREEN)),
             );
         }
     }

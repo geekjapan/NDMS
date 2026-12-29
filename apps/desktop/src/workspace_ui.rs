@@ -227,6 +227,7 @@ impl Desktop {
                 data.remove::<f64>(id);
             }
         });
+        self.device_editor.prepare_twin(ctx,self.playback.beat);
         self.device_editor.device_meters = self
             .workspace
             .as_ref()

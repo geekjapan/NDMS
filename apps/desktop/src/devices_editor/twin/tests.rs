@@ -922,3 +922,164 @@ fn step_record_uses_live_chords_until_last_release_and_disarms_off_tab() {
     session.redo(session.stamp()).unwrap();
     assert_eq!(session.twin_pattern(track, 0).unwrap(), recorded);
 }
+
+#[test]
+fn motion_lane_four_edits_bake_at_the_current_bar_and_undo_together() {
+    let mut p = Panel::new(236.);
+    p.press("Seq");
+    p.edit("On");
+    p.edit("Add C4");
+    p.press("M4");
+    p.press("No target");
+    p.edit("padx");
+    p.edit("Smooth");
+    p.edit("Write step");
+    let track = p.session.track_id(0).unwrap();
+    let lanes = p.session.twin_motion_lanes(track, 0).unwrap();
+    assert!(lanes[..3].iter().all(|lane| lane.target.is_none()));
+    assert_eq!(lanes[3].values[0], Some(0.5));
+    assert!(lanes[3].smooth);
+    p.edit("Erase step");
+    assert_eq!(
+        p.session.twin_motion_lanes(track, 0).unwrap()[3].values[0],
+        None
+    );
+    p.undo();
+    p.edit("Clear lane");
+    assert_eq!(
+        p.session.twin_motion_lanes(track, 0).unwrap()[3].target,
+        None
+    );
+    p.undo();
+    crate::devices_editor::DeviceEditor::default().prepare_twin(&p.ctx, 11.75);
+    p.edit("To clip");
+    let node = &p.session.document().manifest()["tracks"][0];
+    assert_eq!(node["midiClips"][0]["startBeat"], 8.);
+    assert_eq!(node["midiClips"][0]["notes"][0]["pitch"], 60);
+    assert_eq!(node["automation"][0]["pluginParamId"], "padx");
+    assert!(!p.pattern(0).sequencer_on);
+    p.undo();
+    assert!(p.pattern(0).sequencer_on);
+    assert!(
+        p.session.document().manifest()["tracks"][0]["midiClips"]
+            .get(0)
+            .is_none()
+    );
+    p.redo();
+    assert_eq!(
+        p.session.document().manifest()["tracks"][0]["midiClips"][0]["startBeat"],
+        8.
+    );
+}
+
+#[test]
+fn motion_record_samples_playback_steps_once_and_moves_with_the_selected_lane() {
+    use ndms_session::twin::TwinSequenceEdit::*;
+    let mut s = project();
+    let track = s.track_id(0).unwrap();
+    let device = s.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let param = ndms_instruments::twin_authoring::twin_parameter_index;
+    let lane = |lane, id| Command::EditTwin {
+        track,
+        edit: TwinEdit::Sequence {
+            pattern: 0,
+            change: MotionTarget {
+                lane,
+                target: param(id),
+            },
+        },
+    };
+    s.apply(
+        s.stamp(),
+        &[
+            lane(0, "padx"),
+            lane(1, "pady"),
+            Command::SetDeviceParameter {
+                device,
+                index: param("seq.on").unwrap(),
+                value: 1.,
+            },
+        ],
+    )
+    .unwrap();
+    let mut renderer = ndms_engine::Renderer::prepare(s.document(), 48000).unwrap();
+    let reader = renderer.observe_instruments().unwrap().unwrap();
+    let ctx = editor_tests::test_context();
+    let mut time = 0.;
+    let mut draw = |events| {
+        time += 0.1;
+        motion::begin_frame(&ctx);
+        let mut values = [0.; 38];
+        let n = reader.scope(0, &mut values);
+        live_frame(
+            &ctx,
+            &s,
+            620.,
+            time,
+            events,
+            Live {
+                scope: &values[..n],
+                reader: Some((0, &reader)),
+            },
+        )
+    };
+    let tab = editor_tests::text_position(&draw(vec![]).0, "Seq");
+    draw(click(tab));
+    let rec = editor_tests::text_position(&draw(vec![]).0, "Rec motion");
+    assert!(draw(click(rec)).1.is_empty());
+    renderer.process(&mut [[0.; 2]; 512]);
+    let first = draw(vec![]).1;
+    assert!(
+        matches!(
+            first.as_slice(),
+            [Command::EditTwin {
+                edit: TwinEdit::Sequence {
+                    change: MotionValue {
+                        lane: 0,
+                        step: 0,
+                        value: Some(0.5)
+                    },
+                    ..
+                },
+                ..
+            }]
+        ),
+        "{first:?}"
+    );
+    assert!(draw(vec![]).1.is_empty());
+    let next = editor_tests::text_position(&draw(vec![]).0, "M2");
+    assert!(draw(click(next)).1.is_empty());
+    for _ in 0..12 {
+        renderer.process(&mut [[0.; 2]; 512]);
+    }
+    let second = draw(vec![]).1;
+    assert!(
+        matches!(
+            second.as_slice(),
+            [Command::EditTwin {
+                edit: TwinEdit::Sequence {
+                    change: MotionValue {
+                        lane: 1,
+                        step: 1,
+                        value: Some(0.5)
+                    },
+                    ..
+                },
+                ..
+            }]
+        ),
+        "{second:?}"
+    );
+    let pad = editor_tests::text_position(&draw(vec![]).0, "Pad");
+    draw(click(pad));
+    draw(vec![]);
+    draw(click(tab));
+    for _ in 0..12 {
+        renderer.process(&mut [[0.; 2]; 512]);
+    }
+    assert!(draw(vec![]).1.is_empty());
+    s.apply(s.stamp(), &[first, second].concat()).unwrap();
+    let lanes = s.twin_motion_lanes(track, 0).unwrap();
+    assert_eq!(&lanes[0].values[..2], &[Some(0.5), None]);
+    assert_eq!(&lanes[1].values[..2], &[None, Some(0.5)]);
+}
