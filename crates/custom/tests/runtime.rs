@@ -590,10 +590,9 @@ fn exact_approval_state_and_asset_bounds() {
     let state = SavedState::from_bytes(&state).unwrap();
     instrument.restore_state(&state).unwrap();
     assert_eq!(instrument.saved_state(), state);
-    assert!(matches!(
-        instrument.process_instrument(&mut frame, &[], context(0)),
-        Err(Error::Format(_))
-    ));
+    realtime(|| instrument.process_instrument(&mut frame, &[], context(0))).unwrap();
+    assert_eq!(frame, [[0.0; 2]]);
+    assert_eq!(instrument.saved_state(), state);
     assert!(instrument.set_sample(0, RATE, 2, &[0.0, 0.2]).is_err());
     instrument
         .set_verified_sample(
@@ -610,6 +609,44 @@ fn exact_approval_state_and_asset_bounds() {
         instrument.set_sample(1, RATE, 1, &vec![0.0; RATE as usize * 31]),
         Err(Error::Limit(_))
     ));
+}
+
+#[test]
+fn f2392_missing_slot_keeps_its_fingerprint_and_only_silences_its_own_reads() {
+    let bytes = compile(
+        "const a = sample(); const b = sample();
+        export default device({kind:'instrument', voice:{process(){
+            return [a.play(1,1), b.play(1,1) + b.read(0) + b.length + b.rate / sr];
+        }}});",
+    )
+    .unwrap();
+    let program = load(&bytes);
+    let mut dsp = program.prepare(RATE, BLOCK).unwrap();
+    let mut wanted = [[0; 32]; 8];
+    wanted[0] = [1; 32];
+    wanted[1] = [2; 32];
+    let state =
+        SavedState::from_parts(*program.source_fingerprint(), vec![], Some(wanted)).unwrap();
+    dsp.set_verified_sample(0, RATE, 1, &[0.25, 0.5, -0.25, -0.5], wanted[0])
+        .unwrap();
+    dsp.set_verified_sample(1, RATE, 1, &[0.75; 2], [3; 32])
+        .unwrap();
+    dsp.restore_state(&state).unwrap();
+    let mut output = [[0.0; 2]; 2];
+    realtime(|| dsp.process_instrument(&mut output, &[midi(true, 0, 60, 127, 1)], context(0)))
+        .unwrap();
+    assert_eq!(output, [[0.25, 0.0], [0.5, 0.0]]);
+    assert_eq!(dsp.active_voices(), 1);
+    assert_eq!(dsp.saved_state().to_bytes(), state.to_bytes());
+    assert!(
+        dsp.set_verified_sample_arc(1, RATE, 1, Arc::from([0.75; 2]), [3; 32])
+            .is_err()
+    );
+    dsp.set_verified_sample_arc(1, RATE, 1, Arc::from([0.125, 0.25]), wanted[1])
+        .unwrap();
+    realtime(|| dsp.process_instrument(&mut output, &[], context(2))).unwrap();
+    assert_eq!(output, [[-0.25, 3.25], [-0.5, 3.375]]);
+    assert_eq!(dsp.saved_state(), state);
 }
 
 #[test]
