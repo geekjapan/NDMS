@@ -764,6 +764,145 @@ fn f2252_raw_parameters_reject_an_unshared_instance_bad_edits_worker_failure_and
     assert_eq!(session.document().manifest(), &after);
 }
 
+/// Synthetic parameters with the IDs and names of a shipped adapter profile.
+#[derive(Default)]
+struct Named([f32; 4]);
+
+const NAMED: [(u32, &str); 4] = [
+    (7, "Unlisted"),
+    (1000001, "A Level"),
+    (1000000, "Renamed"),
+    (1001001, "B Level"),
+];
+
+impl ndms_mcp::PluginParameterHost for Named {
+    fn parameters(&self) -> impl Iterator<Item = (u32, &str, f32, f32)> {
+        NAMED.iter().map(|&(id, name)| (id, name, 0., 1.))
+    }
+    fn set(&mut self, id: u32, value: f32) -> Result<(), HostRequestError> {
+        let index = NAMED.iter().position(|item| item.0 == id).unwrap();
+        self.0[index] = value;
+        Ok(())
+    }
+    fn read(&mut self, id: u32) -> Result<(f32, String), HostRequestError> {
+        let index = NAMED.iter().position(|item| item.0 == id).unwrap();
+        Ok((self.0[index], self.0[index].to_string()))
+    }
+    fn save(&mut self) -> Result<Vec<u8>, HostRequestError> {
+        Ok(self.0.into_iter().flat_map(f32::to_le_bytes).collect())
+    }
+}
+
+/// PluginTools.cs:103-139 and AdapterProfile.cs:44-55.
+#[test]
+fn f2252_a_known_instrument_offers_its_controls_by_name() {
+    let mut class = [0; 16];
+    class[12..].copy_from_slice(&0xc441_d38e_u32.to_be_bytes());
+    let id = PluginId::Vst3(class);
+    let mut server =
+        McpServer::start_with_toolsets(0, Toolsets::parse("plugins").unwrap()).unwrap();
+    let mut session = session();
+    let track = session.track_id(0).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::ReplaceNamedHostedInstrument {
+                track,
+                plugin_id: id,
+                name: "Serum 2".into(),
+            }],
+        )
+        .unwrap();
+    let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let mut plugin = ApprovedPlugin::new(id, "Serum 2".into(), true, 1).unwrap();
+    plugin.share_parameters(device);
+    server.set_plugin_catalog(
+        session.stamp().generation,
+        Some(vec![plugin]),
+        permissions(),
+    );
+    let client = Client(server.local_addr());
+    let device = json!({"track":track,"chain":"instrument","index":0});
+    thread::scope(|scope| {
+        let caller = scope.spawn(|| {
+            let call = |name, extra: Value| {
+                let mut args = extra;
+                args["device"] = device.clone();
+                client.tool(name, args, None)
+            };
+            let named = |reply: &Value| -> Vec<Value> {
+                result(reply)["parameters"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|row| {
+                        let details = &row["details"];
+                        json!([row["index"], details["category"], details["namedEdit"]])
+                    })
+                    .collect()
+            };
+            let all = call("describe_device", json!({}));
+            assert_eq!(
+                named(&all),
+                [
+                    json!([0, "other", false]),
+                    json!([1, "oscillators", true]),
+                    json!([2, "other", false]),
+                    json!([3, "oscillators", true]),
+                ]
+            );
+            for (group, offset, expected) in [
+                ("Oscillators", 0, json!([1])),
+                ("oscillators", 1, json!([3])),
+                ("other", 1, json!([2])),
+                ("filters", 0, json!([])),
+            ] {
+                let page = call(
+                    "describe_device",
+                    json!({"group":group,"offset":offset,"limit":1}),
+                );
+                let rows = named(&page);
+                let rows: Vec<_> = rows.iter().map(|row| row[0].clone()).collect();
+                assert_eq!(json!(rows), expected, "{group} {offset}");
+            }
+            for bad in ["a level", "A Enable", "B WT Pos"] {
+                let reply = call(
+                    "set_device_params",
+                    json!({"raw":[{"id":"7","value":1},{"id":bad,"value":0.5}]}),
+                );
+                assert_eq!(reply["result"]["isError"], true, "{bad}");
+            }
+            let edits = json!([{"id":"B Level","value":0.25},{"id":"1000001","value":0.75}]);
+            let state = result(&call("set_device_params", json!({"raw":edits})));
+            let values: Vec<_> = state["parameters"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["value"].clone())
+                .collect();
+            assert_eq!(json!(values), json!([0.0, 0.75, 0.0, 0.25]));
+        });
+        let deadline = Instant::now() + TIMEOUT;
+        while !caller.is_finished() && Instant::now() < deadline {
+            server.poll_with_host_requests(
+                &mut session,
+                TransportView::default(),
+                |_, _| unreachable!(),
+                |_, _| unreachable!(),
+                |session, request| {
+                    let HostAction::PluginParameters(action) = request.action() else {
+                        unreachable!()
+                    };
+                    let response = action.prepare(&mut Named::default());
+                    request.finish_plugin_parameters(session, response);
+                },
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        caller.join().unwrap();
+    });
+}
+
 /// Nota's `TrackCollection.FindById` resolves track 0 to Master for every device tool.
 #[test]
 fn f1659_master_plugins_share_parameters_mappings_and_state_like_track_plugins() {

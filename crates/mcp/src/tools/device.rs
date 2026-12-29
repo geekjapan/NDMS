@@ -20,6 +20,7 @@ use crate::host_request::HostPublications;
 use super::{index, items, rack::Target, session_error, track_at, twin};
 
 mod actions;
+mod adapter;
 mod eq3;
 mod eq8;
 mod eq_meters;
