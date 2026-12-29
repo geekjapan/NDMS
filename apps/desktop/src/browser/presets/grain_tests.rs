@@ -203,3 +203,24 @@ fn grain_user_controls_without_a_source_preserve_the_destination_sample() {
     session.undo(session.stamp()).unwrap();
     assert!(play(session.document()) == previous);
 }
+
+#[test]
+fn grain_legacy_source_id_remains_playable_and_never_accepts_a_path() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("settings.json");
+    let mut original = instrument();
+    factory(&mut original);
+    let mut file = serde_json::to_value(capture(&mut original, &path).unwrap()).unwrap();
+    let expected = play(original.document());
+    let mut unknown = file.clone();
+    unknown["grain"]["path"] = json!("outside.wav");
+    assert!(serde_json::from_value::<Preset>(unknown).is_err());
+    file["grain"] = json!("bits");
+    let saved = serde_json::from_value::<Preset>(file.clone()).unwrap();
+    assert!(saved.mcp_publication().is_none());
+    let mut fresh = instrument();
+    apply(&mut fresh, &saved);
+    assert!(play(fresh.document()) == expected);
+    file["grain"] = json!("../outside.wav");
+    assert!(serde_json::from_value::<Preset>(file).is_err());
+}
