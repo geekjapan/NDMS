@@ -927,12 +927,9 @@ impl PluginInspector {
     ) {
         self.binaries.catalog(ui, session, track, index, commands);
         #[cfg(target_os = "macos")]
-        ui.collapsing("Audio Units", |ui| {
+        ui.collapsing("Apple Lowpass (Audio Unit)", |ui| {
             if ui
-                .add_enabled(
-                    self.scan.is_none(),
-                    egui::Button::new("Scan approved Audio Unit"),
-                )
+                .add_enabled(self.scan.is_none(), egui::Button::new("Scan Apple Lowpass"))
                 .clicked()
             {
                 self.scan_requested = true;
@@ -1338,6 +1335,9 @@ pub(super) fn plugin_id(card: Card<'_>) -> Option<PluginId> {
             None | Some(ndms_plugins::BinaryFormat::Au)
         )
     {
+        return None;
+    }
+    if !plugin.supports_role(card.stage == DeviceKind::Instrument) {
         return None;
     }
     match card.stage {

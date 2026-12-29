@@ -32,6 +32,7 @@ impl ApprovedPlugin {
         (!name.trim().is_empty()
             && name.len() <= 128
             && !name.contains(|ch: char| ch.is_control() || matches!(ch, '/' | '\\' | '|' | ':'))
+            && id.supports_role(instrument)
             && (!instrument || matches!(id, PluginId::Vst3(_))))
         .then_some(Self {
             id,
@@ -47,7 +48,7 @@ impl ApprovedPlugin {
 
     fn row(&self, index: i32) -> Value {
         let format = match self.id {
-            PluginId::AppleLowPass | PluginId::AuInstrument { .. } => "AU",
+            PluginId::AppleLowPass | PluginId::AuEffect(_) | PluginId::AuInstrument { .. } => "AU",
             PluginId::Vst2(_) => "VST2",
             PluginId::Vst3(_) => "VST3",
         };

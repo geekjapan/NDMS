@@ -461,12 +461,11 @@ fn start_worker(
     let id = config.id;
     let sample_rate = config.sample_rate;
     #[cfg(unix)]
-    let (updates, workgroup) = match id {
-        PluginId::AppleLowPass | PluginId::AuInstrument { .. } => {
-            let (tx, rx) = mpsc::channel();
-            (Some(tx), Some(rx))
-        }
-        _ => (None, None),
+    let (updates, workgroup) = if id.audio_unit_codes().is_some() {
+        let (tx, rx) = mpsc::channel();
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
     };
     let async_status = status.clone();
     let async_stop = stop.clone();

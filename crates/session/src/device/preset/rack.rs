@@ -543,11 +543,7 @@ fn make_portable(
 
 fn make_hosted_portable(child: &mut Child, kind: DeviceKind) -> Result<(), SessionError> {
     let id: PluginId = child.plugin_id.parse().map_err(|_| NONPORTABLE)?;
-    if matches!(
-        (kind, id),
-        (DeviceKind::Instrument, PluginId::AppleLowPass)
-            | (DeviceKind::Audio, PluginId::AuInstrument { .. })
-    ) {
+    if !id.supports_role(kind == DeviceKind::Instrument) {
         return Err(NONPORTABLE);
     }
     let state = child.payload.bytes().ok_or(NONPORTABLE)?;
