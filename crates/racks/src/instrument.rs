@@ -40,7 +40,6 @@ struct Pad {
     tune: i32,
     fall: f32,
     gain: f32,
-    one_shot: bool,
 }
 
 struct Part {
@@ -529,6 +528,7 @@ impl InstrumentRack {
         let mut branches = Vec::with_capacity(state.chains.len());
         let mut pad_groups = [0; 128];
         let mut loading_pad_groups = [0; 128];
+        let mut longest_beat = None;
         let mut tail = 0;
         let mut latent = 0;
         for (index, chain) in state.chains.iter().enumerate() {
@@ -544,7 +544,7 @@ impl InstrumentRack {
                 drum,
                 chain: index,
             });
-            let source = prepare_source(doc, chain, spec, tempo, depth, address, hosts)?;
+            let mut source = prepare_source(doc, chain, spec, tempo, depth, address, hosts)?;
             let loading = if source.is_none()
                 && hosts.allow_unavailable
                 && !chain.instrument.bypassed
@@ -556,9 +556,26 @@ impl InstrumentRack {
             } else {
                 None
             };
-            let one_shot =
-                matches!(&source, Some(Source::Instrument(leaf)) if leaf.plays_one_shot());
             let pad = if drum && chain.trigger >= 0 {
+                if chain.instrument.kind == 1
+                    && let Some(Source::Instrument(leaf)) = &mut source
+                {
+                    let lowest_tune = state
+                        .mappings
+                        .iter()
+                        .filter(|m| m.chain == index as i32 && m.device == -2 && m.parameter == 2)
+                        .map(|m| m.min.min(m.max).round() as i32)
+                        .fold(chain.tune, i32::min)
+                        .clamp(-48, 48);
+                    leaf.enable_sampler_pad_at((chain.trigger + lowest_tune).clamp(0, 127) as u8);
+                    leaf.set_samples_per_beat(*longest_beat.get_or_insert_with(|| {
+                        let slowest = tempo
+                            .change_beats()
+                            .map(|beat| tempo.bpm_at(beat).min(tempo.bpm_before(beat)))
+                            .fold(f64::INFINITY, f64::min);
+                        sample_rate * 60. / slowest
+                    }));
+                }
                 if source.is_some() {
                     pad_groups[chain.trigger as usize] |= 1_u128 << index;
                 }
@@ -571,7 +588,6 @@ impl InstrumentRack {
                     tune: chain.tune.clamp(-48, 48),
                     fall: pad_fall(chain.decay, sample_rate),
                     gain: 0.0,
-                    one_shot,
                 })
             } else {
                 None
@@ -606,8 +622,13 @@ impl InstrumentRack {
                 .collect::<Result<Vec<_>, _>>()?;
             let pan = chain.pan.clamp(-1.0, 1.0);
             let gain = chain.gain.clamp(0.0, 4.0);
-            let source_tail = match &source {
-                Some(Source::Instrument(leaf)) => leaf.tail_frames(),
+            let source_tail = match &mut source {
+                Some(Source::Instrument(leaf)) => {
+                    if let Some((track, None)) = rack_location {
+                        leaf.reserve_automation_tail(&doc.manifest()["tracks"][track], Some(index));
+                    }
+                    leaf.tail_frames()
+                }
                 Some(Source::Drum(nested)) => nested.tail_frames(),
                 Some(Source::Hosted(_)) | None => 0,
             };
@@ -1504,7 +1525,7 @@ fn route_pad(
                 note_id,
                 pitch,
                 velocity: 0.0,
-            } if pitch == pad.trigger && !pad.one_shot => MidiEventKind::NoteOff {
+            } if pitch == pad.trigger => MidiEventKind::NoteOff {
                 note_id,
                 pitch: tuned(pitch),
                 velocity: 0,
@@ -1513,7 +1534,7 @@ fn route_pad(
                 note_id,
                 pitch,
                 velocity,
-            } if pitch == pad.trigger && !pad.one_shot => MidiEventKind::NoteOff {
+            } if pitch == pad.trigger => MidiEventKind::NoteOff {
                 note_id,
                 pitch: tuned(pitch),
                 velocity,

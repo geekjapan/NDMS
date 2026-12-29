@@ -417,6 +417,8 @@ struct Voice {
     release: f32,
     mallet: f32,
     mallet_lp: f32,
+    mallet_cut: f32,
+    mallet_decay: f32,
     first: bool,
     burst: Envelope,
     noise_filter: FilterState,
@@ -429,19 +431,12 @@ struct Voice {
 
 pub(crate) struct Physical {
     rate: f64,
-    tune: f64,
-    mono: bool,
-    bodies: [Body; 2],
-    serial: bool,
-    second_body: bool,
-    mix: [f32; 2],
+    params: [f32; PARAMETERS.len()],
+    bodies: [Option<Body>; 2],
     pan: [f32; 2],
-    volume: f32,
     release: f32,
     choke: f32,
-    mallet: [f32; 5],
     burst: Adsr,
-    noise_volume: f32,
     noise_env_depth: f64,
     noise_mode: usize,
     noise_cutoff: f64,
@@ -464,107 +459,24 @@ impl Physical {
         if let Some(bytes) = state {
             decode_params(bytes, &mut params, true)?;
         }
-        let [
-            mallet_gain,
-            stiffness,
-            mallet_noise,
-            mallet_color,
-            noise_volume,
-            noise_env,
-            noise_type,
-            noise_freq,
-            noise_res,
-            a,
-            d,
-            s,
-            r,
-            r1_type,
-            r1_decay,
-            r1_material,
-            r1_bright,
-            r1_inharm,
-            r1_ratio,
-            r1_hit,
-            r1_tune,
-            second_body,
-            r2_type,
-            r2_decay,
-            r2_material,
-            r2_bright,
-            r2_inharm,
-            r2_ratio,
-            r2_hit,
-            r2_tune,
-            structure,
-            tune,
-            fine,
-            off,
-            pan,
-            volume,
-            mono,
-            mix,
-            decay_shape,
-            release_shape,
-            exp_shape,
-        ] = params;
         let rate = sample_rate;
-        let contact = exp_map(1.0 - stiffness, 0.0004, 0.010) * rate;
-        let release_seconds = exp_map(1.0 - off, 0.006, 4.0);
-        let pan_angle = ((pan - 0.5) * 2.0 + 1.0) * 0.25 * std::f32::consts::PI;
-        let coefficient = |seconds: f64| {
-            // Keep the decay moving even when rounding at exceptionally high sample rates.
-            ((-1.0 / (seconds * rate)).exp() as f32).min(1.0f32.next_down())
-        };
-        let serial = structure < 0.5;
+        let angle = params[34] * std::f32::consts::FRAC_PI_2;
         Ok(Self {
             rate,
-            tune: (f64::from(tune) - 0.5) * 48.0 + (f64::from(fine) - 0.5) * 2.0,
-            mono: mono >= 0.5,
-            bodies: [
-                Body::new([
-                    r1_type,
-                    r1_decay,
-                    r1_material,
-                    r1_bright,
-                    r1_inharm,
-                    r1_ratio,
-                    r1_hit,
-                    r1_tune,
-                ]),
-                Body::new([
-                    r2_type,
-                    r2_decay,
-                    r2_material,
-                    r2_bright,
-                    r2_inharm,
-                    r2_ratio,
-                    r2_hit,
-                    r2_tune,
-                ]),
-            ],
-            serial,
-            second_body: second_body >= 0.5,
-            mix: [
-                (2.0 * (1.0 - mix)).min(1.0),
-                (2.0 * mix).min(1.0) * if serial { 4.0 } else { 1.0 },
-            ],
-            pan: [pan_angle.cos(), pan_angle.sin()],
-            volume,
-            release: coefficient(release_seconds),
-            choke: coefficient(0.004),
-            mallet: [
-                mallet_gain,
-                mallet_noise,
-                mallet_color,
-                (0.05 + 0.9 * stiffness).clamp(0.02, 0.999),
-                (-1.0 / contact.max(1.0)).exp() as f32,
-            ],
-            burst: subtractive_env([a, d, s, r], [decay_shape, release_shape, exp_shape], rate),
-            noise_volume,
-            noise_env_depth: f64::from((noise_env - 0.5) * 2.0) * 3.0,
-            noise_mode: [1, 3, 2][steps(noise_type, 2.0)],
-            noise_cutoff: exp_map(noise_freq, 60.0, 12000.0),
-            noise_resonance: (2.0 - 1.9 * f64::from(noise_res)).clamp(0.05, 2.0),
+            params,
+            bodies: [None, None],
+            pan: [angle.cos(), angle.sin()],
+            release: release_coefficient(params[33], rate),
+            choke: coefficient(0.004, rate),
+            burst: subtractive_env(
+                [params[9], params[10], params[11], params[12]],
+                [params[38], params[39], params[40]],
+                rate,
+            ),
+            noise_env_depth: f64::from((params[5] - 0.5) * 2.0) * 3.0,
+            noise_mode: [1, 3, 2][steps(params[6], 2.0)],
+            noise_cutoff: exp_map(params[7], 60.0, 12000.0),
+            noise_resonance: (2.0 - 1.9 * f64::from(params[8])).clamp(0.05, 2.0),
             expression: [0.0; 3],
             expression_coeff: expression_coeff(rate),
             voices: std::array::from_fn(|_| Voice::default()),
@@ -582,7 +494,7 @@ impl Physical {
             self.release(released);
         }
         self.sustain.forget(key);
-        if self.mono {
+        if self.params[36] >= 0.5 {
             for voice in &mut self.voices {
                 if voice.strike != Strike::Silent {
                     voice.strike = Strike::Choked;
@@ -601,9 +513,17 @@ impl Physical {
                     .expect("fixed voice pool")
                     .0
             });
-        let fundamental = 440.0 * pitch_ratio(f64::from(key.pitch) - 69.0 + self.tune);
+        let p = &self.params;
+        let tune = (f64::from(p[31]) - 0.5) * 48.0 + (f64::from(p[32]) - 0.5) * 2.0;
+        let fundamental = 440.0 * pitch_ratio(f64::from(key.pitch) - 69.0 + tune);
+        let contact = exp_map(1. - p[1], 0.0004, 0.010) * self.rate;
+        let mut strike = |index: usize, base: usize| {
+            self.bodies[index]
+                .get_or_insert_with(|| Body::new(std::array::from_fn(|i| p[base + i])))
+                .strike(fundamental, self.rate)
+        };
         let mut burst = Envelope::default();
-        if self.noise_volume > 0.0001 {
+        if p[4] > 0.0001 {
             burst.start();
         }
         self.voices[index] = Voice {
@@ -612,13 +532,15 @@ impl Physical {
             velocity,
             peak: velocity,
             release: 1.0,
-            mallet: f32::from(self.mallet[0] > 0.0001),
+            mallet: f32::from(p[0] > 0.0001),
+            mallet_cut: (0.05 + 0.9 * p[1]).clamp(0.02, 0.999),
+            mallet_decay: (-1.0 / contact.max(1.0)).exp() as f32,
             first: true,
             burst,
             banks: [
-                self.bodies[0].strike(fundamental, self.rate),
-                if self.second_body {
-                    self.bodies[1].strike(fundamental, self.rate)
+                strike(0, 13),
+                if p[21] >= 0.5 {
+                    strike(1, 22)
                 } else {
                     Bank::default()
                 },
@@ -647,31 +569,32 @@ impl Physical {
 
 impl VoiceEngine for Physical {
     fn set_automated_parameter(&mut self, index: usize, value: f32) {
+        let Some(current) = self.params.get_mut(index) else {
+            return;
+        };
+        if *current == value {
+            return;
+        }
+        *current = value;
         match index {
-            0 => self.mallet[0] = value,
-            1 => {
-                let contact = exp_map(1. - value, 0.0004, 0.010) * self.rate;
-                self.mallet[3] = (0.05 + 0.9 * value).clamp(0.02, 0.999);
-                self.mallet[4] = (-1. / contact.max(1.)).exp() as f32;
-            }
-            2 | 3 => self.mallet[index - 1] = value,
-            4 => self.noise_volume = value,
             5 => self.noise_env_depth = f64::from((value - 0.5) * 2.) * 3.,
+            6 => self.noise_mode = [1, 3, 2][steps(value, 2.0)],
             7 => self.noise_cutoff = exp_map(value, 60., 12000.),
             8 => self.noise_resonance = (2. - 1.9 * f64::from(value)).clamp(0.05, 2.),
             9..=12 => self.burst.set_subtractive(index - 9, value, self.rate),
+            13..=20 => self.bodies[0] = None,
+            22..=29 => self.bodies[1] = None,
+            33 => self.release = release_coefficient(value, self.rate),
             34 => {
                 let angle = value * std::f32::consts::FRAC_PI_2;
                 self.pan = [angle.cos(), angle.sin()];
             }
-            35 => self.volume = value,
-            37 => {
-                self.mix = [
-                    (2. * (1. - value)).min(1.),
-                    (2. * value).min(1.) * if self.serial { 4. } else { 1. },
-                ]
-            }
             38 | 39 => self.burst.set_subtractive(index - 34, value, self.rate),
+            40 => {
+                self.burst.bends[0] = if value >= 0.5 { 0.6 } else { 0. };
+                self.burst.set_subtractive(4, self.params[38], self.rate);
+                self.burst.set_subtractive(5, self.params[39], self.rate);
+            }
             _ => {}
         }
     }
@@ -709,7 +632,8 @@ impl VoiceEngine for Physical {
                 controller: 64,
                 value,
             } => {
-                self.sustain.pedal(channel, value);
+                // Instrument has already combined the pedal sources across channels.
+                self.sustain.pedal(0, value);
                 while let Some(released) = self.sustain.release_next() {
                     self.release(released);
                 }
@@ -756,13 +680,14 @@ impl VoiceEngine for Physical {
     }
 
     fn render(&mut self, output: &mut [[f32; 2]]) {
-        let [
-            mallet_gain,
-            mallet_noise,
-            mallet_color,
-            mallet_cut,
-            mallet_decay,
-        ] = self.mallet;
+        let p = &self.params;
+        let [mallet_gain, _, mallet_noise, mallet_color, noise_volume, ..] = *p;
+        let second_body = p[21] >= 0.5;
+        let serial = p[30] < 0.5;
+        let mix = [
+            (2.0 * (1.0 - p[37])).min(1.0),
+            (2.0 * p[37]).min(1.0) * if serial { 4.0 } else { 1.0 },
+        ];
         let rng = &mut self.rng;
         let mut noise = || xorshift32(rng) * 2.0 - 1.0;
         let nyquist = self.rate * 0.49;
@@ -788,7 +713,7 @@ impl VoiceEngine for Physical {
                         let pitch = (f64::from(bend) / 12.0).exp2();
                         let damping = (-f64::from(slide)).exp2();
                         voice.banks[0].retune(pitch, damping);
-                        if self.second_body {
+                        if second_body {
                             voice.banks[1].retune(pitch, damping);
                         }
                     }
@@ -798,13 +723,13 @@ impl VoiceEngine for Physical {
                 if voice.mallet >= 1e-4 {
                     let raw = f32::from(voice.first) + mallet_noise * noise();
                     voice.first = false;
-                    voice.mallet_lp += mallet_cut * (raw - voice.mallet_lp);
+                    voice.mallet_lp += voice.mallet_cut * (raw - voice.mallet_lp);
                     let strike = voice.mallet_lp + mallet_color * (raw - voice.mallet_lp);
                     exciter += strike * voice.mallet * mallet_gain;
-                    voice.mallet *= mallet_decay;
+                    voice.mallet *= voice.mallet_decay;
                 }
                 if voice.burst.stage != Stage::Off {
-                    voice.burst.tick(&self.burst);
+                    voice.burst.tick_tracked(&self.burst);
                     if voice.burst.stage == Stage::Sustain && self.burst.sustain <= 1e-4 {
                         voice.burst = Envelope::default();
                     }
@@ -816,7 +741,7 @@ impl VoiceEngine for Physical {
                     let sample =
                         filter.tick(&mut voice.noise_filter, f64::from(noise()), self.noise_mode)
                             as f32;
-                    exciter += sample * voice.burst.level * self.noise_volume;
+                    exciter += sample * voice.burst.level * noise_volume;
                 }
                 let pressure = voice.expression.pressure();
                 if pressure > 1e-4 {
@@ -825,9 +750,9 @@ impl VoiceEngine for Physical {
                 }
 
                 let first = voice.banks[0].tick(exciter, false);
-                let mut sample = if self.second_body {
-                    let input = if self.serial { first } else { exciter };
-                    self.mix[0] * first + self.mix[1] * voice.banks[1].tick(input, self.serial)
+                let mut sample = if second_body {
+                    let input = if serial { first } else { exciter };
+                    mix[0] * first + mix[1] * voice.banks[1].tick(input, serial)
                 } else {
                     first
                 };
@@ -855,7 +780,7 @@ impl VoiceEngine for Physical {
                     voice.strike = Strike::Silent;
                 }
             }
-            let sample = mono * self.volume * 0.4;
+            let sample = mono * p[35] * 0.4;
             frame[0] += sample * self.pan[0];
             frame[1] += sample * self.pan[1];
         }
@@ -871,10 +796,26 @@ impl VoiceEngine for Physical {
     }
 
     fn tail_frames(&self) -> u64 {
-        // The noise exciter may sustain after note-off. Bound the tail using the smallest
-        // release gain that is rendered and allow for one rounding error per multiply.
-        let coefficient = f64::from(self.release) + f64::from(f32::EPSILON) * 0.5;
-        let coefficient = coefficient.min(f64::from(1.0f32.next_down()));
-        ((f64::from(RELEASE_FLOOR).ln() / coefficient.ln()).ceil() as u64).saturating_add(2)
+        release_frames(self.release)
     }
+}
+
+fn coefficient(seconds: f64, rate: f64) -> f32 {
+    ((-1.0 / (seconds * rate)).exp() as f32).min(1.0f32.next_down())
+}
+
+fn release_coefficient(off: f32, rate: f64) -> f32 {
+    coefficient(exp_map(1.0 - off, 0.006, 4.0), rate)
+}
+
+pub(super) fn longest_release(rate: f64) -> u64 {
+    release_frames(release_coefficient(0., rate))
+}
+
+fn release_frames(release: f32) -> u64 {
+    // The noise exciter may sustain after note-off. Bound the tail using the smallest
+    // release gain that is rendered and allow for one rounding error per multiply.
+    let coefficient = f64::from(release) + f64::from(f32::EPSILON) * 0.5;
+    let coefficient = coefficient.min(f64::from(1.0f32.next_down()));
+    ((f64::from(RELEASE_FLOOR).ln() / coefficient.ln()).ceil() as u64).saturating_add(2)
 }

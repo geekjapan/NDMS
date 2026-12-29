@@ -332,7 +332,7 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             let instrument = native_sampler(edit, pos)?;
             if instrument["sampler"]["sample"].as_str() != Some(sample) {
                 edit.document.resolve_sample(sample)?;
-                let mut state = read_native_state_with_limit(&edit.document, instrument, 4096)?;
+                let mut state = read_sampler_state(edit, instrument)?;
                 if let Some(bytes) = state.as_mut().filter(|bytes| !bytes.is_empty())
                     && crate::prepared_sample::edit_sampler_program(bytes, false).0
                 {
@@ -352,7 +352,7 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
         SetSamplerProgram { device, program } => {
             let pos = position(edit, *device)?;
             let instrument = native_sampler(edit, pos)?;
-            let state = read_native_state_with_limit(&edit.document, instrument, 4096)?;
+            let state = read_sampler_state(edit, instrument)?;
             let sampler = &instrument["sampler"];
             if ndms_instruments::sampler_editor_program(sampler, state.as_deref())? != *program {
                 let bytes =
@@ -374,6 +374,13 @@ fn native_sampler<'a>(
         return Err(SessionError::InvalidEdit("edit requires a native Sampler"));
     }
     Ok(instrument)
+}
+
+fn read_sampler_state(
+    edit: &Candidate<'_>,
+    instrument: &Value,
+) -> Result<Option<Vec<u8>>, SessionError> {
+    read_native_state_with_limit(&edit.document, instrument, 4096)
 }
 
 fn store_sampler_state(
@@ -912,6 +919,32 @@ pub(crate) fn parameter_range_for_code(
     Ok((f64::from(min), f64::from(max)))
 }
 
+pub(crate) fn parameter_before_recording(
+    edit: &Candidate<'_>,
+    pos: DevicePosition,
+    index: usize,
+) -> Result<f64, SessionError> {
+    let node = get(edit, pos);
+    let value = if pos.kind == DeviceKind::Instrument && code(node, pos.kind)? == 1 {
+        let state = read_sampler_state(edit, node)?;
+        if let Some(bytes) = state.as_deref().filter(|s| !s.is_empty()) {
+            // A playback fallback is not an authored starting point for a recorded gesture.
+            ndms_instruments::SamplerProgram::validate_state(bytes)?;
+        }
+        ndms_instruments::sampler_controls(&node["sampler"], state.as_deref())?
+            .get(index)
+            .copied()
+            .map(f64::from)
+    } else {
+        pos.kind
+            .builtin_parameter_values(&edit.document, node)
+            .and_then(|values| values.get(index).copied())
+    };
+    value.ok_or(SessionError::InvalidEdit(
+        "original device parameter value is unavailable",
+    ))
+}
+
 fn set_parameter(
     edit: &mut Candidate<'_>,
     pos: DevicePosition,
@@ -987,7 +1020,7 @@ fn write_parameter(
         return Ok(true);
     }
     if pos.kind == DeviceKind::Instrument {
-        if let Some(state) = read_native_state_with_limit(&edit.document, node, 4096)?
+        if let Some(state) = read_sampler_state(edit, node)?
             && !state.is_empty()
         {
             let sampler = &node["sampler"];

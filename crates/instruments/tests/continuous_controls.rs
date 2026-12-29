@@ -41,13 +41,16 @@ fn stable_controls_match_a_saved_patch_and_leave_structural_choices_alone() {
         let init: Vec<_> = row.parameters.iter().map(|p| p.default).collect();
         let index = |id| row.parameters.iter().position(|p| p.id == id).unwrap();
         if !configuration.is_empty() {
-            let expected = matches!(kind, 8 | 15).then_some(configuration);
+            let expected = matches!(kind, 2 | 8 | 15 | 16).then_some(configuration);
             assert_eq!(
                 named_automation_parameter(kind, index(configuration)),
                 expected
             );
         }
         assert_eq!(named_automation_parameter(kind, init.len()), None);
+        if kind == 16 {
+            assert_eq!(named_automation_parameter(kind, index("view")), None);
+        }
         assert_eq!(
             named_automation_parameter(kind, index(control)),
             Some(control)
@@ -150,7 +153,8 @@ fn sampler_controls_follow_the_saved_program_and_do_not_seek_the_playhead() {
     let mut a = [[0.; 2]; 256];
     let mut b = a;
     assert_eq!(named_automation_parameter(1, 15), Some("cutoff"));
-    assert_eq!(named_automation_parameter(1, 4), None);
+    assert_eq!(named_automation_parameter(1, 4), Some("start"));
+    assert_eq!(named_automation_parameter(1, row.parameters.len()), None);
     no_allocations(|| {
         for synth in [&mut active, &mut reference] {
             synth.process(&mut a, &[note(0, 60, 110)]);

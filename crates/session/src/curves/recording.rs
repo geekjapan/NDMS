@@ -480,14 +480,7 @@ fn record(
         MasterPan => edit.manifest["master"]["pan"].as_f64().unwrap_or(0.0),
         Device { device, param } => {
             let position = device::position(edit, device)?;
-            let node = device::get(edit, position);
-            position
-                .kind
-                .builtin_parameter_values(&edit.document, node)
-                .and_then(|values| values.get(param).copied())
-                .ok_or(SessionError::InvalidEdit(
-                    "original device parameter value is unavailable",
-                ))?
+            device::parameter_before_recording(edit, position, param)?
         }
         _ => {
             return Err(SessionError::InvalidEdit(

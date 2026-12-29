@@ -134,8 +134,7 @@ pub fn named_automation_parameter(kind: i32, index: usize) -> Option<&'static st
         .id;
     match (kind, id) {
         (0, _) if matches!(index, 1..=7 | 9..=11 | 14..=17) => Some(id),
-        (1, _) if sampler::automatable(index) => Some(id),
-        (2, _) if matches!(index, 0..=5 | 7..=12 | 34 | 35 | 37..=39) => Some(id),
+        (1 | 2, _) => Some(id),
         (11, _) if matches!(index, 0..=2 | 4 | 5 | 7..=12) => Some(id),
         (6, _) if volt::automatable(index) => Some(id),
         (7, _) if bass::automatable(index) => Some(id),
@@ -150,13 +149,8 @@ pub fn named_automation_parameter(kind: i32, index: usize) -> Option<&'static st
             | "sustain" | "release" | "dcurve" | "rcurve" | "env2attack" | "env2decay"
             | "env2sustain" | "env2release" | "env2dcurve" | "env2rcurve",
         )
-        | (12, "bank" | "bank_switch" | "volume")
-        | (
-            16,
-            "sym" | "dist" | "tremdepth" | "pedal" | "noise" | "relnoise" | "volume" | "pan"
-            | "drive" | "tremrate" | "phaserrate" | "phaserdepth" | "chorusmix",
-        ) => Some(id),
-        (17, _) if mosaic::automatable(index) => Some(id),
+        | (12, "bank" | "bank_switch" | "volume") => Some(id),
+        (16 | 17, id) if id != "view" => Some(id),
         (18, _) if twin_authoring::twin_automation_parameter_supported(index) => Some(id),
         _ => None,
     }
@@ -171,6 +165,12 @@ pub fn automation_release_frames(kind: i32, index: usize, peak: f32, sample_rate
     let (min, max) = match (kind, named_automation_parameter(kind, index)) {
         (0, Some("release")) => (0.002, 3.0),
         (1 | 17, Some("release")) => (0.002, 6.),
+        // The lane peak cannot bound an inverted release time.
+        (2, Some("noteoff")) => return physical::longest_release(sample_rate),
+        (16, Some("damper")) => return keys::release_frames(false, 0., 0., 0., sample_rate),
+        (16, Some("pedal")) if peak >= 0.5 => {
+            return keys::release_frames(true, 1., 1., 0., sample_rate);
+        }
         (5, Some("release")) => (0.002, 4.),
         // Flux's single envelope control shortens the release as its value rises.
         // Listen and Space can open the three-second reverb even on a dry preset.
@@ -242,6 +242,7 @@ pub(crate) trait VoiceEngine: Send {
     }
 
     fn set_automated_parameter(&mut self, _: usize, _: f32) {}
+    fn reserve_automation_tail(&mut self, _: &dyn Fn(&str, f32) -> [f32; 2]) {}
 
     fn event(&mut self, event: &MidiEvent);
     fn render(&mut self, output: &mut [[f32; 2]]);
@@ -434,13 +435,49 @@ impl Instrument {
         sample_rate: impl Into<f64>,
     ) -> Result<Self, InstrumentError> {
         let instrument = track.get("instrument").unwrap_or(&Value::Null);
-        Self::prepare_device(
+        let mut leaf = Self::prepare_device(
             doc,
             instrument,
             StateSource::Bundle,
             sample_rate.into(),
             None,
-        )
+        )?;
+        if matches!(instrument["kind"].as_i64(), Some(1 | 16 | 17)) {
+            leaf.reserve_automation_tail(track, None);
+        }
+        Ok(leaf)
+    }
+
+    /// Reserve sample- and preset-dependent tails before rendering. A lane peak alone
+    /// cannot bound the combined effect of tuning, pitch tracking and the loaded zones.
+    pub fn reserve_automation_tail(&mut self, track: &Value, chain: Option<usize>) {
+        let (Some(device), Some(lanes)) = (&mut self.device, track["automation"].as_array()) else {
+            return;
+        };
+        device.reserve_automation_tail(&|id, saved| {
+            let mut range = [saved; 2];
+            for lane in lanes {
+                if lane["target"] != 3
+                    || lane["deviceIndex"].as_i64().unwrap_or(-1) != -1
+                    || lane["slot"].as_i64().unwrap_or(-1) != -1
+                    || lane["chain"].as_u64() != chain.map(|i| i as u64)
+                    || lane["suppressRead"] == true
+                    || lane["pluginParamId"] != id
+                {
+                    continue;
+                }
+                for value in lane["points"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|point| point["value"].as_f64())
+                {
+                    let value = value.clamp(0., 1.) as f32;
+                    range = [range[0].min(value), range[1].max(value)];
+                }
+            }
+            range
+        });
     }
 
     /// Prepares an instrument from state bytes carried inside a rack state.
@@ -929,6 +966,22 @@ impl Instrument {
 
     pub fn rhythm_effect_observer(&self, voice: usize, slot: usize) -> Option<&EffectObserver> {
         self.device.as_ref()?.rhythm_effect_observer(voice, slot)
+    }
+
+    /// Route pad key-ups to Sampler even while playback is in one-shot mode.
+    pub fn enable_sampler_pad(&mut self) {
+        self.enable_sampler_pad_at(0);
+    }
+
+    /// Reserve a drum pad's playback time at its lowest routed MIDI note.
+    pub fn enable_sampler_pad_at(&mut self, lowest_pitch: u8) {
+        if let Some(sampler) = self
+            .device
+            .as_deref_mut()
+            .and_then(VoiceEngine::sampler_mut)
+        {
+            sampler.enable_pad(lowest_pitch);
+        }
     }
 
     /// Whether a drum pad can let this instrument finish after key-up.

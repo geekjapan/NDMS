@@ -316,6 +316,9 @@ struct Voice {
     peak: f32,
     kill: usize,
     kill_len: usize,
+    control_frame: usize,
+    increment: f64,
+    coefficients: FilterCoefficients,
     filter: [FilterState; 2],
     cutoff: f64,
     env: Envelope,
@@ -374,7 +377,6 @@ struct Settings {
     cutoff: f64,
     filter_type: usize,
     filter_key_track: f64,
-    filter_env_enabled: bool,
     filter_env: f64,
     filter_k: f64,
 }
@@ -453,13 +455,12 @@ impl Settings {
             vel_amount: f64::from(vel_amount),
             vel_exponent: 4.0_f64.powf(f64::from((vel_curve - 0.5) * 2.0)),
             pedal: pedal >= 0.5,
-            bend_range: (bend_range * 24.0).round(),
+            bend_range: (f64::from(bend_range) * 24.0).round() as f32,
             pressure,
             slide: (f64::from(slide) - 0.5) * 8.0,
             cutoff: exp_map(cutoff, 20.0, 20000.0),
             filter_type: steps(filter_type, 3.0),
             filter_key_track: f64::from(key_track),
-            filter_env_enabled: env_cutoff > 0.5,
             filter_env: if env_cutoff > 0.5 {
                 (f64::from(env_amount) - 0.5) * 12.0
             } else {
@@ -473,6 +474,9 @@ impl Settings {
 pub(crate) struct Mosaic {
     program: Program,
     settings: Settings,
+    params: [f32; PARAMETERS.len()],
+    controls_changed: bool,
+    wheel: f32,
     voices: [Voice; POOL],
     notes: [Note; 128],
     held: Held<16>,
@@ -486,7 +490,8 @@ pub(crate) struct Mosaic {
     global_expression: [f32; 3],
     cc64: bool,
     pedal_down: bool,
-    tail: u64,
+    release_frames: [f64; 2],
+    automation_tail: u64,
 }
 
 impl Mosaic {
@@ -515,34 +520,28 @@ impl Mosaic {
             Program::default()
         };
         let settings = Settings::new(params, sample_rate);
-        let mut tail = if program.zones.is_empty() {
-            0
-        } else {
-            settings.envelope.tail_frames()
-        };
-        if settings.release_enabled {
-            for zone in program.zones.iter().filter(|zone| zone.release) {
-                let Some(sample) = program.readback.sample(zone.file) else {
-                    continue;
-                };
-                let group = program.groups[zone.group];
-                let slowest = f64::from(i32::from(zone.keys[0]) - zone.root) * settings.pitch_track
-                    + settings.pitch_shift
-                    + f64::from(zone.tune + group.tune) / 100.0
-                    - f64::from(settings.bend_range);
-                let rate =
-                    pitch_ratio(slowest) * f64::from(sample.sample_rate) / settings.sample_rate;
-                let frames = if zone.end > 0.0 {
-                    (zone
-                        .end
-                        .max(zone.start + 1.0)
-                        .min(sample.frames.len() as f64)
-                        - zone.start)
-                        .max(1.0)
-                } else {
-                    (sample.frames.len() as f64 - zone.start).max(1.0)
-                };
-                tail = tail.max((frames / rate).ceil() as u64);
+        // At either end of pitch tracking, cache the longest release sample at zero transpose.
+        let mut release_frames = [0.0_f64; 2];
+        for zone in program.zones.iter().filter(|zone| zone.release) {
+            let Some(sample) = program.readback.sample(zone.file) else {
+                continue;
+            };
+            let group = program.groups[zone.group];
+            let tune = f64::from(zone.tune + group.tune) / 100.0;
+            let interval = f64::from(i32::from(zone.keys[0]) - zone.root);
+            let frames = if zone.end > 0.0 {
+                (zone
+                    .end
+                    .max(zone.start + 1.0)
+                    .min(sample.frames.len() as f64)
+                    - zone.start)
+                    .max(1.0)
+            } else {
+                (sample.frames.len() as f64 - zone.start).max(1.0)
+            };
+            let duration = frames * sample_rate / f64::from(sample.sample_rate);
+            for (i, max) in release_frames.iter_mut().enumerate() {
+                *max = max.max(duration / pitch_ratio(tune + i as f64 * interval));
             }
         }
         Ok(Self {
@@ -561,8 +560,29 @@ impl Mosaic {
             global_expression: [0.0; 3],
             cc64: false,
             pedal_down: false,
-            tail,
+            release_frames,
+            automation_tail: 0,
+            params,
+            controls_changed: false,
+            wheel: 0.,
         })
+    }
+
+    fn release_tail(&self, tracking: f64, pitch: f64) -> u64 {
+        // Duration is convex in pitch tracking, so the chord bounds every zone.
+        let frames = self.release_frames[0] * (1. - tracking) + self.release_frames[1] * tracking;
+        (frames / pitch_ratio(pitch)).ceil() as u64
+    }
+
+    fn release_zone_tail(&self, control: impl Fn(usize) -> [f32; 2]) -> u64 {
+        if control(22)[1] < 0.5 {
+            return 0;
+        }
+        let pitch = (f64::from(control(2)[0]) - 0.5) * 48. + f64::from(control(3)[0])
+            - 0.5
+            - (24. * f64::from(control(27)[1])).round();
+        let [low, high] = control(15).map(|track| self.release_tail(f64::from(track), pitch));
+        low.max(high)
     }
 
     fn note_on(&mut self, pitch: u8, velocity: f32) {
@@ -900,6 +920,7 @@ impl Mosaic {
         self.cc64 = false;
         self.pedal_down = false;
         self.global_expression = [0.0; 3];
+        self.wheel = 0.;
         self.notes.fill(Note::default());
     }
 
@@ -914,20 +935,28 @@ impl Mosaic {
     }
 }
 
-pub(super) fn automatable(index: usize) -> bool {
-    matches!(index, 0|1|4..=7|9|10|12..=14|17|18|28|29|31|32)
-}
-
 impl VoiceEngine for Mosaic {
     fn set_automated_parameter(&mut self, index: usize, value: f32) {
+        let Some(current) = self.params.get_mut(index) else {
+            return;
+        };
+        if *current == value {
+            return;
+        }
+        *current = value;
+        let p = &self.params;
         let s = &mut self.settings;
+        self.controls_changed = true;
         match index {
             0 => s.volume = value,
             // Nota folds the master pan into the zone pan at note-on.
             1 => s.pan = f64::from(value) * 2. - 1.,
+            2 | 3 => s.pitch_shift = (f64::from(p[2]) - 0.5) * 48. + (f64::from(p[3]) - 0.5),
             4..=7 => s.envelope.set_sample_stage(index - 4, value, s.sample_rate),
+            8 => s.filter_type = steps(value, 3.),
             9 => s.cutoff = exp_map(value, 20., 20000.),
             10 => s.filter_k = 2. - 1.9 * f64::from(value),
+            11 => s.voice_mode = steps(value, 2.),
             12 => s.filter_key_track = f64::from(value),
             13 => s.vel_amount = f64::from(value),
             14 => {
@@ -938,13 +967,34 @@ impl VoiceEngine for Mosaic {
                         .exp()
                 }
             }
-            17 if s.filter_env_enabled => s.filter_env = (f64::from(value) - 0.5) * 12.,
+            15 => s.pitch_track = f64::from(value),
+            16 | 17 => {
+                s.filter_env = if p[16] > 0.5 {
+                    (f64::from(p[17]) - 0.5) * 12.
+                } else {
+                    0.
+                }
+            }
             18 => s.output = value,
+            19 => s.polyphony = [16, 32, 64, 128][steps(value, 3.)],
+            20 => s.per_key = 1 + steps(value, 3.),
+            21 => s.old_fade = (exp_map(value, 0.001, 0.2) * s.sample_rate).max(1.) as usize,
+            22 => s.release_enabled = value >= 0.5,
+            23 => s.release_volume = -36. + f64::from(value) * 42.,
+            24 => s.release_length = -24. * f64::from(value),
+            25 => s.vel_exponent = 4.0_f64.powf(f64::from((value - 0.5) * 2.)),
+            26 => s.pedal = value >= 0.5,
+            27 => {
+                s.bend_range = (f64::from(value) * 24.).round() as f32;
+                self.global_expression[0] = self.wheel * s.bend_range;
+            }
             28 => s.pressure = value,
             29 => s.slide = (f64::from(value) - 0.5) * 8.,
-            31 | 32 => s
-                .envelope
-                .set_sample_stage(index - 27, value, s.sample_rate),
+            31..=33 => {
+                s.envelope.bends[0] = if p[33] >= 0.5 { 0.6 } else { 0. };
+                s.envelope.set_sample_stage(4, p[31], s.sample_rate);
+                s.envelope.set_sample_stage(5, p[32], s.sample_rate);
+            }
             _ => {}
         }
     }
@@ -1057,7 +1107,8 @@ impl VoiceEngine for Mosaic {
                 value,
             } => self.global_expression[2] = velocity(value) - 0.5,
             MidiEventKind::PitchBend { value } => {
-                self.global_expression[0] = wheel(value) * self.settings.bend_range
+                self.wheel = wheel(value);
+                self.global_expression[0] = self.wheel * self.settings.bend_range
             }
             MidiEventKind::ChannelPressure { value } => self.global_expression[1] = velocity(value),
             MidiEventKind::PolyPressure { pitch, value } => {
@@ -1080,6 +1131,7 @@ impl VoiceEngine for Mosaic {
 
     fn render(&mut self, output: &mut [[f32; 2]]) {
         self.update_pedal();
+        let changed = std::mem::take(&mut self.controls_changed);
         let config = &self.settings;
         let sr = config.sample_rate;
         let expression_coefficient = expression_coeff(sr);
@@ -1091,33 +1143,35 @@ impl VoiceEngine for Mosaic {
                 .expect("Mosaic voices use loaded samples");
             let source_ratio = f64::from(audio.sample_rate) / sr;
             let loop_length = voice.loop_end - voice.loop_start;
-            let mut increment = 0.0;
-            let mut filter = FilterCoefficients::default();
             for (index, frame) in output.iter_mut().enumerate() {
                 voice
                     .expression
                     .tick(self.global_expression, expression_coefficient);
-                if index % CONTROL_FRAMES == 0 {
+                if voice.control_frame == 0 {
                     let pitch = f64::from(voice.pitch);
                     voice.note += (pitch - voice.note) * config.glide;
                     if (pitch - voice.note).abs() < 1e-4 {
                         voice.note = pitch;
                     }
+                }
+                if voice.control_frame == 0 || (index == 0 && changed) {
                     let semitones = (voice.note - f64::from(voice.root)) * config.pitch_track
                         + config.pitch_shift
                         + voice.tune
                         + voice.expression.bend();
-                    increment = pitch_ratio(semitones) * source_ratio;
+                    voice.increment = pitch_ratio(semitones) * source_ratio;
                     if config.filter_type != 0 {
                         let octaves = config.filter_key_track * (voice.note - 60.0) / 12.0
                             + config.filter_env * f64::from(voice.env.level)
                             + config.slide * f64::from(voice.expression.slide());
                         voice.cutoff = (config.cutoff * 2.0_f64.powf(octaves)).max(20.0);
-                        filter = FilterCoefficients::new(voice.cutoff, sr, config.filter_k);
+                        voice.coefficients =
+                            FilterCoefficients::new(voice.cutoff, sr, config.filter_k);
                     }
                 }
+                voice.control_frame = (voice.control_frame + 1) % CONTROL_FRAMES;
                 if !voice.release_zone {
-                    voice.env.tick(&config.envelope);
+                    voice.env.tick_tracked(&config.envelope);
                     if voice.env.stage == Stage::Off {
                         voice.active = false;
                         break;
@@ -1148,7 +1202,7 @@ impl VoiceEngine for Mosaic {
                 }
                 if config.filter_type != 0 {
                     for (channel, sample) in sample.iter_mut().enumerate() {
-                        *sample = filter.tick(
+                        *sample = voice.coefficients.tick(
                             &mut voice.filter[channel],
                             f64::from(*sample),
                             config.filter_type,
@@ -1165,7 +1219,7 @@ impl VoiceEngine for Mosaic {
                     frame[channel] += sample[channel] * amp * voice.pan[channel];
                 }
                 voice.peak = (voice.peak * 0.9995).max((sample[0] * amp).abs());
-                voice.position += increment * voice.direction;
+                voice.position += voice.increment * voice.direction;
                 match (voice.loop_mode, voice.release_zone) {
                     (LoopMode::Forward, false) => {
                         if voice.position >= voice.loop_end {
@@ -1186,7 +1240,7 @@ impl VoiceEngine for Mosaic {
                             voice.active = false;
                             break;
                         }
-                        let left = (voice.end - voice.position) / increment.max(1e-9);
+                        let left = (voice.end - voice.position) / voice.increment.max(1e-9);
                         if left < 96.0 && voice.kill == 0 {
                             voice.kill = left.max(1.0) as usize;
                             voice.kill_len = voice.kill;
@@ -1209,8 +1263,31 @@ impl VoiceEngine for Mosaic {
         self.rr_step.fill(0);
     }
 
+    fn reserve_automation_tail(&mut self, range: &dyn Fn(&str, f32) -> [f32; 2]) {
+        self.automation_tail = self.release_zone_tail(|i| range(PARAMETERS[i].id, self.params[i]));
+    }
+
+    fn tail_frames_with_automation(&self, bounds: &crate::AutomationBounds) -> u64 {
+        if self.program.zones.is_empty() {
+            return 0;
+        }
+        let control = |i: usize| bounds.get(&i).copied().unwrap_or([self.params[i]; 2]);
+        let envelope =
+            crate::automation_release_frames(17, 7, control(7)[1], self.settings.sample_rate);
+        envelope.max(self.release_zone_tail(control))
+    }
+
     fn tail_frames(&self) -> u64 {
-        self.tail
+        if self.program.zones.is_empty() {
+            return 0;
+        }
+        let s = &self.settings;
+        let mut tail = s.envelope.tail_frames().max(self.automation_tail);
+        if s.release_enabled {
+            tail =
+                tail.max(self.release_tail(s.pitch_track, s.pitch_shift - f64::from(s.bend_range)));
+        }
+        tail
     }
 }
 

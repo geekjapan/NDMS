@@ -458,27 +458,72 @@ mod tests {
     }
 
     #[test]
-    fn sampler_control_edits_require_an_unchanged_source_and_playback_geometry() {
-        let document=ProjectDocument::new().with_manifest(serde_json::json!({
-            "formatVersion":39,"tracks":[{"type":1,"instrument":{"kind":1,"sampler":{"sample":"tone.wav"}}}]
-        })).unwrap();
-        let mut session = ProjectSession::new(document);
+    fn sampler_control_edits_require_an_unchanged_source_and_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let audio = ndms_media::Audio {
+            sample_rate: 48_000,
+            frames: (0..8192)
+                .map(|i| [(i % 53 - 26) as f32 / 128.; 2])
+                .collect(),
+        };
+        for file in ["tone.wav", "other.wav"] {
+            audio.write_pcm16(&root.join(file)).unwrap();
+        }
+        let manifest = serde_json::json!({"formatVersion":39,"tracks":[{
+            "type":1,"instrument":{"kind":1,"sampler":{"sample":"tone.wav"}},
+            "midiClips":[{"startBeat":0,"lengthBeats":0.25,"notes":[
+                {"pitch":60,"start":0,"length":0.25,"velocity":1.0}
+            ]}]
+        }]});
+        std::fs::write(root.join("project.json"), manifest.to_string()).unwrap();
+        let mut session = ProjectSession::new(ProjectDocument::open(root).unwrap());
         let device = session
             .device_id(session.track_id(0).unwrap(), DeviceKind::Instrument, 0)
             .unwrap();
-        let before = RoutingEdit::before(&session);
-        for index in [15, 4] {
+        let mut playing = ndms_engine::Renderer::prepare(session.document(), 48_000).unwrap();
+        let mut pcm = [[0.; 2]; 2048];
+        playing.process(&mut pcm);
+        assert!(pcm.iter().any(|x| x[0].abs() > 0.01));
+        for (index, value, audible) in [(15, 0.2, true), (4, 0.2, true), (4, 0.75, false)] {
+            let before = RoutingEdit::before(&session);
             session
                 .apply(
                     session.stamp(),
                     &[Command::SetDeviceParameter {
                         device,
                         index,
-                        value: 0.2,
+                        value,
                     }],
                 )
                 .unwrap();
-            assert_eq!(before.instrument_controls(&session), index == 15);
+            assert!(before.instrument_controls(&session));
+            let mut next = ndms_engine::Renderer::prepare(session.document(), 48_000).unwrap();
+            assert!(next.continue_routing_from(&mut playing));
+            next.continue_session_wires(&mut playing, true);
+            next.process(&mut pcm[..256]);
+            if audible {
+                assert!(pcm[..256].iter().any(|x| x[0].abs() > 0.01));
+            } else {
+                assert!(pcm[1..256].iter().all(|frame| *frame == [0.; 2]));
+            }
+            playing = next;
+        }
+        let mut program = ndms_instruments::SamplerProgram::default();
+        program.set_cuts(vec![1024]);
+        for change in [
+            Command::SetSamplerSample {
+                device,
+                sample: "other.wav".into(),
+            },
+            Command::SetSamplerProgram { device, program },
+        ] {
+            let before = RoutingEdit::before(&session);
+            session.apply(session.stamp(), &[change]).unwrap();
+            assert!(!before.instrument_controls(&session));
+            let changed = RoutingEdit::before(&session);
+            session.undo(session.stamp()).unwrap();
+            assert!(!changed.instrument_controls(&session));
         }
     }
 
