@@ -1000,8 +1000,14 @@ impl DeviceEditor {
                             )
                         ))]
                         if stage == DeviceKind::Audio {
-                            self.plugins
-                                .catalog(ui, session, track, values.len(), commands);
+                            self.plugins.catalog(
+                                ui,
+                                session,
+                                track,
+                                values.len(),
+                                &self.rack_plugin_visibility,
+                                commands,
+                            );
                         }
 
                         if values.is_empty() {

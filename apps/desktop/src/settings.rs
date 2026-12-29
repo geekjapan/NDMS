@@ -1199,12 +1199,27 @@ impl Language {
             "Remove scan folder" => "検索フォルダーを削除",
             "Choose a plug-in scan folder" => "プラグインの検索フォルダーを選択",
             "Restore scan defaults" => "既定の検索フォルダーを復元",
+            "Checking previous plug-in scans…" => "過去の検査結果を照合中…",
+            "Some previous plug-in scans could not be verified." => {
+                "一部の検査結果を照合できませんでした。"
+            }
+            "Some plug-in scan results could not be saved." => {
+                "一部の検査結果を保存できませんでした。"
+            }
+            "Previous failures skipped. Rescan to retry." => {
+                "前回失敗した候補を除外しました。再スキャンで再試行できます。除外数"
+            }
             "Find plug-in candidates" => "プラグインの候補を探す",
             "Cancel folder search" => "フォルダー検索をキャンセル",
             "The folder search was cancelled." => "フォルダー検索をキャンセルしました。",
-            "Approved rescans use the saved scan folders." => {
-                "承認済みプラグインの再スキャンには保存済みの検索フォルダーを使います。"
+            "Rescan retries failed scans of approved binaries. New or changed files require review." => {
+                "再スキャンでは、承認後に検査が失敗した機器も再試行します。新規・変更済みの機器は確認が必要です。"
             }
+            "Binaries included in rescan" => "再スキャンの対象",
+            "Retry failed scan" => "失敗した検査を再試行",
+            "Saved folders only" => "保存済みのフォルダー内のみ",
+            "Manually selected" => "個別に選択",
+            "All formats" => "すべての形式",
             "Search saved folders and rescan approved plug-ins" => {
                 "保存済みフォルダーを検索して承認済みプラグインを再スキャン"
             }
@@ -1216,6 +1231,7 @@ impl Language {
             "The approved plug-in scan finished." => "承認済みプラグインのスキャンが完了しました。",
             "The approved plug-in scan stopped." => "承認済みプラグインのスキャンが停止しました。",
             "The scan log could not be saved." => "スキャンログを保存できませんでした。",
+            "Refresh" => "再検査",
             "Refreshed" => "更新",
             "Removed" => "削除",
             "Failed" => "失敗",
@@ -1235,6 +1251,9 @@ impl Language {
             "Hidden plug-ins cannot be added. Saved projects can still use them." => {
                 "非表示のプラグインは新規追加できません。保存済みのプロジェクトでは引き続き使えます。"
             }
+            "Approved this session" => "今回承認済み",
+            "Previous scans" => "以前の検査結果",
+            "Review required" => "使用前に要確認",
             "Detected plug-ins" => "検出されたプラグイン",
             "No plug-ins detected." => "プラグインは検出されていません。",
             "Effect" => "エフェクト",
@@ -2602,6 +2621,7 @@ pub struct Settings {
     plugin_visibility_editor: plugin_visibility::Editor,
     plugin_scan_editor: plugin_scan::Editor,
     plugin_scan_root: Option<PathBuf>,
+    pub(crate) plugin_catalog: std::sync::Arc<plugin_scan::Store>,
     midi_inventory: Option<Result<ndms_io::MidiInventory, String>>,
     performance_midi_connections: Vec<(i32, PerformanceMidiConnection)>,
     mcp_preview: Option<theme::SkinPreview>,
@@ -2789,6 +2809,7 @@ impl Settings {
         Self {
             plugin_scan_root: root.clone(),
             connections: connections::Connections::configured(),
+            plugin_catalog: std::sync::Arc::new(plugin_scan::Store::new(root.as_deref())),
             themes_root: root.as_ref().map(|root| root.join("Themes")),
             catalog_themes: theme::user::CatalogThemes::new(root.as_deref()),
             ..Self::default()
@@ -3221,10 +3242,17 @@ impl Settings {
                             ui.small(tr(description));
                             ui.separator();
                             if self.page == Page::Plugins {
+                                self.plugin_scan_editor.check_history(
+                                    ui,
+                                    &self.plugin_catalog,
+                                    || self.current.plugin_scan_paths.roots(self.plugin_scan_root.as_deref()),
+                                    lang,
+                                );
                                 self.plugin_visibility_editor.show(
                                     ui,
                                     lang,
                                     catalog,
+                                    &self.plugin_scan_editor,
                                     &mut draft.plugin_visibility,
                                 );
                                 ui.separator();
@@ -3262,7 +3290,7 @@ impl Settings {
                                         || self.current.plugin_scan_paths.roots(self.plugin_scan_root.as_deref()),
                                         self.plugin_scan_root.as_ref().map(|root| root.join("logs")),
                                     ) {
-                                        self.plugin_scan_editor.search(roots, lang);
+                                        self.plugin_scan_editor.search(roots, lang, true);
                                     }
                                 }
                             } else if self.page == Page::Updates {

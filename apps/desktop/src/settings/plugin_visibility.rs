@@ -2,7 +2,7 @@
 // Duplicate matching adapted from Nota PluginAvailability.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use eframe::egui;
 use ndms_plugins::{PluginDescriptor, PluginId};
@@ -172,14 +172,34 @@ impl Editor {
         &mut self,
         ui: &mut egui::Ui,
         language: Language,
-        catalog: &[PluginDescriptor],
+        approved: &[PluginDescriptor],
+        scans: &super::plugin_scan::Editor,
         visibility: &mut Visibility,
     ) {
         let tr = |s| language.text(s);
         ui.label(tr(
             "Hidden plug-ins cannot be added. Saved projects can still use them.",
         ));
+        let mut ids: HashSet<_> = approved.iter().map(|plugin| plugin.id).collect();
+        let mut previous = HashMap::new();
+        let mut combined = approved.to_vec();
+        for (plugin, path) in scans.previous() {
+            if ids.insert(plugin.id) {
+                combined.push(plugin.clone());
+                previous.insert(plugin.id, path);
+            }
+        }
+        let catalog = combined.as_slice();
         ui.strong(tr("Detected plug-ins"));
+        if !previous.is_empty() {
+            ui.weak(format!(
+                "{} {} · {} {}",
+                tr("Approved this session"),
+                approved.len(),
+                tr("Previous scans"),
+                previous.len()
+            ));
+        }
         if catalog.is_empty() {
             ui.label(tr("No plug-ins detected."));
         } else {
@@ -200,13 +220,19 @@ impl Editor {
                             known_vendor(entry.vendor.as_deref()).unwrap_or(tr("Unknown vendor"));
                         let format = Format::of(entry.id).label();
                         ui.push_id(entry.id, |ui| {
-                            if ui
-                                .checkbox(
-                                    &mut enabled,
-                                    format!("{} · {format} · {vendor} · {kind}", entry.name),
-                                )
-                                .changed()
-                            {
+                            let mut label =
+                                format!("{} · {format} · {vendor} · {kind}", entry.name);
+                            let source = previous.get(&entry.id);
+                            if source.is_some() {
+                                label.push_str(" · ");
+                                label.push_str(tr("Review required"));
+                            }
+                            let response = ui.checkbox(&mut enabled, label);
+                            let changed = response.changed();
+                            if let Some(path) = source {
+                                response.on_hover_text(path.display().to_string());
+                            }
+                            if changed {
                                 visibility.set_enabled(entry.id, enabled);
                                 *self = Self::default();
                             }
@@ -258,7 +284,7 @@ impl Editor {
 
         if ui
             .add_enabled(
-                !catalog.is_empty(),
+                scans.ready() && !catalog.is_empty(),
                 egui::Button::new(tr("Review duplicates")),
             )
             .clicked()
@@ -295,7 +321,13 @@ impl Editor {
                     }
                 });
             ui.horizontal(|ui| {
-                if ui.button(tr("Hide reviewed duplicates")).clicked() {
+                if ui
+                    .add_enabled(
+                        scans.ready(),
+                        egui::Button::new(tr("Hide reviewed duplicates")),
+                    )
+                    .clicked()
+                {
                     if visibility.confirm(catalog, &self.review) {
                         self.review.clear();
                         self.status = Some("Reviewed duplicates are hidden in this draft.");
