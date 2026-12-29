@@ -16,6 +16,7 @@ const POSITIONS: [&str; 3] = ["Upper", "Both", "Lower"];
 const PADDING: f32 = 8.0;
 const HEIGHT: f32 = 104.0;
 
+mod fx;
 #[cfg(test)]
 mod tests;
 
@@ -31,7 +32,7 @@ pub(super) fn show(
     chain: Chain<'_>,
     params: &[Parameter],
     commands: &mut Vec<Command>,
-    _live: Option<(&[f32], f64, &[f32])>,
+    live: Option<(&[f32], f64, &[f32])>,
 ) {
     let Some(registration) = ndms_instruments::REGISTRATIONS
         .iter()
@@ -39,7 +40,7 @@ pub(super) fn show(
     else {
         return;
     };
-    let parameter = |id| {
+    let parameter = |id: &str| {
         let index = registration.parameters.iter().position(|p| p.id == id)?;
         let value = params.get(index)?.value();
         value.is_finite().then_some((index, value.clamp(0.0, 1.0)))
@@ -53,6 +54,28 @@ pub(super) fn show(
     let model = (model * 3.0).round() as usize;
     let compact = view >= 0.5;
     let stamp = chain.session.stamp();
+    if !compact {
+        let tab = ui.make_persistent_id(("keys-fx", card.id, stamp.generation));
+        let mut fx = ui.data(|data| data.get_temp::<bool>(tab).unwrap_or_default());
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut fx, false, "Sound");
+            ui.selectable_value(&mut fx, true, "FX");
+        });
+        ui.data_mut(|data| data.insert_temp(tab, fx));
+        if fx {
+            let phase = live.and_then(|(scope, _, _)| scope.get(5).copied());
+            ui.push_id((tab, stamp.revision), |ui| {
+                fx::Panel {
+                    card,
+                    chain,
+                    parameter: &parameter,
+                    commands,
+                }
+                .show(ui, phase);
+            });
+            return;
+        }
+    }
     let mut edit = |index, value| {
         commands.push(Command::SetDeviceParameter {
             device: card.id,
