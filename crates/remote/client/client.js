@@ -762,7 +762,8 @@ function runPosition() {
 
 function record() {
   if (model.transport?.rec) return edit({ t: 'rec', on: false });
-  if (model.transport?.play || !phone.countIn) return edit({ t: 'rec', on: true });
+  // A host that takes no recordings from phones says so at once instead of after a count-in.
+  if (model.transport?.play || model.transport?.arm === false || !phone.countIn) return edit({ t: 'rec', on: true });
   if (canControl() && countTimer === undefined) countIn();
 }
 

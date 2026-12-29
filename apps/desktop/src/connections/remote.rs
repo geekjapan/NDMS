@@ -39,6 +39,8 @@ mod plugin;
 mod presentation;
 mod qr;
 #[cfg(test)]
+mod recording_tests;
+#[cfg(test)]
 mod restart_tests;
 mod trust;
 #[cfg(test)]
@@ -67,6 +69,7 @@ enum Intent {
     NewCode,
     ClosePairing,
     Access(String, Access),
+    PhonesRecord(bool),
     Disconnect(u64),
     Revoke(String),
 }
@@ -569,6 +572,10 @@ impl RemotePanel {
         self.hub.held_moves(stamp)
     }
 
+    pub(crate) fn toast(&self, connection: u64, message: &str) {
+        self.hub.toast(connection, message);
+    }
+
     /// Name the control a phone just mapped in MIDI Learn, on that phone.
     pub(crate) fn learned(&self, connection: u64, control: u8, target: &str) {
         self.hub.learned(connection, control, target);
@@ -896,7 +903,8 @@ impl RemotePanel {
             ui.label(theme::secondary("No clients paired."));
         } else {
             ui.label(theme::secondary(
-                "Control grants transport, session launch, MIDI controller and mixer access.",
+                "Control grants transport, session launch, MIDI controller and mixer access. It \
+                 can end a take.",
             ));
             ScrollArea::vertical()
                 .id_salt("remote-clients")
@@ -911,6 +919,19 @@ impl RemotePanel {
                         }
                     }
                 });
+        }
+        let mut phones_record = saved.phones_record;
+        if ui
+            .checkbox(
+                &mut phones_record,
+                "Let clients with Control start recording",
+            )
+            .on_hover_text(
+                "A take uses the inputs chosen in Recording, which can include a microphone.",
+            )
+            .changed()
+        {
+            action = Some(Intent::PhonesRecord(phones_record));
         }
         if let Some(error) = &self.error {
             ui.colored_label(theme::color(theme::DANGER), error);
@@ -942,6 +963,9 @@ impl RemotePanel {
             return;
         }
         let stopping = matches!(action.intent, Intent::Stop);
+        if let Intent::PhonesRecord(allowed) = action.intent {
+            saved.phones_record = allowed;
+        }
         let starting = match action.intent {
             Intent::StartLoopback(port) | Intent::StartPrivate(_, port, _) => Some(port),
             _ => None,
@@ -951,7 +975,10 @@ impl RemotePanel {
         } else if stopping {
             saved.keep_on = None;
         } else if let (Some(port), Some(address)) = (starting, self.hub.address()) {
-            *saved = RemoteListenerPreferences::started(port, address);
+            *saved = RemoteListenerPreferences {
+                phones_record: saved.phones_record,
+                ..RemoteListenerPreferences::started(port, address)
+            };
         }
     }
 
@@ -1001,6 +1028,8 @@ impl RemotePanel {
                 self.hub.rotate_code();
                 self.pairing_qr = None;
             }
+            // Only the saved preferences hold this.
+            Intent::PhonesRecord(_) => {}
             Intent::Access(id, access) => {
                 if !self.hub.set_access(&id, access) {
                     return Err("This client is no longer paired.".into());

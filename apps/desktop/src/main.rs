@@ -4962,14 +4962,16 @@ impl Desktop {
         ctx.request_repaint_after(Duration::from_millis(33));
         self.remote.save_devices();
         let recording = self.recording.capturing();
+        let record_lit = recording || self.record_button_active();
+        let live_take = self.recording.arrangement_captures_parameters()
+            || self.recording.slot_indicator().is_some();
         if !draining
             && (self.modal.is_some()
                 || self.pending_project_save.is_some()
                 || self.after_export.is_some()
                 || self.strata_busy()
-                || (recording
-                    && !self.recording.arrangement_captures_parameters()
-                    && self.recording.slot_indicator().is_none()))
+                // A take that hears no phone can still be ended by one.
+                || (recording && !live_take && !self.recording.can_stop()))
         {
             self.suspend_remote();
             return;
@@ -4989,10 +4991,11 @@ impl Desktop {
         let mut capabilities = self.playback.remote_capabilities(&workspace.session);
         if recording {
             capabilities.performance_only = true;
-            capabilities.notes = true;
-            capabilities.expression = true;
-            capabilities.cc = true;
+            capabilities.notes = live_take;
+            capabilities.expression = live_take;
+            capabilities.cc = live_take;
         }
+        capabilities.recording = self.settings.current.remote_listener.phones_record;
         self.remote.set_host_capabilities(capabilities);
         let before = workspace.session.stamp();
         let selected = workspace.selected_track();
@@ -5017,7 +5020,7 @@ impl Desktop {
             return;
         };
         if self.playback.playing {
-            clock.play(recording);
+            clock.play(record_lit);
         } else {
             clock.stop();
         }
@@ -5129,6 +5132,12 @@ impl Desktop {
                         {
                             self.remote.learned(event.connection, number, &name);
                         }
+                    }
+                    continue;
+                }
+                if let HostAction::Record { on } = event.action {
+                    if let Some(problem) = self.record_from_phone(on, ctx) {
+                        self.remote.toast(event.connection, &problem);
                     }
                     continue;
                 }
@@ -6220,7 +6229,7 @@ impl WindowApp for Desktop {
         let automatic_checks = self.settings.current.automatic_update_checks;
         let showed_fps = self.settings.current.show_graphics_fps;
         let kept_listeners = self.settings.current.kept_listeners();
-        let remote_port = self.settings.current.remote_listener.last;
+        let kept_remote = self.settings.current.remote_listener;
         self.settings.sample_graphics_frame_rate(ctx);
         let mut deferred = Vec::new();
         let close_requested = ctx.input(|input| input.viewport().close_requested());
@@ -6399,7 +6408,7 @@ impl WindowApp for Desktop {
                 || self.settings.current.show_graphics_fps != showed_fps
                 // Saved now, so a crash cannot turn a stopped listener back on.
                 || self.settings.current.kept_listeners() != kept_listeners
-                || self.settings.current.remote_listener.last != remote_port;
+                || self.settings.current.remote_listener != kept_remote;
             if changed_preferences {
                 eframe::set_value(storage, "preferences", &self.settings.current);
             }

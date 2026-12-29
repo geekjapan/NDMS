@@ -304,16 +304,25 @@ const cases = {
     await until(() => rec().length === 4, 'no count-in once it is off');
     assert.deepEqual(rec(), [true, false, true, true]);
 
-    // Losing control of the song takes the count with it.
     await options(page);
     await page.getByLabel('Count-in before recording').check();
     await options(page);
+    // A host that takes no recordings from phones answers at once.
+    host.send('tp', { bpm: 101, pos: 0, play: false, arm: false });
+    await page.getByText('101.00 BPM').waitFor();
+    await record.click();
+    await until(() => rec().length === 5, 'no count-in before a refusal');
+    assert.equal(await count.isVisible(), false);
+    host.send('tp', { bpm: 100, pos: 0, play: false, arm: true });
+    await page.getByText('100.00 BPM').waitFor();
+
+    // Losing control of the song takes the count with it.
     await record.click();
     await count.waitFor();
     host.access = 'play';
     host.project();
     await count.waitFor({ state: 'hidden' });
-    assert.equal(rec().length, 4);
+    assert.equal(rec().length, 5);
   }),
 
   // Sheets.svelte 16-41 and 86-108.

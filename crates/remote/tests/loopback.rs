@@ -1772,6 +1772,109 @@ fn f0795_group_commands_and_live_selection_reach_all_tracks_and_scenes() {
 }
 
 #[test]
+fn f0772_a_new_name_is_kept_when_the_phone_leaves_at_once() {
+    let (mut session, mut transport) = presentation_session();
+    let mut hub = RemoteHub::new();
+    let addr = start(&mut hub, &mut session, &mut transport);
+    let mut phone = Socket::open(addr);
+    phone.pair(&hub);
+    phone.send(json!({"t":"name","s":"Stage left"}));
+    phone.received();
+    phone.close();
+    await_client_count(&hub, 0);
+    // Nota RemoteHub.Apply.cs 88-95 renames a phone that has already gone.
+    hub.tick(&mut session, &mut transport, |_| {});
+    assert_eq!(hub.devices()[0].name, "Stage left");
+}
+
+#[test]
+fn f0772_phones_with_control_end_a_take_and_start_one_only_when_the_host_agrees() {
+    let (mut session, mut transport) = presentation_session();
+    let track = session.track_id(0).unwrap();
+    let mut hub = RemoteHub::new();
+    let addr = start(&mut hub, &mut session, &mut transport);
+    let mut controller = Socket::open(addr);
+    let id = controller.pair(&hub)["id"].as_str().unwrap().to_owned();
+    assert!(hub.set_access(&id, Access::Control));
+    let mut player = Socket::open(addr);
+    player.pair(&hub);
+    let before = session.stamp();
+    let mut heard = |hub: &mut RemoteHub, session: &mut ProjectSession| {
+        let mut actions = Vec::new();
+        hub.tick(session, &mut transport, |event| {
+            actions.push(match event.action {
+                HostAction::Stop => "stop",
+                HostAction::Record { on: true } => "record",
+                HostAction::Record { on: false } => "end",
+                other => panic!("{other:?}"),
+            });
+        });
+        assert_eq!(transport.position_beats(), 0.0);
+        actions
+    };
+
+    // During a take. Nota RemoteHub.Apply.cs 98-99 lets a phone stop it.
+    let mut capabilities = HostCapabilities {
+        notes: true,
+        performance_only: true,
+        recording: true,
+        ..Default::default()
+    };
+    hub.set_host_capabilities(capabilities);
+    for edit in [
+        json!({"t":"play"}),
+        json!({"t":"rec","on":true}),
+        json!({"t":"seek","v":8}),
+        json!({"t":"bpm","v":90}),
+        json!({"t":"loop","on":true}),
+        json!({"t":"undo"}),
+        json!({"t":"vol","id":track,"v":0.2,"ph":2}),
+        json!({"t":"scene","i":0}),
+    ] {
+        controller.send(edit);
+    }
+    controller.received();
+    assert!(heard(&mut hub, &mut session).is_empty());
+    for (end, action) in [
+        (json!({"t":"stop"}), "stop"),
+        (json!({"t":"rec","on":false}), "end"),
+    ] {
+        player.send(end.clone());
+        player.until(|p| p["t"] == "toast" && p["msg"] == "This phone may play notes only.");
+        assert!(heard(&mut hub, &mut session).is_empty());
+        controller.send(end);
+        controller.received();
+        assert_eq!(heard(&mut hub, &mut session), [action]);
+    }
+
+    // Outside a take. The phone also learns whether to count in.
+    for allowed in [false, true] {
+        capabilities.performance_only = false;
+        capabilities.recording = allowed;
+        hub.set_host_capabilities(capabilities);
+        controller.send(json!({"t":"rec","on":true}));
+        controller.received();
+        let actions = heard(&mut hub, &mut session);
+        controller.until(|p| p["t"] == "tp" && p["arm"] == allowed);
+        if allowed {
+            assert_eq!(actions, ["record"]);
+        } else {
+            assert!(actions.is_empty());
+            controller.send(json!({"t":"rec","on":true}));
+            controller.received();
+            assert!(heard(&mut hub, &mut session).is_empty());
+            controller.until(|p| {
+                p["t"] == "toast" && p["msg"].as_str().unwrap().contains("Remote Control")
+            });
+        }
+        player.send(json!({"t":"rec","on":true}));
+        player.until(|p| p["t"] == "toast" && p["msg"] == "This phone may play notes only.");
+        assert!(heard(&mut hub, &mut session).is_empty());
+    }
+    assert_eq!(session.stamp(), before);
+}
+
+#[test]
 fn f0795_every_song_section_reaches_the_phone() {
     // Nota RemoteHub.State.cs 213-220 writes each section, its beat rounded to three places.
     let sections: Vec<_> = (0..130)

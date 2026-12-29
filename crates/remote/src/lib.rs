@@ -176,6 +176,7 @@ pub struct HostCapabilities {
     pub notes: bool,
     pub expression: bool,
     pub cc: bool,
+    /// Phones with Control may start a take. They may always end one.
     pub recording: bool,
     /// Keep the take's project revision fixed while accepting live performance.
     pub performance_only: bool,
@@ -193,7 +194,7 @@ impl HostCapabilities {
             Action::On { .. } => self.notes,
             Action::X { .. } => self.expression,
             Action::Cc { .. } => self.cc,
-            Action::Rec { .. } => self.recording,
+            Action::Rec { on } => self.recording || !on,
             Action::Mvol { .. } => self.master_volume,
             Action::Launch { .. }
             | Action::Scene { .. }
@@ -652,6 +653,13 @@ impl RemoteHub {
     pub fn learned(&self, connection: u64, control: u8, target: &str) {
         if let Some(peer) = lock(&self.core).connections.get(&connection) {
             peer.send(json!({"t":"learned","src":controls::control_name(control),"dst":target}));
+        }
+    }
+
+    /// Show a short message on one phone.
+    pub fn toast(&self, connection: u64, message: &str) {
+        if let Some(peer) = lock(&self.core).connections.get(&connection) {
+            peer.send(json!({"t":"toast","msg":message}));
         }
     }
 
@@ -1242,6 +1250,10 @@ impl Core {
                     if matches!(request.action, Action::Bye) {
                         return false;
                     }
+                    if let (Action::Name { s }, Some(id)) = (&request.action, &peer.device) {
+                        self.pairing.rename(id, s);
+                        return true;
+                    }
                     if request
                         .g
                         .is_some_and(|generation| generation != self.generation)
@@ -1505,7 +1517,12 @@ impl Core {
                             continue;
                         }
                         if !self.capabilities.supports(&action) {
-                            peer.send(json!({"t":"toast","msg":"The host does not support this operation."}));
+                            let refusal = if matches!(action, Action::Rec { .. }) {
+                                "Recording from phones is off. Allow it in Remote Control on the computer."
+                            } else {
+                                "The host does not support this operation."
+                            };
+                            peer.send(json!({"t":"toast","msg":refusal}));
                         } else if !action.needs_control() || device.access == Access::Control {
                             let undo = matches!(action, Action::Undo);
                             let before = session.stamp();
@@ -1726,7 +1743,6 @@ impl Core {
                 .unwrap_or_else(|| {
                     peer.send(json!({"t":"toast","msg":articulations::UNAVAILABLE}))
                 }),
-            A::Name { s } => self.pairing.rename(&device.id, &s),
             A::On { p, v } if p <= 127 => {
                 let track = track.filter(|&id| self.catalog.playable(id))?;
                 if peer.held.len() >= MAX_HELD || peer.held.contains_key(&p) {

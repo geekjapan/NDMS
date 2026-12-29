@@ -20,7 +20,7 @@ use super::{
 use crate::{Desktop, Transition, theme::ColorMode};
 
 /// A phone's WebSocket. Text frames only, which is all the client sends.
-struct Phone(TcpStream);
+pub(super) struct Phone(TcpStream);
 
 impl Phone {
     fn open(address: SocketAddr) -> Self {
@@ -42,7 +42,7 @@ impl Phone {
         Self(stream)
     }
 
-    fn send(&mut self, packet: Value) {
+    pub(super) fn send(&mut self, packet: Value) {
         let body = packet.to_string();
         // Client frames carry a mask. A zero mask leaves the text as it is.
         let mut frame = vec![0x81, 0x80 | 126];
@@ -52,7 +52,7 @@ impl Phone {
         self.0.write_all(&frame).unwrap();
     }
 
-    fn receive(&mut self) -> Value {
+    pub(super) fn receive(&mut self) -> Value {
         loop {
             let mut head = [0; 2];
             self.0.read_exact(&mut head).unwrap();
@@ -104,7 +104,7 @@ fn address(app: &Desktop) -> SocketAddr {
 }
 
 /// Pair a new phone with the code on the desktop.
-fn pair(app: &mut Desktop) -> (Phone, String, String) {
+pub(super) fn pair(app: &mut Desktop) -> (Phone, String, String) {
     pair_as(app, "Synthetic phone")
 }
 

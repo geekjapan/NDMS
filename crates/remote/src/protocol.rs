@@ -246,9 +246,13 @@ impl Action {
         )
     }
 
+    /// What a phone may do during a take. It may end the take, but not edit or move the song.
     pub(crate) fn performance(&self, phone: Option<&crate::PhoneControls>) -> bool {
         self.note_input()
-            || matches!(self, Self::Sub { .. } | Self::Cc { .. } | Self::Name { .. })
+            || matches!(
+                self,
+                Self::Sub { .. } | Self::Cc { .. } | Self::Stop | Self::Rec { on: false }
+            )
             || (phone.is_some_and(|p| p.writing)
                 && matches!(self, Self::Xy { .. } | Self::Mac { .. }))
     }

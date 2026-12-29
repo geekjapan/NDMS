@@ -2444,6 +2444,8 @@ pub(crate) struct RemoteListenerPreferences {
     pub(crate) keep_on: Option<u16>,
     /// The port in use at the last start, tried first when `port` is zero.
     pub(crate) last: Option<u16>,
+    /// Whether phones with Control may start a take. Settings without it say no.
+    pub(crate) phones_record: bool,
 }
 
 impl Default for RemoteListenerPreferences {
@@ -2453,6 +2455,7 @@ impl Default for RemoteListenerPreferences {
             port: 7788,
             keep_on: None,
             last: None,
+            phones_record: false,
         }
     }
 }
@@ -2464,6 +2467,7 @@ impl RemoteListenerPreferences {
             port,
             keep_on: address.ip().is_loopback().then_some(address.port()),
             last: Some(address.port()),
+            ..Self::default()
         }
     }
 }
