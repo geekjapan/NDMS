@@ -154,6 +154,8 @@ pub(super) fn prepare(
         mix: Mix::default(),
         algorithm_remaining: 0,
         algorithm_quiet: 0,
+        ramp_frames: 0,
+        call: (0, 0),
         sleep: Sleep::default(),
     }))
 }
@@ -480,6 +482,7 @@ struct Mix {
     feed: f32,
     wet: f32,
     dry: f32,
+    /// Output gain at the end of the current chunk, held for the whole chunk.
     output: f32,
     width: f32,
     duck_env: f32,
@@ -521,6 +524,9 @@ struct Chamber {
     mix: Mix,
     algorithm_remaining: usize,
     algorithm_quiet: usize,
+    ramp_frames: usize,
+    /// Frames since the start of the native call, and frames left in it.
+    call: (usize, usize),
     sleep: Sleep,
 }
 
@@ -818,6 +824,7 @@ impl Processor for Chamber {
         self.mix = Mix::default();
         self.algorithm_remaining = 0;
         self.algorithm_quiet = 0;
+        self.call = (0, 0);
         self.sleep = Sleep::default();
     }
 
@@ -851,10 +858,19 @@ impl Processor for Chamber {
         (total + self.rate * 0.15).ceil() as u64
     }
 
+    fn set_ramp_frames(&mut self, frames: usize) {
+        self.ramp_frames = frames;
+    }
+
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
         if frames.is_empty() {
             return;
         }
+        // Chamber counts its chunks from the start of the native call.
+        let call = crate::take_ramp_frames(&mut self.ramp_frames, frames.len()).max(frames.len());
+        let mut position = if self.call.1 == 0 { 0 } else { self.call.0 };
+        let call_end = position.saturating_add(call);
+        self.call = (position + frames.len(), call - frames.len());
         let rate = self.rate;
         if context.bpm.is_finite() && context.bpm > 0.0 {
             self.spb = (rate * 60.0 / context.bpm).max(1.0);
@@ -919,7 +935,18 @@ impl Processor for Chamber {
         let decay = (-(frames.len() as f64) / (0.3 * rate)).exp() as f32;
         let mut feed_peak = 0.0_f32;
         let feed_target: f32 = if freeze && p[25] < 0.5 { 0.0 } else { 1.0 };
-        for frames in frames.chunks_mut(CHUNK) {
+        let mut rest = &mut *frames;
+        while !rest.is_empty() {
+            let chunk = (CHUNK - position % CHUNK).min(call_end - position);
+            if position.is_multiple_of(CHUNK) {
+                for _ in 0..chunk {
+                    mix.output = smooth.mul_add(out_gain - mix.output, mix.output);
+                }
+            }
+            let taken = chunk.min(rest.len());
+            let (frames, after) = std::mem::take(&mut rest).split_at_mut(taken);
+            rest = after;
+            position += frames.len();
             let mut conv = [[0.0; 2]; CHUNK];
             let mut algo = [[0.0; 2]; CHUNK];
             let mut algo_input = 0.0_f32;
@@ -1001,7 +1028,6 @@ impl Processor for Chamber {
                 mix.duck_gain = smooth.mul_add(duck_target - mix.duck_gain, mix.duck_gain);
                 mix.wet = smooth.mul_add(wet_mix - mix.wet, mix.wet);
                 mix.dry = smooth.mul_add(dry_mix - mix.dry, mix.dry);
-                mix.output = smooth.mul_add(out_gain - mix.output, mix.output);
                 let mut result = [mid + side, mid - side];
                 for (sample, dry) in result.iter_mut().zip(*frame) {
                     let wet = soft_clip(*sample * mix.duck_gain) * mix.wet;
@@ -1013,7 +1039,10 @@ impl Processor for Chamber {
                 if eq_position == 2 {
                     result = equalize(&mut self.eq, result);
                 }
-                *frame = result.map(|sample| finite(sample * mix.output));
+                *frame = result;
+            }
+            for frame in frames {
+                *frame = frame.map(|sample| finite(sample * mix.output));
                 output_peak = output_peak.max(frame[0].abs()).max(frame[1].abs());
                 if self.meter.is_some() {
                     meter[1] = meter[1].max(frame[0].abs());

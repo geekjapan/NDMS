@@ -476,6 +476,39 @@ fn eq_automation_starts_at_its_first_value_and_glides_from_the_edit() {
 }
 
 #[test]
+fn chamber_holds_its_output_gain_for_each_chunk_of_the_native_call() {
+    // Dry only, so the input level shows the output gain.
+    let mut chamber = Effect::prepare(&config(20, &[(1, 0.0)]), 48_000, 4096).unwrap();
+    let mut render = |calls: &[usize]| {
+        chamber.reset();
+        chamber.set_parameter(39, 0.3);
+        let mut pcm = vec![[0.5; 2]; calls.iter().sum()];
+        let mut left = pcm.len();
+        let mut rest = &mut pcm[..];
+        for &call in calls {
+            let (now, after) = std::mem::take(&mut rest).split_at_mut(call);
+            chamber.set_ramp_frames(left);
+            process(&mut chamber, now, call, 48_000, 120.0);
+            left -= call;
+            rest = after;
+        }
+        pcm
+    };
+    let whole = render(&[1000]);
+    for (chunk, frames) in whole.chunks(64).enumerate() {
+        assert!(
+            frames.iter().all(|frame| *frame == frames[0]),
+            "chunk {chunk}"
+        );
+        assert!(
+            chunk == 0 || frames[0][0] < whole[chunk * 64 - 1][0],
+            "chunk {chunk}"
+        );
+    }
+    assert_eq!(render(&[25, 256, 63, 1, 400, 255]), whole);
+}
+
+#[test]
 fn legacy_eq3_and_panner_resume_after_silence() {
     let old = config(
         16,
