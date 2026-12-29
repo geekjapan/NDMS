@@ -598,34 +598,26 @@ impl Desktop {
         };
         let held = match press {
             Press::Hosted(focus) => Some(Held::Hosted(focus)),
-            Press::Lane {
-                track,
-                lane,
-                mut command,
-            } => {
-                let manifest = session.document().manifest();
-                let owner = match track {
-                    Some(track) => session
-                        .track_index(track)
-                        .map(|index| &manifest["tracks"][index]),
-                    None => Some(&manifest["master"]),
-                };
-                owner
-                    .and_then(|owner| {
-                        let lane = &owner["automation"][lane];
-                        ndms_engine::automation_value_at(lane, self.playback.beat)
-                    })
-                    .map(|heard| {
-                        match &mut command {
-                            Command::SetDeviceParameter { value, .. } => *value = heard.into(),
-                            Command::SetCustomDeviceParameter { normalized, .. } => {
-                                *normalized = heard;
-                            }
-                            _ => unreachable!("presses set one parameter"),
+            Press::Value(mut command) => session
+                .playing_lane(&command)
+                .and_then(|lane| ndms_engine::automation_value_at(lane, self.playback.beat))
+                .map(|heard| {
+                    match &mut command {
+                        Command::SetDeviceParameter { value, .. }
+                        | Command::EditRack {
+                            edit:
+                                ndms_session::RackEdit::SetMacro {
+                                    value: Some(value), ..
+                                },
+                            ..
+                        } => *value = heard.into(),
+                        Command::SetCustomDeviceParameter { normalized, .. } => {
+                            *normalized = heard;
                         }
-                        Held::Value(command)
-                    })
-            }
+                        _ => unreachable!("presses set one parameter"),
+                    }
+                    Held::Value(command)
+                }),
         };
         self.parameter_recording
             .held

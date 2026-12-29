@@ -370,6 +370,11 @@ impl Macros {
     pub(super) fn show_slots(&self, ui: &mut Ui, edit: &mut RackEditor<'_>, graphs: bool) {
         for (index, name) in self.names.iter().enumerate() {
             let title = self.title(index);
+            let set = |value| RackEdit::SetMacro {
+                index,
+                value: Some(value),
+                name: None,
+            };
             egui::CollapsingHeader::new(collapse_title(ui, &title))
                 .id_salt(index)
                 .show(ui, |ui| {
@@ -383,13 +388,10 @@ impl Macros {
                             0.001,
                             theme::AMBER,
                         );
-                        level.response.labelled_by(label.id);
+                        let response = level.response.labelled_by(label.id);
+                        edit.press(ui, &response, set(f64::from(self.values[index])));
                         if let Some(value) = level.committed {
-                            edit.apply(RackEdit::SetMacro {
-                                index,
-                                value: Some(f64::from(value[0])),
-                                name: None,
-                            });
+                            edit.apply(set(f64::from(value[0])));
                         }
                         self.curve(ui, index, level.values[0], edit);
                         Some(level.values[0])
@@ -403,12 +405,15 @@ impl Macros {
                             name: Some(name),
                         });
                     }
-                    scalar(ui, "Macro value", self.values[index], 0.0..=1.0, |value| {
-                        edit.apply(RackEdit::SetMacro {
-                            index,
-                            value: Some(value),
-                            name: None,
-                        });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(theme::secondary("Macro value"));
+                        let value = f64::from(self.values[index]);
+                        let (typed, response) =
+                            mixer::number_response(ui, value, 0.0..=1.0, 0.01, 3, "Macro value");
+                        edit.press(ui, &response, set(value));
+                        if let Some(value) = typed {
+                            edit.apply(set(value));
+                        }
                     });
                     ui.horizontal_wrapped(|ui| {
                         if graphs

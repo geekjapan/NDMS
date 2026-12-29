@@ -9,7 +9,7 @@ use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, RackEdit, Stam
 
 use crate::browser::device_drop::{self, RackPlacement, RackTarget};
 use crate::settings::plugin_visibility::{Format, Visibility};
-use crate::{mixer, theme};
+use crate::{control_automation, mixer, theme};
 
 use super::super::{Card, array, available_devices, device_name, sidechain};
 use super::ChainDetails;
@@ -418,6 +418,12 @@ impl<'a> RackEditor<'a> {
             vec![command],
             None,
         )
+    }
+
+    /// A press on a control that a curve plays takes over from the curve, moved or not.
+    pub(super) fn press(&self, ui: &Ui, response: &egui::Response, edit: RackEdit) {
+        let held = control_automation::Press::Value(self.command(edit));
+        control_automation::press(ui, response, self.stamp, held);
     }
 
     pub(super) fn apply(&mut self, edit: RackEdit) {

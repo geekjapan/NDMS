@@ -22,6 +22,7 @@ pub(crate) enum ManualTarget {
     Parameter(DeviceId, usize),
     Custom(DeviceId, u32),
     RackMidi(DeviceId, usize, usize, usize),
+    RackMacro(DeviceId, usize),
     RackCustom(DeviceId, crate::RackCustomParameter),
     HostedParameter(DeviceId, crate::PluginId, u32),
     RackHostedParameter {
@@ -58,6 +59,15 @@ impl ManualTarget {
                 index,
                 ..
             } => Some(Self::RackMidi(rack, chain, slot, index)),
+            Command::EditRack {
+                rack,
+                edit:
+                    crate::RackEdit::SetMacro {
+                        index,
+                        value: Some(_),
+                        ..
+                    },
+            } => Some(Self::RackMacro(rack, index)),
             Command::SetTempo { .. } => Some(Self::Tempo),
             _ => None,
         }
@@ -136,6 +146,31 @@ impl ManualTarget {
                         && lane["deviceIndex"] == host
                         && lane["paramIndex"] == param
                         && super::RackMidiLane::matches(lane, chain, slot)
+                });
+            }
+            Self::RackMacro(rack, index) => {
+                let pos = ids.device_position(rack)?;
+                let slot = pos.index as i64;
+                return locate_lane(manifest, Some(pos.track), |lane| {
+                    lane["chain"].is_null()
+                        && match pos.kind {
+                            DeviceKind::Midi => {
+                                lane["target"] == 4
+                                    && lane["deviceIndex"] == slot
+                                    && lane["paramIndex"] == index
+                            }
+                            kind => {
+                                let device = if kind == DeviceKind::Audio { slot } else { -1 };
+                                lane["target"] == 3
+                                    && lane["deviceIndex"].as_i64().unwrap_or(-1) == device
+                                    && lane["pluginParamId"]
+                                        .as_str()
+                                        .and_then(|id| id.strip_prefix("macro"))
+                                        .and_then(|number| number.parse::<usize>().ok())
+                                        .and_then(|number| number.checked_sub(1))
+                                        == Some(index)
+                            }
+                        }
                 });
             }
             Self::Parameter(device, parameter) => {
@@ -470,6 +505,14 @@ impl ProjectSession {
             self.stamp.revision = next;
         }
         Ok(self.stamp)
+    }
+
+    /// The curve that still plays the control set by `command`.
+    pub fn playing_lane(&self, command: &Command) -> Option<&Value> {
+        let target = ManualTarget::from_command(command)?;
+        let (owner, lane) = target.locate(&self.current)?;
+        let owner = automation_owner(self.document().manifest(), owner);
+        (!self.manual_automation.contains(&target)).then(|| &owner["automation"][lane])
     }
 
     pub fn overridden_automation(

@@ -31,12 +31,8 @@ pub(crate) enum Request {
 /// (EffectCardEditing.cs:42-46, InstrumentCardEditing.cs:62, PluginCard.cs:446).
 #[derive(Clone)]
 pub(crate) enum Press {
-    Lane {
-        track: Option<TrackId>,
-        lane: usize,
-        /// Sets the parameter. Its value is replaced by the curve's at the press.
-        command: Command,
-    },
+    /// Sets the parameter. Its value is replaced by the curve's at the press.
+    Value(Command),
     Hosted(HostedFocus),
 }
 
@@ -126,24 +122,12 @@ impl Control<'_> {
             }) else {
                 return;
             };
-            if let (Some(lane), None) = (lane, resume)
-                && matches!(
-                    self.reset,
-                    Command::SetDeviceParameter { .. } | Command::SetCustomDeviceParameter { .. }
-                )
-            {
-                let command = self.reset.clone();
-                let track = self.track;
-                press(
-                    ui,
-                    response,
-                    self.session.stamp(),
-                    Press::Lane {
-                        track,
-                        lane,
-                        command,
-                    },
-                );
+            if matches!(
+                self.reset,
+                Command::SetDeviceParameter { .. } | Command::SetCustomDeviceParameter { .. }
+            ) {
+                let held = Press::Value(self.reset.clone());
+                press(ui, response, self.session.stamp(), held);
             }
             let delete = lane.map(|index| {
                 if name.is_some() || matches!(self.target, AutomationTarget::RackCustom { .. }) {
