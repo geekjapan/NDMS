@@ -1232,6 +1232,12 @@ impl Engine {
         self.tracks.iter().position(|track| track.id == id)
     }
 
+    pub(crate) fn rendered_keys(&self, id: i32) -> Option<u128> {
+        let renderer = self.renderer.as_ref()?;
+        let track = self.track_index(id)?;
+        Some(renderer.controller_receipts()?.pressed_pitches(track))
+    }
+
     pub(crate) fn rhythm_revision(&self, index: usize) -> u32 {
         self.tracks[index].rhythm_revision
     }

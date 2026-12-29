@@ -1143,7 +1143,10 @@ fn record_midi_lane(
 // Direct input has no sample timestamps. Its first rendered block determines
 // the length of a tap. Native output is polled on the control thread.
 pub(crate) fn finish_taps(engine: &mut Engine) {
-    if !engine.recording.active() {
+    let Some(take) = &engine.recording.take else {
+        return;
+    };
+    if take.midi.iter().all(|lane| lane.taps.is_empty()) {
         return;
     }
     let now = crate::transport::record_position(engine);
@@ -1151,12 +1154,13 @@ pub(crate) fn finish_taps(engine: &mut Engine) {
         .runtime
         .running_config()
         .and_then(|c| c.buffer_frames);
-    let take = engine.recording.take.as_mut().unwrap();
+    let mut take = engine.recording.take.take().unwrap();
     let loop_end = take
         .loop_window
         .map(|w| take.beat_after_frames(w.beat, w.frames));
-    for lane in &mut take.midi {
-        let mut played = 0u128;
+    for lane in take.midi.iter_mut().filter(|lane| !lane.taps.is_empty()) {
+        // A press queued behind a carried release has not sounded yet.
+        let mut attacks = engine.rendered_keys(lane.track).unwrap_or(u128::MAX);
         for tap in lane.taps.extract_if(.., |tap| {
             let start = tap.on.start_beat;
             let mut end = if now < start {
@@ -1173,11 +1177,11 @@ pub(crate) fn finish_taps(engine: &mut Engine) {
                 return false;
             }
             let bit = 1u128 << tap.on.pitch;
-            if played & bit != 0 {
+            if attacks & bit == 0 {
                 tap.on.start_beat = end;
                 return false;
             }
-            played |= bit;
+            attacks &= !bit;
             tap.end = end;
             true
         }) {
@@ -1185,6 +1189,7 @@ pub(crate) fn finish_taps(engine: &mut Engine) {
             lane.notes.push(tap);
         }
     }
+    engine.recording.take = Some(take);
 }
 
 pub(crate) use commit::playback_without_linear_preview;

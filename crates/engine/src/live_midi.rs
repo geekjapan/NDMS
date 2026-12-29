@@ -23,6 +23,7 @@ pub struct LiveMidiEvent {
     revision: u64,
     addressed_controller: bool,
     replayed: bool,
+    carried_release: bool,
     excluded_rack_chains: u128,
 }
 
@@ -33,6 +34,7 @@ impl LiveMidiEvent {
             revision: 0,
             addressed_controller: false,
             replayed: false,
+            carried_release: false,
             excluded_rack_chains: 0,
         }
     }
@@ -132,6 +134,7 @@ impl LiveMidiEvent {
             revision: 0,
             addressed_controller: true,
             replayed: false,
+            carried_release: false,
             excluded_rack_chains: 0,
         }
     }
@@ -505,6 +508,9 @@ impl LiveMidi {
                     &self.receipts.pressed[event.track],
                 );
             }
+            for item in &mut self.pending {
+                item.carried_release = item.is_key_release();
+            }
         }
     }
 
@@ -689,24 +695,39 @@ impl crate::instrument::MidiRender {
         // after its release in FIFO order, even if modulation splits the callback.
         let pending = &self.live.pending;
         self.live.block_len = pending.len();
-        let mut pitches = 0_u128;
+        let mut presses = 0_u128;
+        let mut releases = 0_u128;
         for (index, item) in pending.iter().enumerate() {
-            let pitch = match item.event.kind {
-                MidiEventKind::NoteOn {
-                    pitch, velocity, ..
-                } if velocity > 0.0 => {
-                    if !item.replayed {
-                        pitches |= 1 << pitch;
-                    }
-                    continue;
-                }
-                MidiEventKind::NoteOff { pitch, .. } | MidiEventKind::NoteOn { pitch, .. } => pitch,
-                _ => continue,
+            let (MidiEventKind::NoteOn { pitch, .. } | MidiEventKind::NoteOff { pitch, .. }) =
+                item.event.kind
+            else {
+                continue;
             };
-            if pitches & (1 << pitch) == 0 || !pending[..index].iter().any(|press| {
-                !press.replayed && press.same_note(item.event)
-                    && matches!(press.event.kind, MidiEventKind::NoteOn { pitch: held, velocity, .. } if held == pitch && velocity > 0.0)
-            }) {
+            if item.replayed {
+                continue;
+            }
+            let bit = 1u128 << pitch;
+            let earlier = &pending[..index];
+            let collision = if item.is_key_release() {
+                if item.carried_release {
+                    releases |= bit;
+                }
+                presses & bit != 0 && earlier.iter().any(|press| {
+                    !press.replayed && press.same_note(item.event)
+                        && matches!(press.event.kind, MidiEventKind::NoteOn { pitch: held, velocity, .. } if held == pitch && velocity > 0.0)
+                })
+            } else {
+                presses |= bit;
+                // A deferred release needs its own block before a second tap.
+                // Fresh release/press pairs can still retarget a held voice.
+                releases & bit != 0 && earlier.iter().any(|release| {
+                    release.carried_release
+                        && item.same_note(release.event)
+                        && matches!(release.event.kind, MidiEventKind::NoteOff { pitch: held, .. }
+                            | MidiEventKind::NoteOn { pitch: held, .. } if held == pitch)
+                })
+            };
+            if !collision {
                 continue;
             }
             let preserves_edges = |track| {
