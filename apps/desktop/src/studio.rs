@@ -14,6 +14,7 @@ mod cell_edit;
 mod cv;
 pub(crate) use cv::{CvPort, CvPorts};
 mod launcher;
+pub(crate) use launcher::SessionMix;
 mod routing;
 pub(crate) use routing::{Activity, RoutingMeters};
 
@@ -26,6 +27,8 @@ pub(crate) struct SessionLayout<'a> {
     pub(crate) track_headers: TrackHeadersSide,
     /// The waveforms drawn in the clips.
     pub(crate) assets: Option<&'a crate::song::Assets>,
+    /// The levels in the sections below or beside the grid. None leaves them out.
+    pub(crate) mix: Option<SessionMix<'a>>,
 }
 
 pub(crate) struct ModularCards<'a> {
@@ -49,6 +52,7 @@ pub(crate) struct StudioState {
     detail_preview: Option<ClipDetailPreview>,
     selection: Option<Selection>,
     select_next_scene: bool,
+    sections: launcher::Sections,
 }
 
 #[derive(Clone, Copy)]
@@ -537,6 +541,7 @@ impl StudioState {
                         &mut self.held,
                         &mut self.clipboard,
                         &mut self.select_next_scene,
+                        &mut self.sections,
                     ),
                     &mut edit,
                     track_menu,

@@ -2483,6 +2483,18 @@ impl Language {
             "Return to Arrangement" => "アレンジに戻る",
             "Legato" => "レガート",
             "Select next scene on launch" => "起動時に次のシーンを選ぶ",
+            "Show I/O" => "I/O を表示",
+            "Show sends" => "センドを表示",
+            "Show mixer section" => "ミキサー欄を表示",
+            "There is no room for this section. Make the view larger." => {
+                "この欄を表示する余地がありません。表示を広げてください。"
+            }
+            "Sends" => "センド",
+            "Input" => "入力",
+            "Output" => "出力",
+            "Disconnected" => "未接続",
+            "Mute" => "ミュート",
+            "Solo" => "ソロ",
             "Start at the position of the clip that was playing on this track." => {
                 "このトラックで再生中だったクリップの位置から始めます。"
             }

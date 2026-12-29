@@ -1196,6 +1196,15 @@ impl Desktop {
                                 inspector: self.settings.current.session_inspector,
                                 track_headers: self.settings.preview().dock_placement.track_headers,
                                 assets: Some(&workspace.assets),
+                                mix: Some(crate::studio::SessionMix {
+                                    song: &workspace.song,
+                                    levels: mixer::compact::Readout::of(
+                                        &self.playback,
+                                        &workspace.session,
+                                    ),
+                                    beat: self.playback.beat,
+                                    playing: self.playback.playing,
+                                }),
                             },
                             &mixer::CueOutput::read(&self.playback),
                         )

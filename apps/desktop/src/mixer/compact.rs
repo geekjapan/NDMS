@@ -514,7 +514,8 @@ fn paint_knob(ui: &Ui, rect: Rect, level: Level, value: f64, live: bool) -> Rect
     Rect::from_min_max(pos2(rect.left() + KNOB + 2., rect.top()), rect.max)
 }
 
-/// The two thin channels at the edge of a header or strip. No track means the master.
+/// The two thin channels of a header, strip or column, along the longer side of `rect`. No track
+/// means the master.
 pub(crate) fn meter(
     ui: &mut Ui,
     rect: Rect,
@@ -524,9 +525,15 @@ pub(crate) fn meter(
     reading: Option<MixerLevel>,
     playing: bool,
 ) {
-    let width = (rect.width() - 1.) / 2.;
-    let rails = [0., width + 1.]
-        .map(|x| Rect::from_min_size(rect.min + vec2(x, 0.), vec2(width, rect.height())));
+    let rails = if rect.width() > rect.height() {
+        let height = (rect.height() - 1.) / 2.;
+        [0., height + 1.]
+            .map(|y| Rect::from_min_size(rect.min + vec2(0., y), vec2(rect.width(), height)))
+    } else {
+        let width = (rect.width() - 1.) / 2.;
+        [0., width + 1.]
+            .map(|x| Rect::from_min_size(rect.min + vec2(x, 0.), vec2(width, rect.height())))
+    };
     let bus = track.map_or(levels::Bus::Master, levels::Bus::Track);
     let identity = (session.stamp().generation, bus);
     levels::meter(ui, rect, rails, identity, name, reading, playing);

@@ -12,6 +12,7 @@ mod groups;
 mod launch_boxes;
 mod layout;
 mod menus;
+mod sections;
 mod slot_length;
 mod transfer;
 
