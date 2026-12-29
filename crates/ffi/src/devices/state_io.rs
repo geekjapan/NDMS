@@ -162,6 +162,7 @@ pub unsafe extern "C" fn nota_midi_effect_get_state(
     capacity: i32,
 ) -> i32 {
     access(handle, 0, 0, |engine| {
+        engine.keep_played_parameters();
         let bytes = midi::row(engine, track, index)
             .and_then(|row| load_bytes(engine.document(), row).ok())
             .unwrap_or_default();
