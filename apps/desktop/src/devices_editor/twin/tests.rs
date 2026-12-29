@@ -697,7 +697,8 @@ fn twin_lane_picker_distinguishes_selectors_from_matrix_endpoints_and_omits_view
     ] {
         let index = ndms_session::builtin_instrument_parameter_index(KIND, id).unwrap();
         let (_, name, _, steps) = parameters.iter().find(|(i, ..)| *i == index).unwrap();
-        assert_eq!(name, id);
+        // The picker shows the instrument's own names (ArrangementView.Automation.cs:956-963).
+        assert_eq!(name, ndms_instruments::parameter_name(KIND, index).unwrap());
         assert_eq!(*steps, levels, "{id}");
     }
 }
@@ -716,7 +717,9 @@ fn show_automation_on_compact_release_selects_the_displayed_side() {
     let draw = |time, events| frame(&ctx, &s, 600., time, events).0;
     let bank = editor_tests::text_position(&draw(0.2, vec![]), "B");
     draw(0.3, click(bank));
-    let pos = editor_tests::text_position(&draw(0.4, vec![]), "0.250");
+    // TwinInstrumentCard.cs:111,1165: 0.003 s · 5000^0.25.
+    // The release reads 0.003 s · 5000^0.25 (TwinInstrumentCard.cs:111,1165).
+    let pos = editor_tests::text_position(&draw(0.4, vec![]), "25 ms");
     let secondary = |pressed| Event::PointerButton {
         pos,
         button: PointerButton::Secondary,
@@ -931,7 +934,8 @@ fn motion_lane_four_edits_bake_at_the_current_bar_and_undo_together() {
     p.edit("Add C4");
     p.press("M4");
     p.press("No target");
-    p.edit("padx");
+    // The menu names the target (TwinInstrumentCard.cs:779).
+    p.edit("Pad X");
     p.edit("Smooth");
     p.edit("Write step");
     let track = p.session.track_id(0).unwrap();

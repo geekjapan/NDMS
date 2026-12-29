@@ -179,40 +179,17 @@ pub(super) fn voice(
 }
 
 fn split(ui: &mut Ui, controls: &mut Controls<'_>, scope: &[f32]) {
-    let (index, value) = controls.parameter("splitkey");
-    ui.label("Split key");
-    let (next, response, touch) = crate::mixer::number_response_with_touch(
-        ui,
-        (value * 127.).round(),
-        0.0..=127.,
-        0.25,
-        0,
-        "Split key",
-    );
-    let normalized = |v: f64| v.round() / 127.;
-    super::super::parameters::record_touch(
-        ui,
-        controls.card,
-        controls.chain,
-        index,
-        touch.map(|(v, end)| (normalized(v), end)),
-    );
-    super::super::parameters::instrument_control(
-        ui,
-        &response,
-        controls.card,
-        controls.chain,
-        index,
-    );
+    let (index, _) = controls.parameter("splitkey");
+    let before = controls.commands.len();
+    controls.number(ui, "splitkey", "Split key");
+    let typed = controls.commands.len() != before;
     let id = ui.id().with("learn");
     let stamp = controls.chain.session.stamp();
     let mut learning = Gesture::<Option<i32>>::take(ui, id, stamp);
     if ui.selectable_label(learning.is_some(), "Learn").clicked() {
         learning = if learning.is_none() { Some(None) } else { None };
     }
-    if let Some(v) = next {
-        controls.set(index, normalized(v));
-    } else if let Some(previous) = learning {
+    if let Some(previous) = learning.filter(|_| !typed) {
         let current = scope
             .get(25)
             .filter(|v| v.is_finite() && **v >= -1. && **v <= 127.)
@@ -221,7 +198,7 @@ fn split(ui: &mut Ui, controls: &mut Controls<'_>, scope: &[f32]) {
             && k >= 0
             && k != last
         {
-            controls.set(index, normalized(f64::from(k)));
+            controls.set(index, f64::from(k) / 127.);
         } else {
             Gesture::store(ui, id, stamp, current.or(previous));
             ui.label("Play a key");

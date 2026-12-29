@@ -16,6 +16,7 @@ use crate::{mixer, theme};
 pub(super) mod focus;
 pub(super) mod graph_entry;
 pub(super) mod numbers;
+mod patch;
 pub(super) mod units;
 use focus::Scope;
 use units::Quantity;
@@ -313,19 +314,25 @@ pub(super) fn parameter_groups(
     }
 }
 
+/// A number in the control's own unit: the value to write, the field, and the drag so far.
 pub(super) fn instrument_number(
     ui: &mut Ui,
     card: Card<'_>,
     chain: Chain<'_>,
-    index: usize,
-    value: f64,
+    parameter: &Parameter,
     label: &str,
-) -> Option<f64> {
-    let (changed, response, touch) =
-        mixer::number_response_with_touch(ui, value, 0.0..=1.0, 0.004, 3, label);
+) -> (Option<f64>, egui::Response, Option<(f64, bool)>) {
+    let index = parameter.index;
+    let (changed, response, touch) = match parameter.control {
+        Control::Physical(quantity, default) => {
+            let numbers = Scope::new(ui, card.id, chain.session.stamp());
+            numbers.field(ui, index, label, quantity, parameter.value, default)
+        }
+        _ => mixer::number_response_with_touch(ui, parameter.value, 0.0..=1.0, 0.004, 3, label),
+    };
     record_touch(ui, card, chain, index, touch);
     instrument_control(ui, &response, card, chain, index);
-    changed
+    (changed, response, touch)
 }
 
 pub(super) fn instrument_control(
@@ -569,6 +576,9 @@ pub(super) fn parameters(
                     } else if kind == pentad::KIND {
                         let (name, format) = pentad::definition(p.id, synced);
                         (name, "", Control::Pentad(format, f64::from(p.default)))
+                    } else if let Some(quantity) = patch::quantity(kind, p.id, &values) {
+                        let name = ndms_instruments::parameter_name(kind, index).unwrap_or(p.id);
+                        (name, "", Control::Physical(quantity, f64::from(p.default)))
                     } else {
                         (p.id, "normalized", Control::Number { integral: false })
                     };

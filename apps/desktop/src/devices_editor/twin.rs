@@ -9,7 +9,7 @@ use ndms_session::{
 };
 
 use super::{Card, Chain, parameters::Parameter};
-use crate::{mixer, theme};
+use crate::theme;
 
 mod motion;
 mod parts;
@@ -69,20 +69,28 @@ impl Controls<'_> {
     }
 
     fn number(&mut self, ui: &mut Ui, id: &str, label: &str) {
-        let (index, value) = self.parameter(id);
+        let (index, _) = self.parameter(id);
         if ui.available_size_before_wrap().x < 144. {
             ui.end_row();
         }
         ui.push_id(index, |ui| {
             ui.label(label);
-            let (new, response, touch) =
-                mixer::number_response_with_touch(ui, value, 0.0..=1.0, 0.004, 3, label);
-            super::parameters::record_touch(ui, self.card, self.chain, index, touch);
-            super::parameters::instrument_control(ui, &response, self.card, self.chain, index);
-            if let Some(new) = new {
-                self.set(index, new);
-            }
+            self.field(ui, index, label);
         });
+    }
+
+    /// A bare number field; returns the value it shows, which a drag moves before it is written.
+    fn field(&mut self, ui: &mut Ui, index: usize, label: &str) -> f64 {
+        let parameter = &self.params[index];
+        let (new, _, touch) =
+            super::parameters::instrument_number(ui, self.card, self.chain, parameter, label);
+        if let Some(new) = new {
+            self.set(index, new);
+        }
+        touch
+            .map(|(value, _)| value)
+            .or(new)
+            .unwrap_or(parameter.value())
     }
 
     fn toggle(&mut self, ui: &mut Ui, id: &str, label: &str) {

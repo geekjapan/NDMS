@@ -5,6 +5,7 @@
 pub mod authoring;
 mod automation;
 mod effects;
+mod names;
 mod parameters;
 mod route_names;
 mod sequence;
@@ -22,6 +23,7 @@ use crate::pentad::dsp::{Decimator, STEEP, hash32};
 use crate::{AutomationBounds, InstrumentError, VoiceEngine};
 
 use effects::{FxControls, Inserts};
+pub(crate) use names::parameter_name;
 pub(crate) use parameters::REGISTRATION;
 use parameters::{
     DESTINATIONS, Global, PART_HEAD, PartParam, ROUTE_START, ROUTES, SIDE, SIDE_HEAD, SideParam,

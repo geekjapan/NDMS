@@ -117,7 +117,7 @@ pub(super) fn show(
         }
 
         let number = |ui: &mut Ui, id, label, commands: &mut Vec<Command>| {
-            if let Some((index, value)) = parameter(id) {
+            if let Some((index, _)) = parameter(id) {
                 let size = egui::vec2(
                     ui.available_width().min(110.0),
                     ui.spacing().interact_size.y,
@@ -126,8 +126,12 @@ pub(super) fn show(
                     size,
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
-                        if let Some(value) = super::parameters::instrument_number(
-                            ui, card, chain, index, value, label,
+                        if let (Some(value), ..) = super::parameters::instrument_number(
+                            ui,
+                            card,
+                            chain,
+                            &params[index],
+                            label,
                         ) {
                             commands.push(edit(index, value));
                         }
