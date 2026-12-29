@@ -371,7 +371,7 @@ fn mapping_document(looped: bool) -> (tempfile::TempDir, ProjectDocument) {
     .unwrap();
     let mut audio = json!({"name":"Fixed audio","sample":"samples/input.wav","startBeat":2,"lengthFrames":24000});
     if looped {
-        audio["loop"] = json!({"start":0,"end":2,"duration":4});
+        audio["loop"] = json!({"begin":0,"end":2,"duration":4});
     }
     std::fs::write(root.join("project.json"), json!({
         "formatVersion":39,
@@ -491,7 +491,7 @@ fn control_drag_escape_preserves_the_manifest_and_keyboard_mapping_uses_focused_
 }
 
 #[test]
-fn looped_audio_refuses_control_drag_without_moving_the_grid() {
+fn control_drag_maps_looped_audio_on_the_original_source_clock() {
     let (_temp, doc) = mapping_document(true);
     let mut ui = Harness::new(doc);
     ui.frame(vec![], Modifiers::NONE);
@@ -507,25 +507,66 @@ fn looped_audio_refuses_control_drag_without_moving_the_grid() {
         ],
         Modifiers::CTRL,
     );
-    let refused = ui.frame(vec![Event::PointerMoved(to)], Modifiers::CTRL);
-    let labels = &refused
-        .platform_output
-        .accesskit_update
-        .as_ref()
-        .unwrap()
-        .nodes;
-    assert!(labels.iter().any(|(_, node)| {
-        node.label()
-            .or(node.value())
-            .is_some_and(|label| label.contains("looped audio"))
-    }));
-    near(rect(&refused, "Moving MIDI").left(), from.x);
+    let preview = ui.frame(vec![Event::PointerMoved(to)], Modifiers::CTRL);
+    near(rect(&preview, "Moving MIDI").left(), to.x);
+    near(rect(&preview, "Fixed audio").left(), from.x);
     ui.frame(
         vec![pointer(to, PointerButton::Primary, false, Modifiers::CTRL)],
         Modifiers::CTRL,
     );
-    assert_eq!(ui.session().stamp(), stamp);
+    let audio = &ui.session().document().manifest()["tracks"][0]["audioClips"][0];
+    assert_eq!(audio["retainedTiming"]["startSeconds"], 1.);
+    assert_eq!(audio["retainedTiming"]["endSeconds"], 2.);
+    assert_eq!(audio["loop"]["duration"], 4);
+    assert_eq!(ui.session().stamp().revision, stamp.revision + 1);
+    ui.app.dispatch(Action::Undo, &ui.ctx);
     assert!(!ui.session().can_undo());
+    ui.app.dispatch(Action::Redo, &ui.ctx);
+    assert!((ui.session().playback_tempo().unwrap().seconds_at(2.) - 1.25).abs() < 1e-6);
+}
+
+#[test]
+fn control_drag_resumes_the_held_tempo_lane_even_when_cancelled() {
+    for cancel in [true, false] {
+        let (_temp, doc) = mapping_document(false);
+        let mut ui = Harness::new(doc);
+        let session = &mut ui.app.workspace.as_mut().unwrap().session;
+        session
+            .apply_manual(session.stamp(), &[Command::SetTempo { bpm: 90. }])
+            .unwrap();
+        assert!(session.tempo_overridden());
+        let original = session.document().manifest().clone();
+        ui.frame(vec![], Modifiers::NONE);
+        let canvas = ui.canvas();
+        let from = position(&ui, canvas, 2.0, 110.0);
+        let to = from + vec2(24.0, 0.0);
+        ui.frame(
+            vec![
+                Event::PointerMoved(from),
+                pointer(from, PointerButton::Primary, true, Modifiers::CTRL),
+            ],
+            Modifiers::CTRL,
+        );
+        ui.frame(vec![Event::PointerMoved(to)], Modifiers::CTRL);
+        assert!(ui.session().tempo_automated());
+        assert_eq!(ui.session().document().manifest(), &original);
+        if cancel {
+            ui.frame(
+                vec![key(egui::Key::Escape, Modifiers::NONE)],
+                Modifiers::NONE,
+            );
+        }
+        ui.frame(
+            vec![pointer(to, PointerButton::Primary, false, Modifiers::CTRL)],
+            Modifiers::CTRL,
+        );
+        assert!(ui.session().tempo_automated());
+        if !cancel {
+            assert!((ui.session().playback_tempo().unwrap().seconds_at(2.) - 1.25).abs() < 1e-6);
+            ui.app.dispatch(Action::Undo, &ui.ctx);
+        }
+        assert_eq!(ui.session().document().manifest(), &original);
+    }
 }
 
 mod automation;
