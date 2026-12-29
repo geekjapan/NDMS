@@ -371,11 +371,7 @@ impl Processor for Delay {
     }
 
     fn swap_prepared_observation(&mut self, previous: &mut dyn Processor) -> bool {
-        let Some(previous) = (previous as &mut dyn std::any::Any).downcast_mut::<Self>() else {
-            return false;
-        };
-        std::mem::swap(&mut self.meter, &mut previous.meter);
-        true
+        crate::swap_meter(self, previous, |effect| &mut effect.meter).is_some()
     }
 
     fn enable_scope_sampling(&mut self) {

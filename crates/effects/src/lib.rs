@@ -216,6 +216,17 @@ fn take_ramp_frames(ramp: &mut usize, call: usize) -> usize {
     }
 }
 
+/// Hand the meter that readers of `next` already follow to the processor that plays on.
+pub(crate) fn swap_meter<'a, P: Processor, M>(
+    next: &mut P,
+    previous: &'a mut dyn Processor,
+    meter: impl Fn(&mut P) -> &mut M,
+) -> Option<&'a mut P> {
+    let previous = (previous as &mut dyn std::any::Any).downcast_mut::<P>()?;
+    std::mem::swap(meter(next), meter(previous));
+    Some(previous)
+}
+
 pub trait Processor: Send + std::any::Any {
     /// Finish deferred changes or shorten the span to the next handoff.
     /// Offline only. May block and allocate.
@@ -292,6 +303,7 @@ pub trait Processor: Send + std::any::Any {
     fn enable_scope_sampling(&mut self) {}
 
     /// Exchange independently prepared observation state without touching DSP history.
+    /// An effect that keeps the default restarts when a rack around it is replaced.
     fn swap_prepared_observation(&mut self, _previous: &mut dyn Processor) -> bool {
         false
     }
@@ -925,8 +937,21 @@ impl Effect {
 
     /// Enables the existing realtime-safe device actions before graph publication.
     pub fn enable_actions(&mut self) -> Option<ActionSender> {
+        self.queue_actions(action::effect_filter)
+    }
+
+    /// Like `enable_actions`, with every card action. A queued insert stays off the worker
+    /// lanes, so track inserts take their remaining actions as graph commands instead.
+    pub fn enable_nested_actions(&mut self) -> Option<ActionSender> {
+        self.queue_actions(action::nested_filter)
+    }
+
+    fn queue_actions(
+        &mut self,
+        filter: fn(&str) -> Option<action::ActionFilter>,
+    ) -> Option<ActionSender> {
         self.processor.as_ref()?;
-        let filter = action::effect_filter(self.id?)?;
+        let filter = filter(self.id?)?;
         let queue = self.actions.get_or_insert_with(|| ActionQueue::new(filter));
         Some(queue.sender().clone())
     }
@@ -951,11 +976,6 @@ impl Effect {
         if self.id != previous.id
             || self.latency_frames() != previous.latency_frames()
             || self.observation.is_some() && previous.observation.is_none()
-            || self
-                .observation
-                .iter()
-                .chain(&previous.observation)
-                .any(observation::Observation::tracks_processor)
         {
             return;
         }
@@ -963,6 +983,23 @@ impl Effect {
             actions.drain(|action| {
                 processor.device_action(action.id, action.index, action.value);
             });
+        }
+        if self
+            .observation
+            .iter()
+            .chain(&previous.observation)
+            .any(observation::Observation::tracks_processor)
+        {
+            let (Some(next), Some(old), Some(_)) = (
+                &mut self.processor,
+                &mut previous.processor,
+                &self.observation,
+            ) else {
+                return;
+            };
+            if !next.swap_prepared_observation(old.as_mut()) {
+                return;
+            }
         }
         std::mem::swap(&mut self.processor, &mut previous.processor);
     }

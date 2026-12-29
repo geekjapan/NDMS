@@ -757,6 +757,12 @@ impl Processor for Fusion {
         Some(crate::ScopeLayout::Truncated(11))
     }
 
+    fn swap_prepared_observation(&mut self, previous: &mut dyn Processor) -> bool {
+        crate::swap_meter(self, previous, |effect| &mut effect.meter)
+            .map(|previous| std::mem::swap(&mut self.contour, &mut previous.contour))
+            .is_some()
+    }
+
     fn enable_scope_sampling(&mut self) {
         self.contour.get_or_insert_with(Arc::default);
         self.meter.get_or_insert_with(Meter::default);

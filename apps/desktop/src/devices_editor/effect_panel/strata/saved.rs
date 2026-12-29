@@ -11,11 +11,34 @@ use std::{
 use eframe::egui::{self, Ui};
 use ndms_media::Audio;
 
-use super::{BINS, Layer, Panel, Source, wave};
+use super::{BINS, Layer, Panel, Saved, Source, wave};
+
+#[derive(Clone)]
+enum Key {
+    Bundle(String),
+    Rack(Arc<[u8]>),
+}
+
+impl Key {
+    fn new(saved: Saved<'_>) -> Self {
+        match saved {
+            Saved::Bundle(reference) => Self::Bundle(reference.to_owned()),
+            Saved::Rack(bytes) => Self::Rack(Arc::clone(bytes)),
+        }
+    }
+
+    fn names(&self, saved: Saved<'_>) -> bool {
+        match (self, saved) {
+            (Self::Bundle(known), Saved::Bundle(reference)) => known == reference,
+            (Self::Rack(known), Saved::Rack(bytes)) => Arc::ptr_eq(known, bytes),
+            _ => false,
+        }
+    }
+}
 
 #[derive(Clone)]
 struct Cache {
-    reference: String,
+    key: Key,
     generation: u64,
     read: Arc<OnceLock<Option<Arc<SavedLoop>>>>,
 }
@@ -30,24 +53,30 @@ pub(super) struct SavedLoop {
     pub(super) layers: Vec<Layer>,
 }
 
-pub(super) fn bars(ui: &Ui, panel: &Panel<'_>, reference: &str) -> Option<u32> {
+pub(super) fn bars(ui: &Ui, panel: &Panel<'_>, saved: Saved<'_>) -> Option<u32> {
+    let read = || {
+        open(panel, saved)
+            .filter(|file| file.length > 0 && !file.layers.is_empty())
+            .map(|file| file.bars)
+    };
+    let Saved::Bundle(reference) = saved else {
+        return read();
+    };
     let key = ui
         .id()
         .with(("strata-bars", panel.stamp.generation, reference));
     if let Some(bars) = ui.data(|d| d.get_temp::<Option<u32>>(key)) {
         return bars;
     }
-    let bars = open(panel, reference)
-        .filter(|file| file.length > 0 && !file.layers.is_empty())
-        .map(|file| file.bars);
+    let bars = read();
     ui.data_mut(|d| d.insert_temp(key, bars));
     bars
 }
 
 impl Cache {
-    fn start(ui: &Ui, panel: &Panel<'_>, reference: &str) -> Self {
+    fn start(ui: &Ui, panel: &Panel<'_>, saved: Saved<'_>) -> Self {
         let read = Arc::new(OnceLock::new());
-        if let Some(file) = open(panel, reference) {
+        if let Some(file) = open(panel, saved) {
             let read = Arc::clone(&read);
             let ctx = ui.ctx().clone();
             std::thread::spawn(move || {
@@ -59,18 +88,18 @@ impl Cache {
             let _ = read.set(None);
         }
         Self {
-            reference: reference.to_owned(),
+            key: Key::new(saved),
             generation: panel.stamp.generation,
             read,
         }
     }
 }
 
-pub(super) fn preview(ui: &Ui, panel: &Panel<'_>, reference: &str) -> Preview {
+pub(super) fn preview(ui: &Ui, panel: &Panel<'_>, saved: Saved<'_>) -> Preview {
     let id = ui.id().with("saved-strata");
     let cached = ui.data(|data| data.get_temp::<Cache>(id));
-    let cache = if let Some(cache) = cached
-        .filter(|cache| cache.generation == panel.stamp.generation && cache.reference == reference)
+    let cache = if let Some(cache) =
+        cached.filter(|cache| cache.generation == panel.stamp.generation && cache.key.names(saved))
     {
         cache
     } else {
@@ -80,7 +109,7 @@ pub(super) fn preview(ui: &Ui, panel: &Panel<'_>, reference: &str) -> Preview {
         )) {
             return Preview::Loading;
         }
-        let cache = Cache::start(ui, panel, reference);
+        let cache = Cache::start(ui, panel, saved);
         ui.data_mut(|data| data.insert_temp(id, cache.clone()));
         cache
     };
@@ -93,11 +122,11 @@ pub(super) fn preview(ui: &Ui, panel: &Panel<'_>, reference: &str) -> Preview {
 
 pub(super) fn export(
     panel: &Panel<'_>,
-    reference: &str,
+    saved: Saved<'_>,
     layer: usize,
     chosen: &Layer,
 ) -> Option<Audio> {
-    open(panel, reference)?.export(layer, chosen)
+    open(panel, saved)?.export(layer, chosen)
 }
 
 #[derive(Clone, Copy)]
@@ -116,7 +145,7 @@ pub(super) fn prepare_mix(panel: &Panel<'_>, source: Source<'_>) -> Option<Prepa
         reverse: panel.value(6) as f32 > 0.5,
     };
     match source {
-        Source::Saved(reference) => open(panel, reference)?.prepare_mix(mix),
+        Source::Saved(saved) => open(panel, saved)?.prepare_mix(mix),
         Source::Live(_) => {
             let bytes = panel
                 .observer?
@@ -127,10 +156,22 @@ pub(super) fn prepare_mix(panel: &Panel<'_>, source: Source<'_>) -> Option<Prepa
     }
 }
 
-trait Recording: Read + Seek + Send {}
-impl<T: Read + Seek + Send> Recording for T {}
+trait Input: Read + Seek + Send {}
 
-fn open(panel: &Panel<'_>, reference: &str) -> Option<LoopFile<Box<dyn Recording>>> {
+impl<R: Read + Seek + Send> Input for R {}
+
+fn open(panel: &Panel<'_>, saved: Saved<'_>) -> Option<LoopFile<Box<dyn Input>>> {
+    let reference = match saved {
+        Saved::Bundle(reference) => reference,
+        Saved::Rack(bytes) => {
+            let size = bytes.len() as u64;
+            return LoopFile::new(
+                Box::new(Cursor::new(Arc::clone(bytes))) as Box<dyn Input>,
+                size,
+            )
+            .or_else(|| readable(bytes));
+        }
+    };
     if !reference.replace('\\', "/").starts_with("plugin-states/") {
         return None;
     }
@@ -141,14 +182,18 @@ fn open(panel: &Panel<'_>, reference: &str) -> Option<LoopFile<Box<dyn Recording
         .ok()?;
     let file = File::open(&path).ok()?;
     let size = file.metadata().ok()?.len();
-    LoopFile::new(Box::new(BufReader::new(file)) as Box<dyn Recording>, size).or_else(|| {
-        // A damaged loop shows the part that plays.
+    LoopFile::new(Box::new(BufReader::new(file)) as Box<dyn Input>, size).or_else(|| {
         let limit = ndms_project::MAX_STATE_BYTES as u64;
         let bytes = (size <= limit).then(|| std::fs::read(path).ok())??;
-        let readable = ndms_effects::recover_state(15, &bytes)?;
-        let size = readable.len() as u64;
-        LoopFile::new(Box::new(Cursor::new(readable)), size)
+        readable(&bytes)
     })
+}
+
+/// A damaged loop shows the part that plays.
+fn readable(bytes: &[u8]) -> Option<LoopFile<Box<dyn Input>>> {
+    let readable = ndms_effects::recover_state(15, bytes)?;
+    let size = readable.len() as u64;
+    LoopFile::new(Box::new(Cursor::new(readable)), size)
 }
 
 struct LoopFile<R> {

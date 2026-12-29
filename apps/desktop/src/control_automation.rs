@@ -70,6 +70,42 @@ impl Control<'_> {
         self.show_inner(ui, response, None, Some(ValueEntry::Field(field)));
     }
 
+    /// Mark a graph that is the control of one parameter.
+    pub(crate) fn mark(&self, ui: &Ui, response: &Response) {
+        if let Some(lane) = self.lane(None) {
+            marks(
+                ui,
+                response,
+                Some(self),
+                lane.resume.is_some(),
+                lane.delete.is_some(),
+            );
+        }
+    }
+
+    pub(crate) fn follow(&self, ui: &Ui, response: &Response) {
+        if touched(ui, response) {
+            post(ui.ctx(), self.session.stamp(), Request::Follow(self.target));
+        }
+    }
+
+    /// The lane items inside a menu that has its own typed entry and reset.
+    pub(crate) fn items(&self, ui: &mut Ui) {
+        let Some(lane) = self.lane(None) else {
+            return;
+        };
+        if let Some(choice) = items(
+            ui,
+            Some(self),
+            lane.resume.is_some(),
+            lane.delete.is_some(),
+            false,
+        ) {
+            self.request(ui, choice, lane);
+            ui.close();
+        }
+    }
+
     fn show_inner(
         self,
         ui: &Ui,
@@ -77,69 +113,79 @@ impl Control<'_> {
         name: Option<&str>,
         entry: Option<ValueEntry<'_>>,
     ) {
-        let manifest = self.session.document().manifest();
-        let (resume, delete) = if self.target == AutomationTarget::MasterVolume {
-            (
-                None,
-                has_points(&manifest["masterVolumeAutomation"])
-                    .then_some(Command::ClearMasterVolumeAutomation),
-            )
-        } else {
-            let Some((lane, resume)) = lane_status(self.session, self.track, |lane| {
-                if matches!(self.target, AutomationTarget::RackCustom { .. }) {
-                    crate::custom_devices::rack_lane(lane) == Some(self.key)
-                } else if let Some(name) = name {
-                    named_slot(lane, -1) && lane["pluginParamId"] == name
-                } else {
-                    AutomationLaneKey::from_lane(lane) == Some(self.key)
-                        && lane["pluginParamId"].is_null()
-                }
-            }) else {
-                return;
-            };
-            let delete = lane.map(|index| {
-                if name.is_some() || matches!(self.target, AutomationTarget::RackCustom { .. }) {
-                    Command::RemoveAutomationLane {
-                        track: self.track,
-                        index,
-                    }
-                } else {
-                    Command::EditBuiltinAutomation {
-                        track: self.track,
-                        expected: self.key,
-                        action: BuiltinAutomationEdit::Remove { index },
-                    }
-                }
-            });
-            (resume, delete)
+        let Some(lane) = self.lane(name) else {
+            return;
         };
-        let stamp = self.session.stamp();
-        if touched(ui, response) {
-            post(ui.ctx(), stamp, Request::Follow(self.target));
-        }
-        if let Some(action) = menu_inner(
+        self.follow(ui, response);
+        if let Some(choice) = menu_inner(
             ui,
             response,
             Menu {
-                stamp,
+                stamp: self.session.stamp(),
                 control: Some(&self),
-                overridden: resume.is_some(),
-                automated: delete.is_some(),
+                overridden: lane.resume.is_some(),
+                automated: lane.delete.is_some(),
                 resettable: !matches!(entry, Some(ValueEntry::Graph(_))),
             },
             entry,
         ) {
-            let request = match action {
-                Choice::Show => Some(Request::Show(self.track, self.target)),
-                Choice::Resume => resume.map(|index| Request::Resume(self.track, index)),
-                Choice::Reset => Some(Request::Reset(self.reset)),
-                Choice::Delete => delete.map(Request::Delete),
-            };
-            if let Some(request) = request {
-                post(ui.ctx(), stamp, request);
-            }
+            self.request(ui, choice, lane);
         }
     }
+
+    fn lane(&self, name: Option<&str>) -> Option<Lane> {
+        let manifest = self.session.document().manifest();
+        if self.target == AutomationTarget::MasterVolume {
+            return Some(Lane {
+                resume: None,
+                delete: has_points(&manifest["masterVolumeAutomation"])
+                    .then_some(Command::ClearMasterVolumeAutomation),
+            });
+        }
+        let (lane, resume) = lane_status(self.session, self.track, |lane| {
+            if matches!(self.target, AutomationTarget::RackCustom { .. }) {
+                crate::custom_devices::rack_lane(lane) == Some(self.key)
+            } else if let Some(name) = name {
+                named_slot(lane, -1) && lane["pluginParamId"] == name
+            } else {
+                AutomationLaneKey::from_lane(lane) == Some(self.key)
+                    && lane["pluginParamId"].is_null()
+            }
+        })?;
+        let delete = lane.map(|index| {
+            if name.is_some() || matches!(self.target, AutomationTarget::RackCustom { .. }) {
+                Command::RemoveAutomationLane {
+                    track: self.track,
+                    index,
+                }
+            } else {
+                Command::EditBuiltinAutomation {
+                    track: self.track,
+                    expected: self.key,
+                    action: BuiltinAutomationEdit::Remove { index },
+                }
+            }
+        });
+        Some(Lane { resume, delete })
+    }
+
+    fn request(&self, ui: &Ui, choice: Choice, lane: Lane) {
+        let request = match choice {
+            Choice::Show => Some(Request::Show(self.track, self.target)),
+            Choice::Resume => lane.resume.map(|index| Request::Resume(self.track, index)),
+            Choice::Reset => Some(Request::Reset(self.reset.clone())),
+            Choice::Delete => lane.delete.map(Request::Delete),
+        };
+        if let Some(request) = request {
+            post(ui.ctx(), self.session.stamp(), request);
+        }
+    }
+}
+
+/// What the lane of a control offers now.
+struct Lane {
+    resume: Option<usize>,
+    delete: Option<Command>,
 }
 
 pub(crate) fn touched(ui: &Ui, response: &Response) -> bool {
@@ -229,18 +275,13 @@ struct Menu<'a> {
     resettable: bool,
 }
 
-fn menu_inner(
+fn marks(
     ui: &Ui,
     response: &Response,
-    Menu {
-        stamp,
-        control,
-        overridden,
-        automated,
-        resettable,
-    }: Menu<'_>,
-    entry: Option<ValueEntry<'_>>,
-) -> Option<Choice> {
+    control: Option<&Control<'_>>,
+    overridden: bool,
+    automated: bool,
+) {
     let marker = response.rect.right_top() + vec2(-3.0, 3.0);
     if overridden {
         ui.painter()
@@ -257,6 +298,21 @@ fn menu_inner(
     if let Some(control) = control {
         crate::midi_monitor::marks::control(ui, response, control.target);
     }
+}
+
+fn menu_inner(
+    ui: &Ui,
+    response: &Response,
+    Menu {
+        stamp,
+        control,
+        overridden,
+        automated,
+        resettable,
+    }: Menu<'_>,
+    entry: Option<ValueEntry<'_>>,
+) -> Option<Choice> {
+    marks(ui, response, control, overridden, automated);
     if !response.enabled() {
         return None;
     }
@@ -282,7 +338,6 @@ fn menu_inner(
     }
     popup
         .show(|ui| {
-            let mut selected = None;
             match entry {
                 Some(ValueEntry::Field(id)) if ui.button("Type value…").clicked() => {
                     ui.memory_mut(|memory| memory.request_focus(id));
@@ -291,31 +346,43 @@ fn menu_inner(
                 Some(ValueEntry::Graph(edit)) => edit(ui),
                 _ => {}
             }
-            if ui.button("Show automation").clicked() {
-                selected = Some(Choice::Show);
-            }
-            if overridden && ui.button("Re-enable automation").clicked() {
-                selected = Some(Choice::Resume);
-            }
-            if resettable && ui.button("Reset to default").clicked() {
-                selected = Some(Choice::Reset);
-            }
-            if automated
-                && ui
-                    .button(egui::RichText::new("Delete automation").color(themed(DANGER)))
-                    .clicked()
-            {
-                selected = Some(Choice::Delete);
-            }
-            if let Some(control) = control {
-                crate::midi_monitor::controller_menu(ui, control);
-            }
+            let selected = items(ui, control, overridden, automated, resettable);
             if selected.is_some() {
                 ui.close();
             }
             selected
         })
         .and_then(|menu| menu.inner)
+}
+
+fn items(
+    ui: &mut Ui,
+    control: Option<&Control<'_>>,
+    overridden: bool,
+    automated: bool,
+    resettable: bool,
+) -> Option<Choice> {
+    let mut selected = None;
+    if ui.button("Show automation").clicked() {
+        selected = Some(Choice::Show);
+    }
+    if overridden && ui.button("Re-enable automation").clicked() {
+        selected = Some(Choice::Resume);
+    }
+    if resettable && ui.button("Reset to default").clicked() {
+        selected = Some(Choice::Reset);
+    }
+    if automated
+        && ui
+            .button(egui::RichText::new("Delete automation").color(themed(DANGER)))
+            .clicked()
+    {
+        selected = Some(Choice::Delete);
+    }
+    if let Some(control) = control {
+        crate::midi_monitor::controller_menu(ui, control);
+    }
+    selected
 }
 
 fn has_points(points: &Value) -> bool {

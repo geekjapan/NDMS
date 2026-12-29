@@ -11,7 +11,7 @@ use std::f64::consts::TAU;
 use macros::{Macros, Target};
 pub(crate) use recovery::recover_state;
 
-use ndms_effects::{Effect, EffectObserver, Frame, ProcessContext};
+use ndms_effects::{ActionSender, Effect, EffectObserver, Frame, ProcessContext};
 use ndms_media::Audio;
 use ndms_midi::{MidiEvent, MidiEventKind};
 use ndms_project::{ProjectDocument, ProjectError};
@@ -746,6 +746,7 @@ pub(crate) struct Rhythm {
     audition_quiet: Option<usize>,
     effects: [Vec<VoiceInsert>; PADS],
     macros: Macros,
+    inserts_hand_over: bool,
     effect_pads: [bool; PADS],
     part_buffers: [Option<[Vec<Frame>; 2]>; PADS],
     part_at: usize,
@@ -880,6 +881,7 @@ impl Rhythm {
         let glue_coeffs = [0.005, 0.150, 0.7].map(|seconds| (-1.0 / (seconds * rate as f32)).exp());
         Ok(Self {
             pads,
+            inserts_hand_over: false,
             effect_pads: effects
                 .each_ref()
                 .map(|chain| chain.iter().any(|insert| !insert.bypassed)),
@@ -928,6 +930,18 @@ impl Rhythm {
                 fx.params[parameter as usize] = value;
                 fx.effect.set_parameter(parameter, value);
             }
+        }
+    }
+
+    /// Before the engines swap, give the running insert DSP this graph's readback.
+    pub(crate) fn exchange_insert_readback(&mut self, running: &mut Self) {
+        if !self.inserts_hand_over {
+            return;
+        }
+        let next = self.effects.iter_mut().flatten();
+        for (next, old) in next.zip(running.effects.iter_mut().flatten()) {
+            next.effect.continue_observed_runtime_from(&mut old.effect);
+            std::mem::swap(&mut next.effect, &mut old.effect);
         }
     }
 
@@ -1107,10 +1121,12 @@ impl VoiceEngine for Rhythm {
     }
 
     fn can_continue_midi_routing(&self) -> bool {
-        self.effects
-            .iter()
-            .flatten()
-            .all(|insert| insert.effect.observer().is_none())
+        self.inserts_hand_over
+            || self
+                .effects
+                .iter()
+                .flatten()
+                .all(|insert| insert.effect.observer().is_none())
     }
 
     fn action_filter(&self) -> Option<fn(u32, i32) -> bool> {
@@ -1403,6 +1419,21 @@ impl VoiceEngine for Rhythm {
             for insert in chain {
                 if let Some(observer) = insert.effect.enable_observation() {
                     emit(voice, insert.slot, observer);
+                }
+            }
+        }
+    }
+
+    fn enable_rhythm_effects(
+        &mut self,
+        emit: &mut dyn FnMut(usize, usize, EffectObserver, Option<ActionSender>),
+    ) {
+        self.inserts_hand_over = true;
+        for (voice, chain) in self.effects.iter_mut().enumerate() {
+            for insert in chain {
+                if let Some(observer) = insert.effect.enable_observation() {
+                    let actions = insert.effect.enable_nested_actions();
+                    emit(voice, insert.slot, observer, actions);
                 }
             }
         }

@@ -375,7 +375,7 @@ fn loopback_install_requires_owner_selection_and_indexes_only_the_approved_pack(
     app.downloads.mcp.published = false;
 
     let store = Store::new(root.join("catalog"));
-    let before = wait_for_frame(&ctx, &mut app, |output| paint_contains(output, "0 files"));
+    let before = wait_for_frame(&ctx, &mut app, |output| paint_contains(output, "1 sample"));
     assert!(!paint_contains(&before, "alpha.wav"));
     let client = mcp_call(
         endpoint,
@@ -416,7 +416,8 @@ fn loopback_install_requires_owner_selection_and_indexes_only_the_approved_pack(
         client.join().unwrap(),
         json!([{"id": "alpha", "status": "installed"}, {"id": "bravo", "status": "skipped"}])
     );
-    assert!(paint_contains(&indexed, "1 file"));
+    // The pack, its file and the factory kits: a tree counts its rows (BrowserView.cs:660-687).
+    assert!(paint_contains(&indexed, "3 samples"));
     assert!(!paint_contains(&indexed, "bravo.wav"));
 
     let installed = store.installed().unwrap();

@@ -195,6 +195,14 @@ impl Workspace {
         }
     }
 
+    /// Let Save write back to a copy that was just made. Without this it asks for a place.
+    fn save_in_place(&mut self) {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            self.working_copy = ndms_history::WorkingCopy::from_saved(self.session.document()).ok();
+        }
+    }
+
     fn refresh(&mut self) {
         self.song = Song::read(&self.session, &self.assets);
         self.arrangement.sync_selection(&self.session, &self.song);
@@ -269,6 +277,9 @@ enum Transition {
         id: String,
         destination: PathBuf,
     },
+    /// Take the open project back to one of its versions.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    SwitchVersion(String),
     Restore(PathBuf),
     Quit,
     RestartSettings(settings::Restart),
@@ -340,6 +351,12 @@ enum SaveDestination {
         path: PathBuf,
         version: bool,
     },
+    /// Another project, once its owner agreed.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    Replace {
+        project: Box<ndms_history::Replacement>,
+        version: bool,
+    },
 }
 
 struct PendingProjectSave {
@@ -379,6 +396,13 @@ enum Modal {
         initial_focus: bool,
     },
     Versions(Box<workspace_ui::history::HistoryBrowser>),
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    ReplaceProject {
+        project: Box<ndms_history::Replacement>,
+        version: bool,
+        transition: Option<Transition>,
+        note: Option<String>,
+    },
 }
 
 enum Action {
@@ -799,10 +823,9 @@ impl Desktop {
         app.playback.load_custom_approvals(storage);
         app.articulation.load(storage);
         app.palette_usage = palette::Usage::load(storage);
-        if let Some(listener) = &preferences.mcp_listener {
-            app.mcp.port = listener.port;
-            app.mcp.toolsets.clone_from(&listener.toolsets);
-        }
+        let mcp = preferences.mcp_listener.clone().unwrap_or_default();
+        app.mcp.port = mcp.port;
+        app.mcp.toolsets = mcp.toolsets;
         app.remote.set_ports(preferences.remote_listener);
         app.show_mixer = !preferences.dock_sizes.mixer_hidden;
         app.detached = preferences.dock_sizes.mixer_floating;
@@ -1243,8 +1266,18 @@ impl Desktop {
 
     fn finish_open_project(&mut self, project: startup::Project, ctx: &Context) {
         match project.contents {
-            Ok((document, history)) => {
+            Ok(startup::Opened {
+                document,
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                working_copy,
+                history,
+            }) => {
                 self.replace(document, ctx);
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                {
+                    let workspace = self.workspace.as_mut().expect("replaced workspace");
+                    workspace.working_copy = working_copy;
+                }
                 self.restore_custom_approvals();
                 match history {
                     Ok(()) => self.status(format!("Opened {}", files::title(&project.path))),
@@ -1289,6 +1322,8 @@ impl Desktop {
                     Err(error) => self.error("Could not open this version", error),
                 }
             }
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            Transition::SwitchVersion(id) => self.switch_version(ctx, &id),
             Transition::Restore(destination) => {
                 let Some(offer) = &self.recovery_offer else {
                     return;
@@ -1297,6 +1332,7 @@ impl Desktop {
                     Ok(document) => {
                         self.replace(document, ctx);
                         let workspace = self.workspace.as_mut().expect("replaced workspace");
+                        workspace.save_in_place();
                         workspace.session.mark_recovered();
                         let now = Instant::now();
                         self.dirty_since = Some(now);
@@ -1326,6 +1362,17 @@ impl Desktop {
         }
     }
 
+    /// Whether Save writes back to the open project instead of asking for a place.
+    fn saves_in_place(&self) -> bool {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        return self
+            .workspace
+            .as_ref()
+            .is_some_and(|workspace| workspace.working_copy.is_some());
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        false
+    }
+
     fn save_current(&mut self, ctx: &Context) -> bool {
         self.save_project(ctx, None, None)
     }
@@ -1337,11 +1384,7 @@ impl Desktop {
         note: Option<String>,
     ) -> bool {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        if self
-            .workspace
-            .as_ref()
-            .is_some_and(|workspace| workspace.working_copy.is_some())
-        {
+        if self.saves_in_place() {
             return self.begin_project_save(ctx, SaveDestination::WorkingCopy, transition, note);
         }
         self.save_as(ctx, false, transition, note)
@@ -1543,6 +1586,14 @@ impl Desktop {
                             save.transition.as_ref(),
                             save.note.as_deref(),
                         ),
+                        #[cfg(any(target_os = "macos", target_os = "linux"))]
+                        SaveDestination::Replace { project, version } => self.write_replacement(
+                            ctx,
+                            &project,
+                            version,
+                            save.transition.as_ref(),
+                            save.note.as_deref(),
+                        ),
                     }
                 }
             }
@@ -1574,6 +1625,7 @@ impl Desktop {
         {
             let workspace = self.workspace.as_mut().expect("successful save");
             workspace.working_copy = None;
+            self.browser.history.invalidate();
             match ndms_history::WorkingCopy::from_saved(workspace.session.document()) {
                 Ok(copy) => workspace.working_copy = Some(copy),
                 Err(error) => self.error("Saved. Use Save as for the next edit", error),
@@ -1658,6 +1710,39 @@ impl Desktop {
             }
             return false;
         };
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(workspace) = &self.workspace
+            && let Ok(target) = path.canonicalize()
+        {
+            if workspace.path() == Some(target.as_path()) {
+                if workspace.working_copy.is_some() {
+                    return self.begin_project_save(
+                        ctx,
+                        SaveDestination::WorkingCopy,
+                        transition,
+                        note,
+                    );
+                }
+            } else if target.join("project.json").is_file() {
+                match ndms_history::Replacement::review(&target) {
+                    Ok(project) => {
+                        self.modal = Some(Modal::ReplaceProject {
+                            project: Box::new(project),
+                            version,
+                            transition,
+                            note,
+                        });
+                    }
+                    Err(error) => {
+                        self.error("Could not replace the project", error);
+                        if let Some(transition) = transition {
+                            self.finish_save_transition(transition, false, ctx);
+                        }
+                    }
+                }
+                return false;
+            }
+        }
         self.begin_project_save(
             ctx,
             SaveDestination::Copy { path, version },
@@ -1712,9 +1797,56 @@ impl Desktop {
         self.finish_saved_copy(ctx, document, None, next)
     }
 
+    /// Save a copy in the place of another project, which stays complete beside it.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn write_replacement(
+        &mut self,
+        ctx: &Context,
+        project: &ndms_history::Replacement,
+        version: bool,
+        next: Option<&Transition>,
+        note: Option<&str>,
+    ) -> bool {
+        let record = self.settings.current.record_version_history;
+        if version && !record {
+            self.status(
+                self.settings
+                    .current
+                    .ui_language()
+                    .text("Version recording is off."),
+            );
+            return false;
+        }
+        self.keep_script_drafts(ctx);
+        let Some(workspace) = &self.workspace else {
+            return false;
+        };
+        let (document, replaced) = match project.save(workspace.session.document(), record, note) {
+            Ok(saved) => saved,
+            Err(error) => {
+                self.error("Could not save project", error);
+                return false;
+            }
+        };
+        let saved = self.finish_saved_copy(ctx, document, None, next);
+        if let Some(notice) = &mut self.notice {
+            let kept = self
+                .settings
+                .current
+                .ui_language()
+                .text("The replaced project is in");
+            notice
+                .message
+                .push_str(&format!(" · {kept} {}", replaced.display()));
+        }
+        saved
+    }
+
     fn open_checked_out_version(&mut self, ctx: &Context, document: ProjectDocument) {
         let title = files::title(document.root());
         self.replace(document, ctx);
+        let workspace = self.workspace.as_mut().expect("replaced workspace");
+        workspace.save_in_place();
         self.restore_custom_approvals();
         self.status(format!("Opened version as {title}"));
     }
@@ -1773,6 +1905,14 @@ impl Desktop {
                 let layout = self.studio.save_routing_layout(&workspace.session);
                 let arrangement_layout = workspace.arrangement.save_layout(&path, &workspace.song);
                 let complete = layout.is_ok() && arrangement_layout.is_ok();
+                // The old tree goes only after every sidecar of the new one is written.
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                let previous = match (previous, &workspace.working_copy) {
+                    (Some(backup), Some(copy)) if complete => copy
+                        .settle_previous(backup)
+                        .unwrap_or_else(|_| Some(backup.to_owned())),
+                    _ => previous.map(Path::to_owned),
+                };
                 let closing = complete && next.is_some_and(Transition::quits);
                 if !closing {
                     self.browser.reset_for_saved_copy();
@@ -2503,23 +2643,41 @@ impl Desktop {
         }
     }
 
+    /// Start the MCP server, or move the running one to the port in the settings.
     fn start_mcp(&mut self, ctx: &Context) {
-        if self.workspace.is_none() || self.mcp.server.is_some() {
+        if self.workspace.is_none() {
             return;
         }
         let port = self.mcp.port;
+        let running = self.mcp.server.as_ref().map(|server| server.local_addr());
+        if running.is_some_and(|address| port == 0 || port == address.port()) {
+            return;
+        }
         let toolsets = self.mcp.toolsets.clone();
-        if let Ok(bound) = self.listen_mcp(port, &toolsets, ctx) {
-            self.status("Local MCP server running");
-            self.settings.current.mcp_listener = Some(settings::McpListenerPreferences {
-                port,
-                toolsets,
-                keep_on: Some(bound),
-            });
+        match self.listen_mcp(port, &toolsets, ctx) {
+            Ok(bound) => {
+                self.status(if running.is_some() {
+                    "Local MCP server moved to the new port"
+                } else {
+                    "Local MCP server running"
+                });
+                self.settings.current.mcp_listener = Some(settings::McpListenerPreferences {
+                    port,
+                    toolsets,
+                    keep_on: Some(bound),
+                });
+            }
+            Err(message) => {
+                if let Some(address) = running.filter(|_| self.mcp.server.is_some()) {
+                    self.mcp.error = Some(format!("{message} MCP is still on at {address}."));
+                }
+            }
         }
     }
 
     /// Open the MCP listener and return its port. A failure is also shown in the MCP settings.
+    /// A server that runs already closes once the new port is open, and access given to its
+    /// clients ends with it.
     fn listen_mcp(&mut self, port: u16, toolsets: &str, ctx: &Context) -> Result<u16, String> {
         let started = Toolsets::parse(toolsets)
             .and_then(|toolsets| McpServer::start_with_toolsets(port, toolsets));
@@ -2533,6 +2691,9 @@ impl Desktop {
             }
         };
         let bound = server.local_addr().port();
+        if self.mcp.server.is_some() {
+            self.stop_mcp();
+        }
         server.enable_transport_commands(self.mcp.allow_transport);
         self.mcp.error = None;
         self.mcp.server = Some(server);
@@ -4393,6 +4554,7 @@ impl Desktop {
                     }),
                     _ => true,
                 });
+                self.follow_controller(&commands, ctx);
                 let commands = self.controller_parameter_commands(commands);
                 if !commands.is_empty() {
                     self.edit_device_commands(ctx, None, &commands, true);
@@ -5038,14 +5200,16 @@ impl Desktop {
         ctx.request_repaint_after(Duration::from_millis(33));
         self.remote.save_devices();
         let recording = self.recording.capturing();
+        let record_on = recording || self.record_button_active();
+        let live_take = self.recording.arrangement_captures_parameters()
+            || self.recording.slot_indicator().is_some();
         if !draining
             && (self.modal.is_some()
                 || self.pending_project_save.is_some()
                 || self.after_export.is_some()
                 || self.strata_busy()
-                || (recording
-                    && !self.recording.arrangement_captures_parameters()
-                    && self.recording.slot_indicator().is_none()))
+                // A take that hears no phone can still be ended by one.
+                || (recording && !live_take && !self.recording.can_stop()))
         {
             self.suspend_remote();
             return;
@@ -5065,10 +5229,12 @@ impl Desktop {
         let mut capabilities = self.playback.remote_capabilities(&workspace.session);
         if recording {
             capabilities.performance_only = true;
-            capabilities.notes = true;
-            capabilities.expression = true;
-            capabilities.cc = true;
+            capabilities.notes = live_take;
+            capabilities.expression = live_take;
+            capabilities.cc = live_take;
         }
+        capabilities.record_on = record_on;
+        capabilities.recording = self.settings.current.remote_listener.phones_record;
         self.remote.set_host_capabilities(capabilities);
         let before = workspace.session.stamp();
         let selected = workspace.selected_track();
@@ -5182,15 +5348,55 @@ impl Desktop {
                             event.host_time,
                             writing,
                         );
+                        let learned = match commands.as_slice() {
+                            [
+                                Command::SetSongMidiMapping {
+                                    mapping: Some(mapping),
+                                    name,
+                                    ..
+                                },
+                            ] => Some((mapping.source, name.clone())),
+                            _ => None,
+                        };
+                        let before = workspace.session.stamp();
                         if !commands.is_empty() {
                             self.dispatch(Action::ControllerCommands(commands), ctx);
                         }
+                        if let Some((ndms_session::LaunchSource::Phone { number, .. }, name)) =
+                            learned
+                            && self
+                                .workspace
+                                .as_ref()
+                                .is_some_and(|workspace| workspace.session.stamp() != before)
+                        {
+                            self.remote.learned(event.connection, number, &name);
+                        }
+                    }
+                    continue;
+                }
+                if let HostAction::Record { on } = event.action {
+                    if let Some(problem) = self.record_from_phone(on, ctx) {
+                        self.remote.toast(event.connection, &problem);
                     }
                     continue;
                 }
                 self.remote_event(ctx, event.action);
             }
         }
+    }
+
+    /// The project values of XY and Macros moves whose fingers are still down on a phone.
+    pub(crate) fn held_phone_commands(&mut self) -> Vec<Command> {
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        if self.remote.running()
+            && let Some(workspace) = &self.workspace
+        {
+            let moves = self.remote.held_moves(workspace.session.stamp());
+            return self
+                .midi_monitor
+                .phone_commands(&workspace.session, moves, false, None, false);
+        }
+        vec![]
     }
 
     fn remote_select_track(&mut self, ctx: &Context, track: ndms_session::TrackId) {
@@ -5274,6 +5480,17 @@ impl Desktop {
             }
             HostAction::Play if !self.playback.playing => self.dispatch(Action::PlayStop, ctx),
             HostAction::Stop => self.dispatch(Action::Stop, ctx),
+            HostAction::Undone => {
+                // As the desktop's own Undo does.
+                self.assistant.cancel_turn();
+                self.status(
+                    self.settings
+                        .preview()
+                        .ui_language()
+                        .text("Undone from a phone")
+                        .to_owned(),
+                );
+            }
             HostAction::Seek { beat } => self.dispatch(Action::Seek(beat), ctx),
             HostAction::Tempo { .. }
             | HostAction::Loop { .. }
@@ -6274,7 +6491,7 @@ impl WindowApp for Desktop {
         let automatic_checks = self.settings.current.automatic_update_checks;
         let showed_fps = self.settings.current.show_graphics_fps;
         let kept_listeners = self.settings.current.kept_listeners();
-        let remote_port = self.settings.current.remote_listener.last;
+        let kept_remote = self.settings.current.remote_listener;
         self.settings.sample_graphics_frame_rate(ctx);
         let mut deferred = Vec::new();
         let close_requested = ctx.input(|input| input.viewport().close_requested());
@@ -6453,7 +6670,7 @@ impl WindowApp for Desktop {
                 || self.settings.current.show_graphics_fps != showed_fps
                 // Saved now, so a crash cannot turn a stopped listener back on.
                 || self.settings.current.kept_listeners() != kept_listeners
-                || self.settings.current.remote_listener.last != remote_port;
+                || self.settings.current.remote_listener != kept_remote;
             if changed_preferences {
                 eframe::set_value(storage, "preferences", &self.settings.current);
             }
@@ -6482,6 +6699,7 @@ impl WindowApp for Desktop {
         if self.exit_approved {
             return;
         }
+        let phone = self.held_phone_commands();
         if let Some(workspace) = &self.workspace {
             if drawn != Some(workspace.session.stamp()) && ctx.current_pass_index() == 0 {
                 // Dispatch follows drawing. Rebuild the changed controls before presenting the frame.
@@ -6489,9 +6707,19 @@ impl WindowApp for Desktop {
             }
             let mut previews = Vec::new();
             previews.extend_from_slice(self.scripts.mix_previews(&workspace.session));
+            let mut effects = devices_editor::take_effect_previews(ctx, &workspace.session);
+            if self.device_editing_blocked() {
+                effects.clear();
+            }
             // A live gesture wins while the user is touching that fader.
             if self.remote.running() {
                 previews.extend(self.remote.mix_previews());
+                connections::preview_commands(
+                    &workspace.session,
+                    &phone,
+                    &mut previews,
+                    &mut effects,
+                );
             }
             if !self.device_editing_blocked() {
                 previews.extend(mixer::map_mix_previews(ctx, workspace.session.stamp()));
@@ -6506,10 +6734,6 @@ impl WindowApp for Desktop {
                 &previews,
                 recorded_master_pan.or(master_pan),
             );
-            let mut effects = devices_editor::take_effect_previews(ctx, &workspace.session);
-            if self.device_editing_blocked() {
-                effects.clear();
-            }
             effects.extend(self.parameter_recording.effect_previews(&workspace.session));
             self.playback
                 .apply_effect_parameter_previews(&workspace.session, &effects);
@@ -6857,7 +7081,8 @@ mod tests {
         let mut app = reopen();
         assert!(app.settings.current.classic);
         assert!(app.mcp.server.is_none());
-        assert_eq!((app.mcp.port, app.mcp.toolsets.as_str()), (0, "core"));
+        // Nota Settings.cs 192 starts with 3900.
+        assert_eq!((app.mcp.port, app.mcp.toolsets.as_str()), (3900, "core"));
 
         let fixed_port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
             .local_addr()?
@@ -7325,6 +7550,7 @@ mod tests {
         let ctx = Context::default();
         ctx.enable_accesskit();
         let mut app = Desktop::initialize(&ctx, vec![], Some(source), None, Default::default());
+        app.show_mixer = true;
         let mut frame = |events| {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -7379,6 +7605,7 @@ mod tests {
         let ctx = Context::default();
         ctx.enable_accesskit();
         let mut app = Desktop::initialize(&ctx, vec![], Some(source), None, Default::default());
+        app.show_mixer = true;
         let frame = ctx.run(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(

@@ -640,6 +640,19 @@ impl Desktop {
         self.tempo_recording.transport_armed || self.recording.can_stop()
     }
 
+    /// Press the record button for a phone unless it already shows what the phone asks for.
+    /// Returns why no take started.
+    pub(crate) fn record_from_phone(&mut self, on: bool, ctx: &Context) -> Option<String> {
+        if on == self.record_button_active() {
+            return None;
+        }
+        self.dispatch(Action::Recording(RecordingAction::Toggle), ctx);
+        (on && !self.record_button_active()).then(|| {
+            let message = self.recording.message.clone();
+            message.unwrap_or_else(|| "The recording could not start.".into())
+        })
+    }
+
     pub(crate) fn recording_action(&mut self, action: RecordingAction, ctx: &Context) {
         let action = match action {
             RecordingAction::Toggle => {
@@ -796,7 +809,7 @@ impl Desktop {
                 Intent::Existing
             };
             let stamp = session
-                .apply(session.stamp(), &[Command::SetArmed { track, value: true }])
+                .apply_manual(session.stamp(), &[Command::SetArmed { track, value: true }])
                 .map_err(|error| error.to_string())?;
             self.revision_changed(ctx);
             if connected {

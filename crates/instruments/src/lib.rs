@@ -310,8 +310,9 @@ pub(crate) trait VoiceEngine: Send {
     fn part_output(&self, _: usize, _: bool) -> Option<&[[f32; 2]]> {
         None
     }
-    fn supports_lfo_preview(&self) -> bool {
-        false
+    /// LFOs with a live position, three to a part.
+    fn lfo_count(&self) -> usize {
+        0
     }
     fn lfo_playback(&self, _: usize, _: usize) -> Option<LfoPlayback> {
         None
@@ -323,6 +324,11 @@ pub(crate) trait VoiceEngine: Send {
         0
     }
     fn enable_rhythm_observation(&mut self, _: &mut dyn FnMut(usize, usize, EffectObserver)) {}
+    fn enable_rhythm_effects(
+        &mut self,
+        _: &mut dyn FnMut(usize, usize, EffectObserver, Option<ActionSender>),
+    ) {
+    }
     fn rhythm_effect_observer(&self, _: usize, _: usize) -> Option<&EffectObserver> {
         None
     }
@@ -789,6 +795,15 @@ impl Instrument {
     }
 
     fn swap_voices(&mut self, previous: &mut Self) {
+        if let (Some(next), Some(old)) = (
+            self.device.as_deref_mut().and_then(VoiceEngine::rhythm_mut),
+            previous
+                .device
+                .as_deref_mut()
+                .and_then(VoiceEngine::rhythm_mut),
+        ) {
+            next.exchange_insert_readback(old);
+        }
         std::mem::swap(&mut self.device, &mut previous.device);
         std::mem::swap(&mut self.pedals, &mut previous.pedals);
     }
@@ -1065,16 +1080,6 @@ impl Instrument {
         self.device.as_ref()?.part_output(part, pre)
     }
 
-    pub fn supports_lfo_preview(&self) -> bool {
-        self.device
-            .as_ref()
-            .is_some_and(|device| device.supports_lfo_preview())
-    }
-
-    pub fn lfo_playback(&self, part: usize, lfo: usize) -> Option<LfoPlayback> {
-        self.device.as_ref()?.lfo_playback(part, lfo)
-    }
-
     pub fn active_voices(&self) -> Option<usize> {
         self.device.as_ref()?.active_voices()
     }
@@ -1092,6 +1097,17 @@ impl Instrument {
     ) {
         if let Some(device) = &mut self.device {
             device.enable_rhythm_observation(&mut emit);
+        }
+    }
+
+    /// Like `enable_rhythm_observation`, with each insert's actions. The readback stays with
+    /// this graph when an edited graph takes over the playing pads.
+    pub fn enable_rhythm_effects(
+        &mut self,
+        mut emit: impl FnMut(usize, usize, EffectObserver, Option<ActionSender>),
+    ) {
+        if let Some(device) = &mut self.device {
+            device.enable_rhythm_effects(&mut emit);
         }
     }
 

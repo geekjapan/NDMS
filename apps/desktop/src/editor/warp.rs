@@ -19,7 +19,8 @@ use super::{
 use crate::edit_grid::{EditGrid, GridScale, GridSettings, PhraseBars, project_bar};
 use crate::song::{ClipContent, Waveform, array};
 use crate::theme::{
-    AMBER, GRID, MUTED, SUBTLE, WELL, WaveformStyle, color as themed, secondary, track_color,
+    AMBER, GRID, MUTED, PANEL, SUBTLE, WELL, WaveformStyle, color as themed, role_color, secondary,
+    track_color,
 };
 use serde_json::Value;
 
@@ -455,6 +456,7 @@ pub(super) fn waveform(
     wave: &std::sync::Arc<Waveform>,
     (mut timing, retained): (Timing, Option<&audio_tools::RetainedTime>),
     (position, seek): (f64, &mut Option<f64>),
+    playing_bpm: f64,
     settings: &mut GridSettings,
     show_time: bool,
     drag: &mut Option<MarkerDrag>,
@@ -631,20 +633,22 @@ pub(super) fn waveform(
         (adsr_handles, value_preview),
         out,
     );
-    let mut moved = None;
     let mut commit = false;
     let played_at = |px| axis.at(px);
     let snap = |beat| {
         if alt { beat } else { grid.snap(beat) }
     };
-    let hit = |px: f32| {
-        mapping.markers[1..mapping.markers.len() - 1]
+    let nearest = |markers: &[WarpMarker], px: f32| {
+        markers
             .iter()
+            .map(|mark| (x(mark.beat) - px).abs())
             .enumerate()
-            .map(|(i, mark)| (i + 1, (x(mark.beat) - px).abs()))
             .filter(|(_, distance)| *distance <= 7.0)
             .min_by(|(_, a), (_, b)| a.total_cmp(b))
             .map(|(index, _)| index)
+    };
+    let hit = |px: f32| {
+        nearest(&mapping.markers, px).filter(|i| (1..mapping.markers.len() - 1).contains(i))
     };
     let song_at = |at| material.song_beat(at - played_start);
     let edit_frame = audio_tools::Frame {
@@ -697,6 +701,7 @@ pub(super) fn waveform(
             && pointer.y >= rect.top() + super::TIME_HEADER
         {
             response.request_focus();
+            tools.marker = None;
             *drag = Some(MarkerDrag {
                 clip: target.id,
                 stamp,
@@ -705,6 +710,15 @@ pub(super) fn waveform(
                     indices: Default::default(),
                 },
             });
+        }
+        // AudioClipEditorView.cs:1397. A press picks a marker, either end included, or drops the pick.
+        if pressed
+            && response.is_pointer_button_down_on()
+            && let Some(pointer) = response.interact_pointer_pos()
+            && pointer.y >= rect.top() + super::TIME_HEADER
+            && (tool == Tool::Select || tool == Tool::Draw && hit(pointer.x).is_some())
+        {
+            tools.marker = nearest(&mapping.markers, pointer.x).map(|index| (target.id, index));
         }
         let clicked = if tool == Tool::Select {
             response.double_clicked()
@@ -759,7 +773,6 @@ pub(super) fn waveform(
                         .clamp(lo + gap, hi - gap);
                     if beat > lo && beat < hi && beat != mapping.markers[*index].beat {
                         mapping.markers[*index].beat = beat;
-                        moved = Some(beat);
                         commit = release.is_some();
                     }
                 }
@@ -832,13 +845,7 @@ pub(super) fn waveform(
             gain as f32 * level
         },
     );
-    material.paint_adsr(
-        &painter,
-        frame,
-        &edit,
-        adsr_handles,
-        target.song.tempo.bpm_at(position),
-    );
+    material.paint_adsr(&painter, frame, &edit, adsr_handles, playing_bpm);
     paint_audio_ruler(
         &painter,
         rect,
@@ -854,17 +861,43 @@ pub(super) fn waveform(
             Stroke::new(1.0, themed(AMBER)),
         );
     }
-    for mark in &mapping.markers {
+    let hovered = response
+        .hover_pos()
+        .filter(|_| editable && !envelope && !adsr_handles && !trimming)
+        .map(|pointer| pointer.x);
+    let picked = tools
+        .marker
+        .filter(|(clip, _)| *clip == target.id)
+        .map(|(_, index)| index);
+    for (index, mark) in mapping.markers.iter().enumerate() {
         if !rect.expand(6.).x_range().contains(x(mark.beat)) {
             continue;
         }
-        // AudioClipEditorView.cs:790-791: a marker is neutral until the hand holds it.
-        let color = if moved == Some(mark.beat) && drag.is_some() {
-            themed(AMBER)
-        } else {
-            themed(MUTED)
-        };
-        painter.vline(x(mark.beat), rect.y_range(), Stroke::new(1.0, color));
+        // AudioClipEditorView.cs:1893-1912: a marker is a triangle that stays inside the view.
+        // It is neutral until the hand is on it, and the picked one has a line through the wave.
+        let at = x(mark.beat).clamp(
+            rect.left() + 5.0,
+            (rect.right() - 5.0).max(rect.left() + 5.0),
+        );
+        let picked = picked == Some(index);
+        if picked {
+            painter.vline(
+                at,
+                wave_area.y_range(),
+                Stroke::new(1.0, role_color("AccentDim", themed(AMBER))),
+            );
+        }
+        let hot = picked || hovered.is_some_and(|px| (x(mark.beat) - px).abs() <= 7.0);
+        let top = wave_area.top() + 6.0;
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                pos2(at - 5.0, top),
+                pos2(at + 5.0, top),
+                pos2(at, top + 8.0),
+            ],
+            themed(if hot { AMBER } else { MUTED }),
+            Stroke::NONE,
+        ));
     }
     if brackets {
         window.paint(&painter, wave_area, axis);
@@ -957,6 +990,14 @@ pub(super) fn waveform(
             }
         }
     }
+    if !envelope
+        && !adsr_handles
+        && let Some(mark) = picked.and_then(|index| timing.warp.markers.get(index))
+        && rect.expand(6.).x_range().contains(x(mark.beat))
+    {
+        let beat = song_at(mirror(mark.beat)).max(0.0);
+        paint_marker_position(&painter, wave_area, x(mark.beat), &target.song.bars, beat);
+    }
     tools.paint(&response, edit_frame, &shown);
     if commit {
         out.push(Command::SetAudioClipWarp {
@@ -965,6 +1006,47 @@ pub(super) fn waveform(
         });
     }
     (!adsr_handles).then(|| grid.scale())
+}
+
+/// A chip beside the picked marker says where it plays, as bar, beat and quarter of a beat
+/// (AudioClipEditorView.cs:1943 and 2131, WaveChip.cs).
+fn paint_marker_position(
+    painter: &egui::Painter,
+    wave: Rect,
+    x: f32,
+    meters: &ndms_transport::MeterMap,
+    beat: f64,
+) {
+    let bar = meters.bar_at_beat(beat);
+    let quarters = ((beat - meters.beat_at_bar(bar)) * 4.0).round() as u32;
+    let text = painter.layout_no_wrap(
+        format!("{}.{}.{}", bar + 1, quarters / 4 + 1, quarters % 4 + 1),
+        crate::theme::numeric(9.0),
+        role_color("AccentBright", themed(AMBER)),
+    );
+    let width = text.size().x + 12.0;
+    let left = if x + 9.0 + width > wave.right() {
+        x - 9.0 - width
+    } else {
+        x + 9.0
+    };
+    let chip = Rect::from_min_size(pos2(left, wave.top() + 3.0), vec2(width, 16.0));
+    let accent = themed(AMBER);
+    painter.rect(
+        chip.shrink(0.5),
+        crate::theme::radius(crate::theme::RadiusStep::Switch, 3),
+        role_color("AccentSubtle", themed(PANEL).lerp_to_gamma(accent, 0.16)),
+        Stroke::new(
+            1.0,
+            role_color("BorderBrass", themed(PANEL).lerp_to_gamma(accent, 0.7)),
+        ),
+        egui::StrokeKind::Middle,
+    );
+    painter.galley(
+        pos2(chip.left() + 6.0, chip.center().y - text.size().y / 2.0),
+        text,
+        accent,
+    );
 }
 
 pub(crate) fn play_window(clip: &Value, total: f64) -> [f64; 2] {
@@ -998,7 +1080,7 @@ fn interpolate_source(a: WarpMarker, b: WarpMarker, beat: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape, pos2};
+    use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2};
     use ndms_project::ProjectDocument;
     use ndms_session::{ClipKind, ProjectSession};
     use serde_json::json;
@@ -1540,13 +1622,9 @@ mod tests {
                 session.apply(session.stamp(), &edits).unwrap();
             }
             let (screen, _) = frame(&session, vec![]);
-            let mut lines = screen.shapes.iter().filter_map(|shape| match shape.shape {
-                Shape::LineSegment {
-                    points: [a, b],
-                    stroke,
-                } if stroke.color == themed(MUTED) && a.x == b.x => Some(a.lerp(b, 0.5)),
-                _ => None,
-            });
+            // The marker that the previous pass moved stays picked.
+            let mut lines =
+                crate::editor::audio_view_tests::warp_marks(&screen, &[MUTED, AMBER]).into_iter();
             let (left, middle, right) = (
                 lines.next().unwrap(),
                 lines.next().unwrap(),

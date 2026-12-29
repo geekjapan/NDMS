@@ -227,6 +227,10 @@ impl Processor for Eq3 {
         Some(6)
     }
 
+    fn swap_prepared_observation(&mut self, previous: &mut dyn Processor) -> bool {
+        crate::swap_meter(self, previous, |effect| &mut effect.meter).is_some()
+    }
+
     fn enable_scope_sampling(&mut self) {
         self.meter.get_or_insert_with(|| {
             let fft = fft_size(self.rate);
