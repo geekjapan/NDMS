@@ -297,7 +297,7 @@ fn f1898_light_crush_dial_follows_the_accent_through_drag_undo_and_reopen() {
                     && path.visual_bounding_rect().expand(16.).contains(knob))
         })
     };
-    assert!(!live(&first));
+    assert!(live(&first)); // Knob.cs:287-288
     assert!(live(&frame(&ctx, &song, vec![Event::PointerMoved(knob)]).0));
     frame(&ctx, &song, vec![button(knob, true)]);
     let end = knob - egui::vec2(0., 35.);
