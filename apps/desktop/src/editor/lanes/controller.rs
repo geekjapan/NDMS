@@ -199,7 +199,7 @@ impl Lanes {
                 Align2::CENTER_CENTER,
                 "▴",
                 numeric(9.0),
-                themed(SUBTLE),
+                crate::theme::color(SUBTLE),
             );
             grip.on_hover_text("Expand controller lanes")
         } else {
