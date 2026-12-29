@@ -3277,9 +3277,12 @@ impl Editor {
         let split_frame = if self.anchor > 0.0 {
             self.anchor as u64
         } else {
+            // The cut plays the whole frames before the playhead, as Nota's split does
+            // (ClipHelpers.h:186, 217).
             wave.map_or(0, |wave| {
-                ((tempo.seconds_at(position) - begin) * f64::from(wave.sample_rate) * ratio).round()
-                    as u64
+                let elapsed =
+                    tempo.playback_sample_at(position, 1.) - tempo.playback_sample_at(anchor, 1.);
+                ndms_session::whole_frames(elapsed * f64::from(wave.sample_rate) * ratio) as u64
             })
         };
         let can_split = target.session_slot.is_none()
@@ -3642,7 +3645,7 @@ impl Editor {
             painter.vline(
                 edit_frame.x(local),
                 rect.y_range(),
-                Stroke::new(1.0, themed(SUBTLE)),
+                Stroke::new(1.0, themed(AMBER)),
             );
         }
         if self.anchor > 0.0 && (1..length).contains(&split_frame) {

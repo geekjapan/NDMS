@@ -174,7 +174,7 @@ fn local_wheel_matches_the_patch_and_releases_to_the_latest_midi_state() {
     };
     let mut audio = [[0.0; 2]; 1024];
     let mut expected = [[0.0; 2]; 1024];
-    for kind in [6, 7] {
+    for kind in [5, 6, 7] {
         let patch = |bend| instrument(kind, &[("bend", bend), ("bendrange", 1.0)]);
         let mut live = patch(0.375);
         let wheel = live.enable_pitch_wheel().unwrap();
@@ -209,7 +209,7 @@ fn old_local_wheel_cannot_retune_voices_moved_to_a_new_graph() {
     let key = note(1, 57, true);
     let mut audio = [[0.0; 2]; 1024];
     let mut expected = [[0.0; 2]; 1024];
-    for kind in [6, 7] {
+    for kind in [5, 6, 7] {
         let mut previous = instrument(kind, &[]);
         let wheel = previous.enable_pitch_wheel().unwrap();
         wheel.set(4096);

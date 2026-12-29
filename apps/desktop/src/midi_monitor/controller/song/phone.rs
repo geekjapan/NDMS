@@ -82,7 +82,7 @@ impl crate::midi_monitor::Monitor {
         let mut commands = Vec::new();
         for movement in moves {
             if let Some(binding) = movement.default {
-                commands.push(binding.command(movement.value));
+                commands.extend(binding.command(movement.value));
                 continue;
             }
             for row in &c.song.learned {

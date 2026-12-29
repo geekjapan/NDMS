@@ -3,14 +3,37 @@
 //! Standalone preset files. The settings record retains the recovery data and
 //! original ordering even if the system trash is unavailable or later emptied.
 
-use std::{collections::BTreeSet, io, path::Path};
+use std::{
+    collections::BTreeSet,
+    io,
+    path::{Path, PathBuf},
+};
 
 use ndms_scripts::{LibraryDirectory, LibraryFileIdentity};
 
-use super::{Preferences, Preset};
+use super::{Preferences, Preset, document};
 
 const ACTIVE: &str = "presets";
 const TRASH: &str = "preset-trash";
+/// Mosaic files name their samples here. Trashed presets keep using them.
+const SAMPLES: &str = "preset-samples";
+
+fn sample_folder(root: &Path) -> io::Result<PathBuf> {
+    Ok(std::path::absolute(root)?.join(SAMPLES))
+}
+
+fn publish(
+    root: &Path,
+    dir: &LibraryDirectory,
+    file: &str,
+    preset: &Preset,
+) -> io::Result<LibraryFileIdentity> {
+    preset.store_samples(&sample_folder(root)?)?;
+    let stage = dir.stage(&preset.contents(root)?)?;
+    let identity = stage.file_identity()?;
+    stage.publish_new(file)?;
+    Ok(identity)
+}
 
 fn folder(root: &Path, trashed: bool) -> io::Result<LibraryDirectory> {
     LibraryDirectory::open(&root.join(if trashed { TRASH } else { ACTIVE }), true)
@@ -37,13 +60,15 @@ pub(in crate::browser) fn number_presets(
             next = next
                 .checked_add(1)
                 .ok_or_else(|| io::Error::other("Preset numbering is exhausted."))?;
-            let Some(dir) = &dir else { break };
-            let file = file_name(next);
+            let (Some(root), Some(dir)) = (root, &dir) else {
+                break;
+            };
+            let file = file_name(next, preset);
             // A file left over after a settings rollback belongs to the user.
             if dir.exists(&file)? {
                 continue;
             }
-            dir.stage(&preset.contents()?)?.publish_new(&file)?;
+            publish(root, dir, &file, preset)?;
             break;
         }
         preset.file_id.set(next);
@@ -52,8 +77,13 @@ pub(in crate::browser) fn number_presets(
     Ok(())
 }
 
-fn file_name(id: u64) -> String {
-    format!("Preset-{id:08}.json")
+fn file_name(id: u64, preset: &Preset) -> String {
+    let extension = if preset.uses_document() {
+        document::EXTENSION
+    } else {
+        "json"
+    };
+    format!("Preset-{id:08}.{extension}")
 }
 
 pub(super) fn active_folder(root: &Path, entries: &[Preset]) -> io::Result<std::path::PathBuf> {
@@ -61,7 +91,7 @@ pub(super) fn active_folder(root: &Path, entries: &[Preset]) -> io::Result<std::
     for preset in entries {
         let name = preset.file_name()?;
         if !dir.exists(&name)? {
-            dir.stage(&preset.contents()?)?.publish_new(name)?;
+            publish(root, &dir, &name, preset)?;
         }
     }
     dir.check_current()?;
@@ -76,10 +106,14 @@ impl Preset {
                 "Save the preset before showing its location.",
             ));
         }
-        Ok(file_name(id))
+        Ok(file_name(id, self))
     }
 
-    fn contents(&self) -> io::Result<String> {
+    fn contents(&self, root: &Path) -> io::Result<String> {
+        if self.uses_document() {
+            let document = self.document(&sample_folder(root)?)?;
+            return Ok(serde_json::to_string_pretty(&document)?);
+        }
         let mut record = self.clone();
         record.file_id.set(0);
         record.trash_position = None;
@@ -94,33 +128,28 @@ impl Preset {
         let root = settings.parent().ok_or(io::ErrorKind::InvalidInput)?;
         let directory = folder(root, trashed)?;
         let name = self.file_name()?;
-        let identity = checked_file(&directory, &name, self, !trashed)?;
+        let identity = checked_file(root, &directory, &name, self, !trashed)?;
         Ok((directory, name, identity))
     }
 }
 
 fn checked_file(
+    root: &Path,
     dir: &LibraryDirectory,
     file: &str,
     preset: &Preset,
     create_missing: bool,
 ) -> io::Result<LibraryFileIdentity> {
-    let expected = preset.contents()?;
+    let expected = preset.contents(root)?;
     dir.check_current()?;
     if create_missing && !dir.exists(file)? {
-        let stage = dir.stage(&expected)?;
-        let identity = stage.file_identity()?;
-        stage.publish_new(file)?;
-        return Ok(identity);
+        return publish(root, dir, file, preset);
     }
     let (actual, identity) = dir
         .read_with_identity(file.as_ref(), expected.len().saturating_add(4096))
         .map_err(io::Error::other)?;
     // Some floating point values shorten by one digit on JSON round-trip.
-    if actual != expected
-        && serde_json::from_str::<serde_json::Value>(&actual)?
-            != serde_json::from_str::<serde_json::Value>(&expected)?
-    {
+    if actual != expected && document::comparable(&actual)? != document::comparable(&expected)? {
         return Err(io::Error::other(format!(
             "{} changed on disk. The preset was left in place.",
             dir.path().join(file).display()
@@ -140,12 +169,12 @@ pub(in crate::browser) fn transfer(
     let source = folder(root, restore)?;
     let destination = folder(root, !restore)?;
     let name = before.file_name()?;
-    let identity = checked_file(&source, &name, before, true)?;
+    let identity = checked_file(root, &source, &name, before, true)?;
     source.move_checked_to(name.as_ref(), identity, &destination)?;
     if before.name != after.name {
         let update = || {
             destination
-                .stage(&after.contents()?)?
+                .stage(&after.contents(root)?)?
                 .replace_checked(&name, identity)
         };
         if let Err(error) = update() {

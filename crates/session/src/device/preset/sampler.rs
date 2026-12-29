@@ -130,16 +130,10 @@ impl SamplerPreset {
         if count != controls.len() {
             return None;
         }
-        Some(PresetPatch {
-            kind: DeviceKind::Instrument,
-            builtin_kind: 1,
-            values: controls.into_iter().map(Some).collect(),
-            sampler: Some(self.clone()),
-            twin_patterns: None,
-            grain_source: None,
-            grain_sample: None,
-            aurora_tables: None,
-        })
+        let values = controls.into_iter().map(Some).collect();
+        let mut patch = PresetPatch::controls_only(DeviceKind::Instrument, 1, values);
+        patch.sampler = Some(self.clone());
+        Some(patch)
     }
 
     pub(super) fn apply(
