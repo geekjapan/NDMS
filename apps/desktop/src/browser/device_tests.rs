@@ -9,6 +9,8 @@ use serde_json::json;
 use super::*;
 use crate::{Action, Desktop, Workspace};
 
+#[path = "category_tests.rs"]
+mod category_tests;
 #[path = "device_preview_tests.rs"]
 mod device_preview_tests;
 #[path = "factory_preset_tests.rs"]
