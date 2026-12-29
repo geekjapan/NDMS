@@ -1627,6 +1627,7 @@ impl Language {
             "Browser: Edit path" => "ブラウザーでパスを編集",
             "Your tools" => "自分のツール",
             "Velocity wheel" => "ベロシティのホイール操作",
+            "Step" => "ステップ",
             "Wheel up lowers velocity" => "上に回すとベロシティを下げる",
             "Hold Shift and scroll over a piano roll note." => {
                 "ピアノロールのノート上で Shift キーを押しながらホイールを回します。"
@@ -3588,6 +3589,20 @@ impl Page {
                     &mut draft.piano_roll_velocity_wheel_reversed,
                     tr("Wheel up lowers velocity"),
                 );
+                // PreferencesWindow.cs 1330-1365
+                let step = &mut draft.clip_panel.wheel_quarters;
+                let amount = |quarters: u8| match quarters {
+                    0 => tr("Off").to_owned(),
+                    quarters => format!("{}×", f64::from(quarters) / 4.0),
+                };
+                egui::ComboBox::from_label(tr("Step"))
+                    .width(150.0)
+                    .selected_text(amount(*step))
+                    .show_ui(ui, |ui| {
+                        for quarters in 0..=8 {
+                            ui.selectable_value(step, quarters, amount(quarters));
+                        }
+                    });
                 ui.small(tr("Hold Shift and scroll over a piano roll note."));
                 ui.separator();
                 shortcut_editor.show(ui, draft, tools);
@@ -4731,11 +4746,13 @@ impl Settings {
                 setup.normalize();
                 !setup.is_empty()
             });
+            let mut clip_panel = self.current.clip_panel;
+            clip_panel.wheel_quarters = draft.clip_panel.wheel_quarters;
             self.current = Preferences {
                 mcp_listener: self.current.mcp_listener.take(),
                 remote_listener: self.current.remote_listener,
                 last_update_check: self.current.last_update_check,
-                clip_panel: self.current.clip_panel,
+                clip_panel,
                 dock_sizes: std::mem::take(&mut self.current.dock_sizes),
                 recent_instruments: std::mem::take(&mut self.current.recent_instruments),
                 ..self.draft.take().unwrap()
@@ -5206,6 +5223,76 @@ mod tests {
         eframe::set_value(&mut storage, "preferences", &settings.current);
         let saved = Preferences::load(Some(&storage));
         assert!(saved.piano_roll_velocity_wheel_reversed && saved.classic);
+    }
+
+    /// PreferencesWindow.cs 1330-1365: Off, then quarters up to twice.
+    #[test]
+    fn f1984_velocity_wheel_step_applies_from_shortcuts_and_keeps_the_clip_panel() {
+        use egui::{Event, RawInput, accesskit};
+        let mut storage = Store("(classic:true)".into());
+        let mut settings = Settings {
+            current: Preferences::load(Some(&storage)),
+            ..Settings::default()
+        };
+        settings.current.clip_panel.track_mode = true;
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        theme::install_offscreen(&ctx, true);
+        let frame = |settings: &mut Settings, events| {
+            ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    settings.show(ctx, true, &[], &[], None, |_, _, _| ());
+                },
+            )
+            .platform_output
+            .accesskit_update
+            .unwrap()
+        };
+        let press = |settings: &mut Settings, tree: &accesskit::TreeUpdate, label: &str| {
+            let named =
+                |node: &accesskit::Node| node.label() == Some(label) || node.value() == Some(label);
+            let (target, _) = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| named(node) && node.supports_action(accesskit::Action::Click))
+                .unwrap_or_else(|| panic!("missing {label}"));
+            let click = Event::AccessKitActionRequest(accesskit::ActionRequest {
+                action: accesskit::Action::Click,
+                target: *target,
+                data: None,
+            });
+            frame(settings, vec![click]);
+            frame(settings, vec![])
+        };
+        settings.open_shortcuts();
+        frame(&mut settings, vec![]);
+        let tree = frame(&mut settings, vec![]);
+        let choices = press(&mut settings, &tree, "1×");
+        for amount in [
+            "Off", "0.25×", "0.5×", "0.75×", "1.25×", "1.5×", "1.75×", "2×",
+        ] {
+            assert!(
+                choices
+                    .nodes
+                    .iter()
+                    .any(|(_, node)| node.label() == Some(amount)),
+                "{amount}"
+            );
+        }
+        let tree = press(&mut settings, &choices, "1.75×");
+        assert_eq!(settings.preview().clip_panel.wheel_quarters, 7);
+        assert_eq!(settings.current.clip_panel.wheel_quarters, 4);
+        press(&mut settings, &tree, "Apply");
+        assert_eq!(settings.current.clip_panel.wheel_quarters, 7);
+        assert!(settings.current.clip_panel.track_mode);
+        eframe::set_value(&mut storage, "preferences", &settings.current);
+        let saved = Preferences::load(Some(&storage));
+        assert_eq!(saved.clip_panel.wheel_quarters, 7);
+        assert!(saved.clip_panel.track_mode && saved.classic);
     }
 
     #[test]

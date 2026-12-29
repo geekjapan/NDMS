@@ -7,7 +7,7 @@ use super::{RecordingAction, RecordingState};
 use crate::Action;
 use crate::playback::AsioInput;
 use crate::settings::input_setup::{InputSetup, channels_enabled};
-use crate::settings::{Language, Preferences};
+use crate::settings::{Language, Preferences, settings_switch};
 use crate::theme::{quiet_button, secondary};
 
 #[derive(Clone, Copy)]
@@ -299,7 +299,7 @@ impl RecordingState {
             for first in 0..device.layout.channels {
                 ui.horizontal_wrapped(|ui| {
                     let mut on = channels_enabled(&setup.disabled, first, 1);
-                    if ui.checkbox(&mut on, physical_label(first, 1)).changed() {
+                    if settings_switch(ui, &mut on, &physical_label(first, 1)).changed() {
                         if on {
                             setup.disabled.remove(&first);
                         } else {
@@ -485,6 +485,19 @@ mod tests {
             &mut recording,
             vec![control(&first, "Inputs", AccessAction::Click)],
         );
+        // Each input has a switch (PreferencesWindow.AudioIo.cs 142).
+        let switches = |output: &egui::FullOutput| {
+            let tree = output.platform_output.accesskit_update.as_ref().unwrap();
+            tree.nodes
+                .iter()
+                .filter(|(_, node)| node.role() == egui::accesskit::Role::Switch)
+                .filter_map(|(_, node)| Some((node.label()?.to_owned(), node.toggled()?)))
+                .collect::<Vec<_>>()
+        };
+        let on = egui::accesskit::Toggled::True;
+        let listed_switches = switches(&inputs);
+        assert!(listed_switches.contains(&("Input 1".into(), on)));
+        assert!(listed_switches.contains(&("Input 2".into(), on)));
         let toggled = frame(
             &mut settings,
             &mut recording,

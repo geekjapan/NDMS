@@ -294,7 +294,7 @@ impl Playback {
     }
 }
 
-pub(super) fn choices(channels: u16) -> impl Iterator<Item = ChannelPair> {
+pub(super) fn choices(channels: u16) -> impl Iterator<Item = ChannelPair> + Clone {
     (0..channels).step_by(2).map(move |left| ChannelPair {
         left,
         right: (left + 1).min(channels - 1),
@@ -364,6 +364,7 @@ pub(super) fn pair_label(pair: ChannelPair, names: &[String]) -> String {
     }
 }
 
+/// The same pairs as for other devices (PreferencesWindow.Outputs.cs 41-47).
 #[cfg(any(test, all(windows, target_pointer_width = "64")))]
 fn asio_choices(
     supported: &[bool],
@@ -372,23 +373,14 @@ fn asio_choices(
     let count = u16::try_from(supported.len()).unwrap_or(0);
     let other = other.and_then(|pair| pair.available(count));
     let other_available = other.is_none_or(|pair| pair.supported_by(supported));
-    (0..count.saturating_sub(1))
-        .map(|left| ChannelPair {
-            left,
-            right: left + 1,
-        })
-        .chain((count % 2 == 1).then(|| ChannelPair {
-            left: count - 1,
-            right: count - 1,
-        }))
-        .filter(move |pair| {
-            other_available
-                && pair.supported_by(supported)
-                && other.is_none_or(|other| {
-                    ![other.left, other.right].contains(&pair.left)
-                        && ![other.left, other.right].contains(&pair.right)
-                })
-        })
+    choices(count).filter(move |pair| {
+        other_available
+            && pair.supported_by(supported)
+            && other.is_none_or(|other| {
+                ![other.left, other.right].contains(&pair.left)
+                    && ![other.left, other.right].contains(&pair.right)
+            })
+    })
 }
 
 #[cfg(any(test, all(windows, target_pointer_width = "64")))]
@@ -918,6 +910,24 @@ mod tests {
                 assert_eq!(playback.output_pairs[id], OutputPairs { cue: None, ..wide });
             }
         }
+    }
+
+    #[test]
+    fn f2062_asio_pairs_start_on_an_odd_output() {
+        let labels = |outputs: &[bool], other| {
+            asio_choices(outputs, other)
+                .map(|pair| channel_label(pair))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(labels(&[true; 4], None), ["1/2", "3/4"]);
+        assert_eq!(labels(&[true; 5], None), ["1/2", "3/4", "5 (mono)"]);
+        assert_eq!(labels(&[true, false, true, true], None), ["3/4"]);
+        let main = Some(ChannelPair::default());
+        assert_eq!(labels(&[true; 4], main), ["3/4"]);
+        // A pair that was saved before this rule still blocks the pairs it uses.
+        let saved = Some(ChannelPair { left: 1, right: 2 });
+        assert!(labels(&[true; 4], saved).is_empty());
+        assert_eq!(labels(&[true; 6], saved), ["5/6"]);
     }
 
     #[test]
