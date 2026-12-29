@@ -5,8 +5,8 @@ use ndms_transport::TempoMap;
 use serde_json::{Value, json};
 
 use crate::{
-    ExpressionDimension, MidiError, MidiEvent, MidiEventKind, MidiTimeline, SessionMeter,
-    SlotChange,
+    ExpressionDimension, LaneOutput, MAX_BLOCK_EVENTS, MidiError, MidiEvent, MidiEventKind,
+    MidiTimeline, SessionMeter, SlotChange,
 };
 
 fn timeline(tracks: Value, session: Value) -> MidiTimeline {
@@ -24,17 +24,43 @@ fn prepare_fixture(tracks: Value, session: Value, sample_rate: impl Into<f64>) -
     MidiTimeline::prepare(&doc, &map, sample_rate).unwrap()
 }
 
+/// Play the arrangement in host calls of `block` frames. As in Nota, a call ends early at a tempo
+/// change (RenderBlockLoop.cpp:578-590) and reads the controller lanes where it begins.
 fn arrangement(timeline: &MidiTimeline, block: u32) -> Vec<(u64, MidiEvent)> {
+    let mut lanes = LaneOutput::new(timeline.tracks.len());
+    let changes = timeline.tempo.change_beats();
+    let changes: Vec<_> = changes
+        .map(|beat| timeline.tempo.beat_to_frame(beat, timeline.sample_rate))
+        .collect();
     let mut out = Vec::new();
     let mut start = 0;
+    let mut call_end = 0;
     while start < timeline.duration_frames() {
-        timeline.arrangement_events(start, block, |mut event| {
-            let frame = start + u64::from(event.frame_offset);
-            event.frame_offset = 0;
-            out.push((frame, event));
-        });
-        start += u64::from(block);
+        if start == call_end {
+            call_end += u64::from(block);
+        }
+        let change = changes.iter().copied().find(|&frame| frame > start);
+        let end = change.map_or(call_end, |frame| frame.min(call_end));
+        let beat = timeline.tempo.frame_to_beat(start, timeline.sample_rate);
+        for track in 0..timeline.tracks.len() {
+            let mut events = Vec::with_capacity(MAX_BLOCK_EVENTS);
+            let frames = (end - start) as u32;
+            timeline.arrangement_track_events(track, start, frames, |event| events.push(event));
+            assert!(lanes.send(timeline, track, (0, beat), &mut events));
+            lanes.observe(timeline, track, &events);
+            for mut event in events {
+                let frame = start + u64::from(event.frame_offset);
+                event.frame_offset = 0;
+                event.kind = match event.kind {
+                    MidiEventKind::ArticulationAction(action) => action.as_midi(),
+                    kind => kind,
+                };
+                out.push((frame, event));
+            }
+        }
+        start = end;
     }
+    out.sort_by_key(|&(frame, _)| frame);
     out
 }
 
@@ -299,7 +325,7 @@ fn track_lanes_follow_same_sample_notes() {
         Value::Null,
     );
     let at = |frame| -> Vec<_> {
-        arrangement(&midi, 64)
+        arrangement(&midi, 50)
             .into_iter()
             .filter_map(|(at, event)| (at == frame).then_some(event.kind))
             .collect()
@@ -730,14 +756,23 @@ fn tempo_map_and_track_automation_share_the_same_clock() {
             _ => None,
         })
         .collect();
-    assert_eq!(sustain, [(0, 127), (500, 0)]);
+    // Nota reads the lane where each 31-frame call begins, and again at the tempo change.
+    let expected: Vec<_> = (0..17)
+        .map(|call| 31 * call)
+        .chain([500])
+        .map(|frame| (frame, (127.0 * (1.0 - frame as f64 / 500.0)).round() as u8))
+        .collect();
+    assert_eq!(sustain, expected);
     let n = notes(&events);
     assert_eq!((n[0].0, n[1].0), (1000, 1500));
     let mut track = Vec::new();
     midi.arrangement_track_events(0, 500, 1000, |event| track.push(event));
-    assert_eq!(track.len(), 2);
-    assert_eq!(track[0].frame_offset, 0);
-    assert_eq!(track[1].frame_offset, 500);
+    let mut lanes = vec![track[0]];
+    lanes.reserve(1);
+    assert!(LaneOutput::new(1).send(&midi, 0, (0, 1.0), &mut lanes));
+    assert_eq!(lanes.len(), 2);
+    assert_eq!(lanes[0].frame_offset, 0);
+    assert_eq!(lanes[1].frame_offset, 500);
     assert_eq!(midi.arrangement_max_track_events(500), 1);
     assert_eq!(midi.arrangement_max_track_events(501), 2);
 }

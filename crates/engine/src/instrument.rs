@@ -6,8 +6,8 @@ use std::{num::NonZeroUsize, ops::Range};
 
 use ndms_clip::Clip;
 use ndms_midi::{
-    MidiEvent, MidiEventKind, MidiPlayer, MidiTimeline, SessionAudioSegment, SessionAudioSource,
-    SessionClock, SessionMeter,
+    LaneOutput, MAX_SEGMENT_FRAMES, MidiEvent, MidiEventKind, MidiPlayer, MidiTimeline,
+    SessionAudioSegment, SessionAudioSource, SessionClock, SessionMeter,
 };
 use ndms_midi_effects::MAX_BLOCK_NOTES;
 use ndms_mixer::Automation;
@@ -463,6 +463,23 @@ pub(crate) struct MidiRender {
     pub(crate) live: LiveMidi,
     routes: Option<MidiRoutes>,
     pub(crate) routed_capture: RoutedMidiCapture,
+    lanes: LaneOutput,
+    segments: Segments,
+}
+
+/// Where the calls Nota renders in one piece begin. It reads controller lanes there.
+#[derive(Default)]
+struct Segments {
+    /// The next beginning, or none if the next rendered frame is one.
+    next: Option<u64>,
+    end: u64,
+}
+
+impl Segments {
+    fn after(&self, frame: u64, tempo: &TempoMap, rate: f64) -> u64 {
+        let span = crate::effects::segment_span(self.end, Some((tempo, rate)), frame, 1);
+        frame.saturating_add((span as u64).min(MAX_SEGMENT_FRAMES))
+    }
 }
 
 pub(crate) fn input_capacity(
@@ -483,7 +500,8 @@ pub(crate) fn input_capacity(
             // A live retrigger can also close its previous voice.
             2 * LIVE_MIDI_CAPACITY
                 + MAX_LOADING_REPLAY_EVENTS
-                + seam_capacity.max(PREVIEW_RELEASE_EVENTS_PER_TRACK),
+                + seam_capacity.max(PREVIEW_RELEASE_EVENTS_PER_TRACK)
+                + timeline.max_lane_events(MIX_FRAMES as u32),
         )
         .ok_or(RenderError::MidiCapacity)
 }
@@ -546,7 +564,68 @@ impl MidiRender {
             live: LiveMidi::new(tracks)?,
             routes: MidiRoutes::new(sources, input.max(output), key_sources)?,
             routed_capture: RoutedMidiCapture::default(),
+            lanes: LaneOutput::new(tracks.len()),
+            segments: Segments::default(),
         })
+    }
+
+    /// Render up to `end` as one call of Nota's, or as the rest of the call already begun.
+    pub(crate) fn begin_segment(&mut self, start: u64, end: u64) {
+        self.segments.end = end;
+        self.segments.next.get_or_insert(start);
+    }
+
+    /// Pass the call beginnings before `end`, once every track has rendered up to it.
+    pub(crate) fn finish_segments(&mut self, end: u64, tempo: &TempoMap, rate: f64) {
+        while let Some(frame) = self.segments.next.filter(|&frame| frame < end) {
+            self.segments.next = Some(self.segments.after(frame, tempo, rate));
+        }
+    }
+
+    /// The host calls again, or the playhead moved: the next frame begins a call.
+    pub(crate) fn restart_segments(&mut self) {
+        self.segments.next = None;
+    }
+
+    /// The instruments let go of their controllers, so every lane has to send its value again.
+    pub(crate) fn forget_lanes(&mut self) {
+        self.lanes.forget();
+        self.restart_segments();
+    }
+
+    fn beat_at(&self, start: u64, frame: u64, tempo: &TempoMap, rate: f64) -> f64 {
+        let offset = (frame - start) as usize;
+        let point = self.clocks().iter().rfind(|point| point.offset <= offset);
+        match point.filter(|_| !tempo.has_tempo_lane()) {
+            Some(point) => point.beat + (offset - point.offset) as f64 * point.bpm / (60.0 * rate),
+            None => tempo.frame_to_beat(frame, rate),
+        }
+    }
+
+    /// Add the values of the track's controller lanes at each call that begins in these frames.
+    fn send_lanes(
+        &mut self,
+        track: usize,
+        start: u64,
+        frames: usize,
+        tempo: &TempoMap,
+        rate: f64,
+    ) -> bool {
+        let end = start.saturating_add(frames as u64);
+        let mut next = self.segments.next;
+        while let Some(frame) = next.filter(|&frame| frame < end) {
+            if frame >= start {
+                let at = (
+                    (frame - start) as u32,
+                    self.beat_at(start, frame, tempo, rate),
+                );
+                if !self.lanes.send(&self.timeline, track, at, &mut self.input) {
+                    return false;
+                }
+            }
+            next = Some(self.segments.after(frame, tempo, rate));
+        }
+        true
     }
 
     pub(crate) fn can_swap_preview(&self, prepared: &crate::midi_preview::MidiSchedule) -> bool {
@@ -631,6 +710,7 @@ impl MidiRender {
             return true;
         }
         self.live.reset(false);
+        self.forget_lanes();
         if let Some(routes) = &mut self.routes {
             routes.reset(false);
         }
@@ -722,6 +802,7 @@ impl MidiRender {
         self.preview_releases.clear();
         self.player.clear_note_edit();
         self.live.reset(release);
+        self.forget_lanes();
         if let Some(routes) = &mut self.routes {
             routes.reset(preserve_live);
         }
@@ -740,6 +821,7 @@ impl MidiRender {
             return false;
         }
         self.player.seek_session_with_phase(frame, phase);
+        self.forget_lanes();
         true
     }
 
@@ -1432,8 +1514,15 @@ impl MidiRender {
                 );
             }
         }
+        let has_lanes = !self.live.preview && self.timeline.has_lanes(track);
+        if has_lanes {
+            overflow |= !self.send_lanes(track, start, frames, tempo, rate);
+        }
         if overflow || !self.live.merge(&mut self.input, track, start) {
             return None;
+        }
+        if has_lanes {
+            self.lanes.observe(&self.timeline, track, &self.input);
         }
         if let Some(activity) = activity
             && self.input.iter().any(is_activity_event)

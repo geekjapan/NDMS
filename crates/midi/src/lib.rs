@@ -5,6 +5,7 @@
 mod articulation;
 mod bend_route;
 mod clip;
+mod lanes;
 mod manifest;
 pub mod mpe;
 mod pedal;
@@ -12,6 +13,7 @@ mod player;
 
 pub use articulation::{articulation_buffer_check, articulation_pending_check};
 pub use bend_route::BendRoute;
+pub use lanes::{LaneOutput, MAX_SEGMENT_FRAMES};
 pub use pedal::PedalRoutes;
 
 use ndms_project::ProjectDocument;
@@ -303,6 +305,8 @@ impl Scheduled {
 }
 
 const MAX_EVENTS: usize = 1_048_576;
+/// CC 0..=127, then the pitch wheel (128) and channel pressure (129).
+const CONTROLLERS: usize = 130;
 const MAX_BLOCK_EVENTS: usize = 16_384;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -514,11 +518,10 @@ impl MidiTimeline {
                 )?;
             }
         }
-        for track in &timeline.tracks {
-            let mut sink = clip::Sink::new(&mut arrangement, MAX_EVENTS, 0..u64::MAX);
-            for controller in &track.controllers {
-                controller.schedule_timeline(track.destination, &clock, false, &mut sink)?;
-            }
+        for lane in timeline.tracks.iter().flat_map(|track| &track.controllers) {
+            let end = lane.points.last().map_or(0.0, |point| point.beat);
+            let end = tempo.beat_to_frame(end, sample_rate).saturating_add(1);
+            timeline.duration = timeline.duration.max(end);
         }
         arrangement.sort_unstable_by_key(|event| event.key());
         timeline.has_articulations = timeline.contains_articulations();

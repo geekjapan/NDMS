@@ -890,6 +890,9 @@ impl Renderer {
         if let Some(waves) = &mut self.insert_waves {
             waves.span(output.len(), self.sample_rate);
         }
+        if self.callback_left == 0 {
+            self.begin_call(output.len());
+        }
         let callback = std::mem::take(&mut self.callback_left).max(output.len());
         self.callback_left = callback - output.len();
         let preview = preview_position.is_some();
@@ -1014,9 +1017,20 @@ impl Renderer {
         }
     }
 
+    /// The host asks for this many frames, perhaps in shorter spans.
+    fn begin_call(&mut self, frames: usize) {
+        self.callback_left = frames;
+        if let Some(midi) = &mut self.midi {
+            midi.restart_segments();
+        }
+    }
+
     fn begin_segment(&mut self, frames: usize, control: usize) {
         self.effects.begin_segment(self.position, frames, control);
         let end = self.effects.track_segment_end();
+        if let Some(midi) = &mut self.midi {
+            midi.begin_segment(self.position, end);
+        }
         for track in &mut self.tracks {
             if let TrackSource::Instrument(instrument) = track {
                 instrument.segment_end = end;
@@ -1063,6 +1077,9 @@ impl Renderer {
         self.loop_fade.wrap();
         self.position = start;
         self.set_sample_phase(phase);
+        if let Some(midi) = &mut self.midi {
+            midi.restart_segments();
+        }
     }
 
     /// Playback that resumes after a hold starts at full level, even inside a seam's fade.
@@ -1344,6 +1361,7 @@ impl Renderer {
             if !preview && !output.is_empty() {
                 midi.player.clear_note_edit();
             }
+            midi.finish_segments(self.position, &self.tempo, self.sample_rate);
         }
         if self.faulted() {
             output.fill([0.0; 2]);
@@ -1584,7 +1602,7 @@ impl Renderer {
 
     /// Keep pan-law and insert gain ramps and one worker budget across device conversion spans.
     pub fn begin_device_output_callback(&mut self, frames: usize) {
-        self.callback_left = frames;
+        self.begin_call(frames);
         self.begin_master_pan_callback(frames);
         if let Some(waves) = &mut self.insert_waves {
             waves.begin(frames, self.sample_rate);
@@ -2552,6 +2570,9 @@ impl Renderer {
             return self.check_fault();
         }
         let underruns = self.streaming_stats().rt_underruns;
+        if self.callback_left == 0 {
+            self.begin_call(output.len());
+        }
         self.callback_left = self.callback_left.max(output.len());
         while !output.is_empty() {
             let mut frames = output.len().min(MIX_FRAMES);

@@ -1830,9 +1830,6 @@ impl MidiPlayer {
             }
             for (index, track) in timeline.tracks.iter().enumerate() {
                 let chase = std::mem::take(&mut self.chase[index]);
-                for lane in &track.controllers {
-                    lane.schedule_timeline(track.destination, &clock, chase, &mut sink)?;
-                }
                 match self.sources[index] {
                     Source::Silence => {}
                     Source::Arrangement => {

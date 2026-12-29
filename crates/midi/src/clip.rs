@@ -162,17 +162,20 @@ pub(crate) fn value_at(points: &[Point], beat: f64, switch: bool) -> f32 {
         (0, _) => points[0].value,
         (_, None) => points[right - 1].value,
         (_, Some(_)) if switch => points[right - 1].value,
-        (_, Some(b)) => {
-            let a = points[right - 1];
-            let t = (beat - a.beat) / (b.beat - a.beat);
-            let k = -8.0 * f64::from(a.shape);
-            let fraction = if k.abs() < 1e-6 {
-                t
-            } else {
-                (k * t).exp_m1() / k.exp_m1()
-            };
-            (f64::from(a.value) + f64::from(b.value - a.value) * fraction) as f32
-        }
+        (_, Some(b)) => points[right - 1].value_towards(*b, beat),
+    }
+}
+
+impl Point {
+    fn value_towards(self, next: Self, beat: f64) -> f32 {
+        let t = (beat - self.beat) / (next.beat - self.beat);
+        let k = -8.0 * f64::from(self.shape);
+        let fraction = if k.abs() < 1e-6 {
+            t
+        } else {
+            (k * t).exp_m1() / k.exp_m1()
+        };
+        (f64::from(self.value) + f64::from(next.value - self.value) * fraction) as f32
     }
 }
 
@@ -220,23 +223,18 @@ pub(crate) struct Controller {
 }
 
 impl Controller {
-    pub fn schedule_timeline(
-        &self,
-        dest: Destination,
-        clock: &Clock<'_>,
-        chase: bool,
-        sink: &mut Sink<'_>,
-    ) -> Result<(), MidiError> {
-        let mut curve = CurveWindow {
-            clock,
-            sink,
-            origin: 0.0,
-            shift: 0.0,
-            start: clock.frame(0.0, 0.0),
-            end: u64::MAX,
-            chase,
-        };
-        curve.emit(self, dest, CurveSource::Track)
+    /// The value of an automation lane, as `AutomationLane::valueAt` in AutomationTypes.cpp:11-26.
+    pub(crate) fn lane_value(&self, beat: f64) -> f32 {
+        let points = &self.points;
+        let last = points[points.len() - 1];
+        if beat <= points[0].beat {
+            return points[0].value;
+        }
+        if beat >= last.beat {
+            return last.value;
+        }
+        let right = points.partition_point(|point| point.beat < beat);
+        points[right - 1].value_towards(points[right], beat)
     }
 
     fn switch(&self) -> bool {
@@ -250,7 +248,7 @@ impl Controller {
             .then(|| self.event(dest, CurveSource::Arrangement, 0.0))
     }
 
-    fn event(&self, dest: Destination, source: CurveSource, value: f32) -> MidiEvent {
+    pub(crate) fn event(&self, dest: Destination, source: CurveSource, value: f32) -> MidiEvent {
         let after_notes = source != CurveSource::OtherClip
             && dest.role == 0
             && dest.channel.unwrap_or(self.channel) == 0;
@@ -657,7 +655,7 @@ impl Clip {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum CurveSource {
+pub(crate) enum CurveSource {
     Track,
     Arrangement,
     OtherClip,
@@ -736,8 +734,7 @@ impl CurveWindow<'_, '_, '_> {
                 - self.origin
         };
         let first_frame = frame_for(points[0].beat);
-        let entry = (start == self.start || self.chase)
-            && (source == CurveSource::Track || start >= first_frame);
+        let entry = (start == self.start || self.chase) && start >= first_frame;
         let entry_frame = start;
         let mut put = |frame, value| self.sink.put(frame, controller.event(dest, source, value));
         if entry {
