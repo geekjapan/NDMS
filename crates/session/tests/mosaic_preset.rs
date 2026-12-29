@@ -455,3 +455,79 @@ fn relink_nota_soundfont_preserves_edits_extents_and_unrelated_files() {
     }
     assert_eq!(render(&reopened), pcm);
 }
+
+#[test]
+fn missing_soundfont_copy_waits_for_relink_and_does_not_leave_dead_slots() {
+    use ndms_instruments::with_mosaic_program;
+    use ndms_session::Command;
+    use std::fs::{self, File};
+
+    let folder = tempfile::tempdir().unwrap();
+    let old = folder.path().join("old.nota");
+    fs::create_dir_all(old.join("plugin-states")).unwrap();
+    fs::create_dir(old.join("samples")).unwrap();
+    let font = old.join("live.sf2");
+    fs::write(&font, soundfont::synthetic_sf2()).unwrap();
+    let state = with_mosaic_program(None, "mosaic 1\nsource sf2 live.sf2 0:5\npidx 0\nfile live.sf2 sf2=0 copy=bundleSample:0\nzone f=0\n").unwrap();
+    fs::write(old.join("plugin-states/map.bin"), state).unwrap();
+    fs::write(old.join("project.json"),json!({
+        "formatVersion":39, "tracks":[{"type":1,"instrument":{"kind":17,"state":"plugin-states/map.bin",
+            "mosaicSamples":[{"sample":"samples/missing.wav"}]},
+            "midiClips":[{"startBeat":0,"lengthBeats":1,"notes":[{"pitch":60,"start":0,"length":1,"velocity":0.8}]}]}]
+    }).to_string()).unwrap();
+    let mut session = ProjectSession::new(ProjectDocument::open(&old).unwrap());
+    let track = session.track_id(0).unwrap();
+    let render = |doc: &ProjectDocument| {
+        Renderer::prepare(doc, 48_000)
+            .unwrap()
+            .render(2400, 120)
+            .unwrap()
+            .frames
+    };
+    assert!(
+        render(session.document())
+            .iter()
+            .flatten()
+            .all(|&v| v == 0.)
+    );
+    for _ in 0..2 {
+        let layout = Arc::new(session.mosaic_layout(track).unwrap());
+        let preset = PreparedFactoryMosaicPreset::relink_soundfont(
+            layout,
+            &font,
+            File::open(&font).unwrap(),
+            || false,
+        )
+        .unwrap();
+        session
+            .apply(
+                session.stamp(),
+                &[Command::LoadFactoryMosaicPreset {
+                    track,
+                    chain: None,
+                    preset,
+                }],
+            )
+            .unwrap();
+        assert_eq!(
+            session.document().manifest()["tracks"][0]["instrument"]["mosaicSamples"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+    let played = render(session.document());
+    assert!(played.iter().flatten().any(|s| s.abs() > 0.001));
+    let recovered = folder.path().join("recovered.nota");
+    ndms_storage::save_as(session.document(), &recovered).unwrap();
+    assert_eq!(render(&ProjectDocument::open(&recovered).unwrap()), played);
+    session.undo(session.stamp()).unwrap();
+    session.undo(session.stamp()).unwrap();
+    assert!(
+        render(session.document())
+            .iter()
+            .flatten()
+            .all(|&v| v == 0.)
+    );
+}
