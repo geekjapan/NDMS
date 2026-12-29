@@ -8,6 +8,8 @@ use crate::devices_editor::{
 use ndms_engine::Renderer;
 use ndms_session::TrackKind;
 
+mod macros;
+
 fn click(
     ctx: &egui::Context,
     editor: &mut DeviceEditor,
@@ -510,6 +512,79 @@ fn graph_rack(stage: DeviceKind, builtin_kind: i32) -> (ProjectSession, TrackId,
         );
     }
     (session, track, rack)
+}
+
+#[test]
+fn chain_headers_and_zone_hits_follow_mute_and_solo_without_disabling_edits() {
+    let ctx = test_context();
+    let (mut session, track, rack) = graph_rack(DeviceKind::Audio, 5);
+    let edit = |edit| Command::EditRack { rack, edit };
+    apply(
+        &mut session,
+        &[
+            edit(RackEdit::AddChain {
+                instrument_kind: None,
+            }),
+            edit(RackEdit::SetRackMode { mode: 2 }),
+        ],
+    );
+    let mut editor = DeviceEditor {
+        selected: Some(rack),
+        ..DeviceEditor::default()
+    };
+    load(&mut editor, &session, track);
+    assert!(click(&ctx, &mut editor, &session, track, "Select ranges").is_empty());
+    let check =
+        |editor: &mut DeviceEditor, session: &ProjectSession, dimmed: [bool; 2], hits: &str| {
+            load(editor, session, track);
+            let (shapes, _) = frame(&ctx, editor, session, track, None);
+            for (name, dim) in ["Chain 1", "Chain 2"].into_iter().zip(dimmed) {
+                let colors: Vec<_> = shapes
+                    .iter()
+                    .filter_map(|shape| match &shape.shape {
+                        egui::Shape::Text(t) if t.galley.text() == name => {
+                            Some(t.galley.job.sections[0].format.color)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(colors.len(), 2, "zone and chain header for {name}");
+                for color in colors {
+                    assert_eq!(
+                        color == theme::color(theme::SUBTLE),
+                        dim,
+                        "{name} in {hits}"
+                    );
+                }
+            }
+            text_position(&shapes, &format!("Selector 64 · {hits}"));
+        };
+    check(&mut editor, &session, [false, false], "Chain 1, Chain 2");
+    let mix = |chain, mute, solo| {
+        edit(RackEdit::SetChainMix {
+            chain,
+            mute: Some(mute),
+            solo: Some(solo),
+            volume: None,
+            pan: None,
+            transpose: None,
+        })
+    };
+    apply(&mut session, &[mix(0, false, true)]);
+    check(&mut editor, &session, [false, true], "Chain 1");
+    apply(&mut session, &[mix(0, true, true)]);
+    check(&mut editor, &session, [true, true], "No chains");
+    apply(&mut session, &[mix(1, false, true)]);
+    check(&mut editor, &session, [true, false], "Chain 2");
+    session.undo(session.stamp()).unwrap();
+    check(&mut editor, &session, [true, true], "No chains");
+    assert!(click(&ctx, &mut editor, &session, track, "Select ranges").is_empty());
+    for label in ["Chain 1", "Chain settings"] {
+        assert!(click(&ctx, &mut editor, &session, track, label).is_empty());
+    }
+    let edits = click(&ctx, &mut editor, &session, track, "Mute chain");
+    apply(&mut session, &edits);
+    assert!(!session.rack_state(rack).unwrap().chains[0].mute);
 }
 
 #[test]

@@ -56,14 +56,17 @@ impl RackControls {
         };
 
         let probe = has_notes.then(|| keyboard(ui)).flatten();
-        let any_solo = chains.iter().any(|chain| chain.controls.solo);
         let mut hits = Vec::new();
         for (index, chain) in chains.iter().enumerate() {
             let controls = &chain.controls;
             ui.push_id(index, |ui| {
-                ui.add(egui::Label::new(&chain.name).truncate())
+                ui.add(egui::Label::new(chain.title()).truncate())
                     .on_hover_text(&chain.name);
-                let color = theme::TRACKS[index % theme::TRACKS.len()];
+                let color = if chain.audible {
+                    theme::TRACKS[index % theme::TRACKS.len()]
+                } else {
+                    theme::SUBTLE
+                };
                 let (key, velocity, key_edit, velocity_edit) = if has_notes {
                     let (key, key_edit) = zone(ui, edit.stamp, "Key", controls.key, color, probe);
                     let (velocity, velocity_edit) =
@@ -108,8 +111,7 @@ impl RackControls {
                 } else {
                     (select[0] as f32 / MAX..=select[1] as f32 / MAX).contains(&selector)
                 };
-                if !controls.mute
-                    && (!any_solo || controls.solo)
+                if chain.audible
                     && selected
                     && (!has_notes
                         || probe.is_some_and(|note| {

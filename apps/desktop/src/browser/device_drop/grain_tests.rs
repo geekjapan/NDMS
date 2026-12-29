@@ -134,6 +134,81 @@ fn grain_drop_resets_unnamed_controls_on_nested_pad() {
 }
 
 #[test]
+fn a_different_instrument_clears_only_its_own_mappings_after_confirmation() {
+    use ndms_session::{RackMappingTarget, RackMixParameter};
+
+    for kind in [RackKind::Instrument, RackKind::Drum] {
+        let (mut session, mut destination) = target(Some(kind));
+        drop_preset(&mut session, &mut destination, factory("grain/Glass Pad"));
+        let Target::Rack { rack, .. } = destination else {
+            unreachable!()
+        };
+        let map = |macro_index, target| {
+            rack.command(RackEdit::AddMapping {
+                macro_index,
+                target,
+                min: 0.0,
+                max: 1.0,
+            })
+        };
+        session
+            .apply_manual(
+                session.stamp(),
+                &[
+                    map(
+                        0,
+                        RackMappingTarget::Instrument {
+                            chain: 0,
+                            parameter: 0,
+                        },
+                    ),
+                    map(
+                        1,
+                        RackMappingTarget::ChainMix {
+                            chain: 0,
+                            parameter: RackMixParameter::Gain,
+                        },
+                    ),
+                ],
+            )
+            .unwrap();
+        let state = |session: &ProjectSession| {
+            let state = session.rack_state(rack.device).unwrap();
+            match rack.outer_chain {
+                Some(index) => state.chains[index]
+                    .instrument
+                    .payload
+                    .rack()
+                    .unwrap()
+                    .clone(),
+                None => state,
+            }
+        };
+        let original = state(&session);
+        drop_preset(&mut session, &mut destination, factory("grain/Shimmer"));
+        let before = state(&session);
+        assert_eq!(before.mappings, original.mappings);
+        let plan = Request {
+            stamp: session.stamp(),
+            source: Source::Builtin(DeviceKind::Instrument, 6),
+            target: destination,
+        }
+        .plan(&session)
+        .unwrap();
+        assert_eq!(state(&session), before);
+        session.apply_manual(plan.stamp, &plan.commands).unwrap();
+        let after = state(&session);
+        assert_eq!(after.chains[0].instrument.kind, 6);
+        assert_eq!(after.mappings, [before.mappings[1]]);
+        assert!(plan.confirmation.unwrap().contains("macro mappings"));
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(state(&session), before);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(state(&session), after);
+    }
+}
+
+#[test]
 fn grain_corrupt_user_sample_preserves_nested_pad_and_undo_history() {
     let (mut session, mut destination) = target(Some(RackKind::Drum));
     let empty = session.document().manifest().clone();

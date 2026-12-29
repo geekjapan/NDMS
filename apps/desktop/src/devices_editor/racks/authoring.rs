@@ -84,6 +84,7 @@ pub(super) struct RackEditor<'a> {
     session: &'a ProjectSession,
     host: i32,
     outer_chain: Option<usize>,
+    pub(super) mapping: Option<usize>,
     drum_audition: bool,
     meters: Option<&'a crate::playback::DeviceMeters>,
     #[cfg(any(
@@ -200,6 +201,7 @@ impl<'a> RackEditor<'a> {
                 DeviceKind::Midi => -1000 - card.slot as i32,
             },
             outer_chain: None,
+            mapping: None,
             drum_audition: surface.drum_audition,
             meters: surface.meters,
             #[cfg(any(
@@ -225,6 +227,7 @@ impl<'a> RackEditor<'a> {
             session: self.session,
             host: ndms_racks::grouping::DRUM_BASE - outer_chain as i32,
             outer_chain: Some(outer_chain),
+            mapping: None,
             drum_audition: false,
             meters: self.meters,
             #[cfg(any(
@@ -347,16 +350,21 @@ impl<'a> RackEditor<'a> {
     }
 
     pub(super) fn remove(&mut self, subject: String, edit: RackEdit) {
-        self.confirm("Remove", subject, edit);
+        self.confirm("Remove", subject, [edit]);
     }
 
-    fn confirm(&mut self, verb: &'static str, subject: String, edit: RackEdit) {
+    fn confirm(
+        &mut self,
+        verb: &'static str,
+        subject: String,
+        edits: impl IntoIterator<Item = RackEdit>,
+    ) {
         *self.confirmation = Some(ConfirmRackEdit {
             stamp: self.stamp,
             track: self.track,
             subject,
             verb,
-            commands: vec![self.command(edit)],
+            commands: edits.into_iter().map(|edit| self.command(edit)).collect(),
         });
     }
 }
@@ -379,7 +387,7 @@ pub(super) struct RackControls {
 }
 
 impl RackControls {
-    pub(super) fn from_state(state: &RackState) -> Self {
+    pub(super) fn from_state(state: &RackState, chains: &[ChainDetails]) -> Self {
         Self {
             kind: state.kind,
             gain: state.volume,
@@ -394,11 +402,15 @@ impl RackControls {
             thru: state.thru,
             swing: state.swing,
             humanize: state.humanize,
-            macros: Macros::from_state(state),
+            macros: Macros::from_state(state, chains),
         }
     }
 
     pub(super) fn show(&self, ui: &mut Ui, chains: &[ChainDetails], edit: &mut RackEditor<'_>) {
+        if let Some(index) = edit.mapping {
+            self.macros.map_mode(ui, index, self.selector, edit);
+            return;
+        }
         let key = ui.make_persistent_id(("rack-zones", edit.rack));
         let mut zones_open = ui.data(|data| data.get_temp::<bool>(key)).unwrap_or(false);
         let add = ui
@@ -641,7 +653,17 @@ impl ChainControls {
                     instrument_kind,
                 };
                 if self.has_instrument {
-                    edit.confirm("Replace", format!("{display} instrument"), set);
+                    // A direct replacement preserves parameter numbers. Detach the old
+                    // instrument first so its macro targets cannot drive the new one.
+                    let clear = RackEdit::SetChainInstrument {
+                        chain,
+                        instrument_kind: -1,
+                    };
+                    edit.confirm(
+                        "Replace",
+                        format!("{display} instrument and clear its macro mappings"),
+                        [clear, set],
+                    );
                 } else {
                     edit.apply(set);
                 }

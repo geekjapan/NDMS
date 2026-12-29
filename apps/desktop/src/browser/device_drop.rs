@@ -532,7 +532,20 @@ impl Request {
                     {
                         return Err("Use a new chain to keep the current rack, hosted or Custom instrument.".into());
                     }
-                    if current.instrument.kind >= 0 || current.sampler.is_some() {
+                    let clear_mappings = current.instrument.kind != builtin
+                        && rack
+                            .mappings
+                            .iter()
+                            .any(|mapping| mapping.chain == chain as i32 && mapping.device == -1);
+                    if clear_mappings {
+                        *confirmation = Some(
+                            "Replace the instrument on this rack chain and clear its macro mappings?",
+                        );
+                        push(RackEdit::SetChainInstrument {
+                            chain,
+                            instrument_kind: -1,
+                        });
+                    } else if current.instrument.kind >= 0 || current.sampler.is_some() {
                         *confirmation = Some("Replace the instrument on this rack chain?");
                     }
                     let same_preset_kind =

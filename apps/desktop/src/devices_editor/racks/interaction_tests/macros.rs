@@ -1,0 +1,608 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use super::*;
+use ndms_session::{RackMappingCurve, RackMappingTarget};
+
+#[test]
+fn adding_a_target_inherits_the_macro_curve_in_one_undo_step() {
+    let ctx = test_context();
+    let (mut session, track, rack) = graph_rack(DeviceKind::Audio, 5);
+    let edit = |edit| Command::EditRack { rack, edit };
+    apply(
+        &mut session,
+        &[
+            edit(RackEdit::SetMacro {
+                index: 0,
+                name: None,
+                value: Some(0.5),
+            }),
+            edit(RackEdit::AddMapping {
+                macro_index: 0,
+                target: RackMappingTarget::Selector,
+                min: 0.0,
+                max: 1.0,
+            }),
+            edit(RackEdit::SetMacroCurve {
+                index: 0,
+                curve: RackMappingCurve::Exponential,
+            }),
+        ],
+    );
+    let before = session.rack_state(rack).unwrap();
+    let mut editor = DeviceEditor {
+        selected: Some(rack),
+        ..DeviceEditor::default()
+    };
+    load(&mut editor, &session, track);
+    for label in ["Macros", "Macro 1", "Map macro"] {
+        assert!(click(&ctx, &mut editor, &session, track, label).is_empty());
+    }
+    let edits = click(&ctx, &mut editor, &session, track, "Chain 1 • Pan");
+    apply(&mut session, &edits);
+    let after = session.rack_state(rack).unwrap();
+    assert_eq!(after.chains[0].pan, -0.5);
+    assert_eq!(after.mappings[1].curve, 1);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap(), before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap(), after);
+}
+
+#[test]
+fn macro_preview_and_inverted_range_show_the_shaped_position() {
+    let ctx = test_context();
+    let (mut session, track, rack) = graph_rack(DeviceKind::Audio, 5);
+    let edit = |edit| Command::EditRack { rack, edit };
+    apply(
+        &mut session,
+        &[
+            edit(RackEdit::SetMacro {
+                index: 0,
+                name: None,
+                value: Some(0.25),
+            }),
+            edit(RackEdit::AddMapping {
+                macro_index: 0,
+                target: RackMappingTarget::Selector,
+                min: 0.8,
+                max: 0.2,
+            }),
+        ],
+    );
+    let mut editor = DeviceEditor {
+        selected: Some(rack),
+        ..DeviceEditor::default()
+    };
+    load(&mut editor, &session, track);
+    for label in ["Macros", "Macro 1", "Rack selector"] {
+        assert!(click(&ctx, &mut editor, &session, track, label).is_empty());
+    }
+    for (curve, shaped) in [
+        (RackMappingCurve::Linear, 0.25),
+        (RackMappingCurve::Exponential, 0.0625),
+        (RackMappingCurve::Logarithmic, 0.5),
+        (RackMappingCurve::Smooth, 0.15625),
+    ] {
+        apply(
+            &mut session,
+            &[edit(RackEdit::SetMacroCurve { index: 0, curve })],
+        );
+        load(&mut editor, &session, track);
+        let (shapes, _) = frame_at_height(&ctx, &mut editor, &session, track, None, 900.0);
+        let axis = graph_axis(&shapes, "Mapping range");
+        let expected = 0.8 - 0.6 * shaped;
+        assert!((session.rack_state(rack).unwrap().selector - expected).abs() < 0.0001);
+        let x = axis_position(axis, expected).x;
+        assert!(
+            shapes.iter().any(|s| match &s.shape {
+                egui::Shape::LineSegment { points, .. } => {
+                    points.iter().all(|p| (p.x - x).abs() < 0.1)
+                        && points[0].y <= axis.center().y
+                        && points[1].y >= axis.center().y
+                }
+                _ => false,
+            }),
+            "missing range marker at {expected}"
+        );
+        let top = graph_axis(&shapes, "Macro level").bottom();
+        let plot = shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Path(path)
+                    if path.points.len() >= 16
+                        && path.points[0].y > top
+                        && path.points[0].y < axis.top() =>
+                {
+                    Some(&path.points)
+                }
+                _ => None,
+            })
+            .expect("curve preview");
+        let first = plot[0];
+        let last = *plot.last().unwrap();
+        let node = egui::pos2(
+            egui::lerp(first.x..=last.x, 0.25),
+            egui::lerp(first.y..=last.y, shaped),
+        );
+        assert!(plot.iter().any(|p| p.distance(node) < 0.1));
+        assert!(
+            shapes.iter().any(
+                |s| matches!(&s.shape, egui::Shape::Circle(c) if c.center.distance(node) < 0.1)
+            )
+        );
+    }
+}
+
+#[test]
+fn picking_child_controls_maps_only_the_selected_instance_through_reorder_and_history() {
+    use crate::devices_editor::tests::frame_with_events;
+    let ctx = test_context();
+    let (mut session, track, rack) = graph_rack(DeviceKind::Audio, 5);
+    let edit = |edit| Command::EditRack { rack, edit };
+    let add = edit(RackEdit::AddChild {
+        chain: 0,
+        kind: DeviceKind::Audio,
+        builtin_kind: 4,
+    });
+    apply(
+        &mut session,
+        &[
+            add.clone(),
+            add,
+            Command::SetRackDeviceParameter {
+                rack,
+                chain: 0,
+                kind: DeviceKind::Audio,
+                slot: 1,
+                index: 0,
+                value: 12.0,
+            },
+        ],
+    );
+    let mut editor = DeviceEditor {
+        selected: Some(rack),
+        ..DeviceEditor::default()
+    };
+    load(&mut editor, &session, track);
+    let press = |editor: &mut DeviceEditor, session: &ProjectSession, text| {
+        click(&ctx, editor, session, track, text)
+    };
+    for label in ["Macros", "Macro 1", "Map", "Chain 1"] {
+        assert!(press(&mut editor, &session, label).is_empty());
+    }
+    let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+    let second = shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Utility" => {
+                Some(t.pos + 0.5 * t.galley.size())
+            }
+            _ => None,
+        })
+        .nth(1)
+        .expect("second Utility");
+    assert!(
+        frame(&ctx, &mut editor, &session, track, Some(second))
+            .1
+            .is_empty()
+    );
+    let before = session.rack_state(rack).unwrap();
+    let pick = press(&mut editor, &session, "12.000");
+    apply(&mut session, &pick);
+    let mapped = session.rack_state(rack).unwrap();
+    assert_eq!(mapped.mappings.len(), 1);
+    let first = mapped.mappings[0];
+    assert_eq!(
+        (
+            first.macro_index,
+            first.chain,
+            first.device,
+            first.parameter
+        ),
+        (0, 0, 1, 0)
+    );
+    assert!((first.min + 2.4).abs() < 0.0001);
+    assert_eq!(first.max, 24.0);
+    assert_eq!(mapped.chains[0].effects[0], before.chains[0].effects[0]);
+    assert_eq!(mapped.chains[0].effects[1].params[0], first.min);
+    load(&mut editor, &session, track);
+    let second_pick = press(&mut editor, &session, "Balance");
+    apply(&mut session, &second_pick);
+    let both = session.rack_state(rack).unwrap();
+    assert_eq!(both.mappings.len(), 2);
+    let second = both.mappings[1];
+    assert_eq!((second.device, second.parameter), (1, 1));
+    load(&mut editor, &session, track);
+    let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+    let gain = text_position(&shapes, "Gain · dB");
+    let (_, edits) = frame_with_events(
+        &ctx,
+        &mut editor,
+        &session,
+        track,
+        vec![egui::Event::PointerMoved(gain), pointer_button(gain, true)],
+    );
+    assert!(edits.is_empty());
+    apply(
+        &mut session,
+        &[Command::MoveRackChild {
+            rack,
+            chain: 0,
+            kind: DeviceKind::Audio,
+            slot: 1,
+            index: 0,
+        }],
+    );
+    load(&mut editor, &session, track);
+    let (_, edits) = frame_with_events(
+        &ctx,
+        &mut editor,
+        &session,
+        track,
+        vec![pointer_button(gain, false)],
+    );
+    assert!(edits.is_empty());
+    assert!(!editor.racks.has_confirmation());
+    let moved = session.rack_state(rack).unwrap();
+    assert!(moved.mappings.iter().all(|m| m.device == 0));
+    assert_eq!(moved.chains[0].effects[1], before.chains[0].effects[0]);
+    assert_eq!(moved.chains[0].effects[0], both.chains[0].effects[1]);
+    assert_saved_rack(&session, track, DeviceKind::Audio, rack);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap(), both);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap(), mapped);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap(), before);
+    for expected in [mapped, both, moved] {
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.rack_state(rack).unwrap(), expected);
+    }
+}
+
+#[test]
+fn direct_mapping_cancel_and_confirm_keep_the_original_curve_and_range() {
+    use crate::devices_editor::tests::frame_with_events;
+    let (mut session, track, rack) = graph_rack(DeviceKind::Audio, 5);
+    let edit = |edit| Command::EditRack { rack, edit };
+    apply(
+        &mut session,
+        &[
+            edit(RackEdit::AddMapping {
+                macro_index: 1,
+                target: RackMappingTarget::Selector,
+                min: 0.9,
+                max: 0.1,
+            }),
+            edit(RackEdit::SetMacroCurve {
+                index: 1,
+                curve: RackMappingCurve::Smooth,
+            }),
+        ],
+    );
+    let before = session.rack_state(rack).unwrap();
+    let ctx = test_context();
+    let mut editor = DeviceEditor {
+        selected: Some(rack),
+        ..DeviceEditor::default()
+    };
+    load(&mut editor, &session, track);
+    for label in [
+        "Macros",
+        "Macro 1",
+        "Map",
+        "Rack selector",
+        "Cancel",
+        "Rack selector",
+    ] {
+        assert!(click(&ctx, &mut editor, &session, track, label).is_empty());
+    }
+    assert_eq!(session.rack_state(rack).unwrap(), before);
+    let confirm = click(&ctx, &mut editor, &session, track, "Confirm reassign");
+    apply(&mut session, &confirm);
+    let after = session.rack_state(rack).unwrap();
+    let mut expected = before.clone();
+    expected.mappings[0].macro_index = 0;
+    assert_eq!(after, expected);
+    load(&mut editor, &session, track);
+    assert!(click(&ctx, &mut editor, &session, track, "Rack selector").is_empty());
+    let remove = click(&ctx, &mut editor, &session, track, "Confirm remove");
+    apply(&mut session, &remove);
+    assert!(session.rack_state(rack).unwrap().mappings.is_empty());
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap(), after);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap(), before);
+    load(&mut editor, &session, track);
+    let escape = egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let (_, commands) = frame_with_events(&ctx, &mut editor, &session, track, vec![escape]);
+    assert!(commands.is_empty());
+    let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+    text_position(&shapes, "Map");
+    assert!(find_text_position(&shapes, "Done").is_none());
+    assert!(click(&ctx, &mut editor, &session, track, "Map").is_empty());
+    assert!(click(&ctx, &mut editor, &session, track, "Done").is_empty());
+    assert_eq!(session.rack_state(rack).unwrap(), before);
+}
+
+#[test]
+fn mapping_instrument_and_midi_controls_uses_their_raw_slots_and_survives_folding() {
+    let (mut session, track, rack) = graph_rack(DeviceKind::Instrument, 3);
+    let edit = |edit| Command::EditRack { rack, edit };
+    apply(
+        &mut session,
+        &[
+            edit(RackEdit::SetChainInstrument {
+                chain: 0,
+                instrument_kind: 8,
+            }),
+            edit(RackEdit::AddChild {
+                chain: 0,
+                kind: DeviceKind::Midi,
+                builtin_kind: 2,
+            }),
+        ],
+    );
+    let ctx = test_context();
+    let mut editor = DeviceEditor {
+        selected: Some(rack),
+        ..DeviceEditor::default()
+    };
+    load(&mut editor, &session, track);
+    for label in ["Macros", "Macro 1", "Map", "Chain 1", "Scale"] {
+        assert!(click(&ctx, &mut editor, &session, track, label).is_empty());
+    }
+    let transpose = click(&ctx, &mut editor, &session, track, "Transpose · semitones");
+    apply(&mut session, &transpose);
+    let midi = session.rack_state(rack).unwrap();
+    assert_eq!(
+        (midi.mappings[0].device, midi.mappings[0].parameter),
+        (-1000, 2)
+    );
+    load(&mut editor, &session, track);
+    for label in ["Scale", "Chain 1", "Chain 1", "Pendulum"] {
+        assert!(click(&ctx, &mut editor, &session, track, label).is_empty());
+    }
+    let rate = click(&ctx, &mut editor, &session, track, "rate · normalized");
+    apply(&mut session, &rate);
+    let both = session.rack_state(rack).unwrap();
+    assert_eq!(
+        (both.mappings[1].device, both.mappings[1].parameter),
+        (-1, 1)
+    );
+    assert!((both.mappings[1].min - 0.42).abs() < 0.0001);
+    assert_eq!(both.mappings[1].max, 1.0);
+    assert_eq!(both.chains[0].midi, midi.chains[0].midi);
+    load(&mut editor, &session, track);
+    for label in ["Done", "Macros", "Replace chain instrument", "Volt"] {
+        assert!(click(&ctx, &mut editor, &session, track, label).is_empty());
+    }
+    assert!(click(&ctx, &mut editor, &session, track, "Cancel").is_empty());
+    assert_eq!(session.rack_state(rack).unwrap(), both);
+    for label in ["Replace chain instrument", "Volt"] {
+        assert!(click(&ctx, &mut editor, &session, track, label).is_empty());
+    }
+    let replace = click(&ctx, &mut editor, &session, track, "Confirm replace");
+    apply(&mut session, &replace);
+    let replaced = session.rack_state(rack).unwrap();
+    assert_eq!(replaced.mappings, midi.mappings);
+    assert_eq!(replaced.chains[0].instrument.kind, 6);
+    assert_saved_rack(&session, track, DeviceKind::Instrument, rack);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap(), both);
+    assert_saved_rack(&session, track, DeviceKind::Instrument, rack);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap(), replaced);
+}
+
+#[test]
+fn mixed_curves_add_linear_targets_and_change_as_one_edit() {
+    use ndms_session::RackMixParameter;
+    let (mut session, track, rack) = graph_rack(DeviceKind::Audio, 5);
+    let edit = |edit| Command::EditRack { rack, edit };
+    let add = |target| {
+        edit(RackEdit::AddMapping {
+            macro_index: 0,
+            target,
+            min: 0.,
+            max: 1.,
+        })
+    };
+    apply(
+        &mut session,
+        &[
+            add(RackMappingTarget::Selector),
+            add(RackMappingTarget::ChainMix {
+                chain: 0,
+                parameter: RackMixParameter::Pan,
+            }),
+            edit(RackEdit::SetMapping {
+                index: 0,
+                curve: Some(RackMappingCurve::Exponential),
+                min: None,
+                max: None,
+            }),
+            edit(RackEdit::SetMapping {
+                index: 1,
+                curve: Some(RackMappingCurve::Smooth),
+                min: None,
+                max: None,
+            }),
+        ],
+    );
+    let ctx = test_context();
+    let mut editor = DeviceEditor {
+        selected: Some(rack),
+        ..DeviceEditor::default()
+    };
+    load(&mut editor, &session, track);
+    for label in ["Macros", "Macro 1", "Map", "Chain 1"] {
+        assert!(click(&ctx, &mut editor, &session, track, label).is_empty());
+    }
+    let gain = click(&ctx, &mut editor, &session, track, "Chain gain");
+    apply(&mut session, &gain);
+    let before = session.rack_state(rack).unwrap();
+    assert_eq!(
+        before.mappings.iter().map(|m| m.curve).collect::<Vec<_>>(),
+        [1, 3, 0]
+    );
+    load(&mut editor, &session, track);
+    for label in ["Done", "Mixed"] {
+        assert!(click(&ctx, &mut editor, &session, track, label).is_empty());
+    }
+    let change = click(&ctx, &mut editor, &session, track, "Logarithmic");
+    apply(&mut session, &change);
+    let after = session.rack_state(rack).unwrap();
+    assert_eq!(
+        after.mappings.iter().map(|m| m.curve).collect::<Vec<_>>(),
+        [2, 2, 2]
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap(), before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap(), after);
+    assert_saved_rack(&session, track, DeviceKind::Audio, rack);
+}
+
+#[test]
+fn direct_mapping_reads_the_loop_switch_of_an_embedded_sampler() {
+    let mut state = RackState::empty(RackKind::Instrument);
+    state.chains.push(ndms_racks::Chain {
+        instrument: Child {
+            kind: 1,
+            ..Default::default()
+        },
+        sampler: Some(ndms_racks::EmbeddedSample {
+            root: 60,
+            loop_enabled: true,
+            channels: 1,
+            frames: 4,
+            sample_rate: 48_000.0,
+            samples: vec![0.0, 0.25, -0.25, 0.0],
+        }),
+        ..Default::default()
+    });
+    let (doc, reference) = ProjectDocument::new()
+        .with_plugin_state(&state.encode().unwrap())
+        .unwrap();
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"] = json!([{"type":1,"instrument":{"kind":3,"state":reference}}]);
+    let mut session = ProjectSession::new(doc.with_manifest(manifest).unwrap());
+    let track = session.track_id(0).unwrap();
+    let rack = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let before = session.rack_state(rack).unwrap();
+    let ctx = test_context();
+    let mut editor = DeviceEditor {
+        selected: Some(rack),
+        ..DeviceEditor::default()
+    };
+    load(&mut editor, &session, track);
+    for label in ["Macros", "Macro 1", "Map", "Chain 1", "Sampler"] {
+        assert!(click(&ctx, &mut editor, &session, track, label).is_empty());
+    }
+    let (shapes, _) = frame_at_height(&ctx, &mut editor, &session, track, None, 980.);
+    let control = text_position(&shapes, "loopmode · normalized");
+    let (_, edits) = frame_at_height(&ctx, &mut editor, &session, track, Some(control), 980.);
+    apply(&mut session, &edits);
+    let mapped = session.rack_state(rack).unwrap();
+    let target = mapped.mappings[0];
+    assert_eq!(target.parameter, 7);
+    assert!(
+        (target.min - 0.2).abs() < 0.0001 && (target.max - 0.8).abs() < 0.0001,
+        "{target:?}"
+    );
+    assert_eq!(mapped.chains[0].sampler, before.chains[0].sampler);
+    assert_saved_rack(&session, track, DeviceKind::Instrument, rack);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap(), before);
+}
+
+#[test]
+fn map_mode_leaves_unapproved_hosted_children_bypassed() {
+    let (mut session, track, rack) = graph_rack(DeviceKind::Audio, 5);
+    let plugin_id = ndms_plugins::PluginId::Vst3([23; 16]);
+    let title = format!("{plugin_id} · Bypassed");
+    apply(
+        &mut session,
+        &[Command::EditRack {
+            rack,
+            edit: RackEdit::AddHostedEffect {
+                chain: 0,
+                plugin_id,
+            },
+        }],
+    );
+    let before = session.rack_state(rack).unwrap();
+    assert!(before.chains[0].effects[0].bypassed);
+    let ctx = test_context();
+    let mut editor = DeviceEditor {
+        selected: Some(rack),
+        ..DeviceEditor::default()
+    };
+    load(&mut editor, &session, track);
+    for label in [
+        "Macros",
+        "Macro 1",
+        "Map",
+        "Chain 1",
+        &title,
+        "No available controls.",
+        "Done",
+    ] {
+        assert!(click(&ctx, &mut editor, &session, track, label).is_empty());
+    }
+    assert_eq!(session.rack_state(rack).unwrap(), before);
+}
+
+#[test]
+fn direct_mapping_to_a_nested_drum_macro_preserves_the_other_slots() {
+    let (mut session, track, rack) = graph_rack(DeviceKind::Instrument, 3);
+    let edit = |edit| Command::EditRack { rack, edit };
+    apply(
+        &mut session,
+        &[
+            edit(RackEdit::SetChainInstrument {
+                chain: 0,
+                instrument_kind: 4,
+            }),
+            edit(RackEdit::SetMacro {
+                index: 0,
+                name: None,
+                value: Some(0.75),
+            }),
+        ],
+    );
+    let before = session.rack_state(rack).unwrap();
+    let ctx = test_context();
+    let mut editor = DeviceEditor {
+        selected: Some(rack),
+        ..DeviceEditor::default()
+    };
+    load(&mut editor, &session, track);
+    for label in ["Macros", "Macro 1", "Map", "Chain 1", "Drum Rack"] {
+        assert!(click(&ctx, &mut editor, &session, track, label).is_empty());
+    }
+    let edits = click(&ctx, &mut editor, &session, track, "Macro 2");
+    apply(&mut session, &edits);
+    let after = session.rack_state(rack).unwrap();
+    let target = after.mappings[0];
+    assert_eq!((target.chain, target.device, target.parameter), (0, -1, 1));
+    let drum = after.chains[0].instrument.payload.rack().unwrap();
+    let mut expected = before.chains[0]
+        .instrument
+        .payload
+        .rack()
+        .unwrap()
+        .macro_values;
+    expected[1] = 0.75 * 0.3;
+    assert_eq!(drum.macro_values, expected);
+    assert_saved_rack(&session, track, DeviceKind::Instrument, rack);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap(), before);
+}

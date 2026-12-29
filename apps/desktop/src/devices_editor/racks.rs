@@ -5,14 +5,14 @@ use std::time::Duration;
 
 use eframe::egui::{self, Ui};
 use ndms_project::ProjectDocument;
-use ndms_racks::{Child, RackKind, RackState};
+use ndms_racks::{Child, EmbeddedSample, RackKind, RackState};
 use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, RackEdit, Stamp, TrackId};
 use serde_json::json;
 
 use super::{
     Card, Chain, device_name, kind, mosaic,
     parameters::{Parameter, parameter_groups, parameters},
-    registered_slug,
+    registered_slug, sampler,
     window::{ChildAddress as WindowChild, ChildOpen, DockControls, rack_child_open_controls},
 };
 use crate::theme;
@@ -30,6 +30,7 @@ pub(super) struct RackInspector {
     loaded: Option<(CacheKey, LoadResult)>,
     pending_focus: Option<(CacheKey, DockControls)>,
     confirmation: Option<ConfirmRackEdit>,
+    mapping: Option<(DeviceId, usize)>,
 }
 
 pub(super) struct RackSurface<'a> {
@@ -68,6 +69,9 @@ impl RackInspector {
     }
 
     pub(super) fn refresh(&mut self, doc: &ProjectDocument, stamp: Stamp, card: Option<Card<'_>>) {
+        self.mapping = self
+            .mapping
+            .filter(|(rack, _)| card.is_some_and(|card| card.id == *rack));
         self.pending_focus = self.pending_focus.filter(|(key, _)| {
             key.stamp == stamp && card.is_some_and(|selected| selected.id == key.device)
         });
@@ -170,7 +174,12 @@ impl RackInspector {
                 let dock = surface
                     .dock
                     .or_else(|| Some(DockControls::window(chain.language)));
+                edit.mapping = self
+                    .mapping
+                    .filter(|(rack, _)| *rack == card.id)
+                    .map(|(_, index)| index);
                 details.show(ui, &mut edit, None, dock, &mut open);
+                self.mapping = edit.mapping.map(|index| (card.id, index));
             }
             Some((_, Err(error))) => {
                 ui.label(egui::RichText::new(error).color(theme::WARNING));
@@ -307,9 +316,21 @@ struct RackDetails {
 
 struct ChainDetails {
     name: String,
+    audible: bool,
     devices: Vec<ChildDetails>,
     controls: ChainControls,
     drum_wave: Option<Vec<[f32; 2]>>,
+}
+
+impl ChainDetails {
+    fn title(&self) -> egui::RichText {
+        let name = egui::RichText::new(&self.name);
+        if self.audible {
+            name
+        } else {
+            name.color(theme::color(theme::SUBTLE))
+        }
+    }
 }
 
 struct ChildDetails {
@@ -334,6 +355,7 @@ struct ChildAddress {
 
 impl RackDetails {
     fn from_state(rack: &RackState) -> Self {
+        let any_solo = rack.chains.iter().any(|chain| chain.solo);
         let chains = rack
             .chains
             .iter()
@@ -355,11 +377,13 @@ impl RackDetails {
                             slot: 0,
                             count: 1,
                         },
+                        chain.sampler.as_ref(),
                     ));
                 }
                 devices.extend(child_devices(&chain.effects, DeviceKind::Audio));
                 ChainDetails {
                     name,
+                    audible: !chain.mute && (!any_solo || chain.solo),
                     devices,
                     controls: ChainControls::from_state(chain),
                     drum_wave: chain
@@ -369,10 +393,10 @@ impl RackDetails {
                         .and_then(authoring::drum::wave_peaks),
                 }
             })
-            .collect();
+            .collect::<Vec<_>>();
         Self {
+            controls: RackControls::from_state(rack, &chains),
             chains,
-            controls: RackControls::from_state(rack),
             factory_kit_id: (rack.kind == RackKind::Drum)
                 .then(|| ndms_session::FactoryKitRecipe::identify_rack(rack))
                 .flatten(),
@@ -396,17 +420,21 @@ impl RackDetails {
             ui.label(theme::secondary("No chains."));
         }
         for (index, chain) in self.chains.iter().enumerate() {
-            let header = egui::CollapsingHeader::new(collapse_title(ui, &chain.name))
+            let header = egui::CollapsingHeader::new(collapse_title(ui, chain.title()))
                 .id_salt(index)
                 .show(ui, |ui| {
-                    chain.controls.show(
-                        ui,
-                        self.controls.kind,
-                        &chain.name,
-                        index,
-                        &self.chains,
-                        edit,
-                    );
+                    if edit.mapping.is_some() {
+                        self.controls.map_mix(ui, index, &chain.controls, edit);
+                    } else {
+                        chain.controls.show(
+                            ui,
+                            self.controls.kind,
+                            &chain.name,
+                            index,
+                            &self.chains,
+                            edit,
+                        );
+                    }
                     self.show_children(ui, index, edit, outer_chain, dock, open);
                 });
             child_interaction::chain_row(
@@ -452,6 +480,10 @@ impl RackDetails {
                     return;
                 };
                 let mut body = |ui: &mut Ui, edit: &mut RackEditor<'_>| {
+                    if edit.mapping.is_some() {
+                        self.controls.map_child(ui, index, address, child, edit);
+                        return;
+                    }
                     if address.kind != DeviceKind::Instrument {
                         child_actions(ui, index, address, child, edit);
                     }
@@ -508,6 +540,9 @@ impl RackDetails {
                         body,
                     );
                 }
+                if edit.mapping.is_some() {
+                    return;
+                }
                 let location = WindowChild::Rack {
                     outer_chain,
                     chain: index,
@@ -533,10 +568,11 @@ impl RackDetails {
     }
 }
 
-fn collapse_title(ui: &Ui, title: &str) -> egui::WidgetText {
+fn collapse_title(ui: &Ui, title: impl Into<egui::WidgetText>) -> egui::WidgetText {
     let spacing = ui.spacing();
     let width = (ui.available_width() - spacing.indent - spacing.button_padding.x).max(0.0);
-    egui::WidgetText::from(title)
+    title
+        .into()
         .into_galley(
             ui,
             Some(egui::TextWrapMode::Truncate),
@@ -620,11 +656,16 @@ fn child_devices(children: &[Child], kind: DeviceKind) -> impl Iterator<Item = C
                 slot,
                 count: children.len(),
             },
+            None,
         )
     })
 }
 
-fn child_device(child: &Child, address: ChildAddress) -> ChildDetails {
+fn child_device(
+    child: &Child,
+    address: ChildAddress,
+    sample: Option<&EmbeddedSample>,
+) -> ChildDetails {
     let stage = address.kind;
     let rack = child.payload.rack();
     let mut name = if !child.plugin_id.is_empty() {
@@ -658,7 +699,20 @@ fn child_device(child: &Child, address: ChildAddress) -> ChildDetails {
     } else if stage == DeviceKind::Audio && child.kind == 28 {
         Err("Custom audio is inactive in racks. Ungroup to review the saved program.".into())
     } else if child.plugin_id.is_empty() && rack.is_none() {
-        child_parameters(child, stage)
+        if stage == DeviceKind::Instrument && matches!(child.kind, 0..=2 | 5..=11 | 13..=18) {
+            let state = child.payload.bytes().filter(|bytes| !bytes.is_empty());
+            let params = if child.kind == sampler::KIND
+                && let Some(sample) = sample
+            {
+                ndms_instruments::sampler_controls(&sample.editor_settings(), state)
+            } else {
+                ndms_instruments::parameter_values(child.kind, state)
+            }
+            .map_err(|error| error.to_string());
+            parameters(stage, &json!({"kind": child.kind}), Some(&params))
+        } else {
+            child_parameters(child, stage)
+        }
     } else {
         Ok(Vec::new())
     };
@@ -736,11 +790,6 @@ pub(super) fn child_parameters(child: &Child, stage: DeviceKind) -> Result<Vec<P
             if u32::try_from(child.kind).is_ok_and(ndms_effects::builtin_is_supported) =>
         {
             child.params.clone()
-        }
-        DeviceKind::Instrument if matches!(child.kind, 0 | 6 | 7) => {
-            let params = ndms_instruments::parameter_values(child.kind, child.payload.bytes())
-                .map_err(|error| error.to_string());
-            return parameters(stage, &json!({"kind": child.kind}), Some(&params));
         }
         _ => return Ok(Vec::new()),
     };
