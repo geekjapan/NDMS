@@ -339,3 +339,67 @@ fn loop_velocity_uses_source_beats_but_volume_and_controllers_use_placement_beat
         assert!((note["velocity"].as_f64().unwrap() - 0.440561324).abs() < 1e-7);
     }
 }
+
+#[test]
+fn prepared_consolidation_round_trips_tempo_curves_and_playback() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut source = with_envelopes();
+    source["startBeat"] = json!(0.125);
+    source["controllers"][2]["beats"] = json!([0.5, 2, 3]);
+    source["controllers"][2]["values"] = json!([-0.75, 0.5, 0]);
+    let mut manifest = ProjectDocument::new().manifest().clone();
+    manifest["master"]["automation"] = json!([{"target":6,"points":[
+        {"beat":0,"value":105,"curve":0.25},
+        {"beat":2,"value":165},
+        {"beat":2,"value":120},
+        {"beat":4,"value":150}
+    ]}]);
+    manifest["tracks"] = json!([
+        {"type":1,"instrument":{"kind":11},"midiClips":[source]}
+    ]);
+    let doc = ProjectDocument::new().with_manifest(manifest).unwrap();
+    let mut session = ProjectSession::new(doc.clone());
+    let track = session.track_id(0).unwrap();
+    let original = session.clip_id(track, ClipKind::Midi, 0);
+    let prepare = session.prepare_consolidation(vec![track], 0.125, 4.125, 44_100);
+    let preview = prepare().unwrap();
+    assert_eq!(session.document().manifest(), doc.manifest());
+    session.commit_preview(preview).unwrap();
+    let merged = session.document().clone();
+    assert_ne!(session.clip_id(track, ClipKind::Midi, 0), original);
+    assert_eq!(merged.manifest()["master"], doc.manifest()["master"]);
+    let path = dir.path().join("Merged.nota");
+    let saved = ndms_storage::save_as(&merged, &path).unwrap();
+    session.mark_saved_as(saved).unwrap();
+    let reopened = ProjectDocument::open(&path).unwrap();
+    assert_eq!(reopened.manifest()["tracks"], merged.manifest()["tracks"]);
+    assert_eq!(reopened.manifest()["master"], doc.manifest()["master"]);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"],
+        doc.manifest()["tracks"]
+    );
+    assert_eq!(session.clip_id(track, ClipKind::Midi, 0), original);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"],
+        merged.manifest()["tracks"]
+    );
+    let render = |document: &ProjectDocument, block| {
+        ndms_engine::Renderer::prepare(document, 48_000)
+            .unwrap()
+            .render(104_000, block)
+            .unwrap()
+            .frames
+    };
+    for block in [23, 128, 257] {
+        let before = render(&doc, block);
+        assert!(before.iter().any(|x| x[0].abs() > 0.01));
+        let after = render(&reopened, block);
+        assert_eq!(after.len(), 104_000);
+        assert_eq!(before.len(), after.len());
+        for (frame, (original, merged)) in before.iter().zip(&after).enumerate() {
+            assert_eq!(original, merged, "block {block}, frame {frame}");
+        }
+    }
+}
