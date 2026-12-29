@@ -277,6 +277,117 @@ fn small_strata_counts_in_cancels_and_shows_the_queued_transport() {
 }
 
 #[test]
+fn maximum_length_strata_take_and_overdub_reopen_with_the_same_reversed_mix() {
+    use ndms_engine::{BuiltinDeviceAction, BuiltinDeviceOutcome, EffectId, NodeId, Renderer};
+
+    const FRAMES: usize = 48_000 * 16 - 1;
+    let mut song = session(15);
+    let device = song
+        .device_id(song.track_id(0).unwrap(), DeviceKind::Audio, 0)
+        .unwrap();
+    song.apply(
+        song.stamp(),
+        &[(0, 50.), (2, 2.), (3, 0.), (4, 1.), (6, 1.), (7, 1.)].map(|(index, value)| {
+            Command::SetDeviceParameter {
+                device,
+                index,
+                value,
+            }
+        }),
+    )
+    .unwrap();
+    let mut effect = Effect::prepare(
+        &song.document().manifest()["tracks"][0]["devices"][0],
+        48_000,
+        256,
+    )
+    .unwrap();
+    let observer = effect.enable_observation().unwrap();
+    let mut capture = |song: &mut ProjectSession, action| {
+        assert!(effect.device_action(action, 0, 0.0));
+        if action == 0 {
+            feed(&mut effect, 72_000, |_| [0.875, -0.875]);
+            feed(&mut effect, FRAMES, pulse);
+        } else {
+            feed(&mut effect, FRAMES, |_| [-0.25, 0.125]);
+        }
+        assert!(!observer.strata_status().unwrap().recording);
+        let bytes = observer
+            .read_strata_loop(ndms_project::MAX_STATE_BYTES)
+            .unwrap();
+        let edit = song
+            .command_snapshot()
+            .preview_strata_capture(device, Some(&bytes), None)
+            .unwrap();
+        song.commit_preview(edit).unwrap();
+        bytes
+    };
+    let first = capture(&mut song, 0);
+    let both = capture(&mut song, 1);
+    assert_eq!(both.len(), 12_288_028);
+    song.undo(song.stamp()).unwrap();
+    assert!(song.strata_state(device).unwrap().unwrap() == first);
+    song.redo(song.stamp()).unwrap();
+    assert!(song.strata_state(device).unwrap().unwrap() == both);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("long.nota");
+    ndms_storage::save_as(song.document(), &path).unwrap();
+    drop(song);
+    drop(effect);
+    let opened = ProjectSession::new(ndms_project::ProjectDocument::open(&path).unwrap());
+    let id = opened
+        .device_id(opened.track_id(0).unwrap(), DeviceKind::Audio, 0)
+        .unwrap();
+    let bytes = opened.strata_state(id).unwrap().unwrap();
+    assert!(bytes == both);
+    let info =
+        ndms_session::StrataStateInfo::read(&mut bytes.as_slice(), bytes.len() as u64).unwrap();
+    assert_eq!((info.frames, info.bars, info.layers.len()), (FRAMES, 11, 2));
+    let ctx = test_context();
+    let (saved, _) = super::super::tests::frame(&ctx, &opened, vec![]);
+    text_position(&saved.shapes, "of 11 bars");
+    let mut renderer = Renderer::prepare(opened.document(), 48_000).unwrap();
+    renderer.enable_effect_observation();
+    let effect = EffectId {
+        node: NodeId::Track(0),
+        slot: Some(0),
+    };
+    let observer = renderer.effect_observer(effect).unwrap();
+    let draw = |events| {
+        super::super::tests::frame_with_request(
+            &ctx,
+            &opened,
+            events,
+            260.0,
+            Some((48_000.0, observer)),
+        )
+    };
+    let play = text_position(&draw(vec![]).0.shapes, "Play");
+    let Some(Request::DeviceAction(action)) = draw(click(play, PointerButton::Primary)).2 else {
+        panic!("Play should resume the saved take")
+    };
+    assert_eq!(
+        renderer.run_builtin_device_action(BuiltinDeviceAction::Audio {
+            effect,
+            kind: 15,
+            action
+        }),
+        BuiltinDeviceOutcome::Applied
+    );
+    let mut output = vec![[0.0; 2]; FRAMES];
+    let mut tap = vec![[0.0; 2]; FRAMES];
+    renderer
+        .process_track_tap(&mut output, 0, &mut tap)
+        .unwrap();
+    for (i, frame) in tap.into_iter().enumerate() {
+        let [l, r] = pulse((FRAMES * 2 - 2 * i) % FRAMES);
+        assert_eq!(frame, [0.5 * l - 0.25, 0.5 * r + 0.125], "frame {i}");
+    }
+    assert!(output.iter().any(|s| s[0].abs() > 0.05));
+}
+
+#[test]
 fn stratas_live_muted_layer_paints_its_wave_and_exports_original_stereo() {
     let ctx = test_context();
     let mut song = session(15);
