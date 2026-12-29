@@ -24,7 +24,7 @@ macOS、Windows、Linux とも、リポジトリの中で同じコマンドを�
 
 macOS で確認した [ミキサーの表示](docs/verification/p08-gain.png) と [音量変更後の終了確認とキャンセルの動画](docs/verification/p08-quit-cancel.mp4) は合成信号の試験です。
 
-設定、ログ、自動保存、復旧情報の場所は「Settings」の「Library」に表示します。`NDMS_DESKTOP_STATE_DIR` にフォルダーを指定して起動すると、まとめてそこへ移ります。Music と Documents に作る既定のフォルダーは移らないので、実験では `HOME` も分けてください。
+設定、ログ、自動保存、復旧情報の場所は「Settings」の「Library」に表示します。`NDMS_DESKTOP_STATE_DIR` にフォルダーを指定して起動すると、まとめてそこへ移ります。Music と Documents に作る既定のフォルダーは移らないので、実験では `HOME` も分けてください。起動時に音声機器を開かないようにするには、`NDMS_NO_AUDIO_AT_LAUNCH=1` を指定します。
 
 Arrangement、Session、Modular は同じ曲を共有します。「Tools」から [音声解析](docs/analysis.md) を開くと、ローカルモデルで MIDI やステムを作れます。MCP と Remote の待受は初期状態ではオフです。このパソコン向けに開始した待受は、停止するまで、次に開く曲と次回の起動でも再開します。Remote をプライベートネットワークに公開した待受は再開しないため、毎回開始の操作が必要です。添付スクリプトは、内容を確認して承認するまで動きません。
 

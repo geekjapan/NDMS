@@ -83,7 +83,7 @@ def exercise(command, home, safe):
                     "devices": [{"builtinKind": 0}]}],
     }))
     original = source.read_bytes()
-    env = dict(os.environ, NDMS_DESKTOP_STATE_DIR=str(home))
+    env = dict(os.environ, NDMS_DESKTOP_STATE_DIR=str(home), NDMS_NO_AUDIO_AT_LAUNCH="1")
     if safe:
         env["NOTA_SAFE_GRAPHICS"] = "yes"
     log = home / "run.log"
