@@ -81,7 +81,7 @@ impl Adapters {
     fn detect() -> Self {
         let mut available = Self::default();
         #[cfg(target_os = "linux")]
-        if glx_available() {
+        if x11_available(true) {
             available.methods.push(Rendering::Glx);
         }
 
@@ -117,10 +117,10 @@ impl Adapters {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn glx_available() -> bool {
+pub(super) fn x11_available(require_glx: bool) -> bool {
     use x11_dl::{glx::Glx, xlib::Xlib};
 
-    let (Ok(x), Ok(glx)) = (Xlib::open(), Glx::open()) else {
+    let Ok(x) = Xlib::open() else {
         return false;
     };
     // winit may not have opened a display yet. This connection stays on this thread.
@@ -132,7 +132,9 @@ pub(super) fn glx_available() -> bool {
         }
         let mut error = 0;
         let mut event = 0;
-        let supported = (glx.glXQueryExtension)(display, &mut error, &mut event) != 0;
+        let supported = !require_glx
+            || Glx::open()
+                .is_ok_and(|glx| (glx.glXQueryExtension)(display, &mut error, &mut event) != 0);
         (x.XCloseDisplay)(display);
         supported
     }

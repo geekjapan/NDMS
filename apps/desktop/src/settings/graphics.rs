@@ -28,6 +28,8 @@ pub(crate) mod mesa {
     const SOFTWARE: &str = "LIBGL_ALWAYS_SOFTWARE";
     const ORIGINAL: &str = "NDMS_ORIGINAL_LIBGL_ALWAYS_SOFTWARE";
     const PHASE: &str = "NDMS_MESA_GRAPHICS_PHASE";
+    #[cfg(target_os = "linux")]
+    const X11_FALLBACK: &str = "NDMS_GRAPHICS_X11_FALLBACK";
     pub(super) const EMPTY_CONFIG_PANIC: &str =
         "failed to find a matching configuration for creating glutin config";
 
@@ -148,6 +150,7 @@ pub(crate) mod mesa {
 
     #[cfg(target_os = "linux")]
     pub(crate) fn clear_restart_override(command: &mut Command) {
+        command.env_remove(X11_FALLBACK);
         if let Some(phase) = std::env::var_os(PHASE) {
             if in_software_process() {
                 restore(command, std::env::var_os(ORIGINAL).as_deref());
@@ -155,6 +158,28 @@ pub(crate) mod mesa {
                 command.env_remove(PHASE);
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn use_x11(method: super::Rendering) -> bool {
+        use super::Rendering;
+
+        method == Rendering::Glx
+            || std::env::var_os(X11_FALLBACK).is_some()
+            || (matches!(method, Rendering::Vulkan | Rendering::Software)
+                && super::adapters::x11_available(false))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn retry_x11(startup: &super::Startup) -> eframe::Result {
+        // winit won't create another event loop after an unsuccessful build.
+        if let Some(pending) = &startup.pending {
+            pending.complete();
+        }
+        reexec(|command| {
+            command.env(X11_FALLBACK, "1");
+        })
+        .map_err(|error| eframe::Error::AppCreation(error.into()))
     }
 
     #[cfg(target_os = "linux")]
@@ -417,7 +442,7 @@ impl Startup {
             _ => eframe::HardwareAcceleration::Preferred,
         };
         #[cfg(target_os = "linux")]
-        if effective.rendering == Rendering::Glx {
+        if mesa::use_x11(effective.rendering) {
             options.event_loop_builder = Some(Box::new(|builder| {
                 use winit::platform::x11::EventLoopBuilderExtX11;
                 builder.with_x11();
@@ -479,19 +504,35 @@ impl Startup {
         self.prepare_pending();
         let mut app_started = false;
         #[cfg(target_os = "linux")]
-        let result = if self.effective().rendering == Rendering::Glx && !adapters::glx_available() {
-            Err(eframe::Error::OpenGL(
-                "GLX requires an X11 display with GLX support"
-                    .to_owned()
-                    .into(),
-            ))
-        } else if self.effective().backend().is_none() {
-            mesa::catch_empty_config(&mut app_started, |started| attempt(self.clone(), started))
-        } else {
-            attempt(self.clone(), &mut app_started)
-        };
+        let result =
+            if self.effective().rendering == Rendering::Glx && !adapters::x11_available(true) {
+                Err(eframe::Error::OpenGL(
+                    "GLX requires an X11 display with GLX support"
+                        .to_owned()
+                        .into(),
+                ))
+            } else if self.effective().backend().is_none() {
+                mesa::catch_empty_config(&mut app_started, |started| attempt(self.clone(), started))
+            } else {
+                attempt(self.clone(), &mut app_started)
+            };
         #[cfg(not(target_os = "linux"))]
         let result = attempt(self.clone(), &mut app_started);
+        #[cfg(target_os = "linux")]
+        if !app_started
+            && matches!(
+                result,
+                Err(eframe::Error::WinitEventLoop(
+                    winit::error::EventLoopError::Os(_)
+                ))
+            )
+            && !mesa::use_x11(self.effective().rendering)
+            && (std::env::var_os("WAYLAND_DISPLAY").is_some()
+                || std::env::var_os("WAYLAND_SOCKET").is_some())
+            && adapters::x11_available(false)
+        {
+            return mesa::retry_x11(&self);
+        }
         if self.mode == Mode::Safe
             && self.effective().rendering == Rendering::Software
             && !app_started
@@ -1418,6 +1459,7 @@ mod tests {
             Mode::Interrupted,
             Mode::Deferred,
             Mode::SafeFallback,
+            Mode::SoftwareFallback,
         ] {
             assert_eq!(
                 mesa::fallback_mode(OsStr::new(mesa::fallback_phase(mode))),
