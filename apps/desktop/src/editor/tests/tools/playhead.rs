@@ -328,3 +328,52 @@ fn ruler_stops_at_the_last_note_and_does_not_snap_a_stationary_click() {
     let (seek, edits) = roll.transport_frame(1., vec![click(edge, false)]);
     assert!(edits.is_empty() && seek.is_none());
 }
+
+#[test]
+fn f2154_remapped_split_and_join_select_both_halves_and_round_trip_linked_clips() {
+    let mut roll = Roll::new();
+    let prefs = serde_json::from_value(json!({
+        "shortcuts":{"roll.splitNotes":egui::KeyboardShortcut::new(Modifiers::NONE, Key::F6)},
+        "alternate_shortcuts":{"roll.joinNotes":egui::KeyboardShortcut::new(Modifiers::NONE, Key::F7)}
+    })).unwrap();
+    editor_keys::install(&roll.ctx, &prefs);
+    let before = roll.session.document().manifest().clone();
+    assert!(roll.click(roll.at(1.25, 58), Modifiers::NONE).is_empty());
+    assert!(roll.transport_frame(1., vec![press(Key::I)]).1.is_empty());
+    assert!(
+        roll.transport_frame(0.75, vec![press(Key::F6)])
+            .1
+            .is_empty()
+    );
+    roll.key(Key::F6, Modifiers::NONE, false);
+    let edits = roll.transport_frame(1., vec![press(Key::F6)]).1;
+    assert_eq!(edits.len(), 1);
+    roll.apply(&edits);
+    let split = roll.session.document().manifest().clone();
+    for clip in [0, 1] {
+        close(&roll.notes(clip)[1]["length"], 0.25);
+        close(&roll.notes(clip)[3]["start"], 1.);
+        assert_eq!(roll.notes(clip)[3]["muted"], true);
+    }
+    let edits = roll.transport_frame(1., vec![press(Key::F7)]).1;
+    roll.apply(&edits);
+    assert_eq!(roll.session.document().manifest(), &before);
+    roll.session.undo(roll.session.stamp()).unwrap();
+    assert_eq!(roll.session.document().manifest(), &split);
+    roll.session.redo(roll.session.stamp()).unwrap();
+    assert_eq!(roll.session.document().manifest(), &before);
+}
+
+#[test]
+fn f2154_split_interpolates_expression_and_join_rejects_expression_or_different_notes() {
+    let mut roll = Roll::new();
+    assert!(roll.click(roll.at(0.75, 60), Modifiers::NONE).is_empty());
+    let edits = roll.transport_frame(1., vec![press(Key::I)]).1;
+    roll.apply(&edits);
+    assert_eq!(roll.notes(0)[3]["mpe"]["bend"], json!([0., 0.4, 0.5, 0.8]));
+    assert!(roll.transport_frame(1., vec![press(Key::N)]).1.is_empty());
+    roll.undo();
+    roll.focus_grid();
+    roll.key(Key::A, Modifiers::COMMAND, true);
+    assert!(roll.transport_frame(1., vec![press(Key::N)]).1.is_empty());
+}

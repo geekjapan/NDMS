@@ -270,6 +270,10 @@ pub enum Shortcut {
     FocusNext,
     #[serde(rename = "device.focusPrevious")]
     FocusPrevious,
+    #[serde(rename = "roll.splitNotes")]
+    RollSplitNotes,
+    #[serde(rename = "roll.joinNotes")]
+    RollJoinNotes,
     #[serde(rename = "roll.moveLeft")]
     RollMoveLeft,
     #[serde(rename = "roll.moveRight")]
@@ -906,6 +910,8 @@ impl Language {
             "Fold the piano roll" => "ピアノロールを折り畳む",
             "Fit to notes" => "ノートに合わせる",
             "Randomize" => "ランダム化",
+            "Split notes at playhead" => "再生位置でノートを分割",
+            "Join notes" => "ノートを連結",
             "Open detail in its own window" => "詳細を別ウィンドウで表示",
             "MIDI Learn" => "MIDI学習",
             "Freeze or unfreeze track" => "トラックをフリーズまたは解除",

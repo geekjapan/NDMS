@@ -362,6 +362,112 @@ impl Tools {
     }
 }
 
+fn split_notes(
+    clips: &ClipSet<'_>,
+    beat: f64,
+    selected: impl Fn(NoteId) -> bool,
+    edits: &mut Vec<Command>,
+    appended: &mut BTreeMap<ClipId, AppendedNotes>,
+) {
+    let mut sources = BTreeSet::new();
+    for &clip in &clips.clips {
+        let Some(local) = clips.local_in_clip(clip, beat) else {
+            continue;
+        };
+        for (index, note) in clip.notes.iter().enumerate() {
+            let Some(member) = clip.note(index) else {
+                continue;
+            };
+            if selected(member.id)
+                && local - note.start >= 1.0 / 1024.0
+                && note.end - local >= 1.0 / 1024.0
+                && clip
+                    .source
+                    .is_none_or(|source| sources.insert((source, index)))
+            {
+                edits.push(Command::SplitNote {
+                    note: member.id,
+                    beat: local,
+                });
+                let pending = appended
+                    .entry(clip.target.id)
+                    .or_insert_with(|| AppendedNotes::new(clip));
+                pending.originals.push(member.id);
+                pending.count += 1;
+            }
+        }
+    }
+}
+
+impl Editor {
+    pub(super) fn split_selected_notes(
+        &mut self,
+        clips: &ClipSet<'_>,
+        beat: f64,
+        out: &mut Vec<Command>,
+    ) {
+        let mut appended = BTreeMap::new();
+        split_notes(
+            clips,
+            beat,
+            |id| self.selected_notes.contains(&id),
+            out,
+            &mut appended,
+        );
+        if !appended.is_empty() {
+            self.tools.pending = Some(PendingSelection {
+                stamp: clips.active.target.session.stamp(),
+                clips: appended,
+            });
+        }
+    }
+
+    pub(super) fn join_selected_notes(&mut self, clips: &ClipSet<'_>, out: &mut Vec<Command>) {
+        let mut notes = self.selected_roll_notes(clips, self.note);
+        if notes.len() < 2 || notes.len() != self.selected_notes.len() {
+            return;
+        }
+        notes.sort_by(|a, b| {
+            a.note
+                .start
+                .total_cmp(&b.note.start)
+                .then(a.index.cmp(&b.index))
+        });
+        let first = notes[0];
+        let mut end = first.note.end;
+        // Reject mismatched extension fields too. A join keeps only the first note's payload.
+        let payload = |data: &Value| {
+            let mut fields = data.clone();
+            if let Some(fields) = fields.as_object_mut() {
+                fields.remove("start");
+                fields.remove("length");
+            }
+            fields
+        };
+        let original = payload(first.data());
+        for &member in &notes {
+            if member.clip.target.id != first.clip.target.id
+                || !member.data()["mpe"].is_null()
+                || member.note.start > end + 1e-8
+                || payload(member.data()) != original
+            {
+                return;
+            }
+            end = end.max(member.note.end);
+        }
+        out.push(Command::SetNoteLength {
+            note: first.id,
+            length: end - first.note.start,
+        });
+        out.extend(
+            notes[1..]
+                .iter()
+                .map(|note| Command::DeleteNote { note: note.id }),
+        );
+        self.select_note(first.clip.target, first.index);
+    }
+}
+
 impl Editor {
     #[expect(
         clippy::too_many_arguments,
@@ -543,36 +649,13 @@ impl Editor {
                 if released || clips.multi() {
                     let all = stroke.modifiers.shift || self.tools.split_all;
                     let hit = ClipSet::hit(visible, stroke.anchor);
-                    let mut sources = BTreeSet::new();
-                    for &clip in &clips.clips {
-                        let Some(local) = clips.local_in_clip(clip, beat) else {
-                            continue;
-                        };
-                        for (index, note) in clip.notes.iter().enumerate() {
-                            let Some(member) = clip.note(index) else {
-                                continue;
-                            };
-                            if (all || hit.is_some_and(|hit| hit.note.id == member.id))
-                                && local - note.start >= 1.0 / 1024.0
-                                && note.end - local >= 1.0 / 1024.0
-                                && clip
-                                    .source
-                                    .is_none_or(|source| sources.insert((source, index)))
-                            {
-                                edits.push(Command::SplitNote {
-                                    note: member.id,
-                                    beat: local,
-                                });
-                                if released {
-                                    let pending = appended
-                                        .entry(clip.target.id)
-                                        .or_insert_with(|| AppendedNotes::new(clip));
-                                    pending.originals.push(member.id);
-                                    pending.count += 1;
-                                }
-                            }
-                        }
-                    }
+                    split_notes(
+                        clips,
+                        beat,
+                        |id| all || hit.is_some_and(|hit| hit.note.id == id),
+                        &mut edits,
+                        &mut appended,
+                    );
                 }
                 if !released {
                     painter.vline(grid.x(beat), grid.canvas.y_range(), Stroke::new(1.0, AMBER));
