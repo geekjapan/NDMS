@@ -996,6 +996,28 @@ fn long_streaming_exports_match_unencoded_render() {
     }
 }
 
+/// ExportWindow.cs 217 adds the numerator in quarter beats when there are no markers.
+#[test]
+fn the_tail_of_an_unmarked_song_is_the_numerator_in_quarter_beats() {
+    let root = TempDir::new().unwrap();
+    let doc = impulses(root.path(), 1, FRAMES);
+    for (numerator, denominator, frames) in [(3, 4, 72_000), (6, 8, 144_000), (7, 8, 168_000)] {
+        let mut manifest = doc.manifest().clone();
+        manifest["transport"]["bpm"] = json!(120);
+        manifest["transport"]["timeSigNumerator"] = json!(numerator);
+        manifest["transport"]["timeSigDenominator"] = json!(denominator);
+        let doc = doc.with_manifest(manifest).unwrap();
+        let options = ExportOptions {
+            range: Some(0..480),
+            one_bar_tail: true,
+            ..Default::default()
+        };
+        let out = root.path().join(format!("{numerator}-{denominator}.wav"));
+        let report = export_mix(&doc, &out, &options, &AtomicBool::new(false)).unwrap();
+        assert_eq!(report.frames, 480 + frames, "{numerator}/{denominator}");
+    }
+}
+
 #[test]
 fn stems_sum_to_normalized_mix_and_tail_uses_final_meter() {
     let root = TempDir::new().unwrap();

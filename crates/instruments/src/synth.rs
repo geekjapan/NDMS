@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use crate::dsp::{
     Adsr, Envelope, Expression, FilterCoefficients, FilterState, Held, Key, Stage, VOICES, exp_map,
-    expression_coeff, pitch_ratio, rate, steps, velocity, voice_slot, wheel,
+    expression_coeff, pitch_ratio, rate, steps, velocity, voice_slot,
 };
 use crate::{InstrumentError, Parameter, Registration, decode_params};
 
@@ -464,7 +464,7 @@ impl crate::VoiceEngine for Synth {
     fn event(&mut self, event: &MidiEvent) {
         let channel = event.channel.min(15);
         let key = |id, pitch| Key { id, pitch, channel };
-        match event.kind {
+        match event.kind.with_normalized_controller() {
             MidiEventKind::NoteOn {
                 note_id,
                 pitch,
@@ -476,18 +476,28 @@ impl crate::VoiceEngine for Synth {
                 pitch,
                 velocity,
             } => self.note_on(key(note_id, pitch), velocity),
-            MidiEventKind::PitchBend { value } => self.global[0] = wheel(value) * 2.0,
-            MidiEventKind::ChannelPressure { value } => self.global[1] = velocity(value),
-            MidiEventKind::ControlChange {
+            MidiEventKind::Controller {
+                controller: 128,
+                value,
+                ..
+            } => self.global[0] = value * 2.0,
+            MidiEventKind::Controller {
+                controller: 129,
+                value,
+                ..
+            } => self.global[1] = value,
+            MidiEventKind::Controller {
                 controller: 74,
                 value,
-            } => self.global[2] = velocity(value) - 0.5,
-            MidiEventKind::ControlChange {
+                ..
+            } => self.global[2] = value - 0.5,
+            MidiEventKind::Controller {
                 controller: 64,
                 value,
+                ..
             } => {
                 let channel = 1_u16 << channel;
-                if value >= 64 {
+                if value >= 0.5 {
                     self.pedal |= channel;
                 } else {
                     self.pedal &= !channel;
@@ -501,7 +511,7 @@ impl crate::VoiceEngine for Synth {
                     }
                 }
             }
-            MidiEventKind::ControlChange {
+            MidiEventKind::Controller {
                 controller: 120 | 123,
                 ..
             }

@@ -419,29 +419,33 @@ impl Arrangement {
         song: &Song,
         commands: &mut Vec<Command>,
     ) {
-        use egui::{Key, Modifiers};
-        let ctx = ui.ctx().clone();
-        let chord = |key| {
-            ctx.format_shortcut(&egui::KeyboardShortcut::new(
-                Modifiers::COMMAND | Modifiers::SHIFT,
-                key,
-            ))
-        };
+        use crate::settings::Shortcut::{EditCopyAcross, EditDuplicateTime, EditInsertSilence};
         let mut requested = None;
         if self.has_time_selection() {
-            for (label, key, edit) in [
-                ("Duplicate time", Key::D, ClipEdit::DuplicateTime),
-                ("Insert silence", Key::I, ClipEdit::InsertSilence),
+            for (icon, label, key, edit) in [
+                (
+                    Glyph::Duplicate,
+                    "Duplicate time",
+                    EditDuplicateTime,
+                    ClipEdit::DuplicateTime,
+                ),
+                (
+                    Glyph::Plus,
+                    "Insert silence",
+                    EditInsertSilence,
+                    ClipEdit::InsertSilence,
+                ),
             ] {
-                if TrackMenu::command(ui, label, &chord(key), true).clicked() {
+                if menu::item(ui, icon, label, true, &shown_key(ui.ctx(), key)) {
                     requested = Some(edit);
                 }
             }
         } else {
-            if TrackMenu::command(ui, "Copy to Session", &chord(Key::C), true).clicked() {
+            let key = shown_key(ui.ctx(), EditCopyAcross);
+            if menu::item(ui, Glyph::Grid, "Copy to Session", true, &key) {
                 requested = Some(ClipEdit::CopyToSession(None));
             }
-            let menu = ui.menu_button("Copy to scene", |ui| {
+            let submenu = menu::submenu(ui, Glyph::Grid, "Copy to scene", |ui| {
                 let count = crate::studio::scene_count(session);
                 let scenes =
                     crate::song::array(&session.document().manifest()["session"]["scenes"]);
@@ -469,8 +473,7 @@ impl Arrangement {
                     },
                 );
             });
-            menu.response
-                .widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Copy to scene"));
+            submenu.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Copy to scene"));
         }
         if let Some(edit) = requested {
             self.apply_clip_edit(session, song, edit, commands);

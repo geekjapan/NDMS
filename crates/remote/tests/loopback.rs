@@ -21,6 +21,8 @@ use tungstenite::{Message, WebSocket, stream::MaybeTlsStream};
 mod focus;
 #[path = "loopback/macro_display.rs"]
 mod macro_display;
+#[path = "loopback/trust.rs"]
+mod trust;
 
 struct Bundle(PathBuf);
 

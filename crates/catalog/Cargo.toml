@@ -6,10 +6,14 @@ edition = "2024"
 license = "AGPL-3.0-only"
 
 [dependencies]
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+lzma-rust2 = { version = "0.25", default-features = false, features = ["std", "xz"] }
+ruzstd = "0.9"
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+tar = { version = "0.4.46", default-features = false }
 tempfile = "3"
 thiserror = "2"
 unicode-normalization = "0.1"
@@ -19,3 +23,6 @@ zip = { version = "=6.0.0", default-features = false, features = ["deflate-flate
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+lzma-rust2 = { version = "0.25", default-features = false, features = ["encoder", "std", "xz"] }

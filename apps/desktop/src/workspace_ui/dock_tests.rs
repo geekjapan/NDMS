@@ -1873,6 +1873,35 @@ fn short_dock_scroll_reaches_the_pan_law_and_resizing_preserves_undo_and_redo() 
 }
 
 #[test]
+fn every_saved_dock_height_paints_the_mixer_footer() {
+    let mut view = Harness::new(Preferences::default());
+    view.app.browser_visible = false;
+    view.app.show_inspector = false;
+    view.frame(vec![]);
+    for mode in ["Strips", "Stereo Map"] {
+        view.activate(mode);
+        for height in (200..=320).step_by(10) {
+            view.app.settings.current.dock_sizes.mixer = Some(height as f32);
+            for _ in 0..3 {
+                view.frame(vec![]);
+            }
+            let frame = view.frame(vec![]);
+            let edge = rect(&frame, MIXER).unwrap();
+            let dock = Rect::from_min_max(edge.left_bottom(), pos2(view.size.x, view.size.y - 31.));
+            for label in ["Compact", "Stereo", "Devices", "MIDI routes"] {
+                let painted = frame.shapes.iter().any(|shape| {
+                    matches!(&shape.shape, eframe::egui::Shape::Text(text)
+                        if text.galley.text() == label
+                            && shape.clip_rect.intersect(dock)
+                                .contains_rect(text.visual_bounding_rect()))
+                });
+                assert!(painted, "{mode} {height}px: {label} is not inside {dock:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn f0383_map_compact_and_routes_restore_from_egui_memory() {
     let mut view = Harness::new(Preferences::default());
     view.activate("Compact");
