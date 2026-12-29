@@ -690,6 +690,27 @@ fn pattern_wheel_groups_notches_for_400_ms_and_preserves_pressure() {
 }
 
 #[test]
+fn pattern_drag_keeps_turns_between_frames() {
+    let mut editor = PatternUi::new();
+    let start = editor.text("02", Some("C4"));
+    let mut turn = editor.text("06", Some("C4"));
+    turn.y -= 12.;
+    assert!(editor.pointer(start, true, Modifiers::NONE).is_empty());
+    let (_, commands) = editor.draw(
+        vec![Event::PointerMoved(turn), Event::PointerMoved(start)],
+        Modifiers::NONE,
+    );
+    assert!(commands.is_empty());
+    let commands = editor.pointer(start, false, Modifiers::NONE);
+    editor.apply(&commands);
+    let added = &array(editor.notes())[3..];
+    assert_eq!(added.len(), 5);
+    assert!(added[4]["velocity"].as_f64().unwrap() > 0.75);
+    editor.session.undo(editor.session.stamp()).unwrap();
+    assert_eq!(array(editor.notes()).len(), 3);
+}
+
+#[test]
 fn pattern_diagonal_paint_samples_the_first_position_inside_each_crossed_step() {
     for reverse in [false, true] {
         let mut editor = PatternUi::new();
@@ -840,11 +861,19 @@ fn pattern_ruler_follows_the_visible_page_and_source_playhead_without_editing_no
     let position = head(&output).expect("the beat ruler points at the sounding step");
     assert!((position.x - second.x).abs() < 2.);
     assert!(position.y < second.y && position.y > label.y);
+    let line = |output: &egui::FullOutput| {
+        output.shapes.iter().any(|s| matches!(&s.shape,
+        Shape::LineSegment {points: [a,b], stroke} if stroke.color == AMBER
+            && (a.x - position.x).abs() < 1. && a.x == b.x && a.y < second.y && b.y > second.y
+    ))
+    };
+    assert!(line(&output));
     let next = editor.text("Next", None);
     assert!(editor.click(next, Modifiers::NONE).is_empty());
     let (output, edits) = editor.draw(Vec::new(), Modifiers::NONE);
     assert!(edits.is_empty());
     assert!(head(&output).is_none());
+    assert!(!line(&output));
     assert!(labels(&output, "1.2").next().is_none());
     assert!(labels(&output, "2").next().is_some());
     assert!(labels(&output, "2.2").next().is_none());
