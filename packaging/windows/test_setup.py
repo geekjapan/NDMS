@@ -13,7 +13,7 @@ ROOT = HERE.parents[1]
 WINE = "/usr/lib/wine/wine64"
 
 
-class Setup(unittest.TestCase):
+class WineTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         if os.name != "posix" or not Path(WINE).is_file():
@@ -50,6 +50,8 @@ class Setup(unittest.TestCase):
             f"-DSTAGE={payload}", HERE / "ndms.nsi",
         ], check=True)
 
+
+class Setup(WineTest):
     def test_install_and_silent_staging_do_not_replace_existing_files(self):
         payload = self.base / "payload"
         (payload / "licenses").mkdir(parents=True)
