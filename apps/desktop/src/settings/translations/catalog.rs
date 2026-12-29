@@ -345,7 +345,9 @@ pub(in crate::settings) struct Catalog {
 }
 
 impl Catalog {
-    pub(in crate::settings) fn language_changed(&mut self) {
+    pub(in crate::settings) fn language_changed(&mut self, _saved: &Preferences) {
+        #[cfg(all(target_os = "macos", not(test)))]
+        super::macos::set(_saved.saved_translation().code());
         self.dismissed = false;
         self.preferences_changed = true;
     }
@@ -534,7 +536,7 @@ impl Catalog {
                         draft.startup_language_override = Some(running);
                         draft.translations.installed.insert(offer.code, pack);
                     }
-                    self.language_changed();
+                    self.language_changed(current);
                 } else if let Some(draft) = draft {
                     let packs = &mut draft.translations;
                     match offer.action(packs) {

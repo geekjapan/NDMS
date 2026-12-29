@@ -2,6 +2,8 @@
 // Language format adapted from Nota ea4778c2, Copyright (c) 2026 Nota DAW Team and contributors.
 
 mod catalog;
+#[cfg(any(target_os = "macos", test))]
+mod macos;
 mod pattern;
 pub(super) use catalog::Catalog;
 
@@ -150,12 +152,16 @@ impl Translation {
         }
     }
 
+    fn code(&self) -> &str {
+        match &self.pack {
+            Some(pack) => &pack.0.code,
+            None if self.builtin == Language::Japanese => "ja",
+            None => "en",
+        }
+    }
+
     pub(crate) fn uses_japanese(&self) -> bool {
-        self.pack
-            .as_ref()
-            .map_or(self.builtin == Language::Japanese, |pack| {
-                pack.0.code.split('-').next() == Some("ja")
-            })
+        self.code().split('-').next() == Some("ja")
     }
 
     pub(super) fn unused_label_count(&self) -> usize {
@@ -163,8 +169,7 @@ impl Translation {
     }
 
     pub(crate) fn manual_folder(&self) -> &'static str {
-        let code = self.pack.as_ref().map_or("", |pack| pack.0.code.as_str());
-        match code.split('-').next() {
+        match self.code().split('-').next() {
             Some("fr") => "fr/",
             Some("ru") => "ru/",
             _ => "",

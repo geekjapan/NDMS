@@ -3240,7 +3240,7 @@ impl Settings {
             if draft.language != self.current.language
                 || draft.translations != self.current.translations
             {
-                self.translation_catalog.language_changed();
+                self.translation_catalog.language_changed(draft);
             }
             draft.audio_input_setups.retain(|_, setup| {
                 setup.normalize();
