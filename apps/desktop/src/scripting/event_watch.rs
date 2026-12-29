@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::*;
-use crate::playback::cv_monitors::CvReadback;
+use crate::playback::{ListenerGraph, cv_monitors::CvReadback};
 use ndms_realtime::Snapshot;
 use ndms_remote::Fader;
 
@@ -30,6 +30,7 @@ pub(super) struct EventWatch {
     selection: Option<Value>,
     status: Vec<ListenerStatus>,
     mix: Vec<(Fader, f64)>,
+    graph: ListenerGraph,
 }
 
 #[derive(Clone, Default)]
@@ -207,11 +208,10 @@ impl EventWatch {
             self.active = None;
             self.stamp = session.stamp();
         }
-        self.mix = self
-            .listener
-            .preview(session)
-            .map(|preview| mix_changes(session, preview))
-            .unwrap_or_default();
+        if let Some(preview) = self.listener.preview(session) {
+            self.mix = mix_changes(session, preview);
+            self.graph = ListenerGraph::changes(session, preview);
+        }
         Ok(())
     }
 
@@ -505,6 +505,12 @@ impl ScriptPanel {
         }
     }
 
+    pub(crate) fn listener_graph(&self, session: &ProjectSession) -> Option<&ListenerGraph> {
+        let watch = self.watch.as_ref()?;
+        watch.listener.preview(session)?;
+        Some(&watch.graph)
+    }
+
     pub(crate) fn mix_previews(&self, session: &ProjectSession) -> &[(Fader, f64)] {
         self.watch
             .as_ref()
@@ -548,6 +554,7 @@ impl ScriptPanel {
             listener,
             stamp: session.stamp(),
             mix: Vec::new(),
+            graph: ListenerGraph::default(),
         });
         Ok(())
     }

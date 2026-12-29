@@ -4387,6 +4387,19 @@ impl Desktop {
     }
 
     fn poll_panels(&mut self, ctx: &Context) {
+        self.poll_panel_events(ctx);
+        if let Some(workspace) = &self.workspace {
+            let session = &workspace.session;
+            self.playback.sync_listener_graph(
+                ctx,
+                session,
+                &workspace.song.tempo,
+                self.scripts.listener_graph(session),
+            );
+        }
+    }
+
+    fn poll_panel_events(&mut self, ctx: &Context) {
         let browser = self.poll_browser(ctx);
         // Browser actions can withdraw a preset without changing the project stamp.
         self.sync_script_views();

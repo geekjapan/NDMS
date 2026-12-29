@@ -13,6 +13,8 @@ mod external_midi;
     all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
 ))]
 pub(crate) mod hosted_loading;
+mod listener;
+pub(crate) use listener::ListenerGraph;
 mod mapped_session;
 mod mcp;
 mod output_routing;
@@ -183,6 +185,11 @@ impl Drop for CancelPreparation {
 }
 
 enum GraphDestination {
+    Listener {
+        beat: f64,
+        change: GraphChange,
+        preview: ListenerGraph,
+    },
     Publish {
         beat: f64,
         change: GraphChange,
@@ -855,6 +862,7 @@ pub struct Playback {
     #[cfg(all(windows, target_pointer_width = "64"))]
     asio_recovery: Option<AsioSelection>,
     pending: Option<GraphRequest>,
+    listener_graph: ListenerGraph,
     hosted_install: Option<(ndms_realtime::HostedAttachReceipt, GraphBindings)>,
     mapped_session: Option<mapped_session::Pending>,
     mapped_output: Option<mapped_session::ApprovedOutput>,
@@ -2299,7 +2307,8 @@ impl Playback {
         if let Some(snapshot) = self.output.as_ref().map(Output::snapshot)
             && snapshot.playing
         {
-            self.beat = if self.session_transport_active(&snapshot)
+            self.beat = if !self.listener_graph.transport.is_empty()
+                || self.session_transport_active(&snapshot)
                 || self.graph_target != Some(snapshot.stamp)
             {
                 snapshot.session_beat
@@ -2456,6 +2465,7 @@ impl Playback {
         self.hosted_loads.disconnect();
         self.snapshot = None;
         self.graph_target = None;
+        self.listener_graph = ListenerGraph::default();
         self.render_extent = None;
         self.slots.clear();
         self.studio_requests.clear();
@@ -2551,6 +2561,9 @@ impl Playback {
                 return true;
             }
             change = GraphChange::Replace;
+        }
+        if !self.listener_graph.transport.is_empty() {
+            change = GraphChange::Tempo;
         }
         if matches!(
             change,
@@ -2666,34 +2679,17 @@ impl Playback {
             }
             return false;
         }
-        let Some(output) = &self.output else {
+        if self.output.is_none() {
             return false;
-        };
-        let rate = output.sample_rate();
-        let frames = output
-            .config()
-            .buffer_frames
-            .into_iter()
-            .chain(output.status().callback_frames)
-            .max();
-        let previous = self.hosted_workers.clone();
-        let attempt = self.live_hosted_plan(session).and_then(|plan| {
-            // A revision can publish while another take holds the checked attach path.
-            let plan =
-                self.stage_live_hosted(ctx, session, plan, &previous, (rate, frames), false)?;
-            prepare_graph(
-                ctx,
-                session,
-                plan,
-                rate,
-                frames,
-                previous,
-                GraphDestination::Publish {
-                    beat: self.beat,
-                    change,
-                },
-            )
-        });
+        }
+        let attempt = self.prepare_live_change(
+            ctx,
+            session,
+            GraphDestination::Publish {
+                beat: self.beat,
+                change,
+            },
+        );
         match attempt {
             Ok(job) => {
                 self.pending = Some(job);
@@ -2723,6 +2719,26 @@ impl Playback {
                 false
             }
         }
+    }
+
+    fn prepare_live_change(
+        &mut self,
+        ctx: &Context,
+        session: &ProjectSession,
+        destination: GraphDestination,
+    ) -> Result<GraphRequest, String> {
+        let output = self.output.as_ref().ok_or("No audio output.")?;
+        let rate = output.sample_rate();
+        let frames = output
+            .config()
+            .buffer_frames
+            .into_iter()
+            .chain(output.status().callback_frames)
+            .max();
+        let previous = self.hosted_workers.clone();
+        let plan = self.live_hosted_plan(session)?;
+        let plan = self.stage_live_hosted(ctx, session, plan, &previous, (rate, frames), false)?;
+        prepare_graph(ctx, session, plan, rate, frames, previous, destination)
     }
 
     fn retire_unconnected_loads(&mut self) {
@@ -2948,7 +2964,8 @@ impl Playback {
         let disk_observer =
             (self.streaming == StreamingPolicy::Disk).then(|| renderer.streaming_observer());
         match destination {
-            GraphDestination::Publish { change, .. } => {
+            GraphDestination::Listener { change, .. }
+            | GraphDestination::Publish { change, .. } => {
                 if let Some(output) = &mut self.output {
                     let control = output.control();
                     control.reclaim();
@@ -2992,7 +3009,15 @@ impl Playback {
                         cv_monitors,
                         stereo,
                     };
-                    let result = if let Some(request) = hosted_attach {
+                    let result = if let GraphDestination::Listener { .. } = destination {
+                        control
+                            .publish_listener_preview(
+                                target,
+                                renderer,
+                                change == GraphChange::Tempo,
+                            )
+                            .map(|()| None)
+                    } else if let Some(request) = hosted_attach {
                         // A presentation advance invalidates the previous one-use request.
                         let request = if prepared == target {
                             Ok(request)
@@ -3039,7 +3064,13 @@ impl Playback {
                         .map(|()| None)
                     };
                     match result {
-                        Ok(None) => self.install_bindings(bindings),
+                        Ok(None) => {
+                            self.listener_graph = match destination {
+                                GraphDestination::Listener { preview, .. } => preview,
+                                _ => ListenerGraph::default(),
+                            };
+                            self.install_bindings(bindings);
+                        }
                         Ok(Some(receipt)) => {
                             self.hosted_install = Some((receipt, bindings));
                             ctx.request_repaint();
@@ -3082,6 +3113,7 @@ impl Playback {
                     Ok(()) => {
                         let start_at =
                             start_at.map(|beat| if self.playing { self.beat } else { beat });
+                        self.listener_graph = ListenerGraph::default();
                         self.install_stream_state(target, route, workers);
                         self.render_extent = Some((target, duration));
                         self.disk_observer = disk_observer;
@@ -3173,7 +3205,13 @@ impl Playback {
         let hold_hosted_attach =
             recording.transport || recording.strata || self.arrangement_bus_recording;
         self.poll_custom_replacement(ctx, session, hold_hosted_attach);
-        self.poll_graph(ctx, session, tempo, hold_hosted_attach);
+        // The panel rechecks the listener's grants and transport before publishing its result.
+        if !matches!(
+            self.pending.as_ref().map(|job| &job.destination),
+            Some(GraphDestination::Listener { .. })
+        ) {
+            self.poll_graph(ctx, session, tempo, hold_hosted_attach);
+        }
         if self.hosted_install.is_none()
             && let Some((_, change)) = self.edit_after_custom_audio_attach.take()
         {
@@ -3355,7 +3393,10 @@ impl Playback {
             self.peak = [0.0; 2];
         } else if self.playing && playing {
             let session_active = self.session_transport_active(&snapshot);
-            self.beat = if session_active || self.graph_target != Some(snapshot.stamp) {
+            self.beat = if session_active
+                || !self.listener_graph.transport.is_empty()
+                || self.graph_target != Some(snapshot.stamp)
+            {
                 snapshot.session_beat
             } else {
                 tempo.frame_to_beat(position, sample_rate)
@@ -4062,12 +4103,13 @@ fn prepare_graph(
     previous: Vec<HostedWorker>,
     destination: GraphDestination,
 ) -> Result<GraphRequest, String> {
+    let mut document = Playback::live_recording_document(session)?.into_owned();
+    if let GraphDestination::Listener { preview, .. } = &destination {
+        document = preview.apply(document)?;
+    }
     prepare_graph_document(
         ctx,
-        (
-            session,
-            Playback::live_recording_document(session)?.into_owned(),
-        ),
+        (session, document),
         plan,
         rate,
         callback_frames,
@@ -4092,7 +4134,7 @@ fn prepare_graph_document(
     let target = stamp(session);
     let warm_beat = match &destination {
         GraphDestination::Open { start_at, .. } => start_at.unwrap_or(0.0),
-        GraphDestination::Publish { beat, .. } => *beat,
+        GraphDestination::Listener { beat, .. } | GraphDestination::Publish { beat, .. } => *beat,
     };
     let ctx = ctx.clone();
     let (sender, incoming) = mpsc::channel();

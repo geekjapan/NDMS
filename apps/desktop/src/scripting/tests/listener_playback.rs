@@ -143,6 +143,14 @@ fn f2337_transport_preview_retimes_and_wraps_until_stop() {
     "#,
         1.,
     );
+    let original = app
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .document()
+        .manifest()
+        .clone();
     app.playback.play_recording_test_clock();
     wait_for(&mut app, &ctx, "faster", |s| {
         s.playing && s.session_bpm == 180.
@@ -156,9 +164,6 @@ fn f2337_transport_preview_retimes_and_wraps_until_stop() {
         !s.playing && s.session_bpm == 120.
     });
     let session = &app.workspace.as_ref().unwrap().session;
-    assert_eq!(
-        session.document().manifest()["transport"],
-        json!({"bpm":120})
-    );
+    assert_eq!(session.document().manifest(), &original);
     assert!(!session.can_undo() && !session.is_dirty());
 }
