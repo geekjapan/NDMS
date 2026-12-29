@@ -12,6 +12,7 @@ type Spans = [Vec<(f64, f64)>; 128];
 pub(super) struct Placement {
     expected: Option<Stamp>,
     pending: Option<Pending>,
+    pub(super) quantize: Option<(Stamp, ClipId, Vec<Command>)>,
 }
 
 struct Pending {
@@ -225,6 +226,23 @@ impl Editor {
         lost_focus: bool,
         commands: &mut Vec<Command>,
     ) {
+        // Quantize settles the previous placement as its own undo step. Moving
+        // starts onto the grid must never schedule another same-pitch overwrite.
+        if let Some((mut expected, owner, moves)) = self.placement.quantize.take()
+            && expected == stamp
+            && owner == active
+            && self.page == Page::Clip
+            && commands.is_empty()
+        {
+            *commands = self.settle_note_placement(stamp);
+            if commands.is_empty() {
+                *commands = moves;
+            } else if !moves.is_empty() {
+                expected.revision = stamp.revision.saturating_add(1);
+                self.placement.quantize = Some((expected, owner, moves));
+            }
+            return;
+        }
         let pending = self.placement.pending.as_ref();
         let discard = pending.is_some_and(|p| {
             commands

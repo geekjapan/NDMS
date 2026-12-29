@@ -1323,7 +1323,7 @@ impl Editor {
                 .on_hover_text("Duplicate selected notes (Ctrl+D or Cmd+D in the piano roll)")
                 .clicked();
             if !editor.clip_panel.midi.shown {
-                editor.quantize_menu(ui, clips, out);
+                editor.quantize_menu(ui, clips);
                 if !array(&target.track_data["articulationMap"]["articulations"]).is_empty() {
                     ui.menu_button("Display", |ui| {
                         ui.checkbox(
@@ -2961,7 +2961,7 @@ impl Editor {
                     }
                 }
                 Section::Notes => {
-                    self.quantize_menu(ui, clips, out);
+                    self.quantize_menu(ui, clips);
                     if !self.selected_notes.is_empty() {
                         side_panel::more(ui, 6.0, |ui| self.note_properties(ui, clips, out));
                     } else {

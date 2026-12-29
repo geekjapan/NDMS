@@ -71,7 +71,7 @@ impl Editor {
             return true;
         }
         if shortcut_pressed(ui, Modifiers::NONE, Key::Q) {
-            self.quantize_notes(clips, true, out);
+            self.quantize_notes(clips, true);
             return true;
         }
         false
@@ -215,12 +215,7 @@ impl Editor {
         }
     }
 
-    pub(in crate::editor) fn quantize_menu(
-        &mut self,
-        ui: &mut Ui,
-        clips: &ClipSet<'_>,
-        out: &mut Vec<Command>,
-    ) {
+    pub(in crate::editor) fn quantize_menu(&mut self, ui: &mut Ui, clips: &ClipSet<'_>) {
         ui.menu_button("Quantize", |ui| {
             let prefs = &mut self.clip_panel;
             ui.label("Note starts · Q snaps fully");
@@ -232,13 +227,17 @@ impl Editor {
             ui.checkbox(&mut prefs.quantize_triplet, "Triplets");
             ui.add(egui::Slider::new(&mut prefs.quantize_strength, 0..=100).text("Strength %"));
             if ui.button("Quantize notes").clicked() {
-                self.quantize_notes(clips, false, out);
+                self.quantize_notes(clips, false);
                 ui.close();
             }
         });
     }
 
-    fn quantize_notes(&self, clips: &ClipSet<'_>, selected_only: bool, out: &mut Vec<Command>) {
+    fn quantize_notes(&mut self, clips: &ClipSet<'_>, selected_only: bool) {
+        if selected_only && self.selected_notes.is_empty() {
+            return;
+        }
+        let mut moves = Vec::new();
         let prefs = self.clip_panel;
         let step = STEPS[prefs.quantize_step.min(STEPS.len() - 1)].0
             * if prefs.quantize_triplet { 2. / 3. } else { 1. };
@@ -302,11 +301,16 @@ impl Editor {
             }
             let delta = (at + (q - at) * strength).clamp(lo, hi) - at;
             if delta.abs() > 1e-9 {
-                out.push(Command::MoveNote {
+                moves.push(Command::MoveNote {
                     note: n.id,
                     start: (n.note.start + delta).max(0.),
                 });
             }
         }
+        self.placement.quantize = Some((
+            clips.active.target.session.stamp(),
+            clips.active.target.id,
+            moves,
+        ));
     }
 }
