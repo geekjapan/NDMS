@@ -364,11 +364,67 @@ pub(super) fn palette_builtins(
         })
 }
 
+fn builtin_type(slug: &str) -> &'static str {
+    match slug {
+        "physical" => "Physical synth",
+        "aurora" => "Wavetable synth",
+        "volt" => "Analog synth",
+        "pendulum" => "Arp synth",
+        "operator" => "FM synth",
+        "grain" => "Granular synth",
+        "flux" => "Vector morph synth",
+        "rhythm" => "Drum machine",
+        "monolith" => "Mono synth",
+        "pentad" => "Poly synth",
+        "consort" => "Paraphonic synth",
+        "twin" => "Morphing poly",
+        "external-midi" => "Hardware synth",
+        "custom-instrument" => "Custom instrument",
+        "keys" => "Electric piano",
+        "mosaic" => "Multisample",
+        "eq3" => "3-band EQ",
+        "eq" => "8-band EQ",
+        "prism" => "Multiband dynamics",
+        "lens" => "Analyzer / scope",
+        "chamber" => "Hybrid reverb",
+        "auto-gain" => "Gain",
+        "shutter" => "Gate",
+        "amp" => "Amplifier",
+        "auto-filter" => "Envelope + LFO",
+        "vintage" => "Vintage saturator",
+        "forge" => "Saturator",
+        "auto-pan" => "Auto pan",
+        "flanger" => "Flanger",
+        "phaser" => "Phaser",
+        "chorus" => "Chorus",
+        "color" => "Color",
+        "custom-audio-effect" => "Custom",
+        "vocoder" => "Vocoder",
+        "shifter" => "Shifter",
+        "fusion" => "Fusion",
+        "auto-shift" => "Pitch correction",
+        "beat-repeat" => "Glitch repeats",
+        "crush" => "Bit crusher",
+        "dynamic-eq" => "Dynamic EQ",
+        "ceiling" => "Limiter",
+        "strata" => "Looper",
+        "arpeggiator" => "Step arpeggiator",
+        "chord" => "Stacked intervals",
+        "scale" => "Pitch quantize",
+        "note-length" => "Force note length",
+        "velocity" => "Velocity shaping",
+        "random" => "Random transpose",
+        "midi-effect-rack" => "Chains of MIDI effects",
+        "custom-midi-effect" => "Custom MIDI",
+        _ => "Built-in",
+    }
+}
+
 fn catalog(stage: DeviceKind, plugins: &[PluginDescriptor]) -> Vec<Row> {
-    let (categories, detail, prefix) = match stage {
-        DeviceKind::Instrument => (INSTRUMENTS, "Instrument", "instrument"),
-        DeviceKind::Audio => (AUDIO, "Audio effect", "audio"),
-        DeviceKind::Midi => (MIDI, "MIDI effect", "midi"),
+    let (categories, prefix) = match stage {
+        DeviceKind::Instrument => (INSTRUMENTS, "instrument"),
+        DeviceKind::Audio => (AUDIO, "audio"),
+        DeviceKind::Midi => (MIDI, "midi"),
     };
     let mut rows: Vec<_> = available_devices(stage)
         .into_iter()
@@ -391,7 +447,7 @@ fn catalog(stage: DeviceKind, plugins: &[PluginDescriptor]) -> Vec<Row> {
                 source: Source::Builtin(kind),
                 key: format!("{prefix}:{slug}"),
                 name,
-                detail,
+                detail: builtin_type(slug),
                 category: categories
                     .iter()
                     .find_map(|(name, slugs)| slugs.contains(&slug).then_some(*name))

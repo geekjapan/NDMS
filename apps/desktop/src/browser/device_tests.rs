@@ -979,10 +979,59 @@ fn track_inspector_keeps_manual_mute_when_undoing_a_track_rename() {
 }
 
 #[test]
+fn f1755_builtin_type_tags_are_searchable_and_yield_to_short_names() {
+    for (tab, query, name, detail) in [
+        (Tab::Instruments, "Nota Aurora", "Aurora", "Wavetable synth"),
+        (
+            Tab::Instruments,
+            "paraphonic",
+            "Consort",
+            "Paraphonic synth",
+        ),
+        (
+            Tab::AudioEffects,
+            "multiband dynamics",
+            "Prism",
+            "Multiband dynamics",
+        ),
+        (
+            Tab::MidiEffects,
+            "stacked intervals",
+            "Chord",
+            "Stacked intervals",
+        ),
+    ] {
+        let ctx = context();
+        let session = ProjectSession::new(ProjectDocument::new());
+        let mut browser = BrowserState {
+            tab,
+            ..Default::default()
+        };
+        let mut draw = |events, width| {
+            ctx.run(input(events, width), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| browser.show(ui, &session, None, 0.0));
+            })
+        };
+        let search = text_position(&draw(vec![], 460.), "Search devices").unwrap();
+        for pressed in [true, false] {
+            draw(pointer(search, egui::PointerButton::Primary, pressed), 460.);
+        }
+        let output = draw(vec![Event::Text(query.into())], 460.);
+        let short = text_position(&output, name).unwrap_or_else(|| panic!("Missing {name}"));
+        let tag = text_position(&output, detail).unwrap_or_else(|| panic!("Missing {detail}"));
+        assert!(tag.x > short.x && (tag.y - short.y).abs() < 3.);
+        let narrow = draw(vec![], 252.);
+        assert!(text_position(&narrow, name).is_some(), "{name}");
+        assert!(text_position(&narrow, detail).is_none(), "{detail}");
+    }
+}
+
+#[test]
 fn device_favorites_and_view_options_survive_browser_restart() {
     let ctx = context();
     let settings = tempfile::tempdir().unwrap();
     let mut desktop = Desktop::empty(None, Vec::new());
+    desktop.settings.current.dock_sizes = serde_json::from_value(json!({"browser":420.})).unwrap();
     desktop.browser.configure(Some(settings.path().to_owned()));
     desktop.workspace = Some(Workspace::new(ProjectDocument::new(), &ctx, false));
     desktop.browser_visible = true;
@@ -991,7 +1040,7 @@ fn device_favorites_and_view_options_survive_browser_restart() {
     let output = frame(Vec::new());
     frame(vec![click(&output, "MIDI Effects")]);
     let output = frame(Vec::new());
-    assert!(text_position(&output, "MIDI effect").is_some());
+    assert!(text_position(&output, "Stacked intervals").is_some());
     let chord = text_position(&output, "Chord").unwrap();
     frame(pointer(chord, egui::PointerButton::Secondary, true));
     frame(pointer(chord, egui::PointerButton::Secondary, false));
@@ -1044,6 +1093,7 @@ fn device_favorites_and_view_options_survive_browser_restart() {
     drop(desktop);
     let ctx = context();
     let mut desktop = Desktop::empty(None, Vec::new());
+    desktop.settings.current.dock_sizes = serde_json::from_value(json!({"browser":420.})).unwrap();
     desktop.browser.configure(Some(settings.path().to_owned()));
     desktop.workspace = Some(Workspace::new(ProjectDocument::new(), &ctx, false));
     desktop.browser_visible = true;
@@ -1059,7 +1109,7 @@ fn device_favorites_and_view_options_survive_browser_restart() {
             .is_some_and(|label| label.starts_with("Built-in ("))
     }));
     assert!(text_position(&output, "Generate").is_none());
-    assert!(text_position(&output, "MIDI effect").is_none());
+    assert!(text_position(&output, "Stacked intervals").is_none());
     assert!(
         text_position(&output, "Arp").unwrap().y < text_position(&output, "★ Chord").unwrap().y
     );
