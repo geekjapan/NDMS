@@ -10,8 +10,9 @@ use serde_json::{Value, json};
 
 use super::{Node, empty_text, node_index, row_list, text};
 use crate::state::Engine;
-use crate::tracks::identity::{Edit, List, structural_manifest, with_edit};
+use crate::tracks::identity::{Edit, List};
 use crate::{NotaEngine, NotaResult, access, change};
+use ndms_racks::{grouping::Family, links::CvTarget};
 
 fn kind(row: &Value) -> Option<i32> {
     i32::try_from(row["kind"].as_i64()?).ok()
@@ -164,15 +165,12 @@ pub extern "C" fn nota_track_move_midi_effect(
         if from == to {
             return Ok(());
         }
-        with_edit(
-            engine,
-            |engine| {
-                structural_manifest(engine, |manifest| {
-                    let rows = row_list(node.get_mut(manifest), "midiEffects")?;
-                    let row = rows.remove(from);
-                    rows.insert(to, row);
-                    Ok(())
-                })
+        engine.edit_manifest_with_routing(
+            |manifest| {
+                let rows = row_list(node.get_mut(manifest), "midiEffects")?;
+                let row = rows.remove(from);
+                rows.insert(to, row);
+                super::remap_devices(manifest, node, Family::Midi, Edit::Move(from, to))
             },
             |ids, _| ids.edit(List::Top { track, midi: true }, Edit::Move(from, to)),
         )
@@ -187,24 +185,17 @@ pub extern "C" fn nota_track_remove_midi_effect(
 ) -> NotaResult {
     change(handle, |engine| {
         let node = node(engine, track).ok_or(NotaResult::Unknown)?;
-        with_edit(
-            engine,
-            |engine| {
-                engine.edit_manifest(|manifest| {
-                    let rows = row_list(node.get_mut(manifest), "midiEffects")?;
-                    if index as usize >= rows.len() {
-                        return Err(NotaResult::Unknown);
-                    }
-                    rows.remove(index as usize);
-                    Ok(())
-                })
+        let index = usize::try_from(index).map_err(|_| NotaResult::Unknown)?;
+        engine.edit_manifest_with_routing(
+            |manifest| {
+                let rows = row_list(node.get_mut(manifest), "midiEffects")?;
+                if index >= rows.len() {
+                    return Err(NotaResult::Unknown);
+                }
+                rows.remove(index);
+                super::remap_devices(manifest, node, Family::Midi, Edit::Remove(index))
             },
-            |ids, _| {
-                ids.edit(
-                    List::Top { track, midi: true },
-                    Edit::Remove(index as usize),
-                )
-            },
+            |ids, _| ids.edit(List::Top { track, midi: true }, Edit::Remove(index)),
         )
     })
 }
@@ -335,8 +326,17 @@ pub extern "C" fn nota_midi_effect_set_param(
                 value.clamp(param.min, param.max),
             );
         }
-        edit_row(engine, track, index, |row| {
-            put_parameter(row, parameter, value)
+        let node = node(engine, track).ok_or(NotaResult::InvalidArg)?;
+        engine.edit_live_manifest(|manifest| {
+            let row = &mut node.get_mut(manifest)["midiEffects"][index as usize];
+            put_parameter(row, parameter, value)?;
+            CvTarget::Midi(index as usize).set_base(
+                manifest,
+                node.into(),
+                parameter as usize,
+                value.clamp(param.min, param.max),
+            );
+            Ok(())
         })
     })
 }

@@ -893,6 +893,31 @@ fn set_parameter(
     index: usize,
     value: f64,
 ) -> Result<(), SessionError> {
+    use ndms_racks::links::{CvTarget, LinkOwner};
+
+    if !write_parameter(edit, pos, index, value)? {
+        return Ok(());
+    }
+    let target = match pos.kind {
+        DeviceKind::Instrument => CvTarget::Instrument,
+        DeviceKind::Audio => CvTarget::Audio(pos.index),
+        DeviceKind::Midi => CvTarget::Midi(pos.index),
+    };
+    target.set_base(
+        &mut edit.manifest,
+        LinkOwner::Track(pos.track),
+        index,
+        value as f32,
+    );
+    Ok(())
+}
+
+fn write_parameter(
+    edit: &mut Candidate<'_>,
+    pos: DevicePosition,
+    index: usize,
+    value: f64,
+) -> Result<bool, SessionError> {
     let node = get(edit, pos);
     let code = code(node, pos.kind)?;
     let (min, max) = parameter_range(node, pos.kind, index)?;
@@ -916,7 +941,7 @@ fn set_parameter(
         let old_state = read_native_state(edit, pos)?;
         let values = ndms_instruments::parameter_values(code, old_state.as_deref())?;
         if values[index] == value as f32 {
-            return Ok(());
+            return Ok(false);
         }
         let bytes = ndms_instruments::with_parameter_value(
             code,
@@ -924,15 +949,17 @@ fn set_parameter(
             index,
             value as f32,
         )?;
-        return set_native_state(edit, pos, &bytes);
+        set_native_state(edit, pos, &bytes)?;
+        return Ok(true);
     }
     if pos.kind == DeviceKind::Midi {
         let mut params = ndms_midi_effects::parameter_values(node)?;
-        if params[index] != value as f32 {
-            params[index] = value as f32;
-            object(get_mut(edit, pos)?, "MIDI effect")?.insert("params".into(), json!(params));
+        if params[index] == value as f32 {
+            return Ok(false);
         }
-        return Ok(());
+        params[index] = value as f32;
+        object(get_mut(edit, pos)?, "MIDI effect")?.insert("params".into(), json!(params));
+        return Ok(true);
     }
     if pos.kind == DeviceKind::Instrument {
         if let Some(state) = read_native_state_with_limit(&edit.document, node, 4096)?
@@ -940,12 +967,13 @@ fn set_parameter(
         {
             let sampler = &node["sampler"];
             let controls = ndms_instruments::sampler_controls(sampler, Some(&state))?;
-            if controls[index] != value as f32 {
-                let bytes =
-                    ndms_instruments::sampler_control_state(sampler, &state, index, value as f32)?;
-                store_sampler_state(edit, pos, &bytes)?;
+            if controls[index] == value as f32 {
+                return Ok(false);
             }
-            return Ok(());
+            let bytes =
+                ndms_instruments::sampler_control_state(sampler, &state, index, value as f32)?;
+            store_sampler_state(edit, pos, &bytes)?;
+            return Ok(true);
         }
         return set_sampler_parameter(edit, pos, index, value);
     }
@@ -962,7 +990,7 @@ fn set_parameter(
         .and_then(Value::as_f64)
         .unwrap_or(f64::from(defaults[index]));
     if current_value == value {
-        return Ok(());
+        return Ok(false);
     }
     let node = get_mut(edit, pos)?;
     let params = list(node, "params")?;
@@ -970,7 +998,7 @@ fn set_parameter(
         params.push(json!(default));
     }
     params[index] = json!(value);
-    Ok(())
+    Ok(true)
 }
 
 fn set_sampler_parameter(
@@ -978,7 +1006,7 @@ fn set_sampler_parameter(
     pos: DevicePosition,
     index: usize,
     value: f64,
-) -> Result<(), SessionError> {
+) -> Result<bool, SessionError> {
     let mut params = defaults(DeviceKind::Instrument, 1).expect("Sampler registration");
     let sampler = &get(edit, pos)["sampler"];
     if sampler["loop"].as_bool() == Some(true)
@@ -1010,17 +1038,18 @@ fn set_sampler_parameter(
             }
         }
     }
-    if params[index] != value as f32 {
-        params[index] = value as f32;
-        let sampler = object(get_mut(edit, pos)?, "instrument")?
-            .entry("sampler")
-            .or_insert_with(|| json!({}));
-        if sampler.is_null() {
-            *sampler = json!({});
-        }
-        object(sampler, "sampler")?.insert("params".into(), json!(params));
+    if params[index] == value as f32 {
+        return Ok(false);
     }
-    Ok(())
+    params[index] = value as f32;
+    let sampler = object(get_mut(edit, pos)?, "instrument")?
+        .entry("sampler")
+        .or_insert_with(|| json!({}));
+    if sampler.is_null() {
+        *sampler = json!({});
+    }
+    object(sampler, "sampler")?.insert("params".into(), json!(params));
+    Ok(true)
 }
 
 pub(crate) fn remap(

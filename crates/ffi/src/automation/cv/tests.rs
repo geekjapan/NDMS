@@ -1,0 +1,447 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use super::{edits::*, *};
+use crate::{
+    automation::modulation::nota_track_add_modulator,
+    live_midi::nota_track_note_on,
+    midi_rack::nota_rack_chain_midi_add,
+    nota_engine_create, nota_engine_destroy, nota_engine_render_device_block,
+    rack::{nota_engine_add_instrument_rack_track, nota_rack_add_chain},
+    track_instrument::nota_engine_add_volt_synth_track,
+};
+
+#[test]
+fn nested_midi_cv_target_keeps_the_song_audible() {
+    for linked in [false, true] {
+        let engine = nota_engine_create();
+        let other = nota_engine_add_volt_synth_track(engine);
+        let track = nota_engine_add_instrument_rack_track(engine);
+        assert_eq!(nota_rack_add_chain(engine, track, 0), 0);
+        assert_eq!(nota_rack_chain_midi_add(engine, track, 0, 1), 0);
+        let lfo = nota_track_add_modulator(engine, track, 0);
+        if linked {
+            assert_eq!(
+                nota_track_add_nested_cv_link(
+                    engine, track, 0, lfo, -1, -1, -1, -1, 2, track, -1, 0, -1000, 0,
+                ),
+                0
+            );
+        }
+        let notes = [other, track].map(|id| nota_track_note_on(engine, id, 60, 0.9));
+        let mut failed = 0;
+        let mut peak = 0.0_f32;
+        for _ in 0..40 {
+            let mut pcm = [0.0; 1024];
+            let result = unsafe { nota_engine_render_device_block(engine, pcm.as_mut_ptr(), 512) };
+            failed += usize::from(result != NotaResult::Ok);
+            peak = pcm.iter().fold(peak, |max, sample| max.max(sample.abs()));
+        }
+        nota_engine_destroy(engine);
+        println!("linked={linked} notes={notes:?} failed={failed}/40 peak={peak}");
+        assert_eq!(failed, 0, "linked={linked}, peak={peak}");
+        assert_eq!(notes, [NotaResult::Ok; 2]);
+        assert!(peak > 0.0);
+    }
+}
+
+#[test]
+fn audio_removal_follows_parameter_sources_and_destinations_across_tracks() {
+    use crate::devices::{nota_track_add_builtin_device, nota_track_remove_device};
+
+    let e = nota_engine_create();
+    let track = crate::nota_engine_add_audio_track(e);
+    let master = MASTER_TRACK_ID;
+    assert_eq!(nota_track_add_builtin_device(e, track, 1), 0);
+    assert_eq!(nota_track_add_builtin_device(e, track, 0), 1);
+    assert_eq!(nota_track_add_builtin_device(e, master, 4), 0);
+    let lfo = nota_track_add_modulator(e, track, 0);
+    let other = nota_track_add_modulator(e, master, 0);
+    assert_eq!(nota_track_add_cv_link(e, track, lfo, 1, 2), 0);
+    assert_eq!(
+        nota_track_add_cv_link_from_param(e, track, 1, 2, master, 0, 0),
+        1
+    );
+    assert_eq!(nota_track_add_cv_link_to(e, master, other, track, 1, 2), 0);
+    assert_eq!(nota_track_add_cv_link(e, master, other, 0, 1), 1);
+    let id = nota_routing_cv_id(e, master, 0);
+    assert_ne!(id, 0);
+    assert_eq!(nota_track_remove_device(e, track, 0), NotaResult::Ok);
+    assert_eq!(nota_track_cv_link_device(e, track, 0), 0);
+    assert_eq!(nota_track_cv_link_source_device(e, track, 1), 0);
+    assert_eq!(nota_track_cv_link_device(e, master, 0), 0);
+    assert_eq!(nota_routing_cv_id(e, master, 0), id);
+    assert_eq!(nota_track_remove_device(e, track, 0), NotaResult::Ok);
+    assert_eq!(nota_track_cv_link_count(e, track), 0);
+    assert_eq!(nota_track_cv_link_count(e, master), 1);
+    assert_eq!(nota_track_cv_link_param(e, master, 0), 1);
+    assert_eq!(crate::history::nota_engine_undo(e), NotaResult::Ok);
+    assert_eq!(nota_routing_cv_id(e, master, 0), id);
+    assert_eq!(crate::history::nota_engine_redo(e), NotaResult::Ok);
+    assert_eq!(nota_track_cv_link_count(e, track), 0);
+    nota_engine_destroy(e);
+}
+
+#[test]
+fn midi_reorder_follows_the_host_and_leaves_instrument_rack_links_alone() {
+    use crate::{
+        devices::midi::{
+            nota_track_add_midi_effect, nota_track_move_midi_effect, nota_track_remove_midi_effect,
+        },
+        history::{nota_engine_redo, nota_engine_undo},
+        midi_rack::nota_midirack_chain_device_add,
+    };
+    let e = nota_engine_create();
+    let owner = crate::nota_engine_add_audio_track(e);
+    let track = nota_engine_add_instrument_rack_track(e);
+    assert_eq!(nota_rack_add_chain(e, track, 0), 0);
+    assert_eq!(nota_rack_chain_midi_add(e, track, 0, 1), 0);
+    assert_eq!(nota_track_add_midi_effect(e, track, 2), 0);
+    assert_eq!(nota_track_add_midi_effect(e, track, 6), 1);
+    assert_eq!(nota_midirack_chain_device_add(e, track, 1, 0, 1), 0);
+    let lfo = nota_track_add_modulator(e, owner, 0);
+    assert_eq!(
+        nota_track_add_cv_link_to_target(e, owner, lfo, 2, track, 0, 2),
+        0
+    );
+    for (index, host) in [(1, -1001), (2, -1)] {
+        assert_eq!(
+            nota_track_add_nested_cv_link(
+                e, owner, 0, lfo, -1, -1, -1, -1, 2, track, host, 0, -1000, 0
+            ),
+            index
+        );
+    }
+    let routes = || [0, 1, 2].map(|index| nota_track_cv_link_device(e, owner, index));
+    let ids = || [0, 1, 2].map(|index| nota_routing_cv_id(e, owner, index));
+    let original = ids();
+    assert!(original.iter().all(|id| *id != 0));
+    assert_eq!(nota_track_move_midi_effect(e, track, 1, 0), NotaResult::Ok);
+    assert_eq!(routes(), [1, -1000, -1]);
+    assert_eq!(ids(), original);
+    assert_eq!(nota_engine_undo(e), NotaResult::Ok);
+    assert_eq!(routes(), [0, -1001, -1]);
+    assert_eq!(nota_engine_redo(e), NotaResult::Ok);
+    assert_eq!(routes(), [1, -1000, -1]);
+    assert_eq!(nota_track_remove_midi_effect(e, track, 0), NotaResult::Ok);
+    assert_eq!(nota_track_cv_link_count(e, owner), 2);
+    assert_eq!(ids(), [original[0], original[2], 0]);
+    assert_eq!(nota_track_cv_link_device(e, owner, 0), 0);
+    assert_eq!(nota_track_remove_midi_effect(e, track, 0), NotaResult::Ok);
+    assert_eq!(nota_track_cv_link_count(e, owner), 1);
+    assert_eq!(nota_routing_cv_id(e, owner, 0), original[2]);
+    nota_engine_destroy(e);
+}
+
+#[test]
+fn rack_knobs_update_only_matching_cv_bases_across_tracks_and_save() {
+    use crate::{
+        devices::midi::{nota_midi_effect_set_param, nota_track_add_midi_effect},
+        midi_rack::{nota_rack_chain_midi_param_get, nota_rack_chain_midi_param_set},
+        rack::nota_rack_chain_instrument_param_set,
+    };
+    let e = nota_engine_create();
+    let owner = crate::nota_engine_add_audio_track(e);
+    let track = nota_engine_add_instrument_rack_track(e);
+    assert_eq!(nota_rack_add_chain(e, track, 6), 0);
+    assert_eq!(nota_rack_chain_midi_add(e, track, 0, 2), 0);
+    assert_eq!(nota_track_add_midi_effect(e, track, 2), 0);
+    let lfo = nota_track_add_modulator(e, owner, 0);
+    let local = nota_track_add_modulator(e, track, 0);
+    for (source, id) in [(owner, lfo), (track, local)] {
+        assert_eq!(
+            nota_track_add_nested_cv_link(
+                e, source, 0, id, -1, -1, -1, -1, 2, track, -1, 0, -1000, 2
+            ),
+            0
+        );
+    }
+    assert_eq!(
+        nota_track_add_nested_cv_link(e, owner, 0, lfo, -1, -1, -1, -1, 1, track, -1, 0, -1, 16),
+        1
+    );
+    assert_eq!(
+        nota_track_add_cv_link_to_target(e, owner, lfo, 2, track, 0, 2),
+        2
+    );
+    let bases = || [0, 1, 2].map(|index| nota_track_cv_link_base(e, owner, index));
+    let initial = bases();
+    nota_rack_chain_midi_param_set(e, track, 0, 0, 2, 30.0);
+    assert_eq!(bases(), [24.0, initial[1], initial[2]]);
+    assert_eq!(nota_track_cv_link_base(e, track, 0), 24.0);
+    nota_rack_chain_instrument_param_set(e, track, 0, 16, 0.25);
+    assert_eq!(
+        nota_midi_effect_set_param(e, track, 0, 2, -5.0),
+        NotaResult::Ok
+    );
+    assert_eq!(bases(), [24.0, 0.25, -5.0]);
+
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("rack.nota");
+    assert!(access(e, false, false, |engine| ndms_storage::save_as(
+        engine.document(),
+        &path
+    )
+    .is_ok()));
+    let reopened = ndms_project::ProjectDocument::open(&path).unwrap();
+    let links = &reopened.manifest()["tracks"][0]["cvLinks"];
+    assert_eq!(
+        [0, 1, 2].map(|index| links[index]["base"].as_f64().unwrap() as f32),
+        bases()
+    );
+    ndms_engine::Renderer::prepare(&reopened, 48_000).unwrap();
+    assert_eq!(nota_track_remove_cv_link(e, owner, 0), NotaResult::Ok);
+    assert_eq!(nota_rack_chain_midi_param_get(e, track, 0, 0, 2), 24.0);
+    nota_engine_destroy(e);
+}
+
+#[test]
+fn midi_rack_macro_cv_reads_and_restores_rack_state() {
+    use crate::{
+        devices::midi::nota_track_add_midi_effect,
+        history::{nota_engine_redo, nota_engine_undo},
+        midi_rack::{
+            nota_midirack_chain_device_add, nota_midirack_macro_get, nota_midirack_macro_set,
+        },
+    };
+    let e = nota_engine_create();
+    let track = nota_engine_add_volt_synth_track(e);
+    assert_eq!(nota_track_add_midi_effect(e, track, 6), 0);
+    assert_eq!(nota_midirack_chain_device_add(e, track, 0, 0, 1), 0);
+    let lfo = nota_track_add_modulator(e, track, 0);
+    nota_midirack_macro_set(e, track, 0, 0, 0.375);
+    let connect = |index| nota_track_add_cv_link_to_target(e, track, lfo, 2, track, 0, index);
+    assert_eq!(connect(8), -1);
+    assert_eq!(connect(0), 0);
+    assert_eq!(topology::first_target_ports(e, track), [1; 8]);
+    assert_eq!(nota_track_cv_link_base(e, track, 0), 0.375);
+    nota_midirack_macro_set(e, track, 0, 0, 0.625);
+    assert_eq!(nota_track_cv_link_base(e, track, 0), 0.625);
+    assert_eq!(nota_track_note_on(e, track, 60, 0.9), NotaResult::Ok);
+    assert_eq!(
+        nota_track_set_cv_link_base(e, track, 0, 0.25),
+        NotaResult::Ok
+    );
+    assert_eq!(nota_track_remove_cv_link(e, track, 0), NotaResult::Ok);
+    assert_eq!(nota_midirack_macro_get(e, track, 0, 0), 0.25);
+    assert_eq!(nota_engine_undo(e), NotaResult::Ok);
+    assert_eq!(nota_midirack_macro_get(e, track, 0, 0), 0.625);
+    assert_eq!(nota_track_cv_link_count(e, track), 1);
+    assert_eq!(nota_engine_redo(e), NotaResult::Ok);
+    assert_eq!(nota_track_cv_link_count(e, track), 0);
+    assert_eq!(nota_midirack_macro_get(e, track, 0, 0), 0.25);
+    nota_engine_destroy(e);
+}
+
+#[test]
+fn invalid_midi_child_cv_is_rejected_before_the_next_note() {
+    let e = nota_engine_create();
+    let track = nota_engine_add_instrument_rack_track(e);
+    assert_eq!(nota_rack_add_chain(e, track, 0), 0);
+    assert_eq!(nota_rack_chain_midi_add(e, track, 0, 1), 0);
+    let lfo = nota_track_add_modulator(e, track, 0);
+    for (slot, param) in [
+        (-1, 0),
+        (-1001, 0),
+        (i32::MIN, 0),
+        (-1000, 6),
+        (-1000, i32::MAX),
+    ] {
+        assert_eq!(
+            nota_track_add_nested_cv_link(
+                e, track, 0, lfo, -1, -1, -1, -1, 2, track, -1, 0, slot, param,
+            ),
+            -1,
+            "slot={slot}, param={param}"
+        );
+    }
+    assert_eq!(nota_track_cv_link_count(e, track), 0);
+    assert_eq!(nota_track_note_on(e, track, 60, 0.9), NotaResult::Ok);
+    nota_engine_destroy(e);
+}
+
+#[test]
+fn approved_custom_cv_only_exposes_verified_slots_and_keeps_other_devices_running() {
+    use crate::{
+        custom::*,
+        devices::{midi::nota_track_add_midi_effect, nota_track_add_builtin_device},
+        track_instrument::nota_engine_add_custom_instrument_track,
+    };
+    let e = nota_engine_create();
+    let track = nota_engine_add_custom_instrument_track(e);
+    let other = nota_engine_add_volt_synth_track(e);
+    assert_eq!(nota_track_add_builtin_device(e, track, 28), 0);
+    assert_eq!(nota_track_add_midi_effect(e, track, 7), 0);
+    let lfo = nota_track_add_modulator(e, track, 0);
+    for (kind, chain, slot, source) in [
+        (
+            1,
+            0,
+            -1,
+            r#"kind:"instrument", voices:2, voice:{ process(){return [gain, -gain];} }"#,
+        ),
+        (0, 0, 0, "process(l,r){return [l * gain, r * gain];}"),
+        (
+            2,
+            1,
+            0,
+            r#"kind:"midi", onNote(n){send({...n, pitch: n.pitch + gain * 12});}"#,
+        ),
+    ] {
+        let bytes = ndms_custom::compiler::compile(&format!(
+            "export default device({{ params: {{ gain: percent(50) }}, {source} }});"
+        ))
+        .unwrap();
+        let program = unsafe {
+            nota_engine_custom_program_load(
+                e,
+                bytes.as_ptr(),
+                bytes.len() as i32,
+                std::ptr::null_mut(),
+            )
+        };
+        assert!(!program.is_null());
+        assert_eq!(
+            nota_engine_custom_set(e, track, chain, slot, program, 1),
+            NotaResult::Ok
+        );
+        let connect =
+            |index| nota_track_add_cv_link_to_target(e, track, lfo, kind, track, slot, index);
+        assert_eq!(connect(0), -1);
+        nota_engine_custom_set_trusted(e, track, chain, slot, 1);
+        assert_eq!(connect(1), -1);
+        assert_eq!(connect(0), 0, "kind={kind}");
+        assert_eq!(
+            topology::first_target_ports(e, track),
+            [if kind == 0 { 3 } else { 1 }]
+        );
+        assert_eq!(nota_track_cv_link_base(e, track, 0), 0.5);
+        assert_eq!(nota_track_note_on(e, other, 60, 0.8), NotaResult::Ok);
+        assert_eq!(
+            nota_track_set_cv_link_base(e, track, 0, 0.25),
+            NotaResult::Ok
+        );
+        assert_eq!(nota_track_remove_cv_link(e, track, 0), NotaResult::Ok);
+        let mut display = 0.0;
+        assert_eq!(
+            unsafe { nota_engine_custom_param_display(e, track, chain, slot, 0, &mut display) },
+            1
+        );
+        assert_eq!(display, 0.25);
+        assert_eq!(connect(0), 0);
+        assert_eq!(nota_track_cv_link_base(e, track, 0), 0.25);
+        nota_engine_custom_set_trusted(e, track, chain, slot, 0);
+        assert!(topology::first_target_ports(e, track).is_empty());
+        assert_eq!(nota_track_note_on(e, other, 60, 0.8), NotaResult::Ok);
+        assert_eq!(nota_track_cv_link_count(e, track), 1);
+        assert_eq!(nota_track_remove_cv_link(e, track, 0), NotaResult::Ok);
+    }
+    nota_engine_destroy(e);
+}
+
+#[test]
+fn nested_midi_moves_keep_the_surviving_cable_identity_on_undo() {
+    use crate::midi_rack::{nota_rack_chain_midi_move, nota_rack_chain_midi_remove};
+    let e = nota_engine_create();
+    let track = nota_engine_add_instrument_rack_track(e);
+    let owner = crate::nota_engine_add_audio_track(e);
+    assert_eq!(nota_rack_add_chain(e, track, 6), 0);
+    let lfo = nota_track_add_modulator(e, owner, 0);
+    for index in 0..2 {
+        assert_eq!(nota_rack_chain_midi_add(e, track, 0, 2), index);
+        assert_eq!(
+            nota_track_add_nested_cv_link(
+                e,
+                owner,
+                0,
+                lfo,
+                -1,
+                -1,
+                -1,
+                -1,
+                2,
+                track,
+                -1,
+                0,
+                -1000 - index,
+                2
+            ),
+            index
+        );
+    }
+    let ids = || [0, 1].map(|index| nota_routing_cv_id(e, owner, index));
+    let slots = || {
+        [0, 1].map(|index| {
+            let mut slot = -1;
+            let null = std::ptr::null_mut();
+            assert_eq!(
+                unsafe { nota_track_cv_link_path(e, owner, index, null, null, null, &mut slot) },
+                0
+            );
+            slot
+        })
+    };
+    let before = ids();
+    assert_eq!(nota_rack_chain_midi_move(e, track, 0, 1, 0), 1);
+    assert_eq!(slots(), [-1001, -1000]);
+    assert_eq!(ids(), before);
+    assert_eq!(nota_rack_chain_midi_remove(e, track, 0, 0), 1);
+    assert_eq!(nota_track_cv_link_count(e, owner), 1);
+    assert_eq!(nota_routing_cv_id(e, owner, 0), before[0]);
+    assert_eq!(crate::history::nota_engine_undo(e), NotaResult::Ok);
+    assert_eq!(slots(), [-1001, -1000]);
+    assert_eq!(ids(), before);
+    assert_eq!(crate::history::nota_engine_redo(e), NotaResult::Ok);
+    assert_eq!(nota_routing_cv_id(e, owner, 0), before[0]);
+    nota_engine_destroy(e);
+}
+
+#[test]
+fn rack_cv_rejects_unavailable_volt_controls_and_keeps_pad_macros_distinct() {
+    use crate::rack::{nota_rack_chain_instrument_param_set, nota_rack_macro_set};
+    let e = nota_engine_create();
+    let track = nota_engine_add_instrument_rack_track(e);
+    assert_eq!(nota_rack_add_chain(e, track, 6), 0);
+    assert_eq!(nota_rack_add_chain(e, track, 4), 1);
+    let lfo = nota_track_add_modulator(e, track, 0);
+    let nested = |chain, param| {
+        nota_track_add_nested_cv_link(
+            e, track, 0, lfo, -1, -1, -1, -1, 1, track, -1, chain, -1, param,
+        )
+    };
+    assert_eq!(nested(0, 15), -1);
+    assert_eq!(nested(1, 8), -1);
+    assert_eq!(nested(1, 2), 0);
+    assert_eq!(
+        nota_track_add_cv_link_to_target(e, track, lfo, 1, track, -1, 2),
+        1
+    );
+    nota_rack_macro_set(e, track, 2, 0.25);
+    nota_rack_chain_instrument_param_set(e, track, 1, 2, 0.75);
+    assert_eq!(nota_track_cv_link_base(e, track, 0), 0.75);
+    assert_eq!(nota_track_cv_link_base(e, track, 1), 0.25);
+    assert_eq!(nota_track_note_on(e, track, 60, 0.8), NotaResult::Ok);
+    nota_engine_destroy(e);
+}
+
+#[test]
+fn malformed_legacy_routes_are_rejected_without_interrupting_playback() {
+    let e = nota_engine_create();
+    let track = nota_engine_add_volt_synth_track(e);
+    assert_eq!(
+        crate::devices::nota_track_add_builtin_device(e, track, 1),
+        0
+    );
+    assert_eq!(
+        nota_track_add_cv_link_from_param(e, track, 0, 0, track, 0, 0),
+        -1
+    );
+    let lfo = nota_track_add_modulator(e, track, 0);
+    assert_eq!(nota_track_add_cv_link(e, track, lfo, 0, 0), 0);
+    assert_eq!(
+        nota_track_set_cv_link_mode(e, track, 0, -1),
+        NotaResult::InvalidArg
+    );
+    assert_eq!(nota_track_cv_link_mode(e, track, 0), 0);
+    assert_eq!(nota_track_note_on(e, track, 60, 0.8), NotaResult::Ok);
+    nota_engine_destroy(e);
+}

@@ -45,16 +45,35 @@ impl Address {
 
     fn current(self, engine: &Engine) -> Option<f32> {
         if self.chain < 0 {
+            if let Some(slots) = self.custom_slots(engine) {
+                return *slots.get(self.param as usize)?;
+            }
             let owner = Owner::resolve(engine, self.track)?;
             let row = owner.view(engine.document().manifest());
             return match self.kind {
                 0 => crate::devices::audio_parameter(engine, self.track, self.device, self.param),
+                1 if matches!(row["instrument"]["kind"].as_i64(), Some(3 | 4)) => {
+                    crate::rack::read_rack(engine, self.track, -1)
+                        .ok()?
+                        .macro_values
+                        .get(self.param as usize)
+                        .copied()
+                }
                 1 => row["instrument"]["params"][self.param as usize]
                     .as_f64()
                     .map(|v| v as f32),
                 2 => {
                     let device = row["midiEffects"].get(self.device as usize)?;
-                    let info = midi_info(signed(&device["kind"], 0), self.param)?;
+                    let kind = signed(&device["kind"], 0);
+                    if kind == 6 {
+                        return crate::midi_rack::rack_macro_get(
+                            engine,
+                            self.track,
+                            self.device,
+                            self.param,
+                        );
+                    }
+                    let info = midi_info(kind, self.param)?;
                     Some(
                         device["params"][self.param as usize]
                             .as_f64()
@@ -242,9 +261,33 @@ fn restore_direct(
     owner: Owner,
     manifest: &mut Value,
     base: f32,
+    custom: Option<&[Option<f32>]>,
 ) -> Result<(), NotaResult> {
     let row = owner.edit(manifest);
     let param = target.param as usize;
+    if let Some(slots) = custom {
+        if let Some(Some(value)) = slots.get(param)
+            && *value != base
+        {
+            let device = match target.kind {
+                0 => &mut row["devices"][target.device as usize],
+                1 => &mut row["instrument"],
+                2 => &mut row["midiEffects"][target.device as usize],
+                _ => return Err(NotaResult::InvalidArg),
+            };
+            let values = list_mut(&mut device["params"])?;
+            // Preserve the saved values of all earlier slots when adding an override.
+            values.extend(
+                slots
+                    .iter()
+                    .take(param + 1)
+                    .skip(values.len())
+                    .map(|v| json!(v.unwrap_or(0.0))),
+            );
+            values[param] = json!(base.clamp(0.0, 1.0));
+        }
+        return Ok(());
+    }
     match target.kind {
         0 => {
             let Some(device) = row["devices"].get_mut(target.device as usize) else {
@@ -297,6 +340,35 @@ fn remove(engine: &mut Engine, track: i32, index: i32) -> Result<(), NotaResult>
         list_mut(&mut owner.edit(manifest)["cvLinks"])?.remove(index as usize);
         Ok(())
     };
+    let rack_host = match target.kind {
+        1 => Some(-1),
+        2 => crate::midi_rack::midi_host(target.device),
+        _ => None,
+    };
+    if target.chain < 0
+        && let Some(host) = rack_host
+        && let Ok(state) = crate::rack::read_rack(engine, target.track, host)
+        && state.macro_values.get(target.param as usize).is_some()
+    {
+        return crate::rack::edit_rack_with_manifest(
+            engine,
+            target.track,
+            host,
+            true,
+            |rack, manifest, _| {
+                let param = target.param as usize;
+                if target.kind == 2 {
+                    rack.macro_values[param] = base.clamp(0.0, 1.0);
+                    rack.apply_initial_macros()
+                        .map_err(|_| NotaResult::InvalidArg)?;
+                } else {
+                    rack.apply_macro(param, base.clamp(0.0, 1.0))
+                        .map_err(|_| NotaResult::InvalidArg)?;
+                }
+                remove_row(manifest)
+            },
+        );
+    }
     if target.chain >= 0 && target.resolves(engine) {
         return crate::rack::edit_rack_with_manifest(
             engine,
@@ -339,11 +411,12 @@ fn remove(engine: &mut Engine, track: i32, index: i32) -> Result<(), NotaResult>
         );
     }
     let destination = Owner::resolve(engine, target.track);
+    let custom = target.custom_slots(engine);
     engine.edit_manifest(|manifest| {
         if target.chain < 0
             && let Some(destination) = destination
         {
-            restore_direct(target, destination, manifest, base)?;
+            restore_direct(target, destination, manifest, base, custom.as_deref())?;
         }
         remove_row(manifest)
     })
@@ -404,9 +477,6 @@ pub(super) fn set_route(
     }
     let (owner, route, destination) = resolve_route(engine, track, requested)?;
     let target = route.target_address(track);
-    if route.source_kind == 1 && route.source_address(track) == target {
-        return Err(RouteEdit::Invalid);
-    }
     let index = if identity == 0 {
         None
     } else {
@@ -468,12 +538,13 @@ pub(super) fn set_route(
         return Err(RouteEdit::Invalid);
     }
     let old_owner = Owner::resolve(engine, old_target.track);
+    let custom = old_target.custom_slots(engine);
     engine.edit_cv_route_preserving_id(track, index, |manifest| {
         if retargeted
             && old_target.chain < 0
             && let Some(old_owner) = old_owner
         {
-            restore_direct(old_target, old_owner, manifest, old_base)?;
+            restore_direct(old_target, old_owner, manifest, old_base, custom.as_deref())?;
         }
         let row = route.row(destination, if retargeted { current } else { old_base });
         owner.edit(manifest)["cvLinks"][index] = row;

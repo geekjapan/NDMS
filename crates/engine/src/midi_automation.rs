@@ -184,11 +184,11 @@ impl MidiAutomation {
             .reduce(select)
     }
 
-    pub(crate) fn driven_by_cv(&mut self, parameter: usize) {
+    pub(crate) fn driven_by_cv(&mut self, child: Option<(usize, usize)>, parameter: usize) {
         if let Some(lane) = self
             .0
             .iter_mut()
-            .find(|lane| lane.child.is_none() && lane.parameter == parameter)
+            .find(|lane| lane.child == child && lane.parameter == parameter)
         {
             lane.driven_by_cv = true;
         }

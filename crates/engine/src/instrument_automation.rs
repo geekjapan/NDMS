@@ -168,6 +168,19 @@ impl InstrumentAutomation {
             .retain(|lane| lane.address != Address::Instrument(parameter));
     }
 
+    pub(crate) fn chain_driven_by_cv(
+        &mut self,
+        chain: usize,
+        slot: Option<usize>,
+        parameter: usize,
+    ) {
+        let target = match slot {
+            Some(slot) => Address::ChainMidi(chain, slot, parameter),
+            None => Address::ChainInstrument(chain, parameter),
+        };
+        self.lanes.retain(|lane| lane.address != target);
+    }
+
     pub(crate) fn active(&self) -> bool {
         !self.lanes.is_empty()
     }

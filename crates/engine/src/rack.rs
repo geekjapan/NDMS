@@ -503,7 +503,7 @@ fn prepare_leaf(
 enum MidiStage {
     Leaf(usize, MidiChain),
     Rack(usize, Box<MidiRack>),
-    Custom(Box<CustomDevice>),
+    Custom(usize, Box<CustomDevice>),
 }
 
 pub(crate) struct TrackMidi {
@@ -515,7 +515,7 @@ impl TrackMidi {
     pub(crate) fn is_native(&self) -> bool {
         self.stages
             .iter()
-            .all(|stage| !matches!(stage, MidiStage::Custom(_)))
+            .all(|stage| !matches!(stage, MidiStage::Custom(..)))
     }
 
     pub(crate) fn continue_midi_routing_from(&mut self, previous: &mut Self) {
@@ -776,14 +776,17 @@ impl TrackMidi {
             match device.get("bypassed") {
                 None | Some(Value::Null | Value::Bool(false)) if kind == 7 => {
                     if device["ndmsCustomDisabled"].as_bool() != Some(true) {
-                        stages.push(MidiStage::Custom(custom_device(
-                            custom,
-                            doc,
-                            device,
-                            ndms_custom::Kind::Midi,
-                            rate,
-                            &rack_location,
-                        )?));
+                        stages.push(MidiStage::Custom(
+                            index,
+                            custom_device(
+                                custom,
+                                doc,
+                                device,
+                                ndms_custom::Kind::Midi,
+                                rate,
+                                &rack_location,
+                            )?,
+                        ));
                     }
                 }
                 None | Some(Value::Null | Value::Bool(false)) => {
@@ -840,21 +843,40 @@ impl TrackMidi {
         Ok(Self { stages, automation })
     }
 
-    pub(crate) fn set_cv(&mut self, device: usize, parameter: usize, value: f32) {
+    pub(crate) fn custom_cv_value(&self, device: usize, parameter: u32) -> Option<f32> {
+        self.stages.iter().find_map(|stage| match stage {
+            MidiStage::Custom(index, custom) if *index == device => {
+                custom.normalized_parameter(parameter)
+            }
+            _ => None,
+        })
+    }
+
+    pub(crate) fn set_cv(
+        &mut self,
+        device: usize,
+        child: Option<(usize, usize)>,
+        parameter: usize,
+        value: f32,
+    ) {
         if let Some(automation) = self.automation.get_mut(device) {
-            automation.driven_by_cv(parameter);
+            automation.driven_by_cv(child, parameter);
         }
         for stage in &mut self.stages {
             match stage {
-                MidiStage::Leaf(first, chain) => {
+                MidiStage::Leaf(first, chain) if child.is_none() => {
                     if let Some(index) = device.checked_sub(*first)
                         && chain.set_parameter(index, parameter, value)
                     {
                         return;
                     }
                 }
-                MidiStage::Rack(slot, rack) if device == *slot => {
-                    let _ = rack.set_macro(parameter, value);
+                MidiStage::Custom(slot, custom) if device == *slot && child.is_none() => {
+                    custom.set_parameter(parameter as u32, value);
+                    return;
+                }
+                MidiStage::Rack(slot, _) if device == *slot => {
+                    stage.set_automated(child, parameter, value);
                     return;
                 }
                 _ => {}
@@ -869,7 +891,7 @@ impl TrackMidi {
     pub(crate) fn supports_midi_loop(&self) -> bool {
         self.stages
             .iter()
-            .all(|stage| !matches!(stage, MidiStage::Custom(_)))
+            .all(|stage| !matches!(stage, MidiStage::Custom(..)))
     }
 
     pub(crate) fn time_jump(&mut self, beats: f64) {
@@ -877,7 +899,7 @@ impl TrackMidi {
             match stage {
                 MidiStage::Leaf(_, chain) => chain.time_jump(beats),
                 MidiStage::Rack(_, rack) => rack.time_jump(beats),
-                MidiStage::Custom(_) => {}
+                MidiStage::Custom(..) => {}
             }
         }
     }
@@ -898,7 +920,7 @@ impl TrackMidi {
                         automation.and_then(|lanes| lanes.bound(3, f32::max)),
                     )
                 }
-                MidiStage::Custom(custom) => Some(custom.tail_frames()),
+                MidiStage::Custom(_, custom) => Some(custom.tail_frames()),
                 MidiStage::Rack(_, rack) => rack.tail_frames(max_note_beats),
             }?;
             sum = sum.checked_add(tail)?;
@@ -910,7 +932,7 @@ impl TrackMidi {
         for stage in &mut self.stages {
             match stage {
                 MidiStage::Leaf(_, chain) => chain.reset(),
-                MidiStage::Custom(custom) => custom.reset(),
+                MidiStage::Custom(_, custom) => custom.reset(),
                 MidiStage::Rack(_, rack) => rack.reset(),
             }
         }
@@ -919,7 +941,7 @@ impl TrackMidi {
     pub(crate) fn custom_faulted(&self) -> bool {
         self.stages
             .iter()
-            .any(|stage| matches!(stage, MidiStage::Custom(custom) if custom.faulted()))
+            .any(|stage| matches!(stage, MidiStage::Custom(_, custom) if custom.faulted()))
     }
 
     pub(crate) fn process(
@@ -1019,7 +1041,7 @@ impl MidiStage {
     fn slot(&self) -> Option<usize> {
         match self {
             Self::Leaf(slot, _) | Self::Rack(slot, _) => Some(*slot),
-            Self::Custom(_) => None,
+            Self::Custom(..) => None,
         }
     }
 
@@ -1064,7 +1086,7 @@ impl MidiStage {
                     }
                 },
             ),
-            Self::Custom(custom) => {
+            Self::Custom(_, custom) => {
                 let _ = custom.process_midi_with_track_panic(
                     frames as usize,
                     input,

@@ -414,12 +414,23 @@ impl Effects {
         }
     }
 
-    fn leaf_effect(&self, id: EffectId) -> Option<&Effect> {
+    fn insert(&self, id: EffectId) -> Option<&Insert> {
         let strip = match id.node {
             NodeId::Track(track) => self.tracks.get(track)?,
             NodeId::Master => &self.master,
         };
-        let Insert::Leaf(effect) = strip.get(id.slot?)?.as_ref()? else {
+        strip.get(id.slot?)?.as_ref()
+    }
+
+    pub(crate) fn custom_cv_value(&self, id: EffectId, parameter: u32) -> Option<f32> {
+        let Insert::Custom(custom) = self.insert(id)? else {
+            return None;
+        };
+        custom.normalized_parameter(parameter)
+    }
+
+    fn leaf_effect(&self, id: EffectId) -> Option<&Effect> {
+        let Insert::Leaf(effect) = self.insert(id)? else {
             return None;
         };
         Some(effect)
@@ -634,16 +645,7 @@ impl Effects {
         child: Option<(usize, usize)>,
         parameter: u32,
     ) -> bool {
-        let strip = match id.node {
-            NodeId::Track(index) => &self.tracks[index],
-            NodeId::Master => &self.master,
-        };
-        match (
-            id.slot
-                .and_then(|slot| strip.get(slot))
-                .and_then(Option::as_ref),
-            child,
-        ) {
+        match (self.insert(id), child) {
             (Some(Insert::Rack(rack)), Some((chain, slot))) => {
                 rack.supports_chain_parameter(chain, slot, parameter)
             }

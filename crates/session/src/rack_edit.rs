@@ -275,11 +275,27 @@ pub(super) fn apply_operation(
             chain, kind, slot, ..
         } => {
             let child = child_at(state, *chain, *kind, *slot)?;
+            let encoded_slot = match kind {
+                DeviceKind::Audio => *slot as i32,
+                DeviceKind::Instrument => -1,
+                DeviceKind::Midi => -1000 - *slot as i32,
+            };
+            let target = links::CvTarget::Child {
+                host,
+                chain: *chain,
+                slot: encoded_slot,
+            };
+            let mut apply = |index, value| {
+                let changed = set_parameter(child, *kind, index, value)?;
+                if changed {
+                    target.set_base(manifest, owner, index, value as f32);
+                }
+                Ok::<_, SessionError>(changed)
+            };
             let (changed, trigger) = match operation {
-                RackEdit::SetDeviceParameter { index, value, .. } => (
-                    set_parameter(child, *kind, *index, *value)?,
-                    matches!(*index, 16 | 24),
-                ),
+                RackEdit::SetDeviceParameter { index, value, .. } => {
+                    (apply(*index, *value)?, matches!(*index, 16 | 24))
+                }
                 RackEdit::SetDeviceParameters { values, .. } => {
                     let mut seen = [false; 4096];
                     let mut changed = false;
@@ -292,7 +308,7 @@ pub(super) fn apply_operation(
                                 "invalid rack child parameter batch",
                             ));
                         }
-                        changed |= set_parameter(child, *kind, index, f64::from(value))?;
+                        changed |= apply(index, f64::from(value))?;
                     }
                     (changed, seen[16] || seen[24])
                 }

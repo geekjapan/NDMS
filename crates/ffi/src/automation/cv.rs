@@ -3,6 +3,8 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 mod edits;
+#[cfg(test)]
+mod tests;
 mod topology;
 
 use ndms_effects::builtin_parameters;
@@ -84,14 +86,7 @@ impl Address {
                 .ok()
                 .and_then(|slot| chain.effects.get(slot))
                 .is_some_and(|child| audio_param(child.kind, param)),
-            1 => {
-                self.slot == -1
-                    && instrument_param(
-                        chain.instrument.kind,
-                        !chain.instrument.plugin_id.is_empty(),
-                        param,
-                    )
-            }
+            1 => self.slot == -1 && child_instrument_param(&chain.instrument, param),
             2 => usize::try_from(i64::from(MIDI_SLOT_BASE) - i64::from(self.slot))
                 .ok()
                 .and_then(|slot| chain.midi.get(slot))
@@ -100,7 +95,22 @@ impl Address {
         }
     }
 
+    fn custom_slots(self, engine: &Engine) -> Option<Vec<Option<f32>>> {
+        if self.chain >= 0 {
+            return None;
+        }
+        match self.kind {
+            0 if self.device >= 0 => crate::custom::cv_slots(engine, self.track, 0, self.device),
+            1 if self.device == -1 => crate::custom::cv_slots(engine, self.track, 0, -1),
+            2 if self.device >= 0 => crate::custom::cv_slots(engine, self.track, 1, self.device),
+            _ => None,
+        }
+    }
+
     fn direct(self, engine: &Engine, param: usize) -> bool {
+        if let Some(slots) = self.custom_slots(engine) {
+            return slots.get(param).is_some_and(Option::is_some);
+        }
         let Some(owner) = Owner::resolve(engine, self.track) else {
             return false;
         };
@@ -109,6 +119,11 @@ impl Address {
             0 => row["devices"]
                 .get(self.device as usize)
                 .is_some_and(|device| audio_param(signed(&device["builtinKind"], 0), param)),
+            1 if matches!(row["instrument"]["kind"].as_i64(), Some(3 | 4)) => {
+                self.device == -1
+                    && crate::rack::read_rack(engine, self.track, -1)
+                        .is_ok_and(|rack| param < rack.macro_values.len())
+            }
             1 => instrument_param(
                 signed(&row["instrument"]["kind"], -2),
                 row["instrument"]["pluginId"]
@@ -118,7 +133,12 @@ impl Address {
             ),
             2 => row["midiEffects"]
                 .get(self.device as usize)
-                .is_some_and(|midi| midi_param(signed(&midi["kind"], 0), param)),
+                .is_some_and(|midi| match signed(&midi["kind"], 0) {
+                    6 => midi_rack(engine, self.track, self.device)
+                        .and_then(|state| state.midi_cv_macro(param))
+                        .is_some(),
+                    kind => midi_param(kind, param),
+                }),
             _ => false,
         }
     }
@@ -133,10 +153,21 @@ fn audio_param(kind: i32, param: usize) -> bool {
         .is_some_and(|parameter| !builtin_param_is_configuration(kind, param, parameter))
 }
 
+fn midi_rack(engine: &Engine, track: i32, device: i32) -> Option<ndms_racks::RackState> {
+    crate::rack::read_rack(engine, track, crate::midi_rack::midi_host(device)?).ok()
+}
+
 fn midi_param(kind: i32, param: usize) -> bool {
     MidiEffectKind::ALL
         .get(kind as usize)
-        .is_some_and(|kind| param < kind.param_count())
+        .is_some_and(|kind| kind.cv_parameter(param).is_some())
+}
+
+fn child_instrument_param(child: &ndms_racks::Child, param: usize) -> bool {
+    if let Some(rack) = child.payload.rack() {
+        return rack.kind == ndms_racks::RackKind::Drum && param < rack.macro_values.len();
+    }
+    !child.plugin_id.is_empty() || ndms_instruments::cv_parameter_id(child.kind, param).is_some()
 }
 
 fn instrument_param(kind: i32, pending: bool, param: usize) -> bool {
@@ -285,6 +316,7 @@ fn resolve_route(
 ) -> Result<(Owner, NotaCvRoute, i32), NotaResult> {
     let owner = Owner::resolve(engine, track).ok_or(NotaResult::InvalidArg)?;
     if !route.depth.is_finite()
+        || !(0..=2).contains(&route.mode)
         || !(0..=1).contains(&route.source_kind)
         || route.source_chain < -1
         || route.target_chain < -1
@@ -325,6 +357,9 @@ fn resolve_route(
     }
     if route.target_chain < 0 {
         route.target_slot = -1;
+    }
+    if route.source_kind == 1 && route.source_address(track) == route.target_address(track) {
+        return Err(NotaResult::InvalidArg);
     }
     Ok((owner, route, destination))
 }
@@ -478,6 +513,9 @@ pub extern "C" fn nota_track_set_cv_link_mode(
     index: i32,
     mode: i32,
 ) -> NotaResult {
+    if !(0..=2).contains(&mode) {
+        return NotaResult::InvalidArg;
+    }
     set_live(handle, track, index, "mode", json!(mode))
 }
 
@@ -631,85 +669,4 @@ pub unsafe extern "C" fn nota_routing_set_cv_live_settings(
         });
         i32::from(result.is_ok())
     })
-}
-
-pub(crate) fn remap_audio_ports(
-    manifest: &mut Value,
-    node: crate::devices::Node,
-    mapping: impl Fn(usize) -> usize,
-) {
-    for_audio_routes(manifest, |owner, target, route| {
-        if owner == node
-            && route["sourceKind"].as_i64() == Some(1)
-            && let Some(index) = route["sourceDevice"].as_u64()
-        {
-            route["sourceDevice"] = json!(mapping(index as usize));
-        }
-        if target == node
-            && route["targetKind"].as_i64().unwrap_or(0) == 0
-            && let Some(index) = route["device"].as_u64()
-        {
-            route["device"] = json!(mapping(index as usize));
-        }
-    });
-}
-
-pub(crate) fn update_audio_base(
-    manifest: &mut Value,
-    node: crate::devices::Node,
-    device: i32,
-    parameter: i32,
-    value: f32,
-) {
-    update_addressed_audio_base(manifest, node, device, None, parameter, value);
-}
-
-pub(crate) fn update_addressed_audio_base(
-    manifest: &mut Value,
-    node: crate::devices::Node,
-    device: i32,
-    child: Option<(i32, i32)>,
-    parameter: i32,
-    value: f32,
-) {
-    let (chain, slot) = child.unwrap_or((-1, -1));
-    for_audio_routes(manifest, |_, target, route| {
-        if target == node
-            && route["targetKind"].as_i64().unwrap_or(0) == 0
-            && signed(&route["targetChain"], -1) == chain
-            && signed(&route["targetSlot"], -1) == slot
-            && route["device"].as_i64() == Some(i64::from(device))
-            && route["param"].as_i64() == Some(i64::from(parameter))
-        {
-            route["base"] = json!(value);
-        }
-    });
-}
-
-fn for_audio_routes(
-    manifest: &mut Value,
-    mut visit: impl FnMut(crate::devices::Node, crate::devices::Node, &mut Value),
-) {
-    use crate::devices::Node;
-    let mut owner = |node, row: &mut Value| {
-        if let Some(links) = row.get_mut("cvLinks").and_then(Value::as_array_mut) {
-            for route in links {
-                let target = match route["targetTrack"].as_i64().unwrap_or(-1) {
-                    -1 => node,
-                    -2 => Node::Master,
-                    index if index >= 0 => Node::Track(index as usize),
-                    _ => continue,
-                };
-                visit(node, target, route);
-            }
-        }
-    };
-    if let Some(rows) = manifest["tracks"].as_array_mut() {
-        for (index, row) in rows.iter_mut().enumerate() {
-            owner(Node::Track(index), row);
-        }
-    }
-    if let Some(master) = manifest.get_mut("master") {
-        owner(Node::Master, master);
-    }
 }

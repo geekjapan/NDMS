@@ -37,10 +37,21 @@ enum Endpoint {
     Midi {
         track: usize,
         device: usize,
+        child: Option<(usize, usize)>,
+    },
+    InstrumentMidi {
+        track: usize,
+        chain: usize,
+        slot: usize,
     },
     InstrumentParameter {
         track: usize,
         outer: Option<usize>,
+    },
+    ChainInstrument {
+        track: usize,
+        outer: Option<usize>,
+        chain: usize,
     },
 }
 
@@ -192,39 +203,53 @@ impl Modulation {
                     index if index >= 0 => NodeId::Track(index as usize),
                     _ => return Err(invalid("invalid CV target track")),
                 };
-                let source = match row.source_kind {
-                    0 => Source::Modulator(
-                        *indices
-                            .get(&(strip, row.source))
-                            .ok_or_else(|| invalid("missing CV source modulator"))?,
-                    ),
-                    1 => Source::Parameter(port(address(
-                        from,
-                        0,
-                        row.source_device,
-                        row.source_chain,
-                        row.source_slot,
-                        row.source_param,
-                    )?)?),
-                    _ => return Err(invalid("invalid CV source kind")),
-                };
-                let target = port(address(
-                    to,
-                    row.target_kind,
-                    row.device,
-                    row.target_chain,
-                    row.target_slot,
-                    row.param,
-                )?)?;
-                if source == Source::Parameter(target) {
-                    return Err(invalid("CV source and target use the same parameter"));
-                }
                 let mode = match row.mode {
                     0 => Mode::Add,
                     1 => Mode::Multiply,
                     2 => Mode::Override,
                     _ => return Err(invalid("invalid CV link mode")),
                 };
+                if !(0..=1).contains(&row.source_kind) {
+                    return Err(invalid("invalid CV source kind"));
+                }
+                let target = address(
+                    to,
+                    row.target_kind,
+                    row.device,
+                    row.target_chain,
+                    row.target_slot,
+                    row.param,
+                )?;
+                let input = (row.source_kind == 1)
+                    .then(|| {
+                        address(
+                            from,
+                            0,
+                            row.source_device,
+                            row.source_chain,
+                            row.source_slot,
+                            row.source_param,
+                        )
+                    })
+                    .transpose()?;
+                if input == Some(target) {
+                    return Err(invalid("CV source and target use the same parameter"));
+                }
+                // Revocation and bypass leave the cable saved but remove the processor.
+                if inactive_custom(root, target)
+                    || input.is_some_and(|address| inactive_custom(root, address))
+                {
+                    continue;
+                }
+                let source = match input {
+                    None => Source::Modulator(
+                        *indices
+                            .get(&(strip, row.source))
+                            .ok_or_else(|| invalid("missing CV source modulator"))?,
+                    ),
+                    Some(address) => Source::Parameter(port(address)?),
+                };
+                let target = port(target)?;
                 links.push(Link {
                     source,
                     target,
@@ -237,16 +262,40 @@ impl Modulation {
 
         for link in &links {
             let Address {
-                endpoint: Endpoint::InstrumentParameter { track, outer: None },
+                endpoint,
                 parameter,
-            } = ports[link.target].address
-            else {
-                continue;
-            };
-            if let TrackSource::Instrument(source) = &mut prepared[track]
-                && matches!(source.instrument, crate::rack::TrackInstrument::Leaf(_))
-            {
-                source.automation.driven_by_cv(parameter as usize);
+            } = ports[link.target].address;
+            match endpoint {
+                Endpoint::InstrumentParameter { track, outer: None } => {
+                    if let TrackSource::Instrument(source) = &mut prepared[track]
+                        && matches!(source.instrument, crate::rack::TrackInstrument::Leaf(_))
+                    {
+                        source.automation.driven_by_cv(parameter as usize);
+                    }
+                }
+                Endpoint::InstrumentMidi { track, chain, slot } => {
+                    if let TrackSource::Instrument(source) = &mut prepared[track] {
+                        source
+                            .automation
+                            .chain_driven_by_cv(chain, Some(slot), parameter as usize);
+                    }
+                }
+                Endpoint::ChainInstrument {
+                    track,
+                    outer: None,
+                    chain,
+                }
+                | Endpoint::InstrumentParameter {
+                    track,
+                    outer: Some(chain),
+                } => {
+                    if let TrackSource::Instrument(source) = &mut prepared[track] {
+                        source
+                            .automation
+                            .chain_driven_by_cv(chain, None, parameter as usize);
+                    }
+                }
+                _ => {}
             }
         }
 
@@ -287,10 +336,6 @@ impl Modulation {
         }))
     }
 
-    pub(crate) fn has_links(&self) -> bool {
-        self.program.has_links()
-    }
-
     pub(crate) fn chase(&mut self) {
         self.timing = Timing::default();
         for signal in self.midi.iter_mut().flatten() {
@@ -321,7 +366,7 @@ impl Modulation {
     ) -> usize {
         let beat = tempo.frame_to_beat(frame, rate);
         let seconds = frame as f64 / rate;
-        let (frames, tick, control_beat, control_sec, update_frames) = if self.has_links() {
+        let (frames, tick, control_beat, control_sec, update_frames) = if self.program.has_links() {
             let span = self.timing.segment(limit, false, beat, seconds);
             (
                 span.frames,
@@ -382,9 +427,42 @@ impl Modulation {
                                 rack.set_chain_parameter(chain, slot, parameter, value);
                             }
                         }
-                        Endpoint::Midi { track, device } => {
+                        Endpoint::Midi {
+                            track,
+                            device,
+                            child,
+                        } => {
                             if let TrackSource::Instrument(source) = &mut tracks[track] {
-                                source.chain.set_cv(device, parameter as usize, value);
+                                source
+                                    .chain
+                                    .set_cv(device, child, parameter as usize, value);
+                            }
+                        }
+                        Endpoint::InstrumentMidi { track, chain, slot } => {
+                            if let TrackSource::Instrument(source) = &mut tracks[track]
+                                && let Some(rack) = source.instrument.rack_mut(None)
+                            {
+                                rack.set_chain_midi_parameter(
+                                    chain,
+                                    slot,
+                                    parameter as usize,
+                                    value,
+                                );
+                            }
+                        }
+                        Endpoint::ChainInstrument {
+                            track,
+                            outer,
+                            chain,
+                        } => {
+                            if let TrackSource::Instrument(source) = &mut tracks[track]
+                                && let Some(rack) = source.instrument.rack_mut(outer)
+                            {
+                                rack.set_chain_instrument_parameter(
+                                    chain,
+                                    parameter as usize,
+                                    value,
+                                );
                             }
                         }
                         Endpoint::InstrumentParameter { track, outer } => {
@@ -511,8 +589,22 @@ pub(crate) fn rms(frames: &[Frame]) -> f32 {
     (0.5 * ((left / count).sqrt() + (right / count).sqrt())) as f32
 }
 
-pub(crate) fn without_cv_links(doc: &ProjectDocument) -> Result<ProjectDocument, RenderError> {
-    let mut manifest = doc.manifest().clone();
+pub(crate) fn without_cv_links(
+    doc: &ProjectDocument,
+) -> Result<Option<ProjectDocument>, RenderError> {
+    let root = doc.manifest();
+    if !rows(root, "tracks")?
+        .iter()
+        .chain(std::iter::once(&root["master"]))
+        .any(|strip| {
+            strip["cvLinks"]
+                .as_array()
+                .is_some_and(|links| !links.is_empty())
+        })
+    {
+        return Ok(None);
+    }
+    let mut manifest = root.clone();
     if let Some(tracks) = manifest.get_mut("tracks").and_then(Value::as_array_mut) {
         for track in tracks {
             if let Some(track) = track.as_object_mut() {
@@ -524,6 +616,7 @@ pub(crate) fn without_cv_links(doc: &ProjectDocument) -> Result<ProjectDocument,
         master.remove("cvLinks");
     }
     doc.with_manifest(manifest)
+        .map(Some)
         .map_err(|error| invalid(error.to_string()))
 }
 
@@ -548,11 +641,12 @@ fn address(
         .map(usize::try_from)
         .transpose()
         .map_err(|_| invalid("invalid CV chain index"))?;
-    let slot = slot
-        .filter(|&index| index != -1)
-        .map(usize::try_from)
-        .transpose()
-        .map_err(|_| invalid("invalid CV child index"))?;
+    let slot = match (kind, slot) {
+        (_, None | Some(-1)) => None,
+        (2, Some(index @ ..=-1000)) => Some((-1000 - index) as usize),
+        (0, Some(index @ 0..)) => Some(index as usize),
+        _ => return Err(invalid("invalid CV child index")),
+    };
     let instrument = || match node {
         NodeId::Track(track) => Ok(track),
         NodeId::Master => Err(invalid("CV instrument target on Master")),
@@ -576,21 +670,67 @@ fn address(
             chain,
             slot,
         },
-        (1, chain, None) if device == -1 => Endpoint::InstrumentParameter {
+        (1, None, None) if device == -1 => Endpoint::InstrumentParameter {
             track: instrument()?,
-            outer: chain,
+            outer: None,
+        },
+        (1, Some(chain), None) => Endpoint::ChainInstrument {
+            track: instrument()?,
+            outer: outer()?,
+            chain,
         },
         (2, None, None) if device >= 0 => Endpoint::Midi {
             track: instrument()?,
             device: device as usize,
+            child: None,
         },
-        (2, _, _) => return Err(unsupported("nested MIDI device parameter target")),
+        (2, Some(chain), Some(slot)) if device == -1 => Endpoint::InstrumentMidi {
+            track: instrument()?,
+            chain,
+            slot,
+        },
+        (2, Some(chain), Some(slot)) if (-99_999..=-1000).contains(&device) => Endpoint::Midi {
+            track: instrument()?,
+            device: (-1000 - device) as usize,
+            child: Some((chain, slot)),
+        },
         _ => return Err(invalid("invalid CV parameter path")),
     };
     Ok(Address {
         endpoint,
         parameter: u32::try_from(parameter).map_err(|_| invalid("invalid CV parameter index"))?,
     })
+}
+
+fn inactive_custom(root: &Value, address: Address) -> bool {
+    let (device, kind, code) = match address.endpoint {
+        Endpoint::Audio {
+            insert,
+            child: None,
+        } => {
+            let strip = match insert.node {
+                NodeId::Master => &root["master"],
+                NodeId::Track(track) => &root["tracks"][track],
+            };
+            (
+                &strip["devices"][insert.slot.expect("audio slot")],
+                "builtinKind",
+                28,
+            )
+        }
+        Endpoint::InstrumentParameter { track, outer: None } => {
+            (&root["tracks"][track]["instrument"], "kind", 20)
+        }
+        Endpoint::Midi {
+            track,
+            device,
+            child: None,
+        } => (&root["tracks"][track]["midiEffects"][device], "kind", 7),
+        _ => return false,
+    };
+    device[kind].as_i64() == Some(code)
+        && (device["ndmsCustomDisabled"].as_bool() == Some(true)
+            || device["bypassed"].as_bool() == Some(true))
 }
 
 struct PortResolver<'a> {
@@ -688,7 +828,15 @@ impl PortResolver<'_> {
                     .and_then(Value::as_f64)
                     .map(|n| n as f32);
                 (
-                    audio_port(kind, parameter, authored)?,
+                    if kind == 28 {
+                        let initial = self
+                            .effects
+                            .custom_cv_value(insert, parameter)
+                            .ok_or_else(|| invalid("invalid Custom audio CV parameter index"))?;
+                        (Parameter { min: 0.0, max: 1.0 }, initial)
+                    } else {
+                        audio_port(kind, parameter, authored)?
+                    },
                     lane(node, 2, slot, parameter)?,
                     Vec::new(),
                 )
@@ -725,10 +873,25 @@ impl PortResolver<'_> {
                 }
                 (audio_child_port(device, parameter)?, None, Vec::new())
             }
-            Endpoint::Midi { track, device } => {
-                if !matches!(self.prepared.get(track), Some(TrackSource::Instrument(_))) {
-                    return Err(invalid("missing CV MIDI track"));
+            Endpoint::InstrumentMidi { track, chain, slot } => {
+                if self.instrument_rack(track, None).is_none() {
+                    return Err(invalid("missing CV instrument rack"));
                 }
+                let state = self.rack_state(NodeId::Track(track), None)?;
+                (
+                    midi_child_port(state, chain, slot, parameter as usize)?,
+                    None,
+                    Vec::new(),
+                )
+            }
+            Endpoint::Midi {
+                track,
+                device,
+                child,
+            } => {
+                let Some(TrackSource::Instrument(source)) = self.prepared.get(track) else {
+                    return Err(invalid("missing CV MIDI track"));
+                };
                 let track = self.node(NodeId::Track(track))?;
                 let row = rows(track, "midiEffects")?
                     .get(device)
@@ -738,46 +901,85 @@ impl PortResolver<'_> {
                     .ok_or_else(|| invalid("invalid CV MIDI kind"))?
                     as usize;
                 let parameter = parameter as usize;
-                let value = if kind == 6 {
-                    let state = rack::load(self.doc, row, RackKind::Midi, "CV MIDI rack")?;
-                    let index =
-                        i32::try_from(parameter).map_err(|_| invalid("invalid CV MIDI macro"))?;
-                    let initial = *state
-                        .macro_values
-                        .get(parameter)
-                        .ok_or_else(|| invalid("invalid CV MIDI macro"))?;
-                    for mapping in state
-                        .mappings
-                        .iter()
-                        .filter(|mapping| mapping.macro_index == index)
-                    {
-                        if (mapping.device, mapping.parameter) == (-3, 0) {
-                            continue;
-                        }
-                        let chain = state
-                            .chains
-                            .get(mapping.chain as usize)
-                            .ok_or_else(|| invalid("missing CV MIDI macro chain"))?;
-                        let slot = usize::try_from(-1000_i64 - i64::from(mapping.device))
-                            .map_err(|_| invalid("invalid CV MIDI macro child index"))?;
-                        let child = chain
-                            .midi
-                            .get(slot)
-                            .ok_or_else(|| invalid("missing CV MIDI macro child"))?;
-                        midi_range(child.kind as usize, mapping.parameter as usize)?;
+                let value = if let Some((chain, slot)) = child {
+                    if kind != 6 {
+                        return Err(invalid("CV MIDI host is not a rack"));
                     }
+                    let state = rack::load(self.doc, row, RackKind::Midi, "CV MIDI rack")?;
+                    midi_child_port(&state, chain, slot, parameter)?
+                } else if kind == 7 {
+                    let initial = source
+                        .chain
+                        .custom_cv_value(device, parameter as u32)
+                        .ok_or_else(|| invalid("invalid Custom MIDI CV parameter index"))?;
+                    (Parameter { min: 0.0, max: 1.0 }, initial)
+                } else if kind == 6 {
+                    let state = rack::load(self.doc, row, RackKind::Midi, "CV MIDI rack")?;
+                    let initial = state
+                        .midi_cv_macro(parameter)
+                        .ok_or_else(|| unsupported("invalid or unavailable CV MIDI rack macro"))?;
                     (Parameter { min: 0.0, max: 1.0 }, initial)
                 } else {
-                    let info = midi_range(kind, parameter)?;
-                    let value = ndms_midi_effects::parameter_values(row).map_err(|source| {
+                    let values = ndms_midi_effects::parameter_values(row).map_err(|source| {
                         RenderError::MidiEffects {
                             location: "CV MIDI device".into(),
                             source,
                         }
-                    })?[parameter];
-                    (info, value.clamp(info.min, info.max))
+                    })?;
+                    midi_port(kind, parameter, &values)?
                 };
-                (value, lane(track, 4, device, parameter as u32)?, Vec::new())
+                let lane = if child.is_none() {
+                    lane(track, 4, device, parameter as u32)?
+                } else {
+                    None
+                };
+                (value, lane, Vec::new())
+            }
+            Endpoint::ChainInstrument {
+                track,
+                outer,
+                chain,
+            } => {
+                if outer.is_none() && self.instrument_rack(track, Some(chain)).is_some() {
+                    return self.read(Address {
+                        endpoint: Endpoint::InstrumentParameter {
+                            track,
+                            outer: Some(chain),
+                        },
+                        parameter,
+                    });
+                }
+                if self.instrument_rack(track, outer).is_none() {
+                    return Err(invalid("missing CV instrument rack"));
+                }
+                let state = nested_state(self.rack_state(NodeId::Track(track), None)?, outer)?;
+                let child = &state
+                    .chains
+                    .get(chain)
+                    .ok_or_else(|| invalid("missing CV instrument chain"))?
+                    .instrument;
+                let index = parameter as usize;
+                if !child.plugin_id.is_empty()
+                    || ndms_instruments::cv_parameter_id(child.kind, index).is_none()
+                {
+                    return Err(unsupported("non-modulatable rack instrument parameter"));
+                }
+                let values = ndms_instruments::parameter_values(
+                    child.kind,
+                    child.payload.bytes().filter(|data| !data.is_empty()),
+                )
+                .map_err(|source| RenderError::Instrument {
+                    location: "CV rack instrument".into(),
+                    source,
+                })?;
+                let initial = *values
+                    .get(index)
+                    .ok_or_else(|| invalid("invalid CV rack instrument parameter"))?;
+                (
+                    (Parameter { min: 0.0, max: 1.0 }, initial.clamp(0.0, 1.0)),
+                    None,
+                    Vec::new(),
+                )
             }
             Endpoint::InstrumentParameter { track, outer }
                 if outer.is_none()
@@ -942,17 +1144,34 @@ fn audio_port(
     ))
 }
 
-fn midi_range(kind: usize, index: usize) -> Result<Parameter, RenderError> {
-    let kind = MidiEffectKind::ALL
+fn midi_child_port(
+    state: &RackState,
+    chain: usize,
+    slot: usize,
+    parameter: usize,
+) -> Result<(Parameter, f32), RenderError> {
+    let child = state
+        .chains
+        .get(chain)
+        .and_then(|chain| chain.midi.get(slot))
+        .ok_or_else(|| invalid("missing CV MIDI child"))?;
+    midi_port(child.kind as usize, parameter, &child.params)
+}
+
+fn midi_port(kind: usize, index: usize, values: &[f32]) -> Result<(Parameter, f32), RenderError> {
+    let info = MidiEffectKind::ALL
         .get(kind)
-        .ok_or_else(|| unsupported("MIDI effect parameter target"))?;
-    let info = kind
+        .ok_or_else(|| unsupported("MIDI effect parameter target"))?
         .cv_parameter(index)
         .ok_or_else(|| unsupported("MIDI parameter changes render timing or is display-only"))?;
-    Ok(Parameter {
-        min: info.min,
-        max: info.max,
-    })
+    let initial = values.get(index).copied().unwrap_or(info.default);
+    Ok((
+        Parameter {
+            min: info.min,
+            max: info.max,
+        },
+        initial.clamp(info.min, info.max),
+    ))
 }
 
 fn lane(

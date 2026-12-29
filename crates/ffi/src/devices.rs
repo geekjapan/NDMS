@@ -13,6 +13,10 @@ mod telemetry;
 use std::cell::RefCell;
 use std::ffi::{CString, c_char};
 
+use ndms_racks::{
+    grouping::{Family, paths},
+    links::{CvTarget, LinkOwner},
+};
 use serde_json::{Value, json};
 
 use crate::state::{Engine, MASTER_TRACK_ID};
@@ -31,6 +35,15 @@ pub(crate) fn node_index(engine: &Engine, track: i32) -> Option<Node> {
         Some(Node::Master)
     } else {
         engine.track_index(track).map(Node::Track)
+    }
+}
+
+impl From<Node> for LinkOwner {
+    fn from(node: Node) -> Self {
+        match node {
+            Node::Track(index) => Self::Track(index),
+            Node::Master => Self::Master,
+        }
     }
 }
 
@@ -170,50 +183,23 @@ fn stage_rack(
         .map_err(|_| NotaResult::InvalidArg)
 }
 
-pub(crate) fn remap_audio(node: &mut Value, edit: impl Fn(usize) -> Option<usize>) {
-    if let Some(lanes) = node.get_mut("automation").and_then(Value::as_array_mut) {
-        lanes.retain_mut(|lane| {
-            if !matches!(lane["target"].as_i64(), Some(2 | 3)) {
-                return true;
-            }
-            let Some(old) = lane["deviceIndex"]
-                .as_u64()
-                .and_then(|index| usize::try_from(index).ok())
-            else {
-                return true;
-            };
-            let Some(new) = edit(old) else { return false };
-            lane["deviceIndex"] = json!(new);
-            true
-        });
-    }
-    if let Some(links) = node
-        .get_mut("nestedSidechains")
-        .and_then(Value::as_array_mut)
+fn remap_devices(
+    manifest: &mut Value,
+    node: Node,
+    family: Family,
+    edit: Edit,
+) -> Result<(), NotaResult> {
+    let owner = LinkOwner::from(node);
+    if family == Family::Effect
+        && let Edit::Remove(index) = edit
+        && let Some(effects) = node
+            .get_mut(manifest)
+            .get_mut("midiEffects")
+            .and_then(Value::as_array_mut)
     {
-        links.retain_mut(|link| {
-            let Some(old) = link["host"]
-                .as_u64()
-                .and_then(|index| usize::try_from(index).ok())
-            else {
-                return true;
-            };
-            let Some(new) = edit(old) else { return false };
-            link["host"] = json!(new);
-            true
-        });
-    }
-    if let Some(effects) = node.get_mut("midiEffects").and_then(Value::as_array_mut) {
+        // The C ABI uses -2 for an unassigned Arp destination.
         for effect in effects {
-            let Some(old) = effect["ccDestDevice"]
-                .as_u64()
-                .and_then(|index| usize::try_from(index).ok())
-            else {
-                continue;
-            };
-            if let Some(new) = edit(old) {
-                effect["ccDestDevice"] = json!(new);
-            } else {
+            if effect["ccDestDevice"].as_u64() == Some(index as u64) {
                 effect["ccDestDevice"] = json!(-2);
                 effect["ccDestParam"] = json!(-1);
                 effect["ccDestChain"] = Value::Null;
@@ -221,6 +207,22 @@ pub(crate) fn remap_audio(node: &mut Value, edit: impl Fn(usize) -> Option<usize
             }
         }
     }
+    let result = match edit {
+        Edit::Remove(index) => paths::remap(manifest, owner, paths::erase(family, index)),
+        Edit::Insert(index) => paths::remap(manifest, owner, paths::insert(family, index, 1)),
+        Edit::Move(from, to) => paths::remap(manifest, owner, |mut address| {
+            if address.family == family {
+                address.index = match address.index {
+                    index if index == from => to,
+                    index if from < index && index <= to => index - 1,
+                    index if to <= index && index < from => index + 1,
+                    index => index,
+                };
+            }
+            Some(address)
+        }),
+    };
+    result.map(|_| ()).map_err(|_| NotaResult::InvalidArg)
 }
 
 pub(crate) fn remove_audio_effect(
@@ -238,10 +240,7 @@ pub(crate) fn remove_audio_effect(
                 return Err(NotaResult::InvalidArg);
             }
             rows.remove(index);
-            remap_audio(track, |old| {
-                (old != index).then(|| old - usize::from(old > index))
-            });
-            Ok(())
+            remap_devices(manifest, node, Family::Effect, Edit::Remove(index))
         },
         |ids, _| ids.edit(List::Top { track, midi: false }, Edit::Remove(index)),
     )
@@ -353,15 +352,7 @@ pub extern "C" fn nota_track_move_device(
                 let rows = row_list(node.get_mut(manifest), "devices")?;
                 let value = rows.remove(from);
                 rows.insert(to, value);
-                let map = |old| match old {
-                    value if value == from => to,
-                    value if from < value && value <= to => value - 1,
-                    value if to <= value && value < from => value + 1,
-                    value => value,
-                };
-                remap_audio(node.get_mut(manifest), |old| Some(map(old)));
-                crate::automation::cv::remap_audio_ports(manifest, node, map);
-                Ok(())
+                remap_devices(manifest, node, Family::Effect, Edit::Move(from, to))
             },
             |ids, _| ids.edit(List::Top { track, midi: false }, Edit::Move(from, to)),
         )
@@ -505,8 +496,11 @@ pub extern "C" fn nota_device_set_param(
             engine.edit_live_manifest(|manifest| {
                 put_audio_parameter(node.get_mut(manifest), index, parameter, value)?;
                 if let Some(value) = audio_parameter_from(node.read(manifest), index, parameter) {
-                    crate::automation::cv::update_audio_base(
-                        manifest, node, index, parameter, value,
+                    CvTarget::Audio(index as usize).set_base(
+                        manifest,
+                        node.into(),
+                        parameter as usize,
+                        value,
                     );
                 }
                 Ok(())

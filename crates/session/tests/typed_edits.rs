@@ -52,6 +52,47 @@ fn wav(path: &Path) {
 }
 
 #[test]
+fn unchanged_instrument_value_keeps_implicit_cv_base_and_history() {
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion": 39,
+            "tracks": [
+                {"type":1, "instrument":{"kind":6}},
+                {"type":0, "modulators":[{"id":1,"kind":0}], "cvLinks":[
+                    {"source":1,"targetTrack":0,"targetKind":1,"device":-1,"param":0}
+                ]}
+            ]
+        }))
+        .unwrap();
+    let mut session = ProjectSession::new(document);
+    let device = session
+        .device_id(session.track_id(0).unwrap(), DeviceKind::Instrument, 0)
+        .unwrap();
+    let default = ndms_instruments::parameter_values(6, None).unwrap()[0];
+    let edit = |value: f32| Command::SetDeviceParameter {
+        device,
+        index: 0,
+        value: f64::from(value),
+    };
+    let stamp = session.stamp();
+    let before = session.document().manifest().clone();
+    assert_eq!(
+        session.apply_manual(stamp, &[edit(default)]).unwrap(),
+        stamp
+    );
+    assert!(!session.can_undo());
+    assert_eq!(session.document().manifest(), &before);
+    let changed = if default > 0.5 { 0.25 } else { 0.75 };
+    session.apply_manual(stamp, &[edit(changed)]).unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][1]["cvLinks"][0]["base"],
+        json!(changed)
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+}
+
+#[test]
 fn scoped_import_and_geometry_are_undoable() {
     let root = Scratch::new();
     let selected = root.0.join("selected.wav");

@@ -342,7 +342,16 @@ pub(crate) fn apply(
             )?
         }
         RackEdit::SetMacro { index, value, name } => {
-            set_macro(rack, *index, *value, name.as_deref())?
+            let changed = set_macro(rack, *index, *value, name.as_deref())?;
+            if changed && value.is_some() {
+                ndms_racks::links::CvTarget::rack_macro(host).set_base(
+                    &mut batch.manifest,
+                    owner,
+                    *index,
+                    rack.macro_values[*index],
+                );
+            }
+            changed
         }
         RackEdit::SetSidechain {
             chain,

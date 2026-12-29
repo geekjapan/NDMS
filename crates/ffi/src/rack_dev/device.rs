@@ -4,7 +4,6 @@ use super::*;
 use crate::rack::{effect_name, effect_parameters, instrument_param_count, set_effect_param};
 use crate::tracks::identity::{Edit, List, with_edit};
 use ndms_effects::{Effect, ParameterInfo};
-use ndms_racks::links::LinkOwner;
 
 fn child(rack: &RackState, chain: i32, slot: i32) -> Option<&Child> {
     at(&at(&rack.chains, chain)?.effects, slot)
@@ -377,16 +376,15 @@ pub extern "C" fn nota_rackdev_chain_device_param_set(
         let _ = edit_rack_with_manifest(engine, t, host, false, |rack, manifest, owner| {
             let child = child_mut(rack, chain, slot)?;
             set_effect_param(child, param, value)?;
-            let node = match owner {
-                LinkOwner::Track(index) => crate::devices::Node::Track(index),
-                LinkOwner::Master => crate::devices::Node::Master,
-            };
-            crate::automation::cv::update_addressed_audio_base(
-                manifest,
-                node,
+            links::CvTarget::Child {
                 host,
-                Some((chain, slot)),
-                param,
+                chain: chain as usize,
+                slot,
+            }
+            .set_base(
+                manifest,
+                owner,
+                param as usize,
                 child.params[param as usize],
             );
             Ok(())

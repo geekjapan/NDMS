@@ -117,8 +117,13 @@ impl ProjectSession {
         locate_device(self.document().manifest(), &self.current.ids, device)
             .into_iter()
             .flat_map(|device| {
-                (0..device.parameter_count())
-                    .filter_map(move |index| Some((index, device.parameter(index, true)?)))
+                let rack = device.midi_rack(self.document());
+                (0..device.parameter_count()).filter_map(move |index| {
+                    if device.is_midi_rack() {
+                        rack.as_ref()?.midi_cv_macro(index)?;
+                    }
+                    Some((index, device.parameter(index, true)?))
+                })
             })
     }
 
@@ -187,11 +192,32 @@ pub(super) struct ParameterDevice<'a> {
     row: &'a Value,
 }
 
+const MIDI_MACROS: [&str; 8] = [
+    "Macro 1", "Macro 2", "Macro 3", "Macro 4", "Macro 5", "Macro 6", "Macro 7", "Macro 8",
+];
+
 impl ParameterDevice<'_> {
+    fn is_midi_rack(self) -> bool {
+        self.kind == DeviceKind::Midi && crate::device::code(self.row, self.kind).ok() == Some(6)
+    }
+
+    fn midi_rack(self, document: &ProjectDocument) -> Option<ndms_racks::RackState> {
+        if !self.is_midi_rack() {
+            return None;
+        }
+        ndms_racks::read_state(
+            document,
+            ndms_racks::RackKind::Midi,
+            self.row["state"].as_str(),
+        )
+        .ok()
+    }
+
     fn parameter_count(self) -> usize {
         match self.kind {
             DeviceKind::Audio => audio_parameters(self.row).map_or(0, |(_, params)| params.len()),
             DeviceKind::Instrument => self.instrument().map_or(0, |entry| entry.parameters.len()),
+            DeviceKind::Midi if self.is_midi_rack() => MIDI_MACROS.len(),
             DeviceKind::Midi => self.midi().map_or(0, MidiEffectKind::param_count),
         }
     }
@@ -245,6 +271,13 @@ impl ParameterDevice<'_> {
                     flags: 0,
                 })
             }
+            DeviceKind::Midi if self.is_midi_rack() => Some(ParameterInfo {
+                name: MIDI_MACROS.get(index)?,
+                minimum: 0.0,
+                maximum: 1.0,
+                default: 0.0,
+                flags: 0,
+            }),
             DeviceKind::Midi => {
                 let info = self.midi()?.cv_parameter(index)?;
                 let std::borrow::Cow::Borrowed(name) = info.name else {
@@ -276,6 +309,9 @@ impl ParameterDevice<'_> {
                     .ok()?
                     .get(index)?,
             ),
+            DeviceKind::Midi if self.is_midi_rack() => {
+                f64::from(self.midi_rack(document)?.midi_cv_macro(index)?)
+            }
             DeviceKind::Midi => f64::from(
                 *ndms_midi_effects::parameter_values(self.row)
                     .ok()?
@@ -597,6 +633,48 @@ pub(crate) fn apply_cv_edit(edit: &mut Candidate<'_>, action: CvEdit) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn midi_rack_macro_cv_uses_stored_macro_value() {
+        let mut state = ndms_racks::RackState::empty(ndms_racks::RackKind::Midi);
+        state.chains.push(Default::default());
+        state.macro_values[5] = 0.375;
+        let (project, reference) = ProjectDocument::new()
+            .with_plugin_state(&state.encode().unwrap())
+            .unwrap();
+        let mut manifest = project.manifest().clone();
+        manifest["tracks"] = json!([
+            {"type":1,"instrument":{"kind":6},"modulators":[{"id":1,"kind":4}],
+             "midiEffects":[{"kind":6,"state":reference}]}
+        ]);
+        let mut session = ProjectSession::new(project.with_manifest(manifest).unwrap());
+        let track = session.track_id(0).unwrap();
+        let device = CvDevice::Track {
+            id: session.device_id(track, DeviceKind::Midi, 0).unwrap(),
+        };
+        assert_eq!(session.cv_parameters(device).count(), 8);
+        session
+            .apply(
+                session.stamp(),
+                &[Command::EditCv {
+                    edit: CvEdit::Connect {
+                        source: CvRouteSource::Modulator {
+                            owner: CvOwner::Track { track },
+                            id: 1,
+                        },
+                        target: CvParameter {
+                            device,
+                            parameter: 5,
+                        },
+                    },
+                }],
+            )
+            .unwrap();
+        assert_eq!(
+            session.document().manifest()["tracks"][0]["cvLinks"][0]["base"],
+            0.375
+        );
+    }
+
     #[test]
     fn cv_targets_follow_midi_reordering_and_keep_authored_instrument_routes() {
         let project = ProjectDocument::new();

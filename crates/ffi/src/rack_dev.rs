@@ -495,12 +495,15 @@ pub extern "C" fn nota_rackdev_macro_set(
     index: i32,
     value: f32,
 ) {
-    edit(e, t, host, false, (), |rack| {
-        let index = usize::try_from(index)
-            .ok()
-            .filter(|&i| i < rack.macro_values.len())
-            .ok_or(INVALID)?;
-        rack.apply_macro(index, finite(value)?).map_err(|_| INVALID)
+    access(e, (), (), |engine| {
+        let _ = edit_rack_with_manifest(engine, t, host, false, |rack, manifest, owner| {
+            let index = usize::try_from(index).map_err(|_| INVALID)?;
+            rack.apply_macro(index, finite(value)?)
+                .map_err(|_| INVALID)?;
+            let value = *rack.macro_values.get(index).ok_or(INVALID)?;
+            links::CvTarget::rack_macro(host).set_base(manifest, owner, index, value);
+            Ok(())
+        });
     });
 }
 

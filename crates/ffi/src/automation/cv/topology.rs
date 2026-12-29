@@ -522,7 +522,7 @@ fn midi_ports(kind: i32) -> Vec<u8> {
         .get(kind as usize)
         .map_or_else(Vec::new, |midi| {
             (0..midi.param_count())
-                .map(|index| u8::from(midi.param(index).is_some_and(|param| param.name != "View")))
+                .map(|index| u8::from(midi.cv_parameter(index).is_some()))
                 .collect()
         })
 }
@@ -533,9 +533,26 @@ fn parameter_ports(engine: &Engine, address: NotaCvPortAddress) -> Vec<u8> {
     };
     if address.chain < 0 {
         let row = owner.view(engine.document().manifest());
+        let custom = match address.kind {
+            0 => crate::custom::cv_slots(engine, address.track, 0, -1),
+            1 => crate::custom::cv_slots(engine, address.track, 0, address.slot),
+            2 => crate::custom::cv_slots(engine, address.track, 1, address.slot),
+            _ => None,
+        };
+        if let Some(slots) = custom {
+            let flags = if address.kind == 1 { 3 } else { 1 };
+            return slots
+                .iter()
+                .map(|slot| if slot.is_some() { flags } else { 0 })
+                .collect();
+        }
         return match address.kind {
             0 => {
                 let kind = signed(&row["instrument"]["kind"], -2);
+                if matches!(kind, 3 | 4) {
+                    return crate::rack::read_rack(engine, address.track, -1)
+                        .map_or_else(|_| Vec::new(), |rack| vec![1; rack.macro_values.len()]);
+                }
                 ndms_instruments::REGISTRATIONS
                     .iter()
                     .find(|entry| entry.kind == kind)
@@ -554,7 +571,17 @@ fn parameter_ports(engine: &Engine, address: NotaCvPortAddress) -> Vec<u8> {
                 }),
             2 => row["midiEffects"]
                 .get(address.slot as usize)
-                .map_or_else(Vec::new, |device| midi_ports(signed(&device["kind"], 0))),
+                .map_or_else(Vec::new, |device| match signed(&device["kind"], 0) {
+                    6 => super::midi_rack(engine, address.track, address.slot).map_or_else(
+                        Vec::new,
+                        |state| {
+                            (0..state.macro_values.len())
+                                .map(|index| u8::from(state.midi_cv_macro(index).is_some()))
+                                .collect()
+                        },
+                    ),
+                    kind => midi_ports(kind),
+                }),
             _ => Vec::new(),
         };
     }
@@ -568,12 +595,7 @@ fn parameter_ports(engine: &Engine, address: NotaCvPortAddress) -> Vec<u8> {
         0 => {
             let child = &chain.instrument;
             (0..crate::rack::instrument_param_count(child))
-                .map(|index| {
-                    u8::from(
-                        crate::rack::instrument_param_id(child, index)
-                            .is_some_and(|id| id != "view"),
-                    )
-                })
+                .map(|index| u8::from(super::child_instrument_param(child, index as usize)))
                 .collect()
         }
         1 => chain
@@ -630,4 +652,17 @@ pub unsafe extern "C" fn nota_routing_cv_parameter_ports(
         }
         ports.len() as i32
     })
+}
+
+#[cfg(test)]
+pub(super) fn first_target_ports(handle: *const NotaEngine, track: i32) -> Vec<u8> {
+    let target = access(handle, None, None, |engine| {
+        links_snapshot(engine, track).next().map(|link| link.target)
+    })
+    .expect("registered CV endpoints");
+    let mut ports = [0; 8];
+    let count = unsafe {
+        nota_routing_cv_parameter_ports(handle, &target, 0, ports.as_mut_ptr(), ports.len() as i32)
+    };
+    ports[..count as usize].to_vec()
 }
