@@ -15,7 +15,7 @@ mod color;
 #[path = "dynamics/compressor/observer.rs"]
 mod compressor_observer;
 mod delay;
-pub use delay::{ChamberIrPreview, encode_chamber_ir};
+pub use delay::{ChamberIrPreview, encode_chamber_ir, encode_chamber_ir_pairs};
 mod device_text;
 mod dynamics;
 mod eq;

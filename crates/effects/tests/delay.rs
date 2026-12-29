@@ -922,3 +922,35 @@ fn chamber_ducking_uses_the_detector_at_the_end_of_each_native_chunk() {
         }
     }
 }
+
+// Native Chamber.cpp:564–608 measures all source channels, then stores 1, 2, or 4.
+#[test]
+fn chamber_channel_projection_uses_discarded_inputs_for_the_peak_and_onset() {
+    let mut frames = [[0.0; 8]; 64];
+    frames[1][0] = 0.00075;
+    frames[16][7] = -1.0;
+    frames[40][0] = 0.25;
+    for n in 1u16..=8 {
+        let state = ndms_effects::encode_chamber_ir("IR", &frames, 48_000, n).unwrap();
+        let width = match n {
+            1 => 1,
+            2 | 3 => 2,
+            _ => 4,
+        };
+        let offset = if n == 8 { 8 } else { 0 };
+        assert_eq!(&state[22..26], &(width as u32).to_le_bytes());
+        assert_eq!(&state[26..30], &((64 - offset) as u32).to_le_bytes());
+        assert!(
+            state[30..]
+                .chunks_exact(4)
+                .map(|s| f32::from_le_bytes(s.try_into().unwrap()))
+                .eq(frames[offset..]
+                    .iter()
+                    .flat_map(|f| f[..width].iter().copied()))
+        );
+    }
+    // A discarded-only signal still loads, leaving a silent stereo kernel.
+    let state = ndms_effects::encode_chamber_ir("IR", &[[0., 0., 1.]; 8], 48_000, 3).unwrap();
+    assert_eq!(&state[30..], &[0; 8 * 2 * 4]);
+    assert!(ndms_effects::encode_chamber_ir("IR", &[[0., 0., f32::NAN]; 8], 48_000, 3).is_err());
+}

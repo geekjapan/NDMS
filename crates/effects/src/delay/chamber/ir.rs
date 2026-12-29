@@ -300,59 +300,112 @@ fn invalid_state(reason: &str) -> EffectError {
     EffectError::Invalid(format!("Chamber IR state: {reason}"))
 }
 
+// Chamber.cpp:564–608 at ea4778c2. All source channels participate in the
+// silence test. Only the first mono, stereo or true-stereo paths are saved.
 pub fn encode_user<const N: usize>(
     name: &str,
     frames: &[[f32; N]],
     sample_rate: u32,
     channels: u16,
 ) -> Result<Vec<u8>, EffectError> {
-    if !matches!(channels, 1 | 2 | 4)
-        || usize::from(channels) > N
-        || sample_rate == 0
-        || name.len() > 4096
-    {
-        return Err(invalid_state("invalid sample rate, channel count, or name"));
+    let channels = usize::from(channels);
+    if channels == 0 || channels > N {
+        return Err(invalid_state("invalid channel count"));
     }
-    let frames_iter = || {
-        frames
-            .iter()
-            .flat_map(|frame| &frame[..usize::from(channels)])
+    let paths = match channels {
+        1 => 1,
+        2 | 3 => 2,
+        _ => 4,
     };
-    if frames_iter().any(|sample| !sample.is_finite()) {
-        return Err(invalid_state("non-finite sample"));
+    encode_frames(
+        name,
+        sample_rate,
+        paths,
+        frames.iter().map(|row| &row[..channels]),
+    )
+}
+
+/// Encode a decoded file or prepared sample without interleaving a second
+/// full-size PCM copy. Extra source channels contribute only their frame peak.
+pub fn encode_chamber_ir_pairs(
+    name: &str,
+    sample_rate: u32,
+    channels: u16,
+    left: &[[f32; 2]],
+    right: Option<&[[f32; 2]]>,
+    extra_peaks: &[f32],
+) -> Result<Vec<u8>, EffectError> {
+    if !matches!((channels, right), (1 | 2, None) | (4, Some(_)))
+        || right.is_some_and(|r| r.len() != left.len())
+        || !extra_peaks.is_empty() && extra_peaks.len() != left.len()
+    {
+        return Err(invalid_state("inconsistent channel lengths or count"));
     }
-    let peak = frames_iter().map(|sample| sample.abs()).fold(0.0, f32::max);
+    if right.is_none() && extra_peaks.is_empty() {
+        return encode_user(name, left, sample_rate, channels);
+    }
+    let frames = left.iter().enumerate().map(|(i, &[ll, lr])| {
+        let [rl, rr] = right.map_or([0.; 2], |r| r[i]);
+        [
+            ll,
+            lr,
+            rl,
+            rr,
+            extra_peaks.get(i).copied().unwrap_or_default(),
+        ]
+    });
+    encode_frames(name, sample_rate, usize::from(channels), frames)
+}
+
+fn encode_frames<F: AsRef<[f32]>>(
+    name: &str,
+    sample_rate: u32,
+    paths: usize,
+    frames: impl ExactSizeIterator<Item = F> + Clone,
+) -> Result<Vec<u8>, EffectError> {
+    if sample_rate == 0 || name.len() > 4096 {
+        return Err(invalid_state("invalid sample rate or name"));
+    }
+    let mut peak = 0f32;
+    for frame in frames.clone() {
+        for sample in frame.as_ref() {
+            if !sample.is_finite() {
+                return Err(invalid_state("non-finite sample"));
+            }
+            peak = peak.max(sample.abs());
+        }
+    }
     if peak <= 1e-9 {
         return Err(invalid_state("silent impulse response"));
     }
     let start = frames
-        .iter()
+        .clone()
         .position(|frame| {
-            frame[..usize::from(channels)]
+            frame
+                .as_ref()
                 .iter()
                 .any(|sample| sample.abs() > peak * 1e-3)
         })
         .expect("a non-silent impulse response has a threshold crossing")
         .saturating_sub(8);
-    let frames = &frames[start..];
-    let length = frames.len().min((u64::from(sample_rate) * 20) as usize);
-    if length < 8 || length.saturating_mul(usize::from(channels)) > 32_000_000 {
+    let length = (frames.len() - start).min((sample_rate as usize).saturating_mul(20));
+    if length < 8 || length.saturating_mul(paths) > 32_000_000 {
         return Err(invalid_state(
             "impulse response length outside supported range",
         ));
     }
-    let mut bytes = b"CHMB\x01\x00\x00\x00\x01\x00\x00\x00".to_vec();
+    let mut bytes = Vec::with_capacity(28 + name.len() + length * paths * 4);
+    bytes.extend(b"CHMB\x01\x00\x00\x00\x01\x00\x00\x00");
     bytes.extend((name.len() as u32).to_le_bytes());
     bytes.extend(name.as_bytes());
     bytes.extend((sample_rate as f32).to_le_bytes());
-    bytes.extend(u32::from(channels).to_le_bytes());
+    bytes.extend((paths as u32).to_le_bytes());
     bytes.extend((length as u32).to_le_bytes());
-    bytes.extend(
-        frames[..length]
-            .iter()
-            .flat_map(|frame| &frame[..usize::from(channels)])
-            .flat_map(|sample| sample.to_le_bytes()),
-    );
+    for frame in frames.skip(start).take(length) {
+        for sample in &frame.as_ref()[..paths] {
+            bytes.extend(sample.to_le_bytes());
+        }
+    }
     Ok(bytes)
 }
 
