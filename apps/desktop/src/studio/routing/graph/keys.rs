@@ -114,51 +114,61 @@ impl Key {
         }
     }
 
-    /// The source, part, tap and level of the key.
+    /// The source, part, tap and level of the key, routed together by the popup's button.
     pub(super) fn inspect(
         &self,
         ui: &mut Ui,
         session: &ProjectSession,
         language: Language,
-    ) -> Vec<Command> {
+    ) -> Option<Command> {
+        let manifest = session.document().manifest();
+        let bus = if self.owner == TrackId::MASTER {
+            &manifest["master"]
+        } else {
+            &manifest["tracks"][session.track_index(self.owner)?]
+        };
+        let key = match self.place {
+            Place::Effect { slot, .. } => sidechain::Key::effect(&bus["devices"][slot])?,
+            Place::Instrument(_) => sidechain::Key::instrument(&bus["instrument"]),
+            Place::Rack { at, .. } => sidechain::Key::nested(session, self.owner, at)?,
+        };
         let caption = ui.label(language.text("Sidechain source"));
         let label = (caption.id, language.text("Off"));
-        let row = |stage: &str| {
-            let manifest = session.document().manifest();
-            if self.owner == TrackId::MASTER {
-                return Some(&manifest["master"][stage]);
+        let (change, gain_db) =
+            key.inspect(ui, session, self.owner, label, language.text("Apply"))?;
+        let sidechain::Change { source, part, pre } = change;
+        Some(match self.place {
+            Place::Effect { device, .. } if (part, pre, gain_db) == (None, None, None) => {
+                Command::SetDeviceSidechain { device, source }
             }
-            Some(&manifest["tracks"][session.track_index(self.owner)?][stage])
-        };
-        let mut commands = Vec::new();
-        match self.place {
-            Place::Effect { device, slot } => {
-                let Some(row) = row("devices").map(|devices| &devices[slot]) else {
-                    return commands;
-                };
-                commands.extend(sidechain::effect(
-                    ui, session, self.owner, device, slot, row, label,
-                ));
-                commands.extend(sidechain::gain(ui, session, self.owner, slot, row));
-            }
-            Place::Instrument(device) => {
-                if let Some(row) = row("instrument") {
-                    commands.extend(sidechain::instrument(
-                        ui, session, self.owner, device, row, label,
-                    ));
-                }
-            }
+            Place::Effect { slot, .. } => Command::SetTrackSidechain {
+                track: self.owner,
+                device_index: Some(slot),
+                source,
+                part,
+                tap_pre: pre,
+                gain_db,
+            },
+            Place::Instrument(device) => Command::SetInstrumentSidechain {
+                device,
+                source,
+                part,
+            },
             Place::Rack {
                 rack,
                 outer_chain,
                 at,
             } => {
-                if let Some(edit) = sidechain::nested(ui, session, self.owner, at, label) {
-                    commands.push(rack_command(rack, outer_chain, edit));
-                }
+                let edit = RackEdit::SetSidechain {
+                    chain: at.chain,
+                    slot: at.slot,
+                    source,
+                    part,
+                    tap_pre: pre,
+                };
+                rack_command(rack, outer_chain, edit)
             }
-        }
-        commands
+        })
     }
 }
 

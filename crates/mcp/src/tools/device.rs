@@ -1797,7 +1797,7 @@ pub(crate) fn sidechain_edit(
     };
     let tap_pre =
         serde_json::from_value(args["tapPre"].clone()).map_err(|_| "Invalid sidechain tap")?;
-    let gain_db =
+    let gain_db: Option<f64> =
         serde_json::from_value(args["gainDb"].clone()).map_err(|_| "Invalid sidechain gain")?;
     session
         .apply(
@@ -1808,7 +1808,8 @@ pub(crate) fn sidechain_edit(
                 source,
                 part: sidechain_part(args)?,
                 tap_pre,
-                gain_db,
+                // DeviceTools.cs 230 at ea4778c2.
+                gain_db: gain_db.map(|gain| gain.clamp(-24., 24.)),
             }],
         )
         .map_err(session_error)?;

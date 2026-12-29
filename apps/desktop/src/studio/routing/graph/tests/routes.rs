@@ -99,6 +99,11 @@ impl Surface {
         self.act(session, target, accesskit::Action::SetValue, data)
     }
 
+    /// Presses the button that routes what the popup of a key shows.
+    fn apply(&mut self, session: &ProjectSession) -> Vec<Command> {
+        self.click(session, "Apply").commands
+    }
+
     fn open(session: &ProjectSession, from: &str, to: &str) -> Self {
         let mut graph = Self::new(session);
         graph.open_cable(session, from, to);
@@ -174,6 +179,13 @@ fn f0317_a_send_cable_changes_its_return_and_its_level() {
         edited(&mut session, &commands, "/tracks/0/sends"),
         json!([0.4, 0.0, 0.5, 0.0])
     );
+    // The slider ends at 100 % (ModularView.GlobalRouting.cs 240).
+    let mut graph = Surface::open(&session, from, to);
+    let commands = graph.enter(&session, "Send level %", 150.0);
+    assert_eq!(
+        edited(&mut session, &commands, "/tracks/0/sends"),
+        json!([1.0, 0.0, 0.5, 0.0])
+    );
 }
 
 fn keyed() -> ProjectSession {
@@ -187,6 +199,8 @@ fn keyed() -> ProjectSession {
     ])))
 }
 
+// Nothing is routed before Apply, which makes one step of all fields. The level reaches ±120 dB
+// (ModularView.GlobalSidechain.cs 116-133).
 #[test]
 fn f0317_a_sidechain_cable_changes_source_part_tap_and_gain() {
     let mut session = keyed();
@@ -194,25 +208,89 @@ fn f0317_a_sidechain_cable_changes_source_part_tap_and_gain() {
     let device = "/tracks/1/devices/0";
 
     let mut graph = Surface::open(&session, from, to);
-    let commands = graph.choose(&session, "Sidechain source", "2 Snare");
+    assert!(
+        graph
+            .choose(&session, "Sidechain source", "2 Snare")
+            .is_empty()
+    );
+    let commands = graph.apply(&session);
     let changed = edited(&mut session, &commands, device);
     assert_eq!(changed["sidechainSource"], 2);
     assert_eq!(changed["sidechainPart"], 1);
     assert_eq!(changed["sidechainGain"], -3.0);
 
     let mut graph = Surface::open(&session, from, to);
-    let commands = graph.click(&session, "Post FX").commands;
+    assert!(graph.click(&session, "Post FX").commands.is_empty());
+    let commands = graph.apply(&session);
     let changed = edited(&mut session, &commands, device);
     assert_eq!(changed["sidechainTapPre"], true);
     assert_eq!(changed["sidechainSource"], 0);
 
+    for (typed, gain) in [(-60.0, -60.0), (300.0, 120.0), (-300.0, -120.0)] {
+        let mut graph = Surface::open(&session, from, to);
+        assert_eq!(graph.node("Key gain dB").1.numeric_value(), Some(-3.0));
+        assert!(graph.enter(&session, "Key gain dB", typed).is_empty());
+        let commands = graph.apply(&session);
+        let changed = edited(&mut session, &commands, device);
+        assert_eq!(changed["sidechainGain"], gain);
+        assert_eq!(changed["sidechainSource"], 0);
+        assert_eq!(changed["sidechainTapPre"], false);
+    }
+
     let mut graph = Surface::open(&session, from, to);
-    assert_eq!(graph.node("Key gain dB").1.numeric_value(), Some(-3.0));
-    let commands = graph.enter(&session, "Key gain dB", 6.0);
+    graph.choose(&session, "Sidechain source", "2 Snare");
+    graph.click(&session, "Post FX");
+    graph.enter(&session, "Key gain dB", 6.0);
+    let commands = graph.apply(&session);
+    assert_eq!(commands.len(), 1);
     let changed = edited(&mut session, &commands, device);
+    assert_eq!(changed["sidechainSource"], 2);
+    assert_eq!(changed["sidechainPart"], 1);
+    assert_eq!(changed["sidechainTapPre"], true);
     assert_eq!(changed["sidechainGain"], 6.0);
-    assert_eq!(changed["sidechainSource"], 0);
-    assert_eq!(changed["sidechainTapPre"], false);
+}
+
+// A closed popup forgets its fields, an unchanged one only closes (127), and fields that were
+// filled in for another key are not applied to it (121-123).
+#[test]
+fn f0317_a_key_popup_applies_only_what_was_changed_in_it() {
+    let mut session = keyed();
+    let (from, to) = ("Kick · Output · Sidechain out", "Compressor · Sidechain in");
+
+    let mut graph = Surface::open(&session, from, to);
+    assert!(graph.apply(&session).is_empty());
+    graph.frame(&session, vec![]);
+    assert!(!graph.shows("Apply"));
+
+    graph.open_cable(&session, from, to);
+    graph.enter(&session, "Key gain dB", 6.0);
+    assert_eq!(graph.node("Key gain dB").1.numeric_value(), Some(6.0));
+    let away = graph.bounds("Kick · Output · Sidechain out").center();
+    graph.press_at(&session, away);
+    graph.frame(&session, vec![]);
+    assert!(!graph.shows("Apply"));
+    graph.open_cable(&session, from, to);
+    assert_eq!(graph.node("Key gain dB").1.numeric_value(), Some(-3.0));
+
+    graph.click(&session, "Post FX");
+    let listener = session.track_id(1).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::SetTrackSidechain {
+                track: listener,
+                device_index: Some(0),
+                source: session.track_id(0),
+                part: None,
+                tap_pre: None,
+                gain_db: Some(1.0),
+            }],
+        )
+        .unwrap();
+    graph.frame(&session, vec![]);
+    assert_eq!(graph.node("Key gain dB").1.numeric_value(), Some(1.0));
+    assert!(graph.shows("Post FX"));
+    assert!(graph.apply(&session).is_empty());
 }
 
 // Nota edits the key of an instrument through the same editor, without tap and gain (94, 139-142).
@@ -229,7 +307,12 @@ fn f0317_an_instrument_key_has_a_cable_that_changes_and_disconnects() {
 
     let mut graph = Surface::open(&session, from, to);
     assert!(!graph.shows("Post FX") && !graph.shows("Key gain dB"));
-    let commands = graph.choose(&session, "Sidechain source", "Voice");
+    assert!(
+        graph
+            .choose(&session, "Sidechain source", "Voice")
+            .is_empty()
+    );
+    let commands = graph.apply(&session);
     assert_eq!(edited(&mut session, &commands, source), 1);
     let mut graph = Surface::open(&session, from, to);
     let commands = graph.click(&session, "Disconnect").commands;
@@ -285,7 +368,12 @@ fn f0317_a_key_inside_a_rack_changes_and_disconnects_on_tracks_and_master() {
         let (from, to) = ("Kick · Output · Sidechain out", "Compressor · Sidechain in");
         let mut graph = Surface::open(&session, from, to);
         assert!(!graph.shows("The device order fixes this connection."));
-        let commands = graph.choose(&session, "Sidechain source", "Voice");
+        assert!(
+            graph
+                .choose(&session, "Sidechain source", "Voice")
+                .is_empty()
+        );
+        let commands = graph.apply(&session);
         assert_eq!(edited(&mut session, &commands, source), 1, "{owner}");
         for with_key in [false, true] {
             let mut graph = Surface::open(&session, from, to);
@@ -462,7 +550,8 @@ fn f0317_a_key_without_its_source_can_be_replaced_and_removed() {
         ])));
         let device = "/tracks/1/devices/0";
         let mut graph = Surface::open(&session, from, to);
-        let commands = graph.choose(&session, "Sidechain source", "Kick");
+        graph.choose(&session, "Sidechain source", "Kick");
+        let commands = graph.apply(&session);
         let changed = edited(&mut session, &commands, device);
         assert_eq!(changed["sidechainSource"], 0);
         assert!(changed["sidechainPart"].is_null());
@@ -487,7 +576,8 @@ fn f0317_a_key_without_its_source_can_be_replaced_and_removed() {
             document = document.with_manifest(manifest).unwrap();
             let mut session = ProjectSession::new(document);
             let mut graph = Surface::open(&session, from, to);
-            let commands = graph.choose(&session, "Sidechain source", "Kick");
+            graph.choose(&session, "Sidechain source", "Kick");
+            let commands = graph.apply(&session);
             let changed = edited(&mut session, &commands, &route);
             assert_eq!(changed["source"], 0);
             assert_eq!(changed["part"].as_i64().unwrap_or(-1), -1);
@@ -518,7 +608,8 @@ fn f0317_a_midi_key_leaves_the_midi_output_of_its_source() {
 
     let mut graph = Surface::open(&session, "Arp · MIDI out", to);
     assert!(!graph.shows("Post FX") && !graph.shows("Key gain dB"));
-    let commands = graph.choose(&session, "Sidechain source", "Pads");
+    graph.choose(&session, "Sidechain source", "Pads");
+    let commands = graph.apply(&session);
     assert_eq!(edited(&mut session, &commands, source), 1);
     let mut graph = Surface::open(&session, "Arp · MIDI out", to);
     let commands = graph.click(&session, "Disconnect").commands;
@@ -570,13 +661,15 @@ fn f0317_a_master_effect_shows_and_changes_its_key() {
     let device = "/master/devices/0";
 
     let mut graph = Surface::open(&session, from, to);
-    let commands = graph.choose(&session, "Sidechain source", "Voice");
+    graph.choose(&session, "Sidechain source", "Voice");
+    let commands = graph.apply(&session);
     assert_eq!(
         edited(&mut session, &commands, device)["sidechainSource"],
         1
     );
     let mut graph = Surface::open(&session, from, to);
-    let commands = graph.enter(&session, "Key gain dB", 6.0);
+    graph.enter(&session, "Key gain dB", 6.0);
+    let commands = graph.apply(&session);
     assert_eq!(
         edited(&mut session, &commands, device)["sidechainGain"],
         6.0

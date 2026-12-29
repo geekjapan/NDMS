@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use super::{array, track_name};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct Route {
     source: Option<usize>,
     part: i64,
@@ -74,10 +74,10 @@ impl Route {
     }
 }
 
-pub(super) struct Change {
-    pub(super) source: Option<TrackId>,
-    pub(super) part: Option<u8>,
-    pub(super) pre: Option<bool>,
+pub(crate) struct Change {
+    pub(crate) source: Option<TrackId>,
+    pub(crate) part: Option<u8>,
+    pub(crate) pre: Option<bool>,
 }
 
 pub(crate) fn effect(
@@ -138,6 +138,23 @@ pub(crate) struct Nested {
     pub(crate) kind: i32,
 }
 
+impl Nested {
+    fn route(self, session: &ProjectSession, owner: TrackId) -> Option<Route> {
+        let manifest = session.document().manifest();
+        let bus = if owner == TrackId::MASTER {
+            &manifest["master"]
+        } else {
+            &manifest["tracks"][session.track_index(owner)?]
+        };
+        let row = array(&bus["nestedSidechains"]).iter().find(|row| {
+            row["host"].as_i64().unwrap_or(0) == i64::from(self.host)
+                && row["chain"].as_u64().unwrap_or(0) == self.chain as u64
+                && row["slot"].as_u64().unwrap_or(0) == self.slot as u64
+        });
+        Some(Route::rack(row, self.kind))
+    }
+}
+
 pub(crate) fn nested(
     ui: &mut Ui,
     session: &ProjectSession,
@@ -145,18 +162,7 @@ pub(crate) fn nested(
     at: Nested,
     label: (Id, &str),
 ) -> Option<RackEdit> {
-    let manifest = session.document().manifest();
-    let bus = if owner == TrackId::MASTER {
-        &manifest["master"]
-    } else {
-        &manifest["tracks"][session.track_index(owner)?]
-    };
-    let row = array(&bus["nestedSidechains"]).iter().find(|row| {
-        row["host"].as_i64().unwrap_or(0) == i64::from(at.host)
-            && row["chain"].as_u64().unwrap_or(0) == at.chain as u64
-            && row["slot"].as_u64().unwrap_or(0) == at.slot as u64
-    });
-    let route = Route::rack(row, at.kind);
+    let route = at.route(session, owner)?;
     let change = picker(ui, session, owner, route, label, true, true)?;
     Some(RackEdit::SetSidechain {
         chain: at.chain,
@@ -167,39 +173,112 @@ pub(crate) fn nested(
     })
 }
 
-/// The level of the key in front of an audio detector.
-pub(crate) fn gain(
-    ui: &mut Ui,
-    session: &ProjectSession,
-    track: TrackId,
-    slot: usize,
-    row: &Value,
-) -> Option<Command> {
-    let kind = super::builtin_kind(DeviceKind::Audio, row)?;
-    let route = Route::track(row);
-    let source = route.source.and_then(|index| session.track_id(index))?;
-    let part = match route.part {
-        -1 => None,
-        part => Some(u8::try_from(part).ok()?),
-    };
-    if kind != -1
-        && !DeviceKind::builtin_sidechain_part(kind, |index| {
-            row["params"][index].as_f64().map(|value| value as f32)
+/// A key as the popup of its cable edits it.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct Key {
+    route: Route,
+    /// The level in front of an audio detector.
+    gain: Option<f64>,
+    parts: bool,
+    tap: bool,
+}
+
+/// What a popup shows, and the key it was opened for.
+#[derive(Clone, Copy)]
+struct Draft {
+    from: Key,
+    to: Key,
+}
+
+fn draft_id() -> Id {
+    Id::new("sidechain-key-draft")
+}
+
+/// Starts the next popup from the saved key.
+pub(crate) fn forget_draft(ui: &Ui) {
+    ui.data_mut(|data| data.remove::<Draft>(draft_id()));
+}
+
+impl Key {
+    pub(crate) fn effect(row: &Value) -> Option<Self> {
+        let kind = super::builtin_kind(DeviceKind::Audio, row)?;
+        let audio = kind == -1
+            || DeviceKind::builtin_sidechain_part(kind, |index| {
+                row["params"][index].as_f64().map(|value| value as f32)
+            });
+        Some(Self {
+            route: Route::track(row),
+            gain: audio.then(|| row["sidechainGain"].as_f64().unwrap_or(0.)),
+            parts: audio,
+            tap: audio,
         })
-    {
-        return None;
     }
-    let current = row["sidechainGain"].as_f64().unwrap_or(0.);
-    ui.label("Key gain dB");
-    let next = crate::mixer::number(ui, current, -24.0..=24.0, 0.2, 1, "Key gain dB")?;
-    Some(Command::SetTrackSidechain {
-        track,
-        device_index: Some(slot),
-        source: Some(source),
-        part,
-        tap_pre: None,
-        gain_db: Some(next),
-    })
+
+    pub(crate) fn instrument(row: &Value) -> Self {
+        Self {
+            route: Route::track(row),
+            gain: None,
+            parts: true,
+            tap: false,
+        }
+    }
+
+    pub(crate) fn nested(session: &ProjectSession, owner: TrackId, at: Nested) -> Option<Self> {
+        Some(Self {
+            route: at.route(session, owner)?,
+            gain: None,
+            parts: true,
+            tap: true,
+        })
+    }
+
+    /// Edits a copy. Returns the changed route and level once they are applied, after Nota
+    /// ModularView.GlobalSidechain.cs 83-150 at ea4778c2.
+    pub(crate) fn inspect(
+        self,
+        ui: &mut Ui,
+        session: &ProjectSession,
+        owner: TrackId,
+        label: (Id, &str),
+        apply: &str,
+    ) -> Option<(Change, Option<f64>)> {
+        let mut to = ui
+            .data(|data| data.get_temp::<Draft>(draft_id()))
+            .filter(|draft| draft.from == self)
+            .map_or(self, |draft| draft.to);
+        if let Some(change) = picker(ui, session, owner, to.route, label, to.parts, to.tap) {
+            to.route.source = change.source.and_then(|source| session.track_index(source));
+            to.route.part = change.part.map_or(-1, i64::from);
+            to.route.pre = change.pre.unwrap_or(to.route.pre);
+        }
+        if let Some(gain) = to.gain
+            && to.route.source.is_some()
+        {
+            ui.label("Key gain dB");
+            let next = crate::mixer::number(ui, gain, -120.0..=120.0, 1.0, 1, "Key gain dB");
+            to.gain = next.map(|next| next.clamp(-120.0, 120.0)).or(to.gain);
+        }
+        ui.data_mut(|data| data.insert_temp(draft_id(), Draft { from: self, to }));
+
+        let source = to.route.source.and_then(|index| session.track_id(index));
+        let part = u8::try_from(to.route.part).ok();
+        let routable = source.is_some() == to.route.source.is_some()
+            && part.is_some() == (to.route.part != -1);
+        let button = eframe::egui::Button::new(apply);
+        if !ui.add_enabled(routable, button).clicked() {
+            return None;
+        }
+        ui.close();
+        (to != self).then(|| {
+            let change = Change {
+                source,
+                part,
+                pre: (to.route.pre != self.route.pre && source.is_some()).then_some(to.route.pre),
+            };
+            let gain = to.gain.filter(|_| to.gain != self.gain && source.is_some());
+            (change, gain)
+        })
+    }
 }
 
 pub(super) fn hosted(
@@ -284,7 +363,7 @@ pub(super) fn picker(
     let mut change = None;
     let width = ui.available_size_before_wrap().x.clamp(80.0, 185.0);
     let salt = ("sidechain-source", stamp.generation, stamp.revision);
-    crate::theme::menu::choices(ui, salt, &caption, width, |ui| {
+    crate::theme::menu::choice_field(ui, salt, &caption, width, |ui| {
         let catalog = parts.then(|| part_catalog(ui, session));
         let routes = session.sidechain_routes();
         let available = |index, part| {

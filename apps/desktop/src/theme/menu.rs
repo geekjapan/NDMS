@@ -60,13 +60,50 @@ pub(crate) fn choices(
     width: f32,
     content: impl FnOnce(&mut Ui),
 ) -> egui::Response {
+    let close = egui::PopupCloseBehavior::CloseOnClick;
+    choices_with(ui, salt, current, width, close, content)
+}
+
+/// Like `choices`, for one field among others: the popup that holds it stays open.
+pub(crate) fn choice_field(
+    ui: &mut Ui,
+    salt: impl std::hash::Hash,
+    current: &str,
+    width: f32,
+    content: impl FnOnce(&mut Ui),
+) -> egui::Response {
+    use egui::containers::menu;
+    let in_menu = menu::is_in_menu(ui);
+    let mut chosen = false;
+    let close = egui::PopupCloseBehavior::CloseOnClickOutside;
+    let field = choices_with(ui, salt, current, width, close, |ui| {
+        if !in_menu {
+            return content(ui);
+        }
+        // A submenu passes its own close on to the popup.
+        let builder = egui::UiBuilder::new().closable();
+        chosen = ui.scope_builder(builder, content).response.should_close();
+    });
+    if chosen {
+        menu::MenuState::from_ui(ui, |state, _| state.open_item = None);
+    }
+    field
+}
+
+fn choices_with(
+    ui: &mut Ui,
+    salt: impl std::hash::Hash,
+    current: &str,
+    width: f32,
+    close: egui::PopupCloseBehavior,
+    content: impl FnOnce(&mut Ui),
+) -> egui::Response {
     const HEIGHT: f32 = 220.0;
     if egui::containers::menu::is_in_menu(ui) {
         let button = Button::new(current)
             .truncate()
             .min_size(egui::vec2(width, 0.0));
-        let config = egui::containers::menu::MenuConfig::new()
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClick);
+        let config = egui::containers::menu::MenuConfig::new().close_behavior(close);
         return ui
             .push_id(salt, |ui| {
                 ui.set_max_width(width);

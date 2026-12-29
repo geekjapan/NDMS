@@ -1499,7 +1499,8 @@ fn set_device_sidechain(
         set_bool(effect, "sidechainTapPre", pre)?;
     }
     if let Some(gain) = gain_db {
-        set_number(effect, "sidechainGain", gain.clamp(-24., 24.), 0.)?;
+        // The widest field of Nota (ModularView.GlobalSidechain.cs 117). Cards and tools stop at 24.
+        set_number(effect, "sidechainGain", gain.clamp(-120., 120.), 0.)?;
     }
     validate_sidechain_capacity(edit, source)?;
     edit.validate_audio_routes |= route_changed;

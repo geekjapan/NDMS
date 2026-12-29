@@ -191,7 +191,12 @@ impl<'a> Shown<'a> {
             .open_memory(self.opened.then_some(egui::SetOpenCommand::Bool(true)))
             .at_pointer_fixed()
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .show(|ui| inspect(ui, wire));
+            .show(|ui| {
+                if self.opened {
+                    crate::devices_editor::sidechain::forget_draft(ui);
+                }
+                inspect(ui, wire);
+            });
     }
 
     pub(super) fn selected(&self) -> Option<&'a Wire> {
@@ -303,11 +308,11 @@ fn send(
     }
     let level = language.text("Send level %");
     ui.label(level);
-    if let Some(level) = crate::mixer::number(ui, gain * 100.0, 0.0..=200.0, 1.0, 0, level) {
+    if let Some(level) = crate::mixer::number(ui, gain * 100.0, 0.0..=100.0, 1.0, 0, level) {
         input.commands.push(Command::SetSend {
             track: from.id,
             bus,
-            value: level / 100.0,
+            value: level.clamp(0.0, 100.0) / 100.0,
         });
     }
 }
