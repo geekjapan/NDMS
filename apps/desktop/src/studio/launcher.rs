@@ -49,6 +49,7 @@ impl super::StudioState {
 const EDIT_WIDTH: f32 = 27.0;
 const EDIT_GAP: f32 = 4.0;
 const CUE_WIDTH: f32 = 22.0;
+const RETURN_WIDTH: f32 = 26.0;
 const MONITOR_WIDTH: f32 = 36.0;
 const SCENE_WIDTH: f32 = 196.0;
 const TRACK_WIDTH: f32 = 150.0;
@@ -1930,6 +1931,12 @@ impl GridControls<'_> {
                 } else {
                     width
                 };
+                let playing = self.playing_scene(track).is_some();
+                let width = if playing {
+                    width - RETURN_WIDTH - EDIT_GAP
+                } else {
+                    width
+                };
                 show_track(
                     ui,
                     track,
@@ -1939,6 +1946,9 @@ impl GridControls<'_> {
                     width,
                     (grid, self.stamp),
                 );
+                if playing {
+                    self.return_track(ui, track);
+                }
                 if with_stop {
                     self.cue_track(ui, track);
                     if track.kind == TrackKind::Return {
@@ -1953,6 +1963,37 @@ impl GridControls<'_> {
             self.take_kit_drop(ui, header.response.rect, Some(track.id));
         }
         self.track_device_drop(ui, header.response.rect, track.id, 0);
+    }
+
+    fn playing_scene(&self, track: &TrackColumn) -> Option<usize> {
+        let slots = self.launch?.slots.as_ref()?;
+        slot_at(&slots.active, track.id)
+    }
+
+    /// Shown while the track plays a clip instead of its Arrangement (SessionView.Grid.cs:279-298, 351-353).
+    fn return_track(&mut self, ui: &mut Ui, track: &TrackColumn) {
+        let name = self
+            .track_menu
+            .language
+            .text("Return this track to the Arrangement");
+        let response = ui
+            .add_sized(
+                [RETURN_WIDTH, 28.0],
+                Button::new(theme::secondary("ARR").size(9.0).color(theme::color(AMBER)))
+                    .stroke(Stroke::new(1.0, theme::color(AMBER)))
+                    .truncate(),
+            )
+            .on_hover_text(name);
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                response.enabled(),
+                format!("{name} · {}", track.name),
+            )
+        });
+        if response.clicked() {
+            self.input.playback = Some(StudioPlayback::ReturnTrack(track.id));
+        }
     }
 
     fn cue_room(&self) -> f32 {

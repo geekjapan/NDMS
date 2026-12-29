@@ -4135,6 +4135,9 @@ impl Playback {
                     control.stop_slot(expected, index)
                 }
             }
+            StudioPlayback::ReturnTrack(track) => {
+                control.return_track_to_arrangement(expected, map_track(track)?)
+            }
             StudioPlayback::ReturnToArrangement => control.return_to_arrangement(expected),
         }
         .map_err(|error| error.to_string())?;

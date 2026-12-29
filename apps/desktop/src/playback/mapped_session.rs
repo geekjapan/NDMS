@@ -327,7 +327,7 @@ impl Playback {
                 (CancelSlot { track, scene }, request) => {
                     launched_slot(request) == Some((track, scene))
                 }
-                (StopSlot(track), request) => {
+                (StopSlot(track) | ReturnTrack(track), request) => {
                     launched_slot(request).is_some_and(|(queued, _)| queued == track)
                 }
                 _ => false,

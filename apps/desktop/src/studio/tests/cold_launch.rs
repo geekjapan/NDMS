@@ -112,6 +112,45 @@ fn a_launch_waiting_for_the_output_is_shown_as_queued_and_can_be_withdrawn() {
 }
 
 #[test]
+fn a_playing_track_returns_to_the_arrangement_without_stopping_the_others() {
+    let ctx = edit_context();
+    let mut app = app(&ctx);
+    let session = &app.workspace.as_ref().unwrap().session;
+    let ids = [2, 3, 5].map(|index| session.track_id(index).unwrap());
+    app.dispatch(Action::Studio(StudioPlayback::LaunchScene(0)), &ctx);
+    let playing = |launch: &StudioLaunch, tracks: &[TrackId]| {
+        let active: Vec<_> = tracks.iter().map(|&track| (track, 0)).collect();
+        launch.playing && launch.slots.as_ref().is_some_and(|s| s.active == active)
+    };
+    until(&mut app, &ctx, |launch| playing(launch, &ids));
+
+    let input = click(
+        &mut app,
+        &ctx,
+        "Return this track to the Arrangement · Lead",
+    );
+    assert_eq!(input.playback, Some(StudioPlayback::ReturnTrack(ids[1])));
+    app.dispatch(Action::Studio(input.playback.unwrap()), &ctx);
+    until(&mut app, &ctx, |launch| playing(launch, &[ids[0], ids[2]]));
+
+    let session = &app.workspace.as_ref().unwrap().session;
+    let runtime = app.playback.studio_runtime(session, false);
+    let (_, tree) = frame(&ctx, vec![], |ui| {
+        app.studio.show_session(ui, session, &runtime, TRACK_MENU)
+    });
+    let shown = |name: &str| {
+        let label = format!("Return this track to the Arrangement · {name}");
+        tree.nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some(label.as_str()))
+    };
+    assert_eq!(
+        ["Viola", "Lead", "Outside", "Band"].map(shown),
+        [true, false, true, false]
+    );
+}
+
+#[test]
 fn stopped_transport_starts_for_a_group_whose_clips_are_all_elsewhere_only_when_launched() {
     // The original's empty group cell only stops its tracks (SessionView.Grid.cs:813), while
     // launching the group from the keyboard launches every child, which rolls the clock even

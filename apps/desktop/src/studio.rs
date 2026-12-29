@@ -128,6 +128,8 @@ pub(crate) enum StudioPlayback {
         scene: usize,
     },
     StopAll,
+    /// Hand one track back to the Arrangement at once, leaving the other clips playing.
+    ReturnTrack(TrackId),
     ReturnToArrangement,
 }
 
