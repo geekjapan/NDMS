@@ -74,6 +74,19 @@ pub use processing_observer::ProcessingObserver;
 mod windows_support;
 pub mod wire;
 
+/// Changes that the host did not ask for since the last read, such as a knob in the plug-in's
+/// own window.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EditorMoves {
+    /// Parameter IDs with their current values.
+    pub values: Vec<(u32, f32)>,
+    /// Parameters that the hand took (`true`) or let go (`false`) in the window, in order.
+    pub gestures: Vec<(u32, bool)>,
+    /// The plug-in reported changed settings that its parameters may not show.
+    pub state_changed: bool,
+}
+
 pub const BLOCK_FRAMES: usize = 64;
 pub type AudioBlock = [[f32; 2]; BLOCK_FRAMES];
 

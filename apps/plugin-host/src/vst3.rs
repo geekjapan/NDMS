@@ -3,10 +3,10 @@
 use std::{path::Path, rc::Rc};
 
 use ndms_plugins::{
-    AudioBlock, BLOCK_FRAMES, MidiEvent, ParameterEvent, ParameterInfo, ParameterTiming,
-    PluginDescriptor, PluginError, PluginId, PluginInfo, PluginState, PluginTransport,
-    ProcessingStatus, SidechainInput,
-    wire::{MAX_EVENTS, MAX_MIDI_EVENTS},
+    AudioBlock, BLOCK_FRAMES, EditorMoves, MidiEvent, ParameterEvent, ParameterInfo,
+    ParameterTiming, PluginDescriptor, PluginError, PluginId, PluginInfo, PluginState,
+    PluginTransport, ProcessingStatus, SidechainInput,
+    wire::{MAX_EDITOR_MOVES, MAX_EVENTS, MAX_MIDI_EVENTS},
 };
 #[cfg(target_os = "macos")]
 use objc2::{MainThreadMarker, rc::Retained};
@@ -17,8 +17,8 @@ use objc2_foundation::NSSize;
 use plughost_core::{
     AudioBusConfig, AudioBusRole, AudioConfig, AudioDirection, AutomationEvent, BarPosition,
     BlockContext, Event, EventData, Events, HostIdentity, Layout, LoopRegion, Note,
-    ParameterChange, PluginKind, PluginTiming, ProcessConfig, ProcessMode, SampleFormat,
-    StatePurpose, TimeSignature, Transport,
+    ParameterChange, ParameterEvent as NativeParameterEvent, PluginKind, PluginTiming,
+    ProcessConfig, ProcessMode, SampleFormat, StatePurpose, TimeSignature, Transport,
     render::{Process, Tail},
 };
 use plughost_formats::{
@@ -496,6 +496,33 @@ impl PluginBackend for Vst3Unit {
         self.plugin
             .parameter_text(id, value)
             .map_err(|error| PluginError::Rejected(error.to_string()))
+    }
+
+    fn take_editor_signals(&mut self) -> EditorMoves {
+        let batch = HostedPlugin::take_parameter_events(&mut self.plugin);
+        let mut signals = EditorMoves {
+            state_changed: batch.resync_required,
+            ..Default::default()
+        };
+        for event in batch.events {
+            let (id, held) = match event {
+                NativeParameterEvent::BeginEdit { id } => (id, true),
+                NativeParameterEvent::EndEdit { id } => (id, false),
+                NativeParameterEvent::ValuesChanged
+                | NativeParameterEvent::Dirty { dirty: true } => {
+                    signals.state_changed = true;
+                    continue;
+                }
+                _ => continue,
+            };
+            if let Ok(id) = u32::try_from(id)
+                && self.info.parameters.iter().any(|info| info.id == id)
+                && signals.gestures.len() < MAX_EDITOR_MOVES
+            {
+                signals.gestures.push((id, held));
+            }
+        }
+        signals
     }
 
     fn set_automatic_sleep(&mut self, automatic: bool) -> Result<(), PluginError> {

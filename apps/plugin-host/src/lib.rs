@@ -28,6 +28,14 @@ mod editor;
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
+mod editor_moves;
+#[cfg(any(
+    target_os = "macos",
+    all(
+        any(windows, target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
 mod editor_preview;
 #[cfg(target_os = "macos")]
 mod mac_bundle;
@@ -70,7 +78,7 @@ mod hosted {
 
     #[cfg(target_os = "macos")]
     use crate::au::{self, Unit};
-    use crate::{backend::PluginBackend, editor::Editor, vst2, vst3};
+    use crate::{backend::PluginBackend, editor::Editor, editor_moves::Known, vst2, vst3};
 
     const TIMEOUT: Duration = Duration::from_secs(5);
     const SAMPLE_RATE: u32 = 48_000;
@@ -314,6 +322,7 @@ mod hosted {
         const FRAME: Duration = Duration::from_millis(16);
         let mut refresh = Instant::now();
         let mut editor_hold = false;
+        let mut known = Known::default();
         loop {
             let request = if editor.has_window() {
                 match requests.recv_timeout(refresh.saturating_duration_since(Instant::now())) {
@@ -377,12 +386,17 @@ mod hosted {
                 Request::SetParameter { id, value } => {
                     let result = unit.set_parameter(id, value);
                     let result = result.and_then(|()| notify_editor(unit, editor, Some(id)));
+                    known.set(unit, id);
                     result.map(|()| Reply::Done)
                 }
                 Request::SaveState => unit.state().map(Reply::State),
                 Request::RestoreState(state) => {
                     let result = unit.restore(&state);
                     let result = result.and_then(|()| notify_editor(unit, editor, None));
+                    known = Known::default();
+                    if editor.has_window() {
+                        known.settle(unit);
+                    }
                     result.map(|()| Reply::Done)
                 }
                 Request::Reset => unit.reset().map(|()| Reply::Done),
@@ -406,7 +420,10 @@ mod hosted {
                     #[cfg(not(target_os = "macos"))]
                     let opened = editor.open(unit);
                     match opened {
-                        Ok(info) => Ok(Reply::Editor(Some(info))),
+                        Ok(info) => {
+                            known.start(unit);
+                            Ok(Reply::Editor(Some(info)))
+                        }
                         Err(error) => {
                             editor.preview.set_enabled(false);
                             Ok(Reply::Rejected(error.to_string()))
@@ -443,6 +460,7 @@ mod hosted {
                         Ok(Reply::EditorEvents { window, events })
                     }
                 }
+                Request::TakeEditorMoves => Ok(Reply::EditorMoves(known.take(unit))),
                 Request::CloseEditor => {
                     editor.close(unit);
                     Ok(Reply::Done)

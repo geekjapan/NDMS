@@ -99,6 +99,12 @@ fn click_resize_and_reopen(
         }
         let ready = opening.elapsed();
         assert!(ready < WAIT, "native editor exceeded its opening deadline");
+        // The host's own changes are not moves of the window.
+        let current = host.parameter(0).unwrap();
+        for value in [0.1, current] {
+            host.set_parameter(0, value).unwrap();
+            assert_eq!(host.take_editor_moves().unwrap(), Default::default());
+        }
         assert!(host.service_editor(&[65]).unwrap().1.is_empty());
         play_key(view.window_number);
         let until = Instant::now() + WAIT;
@@ -133,6 +139,10 @@ fn click_resize_and_reopen(
             );
             thread::sleep(Duration::from_millis(10));
         }
+        let moves = host.take_editor_moves().unwrap();
+        assert_eq!(moves.values, [(0, gain)]);
+        assert_eq!(moves.gestures, [(0, true), (0, false)]);
+        assert_eq!(host.take_editor_moves().unwrap(), Default::default());
         eprintln!(
             "loaded={loaded:?} ready={ready:?} gain={gain} changed={:?}",
             opening.elapsed()
@@ -146,6 +156,10 @@ fn click_resize_and_reopen(
             }
         } else {
             host.close_editor().unwrap();
+            // Restored settings are the host's own change as well.
+            let state = host.save_state().unwrap();
+            host.restore_state(&state).unwrap();
+            assert_eq!(host.take_editor_moves().unwrap(), Default::default());
         }
         #[cfg(windows)]
         {

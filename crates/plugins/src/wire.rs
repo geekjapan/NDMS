@@ -8,8 +8,8 @@ use std::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
-    BinaryFormat, EditorInfo, EditorKeyEvent, MidiEvent, ParameterEvent, PluginDescriptor,
-    PluginError, PluginId, PluginInfo, PluginState, ProcessingStatus,
+    BinaryFormat, EditorInfo, EditorKeyEvent, EditorMoves, MidiEvent, ParameterEvent,
+    PluginDescriptor, PluginError, PluginId, PluginInfo, PluginState, ProcessingStatus,
 };
 
 const MAGIC: [u8; 4] = *b"NDP3";
@@ -17,6 +17,7 @@ const MAX_MESSAGE_BYTES: usize = 256 * 1024;
 pub const MAX_EDITOR_PREVIEW_BYTES: usize = 48 * 1024;
 pub const MAX_EVENTS: usize = 64;
 pub const MAX_MIDI_EVENTS: usize = 128;
+pub const MAX_EDITOR_MOVES: usize = 1024;
 pub const WORKER_ARGUMENT: &str = "--worker-v3";
 
 #[derive(Serialize, Deserialize)]
@@ -99,6 +100,7 @@ pub enum Request {
     ServiceEditor {
         claimed: Vec<i32>,
     },
+    TakeEditorMoves,
     CloseEditor,
     Close,
 }
@@ -172,6 +174,7 @@ pub enum Response<I> {
         window: Option<EditorInfo>,
         events: Vec<EditorKeyEvent>,
     },
+    EditorMoves(EditorMoves),
     Done,
     Error(String),
     Rejected(String),

@@ -100,7 +100,13 @@ impl FixtureEditor {
                     } else {
                         0.25
                     };
+                    let report = |opcode, value| {
+                        host(effect, opcode as i32, 0, 0, ptr::null_mut(), value);
+                    };
+                    report(HostOp::BeginEdit, 0.0);
                     *bytes = gain.to_le_bytes();
+                    report(HostOp::Automate, gain);
+                    report(HostOp::EndEdit, 0.0);
                     if host(
                         effect,
                         HostOp::SizeWindow as i32,
