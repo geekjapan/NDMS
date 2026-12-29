@@ -113,6 +113,8 @@ pub(super) enum SavedAction {
 #[derive(Default)]
 pub(super) struct State {
     pub(super) query: String,
+    /// The next frame puts the keyboard in the search with its text selected.
+    pub(super) focus_search: bool,
     pages: [Page; 3],
     last_instrument: Option<(u64, TrackId)>,
     filter: tags::Filter,
@@ -691,6 +693,15 @@ impl State {
                 });
             },
         );
+        if std::mem::take(&mut self.focus_search) {
+            search.request_focus();
+            let mut edit =
+                egui::text_edit::TextEditState::load(ui.ctx(), search.id).unwrap_or_default();
+            let end = egui::text::CCursor::new(self.query.chars().count());
+            let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), end);
+            edit.cursor.set_char_range(Some(all));
+            edit.store(ui.ctx(), search.id);
+        }
         search
             .labelled_by(title_label.id)
             .on_hover_text("Search devices by name, category, format, vendor, or tag");

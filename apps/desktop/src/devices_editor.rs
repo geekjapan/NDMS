@@ -1171,7 +1171,16 @@ impl DeviceEditor {
                             let choices = available_devices(stage)
                                 .into_iter()
                                 .filter(|(kind, _)| !master || *kind != 28);
-                            if let Some(builtin_kind) = device_picker(ui, label, choices) {
+                            if let Some(builtin_kind) = device_picker(ui, label, choices, |ui| {
+                                if stage == DeviceKind::Audio
+                                    && ui.button("Search in the Browser…").clicked()
+                                {
+                                    ui.data_mut(|data| {
+                                        data.insert_temp(SEARCH_EFFECTS.into(), true)
+                                    });
+                                    ui.close();
+                                }
+                            }) {
                                 commands.push(if master {
                                     Command::AppendMasterBuiltinEffect {
                                         kind: builtin_kind,
@@ -1855,6 +1864,8 @@ impl DeviceEditor {
         if let Some(rack_kind) = rack_kind(card) {
             let plugins = if rack_kind == ndms_racks::RackKind::Midi {
                 Vec::new()
+            } else {
+                self.browser_plugin_catalog(chain.session.stamp().generation)
             };
             if let Some(open) = self.racks.show(
                 ui,
@@ -1864,8 +1875,6 @@ impl DeviceEditor {
                 racks::RackSurface {
                     dock,
                     meters: self.device_meters.as_ref(),
-            } else {
-                self.browser_plugin_catalog(chain.session.stamp().generation)
                     drum_audition: !in_window,
                     plugins: &plugins,
                     plugin_visibility: &self.rack_plugin_visibility,
@@ -2733,13 +2742,23 @@ pub(crate) fn available_devices(stage: DeviceKind) -> Vec<(i32, &'static str)> {
     available
 }
 
+const SEARCH_EFFECTS: &str = "search-effects-in-browser";
+
+/// Whether the "Add audio effect" menu asked for the Browser's search.
+pub(crate) fn take_effect_search(ctx: &egui::Context) -> bool {
+    ctx.data_mut(|data| data.remove_temp(SEARCH_EFFECTS.into()))
+        .unwrap_or_default()
+}
+
 fn device_picker(
     ui: &mut Ui,
     label: &str,
     devices: impl IntoIterator<Item = (i32, &'static str)>,
+    first: impl FnOnce(&mut Ui),
 ) -> Option<i32> {
     let mut selected = None;
     ui.menu_button(label, |ui| {
+        first(ui);
         ScrollArea::vertical().max_height(270.0).show(ui, |ui| {
             for (kind, slug) in devices {
                 if ui.button(device_name(slug)).clicked() {

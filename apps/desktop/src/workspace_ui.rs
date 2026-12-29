@@ -519,6 +519,11 @@ impl Desktop {
                 self.stop_mcp();
                 self.mcp.error = Some(error.to_string());
             }
+            if crate::devices_editor::take_effect_search(ctx) {
+                self.browser_visible = true;
+                self.browser.focus_effect_search();
+                ctx.request_repaint();
+            }
             if let Some(source) = crate::browser::mosaic::Instrument::take(ctx)
                 && self.pending_project_save.is_none()
                 && !self.recording.busy()
