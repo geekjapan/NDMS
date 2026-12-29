@@ -908,3 +908,51 @@ fn failed_slot_replacement_retains_both_clips_their_ids_and_redo() {
     session.redo(stamp).unwrap();
     assert!(session.session_clip_id(track, 2).is_none());
 }
+
+#[test]
+fn session_bend_output_preserves_extension_data_and_rejects_unsafe_targets_atomically() {
+    use ndms_engine::BendRoute;
+    let mut session = fixture(json!([{
+        "type":1,"sessionSlots":[{"scene":0,"lengthBeats":1,"notes":[
+            {"pitch":60,"length":0.125,"mpe":{"bend":[0,0.5],"pressure":[0,1],"extra":"keep"}},
+            {"pitch":61,"start":0.25,"length":0.125,"mpe":{"bendRoute":[0,65,1,65]}}
+        ]}]
+    }]));
+    let before = manifest(&session).clone();
+    let track = session.track_id(0).unwrap();
+    let clip = session.session_clip_id(track, 0).unwrap();
+    let notes = session.note_ids(clip).unwrap().to_vec();
+    let output = |i: usize, cc| Command::SetNoteBendRoute {
+        note: notes[i],
+        route: BendRoute::new(3, 12, Some(cc)).unwrap(),
+    };
+    let edit = |edits| Command::EditSessionClip {
+        track,
+        scene: 0,
+        clip,
+        edits,
+    };
+    assert!(session.apply(session.stamp(), &[output(0, 11)]).is_err());
+    for cc in [0, 6, 32, 38, 64, 69, 96, 101] {
+        assert!(
+            session
+                .apply(session.stamp(), &[edit(vec![output(0, cc)])])
+                .is_err()
+        );
+    }
+    assert!(
+        session
+            .apply(session.stamp(), &[edit(vec![output(0, 11), output(1, 11)])])
+            .is_err()
+    );
+    assert_eq!(manifest(&session), &before);
+    assert!(!session.can_undo());
+    apply(&mut session, &[edit(vec![output(0, 11)])]);
+    let mut after = before.clone();
+    after["tracks"][0]["sessionSlots"][0]["notes"][0]["mpe"]["bendRoute"] = json!([0, 49539]);
+    assert_eq!(manifest(&session), &after);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(manifest(&session), &before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(manifest(&session), &after);
+}

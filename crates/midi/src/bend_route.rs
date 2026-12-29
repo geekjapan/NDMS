@@ -22,6 +22,14 @@ impl BendRoute {
         Self::new((value & 31) as u8, ((value >> 5) & 127) as u8, cc)
     }
 
+    /// The output picker excludes bank selection, switches and parameter selection.
+    pub fn selectable(self) -> bool {
+        !matches!(
+            self.controller(),
+            Some(0 | 6 | 32 | 38 | 64..=69 | 96..=101)
+        )
+    }
+
     pub fn packed(self) -> u32 {
         self.0.get()
     }

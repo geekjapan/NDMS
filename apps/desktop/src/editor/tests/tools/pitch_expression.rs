@@ -825,3 +825,96 @@ fn inline_bend_replaces_swept_samples_or_draws_a_straight_line_with_alt() {
         assert_eq!(*points, expected);
     }
 }
+
+#[test]
+fn bend_output_edits_the_linked_routes_without_rebaking_the_take() {
+    let mut roll = Roll::with_note_fixture(true, lilt_fixture);
+    let before = roll.session.document().manifest().clone();
+    let bends = bend_events(&roll, 60);
+    assert!(roll.click(roll.at(0.875, 60), Modifiers::NONE).is_empty());
+    for label in [
+        "Pitch expression",
+        "Bend output ⏵",
+        "MPE members",
+        "Map bend to CC",
+    ] {
+        assert!(roll.control(label).1.is_empty());
+    }
+    let commands = roll.control("Apply bend output").1;
+    assert_eq!(commands.len(), 1);
+    roll.apply(&commands);
+    let changed = roll.session.document().manifest().clone();
+    let route = 1 | (2 << 5) | (12 << 12);
+    for index in [0, 1] {
+        let old = &before["tracks"][0]["midiClips"][index]["notes"][0];
+        let mut expected = old.clone();
+        expected["mpe"]["bendRoute"] = json!([0, route]);
+        expected["mpe"]["liltSettings"][31] = json!(route);
+        assert_eq!(roll.notes(index)[0], expected);
+    }
+    assert_eq!(bend_events(&roll, 60), bends);
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("route.nota");
+    ndms_storage::save_as(roll.session.document(), &path).unwrap();
+    let saved = ndms_project::ProjectDocument::open(&path).unwrap();
+    let timeline =
+        MidiTimeline::prepare(&saved, &roll.session.playback_tempo().unwrap(), 48_000).unwrap();
+    let mut received = Vec::new();
+    timeline.arrangement_events(0, 192_000, |event| {
+        if let MidiEventKind::NoteOn {
+            note_id, pitch: 60, ..
+        } = event.kind
+        {
+            received.push(timeline.bend_route(note_id).unwrap().packed());
+        }
+    });
+    assert_eq!(received, [route, route]);
+    roll.undo();
+    assert_eq!(roll.session.document().manifest(), &before);
+    roll.session.redo(roll.session.stamp()).unwrap();
+    assert_eq!(roll.session.document().manifest(), &changed);
+}
+
+#[test]
+fn mpe_output_can_be_chosen_before_drawing_a_bend() {
+    let mut roll = Roll::new();
+    let before = roll.session.document().manifest().clone();
+    assert!(roll.click(roll.at(3.0, 62), Modifiers::NONE).is_empty());
+    for label in ["Pitch expression", "Bend output ⏵", "MPE members"] {
+        assert!(roll.control(label).1.is_empty());
+    }
+    let commands = roll.control("Apply bend output").1;
+    assert_eq!(commands.len(), 1);
+    roll.apply(&commands);
+    let note = roll.ids(0)[2];
+    assert_eq!(roll.notes(0)[2]["mpe"], json!({"bendRoute":[0,1536]}));
+    roll.apply(&[Command::SetNoteExpression {
+        note,
+        dimension: ndms_session::ExpressionDimension::Bend,
+        points: vec![[0.0, 0.0], [0.5, 12.0]],
+    }]);
+    assert_eq!(roll.notes(0)[2]["mpe"]["bendRoute"], json!([0, 1536]));
+    roll.session.undo(roll.session.stamp()).unwrap();
+    roll.undo();
+    assert_eq!(roll.session.document().manifest(), &before);
+}
+
+#[test]
+fn output_changed_while_lilt_is_bypassed_follows_the_remaining_manual_bend() {
+    let mut roll = Roll::with_note_fixture(true, lilt_fixture);
+    assert!(roll.click(roll.at(0.875, 60), Modifiers::NONE).is_empty());
+    let original = bend_events(&roll, 60);
+    lilt_control(&mut roll, "Bypass LILT");
+    let manual = bend_events(&roll, 60);
+    for label in ["Pitch expression", "Bend output ⏵", "Map bend to CC"] {
+        assert!(roll.control(label).1.is_empty());
+    }
+    let commands = roll.control("Apply bend output").1;
+    roll.apply(&commands);
+    let route = json!([0, 1536 | (12 << 12)]);
+    assert_eq!(roll.notes(0)[0]["mpe"]["bendRoute"], route);
+    assert_eq!(bend_events(&roll, 60), manual);
+    lilt_control(&mut roll, "Restore LILT");
+    assert_eq!(roll.notes(0)[0]["mpe"]["bendRoute"], route);
+    assert_eq!(bend_events(&roll, 60), original);
+}
