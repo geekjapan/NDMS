@@ -260,13 +260,19 @@ pub(crate) fn automation(
     if matches!(target, AutomationTarget::Send { .. }) {
         edit.validate_audio_routes = true;
     }
-    let owner = automation_owner_mut(&mut edit.manifest, address.track)?;
-    let lane = if let Some(index) = index {
-        &mut list(owner, "automation")?[index]
-    } else {
-        insert_lane(owner, address.new_row())?
-    };
-    update_points(lane, "points", beat, occurrence, point)
+    mapping::edit_lane(
+        &mut edit.manifest,
+        target == AutomationTarget::Tempo,
+        |manifest| {
+            let owner = automation_owner_mut(manifest, address.track)?;
+            let lane = if let Some(index) = index {
+                &mut list(owner, "automation")?[index]
+            } else {
+                insert_lane(owner, address.new_row())?
+            };
+            update_points(lane, "points", beat, occurrence, point)
+        },
+    )
 }
 
 pub(crate) fn replace_instrument_automation_span(
@@ -374,9 +380,12 @@ pub(crate) fn remove_automation(
             "automation lane no longer exists",
         ));
     }
-    let owner = automation_owner_mut(&mut edit.manifest, track)?;
-    list(owner, "automation")?.remove(index);
-    Ok(())
+    let tempo = track.is_none() && owner["automation"][index]["target"] == 6;
+    mapping::edit_lane(&mut edit.manifest, tempo, |manifest| {
+        let owner = automation_owner_mut(manifest, track)?;
+        list(owner, "automation")?.remove(index);
+        Ok(())
+    })
 }
 
 fn validate_point(point: Option<AutomationPoint>, min: f64, max: f64) -> Result<(), SessionError> {

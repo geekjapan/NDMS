@@ -6,7 +6,7 @@ use ndms_transport::{MeterMap, TempoMap, TempoMapping, TempoPoint, TimeError};
 use serde_json::{Value, json};
 
 use super::{automation_owner_mut, insert_lane};
-use crate::edit::{Candidate, list, validate_number, validate_position};
+use crate::edit::{Candidate, list, set_number, validate_number, validate_position};
 use crate::{SessionError, SessionMedia};
 
 pub(crate) fn apply(
@@ -142,13 +142,10 @@ pub(crate) fn place_audio_clips(track: &mut Value, from: f64, to: f64) -> Result
             if let Some(time) = clip["retainedTiming"]["startSeconds"].as_f64() {
                 let beat = time * to / 60.0;
                 validate_position(beat)?;
-                crate::edit::set_number(clip, "startBeat", beat, 0.)?;
+                set_number(clip, "startBeat", beat, 0.)?;
                 continue;
             }
-            let warped = clip["warpEnabled"]
-                .as_bool()
-                .unwrap_or_else(|| clip["warpEnabled"].as_i64().unwrap_or_default() != 0);
-            if warped || !clip["retainedTiming"].is_null() {
+            if !keeps_time(clip) {
                 continue;
             }
             scale_beats(clip, &["startBeat"], ratio)?;
@@ -191,6 +188,60 @@ pub(crate) fn scale_beats(
             if number != scaled {
                 *slot = json!(scaled);
             }
+        }
+    }
+    Ok(())
+}
+
+fn keeps_time(clip: &Value) -> bool {
+    let warped = clip["warpEnabled"]
+        .as_bool()
+        .unwrap_or_else(|| clip["warpEnabled"].as_i64().unwrap_or_default() != 0);
+    !warped && clip["retainedTiming"].is_null()
+}
+
+pub(super) fn edit_lane(
+    manifest: &mut Value,
+    tempo: bool,
+    edit: impl FnOnce(&mut Value) -> Result<(), SessionError>,
+) -> Result<(), SessionError> {
+    if !tempo {
+        return edit(manifest);
+    }
+    let from = TempoMap::from_manifest(manifest)?;
+    edit(manifest)?;
+    place_starts(manifest, Some(&from))
+}
+
+pub(super) fn place_starts(
+    manifest: &mut Value,
+    from: Option<&TempoMap>,
+) -> Result<(), SessionError> {
+    let to = TempoMap::from_manifest(manifest)?;
+    if from == Some(&to) {
+        return Ok(());
+    }
+    let Some(tracks) = manifest.get_mut("tracks").and_then(Value::as_array_mut) else {
+        return Ok(());
+    };
+    for track in tracks {
+        let Some(clips) = track.get_mut("audioClips").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for clip in clips {
+            let seconds = if let Some(time) = clip["retainedTiming"]["startSeconds"].as_f64() {
+                time
+            } else if let Some(from) = from
+                && keeps_time(clip)
+                && let Some(beat) = clip["startBeat"].as_f64()
+            {
+                from.seconds_at(beat)
+            } else {
+                continue;
+            };
+            let beat = to.beat_at_seconds(seconds);
+            validate_position(beat)?;
+            set_number(clip, "startBeat", beat, 0.)?;
         }
     }
     Ok(())
