@@ -57,7 +57,7 @@ impl RetainedTime {
         self.clock.seconds_at(self.anchor + local) - self.clock.seconds_at(self.anchor)
     }
 
-    fn song(&self, project: &TempoMap, local: f64) -> f64 {
+    pub(crate) fn song(&self, project: &TempoMap, local: f64) -> f64 {
         project.beat_at_seconds(self.start + self.elapsed(local))
     }
 }
