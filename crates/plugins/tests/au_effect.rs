@@ -2,6 +2,17 @@
 
 use ndms_plugins::{BinaryFormat, PluginId};
 
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_clients_cannot_stage_a_native_component() {
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = dir.path().join("Gain.component");
+    std::fs::create_dir(&bundle).unwrap();
+    std::fs::write(bundle.join("fixture"), "au:aufx:GAIN:Demo").unwrap();
+    assert!(ndms_plugins::StagedBinary::stage(BinaryFormat::Au, &bundle).is_err());
+    assert!(ndms_plugins::wire::select_binary(BinaryFormat::Au, &bundle).is_err());
+}
+
 #[test]
 fn audio_unit_ids_preserve_type_and_fourcc_across_wire_and_project_text() {
     for text in [
