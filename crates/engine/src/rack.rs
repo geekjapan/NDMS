@@ -486,6 +486,8 @@ impl TrackInstrument {
             }
             Self::Rack(rack, meter) => {
                 let len = frames.len();
+                let marker = crate::meter_at(meter, beat, keys.scene_meter);
+                rack.set_bar_numerator(marker.numerator);
                 rack.process_with_routes(
                     frames,
                     (events, keys.notes),
@@ -494,7 +496,7 @@ impl TrackInstrument {
                         beat,
                         bpm,
                         playing: !keys.stopped,
-                        beats_per_bar: meter.at_beat(beat).marker.beats_per_bar(),
+                        beats_per_bar: marker.beats_per_bar(),
                         sidechain: None,
                     },
                     |path| keys.rack(path, start, len),

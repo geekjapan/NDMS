@@ -2593,6 +2593,21 @@ impl TrackSource {
     }
 }
 
+/// The signature that devices hear at a beat. A scene sets the base signature, and authored
+/// markers lead it (Transport.cpp 73-83 at ea4778c2).
+pub(crate) fn meter_at(
+    meter: &ndms_transport::MeterMap,
+    beat: f64,
+    scene: Option<SessionMeter>,
+) -> ndms_transport::MeterMarker {
+    match scene {
+        Some(scene) if !meter.has_markers() => {
+            ndms_transport::MeterMarker::new(0, scene.numerator.into(), scene.denominator.into())
+        }
+        _ => meter.at_beat(beat).marker,
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct InstrumentKeys<'a> {
     pub notes: ndms_racks::NoteTimelines<'a>,
@@ -2603,6 +2618,8 @@ pub(crate) struct InstrumentKeys<'a> {
     pub rack_replays: &'a [LiveMidiEvent],
     pub external_replays: &'a [LiveMidiEvent],
     pub direct: Option<&'a [Frame]>,
+    /// The signature of the applied scene, which leads the base signature.
+    pub scene_meter: Option<SessionMeter>,
     rack: ndms_mixer::RackKeyBlock<'a>,
     target: usize,
     before: &'a [TrackSource],
@@ -2709,6 +2726,7 @@ fn keyed_source<'a>(
             rack_replays: &[],
             external_replays: &[],
             direct,
+            scene_meter: None,
             rack,
             target,
             before,

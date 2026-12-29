@@ -156,6 +156,7 @@ pub(super) fn prepare(
         accumulation: vec![[0.0; 2]; SIZE],
         detector: Detector::new(hop, base_window, rate),
         sample: 0,
+        bar_numerator: None,
         zero_input: 0,
         quiet: QuietFrames::default(),
         feed_peak: 0.0,
@@ -298,6 +299,7 @@ struct AutoShift {
     accumulation: Vec<Frame>,
     detector: Detector,
     sample: i64,
+    bar_numerator: Option<u32>,
     zero_input: usize,
     quiet: QuietFrames,
     feed_peak: f32,
@@ -830,6 +832,10 @@ impl AutoShift {
 }
 
 impl Processor for AutoShift {
+    fn set_bar_numerator(&mut self, numerator: u32) {
+        self.bar_numerator = Some(numerator);
+    }
+
     fn is_idle(&self) -> bool {
         self.quiet.elapsed(self.tail_frames() as usize)
     }
@@ -959,7 +965,8 @@ impl Processor for AutoShift {
                     self.sample,
                     self.rate,
                     context.bpm,
-                    context.beats_per_bar,
+                    // AutoShift.cpp 72 and 623 at ea4778c2.
+                    self.bar_numerator.map_or(context.beats_per_bar, f64::from),
                     &mut self.params,
                     self.synthesis.semitones,
                 );

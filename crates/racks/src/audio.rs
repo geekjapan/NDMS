@@ -484,6 +484,13 @@ impl AudioRack {
         }
     }
 
+    /// Set the signature's numerator for the next processing span.
+    pub fn set_bar_numerator(&mut self, numerator: u32) {
+        for device in self.chains.iter_mut().flat_map(|chain| &mut chain.devices) {
+            device.set_bar_numerator(numerator);
+        }
+    }
+
     pub fn process_with_sidechains<'a>(
         &mut self,
         frames: &mut [Frame],
@@ -686,6 +693,12 @@ impl AudioChild {
         )
         .map_err(RackError::Effect)?;
         Ok(Self::Effect(effect))
+    }
+
+    pub(crate) fn set_bar_numerator(&mut self, numerator: u32) {
+        if let Self::Effect(effect) = self {
+            effect.set_bar_numerator(numerator);
+        }
     }
 
     pub(crate) fn process(&mut self, frames: &mut [Frame], ctx: ProcessContext<'_>) {

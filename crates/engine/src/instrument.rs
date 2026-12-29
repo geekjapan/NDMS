@@ -1602,6 +1602,7 @@ impl MidiRender {
             rack_replays: self.live.pending_at(start),
             external_replays: &self.live.replayed_notes,
             stopped: self.live.preview,
+            scene_meter: self.player.scene_meter(),
             ..keys
         };
         if keys.prepared.is_none() {
@@ -1695,7 +1696,11 @@ fn render_session(
             event.frame_offset -= clock.offset as u32;
         }
         let origin = start.saturating_add(clock.offset as u64);
-        let range = (&mut frames[clock.offset..end], keys.span(clock.offset, end));
+        let keys = InstrumentKeys {
+            scene_meter: clock.meter,
+            ..keys.span(clock.offset, end)
+        };
+        let range = (&mut frames[clock.offset..end], keys);
         if instrument.needs_render_spans(keys) {
             let clock = AutomationClock::Session {
                 start: origin,
