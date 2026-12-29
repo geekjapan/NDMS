@@ -5,7 +5,7 @@
 use std::f64::consts::PI;
 
 use super::{Biquad, Delay, Param, PeakWindow, fast_gain, initial, param, parameter_index, retain};
-use crate::idle::QuietFrames;
+use crate::idle::{SleepGate, replay};
 use crate::{DeviceState, EffectError, Frame, ProcessContext, Processor, db_gain};
 
 const PARAMS: [Param; 11] = [
@@ -137,6 +137,16 @@ impl Limiter {
         self.width = width;
     }
 
+    /// Settle as after a long silence and pass `frames` of it through the delay.
+    fn settle(&mut self, frames: usize) {
+        self.delay.write_silence(frames);
+        self.window.reset();
+        self.envelope = 1.0;
+        self.averages.fill(1.0);
+        self.average_sum = self.width as f64;
+        self.index = 0;
+    }
+
     fn process(&mut self, frame: Frame, ceiling: f32, release: f32) -> Frame {
         let peak = true_peak(&mut self.points, frame);
         let gain = if peak > ceiling { ceiling / peak } else { 1.0 };
@@ -157,7 +167,11 @@ impl Limiter {
 }
 
 pub(super) struct AutoGain {
-    quiet: QuietFrames,
+    gate: SleepGate,
+    /// The decaying levels where a sleeping call began.
+    slept_from: [f64; 4],
+    /// The hold gate, set once for each call from the last target.
+    gate_energy: f64,
     rate: f64,
     params: [f32; PARAMS.len()],
     coefficients: [Biquad; 2],
@@ -172,7 +186,9 @@ pub(super) struct AutoGain {
 impl AutoGain {
     pub(super) fn new(state: &DeviceState<'_>, rate: f64) -> Result<Self, EffectError> {
         Ok(Self {
-            quiet: QuietFrames::default(),
+            gate: SleepGate::default(),
+            slept_from: [0.0; 4],
+            gate_energy: 0.0,
             rate,
             params: initial(state, &PARAMS)?,
             coefficients: k_weighting(rate),
@@ -184,103 +200,32 @@ impl AutoGain {
             meter: LevelMeter::default(),
         })
     }
-}
 
-impl Processor for AutoGain {
-    fn is_idle(&self) -> bool {
-        self.quiet.elapsed(0)
-            && self.meter.silent
-            && self.input.momentary < GATE
-            && self.meter.output[0] < GATE
+    fn decaying_levels(&mut self) -> [&mut f64; 4] {
+        let [output, output_short] = &mut self.meter.output;
+        [
+            &mut self.input.momentary,
+            &mut self.meter.input_short,
+            output,
+            output_short,
+        ]
     }
 
-    fn device_text(&self, id: i32) -> Option<String> {
-        use std::fmt::Write;
-        if id != 0 {
-            return None;
+    /// Nota's idle skip. The correction holds, the limiter settles and the levels decay.
+    fn sleep(&mut self, frames: usize) {
+        let [momentary, short] =
+            [0.4, 3.0].map(|time| f64::from((1.0 - retain(self.rate, time)) as f32));
+        let decays = [momentary, short, momentary, short];
+        for (level, decay) in self.decaying_levels().into_iter().zip(decays) {
+            *level *= (1.0 - decay).powf(frames as f64);
         }
-        let p = self.params;
-        let scale = ["momentary 400 ms", "short-term 3 s", "integrated (gated)"]
-            [(p[1] * 2.0).round() as usize];
-        let mut text = format!("target {:.1} LUFS - {scale}", -36.0 + p[0] * 36.0);
-        let fast = p[4] < 0.5;
-        if p[2] >= 0.5 {
-            let speed = if fast { "fast" } else { "slow" };
-            let glide = 0.4 * 25.0_f64.powf(f64::from(p[5])) * if fast { 0.25 } else { 1.0 };
-            let _ = write!(text, " - auto ({speed}, glide {glide:.1} s)");
-        } else {
-            let _ = write!(text, " - manual gain {:+.1} dB", (p[9] - 0.5) * 48.0);
-        }
-        let _ = write!(text, " - max gain {:.0} dB", p[6] * 24.0);
-        let trim = (p[3] - 0.5) * 24.0;
-        if trim.abs() > 0.05 {
-            let _ = write!(text, " - trim {trim:+.1} dB");
-        }
-        if p[7] >= 0.5 {
-            let _ = write!(
-                text,
-                " - true-peak safe {:.1} dBTP, look-ahead {} ms",
-                -6.0 + p[8] * 6.0,
-                if fast { 5 } else { 20 }
-            );
-        } else {
-            text.push_str(" - true-peak safe off");
-        }
-        Some(text)
+        self.limiter.settle(frames);
+        self.meter.silent = self.input.momentary < self.gate_energy
+            || self.input.primed && self.input.momentary < self.input.absolute * 0.01;
+        self.meter.true_peak = 0.0;
     }
 
-    fn device_text_observed(
-        &self,
-        id: i32,
-        observer: Option<&crate::EffectObserver>,
-    ) -> Option<String> {
-        use crate::device_text::{level, scope};
-        if id != 1 {
-            return self.device_text(id);
-        }
-        let t = scope::<21>(observer)?;
-        let scale = ["momentary 400 ms", "short-term 3 s", "integrated (gated)"]
-            [(self.params[1] * 2.0).round() as usize];
-        let state = if t[18] < 0.5 {
-            "waiting for signal"
-        } else if t[15] > 0.5 {
-            "input silent, holding"
-        } else if self.params[2] < 0.5 {
-            "manual"
-        } else if t[14] > 1.5 {
-            "held at -max gain"
-        } else if t[14] > 0.5 {
-            "held at +max gain"
-        } else if t[19].abs() < 1.0 {
-            "on target"
-        } else {
-            "tracking"
-        };
-        Some(format!(
-            "{state} - in {} LUFS ({scale}), momentary {}, short {} - out {} LUFS, momentary {}, short {} - target {} - delta {:+.1} LU - correction {:+.1} dB, applied {:+.1} dB (wanted {:+.1}) - limiter {:.1} dB (held {:.1}) - true peak {} dBTP - correlation {:+.2} - latency {:.0} smp",
-            level(t[9]),
-            level(t[2]),
-            level(t[0]),
-            level(t[10]),
-            level(t[11]),
-            level(t[1]),
-            level(t[3]),
-            t[19],
-            t[12],
-            t[4],
-            t[8],
-            t[13].max(0.0),
-            t[20].max(0.0),
-            level(t[5]),
-            t[6],
-            t[16]
-        ))
-    }
-
-    fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
-        if frames.is_empty() {
-            return;
-        }
+    fn run(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
         let [
             target,
             scale,
@@ -309,13 +254,9 @@ impl Processor for AutoGain {
         let [momentary, short, integrated] = [0.4, 3.0, 12.0].map(|t| f64::from(coef(t)));
         let measured = [momentary, short, integrated][scale];
         let prime = (0.4 * self.rate) as usize;
-        let gate_lufs = (f64::from(self.current_target) - f64::from(limit) - 12.0).max(-70.0);
-        let gate_energy = 10.0_f64.powf((gate_lufs + 0.691) / 10.0);
         let key = context
             .sidechain
             .filter(|key| key.frames.len() >= frames.len());
-        let silent = crate::quiet_audio(frames)
-            && key.is_none_or(|key| crate::quiet_audio(&key.frames[..frames.len()]));
         if key.is_none() {
             self.reference.primed = false;
         }
@@ -331,7 +272,7 @@ impl Processor for AutoGain {
             let input = &mut self.input;
             let energy = input.weight.energy(self.coefficients, *frame);
             input.momentary += (energy - input.momentary) * momentary;
-            let audible = input.momentary >= gate_energy;
+            let audible = input.momentary >= self.gate_energy;
             if audible && input.primed {
                 input.absolute += (input.momentary - input.absolute) * integrated;
             }
@@ -424,8 +365,142 @@ impl Processor for AutoGain {
             }
         }
         self.meter.limiter_now = limiter_now;
-        self.quiet
-            .observe(frames.len(), silent && crate::quiet_audio(frames));
+    }
+}
+
+impl Processor for AutoGain {
+    fn is_idle(&self) -> bool {
+        self.gate.is_asleep()
+            && self.meter.silent
+            && self.input.momentary < GATE
+            && self.meter.output[0] < GATE
+    }
+
+    fn device_text(&self, id: i32) -> Option<String> {
+        use std::fmt::Write;
+        if id != 0 {
+            return None;
+        }
+        let p = self.params;
+        let scale = ["momentary 400 ms", "short-term 3 s", "integrated (gated)"]
+            [(p[1] * 2.0).round() as usize];
+        let mut text = format!("target {:.1} LUFS - {scale}", -36.0 + p[0] * 36.0);
+        let fast = p[4] < 0.5;
+        if p[2] >= 0.5 {
+            let speed = if fast { "fast" } else { "slow" };
+            let glide = 0.4 * 25.0_f64.powf(f64::from(p[5])) * if fast { 0.25 } else { 1.0 };
+            let _ = write!(text, " - auto ({speed}, glide {glide:.1} s)");
+        } else {
+            let _ = write!(text, " - manual gain {:+.1} dB", (p[9] - 0.5) * 48.0);
+        }
+        let _ = write!(text, " - max gain {:.0} dB", p[6] * 24.0);
+        let trim = (p[3] - 0.5) * 24.0;
+        if trim.abs() > 0.05 {
+            let _ = write!(text, " - trim {trim:+.1} dB");
+        }
+        if p[7] >= 0.5 {
+            let _ = write!(
+                text,
+                " - true-peak safe {:.1} dBTP, look-ahead {} ms",
+                -6.0 + p[8] * 6.0,
+                if fast { 5 } else { 20 }
+            );
+        } else {
+            text.push_str(" - true-peak safe off");
+        }
+        Some(text)
+    }
+
+    fn device_text_observed(
+        &self,
+        id: i32,
+        observer: Option<&crate::EffectObserver>,
+    ) -> Option<String> {
+        use crate::device_text::{level, scope};
+        if id != 1 {
+            return self.device_text(id);
+        }
+        let t = scope::<21>(observer)?;
+        let scale = ["momentary 400 ms", "short-term 3 s", "integrated (gated)"]
+            [(self.params[1] * 2.0).round() as usize];
+        let state = if t[18] < 0.5 {
+            "waiting for signal"
+        } else if t[15] > 0.5 {
+            "input silent, holding"
+        } else if self.params[2] < 0.5 {
+            "manual"
+        } else if t[14] > 1.5 {
+            "held at -max gain"
+        } else if t[14] > 0.5 {
+            "held at +max gain"
+        } else if t[19].abs() < 1.0 {
+            "on target"
+        } else {
+            "tracking"
+        };
+        Some(format!(
+            "{state} - in {} LUFS ({scale}), momentary {}, short {} - out {} LUFS, momentary {}, short {} - target {} - delta {:+.1} LU - correction {:+.1} dB, applied {:+.1} dB (wanted {:+.1}) - limiter {:.1} dB (held {:.1}) - true peak {} dBTP - correlation {:+.2} - latency {:.0} smp",
+            level(t[9]),
+            level(t[2]),
+            level(t[0]),
+            level(t[10]),
+            level(t[11]),
+            level(t[1]),
+            level(t[3]),
+            t[19],
+            t[12],
+            t[4],
+            t[8],
+            t[13].max(0.0),
+            t[20].max(0.0),
+            level(t[5]),
+            t[6],
+            t[16]
+        ))
+    }
+
+    fn set_ramp_frames(&mut self, frames: usize) {
+        self.gate.call.announce(frames);
+    }
+
+    fn skip_silence(&mut self, frames: usize) {
+        self.gate.skip(frames);
+    }
+
+    fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
+        if frames.is_empty() {
+            return;
+        }
+        let remaining = self.gate.enter(frames.len());
+        if self.gate.call.starts() {
+            let limit = f64::from(self.params[6] * 24.0);
+            let gate_lufs = (f64::from(self.current_target) - limit - 12.0).max(-70.0);
+            self.gate_energy = 10.0_f64.powf((gate_lufs + 0.691) / 10.0);
+        }
+        let silent = crate::quiet_audio(frames)
+            && context.sidechain.is_none_or(|key| {
+                key.frames.len() < frames.len() || crate::quiet_audio(&key.frames[..frames.len()])
+            });
+        if silent && self.gate.sleeps() {
+            if self.gate.call.starts() {
+                self.slept_from = self.decaying_levels().map(|level| *level);
+            }
+            self.sleep(frames.len());
+            self.gate.sleep();
+            return;
+        }
+        let slept = self.gate.wake();
+        if slept > 0 {
+            let start = self.slept_from;
+            for (level, start) in self.decaying_levels().into_iter().zip(start) {
+                *level = start;
+            }
+            replay(slept, remaining, context, |silence, context, _| {
+                self.run(silence, context);
+            });
+        }
+        self.run(frames, context);
+        self.gate.observe(silent && crate::quiet_audio(frames));
     }
 
     fn scope_layout(&self) -> Option<crate::ScopeLayout> {
@@ -526,7 +601,7 @@ impl Processor for AutoGain {
     }
 
     fn reset(&mut self) {
-        self.quiet = QuietFrames::default();
+        self.gate = SleepGate::default();
         self.meter = LevelMeter::default();
         self.input = Level::default();
         self.reference = Level::default();
@@ -543,7 +618,7 @@ impl Processor for AutoGain {
         let index = index as usize;
         if let Some(spec) = PARAMS.get(index) {
             self.params[index] = spec.clamp(value);
-            self.quiet = QuietFrames::default();
+            self.gate.stay_awake();
         }
     }
 

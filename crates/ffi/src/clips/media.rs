@@ -8,6 +8,7 @@ use crate::import::{NotaAudioImport, completed_import};
 use crate::state::{Engine, SampleAsset};
 use crate::transport::placement::warped;
 use crate::{NotaEngine, NotaResult, access, change};
+use ndms_session::AudioRegion;
 use serde_json::{Value, json};
 
 use super::{
@@ -42,6 +43,7 @@ pub(super) fn source_sample<'a>(engine: &'a Engine, clip: &Value) -> Option<&'a 
     engine.sample_by_path(Path::new(path))
 }
 
+/// Source offset and played frames, counted like effectiveLength (Track.cpp:73).
 pub(super) fn region(clip: &Value, sample: &SampleAsset) -> Option<(f64, f64)> {
     let total = sample.frame_count() as f64;
     let offset = field(clip, "sourceOffsetFrames", 0.0);
@@ -49,7 +51,7 @@ pub(super) fn region(clip: &Value, sample: &SampleAsset) -> Option<(f64, f64)> {
     if offset < 0.0 || offset >= total || length < 0 {
         return None;
     }
-    let remaining = total - offset;
+    let remaining = AudioRegion::frames_after(offset, sample.frame_count() as u64);
     Some((
         offset,
         if length == 0 {

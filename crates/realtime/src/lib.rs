@@ -2772,6 +2772,9 @@ impl AudioEndpoint {
                         .carry(current.render_stamp, graph.render_stamp, tracks);
                 }
             }
+            if same_generation {
+                graph.renderer.continue_loop_fade_from(&current.renderer);
+            }
             graph
                 .renderer
                 .continue_click_sounds_from(&mut current.renderer);
@@ -2838,6 +2841,9 @@ impl AudioEndpoint {
         }
 
         if let Some(graph) = &mut self.active {
+            if !self.playing {
+                graph.renderer.end_loop_fade();
+            }
             graph.effect_previews.apply(&mut graph.renderer);
         }
         self.bus.refresh(render_stamp, intent, self.playing);

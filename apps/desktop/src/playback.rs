@@ -4014,6 +4014,32 @@ impl Playback {
         }
     }
 
+    /// Meters of the instruments being heard, which an edit leaves sounding while the graph
+    /// for the new revision loads.
+    pub(crate) fn sounding_meters(&self, session: &ProjectSession) -> Option<DeviceMeters> {
+        self.device_meters(session)
+            .or_else(|| self.continuing_meters(session))
+    }
+
+    /// Meters for sending actions to instruments that play on into the current revision.
+    /// Until the next graph is published these reach the running one, which hands its queue
+    /// over at the swap. A replaced graph starts its instruments afresh, so it has none.
+    pub(crate) fn continuing_meters(&self, session: &ProjectSession) -> Option<DeviceMeters> {
+        let target = stamp(session);
+        let mut meters = self.device_meters.clone()?;
+        (self.graph_target == Some(target)
+            && meters.graph.generation == target.generation
+            && !matches!(
+                self.unpublished_non_routing_edit,
+                Some(GraphChange::Replace | GraphChange::Tempo)
+            )
+            && !self.output.as_ref()?.status().needs_reconnect)
+            .then(|| {
+                meters.graph = target;
+                meters
+            })
+    }
+
     pub(crate) fn mixer_stereo(&self, session: &ProjectSession) -> Option<&StereoReadback> {
         let (graph, stereo) = self.stereo.as_ref()?;
         (*graph == stamp(session)

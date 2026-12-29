@@ -322,6 +322,7 @@ mod tests {
                 selection: None,
                 orientation: app.settings.current.session_grid,
                 take: None,
+                plugin: None,
             },
         );
         app.remote_event(

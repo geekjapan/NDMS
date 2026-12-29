@@ -114,6 +114,14 @@ impl Insert {
         }
     }
 
+    fn set_ramp_frames(&mut self, frames: usize) {
+        match self {
+            Self::Leaf(leaf) => leaf.set_ramp_frames(frames),
+            Self::Rack(rack) => rack.set_ramp_frames(frames),
+            _ => {}
+        }
+    }
+
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
         match self {
             Self::OnWorker { .. } => unreachable!("busy insert uses delayed dry"),
@@ -224,6 +232,9 @@ pub(crate) struct Effects {
     clock: EffectClock,
     tails: Vec<Vec<Tail>>,
     held_beat: Option<f64>,
+    /// Where Nota would end the current render segment on the tracks and on Master.
+    segment_end: [u64; 2],
+    master_keyed: bool,
     pub(crate) offline: bool,
     pub(crate) sleep_inhibited: Option<Arc<AtomicBool>>,
     tail: u64,
@@ -711,6 +722,12 @@ impl Effects {
         let parked = (tracks.iter().chain([&master]))
             .map(|strip| strip.iter().map(|_| None).collect())
             .collect();
+        let keyed = |route: &Value| route["sidechainSource"].as_i64().unwrap_or(-1) >= 0;
+        let nested = |route: &Value| route["source"].as_i64().unwrap_or(-1) >= 0;
+        let master_keyed = array(&manifest["master"], "devices")?.iter().any(keyed)
+            || array(&manifest["master"], "nestedSidechains")?
+                .iter()
+                .any(nested);
         Ok(Self {
             tracks,
             master,
@@ -718,6 +735,8 @@ impl Effects {
             clock,
             tails,
             held_beat: None,
+            segment_end: [0; 2],
+            master_keyed,
             offline: false,
             sleep_inhibited: None,
             tail,
@@ -879,6 +898,39 @@ impl Effects {
                 .frame_to_beat(frame, self.clock.sample_rate)
         });
         self.offline = offline;
+    }
+
+    /// Record the frames left in Nota's render segment. Tracks follow the CV control
+    /// interval; Master spans the whole callback unless CV or a key feeds it.
+    pub(crate) fn begin_segment(&mut self, frame: u64, frames: usize, control: usize) {
+        let end = |frames: usize| frame.saturating_add(frames as u64);
+        let master = if self.master_segmented() {
+            control
+        } else {
+            frames
+        };
+        self.segment_end = [end(control), end(master)];
+    }
+
+    pub(crate) fn track_segment_end(&self) -> u64 {
+        self.segment_end[0]
+    }
+
+    fn master_segmented(&self) -> bool {
+        self.master_keyed
+            || self
+                .cv_writes
+                .iter()
+                .any(|write| write.effect.node == NodeId::Master)
+    }
+
+    /// The segment's end on `node` and whether tempo changes divide it.
+    fn segment(&self, node: NodeId) -> (u64, bool) {
+        let rolling = self.held_beat.is_none();
+        match node {
+            NodeId::Track(_) => (self.segment_end[0], rolling),
+            NodeId::Master => (self.segment_end[1], rolling && self.master_segmented()),
+        }
     }
 
     pub(crate) fn needs_stopped_idle_render(&self, tracks: &[crate::TrackSource]) -> bool {
@@ -1255,6 +1307,7 @@ impl Effects {
         (tracks, midi_cc): (&[crate::TrackSource], &[crate::midi_effects::CcRoute]),
     ) -> bool {
         let Some(slot) = id.slot else { return false };
+        let segment = self.segment(id.node);
         let strip = match id.node {
             NodeId::Track(index) => &mut self.tracks[index],
             NodeId::Master => &mut self.master,
@@ -1280,10 +1333,19 @@ impl Effects {
                 if source.instrument.active_voices() == Some(0))
             && frames.iter().all(|frame| *frame == [0.0; 2])
         {
-            if self.offline
-                && let Some(Insert::Leaf(leaf)) = &mut strip[slot]
-            {
+            let Some(Insert::Leaf(leaf)) = &mut strip[slot] else {
+                return false;
+            };
+            if self.offline {
                 leaf.advance_offline_history(frames.len());
+            }
+            let mut offset = 0;
+            while offset < frames.len() {
+                let frame = start.saturating_add(offset as u64);
+                let span = self.clock.limit_span(frame, frames.len() - offset);
+                leaf.set_ramp_frames(self.clock.host_span(segment, frame, span));
+                leaf.skip_silence(span);
+                offset += span;
             }
             return false;
         }
@@ -1345,6 +1407,8 @@ impl Effects {
                 .tempo
                 .frame_to_beat(frame, self.clock.sample_rate);
             let mut span = self.clock.limit_span(frame, frames.len() - offset);
+            let host_span = self.clock.host_span(segment, frame, span);
+            let mut ramp = host_span;
             self.midi_keys.send(
                 id,
                 tracks,
@@ -1383,6 +1447,7 @@ impl Effects {
                 if child.is_none() && touched(parameter) {
                     continue;
                 }
+                let mut piece = host_span;
                 let value = if let Some(held) = self.held_beat {
                     lane.value_at(held)
                 } else {
@@ -1391,13 +1456,15 @@ impl Effects {
                         beat,
                         |grid| self.clock.tempo.frame_to_beat(grid, self.clock.sample_rate),
                         |beat| self.clock.tempo.sample_at(beat, self.clock.sample_rate),
-                        &mut span,
+                        &mut piece,
                     )
                 };
+                span = span.min(piece);
                 if let Some(child) = child {
                     let Insert::Rack(rack) = effect else {
                         unreachable!("validated rack automation")
                     };
+                    rack.limit_chain_ramp(child.0, child.1, piece);
                     rack.set_chain_parameter(child.0, child.1, parameter, value);
                     if let Some(entry) = self.applied_rack_parameters.iter_mut().find(|entry| {
                         entry.effect == id && entry.child == child && entry.parameter == parameter
@@ -1405,6 +1472,7 @@ impl Effects {
                         entry.value = Some(value);
                     }
                 } else {
+                    ramp = ramp.min(piece);
                     effect.set_parameter(parameter, value);
                 }
             }
@@ -1452,6 +1520,7 @@ impl Effects {
                 .clock
                 .context(frame, beat, (span, !preview), meter, key);
             let block = &mut frames[offset..end];
+            effect.set_ramp_frames(ramp);
             match effect {
                 Insert::Rack(rack) => rack.process_with_sidechains(block, context, |path| {
                     let &[child] = path else { return None };
@@ -1485,6 +1554,24 @@ fn effect_sidechain<'a>(
         gain_db: key.gain_db,
         mix: key.mix,
     })
+}
+
+/// Frames left in the segment ending at `end`, which Nota also divides at tempo changes.
+pub(crate) fn segment_span(
+    end: u64,
+    tempo: Option<(&TempoMap, f64)>,
+    frame: u64,
+    frames: usize,
+) -> usize {
+    let span = usize::try_from(end.saturating_sub(frame))
+        .unwrap_or(usize::MAX)
+        .max(frames);
+    let change = tempo.and_then(|(tempo, rate)| {
+        let beat = tempo.frame_to_beat(frame, rate) + 1e-8;
+        let until = tempo.sample_at(tempo.next_change_beat(beat)?, rate) - frame as f64;
+        (until > 0.5).then(|| until.ceil() as usize)
+    });
+    change.map_or(span, |until| span.min(until))
 }
 
 struct EffectClock {
@@ -1538,6 +1625,12 @@ impl EffectClock {
         self.boundaries.get(next).map_or(remaining, |&next| {
             remaining.min((next - origin).ceil() as usize)
         })
+    }
+
+    /// The span Nota would pass to a device here, before its own automation divides it.
+    fn host_span(&self, (end, tempo): (u64, bool), frame: u64, frames: usize) -> usize {
+        let tempo = tempo.then_some((&self.tempo, self.sample_rate));
+        segment_span(end, tempo, frame, frames)
     }
 
     fn context<'a>(

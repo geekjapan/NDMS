@@ -629,3 +629,72 @@ fn a_graph_without_a_track_map_still_ends_a_count_in() {
     assert!(!take.control.snapshot().playing);
     assert!(take.recorded().is_empty());
 }
+
+/// Nota keeps the fade of a loop seam in the engine, not in the graph. Only a seek or a stop ends
+/// it (render/RenderBlockLoop.cpp 498).
+#[test]
+fn an_edit_just_after_a_loop_seam_keeps_mains_fade() {
+    type Publish = fn(&mut Control, GraphStamp, Renderer) -> Result<(), PublishError>;
+    let kinds: [(&str, Publish); 7] = [
+        ("sample", Control::publish),
+        ("beat", Control::publish_preserving_beat),
+        ("tempo", Control::publish_tempo),
+        ("routing", Control::publish_routing_edit),
+        ("gates", Control::publish_session_gates),
+        ("notes", Control::publish_midi_notes),
+        ("sound", |control, stamp, next| {
+            control.publish_sound_edit(stamp, next, None)
+        }),
+    ];
+    let edited = revision(1);
+    let material = material("seam");
+    // The seam leaves 36 of the 72 fade frames to the block after the edit.
+    let end = (START + 10 * BLOCK as u64 + 60) as f64 / 24_000.;
+    let renderer = || {
+        let document = material
+            .document
+            .with_manifest(json!({
+                "formatVersion": 39,
+                "transport": {"bpm": 120, "loopOn": true, "loopStart": 0, "loopEnd": end},
+                "tracks": material.tracks(&[1.])
+            }))
+            .unwrap();
+        Renderer::prepare(&document, RATE).unwrap()
+    };
+    let play = |publish: Option<Publish>| {
+        let (mut control, mut audio) = connect(renderer(), FIRST);
+        control.seek(START);
+        control.play();
+        let mut pcm = vec![[0.; 2]; 13 * BLOCK];
+        let (before, after) = pcm.split_at_mut(11 * BLOCK);
+        before
+            .chunks_mut(BLOCK)
+            .for_each(|block| audio.process(block));
+        if let Some(publish) = publish {
+            publish(&mut control, edited, renderer()).unwrap();
+        }
+        after
+            .chunks_mut(BLOCK)
+            .for_each(|block| audio.process(block));
+        let playing = if publish.is_some() { edited } else { FIRST };
+        assert_eq!(control.snapshot().stamp, playing);
+        pcm
+    };
+    let expected = play(None);
+    for (name, publish) in kinds {
+        let actual = play(Some(publish));
+        // The clip may fade in again. Main's fade may not jump to full level.
+        let step = |pcm: &[[f32; 2]]| {
+            let edit = 11 * BLOCK;
+            (edit - 8..edit + 8)
+                .map(|frame| (pcm[frame][0] - pcm[frame - 1][0]).abs())
+                .fold(0., f32::max)
+        };
+        assert!(
+            step(&actual) <= step(&expected) * 1.01,
+            "{name}: {} > {}",
+            step(&actual),
+            step(&expected)
+        );
+    }
+}
