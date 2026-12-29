@@ -125,3 +125,87 @@ fn mcp_switches_virtual_protocols_and_routes_each_fader_to_its_own_bank() {
     app.mcp.host.controllers.simulate = false;
     assert_eq!(list(&mut app), json!([]));
 }
+
+fn toggle(app: &mut Desktop, ctx: &Context, label: &str) {
+    use eframe::egui::{
+        CentralPanel, Event, RawInput,
+        accesskit::{Action, ActionRequest},
+    };
+
+    let mut frame = |events| {
+        app.sync_mcp_grants().unwrap();
+        ctx.run(
+            RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| app.mcp.host.controllers.show(ui, false));
+            },
+        )
+    };
+    let target = frame(vec![])
+        .platform_output
+        .accesskit_update
+        .unwrap()
+        .nodes
+        .into_iter()
+        .find_map(|(id, node)| (node.label() == Some(label)).then_some(id))
+        .unwrap_or_else(|| panic!("Missing {label}"));
+    frame(vec![Event::AccessKitActionRequest(ActionRequest {
+        action: Action::Click,
+        target,
+        data: None,
+    })]);
+    app.sync_mcp_grants().unwrap();
+}
+
+#[test]
+fn mcp_requires_fresh_sharing_when_the_same_input_reconnects_between_polls() {
+    let root = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut app = start(&ctx, root.path());
+    let connect = |app: &mut Desktop| {
+        let session = &app.workspace.as_ref().unwrap().session;
+        app.midi_monitor
+            .select_script_controller_fixture(session, 1);
+    };
+    let share = "Share this controller input, loaded profile information, and the Session and device selections";
+    let change = "Allow MIDI Learn and controller changes";
+    let list = |app: &mut Desktop| call(app, &ctx, "list_controllers", json!({}));
+    connect(&mut app);
+    assert!(!http_tests::publishes(&mut app, "list_controllers"));
+    toggle(&mut app, &ctx, share);
+    let ports = list(&mut app);
+    assert_eq!(ports[0]["portName"], "Selected MIDI controller");
+    assert!(!ports.to_string().contains("Synthetic input"));
+    let uid = &ports[0]["portUid"];
+    assert!(!http_tests::publishes(&mut app, "set_controller"));
+    toggle(&mut app, &ctx, change);
+    let original = call(
+        &mut app,
+        &ctx,
+        "set_controller",
+        json!({
+            "portUid":uid, "profileId":"mcu", "pickup":true
+        }),
+    );
+    assert_eq!(original["profileId"], "generic.mackie-control");
+    connect(&mut app);
+    assert_eq!(list(&mut app), json!([]));
+    let rejected = http_tests::call(
+        &mut app,
+        &ctx,
+        "set_controller",
+        json!({
+            "portUid":uid, "profileId":"none", "enabled":false
+        }),
+        |_| {},
+    );
+    assert_eq!(rejected["result"]["isError"], true);
+    toggle(&mut app, &ctx, share);
+    toggle(&mut app, &ctx, share);
+    assert_eq!(list(&mut app), json!([original]));
+    assert!(!http_tests::publishes(&mut app, "set_controller"));
+}

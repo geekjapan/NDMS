@@ -573,6 +573,10 @@ fn f2315_script_rack_learn_accepts_selected_midi_and_ignores_gamepad_buttons() {
     monitor
         .controller
         .learn_target(LearnTarget::Fixed(track, Parameter::Mute));
+    monitor.controller.verify_profile_port(&[MidiPortInfo {
+        id: source().id,
+        name: source().name,
+    }]);
     let uid = monitor.mcp_input(&project).unwrap();
     for action in [
         MidiControllerAction::SetLearn(false),

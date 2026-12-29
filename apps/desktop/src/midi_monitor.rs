@@ -24,7 +24,7 @@ mod controller;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod mcp;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-pub(crate) use mcp::{ScriptControllerSnapshot, ScriptInputScope};
+pub(crate) use mcp::{ControllerInputScope, ScriptControllerSnapshot};
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod minilab;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -373,6 +373,9 @@ impl Monitor {
 
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     pub(crate) fn profile_scope(&self) -> Option<u64> {
+        if self.controller.input_connected() && self.controller.verified_profile_port.is_none() {
+            return None;
+        }
         self.profile_files.scope()
     }
 

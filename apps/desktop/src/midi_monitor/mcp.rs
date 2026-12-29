@@ -17,11 +17,9 @@ use super::{
 };
 
 fn physical_uid(controller: &Controller, session: &ProjectSession) -> Option<String> {
-    let source = controller
-        .preferences
-        .source
-        .as_ref()
-        .filter(|_| controller.input_connected())?;
+    let source = controller.preferences.source.as_ref().filter(|port| {
+        controller.input_connected() && controller.verified_profile_port.as_ref() == Some(*port)
+    })?;
     let mut hash = DefaultHasher::new();
     (session.stamp().generation, source.id, &source.name).hash(&mut hash);
     Some(format!("controller-{:016x}", hash.finish()))
@@ -66,15 +64,15 @@ fn controller_info(
 }
 
 #[derive(Clone, Eq, PartialEq)]
-pub(crate) struct ScriptInputScope {
+pub(crate) struct ControllerInputScope {
     pub(crate) uid: String,
-    connection: u64,
+    pub(crate) connection: u64,
     pub(crate) profile_scope: Option<u64>,
 }
 
 #[derive(PartialEq)]
 pub(crate) struct ScriptControllerSnapshot {
-    pub(crate) scope: ScriptInputScope,
+    pub(crate) scope: ControllerInputScope,
     activity: BTreeMap<Control, (u8, i32, u64)>,
     bindings: Vec<(Value, String)>,
     listening_paused: bool,
@@ -96,8 +94,11 @@ impl ScriptControllerSnapshot {
 }
 
 impl Monitor {
-    pub(crate) fn script_input_scope(&self, session: &ProjectSession) -> Option<ScriptInputScope> {
-        Some(ScriptInputScope {
+    pub(crate) fn controller_input_scope(
+        &self,
+        session: &ProjectSession,
+    ) -> Option<ControllerInputScope> {
+        Some(ControllerInputScope {
             uid: self.mcp_input(session)?,
             connection: self.controller.connection_revision,
             profile_scope: self.profile_scope(),
@@ -139,7 +140,7 @@ impl Monitor {
         &self,
         session: &ProjectSession,
     ) -> Option<ScriptControllerSnapshot> {
-        let scope = self.script_input_scope(session)?;
+        let scope = self.controller_input_scope(session)?;
         let controller = &self.controller;
         if controller.profile_learning() {
             return None;
@@ -295,12 +296,14 @@ impl Monitor {
 
     #[cfg(test)]
     pub(crate) fn select_script_controller_fixture(&mut self, session: &ProjectSession, id: i32) {
-        self.controller.preferences.source = Some(Port {
+        let port = ndms_io::MidiPortInfo {
             id,
             name: format!("Synthetic input {id}"),
-        });
+        };
+        self.controller.preferences.source = Some(Port::from(&port));
+        self.controller.disconnect();
         self.controller.queue_timed_for_test(session, [], true);
-        self.controller.verified_profile_port = self.controller.preferences.source.clone();
+        self.refresh_controller_profile(&[port]);
     }
 
     #[cfg(test)]
@@ -490,10 +493,7 @@ impl Monitor {
             }
             SetController { uid, profile, enabled, pickup } => {
                 let (uid, name, controller) = ports.iter_mut().find(|port| port.0 == *uid).ok_or(Unavailable)?;
-                if controller.test.is_none()
-                    && (controller.verified_profile_port != controller.preferences.source
-                        || controller.profile_learning())
-                {
+                if controller.profile_learning() {
                     return Err(Unavailable);
                 }
                 if let Some(profile) = profile

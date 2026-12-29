@@ -86,3 +86,53 @@ fn f2272_reconnecting_restores_each_profile_without_restoring_sharing_or_opening
     assert_eq!(row["pickup"], true);
     assert!(!session.can_undo());
 }
+
+#[test]
+fn f2272_ambiguous_missing_or_renamed_input_is_unavailable_to_mcp_and_scripts() {
+    let session = ProjectSession::new(ndms_project::ProjectDocument::new());
+    let mut monitor = Monitor::default();
+    let port = MidiPortInfo {
+        id: 11,
+        name: "Twin".into(),
+    };
+    let other = MidiPortInfo {
+        id: 12,
+        name: port.name.clone(),
+    };
+    let renamed = MidiPortInfo {
+        id: port.id,
+        name: "Different".into(),
+    };
+    monitor.controller.preferences.source = Some(Port::from(&port));
+    monitor.controller.queue_timed_for_test(&session, [], true);
+    monitor.refresh_controller_profile(std::slice::from_ref(&port));
+    let uid = monitor.mcp_input(&session).unwrap();
+    for inventory in [vec![port.clone(), other], vec![], vec![renamed]] {
+        monitor.refresh_controller_profile(&inventory);
+        assert!(monitor.script_controller_snapshot(&session).is_none());
+        assert_eq!(
+            monitor
+                .mcp(&ControllerAction::Controllers, &session, Some(&uid))
+                .unwrap(),
+            json!([])
+        );
+        assert!(
+            monitor
+                .mcp(
+                    &ControllerAction::SetDevice {
+                        uid: uid.clone(),
+                        enabled: false
+                    },
+                    &session,
+                    Some(&uid)
+                )
+                .is_err()
+        );
+    }
+    monitor.refresh_controller_profile(&[port]);
+    let row = &monitor
+        .mcp(&ControllerAction::Controllers, &session, Some(&uid))
+        .unwrap()[0];
+    assert_eq!(row["enabled"], true);
+    assert!(!monitor.save_pending_profile(&mut Storage::default()));
+}

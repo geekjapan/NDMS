@@ -377,21 +377,28 @@ fn mcp_controller_grant_does_not_follow_later_physical_selection() {
         reload_profiles: true,
         ..Default::default()
     };
-    let first = grants.sync(Some("first".into()), true, false, Some(1));
+    let input = |uid: &str| {
+        Some(ControllerInputScope {
+            uid: uid.into(),
+            connection: 1,
+            profile_scope: Some(1),
+        })
+    };
+    let first = grants.sync(input("first"), true, false, Some(1));
     assert_eq!(first.reload_scope, Some(1));
-    assert_eq!(grants.physical.as_deref(), Some("first"));
+    assert_eq!(grants.physical_uid(), Some("first"));
     grants.scripts = true;
-    let second = grants.sync(Some("second".into()), true, false, Some(1));
+    let second = grants.sync(input("second"), true, false, Some(1));
     assert!(!grants.scripts);
     assert_eq!(second.reload_scope, None);
-    assert_eq!(grants.physical, None);
-    grants.sync(Some("first".into()), true, false, None);
-    assert_eq!(grants.physical, None);
+    assert_eq!(grants.physical_uid(), None);
+    grants.sync(input("first"), true, false, None);
+    assert_eq!(grants.physical_uid(), None);
     grants.share = false;
-    grants.sync(Some("first".into()), true, false, None);
+    grants.sync(input("first"), true, false, None);
     grants.share = true;
-    grants.sync(Some("second".into()), true, false, None);
-    assert_eq!(grants.physical.as_deref(), Some("second"));
+    grants.sync(input("second"), true, false, None);
+    assert_eq!(grants.physical_uid(), Some("second"));
 }
 
 #[test]
