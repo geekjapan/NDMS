@@ -301,3 +301,35 @@ fn rack_release_replaces_the_source_once_before_parallel_chains_are_combined() {
         other.max(alone)
     );
 }
+
+#[test]
+fn consort_disjoint_patches_do_not_invent_a_delay_between_steps() {
+    let preset = chain(15, &[(53, 0.), (63, 0.4), (64, 0.)]);
+    let step = |id, before: f32, after: f32| {
+        let mut change = lane(id, before);
+        change["points"] = json!([
+            {"beat": 0., "value": before},
+            {"beat": 0.125, "value": before},
+            {"beat": 0.125, "value": after},
+        ]);
+        change
+    };
+    for rack in [false, true] {
+        let dry = prepare(&preset, rack, vec![], 48000).duration_frames();
+        let source = step("c12src", 8. / 63., 0.);
+        let mix = step("c12dst", 0., 18. / 63.);
+        for lanes in [
+            vec![source.clone(), mix.clone()],
+            vec![source, lane("c12dst", 18. / 63.), step("c12amt", 0.5, 0.75)],
+            vec![
+                lane("c12src", 8. / 63.),
+                mix.clone(),
+                step("c12amt", 0.75, 0.5),
+            ],
+        ] {
+            assert_eq!(prepare(&preset, rack, lanes, 48000).duration_frames(), dry);
+        }
+        let joined = vec![step("c12src", 0., 8. / 63.), mix];
+        assert!(prepare(&preset, rack, joined, 48000).duration_frames() > dry + 48000);
+    }
+}
