@@ -2,17 +2,36 @@
 // Parameter names from each instrument's pluginParamName at Nota ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
+use std::{collections::BTreeMap, sync::LazyLock};
+
+/// Each row holds the instrument kind, its name and its controls' names in index order.
+static TABLE: LazyLock<BTreeMap<i32, Vec<&'static str>>> = LazyLock::new(|| {
+    include_str!("instrument-names.tsv")
+        .lines()
+        .filter_map(|row| {
+            let (kind, fields) = row.split_once('\t')?;
+            Some((kind.parse().ok()?, fields.split('\t').collect()))
+        })
+        .collect()
+});
+
+pub fn display_name(kind: i32) -> Option<&'static str> {
+    TABLE.get(&kind)?.first().copied()
+}
+
+/// The name Nota gives any built-in instrument's control, a rack's macros included.
+pub fn control_name(kind: i32, index: usize) -> Option<&'static str> {
+    TABLE.get(&kind)?.get(index.checked_add(1)?).copied()
+}
+
 /// The control's name in routing and MIDI menus, for the instruments that have one here.
 pub fn parameter_name(kind: i32, index: usize) -> Option<&'static str> {
     let names: &[&str] = match kind {
-        0 => &SYNTH,
         2 => &PHYSICAL,
         5 => &AURORA,
         7 => &BASS,
-        8 => &PENDULUM,
         10 => &GRAIN,
-        15 => &CONSORT,
-        18 => return crate::twin::parameter_name(index),
+        0 | 8 | 15 | 18 => return control_name(kind, index),
         _ => return None,
     };
     names.get(index).copied()
@@ -301,223 +320,9 @@ const GRAIN: [&str; 23] = [
     "Dry/Wet",
 ];
 
-const SYNTH: [&str; 20] = [
-    "Wave",
-    "Attack",
-    "Decay",
-    "Sustain",
-    "Release",
-    "Cutoff",
-    "Resonance",
-    "Gain",
-    "Filter Type",
-    "Env → Cutoff",
-    "Pulse Width",
-    "Detune",
-    "Octave",
-    "Unison",
-    "Spread",
-    "Glide",
-    "Vel → Vol",
-    "Pan",
-    "Voice Mode",
-    "View",
-];
-
-const PENDULUM: [&str; 26] = [
-    "Balls Count",
-    "Motion Rate",
-    "Motion Sync",
-    "Motion Division",
-    "Motion Time",
-    "Motion Curve",
-    "Balls Quantize",
-    "Balls Sort",
-    "Spread Rate",
-    "Voice Length",
-    "Voice Tone",
-    "Voice Attack",
-    "Voice Release",
-    "Spread Detune",
-    "Volume",
-    "Voice Wave",
-    "Voice Bright",
-    "Voice FM",
-    "Voice Decay",
-    "Spread Pan",
-    "Spread Humanize",
-    "Balls Hold",
-    "Balls Restart",
-    "Scale Root",
-    "Scale Mode",
-    "Balls Reset",
-];
-
-const CONSORT: [&str; 151] = [
-    "Master Tune",
-    "Control Pitch-Bend",
-    "Control Mod-Wheel",
-    "Control Aftertouch",
-    "Control Bend-Range",
-    "Output Volume",
-    "Output Oversampling",
-    "Voice Mode",
-    "Voice True-Poly",
-    "Voice Multi-Trig",
-    "Voice Unison-Detune",
-    "Voice Drift",
-    "Voice Glide-Time",
-    "Voice Glide-Type",
-    "Voice Glide-Gated",
-    "Output Velocity-VCA",
-    "Output Aftertouch-Cutoff",
-    "Osc 1 Octave",
-    "Osc 1 Wave",
-    "Osc 2 Octave",
-    "Osc 2 Frequency",
-    "Osc 2 Wave",
-    "Osc 2 Sync",
-    "Osc 3 Octave",
-    "Osc 3 Frequency",
-    "Osc 3 Wave",
-    "Osc 4 Octave",
-    "Osc 4 Frequency",
-    "Osc 4 Wave",
-    "Osc 4 Sync",
-    "Osc Pulse-Width",
-    "Mixer Osc-1",
-    "Mixer Osc-2",
-    "Mixer Osc-3",
-    "Mixer Osc-4",
-    "Mixer Noise",
-    "Mixer Ext",
-    "Mixer Noise-Color",
-    "Mixer Drive",
-    "Filter Mode",
-    "Filter Cutoff",
-    "Filter Resonance",
-    "Filter Spacing",
-    "Filter Env-Amount",
-    "Filter Key-Track",
-    "Filter Bass-Comp",
-    "Filter-Env Attack",
-    "Filter-Env Decay",
-    "Filter-Env Sustain",
-    "Filter-Env Release",
-    "Amp-Env Attack",
-    "Amp-Env Decay",
-    "Amp-Env Sustain",
-    "Amp-Env Release",
-    "LFO Wave",
-    "LFO Rate",
-    "LFO Tempo-Sync",
-    "LFO Pitch",
-    "LFO Cutoff",
-    "LFO PWM",
-    "LFO Destination",
-    "Delay Time",
-    "Delay Spacing",
-    "Delay Feedback",
-    "Delay Mix",
-    "Delay Ping-Pong",
-    "Delay Digital",
-    "Seq Mode",
-    "Seq Rate",
-    "Seq Swing",
-    "Seq Order",
-    "Seq Latch",
-    "Seq Length",
-    "Seq Ratchet",
-    "Seq Arp-Octaves",
-    "Seq-Type Step-01",
-    "Seq-Type Step-02",
-    "Seq-Type Step-03",
-    "Seq-Type Step-04",
-    "Seq-Type Step-05",
-    "Seq-Type Step-06",
-    "Seq-Type Step-07",
-    "Seq-Type Step-08",
-    "Seq-Type Step-09",
-    "Seq-Type Step-10",
-    "Seq-Type Step-11",
-    "Seq-Type Step-12",
-    "Seq-Type Step-13",
-    "Seq-Type Step-14",
-    "Seq-Type Step-15",
-    "Seq-Type Step-16",
-    "Seq-Pitch Step-01",
-    "Seq-Pitch Step-02",
-    "Seq-Pitch Step-03",
-    "Seq-Pitch Step-04",
-    "Seq-Pitch Step-05",
-    "Seq-Pitch Step-06",
-    "Seq-Pitch Step-07",
-    "Seq-Pitch Step-08",
-    "Seq-Pitch Step-09",
-    "Seq-Pitch Step-10",
-    "Seq-Pitch Step-11",
-    "Seq-Pitch Step-12",
-    "Seq-Pitch Step-13",
-    "Seq-Pitch Step-14",
-    "Seq-Pitch Step-15",
-    "Seq-Pitch Step-16",
-    "Patch Atten-1",
-    "Patch Atten-2",
-    "Patch-Source Cable-01",
-    "Patch-Dest Cable-01",
-    "Patch-Depth Cable-01",
-    "Patch-Source Cable-02",
-    "Patch-Dest Cable-02",
-    "Patch-Depth Cable-02",
-    "Patch-Source Cable-03",
-    "Patch-Dest Cable-03",
-    "Patch-Depth Cable-03",
-    "Patch-Source Cable-04",
-    "Patch-Dest Cable-04",
-    "Patch-Depth Cable-04",
-    "Patch-Source Cable-05",
-    "Patch-Dest Cable-05",
-    "Patch-Depth Cable-05",
-    "Patch-Source Cable-06",
-    "Patch-Dest Cable-06",
-    "Patch-Depth Cable-06",
-    "Patch-Source Cable-07",
-    "Patch-Dest Cable-07",
-    "Patch-Depth Cable-07",
-    "Patch-Source Cable-08",
-    "Patch-Dest Cable-08",
-    "Patch-Depth Cable-08",
-    "Patch-Source Cable-09",
-    "Patch-Dest Cable-09",
-    "Patch-Depth Cable-09",
-    "Patch-Source Cable-10",
-    "Patch-Dest Cable-10",
-    "Patch-Depth Cable-10",
-    "Patch-Source Cable-11",
-    "Patch-Dest Cable-11",
-    "Patch-Depth Cable-11",
-    "Patch-Source Cable-12",
-    "Patch-Dest Cable-12",
-    "Patch-Depth Cable-12",
-    "Filter Env Decay Curve",
-    "Filter Env Release Curve",
-    "Filter Env Exp",
-    "Amp Env Decay Curve",
-    "Amp Env Release Curve",
-    "Amp Env Exp",
-];
-
 #[test]
 fn every_named_instrument_names_each_of_its_controls() {
-    for (kind, names) in [
-        (0, &SYNTH[..]),
-        (2, &PHYSICAL),
-        (5, &AURORA),
-        (7, &BASS),
-        (8, &PENDULUM),
-        (10, &GRAIN),
-        (15, &CONSORT),
-    ] {
+    for (kind, names) in [(2, &PHYSICAL[..]), (5, &AURORA), (7, &BASS), (10, &GRAIN)] {
         let registration = crate::REGISTRATIONS
             .iter()
             .find(|entry| entry.kind == kind)
@@ -537,7 +342,7 @@ fn every_named_instrument_names_each_of_its_controls() {
     assert_eq!(named(5, "fxreverbsize"), Some("Reverb Size"));
     assert_eq!(named(7, "fenvexp"), Some("Filter Env Exp"));
     assert_eq!(named(10, "drywet"), Some("Dry/Wet"));
-    assert_eq!(named(0, "filenv"), Some("Env → Cutoff"));
+    assert_eq!(named(0, "filenv"), Some("Env →Cutoff"));
     assert_eq!(named(8, "panspread"), Some("Spread Pan"));
     assert_eq!(named(15, "dlyspacing"), Some("Delay Spacing"));
     for (id, name) in [
@@ -555,4 +360,29 @@ fn every_named_instrument_names_each_of_its_controls() {
         assert_eq!(named(18, id), Some(name));
     }
     assert_eq!(parameter_name(18, 1001), None);
+}
+
+#[test]
+fn the_name_table_covers_every_control_in_order() {
+    for registration in crate::REGISTRATIONS {
+        let kind = registration.kind;
+        let count = registration.parameters.len();
+        assert!(display_name(kind).is_some(), "kind {kind}");
+        assert_eq!(control_name(kind, count), None, "kind {kind}");
+        for index in 0..count {
+            let name = control_name(kind, index);
+            assert!(
+                name.is_some_and(|name| !name.is_empty()),
+                "kind {kind} {index}"
+            );
+            assert!(
+                parameter_name(kind, index).is_none_or(|own| Some(own) == name),
+                "kind {kind} {index}"
+            );
+        }
+    }
+    for kind in [3, 4] {
+        assert_eq!(control_name(kind, 7), Some("Macro 8"));
+        assert_eq!(control_name(kind, 8), None);
+    }
 }

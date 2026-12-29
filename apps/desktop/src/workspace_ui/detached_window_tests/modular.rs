@@ -546,6 +546,18 @@ fn f0317_headers_accept_cv_and_group_parameter_results_by_device() {
     ui.frame(raw(ROOT, true, vec![Event::Text("Gain".into())]));
     ui.shortcut(ROOT, Key::ArrowDown, Modifiers::NONE);
     ui.shortcut(ROOT, Key::Enter, Modifiers::NONE);
+    // ParamPickerModel.cs:84-86 also matches the group, so every control of "First Gain" is listed.
+    assert_eq!(
+        manifest(&ui)["tracks"][0]["cvLinks"],
+        serde_json::json!([
+            {"source":3,"targetTrack":2,"device":0,"param":1,"base":0.0}
+        ])
+    );
+    ui.shortcut(ROOT, Key::Z, Modifiers::COMMAND);
+    assert_eq!(manifest(&ui), before);
+    drag(&mut ui, from, to);
+    ui.frame(raw(ROOT, true, vec![Event::Text("Second".into())]));
+    ui.shortcut(ROOT, Key::Enter, Modifiers::NONE);
     let after = manifest(&ui);
     assert_eq!(
         after["tracks"][0]["cvLinks"],

@@ -13,7 +13,7 @@ mod keys;
 mod monolith;
 mod mosaic;
 mod names;
-pub use names::parameter_name;
+pub use names::{control_name, display_name, parameter_name};
 mod operator;
 pub use operator::{RATIOS as OPERATOR_RATIOS, preview_operator_modulation};
 mod pedals;
@@ -24,7 +24,7 @@ mod pitch_wheel;
 pub use physical::{PHYSICAL_SCOPE_VALUES, physical_partials};
 pub use pitch_wheel::PitchWheel;
 mod rhythm;
-pub use rhythm::render_rhythm_voice;
+pub use rhythm::{render_rhythm_voice, rhythm_voice_row};
 mod sampler;
 mod sampler_program;
 mod synth;
@@ -46,11 +46,12 @@ pub use grain::GRAIN_SCOPE_VALUES;
 pub use keys::authoring as keys_authoring;
 pub use mosaic::sfz as mosaic_sfz;
 pub use mosaic::{
-    MOSAIC_SAMPLE_PREFIX, MosaicActivity, MosaicAddress, MosaicGroupLayout, MosaicLayout,
-    MosaicLoader, MosaicProgress, MosaicReadback, MosaicSourceKey, MosaicWaveformSource,
-    MosaicZoneAsset, MosaicZoneLayout, MosaicZoneSample, mosaic_bundle_sample_index,
-    mosaic_program_summary, mosaic_program_text, mosaic_zone_layout, read_mosaic_program,
-    read_mosaic_zone_sample, with_mosaic_program,
+    MAX_MOSAIC_PCM_FRAMES, MOSAIC_SAMPLE_PREFIX, MosaicActivity, MosaicAddress, MosaicGroupLayout,
+    MosaicLayout, MosaicLoader, MosaicProgress, MosaicReadback, MosaicSourceKey,
+    MosaicWaveformSource, MosaicZoneAsset, MosaicZoneLayout, MosaicZoneSample,
+    mosaic_bundle_sample_index, mosaic_program_lines, mosaic_program_summary, mosaic_program_text,
+    mosaic_program_with_samples, mosaic_zone_layout, read_mosaic_program, read_mosaic_zone_sample,
+    with_mosaic_program,
 };
 pub use pendulum::{
     PENDULUM_RESET_PHASE, PENDULUM_SCOPE_VALUES, PendulumBall, PendulumBar, PendulumSnapshot,

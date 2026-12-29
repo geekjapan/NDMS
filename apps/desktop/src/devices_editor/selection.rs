@@ -132,7 +132,7 @@ impl DeviceEditor {
         }
     }
 
-    fn show_selection(&mut self, ids: Vec<DeviceId>) {
+    pub(super) fn show_selection(&mut self, ids: Vec<DeviceId>) {
         self.select_one(ids.first().copied());
         self.selection.members = ids;
         self.reveal = self.selected;
@@ -452,13 +452,28 @@ impl DeviceEditor {
         commands: &mut Vec<Command>,
         group: Command,
     ) {
-        let custom = selected
+        let devices = match selected {
+            [card] => card_name(*card),
+            _ => format!("{} devices", selected.len()),
+        };
+        let has = |stage| selected.iter().any(|member| member.stage == stage);
+        let rack = if has(DeviceKind::Instrument) {
+            "an Instrument Rack"
+        } else if has(DeviceKind::Midi) {
+            "a MIDI Effect Rack"
+        } else {
+            "an Audio Effect Rack"
+        };
+        let mut notice = format!("Put {devices} in {rack}.");
+        if selected
             .iter()
-            .any(|member| member.value["builtinKind"] == 28);
-        let notice = custom.then_some(
-            "Custom effects start bypassed. Review and approve each effect in its rack, then clear Bypass device.",
-        );
-        if clipboard::apply(ui, chain.session, commands, vec![group], notice) {
+            .any(|member| member.value["builtinKind"] == 28)
+        {
+            notice.push_str(
+                " Custom effects start bypassed. Review and approve each effect in its rack, then clear Bypass device.",
+            );
+        }
+        if clipboard::apply(ui, chain.session, commands, vec![group], Some(&notice)) {
             self.follow_edit(
                 chain,
                 SelectionEdit::Group(
@@ -535,15 +550,17 @@ impl DeviceEditor {
                     && rack_kind(*rack).is_some()
                 {
                     self.ungroup_card(ui, chain, commands, rack.id);
+                } else {
+                    let reason = "Select a rack to take its devices out.".to_owned();
+                    clipboard::report(ui, chain.session.stamp(), Some(reason));
                 }
-            } else if let Some(group) = group_selection(&selected, chain) {
-                self.group_cards(ui, chain, &selected, commands, group);
             } else {
-                clipboard::report(
-                    ui,
-                    chain.session.stamp(),
-                    Some("Select adjacent devices that can share a rack.".into()),
-                );
+                match group_selection(&selected, chain) {
+                    Ok(group) => self.group_cards(ui, chain, &selected, commands, group),
+                    Err(reason) => {
+                        clipboard::report(ui, chain.session.stamp(), Some(reason.into()));
+                    }
+                }
             }
             return;
         }
@@ -858,7 +875,8 @@ impl DeviceEditor {
             }
         }
 
-        if let Some(group) = group_selection(&selected, chain) {
+        let group = group_selection(&selected, chain);
+        if let Ok(group) = group {
             if ui.button("Group into rack").clicked() {
                 self.group_cards(ui, chain, &selected, commands, group);
                 ui.close();
@@ -877,9 +895,9 @@ impl DeviceEditor {
                 self.ungroup_card(ui, chain, commands, rack.id);
                 ui.close();
             }
-        } else if multiple {
+        } else if multiple && let Err(reason) = group {
             ui.add_enabled(false, Button::new("Group into rack"))
-                .on_disabled_hover_text("Select adjacent devices that can share a rack.");
+                .on_disabled_hover_text(reason);
         }
 
         if card.stage != DeviceKind::Instrument {
@@ -974,12 +992,6 @@ fn move_to_track_menu(
             }
             has_destination = true;
             let name = track_name(destination, index);
-            if selected.iter().any(|member| {
-                ndms_session::effect_uses_sidechain(chain.node, member.stage, member.slot, index)
-            }) {
-                ui.add_enabled(false, Button::new(format!("{name} (sidechain source)")));
-                continue;
-            }
             if ui.button(name).clicked() {
                 commands.extend(effect_transfer_commands(
                     selected,
@@ -1018,7 +1030,7 @@ fn chain_cards(chain: Chain<'_>) -> Vec<Card<'_>> {
     track_cards(chain.session, chain.track, chain.node)
 }
 
-fn track_cards<'a>(
+pub(super) fn track_cards<'a>(
     session: &ProjectSession,
     track: TrackId,
     node: &'a serde_json::Value,
@@ -1062,13 +1074,13 @@ fn takes_snapshot(
     }
 }
 
-fn group_selection(selected: &[Card<'_>], chain: Chain<'_>) -> Option<Command> {
-    if selected.is_empty()
-        || selected
-            .iter()
-            .any(|member| !DeviceSnapshot::supports_track_device(member.stage, member.value))
-    {
-        return None;
+/// The edit that groups the selection, or why it cannot be grouped. The reasons follow
+/// `DeviceSelection.Shape` and `GroupRefusalText` in Nota DAW.
+fn group_selection(selected: &[Card<'_>], chain: Chain<'_>) -> Result<Command, &'static str> {
+    const APART: &str = "Select devices next to each other.";
+    const REFUSED: &str = "These devices cannot be grouped.";
+    if selected.is_empty() {
+        return Err("Select devices to put them in a rack.");
     }
     let run = |stage| {
         let mut slots = selected
@@ -1076,35 +1088,67 @@ fn group_selection(selected: &[Card<'_>], chain: Chain<'_>) -> Option<Command> {
             .filter(|card| card.stage == stage)
             .map(|card| card.slot);
         let Some(first) = slots.next() else {
-            return Some((0, 0));
+            return Ok((0, 0));
         };
         let mut count = 1;
         for slot in slots {
             if slot != first + count {
-                return None;
+                return Err(APART);
             }
             count += 1;
         }
-        Some((i32::try_from(first).ok()?, i32::try_from(count).ok()?))
+        i32::try_from(first)
+            .and_then(|first| Ok((first, i32::try_from(count)?)))
+            .map_err(|_| REFUSED)
     };
     let midi = run(DeviceKind::Midi)?;
     let effects = run(DeviceKind::Audio)?;
     let instrument = selected
         .iter()
-        .any(|card| card.stage == DeviceKind::Instrument);
-    let index = chain.session.track_index(chain.track)?;
-    grouping::plan_group(
-        chain.session.document().manifest(),
-        LinkOwner::Track(index),
-        midi,
-        instrument,
-        effects,
-    )
-    .ok()?;
-    Some(Command::GroupDeviceCards {
+        .find(|card| card.stage == DeviceKind::Instrument);
+    if instrument.is_none() && midi.1 > 0 && effects.1 > 0 {
+        return Err("Select the instrument too. MIDI and audio effects share only its rack.");
+    }
+    let before_instrument = stage_values(chain.node, DeviceKind::Midi).len() as i32;
+    if instrument.is_some()
+        && (midi.1 > 0 && midi.0 + midi.1 != before_instrument || effects.1 > 0 && effects.0 != 0)
+    {
+        return Err(APART);
+    }
+    if selected
+        .iter()
+        .any(|card| card.stage != DeviceKind::Instrument && rack_kind(*card).is_some())
+    {
+        return Err("A rack cannot go inside another rack.");
+    }
+    if instrument.is_some_and(|card| !grouping::can_group_instrument(card.value)) {
+        return Err("This instrument cannot go in a rack.");
+    }
+    if selected.iter().any(|card| {
+        card.stage == DeviceKind::Midi
+            && kind(*card).is_none_or(|kind| super::midi_kind(kind).is_none())
+    }) {
+        return Err("A MIDI Effect Rack holds built-in MIDI effects only.");
+    }
+    let index = chain.session.track_index(chain.track).ok_or(REFUSED)?;
+    if selected
+        .iter()
+        .any(|card| !DeviceSnapshot::supports_track_device(card.stage, card.value))
+        || grouping::plan_group(
+            chain.session.document().manifest(),
+            LinkOwner::Track(index),
+            midi,
+            instrument.is_some(),
+            effects,
+        )
+        .is_err()
+    {
+        return Err(REFUSED);
+    }
+    Ok(Command::GroupDeviceCards {
         track: chain.track,
         midi,
-        instrument,
+        instrument: instrument.is_some(),
         effects,
     })
 }

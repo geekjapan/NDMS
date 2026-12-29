@@ -10,6 +10,7 @@ use std::{
     sync::{LazyLock, Mutex},
 };
 
+use ndms_instruments::rhythm_voice_row;
 use serde_json::{Value, json};
 
 use crate::{NotaEngine, NotaResult, access, guarded, state::Engine};
@@ -219,10 +220,8 @@ sample_api!(
 );
 
 fn rhythm_voice(instrument: &Value, voice: i32) -> Option<&Value> {
-    instrument["voiceSamples"]
-        .as_array()?
-        .iter()
-        .find(|sample| sample["voice"].as_i64() == Some(i64::from(voice)))
+    let rows = instrument["voiceSamples"].as_array()?;
+    Some(&rows[rhythm_voice_row(rows, usize::try_from(voice).ok()?)?])
 }
 
 fn rhythm_samples(instrument: &mut Value) -> Result<&mut Vec<Value>, NotaResult> {
@@ -249,9 +248,12 @@ pub unsafe extern "C" fn nota_track_rhythm_set_voice_sample(
         let Ok(path) = (unsafe { text(path) }) else {
             return 0;
         };
-        if !(0..RHYTHM_VOICES).contains(&voice) {
+        let Some(pad) = (0..RHYTHM_VOICES)
+            .contains(&voice)
+            .then_some(voice as usize)
+        else {
             return 0;
-        }
+        };
         let loaded = engine
             .edit_with_resident_sample(Path::new(path), |doc, asset| {
                 if asset.frame_count() == 0 {
@@ -260,13 +262,9 @@ pub unsafe extern "C" fn nota_track_rhythm_set_voice_sample(
                 let reference = asset.path.to_str().ok_or(BAD)?;
                 let samples = rhythm_samples(&mut doc["tracks"][track]["instrument"])?;
                 let next = json!({"voice":voice,"sample":reference,"synth":false});
-                if let Some(current) = samples
-                    .iter_mut()
-                    .find(|item| item["voice"].as_i64() == Some(i64::from(voice)))
-                {
-                    *current = next;
-                } else {
-                    samples.push(next);
+                match rhythm_voice_row(samples, pad) {
+                    Some(row) => samples[row] = next,
+                    None => samples.push(next),
                 }
                 Ok(())
             })
@@ -367,11 +365,10 @@ pub extern "C" fn nota_track_instrument_action(
         }
         let _ = engine.edit_live_manifest(|doc| {
             if let Some(samples) = doc["tracks"][track]["instrument"]["voiceSamples"].as_array_mut()
-                && let Some(sample) = samples
-                    .iter_mut()
-                    .find(|item| item["voice"].as_i64() == Some(i64::from(iarg)))
+                && let Ok(pad) = usize::try_from(iarg)
+                && let Some(row) = rhythm_voice_row(samples, pad)
             {
-                sample["synth"] = json!(farg <= 0.5);
+                samples[row]["synth"] = json!(farg <= 0.5);
             }
             Ok(())
         });

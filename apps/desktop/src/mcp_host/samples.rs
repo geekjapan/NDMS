@@ -126,7 +126,7 @@ impl Reviews {
             || analysis
                 .mcp_sample_candidate(&action.reference)
                 .is_none_or(|sample| {
-                    sample.right_input.is_some()
+                    sample.channels > 2
                         && !matches!(action.destination, SampleDestination::Chamber { .. })
                 })
         {

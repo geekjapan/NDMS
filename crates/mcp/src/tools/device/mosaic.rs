@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use ndms_instruments::{MosaicActivity, MosaicLayout};
+use ndms_media::WavReader;
 
 use crate::multisample::mapping::note_name;
 
@@ -322,8 +323,19 @@ pub(super) fn state(
             missing += 1;
             continue;
         };
-        if let Some((audio, channels)) = document.resident_sample(Path::new(file)) {
-            bytes += audio.frames.len() as u64 * u64::from(channels) * 4;
+        let size = match document.resident_sample(Path::new(file)) {
+            Some((audio, channels)) => Some((audio.frames.len(), channels)),
+            // The player reads the file itself, and skips one that is damaged or not there.
+            None => document
+                .resolve_sample(file)
+                .ok()
+                .and_then(|path| std::fs::File::open(path).ok())
+                .and_then(|file| WavReader::open(file).ok())
+                .map(|wav| (wav.len(), wav.channels())),
+        };
+        match size {
+            Some((frames, channels)) => bytes += frames as u64 * u64::from(channels) * 4,
+            None => missing += 1,
         }
     }
     let mut view = super::state(target.identity(), raw.then_some(parameters), live);

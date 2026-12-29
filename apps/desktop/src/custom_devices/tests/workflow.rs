@@ -79,6 +79,15 @@ impl Editor {
         events: Vec<Event>,
         dropped_files: Vec<egui::DroppedFile>,
     ) -> egui::FullOutput {
+        self.run_frame_at(None, events, dropped_files)
+    }
+
+    fn run_frame_at(
+        &mut self,
+        time: Option<f64>,
+        events: Vec<Event>,
+        dropped_files: Vec<egui::DroppedFile>,
+    ) -> egui::FullOutput {
         let action = match self.picked_file.take() {
             Some(path) => self.app.device_editor.poll_custom_action_with_file(path),
             None => self.app.device_editor.poll_custom_action(),
@@ -88,6 +97,7 @@ impl Editor {
             self.app.device_editor.receive_custom_notice(notice);
         }
         let session = &self.app.workspace.as_ref().unwrap().session;
+        let playback = &self.app.playback;
         let editor = &mut self.app.device_editor;
         let track = session.track_id(0).unwrap();
         editor.refresh(session, Some(track));
@@ -97,9 +107,11 @@ impl Editor {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 1000.0))),
                 events,
                 dropped_files,
+                time,
                 ..Default::default()
             },
             |ctx| {
+                playback.publish_custom_readbacks(ctx);
                 editor.capture_patch_shortcuts(ctx);
                 egui::SidePanel::right("custom-roundtrip")
                     .exact_width(480.0)
@@ -342,6 +354,85 @@ fn custom_instrument_card_counts_sounding_voices() {
             .next()
             .is_some()
     );
+}
+
+#[test]
+fn reselected_custom_card_keeps_the_stop_reason_and_its_restart_button() {
+    const REASON: &str = "Non-finite DSP output at 1:1.0.";
+    const APPROVAL: &str =
+        "Custom DSP needs approval. You can remember approval for this exact source and samples.";
+    let folder = tempfile::tempdir().unwrap();
+    let song = folder.path().canonicalize().unwrap().join("Fault.nota");
+    super::project_with_effect(
+        &song,
+        "export default device({process(l, r) { return [(l + 2) * 1e38 * 1e38, r]; }});",
+    );
+    let mut editor = Editor::open(&song);
+    let shows = |editor: &mut Editor, text: &str| {
+        text_positions(&editor.frame(vec![]), text).next().is_some()
+    };
+    let play_one_block = |editor: &Editor| {
+        let session = editor.session();
+        let plan = editor.app.playback.live_custom_plan(session);
+        let document = plan.prepare_document(session.document()).unwrap();
+        ndms_engine::Renderer::prepare_with_custom(&document, RATE, plan.programs())
+            .unwrap()
+            .process(&mut [[0.0; 2]; 128]);
+    };
+    editor.click("Custom Audio Effect");
+    assert!(shows(&mut editor, APPROVAL));
+    editor.click("Inspect saved source");
+    editor.click("Approve this version");
+    editor.frame(vec![]);
+    play_one_block(&editor);
+    assert!(shows(&mut editor, REASON));
+
+    editor.click("Custom MIDI Effect");
+    assert!(shows(&mut editor, APPROVAL));
+    editor.click("Custom Audio Effect");
+    assert!(shows(&mut editor, REASON));
+    assert!(!shows(&mut editor, APPROVAL));
+
+    // CustomDeviceCore::clearFault drops the reason at once, before the next audio block.
+    editor.click("Clear DSP fault");
+    editor.frame(vec![]);
+    assert!(!shows(&mut editor, REASON));
+    assert!(!shows(&mut editor, "Clear DSP fault"));
+    assert!(!shows(&mut editor, APPROVAL));
+
+    play_one_block(&editor);
+    assert!(shows(&mut editor, "Clear DSP fault"));
+    editor.click("Revoke approval");
+    let revoked = editor.frame(vec![]);
+    assert!(text_positions(&revoked, APPROVAL).next().is_some());
+    assert!(text_positions(&revoked, "Clear DSP fault").next().is_none());
+}
+
+#[test]
+fn custom_card_names_a_missing_program_and_notices_its_return() {
+    const MISSING: &str = "Saved DSP source unavailable. Restore the original program from a backup, then inspect again.";
+    let folder = tempfile::tempdir().unwrap();
+    let song = folder.path().canonicalize().unwrap().join("Missing.nota");
+    let (_, source) = project(&song);
+    let mut editor = Editor::open(&song);
+    let file = editor
+        .session()
+        .document()
+        .resolve_bundle_file(&source)
+        .unwrap();
+    let program = std::fs::read(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    editor.click("Custom Audio Effect");
+    let missing = editor.frame(vec![]);
+    assert!(text_positions(&missing, MISSING).next().is_some());
+    assert!(!missing.iter().any(|shape| {
+        matches!(&shape.shape, Shape::Text(text) if text.galley.text().contains("needs approval"))
+    }));
+
+    std::fs::write(&file, program).unwrap();
+    // The card looks again twice a second, so step the clock past one interval.
+    let output = editor.run_frame_at(Some(10.0), vec![], vec![]);
+    assert!(text_positions(&output.shapes, MISSING).next().is_none());
 }
 
 #[test]

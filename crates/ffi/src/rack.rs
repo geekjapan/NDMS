@@ -745,7 +745,6 @@ unsafe fn write_opt<T>(destination: *mut T, value: T) {
     }
 }
 
-const INSTRUMENT_NAMES: &str = include_str!("rack/instrument-names.tsv");
 const EFFECT_NAMES: &str = include_str!("rack/effect-names.tsv");
 
 fn display_field(table: &'static str, kind: i32, index: usize) -> Option<&'static str> {
@@ -757,11 +756,11 @@ fn display_field(table: &'static str, kind: i32, index: usize) -> Option<&'stati
 }
 
 pub(crate) fn instrument_name(child: &Child) -> &str {
-    display_field(INSTRUMENT_NAMES, child.kind, 0).unwrap_or(&child.plugin_id)
+    ndms_instruments::display_name(child.kind).unwrap_or(&child.plugin_id)
 }
 
 pub(crate) fn instrument_param_name(child: &Child, param: i32) -> Option<&'static str> {
-    display_field(INSTRUMENT_NAMES, child.kind, idx(param).ok()? + 1)
+    ndms_instruments::control_name(child.kind, idx(param).ok()?)
 }
 
 pub(crate) fn instrument_param_id(child: &Child, param: i32) -> Option<&'static str> {
