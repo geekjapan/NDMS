@@ -348,3 +348,178 @@ fn alt_enter_replaces_only_the_selected_rack_and_restores_midi_learn() {
         );
     }
 }
+
+#[test]
+fn external_instrument_adds_an_unapproved_chain_or_free_drum_pad_without_replacing_the_rack() {
+    use ndms_session::{Command, LaunchMapping, LaunchSource, RackEdit, RackHostedAddress};
+
+    for (kind, target) in [(3, "new rack chain"), (4, "new drum pad")] {
+        let ctx = Context::default();
+        let mut app = project(
+            &ctx,
+            json!({"type":1,"name":"Layers","instrument":{"kind":kind}}),
+        );
+        let track = session(&app).track_id(0).unwrap();
+        let rack = session(&app)
+            .device_id(track, DeviceKind::Instrument, 0)
+            .unwrap();
+        let mut setup = vec![
+            RackEdit::AddChain {
+                instrument_kind: Some(6),
+            },
+            RackEdit::SetChainMidiMapping {
+                chain: 0,
+                solo: true,
+                mapping: Some(LaunchMapping::new(LaunchSource::Cc {
+                    channel: 1,
+                    number: 17,
+                })),
+            },
+        ];
+        if kind == 4 {
+            setup.push(RackEdit::SetChainTrigger { chain: 0, note: 36 });
+        }
+        app.dispatch(
+            Action::Commands(
+                setup
+                    .into_iter()
+                    .map(|edit| Command::EditRack { rack, edit })
+                    .collect(),
+            ),
+            &ctx,
+        );
+        let before = session(&app).rack_state(rack).unwrap();
+        let routes = session(&app).document().midi_map_rows().to_vec();
+        assert_eq!(routes.len(), 1);
+        open(&mut app, &ctx);
+        let (nodes, _) = frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Text("+synthetic prism".into())],
+        );
+        node(&nodes, &format!("→ Layers · {target}"));
+        activate_device(&mut app, &ctx, Modifiers::ALT);
+        let after = session(&app).rack_state(rack).unwrap();
+        assert_eq!(after.chains.len(), 2);
+        assert_eq!(after.chains[0], before.chains[0]);
+        let child = &after.chains[1].instrument;
+        assert_eq!(child.kind, -1);
+        assert_eq!(child.plugin_id, PluginId::Vst3([9; 16]).to_string());
+        #[cfg(any(
+            target_os = "macos",
+            all(
+                any(windows, target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        ))]
+        assert!(app.playback.rack_hosted_approvals(session(&app)).is_empty());
+        if kind == 4 {
+            assert_eq!(after.chains[1].trigger, 37);
+        }
+        let addr = RackHostedAddress {
+            drum: None,
+            chain: 1,
+            slot: None,
+        };
+        assert!(session(&app).rack_hosted_id(rack, addr).is_none());
+        assert_eq!(session(&app).document().midi_map_rows(), routes);
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("rack.nota");
+        ndms_storage::save_as(session(&app).document(), &path).unwrap();
+        let loaded = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+        let loaded_rack = loaded
+            .device_id(loaded.track_id(0).unwrap(), DeviceKind::Instrument, 0)
+            .unwrap();
+        assert_eq!(loaded.rack_state(loaded_rack).unwrap(), after);
+        assert!(loaded.rack_hosted_id(loaded_rack, addr).is_none());
+        assert_eq!(loaded.document().midi_map_rows(), routes);
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(session(&app).rack_state(rack).unwrap(), before);
+        app.dispatch(Action::Redo, &ctx);
+        assert_eq!(session(&app).rack_state(rack).unwrap(), after);
+        assert!(session(&app).rack_hosted_id(rack, addr).is_none());
+    }
+}
+
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
+#[test]
+fn unapproved_rack_instrument_is_silent_after_save_and_keeps_the_existing_sound() {
+    use ndms_engine::{Renderer, StreamingPolicy};
+
+    fn render(document: &ProjectDocument) -> Vec<[f32; 2]> {
+        let mut graph = Renderer::prepare_with_loading_hosted_sources(
+            document,
+            48_000,
+            Vec::new(),
+            &Default::default(),
+            StreamingPolicy::Memory,
+        )
+        .unwrap();
+        let mut frames = vec![[0.0; 2]; 4096];
+        for block in frames.chunks_mut(128) {
+            graph.process(block);
+        }
+        frames
+    }
+    let ctx = Context::default();
+    let mut app = project(
+        &ctx,
+        json!({
+            "type":1,"name":"Layers","instrument":{"kind":3},
+            "midiClips":[{"startBeat":0,"lengthBeats":2,
+                "notes":[{"pitch":64,"start":0,"length":1,"velocity":0.65}]}]
+        }),
+    );
+    let add = |app: &mut Desktop, query: &str| {
+        open(app, &ctx);
+        frame(app, &ctx, vec![egui::Event::Text(query.into())]);
+        activate_device(app, &ctx, Modifiers::NONE);
+    };
+    add(&mut app, "+synthetic prism");
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("off.nota");
+    ndms_storage::save_as(session(&app).document(), &path).unwrap();
+    let loaded = ProjectDocument::open(&path).unwrap();
+    assert!(render(&loaded).iter().flatten().all(|&v| v == 0.0));
+    app.dispatch(Action::Undo, &ctx);
+    add(&mut app, "+volt");
+    let original = render(session(&app).document());
+    assert!(original.iter().flatten().any(|&v| v.abs() > 1.0e-5));
+    add(&mut app, "+synthetic prism");
+    assert!(render(session(&app).document()) == original);
+}
+
+#[test]
+fn hosted_chain_edit_rejects_effect_racks_non_instruments_and_serialized_commands() {
+    use ndms_session::{Command, RackEdit};
+    let ctx = Context::default();
+    let app = project(
+        &ctx,
+        json!({"type":1,"instrument":{"kind":3},"devices":[{"builtinKind":5}],"midiEffects":[{"kind":6}]}),
+    );
+    let session = session(&app);
+    let track = session.track_id(0).unwrap();
+    for (kind, plugin_id) in [
+        (DeviceKind::Audio, PluginId::Vst2(3)),
+        (DeviceKind::Midi, PluginId::Vst3([7; 16])),
+        (DeviceKind::Instrument, PluginId::AppleLowPass),
+    ] {
+        let rack = session.device_id(track, kind, 0).unwrap();
+        let edit = RackEdit::AddHostedInstrumentChain { plugin_id };
+        assert!(serde_json::to_value(&edit).is_err());
+        assert!(
+            session
+                .preview(session.stamp(), &[Command::EditRack { rack, edit }])
+                .is_err()
+        );
+    }
+    assert!(
+        serde_json::from_value::<RackEdit>(
+            json!({"op":"add_hosted_instrument_chain","plugin_id":PluginId::Vst2(3)})
+        )
+        .is_err()
+    );
+}

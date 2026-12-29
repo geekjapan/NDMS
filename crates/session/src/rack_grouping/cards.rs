@@ -186,6 +186,7 @@ pub(crate) fn remap(rack: &mut Value, edit: &RackEdit) {
         }
         RackEdit::RemoveChain { .. }
         | RackEdit::DuplicateChain { .. }
+        | RackEdit::AddHostedInstrumentChain { .. }
         | RackEdit::AddChain { .. } => {
             // Multi-chain racks cannot be ungrouped. Never apply the old
             // single-chain extras to a different chain after a later removal.

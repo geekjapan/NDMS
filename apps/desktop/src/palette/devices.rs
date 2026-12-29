@@ -396,10 +396,9 @@ impl Target {
                 {
                     Ok(Destination::Apply { track })
                 }
-                Some(3 | 4) if matches!(source, Source::Plugin(..)) => {
-                    Err("Use a new track for this plug-in instrument.")
+                Some(3 | 4) if matches!(source, Source::Factory(_) | Source::User(_)) => {
+                    Ok(Destination::New)
                 }
-                Some(3 | 4) if !matches!(source, Source::Builtin) => Ok(Destination::New),
                 Some(3 | 4) if matches!(builtin, 3 | 4 | 20) => {
                     Err("Use a new track for this instrument.")
                 }
@@ -725,12 +724,15 @@ impl Insert {
             Apply { track } => (track, 0, Vec::new()),
             Rack { track, rack, drum } => {
                 use ndms_session::RackEdit;
-                let mut commands = vec![Command::EditRack {
-                    rack,
-                    edit: RackEdit::AddChain {
+                let edit = match &item.source {
+                    Source::Plugin(plugin, _) => RackEdit::AddHostedInstrumentChain {
+                        plugin_id: plugin.id,
+                    },
+                    _ => RackEdit::AddChain {
                         instrument_kind: Some(item.builtin),
                     },
-                }];
+                };
+                let mut commands = vec![Command::EditRack { rack, edit }];
                 if drum {
                     let state = session.rack_state(rack)?;
                     let note = (36..52)
