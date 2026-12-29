@@ -292,3 +292,166 @@ fn a_dry_preset_can_open_chorus_and_reverb_during_a_long_release() {
     assert_eq!(device.active_voices(), Some(0));
     assert!(pcm[28000..].iter().flatten().any(|x| x.abs() > 1e-5));
 }
+
+#[test]
+fn each_aurora_lane_changes_audio_and_matches_the_saved_setting() {
+    use ndms_instruments::{named_automation_parameter, parameter_values, with_parameter_value};
+    let mut state = patch(&[
+        ("position", 0.31),
+        ("osc1warpmode", 0.25),
+        ("osc2on", 1.),
+        ("osc2level", 0.51),
+        ("osc2position", 0.24),
+        ("osc2warpmode", 0.25),
+        ("routeosc2", 1. / 3.),
+        ("sublevel", 0.31),
+        ("fil1env", 0.56),
+        ("fil1lfo", 0.53),
+        ("fil2lfo", 0.54),
+        ("fil2env", 0.58),
+        ("cutoff", 0.53),
+        ("fil2freq", 0.55),
+        ("attack", 0.09),
+        ("decay", 0.15),
+        ("release", 0.43),
+        ("env2attack", 0.08),
+        ("env2decay", 0.2),
+        ("env2release", 0.29),
+        ("lfo1rate", 0.89),
+        ("lfo2rate", 0.91),
+        ("modwheel", 0.6),
+        ("mtx6_6", 0.55),
+        ("bend", 0.55),
+        ("fxdrive", 0.21),
+        ("fxtone", 0.4),
+        ("fxchorus", 0.35),
+        ("fxreverb", 0.6),
+    ]);
+    for m in 0..8 {
+        for (suffix, value) in [("val", 0.18_f32), ("dest", m as f32 / 11.), ("amt", 0.56)] {
+            let at = 4 * index(&format!("mac{m}{suffix}"));
+            state[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+    }
+    let initial = parameter_values(5, Some(&state)).unwrap();
+    let events = [
+        note(0, 69, 127),
+        note(735, 69, 105),
+        note(1800, 69, 0),
+        note(1943, 69, 0),
+    ];
+    let render = |synth: &mut Instrument, pcm: &mut [[f32; 2]]| {
+        synth.set_transport(0.31, 24000., true);
+        synth.process(pcm, &events);
+    };
+    let mut plain = vec![[0.; 2]; 4096];
+    let mut saved = plain.clone();
+    let mut automated = plain.clone();
+    render(&mut prepare(&state), &mut plain);
+    assert_eq!(initial.len(), 162);
+    for (i, &from) in initial.iter().enumerate() {
+        let id = named_automation_parameter(5, i).unwrap();
+        let value = if from > 0.5 { 0.19 } else { 0.81 };
+        let changed = with_parameter_value(5, Some(&state), i, value).unwrap();
+        render(&mut prepare(&changed), &mut saved);
+        let mut device = prepare(&state);
+        no_allocations(|| {
+            device.set_automated_parameter(i, value);
+            render(&mut device, &mut automated);
+        });
+        assert!(saved.iter().flatten().all(|x| x.is_finite()), "{id}");
+        assert!(saved.iter().zip(&plain).any(|(a, b)| a != b), "silent {id}");
+        assert!(saved == automated, "mismatched {id}");
+    }
+}
+
+#[test]
+fn changing_macro_destination_moves_the_modulation_off_the_old_target() {
+    let state = patch(&[
+        ("osc1warpmode", 0.25),
+        ("osc2on", 1.),
+        ("osc2level", 0.25),
+        ("osc2warpmode", 0.25),
+        ("unidetune", 0.25),
+        ("mac0amt", 0.625),
+    ]);
+    let mut macros = prepare(&state);
+    let mut direct = prepare(&state);
+    let mut a = [[0.; 2]; 257];
+    let mut b = a;
+    no_allocations(|| {
+        macros.process(&mut a, &[note(0, 69, 127)]);
+        direct.process(&mut b, &[note(0, 69, 127)]);
+        set(&mut macros, &[("mac0val", 0.5)]);
+        for (dest, id) in [
+            "mtx4_0",
+            "warp",
+            "mtx4_1",
+            "osc2level",
+            "mtx4_2",
+            "sublevel",
+            "mtx4_3",
+            "mtx4_4",
+            "unidetune",
+            "mtx4_5",
+            "fxdrive",
+            "mtx4_6",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            set(&mut macros, &[("mac0dest", dest as f32 / 11.)]);
+            let (base, delta) = match id {
+                "warp" => (0.5, 0.125),
+                "osc2level" | "unidetune" => (0.25, 0.125),
+                "sublevel" | "fxdrive" => (0., 0.125),
+                _ => (0.5, 0.0625),
+            };
+            set(&mut direct, &[(id, base + delta)]);
+            if id == "warp" {
+                set(&mut direct, &[("osc2warp", base + delta)]);
+            }
+            macros.process(&mut a, &[]);
+            direct.process(&mut b, &[]);
+            assert!(a == b, "macro destination {dest}");
+            set(&mut direct, &[(id, base)]);
+            if id == "warp" {
+                set(&mut direct, &[("osc2warp", base)]);
+            }
+        }
+    });
+}
+
+#[test]
+fn custom_tables_survive_bank_automation_and_a_live_patch_edit() {
+    use ndms_instruments::with_parameter_value;
+    let state = include_bytes!("aurora/custom.bin");
+    let edited = with_parameter_value(5, Some(state), index("position"), 0.13).unwrap();
+    assert_eq!(edited[FACTORY.len()..], state[FACTORY.len()..]);
+    let bundled = |data: &[u8]| {
+        let (doc, path) = ProjectDocument::new().with_plugin_state(data).unwrap();
+        Instrument::prepare(
+            &doc,
+            &json!({"type":1,"instrument":{"kind":5,"state":path}}),
+            RATE,
+        )
+        .unwrap()
+    };
+    let mut original = bundled(state);
+    let mut changed = bundled(&edited);
+    let mut reference = prepare(state);
+    let mut a = [[0.; 2]; 1025];
+    let mut b = a;
+    no_allocations(|| {
+        set(&mut original, &[("table", 1.), ("osc2table", 0.7)]);
+        original.process(&mut a, &[note(0, 69, 127)]);
+        reference.process(&mut b, &[note(0, 69, 127)]);
+        assert!(a == b);
+        changed.continue_midi_routing_from(&mut original);
+        set(&mut reference, &[("position", 0.13)]);
+        changed.process(&mut a, &[note(725, 69, 0)]);
+        reference.process(&mut b, &[note(725, 69, 0)]);
+        assert!(a == b);
+        assert!(a.iter().flatten().any(|x| x.abs() > 0.01));
+    });
+}
