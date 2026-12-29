@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::*;
-use ndms_engine::HardwareMonitorRoute;
+use ndms_effects::{TruePeakCoeffs, TruePeakMeter};
+use ndms_engine::{HardwareMonitorRoute, MixerLevel};
 use ndms_io::{Input, InputPort};
 
 // The saved track choice never grants access to a device.
@@ -26,6 +27,42 @@ struct Source {
 struct Tap {
     input: Input,
     routes: Vec<HardwareMonitorRoute>,
+    meters: Vec<ArmedMeter>,
+}
+
+// Armed tracks in Auto keep their clips and effects. Their inputs go only to this reader.
+struct ArmedMeter {
+    index: usize,
+    output: ndms_io::OutputMonitor,
+    history: [TruePeakMeter; 2],
+    level: Option<MixerLevel>,
+}
+
+impl ArmedMeter {
+    fn read(&mut self) -> Option<MixerLevel> {
+        static COEFFICIENTS: std::sync::LazyLock<TruePeakCoeffs> =
+            std::sync::LazyLock::new(ndms_effects::true_peak_coeffs);
+        let mut samples = [[0.0; 2]; 4096];
+        let count = self
+            .output
+            .sink
+            .mix(self.output.generation, &mut samples, 1.0);
+        if count == 0 {
+            return None;
+        }
+        let mut level = MixerLevel::default();
+        let mut squares = [0.0_f64; 2];
+        for frame in &samples[..count] {
+            for (i, &sample) in frame.iter().enumerate() {
+                level.peak[i] = level.peak[i].max(sample.abs());
+                squares[i] += f64::from(sample).powi(2);
+                level.true_peak[i] =
+                    level.true_peak[i].max(self.history[i].detect(sample, &COEFFICIENTS));
+            }
+        }
+        level.rms = squares.map(|sum| (sum / count as f64).sqrt() as f32);
+        Some(level)
+    }
 }
 
 #[derive(Default)]
@@ -49,7 +86,11 @@ impl Monitoring {
     }
 
     fn detach(&mut self, playback: &mut Playback) {
-        if self.tap.take().is_some() {
+        if self
+            .tap
+            .take()
+            .is_some_and(|tap| tap.routes.len() > tap.meters.len())
+        {
             // The producer is already closed even if the command queue is full.
             let _ = playback.set_record_monitor(None);
         }
@@ -100,6 +141,29 @@ impl RecordingState {
         .then_some(self.monitor.approval)
     }
 
+    pub(super) fn draw_armed_input_level(&self, ui: &mut Ui, index: usize, stamp: Stamp) {
+        if self.monitor.applied == Some(stamp)
+            && let Some(level) = self
+                .monitor
+                .tap
+                .as_ref()
+                .and_then(|tap| tap.meters.iter().find(|meter| meter.index == index))
+                .and_then(|meter| meter.level)
+        {
+            let peak = level.peak[0].max(level.peak[1]);
+            let text = if peak > 0.0 {
+                format!("Input {:.1} dBFS", 20.0 * peak.log10())
+            } else {
+                "Input −∞ dBFS".into()
+            };
+            ui.add(
+                egui::ProgressBar::new(peak.clamp(0.0, 1.0))
+                    .desired_width(115.0)
+                    .text(text),
+            );
+        }
+    }
+
     pub(super) fn draw_monitoring(
         &self,
         ui: &mut Ui,
@@ -126,14 +190,15 @@ impl RecordingState {
         {
             actions.push(Action::Recording(RecordingAction::SetMonitoring(enabled)));
         }
-        ui.small("Use headphones to avoid feedback. Monitored tracks can use enabled channels of the selected input even when stopped.");
+        ui.small("Use headphones to avoid feedback. Even when stopped, monitored tracks play enabled inputs and armed tracks show input levels.");
         if self.monitor.pending() {
             ui.label("Waiting for input permission. Uncheck to cancel.");
         } else if let Some(tap) = &self.monitor.tap {
             let dropped = tap.input.status().monitor_dropped_frames;
             ui.label(secondary(format!(
-                "Live input monitoring on {} track(s).",
-                tap.routes.len()
+                "Audible inputs {} · Meter only {}",
+                tap.routes.len() - tap.meters.len(),
+                tap.meters.len()
             )));
             if dropped > 0 {
                 ui.label(format!("Monitor missed {dropped} frames."));
@@ -181,7 +246,23 @@ impl Desktop {
                 self.recording.monitor.revoke(&mut self.playback, capturing);
                 self.recording.message = Some(format!("Live input monitoring stopped. {error}"));
             }
-            ctx.request_repaint_after(Duration::from_millis(200));
+            let monitor = &mut self.recording.monitor;
+            if let Some(tap) = &mut monitor.tap
+                && !tap.meters.is_empty()
+                && let Some(stamp) = monitor.applied
+            {
+                for meter in &mut tap.meters {
+                    let level = meter.read();
+                    if level.is_some() {
+                        meter.level = level;
+                    }
+                    self.playback
+                        .show_armed_input_level(stamp, meter.index, level);
+                }
+                ctx.request_repaint_after(Duration::from_millis(16));
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(200));
+            }
         }
         if !capturing
             && self.recording.monitor.tap.is_none()
@@ -232,26 +313,40 @@ impl Desktop {
         if monitor.applied == Some(stamp) {
             return Ok(());
         }
-        let routes: Vec<_> = Playback::hardware_monitor_routes(session)
+        let available = |(route, _): &(HardwareMonitorRoute, usize)| {
+            let start = usize::from(route.first_channel);
+            scope
+                .channels
+                .get(start..start + usize::from(route.width))
+                .is_some_and(|lane| lane.iter().all(|enabled| *enabled))
+        };
+        let mut routes: Vec<_> = Playback::hardware_monitor_routes(session)
             .into_iter()
+            .filter(available)
             .map(|(route, _)| route)
-            .filter(|route| {
-                let start = usize::from(route.first_channel);
-                scope
-                    .channels
-                    .get(start..start + usize::from(route.width))
-                    .is_some_and(|lane| lane.iter().all(|enabled| *enabled))
-            })
             .collect();
+        let audible = routes.len();
+        let meters: Vec<_> = Playback::armed_input_meters(session)
+            .into_iter()
+            .filter(available)
+            .collect();
+        routes.extend(meters.iter().map(|&(route, _)| route));
         monitor.applied = Some(stamp);
         if routes.is_empty() {
             monitor.detach(&mut self.playback);
             return Ok(());
         }
-        if monitor.tap.as_ref().is_some_and(|tap| tap.routes == routes) {
+        if monitor.tap.as_ref().is_some_and(|tap| {
+            tap.routes == routes
+                && tap
+                    .meters
+                    .iter()
+                    .map(|m| m.index)
+                    .eq(meters.iter().map(|&(_, index)| index))
+        }) {
             return Ok(());
         }
-        if !self.playback.monitor_ready() {
+        if audible != 0 && !self.playback.monitor_ready() {
             monitor.tap = None;
             monitor.applied = None;
             return Ok(());
@@ -268,14 +363,34 @@ impl Desktop {
             monitor.source = Some(Source { owner, port });
         }
         // Only the monitor tap changes. A running take keeps its original clock and input.
-        monitor.tap = None;
+        if audible == 0 {
+            monitor.detach(&mut self.playback);
+        } else {
+            monitor.tap = None;
+        }
         let port = &monitor.source.as_ref().unwrap().port;
-        let (input, outputs) = port
+        let (input, mut outputs) = port
             .device()
             .start_monitors(stamp.generation, &routes, scope.destination.1)
             .map_err(|e| e.to_string())?;
-        self.playback.set_record_monitor(Some(outputs))?;
-        monitor.tap = Some(Tap { input, routes });
+        let meters = meters
+            .into_iter()
+            .zip(outputs.drain(audible..))
+            .map(|((_, index), output)| ArmedMeter {
+                index,
+                output,
+                history: Default::default(),
+                level: None,
+            })
+            .collect();
+        if audible != 0 {
+            self.playback.set_record_monitor(Some(outputs))?;
+        }
+        monitor.tap = Some(Tap {
+            input,
+            routes,
+            meters,
+        });
         Ok(())
     }
 }

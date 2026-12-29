@@ -1527,6 +1527,9 @@ impl RecordingState {
                                 }]));
                             }
                         }
+                        if armed && physical && data["monitor"] != true {
+                            self.draw_armed_input_level(ui, index, workspace.session.stamp());
+                        }
                         if armed && !selection.includes(index, data) {
                             ui.label(secondary("Skipped for this take"))
                                 .on_hover_text("The first armed audio track chooses the input mode.");

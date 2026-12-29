@@ -421,3 +421,91 @@ fn f0859_live_monitor_survives_take_stop_and_revoke_keeps_the_recording() {
         assert!(app.recording.monitor.port().is_none());
     }
 }
+
+#[test]
+fn f0859_armed_auto_meters_only_the_approved_port_without_sending_input_to_master() {
+    let ctx = Context::default();
+    let mut app = Desktop::empty(None, Vec::new());
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39, "tracks":[
+                {"type":0,"armed":true,"inputFirst":1,"inputWidth":1},
+                {"type":0,"armed":true,"inputFirst":2,"inputWidth":2,"volume":0.1}
+            ]
+        }))
+        .unwrap();
+    app.workspace = Some(Workspace::new(document, &ctx, false));
+    let mut first = app.recording.use_synthetic_audio("one", 3);
+    let session = &app.workspace.as_ref().unwrap().session;
+    app.playback.connect_recording_test_clock(session);
+    app.playback.show_mixer_meters(true);
+    let tick = |app: &mut Desktop| {
+        let workspace = app.workspace.as_mut().unwrap();
+        let end = workspace.end_beat();
+        app.playback.tick(
+            &ctx,
+            &mut workspace.session,
+            &workspace.song.tempo,
+            end,
+            Default::default(),
+            |_| {},
+        );
+        app.recording_tick(&ctx);
+    };
+    let check = |app: &mut Desktop, values: [f32; 3]| {
+        let session = &app.workspace.as_ref().unwrap().session;
+        let levels = app.playback.mixer_meters(session).0;
+        for (track, expected) in [[values[0]; 2], [values[1], values[2]]]
+            .into_iter()
+            .enumerate()
+        {
+            let measured = levels[track].unwrap();
+            assert_eq!(measured.peak, expected);
+            assert_eq!(measured.rms, expected);
+        }
+        assert_eq!(
+            app.playback
+                .recording_preview_control()
+                .unwrap()
+                .snapshot()
+                .peak,
+            [0.0; 2]
+        );
+    };
+    app.dispatch(
+        Action::Recording(RecordingAction::SetMonitoring(true)),
+        &ctx,
+    );
+    tick(&mut app);
+    first.push(0, 1, &[0.5, -0.25, 0.125].repeat(512));
+    tick(&mut app);
+    check(&mut app, [0.5, 0.25, 0.125]);
+    let mut second = app.recording.use_synthetic_audio("two", 3);
+    tick(&mut app);
+    assert!(app.recording.monitor.port().is_none());
+    app.dispatch(
+        Action::Recording(RecordingAction::SetMonitoring(true)),
+        &ctx,
+    );
+    tick(&mut app);
+    app.playback.play_recording_test_clock();
+    for block in 0..4 {
+        first.push(512 * (block + 1), 1, &[1.0; 1536]);
+        second.push(512 * block, 1, &[0.125, -0.5, 0.25].repeat(512));
+        std::thread::sleep(Duration::from_millis(12));
+        tick(&mut app);
+        check(&mut app, [0.125, 0.5, 0.25]);
+    }
+    assert!(
+        app.playback
+            .recording_preview_control()
+            .unwrap()
+            .snapshot()
+            .playing
+    );
+    app.dispatch(
+        Action::Recording(RecordingAction::SetMonitoring(false)),
+        &ctx,
+    );
+    assert!(app.recording.monitor.port().is_none());
+}

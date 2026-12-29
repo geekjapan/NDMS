@@ -145,13 +145,42 @@ impl Playback {
     pub(crate) fn hardware_monitor_routes(
         session: &ndms_session::ProjectSession,
     ) -> Vec<(ndms_engine::HardwareMonitorRoute, usize)> {
+        Self::hardware_input_routes(session, |track| track["monitor"] == true)
+    }
+
+    pub(crate) fn armed_input_meters(
+        session: &ndms_session::ProjectSession,
+    ) -> Vec<(ndms_engine::HardwareMonitorRoute, usize)> {
+        Self::hardware_input_routes(session, |track| {
+            track["armed"] == true && track["monitor"] != true && track["frozenState"].is_null()
+        })
+    }
+
+    pub(crate) fn show_armed_input_level(
+        &mut self,
+        stamp: ndms_session::Stamp,
+        index: usize,
+        level: Option<ndms_engine::MixerLevel>,
+    ) {
+        if self.mixer_reader.as_ref().is_some_and(|(graph, _)| {
+            graph.generation == stamp.generation && graph.revision == stamp.revision
+        }) && let Some(track) = self.mixer_levels.get_mut(index)
+        {
+            *track = level;
+        }
+    }
+
+    fn hardware_input_routes(
+        session: &ndms_session::ProjectSession,
+        selected: impl Fn(&Value) -> bool,
+    ) -> Vec<(ndms_engine::HardwareMonitorRoute, usize)> {
         session.document().manifest()["tracks"]
             .as_array()
             .into_iter()
             .flatten()
             .enumerate()
             .filter(|(_, track)| {
-                track["monitor"] == true
+                selected(track)
                     && track["type"].as_i64().unwrap_or_default() == 0
                     && (track["recordInput"].is_null() || track["recordInput"].as_i64() == Some(0))
             })
@@ -301,6 +330,7 @@ impl Playback {
         let mut renderer = ndms_engine::Renderer::prepare(&doc, rate).unwrap();
         renderer.silence_master_monitor_inputs(Self::master_monitor_inputs(session));
         renderer.set_hardware_monitor_routes(Self::hardware_monitor_routes(session));
+        self.mixer_reader = Some((stamp, renderer.observe_mixer_levels().unwrap()));
         self.output = Some(negotiation.open_prepared(renderer, stamp).unwrap());
         self.graph_target = Some(stamp);
     }
