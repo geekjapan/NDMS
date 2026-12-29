@@ -117,6 +117,10 @@ fn shown(tree: &accesskit::TreeUpdate, label: &str) -> bool {
         .any(|(_, node)| node.label() == Some(label))
 }
 
+fn is_on(tree: &accesskit::TreeUpdate, switch: &str) -> bool {
+    control(tree, switch).1.toggled() == Some(accesskit::Toggled::True)
+}
+
 fn place(tree: &accesskit::TreeUpdate, label: &str) -> accesskit::Rect {
     control(tree, label).1.bounds().unwrap()
 }
@@ -128,7 +132,7 @@ fn the_sections_follow_their_switches_without_touching_the_project() {
         let mut view = View::new(orientation);
         let send = "Session send A to Room from Bass";
         let parts = [
-            ("Show I/O", "Output of Bass · Band"),
+            ("Show I/O", "MIDI from for Bass"),
             ("Show sends", send),
             ("Show mixer section", "Session volume Bass"),
         ];
@@ -138,8 +142,7 @@ fn the_sections_follow_their_switches_without_touching_the_project() {
                 let (_, tree) = view.frame(vec![]);
                 for (index, (switch, part)) in parts.into_iter().enumerate() {
                     assert_eq!(shown(&tree, part), on[index], "{orientation:?} {part}");
-                    let toggled = control(&tree, switch).1.is_selected();
-                    assert_eq!(toggled, Some(on[index]), "{switch}");
+                    assert_eq!(is_on(&tree, switch), on[index], "{switch}");
                 }
                 let input = view.act(switch, None);
                 assert!(input.commands.is_empty() && input.playback.is_none());
@@ -186,7 +189,8 @@ fn each_column_has_the_controls_of_its_kind() {
             "Output of Room · Master",
             "Output of Master · Out 1/2",
         ] {
-            assert!(shown(&tree, output), "{output}");
+            let read = |(_, node): &(_, accesskit::Node)| node.value() == Some(output);
+            assert!(tree.nodes.iter().any(read), "{output}");
         }
         assert!(shown(&tree, "MIDI from for Bass"));
         assert!(shown(&tree, "Session input Voice"));
@@ -281,10 +285,7 @@ fn sections_stand_under_their_columns_and_leave_eight_scenes_in_a_low_view() {
     let (_, tree) = view.frame(vec![]);
     assert!(!shown(&tree, "Session volume Bass"));
     assert!(place(&tree, "Edit slot on Bass in scene 8").y1 <= 532.);
-    assert_eq!(
-        control(&tree, "Show mixer section").1.is_selected(),
-        Some(true)
-    );
+    assert!(is_on(&tree, "Show mixer section"));
 }
 
 /// Beside the lanes the scenes keep the room they need.
