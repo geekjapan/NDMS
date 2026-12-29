@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::{Translation, VERSION, project_focus, strong};
-use eframe::egui::{OpenUrl, Ui};
+use eframe::egui::{OpenUrl, RichText, Ui};
 use std::cmp::Reverse;
 use ureq::http::Uri;
 
@@ -182,24 +182,77 @@ fn note_heading(line: &str) -> Option<&str> {
     Some(title.trim())
 }
 
-fn show_line(ui: &mut Ui, mut line: &str) {
-    if !line.contains("](") {
+// The release-note format uses stars for emphasis. Underscores in identifiers
+// are literal, and code spans cannot create links.
+fn inline(mut line: &str) -> impl Iterator<Item = (RichText, Option<String>)> {
+    let (mut bold, mut italic) = (false, false);
+    std::iter::from_fn(move || {
+        while !line.is_empty() {
+            if let Some(body) = line.strip_prefix('`')
+                && let Some((code, rest)) = body.split_once('`')
+            {
+                line = rest;
+                return Some((RichText::new(code).monospace(), None));
+            }
+            if let Some(rest) = line.strip_prefix("**")
+                && (bold || rest.contains("**"))
+            {
+                bold = !bold;
+                line = rest;
+                continue;
+            }
+            if !line.starts_with("**")
+                && let Some(rest) = line.strip_prefix('*')
+                && (italic || rest.contains('*'))
+            {
+                italic = !italic;
+                line = rest;
+                continue;
+            }
+            let (label, url) = if let Some(escaped) = line.strip_prefix('\\')
+                && escaped.starts_with(['\\', '`', '*', '_', '[', ']', '(', ')', '#'])
+            {
+                line = &escaped[1..];
+                (&escaped[..1], None)
+            } else if let Some(link) = line.strip_prefix('[')
+                && let Some((label, destination)) = link.split_once("](")
+                && !label.contains(['[', ']'])
+                && let Some((url, rest)) = destination.split_once(')')
+            {
+                line = rest;
+                (label, link_url(url.trim()))
+            } else {
+                let end = line
+                    .char_indices()
+                    .skip(1)
+                    .find(|(_, ch)| matches!(ch, '*' | '`' | '[' | '\\'))
+                    .map_or(line.len(), |(i, _)| i);
+                let (plain, rest) = line.split_at(end);
+                line = rest;
+                (plain, None)
+            };
+            let mut text = RichText::new(label);
+            if bold {
+                text = text.strong();
+            }
+            if italic {
+                text = text.italics();
+            }
+            return Some((text, url));
+        }
+        None
+    })
+}
+
+fn show_line(ui: &mut Ui, line: &str) {
+    if !line.contains(['*', '`', '[', '\\']) {
         ui.label(line);
         return;
     }
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
-        while let Some((prefix, link)) = line.split_once('[') {
-            let Some((label, destination)) = link.split_once("](") else {
-                break;
-            };
-            let Some((target, rest)) = destination.split_once(')') else {
-                break;
-            };
-            if !prefix.is_empty() {
-                ui.label(prefix);
-            }
-            if let Some(url) = link_url(target) {
+        for (label, url) in inline(line) {
+            if let Some(url) = url {
                 let response = ui.link(label);
                 if project_focus(ui, response).clicked() {
                     ui.ctx().open_url(OpenUrl::same_tab(url));
@@ -207,10 +260,6 @@ fn show_line(ui: &mut Ui, mut line: &str) {
             } else {
                 ui.label(label);
             }
-            line = rest;
-        }
-        if !line.is_empty() {
-            ui.label(line);
         }
     });
 }
@@ -320,6 +369,25 @@ mod tests {
         assert_eq!(
             localized_notes(Version([0, 0, 9]), history, true),
             (history, Some("変更履歴の原文"))
+        );
+    }
+
+    #[test]
+    fn f1958_inline_formatting_preserves_identifiers_literal_code_and_escaped_links() {
+        let input = r"演奏 **Play** *now* `[code](https://example.invalid) get_rhythm_macros` \[plain](docs/a.md) [change](docs/a.md) *";
+        let spans = inline(input).collect::<Vec<_>>();
+        assert!(spans.contains(&(RichText::new("Play").strong(), None)));
+        assert!(spans.contains(&(RichText::new("now").italics(), None)));
+        assert!(spans.contains(&(
+            RichText::new("[code](https://example.invalid) get_rhythm_macros").monospace(),
+            None
+        )));
+        assert_eq!(spans.iter().filter(|(_, url)| url.is_some()).count(), 1);
+        assert!(spans.contains(&(RichText::new("change"), link_url("docs/a.md"))));
+        let text = spans.iter().map(|(run, _)| run.text()).collect::<String>();
+        assert_eq!(
+            text,
+            "演奏 Play now [code](https://example.invalid) get_rhythm_macros [plain](docs/a.md) change *"
         );
     }
 
