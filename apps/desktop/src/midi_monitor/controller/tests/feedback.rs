@@ -326,3 +326,96 @@ fn rack_midi_learn_feedback_preserves_reachable_claims_and_explicit_mappings() {
         assert_eq!(project.document().midi_map_rows().len(), 1);
     }
 }
+
+#[test]
+fn f1055_cc14_motor_and_nrpn_ring_follow_the_project_and_yield_to_learn() {
+    use crate::midi_monitor::profiles::ProfileFiles;
+    use serde_json::json;
+
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("motor.json");
+    let profile = json!({
+        "format":1,"id":"test.motor","name":"Test motor",
+        "match":{"portNames":["^Test motor$"]},"pickup":true,
+        "controls":[
+            {"role":"fader","index":1,"message":"cc14","channel":1,"number":7,
+                "motorised":true,"feedback":{"value":"E1 ll hh"}},
+            {"role":"master-fader","message":"nrpn","channel":1,"number":300,
+                "feedback":{"value":"B3 10 vv"}}
+        ]
+    });
+    std::fs::write(&file, profile.to_string()).unwrap();
+    let mut files = ProfileFiles::default();
+    files.select(vec![file]);
+    let catalog = Catalog::load(&files);
+    assert!(catalog.warnings.is_empty(), "{:?}", catalog.warnings);
+    let ctx = Context::default();
+    let mut project = session();
+    let track = project.track_id(0).unwrap();
+    let mut c = controller("Test motor", "Output", None);
+    c.rematch_profile(&catalog);
+    assert!(c.profile.pickup_enabled());
+    let poll = |c: &mut Controller, project: &ProjectSession, input: &[[u8; 3]]| {
+        for &[status, number, value] in input {
+            let word = u32::from_be_bytes([0x20, status, number, value]);
+            c.input_for_test()
+                .queue_packet_for_test(MidiEvent::new(midi_host_time(), &[word]).unwrap());
+        }
+        c.poll(&ctx, Some(project), Some(track), true, &mut |_, _, _, _| {})
+    };
+    assert!(poll(&mut c, &project, &[]).is_empty());
+    assert!(poll(&mut c, &project, &[]).is_empty());
+    let packets = std::mem::take(&mut output(&mut c).packets);
+    assert_eq!(packets, [[0xB3, 16, 85], [0xE1, 42, 85]]);
+
+    // A motor follows immediately. Its output must retain the low seven bits.
+    let commands = poll(&mut c, &project, &[[0xB0, 7, 2], [0xB0, 39, 17]]);
+    assert_eq!(commands.len(), 1);
+    project.apply(project.stamp(), &commands).unwrap();
+    poll(&mut c, &project, &[]);
+    project.undo(project.stamp()).unwrap();
+    poll(&mut c, &project, &[]);
+    project.redo(project.stamp()).unwrap();
+    poll(&mut c, &project, &[]);
+    assert_eq!(
+        std::mem::take(&mut output(&mut c).packets),
+        [[0xE1, 17, 2], [0xE1, 42, 85], [0xE1, 17, 2]]
+    );
+
+    // The non-motorised NRPN waits until the input crosses the master value.
+    assert!(
+        poll(
+            &mut c,
+            &project,
+            &[[0xB0, 99, 2], [0xB0, 98, 44], [0xB0, 6, 3]]
+        )
+        .is_empty()
+    );
+    let commands = poll(&mut c, &project, &[[0xB0, 6, 109], [0xB0, 38, 1]]);
+    assert_eq!(commands.len(), 1);
+    project.apply(project.stamp(), &commands).unwrap();
+    poll(&mut c, &project, &[]);
+    assert_eq!(
+        std::mem::take(&mut output(&mut c).packets),
+        [[0xB3, 16, 109]]
+    );
+
+    c.preferences
+        .bind(
+            c.preferences.source.clone().unwrap(),
+            Control {
+                kind: Kind::Cc,
+                channel: 0,
+                number: 39,
+            },
+            LearnTarget::Selected(Parameter::Pan),
+            &project,
+            None,
+        )
+        .unwrap();
+    project
+        .apply(project.stamp(), &[Command::SetVolume { track, value: 0.9 }])
+        .unwrap();
+    poll(&mut c, &project, &[]);
+    assert_eq!(output(&mut c).packets, [[0xB0, 39, 64]]);
+}

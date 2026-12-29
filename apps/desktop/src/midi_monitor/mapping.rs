@@ -989,7 +989,7 @@ impl Preferences {
         selected: Option<TrackId>,
         auto_mixer: bool,
         hosted: Option<&hosted::Surface<'_>>,
-    ) -> BTreeMap<Control, u8> {
+    ) -> BTreeMap<Control, u16> {
         let mapped = self.bindings.iter().filter_map(|binding| {
             binding
                 .belongs_to(port, Some(session))
@@ -1014,7 +1014,10 @@ impl Preferences {
                     Destination::Tool(_) => return None,
                 };
                 let value = range.unapply(normalized);
-                Some((control, Signal { control, value }.feedback_value()))
+                Some((
+                    control,
+                    u16::from(Signal { control, value }.feedback_value()),
+                ))
             })
             .collect()
     }

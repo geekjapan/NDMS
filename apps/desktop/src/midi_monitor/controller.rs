@@ -2051,6 +2051,25 @@ impl Controller {
                             .any(|(_, mapping)| Some(mapping.source) == control.launch_source())
                     });
                 }
+                self.profile.value_feedback(
+                    session,
+                    &page,
+                    |control| {
+                        self.preferences.binding(source, control, session).is_some()
+                            || claims_default_feedback(session, source, control)
+                            || launch_routing.is_some_and(|routing| {
+                                routing
+                                    .mappings
+                                    .iter()
+                                    .any(|(_, entry)| Some(entry.source) == control.launch_source())
+                            })
+                    },
+                    |track, parameter| {
+                        self.preferences
+                            .has_target(source, session, selected, track, parameter)
+                    },
+                    &mut values,
+                );
                 values
             });
             feedback
@@ -2230,7 +2249,7 @@ impl LaunchkeyMode {
 }
 
 #[derive(Default)]
-struct SentFeedback(BTreeMap<Control, (u8, u64)>);
+struct SentFeedback(BTreeMap<Control, (u16, u64)>);
 
 fn in_echo_window(sent: u64, received: u64) -> bool {
     received >= sent && midi_host_delta_frames(sent, received, 1_000).is_ok_and(|ms| ms <= 100)
@@ -2239,13 +2258,13 @@ fn in_echo_window(sent: u64, received: u64) -> bool {
 impl SentFeedback {
     fn is_echo(&self, signal: Signal, received: u64) -> bool {
         self.0.get(&signal.control).is_some_and(|(value, sent)| {
-            *value == signal.feedback_value() && in_echo_window(*sent, received)
+            *value == u16::from(signal.feedback_value()) && in_echo_window(*sent, received)
         })
     }
 
     fn send(
         &mut self,
-        mut values: BTreeMap<Control, u8>,
+        mut values: BTreeMap<Control, u16>,
         mut send: impl FnMut(MidiEvent) -> Result<(), ndms_io::IoError>,
     ) -> Result<(), ndms_io::IoError> {
         for (control, (value, _)) in &self.0 {
@@ -2258,7 +2277,17 @@ impl SentFeedback {
                 continue;
             }
             let now = midi_host_time();
-            if let Some(word) = control.word(value) {
+            let word = if control.kind == Kind::PitchBend {
+                Some(u32::from_be_bytes([
+                    0x20,
+                    0xE0 | control.channel,
+                    (value & 127) as u8,
+                    (value >> 7) as u8,
+                ]))
+            } else {
+                u8::try_from(value).ok().and_then(|v| control.word(v))
+            };
+            if let Some(word) = word {
                 send(MidiEvent::new(0, &[word])?)?;
                 self.0.insert(*control, (value, now));
             }

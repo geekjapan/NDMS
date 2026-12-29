@@ -19,6 +19,7 @@ mod arturia;
 mod classifier;
 mod command_picker;
 mod editor;
+mod feedback;
 mod functions;
 mod high_resolution;
 use high_resolution::Address;
@@ -164,6 +165,7 @@ pub(super) struct Profile {
     controls: BTreeMap<Control, Declaration>,
     extended: BTreeMap<Address, Declaration>,
     original_controls: Option<BTreeMap<Address, Declaration>>,
+    hardware: feedback::Hardware,
     assignment_key: Option<ProfileKey>,
     learned_port: Option<Port>,
 }
@@ -632,6 +634,7 @@ impl Catalog {
                 controls: BTreeMap::new(),
                 extended: BTreeMap::new(),
                 original_controls: None,
+                hardware: feedback::Hardware::default(),
                 assignment_key: None,
                 learned_port: None,
             }));
@@ -867,6 +870,7 @@ fn parse(
         warn("Ignored MIDI identity matching.");
     }
     let mut declarations = BTreeMap::new();
+    let mut hardware = feedback::Hardware::default();
     if let Some(entries) = root["controls"].as_array() {
         if entries.len() > MAX_CONTROLS {
             return Err("Too many profile controls.");
@@ -884,15 +888,9 @@ fn parse(
                         warn(&format!("Control {}: {message}", index + 1));
                     } else {
                         declarations.insert(address, decl);
-                    }
-                    if ["feedback", "motorised"]
-                        .iter()
-                        .any(|key| entry.get(key).is_some())
-                    {
-                        warn(&format!(
-                            "Control {}: ignored feedback or motorisation.",
-                            index + 1
-                        ));
+                        if let Err(error) = hardware.read(address, entry) {
+                            warn(&format!("Control {}: {error}", index + 1));
+                        }
                     }
                 }
                 Err(error) => warn(&format!("Control {}: {error}", index + 1)),
@@ -932,6 +930,7 @@ fn parse(
         controls,
         extended,
         original_controls: None,
+        hardware,
         learned_port,
         assignment_key: Some(ProfileKey {
             location,

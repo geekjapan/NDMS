@@ -174,6 +174,10 @@ impl Runtime {
         current: f64,
     ) -> bool {
         !self.pickup_enabled()
+            || self
+                .active
+                .as_ref()
+                .is_some_and(|profile| profile.hardware.motorised.contains(&address))
             || self.pickup.entry(address).or_default().accepts(
                 target,
                 value,
@@ -604,6 +608,7 @@ mod tests {
                 patterns: vec![],
                 extended: BTreeMap::new(),
                 original_controls: None,
+                hardware: Default::default(),
                 assignment_key: None,
                 learned_port: None,
                 controls: BTreeMap::from([
