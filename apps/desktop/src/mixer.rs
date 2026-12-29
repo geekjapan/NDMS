@@ -27,10 +27,12 @@ pub(crate) mod group_link;
 mod levels;
 mod midi_input;
 mod midi_routes;
+mod mini_fader;
+pub(crate) use mini_fader::master_fader;
 mod numeric;
+pub(crate) use numeric::Scale;
 mod sections;
 pub(crate) use numeric::parse_parameter_quantity;
-pub(crate) use numeric::Scale;
 mod stereo_map;
 mod track_faders;
 
@@ -1182,8 +1184,6 @@ pub(crate) fn number_response_with_unit(
     name: &str,
     unit: Option<&str>,
 ) -> (Option<f64>, egui::Response, Option<(f64, bool)>) {
-    ui.push_id(name, |ui| {
-) -> (Option<f64>, egui::Response, Option<(f64, bool)>) {
     let reading = unit.map(Reading::Unit);
     number_response_as(ui, original, range, speed, decimals, name, reading)
 }
@@ -1214,6 +1214,8 @@ fn number_response_as(
     decimals: usize,
     name: &str,
     reading: Option<Reading<'_>>,
+) -> (Option<f64>, egui::Response, Option<(f64, bool)>) {
+    ui.push_id(name, |ui| {
         let key = ui.id().with("number-value");
         let mut value = ui
             .data(|data| data.get_temp::<f64>(key))
@@ -1234,17 +1236,17 @@ fn number_response_as(
             .speed(speed)
             .fixed_decimals(decimals)
             .update_while_editing(false);
-        if let Some(initial) = entry.as_ref() {
-            // DragValue parses its rounded label on blur, even when Tab was the only input.
         if let Some(Reading::Scale(scale)) = reading {
             field = field.custom_formatter(move |value, _| scale.format(value));
         }
+        if let Some(initial) = entry.as_ref() {
+            // DragValue parses its rounded label on blur, even when Tab was the only input.
             let typed = numeric::typed_text(ui, id);
             let formatter = ui.style().number_formatter.clone();
             // A field can read "off" or "−∞" at an end of its range. Typing that word sets the end.
+            let top = *range.end();
             let named_end = move |text: &str| {
                 [*range.start(), *range.end()].into_iter().find(|&end| {
-            let top = *range.end();
                     formatter
                         .format(end, decimals..=decimals)
                         .eq_ignore_ascii_case(text.trim())

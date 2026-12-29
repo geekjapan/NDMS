@@ -349,8 +349,7 @@ impl Bar<'_> {
                 ui.add(app.playback.dsp_meter_button());
             }
             Group::Optional(Master) => {
-                let mut volume = master_volume(workspace);
-                master_fader(ui, &mut volume, &translation, false);
+                master_fader(ui, &workspace.session, &translation, false);
             }
             Group::Optional(AutomationRecord) => {
                 automation_record(ui, app, &translation, false, false);
@@ -929,17 +928,9 @@ impl Bar<'_> {
             }
             Master => {
                 ui.add_enabled_ui(!self.blocked, |ui| {
-                    ui.push_id(("master-volume", stamp.generation, stamp.revision), |ui| {
-                        let original = master_volume(workspace);
-                        let key = ui.id().with("volume");
-                        let mut volume = ui
-                            .data(|data| data.get_temp::<f64>(key))
-                            .unwrap_or(original);
-                        let fader = master_fader(ui, &mut volume, &translation, menu_item);
-                        if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
-                            ui.data_mut(|data| data.remove::<f64>(key));
-                        } else if let Some(volume) =
-                            mixer::finish_gesture(ui, key, original, volume, &fader)
+                    ui.push_id(("master-volume", stamp.generation), |ui| {
+                        if let Some(volume) =
+                            master_fader(ui, &workspace.session, &translation, menu_item)
                         {
                             actions.push(Action::PanelCommands(
                                 stamp,
@@ -1086,27 +1077,16 @@ fn remote_button(
     Button::new(atoms).selected(phones.is_some())
 }
 
-fn master_volume(workspace: &Workspace) -> f64 {
-    workspace.session.document().manifest()["transport"]["masterVolume"]
-        .as_f64()
-        .unwrap_or(1.0)
-}
-
 fn master_fader(
     ui: &mut Ui,
-    volume: &mut f64,
+    session: &ndms_session::ProjectSession,
     translation: &Translation,
     menu_item: bool,
-) -> egui::Response {
-    if !menu_item {
-        ui.spacing_mut().slider_width = 56.0;
-    }
-    let caption = if menu_item { "Master" } else { "Master volume" };
-    ui.add(
-        egui::Slider::new(volume, 0.0..=ndms_engine::MAX_MASTER_VOLUME)
-            .text(translation.text(caption))
-            .show_value(menu_item)
-            .trailing_fill(true)
-            .fixed_decimals(2),
-    )
+) -> Option<f64> {
+    let name = if menu_item { "Master" } else { "Master volume" };
+    ui.horizontal(|ui| {
+        ui.label(secondary(translation.text("Master")));
+        mixer::master_fader(ui, session, translation.text(name))
+    })
+    .inner
 }
