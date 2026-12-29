@@ -301,6 +301,9 @@ fn note(value: &str) -> Option<i32> {
     } else {
         octave
     };
+    if octave.starts_with('+') {
+        return None;
+    }
     let octave: i32 = octave.parse().ok()?;
     let number = (i64::from(octave) + 1) * 12 + semitone;
     (0..=127).contains(&number).then_some(number as i32)

@@ -292,6 +292,50 @@ pub fn mosaic_bundle_sample_index(token: &str) -> Result<Option<usize>, Instrume
     bundle_sample_index(&unescape(token)?)
 }
 
+// MosaicProgram.h num() reads a signed decimal prefix, including in the exponent.
+// Fold exponents from the right so an untrusted chain of 'e's cannot recurse.
+fn program_number(text: &str, default: f64) -> Result<f64, InstrumentError> {
+    let mut exponent = None;
+    for part in text.rsplit(['e', 'E']) {
+        let mut value = 0.0;
+        let mut scale = 1.0;
+        let mut decimal = false;
+        let mut digits = false;
+        for byte in part.strip_prefix(['-', '+']).unwrap_or(part).bytes() {
+            match byte {
+                b'0'..=b'9' => {
+                    digits = true;
+                    let digit = f64::from(byte - b'0');
+                    if decimal {
+                        scale *= 0.1;
+                        value += digit * scale;
+                    } else {
+                        value = value * 10.0 + digit;
+                    }
+                }
+                b'.' if !decimal => decimal = true,
+                _ => {
+                    exponent = None;
+                    break;
+                }
+            }
+        }
+        if !digits {
+            exponent = None;
+            continue;
+        }
+        if let Some(exponent) = exponent {
+            value *= 10.0_f64.powf(exponent);
+        }
+        exponent = Some(if part.starts_with('-') { -value } else { value });
+    }
+    let value = exponent.unwrap_or(default);
+    value
+        .is_finite()
+        .then_some(value)
+        .ok_or(InstrumentError::Invalid("Mosaic numeric field"))
+}
+
 impl Program {
     fn parse(text: &str) -> Result<(Self, Vec<Reference>), InstrumentError> {
         let mut program = Self::default();
@@ -309,11 +353,7 @@ impl Program {
                     .map(|(_, value)| value);
                 match value {
                     None => Ok(default),
-                    Some(value) => value
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|value| value.is_finite())
-                        .ok_or(InstrumentError::Invalid("Mosaic numeric field")),
+                    Some(value) => program_number(value, default),
                 }
             };
             let float = |key, default| {
