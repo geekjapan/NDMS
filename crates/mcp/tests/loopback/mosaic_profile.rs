@@ -324,3 +324,100 @@ fn mosaic_program_reads_only_display_metadata_and_indexes_every_layer() {
         }
     });
 }
+
+#[test]
+fn mosaic_live_voices_and_pedal_reach_the_reader_without_clearing_the_screen_peak() {
+    use ndms_engine::{LiveMidiEvent, LiveMidiKind, MidiWireEvent};
+
+    let mut session = mosaic();
+    let track = session.track_id(0).unwrap();
+    let audio = ndms_media::Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.25; 2]; 48_000],
+    };
+    let (preview, _) = session
+        .preview_mosaic_program(
+            session.stamp(),
+            Some(track),
+            "Mosaic",
+            "mosaic 1\nfile bundleSample:0\ngroup name=Held\nzone f=0 g=0\n",
+            vec![ndms_project::PreparedAudio::stage(std::sync::Arc::new(audio), 1).unwrap()],
+            &[],
+        )
+        .unwrap();
+    session.commit_preview(preview).unwrap();
+    let stamp = session.stamp();
+    let mut renderer = ndms_engine::Renderer::prepare(session.document(), 48_000).unwrap();
+    let running = renderer.observe_instruments().unwrap().unwrap();
+    let mut play = |kinds: &[LiveMidiKind]| {
+        let events: Vec<_> = kinds
+            .iter()
+            .map(|&kind| {
+                LiveMidiEvent::new(MidiWireEvent {
+                    frame_offset: 0,
+                    track: 0,
+                    role: 0,
+                    channel: 0,
+                    kind,
+                })
+            })
+            .collect();
+        renderer.queue_live_midi(&events).unwrap();
+        renderer.process(&mut [[0.; 2]; 512]);
+    };
+    let note = |pitch| LiveMidiKind::NoteOn {
+        note_id: u64::from(pitch),
+        pitch,
+        velocity: 0.75,
+    };
+    // As in Nota, a pedal change takes effect when its block renders.
+    play(&[
+        LiveMidiKind::ControlChange {
+            controller: 64,
+            value: 127,
+        },
+        note(60),
+        note(64),
+    ]);
+    play(&[LiveMidiKind::NoteOff {
+        note_id: 60,
+        pitch: 60,
+        velocity: 0,
+    }]);
+
+    let mut server = McpServer::start(0).unwrap();
+    server
+        .set_engine_diagnostics(Some(ndms_mcp::EngineDiagnosticsView {
+            stamp,
+            sample_rate: 48_000,
+            xruns: 0,
+            cpu_load: None,
+        }))
+        .unwrap();
+    let shared = std::sync::Arc::clone(&running);
+    server.set_instrument_reader(stamp, true, move |_, id| {
+        assert_eq!(id, track);
+        shared.instrument_scope(0).cloned()
+    });
+    owner(&mut server, &mut session, |client| {
+        let device = json!({"track":track,"chain":"instrument"});
+        for _ in 0..2 {
+            let state = result(&client.tool("get_device_state", json!({"device":device}), None));
+            assert_eq!(state["readouts"]["activeVoices"], 2);
+            assert_eq!(state["readouts"]["pedalDown"], true);
+        }
+        // Nota edits the running instrument in place, then answers with GetDeviceState
+        // (DeviceInterfaceTools.cs:153), whose readings come from its live scope
+        // (MosaicTools.cs:77-91).
+        let args = json!({"device":device,"values":{"volumeDb":-6}});
+        let edited = result(&client.tool("set_device_params", args, None));
+        let state = result(&client.tool("get_device_state", json!({"device":device}), None));
+        for state in [edited, state] {
+            assert_eq!(state["readouts"]["activeVoices"], 2);
+            assert_eq!(state["readouts"]["pedalDown"], true);
+        }
+    });
+    let mut screen = [0.; 138];
+    assert_eq!(running.scope(0, &mut screen), 138);
+    assert!(screen[6] > 0., "the screen's held peak");
+}

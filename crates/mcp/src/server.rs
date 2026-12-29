@@ -916,6 +916,10 @@ impl McpServer {
 
     /// Attach running instruments to this diagnostics publication. Publishing new diagnostics revokes them.
     /// `playing` is the transport state the audio callback has applied. Readings stop at the next Play or Stop.
+    ///
+    /// Nota edits a running instrument in place, so readings continue through an edit. `read` gets
+    /// the session after any such edit. It must return `None` once the scope no longer belongs to
+    /// the instrument that session plays on the track.
     pub fn set_instrument_reader(
         &mut self,
         stamp: Stamp,

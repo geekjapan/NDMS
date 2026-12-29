@@ -403,6 +403,9 @@ pub(crate) struct DeviceMeters {
     graph: GraphStamp,
     rate: f64,
     reader: Option<Arc<ndms_engine::InstrumentReadback>>,
+    transfers_voices: bool,
+    /// Graphs whose voices move into this one when the callback installs it, newest first.
+    outgoing: Vec<Arc<ndms_engine::InstrumentReadback>>,
     effects: Arc<HashMap<ndms_engine::EffectId, ndms_engine::EffectObserver>>,
     racks: Arc<Vec<ndms_engine::RackObserver>>,
     midi_effects: Arc<HashMap<(usize, usize), ndms_engine::MidiEffectObserver>>,
@@ -437,6 +440,8 @@ impl DeviceMeters {
             graph,
             rate: renderer.sample_rate(),
             reader,
+            transfers_voices: renderer.can_transfer_voices(),
+            outgoing: Vec::new(),
             effects: Arc::new(effects),
             racks: Arc::new(racks),
             midi_effects: Arc::new(midi_effects),
@@ -475,13 +480,50 @@ impl DeviceMeters {
         self.midi_effects.get(&(session.track_index(track)?, slot))
     }
 
-    pub(crate) fn instrument_scope(
+    /// The graph heard now on a track. Until the callback has rendered this one, its voices
+    /// are still in the one before. The caller checks that the tracks still match.
+    fn sounding_reader(&self, track: usize) -> Option<&ndms_engine::InstrumentReadback> {
+        let next = self.reader.as_ref()?;
+        std::iter::once(next)
+            .chain(&self.outgoing)
+            .find(|graph| {
+                graph
+                    .instrument_scope(track)
+                    .is_some_and(ndms_instruments::InstrumentScope::has_rendered)
+            })
+            .or(Some(next))
+            .map(Arc::as_ref)
+    }
+
+    pub(crate) fn sounding_instrument(
         &self,
-        session: &ProjectSession,
-        track: TrackId,
+        track: usize,
     ) -> Option<&ndms_instruments::InstrumentScope> {
-        let (index, reader) = self.instrument_reader(session, track)?;
-        reader.instrument_scope(index)
+        self.sounding_reader(track)?.instrument_scope(track)
+    }
+
+    pub(crate) fn sounding_actions(&self, track: usize) -> Option<&ndms_effects::ActionSender> {
+        self.sounding_reader(track)?.instrument_actions(track)
+    }
+
+    pub(crate) fn transfers_voices(&self) -> bool {
+        self.transfers_voices
+    }
+
+    /// Keep reading the graph being replaced until `self` has taken its voices.
+    fn follow(&mut self, previous: Option<&Self>, running: GraphStamp) {
+        let Some(old) = previous.filter(|old| {
+            old.transfers_voices
+                && old.graph.generation == self.graph.generation
+                && old.rate == self.rate
+                && (old.graph == running || !old.outgoing.is_empty())
+        }) else {
+            return;
+        };
+        self.outgoing.extend(old.reader.clone());
+        if old.graph != running {
+            self.outgoing.extend(old.outgoing.iter().cloned());
+        }
     }
 
     pub(crate) fn grain<'a>(
@@ -2989,6 +3031,11 @@ impl Playback {
         {
             *stamp = target;
         }
+        if bindings.change == GraphChange::Routing
+            && let (Some(next), Some(output)) = (&mut bindings.device_meters, &self.output)
+        {
+            next.follow(self.device_meters.as_ref(), output.snapshot().stamp);
+        }
         self.hybrid_observer = bindings.hybrid_observer;
         self.track_peaks = bindings.track_peaks;
         self.mixer_reader = bindings.mixer_reader;
@@ -3840,6 +3887,38 @@ impl Playback {
         } else {
             None
         }
+    }
+
+    /// Meters for the instruments being heard. Unlike `device_meters`, these span the wait for
+    /// an edited graph, provided every edit since the running one moves its voices across.
+    pub(crate) fn sounding_meters(
+        &self,
+        session: &ProjectSession,
+    ) -> Option<(GraphStamp, DeviceMeters)> {
+        let output = self.output.as_ref()?;
+        let meters = self.device_meters.as_ref()?;
+        let running = output.snapshot();
+        let target = stamp(session);
+        let heard = running.stamp == meters.graph || !meters.outgoing.is_empty();
+        let kept = meters.graph == target
+            || meters.transfers_voices
+                && self.graph_target == Some(target)
+                && self.unpublished_non_routing_edit.is_none();
+        if !heard
+            || !kept
+            || running.stamp.generation != target.generation
+            || running.closed
+            || running.faulted
+            || running.render_faulted
+            || output.status().needs_reconnect
+        {
+            return None;
+        }
+        let mut meters = meters.clone();
+        if running.stamp == meters.graph {
+            meters.outgoing.clear();
+        }
+        Some((running.stamp, meters))
     }
 
     pub(crate) fn mixer_stereo(&self, session: &ProjectSession) -> Option<&StereoReadback> {

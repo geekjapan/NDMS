@@ -369,7 +369,7 @@ fn f2204_invalid_pendulum_batches_and_stale_restarts_do_not_change_history() {
 }
 
 #[test]
-fn f2204_pendulum_and_twin_live_values_reach_the_state_reader_but_not_an_edit() {
+fn f2204_pendulum_and_twin_live_values_reach_the_state_reader_and_an_edit() {
     let chord = json!([{"startBeat":0,"lengthBeats":4,"active":true,"notes":[
         {"pitch":61,"start":0,"length":4,"velocity":0.8},
         {"pitch":65,"start":0,"length":4,"velocity":0.8}]}]);
@@ -415,9 +415,22 @@ fn f2204_pendulum_and_twin_live_values_reach_the_state_reader_but_not_an_edit() 
             assert_eq!(twin["activeVoices"], 2, "{part}");
         }
 
+        // Nota edits the running instrument in place, then answers with GetDeviceState
+        // (DeviceInterfaceTools.cs:153), whose readings come from its live scope
+        // (InstrumentTools.cs:159-190, TwinTools.cs:64-80).
         let edited = call("set_device_params", 0, json!({"values":{"hold":true}}));
-        assert_eq!(edited["live"], false);
-        assert_eq!(edited["activeVoices"], 0);
-        assert_eq!(call("get_device_state", 0, json!({}))["live"], false);
+        for state in [edited, call("get_device_state", 0, json!({}))] {
+            assert_eq!(state["live"], true);
+            for id in ["activeVoices", "heldChord", "lastNote", "balls"] {
+                assert_eq!(state[id], pendulum[id], "{id}");
+            }
+        }
+        let edited = call(
+            "set_device_params",
+            1,
+            json!({"raw":[{"index":0,"value":0.5}]}),
+        );
+        assert_eq!(edited["activeVoices"], 2);
+        assert_eq!(call("get_device_state", 1, json!({}))["activeVoices"], 2);
     });
 }

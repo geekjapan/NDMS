@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Raw device wire format adapted from Nota DAW, Copyright (c) 2026 Nota DAW Team and contributors.
 
-use ndms_instruments::{PENDULUM_SCOPE_VALUES, PendulumSnapshot, REGISTRATIONS, TWIN_SCOPE_VALUES};
+use ndms_instruments::{
+    MOSAIC_SCOPE_VALUES, MosaicActivity, PENDULUM_SCOPE_VALUES, PendulumSnapshot, REGISTRATIONS,
+    TWIN_SCOPE_VALUES,
+};
 use ndms_midi_effects::MidiEffectKind;
 use ndms_project::ProjectDocument;
 use ndms_racks::{Child, RackState};
@@ -273,7 +276,7 @@ impl Resolved<'_> {
         if self.address.chain == DeviceKind::Instrument
             && self.address.rack.is_none()
             && let Some(view) = view
-            && view.stamp == session.stamp()
+            && view.stamp.generation == session.stamp().generation
             && view.playing == transport.playing
         {
             self.instrument_scope = (view.read)(session, self.address.track)
@@ -284,7 +287,14 @@ impl Resolved<'_> {
 
     fn read_instrument_scope<const N: usize>(&self) -> Option<[f32; N]> {
         let mut values = [0.; N];
-        (self.instrument_scope.as_ref()?.read(&mut values) == N).then_some(values)
+        // The open device card owns the held peak, so an MCP reading must not clear it.
+        (self.instrument_scope.as_ref()?.peek(&mut values) == N).then_some(values)
+    }
+
+    /// Slots 4 and 5 count the sounding voices of the lower and upper parts.
+    fn twin_voices(&self) -> Option<usize> {
+        self.read_instrument_scope::<TWIN_SCOPE_VALUES>()
+            .map(|scope| (scope[4] + scope[5]) as usize)
     }
 
     fn identity(&self) -> Value {
@@ -349,6 +359,26 @@ impl Resolved<'_> {
             _ => return Ok(None),
         };
         values.map(Some).map_err(session_error)
+    }
+
+    fn mosaic_state(
+        &self,
+        document: &ProjectDocument,
+        raw: bool,
+        transport: crate::TransportView,
+        include_zones: bool,
+        session: &ProjectSession,
+    ) -> Result<Value, String> {
+        let scope = self.read_instrument_scope::<MOSAIC_SCOPE_VALUES>();
+        mosaic::state(
+            self,
+            session,
+            document,
+            raw,
+            transport.playing,
+            include_zones,
+            scope.as_ref().and_then(|scope| MosaicActivity::read(scope)),
+        )
     }
 
     fn state(
@@ -426,7 +456,8 @@ impl Resolved<'_> {
                         let values = program
                             .parameters()
                             .map_err(|_| "Twin parameters could not be read")?;
-                        twin::readouts(ndms_session::twin::TwinPart::Lower, &values, &routes, None)?
+                        let part = ndms_session::twin::TwinPart::Lower;
+                        twin::readouts(part, &values, &routes, self.twin_voices())?
                     }
                 };
             }
@@ -1018,15 +1049,8 @@ pub(super) fn query(
                 return Err("text: text ids exist only on top-level built-in audio effects".into());
             }
             if mosaic::supports(&resolved) {
-                return mosaic::state(
-                    &resolved,
-                    session,
-                    session.document(),
-                    raw,
-                    transport.playing,
-                    mosaic::include_zones(&args["options"])?,
-                    None,
-                );
+                let zones = mosaic::include_zones(&args["options"])?;
+                return resolved.mosaic_state(session.document(), raw, transport, zones, session);
             }
             if resolved.address.chain == DeviceKind::Instrument && resolved.address.rack.is_none() {
                 if resolved.kind == 18 {
@@ -1038,11 +1062,8 @@ pub(super) fn query(
                         .then(|| instrument_raw(resolved.kind, &values))
                         .transpose()?;
                     let mut view = state(resolved.identity(), parameters, transport.playing);
-                    // Slots 4 and 5 count the sounding voices of the lower and upper parts.
-                    let voices = resolved
-                        .read_instrument_scope::<TWIN_SCOPE_VALUES>()
-                        .map(|scope| (scope[4] + scope[5]) as usize);
-                    view["readouts"] = twin::readouts(part, &values, &routes, voices)?;
+                    view["readouts"] =
+                        twin::readouts(part, &values, &routes, resolved.twin_voices())?;
                     return Ok(view);
                 }
                 if resolved.kind == 12
@@ -1288,7 +1309,7 @@ pub(crate) fn edit_parameters(
     } else {
         &chain[target.address.index as usize]
     };
-    // The active renderer predates this preview and cannot describe its notes.
+    // The active renderer predates this preview and cannot describe its MIDI notes.
     let staged = Resolved {
         node,
         midi_observer: None,
@@ -1302,26 +1323,18 @@ pub(crate) fn edit_parameters(
             || (args["values"].is_null() && args["part"].is_null()))
         && (!sampler::supports(&staged) || args["values"].is_null())
         && (staged.instrument_profile().is_none() || args["values"].is_null());
-    let state = if mosaic::supports(&staged) {
-        mosaic::state(
-            &staged,
-            session,
-            document,
-            raw,
-            transport.playing,
-            false,
-            None,
-        )?
-    } else {
-        staged.state(
-            raw,
-            transport,
-            &[],
-            (!commands.is_empty()).then_some(document),
-            session,
-            host,
-        )?
+    let respond = |target: &Resolved<'_>,
+                   document: &ProjectDocument,
+                   preview: Option<&ProjectDocument>,
+                   session: &ProjectSession| {
+        if mosaic::supports(target) {
+            target.mosaic_state(document, raw, transport, false, session)
+        } else {
+            target.state(raw, transport, &[], preview, session, host)
+        }
     };
+    let preview_document = (!commands.is_empty()).then_some(document);
+    let state = respond(&staged, document, preview_document, session)?;
     if !commands.is_empty() {
         apply(
             session,
@@ -1331,6 +1344,15 @@ pub(crate) fn edit_parameters(
                 restart,
             },
         )?;
+    }
+    // Like Nota's GetDeviceState after an edit, report what the instrument is playing now.
+    if let Some(view) = &host.instruments
+        && let Ok(target) = resolve_arg(args, session)
+    {
+        let edited = target.observe_instrument(session, transport, Some(view));
+        if edited.instrument_scope.is_some() {
+            return respond(&edited, session.document(), None, session);
+        }
     }
     Ok(state)
 }

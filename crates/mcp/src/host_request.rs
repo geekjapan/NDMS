@@ -451,6 +451,7 @@ type InstrumentReader = dyn Fn(&ndms_session::ProjectSession, TrackId) -> Option
 /// Scopes of the top-level instruments in the running graph.
 #[derive(Clone)]
 pub(crate) struct InstrumentView {
+    /// Revision of the running graph. The reader decides whether later ones still play on it.
     pub stamp: Stamp,
     pub playing: bool,
     pub read: Arc<InstrumentReader>,

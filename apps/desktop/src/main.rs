@@ -2506,6 +2506,7 @@ impl Desktop {
             let tempo_recording = &mut self.tempo_recording;
             let parameter_recording = &mut self.parameter_recording;
             let before = workspace.session.stamp();
+            let edit_base = self.mcp.host.edit_base(before);
             let scripts = &mut self.mcp.scripts;
             let mut host_requests = Vec::new();
             let automation_recording =
@@ -2543,9 +2544,15 @@ impl Desktop {
                                 writing.then_some(playback.beat),
                                 |target| parameter_recording.owns(stamp, target),
                                 |session, track| {
-                                    let sender = playback.device_meters(session).and_then(|m| {
-                                        m.instrument_actions(session, track).cloned()
-                                    });
+                                    // An earlier edit may still be waiting for its graph.
+                                    let sender = match playback.sounding_meters(session) {
+                                        Some((_, meters)) => session
+                                            .track_index(track)
+                                            .and_then(|i| meters.sounding_actions(i).cloned()),
+                                        None => playback.device_meters(session).and_then(|m| {
+                                            m.instrument_actions(session, track).cloned()
+                                        }),
+                                    };
                                     let end = writing.then(|| {
                                         let rate = playback
                                             .active_render_sample_rate()
@@ -2611,6 +2618,10 @@ impl Desktop {
             if workspace.session.stamp() != before {
                 let change = if tempo_changed {
                     GraphChange::Tempo
+                } else if edit_base.is_some_and(|base| base.instrument_controls(&workspace.session))
+                {
+                    // Like a turn of the knob, this leaves held notes sounding.
+                    GraphChange::Routing
                 } else {
                     GraphChange::Replace
                 };

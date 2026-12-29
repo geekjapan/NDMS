@@ -164,9 +164,17 @@ impl Playback {
     }
 
     pub(crate) fn diagnostics(&self, session: &ProjectSession) -> Option<EngineDiagnosticsView> {
-        if !self.studio_ready(session) {
-            return None;
-        }
+        let session_stamp = session.stamp();
+        let measured = if self.studio_ready(session) {
+            session_stamp
+        } else {
+            // The running graph describes only its own revision while an edit is prepared.
+            let (running, _) = self.sounding_meters(session)?;
+            ndms_session::Stamp {
+                revision: running.revision,
+                ..session_stamp
+            }
+        };
         let output = self.output.as_ref()?;
         let cpu_load = std::thread::available_parallelism()
             .ok()
@@ -176,7 +184,7 @@ impl Playback {
                 logical_cpus: cpus.get() as u32,
             });
         Some(EngineDiagnosticsView {
-            stamp: session.stamp(),
+            stamp: measured,
             sample_rate: output.sample_rate(),
             xruns: output.xrun_count(),
             cpu_load,
