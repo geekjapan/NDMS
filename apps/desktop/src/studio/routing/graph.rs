@@ -15,6 +15,7 @@ mod layout;
 mod midi;
 mod model;
 mod scope;
+mod shortcuts;
 #[cfg(test)]
 mod tests;
 
@@ -50,6 +51,8 @@ pub(in crate::studio) struct Editor {
     no_match: bool,
     signals: Signals,
     selected_paths: bool,
+    fit: bool,
+    canvas_transform: egui::emath::TSTransform,
     summaries: bool,
     viewport: Option<(Stamp, View, Option<TrackId>, Rect, Pos2)>,
     palette_node: Option<(NodeId, Option<Pos2>)>,
@@ -123,7 +126,9 @@ impl Editor {
         if drawn != stamp || view != self.view || (view == View::Track && scope != track) {
             return None;
         }
-        let point = pointer.filter(|point| bounds.contains(*point));
+        let point = pointer
+            .map(|pos| self.canvas_transform.inverse() * pos)
+            .filter(|point| bounds.contains(*point));
         Some((point.unwrap_or_else(|| bounds.center()) - origin).to_pos2())
     }
 
@@ -267,6 +272,13 @@ impl Editor {
                     return;
                 }
             }
+            if !self.detached {
+                let fit = match language {
+                    Language::English => "Fit",
+                    Language::Japanese => "全体表示",
+                };
+                ui.toggle_value(&mut self.fit, fit);
+            }
             let label = ui.label(find);
             let search = ui
                 .add(egui::TextEdit::singleline(&mut self.search).desired_width(155.0))
@@ -382,6 +394,28 @@ impl Editor {
             self.signals.shows_node(node)
                 && paths.as_ref().is_none_or(|paths| paths.contains(&node.id))
         });
+        let bounds = nodes.iter().fold(Rect::NOTHING, |r, (_, p)| {
+            r.union(Rect::from_min_size(p.position, p.size))
+        });
+        let fitted = self.fit && !self.detached && bounds.is_positive();
+        let mut canvas;
+        let mut transform = egui::emath::TSTransform::IDENTITY;
+        let mut min = min;
+        let mut max = max;
+        let mut available = available;
+        let mut scroll_offset = scroll_offset;
+        let ui = if fitted {
+            (canvas, transform) = shortcuts::fitted_canvas(ui, self.view, bounds);
+            available = canvas.available_size();
+            let half = (available * 0.5).max(bounds.size() * 0.5 + Vec2::splat(8.));
+            min = bounds.center().to_vec2() - half;
+            max = min + half * 2. - Vec2::splat(16.);
+            scroll_offset = (half - available * 0.5).max(Vec2::ZERO);
+            &mut canvas
+        } else {
+            ui
+        };
+        self.canvas_transform = transform;
         let viewport = egui::ScrollArea::both()
             .id_salt("routing-graph-scroll")
             .auto_shrink([false, false])
@@ -961,7 +995,9 @@ impl Editor {
                 if let Some((_, from)) = self.patch {
                     let (position, released, held) = ui.input(|i| {
                         (
-                            i.pointer.interact_pos(),
+                            i.pointer
+                                .interact_pos()
+                                .map(|pos| transform.inverse() * pos),
                             i.pointer.button_released(egui::PointerButton::Primary),
                             i.pointer.primary_down(),
                         )
@@ -1052,7 +1088,7 @@ impl Editor {
             layout.changed = true;
             ui.ctx().request_repaint();
         }
-        if viewport.state.offset != current_scroll {
+        if !fitted && viewport.state.offset != current_scroll {
             if let Some(track) = scope {
                 layout.track_scrolls.insert(track, viewport.state.offset);
             } else {

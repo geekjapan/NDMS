@@ -274,6 +274,10 @@ pub enum Shortcut {
     FocusNext,
     #[serde(rename = "device.focusPrevious")]
     FocusPrevious,
+    #[serde(rename = "modular.fit")]
+    ModularFit,
+    #[serde(rename = "modular.bypass")]
+    ModularBypass,
     #[serde(rename = "edit.cancel")]
     EditCancel,
     #[serde(rename = "view.cycleDetailTab")]
@@ -495,6 +499,8 @@ fn shortcut_commands<'a>() -> impl Iterator<Item = (Shortcut, &'a str)> {
 
 #[rustfmt::skip]
 const CONTEXT_KEYS: &[(Shortcut, &str, &str, KeyboardShortcut)] = &[
+    (ModularFit,"Fit Modular nodes to view","modular.fit",KeyboardShortcut::new(Modifiers::NONE, Key::F)),
+    (ModularBypass,"Bypass selected Modular device","modular.bypass",KeyboardShortcut::new(Modifiers::NONE, Key::B)),
     (EditCancel,"Cancel gesture or clear selection","edit.cancel",KeyboardShortcut::new(Modifiers::NONE, Key::Escape)),
     (CycleDetailTab,"Cycle detail tabs","view.cycleDetailTab",KeyboardShortcut::new(Modifiers::NONE, Key::Tab)),
     (GroupDevices,"Group devices in a rack","devices.group",KeyboardShortcut::new(Modifiers::COMMAND, Key::G)),
@@ -944,6 +950,8 @@ impl Language {
             "Fold the piano roll" => "ピアノロールを折り畳む",
             "Fit to notes" => "ノートに合わせる",
             "Randomize" => "ランダム化",
+            "Fit Modular nodes to view" => "モジュラーの全ノードを表示",
+            "Bypass selected Modular device" => "モジュラーで選択したデバイスをバイパス",
             "Cancel gesture or clear selection" => "操作の中止または選択解除",
             "Cycle detail tabs" => "詳細タブを切り替え",
             "Group devices in a rack" => "デバイスをラックにまとめる",
@@ -2289,6 +2297,8 @@ impl Preferences {
             BrowserForward,
             BrowserUp,
             BrowserEditPath,
+            ModularFit,
+            ModularBypass,
             RenameSession,
             GroupDevices,
             UngroupDevices,
@@ -2446,6 +2456,8 @@ impl Preferences {
                         | AutomationMode
                         | MaximizeClip
                         | PopOutDetail
+                        | ModularFit
+                        | ModularBypass
                         | EditCancel
                         | CycleDetailTab
                         | GroupDevices
@@ -2499,7 +2511,9 @@ fn shares_loop_binding(a: Shortcut, b: Shortcut, binding: KeyboardShortcut) -> b
     // Browser path editing handles its default first while the file list has focus.
     matches!(
         (a, b),
-        (Stop, LaunchSelection)
+        (ModularFit, PianoF)
+            | (PianoF, ModularFit)
+            | (Stop, LaunchSelection)
             | (LaunchSelection, Stop)
             | (GroupTracks, GroupDevices)
             | (GroupDevices, GroupTracks)

@@ -819,6 +819,8 @@ fn f2154_context_bindings_are_independent_searchable_resettable_and_reload_both_
         "devices.ungroup",
         "roll.joinNotes",
         "roll.splitNotes",
+        "modular.fit",
+        "modular.bypass",
     ]
     .into_iter()
     .enumerate()
@@ -837,6 +839,8 @@ fn f2154_context_bindings_are_independent_searchable_resettable_and_reload_both_
             Key::J,
             Key::K,
             Key::L,
+            Key::O,
+            Key::N,
         ][index];
         let pair = [
             Modifiers::COMMAND | Modifiers::ALT,

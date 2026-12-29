@@ -5229,6 +5229,20 @@ impl Desktop {
             && text_active.is_none()
             && ctx.memory(|m| m.top_modal_layer().is_none())
         {
+            if self.view == View::Modular
+                && !detail_focus
+                && !self.device_editing_blocked()
+                && !self.browser.files_have_focus(ctx)
+                && let Some(ws) = &self.workspace
+                && let Some(commands) =
+                    self.studio
+                        .modular_shortcut(ctx, shortcuts, &ws.session, ws.selected_track())
+            {
+                if !commands.is_empty() {
+                    actions.push(Action::PanelCommands(ws.session.stamp(), commands));
+                }
+                return;
+            }
             if detail_focus
                 && !self.device_editing_blocked()
                 && let Some(ws) = &self.workspace
