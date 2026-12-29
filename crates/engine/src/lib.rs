@@ -1088,6 +1088,8 @@ impl Renderer {
             let jump = start_beat - old_beat;
             for track in &mut self.tracks {
                 if let TrackSource::Instrument(source) = track {
+                    source.played_until = 0;
+                    source.release_ahead |= source.missed_from.take().is_some();
                     source.chain.time_jump(jump);
                     source.instrument.midi_time_jump(jump);
                 }
@@ -1913,6 +1915,7 @@ impl Renderer {
                     if (index != track && next.instrument.continue_unchanged(&mut old.instrument))
                         || (index == track && continued_sampler)
                     {
+                        next.continue_played_from(old);
                         if let (Some(midi), Some(old)) = (&mut self.midi, &mut previous.midi) {
                             midi.continue_track_notes(old, index);
                         }
@@ -1949,6 +1952,7 @@ impl Renderer {
             return false;
         }
         next.chain.continue_grouped(&mut old.chain, 0, 0, 0, None);
+        next.continue_played_from(old);
         self.continue_insert_audio(previous);
         if let (Some(midi), Some(old)) = (&mut self.midi, &mut previous.midi) {
             midi.continue_parameter_edit(old, edit.track);
@@ -2026,6 +2030,7 @@ impl Renderer {
                 && next.instrument.continue_unchanged(&mut old.instrument)
             {
                 next.chain.continue_grouped(&mut old.chain, 0, 0, 0, None);
+                next.continue_played_from(old);
                 retained.push(track);
             }
         }
@@ -2113,6 +2118,9 @@ impl Renderer {
             }
             _ => next.instrument.continue_unchanged(&mut old.instrument),
         };
+        if retained {
+            next.continue_played_from(old);
+        }
         if unaffected_inserts && !matches!(change, InsertContinuation::GroupAudio { .. }) {
             self.effects
                 .continue_strip(&mut previous.effects, id, 0, 0, |_, _| {});

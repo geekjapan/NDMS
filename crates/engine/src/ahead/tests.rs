@@ -503,6 +503,271 @@ fn a_strip_the_worker_still_renders_is_silent_and_nothing_waits_for_it() {
     assert_eq!(observer.stats(true).drop_ticks, 3);
 }
 
+/// Where the worker's events of the track end, while the strip is home.
+fn played_until(renderer: &Renderer, track: usize) -> u64 {
+    match &renderer.tracks[track] {
+        TrackSource::Instrument(source) => source.played_until,
+        _ => panic!("track {track} is away"),
+    }
+}
+
+/// Press and release a key, so that the track continues live from here.
+fn interrupt(renderer: &mut Renderer, track: usize) -> Taps {
+    renderer.queue_live_midi(&[note(track, true)]).unwrap();
+    let taps = play(renderer, 1, 128);
+    renderer.queue_live_midi(&[note(track, false)]).unwrap();
+    taps
+}
+
+#[test]
+fn a_key_before_the_loop_ends_leaves_the_next_pass_complete() {
+    let doc = song(looped);
+    let keys = |mut renderer: Renderer| {
+        let notes = renderer.observe_instruments().unwrap().unwrap();
+        // The worker has reached the end of the loop, frame 21600.
+        play(&mut renderer, 160, 128);
+        // The track stays live as long as the key is down.
+        renderer.queue_live_midi(&[note(0, true)]).unwrap();
+        play(&mut renderer, 9, 128);
+        assert!(renderer.position < 21_600 / 2);
+        let read = |_| {
+            play(&mut renderer, 1, 128);
+            notes.sounding_notes(0).unwrap()
+        };
+        (0..140).map(read).collect::<Vec<_>>()
+    };
+    let live = keys(Renderer::prepare(&doc, RATE).unwrap());
+    assert_eq!(keys(ahead(&doc).0), live);
+    let pitches = live.iter().fold(0, |all, keys| all | keys[0]);
+    assert!(pitches.count_ones() > 6);
+}
+
+#[test]
+fn a_slot_launched_after_a_key_starts_with_its_first_note() {
+    let doc = song(|manifest| {
+        manifest["session"] = json!({"launchQuant":0.01});
+        manifest["tracks"][0]["sessionSlots"] = json!([{"scene":0, "lengthBeats":1, "loop":true,
+            "notes":[{"pitch":90, "start":0, "length":0.9, "velocity":0.8}]}]);
+    });
+    let sounding = |mut renderer: Renderer| -> Vec<_> {
+        let notes = renderer.observe_instruments().unwrap().unwrap();
+        play(&mut renderer, 40, 128);
+        interrupt(&mut renderer, 0);
+        renderer.queue_slot(0, 0).unwrap();
+        // The launch comes at most 240 frames later.
+        play(&mut renderer, 3, 128);
+        let mut read = |_| {
+            play(&mut renderer, 1, 128);
+            notes.sounding_notes(0).unwrap()
+        };
+        (0..60).map(&mut read).collect()
+    };
+    let live = sounding(Renderer::prepare(&doc, RATE).unwrap());
+    assert_eq!(live[0], [0, 1 << (90 - 64)]);
+    assert_eq!(sounding(ahead(&doc).0), live);
+}
+
+#[test]
+fn a_graph_that_takes_over_repeats_no_event() {
+    let doc = song(|_| {});
+    let bypassed = song(|manifest| manifest["tracks"][5]["instrument"]["bypassed"] = json!(true));
+    type Change = fn(&mut Renderer, &mut Renderer);
+    let changes: [(&str, &ProjectDocument, &[usize], Change); 4] = [
+        ("attach", &doc, &[0, 1, 2, 3], |next, old| {
+            assert!(next.continue_hosted_attach_from(old, true));
+        }),
+        ("bypass", &bypassed, &[0, 1, 2, 3], |next, old| {
+            next.continue_sound_from(old, Some(5), |_| {});
+        }),
+        ("parameter", &doc, &[0], |next, old| {
+            let edit = crate::InstrumentParameterEdit {
+                track: 0,
+                index: 0,
+                value: 0.3,
+            };
+            assert!(next.continue_instrument_parameter_from(old, edit));
+        }),
+        ("insert", &doc, &[0, 1, 2, 3], |next, old| {
+            let id = EffectId {
+                node: NodeId::Track(6),
+                slot: Some(0),
+            };
+            let change = crate::InsertContinuation::Parameter {
+                index: 0,
+                value: 0.3,
+            };
+            assert!(next.continue_insert_from(old, id, change).len() >= 4);
+        }),
+    ];
+    for (name, edited, tracks, change) in changes {
+        let (mut old, _) = ahead(&doc);
+        play(&mut old, 40, 128);
+        old.fence_ahead();
+        assert!(old.release_ahead(false));
+        let marks = |renderer: &Renderer| -> Vec<u64> {
+            tracks
+                .iter()
+                .map(|&track| played_until(renderer, track))
+                .collect()
+        };
+        let expected = marks(&old);
+        assert!(expected.iter().all(|&frame| frame > old.position), "{name}");
+        let mut next = Renderer::prepare(edited, RATE).unwrap();
+        next.seek(old.position);
+        change(&mut next, &mut old);
+        assert_eq!(marks(&next), expected, "{name}");
+    }
+}
+
+#[test]
+fn a_state_carrying_change_waits_for_events_that_were_played_early() {
+    // No other strip has a lead that the change would wait for.
+    let doc = song(|manifest| {
+        for track in [1, 2, 3, 6] {
+            manifest["tracks"][track]["armed"] = json!(true);
+        }
+    });
+    let (mut renderer, _) = ahead(&doc);
+    play(&mut renderer, 40, 128);
+    assert_eq!(away(&renderer), [0]);
+    interrupt(&mut renderer, 0);
+    let end = played_until(&renderer, 0);
+    assert!(end > renderer.position + 2048);
+    while !renderer.release_ahead(true) {
+        assert!(renderer.position < end);
+        play(&mut renderer, 1, 128);
+    }
+    assert!(renderer.position >= end);
+}
+
+#[test]
+fn a_second_key_does_not_repeat_what_the_worker_played_before_the_first() {
+    let doc = song(|_| {});
+    let (mut renderer, _) = ahead(&doc);
+    play(&mut renderer, 40, 128);
+    interrupt(&mut renderer, 0);
+    let end = played_until(&renderer, 0);
+    play(&mut renderer, 2, 128);
+    // As if the strip had left again and the worker had played one more block.
+    let position = renderer.position;
+    let ahead = renderer.ahead.as_mut().unwrap();
+    let lane = ahead.slots[0].unwrap();
+    ahead.lanes[lane].lead = position + 128;
+    interrupt(&mut renderer, 0);
+    assert_eq!(played_until(&renderer, 0), end);
+}
+
+/// Render callbacks while the worker does not let go of the track's strip.
+fn play_beside_a_busy_worker(renderer: &mut Renderer, track: usize, blocks: usize) {
+    let slot = |renderer: &Renderer| renderer.ahead.as_ref().unwrap().slots[track].unwrap();
+    let index = slot(renderer);
+    let state = |renderer: &Renderer, state| {
+        let shared = &renderer.ahead.as_ref().unwrap().shared;
+        shared.slots[index].state.store(state, Release);
+    };
+    assert!(away(renderer).contains(&track));
+    state(renderer, BUSY);
+    for _ in 0..blocks {
+        let began = renderer.begin_device_hybrid_callback().unwrap();
+        renderer.process(&mut [[0.0; 2]; 128]);
+        renderer.finish_device_hybrid_callback(128, began);
+    }
+    state(renderer, PARKED);
+}
+
+#[test]
+fn no_note_hangs_after_the_worker_fell_behind_the_playhead() {
+    for start in 20..26 {
+        let doc = song(|_| {});
+        let (mut renderer, observer) = ahead(&doc);
+        let notes = renderer.observe_instruments().unwrap().unwrap();
+        play(&mut renderer, start, 128);
+        play_beside_a_busy_worker(&mut renderer, 1, 60);
+        assert!(observer.stats(true).drop_ticks > 0);
+        // The clip ends at frame 24000.
+        play(&mut renderer, 200, 128);
+        assert_eq!(notes.sounding_notes(1), Some([0; 2]), "from block {start}");
+    }
+}
+
+#[test]
+fn a_held_note_sounds_on_after_the_worker_fell_behind_the_playhead() {
+    // The track plays live from the current block (RenderGraphExecutor.cpp:722-731).
+    let doc = song(|manifest| {
+        manifest["tracks"][1]["midiClips"][0]["notes"] = json!([
+            {"pitch":36, "velocity":0.7, "start":0, "length":0.95},
+            {"pitch":50, "velocity":0.7, "start":0, "length":0.3}
+        ]);
+    });
+    let (mut renderer, _) = ahead(&doc);
+    let notes = renderer.observe_instruments().unwrap().unwrap();
+    play(&mut renderer, 20, 128);
+    play_beside_a_busy_worker(&mut renderer, 1, 60);
+    assert!(renderer.position > 7200);
+    let taps = play(&mut renderer, 40, 128);
+    assert_eq!(notes.sounding_notes(1), Some([1 << 36, 0]));
+    let late = taps.0[&3].iter().rev().take(256);
+    assert!(
+        late.map(|&bits| f32::from_bits(bits).abs())
+            .fold(0.0, f32::max)
+            > 0.005
+    );
+}
+
+#[test]
+fn keys_are_not_left_down_when_the_song_wraps_under_a_busy_worker() {
+    let doc = song(looped);
+    let mut serial = Renderer::prepare(&doc, RATE).unwrap();
+    let (mut parallel, _) = ahead(&doc);
+    let expected = serial.observe_instruments().unwrap().unwrap();
+    let actual = parallel.observe_instruments().unwrap().unwrap();
+    play(&mut serial, 150 + 60, 128);
+    play(&mut parallel, 150, 128);
+    play_beside_a_busy_worker(&mut parallel, 1, 60);
+    assert_eq!(parallel.position, serial.position);
+    for block in 0..8 {
+        play(&mut serial, 1, 128);
+        play(&mut parallel, 1, 128);
+        let keys = [&actual, &expected].map(|notes| notes.sounding_notes(1).unwrap());
+        let extra = [0, 1].map(|word| keys[0][word] & !keys[1][word]);
+        assert_eq!(extra, [0; 2], "block {block}");
+    }
+}
+
+#[test]
+fn keys_are_not_left_down_when_the_worker_returns_a_strip_at_the_wrap() {
+    let doc = song(looped);
+    let mut serial = Renderer::prepare(&doc, RATE).unwrap();
+    let (mut parallel, _) = ahead(&doc);
+    let expected = serial.observe_instruments().unwrap().unwrap();
+    let actual = parallel.observe_instruments().unwrap().unwrap();
+    play(&mut serial, 100 + 60, 128);
+    play(&mut parallel, 100, 128);
+    play_beside_a_busy_worker(&mut parallel, 1, 60);
+    for renderer in [&mut serial, &mut parallel] {
+        renderer.wrap_to_loop_start();
+        play(renderer, 1, 128);
+    }
+    let keys = [actual, expected].map(|notes| notes.sounding_notes(1).unwrap());
+    assert_eq!([0, 1].map(|word| keys[0][word] & !keys[1][word]), [0; 2]);
+}
+
+#[test]
+fn a_strip_lost_in_a_failed_worker_keeps_the_graph_from_playing_without_it() {
+    let doc = song(|_| {});
+    let (mut renderer, _) = ahead(&doc);
+    play(&mut renderer, 20, 128);
+    let shared = Arc::clone(&renderer.ahead.as_ref().unwrap().shared);
+    shared.slots[1].state.store(BUSY, Release);
+    shared.failed.store(true, Release);
+    renderer.disable_device_hybrid();
+    for _ in 0..2 {
+        renderer.seek(0);
+        renderer.process(&mut [[0.0; 2]; 128]);
+        assert!(renderer.faulted());
+    }
+}
+
 #[test]
 fn the_callback_neither_allocates_nor_frees_while_strips_change_hands() {
     let doc = song(looped);

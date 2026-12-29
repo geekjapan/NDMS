@@ -3145,8 +3145,10 @@ impl Engine {
 
     pub(crate) fn detach_simulated_hybrid(&mut self) {
         if self.simulated_hybrid_revision.take().is_some() {
-            if let Some(renderer) = &mut self.renderer {
-                renderer.disable_device_hybrid();
+            if let Some(renderer) = &mut self.renderer
+                && !renderer.disable_device_hybrid()
+            {
+                self.renderer = None;
             }
             self.runtime.update_simulated_hybrid(None);
         }

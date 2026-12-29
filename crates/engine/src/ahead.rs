@@ -217,6 +217,8 @@ struct Lane {
     service: Service,
     /// The worker missed a block and has not returned the strip yet.
     late: bool,
+    /// The strip was silent up to this frame.
+    silent_until: u64,
     // What the current callback counts for the track.
     served: bool,
     missed: bool,
@@ -378,6 +380,7 @@ impl Ahead {
                 clip_preview: false,
                 service: Service::Live,
                 late: false,
+                silent_until: 0,
                 served: false,
                 missed: false,
                 dropped: false,
@@ -424,6 +427,11 @@ impl Ahead {
 
     pub fn observer(&self) -> AheadObserver {
         AheadObserver(Arc::clone(&self.shared))
+    }
+
+    /// Whether the worker ended with a strip that nobody can play any more.
+    pub fn failed(&self) -> bool {
+        self.shared.failed.load(Acquire)
     }
 
     pub fn bind(&self, device: &workgroup::DeviceWorkgroup) {
@@ -569,6 +577,11 @@ impl Ahead {
                 Service::Live
             };
         }
+        for lane in &mut self.lanes {
+            if lane.service == Service::Silent {
+                lane.silent_until = start.saturating_add(frames as u64);
+            }
+        }
         frames
     }
 
@@ -587,6 +600,7 @@ impl Ahead {
             } else {
                 lane.drop_tick(&self.counters);
                 lane.service = Service::Silent;
+                lane.silent_until = lane.silent_until.max(start + 1);
             }
         }
     }
@@ -640,9 +654,16 @@ impl Ahead {
         true
     }
 
-    /// Like recall, but every strip also has to be at the playhead.
-    pub fn release(&mut self, home: &mut Home<'_>, position: u64) -> bool {
-        let ready = self.recall(home) && self.lanes.iter().all(|lane| lane.lead <= position);
+    /// Like recall, but every strip also has to be at the playhead. During playback
+    /// that includes strips that play live and have been further on.
+    pub fn release(&mut self, home: &mut Home<'_>, position: u64, playing: bool) -> bool {
+        let ready = self.recall(home)
+            && self.lanes.iter().all(|lane| lane.lead <= position)
+            && !(playing
+                && self.shared.slots.iter().any(|slot| {
+                    matches!(&home.tracks[slot.track], TrackSource::Instrument(source)
+                        if source.played_until > position)
+                }));
         if !ready {
             self.wait();
         }
@@ -847,11 +868,18 @@ impl Lane {
         self.late = false;
         self.service = Service::Live;
         self.lead = slot.filled.load(Acquire);
-        if take(&mut self.stale) {
-            self.lead = 0;
-            if let TrackSource::Instrument(source) = &mut home.tracks[track] {
+        let missed = take(&mut self.silent_until) > self.lead;
+        let stale = take(&mut self.stale);
+        if let TrackSource::Instrument(source) = &mut home.tracks[track] {
+            if stale {
                 source.reset_at_loop_boundary();
+                source.release_ahead = true;
+            } else if missed {
+                source.missed_from = Some(self.lead);
             }
+        }
+        if stale {
+            self.lead = 0;
         }
         true
     }
@@ -860,14 +888,15 @@ impl Lane {
     /// engine does after an invalidation. Events it has played stay played.
     fn abandon(&mut self, track: usize, position: u64, home: &mut Home<'_>, release: bool) -> bool {
         let lead = take(&mut self.lead);
-        if lead <= position {
-            return false;
-        }
         if let TrackSource::Instrument(source) = &mut home.tracks[track] {
-            source.played_until = if release { 0 } else { lead };
-            source.release_ahead = release;
+            // A strip that was taken back before can have been even further on.
+            source.played_until = source.played_until.max(lead);
+            if release && source.played_until > position {
+                source.played_until = 0;
+                source.release_ahead = true;
+            }
         }
-        true
+        lead > position
     }
 
     fn drop_tick(&mut self, counters: &HybridCounters) {
@@ -1325,7 +1354,7 @@ impl Renderer {
         if !playing && ahead.recall(&mut home) {
             ahead.abandon(&mut home, position);
         }
-        ahead.release(&mut home, position)
+        ahead.release(&mut home, position, playing)
     }
 
     /// Keep a graph that replaced a playing one live for a moment.

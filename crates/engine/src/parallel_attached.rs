@@ -566,14 +566,20 @@ impl Renderer {
         self.check_fault()
     }
 
-    pub fn disable_device_hybrid(&mut self) {
+    /// False when a failed worker took a track along. The graph then renders only
+    /// errors and has to be prepared again.
+    pub fn disable_device_hybrid(&mut self) -> bool {
         self.fence_ahead();
         self.release_ahead(false);
-        self.ahead = None;
+        let whole = !self.ahead.as_ref().is_some_and(|ahead| ahead.failed());
+        if whole {
+            self.ahead = None;
+        }
         self.hybrid = None;
         if self.waves.take().is_some() {
             self.mixer.prepare_waves(|_| false, |_| false, 2);
         }
+        whole
     }
 }
 

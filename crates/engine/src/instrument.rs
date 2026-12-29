@@ -64,6 +64,8 @@ pub(crate) struct PlayedInstrument {
     pub(crate) played_until: u64,
     /// End the notes the worker started beyond a source change.
     pub(crate) release_ahead: bool,
+    /// The strip was silent from this frame to the playhead.
+    pub(crate) missed_from: Option<u64>,
 }
 
 pub(crate) struct ClipVolume {
@@ -142,6 +144,7 @@ impl PlayedInstrument {
             next_event: u64::MAX,
             played_until: 0,
             release_ahead: false,
+            missed_from: None,
         }
     }
 
@@ -163,6 +166,7 @@ impl PlayedInstrument {
     pub(crate) fn fade_from(&mut self, previous: &mut Self) {
         std::mem::swap(&mut self.instrument, &mut previous.instrument);
         std::mem::swap(&mut self.rack_track_panic, &mut previous.rack_track_panic);
+        self.continue_played_from(previous);
         self.bypass_fade = Some(0..0);
     }
 
@@ -236,9 +240,17 @@ impl PlayedInstrument {
         self.instrument.custom_faulted() || self.chain.custom_faulted()
     }
 
+    /// Take over what the continued instrument has played ahead of the playhead.
+    pub(crate) fn continue_played_from(&mut self, previous: &Self) {
+        self.played_until = previous.played_until;
+        self.release_ahead |= previous.release_ahead;
+        self.missed_from = previous.missed_from;
+    }
+
     pub(crate) fn release_for_playback_seek(&mut self) {
         self.played_until = 0;
         self.release_ahead = false;
+        self.missed_from = None;
         self.bypass_fade = None;
         self.chain.reset();
         if let Some(wire) = &mut self.wire {
@@ -256,6 +268,7 @@ impl PlayedInstrument {
     pub fn reset(&mut self) {
         self.played_until = 0;
         self.release_ahead = false;
+        self.missed_from = None;
         self.bypass_fade = None;
         self.chain.reset();
         if let Some(wire) = &mut self.wire {
@@ -1531,17 +1544,40 @@ impl MidiRender {
         let mut overflow = false;
         input.clear();
         instrument.next_event = u64::MAX;
-        if std::mem::take(&mut instrument.release_ahead) {
-            overflow |= !push_bounded(
-                input,
-                MidiEvent {
-                    frame_offset: 0,
-                    track,
-                    role: 0,
-                    channel: 0,
-                    kind: MidiEventKind::AllNotesOff,
+        // Notes that ended while the strip was silent end now. Held ones sound on, and
+        // like in Nota the ones that began there stay out.
+        let mut release = std::mem::take(&mut instrument.release_ahead);
+        if let Some(from) = instrument.missed_from.take()
+            && !release
+        {
+            let from = from.max(instrument.played_until);
+            // A track that has rendered ahead does not need this part of the buffer.
+            let room = MAX_LOADING_REPLAY_EVENTS;
+            self.timeline.arrangement_track_events_with_phase(
+                track,
+                from,
+                u32::try_from(start.saturating_sub(from)).unwrap_or(u32::MAX),
+                tempo.sample_phase(),
+                |mut event| {
+                    if !matches!(event.kind, MidiEventKind::NoteOn { .. }) {
+                        event.frame_offset = 0;
+                        release |= input.len() >= room;
+                        if !release {
+                            input.push(self.timeline.playback_event(event));
+                        }
+                    }
                 },
             );
+        }
+        if release {
+            input.clear();
+            input.push(MidiEvent {
+                frame_offset: 0,
+                track,
+                role: 0,
+                channel: 0,
+                kind: MidiEventKind::AllNotesOff,
+            });
         }
         if instrument.played_until <= start {
             instrument.played_until = 0;
