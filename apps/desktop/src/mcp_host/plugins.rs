@@ -9,6 +9,7 @@ use crate::devices_editor::DeviceEditor;
 #[derive(Default)]
 pub(super) struct Grants {
     share_catalog: bool,
+    parameters: bool,
     permissions: PluginPermissions,
     editor_request: Option<HostRequest>,
 }
@@ -21,8 +22,12 @@ impl Grants {
         );
         ui.add_enabled_ui(self.share_catalog, |ui| {
             ui.checkbox(
+                &mut self.parameters,
+                "Read parameters in isolated workers for plug-ins approved for processing",
+            );
+            ui.checkbox(
                 &mut self.permissions.edit_project,
-                "Let MCP clients insert and replace catalog plug-ins",
+                "Let MCP clients insert and replace catalog plug-ins and edit shared parameters",
             );
             ui.checkbox(
                 &mut self.permissions.saved_state,
@@ -43,14 +48,19 @@ impl Grants {
         &self,
         server: &mut McpServer,
         editor: &DeviceEditor,
-        stamp: Stamp,
+        session: &ProjectSession,
+        playback: &crate::playback::Playback,
         visibility: &crate::settings::plugin_visibility::Visibility,
     ) {
+        let stamp = session.stamp();
         server.set_plugin_catalog(
             stamp.generation,
             (self.share_catalog && server.has_toolset("plugins")).then(|| {
                 let mut catalog = editor.mcp_plugin_catalog(stamp.generation);
                 catalog.retain(|entry| visibility.enabled(entry.id()));
+                if self.parameters {
+                    editor.share_mcp_parameters(session, playback, &mut catalog);
+                }
                 catalog
             }),
             self.permissions,
@@ -128,3 +138,6 @@ impl crate::Desktop {
         self.mcp.host.plugins.permissions = permissions;
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests;

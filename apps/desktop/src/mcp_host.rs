@@ -534,7 +534,8 @@ impl Desktop {
         self.mcp.host.plugins.sync(
             server,
             &self.device_editor,
-            session.stamp(),
+            session,
+            &self.playback,
             &self.settings.current.plugin_visibility,
         );
         if let Some(request) = &self.mcp.host.writing
@@ -630,6 +631,14 @@ impl Desktop {
                 }
                 request.finish(Err(HostRequestError::Denied), stamp);
             }
+            HostAction::PluginParameters(_) => {
+                if self.mcp_plugin_busy(stamp) {
+                    request.finish(Err(HostRequestError::Unavailable), stamp);
+                } else {
+                    self.device_editor
+                        .start_mcp_parameters(request, &workspace.session);
+                }
+            }
             HostAction::PluginEditor(_) => self.mcp.host.plugins.submit(request, stamp),
             HostAction::Export(_) if self.mcp.host.pending.is_none() && self.export.is_none() => {
                 self.mcp.host.pending = Some(request);
@@ -638,7 +647,29 @@ impl Desktop {
         }
     }
 
+    fn mcp_plugin_busy(&self, stamp: ndms_session::Stamp) -> bool {
+        self.recording.busy()
+            || self.modal.is_some()
+            || self.after_export.is_some()
+            || self.export.is_some()
+            || self.freeze.is_some()
+            || self.pending_project_save.is_some()
+            || self.parameter_recording.pending(stamp)
+            || self.tempo_recording.transport_drag_pending()
+            || self.playback.playing && self.tempo_recording.write_armed()
+    }
+
     pub(super) fn mcp_reviews(&mut self, ctx: &Context) {
+        if let Some(workspace) = self.workspace.as_ref() {
+            let busy = self.mcp.server.is_none() || self.mcp_plugin_busy(workspace.session.stamp());
+            if let Some(workspace) = &mut self.workspace
+                && self
+                    .device_editor
+                    .poll_mcp_parameters(&mut workspace.session, busy)
+            {
+                self.revision_changed(ctx);
+            }
+        }
         #[cfg(unix)]
         if self.scripts.take_generated_multisample() {
             self.mcp.host.mosaic.refresh_generated(ctx);

@@ -50,6 +50,7 @@ pub(super) struct PluginInspector {
     #[cfg(target_os = "macos")]
     catalog: Option<Result<Vec<PluginDescriptor>, String>>,
     editor: Option<ActiveEditor>,
+    parameter_job: Option<mcp::parameters::Job>,
     pending_open: Option<(Target, bool)>,
     pub(super) focus: Option<super::HostedFocus>,
     approval: Option<(HostedApproval, bool)>,
@@ -1415,8 +1416,7 @@ impl Target {
                 Some(SavedState::Insert(state_reference(value).ok()?))
             }
             SavedState::Rack { rack, .. } => {
-                let leaf =
-                    session.hosted_rack_effect(self.track, rack, self.device, self.plugin)?;
+                let leaf = session.hosted_rack_child(self.track, rack, self.device, self.plugin)?;
                 Some(SavedState::Rack {
                     rack,
                     bytes: leaf.state,
