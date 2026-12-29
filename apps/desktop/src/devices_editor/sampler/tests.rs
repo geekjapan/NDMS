@@ -1075,6 +1075,73 @@ fn sampler_analyzes_selected_pcm_and_commits_slice_edits_once() {
 }
 
 #[test]
+fn sampler_analysis_finishes_on_another_tab_and_never_overwrites_a_newer_edit() {
+    let mut h = Harness::with_audio(analysis_signal());
+    let (_, shapes) = h.waveform();
+    let switch = card_test::text_position(&shapes, "Mod");
+    assert!(
+        h.click(card_test::text_position(&shapes, "Slice"))
+            .is_empty()
+    );
+    let mut edits = h.click(switch);
+    edits.extend(wait_for_analysis(&mut h));
+    assert_eq!(
+        edits.len(),
+        1,
+        "Slice must finish without returning to Sample"
+    );
+    h.apply(&edits);
+    assert_eq!(h.program().cuts(), &[-12000, -36000, -60000, -84000]);
+    let (shapes, edits) = h.frame(vec![]);
+    assert!(edits.is_empty());
+    card_test::text_position(&shapes, "Pitch env");
+    h.session.undo(h.session.stamp()).unwrap();
+    assert!(h.frame(vec![]).1.is_empty());
+    assert!(!h.program().sliced);
+    h.session.redo(h.session.stamp()).unwrap();
+    assert!(
+        h.click(card_test::text_position(&shapes, "Sample"))
+            .is_empty()
+    );
+    let (_, shapes) = h.waveform();
+    assert!(
+        h.click(card_test::text_position(&shapes, "Beat cuts"))
+            .is_empty()
+    );
+    let (_, shapes) = h.waveform();
+    let detect = card_test::text_position(&shapes, "Detect BPM");
+    assert!(h.click(detect).is_empty());
+    let mut edits = h.click(switch);
+    edits.extend(wait_for_analysis(&mut h));
+    assert_eq!(edits.len(), 1);
+    h.apply(&edits);
+    assert_eq!(h.program().source_bpm, 120.);
+    let beats: Vec<_> = (1..16).map(|i| -6000 * i).collect();
+    assert_eq!(h.program().cuts(), beats);
+    h.session.undo(h.session.stamp()).unwrap();
+    assert_eq!(h.program().source_bpm, 0.);
+    assert_eq!(h.program().cuts(), &[-12000, -36000, -60000, -84000]);
+    let (shapes, edits) = h.frame(vec![]);
+    assert!(edits.is_empty());
+    assert!(
+        h.click(card_test::text_position(&shapes, "Sample"))
+            .is_empty()
+    );
+    let (_, shapes) = h.waveform();
+    assert!(
+        h.click(card_test::text_position(&shapes, "Detect BPM"))
+            .is_empty()
+    );
+    let mut manual = h.program();
+    manual.source_bpm = 83.;
+    manual.set_cuts(vec![400, 28000]);
+    h.set_program(manual.clone());
+    assert!(h.click(switch).is_empty());
+    assert!(wait_for_analysis(&mut h).is_empty());
+    assert_eq!(h.program(), manual);
+}
+
+#[test]
 fn sampler_detects_tempo_off_thread_and_discards_stale_results() {
     let mut h = Harness::with_audio(analysis_signal());
     let (_, shapes) = h.waveform();
