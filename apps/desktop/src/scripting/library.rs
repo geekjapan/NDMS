@@ -14,6 +14,7 @@ use ndms_session::{ScriptAsset, ScriptAssetKind};
 use serde_json::{Value, json};
 
 use super::{Intent, display_source};
+use crate::custom_devices::export::{Confirmation, Destination};
 use crate::theme;
 
 #[derive(Default)]
@@ -24,6 +25,7 @@ pub(super) struct Library {
 
 struct Listing {
     entries: Vec<Entry>,
+    export: Option<Confirmation<Entry>>,
     reserved_ids: BTreeSet<String>,
     unreadable: usize,
 }
@@ -91,6 +93,7 @@ impl Library {
     pub(super) fn refresh(&mut self) -> Result<(), String> {
         let mut listing = Listing {
             entries: Vec::new(),
+            export: None,
             reserved_ids: BTreeSet::new(),
             unreadable: 0,
         };
@@ -143,7 +146,7 @@ impl Library {
         Ok(())
     }
 
-    pub(super) fn show(&self, ui: &mut Ui, busy: bool, intent: &mut Option<Intent>) {
+    pub(super) fn show(&mut self, ui: &mut Ui, busy: bool, intent: &mut Option<Intent>) {
         if !self.available() {
             return;
         }
@@ -156,7 +159,7 @@ impl Library {
             }
             return;
         }
-        let listing = self.listing.as_ref().expect("open library");
+        let listing = self.listing.as_mut().expect("open library");
         ui.horizontal_wrapped(|ui| {
             ui.label("Script library");
             if ui
@@ -217,10 +220,22 @@ impl Library {
                             if ui.add_enabled(!busy, theme::quiet_button(action)).clicked() {
                                 *intent = Some(Intent::OpenLibrary(entry.clone()));
                             }
+                            if ui
+                                .add_enabled(!busy, theme::quiet_button("Export…"))
+                                .clicked()
+                                && let Some(path) = choose_export(&entry.id)
+                                && let Some((path, entry)) =
+                                    Confirmation::select(&mut listing.export, path, entry.clone())
+                            {
+                                *intent = Some(Intent::ExportLibrary(entry, path));
+                            }
                         });
                     });
                 }
             });
+        if let Some((path, entry)) = Confirmation::show(&mut listing.export, ui) {
+            *intent = Some(Intent::ExportLibrary(entry, path));
+        }
     }
 
     pub(super) fn find(&self, id: &str) -> Result<Option<(Entry, ImportedTool)>, String> {
@@ -512,10 +527,11 @@ fn asset_metadata(asset: &ScriptAsset) -> Result<Value, String> {
     Ok(metadata)
 }
 
-pub(super) fn export(
-    destination: &crate::custom_devices::export::Destination,
-    asset: &ScriptAsset,
-) -> Result<(), String> {
+pub(super) fn choose_export(id: &str) -> Option<PathBuf> {
+    crate::files::choose_destination("Export a Nota tool", id, "notatool", None)
+}
+
+pub(super) fn export(destination: &Destination, asset: &ScriptAsset) -> Result<(), String> {
     let path = destination.path();
     if !path.is_absolute()
         || !path

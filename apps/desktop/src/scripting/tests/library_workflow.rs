@@ -92,6 +92,10 @@ impl View {
     }
 
     fn click(&mut self, session: &mut ProjectSession, label: &str) {
+        self.try_click(session, label).unwrap();
+    }
+
+    fn try_click(&mut self, session: &mut ProjectSession, label: &str) -> Result<(), String> {
         let (target, node) = self
             .frame(session, None)
             .into_iter()
@@ -103,7 +107,10 @@ impl View {
             "{label:?} is out of bounds: {rect:?}"
         );
         self.frame(session, Some(target));
-        assert!(!matches!(self.panel.feedback, Some(Err(_))));
+        match &self.panel.feedback {
+            Some(Err(message)) => Err(message.clone()),
+            _ => Ok(()),
+        }
     }
 
     fn send(&mut self, session: &mut ProjectSession, intent: Intent) -> Result<(), String> {
@@ -1078,4 +1085,54 @@ fn f2402_tool_overwrite_requires_confirmation_and_reopens_without_approval() {
         reopened.send(&mut recipient, Intent::Run).unwrap_err(),
         "Approve these bytes first."
     );
+}
+
+#[test]
+fn f2402_library_row_exports_the_saved_tool_even_when_the_project_uses_its_id() {
+    let (root, sidecar, mut session) = fixture(PROJECT.as_bytes());
+    let root = root.path().canonicalize().unwrap();
+    let id = entries(session.document())[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let dir = legacy(&root, &id, "script", SAVED);
+    let source = dir.join(format!("{id}.js"));
+    let output = root.join("Library.notatool");
+    fs::write(&output, "old").unwrap();
+    let mut view = View::new(&root);
+    let stamp = session.stamp();
+    view.click(&mut session, "Open script library");
+    for (choice, change) in [
+        ("Cancel export", false),
+        ("Replace", true),
+        ("Replace", false),
+    ] {
+        crate::files::TEST_DESTINATION.with_borrow_mut(|path| *path = Some(output.clone()));
+        view.click(&mut session, "Export…");
+        assert_eq!(fs::read(&output).unwrap(), b"old");
+        if change {
+            fs::write(&source, "// external edit").unwrap();
+        }
+        let result = view.try_click(&mut session, choice);
+        if change {
+            assert!(result.unwrap_err().contains("library copy changed"));
+            assert_eq!(fs::read(&output).unwrap(), b"old");
+            fs::write(&source, SAVED).unwrap();
+            view.click(&mut session, "Refresh library");
+        } else {
+            result.unwrap();
+        }
+        assert_eq!(session.stamp(), stamp);
+        assert!(view.panel.review.is_none() && view.panel.draft.is_none());
+    }
+    let tool = ImportedTool::open(&output).unwrap();
+    assert_eq!(tool.id(), id);
+    assert_eq!(tool.name(), "Library example");
+    assert_eq!(tool.kind(), BundleScriptKind::JavaScript);
+    assert_eq!(tool.author(), "Synthetic");
+    assert_eq!(tool.description(), "Library draft");
+    assert_eq!(tool.version(), 3);
+    assert_eq!(tool.source(), SAVED);
+    assert_eq!(fs::read_to_string(sidecar).unwrap(), PROJECT);
+    assert_eq!(fs::read_to_string(source).unwrap(), SAVED);
 }

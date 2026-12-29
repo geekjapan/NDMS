@@ -106,6 +106,22 @@ fn kind_label(kind: &ScriptAssetKind) -> &'static str {
     }
 }
 
+fn imported_asset(tool: &ImportedTool) -> ScriptAsset {
+    ScriptAsset {
+        id: tool.id().to_ascii_lowercase(),
+        name: tool.name().trim_end().to_owned(),
+        kind: match tool.kind() {
+            BundleScriptKind::JavaScript => ScriptAssetKind::Script,
+            BundleScriptKind::ToolPatch => ScriptAssetKind::ToolPatch,
+        },
+        source: tool.source().to_owned(),
+        version: tool.version(),
+        enabled: true,
+        author: Some(tool.author().to_owned()),
+        description: Some(tool.description().to_owned()),
+    }
+}
+
 impl Draft {
     pub(super) fn tools_changed(&mut self) {
         self.patch_graph.tools_changed();
@@ -179,19 +195,19 @@ impl Draft {
     ) -> Self {
         let items = entries(session.document());
         let mut draft = Self::new();
+        draft.asset = imported_asset(tool);
         let asset = &mut draft.asset;
-        asset.kind = match tool.kind() {
-            BundleScriptKind::JavaScript => ScriptAssetKind::Script,
-            BundleScriptKind::ToolPatch => ScriptAssetKind::ToolPatch,
-        };
-        let id = tool.id().to_ascii_lowercase();
-        if !script_slot_occupied(session.document(), &id, &asset.kind, tool.source(), None)
-            && !library.is_some_and(|items| items.contains_id(&id))
+        if script_slot_occupied(
+            session.document(),
+            &asset.id,
+            &asset.kind,
+            tool.source(),
+            None,
+        ) || library.is_some_and(|items| items.contains_id(&asset.id))
         {
-            asset.id = id;
+            asset.id = new_script_id();
         }
-        let mut base = tool.name().trim_end().to_owned();
-        asset.name = base.clone();
+        let mut base = asset.name.clone();
         let names: HashSet<_> = items
             .iter()
             .filter_map(|entry| entry["name"].as_str())
@@ -212,10 +228,6 @@ impl Draft {
             }
             asset.name = format!("{}{suffix}", base.trim_end());
         }
-        asset.source = tool.source().to_owned();
-        asset.version = tool.version();
-        asset.author = Some(tool.author().to_owned());
-        asset.description = Some(tool.description().to_owned());
         draft
     }
 
@@ -385,12 +397,7 @@ impl Draft {
                 }
             }
             if ui.add(theme::quiet_button("Export .notatool…")).clicked()
-                && let Some(path) = crate::files::choose_destination(
-                    "Export a Nota tool",
-                    &self.asset.id,
-                    "notatool",
-                    None,
-                )
+                && let Some(path) = library::choose_export(&self.asset.id)
                 && let Some((destination, _)) =
                     Confirmation::select(&mut self.export, path, self.asset.clone())
             {
@@ -985,6 +992,11 @@ impl ScriptPanel {
             }
             Intent::RefreshLibrary => self.library.refresh()?,
             Intent::CloseLibrary => self.library.close(),
+            Intent::ExportLibrary(entry, destination) => {
+                let tool = self.library.recheck(&entry)?;
+                library::export(&destination, &imported_asset(&tool))?;
+                self.authoring_notice = Some("Exported .notatool.");
+            }
             Intent::OpenLibrary(entry) => {
                 if self.draft.is_some() {
                     return Err("Close the active editor before opening a library copy.".into());

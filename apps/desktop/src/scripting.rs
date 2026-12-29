@@ -149,6 +149,7 @@ enum Intent {
     RefreshLibrary,
     CloseLibrary,
     OpenLibrary(library::Entry),
+    ExportLibrary(library::Entry, crate::custom_devices::export::Destination),
     SaveLibrary,
     SaveLibraryCopy,
     UpdateLibrary,
@@ -2532,6 +2533,7 @@ impl ScriptPanel {
             | Intent::RefreshLibrary
             | Intent::CloseLibrary
             | Intent::OpenLibrary(_)
+            | Intent::ExportLibrary(..)
             | Intent::SaveLibrary
             | Intent::SaveLibraryCopy
             | Intent::UpdateLibrary
