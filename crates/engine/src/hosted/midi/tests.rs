@@ -302,3 +302,192 @@ fn saturated_packet_defers_the_member_release_and_resets_in_order() {
         ]
     );
 }
+
+fn rack_delivery(nested: bool) {
+    use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
+    const PLUGIN: &str = "vst3:42424242424242424242424242424242";
+    let leaf = Child {
+        plugin_id: PLUGIN.into(),
+        ..Child::default()
+    };
+    let instrument = if nested {
+        let mut drum = RackState::empty(RackKind::Drum);
+        drum.chains.push(Chain {
+            instrument: leaf,
+            trigger: 60,
+            tune: 7,
+            ..Chain::default()
+        });
+        Child {
+            kind: 4,
+            payload: Payload::Rack(Box::new(drum)),
+            ..Child::default()
+        }
+    } else {
+        leaf
+    };
+    let mut rack = RackState::empty(RackKind::Instrument);
+    rack.chains.push(Chain {
+        instrument,
+        midi: vec![Child {
+            kind: 4,
+            ..Child::default()
+        }],
+        ..Chain::default()
+    });
+    rack.chains.push(Chain {
+        instrument: Child {
+            kind: 0,
+            ..Child::default()
+        },
+        ..Chain::default()
+    });
+    let doc = document(json!([{"pitch":60,"start":5.0/SPB,"length":96.0/SPB,
+        "mpe":{"bendRoute":[0,1536],"bend":[0,24],"pressure":[0,1],"slide":[0,0]}}]));
+    let (doc, state) = doc.with_plugin_state(&rack.encode().unwrap()).unwrap();
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"][0]["instrument"] = json!({"kind":3,"state":state});
+    let doc = doc.with_manifest(manifest).unwrap();
+    let pitch = if nested { 67 } else { 60 };
+    let expected = [
+        (5, [0x91, pitch, 127], Some(0)),
+        (5, [0xe1, 127, 95], None),
+        (5, [0xd1, 127, 0], None),
+        (5, [0xb1, 74, 0], None),
+        (101, [0x81, pitch, 0], Some(0)),
+        (101, [0xe1, 0, 64], None),
+        (101, [0xd1, 0, 0], None),
+        (101, [0xb1, 74, 64], None),
+    ];
+    let run = |doc: &ProjectDocument, block: usize| {
+        let (host, sink) = diagnostics::rack_instrument(RATE, PLUGIN, nested.then_some(0)).unwrap();
+        let mut renderer = Renderer::prepare_hosted(
+            doc,
+            RATE,
+            host,
+            &Default::default(),
+            StreamingPolicy::Memory,
+            [],
+        )
+        .unwrap();
+        let pcm = if block == 0 {
+            let mut pcm = vec![[0.0; 2]; 512];
+            for frames in pcm.chunks_mut(37) {
+                renderer.process(frames);
+            }
+            pcm
+        } else {
+            offline(renderer).render(512, block).unwrap().frames
+        };
+        (wire(&sink), pcm)
+    };
+    let (events, pcm) = run(&doc, 0);
+    assert_eq!(events, expected);
+    assert!(pcm.iter().flatten().any(|sample| sample.abs() > 1e-6));
+    let mut plain = doc.manifest().clone();
+    plain["tracks"][0]["midiClips"][0]["notes"][0]["mpe"]
+        .as_object_mut()
+        .unwrap()
+        .remove("bendRoute");
+    let plain = doc.with_manifest(plain).unwrap();
+    assert_eq!(run(&plain, 0).1, pcm);
+    for block in [17, 128] {
+        let (events, pcm) = run(&doc, block);
+        assert_eq!(events, expected);
+        assert_eq!(run(&plain, block).1, pcm);
+    }
+}
+
+#[test]
+fn instrument_rack_sends_expression_after_midi_effects_without_changing_builtin_audio() {
+    rack_delivery(false);
+}
+
+#[test]
+fn nested_drum_pad_sends_expression_for_its_tuned_key_without_changing_builtin_audio() {
+    rack_delivery(true);
+}
+
+#[test]
+fn loop_wrap_releases_the_old_member_before_reusing_it() {
+    let doc = document(json!([{"pitch":60,"start":0,"length":96.0/SPB,
+        "mpe":{"bendRoute":[0,1536],"bend":[0,24]}}]));
+    let mut manifest = doc.manifest().clone();
+    manifest["transport"] = json!({"bpm":120,"loopOn":true,"loopStart":0,"loopEnd":64.0/SPB});
+    let (mut renderer, sink) = render(&doc.with_manifest(manifest).unwrap());
+    for frames in [[0.0; 2]; 192].chunks_mut(17) {
+        renderer.process(frames);
+    }
+    assert_eq!(
+        wire(&sink),
+        [
+            (0, [0x91, 60, 127], Some(0)),
+            (0, [0xe1, 127, 95], None),
+            (64, [0x81, 60, 0], Some(0)),
+            (64, [0xe1, 0, 64], None),
+            (64, [0x91, 60, 127], Some(0)),
+            (64, [0xe1, 127, 95], None),
+            (128, [0x81, 60, 0], Some(0)),
+            (128, [0xe1, 0, 64], None),
+            (128, [0x91, 60, 127], Some(0)),
+            (128, [0xe1, 127, 95], None),
+        ]
+    );
+}
+
+#[test]
+fn seek_chases_the_interpolated_bend_and_the_other_dimensions() {
+    let doc = document(json!([{"pitch":60,"start":0,"length":80.0/SPB,
+        "mpe":{"bendRoute":[0,65],"bend":[0,0,64.0/SPB,2],"pressure":[0,1],"slide":[0,0]}}]));
+    let (renderer, sink) = render(&doc);
+    let mut renderer = offline(renderer);
+    renderer.render(11, 11).unwrap();
+    renderer.seek(32).unwrap();
+    renderer.render(64, 7).unwrap();
+    assert_eq!(
+        wire(&sink),
+        [
+            (0, [0xb0, 123, 0], None),
+            (0, [0xb0, 64, 0], None),
+            (0, [0x90, 60, 127], Some(0)),
+            (0, [0xe0, 127, 95], None),
+            (0, [0xd0, 127, 0], None),
+            (0, [0xb0, 74, 0], None),
+            (32, [0xe0, 127, 127], None),
+            (48, [0x80, 60, 0], Some(0)),
+            (48, [0xe0, 0, 64], None),
+            (48, [0xd0, 0, 0], None),
+            (48, [0xb0, 74, 64], None),
+        ]
+    );
+}
+
+#[test]
+fn session_slot_uses_the_same_host_route_on_each_iteration() {
+    let doc = document(json!([]));
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"][0]["sessionSlots"] = json!([{
+        "scene":0,"lengthBeats":64.0/SPB,"notes":[{"pitch":60,"start":5.0/SPB,"length":16.0/SPB,
+        "mpe":{"bendRoute":[0,1536],"bend":[0,24]}}]
+    }]);
+    let (mut renderer, sink) = render(&doc.with_manifest(manifest).unwrap());
+    renderer.queue_slot_immediate(0, 0).unwrap();
+    renderer.process(&mut [[0.0; 2]; 128]);
+    let messages: Wire = wire(&sink)
+        .into_iter()
+        .filter(|(_, d, _)| d[0] & 0xf0 != 0xb0)
+        .collect();
+    assert_eq!(
+        messages,
+        [
+            (5, [0x91, 60, 127], Some(0)),
+            (5, [0xe1, 127, 95], None),
+            (21, [0x81, 60, 0], Some(0)),
+            (21, [0xe1, 0, 64], None),
+            (69, [0x91, 60, 127], Some(0)),
+            (69, [0xe1, 127, 95], None),
+            (85, [0x81, 60, 0], Some(0)),
+            (85, [0xe1, 0, 64], None),
+        ]
+    );
+}

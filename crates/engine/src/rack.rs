@@ -472,9 +472,9 @@ impl TrackInstrument {
             }
             Self::Rack(rack, meter) => {
                 let len = frames.len();
-                rack.process_routed_offline(
+                rack.process_with_routes(
                     frames,
-                    events,
+                    (events, keys.timeline),
                     ProcessContext {
                         start_frame: start,
                         beat,
