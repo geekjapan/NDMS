@@ -3095,7 +3095,7 @@ impl AudioEndpoint {
             if let Some(writer) = writer {
                 if !writer.render(renderer, frames, cue.as_deref_mut(), emit, source) {
                     frames.fill([0.0; 2]);
-                    if let Some(cue) = cue.as_deref_mut() {
+                    if let Some(cue) = cue {
                         cue.fill([0.0; 2]);
                     }
                 }

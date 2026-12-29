@@ -145,7 +145,7 @@ impl MidiKeys {
             },
         };
         if doc.manifest()["tracks"].get(source).is_none()
-            || row[part].as_i64().unwrap_or(-1) != -1
+            || (mode != MidiKeyMode::Trigger && row[part].as_i64().unwrap_or(-1) != -1)
             || self.at(target).any(|key| key.child == child)
         {
             return Err(RenderError::InvalidSetting(
@@ -214,6 +214,10 @@ impl MidiKeys {
         }
         let mut manifest = doc.manifest().clone();
         for key in &self.notes {
+            // Shutter also hears the audio of the source (EngineRouting.cpp 116).
+            if matches!(key.current, MidiKey::Trigger(_)) {
+                continue;
+            }
             let bus = match key.target.node {
                 NodeId::Master => &mut manifest["master"],
                 NodeId::Track(index) => &mut manifest["tracks"][index],
