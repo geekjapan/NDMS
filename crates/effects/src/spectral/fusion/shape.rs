@@ -24,6 +24,7 @@ struct Band {
     gain: [f32; 2],
 }
 
+#[derive(Clone)]
 pub(super) struct ShapeBank {
     config: Vec<BandConfig>,
     channels: [Vec<Band>; 2],
@@ -122,11 +123,6 @@ impl ShapeBank {
             cfg.gain = gain as f32;
             cfg.phase = Complex32::new((cal.re / gain) as f32, (cal.im / gain) as f32);
         }
-        let times = if smooth {
-            [0.006, 0.055, 0.140]
-        } else {
-            [0.00025, 0.014, 0.040]
-        };
         Self {
             config,
             channels: std::array::from_fn(|_| {
@@ -139,12 +135,27 @@ impl ShapeBank {
                 ]
             }),
             semitones,
-            poles: times.map(|t| (-1.0 / (t * rate)).exp() as f32),
+            poles: Self::poles(rate, smooth),
             smooth,
             control: 0,
             mosaic_poles: [0.012, 0.015].map(|seconds| (-1.0 / (seconds * rate)).exp() as f32),
             mosaic_mix: 0.0,
         }
+    }
+
+    fn poles(rate: f64, smooth: bool) -> [f32; 3] {
+        let times = if smooth {
+            [0.006, 0.055, 0.140]
+        } else {
+            [0.00025, 0.014, 0.040]
+        };
+        times.map(|t| (-1.0 / (t * rate)).exp() as f32)
+    }
+
+    pub(super) fn configure(&mut self, rate: f64, smooth: bool) {
+        self.smooth = smooth;
+        self.poles = Self::poles(rate, smooth);
+        self.reset();
     }
 
     pub(super) fn reset(&mut self) {

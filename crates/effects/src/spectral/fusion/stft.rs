@@ -71,6 +71,13 @@ impl Algorithm {
         ALL[(value * 14.0).round() as usize]
     }
 
+    pub(super) fn standard_envelope(self) -> bool {
+        matches!(
+            self,
+            Self::Spectral | Self::Weave | Self::Clear | Self::Fracture | Self::Transplant
+        )
+    }
+
     pub(super) fn window(self, resolution: usize, rate: f64) -> usize {
         let size = match self {
             Self::ShapeSmooth | Self::ShapeCrisp => return 0,
@@ -249,6 +256,51 @@ impl Analysis {
         };
         analysis.reset();
         analysis
+    }
+
+    // These algorithms use the same F0-adaptive envelope. Copy its history
+    // into preallocated storage, retaining the destination's own phase tracks.
+    fn share(&mut self, source: &Self, track: bool) {
+        for ch in 0..2 {
+            self.bins[ch].copy_from_slice(&source.bins[ch]);
+            self.previous[ch].copy_from_slice(&source.previous[ch]);
+        }
+        for (dst, src) in self.mag_hist.iter_mut().zip(&source.mag_hist) {
+            dst.copy_from_slice(src);
+        }
+        self.mag.copy_from_slice(&source.mag);
+        self.prev_mag.copy_from_slice(&source.prev_mag);
+        self.envelope.copy_from_slice(&source.envelope);
+        self.log_env.copy_from_slice(&source.log_env);
+        self.gamma_env.copy_from_slice(&source.gamma_env);
+        self.inst_freq.copy_from_slice(&source.inst_freq);
+        self.prev_offset.copy_from_slice(&source.prev_offset);
+        self.tonality.copy_from_slice(&source.tonality);
+        self.percussive.copy_from_slice(&source.percussive);
+        self.hist_pos = source.hist_pos;
+        self.energy = source.energy;
+        self.l1_slope = source.l1_slope;
+        self.l2_slope = source.l2_slope;
+        self.fundamental = source.fundamental;
+        self.transient_strength = source.transient_strength;
+        self.unvoiced_score = source.unvoiced_score;
+        self.centroid = source.centroid;
+        self.brightness = source.brightness;
+        let old_count = self.peak_count;
+        if track {
+            std::mem::swap(&mut self.history, &mut self.peaks);
+        }
+        self.peak_count = source.peak_count;
+        let peaks = &mut self.peaks[..self.peak_count];
+        peaks.copy_from_slice(&source.peaks[..self.peak_count]);
+        if track {
+            let mut old = 0;
+            for peak in peaks {
+                peak.rotation = Complex::new(1.0, 0.0);
+                peak.shift = 0.0;
+                peak.track(&self.history[..old_count], &mut old, true);
+            }
+        }
     }
 
     fn reset(&mut self) {
@@ -703,6 +755,7 @@ impl Stft {
         inputs: &Inputs,
         ctl: &Controls,
         contour: Option<&Contour>,
+        shared: Option<&Self>,
     ) -> [Frame; 2] {
         self.finish_clear_hop();
         let sample = self.path.sample as usize;
@@ -735,8 +788,21 @@ impl Stft {
                     .stage_clear_noise(1..self.path.clear_noise_missing, self.path.sample);
                 self.path.clear_noise_missing = 0;
             }
-            for (frame, input) in self.analysed.iter_mut().zip(&inputs.rings) {
-                self.path.record_hop(frame, input, ctl);
+            if let Some(active) = shared {
+                debug_assert_eq!(self.path.sample, active.path.sample);
+                for (frame, source) in self.analysed.iter_mut().zip(&active.analysed) {
+                    frame.share(source, ctl.algorithm == Algorithm::Spectral);
+                    if ctl.algorithm == Algorithm::Fracture {
+                        self.path.compute_atom_features(frame, ctl.detail);
+                    }
+                    if frame.peak_count == 0 && frame.energy > MIN_POWER {
+                        self.path.detect_partials(frame, true);
+                    }
+                }
+            } else {
+                for (frame, input) in self.analysed.iter_mut().zip(&inputs.rings) {
+                    self.path.record_hop(frame, input, ctl);
+                }
             }
             if ctl.algorithm == Algorithm::Braid {
                 let mut product = std::mem::take(&mut self.path.product);
@@ -827,7 +893,7 @@ mod tests {
             for hop_sample in [first_hop, first_hop + hop] {
                 while stft.path.sample < hop_sample {
                     inputs.push(stft.path.sample, [[0.25, -0.125], [-0.5, 0.0625]]);
-                    stft.process(&inputs, &controls, None);
+                    stft.process(&inputs, &controls, None, None);
                 }
                 for (direction, spectrum) in stft.path.phase_memory.iter().enumerate() {
                     for (ch, channel) in spectrum.iter().enumerate() {
@@ -872,8 +938,8 @@ mod tests {
                     ((sample * 17 % 33) as f32 - 16.0) / 32.0,
                 ];
                 inputs.push(sample, [a, b]);
-                let actual = deferred.process(&inputs, &controls, None);
-                let expected = eager.process(&inputs, &controls, None);
+                let actual = deferred.process(&inputs, &controls, None, None);
+                let expected = eager.process(&inputs, &controls, None, None);
                 eager.finish_clear_hop();
                 assert_eq!(
                     actual.map(|pair| pair.map(f32::to_bits)),
