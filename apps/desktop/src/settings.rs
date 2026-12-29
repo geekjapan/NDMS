@@ -2627,13 +2627,47 @@ impl Preferences {
                         | Record
                         | RetryTake
                         | Metronome
-                        | GridTriplets
-                        | GridSnap
-                        | GridAdaptive
                 ) && matches!(event, Event::Key { repeat: true, .. }));
             !matches
         });
         found
+    }
+
+    /// Grid keys as Nota runs them while they are held. The main window repeats the key its menu
+    /// carries and runs any other key once per press. A floating window repeats every key.
+    pub(crate) fn consume_grid(
+        &self,
+        input: &mut InputState,
+        command: Shortcut,
+        floating: bool,
+    ) -> bool {
+        let bindings = self.bindings(command);
+        let menu_key = bindings
+            .into_iter()
+            .flatten()
+            .next()
+            .filter(|binding| fits_menu(*binding));
+        let mut runs = false;
+        input.events.retain(|event| {
+            let Event::Key {
+                key,
+                pressed: true,
+                repeat,
+                modifiers,
+                ..
+            } = event
+            else {
+                return true;
+            };
+            let Some(binding) = bindings.into_iter().flatten().find(|binding| {
+                *key == binding.logical_key && modifiers.matches_exact(binding.modifiers)
+            }) else {
+                return true;
+            };
+            runs |= !repeat || floating || menu_key == Some(binding);
+            false
+        });
+        runs
     }
 
     pub(crate) fn consume_browser(&self, input: &mut InputState, command: Shortcut) -> bool {
@@ -2655,6 +2689,19 @@ impl Preferences {
         }
         None
     }
+}
+
+/// A chord or a bare F1–F12, the keys a menu item can show.
+fn fits_menu(binding: KeyboardShortcut) -> bool {
+    use Key::{F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12};
+    let modifiers = binding.modifiers;
+    modifiers.command
+        || modifiers.ctrl
+        || modifiers.alt
+        || matches!(
+            binding.logical_key,
+            F1 | F2 | F3 | F4 | F5 | F6 | F7 | F8 | F9 | F10 | F11 | F12
+        )
 }
 
 fn shares_loop_binding(a: Shortcut, b: Shortcut, binding: KeyboardShortcut) -> bool {

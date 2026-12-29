@@ -45,7 +45,7 @@ pub(crate) fn shortcuts(ctx: &egui::Context, prefs: &Preferences, actions: &mut 
             return;
         }
         for id in GRID_KEYS {
-            if prefs.consume(input, id) {
+            if prefs.consume_grid(input, id, host != egui::ViewportId::ROOT) {
                 actions.push(Action::Grid(id, host));
             }
         }

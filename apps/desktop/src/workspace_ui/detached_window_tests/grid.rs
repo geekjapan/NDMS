@@ -109,6 +109,102 @@ fn f0268_rebound_grid_keys_replace_the_defaults_in_both_windows() {
     }
 }
 
+/// Presses a key, repeats it while held, then releases it. Returns the snap state per frame.
+fn hold(ui: &mut DesktopWindows, host: ViewportId, button: Key, modifiers: Modifiers) -> [bool; 3] {
+    let snap = |ui: &DesktopWindows| {
+        let prefs = &ui.app.settings.current;
+        if host == ROOT {
+            prefs.arrangement_grid.snap
+        } else {
+            prefs.clip_grid.snap
+        }
+    };
+    let states = [false, true, true].map(|again| {
+        let mut down = key(button, modifiers);
+        if let Event::Key { repeat, .. } = &mut down {
+            *repeat = again;
+        }
+        ui.frame(raw(host, true, vec![down]));
+        snap(ui)
+    });
+    let mut up = key(button, modifiers);
+    if let Event::Key { pressed, .. } = &mut up {
+        *pressed = false;
+    }
+    ui.frame(raw(host, true, vec![up]));
+    states
+}
+
+#[test]
+fn f0268_held_grid_keys_repeat_like_the_menu_and_bare_keys_run_once_in_the_main_window() {
+    let mut ui = DesktopWindows::new();
+    ui.open_clip_and_mixer();
+    let toggles = [false, true, false];
+    let once = [false; 3];
+    for host in [ROOT, clip_id()] {
+        assert_eq!(hold(&mut ui, host, Key::Num4, Modifiers::COMMAND), toggles);
+        press(&mut ui, host, Key::Num4, Modifiers::COMMAND);
+    }
+    for (primary, alternative, held, repeats_in_main) in [
+        (
+            (Modifiers::NONE, Key::F6),
+            None,
+            (Modifiers::NONE, Key::F6),
+            true,
+        ),
+        (
+            (Modifiers::NONE, Key::B),
+            None,
+            (Modifiers::NONE, Key::B),
+            false,
+        ),
+        (
+            (Modifiers::COMMAND, Key::Num4),
+            Some((Modifiers::ALT, Key::F7)),
+            (Modifiers::ALT, Key::F7),
+            false,
+        ),
+    ] {
+        let binding = |(modifiers, key)| egui::KeyboardShortcut::new(modifiers, key);
+        let mut prefs = serde_json::json!({"shortcuts": {"grid.snap": binding(primary)}});
+        if let Some(alternative) = alternative {
+            prefs["alternate_shortcuts"] = serde_json::json!({"grid.snap": binding(alternative)});
+        }
+        ui.app.settings.current = serde_json::from_value(prefs).unwrap();
+        ui.idle(ROOT);
+        for host in [ROOT, clip_id()] {
+            assert_eq!(
+                hold(&mut ui, host, held.1, held.0),
+                if host != ROOT || repeats_in_main {
+                    toggles
+                } else {
+                    once
+                },
+                "{held:?} {host:?}"
+            );
+        }
+    }
+    // The same rule for the two density commands: bare B moves one step or two.
+    ui.app.settings.current = serde_json::from_value(serde_json::json!({
+        "shortcuts": {"grid.wider": egui::KeyboardShortcut::new(Modifiers::NONE, Key::B)}
+    }))
+    .unwrap();
+    ui.idle(ROOT);
+    for (host, label) in [(ROOT, "Arrangement"), (clip_id(), "Clip")] {
+        press(&mut ui, host, Key::Num1, Modifiers::COMMAND);
+        let narrow = ui.app.notice.as_ref().unwrap().message.clone();
+        press(&mut ui, host, Key::B, Modifiers::NONE);
+        let one = ui.app.notice.as_ref().unwrap().message.clone();
+        press(&mut ui, host, Key::Num1, Modifiers::COMMAND);
+        assert_eq!(ui.app.notice.as_ref().unwrap().message, narrow);
+        hold(&mut ui, host, Key::B, Modifiers::NONE);
+        let held = &ui.app.notice.as_ref().unwrap().message;
+        assert!(held.starts_with(label) && *held != narrow, "{held}");
+        assert_eq!(*held == one, host == ROOT, "{held} {one}");
+    }
+    assert!(!ui.app.workspace.as_ref().unwrap().session.can_undo());
+}
+
 #[test]
 fn f0268_the_arrangement_grid_label_follows_the_meter_at_the_playhead() {
     let mut ui = DesktopWindows::new();
