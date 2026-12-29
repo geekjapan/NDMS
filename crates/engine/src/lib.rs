@@ -1743,7 +1743,7 @@ impl Renderer {
         let source = match node {
             NodeId::Track(index) => match self.tracks.get(index)? {
                 TrackSource::Instrument(source) => source.instrument.latency_frames(),
-                TrackSource::Frozen { latency, .. } => return Some(*latency),
+                TrackSource::Frozen { latency, .. } => return Some(latency.unwrap_or(0)),
                 _ => 0,
             },
             NodeId::Master => 0,
@@ -2483,7 +2483,7 @@ enum TrackSource {
     ParallelAudio(parallel::Block),
     Frozen {
         audio: prepare::FrozenAudio,
-        latency: usize,
+        latency: Option<usize>,
     },
     Instrument(Box<PlayedInstrument>),
     Silent,

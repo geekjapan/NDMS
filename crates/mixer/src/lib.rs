@@ -27,6 +27,29 @@ pub enum NodeId {
     Master,
 }
 
+/// Latency already present in the source PCM, in frames at the mixer rate.
+#[derive(Clone, Copy, Debug)]
+pub enum SourceLatency {
+    Live(usize),
+    /// Older prints have no routing footer. A recorded zero is significant.
+    Frozen(Option<usize>),
+}
+
+impl SourceLatency {
+    fn frames(self) -> usize {
+        match self {
+            Self::Live(frames) => frames,
+            Self::Frozen(frames) => frames.unwrap_or(0),
+        }
+    }
+}
+
+impl From<usize> for SourceLatency {
+    fn from(frames: usize) -> Self {
+        Self::Live(frames)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct EffectId {
     pub node: NodeId,
@@ -118,7 +141,7 @@ impl Mixer {
             sample_rate,
             max_block,
             false,
-            |_| 0,
+            |_| SourceLatency::Live(0),
             |id| effect_latency(id.node),
         )
     }
@@ -142,13 +165,14 @@ impl Mixer {
         )
     }
 
-    /// Source latency is the intrinsic delay already incurred by each dry producer.
-    pub fn prepare_inserts_with_source_latency(
+    /// A frame count describes a live producer. Pass `SourceLatency::Frozen`
+    /// when the source already includes its routed inputs.
+    pub fn prepare_inserts_with_source_latency<S: Into<SourceLatency>>(
         doc: &ProjectDocument,
         tempo: &TempoMap,
         sample_rate: impl Into<f64>,
         max_block: usize,
-        source_latency: impl FnMut(usize) -> usize,
+        mut source_latency: impl FnMut(usize) -> S,
         effect_latency: impl FnMut(EffectId) -> usize,
     ) -> Result<Self, MixerError> {
         Self::build(
@@ -157,7 +181,7 @@ impl Mixer {
             sample_rate,
             max_block,
             true,
-            source_latency,
+            |index| source_latency(index).into(),
             effect_latency,
         )
     }
@@ -168,7 +192,7 @@ impl Mixer {
         sample_rate: impl Into<f64>,
         max_block: usize,
         inserts: bool,
-        source_latency: impl FnMut(usize) -> usize,
+        source_latency: impl FnMut(usize) -> SourceLatency,
         effect_latency: impl FnMut(EffectId) -> usize,
     ) -> Result<Self, MixerError> {
         let sample_rate = sample_rate.into();

@@ -9,7 +9,7 @@ use serde_json::Value;
 mod monitor;
 
 use crate::{
-    EffectId, Frame, InstrumentKey, MixTarget, MixerError, NodeId, Sidechain,
+    EffectId, Frame, InstrumentKey, MixTarget, MixerError, NodeId, Sidechain, SourceLatency,
     automation::{Control, ParameterLane},
     manifest::{KeySpec, Kind, Manifest, SENDS, Strip},
     pan::{Pan, PanFade, PanLaw},
@@ -512,12 +512,14 @@ impl Connections {
         let mut targets = vec![Vec::new(); count];
         for (index, strip) in strips.iter().enumerate().take(master) {
             if let Some(target) = strip.main {
-                if strips[target].kind == Kind::Instrument {
+                let destination = &strips[target];
+                if destination.kind != Kind::Instrument {
+                    targets[index].push(target);
+                } else if !matches!(destination.source_latency, SourceLatency::Frozen(_)) {
                     return Err(MixerError::InvalidSetting(format!(
                         "instrument track {target} cannot receive Main audio"
                     )));
                 }
-                targets[index].push(target);
             }
             for (bus, &gain) in strip.sends.iter().enumerate() {
                 if gain != 0.0 {
@@ -605,15 +607,15 @@ impl Graph {
         doc: &Value,
         block: usize,
         per_insert: bool,
-        mut source_latency: impl FnMut(usize) -> usize,
-        mut latency: impl FnMut(EffectId) -> usize,
+        source_latency: impl FnMut(usize) -> SourceLatency,
+        latency: impl FnMut(EffectId) -> usize,
     ) -> Result<Self, MixerError> {
         let Manifest {
             mut strips,
             main_routing,
             law,
             cue_gain,
-        } = Manifest::read(doc, per_insert)?;
+        } = Manifest::read(doc, per_insert, source_latency, latency)?;
         let mut connections = Connections::new(&strips, main_routing)?;
         let master_index = strips.len() - 1;
         let mut builder = Builder {
@@ -643,7 +645,7 @@ impl Graph {
                 .filter(|_| connections.own_solo[index] || strip.cue || !connections.solo[index]);
             let dry = builder.stage(
                 Operation::Source(dry_source, strip.id),
-                source.map_or(0, &mut source_latency),
+                strip.source_latency.frames(),
             );
             builder.stages[dry].capture_source = source.filter(|_| dry_source.is_none());
             if let Some(key) = strip.instrument_key.filter(|_| dry_source.is_some()) {
@@ -658,17 +660,13 @@ impl Graph {
             }
             let mut wet = dry;
             for insert in mem::take(&mut strip.effects) {
-                let id = EffectId {
-                    node: strip.id,
-                    slot: insert.slot,
-                };
                 automated |= !insert.lanes.is_empty();
                 let effect = builder.stage(
                     Operation::Effect {
-                        id,
+                        id: insert.id,
                         lanes: insert.lanes,
                     },
-                    latency(id),
+                    insert.latency,
                 );
                 builder.connect(effect, Input::new(wet));
                 if let Some(key) = insert.key {
@@ -716,7 +714,9 @@ impl Graph {
         for source in routing_order {
             let strip = &strips[source];
             let tap = taps[source];
-            if let Some(target) = strip.main {
+            if let Some(target) = strip.main
+                && !matches!(strips[target].source_latency, SourceLatency::Frozen(_))
+            {
                 let mut input = Input::new(tap.post);
                 input.capture_allowed = connections.routes_without_solo(&strips, source, target);
                 input.enabled = input.capture_allowed && connections.solo[source];

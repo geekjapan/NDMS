@@ -12,7 +12,7 @@ use crate::effects::Effects;
 use ndms_clip::{Clip, ClipError, ClipTempo};
 use ndms_media::Audio;
 use ndms_midi::MidiTimeline;
-use ndms_mixer::{Automation, Mixer, Point};
+use ndms_mixer::{Automation, Mixer, Point, SourceLatency};
 use ndms_project::ProjectDocument;
 use ndms_transport::{MeterMap, TempoMap};
 use serde::de::DeserializeOwned;
@@ -55,14 +55,17 @@ impl FrozenAudio {
     }
 }
 
-pub(crate) type FrozenTracks = BTreeMap<usize, (FrozenAudio, usize)>;
+pub(crate) type FrozenTracks = BTreeMap<usize, (FrozenAudio, Option<usize>)>;
 
 pub(crate) fn frozen_tracks(
     sources: impl IntoIterator<Item = (usize, impl Into<FrozenAudio>, usize)>,
 ) -> Result<FrozenTracks, RenderError> {
     let mut frozen = BTreeMap::new();
     for (track, audio, latency) in sources {
-        if frozen.insert(track, (audio.into(), latency)).is_some() {
+        if frozen
+            .insert(track, (audio.into(), Some(latency)))
+            .is_some()
+        {
             return Err(RenderError::InvalidSetting(format!(
                 "duplicate frozen track index {track}"
             )));
@@ -114,7 +117,11 @@ pub(super) fn renderer(
         if !track["frozenState"].is_null() && !frozen.contains_key(&index) {
             let state = Frozen::read_track(doc, index, sample_rate)?;
             let audio = state.for_playback(&tempo, sample_rate)?;
-            frozen.insert(index, (audio.into(), state.routing_latency(sample_rate)));
+            let latency = state
+                .routing
+                .as_ref()
+                .map(|_| state.routing_latency(sample_rate));
+            frozen.insert(index, (audio.into(), latency));
         }
     }
     let mixer_doc = (!frozen.is_empty())
@@ -168,7 +175,8 @@ pub(super) fn renderer(
         let track_type = setting::<i32>(track, "type", 0)?;
         if let Some((audio, latency)) = frozen.remove(&index) {
             let audio = frozen_audio(audio, sample_rate)?;
-            duration = duration.max(audio.frames().len().saturating_sub(latency) as u64);
+            duration =
+                duration.max(audio.frames().len().saturating_sub(latency.unwrap_or(0)) as u64);
             prepared.push(TrackSource::Frozen { audio, latency });
             continue;
         }
@@ -538,9 +546,11 @@ pub(super) fn renderer(
         sample_rate,
         MIX_FRAMES,
         |index| match &prepared[index] {
-            TrackSource::Instrument(source) => source.instrument.latency_frames(),
-            TrackSource::Frozen { latency, .. } => *latency,
-            _ => 0,
+            TrackSource::Instrument(source) => {
+                SourceLatency::Live(source.instrument.latency_frames())
+            }
+            TrackSource::Frozen { latency, .. } => SourceLatency::Frozen(*latency),
+            _ => SourceLatency::Live(0),
         },
         |id| effects.latency(id),
     )?;
@@ -703,14 +713,6 @@ fn without_frozen_inserts(
     }
     for (index, track) in tracks.iter_mut().enumerate() {
         without_frozen_cv_targets(track, Some(index), frozen);
-        if track["mainOutput"]
-            .as_u64()
-            .and_then(|index| usize::try_from(index).ok())
-            .is_some_and(|index| frozen.contains_key(&index))
-        {
-            // The print already contains this input at its compensated arrival.
-            track["mainOutput"] = Value::from(-1);
-        }
     }
     if let Some(master) = manifest.get_mut("master") {
         without_frozen_cv_targets(master, None, frozen);
