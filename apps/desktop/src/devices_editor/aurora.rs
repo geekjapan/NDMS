@@ -478,12 +478,19 @@ fn waveform_stack<const N: usize>(
     };
     let last = plots.len() - 1;
     let frame = |pos: f32| pos * last as f32;
+    // AuroraTableView.cs:35-46
+    let ink = theme::role(if on { "VizInk" } else { "TextDisabled" });
     for index in 0..=last.min(7) {
         let depth = index as f32 / last.clamp(1, 7) as f32;
+        let wash = if on {
+            [0x28, 0x40, 0x60, 0x88][index * 4 / (last.min(7) + 1)]
+        } else {
+            0xFF
+        };
         line(
             &plots[frame(depth).round() as usize],
             depth,
-            Stroke::new(1.0, theme::color(theme::LINE)),
+            Stroke::new(1.0, ink.gamma_multiply_u8(wash)),
         );
     }
     let pick = frame(position);
@@ -491,13 +498,6 @@ fn waveform_stack<const N: usize>(
     let second = (first + 1).min(last);
     let wave =
         std::array::from_fn(|i| egui::lerp(plots[first][i]..=plots[second][i], pick.fract()));
-    line(
-        &wave,
-        position,
-        Stroke::new(
-            2.0,
-            theme::color(if on { theme::INK } else { theme::SUBTLE }),
-        ),
-    );
+    line(&wave, position, Stroke::new(2.0, ink));
     response
 }
