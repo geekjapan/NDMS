@@ -383,6 +383,7 @@ fn detached_mixer_and_clip_editor_edit_and_share_one_history() {
         );
     };
     let history = |ui: &DesktopWindows, undo: bool, redo: bool| {
+        eprintln!("history {undo} {redo}");
         assert_eq!(control(&ui.root, "Undo").1.is_disabled(), !undo);
         assert_eq!(control(&ui.root, "Redo").1.is_disabled(), !redo);
     };

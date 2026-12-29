@@ -112,6 +112,12 @@ pub(crate) struct DetachedDevices<'a> {
 
 #[cfg(test)]
 impl Editor {
+    /// Shows the rows from this key down.
+    pub(crate) fn scroll_to_key(&mut self, high: u8) {
+        self.high = high;
+        self.pitch_fraction = 0.0;
+    }
+
     /// With the lanes folded, for a test that needs their room for its notes.
     fn folded() -> Self {
         let mut editor = Self::default();

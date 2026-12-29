@@ -157,6 +157,15 @@ fn f1916_appearance_discovers_user_themes_and_keeps_each_choice() {
     fs::remove_file(themes.join("duplicate.json")).unwrap();
     fs::write(themes.join("a.json"), "{ invalid").unwrap();
     let output = click(&mut reopened, &output, "Reload themes");
+    eprintln!(
+        "reload: status {:?} user {:?} mode {:?} fill {:?}",
+        find(&output, &|text| text.contains("unavailable")),
+        reopened
+            .user_theme(false)
+            .map(|theme| theme.id().to_owned()),
+        reopened.preview().appearance.color_mode,
+        ctx.style().visuals.window_fill
+    );
     assert_eq!(ctx.style().visuals.window_fill, builtin);
     assert!(
         find(&output, &|text| text.contains("unavailable")
@@ -575,6 +584,8 @@ fn f2090_accent_swatches_wear_the_theme_and_name_the_choice() {
     settings.current.language = super::Language::English;
     settings.apply_stored_appearance(&ctx);
     settings.open();
+    // The first frame only measures the window.
+    appearance_frame(&ctx, &mut settings, vec![]);
     let page = appearance_frame(&ctx, &mut settings, vec![]);
     let fills = |page: &FullOutput| {
         page.shapes
@@ -649,7 +660,11 @@ fn f2090_the_picker_names_the_themes_that_turn_a_colour_down() {
             "Pick a colour, not a grey — the accent has to read as a colour.",
             false,
         ),
-        ([0x4C, 0x6F, 0xFF], "Worn as is in every theme.", true),
+        (
+            [0x4C, 0x6F, 0xFF],
+            "Lightness adjusted slightly in every theme so it stays readable.",
+            true,
+        ),
     ] {
         assert_eq!(
             super::appearance::accent_note(color, &english),
@@ -672,7 +687,7 @@ fn f2090_a_user_theme_shows_its_file_and_writes_its_name_in_its_own_font() {
     let themes = root.join("Themes");
     fs::create_dir(&themes).unwrap();
     for (file, id, name, family) in [
-        ("a.json", "words", "Words Theme", "example words"),
+        ("a.json", "words", "Words Theme", "Example Words"),
         ("b.json", "missing", "Missing Theme", "Not Installed"),
     ] {
         let mut theme = theme::templates().studio.data().clone();

@@ -306,7 +306,6 @@ impl eframe::Storage for Profile {
     fn flush(&mut self) {}
 }
 
-/// The keys around C4 need the room of the lanes below the notes.
 fn folded_lanes() -> crate::editor::ControllerLanePreferences {
     serde_json::from_value(serde_json::json!({"collapsed": true})).unwrap()
 }
@@ -350,6 +349,8 @@ fn editing_preferences_open_selected_arrangement_detail_and_persist_keyboard_lab
     click(&mut ui, clip);
     assert!(!ui.app.editor_visible);
     click(&mut ui, clip);
+    ui.frame(vec![]);
+    ui.app.workspace.as_mut().unwrap().editor.scroll_to_key(66);
     let clip_details = ui.frame(vec![]);
     assert!(paints_text(&clip_details, "Lead / Phrase", SCREEN));
     assert!(paints_text(&clip_details, "C4", SCREEN));
