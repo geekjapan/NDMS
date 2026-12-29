@@ -21,6 +21,17 @@ struct Page {
 
 impl Page {
     fn new() -> Self {
+        // Scale leaves C major as it is and plays it an octave higher.
+        let scale = ndms_midi_effects::MidiEffectKind::Scale;
+        let mut params: Vec<_> = (0..scale.param_count())
+            .map(|index| scale.param(index).unwrap().default)
+            .collect();
+        params[1..3].copy_from_slice(&[0., 12.]);
+        let octave_up = Child {
+            kind: scale as i32,
+            params,
+            ..Child::default()
+        };
         let twin = RackChain {
             instrument: Child {
                 kind: 18,
@@ -28,6 +39,7 @@ impl Page {
             },
             key: [60, 127],
             velocity: [20, 127],
+            midi: vec![octave_up],
             ..RackChain::default()
         };
         let rack = RackState {
@@ -200,7 +212,7 @@ fn a_twin_on_a_chain_edits_its_pattern_sides_and_parts() {
 }
 
 #[test]
-fn a_twin_on_a_chain_shows_its_lfo_and_records_the_keys_of_its_zone() {
+fn a_twin_on_a_chain_shows_its_lfo_and_records_the_notes_it_gets() {
     let mut page = Page::new();
     let mut renderer = page.observe();
     page.press("LFO");
@@ -255,6 +267,6 @@ fn a_twin_on_a_chain_shows_its_lfo_and_records_the_keys_of_its_zone() {
     assert_eq!(recorded.len(), 1, "{recorded:?}");
     page.session.apply(page.session.stamp(), &recorded).unwrap();
     let steps = page.twin().0.pattern(0).unwrap().steps;
-    assert_eq!(steps[0].notes, [67, 71]);
+    assert_eq!(steps[0].notes, [79, 83]);
     assert!(steps[1].notes.is_empty());
 }

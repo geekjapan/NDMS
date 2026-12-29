@@ -9,6 +9,7 @@ use std::sync::{
 
 use ndms_effects::{ActionSender, EffectObserver, Frame};
 use ndms_instruments::{Instrument, MosaicReadback, PitchWheel};
+use ndms_midi::MidiEvent;
 use ndms_midi_effects::{MidiChain, MidiEffectObserver};
 
 use instrument::VoiceReadback;
@@ -75,6 +76,11 @@ impl RackReadback {
         self.0.voices.get(chain)?.lfo_playback(part, lfo)
     }
 
+    /// The notes a Twin on the chain gets, for its step record.
+    pub fn twin_input(&self, chain: usize) -> Option<&Arc<ndms_instruments::TwinInput>> {
+        self.0.voices.get(chain)?.twin_input()
+    }
+
     /// Readback from the addressed MIDI effect instance.
     pub fn midi(&self, chain: usize, index: usize) -> Option<&MidiEffectObserver> {
         self.0.midi.get(chain)?.get(index)?.as_ref()
@@ -129,8 +135,14 @@ impl RackReadback {
             .map_or(0, |voices| voices.held_notes(output))
     }
 
-    pub(crate) fn update_voices(&self, chain: usize, instrument: &Instrument, sampler: bool) {
-        self.0.voices[chain].update(instrument, sampler);
+    pub(crate) fn update_voices(
+        &self,
+        chain: usize,
+        instrument: &Instrument,
+        sampler: bool,
+        events: &[MidiEvent],
+    ) {
+        self.0.voices[chain].update(instrument, sampler, events);
     }
 
     pub(crate) fn select(&self, value: f32) {

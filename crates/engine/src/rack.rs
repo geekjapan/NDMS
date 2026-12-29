@@ -359,6 +359,13 @@ impl TrackInstrument {
         }
     }
 
+    pub(crate) fn twin_input(&self) -> Option<std::sync::Arc<ndms_instruments::TwinInput>> {
+        match self {
+            Self::Leaf(instrument) => ndms_instruments::TwinInput::observe(instrument),
+            _ => None,
+        }
+    }
+
     pub(crate) fn supports_lfo_preview(&self) -> bool {
         matches!(self, Self::Leaf(instrument) if instrument.supports_lfo_preview())
     }

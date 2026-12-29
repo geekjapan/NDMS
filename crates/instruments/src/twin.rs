@@ -1369,6 +1369,10 @@ impl VoiceEngine for Twin {
         Some(crate::SynthScope::Twin(scope))
     }
 
+    fn is_twin(&self) -> bool {
+        true
+    }
+
     fn supports_lfo_preview(&self) -> bool {
         true
     }

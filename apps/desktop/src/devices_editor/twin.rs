@@ -2,6 +2,8 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 // Expression pad and matrix interactions follow Nota at ea4778c2.
 
+use std::sync::Arc;
+
 use eframe::egui::{self, Button, ComboBox, Id, Key, PointerButton, Sense, Stroke, Ui};
 use ndms_session::{
     Command, Stamp,
@@ -34,18 +36,13 @@ pub(super) struct Rack<'a> {
     pub live: Option<(&'a ndms_racks::RackReadback, usize)>,
 }
 
-pub(super) struct Program {
-    view: TwinView,
-    zone: record::Zone,
-}
+pub(super) struct Program(TwinView);
 
 impl Program {
-    pub(super) fn read(rack: ndms_racks::RackKind, chain: &ndms_racks::Chain) -> Option<Self> {
+    pub(super) fn read(chain: &ndms_racks::Chain) -> Option<Self> {
         let state = chain.instrument.payload.bytes();
-        Some(Self {
-            view: TwinView::read(state.filter(|bytes| !bytes.is_empty())).ok()?,
-            zone: record::Zone::new(rack, chain),
-        })
+        let state = state.filter(|bytes| !bytes.is_empty());
+        TwinView::read(state).ok().map(Self)
     }
 }
 #[cfg(test)]
@@ -79,6 +76,14 @@ impl<'a> Controls<'a> {
         match self.rack {
             Some(rack) => rack.live.and_then(|(rack, i)| rack.instrument_actions(i)),
             None => live.reader.and_then(|(i, r)| r.instrument_actions(i)),
+        }
+    }
+
+    /// The notes the instrument gets.
+    fn input(&self, live: Live<'a>) -> Option<&'a Arc<ndms_engine::TwinInput>> {
+        match self.rack {
+            Some(rack) => rack.live.and_then(|(rack, i)| rack.twin_input(i)),
+            None => live.reader.and_then(|(i, r)| r.twin_input(i)),
         }
     }
 
@@ -268,7 +273,7 @@ pub(super) fn show_in_rack(
     live: Live<'_>,
     rack: Rack<'_>,
 ) {
-    let program = &rack.program.view;
+    let program = &rack.program.0;
     draw(
         ui,
         card,

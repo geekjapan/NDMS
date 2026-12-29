@@ -54,9 +54,7 @@ pub(super) fn show(
     let mut lane = ui.data(|d| d.get_temp::<u8>(owner)).unwrap_or_default();
     let mut recording = ui.data_mut(|d| d.remove_temp::<Option<Recording>>(record_id()).flatten());
     let mut armed = recording.as_ref().is_some_and(|r| r.owner == owner);
-    let source = live
-        .reader
-        .and_then(|(track, r)| Some((r.twin_input(track)?, controls.actions(live)?)));
+    let source = controls.input(live).zip(controls.actions(live));
     let params = ndms_instruments::REGISTRATIONS
         .iter()
         .find(|p| p.kind == super::KIND)?

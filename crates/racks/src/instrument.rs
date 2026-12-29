@@ -1483,7 +1483,7 @@ impl Branch {
                 leaf.set_transport(context.beat, dsp.samples_per_beat, context.playing);
                 leaf.process(scratch, events);
                 if let Some(readback) = dsp.readback {
-                    readback.update_voices(index, leaf, self.sampler);
+                    readback.update_voices(index, leaf, self.sampler, events);
                 }
             }
             Some(Source::Drum(nested)) => {

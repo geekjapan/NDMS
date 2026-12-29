@@ -834,9 +834,9 @@ impl ChildAddress {
                             aurora::KIND => {
                                 Some(NativePanel::Aurora(child.payload.bytes()?.to_vec()))
                             }
-                            twin::KIND => Some(NativePanel::Twin(Box::new(twin::Program::read(
-                                rack.kind, part,
-                            )?))),
+                            twin::KIND => {
+                                Some(NativePanel::Twin(Box::new(twin::Program::read(part)?)))
+                            }
                             sampler::KIND => Some(NativePanel::Sampler(sampler::RackSample::new(
                                 part.sampler.clone(),
                                 &value["sampler"],

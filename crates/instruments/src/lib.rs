@@ -35,11 +35,13 @@ pub use twin::authoring as twin_authoring;
 mod lfo_readback;
 mod scope;
 pub mod soundfont;
+mod twin_input;
 mod volt;
 
 pub use lfo_readback::LfoReadback;
 pub use scope::{InstrumentScope, MOSAIC_SCOPE_VALUES, TWIN_SCOPE_VALUES};
 use scope::{ScopeTiming, SynthScope};
+pub use twin_input::TwinInput;
 
 pub use aurora::{AURORA_BEND_FRAMES, aurora_table_hash, authoring as aurora_authoring};
 pub use grain::GRAIN_SCOPE_VALUES;
@@ -309,6 +311,9 @@ pub(crate) trait VoiceEngine: Send {
     fn begin_part_block(&mut self) {}
     fn part_output(&self, _: usize, _: bool) -> Option<&[[f32; 2]]> {
         None
+    }
+    fn is_twin(&self) -> bool {
+        false
     }
     fn supports_lfo_preview(&self) -> bool {
         false
@@ -1063,6 +1068,10 @@ impl Instrument {
 
     pub fn part_output(&self, part: usize, pre: bool) -> Option<&[[f32; 2]]> {
         self.device.as_ref()?.part_output(part, pre)
+    }
+
+    fn is_twin(&self) -> bool {
+        self.device.as_ref().is_some_and(|device| device.is_twin())
     }
 
     pub fn supports_lfo_preview(&self) -> bool {

@@ -95,7 +95,7 @@ pub(super) fn show(ui: &mut Ui, controls: &mut Controls<'_>, live: super::Live<'
     });
     let cursor = ui
         .horizontal_wrapped(|ui| {
-            let input = live.reader.and_then(|(track, r)| r.twin_input(track));
+            let input = controls.input(live);
             let beat = ui
                 .data(|d| d.get_temp::<f64>(egui::Id::new(super::EDIT_BEAT)))
                 .unwrap_or_default();
