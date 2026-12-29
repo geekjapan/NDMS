@@ -240,20 +240,32 @@ pub(super) fn edit_lane(
     }
     let from = TempoMap::from_manifest(manifest)?;
     edit(manifest)?;
-    place_starts(manifest, Some(&from))
+    place_starts(manifest, Some(from))
 }
 
 pub(super) fn place_starts(
     manifest: &mut Value,
-    from: Option<&TempoMap>,
+    mut from: Option<TempoMap>,
 ) -> Result<(), SessionError> {
-    let to = TempoMap::from_manifest(manifest)?;
-    if from == Some(&to) {
+    let mut to = TempoMap::from_manifest(manifest)?;
+    if from.as_ref() == Some(&to) {
         return Ok(());
     }
     let Some(tracks) = manifest.get_mut("tracks").and_then(Value::as_array_mut) else {
         return Ok(());
     };
+    if !tracks.iter().any(|t| {
+        t["audioClips"]
+            .as_array()
+            .is_some_and(|clips| !clips.is_empty())
+    }) {
+        return Ok(());
+    }
+    // A unit sample rate expresses both directions of the playback table in seconds.
+    if let Some(clock) = &mut from {
+        clock.prepare_playback();
+    }
+    to.prepare_playback();
     for track in tracks {
         let Some(clips) = track.get_mut("audioClips").and_then(Value::as_array_mut) else {
             continue;
@@ -261,15 +273,15 @@ pub(super) fn place_starts(
         for clip in clips {
             let seconds = if let Some(time) = clip["retainedTiming"]["startSeconds"].as_f64() {
                 time
-            } else if let Some(from) = from
+            } else if let Some(from) = &from
                 && keeps_time(clip)
                 && let Some(beat) = clip["startBeat"].as_f64()
             {
-                from.seconds_at(beat)
+                from.playback_sample_at(beat, 1.)
             } else {
                 continue;
             };
-            let beat = to.beat_at_seconds(seconds);
+            let beat = to.playback_beat_at_sample(seconds, 1.);
             validate_position(beat)?;
             set_number(clip, "startBeat", beat, 0.)?;
         }
