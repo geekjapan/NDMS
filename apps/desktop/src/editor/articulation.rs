@@ -434,7 +434,7 @@ impl Panel {
         let live = pending.stamp == session.stamp();
         let response = egui::Modal::new("articulation-import-preview".into()).show(ctx, |ui| {
             ui.heading("Import articulation map");
-            ui.label(&pending.preview.name);
+            ui.colored_label(role("TextTertiary"), &pending.preview.name);
             ui.strong(title(&pending.preview.map));
             egui::ScrollArea::vertical()
                 .max_height(310.)
@@ -454,7 +454,7 @@ impl Panel {
                     }
                 });
             if !live {
-                // ArticulationImportPreview.cs:47
+                // ArticulationImportPreview.cs:44,47
                 ui.colored_label(
                     role("Danger"),
                     "The project changed. Import the file again.",

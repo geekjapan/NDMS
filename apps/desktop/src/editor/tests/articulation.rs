@@ -113,7 +113,8 @@ fn check_articulation_menu(source: ProjectSession, ctx: Context) {
     }
     let colour_frame = frame(&session, vec![]).0;
     assert!(colour_frame.shapes.iter().any(
-        |entry| matches!(&entry.shape, Shape::Circle(circle) if circle.fill == themed(DANGER))
+        // PianoRollView.cs:2807
+        |entry| matches!(&entry.shape, Shape::Circle(circle) if circle.fill == role("Warning"))
     ));
     let notes: Vec<_> = colour_frame
         .shapes
