@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Offline model pipelines and sample similarity. Owned output is returned only after success.
+//! Offline note detection, model pipelines and sample similarity. Owned output is returned only after success.
 //! The optional ONNX adapter loads explicitly configured local assets.
 
 mod assets;
 mod dsp;
 pub mod lilt;
+mod notes;
 #[cfg(feature = "onnx")]
 mod onnx;
 mod output;
@@ -18,6 +19,7 @@ pub mod text;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub use assets::{AssetStatus, Model, Pin, RuntimePin, availability, runtime_pin};
+pub use notes::detect_melody;
 #[cfg(feature = "onnx")]
 pub use onnx::{OnnxRuntime, OnnxSession};
 pub use output::{OutputError, fit_stem, save_stems, save_transcription};
