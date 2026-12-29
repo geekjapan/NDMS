@@ -8,34 +8,39 @@ pub(crate) mod build;
 use ndms_import::detect_warp;
 use serde_json::json;
 
-use crate::{NotaEngine, access, clips::ClipAddress, state::Engine};
+use crate::{NotaEngine, NotaResult, access, clips::ClipAddress, state::Engine};
 
-fn warp(engine: &mut Engine, track: i32, clip: i32, beats_mode: bool) -> Option<f64> {
+enum Warp {
+    Uniform(f64),
+    Beats,
+}
+
+fn warp(engine: &mut Engine, track: i32, clip: i32, mode: Warp) -> Option<f64> {
     let address = ClipAddress::resolve(engine, track, clip)
         .ok()?
         .audio()
         .ok()?;
     let clip = address.get(engine);
     let asset = engine.sample_by_path(Path::new(clip["sample"].as_str()?))?;
-    let offset = clip["sourceOffsetFrames"].as_f64().unwrap_or(0.0);
-    if !offset.is_finite() || offset < 0.0 || offset >= asset.frame_count() as f64 {
-        return None;
-    }
-    let remaining = asset.frame_count() - offset as usize;
-    let length = clip["lengthFrames"]
-        .as_u64()
-        .and_then(|frames| usize::try_from(frames).ok())
-        .filter(|&frames| frames > 0)
-        .unwrap_or(remaining)
-        .min(remaining);
-    let audio = asset.pcm(offset as usize..offset as usize + length).ok()?;
-    let (bpm, onsets) = detect_warp(&audio, asset.sample_rate(), beats_mode);
-    if bpm <= 0.0 {
+    let (offset, length) = crate::clips::effective_region(clip, asset.frame_count())?;
+    let beats_mode = matches!(mode, Warp::Beats);
+    let (bpm, onsets) = match mode {
+        Warp::Uniform(bpm) if !bpm.is_finite() => return None,
+        Warp::Uniform(bpm) if bpm > 0.0 => (bpm, Vec::new()),
+        _ => {
+            let audio = asset.pcm(offset as usize..offset as usize + length).ok()?;
+            detect_warp(&audio, asset.sample_rate(), beats_mode)
+        }
+    };
+    if !bpm.is_finite() || bpm <= 0.0 {
         return None;
     }
     let beats = (length as f64 / f64::from(asset.sample_rate()) * bpm / 60.0)
         .round()
         .max(1.0);
+    if !beats.is_finite() {
+        return None;
+    }
     let mut markers = vec![json!({"src":offset,"beat":0.0})];
     let mut previous = 0.0;
     for onset in onsets {
@@ -47,9 +52,11 @@ fn warp(engine: &mut Engine, track: i32, clip: i32, beats_mode: bool) -> Option<
         }
     }
     markers.push(json!({"src":offset + length as f64,"beat":beats}));
-    engine
-        .edit_manifest(|manifest| {
-            let clip = address.content_mut(manifest)?;
+    address
+        .edit_warp(engine, |clip| {
+            clip.as_object_mut()
+                .ok_or(NotaResult::InvalidArg)?
+                .remove("warpSourceWindow");
             clip["warpEnabled"] = json!(1);
             if beats_mode {
                 clip["warpMode"] = json!(0);
@@ -66,14 +73,24 @@ fn warp(engine: &mut Engine, track: i32, clip: i32, beats_mode: bool) -> Option<
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_clip_auto_warp(engine: *mut NotaEngine, track: i32, clip: i32) -> f64 {
+    nota_clip_auto_warp_bpm(engine, track, clip, 0.0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nota_clip_auto_warp_bpm(
+    engine: *mut NotaEngine,
+    track: i32,
+    clip: i32,
+    bpm: f64,
+) -> f64 {
     access(engine, 0.0, 0.0, |engine| {
-        warp(engine, track, clip, false).unwrap_or(0.0)
+        warp(engine, track, clip, Warp::Uniform(bpm)).unwrap_or(0.0)
     })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_clip_beat_warp(engine: *mut NotaEngine, track: i32, clip: i32) -> f64 {
     access(engine, 0.0, 0.0, |engine| {
-        warp(engine, track, clip, true).unwrap_or(0.0)
+        warp(engine, track, clip, Warp::Beats).unwrap_or(0.0)
     })
 }

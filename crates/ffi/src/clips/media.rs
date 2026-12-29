@@ -6,6 +6,7 @@ use std::path::Path;
 
 use crate::import::{NotaAudioImport, completed_import};
 use crate::state::{Engine, SampleAsset};
+use crate::transport::placement::warped;
 use crate::{NotaEngine, NotaResult, access, change};
 use serde_json::{Value, json};
 
@@ -152,7 +153,7 @@ pub unsafe extern "C" fn nota_track_get_audio_clip_info(
             gain: field(clip, "gain", 1.0) as f32,
             sample_id: e.clip_sample_id(clip, sample),
             pitch_semitones: field(clip, "pitchSemitones", 0.0) as f32,
-            warp_enabled: (clip["warpEnabled"].as_i64().unwrap_or(0) != 0) as i32,
+            warp_enabled: i32::from(warped(clip)),
             warp_mode: clip["warpMode"].as_i64().unwrap_or(3) as i32,
             warp_beats: field(clip, "warpBeats", 0.0),
             warp_play_start: field(clip, "warpPlayStart", 0.0),
@@ -263,7 +264,7 @@ pub extern "C" fn nota_clip_set_source_region(
         finite(offset)?;
         let address = ClipAddress::resolve(e, track, clip)?.audio()?;
         let clip = address.get(e);
-        if clip["warpEnabled"].as_i64().unwrap_or(0) != 0 {
+        if warped(clip) {
             return Err(INVALID);
         }
         let sample = source_sample(e, clip).ok_or(INVALID)?;
@@ -274,8 +275,7 @@ pub extern "C" fn nota_clip_set_source_region(
         let offset = offset.clamp(0.0, (total - 256).max(0) as f64);
         let available = total - offset as i64;
         let length = length.clamp(available.min(256), available);
-        e.edit_manifest(|manifest| {
-            let clip = address.content_mut(manifest)?;
+        address.edit_warp(e, |clip| {
             clip["sourceOffsetFrames"] = json!(offset);
             clip["lengthFrames"] = json!(length);
             Ok(())

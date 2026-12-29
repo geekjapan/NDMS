@@ -19,10 +19,9 @@ use std::sync::{
 use ndms_import::{AudioMetadata, InputFormat, Preview, detect_tempo};
 use ndms_media::{Audio, WavReader};
 use ndms_project::{PreparedAudio, StreamedAudio};
-use serde_json::json;
 
 use crate::{
-    NotaEngine, NotaResult, access, guarded,
+    NotaResult, guarded,
     sample_loading::{
         DEFAULT_THRESHOLD, decoded_bytes,
         overview::{BLOCK, Overview},
@@ -733,72 +732,6 @@ pub unsafe extern "C" fn nota_sample_analyze_file(
         };
         unsafe { out.write(result) };
         NotaResult::Ok
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn nota_clip_auto_warp_bpm(
-    handle: *mut NotaEngine,
-    track_id: i32,
-    clip_index: i32,
-    bpm: f64,
-) -> f64 {
-    if clip_index < 0 || !bpm.is_finite() {
-        return 0.0;
-    }
-    access(handle, 0.0, 0.0, |engine| {
-        let Some(index) = engine.track_index(track_id) else {
-            return 0.0;
-        };
-        let track = &engine.document().manifest()["tracks"][index];
-        if track["type"].as_i64() != Some(0) {
-            return 0.0;
-        }
-        let clip = &track["audioClips"][clip_index as usize];
-        let Some(sample) = clip["sample"]
-            .as_str()
-            .and_then(|path| engine.sample_by_path(Path::new(path)))
-        else {
-            return 0.0;
-        };
-        let start = clip["sourceOffsetFrames"].as_f64().unwrap_or(0.0);
-        if start < 0.0 || start >= sample.frame_count() as f64 {
-            return 0.0;
-        }
-        let sample_rate = sample.sample_rate();
-        let remaining = sample.frame_count() - start as usize;
-        let length = clip["lengthFrames"]
-            .as_u64()
-            .and_then(|n| usize::try_from(n).ok())
-            .filter(|&n| n > 0)
-            .unwrap_or(remaining)
-            .min(remaining);
-        let detected = if bpm > 0.0 {
-            bpm
-        } else {
-            let Ok(pcm) = sample.pcm(start as usize..start as usize + length) else {
-                return 0.0;
-            };
-            detect_tempo(&pcm, sample_rate)
-        };
-        if detected <= 0.0 || length == 0 {
-            return 0.0;
-        }
-        let beats = (length as f64 / f64::from(sample_rate) * detected / 60.0)
-            .round()
-            .max(1.0);
-        if !beats.is_finite() {
-            return 0.0;
-        }
-        engine.edit_manifest(|manifest| {
-            let clip = &mut manifest["tracks"][index]["audioClips"][clip_index as usize];
-            clip["warpEnabled"] = json!(1);
-            clip["warpBeats"] = json!(beats);
-            clip["warpPlayStart"] = json!(0.0);
-            clip["warpPlayEnd"] = json!(0.0);
-            clip["warpMarkers"] = json!([{"src": start, "beat": 0.0}, {"src": start + length as f64, "beat": beats}]);
-            Ok(())
-        }).map_or(0.0, |()| detected)
     })
 }
 

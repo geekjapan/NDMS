@@ -51,6 +51,21 @@ fn array_mut<'a>(value: &'a mut Value, key: &str) -> Result<&'a mut Vec<Value>, 
         .ok_or(INVALID)
 }
 
+pub(crate) fn effective_region(clip: &Value, total: usize) -> Option<(f64, usize)> {
+    let offset = clip["sourceOffsetFrames"].as_f64().unwrap_or(0.0);
+    if !offset.is_finite() || offset < 0.0 || offset >= total as f64 {
+        return None;
+    }
+    let remaining = total - offset as usize;
+    let length = clip["lengthFrames"]
+        .as_u64()
+        .and_then(|frames| usize::try_from(frames).ok())
+        .filter(|&frames| frames > 0)
+        .unwrap_or(remaining)
+        .min(remaining);
+    Some((offset, length))
+}
+
 fn scene(clip: i32) -> Option<i32> {
     (clip <= -2).then(|| -2 - clip)
 }
@@ -312,7 +327,10 @@ pub extern "C" fn nota_clip_set_reverse(
     change(engine, |e| {
         ClipAddress::resolve(e, track, clip)?
             .audio()?
-            .set(e, "reversed", json!(reverse != 0), true)
+            .edit_warp(e, |clip| {
+                clip["reversed"] = json!(reverse != 0);
+                Ok(())
+            })
     })
 }
 
@@ -327,7 +345,10 @@ pub extern "C" fn nota_clip_set_pitch(
         finite(f64::from(pitch))?;
         ClipAddress::resolve(e, track, clip)?
             .audio()?
-            .set(e, "pitchSemitones", json!(pitch), true)
+            .edit_warp(e, |clip| {
+                clip["pitchSemitones"] = json!(pitch);
+                Ok(())
+            })
     })
 }
 

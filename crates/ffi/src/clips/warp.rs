@@ -3,11 +3,48 @@
 
 use std::{ops::Range, slice};
 
-use crate::{NotaEngine, NotaResult, access, change};
+use crate::{NotaEngine, NotaResult, access, change, state::Engine, transport::placement::warped};
 use serde_json::{Value, json};
 
 use super::media::{region, source_sample};
 use super::{ClipAddress, INVALID, field, finite, items, valid_slice};
+
+impl ClipAddress {
+    pub(crate) fn edit_warp(
+        self,
+        engine: &mut Engine,
+        edit: impl FnOnce(&mut Value) -> Result<(), NotaResult>,
+    ) -> Result<(), NotaResult> {
+        let source = if self.slot {
+            source_sample(engine, self.get(engine))
+                .map(|sample| (sample.frame_count(), sample.sample_rate(), engine.bpm()))
+        } else {
+            None
+        };
+        engine.edit_manifest(|manifest| {
+            let clip = self.content_mut(manifest)?;
+            edit(clip)?;
+            if self.slot {
+                clip["startBeat"] = json!(0.0);
+                let width = field(clip, "warpBeats", 0.0);
+                let length = if warped(clip) && width > 0.0 {
+                    let window = played_window(clip, width);
+                    Some(window.end - window.start)
+                } else {
+                    source.and_then(|(total, rate, bpm)| {
+                        let (_, frames) = super::effective_region(clip, total)?;
+                        Some(frames as f64 / f64::from(rate) * bpm / 60.0)
+                    })
+                };
+                if let Some(beats) = length.filter(|n| n.is_finite() && *n > 0.0) {
+                    manifest["tracks"][self.track]["sessionSlots"][self.index]["lengthBeats"] =
+                        json!(beats);
+                }
+            }
+            Ok(())
+        })
+    }
+}
 
 fn clamp_play_window(clip: &mut Value, length: f64) {
     let authored_start = field(clip, "warpPlayStart", 0.0);
@@ -92,8 +129,7 @@ pub unsafe extern "C" fn nota_clip_set_warp_markers(
             return Err(INVALID);
         }
         let length = points.last().ok_or(INVALID)?.1;
-        e.edit_manifest(|manifest| {
-            let clip = a.content_mut(manifest)?;
+        a.edit_warp(e, |clip| {
             clip.as_object_mut()
                 .ok_or(INVALID)?
                 .remove("warpSourceWindow");
@@ -168,8 +204,7 @@ pub extern "C" fn nota_clip_set_warp(
         } else {
             None
         };
-        e.edit_manifest(|manifest| {
-            let clip = a.content_mut(manifest)?;
+        a.edit_warp(e, |clip| {
             if let Some((offset, frames, width)) = seed {
                 clip.as_object_mut()
                     .ok_or(INVALID)?
@@ -199,8 +234,7 @@ pub extern "C" fn nota_clip_set_warp_length(
     change(engine, |e| {
         let beats = finite(beats)?.max(0.25);
         let a = ClipAddress::resolve(e, track, clip)?.audio()?;
-        e.edit_manifest(|manifest| {
-            let clip = a.content_mut(manifest)?;
+        a.edit_warp(e, |clip| {
             if field(clip, "warpBeats", 0.0) != beats {
                 clip.as_object_mut()
                     .ok_or(INVALID)?
@@ -234,17 +268,13 @@ pub extern "C" fn nota_clip_set_warp_trim(
         let a = ClipAddress::resolve(e, track, clip)?.audio()?;
         let original = a.get(e);
         let width = field(original, "warpBeats", 0.0);
-        if width <= 0.0
-            || original["warpEnabled"].as_i64().unwrap_or(0) == 0
-                && items(&original["warpMarkers"]).len() < 2
-        {
+        if width <= 0.0 || !warped(original) && items(&original["warpMarkers"]).len() < 2 {
             return Err(INVALID);
         }
         let minimum = width.min(0.0001);
         let start = start.clamp(0.0, (width - minimum).max(0.0));
         let end = end.clamp((start + minimum).min(width), width);
-        e.edit_manifest(|manifest| {
-            let clip = a.content_mut(manifest)?;
+        a.edit_warp(e, |clip| {
             clip["warpPlayStart"] = json!(start);
             clip["warpPlayEnd"] = json!(end);
             Ok(())
