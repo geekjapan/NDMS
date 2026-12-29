@@ -30,6 +30,9 @@ pub(super) fn field(
             .desired_width(width)
             .hint_text(hint),
     );
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
     response.widget_info(|| {
         let mut info = egui::WidgetInfo::text_edit(true, original, &text, hint);
         info.label = Some(label.to_owned());

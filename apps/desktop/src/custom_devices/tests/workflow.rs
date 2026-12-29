@@ -6,6 +6,7 @@ use crate::{Desktop, Transition};
 
 mod export;
 mod library;
+mod patch;
 mod samples;
 
 use super::{DeviceKind, Notice, ProgramDigest, ProjectSession, RATE, device, mono_wav, project};
@@ -70,6 +71,14 @@ impl Editor {
         events: Vec<Event>,
         dropped_files: Vec<egui::DroppedFile>,
     ) -> Vec<egui::epaint::ClippedShape> {
+        self.run_frame(events, dropped_files).shapes
+    }
+
+    fn run_frame(
+        &mut self,
+        events: Vec<Event>,
+        dropped_files: Vec<egui::DroppedFile>,
+    ) -> egui::FullOutput {
         let action = match self.picked_file.take() {
             Some(path) => self.app.device_editor.poll_custom_action_with_file(path),
             None => self.app.device_editor.poll_custom_action(),
@@ -102,7 +111,7 @@ impl Editor {
             self.app
                 .dispatch(crate::Action::Commands(commands), &self.ctx);
         }
-        output.shapes
+        output
     }
 
     fn click(&mut self, label: &str) {

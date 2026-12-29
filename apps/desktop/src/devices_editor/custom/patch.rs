@@ -668,6 +668,9 @@ impl Editor {
                                     signal.name(),
                                     if output { "output" } else { "input" }
                                 ));
+                            if response.gained_focus() {
+                                response.scroll_to_me(None);
+                            }
                             let response = project_focus(ui, response);
                             response.widget_info(|| {
                                 egui::WidgetInfo::labeled(
