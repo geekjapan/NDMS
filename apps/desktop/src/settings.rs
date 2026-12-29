@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 mod appearance;
@@ -1682,7 +1683,7 @@ pub struct Preferences {
     performance_midi_input_priority: Vec<i32>,
     // Live inventory is shared with the draft and never restored from saved preferences.
     #[serde(skip)]
-    midi_inventory: Option<std::sync::Arc<Result<ndms_io::MidiInventory, String>>>,
+    midi_inventory: Option<Arc<MidiSnapshot>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) audio_input_setups: BTreeMap<String, input_setup::InputSetup>,
     #[cfg(test)]
@@ -1812,21 +1813,20 @@ impl Preferences {
     }
 
     pub(crate) fn midi_devices(&self) -> Option<&ndms_io::MidiInventory> {
-        self.midi_inventory
-            .as_deref()?
-            .as_ref()
-            .ok()
-            .filter(|i| i.error.is_none())
+        self.midi_inventory.as_ref()?.devices()
+    }
+
+    pub(crate) fn midi_input(&self, id: i32) -> Option<&Arc<ndms_io::MidiPortInfo>> {
+        self.midi_inventory.as_ref()?.inputs.get(&id)
+    }
+
+    pub(crate) fn midi_output(&self, id: i32) -> Option<&Arc<ndms_io::MidiPortInfo>> {
+        self.midi_inventory.as_ref()?.outputs.get(&id)
     }
 
     fn connected_midi_ports(&self) -> impl Iterator<Item = i32> + '_ {
-        self.selected_midi_ports().filter(|&id| {
-            self.midi_inventory.as_deref().is_none_or(|result| {
-                result.as_ref().is_ok_and(|inventory| {
-                    inventory.error.is_none() && unique_midi_input(&inventory.inputs, id).is_some()
-                })
-            })
-        })
+        self.selected_midi_ports()
+            .filter(|&id| self.midi_inventory.is_none() || self.midi_input(id).is_some())
     }
 
     pub(crate) fn approved_midi_ports(&self) -> impl Iterator<Item = i32> + '_ {
@@ -2583,10 +2583,56 @@ pub(crate) enum PerformanceMidiConnection {
     ReservedByController,
 }
 
-fn unique_midi_input(ports: &[ndms_io::MidiPortInfo], id: i32) -> Option<&str> {
-    let mut matching = ports.iter().filter(|port| port.id == id);
-    let port = matching.next()?;
-    matching.next().is_none().then_some(port.name.as_str())
+type MidiConnections = BTreeMap<i32, Arc<ndms_io::MidiPortInfo>>;
+
+struct MidiSnapshot {
+    inventory: Result<ndms_io::MidiInventory, String>,
+    inputs: MidiConnections,
+    outputs: MidiConnections,
+}
+
+impl MidiSnapshot {
+    fn devices(&self) -> Option<&ndms_io::MidiInventory> {
+        self.inventory.as_ref().ok().filter(|i| i.error.is_none())
+    }
+
+    fn refresh(inventory: Result<ndms_io::MidiInventory, String>, previous: Option<&Self>) -> Self {
+        // An Arc identifies a continuous connection, even across several scans
+        // between two MCP requests. Ambiguous IDs never have a connection.
+        fn connections(
+            ports: &[ndms_io::MidiPortInfo],
+            previous: Option<&MidiConnections>,
+        ) -> MidiConnections {
+            let mut connected = BTreeMap::new();
+            let mut seen = BTreeSet::new();
+            for port in ports {
+                if !seen.insert(port.id) {
+                    connected.remove(&port.id);
+                    continue;
+                }
+                let connection = previous
+                    .and_then(|map| map.get(&port.id))
+                    .filter(|old| old.name == port.name)
+                    .cloned()
+                    .unwrap_or_else(|| Arc::new(port.clone()));
+                connected.insert(port.id, connection);
+            }
+            connected
+        }
+        let mut next = Self {
+            inventory,
+            inputs: BTreeMap::new(),
+            outputs: BTreeMap::new(),
+        };
+        if let Some(devices) = next.devices() {
+            let previous = previous
+                .filter(|last| last.devices().is_some_and(|d| d.backend == devices.backend));
+            let inputs = connections(&devices.inputs, previous.map(|last| &last.inputs));
+            next.outputs = connections(&devices.outputs, previous.map(|last| &last.outputs));
+            next.inputs = inputs;
+        }
+        next
+    }
 }
 
 fn midi_input_choices(
@@ -2602,7 +2648,7 @@ fn midi_input_choices(
     ui.small(tr("Connection status shows live playback."));
     let refresh = ui.button(tr("Refresh MIDI inputs")).clicked();
     let snapshot = draft.midi_inventory.clone();
-    let inventory = snapshot.as_deref();
+    let inventory = snapshot.as_ref().map(|s| &s.inventory);
     let missing_label = tr(if matches!(inventory, Some(Ok(_))) {
         "Unavailable MIDI input"
     } else {
@@ -2628,7 +2674,7 @@ fn midi_input_choices(
     };
     let missing: Vec<_> = draft
         .selected_midi_ports()
-        .filter(|id| unique_midi_input(ports, *id).is_none())
+        .filter(|id| draft.midi_input(*id).is_none())
         .collect();
     let mut choose = |ui: &mut egui::Ui, id, label: &str, available| {
         let mut selected = draft.performance_midi_inputs.contains(&id);
@@ -2668,7 +2714,10 @@ fn midi_input_choices(
         ui.push_id(id, |ui| choose(ui, id, &label, false));
     }
     for port in ports {
-        if unique_midi_input(ports, port.id).is_some() {
+        if snapshot
+            .as_ref()
+            .is_some_and(|s| s.inputs.contains_key(&port.id))
+        {
             let name = midi_port_label(ports, port);
             ui.push_id(port.id, |ui| choose(ui, port.id, &name, true));
         }
@@ -2698,7 +2747,10 @@ impl Settings {
 
     pub(crate) fn set_midi_inventory(&mut self, inventory: Result<ndms_io::MidiInventory, String>) {
         self.midi_refreshed = Some(std::time::Instant::now());
-        self.current.midi_inventory = Some(std::sync::Arc::new(inventory));
+        self.current.midi_inventory = Some(Arc::new(MidiSnapshot::refresh(
+            inventory,
+            self.current.midi_inventory.as_deref(),
+        )));
         if let Some(draft) = &mut self.draft {
             draft
                 .midi_inventory
@@ -2724,48 +2776,42 @@ impl Settings {
     }
 
     pub(crate) fn midi_inventory(&self) -> Option<&ndms_io::MidiInventory> {
-        self.current.midi_inventory.as_deref()?.as_ref().ok()
+        self.current
+            .midi_inventory
+            .as_ref()?
+            .inventory
+            .as_ref()
+            .ok()
     }
 
     pub(crate) fn midi_inventory_error(&self) -> Option<&str> {
-        match self.current.midi_inventory.as_deref()? {
+        match &self.current.midi_inventory.as_ref()?.inventory {
             Ok(inventory) => inventory.error.as_deref(),
             Err(error) => Some(error),
         }
     }
 
-    fn midi_input_name(&self, id: i32) -> Option<&str> {
-        let inventory = self.midi_inventory().filter(|i| i.error.is_none())?;
-        unique_midi_input(&inventory.inputs, id)
-    }
-
     pub(crate) fn midi_input_label(&self, id: i32) -> String {
-        let language = self.current.ui_language();
-        self.midi_input_name(id).map_or_else(
-            || {
-                let status = if self.midi_inventory().is_some() {
-                    "Unavailable MIDI input"
-                } else {
-                    "Selected MIDI input"
-                };
-                format!("{} ({id})", language.text(status))
-            },
-            str::to_owned,
-        )
+        if let Some(devices) = self.current.midi_devices()
+            && let Some(port) = self.current.midi_input(id)
+        {
+            return midi_port_label(&devices.inputs, port);
+        }
+        let status = if self.midi_inventory().is_some() {
+            "Unavailable MIDI input"
+        } else {
+            "Selected MIDI input"
+        };
+        format!("{} ({id})", self.current.ui_language().text(status))
     }
 
     pub(crate) fn selected_midi_sources(&self) -> Vec<(i32, bool)> {
+        let mut approved = self.current.approved_midi_ports().peekable();
         self.current
             .selected_midi_ports()
             .map(|id| {
-                (
-                    id,
-                    self.midi_input_name(id).is_some()
-                        && self
-                            .current
-                            .approved_midi_ports()
-                            .any(|active| active == id),
-                )
+                let selected = approved.next_if_eq(&id).is_some();
+                (id, selected && self.current.midi_input(id).is_some())
             })
             .collect()
     }

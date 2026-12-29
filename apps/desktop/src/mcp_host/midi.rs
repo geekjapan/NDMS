@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use eframe::egui;
@@ -15,21 +16,20 @@ use crate::{record::midi_source_uid, settings::Preferences};
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
 
 pub(super) struct SharedPort {
-    pub name: String,
+    pub connection: Arc<MidiPortInfo>,
     pub handle: u64,
 }
 
 impl SharedPort {
-    pub fn new(port: &MidiPortInfo) -> Self {
+    pub fn new(port: &Arc<MidiPortInfo>) -> Self {
         Self {
-            name: port.name.clone(),
+            connection: Arc::clone(port),
             handle: NEXT_HANDLE.fetch_add(1, Ordering::Relaxed),
         }
     }
 
-    pub fn matches(&self, id: i32, ports: &[MidiPortInfo]) -> bool {
-        let mut candidates = ports.iter().filter(|port| port.id == id);
-        candidates.next().is_some_and(|port| port.name == self.name) && candidates.next().is_none()
+    pub fn matches(&self, current: Option<&Arc<MidiPortInfo>>) -> bool {
+        current.is_some_and(|port| Arc::ptr_eq(port, &self.connection))
     }
 }
 
@@ -54,7 +54,7 @@ struct OutputGrant {
 }
 
 impl OutputGrant {
-    fn new(port: &MidiPortInfo) -> Self {
+    fn new(port: &Arc<MidiPortInfo>) -> Self {
         Self {
             port: SharedPort::new(port),
             edit: false,
@@ -81,10 +81,10 @@ impl Grants {
         }
         let inventory = preferences.midi_devices();
         let inputs = inventory.map_or(&[][..], |devices| devices.inputs.as_slice());
-        for port in inputs.iter().filter(|p| {
-            preferences.selected_midi_ports().any(|id| id == p.id)
-                && inputs.iter().filter(|other| other.id == p.id).count() == 1
-        }) {
+        for port in inputs.iter().filter_map(|p| preferences.midi_input(p.id)) {
+            if !preferences.selected_midi_ports().any(|id| id == port.id) {
+                continue;
+            }
             let mut share = self.inputs.contains_key(&port.id);
             let label = format!("Share MIDI input {} ({})", port.name, port.id);
             if ui.checkbox(&mut share, label).changed() {
@@ -93,6 +93,9 @@ impl Grants {
                 } else {
                     self.inputs.remove(&port.id);
                 }
+            }
+            if let Some(input) = self.inputs.get(&port.id) {
+                ui.small(format!("midi-input-{}", input.handle));
             }
         }
         if server.has_toolset("mixer") {
@@ -104,7 +107,9 @@ impl Grants {
                 &mut self.editing_roles,
                 "Allow MIDI output role edits while stopped",
             );
-            for port in crate::playback::external_midi::outputs(inventory) {
+            for port in crate::playback::external_midi::outputs(inventory)
+                .filter_map(|p| preferences.midi_output(p.id))
+            {
                 let label = format!("{} ({})", port.name, port.id);
                 let mut share = self.outputs.contains_key(&port.id);
                 if ui
@@ -120,6 +125,7 @@ impl Grants {
                 }
                 if let Some(output) = self.outputs.get_mut(&port.id) {
                     ui.indent(("midi-output", port.id), |ui| {
+                        ui.small(format!("midi-output-{}", output.port.handle));
                         ui.checkbox(&mut output.edit, format!("Allow route edits to {label}"));
                         ui.add_enabled(
                             !self.playing || output.send,
@@ -185,17 +191,15 @@ impl Grants {
         }
         self.generation = Some(generation);
         self.playing = playing;
-        let inventory = preferences.midi_devices();
         let count = self.inputs.len() + self.outputs.len();
         self.inputs.retain(|&id, port| {
             preferences
                 .selected_midi_ports()
                 .any(|selected| selected == id)
-                && inventory.is_some_and(|devices| port.matches(id, &devices.inputs))
+                && port.matches(preferences.midi_input(id))
         });
-        self.outputs.retain(|&id, grant| {
-            arrangement && inventory.is_some_and(|devices| grant.port.matches(id, &devices.outputs))
-        });
+        self.outputs
+            .retain(|&id, grant| arrangement && grant.port.matches(preferences.midi_output(id)));
         for id in failed {
             self.outputs.remove(&id);
         }
@@ -222,7 +226,7 @@ impl Grants {
                 Some(SelectedMidiInput {
                     project_uid: midi_source_uid(id),
                     handle: port.handle,
-                    name: port.name.clone(),
+                    name: port.connection.name.clone(),
                     availability: if available {
                         MidiInputAvailability::Available
                     } else {
@@ -240,7 +244,7 @@ impl Grants {
                 .map(|(&id, grant)| SelectedMidiOutput {
                     project_uid: id.to_string(),
                     handle: grant.port.handle,
-                    name: grant.port.name.clone(),
+                    name: grant.port.connection.name.clone(),
                     allow_edit: grant.edit && idle,
                 })
                 .collect(),

@@ -47,7 +47,7 @@ fn f2315_script_dispatch_and_commit_observe_same_frame_output_withdrawal() {
     app.sync_mcp_grants().unwrap();
     let grant = &mut app.mcp.host.midi;
     grant.sharing = true;
-    let mut output = OutputGrant::new(&port(11));
+    let mut output = OutputGrant::new(app.settings.current.midi_output(11).unwrap());
     output.edit = true;
     grant.outputs.insert(11, output);
     grant.scripts = ScriptMidiAccess::Edit;
@@ -86,8 +86,12 @@ fn mcp_external_midi_owner_selection_is_unique_scoped_and_revocable() {
         sharing: true,
         ..Default::default()
     };
-    for id in 11..=13 {
-        grants.outputs.insert(id, OutputGrant::new(&port(id)));
+    assert!(settings.current.midi_output(13).is_none());
+    for id in 11..=12 {
+        grants.outputs.insert(
+            id,
+            OutputGrant::new(settings.current.midi_output(id).unwrap()),
+        );
     }
     grants.sync(1, &settings.current, true, false, std::iter::empty());
     let view = grants.view(&[], true).unwrap();
@@ -113,7 +117,10 @@ fn mcp_external_midi_owner_selection_is_unique_scoped_and_revocable() {
     assert!(grants.view(&[], true).is_none());
     assert_eq!(grants.playback_ports().count(), 0);
     grants.sharing = true;
-    grants.outputs.insert(11, OutputGrant::new(&port(11)));
+    grants.outputs.insert(
+        11,
+        OutputGrant::new(settings.current.midi_output(11).unwrap()),
+    );
     grants.sync(2, &settings.current, true, false, std::iter::empty());
     assert_ne!(
         grants.view(&[], true).unwrap().selected_outputs[0].handle,
@@ -145,8 +152,12 @@ fn mcp_midi_input_handles_change_on_selection_project_switch_and_revocation() {
         );
         grants.view(&settings.selected_midi_sources(), idle)
     };
-    for id in 11..=13 {
-        grants.inputs.insert(id, SharedPort::new(&port(id)));
+    assert!(settings.current.midi_input(13).is_none());
+    for id in 11..=12 {
+        grants.inputs.insert(
+            id,
+            SharedPort::new(settings.current.midi_input(id).unwrap()),
+        );
     }
     let original = view(&mut grants, &settings, 1, true).unwrap();
     assert_eq!(original.selected_inputs.len(), 2);
@@ -165,13 +176,19 @@ fn mcp_midi_input_handles_change_on_selection_project_switch_and_revocation() {
             .len(),
         1
     );
-    grants.inputs.insert(11, SharedPort::new(&port(11)));
+    grants.inputs.insert(
+        11,
+        SharedPort::new(settings.current.midi_input(11).unwrap()),
+    );
     let restored = view(&mut grants, &settings, 1, true).unwrap();
     assert_ne!(restored.selected_inputs[1].handle, left);
     assert_eq!(restored.selected_inputs[0].handle, right);
     assert!(view(&mut grants, &settings, 2, true).is_none());
     grants.sharing = true;
-    grants.inputs.insert(12, SharedPort::new(&port(12)));
+    grants.inputs.insert(
+        12,
+        SharedPort::new(settings.current.midi_input(12).unwrap()),
+    );
     let switched = view(&mut grants, &settings, 2, true)
         .unwrap()
         .selected_inputs[0]
@@ -180,7 +197,10 @@ fn mcp_midi_input_handles_change_on_selection_project_switch_and_revocation() {
     grants.sharing = false;
     assert!(view(&mut grants, &settings, 2, true).is_none());
     grants.sharing = true;
-    grants.inputs.insert(12, SharedPort::new(&port(12)));
+    grants.inputs.insert(
+        12,
+        SharedPort::new(settings.current.midi_input(12).unwrap()),
+    );
     assert_ne!(
         view(&mut grants, &settings, 2, true)
             .unwrap()
@@ -243,6 +263,8 @@ fn f2269_scoped_port_picker_routes_twins_and_forgets_replaced_devices() {
         app.settings.current.set_performance_midi_input(id, true);
     }
     app.settings.set_midi_inventory(Ok(inventory()));
+    assert_eq!(app.settings.midi_input_label(11), "Twin (11)");
+    assert_eq!(app.settings.midi_input_label(12), "Twin (12)");
     let track = app.workspace.as_ref().unwrap().session.track_id(0).unwrap();
     let call = |app: &mut Desktop, name, args| http_tests::call(app, &ctx, name, args, |_| {});
     let get = |app: &mut Desktop| {
@@ -331,8 +353,16 @@ fn f2269_scoped_port_picker_routes_twins_and_forgets_replaced_devices() {
     assert_ne!(get(&mut app)["selectedInputs"][1]["uid"], inputs[1]["uid"]);
     assert_ne!(list(&mut app)[1]["uid"], outputs[1]["uid"]);
     denied(set(&mut app, &outputs[1]["uid"]));
+    // Two inventory refreshes can arrive before the next MCP request.
+    let mut unplugged = inventory();
+    unplugged.inputs.remove(1);
+    unplugged.outputs.remove(1);
+    app.settings.set_midi_inventory(Ok(unplugged));
+    app.settings.set_midi_inventory(Ok(inventory()));
+    assert_eq!(get(&mut app)["selectedInputs"], json!([inputs[0]]));
+    assert_eq!(list(&mut app), json!([outputs[0]]));
     toggle(&mut app, &ctx, "Share MIDI output Twin (11)");
-    assert_eq!(list(&mut app).as_array().unwrap().len(), 1);
+    assert!(!http_tests::publishes(&mut app, "list_midi_outputs"));
     toggle(&mut app, &ctx, "Share saved MIDI routes");
     http_tests::assert_disabled(&call(&mut app, "list_midi_outputs", json!({})));
     app.stop_mcp();

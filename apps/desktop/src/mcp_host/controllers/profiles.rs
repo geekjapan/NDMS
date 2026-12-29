@@ -367,6 +367,11 @@ fn f2272_owner_selects_named_inputs_independently_and_recovers_a_waiting_port() 
     assert_eq!(list(&mut app), json!([]));
     toggle(&mut app, &ctx, "Share activity and listening for Twin (2)");
     assert_ne!(list(&mut app)[0]["uid"], *second);
+    app.settings
+        .set_midi_inventory(Err("Scan failed".to_owned()));
+    app.settings.set_midi_inventory(Ok(inventory()));
+    assert_eq!(list(&mut app), json!([]));
+    toggle(&mut app, &ctx, "Share activity and listening for Twin (2)");
     assert_eq!(set(&mut app, second, false)["result"]["isError"], true);
     app.settings.current.set_performance_midi_input(2, false);
     assert_eq!(list(&mut app), json!([]));

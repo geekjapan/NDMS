@@ -36,11 +36,13 @@ impl Inputs {
             return;
         };
         ui.small("Choose performance inputs in MIDI settings. Sharing here includes their names, notes and CCs. Listening changes also affect playback and recording.");
-        for port in &inventory.inputs {
+        for port in inventory
+            .inputs
+            .iter()
+            .filter_map(|p| prefs.midi_input(p.id))
+        {
             let mut share = self.ports.contains_key(&port.id);
-            if (!share && !prefs.selected_midi_ports().any(|id| id == port.id))
-                || inventory.inputs.iter().filter(|p| p.id == port.id).count() != 1
-            {
+            if !share && !prefs.selected_midi_ports().any(|id| id == port.id) {
                 continue;
             }
             let label = format!(
@@ -75,12 +77,8 @@ impl Inputs {
         {
             self.ports.clear();
         }
-        let Some(devices) = prefs.midi_devices() else {
-            self.ports.clear();
-            return;
-        };
         self.ports.retain(|&id, input| {
-            if !input.port.matches(id, &devices.inputs)
+            if !input.port.matches(prefs.midi_input(id))
                 || prefs.selected_midi_ports().any(|selected| selected == id) != input.enabled
             {
                 return false;
@@ -120,7 +118,7 @@ impl Inputs {
             ControllerAction::Devices => {
                 if let Some(rows) = response.as_array_mut() {
                     rows.extend(self.ports.values().map(|input| json!({
-                        "uid": input.uid(), "name":ndms_mcp::midi_input_name(&input.port.name),
+                        "uid": input.uid(), "name":ndms_mcp::midi_input_name(&input.port.connection.name),
                         "enabled": input.enabled, "overLimit": input.enabled && input.activity.is_none(),
                     })));
                 }
