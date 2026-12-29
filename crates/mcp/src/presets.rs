@@ -2,8 +2,11 @@
 // Tool names and wire shapes adapted from Nota DAW PresetTools.cs.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use std::sync::Arc;
+
 use ndms_session::preset::{
-    self, PresetPatch, PresetTarget, factory_catalog, read_address, valid_preset_name as valid_name,
+    self, PresetPatch, PresetTarget, RackPreset, factory_catalog, read_address,
+    valid_preset_name as valid_name,
 };
 use ndms_session::{Command, DeviceKind, ProjectSession, Stamp, TrackId};
 use serde_json::{Value, json};
@@ -68,17 +71,12 @@ pub(crate) fn apply_factory(
         };
         (target, None)
     };
-    Ok(apply(session, stamp, target, patch, tag))
+    let command = Command::ApplyDevicePreset { target, patch, tag };
+    Ok(apply(session, stamp, command))
 }
 
-fn apply(
-    session: &mut ProjectSession,
-    stamp: Stamp,
-    target: PresetTarget,
-    patch: PresetPatch,
-    tag: Option<(String, String)>,
-) -> Value {
-    match session.apply(stamp, &[Command::ApplyDevicePreset { target, patch, tag }]) {
+fn apply(session: &mut ProjectSession, stamp: Stamp, command: Command) -> Value {
+    match session.apply(stamp, &[command]) {
         Ok(_) => json!(""),
         Err(error) => json!(tools::session_error(error)),
     }
@@ -111,6 +109,22 @@ pub struct UserPreset {
 enum Sound {
     Controls(PresetPatch),
     Instrument(PresetPatch),
+    Rack(Rack),
+}
+
+#[derive(Clone, Debug)]
+struct Rack {
+    kind: DeviceKind,
+    builtin_kind: i32,
+    preset: Arc<RackPreset>,
+}
+
+impl PartialEq for Rack {
+    fn eq(&self, other: &Self) -> bool {
+        // The desktop compares the catalog every frame. A shared rack needs no byte comparison.
+        (self.kind, self.builtin_kind) == (other.kind, other.builtin_kind)
+            && (Arc::ptr_eq(&self.preset, &other.preset) || self.preset == other.preset)
+    }
 }
 
 impl UserPreset {
@@ -134,6 +148,23 @@ impl UserPreset {
         })
     }
 
+    pub fn rack(
+        display_name: String,
+        kind: DeviceKind,
+        builtin_kind: i32,
+        preset: Arc<RackPreset>,
+    ) -> Option<Self> {
+        preset::rack_preset_label(kind, builtin_kind)?;
+        valid_name(&display_name).then_some(Self {
+            display_name,
+            sound: Sound::Rack(Rack {
+                kind,
+                builtin_kind,
+                preset,
+            }),
+        })
+    }
+
     fn controls(&self) -> Option<&PresetPatch> {
         match &self.sound {
             Sound::Controls(patch) => Some(patch),
@@ -144,6 +175,7 @@ impl UserPreset {
     fn kind(&self) -> DeviceKind {
         match &self.sound {
             Sound::Controls(patch) | Sound::Instrument(patch) => patch.kind,
+            Sound::Rack(rack) => rack.kind,
         }
     }
 }
@@ -224,11 +256,20 @@ impl UserPresets {
         let Some(target) = append_target(preset.kind(), args) else {
             return json!("Select a track first.");
         };
-        match &preset.sound {
-            Sound::Controls(patch) | Sound::Instrument(patch) => {
-                apply(session, stamp, target, patch.clone(), None)
-            }
-        }
+        let command = match &preset.sound {
+            Sound::Controls(patch) | Sound::Instrument(patch) => Command::ApplyDevicePreset {
+                target,
+                patch: patch.clone(),
+                tag: None,
+            },
+            Sound::Rack(rack) => Command::ApplyRackPreset {
+                target,
+                kind: rack.kind,
+                builtin_kind: rack.builtin_kind,
+                preset: rack.preset.clone(),
+            },
+        };
+        apply(session, stamp, command)
     }
 }
 

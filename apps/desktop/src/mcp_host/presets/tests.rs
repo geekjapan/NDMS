@@ -284,3 +284,285 @@ fn f2254_instrument_presets_restore_samples_tables_and_controls_in_one_edit() {
         assert_eq!(fs::read(&file).unwrap(), data);
     }
 }
+
+fn rack_document(kind: ndms_racks::RackKind) -> ProjectDocument {
+    use ndms_racks::{Chain, Child, EmbeddedSample, Payload, RackKind, RackState};
+    use ndms_session::PluginId;
+
+    let hosted = |plugin| Child {
+        plugin_id: PluginId::Vst2(plugin).to_string(),
+        payload: Payload::Bytes(vec![7, 0, 255]),
+        preview: b"/synthetic/source-only.vst".to_vec(),
+        bypassed: true,
+        ..Child::default()
+    };
+    let mut drum = RackState::empty(RackKind::Drum);
+    drum.chains.push(Chain {
+        trigger: 38,
+        instrument: Child {
+            kind: 1,
+            ..Child::default()
+        },
+        sampler: Some(EmbeddedSample {
+            root: 60,
+            loop_enabled: true,
+            channels: 1,
+            frames: 2,
+            sample_rate: 48_000.,
+            samples: vec![0.25, -0.5],
+        }),
+        ..Chain::default()
+    });
+    drum.chains.push(Chain {
+        trigger: 40,
+        instrument: Child {
+            kind: 10,
+            ..Child::default()
+        },
+        ..Chain::default()
+    });
+    let mut rack = if kind == RackKind::Drum {
+        drum
+    } else {
+        let mut chain = Chain {
+            name: "Layer".into(),
+            gain: 0.75,
+            ..Chain::default()
+        };
+        match kind {
+            RackKind::Instrument => {
+                chain.instrument = Child {
+                    kind: 4,
+                    payload: Payload::Rack(Box::new(drum)),
+                    ..Child::default()
+                };
+                chain.effects.push(hosted(42));
+            }
+            RackKind::Audio => chain.effects.push(hosted(43)),
+            _ => chain.midi.push(Child {
+                kind: 2,
+                ..Child::default()
+            }),
+        }
+        let mut rack = RackState::empty(kind);
+        rack.chains.push(chain);
+        rack
+    };
+    rack.macro_names[0] = "Texture".into();
+    rack.macro_values[0] = 0.625;
+    let (doc, state) = ProjectDocument::new()
+        .with_plugin_state(&rack.encode().unwrap())
+        .unwrap();
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"] = match kind {
+        RackKind::Instrument => json!([{"type":1,"instrument":{"kind":3,"state":state}}]),
+        RackKind::Drum => json!([{"type":1,"instrument":{"kind":4,"state":state}}]),
+        RackKind::Audio => json!([{"type":0,"devices":[{"builtinKind":5,"state":state}]}]),
+        RackKind::Midi => json!([{"type":1,"midiEffects":[{"kind":6,"state":state}]}]),
+    };
+    doc.with_manifest(manifest).unwrap()
+}
+
+#[test]
+fn f2254_rack_presets_restore_children_and_samples_without_carrying_plugin_approval() {
+    use ndms_racks::RackKind;
+    use ndms_session::{RackEdit, RackHostedAddress, preset::GrainSource};
+
+    for (rack_kind, kind, code, index, label) in [
+        (
+            RackKind::Instrument,
+            DeviceKind::Instrument,
+            3,
+            -1,
+            "builtin-instrument",
+        ),
+        (
+            RackKind::Drum,
+            DeviceKind::Instrument,
+            4,
+            -1,
+            "builtin-instrument",
+        ),
+        (RackKind::Audio, DeviceKind::Audio, 5, 0, "builtin-effect"),
+        (
+            RackKind::Midi,
+            DeviceKind::Midi,
+            6,
+            -1000,
+            "builtin-midi-effect",
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut app = start(&ctx, root.path(), "library", rack_document(rack_kind));
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        let track = session.track_id(0).unwrap();
+        let source = session.device_id(track, kind, 0).unwrap();
+        let edit = RackEdit::LoadGrainSource {
+            chain: 1,
+            source: GrainSource::Bits,
+        };
+        let load = match rack_kind {
+            RackKind::Instrument => Some(Command::EditNestedDrumRack {
+                rack: source,
+                outer_chain: 0,
+                edit,
+            }),
+            RackKind::Drum => Some(Command::EditRack { rack: source, edit }),
+            _ => None,
+        };
+        if let Some(load) = load {
+            session.apply(session.stamp(), &[load]).unwrap();
+        }
+        let saved = session.rack_state(source).unwrap();
+        let original = session.document().manifest().clone();
+        let stamp = session.stamp();
+        let file = root.path().join("browser/settings.json");
+        app.mcp.host.presets.review = true;
+        assert_declined(&save(&mut app, &ctx, index, "Layered rack", "Deny"));
+        assert!(!file.exists());
+        assert_eq!(
+            result(&save(&mut app, &ctx, index, "Layered rack", "Save preset")),
+            true,
+            "{rack_kind:?}"
+        );
+        let data = fs::read(&file).unwrap();
+        reopen(&mut app, root.path());
+        app.mcp.host.presets.share = true;
+        assert_eq!(list(&mut app, &ctx), json!([]));
+        app.mcp.host.presets.include_data = true;
+        let listed = list(&mut app, &ctx);
+        let path = &listed[0]["path"];
+        assert_eq!(
+            listed,
+            json!([{"path":path,"displayName":"Layered rack","type":label}])
+        );
+        assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+
+        if kind != DeviceKind::Instrument {
+            assert_ne!(apply(&mut app, &ctx, path, json!(0)), "");
+            assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+        }
+        assert_eq!(apply(&mut app, &ctx, path, json!(track)), "");
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        assert_eq!(session.stamp().revision, stamp.revision + 1);
+        let after = session.document().manifest().clone();
+        let (at, slot) = if kind == DeviceKind::Instrument {
+            assert_eq!(after["tracks"][0], original["tracks"][0]);
+            (1, 0)
+        } else {
+            (0, 1)
+        };
+        let check = |session: &ProjectSession| {
+            let track = session.track_id(at).unwrap();
+            let device = session.device_id(track, kind, slot).unwrap();
+            let mut expected = saved.clone();
+            for child in expected
+                .chains
+                .iter_mut()
+                .flat_map(|chain| &mut chain.effects)
+            {
+                child.preview.clear();
+            }
+            assert_eq!(session.rack_state(device).unwrap(), expected);
+            let address = RackHostedAddress {
+                drum: None,
+                chain: 0,
+                slot: Some(0),
+            };
+            assert_eq!(session.rack_hosted_id(device, address), None);
+            let manifest = session.document().manifest();
+            let samples =
+                |track: usize| &manifest["tracks"][track]["instrument"]["rackGrainSamples"];
+            if kind == DeviceKind::Instrument {
+                assert_eq!(manifest["tracks"][at]["instrument"]["kind"], code);
+                assert!(samples(0).is_array());
+                assert_eq!(
+                    samples(at)[0]["ndmsPreparedSample"]["digest"],
+                    samples(0)[0]["ndmsPreparedSample"]["digest"]
+                );
+            }
+        };
+        check(session);
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &original);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &after);
+        let bundle = root.path().join("reloaded.nota");
+        ndms_storage::save_as(session.document(), &bundle).unwrap();
+        check(&ProjectSession::new(
+            ProjectDocument::open(&bundle).unwrap(),
+        ));
+        assert_eq!(fs::read(&file).unwrap(), data);
+        app.stop_mcp();
+    }
+}
+
+#[test]
+fn f2254_withdrawn_reviews_and_damaged_racks_change_neither_library_nor_project() {
+    let root = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let document = rack_document(ndms_racks::RackKind::Audio);
+    let mut app = start(&ctx, root.path(), "library", document);
+    let track = json!(app.workspace.as_ref().unwrap().session.track_id(0).unwrap());
+    let file = root.path().join("browser/settings.json");
+    let args = json!({"trackId":track,"deviceIndex":0,"displayName":"Synthetic rack"});
+    let withdraw = |app: &mut crate::Desktop, step: &dyn Fn(&mut crate::Desktop)| {
+        app.mcp.host.presets.review = true;
+        let reply = call(app, &ctx, "save_preset", args.clone(), |app| {
+            if app.mcp.host.presets.pending.is_some() {
+                step(app);
+                let _ = ctx.run(egui::RawInput::default(), |ctx| app.mcp_reviews(ctx));
+                assert!(app.mcp.host.presets.pending.is_none());
+            }
+        });
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+    };
+    withdraw(&mut app, &|app| app.mcp.host.presets.review = false);
+    withdraw(&mut app, &|app| {
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        let create = Command::CreateInstrumentTrack { kind: 9 };
+        session.apply(session.stamp(), &[create]).unwrap();
+    });
+    assert!(!file.exists());
+
+    assert_eq!(
+        result(&save(&mut app, &ctx, 0, "Synthetic rack", "Save preset")),
+        true
+    );
+    let mut stored: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    let intact = stored["presets"][0].clone();
+    for (name, state) in [("Truncated", "TlJL"), ("Not a rack", "AAAA")] {
+        let mut damaged = intact.clone();
+        damaged["name"] = json!(name);
+        damaged["rack"]["state"] = json!(state);
+        stored["presets"].as_array_mut().unwrap().push(damaged);
+    }
+    let bytes = serde_json::to_vec(&stored).unwrap();
+    fs::write(&file, &bytes).unwrap();
+    reopen(&mut app, root.path());
+    app.mcp.host.presets.share = true;
+    app.mcp.host.presets.include_data = true;
+    let listed = list(&mut app, &ctx);
+    assert_eq!(listed.as_array().unwrap().len(), 3);
+    let session = &app.workspace.as_ref().unwrap().session;
+    let (stamp, manifest) = (session.stamp(), session.document().manifest().clone());
+    for damaged in [1, 2] {
+        let warning = apply(&mut app, &ctx, &listed[damaged]["path"], track.clone());
+        assert_ne!(warning, "");
+    }
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(session.stamp(), stamp);
+    assert_eq!(session.document().manifest(), &manifest);
+    assert_eq!(apply(&mut app, &ctx, &listed[0]["path"], track.clone()), "");
+    assert_eq!(fs::read(&file).unwrap(), bytes);
+
+    app.mcp.host.presets.share = false;
+    assert_disabled(&call(
+        &mut app,
+        &ctx,
+        "apply_user_preset",
+        json!({"path":listed[0]["path"],"targetTrackId":track}),
+        |_| {},
+    ));
+}

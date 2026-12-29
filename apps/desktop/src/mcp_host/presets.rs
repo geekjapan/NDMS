@@ -21,7 +21,10 @@ impl PresetGrants {
         if self.share {
             ui.checkbox(
                 &mut self.include_data,
-                "Include Grain samples and Aurora tables",
+                "Include racks, Grain samples and Aurora tables",
+            )
+            .on_hover_text(
+                "Racks can contain samples, Custom source and plug-in state. External plug-ins inside a rack still need your approval.",
             );
         } else {
             self.include_data = false;
@@ -116,8 +119,8 @@ impl PresetGrants {
             ui.heading("Save this Browser preset?");
             ui.label(&save.display_name);
             ui.label(format!("{scope} on {}", track.unwrap_or("unknown track")));
-            if save.kind == ndms_session::DeviceKind::Instrument {
-                ui.label("The preset includes any Grain sample or Aurora tables.");
+            if let Some(data) = BrowserState::mcp_preset_data(session, save) {
+                ui.label(data);
             }
             ui.horizontal(|ui| {
                 if ui.button("Save preset").clicked() {

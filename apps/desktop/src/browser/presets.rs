@@ -289,12 +289,34 @@ impl<'de> Deserialize<'de> for PortableAuroraTables {
 
 impl super::BrowserState {
     pub(crate) fn mcp_complete_presets(&self) -> Vec<ndms_mcp::UserPreset> {
-        self.preferences
-            .presets
-            .iter()
-            .filter_map(Preset::mcp_complete)
-            .take(ndms_mcp::USER_PRESET_LIMIT)
-            .collect()
+        // Scripts read only the controls. Data presets must not push any of those past the limit.
+        let mut presets = self.mcp_user_presets();
+        let free = ndms_mcp::USER_PRESET_LIMIT - presets.len();
+        presets.extend(
+            self.preferences
+                .presets
+                .iter()
+                .filter_map(Preset::mcp_data)
+                .take(free),
+        );
+        presets
+    }
+
+    pub(crate) fn mcp_preset_data(
+        session: &ProjectSession,
+        save: &ndms_mcp::PresetSave,
+    ) -> Option<&'static str> {
+        let device = mcp_device(session, save)?;
+        if device.rack_label().is_some() {
+            return Some(
+                "The preset includes the rack's samples, Custom source and plug-in state.",
+            );
+        }
+        match (device.family, device.kind) {
+            (Family::Instrument, 10) => Some("The preset includes the Grain sample."),
+            (Family::Instrument, AURORA) => Some("The preset includes the Aurora tables."),
+            _ => None,
+        }
     }
 }
 
@@ -316,21 +338,31 @@ impl Preset {
         )
     }
 
-    pub(super) fn mcp_complete(&self) -> Option<ndms_mcp::UserPreset> {
-        if self.family == Family::Instrument && matches!(self.kind, 5 | 10) {
-            return ndms_mcp::UserPreset::instrument(self.name.clone(), self.load_patch()?);
+    /// Presets that carry samples, tables or source. The owner shares these separately.
+    fn mcp_data(&self) -> Option<ndms_mcp::UserPreset> {
+        let name = self.name.clone();
+        if let Some(rack) = &self.rack {
+            if !self.params.is_empty() || self.aurora.is_some() || self.grain.is_some() {
+                return None;
+            }
+            let builtin = i32::try_from(self.kind).ok()?;
+            return ndms_mcp::UserPreset::rack(name, self.family.kind(), builtin, rack.0.clone());
         }
-        self.mcp_publication()
+        if self.family != Family::Instrument || !matches!(self.kind, 5 | 10) {
+            return None;
+        }
+        ndms_mcp::UserPreset::instrument(name, self.load_patch()?)
+    }
+
+    pub(super) fn mcp_complete(&self) -> Option<ndms_mcp::UserPreset> {
+        self.mcp_publication().or_else(|| self.mcp_data())
     }
 
     pub(super) fn mcp_capture(
         session: &ProjectSession,
         save: &ndms_mcp::PresetSave,
     ) -> Option<Self> {
-        let device = devices(session, save.track)
-            .into_iter()
-            .find(|device| device.family.kind() == save.kind && device.index == save.index)?;
-        device.shared_count?;
+        let device = mcp_device(session, save)?;
         let preset = device.capture(session, save.display_name.clone()).ok()?;
         preset.mcp_complete()?;
         Some(preset)
@@ -543,6 +575,17 @@ impl Device<'_> {
             .filter(|params| params.len() == preset.params.len())?;
         Some(preset.parameter_commands(self.id))
     }
+}
+
+fn mcp_device<'a>(session: &'a ProjectSession, save: &ndms_mcp::PresetSave) -> Option<Device<'a>> {
+    devices(session, save.track).into_iter().find(|device| {
+        device.family.kind() == save.kind
+            && device.index == save.index
+            && (device.shared_count.is_some()
+                || device.rack_label().is_some()
+                // Like Nota, a Strata preset holds the knobs and leaves its recorded layers.
+                || (device.family == Family::Audio && device.kind == 15))
+    })
 }
 
 struct Capture {
@@ -1869,3 +1912,6 @@ mod rack_tests;
 
 #[cfg(test)]
 mod storage_tests;
+
+#[cfg(test)]
+mod mcp_tests;
