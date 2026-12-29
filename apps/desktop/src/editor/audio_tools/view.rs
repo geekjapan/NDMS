@@ -46,6 +46,7 @@ impl Axis {
 }
 
 impl WaveView {
+    #[cfg(test)]
     pub(in crate::editor) fn zoom(&self) -> f64 {
         self.played.unwrap_or(self.sample).zoom
     }
@@ -56,6 +57,7 @@ impl WaveView {
         window: Window,
         frames: usize,
         fit_played: bool,
+        header: impl FnOnce(&mut Ui, f64),
     ) -> Response {
         let width = ui.available_width().max(1.);
         let max_zoom = (frames as f64 * 8. / f64::from(width)).max(60.);
@@ -73,6 +75,7 @@ impl WaveView {
             self.played = None;
             &mut self.sample
         };
+        header(ui, f64::from(width) * view.zoom);
         let height = ui.available_height() - if view.zoom > 1.001 { 14. } else { 0. };
         let (rect, response) = ui.allocate_exact_size(
             vec2(width, height.clamp(55., 250.)),

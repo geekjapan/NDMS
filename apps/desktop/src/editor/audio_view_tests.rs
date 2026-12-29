@@ -1610,6 +1610,109 @@ fn envelope_path(output: &FullOutput) -> &[Pos2] {
 }
 
 #[test]
+fn f0268_audio_header_sets_the_played_envelope_grid_and_saves_one_edit() {
+    let temp = tempfile::tempdir().unwrap();
+    let bundle = temp.path().join("source.nota");
+    std::fs::create_dir_all(bundle.join("samples")).unwrap();
+    ndms_media::Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.25, -0.25]; 96_000],
+    }
+    .write_wav(&bundle.join(SAMPLE))
+    .unwrap();
+    for warped in [false, true] {
+        let mut clip = json!({
+            "sample": SAMPLE, "startBeat": 4.03, "lengthFrames": 96000,
+            "reversed": true, "extra": {"keep": true}
+        });
+        if warped {
+            clip["warpEnabled"] = json!(1);
+            clip["warpBeats"] = json!(4);
+            clip["warpMarkers"] = json!([{"src":0,"beat":0},{"src":96000,"beat":4}]);
+        }
+        let mut manifest = ProjectDocument::new().manifest().clone();
+        manifest["tracks"] = json!([{"type":0, "audioClips":[clip]}]);
+        std::fs::write(bundle.join("project.json"), manifest.to_string()).unwrap();
+        let mut session = ProjectSession::new(ProjectDocument::open(&bundle).unwrap());
+        let before = session.document().manifest().clone();
+        let mut view = EnvelopeView::new();
+        view.ctx.style_mut(|style| style.animation_time = 0.);
+        let (mut output, _) = view.draw(&session, 0, 4.03, vec![]);
+        let auto = output
+            .shapes
+            .iter()
+            .find_map(|entry| match &entry.shape {
+                Shape::Text(text) if text.galley.text().starts_with("Auto · 1/") => {
+                    Some(text.galley.text().to_owned())
+                }
+                _ => None,
+            })
+            .expect("Sample header has a grid even with Warp off");
+        for label in [&auto, "1/4", "Envelope", "1/4", "Dotted", "Draw"] {
+            let (next, edits) = view.click(&session, 0, 4.03, &output, label);
+            assert!(edits.is_empty(), "{label}");
+            output = next;
+        }
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|entry| matches!(&entry.shape, Shape::Text(t) if t.galley.text() == "1/4."))
+        );
+        assert!(!session.can_undo());
+        let line = envelope_path(&output);
+        let point = line[0].lerp(*line.last().unwrap(), 0.4) + vec2(0., 35.);
+        let snapped_x = line[0].lerp(*line.last().unwrap(), 1.5 / 4.).x;
+        assert!(output.shapes.iter().any(|entry| matches!(&entry.shape,
+            Shape::LineSegment { points: [a,b], stroke }
+                if a.x == b.x && (a.x - snapped_x).abs() < 0.5 && stroke.color == GRID)));
+        for (mods, expected) in [(Modifiers::ALT, 1.6), (Modifiers::NONE, 1.5)] {
+            let (_, pending) = view.draw(
+                &session,
+                0,
+                4.03,
+                vec![
+                    Event::PointerMoved(point),
+                    envelope_click(point, mods, true),
+                ],
+            );
+            assert!(pending.is_empty());
+            let (_, edits) = view.draw(&session, 0, 4.03, vec![envelope_click(point, mods, false)]);
+            assert_eq!(edits.len(), 1);
+            session.apply(session.stamp(), &edits).unwrap();
+            let after = session.document().manifest().clone();
+            let actual = after["tracks"][0]["audioClips"][0]["volumeEnvelope"][0]["beat"]
+                .as_f64()
+                .unwrap();
+            assert!(
+                (actual - expected).abs() < 1e-5,
+                "warp {warped}, {mods:?}, beat {actual}"
+            );
+            session.undo(session.stamp()).unwrap();
+            assert_eq!(session.document().manifest(), &before);
+            assert!(!session.can_undo());
+            session.redo(session.stamp()).unwrap();
+            assert_eq!(session.document().manifest(), &after);
+            if mods.alt {
+                session.undo(session.stamp()).unwrap();
+                view.draw(&session, 0, 4.03, vec![]);
+            }
+        }
+        let saved = temp.path().join(format!("envelope-{warped}.nota"));
+        ndms_storage::save_as(session.document(), &saved).unwrap();
+        let reopened = ProjectDocument::open(&saved).unwrap();
+        let mut tracks = reopened.manifest()["tracks"].clone();
+        let sample = &mut tracks[0]["audioClips"][0]["sample"];
+        assert_eq!(
+            std::fs::read(saved.join(sample.as_str().unwrap())).unwrap(),
+            std::fs::read(bundle.join(SAMPLE)).unwrap()
+        );
+        *sample = json!(SAMPLE);
+        assert_eq!(tracks, session.document().manifest()["tracks"]);
+    }
+}
+
+#[test]
 fn envelope_menu_transforms_and_inserts_shapes_as_separate_undo_steps() {
     let initial = json!([
         {"beat": 0.0, "value": 0.2, "curve": 0.35},

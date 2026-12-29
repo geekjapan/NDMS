@@ -168,6 +168,16 @@ impl GridSettings {
     }
 
     pub(crate) fn menu(&mut self, ui: &mut Ui, dotted: bool) {
+        let height = (ui.ctx().content_rect().height() - 24.).max(32.);
+        egui::ScrollArea::vertical()
+            .max_height(height)
+            .min_scrolled_height(height)
+            .show(ui, |ui| self.options(ui, dotted));
+    }
+
+    fn options(&mut self, ui: &mut Ui, dotted: bool) {
+        ui.spacing_mut().item_spacing.y = 2.;
+        ui.spacing_mut().interact_size.y = 24.;
         for (density, label) in Density::ALL.into_iter().zip(["Narrow", "Medium", "Wide"]) {
             if ui
                 .selectable_label(

@@ -966,6 +966,7 @@ impl Editor {
             }
             match self.page {
                 Page::Clip if midi => {
+                    self.grid_available = true;
                     let clips = clips.as_ref().expect("a MIDI arrangement clip");
                     self.reset_velocity_wheel(ui, session.stamp());
                     let (bounds, preview_started) = self.midi_side_panel(ui, clips, &mut commands);
@@ -1016,8 +1017,6 @@ impl Editor {
                 Page::Automation => self.lanes.automation(ui, target, &mut commands),
             }
         });
-        self.grid_available = self.page == Page::Clip
-            && (midi || target.data["warpEnabled"].as_i64().unwrap_or(0) != 0);
         if self.grid_available
             && ui.rect_contains_pointer(bounds)
             && ui.input(|input| input.pointer.any_pressed())
@@ -3071,6 +3070,8 @@ impl Editor {
             ui.colored_label(DANGER, "No audio frames in the selected source range.");
             return;
         }
+        let envelope = self.audio_tools.envelope();
+        self.grid_available = envelope || (mapping.is_some() && !adsr_handles);
         if let Some(mapping) = mapping {
             warp::waveform(
                 ui,
@@ -3088,7 +3089,6 @@ impl Editor {
             return;
         }
 
-        let envelope = self.audio_tools.envelope();
         let brackets = !envelope
             && !adsr_handles
             && source_editable(target.data)
@@ -3100,10 +3100,27 @@ impl Editor {
             total: wave.frames as f64,
             reversed: *reverse,
         };
-        let response =
-            self.audio_tools
-                .view
-                .show(ui, window, wave.frames, envelope || adsr_handles);
+        let meter = audio_tools::local_meter(target);
+        let response = self.audio_tools.view.show(
+            ui,
+            window,
+            wave.frames,
+            envelope || adsr_handles,
+            |ui, pixels| {
+                let played_width = pixels * length as f64 / window.total;
+                ui.horizontal(|ui| {
+                    self.grid_settings.control(
+                        ui,
+                        played_width / material.length,
+                        meter.at_beat(0.).marker.beats_per_bar(),
+                        true,
+                    );
+                    if !envelope && !adsr_handles {
+                        ui.label(secondary("Enable Warp to snap samples."));
+                    }
+                });
+            },
+        );
         let rect = response.rect;
         let axis = self.audio_tools.view.axis(rect, window.total);
         response.widget_info(|| {
@@ -3166,7 +3183,7 @@ impl Editor {
             ),
             material,
             grid: EditGrid {
-                meter: &audio_tools::local_meter(target),
+                meter: &meter,
                 settings: self.grid_settings,
                 zoom: f64::from(x_at(played) - x_at(0.)) / shown_length,
             },
