@@ -217,6 +217,16 @@ impl RoutingIdentities {
         })
     }
 
+    pub(crate) fn direct_device_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.0.values().flat_map(|track| {
+            track
+                .instrument
+                .iter()
+                .chain(track.audio.iter().flatten())
+                .map(|device| device.id)
+        })
+    }
+
     pub(crate) fn activity_slots(&self, id: i32) -> (usize, usize) {
         self.0
             .get(&id)

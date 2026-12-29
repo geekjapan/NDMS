@@ -7,7 +7,7 @@ use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 #[cfg(target_os = "macos")]
 use std::sync::{Mutex, Weak};
 use std::thread;
@@ -393,7 +393,7 @@ pub(crate) struct Runtime {
     #[cfg(target_os = "macos")]
     diagnostic_approval: Option<Arc<()>>,
     nodes: HashMap<u64, Instance>,
-    sleep: HashMap<u64, bool>,
+    sleep: HashMap<u64, Arc<AtomicBool>>,
     offline: Option<Offline>,
     rack_control: Option<RackControl>,
     pub(super) rack_editors: super::rack_editor::Editors,
@@ -863,7 +863,21 @@ impl Runtime {
     }
 
     pub(crate) fn sleep_inhibited(&self) -> bool {
-        !self.sleep.is_empty()
+        self.sleep.values().any(|flag| flag.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn bind_instrument_sleep(
+        &mut self,
+        renderer: &mut ndms_engine::Renderer,
+        routing: &RoutingIdentities,
+        tracks: impl Iterator<Item = i32>,
+    ) {
+        for (index, track) in tracks.enumerate() {
+            if let Some(id) = routing.query(track, -1, -1, 0, -1) {
+                let flag = self.sleep.entry(id).or_default();
+                renderer.bind_instrument_sleep_inhibition(index, Arc::clone(flag));
+            }
+        }
     }
 
     pub(crate) fn retain_direct(
@@ -872,6 +886,10 @@ impl Runtime {
         routing: &RoutingIdentities,
         tracks: &[i32],
     ) {
+        if !self.sleep.is_empty() {
+            let active: HashSet<_> = routing.direct_device_ids().collect();
+            self.sleep.retain(|id, _| active.contains(id));
+        }
         self.nodes.retain(|id, instance| {
             if matches!(instance.source, Source::Stock(_)) {
                 return true;
@@ -1139,9 +1157,14 @@ impl Runtime {
                 host.restore_state(&state)
                     .map_err(|_| NotaResult::Unknown)?;
                 if !matches!(instance.source.id(), PluginId::Vst2(_)) {
-                    host.set_automatic_sleep(!self.sleep.get(&id).copied().unwrap_or(false))
-                        .and_then(|()| host.set_editor_hold(instance.editor_open))
-                        .map_err(|_| NotaResult::Unknown)?;
+                    host.set_automatic_sleep(
+                        !self
+                            .sleep
+                            .get(&id)
+                            .is_some_and(|flag| flag.load(Ordering::Relaxed)),
+                    )
+                    .and_then(|()| host.set_editor_hold(instance.editor_open))
+                    .map_err(|_| NotaResult::Unknown)?;
                 }
                 inserts.push(
                     PreparedOfflineHostedInsert::new(node, index, host)
@@ -1682,13 +1705,14 @@ pub extern "C" fn nota_plugin_set_sleep_mode(
             host.set_automatic_sleep(mode == 0)
                 .map_err(|_| NotaResult::Unknown)?;
         }
-        if mode == 0 {
-            engine.hosted.sleep.remove(&id);
-        } else {
-            engine.hosted.sleep.insert(id, true);
-        }
+        engine
+            .hosted
+            .sleep
+            .entry(id)
+            .or_default()
+            .store(mode == 1, Ordering::Relaxed);
         engine.runtime.sleep_inhibited.store(
-            !engine.hosted.sleep.is_empty(),
+            engine.hosted.sleep_inhibited(),
             std::sync::atomic::Ordering::Relaxed,
         );
         engine.hosted.invalidate();
@@ -1701,7 +1725,7 @@ pub extern "C" fn nota_plugin_sleep_mode(handle: *const NotaEngine, track: i32, 
     access(handle, 0, 0, |engine| {
         routing_id(engine, track, slot)
             .and_then(|id| engine.hosted.sleep.get(&id))
-            .map_or(0, |&never| i32::from(never))
+            .map_or(0, |never| i32::from(never.load(Ordering::Relaxed)))
     })
 }
 
@@ -1882,3 +1906,76 @@ pub extern "C" fn nota_plugin_editor_is_open(
 
 #[cfg(all(test, target_os = "macos"))]
 mod stock_freeze_test;
+
+#[test]
+fn pendulum_sleep_mode_wakes_one_track_and_follows_a_reorder() {
+    use crate::{
+        nota_engine_render_device_block, track_instrument::nota_engine_add_pendulum_synth_track,
+    };
+    use ndms_instruments::{PENDULUM_SCOPE_VALUES, PendulumSnapshot};
+    let handle = crate::nota_engine_create();
+    let first = nota_engine_add_pendulum_synth_track(handle);
+    let second = nota_engine_add_pendulum_synth_track(handle);
+    assert_ne!(first, second);
+    let process = |blocks| {
+        let mut buffer = [1.0; 512];
+        for _ in 0..blocks {
+            assert_eq!(
+                unsafe { nota_engine_render_device_block(handle, buffer.as_mut_ptr(), 256) },
+                NotaResult::Ok
+            );
+            assert_eq!(buffer, [0.; 512]);
+        }
+    };
+    let phase = |id| {
+        access(handle, None, None, |engine| {
+            let index = engine.track_index(id)?;
+            let mut values = [0.; PENDULUM_SCOPE_VALUES];
+            engine.instrument_readback()?.scope(index, &mut values);
+            Some(PendulumSnapshot::read(&values)?.balls[0].phase)
+        })
+        .unwrap()
+    };
+    process(68);
+    let stopped = phase(first);
+    assert_eq!(phase(second), stopped);
+    assert_eq!(
+        nota_plugin_set_sleep_mode(handle, second, -1, 1),
+        NotaResult::Ok
+    );
+    assert_eq!(nota_plugin_sleep_mode(handle, second, -1), 1);
+    assert_eq!(nota_plugin_sleep_mode(handle, first, -1), 0);
+    process(6);
+    assert_eq!(phase(first), stopped);
+    assert_ne!(phase(second), stopped);
+    assert_eq!(
+        crate::tracks::nota_engine_move_track(handle, second, 0),
+        NotaResult::Ok
+    );
+    process(70);
+    let old = (phase(first), phase(second));
+    process(6);
+    assert_eq!(phase(first), old.0);
+    assert_ne!(phase(second), old.1);
+    assert_eq!(
+        nota_plugin_set_sleep_mode(handle, second, -1, 0),
+        NotaResult::Ok
+    );
+    process(68);
+    let after = phase(second);
+    process(4);
+    assert_eq!(phase(second), after);
+    assert_eq!(
+        nota_plugin_set_sleep_mode(handle, second, -1, 1),
+        NotaResult::Ok
+    );
+    assert_eq!(
+        unsafe { crate::tracks::nota_engine_remove_tracks(handle, &second, 1) },
+        NotaResult::Ok
+    );
+    assert!(!access(handle, true, true, |engine| engine
+        .hosted
+        .sleep_inhibited()));
+    assert_eq!(nota_plugin_sleep_mode(handle, first, -1), 0);
+    crate::nota_engine_destroy(handle);
+}

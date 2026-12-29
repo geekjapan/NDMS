@@ -134,7 +134,10 @@ impl Runtime {
             }
             let selection = start()?;
             let automatic_sleep = (!matches!(instance.source.id(), PluginId::Vst2(_))
-                && self.sleep.get(&id).copied().unwrap_or(false))
+                && self
+                    .sleep
+                    .get(&id)
+                    .is_some_and(|flag| flag.load(Ordering::Relaxed)))
             .then_some(false);
             let state = control.save_state().map_err(|_| NotaResult::AudioDevice)?;
             let (endpoint, control) = selection.start::<false>(

@@ -3132,6 +3132,15 @@ impl Engine {
                 }
             };
             renderer.bind_sleep_inhibition(Arc::clone(&self.runtime.sleep_inhibited));
+            #[cfg(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))]
+            self.hosted.bind_instrument_sleep(
+                &mut renderer,
+                &self.routing_identities,
+                self.tracks.iter().map(|track| track.id),
+            );
             renderer.seek_with_phase(self.frame(), self.position.phase(), false);
             renderer.capture_offline_midi_boundaries();
             let mut retained_tracks = Vec::new();

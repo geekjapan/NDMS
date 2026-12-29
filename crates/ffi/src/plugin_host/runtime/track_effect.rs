@@ -194,7 +194,7 @@ pub extern "C" fn ndms_pluginhost_revoke_track_effect(engine: *mut NotaEngine) -
         engine
             .runtime
             .sleep_inhibited
-            .store(!sleep.is_empty(), Ordering::Relaxed);
+            .store(engine.hosted.sleep_inhibited(), Ordering::Relaxed);
         engine.hosted.invalidate();
         Ok(())
     })

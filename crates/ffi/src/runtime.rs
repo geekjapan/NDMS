@@ -62,6 +62,25 @@ impl GraphSources<'_> {
         &mut self,
         config: &OutputConfig,
     ) -> Result<(Renderer, crate::warp_auto::build::Provider), NotaResult> {
+        let mut graph = self.prepare_renderer(config)?;
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
+        if let Some(hosted) = &mut self.hosted {
+            hosted.runtime.bind_instrument_sleep(
+                &mut graph.0,
+                hosted.routing,
+                self.track_ids.iter().copied(),
+            );
+        }
+        Ok(graph)
+    }
+
+    fn prepare_renderer(
+        &mut self,
+        config: &OutputConfig,
+    ) -> Result<(Renderer, crate::warp_auto::build::Provider), NotaResult> {
         let mut provider = self.warp_build.provider(config.sample_rate);
         let document = self.document;
         #[cfg(any(
