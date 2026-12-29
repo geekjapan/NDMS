@@ -367,3 +367,115 @@ fn consort_tails_account_for_automated_envelopes_and_delay_jacks() {
         0
     );
 }
+
+#[test]
+fn consort_exposes_all_native_ids_in_state_order() {
+    let mut ids = String::from(
+        "tune bend modwheel aftertouch bendrange volume oversample
+        voicemode truepoly multitrig unison drift glide glidetype glidegated velvca atcut
+        o1oct o1wave o2oct o2freq o2wave o2sync o3oct o3freq o3wave o4oct o4freq o4wave o4sync
+        pw mix1 mix2 mix3 mix4 mixnoise mixext noisecolor mixdrive filtmode cutoff reso
+        spacing fenvamt kbdtrk basscomp fattack fdecay fsustain frelease aattack adecay
+        asustain arelease lfowave lforate lfosync lfopitch lfocut lfopwm lfodest dlytime
+        dlyspacing dlyfb dlymix dlyping dlydigital seqmode seqrate seqswing seqorder seqlatch
+        seqlen seqratchet arpoct",
+    );
+    for prefix in ["st", "sp"] {
+        for slot in 1..=16 {
+            ids.push_str(&format!(" {prefix}{slot}"));
+        }
+    }
+    ids.push_str(" atten1 atten2");
+    for slot in 1..=12 {
+        ids.push_str(&format!(" c{slot}src c{slot}dst c{slot}amt"));
+    }
+    ids.push_str(" fdcurve frcurve fenvexp adcurve arcurve aenvexp");
+    check_ids(15, &ids);
+}
+
+#[test]
+fn consort_voice_changes_release_the_old_gate_and_use_new_slots_for_new_notes() {
+    let mut live = prepared(15, &[(53, 0.)]);
+    let scope = live.observe_synth_scope().unwrap();
+    let mut read = [0.; 29];
+    let mut output = [[0.; 2]; 768];
+    let mut held = [0; 4];
+    no_allocations(|| {
+        live.process(&mut output, &[note(0, 63, 110)]);
+        live.set_automated_parameter(7, 0.5);
+        live.process(&mut output[..73], &[]);
+        scope.read(&mut read);
+        assert_eq!(read[0], 1.);
+        assert_eq!(read[12..16], [-1.; 4]);
+        assert!(output[..73].iter().flatten().any(|v| v.abs() > 1e-5));
+        live.process(&mut output, &[]);
+        assert_eq!(live.active_voices(), Some(0));
+        assert_eq!(live.held_notes(&mut held), 1);
+        assert_eq!(held[0], 63);
+        live.set_automated_parameter(8, 1.);
+        live.process(&mut output, &[note(0, 63, 0), note(0, 63, 110)]);
+        scope.read(&mut read);
+        assert_eq!(read[0], 3.);
+        assert_eq!(read[12..16], [63., -1., -1., -1.]);
+        live.set_automated_parameter(7, 0.);
+        live.process(&mut output, &[]);
+        assert_eq!(live.active_voices(), Some(1));
+        live.set_automated_parameter(67, 0.5);
+        live.process(&mut output, &[]);
+        assert_eq!(live.active_voices(), Some(0));
+    });
+}
+
+#[test]
+fn consort_reads_step_edits_at_the_next_grid_and_drops_the_latch() {
+    let mut live = prepared(15, &[(67, 0.5), (68, 1.), (71, 1.), (53, 0.)]);
+    let scope = live.observe_synth_scope().unwrap();
+    let mut read = [0.; 29];
+    let mut audio = [[0.; 2]; 1024];
+    live.set_transport(0., 4096., true);
+    no_allocations(|| {
+        live.process(&mut audio[..129], &[note(0, 62, 105), note(11, 62, 0)]);
+        live.set_automated_parameter(92, 0.5);
+        live.set_automated_parameter(76, 1. / 3.);
+        live.set_automated_parameter(73, 1.);
+        live.set_automated_parameter(77, 1.);
+        live.process(&mut audio[129..512], &[]);
+        scope.read(&mut read);
+        assert_eq!(read[7], 0.);
+        assert_eq!(read[24], -1.);
+        live.process(&mut audio[..1], &[]);
+        scope.read(&mut read);
+        assert_eq!(read[7], 1.);
+        assert_eq!(read[24], 62.);
+        live.process(&mut audio[..64], &[]);
+        scope.read(&mut read);
+        assert_eq!(read[24], -1.);
+        live.process(&mut audio[..64], &[]);
+        scope.read(&mut read);
+        assert_eq!(read[24], 62.);
+        live.process(&mut audio[..384], &[]);
+        scope.read(&mut read);
+        assert_eq!(read[7], 2.);
+        assert_eq!(read[24], -1.);
+        live.set_automated_parameter(71, 0.);
+        live.process(&mut audio, &[]);
+        scope.read(&mut read);
+        assert_eq!(read[7], -1.);
+        assert_eq!(live.active_voices(), Some(0));
+    });
+}
+
+#[test]
+fn consort_swing_ends_an_expired_ratchet_on_the_same_frame() {
+    let mut live = prepared(15, &[(67, 0.5), (68, 1.), (76, 1. / 3.), (92, 0.5)]);
+    let scope = live.observe_synth_scope().unwrap();
+    let mut read = [0.; 29];
+    let mut audio = [[0.; 2]; 769];
+    live.set_transport(0., 4096., true);
+    live.process(&mut audio[..692], &[note(0, 62, 127)]);
+    live.set_automated_parameter(69, 0.73);
+    live.process(&mut audio[692..], &[]);
+    scope.read(&mut read);
+    assert_eq!(read[7], 1.);
+    assert_eq!(read[24], -1.);
+}

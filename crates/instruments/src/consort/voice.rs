@@ -207,7 +207,7 @@ pub(super) struct Circuit {
     pub(super) unison: bool,
     tracking: f32,
     velocity: bool,
-    poly: bool,
+    pub(super) poly: bool,
     lfo_targets_24: bool,
     drive: bool,
     pub(super) duty: f32,

@@ -67,16 +67,36 @@ pub(super) enum Command {
     Release,
 }
 
-pub(super) struct Sequence {
+pub(super) struct Settings {
     pub(super) mode: usize,
-    pub(super) latch: bool,
-    pub(super) rate: f64,
-    pub(super) swing: f64,
-    pub(super) order: usize,
-    pub(super) length: usize,
-    pub(super) ratchets: usize,
-    pub(super) octaves: usize,
-    pub(super) steps: [(Step, i8); 16],
+    latch: bool,
+    rate: f64,
+    swing: f64,
+    order: usize,
+    length: usize,
+    ratchets: usize,
+    octaves: usize,
+}
+
+impl Settings {
+    pub(super) fn new(p: &super::Params) -> Self {
+        Self {
+            mode: steps(p.seqmode, 2.0),
+            latch: p.seqlatch > 0.5,
+            rate: [1.0, 0.5, 1.0 / 3.0, 0.25, 1.0 / 6.0, 0.125][steps(p.seqrate, 5.0)],
+            swing: f64::from(0.5 + 0.25 * p.seqswing),
+            order: steps(p.seqorder, 2.0),
+            length: 1 + steps(p.seqlen, 15.0),
+            ratchets: 2 + steps(p.seqratchet, 2.0),
+            octaves: 1 + steps(p.arpoct, 2.0),
+        }
+    }
+}
+
+pub(super) struct Sequence {
+    pub(super) settings: Settings,
+    running: bool,
+    steps: [(Step, i8); 16],
     pub(super) internal_beat: f64,
     pub(super) next_time: f64,
     pub(super) clock: usize,
@@ -87,7 +107,7 @@ pub(super) struct Sequence {
     velocity: f32,
     live: Pitches,
     latched: Pitches,
-    current: Option<i64>,
+    current: Option<(i64, usize)>,
     kind: Step,
     strike: usize,
     off: f64,
@@ -98,20 +118,10 @@ pub(super) struct Sequence {
 
 impl Sequence {
     pub(super) fn new(p: &super::Params, types: &[f32], pitches: &[f32]) -> Self {
-        let steps_array = std::array::from_fn(|i| {
-            let kind = [Step::Note, Step::Ratchet, Step::Tie, Step::Rest][steps(types[i], 3.0)];
-            (kind, ((pitches[i] - 0.5) * 48.0).round() as i8)
-        });
-        Self {
-            mode: steps(p.seqmode, 2.0),
-            latch: p.seqlatch > 0.5,
-            rate: [1.0, 0.5, 1.0 / 3.0, 0.25, 1.0 / 6.0, 0.125][steps(p.seqrate, 5.0)],
-            swing: f64::from(0.5 + 0.25 * p.seqswing),
-            order: steps(p.seqorder, 2.0),
-            length: 1 + steps(p.seqlen, 15.0),
-            ratchets: 2 + steps(p.seqratchet, 2.0),
-            octaves: 1 + steps(p.arpoct, 2.0),
-            steps: steps_array,
+        let mut sequence = Self {
+            settings: Settings::new(p),
+            steps: [(Step::Note, 0); 16],
+            running: false,
             internal_beat: 0.0,
             next_time: f64::NEG_INFINITY,
             clock: 0,
@@ -129,15 +139,42 @@ impl Sequence {
             ratchet_pitch: 60,
             arp_position: None,
             arp_counter: 0,
+        };
+        for (i, &value) in types.iter().chain(pitches).enumerate() {
+            sequence.set_step(i, value);
+        }
+        sequence
+    }
+
+    pub(super) fn set_step(&mut self, index: usize, value: f32) {
+        if index < 16 {
+            self.steps[index].0 =
+                [Step::Note, Step::Ratchet, Step::Tie, Step::Rest][steps(value, 3.)];
+        } else {
+            self.steps[index - 16].1 = ((value - 0.5) * 48.).round() as i8;
         }
     }
 
     pub(super) fn running(&self) -> bool {
-        !self.pool().notes().is_empty()
+        self.running
+    }
+
+    pub(super) fn drop_latch(&mut self) -> bool {
+        if self.latched.notes().is_empty() {
+            return false;
+        }
+        self.latched.clear();
+        self.live.notes().is_empty() && self.running
+    }
+
+    pub(super) fn stop(&mut self) {
+        self.running = false;
+        self.current = None;
+        self.gate = false;
     }
 
     fn pool(&self) -> &Pitches {
-        if self.latch {
+        if self.settings.latch {
             &self.latched
         } else {
             &self.live
@@ -145,17 +182,17 @@ impl Sequence {
     }
 
     pub(super) fn note_on(&mut self, pitch: u8, velocity: f32) {
-        let was_running = self.running();
-        if self.latch && self.live.notes().is_empty() {
+        if self.settings.latch && self.live.notes().is_empty() {
             self.latched.clear();
         }
         self.live.push(pitch);
-        if self.latch {
+        if self.settings.latch {
             self.latched.push(pitch);
         }
         self.base = pitch;
         self.velocity = velocity;
-        if !was_running {
+        if !self.running {
+            self.running = true;
             self.current = None;
             self.arp_position = None;
             self.internal_beat = 0.0;
@@ -167,15 +204,14 @@ impl Sequence {
 
     pub(super) fn note_off(&mut self, pitch: u8) -> bool {
         self.live.remove(pitch);
-        if self.latch {
+        if self.settings.latch {
             return false;
         }
         if let Some(&last) = self.live.notes().last() {
             self.base = last;
             false
         } else {
-            self.current = None;
-            self.gate = false;
+            self.stop();
             true
         }
     }
@@ -184,8 +220,7 @@ impl Sequence {
         self.live.clear();
         self.latched.clear();
         self.played = None;
-        self.current = None;
-        self.gate = false;
+        self.stop();
         self.cv_pitch = 0.0;
         self.clock = 0;
     }
@@ -196,37 +231,42 @@ impl Sequence {
     }
 
     pub(super) fn play_step(&self) -> Option<usize> {
-        self.current.map(|n| self.step_index(n))
+        self.current.map(|(_, index)| index)
     }
 
     fn step_index(&self, n: i64) -> usize {
-        let index = n.rem_euclid(self.length as i64) as usize;
-        if self.mode == 2 || self.order == 0 {
+        let index = n.rem_euclid(self.settings.length as i64) as usize;
+        if self.settings.mode == 2 || self.settings.order == 0 {
             index
-        } else if self.order == 1 {
-            self.length - 1 - index
+        } else if self.settings.order == 1 {
+            self.settings.length - 1 - index
         } else {
-            hash((n as u32).wrapping_mul(2_654_435_761) ^ 0x51ed27) as usize % self.length
+            hash((n as u32).wrapping_mul(2_654_435_761) ^ 0x51ed27) as usize % self.settings.length
         }
     }
 
     fn pitch(&mut self, offset: i8) -> u8 {
-        if self.mode != 2 {
+        if self.settings.mode != 2 {
             self.cv_pitch = f32::from(offset) / 60.0;
             return (i16::from(self.base) + i16::from(offset)).clamp(0, 127) as u8;
         }
         let mut pitches = [0; 128];
         let count = self.pool().notes().len();
+        // Enabling latch with physical keys down keeps the clock, but the new pool
+        // has no latched keys until the next press.
+        if count == 0 {
+            return self.base;
+        }
         pitches[..count].copy_from_slice(self.pool().notes());
         pitches[..count].sort_unstable();
-        let len = count * self.octaves;
-        let index = if self.order == 2 {
+        let len = count * self.settings.octaves;
+        let index = if self.settings.order == 2 {
             self.arp_counter = self.arp_counter.wrapping_add(1);
             hash(self.arp_counter.wrapping_mul(0x9e37_79b9) ^ 0xa1_1ce5) as usize % len
         } else {
             let index = self.arp_position.map_or(0, |n| (n + 1) % len);
             self.arp_position = Some(index);
-            if self.order == 1 {
+            if self.settings.order == 1 {
                 len - 1 - index
             } else {
                 index
@@ -242,17 +282,22 @@ impl Sequence {
         if !self.running() || beat + EPSILON < self.next_time {
             return None;
         }
-        let pair = ((beat + EPSILON) / (2.0 * self.rate)).floor();
-        let start = pair * 2.0 * self.rate;
-        let split = 2.0 * self.rate * self.swing;
+        let pair = ((beat + EPSILON) / (2.0 * self.settings.rate)).floor();
+        let start = pair * 2.0 * self.settings.rate;
+        let split = 2.0 * self.settings.rate * self.settings.swing;
         let odd = beat - start + EPSILON >= split;
         let number = (pair as i64).saturating_mul(2) + i64::from(odd);
         let start = start + if odd { split } else { 0.0 };
-        let length = if odd { 2.0 * self.rate - split } else { split };
+        let length = if odd {
+            2.0 * self.settings.rate - split
+        } else {
+            split
+        };
         let mut command = None;
-        if self.current != Some(number) {
-            self.current = Some(number);
-            let (kind, offset) = self.steps[self.step_index(number)];
+        if self.current.map(|(n, _)| n) != Some(number) {
+            let index = self.step_index(number);
+            self.current = Some((number, index));
+            let (kind, offset) = self.steps[index];
             self.kind = kind;
             self.clock = clock_length;
             let next = self.steps[self.step_index(number.saturating_add(1))].0;
@@ -274,16 +319,16 @@ impl Sequence {
                     command = Some(Command::Play(self.ratchet_pitch, self.velocity));
                     self.strike = 0;
                     self.off = if kind == Step::Ratchet {
-                        start + 0.5 * length / self.ratchets as f64
+                        start + 0.5 * length / self.settings.ratchets as f64
                     } else {
                         gate_end
                     };
                 }
             }
         } else if self.kind == Step::Ratchet {
-            let step = length / self.ratchets as f64;
+            let step = length / self.settings.ratchets as f64;
             let index = ((beat - start + EPSILON) / step).floor() as usize;
-            if index != self.strike && index < self.ratchets {
+            if index != self.strike && index < self.settings.ratchets {
                 self.strike = index;
                 self.clock = clock_length;
                 self.off = start + (index as f64 + 0.5) * step;
@@ -295,13 +340,14 @@ impl Sequence {
         }
         let mut next = start + length;
         if self.kind == Step::Ratchet {
-            let sub = start + (self.strike + 1) as f64 * length / self.ratchets as f64;
+            let sub = start + (self.strike + 1) as f64 * length / self.settings.ratchets as f64;
             if sub < next - EPSILON {
                 next = sub;
             }
         }
         let gate = match command {
-            Some(Command::Play(..)) => true,
+            // A live swing/rate change can move the whole gate before this event.
+            Some(Command::Play(..)) => beat + EPSILON < self.off,
             Some(Command::Release) => false,
             None => self.gate,
         };

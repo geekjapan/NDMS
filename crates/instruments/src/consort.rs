@@ -161,6 +161,14 @@ parameters! {
 }
 
 impl Params {
+    fn slot_count(&self) -> usize {
+        if self.truepoly > 0.5 {
+            OSCILLATORS
+        } else {
+            1 << steps(self.voicemode, 2.)
+        }
+    }
+
     fn amp_contour(&self, sr: f64) -> voice::Contour {
         voice::Contour::amp(
             [self.aattack, self.adecay, self.asustain, self.arelease],
@@ -545,10 +553,6 @@ const fn registrations() -> [Parameter; PARAM_COUNT] {
 
 const PARAMETERS: [Parameter; PARAM_COUNT] = registrations();
 
-pub(super) fn automatable(index: usize) -> bool {
-    matches!(index, 0..=6 | 9..=66 | 107..=150)
-}
-
 const MAX_ECHOES: f64 = 30.;
 const HANGOVER: u64 = 16_384;
 
@@ -781,6 +785,7 @@ pub(crate) struct Consort {
     params: Params,
     circuit: voice::Circuit,
     voices: [Voice; VOICES],
+    keys: sequence::Pitches,
     held: sequence::Pitches,
     pedal_channels: u16,
     deferred: u128,
@@ -800,6 +805,7 @@ pub(crate) struct Consort {
     smoothed: Option<Smoothed>,
     reset_expression: [f32; 3],
     circuit_dirty: bool,
+    sequence_dirty: bool,
     smoothing: f32,
     lfo: Lfo,
     noise: Noise,
@@ -828,12 +834,13 @@ impl Consort {
             }
         }));
         let sr = sample_rate;
-        let slot_count = [1, 2, 4][steps(p.voicemode, 2.0)];
+        let slot_count = p.slot_count();
         let patch = Patch::new(&values[107..145])?;
         let sequence = Sequence::new(&p, &values[75..91], &values[91..107]);
         let mut synth = Self {
             circuit: voice::Circuit::new(&p, sr),
             voices: std::array::from_fn(|_| Voice::default()),
+            keys: sequence::Pitches::default(),
             held: sequence::Pitches::default(),
             pedal_channels: 0,
             deferred: 0,
@@ -853,6 +860,7 @@ impl Consort {
             smoothed: None,
             reset_expression: [p.bend, p.modwheel, p.aftertouch],
             circuit_dirty: false,
+            sequence_dirty: false,
             smoothing: 1.0 - (-1.0 / (0.02 * sr)).exp() as f32,
             lfo: Lfo::default(),
             noise: Noise(0xa5a5_a5a5),
@@ -869,6 +877,41 @@ impl Consort {
     // Several lanes may change at the same frame. Refresh voice coefficients once,
     // before either starting a voice or rendering a span of held notes.
     fn sync_controls(&mut self) {
+        if !self.circuit_dirty && !self.sequence_dirty {
+            return;
+        }
+        let slots = self.params.slot_count();
+        let changed = (self.params.truepoly > 0.5) != self.circuit.poly || slots != self.slot_count;
+        if changed {
+            for voice in &mut self.voices {
+                if voice.gate || voice.pending.is_some() {
+                    voice.release();
+                    voice.pending = None;
+                }
+            }
+            self.slot_count = slots;
+            self.held.clear();
+            self.slots.fill(Slot::default());
+            self.rotate = 0;
+            self.sequence.played = None;
+        }
+        if std::mem::take(&mut self.sequence_dirty) {
+            let settings = sequence::Settings::new(&self.params);
+            if settings.mode != self.sequence.settings.mode {
+                self.sequenced_note_off();
+                self.sequence.clear();
+                for voice in &mut self.voices {
+                    if voice.gate {
+                        voice.release();
+                    }
+                }
+                self.held.clear();
+            } else if self.params.seqlatch < 0.5 && self.sequence.drop_latch() {
+                self.sequenced_note_off();
+                self.sequence.stop();
+            }
+            self.sequence.settings = settings;
+        }
         if !std::mem::take(&mut self.circuit_dirty) {
             return;
         }
@@ -876,14 +919,16 @@ impl Consort {
         if self.circuit.os != next.os {
             self.decimator = Decimator::default();
         }
-        if self.circuit.unison != next.unison || self.circuit.drift != next.drift {
+        if changed || self.circuit.unison != next.unison || self.circuit.drift != next.drift {
             if self.params.truepoly > 0.5 {
                 for voice in self.voices.iter_mut().filter(|voice| voice.active) {
                     voice.set_detune(&next, [Some(voice.note); OSCILLATORS]);
                 }
             } else {
-                let pitches =
-                    std::array::from_fn(|i| self.slots[i * self.slot_count / OSCILLATORS].pitch);
+                let pitches = std::array::from_fn(|i| {
+                    let slot = self.slots[i * self.slot_count / OSCILLATORS];
+                    (self.voices[0].targets[i].target_gain > 0.).then_some(slot.pitch.unwrap_or(0))
+                });
                 self.voices[0].set_detune(&next, pitches);
             }
         }
@@ -897,6 +942,7 @@ impl Consort {
     }
 
     fn clear_playback(&mut self) {
+        self.keys.clear();
         self.held.clear();
         self.sequence.clear();
         self.pedal_channels = 0;
@@ -1044,7 +1090,8 @@ impl Consort {
     }
 
     fn key_off(&mut self, note: u8) {
-        if self.sequence.mode == 0 {
+        self.keys.remove(note);
+        if self.sequence.settings.mode == 0 {
             self.play_off(note);
         } else if self.sequence.note_off(note) {
             self.sequenced_note_off();
@@ -1069,7 +1116,7 @@ impl Consort {
     }
 
     fn sequence_tick(&mut self) {
-        if self.sequence.mode == 0 {
+        if self.sequence.settings.mode == 0 {
             return;
         }
         let beat = if self.playing {
@@ -1079,10 +1126,15 @@ impl Consort {
         };
         match self.sequence.service(beat, self.clock_length) {
             Some(sequence::Command::Play(pitch, velocity)) => {
-                self.sequenced_note_off();
+                if let Some(previous) = self.sequence.played.take() {
+                    self.play_off(previous);
+                }
                 self.play_on(pitch, velocity);
-                self.sequence.played = Some(pitch);
-                self.sequence.gate = true;
+                if self.sequence.gate {
+                    self.sequence.played = Some(pitch);
+                } else {
+                    self.play_off(pitch);
+                }
             }
             Some(sequence::Command::Release) => self.sequenced_note_off(),
             None => {}
@@ -1117,9 +1169,10 @@ fn start_poly(
 impl VoiceEngine for Consort {
     fn set_automated_parameter(&mut self, index: usize, value: f32) {
         match index {
+            75..=106 => self.sequence.set_step(index - 75, value),
             107 | 108 => self.patch.atten[index - 107] = (value - 0.5) * 2.,
             109..=144 => self.patch.set(index - 109, value),
-            _ if automatable(index) => {
+            0..=74 | 145..=150 => {
                 let at = if index < BASE_COUNT {
                     index
                 } else {
@@ -1134,8 +1187,9 @@ impl VoiceEngine for Consort {
                     if matches!(index, 61 | 62 | 65 | 66) {
                         self.delay.set_controls(&self.params);
                     }
+                    self.sequence_dirty |= matches!(index, 67..=74);
                     self.circuit_dirty |= matches!(
-                        index, 6 | 10..=13 | 15 | 17..=30 | 38 | 39 | 44..=53 | 60 | 145..=150
+                        index, 6..=8 | 10..=13 | 15 | 17..=30 | 38 | 39 | 44..=53 | 60 | 145..=150
                     );
                 }
             }
@@ -1209,7 +1263,7 @@ impl VoiceEngine for Consort {
     }
 
     fn held_notes(&self, output: &mut [u8]) -> usize {
-        crate::copy_held(self.held.notes(), output)
+        crate::copy_held(self.keys.notes(), output)
     }
 
     fn event(&mut self, event: &MidiEvent) {
@@ -1219,7 +1273,8 @@ impl VoiceEngine for Consort {
                 pitch, velocity: v, ..
             } if pitch < 128 && v > 0.0 => {
                 self.deferred &= !(1 << pitch);
-                if self.sequence.mode == 0 {
+                self.keys.push(pitch);
+                if self.sequence.settings.mode == 0 {
                     self.play_on(pitch, v);
                 } else {
                     self.sequence.note_on(pitch, v);
