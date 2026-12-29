@@ -288,23 +288,25 @@ fn retry_performance(explicit: bool) {
     }
     app.dispatch(Action::Recording(RecordingAction::Start), &ctx);
     let original = app.recording.active_take_journal().unwrap().to_owned();
-    let await_scene = |app: &mut Desktop, scene| {
+    let await_scene = |app: &mut Desktop, scene, min_beats| {
         loop {
             app.recording_tick(&ctx);
             if app
                 .recording
                 .session_clips(&app.workspace.as_ref().unwrap().session)
                 .iter()
-                .any(|clip| clip.scene == scene && clip.span.end_beat - clip.span.start_beat > 0.1)
+                .any(|clip| {
+                    clip.scene == scene && clip.span.end_beat - clip.span.start_beat > min_beats
+                })
             {
                 break;
             }
             wait();
         }
     };
-    await_scene(&mut app, 0);
+    await_scene(&mut app, 0, 0.1);
     app.dispatch(launch(1), &ctx);
-    await_scene(&mut app, 1);
+    await_scene(&mut app, 1, 0.1);
     press_retry(&mut app, &ctx);
     assert!(app.recording.retry.is_some());
     while app.recording.retry.is_some() || !app.recording.can_retry_take() {
@@ -314,7 +316,9 @@ fn retry_performance(explicit: bool) {
     assert!(app.playback.playing);
     assert_ne!(app.recording.active_take_journal().unwrap(), original);
     assert!(!app.workspace.as_ref().unwrap().session.can_undo());
-    await_scene(&mut app, 1);
+    // Restart preserves the playing slot's phase. Include one entire loop even if the
+    // journal was closed during the silent half of the slot.
+    await_scene(&mut app, 1, 1.05);
     app.dispatch(Action::Recording(RecordingAction::Stop), &ctx);
     while app.recording.capturing() {
         app.recording_tick(&ctx);
@@ -329,7 +333,10 @@ fn retry_performance(explicit: bool) {
     assert_eq!(clips.len(), 1);
     assert_eq!(clips[0]["startBeat"], 0.0);
     let notes = clips[0]["notes"].as_array().unwrap();
-    assert!(!notes.is_empty() && notes.iter().all(|note| note["pitch"] == 71));
+    assert!(
+        !notes.is_empty() && notes.iter().all(|note| note["pitch"] == 71),
+        "{clips:?}"
+    );
     let undo = session.undo(session.stamp()).unwrap();
     assert!(session.document().manifest()["tracks"][0]["midiClips"].is_null());
     assert!(!session.can_undo());
