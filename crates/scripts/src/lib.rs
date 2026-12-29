@@ -2130,12 +2130,16 @@ impl ScriptHost {
         for tool in &tools {
             tool.verify_session(session)?;
         }
+        enum Preview {
+            Project(EditPreview),
+            Listener(ndms_session::ListenerEdit),
+        }
         let preview = match staged.prepared.take() {
             None if matches!(staged.mode, RunMode::Event { .. }) => {
-                session.preview_listener_edit(staged.stamp, &staged.commands)?
+                Preview::Listener(session.preview_listener_edit(staged.stamp, &staged.commands)?)
             }
-            Some(preview) => preview,
-            None => session.preview(staged.stamp, &staged.commands)?,
+            Some(preview) => Preview::Project(preview),
+            None => Preview::Project(session.preview(staged.stamp, &staged.commands)?),
         };
         let cancelled = cancel.0.lock().unwrap();
         if *cancelled {
@@ -2265,12 +2269,13 @@ impl ScriptHost {
         } else {
             None
         };
-        let stamp = if let CommitKind::Controller(previous) = kind {
-            session.commit_controller_preview(preview, previous, tempo)?
-        } else if tempo {
-            session.commit_tempo_preview(preview)?
-        } else {
-            session.commit_preview(preview)?
+        let stamp = match (preview, kind) {
+            (Preview::Listener(edit), _) => session.commit_listener_edit(edit)?,
+            (Preview::Project(edit), CommitKind::Controller(previous)) => {
+                session.commit_controller_preview(edit, previous, tempo)?
+            }
+            (Preview::Project(edit), _) if tempo => session.commit_tempo_preview(edit)?,
+            (Preview::Project(edit), _) => session.commit_preview(edit)?,
         };
         if let Some(keep) = keep_presets {
             keep();

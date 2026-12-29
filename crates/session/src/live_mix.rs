@@ -126,11 +126,7 @@ impl LiveMix {
 
     // Only cross unrelated edits. A batch or a routing edit that changed this control
     // owns its previous value. Defer manifest copies until the snapshot is needed.
-    pub(super) fn carry<'a>(
-        self,
-        before: &Snapshot,
-        entries: impl Iterator<Item = &'a mut History>,
-    ) {
+    fn carry<'a>(self, before: &Snapshot, entries: impl Iterator<Item = &'a mut History>) {
         for entry in entries {
             if let History::Snapshot(snapshot, mix) = entry {
                 if mix.contains(&self) || !self.unchanged(before, snapshot) {
@@ -142,13 +138,19 @@ impl LiveMix {
     }
 }
 
+/// A checked Keep batch and the exact controls it may carry across the history.
+pub struct ListenerEdit {
+    preview: EditPreview,
+    controls: Vec<LiveMix>,
+}
+
 impl ProjectSession {
     /// Keep the listener's values in the project without adding a step or discarding Redo.
     pub fn preview_listener_edit(
         &self,
         expected: Stamp,
         commands: &[Command],
-    ) -> Result<EditPreview, SessionError> {
+    ) -> Result<ListenerEdit, SessionError> {
         let mut controls = Vec::new();
         for command in commands {
             let control = LiveMix::listener(command)
@@ -157,10 +159,36 @@ impl ProjectSession {
                 controls.push(control);
             }
         }
-        let mut preview = self.preview(expected, commands)?;
+        Ok(ListenerEdit {
+            preview: self.preview(expected, commands)?,
+            controls,
+        })
+    }
+
+    pub fn commit_listener_edit(&mut self, edit: ListenerEdit) -> Result<Stamp, SessionError> {
+        self.commit_live_mix(edit.preview, &edit.controls)
+    }
+
+    fn commit_live_mix(
+        &mut self,
+        mut preview: EditPreview,
+        controls: &[LiveMix],
+    ) -> Result<Stamp, SessionError> {
         preview.record_history = false;
-        preview.live_mix = controls;
-        Ok(preview)
+        let expected = preview.stamp;
+        let before = self.current.clone();
+        let stamp = if controls.contains(&LiveMix::Tempo) {
+            self.commit_tempo_preview(preview)?
+        } else {
+            self.commit_preview(preview)?
+        };
+        if stamp != expected {
+            for control in controls {
+                control.carry(&before, self.undo.iter_mut().rev());
+                control.carry(&before, self.redo.iter_mut().rev());
+            }
+        }
+        Ok(stamp)
     }
 
     pub(super) fn apply_live_mix(
@@ -169,10 +197,8 @@ impl ProjectSession {
         commands: &[Command],
         control: LiveMix,
     ) -> Result<Stamp, SessionError> {
-        let mut preview = self.preview(expected, commands)?;
-        preview.record_history = false;
-        preview.live_mix.push(control);
-        self.commit_preview(preview)
+        let preview = self.preview(expected, commands)?;
+        self.commit_live_mix(preview, &[control])
     }
 }
 
