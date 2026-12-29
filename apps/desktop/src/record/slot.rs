@@ -476,10 +476,7 @@ impl Desktop {
         if count_in.is_some() {
             return Err("Playback stopped before the Session slot could join.".into());
         }
-        let session = &self.workspace.as_ref().expect("validated project").session;
-        SessionTakePlan::joining(session, track, scene, plan.rate, plan.capture_frame)
-            .map(|joined| joined.after_loops(plan.looped_frames))
-            .map_err(|error| error.to_string())
+        Ok(plan)
     }
 
     fn start_slot_join(
@@ -658,7 +655,7 @@ impl Desktop {
         let plan = if let Some(count) = count {
             SessionTakePlan::from_stop(session, track, scene, rate, clock.position, count.frames)
         } else {
-            SessionTakePlan::new(session, track, scene, rate, clock.position)
+            SessionTakePlan::while_playing(session, track, scene, rate, clock.position)
         }
         .map_err(|error| error.to_string())?
         .after_loops(clock.looped_frames);
@@ -731,8 +728,8 @@ impl Desktop {
             .as_f64()
             .unwrap_or(4.0)
             > 0.0;
-        // A retry reserves the same quantum for audio and MIDI. Ordinary audio joins
-        // start immediately, so they cannot be used to plan a retried lane.
+        // A retry reserves the same quantum for audio and MIDI. An audio take started by hand
+        // begins at once, so it cannot be used to plan a retried lane.
         let lane = |track, scene| {
             SessionTakePlan::new(session, track, scene, plan.rate, clock.position)
                 .map(|lane| lane.after_loops(clock.looped_frames))
@@ -1979,6 +1976,58 @@ mod tests {
         }
     }
 
+    #[test]
+    fn f0885_an_audio_slot_records_at_once_while_a_midi_slot_waits_for_its_quantum() {
+        // EngineSession.cpp:491-513 opens the audio capture on the press and stops the playing
+        // slot at that moment. Only the MIDI branch at :586 goes through the quantized launch.
+        let ctx = Context::default();
+        for kind in [SessionTakeKind::Audio, SessionTakeKind::Midi] {
+            let root = tempfile::tempdir().unwrap();
+            let mut app = Desktop::empty(None, Vec::new());
+            app.workspace = Some(Workspace::new(
+                ProjectDocument::new()
+                    .with_manifest(json!({
+                        "formatVersion":39,"transport":{"bpm":120},"sceneCount":1,
+                        "session":{"launchQuant":4},
+                        "tracks":[
+                            {"type":0,"armed":true,"inputFirst":1,"inputWidth":1},
+                            {"type":1,"armed":true,"instrument":{"kind":0}}
+                        ]
+                    }))
+                    .unwrap(),
+                &ctx,
+                false,
+            ));
+            app.recording.recovery_root = Some(root.path().to_owned());
+            let session = &app.workspace.as_ref().unwrap().session;
+            let (stamp, index) = (session.stamp(), usize::from(kind == SessionTakeKind::Midi));
+            let track = session.track_id(index).unwrap();
+            let mut clock = SteppedClock::connect(&mut app);
+            app.playback.play_recording_test_clock();
+            clock.step(&mut app);
+            let session = &app.workspace.as_ref().unwrap().session;
+            let pressed = app.playback.slot_recording_clock(session).unwrap().position;
+            assert!((1..96_000).contains(&pressed));
+            let (plan, count_in) = app.plan_slot(track, 0).unwrap();
+            assert!(count_in.is_none());
+            assert_eq!(plan.kind, kind);
+            let start = if kind == SessionTakeKind::Audio {
+                pressed
+            } else {
+                96_000
+            };
+            assert_eq!((plan.capture_frame, plan.start_frame), (pressed, start));
+            app.start_slot_plan(stamp, plan, None, None, Capture::synthetic_slot)
+                .unwrap();
+            clock.step(&mut app);
+            app.recording_tick(&ctx);
+            assert_eq!(
+                app.recording.slot_indicators().collect::<Vec<_>>(),
+                [(track, 0, kind == SessionTakeKind::Midi)]
+            );
+        }
+    }
+
     fn verify_take(revoke_midi: bool) {
         let ctx = Context::default();
         let root = tempfile::tempdir().unwrap();
@@ -2138,7 +2187,7 @@ mod tests {
     #[test]
     fn f0885_a_slot_take_runs_on_while_the_song_loops() {
         // EngineSession.cpp:442-587 records a slot whatever the song loop does: the take follows
-        // the slot's own clock, and SessionPlayer.cpp:47 starts a waiting slot at the seam.
+        // the slot's own clock, and SessionPlayer.cpp:47 starts a waiting MIDI slot at the seam.
         for (kind, quantum) in [(0, 0.0), (1, 0.0), (0, 4.0), (1, 4.0)] {
             let ctx = Context::default();
             let root = tempfile::tempdir().unwrap();
@@ -2175,7 +2224,7 @@ mod tests {
             while step(&mut app).0 < 1 {}
             let (plan, count) = app.plan_slot(track, 0).unwrap();
             assert!(count.is_none());
-            if quantum == 0.0 {
+            if quantum == 0.0 || plan.kind == SessionTakeKind::Audio {
                 assert_eq!(plan.start_frame, plan.capture_frame);
             } else {
                 assert_eq!((plan.start_beat, plan.start_frame), (1.0, 24_000));

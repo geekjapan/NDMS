@@ -57,6 +57,7 @@ impl SessionTakePlan {
             .find(|track| empty_armed_slot(session, *track, scene).is_ok())
     }
 
+    /// A take of either kind that waits for the launch quantum, as a retake does.
     pub fn new(
         session: &ProjectSession,
         track: TrackId,
@@ -86,7 +87,9 @@ impl SessionTakePlan {
         )
     }
 
-    pub fn joining(
+    /// A take started by hand over running playback. Audio is captured at once. MIDI plays the
+    /// slot that it records into, so it waits for the launch quantum.
+    pub fn while_playing(
         session: &ProjectSession,
         track: TrackId,
         scene: usize,
@@ -103,7 +106,7 @@ impl SessionTakePlan {
         rate: u32,
         capture_frame: u64,
         count_in_frames: Option<u64>,
-        joining: bool,
+        audio_at_once: bool,
     ) -> Result<Self, SessionError> {
         if rate == 0 {
             return Err(SessionError::InvalidEdit("invalid recording rate"));
@@ -119,7 +122,7 @@ impl SessionTakePlan {
         let quant = transport["launchQuant"].as_f64().unwrap_or(4.0);
         let start_beat = if quant > 0.0
             && count_in_frames.is_none()
-            && !(joining && kind == SessionTakeKind::Audio)
+            && !(audio_at_once && kind == SessionTakeKind::Audio)
         {
             let nearest = (beat / quant).round() * quant;
             let next = if tempo.beat_to_frame(nearest, rate) == capture_frame {
