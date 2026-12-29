@@ -56,6 +56,66 @@ CLI の履歴復元と PCM の比較に続き、専用の HOME と Xvfb で `App
 
 AppDir と Nix のデスクトップファイル名は `io.github.geekjapan.ndms.desktop`。X11 の `StartupWMClass` は既存のウィンドウクラス `ndms.desktop` に合わせる。設定保存先とローカル更新の名前空間は変更しない。
 
+## 同じ書庫から 6 対象をビルドしてノートを確認する
+
+対象ごとに前掲のツール、Rust ターゲット、OS の開発ライブラリを用意し、同じコミットのクリーンなチェックアウトを使う。外部通信は環境側で遮断する。以下はローカルのステージを検査する手順で、タグの作成、署名、CI の実行、公開は行わない。
+
+### 書庫を一度作る
+
+全ターゲットの Cargo キャッシュを用意した環境で実行する。出力した SHA-256 とコミットを控える。
+
+```sh
+scratch=$(mktemp -d)
+tag=v0.1.0
+git rev-parse HEAD
+python3 -B tools/package/package.py source "$scratch/input"
+archive="$scratch/input/NDMS-source.tar.gz"
+```
+
+### 対象ごとに組み立てる
+
+各環境で同じ書庫と候補のタグ名を指定する。`stage` と `build` の `--source-archive` は書庫の内容と実行属性を HEAD に照合し、全 `.crate` を `Cargo.lock` と照合する。ビルドに使う Cargo キャッシュは空でよい。次は Linux の例。`SYSROOT` には対象 CPU 用の信頼できる開発環境のルートを設定する。
+
+```sh
+triple=x86_64-unknown-linux-gnu
+out="$scratch/$triple"
+python3 -B tools/package/package.py stage --from-source --source-archive "$archive" \
+  --sysroot "$SYSROOT" "$triple" "$out"
+stage="$out/NDMS.AppDir"
+digest=$(sha256sum "$stage/usr/share/ndms/package.json" | cut -d' ' -f1)
+python3 -B tools/package/check_distribution.py "$triple" "$stage" "$digest" . \
+  --check-local "$tag" > "$out/distribution.json"
+receipt_sha256=$(sha256sum "$out/distribution.json" | cut -d' ' -f1)
+echo "$receipt_sha256"
+```
+
+Linux AArch64 では `triple=aarch64-unknown-linux-gnu` とし、sysroot も切り替える。両 CPU とも GNU の `<arch>-linux-gnu-gcc`、`g++`、`ar` を同じ接頭辞で PATH に置く。sysroot にはヘッダー、起動用オブジェクト、glibc、ALSA などの開発ライブラリと pkg-config の定義が必要。シンボリックリンクがルート外に出ないものを使う。
+
+`--sysroot` は対象の C/C++、Rust のリンカー、pkg-config に適用する。試験リンクで解決した `libc.so.6` が指定範囲外なら中止する。`package.json` の `source.binary_build_source.linux_sysroot` に GNU ターゲット、GCC の版とその libc の SHA-256 を記録する。標準 C++ ライブラリなどはツールチェーン側からも選ばれるため、対象 OS と互換のものを使う。対象環境上で直接ビルドする場合は `--sysroot` を省略できる。
+
+macOS と Windows は表のターゲットに切り替え、`--sysroot` を省く。ステージはそれぞれ `NDMS.app`、`NDMS`。目録は `Contents/Resources/package.json`、`licenses/package.json` にある。SHA-256 は macOS の `shasum -a 256` または PowerShell の `(Get-FileHash -Algorithm SHA256 $path).Hash.ToLowerInvariant()` でも取得できる。
+
+### Linux の実行ファイルを判定する
+
+```sh
+python3 -B tools/package/package.py verify "$triple" "$stage" --glibc-2-28
+```
+
+GNU readelf で実行ファイル 5 本の CPU、ローダー、動的依存と要求シンボル版を読み直す。GLIBC の要求が 2.28 を超える場合、数値以外の要求がある場合、要求版を確認できない場合はファイル名を表示し、終了コード 1 を返す。実行ファイルは起動しない。`check_distribution.py` も `verified.glibc_symbols` に判定を記録する。`--check-local` の合否は同梱物の検査に限る。AppImage ランタイム、GLIBCXX、CXXABI、動的ロードと実機起動は別に確認する。
+
+### 6 対象を集計する
+
+`--distribution` に対象ごとの記録と作成時に控えた SHA-256 を指定する。次は 1 件の例。6 件なら同じオプションを 6 回指定する。
+
+```sh
+python3 -B tools/package/check_rollup.py --check-builds "$tag" \
+  --distribution "$out/distribution.json" "$receipt_sha256" > "$scratch/release.json"
+```
+
+- `--distribution` を省くと HEAD の英日ノート本文、変更履歴とノートの SHA-256、予定ファイル名を確認できる。全対象が `NOT RUN` で終了コードは 2。
+- `--check-builds` は 6 件の `--check-local` の成功、同一の書庫、現在のコミット、ロック、対象別のビルド引数、5 本の実行ファイルの記録、候補タグと埋め込み文書を照合する。Linux は両 CPU で GLIBC の判定も求める。`--all-targets` で依存を解決しただけの構成は未提出のまま。
+- 終了コードは全対象の合格で 0、不一致で 1、未提出だけなら 2。実際の配布形式、実機、告知のレビューと公開可否は別に確認する。`publication_status` は `UNRESOLVED` のまま。
+
 ## ソースを同梱するビルド
 
 配布物に対応するプロジェクトのソースを残す場合は、ビルド対象を Git にコミットし、実行ファイルのディレクトリを省いて `--from-source` を指定する。次は Mac の例。
@@ -226,6 +286,8 @@ python3 -B tools/package/check_distribution.py aarch64-apple-darwin "$stage" "$m
 Geist の Regular・Medium と Geist Mono の Regular・SemiBold は、[固定版のフォント](https://github.com/geekjapan/nota/tree/ea4778c2d0b1048340542d955fdaec28642636e7/assets/fonts) を変更せずにデスクトップへ埋め込む。各ファイルの SHA-256 を目録に記録し、著作権表示と SIL Open Font License 1.1 を `notices/geist/OFL.txt` に収録する。照合時はフォントのバイト列と告知の両方を検査する。
 
 Cargo 配布物に告知ファイルがない場合は `cargo-notices/index.json` の収録元を照合する。同じクレート名と版で、Cargo 配布物の VCS コミットと取得済み告知の SHA-256 が一致した場合だけ、固定した上流ソースの告知を同梱する。この照合はオフラインで行う。
+
+上流の告知を取得できず、クレートのライセンス宣言から標準文を補う場合は `cargo-notices/declared/index.json` に対象を限定する。名前、版、ロックのチェックサム、宣言と許諾文のハッシュを照合し、`declared_license_source` を記録する。Apache-2.0 は収録済みの標準文、CC0-1.0 は `/usr/share/common-licenses/CC0-1.0`、MIT はリポジトリ内の標準文と Cargo の著者表記を使った。`--all-targets` の `declared_license_only` に出る依存は、上流の著作権表示、追加の告知と配布条件を別途確認する。
 
 ピッチ・音源分離を利用するときは、対象 OS と CPU 向けに固定された ONNX Runtime 1.23.2 と承認済みモデルを分析用フォルダーに用意する。これらは配布物に同梱していない。ONNX Runtime は分析時に動的ロードされるため、ELF、PE、Mach-O の依存一覧とは別に読み込みを確認する。
 
