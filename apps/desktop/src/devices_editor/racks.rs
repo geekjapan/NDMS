@@ -848,9 +848,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn f2356_rack_card_reviews_the_saved_effect_before_approval() {
-        use crate::custom_devices::{Action, Target};
+    fn custom_rack_session() -> ProjectSession {
         let mut session = ProjectSession::new(ProjectDocument::new());
         session
             .apply(
@@ -890,6 +888,15 @@ mod tests {
                 ],
             )
             .unwrap();
+        session
+    }
+
+    #[test]
+    fn f2356_rack_card_reviews_the_saved_effect_before_approval() {
+        use crate::custom_devices::{Action, Target};
+        let session = custom_rack_session();
+        let track = session.track_id(0).unwrap();
+        let rack = session.device_id(track, DeviceKind::Audio, 0).unwrap();
         let mut editor = open_rack(&session, rack);
         let ctx = test_context();
         for title in [
@@ -919,6 +926,146 @@ mod tests {
             }
         ));
         assert!(review.source.contains("gain: percent(100)"));
+    }
+
+    #[test]
+    fn f2372_rack_slider_shows_its_lane_and_writes_one_drag() {
+        use crate::devices_editor::tests::frame_with_events_at_height;
+        use crate::{Action, Desktop, Workspace, control_automation};
+        use egui::{Event, PointerButton, pos2};
+        let ctx = test_context();
+        ctx.enable_accesskit();
+        let mut app = Desktop::empty(None, vec![]);
+        app.workspace = Some(Workspace::new(
+            custom_rack_session().document().clone(),
+            &ctx,
+            false,
+        ));
+        let session = &app.workspace.as_ref().unwrap().session;
+        let track = session.track_id(0).unwrap();
+        let rack = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+        let before = session.document().manifest().clone();
+        let mut editor = open_rack(session, rack);
+        for title in ["Chain 1", "Custom Audio Effect"] {
+            let (shapes, _) = frame_at_height(&ctx, &mut editor, session, track, None, 1400.);
+            let position = text_position(&shapes, title);
+            frame_at_height(&ctx, &mut editor, session, track, Some(position), 1400.);
+        }
+        let mut frame = |app: &mut Desktop, events| {
+            let session = &app.workspace.as_ref().unwrap().session;
+            let stamp = session.stamp();
+            let (output, commands) =
+                frame_with_events_at_height(&ctx, &mut editor, session, track, events, 1400.);
+            app.record_parameter_drags(&ctx);
+            if !commands.is_empty() {
+                app.dispatch(Action::PanelCommands(stamp, commands), &ctx);
+            }
+            output
+        };
+        let output = frame(&mut app, vec![]);
+        let gain = text_position(&output.shapes, "gain");
+        let slider = output
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .into_iter()
+            .filter(|(_, node)| node.role() == egui::accesskit::Role::Slider)
+            .filter_map(|(_, node)| node.bounds())
+            .filter(|bounds| bounds.y0 > f64::from(gain.y))
+            .min_by(|a, b| a.y0.total_cmp(&b.y0))
+            .expect("gain slider");
+        let at = |fraction: f64| {
+            pos2(
+                (slider.x0 + fraction * (slider.x1 - slider.x0)) as f32,
+                ((slider.y0 + slider.y1) * 0.5) as f32,
+            )
+        };
+        let press = |pos, button, pressed| Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mid = at(0.5);
+        let secondary = PointerButton::Secondary;
+        let primary = PointerButton::Primary;
+        frame(
+            &mut app,
+            vec![
+                Event::PointerMoved(mid),
+                press(mid, secondary, true),
+                press(mid, secondary, false),
+            ],
+        );
+        let show = text_position(&frame(&mut app, vec![]).shapes, "Show automation");
+        frame(
+            &mut app,
+            vec![
+                Event::PointerMoved(show),
+                press(show, primary, true),
+                press(show, primary, false),
+            ],
+        );
+        let (stamp, control_automation::Request::Show(owner, target)) =
+            control_automation::take(&ctx).unwrap()
+        else {
+            panic!("missing lane action")
+        };
+        let workspace = app.workspace.as_mut().unwrap();
+        assert_eq!(workspace.session.stamp(), stamp);
+        assert_eq!(owner, Some(track));
+        assert!(
+            matches!(target,ndms_session::AutomationTarget::RackCustom{rack:id,..} if id==rack)
+        );
+        assert!(workspace.arrangement.reveal_automation_control(
+            &workspace.session,
+            &workspace.song,
+            owner,
+            target
+        ));
+        assert!(workspace.arrangement.follow_automation_control(
+            &workspace.session,
+            &workspace.song,
+            target
+        ));
+        app.dispatch(Action::ToggleTempoRecording, &ctx);
+        app.playback.playing = true;
+        app.playback.beat = 1.;
+        let start = at(0.95);
+        frame(
+            &mut app,
+            vec![Event::PointerMoved(start), press(start, primary, true)],
+        );
+        frame(&mut app, vec![Event::PointerMoved(mid)]);
+        app.playback.beat = 2.;
+        let end = at(0.25);
+        frame(&mut app, vec![Event::PointerMoved(end)]);
+        frame(&mut app, vec![press(end, primary, false)]);
+        let session = &app.workspace.as_ref().unwrap().session;
+        let lane = &session.document().manifest()["tracks"][0]["automation"][0];
+        assert_eq!(lane["target"], 2, "{lane}");
+        assert_eq!(lane["chain"], 0);
+        assert_eq!(lane["slot"], 0);
+        assert_eq!(lane["paramIndex"], 0);
+        let points = lane["points"].as_array().unwrap();
+        assert!(
+            points
+                .iter()
+                .any(|p| p["beat"] == 1. && (0.4..0.6).contains(&p["value"].as_f64().unwrap())),
+            "{points:?}"
+        );
+        assert!(points.last().unwrap()["value"].as_f64().unwrap() < 0.4);
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(
+            app.workspace
+                .as_ref()
+                .unwrap()
+                .session
+                .document()
+                .manifest(),
+            &before
+        );
     }
 
     #[test]
