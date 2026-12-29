@@ -674,14 +674,7 @@ fn sample_page(
             next = next.with_range(a, b);
         }
     });
-    ui.collapsing("Range (frames)", |ui| {
-        for (marker, &(label, _)) in MARKERS.iter().enumerate() {
-            let mut frame = next.0[marker];
-            if integer(ui, label, &mut frame, next.limits(marker, n)) {
-                next = next.at(marker, frame, n);
-            }
-        }
-    });
+    next = sample.window.range_fields(ui, next, n);
     controls.flag(ui, commands, "Reverse", 6);
     next = slicing::show(ui, stamp, sample, program, bounds, next);
     controls.set_bounds(commands, bounds, next, n);

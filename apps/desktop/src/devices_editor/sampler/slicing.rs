@@ -14,6 +14,7 @@ use super::{Bounds, Sample, SamplerPlayback, SamplerProgram, choose, generate_cu
 pub(super) struct Window {
     previous: Option<(egui::Id, Stamp, Bounds, SamplerProgram)>,
     documents: Vec<Weak<ProjectDocument>>,
+    pub(super) draft: Option<Bounds>,
 }
 
 impl Window {
@@ -31,10 +32,10 @@ impl Window {
         {
             return false;
         }
+        self.draft = None;
         let previous = self
             .previous
             .replace((owner, stamp, bounds, program.clone()));
-        // Undo and Redo both advance the revision. A restored document already owns its cuts.
         let current = session.document_identity();
         self.documents.retain(|doc| doc.strong_count() > 0);
         if self.documents.iter().any(|doc| doc.ptr_eq(&current)) {
@@ -45,6 +46,42 @@ impl Window {
             && previous.is_some_and(|(id, _, old, saved)| {
                 id == owner && old.0[..2] != bounds.0[..2] && saved == *program
             })
+    }
+
+    pub(super) fn range_fields(
+        &mut self,
+        ui: &mut Ui,
+        mut bounds: Bounds,
+        frames: usize,
+    ) -> Bounds {
+        let drag = self.draft.take();
+        ui.collapsing("Range (frames)", |ui| {
+            for (marker, &(label, _)) in super::MARKERS.iter().enumerate() {
+                let mut frame = drag.unwrap_or(bounds).0[marker];
+                let edit = adjust(
+                    ui,
+                    label,
+                    DragValue::new(&mut frame)
+                        .range(bounds.limits(marker, frames))
+                        .clamp_existing_to_range(false),
+                );
+                if edit.dragged() {
+                    if edit.drag_started() || drag.is_some() {
+                        self.draft = Some(bounds.at(marker, frame, frames));
+                    }
+                } else if edit.drag_stopped() {
+                    if let Some(value) = drag {
+                        bounds = value;
+                    }
+                } else if edit.changed() {
+                    bounds = bounds.at(marker, frame, frames);
+                }
+            }
+        });
+        if self.draft != drag {
+            ui.ctx().request_repaint();
+        }
+        bounds
     }
 }
 

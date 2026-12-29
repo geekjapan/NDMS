@@ -316,7 +316,7 @@ pub(super) fn show(ui: &mut Ui, stamp: Stamp, wave: Wave<'_>) -> Option<Change> 
         });
     }
     let mut edit = None;
-    let mut display = wave.bounds;
+    let mut display = wave.sample.window.draft.unwrap_or(wave.bounds);
     if let Some(mut gesture) = drag
         && !ui.input(|input| {
             input
