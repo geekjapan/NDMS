@@ -210,10 +210,18 @@ pub(crate) fn set_state(
     expected: Option<Option<&str>>,
     bytes: &[u8],
 ) -> Result<(), SessionError> {
-    let position = device::position(edit, device_id)?;
-    let node = device::get(edit, position);
+    let master = edit.ids.master_audio_device_index(device_id);
+    let (node, kind) = if let Some(index) = master {
+        (
+            &edit.manifest["master"]["devices"][index],
+            DeviceKind::Audio,
+        )
+    } else {
+        let position = device::position(edit, device_id)?;
+        (device::get(edit, position), position.kind)
+    };
     let plugin = id(node)?.ok_or(SessionError::InvalidEdit("plugin is not approved"))?;
-    if !supports(node, position.kind, plugin) {
+    if !supports(node, kind, plugin) {
         return Err(SessionError::InvalidEdit("expected a hosted plugin"));
     }
     let reference = match node.get("state").filter(|value| !value.is_null()) {
@@ -243,8 +251,12 @@ pub(crate) fn set_state(
     }
     let (document, reference) = edit.document.with_plugin_state(bytes)?;
     edit.document = Cow::Owned(document);
-    object(device::get_mut(edit, position)?, "plugin device")?
-        .insert("state".into(), json!(reference));
+    let node = if let Some(index) = master {
+        &mut edit.manifest["master"]["devices"][index]
+    } else {
+        device::get_mut(edit, device::position(edit, device_id)?)?
+    };
+    object(node, "plugin device")?.insert("state".into(), json!(reference));
     Ok(())
 }
 

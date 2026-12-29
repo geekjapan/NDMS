@@ -124,3 +124,69 @@ fn f0988_invalid_identity_or_value_cannot_leave_a_partial_edit_or_expand_shared_
         assert!(!session.can_undo());
     }
 }
+
+#[test]
+fn f1016_master_card_save_overrides_only_its_own_parameter_and_round_trips() {
+    let mut session = fixture();
+    let device = session.master_audio_device_id(0).unwrap();
+    let target = AutomationTarget::HostedDevice {
+        device,
+        plugin: PLUGIN,
+        parameter: 7,
+    };
+    session
+        .apply(session.stamp(), &[set(target, 0.25)])
+        .unwrap();
+    let before = session.document().manifest().clone();
+    let bytes = [b"NDP2\0".as_slice(), &0.625_f32.to_le_bytes()].concat();
+    let command = Command::SetHostedPluginState {
+        device,
+        expected_state: None,
+        bytes: bytes.clone(),
+    };
+    session
+        .apply_manual_hosted_state(session.stamp(), &command, PLUGIN, &[7])
+        .unwrap();
+    let edited = session.document().manifest().clone();
+    let reference = edited["master"]["devices"][0]["state"].as_str().unwrap();
+    assert_eq!(edited["tracks"], before["tracks"]);
+    assert_eq!(session.overridden_automation(None).collect::<Vec<_>>(), [0]);
+    assert_eq!(
+        session.overridden_automation(session.track_id(0)).count(),
+        0
+    );
+    let playback = session.playback_document().unwrap();
+    assert_eq!(
+        playback.manifest()["master"]["automation"][0]["points"],
+        json!([])
+    );
+    assert_eq!(playback.manifest()["tracks"], before["tracks"]);
+    assert_eq!(
+        session
+            .reenable_automation(session.stamp(), None, Some(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(session.playback_document().unwrap().manifest(), &edited);
+    assert!(
+        session
+            .apply_manual_hosted_state(session.stamp(), &command, PLUGIN, &[7])
+            .is_err()
+    );
+    assert_eq!(session.document().manifest(), &edited);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &edited);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Master.nota");
+    ndms_storage::save_as(session.document(), &path).unwrap();
+    let reopened = ProjectDocument::open(&path).unwrap();
+    assert_eq!(reopened.manifest()["master"], edited["master"]);
+    assert_eq!(
+        ndms_session::read_hosted_plugin_state(&reopened, PLUGIN, reference)
+            .unwrap()
+            .as_bytes(),
+        bytes
+    );
+}

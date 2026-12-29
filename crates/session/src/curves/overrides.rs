@@ -60,18 +60,9 @@ impl ManualTarget {
             Self::MasterPan => (None, 1, -1, -1),
             Self::Tempo => (None, 6, -1, -1),
             Self::HostedParameter(device, plugin, parameter) => {
-                let pos = ids.device_position(device)?;
-                let node = crate::device::node(manifest, pos);
-                if crate::hosted::id(node).ok()?? != plugin {
-                    return None;
-                }
-                let index = match pos.kind {
-                    DeviceKind::Audio => pos.index as i64,
-                    DeviceKind::Instrument => -1,
-                    DeviceKind::Midi => return None,
-                };
+                let (track, slot, _) = crate::hosted::automation_at(manifest, ids, device, plugin)?;
                 parameter_id = Some(ParameterId::Plugin(plugin, parameter));
-                (Some(pos.track), 3, index, -1)
+                (track, 3, slot.map_or(-1, |index| index as i64), -1)
             }
             Self::RackHostedParameter {
                 rack,
@@ -303,7 +294,7 @@ impl ProjectSession {
         ))?;
         let (rack, device) = match *state {
             Command::SetHostedPluginState { device, .. } => {
-                if self.plugin_id(device)? != Some(plugin) {
+                if self.hosted_automation_device(device, plugin).is_none() {
                     return Err(SessionError::InvalidEdit("hosted device identity changed"));
                 }
                 (None, device)
