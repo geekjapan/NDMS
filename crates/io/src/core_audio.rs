@@ -362,7 +362,7 @@ impl Device {
             .ok_or(IoError::UnknownSetting("device name"))?;
         let channels = channels(device, kAudioObjectPropertyScopeOutput)
             .ok_or(IoError::UnknownSetting("output channel count"))?;
-        settings.validate_channels(channels)?;
+        let (pair, cue_pair) = settings.stream_pairs(channels)?;
         let sample_rate = sample_rate(device).ok_or(IoError::UnknownSetting("sample rate"))?;
         let buffer_frames = buffer_frames(device);
         verify_setting("sample rate", settings.sample_rate, Some(sample_rate))?;
@@ -388,8 +388,8 @@ impl Device {
                 device_name,
                 sample_rate,
                 channels,
-                pair: settings.pair,
-                cue_pair: settings.cue_pair,
+                pair,
+                cue_pair,
                 buffer_frames: prepared_frames,
                 latency_frames: latency_frames(
                     device,

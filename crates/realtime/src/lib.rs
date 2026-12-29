@@ -46,12 +46,29 @@ pub struct GraphStamp {
     pub revision: u64,
 }
 
+/// Physical indices for each stereo bus. Repeated indices fold that bus to mono.
+#[derive(Clone, Copy)]
+pub struct DeviceOutputs {
+    pub main: [usize; 2],
+    pub cue: Option<[usize; 2]>,
+}
+
+impl DeviceOutputs {
+    fn valid(self, channels: usize) -> bool {
+        self.main.iter().all(|&ch| ch < channels)
+            && self.cue.is_none_or(|cue| {
+                cue.iter()
+                    .all(|ch| *ch < channels && !self.main.contains(ch))
+            })
+    }
+}
+
 /// An interleaved callback after it has consumed the published transport commands.
 pub struct DeviceCallback<'a, T> {
     endpoint: &'a mut AudioEndpoint,
     output: &'a mut [T],
     channels: usize,
-    routes: Option<[usize; 4]>,
+    routes: DeviceOutputs,
     valid: bool,
 }
 
@@ -2002,7 +2019,7 @@ impl AudioEndpoint {
         self.process_device(output, channels, None, convert, Some(&mut monitor), None);
     }
 
-    /// Render Main L/R and Cue L/R to four distinct device channels in one pass.
+    /// Render Main and Cue in one pass. Repeated indices within a bus select mono.
     /// Input monitoring and browser previews use Main. The metronome keeps its own route.
     pub fn process_interleaved_with_cue<T: Copy>(
         &mut self,
@@ -2065,12 +2082,27 @@ impl AudioEndpoint {
         channels: usize,
         routes: Option<[usize; 4]>,
     ) -> DeviceCallback<'a, T> {
-        let valid = routes.is_none_or(|routes| {
-            routes
-                .iter()
-                .enumerate()
-                .all(|(i, channel)| *channel < channels && !routes[..i].contains(channel))
-        });
+        let routes = match routes {
+            Some([l, r, cl, cr]) => DeviceOutputs {
+                main: [l, r],
+                cue: Some([cl, cr]),
+            },
+            None => DeviceOutputs {
+                main: [0, usize::from(channels > 1)],
+                cue: None,
+            },
+        };
+        self.begin_routed_device_callback(output, channels, routes)
+    }
+
+    /// Select both output buses before rendering, including a lone Main with no Cue.
+    pub fn begin_routed_device_callback<'a, T>(
+        &'a mut self,
+        output: &'a mut [T],
+        channels: usize,
+        routes: DeviceOutputs,
+    ) -> DeviceCallback<'a, T> {
+        let valid = routes.valid(channels);
         if valid {
             self.begin_block(output.len().checked_div(channels).unwrap_or(0));
         }
@@ -2087,7 +2119,7 @@ impl AudioEndpoint {
         &mut self,
         output: &mut [T],
         channels: usize,
-        routes: Option<[usize; 4]>,
+        routes: DeviceOutputs,
         mut convert: impl FnMut(f32) -> T,
         mut monitor: Option<&mut MonitorHook<'_>>,
         mut track_monitor: Option<DeviceTrackMonitor<'_>>,
@@ -2121,7 +2153,7 @@ impl AudioEndpoint {
                 let frames = &mut scratch[..chunk.len() / channels];
                 self.render_frames(
                     frames,
-                    routes.map(|_| &mut cue[..frames.len()]),
+                    routes.cue.map(|_| &mut cue[..frames.len()]),
                     &mut peak,
                     &mut monitor,
                     track_monitor.as_mut(),
@@ -2132,21 +2164,19 @@ impl AudioEndpoint {
                     break;
                 }
                 let mut interleaved = chunk.chunks_exact_mut(channels);
-                for (i, ([left, right], device_frame)) in
-                    frames.iter().zip(&mut interleaved).enumerate()
-                {
-                    if let Some([main_l, main_r, cue_l, cue_r]) = routes {
-                        device_frame.fill(silence);
-                        device_frame[main_l] = convert(*left);
-                        device_frame[main_r] = convert(*right);
-                        device_frame[cue_l] = convert(cue[i][0]);
-                        device_frame[cue_r] = convert(cue[i][1]);
-                    } else if channels == 1 {
-                        device_frame[0] = convert(0.5 * left + 0.5 * right);
-                    } else {
-                        device_frame[0] = convert(*left);
-                        device_frame[1] = convert(*right);
-                        device_frame[2..].fill(silence);
+                for (i, (&frame, device_frame)) in frames.iter().zip(&mut interleaved).enumerate() {
+                    device_frame.fill(silence);
+                    let mut place = |[l, r]: [usize; 2], [left, right]: [f32; 2]| {
+                        if l == r {
+                            device_frame[l] = convert(0.5 * left + 0.5 * right);
+                        } else {
+                            device_frame[l] = convert(left);
+                            device_frame[r] = convert(right);
+                        }
+                    };
+                    place(routes.main, frame);
+                    if let Some(outputs) = routes.cue {
+                        place(outputs, cue[i]);
                     }
                 }
                 interleaved.into_remainder().fill(silence);

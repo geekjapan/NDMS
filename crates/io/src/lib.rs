@@ -167,7 +167,7 @@ fn backend_error(operation: &'static str, error: impl std::fmt::Display) -> IoEr
     }
 }
 
-/// Zero-based physical output channel indices for the stereo signal.
+/// Zero-based physical channels. A lone final output uses its index on both sides.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ChannelPair {
     pub left: u16,
@@ -181,12 +181,41 @@ impl Default for ChannelPair {
 }
 
 impl ChannelPair {
+    pub fn mono(channel: u16) -> Self {
+        Self {
+            left: channel,
+            right: channel,
+        }
+    }
+
+    pub fn is_mono(self) -> bool {
+        self.left == self.right
+    }
+
+    pub fn overlaps(self, other: Self) -> bool {
+        [self.left, self.right]
+            .iter()
+            .any(|&ch| ch == other.left || ch == other.right)
+    }
+
     /// Whether both distinct channels can carry PCM on this device.
     pub fn supported_by(self, outputs: &[bool]) -> bool {
         self.left != self.right
             && [self.left, self.right]
                 .into_iter()
                 .all(|index| outputs.get(usize::from(index)) == Some(&true))
+    }
+
+    /// A saved 1/2, 3/4, … pair can lose its second channel on a narrower device.
+    pub fn at_width(self, channels: u16) -> Self {
+        if self.left.is_multiple_of(2)
+            && self.left.checked_add(1) == Some(channels)
+            && self.right == channels
+        {
+            Self::mono(self.left)
+        } else {
+            self
+        }
     }
 
     fn validate(self, channels: u16) -> Result<(), IoError> {
@@ -200,6 +229,14 @@ impl ChannelPair {
             });
         }
         Ok(())
+    }
+
+    fn validate_output(self, width: Option<u16>) -> Result<(), IoError> {
+        if self.is_mono() && self.left.is_multiple_of(2) && width.is_none_or(|n| n == self.left + 1)
+        {
+            return Ok(());
+        }
+        self.validate(width.unwrap_or(u16::MAX))
     }
 }
 
@@ -215,11 +252,25 @@ pub struct OutputSettings {
 
 impl OutputSettings {
     pub fn validate_channels(&self, channels: u16) -> Result<(), IoError> {
-        self.pair.validate(channels)?;
-        if let Some(cue) = self.cue_pair {
-            cue.validate(channels)?;
-            let main = [self.pair.left, self.pair.right];
-            if main.contains(&cue.left) || main.contains(&cue.right) {
+        Self::validate_routes(self.pair, self.cue_pair, Some(channels))
+    }
+
+    fn stream_pairs(&self, channels: u16) -> Result<(ChannelPair, Option<ChannelPair>), IoError> {
+        let main = self.pair.at_width(channels);
+        let cue = self.cue_pair.map(|pair| pair.at_width(channels));
+        Self::validate_routes(main, cue, Some(channels))?;
+        Ok((main, cue))
+    }
+
+    fn validate_routes(
+        main: ChannelPair,
+        cue: Option<ChannelPair>,
+        channels: Option<u16>,
+    ) -> Result<(), IoError> {
+        main.validate_output(channels)?;
+        if let Some(cue) = cue {
+            cue.validate_output(channels)?;
+            if main.overlaps(cue) {
                 return Err(IoError::OverlappingCue);
             }
         }
@@ -227,7 +278,7 @@ impl OutputSettings {
     }
 
     fn validate(&self) -> Result<(), IoError> {
-        self.validate_channels(u16::MAX)?;
+        Self::validate_routes(self.pair, self.cue_pair, None)?;
         if self.sample_rate == Some(0) {
             return Err(IoError::ZeroSetting {
                 setting: "sample rate",
@@ -925,20 +976,20 @@ fn write_routed_output<T: Copy>(
     convert: impl Fn(f32) -> T,
 ) {
     let channels = usize::from(config.channels);
-    let silence = convert(0.0);
     counters.record_callback((output.len() / channels) as u32);
     if counters.problem.load(Relaxed) != 0 {
-        output.fill(silence);
+        output.fill(convert(0.0));
         return;
     }
     let started = Instant::now();
     let cpu_start = thread_cpu_nanos();
-    let routes = cue.map(|cue| [main.left, main.right, cue.left, cue.right].map(usize::from));
-    let callback = endpoint.begin_device_callback(output, channels, routes);
+    let indices = |pair: ChannelPair| [pair.left, pair.right].map(usize::from);
+    let routes = ndms_realtime::DeviceOutputs {
+        main: indices(main),
+        cue: cue.map(indices),
+    };
+    let callback = endpoint.begin_routed_device_callback(output, channels, routes);
     render_output(callback, monitor, config, cue.is_some(), convert);
-    if cue.is_none() && main != ChannelPair::default() {
-        route_pair(output, channels, main, silence);
-    }
     if let Some(start) = cpu_start
         && let Some(elapsed) = thread_cpu_nanos().and_then(|end| end.checked_sub(start))
     {
@@ -1031,16 +1082,6 @@ fn callback_cpu_clock_is_monotonic_and_reports_real_work() {
     eprintln!("thread CPU clock read {:.0} ns", elapsed as f64 / 32_768.0);
 }
 
-fn route_pair<T: Copy>(output: &mut [T], channels: usize, pair: ChannelPair, silence: T) {
-    for frame in output.chunks_exact_mut(channels) {
-        let (left, right) = (frame[0], frame[1]);
-        frame[0] = silence;
-        frame[1] = silence;
-        frame[usize::from(pair.left)] = left;
-        frame[usize::from(pair.right)] = right;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1061,12 +1102,12 @@ mod tests {
                 .unwrap(),
             settings
         );
-        for (left, right) in [(0, 2), (3, 1), (2, 2)] {
+        for (left, right) in [(0, 2), (3, 1), (2, 2), (3, 3)] {
             let output: OutputSettings = serde_json::from_value(serde_json::json!({
                 "cue_pair": {"left": left, "right": right}
             }))
             .unwrap();
-            assert!(output.validate().is_err(), "{left}/{right}");
+            assert!(output.validate_channels(4).is_err(), "{left}/{right}");
         }
     }
 
@@ -1119,6 +1160,123 @@ mod tests {
         assert_eq!(&output[6 * 641..], &[0.0, 0.0]);
         assert_eq!(control.snapshot().position, 641);
         assert_eq!(control.snapshot().peak, [0.0; 2]);
+    }
+
+    #[test]
+    fn f0031_lone_output_accepts_main_or_cue_and_rejects_overlap() {
+        let stereo = OutputSettings {
+            cue_pair: Some(ChannelPair { left: 2, right: 3 }),
+            ..Default::default()
+        };
+        assert_eq!(
+            stereo.stream_pairs(3).unwrap(),
+            (ChannelPair::default(), Some(ChannelPair::mono(2)))
+        );
+        assert!(stereo.stream_pairs(2).is_err());
+        assert_eq!(
+            OutputSettings::default().stream_pairs(1).unwrap(),
+            (ChannelPair::mono(0), None)
+        );
+        for channels in [1, 3, 5] {
+            let mono = ChannelPair::mono(channels - 1);
+            let mut settings = OutputSettings {
+                pair: mono,
+                ..Default::default()
+            };
+            assert!(settings.validate().is_ok());
+            assert!(settings.validate_channels(channels).is_ok());
+            settings.cue_pair = Some(mono);
+            assert!(matches!(
+                settings.validate_channels(channels),
+                Err(IoError::OverlappingCue)
+            ));
+            if channels > 1 {
+                settings.pair = ChannelPair::default();
+                assert!(settings.validate().is_ok());
+                assert!(settings.validate_channels(channels).is_ok());
+                assert!(settings.validate_channels(channels - 1).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn f0031_output_switch_mixes_mono_before_conversion_and_silences_unused_channels() {
+        for channels in [1, 3, 4, 5] {
+            let renderer = Renderer::prepare(&ProjectDocument::new(), 48_000).unwrap();
+            let (mut control, mut endpoint) = ndms_realtime::connect(
+                renderer,
+                GraphStamp {
+                    generation: 1,
+                    revision: 0,
+                },
+            );
+            let (_, _, mut monitor) = monitor::connect();
+            let counters = Counters::default();
+            let first = ChannelPair::default();
+            let last = ChannelPair {
+                left: (channels - 1) & !1,
+                right: channels - 1,
+            };
+            let config = OutputConfig {
+                device_id: "test".into(),
+                device_name: "Test".into(),
+                sample_rate: 48_000,
+                channels,
+                pair: if channels == 1 { last } else { first },
+                cue_pair: (channels > 1).then_some(last),
+                buffer_frames: None,
+                latency_frames: None,
+                sample_format: "u16".into(),
+            };
+            control
+                .play_after_count_in(
+                    3,
+                    Box::new(|main, cue| {
+                        main.fill([0.75, -0.25]);
+                        if let Some(cue) = cue {
+                            cue.fill([0.125, -0.375]);
+                        }
+                    }),
+                )
+                .unwrap();
+            let mut render = || {
+                let mut frame = vec![0; usize::from(channels)];
+                write_output(
+                    &mut endpoint,
+                    &mut frame,
+                    &config,
+                    &counters,
+                    &mut monitor,
+                    |v| (1000.0 + v * 800.0) as u16,
+                );
+                frame
+            };
+            if channels == 1 {
+                assert_eq!(render(), [1200]);
+                continue;
+            }
+            let (initial, swapped, main_only): (&[u16], &[u16], &[u16]) = match channels {
+                3 => (&[1600, 800, 900], &[1100, 700, 1200], &[1000, 1000, 1200]),
+                4 => (
+                    &[1600, 800, 1100, 700],
+                    &[1100, 700, 1600, 800],
+                    &[1000, 1000, 1600, 800],
+                ),
+                5 => (
+                    &[1600, 800, 1000, 1000, 900],
+                    &[1100, 700, 1000, 1000, 1200],
+                    &[1000, 1000, 1000, 1000, 1200],
+                ),
+                _ => unreachable!(),
+            };
+            assert_eq!(render(), initial);
+            counters.set_output_pairs(last, Some(first));
+            assert_eq!(render(), swapped);
+            counters.set_output_pairs(last, None);
+            assert_eq!(render(), main_only);
+            assert_eq!(render(), vec![1000; usize::from(channels)]);
+            assert_eq!(control.snapshot().position, 1);
+        }
     }
 
     #[test]
@@ -1329,13 +1487,34 @@ mod tests {
 
     #[test]
     fn selected_pair_only_and_preserves_mapping_order() {
-        let mut data = [0.25, -0.5, 0.0, 0.0, -0.75, 1.0, 0.0, 0.0];
-        route_pair(&mut data, 4, ChannelPair { left: 3, right: 2 }, 0.0);
+        let renderer = Renderer::prepare(&ProjectDocument::new(), 48_000).unwrap();
+        let (_control, mut endpoint) = ndms_realtime::connect(
+            renderer,
+            GraphStamp {
+                generation: 1,
+                revision: 0,
+            },
+        );
+        let mut data = [f32::NAN; 8];
+        let mut render = |output: &mut [f32], main| {
+            endpoint
+                .begin_routed_device_callback(
+                    output,
+                    4,
+                    ndms_realtime::DeviceOutputs { main, cue: None },
+                )
+                .render(
+                    std::convert::identity,
+                    Some(&mut |_, _, _, frames| {
+                        frames.copy_from_slice(&[[0.25, -0.5], [-0.75, 1.0]]);
+                    }),
+                    None,
+                );
+        };
+        render(&mut data, [3, 2]);
         assert_eq!(data, [0.0, 0.0, -0.5, 0.25, 0.0, 0.0, 1.0, -0.75]);
-
-        let mut unsigned = [400, 300, 32768, 32768];
-        route_pair(&mut unsigned, 4, ChannelPair { left: 0, right: 3 }, 32768);
-        assert_eq!(unsigned, [400, 32768, 32768, 300]);
+        render(&mut data, [0, 3]);
+        assert_eq!(data, [0.25, 0.0, 0.0, -0.5, -0.75, 0.0, 0.0, 1.0]);
     }
 
     #[test]
