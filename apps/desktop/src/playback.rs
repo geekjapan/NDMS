@@ -3762,7 +3762,7 @@ impl Playback {
             .map_err(|error| error.to_string())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(test)))]
     pub(crate) fn probe_startup_output(&mut self, ctx: &Context) {
         let missing = Arc::new(AtomicBool::new(false));
         self.startup_output_missing = Some(missing.clone());

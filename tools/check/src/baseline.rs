@@ -53,7 +53,9 @@ struct Audio {
 pub struct Baseline {
     pub path: PathBuf,
     pub pcm: Vec<f32>,
+    #[cfg(target_os = "macos")]
     pub library_path: Option<PathBuf>,
+    #[cfg(target_os = "macos")]
     pub library_sha256: String,
 }
 
@@ -116,11 +118,13 @@ impl Baseline {
                 if sha256_file(&path)? != manifest.library.sha256 {
                     return Err("original library SHA-256 mismatch".into());
                 }
-                report["baseline"]["library_path"] = json!(path.to_string_lossy());
-                report["checks"]["original_library"] = json!("PASS");
                 Ok(path)
             })
             .transpose()?;
+        if let Some(path) = &library_path {
+            report["baseline"]["library_path"] = json!(path.to_string_lossy());
+            report["checks"]["original_library"] = json!("PASS");
+        }
 
         report["checks"]["baseline_artifacts"] = json!("FAIL");
         let directory = path
@@ -150,7 +154,9 @@ impl Baseline {
         Ok(Self {
             path,
             pcm,
+            #[cfg(target_os = "macos")]
             library_path,
+            #[cfg(target_os = "macos")]
             library_sha256: manifest.library.sha256,
         })
     }

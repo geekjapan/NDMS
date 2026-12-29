@@ -13,7 +13,7 @@ use std::{
 };
 
 pub(super) struct Device {
-    native: cpal::Device,
+    native: Box<cpal::Device>,
     config: cpal::SupportedStreamConfig,
 }
 
@@ -48,7 +48,10 @@ pub(super) fn select(device_id: &str) -> Result<InputDevice, IoError> {
             buffer_frames: None,
             latency_frames: None,
         },
-        device: super::Device::Native(Device { native, config }),
+        device: super::Device::Native(Device {
+            native: Box::new(native),
+            config,
+        }),
     })
 }
 

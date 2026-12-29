@@ -41,14 +41,14 @@ fn alsa_hardware_width(id: &DeviceId) -> Option<u16> {
     #[cfg(target_os = "linux")]
     {
         let raw = alsa_raw_target(id)?;
-        return cpal::host_from_id(raw.host())
+        cpal::host_from_id(raw.host())
             .ok()?
             .device_by_id(&raw)?
             .supported_output_configs()
             .ok()?
             .filter(|config| !config.sample_format().is_dsd())
             .map(|config| config.channels())
-            .max();
+            .max()
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -156,7 +156,8 @@ pub(crate) struct Device {
     layouts: Vec<SupportedStreamConfig>,
 }
 
-type Render = (AudioEndpoint, MonitorEndpoint);
+// Allocate once at startup so retries and the callback handoff only move a pointer.
+type Render = Box<(AudioEndpoint, MonitorEndpoint)>;
 
 impl Device {
     pub(crate) fn prepare(settings: &OutputSettings) -> Result<(Self, OutputConfig), IoError> {
@@ -278,7 +279,7 @@ impl Device {
             stream.startup.attach(renderer)?;
             Ok((stream, config))
         };
-        let (stream, config) = try_layouts(&self.layouts, (endpoint, monitor), start)?;
+        let (stream, config) = try_layouts(&self.layouts, Box::new((endpoint, monitor)), start)?;
         *counters = Arc::clone(&stream.startup.counters);
         Ok((stream, config))
     }
@@ -365,7 +366,7 @@ impl Device {
                 if active.is_none() {
                     active = render.pop().ok();
                 }
-                let Some((endpoint, monitor)) = &mut active else {
+                let Some((endpoint, monitor)) = active.as_deref_mut() else {
                     output.fill(pcm_sample::<T>(0.0));
                     return;
                 };

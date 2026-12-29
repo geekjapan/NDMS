@@ -1108,8 +1108,12 @@ fn files_chips_and_similar_menu_filter_live_analysed_rows_without_audition() {
     assert!(shown(&output, 0) && shown(&output, 1) && !shown(&output, 3));
     frame(vec![click(&output, "Key")]);
     let output = frame(vec![]);
-    frame(vec![click(&output, "Project key · C")]);
+    // The transport shares this accessible name, but only the menu paints it.
+    let key = text_position(&output, "Project key · C").expect("project key filter");
+    frame(pointer(key, egui::PointerButton::Primary, true));
+    frame(pointer(key, egui::PointerButton::Primary, false));
     let output = frame(vec![]);
+    assert!(control(&output, "C", accesskit::Action::Click).is_some());
     assert!(shown(&output, 0) && shown(&output, 1));
     let id = control(&output, files[0].0, accesskit::Action::Click).unwrap();
     let pos = output

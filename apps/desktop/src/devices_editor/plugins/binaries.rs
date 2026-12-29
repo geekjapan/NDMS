@@ -890,11 +890,7 @@ mod tests {
                 ],
             )
             .unwrap();
-        for (format, plugin) in [
-            (BinaryFormat::Vst2, PluginId::Vst2(23)),
-            #[cfg(target_os = "macos")]
-            (BinaryFormat::Au, "au:aumu:NDN1:Ndms".parse().unwrap()),
-        ] {
+        let check_approval = |format, plugin| {
             let mut session = ProjectSession::new(session.document().clone());
             let tracks = [session.track_id(0).unwrap(), session.track_id(1).unwrap()];
             session
@@ -966,7 +962,10 @@ mod tests {
                     .browser_catalog(session.stamp().generation)
                     .is_empty()
             );
-        }
+        };
+        check_approval(BinaryFormat::Vst2, PluginId::Vst2(23));
+        #[cfg(target_os = "macos")]
+        check_approval(BinaryFormat::Au, "au:aumu:NDN1:Ndms".parse().unwrap());
     }
 
     #[test]

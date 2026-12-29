@@ -497,7 +497,7 @@ impl Tree {
             Kind::File if executable => Mode::RUSR | Mode::XUSR,
             Kind::File => Mode::RUSR,
         };
-        if self.sealed && before.mode & 0o7777 != u32::from(mode.bits()) {
+        if self.sealed && Mode::from_raw_mode((before.mode & 0o7777) as _) != mode {
             return Err(invalid(CHANGED_SNAPSHOT));
         }
 

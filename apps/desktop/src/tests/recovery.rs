@@ -895,6 +895,7 @@ fn f0112_welcome_dates_use_the_manifest_and_menu_tracks_recent_order()
         None,
         Default::default(),
     );
+    app.settings.current.show_menu_bar = true;
     let frame = desktop_frame(&ctx, &mut app, Default::default());
     let date_on_row = |name| {
         let project = painted_text_rect(&frame, |text| text == name).expect("project label");
