@@ -1495,8 +1495,9 @@ impl RecordingState {
                         } else if armed {
                             if let (Some(AudioSource::Physical(first, width)), Some(layout)) =
                                 (source, available)
-                                && !layout.enabled(first, width)
+                                && !layout.allows(first, width)
                             {
+                                ui.label(secondary("Skipped for this take"));
                                 disabled_armed = true;
                             } else {
                                 audio_armed = true;
@@ -1570,7 +1571,7 @@ impl RecordingState {
         let playing_session = playback.listener_session_clock().is_some();
         let blocked = if !audio_armed && !midi_armed && !playing_session {
             Some(if disabled_armed {
-                "All armed audio inputs are switched off."
+                "All armed audio inputs are unavailable or switched off."
             } else {
                 "Arm an audio or MIDI track."
             })
@@ -1836,6 +1837,15 @@ fn draw_monitor_status(ui: &mut Ui, report: &CaptureReport, live: bool) {
             RichText::new(format!(
                 "Skipped {} armed tracks with switched-off inputs.",
                 report.disabled_tracks,
+            ))
+            .color(WARNING),
+        );
+    }
+    if report.unavailable_tracks != 0 {
+        ui.label(
+            RichText::new(format!(
+                "Skipped {} armed tracks unavailable on this device.",
+                report.unavailable_tracks
             ))
             .color(WARNING),
         );
@@ -2302,3 +2312,6 @@ fn f2269_recording_lists_physical_midi_alongside_gamepad_and_opens_shared_settin
             && node.toggled() == Some(egui::accesskit::Toggled::True)
     }));
 }
+
+#[cfg(test)]
+mod hardware_tests;

@@ -70,6 +70,7 @@ use crate::settings::input_setup::channels_enabled;
 #[derive(Clone, PartialEq)]
 pub(super) struct Settings {
     pub(super) audio_device: Option<String>,
+    pub(super) input_port: Option<ndms_io::InputPort>,
     pub(super) disabled_inputs: std::collections::BTreeSet<u16>,
     pub(super) midi_ports: Vec<i32>,
     pub(super) midi_mpe: crate::settings::MpeInputPreferences,
@@ -92,6 +93,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             audio_device: None,
+            input_port: None,
             disabled_inputs: Default::default(),
             midi_ports: Vec::new(),
             midi_mpe: Default::default(),
@@ -394,6 +396,7 @@ pub(super) struct CaptureReport {
     pub(super) parameter_recovery_note: Option<String>,
     pub(super) monitor_note: Option<String>,
     pub(super) disabled_tracks: usize,
+    pub(super) unavailable_tracks: usize,
     pub(super) skipped_audio_tracks: usize,
     pub(super) monitor_dropped: u64,
     pub(super) count_in_cancelled: bool,
@@ -755,9 +758,40 @@ impl Capture {
                 .audio_device
                 .as_deref()
                 .ok_or("Select an audio input device.")?;
-            Some(InputDevice::select(id).map_err(|error| error.to_string())?)
+            Some(match &settings.input_port {
+                Some(port) => {
+                    let device = port.device();
+                    if device.config().device_id != id {
+                        return Err("The selected audio input changed.".into());
+                    }
+                    device
+                }
+                None => InputDevice::select(id).map_err(|error| error.to_string())?,
+            })
         };
-        let channels = device.as_ref().map_or(0, |device| device.config().channels);
+        let mut mappings = Vec::with_capacity(selected_audio.len());
+        let requested = selected_audio.len();
+        if let Some(device) = &device {
+            selected_audio.retain(|&(_, (first, width))| {
+                let Ok(channels) = input_channels(first, width, device.config().channels) else {
+                    return false;
+                };
+                if !device.accepts(channels) {
+                    return false;
+                }
+                mappings.push(channels);
+                true
+            });
+        }
+        let unavailable_tracks = requested - mappings.len();
+        if unavailable_tracks != 0
+            && mappings.is_empty()
+            && bus_tracks.is_empty()
+            && midi_routes.is_empty()
+        {
+            return Err("No armed input is available on the selected device.".into());
+        }
+        let device = device.filter(|_| !mappings.is_empty());
         let rate = device.as_ref().map_or_else(
             || {
                 bus.as_ref().map_or_else(
@@ -798,10 +832,6 @@ impl Capture {
                 "The physical input and internal bus must use the same sample rate.".into(),
             );
         }
-        let mappings = selected_audio
-            .iter()
-            .map(|&(_, (first, width))| input_channels(first, width, channels))
-            .collect::<Result<Vec<_>, _>>()?;
         let monitors: Vec<_> = selected_audio
             .iter()
             .zip(&mappings)
@@ -1061,6 +1091,7 @@ impl Capture {
                 report: CaptureReport {
                     monitor_note,
                     disabled_tracks,
+                    unavailable_tracks,
                     skipped_audio_tracks,
                     ..CaptureReport::default()
                 },
