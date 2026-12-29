@@ -262,6 +262,89 @@ fn f1014_horizontal_point_moves_follow_the_latest_beat_and_cancel_on_return() {
     assert!(!ui.session().can_undo());
 }
 
+/// The second press of a double-click, held down.
+fn press_twice(ui: &mut Harness, from: Pos2) {
+    ui.time += 1.;
+    ui.click(from, PointerButton::Primary);
+    ui.frame(
+        vec![pointer(from, PointerButton::Primary, true, Modifiers::NONE)],
+        Modifiers::NONE,
+    );
+}
+
+#[test]
+fn f1014_a_double_press_adds_a_point_and_keeps_hold_of_it() {
+    let (_dir, mut ui, canvas) = panel(0.);
+    let original = ui.session().document().manifest().clone();
+    let points = |ui: &Harness| {
+        ui.session().document().manifest()["tracks"][0]["automation"][0]["points"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| (p["beat"].as_f64().unwrap(), p["value"].as_f64().unwrap()))
+            .collect::<Vec<_>>()
+    };
+    let (from, to) = (at(canvas, 6., 0.), at(canvas, 5., 1.));
+    for cancel in [true, false] {
+        let mut player = Player::new(ui.session(), 5.);
+        assert!(player.sample() > 0.1);
+        press_twice(&mut ui, from);
+        assert_eq!(ui.session().document().manifest(), &original);
+        ui.frame(vec![Event::PointerMoved(to)], Modifiers::NONE);
+        player.hear(&ui, true);
+        assert!(!ui.session().can_undo());
+        if cancel {
+            ui.frame(
+                vec![key(egui::Key::Escape, Modifiers::NONE)],
+                Modifiers::NONE,
+            );
+            assert!(!player.update(&ui));
+            assert!(player.sample() > 0.1);
+        }
+        release(&mut ui, to, Modifiers::NONE);
+        assert!(!player.update(&ui));
+        if cancel {
+            assert_eq!(ui.session().document().manifest(), &original);
+        }
+    }
+    assert_eq!(points(&ui), [(4., 0.), (5., 1.), (8., 0.)]);
+    let edited = ui.session().document().manifest().clone();
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert_eq!(ui.session().document().manifest(), &original);
+    assert!(!ui.session().can_undo());
+    ui.app.dispatch(Action::Redo, &ui.ctx);
+    assert_eq!(ui.session().document().manifest(), &edited);
+
+    // A new point stops at its neighbours.
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    press_twice(&mut ui, from);
+    let past = at(canvas, 11., 0.);
+    ui.frame(vec![Event::PointerMoved(past)], Modifiers::NONE);
+    release(&mut ui, past, Modifiers::NONE);
+    assert_eq!(points(&ui), [(4., 0.), (8., 0.), (8., 0.)]);
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+
+    // On a point the second press removes it, and the rest of the press does nothing.
+    press_twice(&mut ui, at(canvas, 8., 0.));
+    assert_eq!(points(&ui), [(4., 0.)]);
+    let away = at(canvas, 7., 1.);
+    ui.frame(vec![Event::PointerMoved(away)], Modifiers::NONE);
+    release(&mut ui, away, Modifiers::NONE);
+    assert_eq!(points(&ui), [(4., 0.)]);
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    press_twice(&mut ui, at(canvas, 8., 0.));
+    release(&mut ui, at(canvas, 8., 0.), Modifiers::NONE);
+    assert_eq!(points(&ui), [(4., 0.)]);
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert_eq!(ui.session().document().manifest(), &original);
+
+    // Two clicks far apart are two clicks.
+    ui.time += 1.;
+    ui.click(at(canvas, 2., 0.5), PointerButton::Primary);
+    ui.click(at(canvas, 6., 0.5), PointerButton::Primary);
+    assert_eq!(ui.session().document().manifest(), &original);
+}
+
 #[test]
 fn f1014_a_lane_drag_is_heard_over_a_playing_session_slot() {
     let mut track = signal();

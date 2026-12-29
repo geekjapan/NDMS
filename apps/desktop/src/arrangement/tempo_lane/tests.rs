@@ -276,6 +276,61 @@ fn desktop_tempo_lane_adds_snapped_points_bends_moves_and_removes_with_undo() {
 }
 
 #[test]
+fn f1014_a_double_press_on_the_tempo_lane_keeps_hold_of_the_new_point() {
+    let doc = ProjectDocument::new();
+    let mut manifest = doc.manifest().clone();
+    manifest["master"] = json!({"automation":[{"target":6,"points":[
+        {"beat":0.0,"value":120.0,"curve":0.0},{"beat":8.0,"value":120.0,"curve":0.0}]}]});
+    let mut ui = Harness::new(doc.with_manifest(manifest).unwrap());
+    let canvas = ui.canvas();
+    let original = ui.session().document().manifest().clone();
+    let hold = |ui: &mut Harness, from: Pos2, to: Pos2| {
+        ui.time += 1.;
+        ui.click(from, PointerButton::Primary);
+        ui.frame(
+            vec![pointer(from, PointerButton::Primary, true, Modifiers::NONE)],
+            Modifiers::NONE,
+        );
+        ui.frame(vec![Event::PointerMoved(to)], Modifiers::NONE);
+    };
+    let release = |ui: &mut Harness, at: Pos2| {
+        ui.frame(
+            vec![pointer(at, PointerButton::Primary, false, Modifiers::NONE)],
+            Modifiers::NONE,
+        );
+    };
+    let (from, to) = (
+        position(&ui, canvas, 4., 100.),
+        position(&ui, canvas, 6., 150.),
+    );
+    hold(&mut ui, from, to);
+    assert_eq!(ui.session().document().manifest(), &original);
+    ui.frame(
+        vec![key(egui::Key::Escape, Modifiers::NONE)],
+        Modifiers::NONE,
+    );
+    release(&mut ui, to);
+    assert_eq!(ui.session().document().manifest(), &original);
+
+    hold(&mut ui, from, to);
+    release(&mut ui, to);
+    assert_eq!(ui.tempo_points().len(), 3);
+    assert_eq!(ui.tempo_points()[1]["beat"], 6.);
+    assert!((ui.tempo_points()[1]["value"].as_f64().unwrap() - 150.).abs() < 0.1);
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert_eq!(ui.session().document().manifest(), &original);
+    assert!(!ui.session().can_undo());
+
+    let point = position(&ui, canvas, 8., 120.);
+    let beat = ui.app.playback.beat;
+    hold(&mut ui, point, point);
+    assert_eq!(ui.tempo_points().len(), 1);
+    release(&mut ui, point);
+    assert_eq!(ui.tempo_points().len(), 1);
+    assert_eq!(ui.app.playback.beat, beat);
+}
+
+#[test]
 fn desktop_tempo_step_and_range_paste_survive_save_and_reopen() {
     let doc = ProjectDocument::new();
     let mut manifest = doc.manifest().clone();
