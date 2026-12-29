@@ -748,13 +748,20 @@ fn build_preview(
             }
         }
     }
-    let produced = (tool.run)(input, settings, context);
+    let mut produced = (tool.run)(input, settings, context);
     if produced.len() > MAX_OUTPUT {
         return Err("Too many notes in the preview. Select fewer notes or shorten the clip.");
     }
 
     // A later hit can shorten a retained note, including one outside the selection.
-    // Stable sorting keeps the original first for simultaneous hits of the same pitch.
+    // Nota sorts each tool's result before blending, except for Randomize.
+    if !keep.is_empty() {
+        match tool.name {
+            "Randomize" => {}
+            "Quantize" | "Span" | "Strum" | "Velocity Shaper" => tidy(&mut produced, context.len),
+            _ => produced = settle(produced, context.len),
+        }
+    }
     keep.extend(produced);
     let merged = settle(keep, context.len);
     let mut result = ClipPreview {
@@ -798,12 +805,54 @@ fn build_preview(
     Ok(result)
 }
 
+// MidiToolUtil.Sorted uses List.Sort. Its ordering of equal keys determines
+// which velocity and duration survive a simultaneous same-pitch collision.
 fn sort(notes: &mut [Note]) {
-    notes.sort_by(|a, b| {
+    fn compare(a: &Note, b: &Note) -> std::cmp::Ordering {
         a.start
             .total_cmp(&b.start)
             .then_with(|| a.pitch.cmp(&b.pitch))
-    });
+    }
+
+    fn sort_range(notes: &mut [Note], depth: u32) {
+        if (notes.len() <= 16 && notes.len() != 3) || depth == 0 {
+            notes.sort_by(compare);
+            return;
+        }
+        let last = notes.len() - 1;
+        let mid = last / 2;
+        for (a, b) in [(0, mid), (0, last), (mid, last)] {
+            if compare(&notes[a], &notes[b]).is_gt() {
+                notes.swap(a, b);
+            }
+        }
+        if notes.len() == 3 {
+            return;
+        }
+
+        let pivot = notes[mid];
+        notes.swap(mid, last - 1);
+        let (mut left, mut right) = (0, last - 1);
+        loop {
+            left += 1;
+            while compare(&notes[left], &pivot).is_lt() {
+                left += 1;
+            }
+            right -= 1;
+            while compare(&pivot, &notes[right]).is_lt() {
+                right -= 1;
+            }
+            if left >= right {
+                break;
+            }
+            notes.swap(left, right);
+        }
+        notes.swap(left, last - 1);
+        sort_range(&mut notes[..left], depth - 1);
+        sort_range(&mut notes[left + 1..], depth - 1);
+    }
+
+    sort_range(notes, 2 * (usize::BITS - notes.len().leading_zeros()));
 }
 
 fn chords(mut input: Vec<Note>) -> Vec<Vec<Note>> {
@@ -824,7 +873,7 @@ fn chords(mut input: Vec<Note>) -> Vec<Vec<Note>> {
     groups
 }
 
-fn settle(mut notes: Vec<Note>, clip_len: f64) -> Vec<Note> {
+fn tidy(notes: &mut Vec<Note>, clip_len: f64) {
     notes.retain_mut(|note| {
         note.start = note.start.max(0.0);
         if note.start >= clip_len - 1e-9 {
@@ -834,7 +883,18 @@ fn settle(mut notes: Vec<Note>, clip_len: f64) -> Vec<Note> {
         note.velocity = note.velocity.clamp(0.01, 1.0);
         true
     });
-    sort(&mut notes);
+    sort(notes);
+}
+
+fn settle(mut notes: Vec<Note>, clip_len: f64) -> Vec<Note> {
+    tidy(&mut notes, clip_len);
+    // Deoverlap sorts again after Tidy. Only equal keys can change places.
+    if notes
+        .windows(2)
+        .any(|pair| pair[0].start == pair[1].start && pair[0].pitch == pair[1].pitch)
+    {
+        sort(&mut notes);
+    }
     let mut out: Vec<Note> = Vec::with_capacity(notes.len());
     let mut previous = [None; 128];
     for note in notes {
@@ -843,6 +903,12 @@ fn settle(mut notes: Vec<Note>, clip_len: f64) -> Vec<Note> {
             let prior: &mut Note = &mut out[index];
             let gap = note.start - prior.start;
             if gap < 1e-6 {
+                // Reuse the retained note's identity and expression for the winning hit.
+                if matches!(prior.source, Source::Added(_))
+                    && matches!(note.source, Source::Existing(_))
+                {
+                    prior.source = note.source;
+                }
                 continue;
             }
             prior.length = prior.length.min(gap.max(TOOL_MIN_LENGTH));

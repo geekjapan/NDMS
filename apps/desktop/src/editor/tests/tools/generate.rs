@@ -142,3 +142,45 @@ fn shape_snaps_before_clamping_the_pitch_to_the_midi_range() {
     assert_eq!(notes[2]["pitch"], 127);
     assert_eq!(notes[12]["pitch"], 126);
 }
+
+#[test]
+fn simultaneous_hits_match_nota_after_blending_and_keep_original_metadata() {
+    for (tool, selected, index, length, velocity) in [
+        ("Arpeggiate", false, 5, 0.225, 0.4),
+        ("Arpeggiate", true, 1, 0.225, 0.675),
+        ("Connect", false, 3, 0.25, 0.375),
+    ] {
+        let mut roll = Roll::with_note_fixture(false, |notes| {
+            *notes = json!([
+                {"pitch":36,"start":0.25,"length":1.25,"velocity":0.5},
+                {"pitch":60,"start":0.5,"length":0.75,"velocity":0.75},
+                {"pitch":67,"start":0.5,"length":0.3,"velocity":0.6},
+                {"pitch":60,"start":1.62,"length":0.56,"velocity":0.375},
+                {"pitch":36,"start":1.995,"length":0.45,"velocity":0.9},
+                {"pitch":62,"start":2.7,"length":0.9,"velocity":0.4},
+                {"pitch":62,"start":3.995,"length":0.2,"velocity":0.6}
+            ]);
+            notes[index]["marker"] = json!("retained");
+        });
+        let original = roll.notes(0).to_vec();
+        let ids = roll.ids(0);
+        if selected {
+            roll.editor
+                .selected_notes
+                .extend([1, 2, 3, 5].map(|i| ids[i]));
+        }
+        roll.generate(tool, true);
+        for label in ["More…", "Add", "More…"] {
+            assert!(roll.control(label).1.is_empty());
+        }
+        let (_, commands) = roll.control("Apply");
+        roll.apply(&commands);
+        assert_eq!(&roll.ids(0)[..ids.len()], ids);
+        let hit = &roll.notes(0)[index];
+        assert_eq!(hit["marker"], "retained");
+        close(&hit["length"], length);
+        close(&hit["velocity"], velocity);
+        roll.undo();
+        assert_eq!(roll.notes(0), original);
+    }
+}
