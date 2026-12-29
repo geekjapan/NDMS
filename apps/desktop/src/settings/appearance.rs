@@ -24,8 +24,7 @@ impl Preferences {
 
 #[derive(Default)]
 pub(super) struct Editor {
-    hex: Option<String>,
-    error: Option<&'static str>,
+    picker: Option<AccentPicker>,
     themes: Option<(PathBuf, theme::user::UserThemes)>,
     refreshed: bool,
     catalog_reload: bool,
@@ -59,8 +58,7 @@ impl Editor {
     }
 
     pub(super) fn reset_accent(&mut self) {
-        self.hex = None;
-        self.error = None;
+        self.picker = None;
     }
 
     pub(super) fn show(
@@ -137,13 +135,32 @@ impl Editor {
         let appearance = &mut draft.appearance;
         ui.horizontal_wrapped(|ui| {
             ui.label(tr("Accent"));
-            for (value, label) in Accent::OPTIONS {
-                ui.selectable_value(&mut appearance.accent, value, tr(label));
+            let presets = Accent::PRESETS
+                .map(|(value, name)| ui.selectable_value(&mut appearance.accent, value, tr(name)));
+            theme::move_card_focus(&presets, false);
+            let custom =
+                ui.selectable_label(appearance.accent == Accent::Custom, tr("Custom colour"));
+            let popup = egui::Popup::from_toggle_button_response(&custom)
+                .width(282.)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| {
+                    let opening = self.picker.is_none();
+                    let picker = self
+                        .picker
+                        .get_or_insert_with(|| AccentPicker::new(appearance));
+                    if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                        (appearance.accent, appearance.custom_accent) = picker.before;
+                        custom.request_focus();
+                        ui.close();
+                    } else if picker.show(ui, appearance, draft.classic, &translation, opening) {
+                        custom.request_focus();
+                        ui.close();
+                    }
+                });
+            if popup.is_none_or(|popup| popup.response.should_close()) {
+                self.reset_accent();
             }
         });
-        if appearance.accent == Accent::Custom {
-            self.custom_color(ui, appearance, &translation);
-        }
         ui.horizontal_wrapped(|ui| {
             let label = ui.label(tr("Phrase lines"));
             egui::ComboBox::from_id_salt("arrangement-phrase-lines")
@@ -416,46 +433,81 @@ impl Editor {
             }
         }
     }
+}
 
-    fn custom_color(
+struct AccentPicker {
+    before: (Accent, [u8; 3]),
+    hex: String,
+    error: Option<&'static str>,
+}
+
+impl AccentPicker {
+    fn new(appearance: &Appearance) -> Self {
+        let [r, g, b] = appearance.custom_accent;
+        Self {
+            before: (appearance.accent, appearance.custom_accent),
+            hex: format!("#{r:02X}{g:02X}{b:02X}"),
+            error: None,
+        }
+    }
+
+    fn show(
         &mut self,
         ui: &mut egui::Ui,
         appearance: &mut Appearance,
+        classic: bool,
         translation: &Translation,
-    ) {
-        ui.horizontal(|ui| {
-            let label = ui.label(translation.text("Hex colour"));
-            let mut color = appearance.custom_accent;
-            if ui
-                .color_edit_button_srgb(&mut color)
+        opening: bool,
+    ) -> bool {
+        use egui::color_picker::{Alpha, color_picker_color32};
+        ui.spacing_mut().slider_width = 264.;
+        let [r, g, b] = parse_hex(&self.hex).unwrap_or(appearance.custom_accent);
+        let mut color = egui::Color32::from_rgb(r, g, b);
+        if color_picker_color32(ui, &mut color, Alpha::Opaque) {
+            let [r, g, b, _] = color.to_array();
+            self.hex = format!("#{r:02X}{g:02X}{b:02X}");
+            self.apply_color(appearance, [r, g, b]);
+        }
+        let field = ui
+            .horizontal(|ui| {
+                let label = ui.label(translation.text("Hex colour"));
+                theme::text_edit(
+                    ui,
+                    egui::TextEdit::singleline(&mut self.hex).desired_width(88.),
+                )
                 .labelled_by(label.id)
-                .changed()
-            {
-                self.apply_color(appearance, color);
-                self.hex = None;
+            })
+            .inner;
+        if opening {
+            field.request_focus();
+        }
+        let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if field.changed() || enter {
+            if let Some(rgb) = parse_hex(&self.hex) {
+                self.apply_color(appearance, rgb);
+            } else {
+                self.error = Some("Use three or six hexadecimal digits.");
             }
-            let current = appearance.custom_accent;
-            let hex = self.hex.get_or_insert_with(|| {
-                format!("#{:02X}{:02X}{:02X}", current[0], current[1], current[2])
-            });
-            let input = theme::text_edit(ui, egui::TextEdit::singleline(hex).desired_width(68.))
-                .labelled_by(label.id);
-            if input.lost_focus() {
-                if let Some(candidate) = parse_hex(hex) {
-                    self.apply_color(appearance, candidate);
-                } else {
-                    self.error = Some("Use three or six hexadecimal digits.");
-                }
+        }
+        if let Some(error) = self.error {
+            ui.colored_label(theme::color(theme::DANGER), translation.text(error));
+        }
+        ui.horizontal(|ui| {
+            for palette in Palette::DARK.into_iter().chain(Palette::LIGHT) {
+                let sample = theme::CardPreview::new(palette.data(classic), *appearance, classic);
+                let (rect, response) = ui.allocate_exact_size(vec2(60., 24.), egui::Sense::hover());
+                ui.painter().rect_filled(rect, 3., sample.panel);
+                ui.painter().rect_filled(rect.shrink(5.), 2., sample.accent);
+                response.on_hover_text(palette.label());
             }
         });
-        if let Some(error) = self.error {
-            ui.label(translation.text(error));
-        }
+        enter
     }
 
     fn apply_color(&mut self, appearance: &mut Appearance, color: [u8; 3]) {
         self.error = theme::invalid_custom_accent(color);
         if self.error.is_none() {
+            appearance.accent = Accent::Custom;
             appearance.custom_accent = color;
         }
     }
@@ -682,7 +734,7 @@ mod tests {
     #[test]
     fn custom_accent_accepts_hex_but_refuses_grey_and_state_colours() {
         let mut appearance = Appearance::default();
-        let mut editor = Editor::default();
+        let mut editor = AccentPicker::new(&appearance);
         editor.apply_color(&mut appearance, parse_hex("#a3f").unwrap());
         assert_eq!(appearance.custom_accent, [0xAA, 0x33, 0xFF]);
         assert!(editor.error.is_none());

@@ -104,7 +104,7 @@ pub(crate) enum Accent {
 }
 
 impl Accent {
-    pub(crate) const OPTIONS: [(Self, &'static str); 8] = [
+    pub(crate) const PRESETS: [(Self, &'static str); 7] = [
         (Self::Orange, "Orange"),
         (Self::Lime, "Lime"),
         (Self::Aqua, "Aqua"),
@@ -112,7 +112,6 @@ impl Accent {
         (Self::Violet, "Violet"),
         (Self::Magenta, "Magenta"),
         (Self::Pink, "Pink"),
-        (Self::Custom, "Custom colour"),
     ];
 
     pub(super) fn override_color(self, custom: [u8; 3]) -> Option<Color32> {
