@@ -8,11 +8,15 @@ use ndms_io::{IoError, OutputStatus};
 #[cfg(all(windows, target_pointer_width = "64"))]
 pub(super) use windows::*;
 
-/// Automated runs of the desktop set this to leave the audio devices of the machine alone.
-const NO_AUDIO: &str = "NDMS_NO_AUDIO_AT_LAUNCH";
-
+/// Tests start without an output unless they script one.
 pub(super) fn opens_at_launch() -> bool {
-    std::env::var_os(NO_AUDIO).is_none_or(|value| value != "1")
+    true
+}
+
+/// Automated runs of the desktop set this. The shared output then behaves as on a machine without
+/// audio devices, so playback runs on the silent clock.
+fn no_devices() -> bool {
+    std::env::var_os("NDMS_NO_AUDIO_DEVICE").is_some_and(|value| value == "1")
 }
 
 pub(super) fn status(output: &Output) -> OutputStatus {
@@ -20,10 +24,16 @@ pub(super) fn status(output: &Output) -> OutputStatus {
 }
 
 pub(super) fn devices() -> Result<Vec<AudioDeviceInfo>, IoError> {
+    if no_devices() {
+        return Ok(Vec::new());
+    }
     ndms_io::enumerate_audio()
 }
 
 pub(super) fn shared(settings: &OutputSettings) -> Result<OutputNegotiation, IoError> {
+    if no_devices() {
+        return Err(IoError::NoDefaultOutput);
+    }
     Output::negotiate_saved(settings)
 }
 

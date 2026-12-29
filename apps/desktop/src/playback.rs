@@ -25,6 +25,7 @@ pub(crate) use listener::ListenerGraph;
 mod mapped_session;
 mod mcp;
 mod output_routing;
+mod quiet;
 pub(crate) use output_routing::{ClickOutput, CueMonitor, OutputPairs, channel_label};
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod midi_input;
@@ -898,6 +899,7 @@ pub struct Playback {
     cv_monitors: Option<cv_monitors::CvMonitors>,
     mixer_reader: Option<(GraphStamp, MixerMeterReader)>,
     mixer_visible: bool,
+    meters_rest: Option<quiet::Rest>,
     mcp_meters: bool,
     stereo_gate: StereoMeasureGate,
     stereo_master: Option<StereoMaster>,
@@ -2682,6 +2684,7 @@ impl Playback {
         self.stereo_gate.set_enabled(false);
         self.mixer_levels.clear();
         self.mixer_master_level = None;
+        self.meters_rest = None;
         self.unpublished_non_routing_edit = None;
         self.held_mix.clear();
         self.hosted_install = None;
@@ -3586,7 +3589,8 @@ impl Playback {
             .as_ref()
             .filter(|(graph, _)| *graph == snapshot.stamp && *graph == stamp(session))
             .map_or_else(Vec::new, |(_, meters)| meters.peaks.take());
-        self.mixer_master_level = None;
+        let previous = self.mixer_master_level.take();
+        let rest = self.meters_rest.take();
         if let Some((graph, meters)) = &mut self.mixer_reader {
             let current = *graph == snapshot.stamp
                 && *graph == stamp(session)
@@ -3596,10 +3600,25 @@ impl Playback {
                 && !snapshot.render_faulted;
             let observing = current && (self.mixer_visible || self.mcp_meters);
             meters.set_visible(observing);
-            if observing {
-                self.mixer_master_level = meters
-                    .poll(&mut self.mixer_levels)
-                    .map(|level| (*graph, level));
+            let still = !self.playing
+                && !snapshot.playing
+                && !snapshot.session_slots_active
+                && quiet::is_silent(std::iter::once(&snapshot.peak).chain(&self.remote_levels));
+            let rest = rest.filter(|rest| still && rest.graph == *graph);
+            if observing && rest.as_ref().is_some_and(quiet::Rest::is_resting) {
+                self.mixer_master_level = previous;
+                self.meters_rest = rest;
+            } else if observing {
+                let master = meters.poll(&mut self.mixer_levels);
+                self.mixer_master_level = master.map(|level| (*graph, level));
+                let levels = self.mixer_levels.iter().chain([&master]).flatten();
+                if let Some((_, tracks)) = &self.track_peaks
+                    && still
+                    && quiet::is_silent(levels.map(|level| &level.peak))
+                {
+                    let rest = rest.unwrap_or_else(|| quiet::Rest::new(*graph));
+                    self.meters_rest = Some(rest.settle(ctx, &tracks.peaks));
+                }
             } else {
                 self.mixer_levels.clear();
             }
@@ -3725,7 +3744,12 @@ impl Playback {
                 self.seek(tempo.frame_to_beat(end_frame, sample_rate));
             }
         }
-        let refresh_ms = if self.playing || self.mixer_visible || !self.studio_requests.is_empty() {
+        let resting = self
+            .meters_rest
+            .as_ref()
+            .is_some_and(quiet::Rest::is_resting);
+        let meters_moving = self.mixer_visible && !unavailable && !resting;
+        let refresh_ms = if self.playing || meters_moving || !self.studio_requests.is_empty() {
             32
         } else {
             400

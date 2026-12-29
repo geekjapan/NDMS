@@ -69,6 +69,113 @@ fn frame(app: &mut Desktop, ctx: &Context, recording: bool) {
     );
 }
 
+/// Draw one frame, and return how long the window may then rest.
+fn rest(app: &mut Desktop, ctx: &Context) -> Duration {
+    let output = ctx.run(Default::default(), |ctx| frame(app, ctx, false));
+    output.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+}
+
+#[track_caller]
+fn frames_until(app: &mut Desktop, ctx: &Context, done: impl Fn(&Playback, Duration) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let delay = rest(app, ctx);
+        if done(&app.playback, delay) {
+            return;
+        }
+        let playback = &app.playback;
+        assert!(
+            Instant::now() < deadline,
+            "{delay:?} {:?} {:?} {:?}",
+            playback.mixer_master_level,
+            playback.mixer_levels,
+            playback.snapshot
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+// MeterBar.cs:52-54 repaints only when a reading moved, so that an idle window stays idle.
+#[test]
+fn f0033_open_output_lets_the_window_rest_until_it_is_heard() {
+    let launches = with_saved_output();
+    let mut app = launches.start();
+    let ctx = &launches.ctx;
+    app.playback.show_mixer_meters(true);
+    let slow = Duration::from_millis(300);
+    let master = |playback: &Playback| playback.mixer_master_level.map(|(_, level)| level.peak);
+    frames_until(&mut app, ctx, |_, delay| delay > slow);
+    assert_eq!(master(&app.playback).unwrap_or_default(), [0.0; 2]);
+
+    let (wake, woken) = mpsc::channel();
+    ctx.set_request_repaint_callback(move |info| {
+        if info.delay.is_zero() {
+            let _ = wake.send(());
+        }
+    });
+    let graph = stamp(&app.workspace.as_ref().unwrap().session);
+    let note = |app: &mut Desktop, kind| {
+        let output = app.playback.output.as_mut().unwrap();
+        let event = ndms_engine::LiveMidiEvent::new(ndms_midi::MidiEvent {
+            frame_offset: 0,
+            track: 0,
+            role: 0,
+            channel: 0,
+            kind,
+        });
+        output.control().enqueue_live_midi(graph, &[event]).unwrap();
+    };
+    let (note_id, pitch) = (1, 60);
+    note(
+        &mut app,
+        ndms_midi::MidiEventKind::NoteOn {
+            note_id,
+            pitch,
+            velocity: 1.0,
+        },
+    );
+    // No frame runs here, so only the watch can ask for one.
+    woken.recv_timeout(Duration::from_secs(20)).unwrap();
+    frames_until(&mut app, ctx, |playback, delay| {
+        delay < slow && master(playback).is_some_and(|peak| peak[0] > 0.01)
+    });
+    assert!(!app.playback.playing);
+
+    note(
+        &mut app,
+        ndms_midi::MidiEventKind::NoteOff {
+            note_id,
+            pitch,
+            velocity: 0,
+        },
+    );
+    frames_until(&mut app, ctx, |_, delay| delay > slow);
+    assert!(master(&app.playback).unwrap_or_default()[0] < 1e-5);
+
+    play(&mut app, ctx).unwrap();
+    assert!(app.playback.playing);
+    assert!(rest(&mut app, ctx) < slow);
+    app.playback
+        .pause(&app.workspace.as_ref().unwrap().song.tempo);
+    frames_until(&mut app, ctx, |_, delay| delay > slow);
+
+    // An edit publishes a new graph. Its meters are read before they rest.
+    let session = &app.workspace.as_ref().unwrap().session;
+    let track = session.track_id(0).unwrap();
+    let change = ndms_session::Command::SetVolume { track, value: 0.5 };
+    app.dispatch(Action::Commands(vec![change]), ctx);
+    let edited = stamp(&app.workspace.as_ref().unwrap().session);
+    assert_ne!(edited, graph);
+    launches.settle(&mut app);
+    frames_until(&mut app, ctx, |playback, delay| {
+        delay > slow
+            && playback
+                .meters_rest
+                .as_ref()
+                .is_some_and(|rest| rest.graph == edited)
+    });
+}
+
 // AudioSessionManager.cpp:67-111 opens the saved device whenever the app or a project starts.
 #[test]
 fn f0033_f0035_f0038_launch_and_new_projects_open_the_saved_shared_output() {
