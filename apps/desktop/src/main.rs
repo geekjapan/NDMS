@@ -3987,6 +3987,16 @@ impl Desktop {
             Action::CommitArticulation(pending) => self.commit_articulation(ctx, pending),
             Action::PanelCommands(stamp, mut commands) => {
                 if !commands.is_empty() {
+                    if let Some(workspace) = &self.workspace
+                        && workspace.session.stamp() == stamp
+                    {
+                        workspace.arrangement.extend_editor_split(
+                            &workspace.session,
+                            &workspace.song,
+                            &workspace.assets,
+                            &mut commands,
+                        );
+                    }
                     for command in &mut commands {
                         if let Command::SplitAudioClip { clip, split_frame } = *command {
                             *command = Command::SplitAudioClipInEditor {
@@ -5348,6 +5358,13 @@ impl Desktop {
         }
         // Only global commands surrender editor focus.
         let prior_actions = actions.len();
+        let split_focused = arrangement_visible
+            && !popup_open
+            && text_active.is_none()
+            && self.workspace.as_ref().is_some_and(|workspace| {
+                workspace.arrangement.clip_edit_focused(ctx)
+                    && workspace.arrangement.has_clip_or_range_selection()
+            });
         ctx.input_mut(|input| {
             for (id, action) in [
                 (New, Action::Transition(Transition::New)),
@@ -5357,6 +5374,12 @@ impl Desktop {
                 (Export, Action::Export),
                 (Quit, Action::Transition(Transition::Quit)),
             ] {
+                if id == Export && split_focused && input.events.iter().any(|event| {
+                    matches!(event, Event::Key { key: egui::Key::E, pressed: true, modifiers, .. }
+                        if modifiers.matches_exact(egui::Modifiers::COMMAND))
+                }) {
+                    continue;
+                }
                 if (!self.show_welcome || matches!(id, New | Open | Quit))
                     && shortcuts.consume_file_command(input, id, text_active.is_some())
                 {

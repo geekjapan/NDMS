@@ -869,9 +869,11 @@ impl<'a> Candidate<'a> {
             | SetClipActive { .. }
             | SetClipLoop { .. }
             | ResizeMidiClip { .. }
+            | StretchMidiClip { .. }
             | TrimMidiClipStart { .. }
             | MakeMidiLoopOccurrenceUnique { .. }
             | SetAudioClipTrim { .. }
+            | SplitMidiClipAtBeat { .. }
             | SplitAudioClip { .. }
             | SplitAudioClipInEditor { .. }
             | SplitAudioClipAtBeat { .. }
@@ -1946,7 +1948,7 @@ pub(crate) fn unchanged_note_moves(
     true
 }
 
-const NOTE_EXPRESSION_TIME_FIELDS: [&str; 8] = [
+pub(crate) const NOTE_EXPRESSION_TIME_FIELDS: [&str; 8] = [
     "bend",
     "pressure",
     "slide",

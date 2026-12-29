@@ -212,7 +212,13 @@ fn f0061_f0073_hidden_meter_updates_transport_clicks_and_both_roundtripped_grids
     ui.app.editor_visible = true;
     ui.app.dispatch(Action::Seek(8.75), &ui.ctx);
     let reopened = ui.frame(vec![]);
-    let grids = click(&mut ui, at(&reopened, "Phrase"), PointerButton::Primary);
+    // Select the clip before returning to the second meter. A stopped lane click seeks.
+    let ruler = bounds(control(&reopened, "Seek using time ruler").1);
+    let point = pos2(ruler.left() + 3. * 48., at(&reopened, "Phrase").y);
+    click(&mut ui, point, PointerButton::Primary);
+    assert_eq!(ui.app.playback.beat, 3.);
+    ui.app.dispatch(Action::Seek(8.75), &ui.ctx);
+    let grids = ui.frame(vec![]);
     assert!(!paints_text(&grids, "Time signatures", SCREEN));
     assert_eq!(
         control(&grids, "Time signature numerator")

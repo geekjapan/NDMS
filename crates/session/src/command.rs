@@ -979,6 +979,12 @@ pub enum Command {
         clip: ClipId,
         length_beats: f64,
     },
+    #[serde(skip)]
+    StretchMidiClip {
+        clip: ClipId,
+        start_beat: f64,
+        length_beats: f64,
+    },
     TrimMidiClipStart {
         clip: ClipId,
         start_beat: f64,
@@ -987,6 +993,11 @@ pub enum Command {
         clip: ClipId,
         source_offset_frames: f64,
         length_frames: u64,
+    },
+    #[serde(skip)]
+    SplitMidiClipAtBeat {
+        clip: ClipId,
+        beat: f64,
     },
     SplitAudioClip {
         clip: ClipId,

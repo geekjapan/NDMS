@@ -995,3 +995,6 @@ fn f1933_clip_menu_orders_edits_before_clipboard_then_delete_and_duplicates_once
     ui.app.dispatch(Action::Redo, &ui.ctx);
     assert_eq!(ui.workspace().session.document().manifest(), &after);
 }
+
+#[path = "clip_edit_tests.rs"]
+mod clip_edit_tests;

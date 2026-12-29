@@ -6,7 +6,7 @@ use super::*;
 
 impl ClipDrag {
     pub(super) fn moving(self) -> bool {
-        self.edge.is_none() && matches!(self.placement, Placement::Move) && !self.sample_only
+        matches!(self.placement, Placement::Move) && !self.sample_only
     }
 }
 
