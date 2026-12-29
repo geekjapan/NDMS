@@ -1600,7 +1600,7 @@ fn indexed_and_chased_notes_follow_the_fractional_playhead() {
 }
 
 #[test]
-fn recorded_note_edges_lose_only_roundoff_before_flooring() {
+fn recorded_note_edges_truncate_like_nota() {
     for phase in [0.0, 0.25, -0.25] {
         let beat = |sample: f64| 1.0 + (sample + phase) / 4000.0;
         let midi = prepare_fixture(
@@ -1626,7 +1626,10 @@ fn recorded_note_edges_lose_only_roundoff_before_flooring() {
                 played.push((u64::from(event.frame_offset), event));
             })
             .unwrap();
-        let expected = [(22, true, 60), (23, true, 61)];
+        // 1.00575 * 4000 is 4022.9999999999995, which Nota truncates (RenderMidiAndSynth.cpp
+        // 126-150). Taking the phase away first gives 23 again.
+        let recorded = if phase == 0.0 { 22 } else { 23 };
+        let expected = [(22, true, 60), (recorded, true, 61)];
         assert_eq!(note_edges(&indexed), expected);
         assert_eq!(note_edges(&played), expected);
     }

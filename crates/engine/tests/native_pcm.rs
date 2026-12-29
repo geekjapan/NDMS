@@ -400,3 +400,58 @@ fn shifter_matches_nota_pcm() {
         },
     ]);
 }
+
+// RenderMidiAndSynth.cpp 126-153 truncates `clip start * spb + beat * spb` as it is. These
+// thirds of a beat compute to just under samples 124800, 249600 and 259200.
+#[test]
+fn clip_notes_start_on_the_frames_of_nota() {
+    let track = |start: f64, notes: serde_json::Value| {
+        json!({
+            "type":1, "volume":1, "pan":0, "instrument":{"kind":0},
+            "midiClips":[{"startBeat":start, "lengthBeats":12, "notes":notes}]
+        })
+    };
+    let project = json!({
+        "formatVersion":39, "mixer":{"panLaw":"balance"}, "transport":{"bpm":100}, "master":{},
+        "tracks":[
+            track(0.0, json!([
+                {"pitch":57, "start":13.0 / 3.0, "length":0.25, "velocity":0.8},
+                {"pitch":61, "start":26.0 / 3.0, "length":0.2, "velocity":0.7},
+            ])),
+            track(1.0 / 3.0, json!([
+                {"pitch":66, "start":26.0 / 3.0, "length":0.25, "velocity":0.75},
+            ])),
+        ]
+    });
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("project.json"), project.to_string()).unwrap();
+    let doc = ProjectDocument::open(dir.path()).unwrap();
+    for call in [512, CALL] {
+        let frames = Renderer::prepare(&doc, RATE)
+            .unwrap()
+            .render(270_336, call)
+            .unwrap()
+            .frames;
+        assert_eq!(frames[124_798], [0.0; 2]);
+        for (at, expected) in [
+            (124_799, -9.745_539e-6),
+            (124_800, -9.148_078e-5),
+            (124_801, -3.281_734e-4),
+            (124_900, -0.012_083_006),
+            (131_000, -0.013_912_498),
+            (249_700, 0.003_323_439_3),
+            (252_000, 0.030_146_537),
+            (255_300, 0.035_664_514),
+            (259_300, 0.027_726_24),
+            (266_500, -0.020_634_318),
+        ] {
+            for actual in frames[at] {
+                let error = (actual - expected).abs();
+                assert!(
+                    error < TOLERANCE,
+                    "call {call}, frame {at}: {actual} vs {expected}"
+                );
+            }
+        }
+    }
+}

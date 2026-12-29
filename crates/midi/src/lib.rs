@@ -622,6 +622,17 @@ impl MidiTimeline {
         }
     }
 
+    /// The render position of `sample` when the song started `phase` samples off the grid.
+    /// Only positions read from a tempo lane carry the rounding of its table.
+    pub(crate) fn displaced(&self, sample: f64, phase: f64) -> f64 {
+        let sample = sample - phase;
+        if self.tempo_lane {
+            clip::snap_sample(sample)
+        } else {
+            sample
+        }
+    }
+
     /// Play prepared events against an origin displaced from `start_frame` by up to half a sample.
     pub fn arrangement_track_events_with_phase(
         &self,
@@ -650,7 +661,7 @@ impl MidiTimeline {
             .filter_map(|mut entry| {
                 let original_frame = entry.frame;
                 if entry.sample.is_finite() {
-                    let sample = clip::snap_sample(entry.sample - phase);
+                    let sample = self.displaced(entry.sample, phase);
                     if sample < 0.0 {
                         return None;
                     }
