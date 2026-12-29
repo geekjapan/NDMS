@@ -3000,3 +3000,53 @@ fn saved_bass_pad_opens_its_panel_and_edits_only_the_nested_instrument() {
         .unwrap();
     assert_eq!(reopened.rack_state(id).unwrap(), after);
 }
+
+#[test]
+fn pentad_rack_editor_switches_between_gui_and_named_params_and_preserves_siblings() {
+    use ndms_racks::{Chain, Child, RackKind, RackState};
+    let mut rack = RackState::empty(RackKind::Instrument);
+    for (name, kind) in [("Layer", 14), ("Spare", 0)] {
+        rack.chains.push(Chain {
+            name: name.into(),
+            instrument: Child {
+                kind,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+    }
+    let (doc, state) = project()
+        .with_plugin_state(&rack.encode().unwrap())
+        .unwrap();
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"].as_array_mut().unwrap().push(json!({
+        "type":1,"name":"Lab","instrument":{"kind":3,"state":state}
+    }));
+    let mut test = DesktopTest::with_project(doc.with_manifest(manifest).unwrap());
+    test.app.settings.current.language = Language::English;
+    let track = test.session().track_id(2).unwrap();
+    let parent = test
+        .session()
+        .device_id(track, DeviceKind::Instrument, 0)
+        .unwrap();
+    test.dispatch(vec![Action::SelectTrack(track)]);
+    test.open_control("Instrument Rack");
+    test.open_control("Layer");
+    test.open_control("Pentad: Device parameters");
+    test.until_visible("Voice Count");
+    test.open_control("Dedicated device editor");
+    test.until_visible("Oscillators");
+    test.open_control("Poly Mod");
+    test.open_control("Osc A PW");
+    let edited = test.session().rack_state(parent).unwrap();
+    let mut expected = rack.clone();
+    expected.chains[0].instrument = edited.chains[0].instrument.clone();
+    assert_eq!(edited, expected);
+    let data = ndms_instruments::parameter_values(14, edited.chains[0].instrument.payload.bytes())
+        .unwrap();
+    assert_eq!(data[74], 1.);
+    test.dispatch(vec![Action::Undo]);
+    assert_eq!(test.session().rack_state(parent).unwrap(), rack);
+    test.dispatch(vec![Action::Redo]);
+    assert_eq!(test.session().rack_state(parent).unwrap(), edited);
+}
