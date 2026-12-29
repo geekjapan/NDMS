@@ -331,6 +331,33 @@ fn f1014_a_double_press_on_the_tempo_lane_keeps_hold_of_the_new_point() {
 }
 
 #[test]
+fn f1014_the_a_key_starts_no_draw_mode_on_a_lane() {
+    let doc = ProjectDocument::new();
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"] = json!([{"type":1,"name":"Keys","volume":0.5,
+        "automation":[{"target":0,"points":[{"beat":8.0,"value":0.5}]}]}]);
+    let mut ui = Harness::new(doc.with_manifest(manifest).unwrap());
+    let track = ui.session().track_id(0).unwrap();
+    ui.app.dispatch(Action::SelectTrack(track), &ui.ctx);
+    ui.app.dispatch(Action::ToggleAutomationMode, &ui.ctx);
+    ui.frame(vec![], Modifiers::NONE);
+    let canvas = rect(
+        &ui.frame(vec![], Modifiers::NONE),
+        "Keys automation · Volume",
+    );
+    let original = ui.session().document().manifest().clone();
+    let at = |beat: f32, y: f32| pos2(canvas.left() + beat * 48., canvas.top() + y);
+    ui.click(at(2., 12.), PointerButton::Primary);
+
+    // KeyActionCatalog.cs:183 gives A to Note C4 alone, whatever FEATURES.md:1014 calls it.
+    ui.frame(vec![key(egui::Key::A, Modifiers::NONE)], Modifiers::NONE);
+    ui.time += 1.;
+    ui.drag(at(1., 10.), at(5., 30.), Modifiers::NONE);
+    assert_eq!(ui.session().document().manifest(), &original);
+    assert!(!ui.session().can_undo());
+}
+
+#[test]
 fn desktop_tempo_step_and_range_paste_survive_save_and_reopen() {
     let doc = ProjectDocument::new();
     let mut manifest = doc.manifest().clone();
