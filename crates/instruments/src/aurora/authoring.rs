@@ -255,9 +255,14 @@ fn encode(params: &[u8], slots: [StoredSlot<'_>; 2], force_trailer: bool) -> Vec
         write_name(&mut bytes, slot.missing);
         if let Some(table) = slot.table {
             if index == 1 {
-                let shared = slots[0]
-                    .table
-                    .is_some_and(|first| std::ptr::eq(first.bytes, table.bytes));
+                // A shared AWT1 slot also inherits the first slot's name and import metadata.
+                let shared = slots[0].table.is_some_and(|first| {
+                    first.name == table.name
+                        && first.origin == table.origin
+                        && first.truncated_length == table.truncated_length
+                        && first.truncated_frames == table.truncated_frames
+                        && first.bytes == table.bytes
+                });
                 bytes.push(u8::from(shared));
                 if shared {
                     continue;

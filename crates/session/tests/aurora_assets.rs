@@ -484,3 +484,24 @@ fn conflicting_content_name_aborts_save_without_publishing_or_overwriting() {
     assert_eq!(render(s.document()), expected);
     assert!(s.is_dirty());
 }
+
+#[test]
+fn portable_slots_share_identical_tables_without_losing_source_flags_or_names() {
+    use ndms_instruments::aurora_authoring::{capture_tables, read_embedded_previews};
+
+    let mut s = session();
+    change(&mut s, 0, 0, install("same", 0.5, 1));
+    change(&mut s, 0, 1, install("same", 0.5, 1));
+    change(&mut s, 0, 1, TableEdit::UseCustom(false));
+    let tables = capture_tables(s.document(), instrument(s.document())).unwrap();
+    let [a, b] = read_embedded_previews(tables.bytes()).unwrap();
+    assert!(a.active && !b.active && a.truncated && b.truncated);
+    assert_eq!((a.name.as_str(), b.name.as_str()), ("same", "same"));
+    assert!(tables.bytes().len() < 2 * 2048 * size_of::<f32>());
+
+    change(&mut s, 0, 1, install("other", 0.5, 0));
+    let tables = capture_tables(s.document(), instrument(s.document())).unwrap();
+    let [a, b] = read_embedded_previews(tables.bytes()).unwrap();
+    assert!(a.active && b.active && a.truncated && !b.truncated);
+    assert_eq!((a.name.as_str(), b.name.as_str()), ("same", "other"));
+}
