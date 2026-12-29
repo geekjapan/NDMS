@@ -783,7 +783,7 @@ fn f2356_desktop_live_replacement_review_shows_exact_draft_before_approval() {
     let draft = "export default device({ process(l,r){return [l*0.5,r*0.5];} });";
     editor.replace_text(draft);
     editor.click("Validate draft");
-    editor.click("Review live replacement…");
+    editor.click("Review and apply…");
     let shapes = editor.frame(vec![]);
     let disclosure =
         "Approval saves this draft and switches during playback with a 10 ms crossfade.";
@@ -868,4 +868,110 @@ fn script_proposal_reaches_the_selected_custom_editor_and_saves_once() {
     editor.app.dispatch(crate::Action::Undo, &editor.ctx);
     assert_eq!(editor.session().document().manifest(), &original);
     assert!(!editor.session().can_undo());
+}
+
+#[test]
+fn f2356_stopped_apply_reviews_before_changing_project_and_undo_drops_approval() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("Stopped.nota");
+    project(&path);
+    let mut editor = Editor::open(&path);
+    let stage = DeviceKind::Audio;
+    let target = device(editor.session(), stage);
+    let read = |editor: &Editor| super::Review::read(editor.session(), target).unwrap();
+    editor.click("Custom Instrument");
+    editor.click("Inspect saved source");
+    editor.click("Approve this version");
+    editor.frame(vec![]);
+    let dry = editor.render()[0];
+    assert!(dry[0] > 0.0);
+    let before = editor.session().stamp();
+    editor.click("Custom Audio Effect");
+    editor.click("Inspect saved source");
+    editor.click("Edit source");
+    editor.click(super::EFFECT);
+    let first = "export default device({process(l,r){return [l*0.25,r*0.25];}});";
+    editor.replace_text(first);
+    editor.click("Validate draft");
+    editor.click("Review and apply…");
+    let shapes = editor.frame(vec![]);
+    assert!(text_positions(&shapes, first).next().is_some());
+    editor.click("Back to draft");
+    assert_eq!(editor.session().stamp(), before);
+    assert!(!editor.approved(stage, 0));
+    assert_eq!(editor.render()[0], dry);
+    let second = "export default device({process(l,r){return [l*0.75,r*0.75];}});";
+    editor.click(first);
+    editor.replace_text(second);
+    editor.click("Validate draft");
+    editor.click("Review and apply…");
+    let shapes = editor.frame(vec![]);
+    assert!(text_positions(&shapes, second).next().is_some());
+    assert_eq!(read(&editor).source, super::EFFECT);
+    editor.click("Approve and apply");
+    editor.frame(vec![]);
+    assert_eq!(editor.session().stamp().revision, before.revision + 1);
+    assert_eq!(read(&editor).source, second);
+    assert!(editor.approved(stage, 0));
+    assert!(!editor.app.playback.has_remembered_custom_approvals());
+    assert!((editor.render()[0][0] - dry[0] * 0.75).abs() < 1e-6);
+    editor.app.dispatch(crate::Action::Undo, &editor.ctx);
+    assert_eq!(read(&editor).source, super::EFFECT);
+    assert!(!editor.approved(stage, 0));
+    assert_eq!(editor.render()[0], dry);
+    editor.app.dispatch(crate::Action::Redo, &editor.ctx);
+    assert_eq!(read(&editor).source, second);
+    assert!(!editor.approved(stage, 0));
+    assert_eq!(editor.render()[0], dry);
+}
+
+#[test]
+fn f2392_stopped_apply_keeps_the_approved_instrument_if_sample_preparation_fails() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("Failure.nota");
+    project(&path);
+    let mut editor = Editor::open(&path);
+    let stage = DeviceKind::Instrument;
+    let target = device(editor.session(), stage);
+    editor.click("Custom Instrument");
+    editor.click("Inspect saved source");
+    editor.click("Approve this version");
+    editor.frame(vec![]);
+    let before = editor.session().stamp();
+    let previous = super::Review::read(editor.session(), target).unwrap();
+    let original = editor.render();
+    editor.click("Edit source");
+    editor.click(super::INSTRUMENT);
+    editor.replace_text("const s=sample(); export default device({kind:'instrument',voice:{process(){return s.read(0);}}});");
+    editor.click("Validate draft");
+    editor.click("Review and apply…");
+    let shapes = editor.frame(vec![]);
+    let digest = ProgramDigest::of(&mono_wav());
+    assert!(
+        text_positions(&shapes, &format!("Sample 1: {digest}"))
+            .next()
+            .is_some()
+    );
+    let wav = path.join(format!("custom/samples/{digest}.wav"));
+    let moved = folder.path().join("moved.wav");
+    std::fs::rename(&wav, &moved).unwrap();
+    editor.click("Approve and apply");
+    editor.frame(vec![]);
+    assert_eq!(editor.session().stamp(), before);
+    assert!(!editor.session().can_undo());
+    assert_eq!(
+        super::Review::read(editor.session(), target)
+            .unwrap()
+            .source,
+        previous.source
+    );
+    assert!(editor.approved(stage, 0));
+    std::fs::rename(moved, wav).unwrap();
+    assert_eq!(editor.render(), original);
+    editor.click("Review and apply…");
+    editor.click("Approve and apply");
+    editor.frame(vec![]);
+    assert_eq!(editor.session().stamp().revision, before.revision + 1);
+    assert!(editor.approved(stage, 0));
+    assert!((editor.render()[0][0] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
 }

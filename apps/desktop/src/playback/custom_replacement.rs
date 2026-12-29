@@ -6,6 +6,34 @@ use super::*;
 use crate::custom_devices::{Notice, ReplacementReview};
 
 impl Playback {
+    pub(crate) fn review_custom_replacement(
+        &self,
+        session: &ProjectSession,
+        device: custom_devices::Device,
+        source: &str,
+        samples: Option<custom_devices::SampleSlots>,
+    ) -> Result<Notice, String> {
+        let review = self.custom_permissions.review_replacement(
+            session,
+            device,
+            source,
+            samples,
+            self.playing,
+        )?;
+        Ok(Notice::ReplacementReviewed(Box::new(review)))
+    }
+
+    pub(crate) fn apply_stopped_custom(
+        &mut self,
+        session: &mut ProjectSession,
+        reviewed: ReplacementReview,
+    ) -> Result<Notice, String> {
+        if self.playing || self.custom_replacement.is_some() {
+            return Err("Playback changed. Review the draft again.".into());
+        }
+        self.custom_permissions.apply_stopped(session, reviewed)
+    }
+
     pub(crate) fn begin_custom_replacement(
         &mut self,
         ctx: &Context,

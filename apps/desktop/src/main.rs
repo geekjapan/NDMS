@@ -2585,13 +2585,44 @@ impl Desktop {
             .session;
         use custom_devices::{Action, Notice, library::Card};
 
-        if let Action::ReplaceLive(reviewed) = action {
+        if let Action::ReviewReplacement {
+            stamp,
+            device,
+            source,
+            samples,
+        } = action
+        {
+            if stamp != session.stamp() {
+                return Err(
+                    "The project changed. Open the current device before continuing.".into(),
+                );
+            }
+            return self
+                .playback
+                .review_custom_replacement(session, device, &source, samples)
+                .map(Some);
+        }
+        if let Action::ApplyReviewed(reviewed) = action {
             if self.device_editing_blocked()
                 || self.pending_project_save.is_some()
                 || self.recording.busy()
                 || self.strata_busy()
             {
                 return Err("Finish the current operation before switching the device.".into());
+            }
+            if !reviewed.live() {
+                let session = &mut self.workspace.as_mut().expect("open project").session;
+                let mut notice = self.playback.apply_stopped_custom(session, *reviewed)?;
+                self.revision_changed(ctx);
+                if let Notice::ReplacementApplied {
+                    review, library, ..
+                } = &mut notice
+                    && self.browser.saved_devices.available()
+                    && let Ok(card) = self.browser.saved_devices.card(review)
+                {
+                    *library = card;
+                }
+                return Ok(Some(notice));
             }
             let device = reviewed.successor.target;
             self.playback

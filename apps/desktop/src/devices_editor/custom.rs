@@ -140,7 +140,7 @@ impl Inspector {
 
     fn replacement_pending(&self, device: Device) -> bool {
         self.pending_replacement == Some(device)
-            || matches!(&self.request, Some(Action::ReplaceLive(review))
+            || matches!(&self.request, Some(Action::ApplyReviewed(review))
                 if review.successor.target == Target::Track(device))
     }
 
@@ -241,6 +241,7 @@ impl Inspector {
                 current.feedback = None;
             }
             Ok(Some(Notice::ReplacementApplied {
+                live,
                 stamp,
                 review,
                 telemetry,
@@ -257,7 +258,12 @@ impl Inspector {
                 current.remembered = remembered;
                 current.knobs.clear();
                 self.faceplate.refresh();
-                current.feedback = Some(Ok("Approved and switched during playback."));
+                current.inspected = true;
+                current.feedback = Some(Ok(if live {
+                    "Approved and switched during playback."
+                } else {
+                    "Applied and approved for this open project."
+                }));
             }
             Ok(Some(Notice::Approved {
                 device,
@@ -538,7 +544,12 @@ impl Inspector {
             let (approve, cancel) = ui
                 .horizontal_wrapped(|ui| {
                     (
-                        ui.button("Approve, save and switch").clicked(),
+                        ui.button(if review.live() {
+                            "Approve, save and switch"
+                        } else {
+                            "Approve and apply"
+                        })
+                        .clicked(),
                         ui.button("Back to draft").clicked(),
                     )
                 })
@@ -546,7 +557,7 @@ impl Inspector {
             if approve || cancel {
                 let reviewed = selection.replacement.take().expect("reviewing replacement");
                 if approve {
-                    self.request = Some(Action::ReplaceLive(reviewed));
+                    self.request = Some(Action::ApplyReviewed(reviewed));
                 }
             }
             return;
@@ -741,7 +752,9 @@ fn show_replacement_review(ui: &mut Ui, review: &ReplacementReview) {
     let successor = &review.successor;
     if let Ok(program) = &successor.validation {
         ui.label(format!("Review {:?} DSP for this device", program.kind));
-        ui.label(format!("Current program: {}", review.outgoing_digest()));
+        if let Some(current) = review.outgoing_digest() {
+            ui.label(format!("Current program: {current}"));
+        }
         ui.label(format!("New program: {}", program.digest));
         ui.label(format!("Source digest: {}", review.source_digest()));
         for (slot, fingerprint) in successor.samples.iter().enumerate() {
@@ -753,7 +766,9 @@ fn show_replacement_review(ui: &mut Ui, review: &ReplacementReview) {
                 ));
             }
         }
-        ui.label(if program.kind == Kind::Instrument {
+        ui.label(if !review.live() {
+            "Approval applies the reviewed source and sample slots to this project in one edit."
+        } else if program.kind == Kind::Instrument {
             "Approval saves this draft and switches during playback. Held voices fade out over 10 ms. New notes use the approved draft."
         } else {
             "Approval saves this draft and switches during playback with a 10 ms crossfade."
@@ -851,11 +866,10 @@ fn edit_source(
                 draft.submitted = true;
             }
             let review = matches!(kind, Kind::Audio | Kind::Instrument)
-                && selection.telemetry.is_some()
                 && ui
-                    .add_enabled(valid, egui::Button::new("Review live replacement…"))
+                    .add_enabled(valid, egui::Button::new("Review and apply…"))
                     .on_hover_text(
-                        "Review this draft before approving and switching during playback.",
+                        "Review the exact source and samples before approving them for this project. During playback, the current device must already be approved.",
                     )
                     .clicked();
             (ui.button("Discard draft").clicked(), review)

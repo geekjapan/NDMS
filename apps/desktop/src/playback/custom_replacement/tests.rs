@@ -153,7 +153,7 @@ impl Player {
     fn queue(&mut self, review: Box<ReplacementReview>) {
         let notice = self
             .app
-            .apply_custom_device_action(Action::ReplaceLive(review), &self.ctx)
+            .apply_custom_device_action(Action::ApplyReviewed(review), &self.ctx)
             .expect("replacement confirmation");
         assert!(matches!(notice, Some(Notice::ReplacementQueued(_))));
     }
@@ -583,7 +583,7 @@ fn f2356_desktop_live_replacement_cancels_stale_review_and_rolls_back_a_claimed_
     assert!(
         player
             .app
-            .apply_custom_device_action(Action::ReplaceLive(stale), &player.ctx)
+            .apply_custom_device_action(Action::ApplyReviewed(stale), &player.ctx)
             .is_err()
     );
     assert_eq!(player.raw_source(), EFFECT_OLD);
@@ -754,7 +754,7 @@ fn f2356_desktop_live_replacement_locks_the_draft_until_callback_accepts_or_reje
         click(&mut player, EFFECT_OLD);
         paste(&mut player, EFFECT_NEW);
         click(&mut player, "Validate draft");
-        click(&mut player, "Review live replacement…");
+        click(&mut player, "Review and apply…");
         click(&mut player, "Approve, save and switch");
         frame(&mut player, Vec::new());
 

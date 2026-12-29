@@ -6,9 +6,14 @@ use super::*;
 
 pub(crate) struct ReplacementReview {
     preview: EditPreview,
-    outgoing: Arc<Review>,
-    outgoing_telemetry: Arc<CustomTelemetry>,
+    outgoing: Option<Arc<Review>>,
+    mode: ApplyMode,
     pub(crate) successor: Arc<Review>,
+}
+
+enum ApplyMode {
+    Live(Arc<CustomTelemetry>),
+    Stopped(Option<Arc<CustomTelemetry>>),
 }
 
 impl ReplacementReview {
@@ -16,12 +21,30 @@ impl ReplacementReview {
         self.preview.stamp()
     }
 
-    pub(crate) fn outgoing_digest(&self) -> ProgramDigest {
-        self.outgoing
-            .validation
-            .as_ref()
-            .expect("approved source")
-            .digest
+    pub(crate) fn live(&self) -> bool {
+        matches!(self.mode, ApplyMode::Live(_))
+    }
+
+    pub(crate) fn outgoing_digest(&self) -> Option<ProgramDigest> {
+        Some(self.outgoing.as_ref()?.validation.as_ref().ok()?.digest)
+    }
+
+    fn check(&self, session: &ProjectSession) -> Result<(), String> {
+        let (position, row) =
+            resolve(session, self.successor.target).ok_or("This custom device was replaced.")?;
+        if self.stamp() != session.stamp()
+            || !self.outgoing.as_ref().map_or_else(
+                || row["state"].as_str().is_none_or(str::is_empty),
+                |current| current.matches(session),
+            )
+            || self
+                .successor
+                .stored_at(self.preview.document(), position)
+                .is_none()
+        {
+            return Err("The project or saved inputs changed. Review the draft again.".into());
+        }
+        Ok(())
     }
 
     pub(crate) fn source_digest(&self) -> ProgramDigest {
@@ -107,21 +130,40 @@ impl Approvals {
             })
     }
 
-    pub(super) fn review_replacement(
+    pub(crate) fn review_replacement(
         &self,
         session: &ProjectSession,
         device: Device,
         source: &str,
         samples: Option<SampleSlots>,
+        live: bool,
     ) -> Result<ReplacementReview, String> {
         let target = device.into();
-        let outgoing = self.replacement_outgoing(session, target)?;
-        let (row, _) = resolve(session, target).ok_or("This custom device was replaced.")?;
-        let preview = session
-            .preview(
-                session.stamp(),
-                &source_edit(device, source, samples, Some(&outgoing.review)),
+        let (row, current) = resolve(session, target).ok_or("This custom device was replaced.")?;
+        let expected = kind(device.stage, current)
+            .filter(|kind| matches!(kind, Kind::Audio | Kind::Instrument))
+            .ok_or("Apply requires a Custom audio effect or instrument.")?;
+        let (outgoing, mode) = if live {
+            let grant = self.replacement_outgoing(session, target)?;
+            (
+                Some(grant.review.clone()),
+                ApplyMode::Live(grant.telemetry.clone()),
             )
+        } else {
+            let review = current["state"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(|_| Review::read(session, target))
+                .transpose()?;
+            let telemetry = self
+                .active
+                .get(&target.key())
+                .map(|grant| grant.telemetry.clone());
+            (review, ApplyMode::Stopped(telemetry))
+        };
+        let commands = source_edit(device, source, samples, outgoing.as_deref());
+        let preview = session
+            .preview(session.stamp(), &commands)
             .map_err(|error| error.to_string())?;
         let document = preview.document();
         let value = row.get(document.manifest());
@@ -132,20 +174,68 @@ impl Approvals {
             target,
             value,
             stored,
-            outgoing.program.kind(),
+            expected,
         );
         successor.key()?;
-        if successor.identity == outgoing.review.identity {
-            return Err(
-                "The draft has the same source and samples as the approved version.".into(),
-            );
+        if outgoing
+            .as_ref()
+            .is_some_and(|old| old.identity == successor.identity)
+        {
+            return Err("The draft has the same source and samples as the saved version.".into());
         }
         Ok(ReplacementReview {
             preview,
-            outgoing: outgoing.review.clone(),
-            outgoing_telemetry: outgoing.telemetry.clone(),
+            outgoing,
+            mode,
             successor,
         })
+    }
+
+    pub(crate) fn apply_stopped(
+        &mut self,
+        session: &mut ProjectSession,
+        reviewed: ReplacementReview,
+    ) -> Result<Notice, String> {
+        reviewed.check(session)?;
+        let target = reviewed.successor.target;
+        let ApplyMode::Stopped(expected) = &reviewed.mode else {
+            return Err("Playback stopped. Review the draft again.".into());
+        };
+        let active = self.active.get(&target.key());
+        match (active, expected) {
+            (None, None) => {}
+            (Some(grant), Some(expected)) if Arc::ptr_eq(&grant.telemetry, expected) => {}
+            _ => return Err("The outgoing approval changed. Review the draft again.".into()),
+        }
+        let instance = self.next_instance_for(target)?;
+        let key = reviewed.successor.key()?;
+        let mut consent = self.build_consent(
+            reviewed.preview.document(),
+            reviewed.stamp(),
+            instance,
+            reviewed.successor,
+            key,
+        )?;
+        let stamp = session
+            .commit_preview(reviewed.preview)
+            .map_err(|err| err.to_string())?;
+        consent.source_stamp = stamp;
+        let notice = self.applied_notice(&consent, false);
+        self.next_instance = instance;
+        self.active.insert(target.key(), consent);
+        self.refresh(session);
+        Ok(notice)
+    }
+
+    fn applied_notice(&self, consent: &Consent, live: bool) -> Notice {
+        Notice::ReplacementApplied {
+            live,
+            stamp: consent.source_stamp,
+            review: consent.review.clone(),
+            telemetry: consent.telemetry.clone(),
+            remembered: self.remembered.keys.contains(&consent.key),
+            library: library::CardLibrary::default(),
+        }
     }
 
     fn check_replacement(
@@ -153,11 +243,10 @@ impl Approvals {
         session: &ProjectSession,
         reviewed: &ReplacementReview,
     ) -> Result<&Consent, String> {
-        if reviewed.stamp() != session.stamp() {
-            return Err("The project changed. Review a new live replacement.".into());
-        }
+        reviewed.check(session)?;
         let outgoing = self.replacement_outgoing(session, reviewed.successor.target)?;
-        if !Arc::ptr_eq(&outgoing.telemetry, &reviewed.outgoing_telemetry) {
+        if !matches!(&reviewed.mode, ApplyMode::Live(telemetry) if Arc::ptr_eq(&outgoing.telemetry, telemetry))
+        {
             return Err("The outgoing approval changed. Review a new live replacement.".into());
         }
         Ok(outgoing)
@@ -205,22 +294,14 @@ impl Approvals {
             mut consent,
             ..
         } = replacement;
+        consent.source_stamp = session
+            .commit_preview(reviewed.preview)
+            .map_err(|error| error.to_string())?;
+        let notice = self.applied_notice(&consent, true);
         let current = self
             .active
             .get_mut(&consent.review.target.key())
             .expect("checked outgoing approval");
-        current.source_lease = Arc::new(());
-        let stamp = session
-            .commit_preview(reviewed.preview)
-            .map_err(|error| error.to_string())?;
-        consent.source_stamp = stamp;
-        let notice = Notice::ReplacementApplied {
-            stamp,
-            review: consent.review.clone(),
-            telemetry: consent.telemetry.clone(),
-            remembered: self.remembered.keys.contains(&consent.key),
-            library: library::CardLibrary::default(),
-        };
         consent.outgoing_tail = current.token.take().filter(Approval::retire_for_fade);
         *current = consent;
         self.refresh(session);
