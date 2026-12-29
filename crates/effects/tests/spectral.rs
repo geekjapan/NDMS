@@ -750,3 +750,55 @@ fn strata_observer_rejects_active_takes_and_aligns_wrapped_partial_overdubs() {
         Some((1000, vec![[0.125; 2]]))
     );
 }
+
+// Portable RealFft reference generated with Nota ea4778c2, Fusion default
+// (Spectral, 2048). A sustained input exposes drift in the phase accumulator.
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+#[test]
+fn fusion_spectral_pcm_and_peaks_match_native_after_48_hops() {
+    let mut fx = Effect::prepare(&json!({"builtinKind":29}), 48000, 128).unwrap();
+    let observer = fx.enable_observation().unwrap();
+    let mut frames = Vec::new();
+    for block in 0..192 {
+        let mut a = [[0.; 2]; 128];
+        let mut b = a;
+        for j in 0..128 {
+            let k = (block * 128 + j) as i32;
+            a[j] = [
+                (k * 17 % 73 - 36) as f32 / 128.,
+                (k * 13 % 51 - 25) as f32 / 128.,
+            ];
+            b[j] = [
+                (k * 15 % 61 - 30) as f32 / 128.,
+                (k * 9 % 47 - 23) as f32 / 128.,
+            ];
+        }
+        fx.process(
+            &mut a,
+            ProcessContext {
+                start_frame: block as u64 * 128,
+                beat: block as f64 * 128. / 24000.,
+                sidechain: Some(Sidechain {
+                    frames: &b,
+                    gain_db: 0.,
+                    mix: 1.,
+                }),
+                ..context()
+            },
+        );
+        frames.extend(a);
+    }
+    for (frame, reference) in [
+        (2047, [-0.0023008517, -0.0791016]),
+        (4096, [0.18819283, -0.032896023]),
+        (8191, [-0.15237433, -0.0764099]),
+        (16383, [-0.2088937, -0.13454871]),
+        (23442, [-0.25608644, 0.08052012]),
+        (24575, [-0.17169921, -0.15934752]),
+    ] {
+        assert_eq!(frames[frame], reference, "PCM at frame {frame}");
+    }
+    let mut scope = [0.; 128];
+    assert_eq!(observer.read_desktop_scope(&mut scope), 11);
+    assert_eq!(&scope[4..6], &[0.495_794_53, 0.251_786_65]);
+}

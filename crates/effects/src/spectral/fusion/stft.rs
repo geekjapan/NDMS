@@ -597,11 +597,11 @@ impl Path {
 
     fn record_hop(&mut self, frame: &mut Analysis, input: &[Frame], ctl: &Controls) {
         std::mem::swap(&mut frame.bins, &mut frame.previous);
-        self.transform(input, &mut frame.bins, frame.energy == 0.0);
+        self.transform(input, &mut frame.bins);
         self.analyse(frame, ctl);
     }
 
-    fn transform(&mut self, input: &[Frame], bins: &mut Spectrum, first: bool) {
+    fn transform(&mut self, input: &[Frame], bins: &mut Spectrum) {
         let size = self.window.len();
         let start = (self.sample as usize % input.len() + input.len() - size) % input.len();
         for (channel, bins) in bins.iter_mut().enumerate() {
@@ -613,11 +613,7 @@ impl Path {
                 *time = frame[channel] * window;
             }
             let time = &self.time_scratch[..size];
-            if first {
-                self.fft.first_spectrum(time, bins);
-            } else {
-                self.fft.forward(time, bins);
-            }
+            self.fft.forward(time, bins);
         }
     }
 
@@ -825,7 +821,7 @@ impl Stft {
             }
             if ctl.algorithm == Algorithm::Braid {
                 let mut product = std::mem::take(&mut self.path.product);
-                self.path.transform(&self.braid.1, &mut product, false);
+                self.path.transform(&self.braid.1, &mut product);
                 self.path.product = product;
             }
             let [a, b] = &mut self.analysed;

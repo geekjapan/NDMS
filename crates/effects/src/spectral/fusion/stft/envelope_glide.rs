@@ -59,25 +59,22 @@ impl Path {
             let denominator = harmonic_power + broadband_power + FLOOR;
             let harmonic_ratio = harmonic_power / denominator;
             let percussive_ratio = broadband_power / denominator;
-            frame.tonality[k] = 0.65_f32
-                .mul_add(
-                    frame.tonality[k],
-                    0.35 * harmonic_ratio * (-0.5_f32).mul_add(percussive_ratio, 1.0),
-                )
+            frame.tonality[k] = (0.65 * frame.tonality[k]
+                + 0.35 * harmonic_ratio * (1.0 - 0.5 * percussive_ratio))
                 .clamp(0.0, 1.0);
             frame.percussive[k] = smoothstep((percussive_ratio - 0.52) / 0.34);
 
             let rise = mag - frame.prev_mag[k];
             if rise > 0.0 {
-                flux = rise.mul_add(rise, flux);
+                flux += rise * rise;
             }
-            percussive_energy = power.mul_add(frame.percussive[k], percussive_energy);
+            percussive_energy += power * frame.percussive[k];
             if hz > 2200.0 {
                 high_energy += power;
             } else {
                 low_energy += power;
             }
-            centroid = hz.mul_add(mag, centroid);
+            centroid += hz * mag;
             magnitude += mag;
             if hz > 300.0 && hz < 9000.0 {
                 log_magnitude += (mag + 1e-6).ln();
@@ -88,7 +85,7 @@ impl Path {
         let norm_flux = flux / (frame.energy + 1e-6);
         let percussive_share = percussive_energy / (frame.energy + 1e-6);
         frame.transient_strength =
-            smoothstep((0.85_f32.mul_add(norm_flux, percussive_share * 0.55) - 0.42) / 0.48);
+            smoothstep((0.85 * norm_flux + percussive_share * 0.55 - 0.42) / 0.48);
         let high_ratio = high_energy / (high_energy + low_energy + FLOOR);
         let mean = magnitude / bins.max(1) as f32;
         let geometric_mean = if flatness_count > 0 {

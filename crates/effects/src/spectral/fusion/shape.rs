@@ -55,7 +55,9 @@ pub(super) fn blend(a: f32, b: f32, t: f32) -> f32 {
     } else if t == 1.0 {
         b
     } else {
-        (b - a).mul_add(t, a)
+        // std::lerp in the portable reference rounds the product before the sum.
+        // Fusing it changes the tracked shift and accumulates phase error.
+        a + t * (b - a)
     }
 }
 

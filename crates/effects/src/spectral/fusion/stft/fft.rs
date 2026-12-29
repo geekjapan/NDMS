@@ -3,8 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use super::Complex;
-use rustfft::{Fft, FftPlanner};
-use std::{f64::consts::TAU, sync::Arc};
+use std::f64::consts::TAU;
 
 #[cfg(target_os = "macos")]
 use crate::spectral::accelerate::AccelerateFft;
@@ -31,15 +30,6 @@ impl PackedFft {
             #[cfg(target_os = "macos")]
             Backend::Accelerate(fft) => fft.forward(input, output),
             Backend::Portable(fft) => fft.forward(input, output),
-        }
-    }
-
-    pub(super) fn first_spectrum(&mut self, input: &[f32], output: &mut [Complex]) {
-        match &mut self.0 {
-            Backend::Portable(fft) if input.iter().any(|&x| x != 0.0) => {
-                fft.first_spectrum(input, output);
-            }
-            _ => self.forward(input, output),
         }
     }
 
@@ -74,59 +64,34 @@ impl PackedFft {
     }
 }
 
+// The phase tracker depends on the rounding of *every* hop. Use the
+// Signalsmith Linear radix-4 order and f32 twiddles for both transforms.
+// Copyright (c) 2025 Signalsmith Audio. See crates/clip/vendor/signalsmith-linear/LICENSE.txt.
 struct PortableFft {
-    forward: [Arc<dyn Fft<f32>>; 2],
-    inverse: [Arc<dyn Fft<f32>>; 2],
-    rotations: [Vec<Complex>; 2],
     roots: Vec<Complex>,
     buffer: Vec<Complex>,
-    scratch: Vec<Complex>,
-    size: usize,
 }
 
 impl PortableFft {
     fn new(size: usize) -> Self {
-        let mut planner = FftPlanner::new();
-        let forward = [size / 2, size].map(|n| planner.plan_fft_forward(n));
-        let inverse = [size / 2, size].map(|n| planner.plan_fft_inverse(n));
-        let rotations = [size, size * 2].map(|n| {
-            (0..n / 2)
-                .map(|k| {
-                    let (sin, cos) = (-TAU * k as f64 / n as f64).sin_cos();
-                    Complex::new(sin as f32, -cos as f32)
-                })
-                .collect()
-        });
-        let scratch = forward
-            .iter()
-            .chain(&inverse)
-            .map(|plan| plan.get_inplace_scratch_len())
-            .max()
-            .unwrap();
+        // Convolution uses a window twice the normal size. The regular
+        // transform shares every other twiddle and uses half the workspace.
+        let n = 2 * size;
         Self {
-            forward,
-            inverse,
-            rotations,
-            roots: (0..size * 3 / 4)
-                .map(|i| Complex::from_polar(1.0, (-TAU * i as f64 / size as f64) as f32))
+            roots: (0..n * 3 / 4)
+                .map(|i| Complex::from_polar(1.0, (-TAU * i as f64 / n as f64) as f32))
                 .collect(),
-            buffer: vec![Complex::default(); size],
-            scratch: vec![Complex::default(); scratch],
-            size,
+            buffer: vec![Complex::default(); n],
         }
     }
 
-    // With no previous spectrum, the signs of FFT roundoff determine the signed
-    // zeros in the phase difference. Match Signalsmith Linear's radix-4 order and
-    // f32 twiddle angles here. Subsequent hops use the vectorized RustFFT plan.
-    // Copyright (c) 2025 Signalsmith Audio. See crates/clip/vendor/signalsmith-linear/LICENSE.txt.
-    fn first_spectrum(&mut self, input: &[f32], output: &mut [Complex]) {
-        debug_assert_eq!(input.len(), self.size);
-        let bins = self.size / 2;
-        let (mut src, mut dst) = self.buffer.split_at_mut(bins);
-        for (sample, pair) in src.iter_mut().zip(input.chunks_exact(2)) {
-            *sample = Complex::new(pair[0], pair[1]);
-        }
+    fn transform<'a, const INVERSE: bool>(
+        buffer: &'a mut [Complex],
+        roots: &[Complex],
+        bins: usize,
+        step: usize,
+    ) -> &'a [Complex] {
+        let (mut src, mut dst) = buffer[..2 * bins].split_at_mut(bins);
         let mut stride = bins;
         if !bins.ilog2().is_multiple_of(2) {
             stride /= 2;
@@ -140,7 +105,10 @@ impl PortableFft {
         while stride > 1 {
             stride /= 4;
             for base in (0..quarter).step_by(stride) {
-                let [wb, wc, wd] = [2, 4, 6].map(|factor| self.roots[base * factor]);
+                let [wb, wc, wd] = [2, 4, 6].map(|factor| {
+                    let w = roots[base * factor * step];
+                    if INVERSE { w.conj() } else { w }
+                });
                 for j in 0..stride {
                     let i = base + j;
                     let source = base * 4 + j;
@@ -148,7 +116,8 @@ impl PortableFft {
                     let b = src[source + stride] * wb;
                     let c = src[source + 2 * stride] * wc;
                     let d = src[source + 3 * stride] * wd;
-                    let rot = Complex::new(-(d - b).im, (d - b).re);
+                    let diff = if INVERSE { b - d } else { d - b };
+                    let rot = Complex::new(-diff.im, diff.re);
                     dst[i] = (a + c) + (b + d);
                     dst[i + quarter] = (a - c) + rot;
                     dst[i + 2 * quarter] = (a + c) - (b + d);
@@ -157,48 +126,39 @@ impl PortableFft {
             }
             std::mem::swap(&mut src, &mut dst);
         }
+        src
+    }
+
+    fn forward(&mut self, input: &[f32], output: &mut [Complex]) {
+        let bins = input.len() / 2;
+        let step = self.buffer.len() / input.len();
+        for (sample, pair) in self.buffer.iter_mut().zip(input.chunks_exact(2)) {
+            *sample = Complex::new(pair[0], pair[1]);
+        }
+        let src = Self::transform::<false>(&mut self.buffer, &self.roots, bins, step);
         output[0] = Complex::new(src[0].re + src[0].im, src[0].re - src[0].im);
         for k in 1..=bins / 2 {
             let mirror = src[bins - k].conj();
             let sum = (src[k] + mirror) * 0.5;
-            let diff = (src[k] - mirror) * 0.5 * self.roots[k + bins / 2];
+            let diff = (src[k] - mirror) * 0.5 * self.roots[(k + bins / 2) * step];
             output[k] = sum + diff;
             output[bins - k] = Complex::new(sum.re - diff.re, diff.im - sum.im);
         }
     }
 
-    fn forward(&mut self, input: &[f32], output: &mut [Complex]) {
-        let n = input.len();
-        debug_assert!(n == self.size || n == self.size * 2);
-        let plan = usize::from(n != self.size);
-        let bins = n / 2;
-        let buffer = &mut self.buffer[..bins];
-        for (sample, pair) in buffer.iter_mut().zip(input.chunks_exact(2)) {
-            *sample = Complex::new(pair[0], pair[1]);
-        }
-        self.forward[plan].process_with_scratch(buffer, &mut self.scratch);
-        output[0] = Complex::new(buffer[0].re + buffer[0].im, buffer[0].re - buffer[0].im);
-        for (k, sample) in output[..bins].iter_mut().enumerate().skip(1) {
-            let other = buffer[bins - k].conj();
-            let pair = buffer[k];
-            *sample = 0.5 * ((pair + other) + self.rotations[plan][k] * (pair - other));
-        }
-    }
-
     fn inverse(&mut self, input: &[Complex], output: &mut [f32]) {
-        let n = output.len();
-        debug_assert!(n == self.size || n == self.size * 2);
-        let plan = usize::from(n != self.size);
-        let bins = n / 2;
-        let buffer = &mut self.buffer[..bins];
-        buffer[0] = Complex::new(input[0].re + input[0].im, input[0].re - input[0].im);
-        for (k, sample) in buffer.iter_mut().enumerate().skip(1) {
-            let other = input[bins - k].conj();
-            let pair = input[k];
-            *sample = (pair + other) + self.rotations[plan][k].conj() * (pair - other);
+        let bins = output.len() / 2;
+        let step = self.buffer.len() / output.len();
+        self.buffer[0] = Complex::new(input[0].re + input[0].im, input[0].re - input[0].im);
+        for k in 1..=bins / 2 {
+            let mirror = input[bins - k].conj();
+            let sum = input[k] + mirror;
+            let diff = (input[k] - mirror) * self.roots[(k + bins / 2) * step].conj();
+            self.buffer[k] = sum + diff;
+            self.buffer[bins - k] = Complex::new(sum.re - diff.re, diff.im - sum.im);
         }
-        self.inverse[plan].process_with_scratch(buffer, &mut self.scratch);
-        for (pair, value) in output.chunks_exact_mut(2).zip(buffer) {
+        let src = Self::transform::<true>(&mut self.buffer, &self.roots, bins, step);
+        for (pair, value) in output.chunks_exact_mut(2).zip(src) {
             pair[0] = value.re;
             pair[1] = value.im;
         }
