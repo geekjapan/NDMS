@@ -154,6 +154,37 @@ fn section_drag_holds_the_last_valid_boundary_and_rejects_stale_releases() {
 }
 
 #[test]
+fn toggling_sections_reclaims_the_lane_and_keeps_markers_in_the_project() {
+    let (mut ui, lane) = project(spans());
+    let before = ui.workspace().session.stamp();
+    let shown = ui.frame(vec![]);
+    let y = bounds(control(&shown, "Hit").1).center().y;
+    let toggle = bounds(control(&shown, "Sections").1).center();
+    for visible in [false, true] {
+        clip_press(&mut ui, toggle, Modifiers::NONE);
+        ui.frame(vec![pointer(toggle, false)]);
+        let output = ui.frame(vec![]);
+        assert_eq!(paints_text(&output, "A", span(lane, 0., 4.)), visible);
+        let clip_y = bounds(control(&output, "Hit").1).center().y;
+        assert_eq!(clip_y, if visible { y } else { y - lane.height() });
+        assert_eq!(ui.workspace().session.stamp(), before);
+    }
+}
+
+#[test]
+fn resizing_back_to_the_same_bar_keeps_the_marker_and_undo_history_intact() {
+    let (mut ui, lane) = project(json!([{"start":4,"length":4,"name":"A","extra":42}]));
+    let before = ui.workspace().session.document().manifest().clone();
+    let stamp = ui.workspace().session.stamp();
+    let end = beat(lane, 8.3);
+    clip_press(&mut ui, beat(lane, 8.), Modifiers::NONE);
+    ui.frame(vec![Event::PointerMoved(end)]);
+    ui.frame(vec![pointer(end, false)]);
+    assert_eq!(ui.workspace().session.stamp(), stamp);
+    assert_eq!(ui.workspace().session.document().manifest(), &before);
+}
+
+#[test]
 fn section_click_seeks_and_resize_only_edits_the_marker() {
     let (mut ui, lane) = project(json!([{"start":4,"length":4,"name":"A"}]));
     let point = beat(lane, 6.);

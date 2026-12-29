@@ -76,6 +76,7 @@ fn target(sections: &[Section], index: usize, ghost: f64) -> usize {
 struct Preview {
     ghost: Option<(usize, f64)>,
     draft: Option<Section>,
+    marker_changed: bool,
 }
 
 impl Drag {
@@ -96,6 +97,7 @@ impl Drag {
             }
             Mode::Marker { index, edge } => {
                 let span = &mut sections[*index];
+                let original = (span.start_beat, span.length_beats);
                 match edge {
                     None => span.start_beat = snap(span.start_beat + beat - self.press),
                     Some(TrimEdge::Start) => {
@@ -107,6 +109,7 @@ impl Drag {
                         span.length_beats = (snap(beat) - span.start_beat).max(bar(span.start_beat))
                     }
                 }
+                preview.marker_changed = original != (span.start_beat, span.length_beats);
             }
             Mode::Reorder { index, boundary } => {
                 let ghost = sections[*index].start_beat + beat - self.press;
@@ -285,10 +288,12 @@ impl Arrangement {
                         }
                     }
                     Mode::Marker { index, .. } => {
-                        result.commands.push(Command::UpdateSectionMarker {
-                            index,
-                            section: sections[index].clone(),
-                        });
+                        if preview.marker_changed {
+                            result.commands.push(Command::UpdateSectionMarker {
+                                index,
+                                section: sections[index].clone(),
+                            });
+                        }
                     }
                     Mode::Reorder { index, boundary } => {
                         preview.ghost = None;
