@@ -141,10 +141,8 @@ impl Playback {
             None
         };
         let mut active_slots = Vec::new();
-        if let Some(snapshot) = snapshot.filter(|s| s.playing) {
-            if !snapshot.session_available {
-                return None;
-            }
+        // A song that has nothing to launch prepares no Session clock, so no slot can play.
+        if snapshot.is_some_and(|s| s.playing && s.session_available) {
             active_slots = slot_views(session, &self.slots)?;
         }
         Some(SessionRuntimeView {

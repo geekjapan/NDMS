@@ -115,6 +115,32 @@ fn call(app: &mut Desktop, ctx: &Context, tool: &str, args: Value) -> Value {
 }
 
 #[test]
+fn f2228_an_audio_only_song_reports_its_session_while_it_plays() {
+    // SessionPlayer.h keeps an idle player on every track, so EngineSession.cpp can always read it.
+    let directory = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let doc = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39,"sceneCount":2,"tracks":[{"type":0}],
+            "transport":{"bpm":120,"loopOn":true,"loopStart":0,"loopEnd":4}
+        }))
+        .unwrap();
+    let mut app = http_tests::start(&ctx, directory.path(), "core,session", doc);
+    app.mcp.host.session = true;
+    connect(&mut app, &ctx);
+    app.playback.play_recording_test_clock();
+    until(&mut app, &ctx, |app| app.playback.beat > 0.0);
+    let view = app
+        .playback
+        .session_view(&app.workspace.as_ref().unwrap().session)
+        .unwrap();
+    assert!(view.active_slots.is_empty() && view.position_beats > 0.0);
+    let reply = call(&mut app, &ctx, "get_session", json!({}));
+    let session = result(&reply);
+    assert_eq!(session["playing"], json!([]), "{session}");
+}
+
+#[test]
 fn f2228_http_and_local_launch_share_a_connected_clock_and_queue() {
     let directory = tempfile::tempdir().unwrap();
     let ctx = Context::default();
