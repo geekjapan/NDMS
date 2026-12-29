@@ -1374,15 +1374,22 @@ function makeRange(label, minimum, maximum, message) {
   input.type = 'range';
   input.min = minimum;
   input.max = maximum;
-  input.step = '.01';
+  const macro = message.t === 'mac';
+  input.step = macro ? 'any' : '.01';
   input.disabled = !canControl();
   const sendPhase = ph => !input.disabled && (message.t !== 'mac' || input.isConnected) &&
     edit({ ...message, v: Number(input.value), ph });
-  input.addEventListener('pointerdown', event => {
-    if (event.button !== 0 || !sendPhase(1)) return;
-    gestures.set(event.pointerId, { input, sendPhase });
-  });
+  if (macro) {
+    bindMacroDial(holder, input, sendPhase);
+  } else {
+    holder.append(input);
+    input.addEventListener('pointerdown', event => {
+      if (event.button !== 0 || !sendPhase(1)) return;
+      gestures.set(event.pointerId, { input, sendPhase });
+    });
+  }
   input.addEventListener('input', () => {
+    if (macro) drawDial(input);
     const gesture = [...gestures.values()].find(gesture => gesture.input === input);
     if (gesture?.blocked) {
       updateSurface();
@@ -1392,8 +1399,40 @@ function makeRange(label, minimum, maximum, message) {
       sendPhase(2);
     }
   });
-  holder.append(input);
   return [holder, input];
+}
+
+function drawDial(input) {
+  input.parentElement.style.setProperty('--sweep', Number(input.value) * 270 + 'deg');
+}
+
+// Keep the native range for focus, keyboards and assistive technology. Pointer
+// motion is relative, so touching the knob never jumps to an absolute position.
+function bindMacroDial(holder, input, sendPhase) {
+  const dial = node('span', undefined, 'macro-dial');
+  dial.append(input);
+  holder.append(dial);
+  dial.addEventListener('pointerdown', event => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    if (gestures.size || !sendPhase(1)) return;
+    input.focus({ preventScroll: true });
+    if (event.isTrusted) dial.setPointerCapture(event.pointerId);
+    gestures.set(event.pointerId, { input, sendPhase, y: event.clientY, start: Number(input.value), last: -Infinity });
+  });
+  dial.addEventListener('pointermove', event => {
+    const drag = gestures.get(event.pointerId);
+    if (drag?.input !== input) return;
+    const value = drag.start + (drag.y - event.clientY) / 200;
+    input.value = Math.round(value * 10000) / 10000;
+    drawDial(input);
+    const now = performance.now();
+    if (now - drag.last >= 30) {
+      drag.last = now;
+      sendPhase(0);
+    }
+  });
+  dial.addEventListener('lostpointercapture', event => finishGesture(event.pointerId, true));
 }
 
 function finishGesture(pointer, release) {
@@ -2405,6 +2444,9 @@ function updateSurface(themeChanged = false) {
     for (const control of surface.querySelectorAll('[data-macro]')) {
       const knob = macro.k[Number(control.dataset.macro)];
       syncRange(control, knob.v);
+      drawDial(control);
+      if (knob.txt) control.setAttribute('aria-valuetext', knob.txt);
+      else control.removeAttribute('aria-valuetext');
       control.closest('.macro-row').querySelector('output').textContent = knob.txt ?? '';
     }
   }

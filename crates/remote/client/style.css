@@ -163,7 +163,23 @@ button.note.lit:not(.held) { background: var(--track-value, var(--accent)); colo
 .macro-bank { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .35rem; }
 .macro-row { display: grid; grid-template-rows: 1fr auto; justify-items: center; border-top: 1px solid var(--border); padding: .5rem .15rem; min-width: 0; text-align: center; }
 .macro-row label { display: grid; align-content: space-between; width: 100%; min-width: 0; overflow-wrap: anywhere; font-size: .85rem; }
-.macro-row input { width: 100%; min-height: 44px; margin: 0; }
+.macro-dial {
+  --sweep: 0deg;
+  touch-action: none;
+  cursor: ns-resize;
+  position: relative;
+  justify-self: center;
+  width: clamp(44px, 100%, 3.75rem);
+  aspect-ratio: 1;
+  border-radius: 50%;
+  margin-top: .25rem;
+  background: conic-gradient(from 225deg, var(--track-value, var(--accent)) var(--sweep), var(--border) 0 270deg, transparent 0);
+}
+.macro-dial::before, .macro-dial::after { content: ''; position: absolute; pointer-events: none; }
+.macro-dial::before { inset: 4px; border-radius: 50%; background: var(--raised); border: 2px solid var(--sunken); }
+.macro-dial::after { left: calc(50% - 1px); width: 2px; top: 20%; height: 30%; background: var(--ink); transform-origin: bottom; transform: rotate(calc(var(--sweep) - 135deg)); }
+.macro-dial:focus-within { outline: 2px solid var(--accent); outline-offset: 1px; }
+.macro-dial input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; pointer-events: none; }
 .macro-row output { max-width: 100%; overflow-wrap: anywhere; font-size: .85rem; }
 
 @media (orientation: landscape) {
@@ -280,7 +296,7 @@ button[data-track-group][aria-expanded="true"]::before { content: '▾ '; }
   color: var(--track-value-ink, var(--ink));
 }
 .macro-row output { justify-self: center; }
-.xy-axis input, .macro-row input { accent-color: var(--track-value, var(--accent)); }
+.xy-axis input { accent-color: var(--track-value, var(--accent)); }
 .xy-modes { grid-template-columns: repeat(2, 1fr); }
 .cc-modes, .art-choices { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .5rem; margin-bottom: .6rem; }
 .cc-bank { display: flex; gap: .5rem; overflow-x: auto; padding: .2rem; }

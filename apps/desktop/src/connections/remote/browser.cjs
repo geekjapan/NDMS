@@ -81,10 +81,19 @@ async function exercise(browser) {
 
   const attack = '[data-macro="0"]';
   await value(attack, '0.15');
-  await page.locator(attack).evaluate(input => {
-    input.value = '0.63';
-    input.dispatchEvent(new Event('input', { bubbles: true }));
+  const knob = page.locator(attack);
+  await knob.scrollIntoViewIfNeeded();
+  const box = await knob.boundingBox();
+  const x = box.x + box.width / 2, y = box.y + box.height / 2;
+  const cdp = await context.newCDPSession(page);
+  // Moving up by 96 CSS pixels raises the value by 48% of its range.
+  const touch = (type, y) => cdp.send('Input.dispatchTouchEvent', {
+    type, touchPoints: y === undefined ? [] : [{ x, y, id: 1 }],
   });
+  await touch('touchStart', y);
+  await touch('touchMove', y - 96);
+  await touch('touchEnd');
+  await value(attack, '0.63');
   await button('More transport controls').click();
   await page.locator('[data-transport="undo"]:enabled').waitFor();
   await step('edited');

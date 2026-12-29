@@ -662,6 +662,20 @@ test('remote gestures follow one connection and one project generation', { timeo
     await pointer(knob, 'pointerup', 5);
     await until(() => seen.slice(beforeRelease).some(({ t, ph, di, pg }) => t === 'mac' && ph === 2 && di === 0 && pg === 0), 'macro release includes device and page');
 
+    await knob.scrollIntoViewIfNeeded();
+    const start = await point(knob);
+    const beforeDrag = seen.length;
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ ...start, id: 5 }] });
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ ...start, y: start.y - 60, id: 5 }] });
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    const moves = () => seen.slice(beforeDrag).filter(({ t }) => t === 'mac');
+    await until(() => moves().some(({ ph }) => ph === 2), 'a vertical swipe finishes one macro gesture');
+    assert.deepEqual(moves().map(({ ph, v }) => [ph, v]), [[1, 0.4], [0, 0.7], [2, 0.7]]);
+    assert.equal(await knob.inputValue(), '0.7');
+    await knob.press('ArrowUp');
+    await until(() => moves().length >= 5, 'the dial remains keyboard accessible');
+    assert.deepEqual(moves().slice(3).map(({ ph, v }) => [ph, v]), [[1, 0.71], [2, 0.71]]);
+
     const staleKnob = await knob.elementHandle();
     const staleDevice = await page.getByLabel('Macro device').elementHandle();
     selected = 8;
