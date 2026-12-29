@@ -355,6 +355,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn chamber_crossfade_matches_two_independent_histories_across_a_wrap() {
+        let rate = 48_000.0;
+        let mut rng = ir::Rng(317);
+        let user = Some(Arc::new(ir::Source {
+            name: "test".into(),
+            rate,
+            channels: (0..4)
+                .map(|_| (0..6144).map(|_| rng.unit() - 0.5).collect())
+                .collect(),
+        }));
+        for zero_latency in [0.0, 1.0] {
+            let mut params = super::super::DEFAULTS;
+            params[6] = 1.0;
+            params[44] = zero_latency;
+            let mut live = Convolution::new(&params, rate, user.clone()).unwrap();
+            let mut old = build(&params, rate, user.clone()).unwrap().kernel;
+            params[13] = 1.0;
+            let mut new = build(&params, rate, user.clone()).unwrap().kernel;
+            let mut input = || [rng.unit() - 0.5, rng.unit() - 0.5];
+            for _ in 0..13_337 {
+                let frame = input();
+                live.tick(frame);
+                old.tick(frame);
+                new.tick(frame);
+            }
+            live.request(&params);
+            live.prepare_offline_span(rate);
+            assert!(live.install(true));
+            for i in 0..6144_usize {
+                let frame = input();
+                let a = old.tick(frame);
+                let b = new.tick(frame);
+                let expected = if i < 2048 {
+                    a
+                } else if i < 2048 + CROSSFADE {
+                    let phase = (i - 2048) as f32 / CROSSFADE as f32;
+                    let (wet, dry) = (phase * std::f32::consts::FRAC_PI_2).sin_cos();
+                    std::array::from_fn(|ch| b[ch] * wet + a[ch] * dry)
+                } else {
+                    b
+                };
+                assert_eq!(live.tick(frame), expected, "sample {i}");
+            }
+        }
+    }
+
+    #[test]
     fn dropping_chamber_does_not_wait_for_waveform_publication() {
         let mut params = super::super::DEFAULTS;
         let convolution = Convolution::new(&params, 8_000.0, None).unwrap();
