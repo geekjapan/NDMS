@@ -67,8 +67,8 @@ pub use local_catalog::{
 };
 pub use mosaic_import::{
     MosaicImportEdit, MosaicImportFormat, MosaicImportGrant, MosaicImportOptions,
-    MosaicImportRequest, MosaicImportWork, PreparedMosaicImport, prepare_desktop_mosaic_preset,
-    prepare_local_mosaic_import, prepare_script_mosaic_import,
+    MosaicImportRequest, MosaicImportWork, PreparedMosaicImport, SfzSamples,
+    prepare_desktop_mosaic_preset, prepare_local_mosaic_import, prepare_script_mosaic_import,
 };
 pub use plugin_tools::{
     ApprovedPlugin, PluginAddress, PluginEditorAction, PluginPermissions, ScriptPluginState,
