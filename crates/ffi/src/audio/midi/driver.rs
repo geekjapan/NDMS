@@ -389,3 +389,37 @@ fn generation_notices_an_input_returning_when_no_port_is_open() {
     send(11, 0x2090_3c7f);
     assert_eq!(session.controls(), [[1, 0, 60, 127]]);
 }
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, target_pointer_width = "64")
+))]
+#[test]
+fn failed_audio_start_and_reconfiguration_leave_no_old_input() {
+    use crate::audio::{nota_audio_apply, nota_audio_set_sample_rate};
+    use crate::runtime::nota_engine_start;
+
+    let session = Session::new();
+    let handle = session.0;
+    attach(11);
+    assert_eq!(nota_midi_apply(handle), NotaResult::Ok);
+    for restart in [false, true] {
+        send(11, 0x2090_3c7f);
+        assert_eq!(nota_engine_poll(handle), NotaResult::Ok);
+        assert_eq!(nota_audio_set_sample_rate(handle, 48_000.5), NotaResult::Ok);
+        let result = if restart {
+            nota_audio_apply(handle)
+        } else {
+            nota_engine_start(handle)
+        };
+        assert_eq!(result, NotaResult::InvalidArg);
+        assert!(!connected(11));
+        assert_eq!(nota_midi_port_count(handle), 0);
+        assert!(session.controls().is_empty());
+        assert_eq!(nota_audio_set_sample_rate(handle, 48_000.0), NotaResult::Ok);
+        session.start();
+        send(11, 0x20b0_077f);
+        assert_eq!(session.controls(), [[0, 0, 7, 127]]);
+    }
+}
