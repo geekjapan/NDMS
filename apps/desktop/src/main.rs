@@ -1721,7 +1721,7 @@ impl Desktop {
                 workspace.arrangement.select(track);
                 Some((track, 0))
             }
-            Target::NewTrack { .. } => plan.created_track.map(|track| {
+            Target::NewAudioTrack | Target::NewTrack { .. } => plan.created_track.map(|track| {
                 workspace.arrangement.select_added_track(track);
                 (track, 0)
             }),
@@ -1731,6 +1731,9 @@ impl Desktop {
             }
         };
         if let Some((track, scene)) = selected {
+            if request.places_instrument() {
+                self.browser.remember_instrument(&workspace.session, track);
+            }
             self.studio
                 .select_slot(workspace.session.stamp(), track, scene);
         }

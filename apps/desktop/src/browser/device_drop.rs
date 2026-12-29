@@ -137,6 +137,7 @@ pub(crate) enum Target {
         rack: RackTarget,
     },
     Master,
+    NewAudioTrack,
     NewTrack {
         beat: f64,
         after: Option<TrackId>,
@@ -219,6 +220,10 @@ impl Target {
             Self::Master => {
                 stage == DeviceKind::Audio && source.builtin().is_some_and(|kind| kind != 28)
             }
+            Self::NewAudioTrack => matches!(
+                source,
+                Source::Builtin(DeviceKind::Audio, _) | Source::Plugin(DeviceKind::Audio, ..)
+            ),
             Self::NewTrack { .. } => stage == DeviceKind::Instrument,
         }
     }
@@ -296,6 +301,11 @@ impl Request {
         self.source.plugin()
     }
 
+    pub(crate) fn places_instrument(&self) -> bool {
+        self.source.stage() == DeviceKind::Instrument
+            && matches!(self.target, Target::NewTrack { .. } | Target::Track { .. })
+    }
+
     pub(crate) fn plan(&self, session: &ProjectSession) -> Result<Plan, String> {
         if self.stamp != session.stamp() {
             return Err("The project changed before the device was dropped.".into());
@@ -307,6 +317,17 @@ impl Request {
         let mut confirmation = None;
         let mut created_track = None;
         match self.target {
+            Target::NewAudioTrack => {
+                let reservation = session.reserve_track();
+                let track = reservation.id();
+                commands.push(Command::CreateReservedTrack {
+                    reservation,
+                    kind: TrackKind::Audio,
+                    name: "Audio".into(),
+                });
+                commands.push(self.source.insert(session, track, 0)?);
+                created_track = Some(track);
+            }
             Target::NewTrack { beat, after } => {
                 let reservation = session.reserve_track();
                 let track = reservation.id();

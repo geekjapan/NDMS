@@ -826,6 +826,9 @@ impl Desktop {
         } else if workspace.selected_track() != Some(track) {
             workspace.arrangement.select(track);
         }
+        if insert.item.stage == DeviceKind::Instrument {
+            self.browser.remember_instrument(&workspace.session, track);
+        }
         let device = workspace.session.device_id(track, insert.item.stage, index);
         if let Some(device) = device {
             self.device_editor
