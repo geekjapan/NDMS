@@ -65,6 +65,11 @@ impl RackReadback {
         self.0.voices.get(chain)?.sampler_lfo()
     }
 
+    /// The pitch and mod wheels, for an instrument that keeps them out of its scope.
+    pub fn wheels(&self, chain: usize) -> Option<[f32; 2]> {
+        self.0.voices.get(chain)?.wheels()
+    }
+
     /// Readback from the addressed MIDI effect instance.
     pub fn midi(&self, chain: usize, index: usize) -> Option<&MidiEffectObserver> {
         self.0.midi.get(chain)?.get(index)?.as_ref()

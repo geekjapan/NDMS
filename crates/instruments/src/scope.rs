@@ -18,7 +18,7 @@ use crate::{LfoPlayback, PENDULUM_SCOPE_VALUES, VoiceEngine};
 const SCALAR_SCOPE_VALUES: usize = 9;
 pub const TWIN_SCOPE_VALUES: usize = 38;
 pub(crate) const RHYTHM_SCOPE_VALUES: usize = 21;
-pub(crate) const AURORA_SCOPE_VALUES: usize = 12;
+pub(crate) const AURORA_SCOPE_VALUES: usize = 10;
 pub const MOSAIC_SCOPE_VALUES: usize = 138;
 const MOSAIC_PEAK: usize = 6;
 /// Each retry means a whole block was published during a copy that takes under a microsecond.
@@ -29,21 +29,13 @@ pub(crate) enum SynthScope {
     Physical([f32; 22]),
     Mosaic,
     Pendulum,
-    /// Nota's ten values, then the mod wheel.
-    Sampler([f32; 11]),
+    Sampler([f32; 10]),
     EnvelopePair([f32; 4]),
-    /// Two envelopes, then the pitch and mod wheels.
-    Wheels([f32; 6]),
+    Bass([f32; 6]),
     Operator(f64),
     Twin([f32; TWIN_SCOPE_VALUES]),
-    Consort {
-        values: [f32; 29],
-        rate: f64,
-    },
-    Pentad {
-        values: [f32; 28],
-        rate: f64,
-    },
+    Consort { values: [f32; 29], rate: f64 },
+    Pentad { values: [f32; 28], rate: f64 },
     Rhythm([f32; RHYTHM_SCOPE_VALUES]),
     Aurora([f32; AURORA_SCOPE_VALUES]),
     Keys([f32; SCALAR_SCOPE_VALUES]),
@@ -58,6 +50,11 @@ impl SynthScope {
         active: f32,
         [left, right]: Frame,
     ) {
+        if let Some((slots, wheels)) = state.wheels.as_ref().zip(device.wheels()) {
+            for (slot, value) in slots.iter().zip(wheels) {
+                slot.store(value.to_bits(), Relaxed);
+            }
+        }
         let mut consort;
         let mut pentad;
         let samples: &[f32] = match self {
@@ -126,7 +123,7 @@ impl SynthScope {
             Self::Rhythm(values) => values,
             Self::Aurora(values) => values,
             Self::EnvelopePair(values) => values,
-            Self::Wheels(values) => values,
+            Self::Bass(values) => values,
         };
         if let Some(snapshot) = &state.snapshot {
             snapshot.publish(samples, 0.);
@@ -243,6 +240,7 @@ struct ScopeState {
     values: [AtomicU32; TWIN_SCOPE_VALUES],
     snapshot: Option<SnapshotScope>,
     sampler_lfo: Option<SnapshotScope>,
+    wheels: Option<[AtomicU32; 2]>,
 }
 
 /// Shared readback for a native synth's scope.
@@ -276,6 +274,14 @@ impl InstrumentScope {
             previous: hold,
             next: hold,
         })
+    }
+
+    /// The pitch and mod wheels of an instrument whose scope has no room for them in Nota.
+    pub fn wheels(&self) -> Option<[f32; 2]> {
+        let wheels = self.0.wheels.as_ref()?;
+        Some(std::array::from_fn(|index| {
+            f32::from_bits(wheels[index].load(Relaxed))
+        }))
     }
 
     pub fn bind_device_telemetry(&self, policy: &DeviceTelemetryPolicy) {
@@ -342,7 +348,7 @@ impl ScopeTiming {
             SynthScope::Pendulum => (PENDULUM_SCOPE_VALUES, None),
             SynthScope::Sampler(values) => (values.len(), None),
             SynthScope::EnvelopePair(values) => (values.len(), None),
-            SynthScope::Wheels(values) => (values.len(), None),
+            SynthScope::Bass(values) => (values.len(), None),
             SynthScope::Operator(_) => (0, None),
             SynthScope::Twin(_) => (TWIN_SCOPE_VALUES, None),
         };
@@ -367,6 +373,7 @@ impl ScopeTiming {
             },
             sampler_lfo: matches!(scope, SynthScope::Sampler(_))
                 .then(|| SnapshotScope::new(3, None)),
+            wheels: device.wheels().map(|_| Default::default()),
         }));
         scope.publish(&readback.0, device, 0.0, [0.0; 2]);
         Self {

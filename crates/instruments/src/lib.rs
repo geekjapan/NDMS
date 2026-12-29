@@ -315,6 +315,10 @@ pub(crate) trait VoiceEngine: Send {
     fn lfo_playback(&self, _: usize, _: usize) -> Option<LfoPlayback> {
         None
     }
+    /// The pitch and mod wheels as the controller left them, for a card to follow.
+    fn wheels(&self) -> Option<[f32; 2]> {
+        None
+    }
     fn active_voices(&self) -> Option<usize> {
         None
     }

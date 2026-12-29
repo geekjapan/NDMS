@@ -134,6 +134,7 @@ pub(super) enum Target<'a> {
     Track {
         live: Option<(&'a [f32], f64, &'a [f32])>,
         lfo: Option<ndms_instruments::LfoPlayback>,
+        wheels: Option<[f32; 2]>,
         actions: Option<&'a ndms_effects::ActionSender>,
         playhead: f64,
     },
@@ -141,6 +142,7 @@ pub(super) enum Target<'a> {
         sample: &'a RackSample,
         scope: &'a [f32],
         lfo: Option<ndms_instruments::LfoPlayback>,
+        wheels: Option<[f32; 2]>,
         position: Option<f32>,
         actions: Option<&'a ndms_effects::ActionSender>,
         pitch_wheel: Option<wheel::Route<'a>>,
@@ -364,19 +366,19 @@ fn sound(
 /// The controller moves the Mod Wheel control itself (SamplerVoices.cpp:15), so the wheel
 /// follows it.
 fn wheels(ui: &mut Ui, fields: &mut Fields<'_>, target: Target<'_>) {
-    let amount = match target.sounding(10) {
-        Some(amount) => {
-            let refresh = std::time::Duration::from_millis(32);
-            ui.ctx().request_repaint_after(refresh);
-            amount.into()
-        }
-        None => fields.value("modwheel"),
+    let (live, route) = match target {
+        Target::Track { wheels, .. } => (
+            wheels,
+            Some(wheel::Route::Track(fields.chain.track, fields.card.id)),
+        ),
+        Target::Rack {
+            wheels,
+            pitch_wheel,
+            ..
+        } => (wheels, pitch_wheel),
     };
-    let route = match target {
-        Target::Track { .. } => Some(wheel::Route::Track(fields.chain.track, fields.card.id)),
-        Target::Rack { pitch_wheel, .. } => pitch_wheel,
-    };
-    let bend = wheel::Pitch::Added(fields.value("bend"));
+    let [bend, amount] = fields.live_wheels(ui, live);
+    let bend = wheel::Pitch::Added(bend);
     let modulates = "Mod wheel · opens the LFO and the cutoff as far as Wheel says";
     fields.wheels(ui, route, bend, amount, modulates);
 }

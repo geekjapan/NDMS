@@ -476,6 +476,7 @@ impl Page {
                 let mut values = [0.; ndms_instruments::GRAIN_SCOPE_VALUES];
                 let count = rack.map_or(0, |(rack, i)| rack.instrument_scope(i, &mut values));
                 let scope = &values[..count];
+                let wheels = rack.and_then(|(rack, i)| rack.wheels(i));
                 match self.builtin {
                     0 => synth::show(ui, card, chain, params, &mut edits, None, false),
                     sampler::KIND => {
@@ -504,6 +505,7 @@ impl Page {
                                     sample,
                                     scope,
                                     lfo: rack.and_then(|(rack, chain)| rack.sampler_lfo(chain)),
+                                    wheels,
                                     position: rack
                                         .and_then(|(rack, chain)| rack.sampler_position(chain)),
                                     actions: rack
@@ -531,6 +533,7 @@ impl Page {
                                 aurora::Source::Rack(
                                     bytes,
                                     scope,
+                                    wheels,
                                     rack.and_then(|(rack, i)| rack.pitch_wheel(i))
                                         .map(volt::wheel::Route::Rack),
                                 ),
@@ -540,6 +543,7 @@ impl Page {
                     volt::KIND => {
                         let live = volt::Live {
                             scope,
+                            wheels,
                             spectrum: None,
                             pitch_wheel: rack
                                 .and_then(|(rack, i)| rack.pitch_wheel(i))
@@ -550,6 +554,7 @@ impl Page {
                     bass::KIND => {
                         let live = volt::Live {
                             scope,
+                            wheels,
                             spectrum: None,
                             pitch_wheel: rack
                                 .and_then(|(rack, i)| rack.pitch_wheel(i))
@@ -587,6 +592,7 @@ impl Page {
                             &mut edits,
                             volt::Live {
                                 scope,
+                                wheels,
                                 spectrum: None,
                                 pitch_wheel: rack
                                     .and_then(|(rack, i)| rack.pitch_wheel(i))

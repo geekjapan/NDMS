@@ -65,6 +65,7 @@ const RELEASE: Unit = Unit::Seconds(0.002, 5.0);
 
 pub(super) struct Live<'a> {
     pub scope: &'a [f32],
+    pub wheels: Option<[f32; 2]>,
     pub spectrum: Option<(f64, &'a [f32])>,
     pub pitch_wheel: Option<wheel::Route<'a>>,
 }
@@ -150,14 +151,7 @@ fn filter(ui: &mut Ui, fields: &mut Fields<'_>, live: &Live<'_>, target: (usize,
 
 /// The controller moves the Mod Wheel control itself (VoltSynth.h), so the wheel follows it.
 fn wheels(ui: &mut Ui, fields: &mut Fields<'_>, live: &Live<'_>) {
-    let [bend, amount] = match live.scope.get(4..6) {
-        Some(&[bend, amount]) => {
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(32));
-            [bend, amount].map(f64::from)
-        }
-        _ => [fields.value("bend"), fields.value("modwheel")],
-    };
+    let [bend, amount] = fields.live_wheels(ui, live.wheels);
     let modulates = "Mod wheel · a source in the matrix, and what vibrato rides by wheel";
     let bend = wheel::Pitch::Added(bend);
     fields.wheels(ui, live.pitch_wheel, bend, amount, modulates);

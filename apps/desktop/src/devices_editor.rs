@@ -2114,6 +2114,10 @@ impl DeviceEditor {
                         meters.read(chain.session, chain.track, &mut scope, &mut audio)
                     });
                     let observed = live.map_or(&[][..], |(scope, _, _)| scope);
+                    let wheels = self
+                        .device_meters
+                        .as_ref()
+                        .and_then(|meters| meters.wheels(chain.session, chain.track));
                     match instrument_kind {
                         Some(0) => synth::show(ui, card, chain, &params, commands, live, true),
                         Some(1) => self.sampler.show(
@@ -2127,6 +2131,7 @@ impl DeviceEditor {
                                 lfo: self.device_meters.as_ref().and_then(|meters| {
                                     meters.sampler_lfo(chain.session, chain.track)
                                 }),
+                                wheels,
                                 actions: self.device_meters.as_ref().and_then(|meters| {
                                     meters.instrument_actions(chain.session, chain.track)
                                 }),
@@ -2140,12 +2145,13 @@ impl DeviceEditor {
                                 chain,
                                 &params,
                                 commands,
-                                aurora::Source::Track(live),
+                                aurora::Source::Track(live, wheels),
                             );
                         }
                         Some(volt::KIND) => {
                             let live = volt::Live {
                                 scope: observed,
+                                wheels,
                                 spectrum: live.map(|(_, rate, audio)| (rate, audio)),
                                 pitch_wheel: Some(volt::wheel::Route::Track(chain.track, card.id)),
                             };
@@ -2154,6 +2160,7 @@ impl DeviceEditor {
                         Some(bass::KIND) => {
                             let live = volt::Live {
                                 scope: observed,
+                                wheels,
                                 spectrum: live.map(|(_, rate, audio)| (rate, audio)),
                                 pitch_wheel: Some(volt::wheel::Route::Track(chain.track, card.id)),
                             };
@@ -2171,6 +2178,7 @@ impl DeviceEditor {
                             commands,
                             volt::Live {
                                 scope: observed,
+                                wheels,
                                 spectrum: live.map(|(_, rate, audio)| (rate, audio)),
                                 pitch_wheel: Some(volt::wheel::Route::Track(chain.track, card.id)),
                             },

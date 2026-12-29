@@ -70,6 +70,10 @@ impl VoiceReadback {
         self.synth_scope.as_ref()?.sampler_lfo()
     }
 
+    pub(super) fn wheels(&self) -> Option<[f32; 2]> {
+        self.synth_scope.as_ref()?.wheels()
+    }
+
     pub(super) fn mosaic(&self) -> Option<&MosaicReadback> {
         self.mosaic.as_ref()
     }

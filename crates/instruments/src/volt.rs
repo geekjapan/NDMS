@@ -745,16 +745,12 @@ impl VoiceEngine for Volt {
         Some(&mut self.pitch_preview)
     }
 
+    fn wheels(&self) -> Option<[f32; 2]> {
+        Some([self.params[P::Bend as usize], self.mod_wheel])
+    }
+
     fn synth_scope(&self) -> Option<SynthScope> {
-        let [amp, amp_progress, filter, filter_progress] = self.envelope_trace;
-        Some(SynthScope::Wheels([
-            amp,
-            amp_progress,
-            filter,
-            filter_progress,
-            self.params[P::Bend as usize],
-            self.mod_wheel,
-        ]))
+        Some(SynthScope::EnvelopePair(self.envelope_trace))
     }
 
     fn set_automated_parameter(&mut self, index: usize, value: f32) {

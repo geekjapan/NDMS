@@ -301,19 +301,12 @@ pub(super) fn global(
     ui: &mut Ui,
     show_macros: bool,
     pitch_wheel: Option<wheel::Route<'_>>,
-    scope: &[f32],
+    wheels: Option<[f32; 2]>,
     controls: &mut Fields<'_>,
 ) {
     ui.separator();
     // The controller moves the Mod Wheel control itself (WavetableParams.cpp:131).
-    let [bend, amount] = match scope.get(10..12) {
-        Some(&[bend, amount]) => {
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(32));
-            [bend, amount].map(f64::from)
-        }
-        _ => [controls.value("bend"), controls.value("modwheel")],
-    };
+    let [bend, amount] = controls.live_wheels(ui, wheels);
     let pitch = wheel::Pitch::Added(bend);
     let modulates = "Mod wheel · a source in the matrix";
     controls.wheels(ui, pitch_wheel, pitch, amount, modulates);

@@ -998,6 +998,10 @@ impl VoiceEngine for Sampler {
         )
     }
 
+    fn wheels(&self) -> Option<[f32; 2]> {
+        Some([self.params.bend, self.mod_wheel])
+    }
+
     fn synth_scope(&self) -> Option<SynthScope> {
         let voice = self.loudest_voice();
         let envelope = voice.map(|voice| voice.envelope).unwrap_or_default();
@@ -1018,7 +1022,6 @@ impl VoiceEngine for Sampler {
             self.held.keys().len() as f32,
             self.envelope_trace[0],
             self.envelope_trace[1],
-            self.mod_wheel,
         ]))
     }
 

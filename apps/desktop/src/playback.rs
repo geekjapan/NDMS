@@ -525,6 +525,10 @@ impl DeviceMeters {
         reader.lfo_playback(index, 0, 0)
     }
 
+    pub(crate) fn wheels(&self, session: &ProjectSession, track: TrackId) -> Option<[f32; 2]> {
+        self.instrument_scope(session, track)?.wheels()
+    }
+
     pub(crate) fn instrument_actions(
         &self,
         session: &ProjectSession,

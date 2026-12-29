@@ -146,11 +146,11 @@ pub unsafe extern "C" fn nota_track_instrument_scope(
             return 0;
         };
         let mut initialized = [0.0; ndms_instruments::GRAIN_SCOPE_VALUES];
-        // NDMS shows the wheels after the values that Nota publishes here.
-        let published = match kind {
-            Some(1 | 5) => 10,
-            Some(6 | 7) => 4,
-            _ => initialized.len(),
+        // NDMS shows the Bass wheels after the four values that Nota publishes here.
+        let published = if kind == Some(7) {
+            4
+        } else {
+            initialized.len()
         };
         let capacity = (capacity as usize).min(published);
         let count = readback.scope(index, &mut initialized[..capacity]);

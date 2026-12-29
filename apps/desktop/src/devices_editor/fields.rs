@@ -488,6 +488,18 @@ impl<'a> Fields<'a> {
         }
     }
 
+    /// The wheels as the controller left them, or as stored while nothing plays.
+    pub(super) fn live_wheels(&self, ui: &Ui, live: Option<[f32; 2]>) -> [f64; 2] {
+        match live {
+            Some(wheels) => {
+                let refresh = std::time::Duration::from_millis(32);
+                ui.ctx().request_repaint_after(refresh);
+                wheels.map(f64::from)
+            }
+            None => ["bend", "modwheel"].map(|id| self.value(id)),
+        }
+    }
+
     /// The sprung pitch wheel and the mod wheel, which shows `amount` until it is dragged.
     pub(super) fn wheels(
         &mut self,

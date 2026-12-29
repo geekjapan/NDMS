@@ -48,14 +48,8 @@ pub(super) fn show(
         return;
     };
     // The voice scope follows incoming MIDI, so the wheels move with the controller.
-    let [pitch, amount] = match live.scope.get(4..6) {
-        Some(&[pitch, amount]) => {
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(32));
-            [pitch, amount].map(f64::from)
-        }
-        _ => [fields.value("bend"), fields.value("modwheel")],
-    };
+    let wheels = live.scope.get(4..6).and_then(|pair| pair.try_into().ok());
+    let [pitch, amount] = fields.live_wheels(ui, wheels);
     let generation = chain.session.stamp().generation;
     ui.push_id(("bass", card.id, generation), |ui| {
         let width = ui.available_width().min(700.0);

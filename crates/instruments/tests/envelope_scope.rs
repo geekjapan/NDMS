@@ -272,6 +272,34 @@ fn bass_wheels_match_authored_audio_and_report_live_positions() {
     assert_eq!(readout[4..6], [0.5, 0.0]);
 }
 
+/// The scopes keep the lengths of SamplerState.cpp:13-20, WavetableSynth.cpp:48 and
+/// VoltSynth.cpp:712, so a card reads the wheels beside them.
+#[test]
+fn wheels_follow_the_controller_beside_the_scope() {
+    for (kind, length) in [(1, 10), (5, 10), (6, 4)] {
+        let mut live = instrument(kind, &[("bend", 0.75), ("modwheel", 0.25)]);
+        let scope = live.observe_synth_scope().unwrap();
+        assert_eq!(scope.read(&mut [0.0; 16]), length, "{kind}");
+        assert_eq!(scope.wheels(), Some([0.75, 0.25]), "{kind}");
+        let cc = MidiEvent {
+            kind: MidiEventKind::ControlChange {
+                controller: 1,
+                value: 101,
+            },
+            ..note(1, 60, true)
+        };
+        let mut audio = [[0.0; 2]; 256];
+        allocation::assert_no_heap(|| live.process(&mut audio, &[cc]));
+        assert_eq!(scope.wheels(), Some([0.75, 101.0 / 127.0]), "{kind}");
+        live.reset();
+        assert_eq!(scope.wheels(), Some([0.75, 0.25]), "{kind}");
+    }
+    assert_eq!(
+        instrument(7, &[]).observe_synth_scope().unwrap().wheels(),
+        None
+    );
+}
+
 #[test]
 fn f1121_pentad_follows_the_newest_active_voice_and_keeps_the_meter_prefix() {
     let mut synth = instrument(

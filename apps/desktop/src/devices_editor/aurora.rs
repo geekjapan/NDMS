@@ -46,8 +46,13 @@ struct Target {
 }
 
 pub(super) enum Source<'a> {
-    Track(Option<(&'a [f32], f64, &'a [f32])>),
-    Rack(&'a [u8], &'a [f32], Option<wheel::Route<'a>>),
+    Track(Option<(&'a [f32], f64, &'a [f32])>, Option<[f32; 2]>),
+    Rack(
+        &'a [u8],
+        &'a [f32],
+        Option<[f32; 2]>,
+        Option<wheel::Route<'a>>,
+    ),
 }
 
 type Import = mpsc::Receiver<Result<Arc<ImportedTable>, String>>;
@@ -96,20 +101,21 @@ impl Editor {
             self.target = Some(target);
             let previews = match source {
                 Source::Rack(bytes, ..) => read_embedded_previews(bytes),
-                Source::Track(_) => read_previews(chain.session.document(), card.value),
+                Source::Track(..) => read_previews(chain.session.document(), card.value),
             };
             match previews {
                 Ok(previews) => self.previews = previews,
                 Err(error) => self.preview_error = Some(error.to_string()),
             }
         }
-        let (scope, live, wheel) = match source {
-            Source::Track(live) => (
+        let (scope, live, wheels, wheel) = match source {
+            Source::Track(live, wheels) => (
                 live.map_or(&[][..], |(values, _, _)| values),
                 live,
+                wheels,
                 Some(wheel::Route::Track(chain.track, card.id)),
             ),
-            Source::Rack(_, scope, wheel) => (scope, None, wheel),
+            Source::Rack(_, scope, wheels, wheel) => (scope, None, wheels, wheel),
         };
         let Some(mut controls) = Fields::new(card, chain, params, commands) else {
             return;
@@ -168,7 +174,7 @@ impl Editor {
                 5 => panels::effects(ui, &mut controls),
                 _ => {}
             }
-            panels::global(ui, tab == 4, wheel, scope, &mut controls);
+            panels::global(ui, tab == 4, wheel, wheels, &mut controls);
         });
         if importing && ui.is_enabled() {
             self.finish_imports(card.id, controls.commands);
