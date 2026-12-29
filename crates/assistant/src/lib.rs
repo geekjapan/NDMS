@@ -16,7 +16,7 @@ pub use manual::{
     manual_query_prefix, manual_topic, search_manual, search_manual_in_language,
     search_manual_with_vectors,
 };
-pub use model::{LocalModel, LocalModelInfo, LocalModelProtocol};
+pub use model::{LocalModel, LocalModelInfo, LocalModelProtocol, ModelReply};
 pub use model_act::{act_prompt, preview_model_act};
 
 #[derive(Debug, thiserror::Error)]

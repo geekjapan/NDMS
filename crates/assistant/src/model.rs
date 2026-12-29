@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{AssistantError, Cancellation};
+use crate::{AssistantError, Cancellation, ToolDescriptor};
 
 const MAX_PROMPT_BYTES: usize = 4096;
 const MAX_REPLY_BYTES: usize = 16 * 1024;
@@ -18,7 +18,19 @@ const MAX_DISCOVERED_MODELS: usize = 64;
 const MAX_QUANTIZATION_BYTES: usize = 32;
 
 /// Explicit opt-in to an already running model service on numeric loopback.
-/// The adapter sends only the supplied prompt. It has no project, tool or credential access.
+pub enum ModelReply {
+    Text(String),
+    ToolCall { name: String, arguments: Value },
+}
+
+impl ToolDescriptor {
+    /// The same function definition is shown before consent and sent to the server.
+    pub fn function(&self) -> Value {
+        json!({"type":"function","function":{"name":self.name,"description":self.description,"parameters":self.schema}})
+    }
+}
+
+/// The adapter sends only the supplied prompt and explicitly offered function definitions.
 #[derive(Clone)]
 pub struct LocalModel {
     address: SocketAddr,
@@ -218,8 +230,22 @@ impl LocalModel {
     /// Ask the service for text. Run this off the UI thread. Cancellation discards the reply;
     /// a new request can start after the outstanding HTTP request finishes or reaches its deadline.
     pub fn reply(&self, prompt: &str, cancel: &Cancellation) -> Result<String, AssistantError> {
+        match self.reply_with_tools(prompt, &[], cancel)? {
+            ModelReply::Text(text) => Ok(text),
+            ModelReply::ToolCall { .. } => Err(AssistantError::InvalidModelResponse),
+        }
+    }
+
+    /// A tool call is a proposal. This adapter never executes it.
+    pub fn reply_with_tools(
+        &self,
+        prompt: &str,
+        tools: &[ToolDescriptor],
+        cancel: &Cancellation,
+    ) -> Result<ModelReply, AssistantError> {
         cancel.check()?;
         Self::validate_prompt(prompt)?;
+        let tools = tools.to_vec();
         if self.active.swap(true, Ordering::AcqRel) {
             return Err(AssistantError::ModelUnavailable);
         }
@@ -231,7 +257,9 @@ impl LocalModel {
         std::thread::Builder::new()
             .name("ndms-local-model".into())
             .spawn(move || {
-                let result = cancelled.check().and_then(|()| model.request(&prompt));
+                let result = cancelled
+                    .check()
+                    .and_then(|()| model.request(&prompt, &tools));
                 drop(ticket);
                 let _ = send.send(result);
             })
@@ -251,19 +279,26 @@ impl LocalModel {
         }
     }
 
-    fn request(&self, prompt: &str) -> Result<String, AssistantError> {
+    fn request(
+        &self,
+        prompt: &str,
+        tools: &[ToolDescriptor],
+    ) -> Result<ModelReply, AssistantError> {
         let mut request = json!({
             "model": self.name,
             "messages": [{"role": "user", "content": prompt}],
             "stream": false,
         });
+        if !tools.is_empty() {
+            request["tools"] = Value::Array(tools.iter().map(ToolDescriptor::function).collect());
+        }
         let path = match self.protocol {
             LocalModelProtocol::Ollama => {
                 request["options"] = json!({"num_predict": 1024});
                 "/api/chat"
             }
             LocalModelProtocol::OpenAi => {
-                request["max_tokens"] = json!(48);
+                request["max_tokens"] = json!(if tools.is_empty() { 48 } else { 1024 });
                 request["temperature"] = json!(0);
                 "/v1/chat/completions"
             }
@@ -273,29 +308,61 @@ impl LocalModel {
                 .post(format!("http://{}{path}", self.address))
                 .send_json(&request),
         )?;
-        let content = match self.protocol {
+        let message = match self.protocol {
             LocalModelProtocol::Ollama => serde_json::from_slice::<Reply>(&bytes)
                 .ok()
-                .map(|reply| reply.message.content),
+                .map(|reply| reply.message),
             LocalModelProtocol::OpenAi => serde_json::from_slice::<OpenAiReply>(&bytes)
                 .ok()
                 .and_then(|reply| reply.choices.into_iter().next())
-                .map(|choice| choice.message)
-                .filter(|message| {
-                    message.tool_calls.as_ref().is_none_or(Vec::is_empty)
-                        && message.function_call.is_none()
-                })
-                .and_then(|message| message.content),
+                .map(|choice| choice.message),
         }
         .ok_or(AssistantError::InvalidModelResponse)?;
+        if !tools.is_empty() || self.protocol == LocalModelProtocol::OpenAi {
+            if message.function_call.is_some() {
+                return Err(AssistantError::InvalidModelResponse);
+            }
+            match message.tool_calls.as_deref().unwrap_or_default() {
+                [] => {}
+                [call] => return parse_call(call, tools),
+                _ => return Err(AssistantError::InvalidModelResponse),
+            }
+        }
+        let content = message
+            .content
+            .ok_or(AssistantError::InvalidModelResponse)?;
         if content.len() > MAX_REPLY_BYTES {
             return Err(AssistantError::Limit("local model reply bytes"));
         }
         if content.trim().is_empty() {
             return Err(AssistantError::InvalidModelResponse);
         }
-        Ok(content)
+        Ok(ModelReply::Text(content))
     }
+}
+
+fn parse_call(call: &Value, tools: &[ToolDescriptor]) -> Result<ModelReply, AssistantError> {
+    if call.get("type").is_some_and(|kind| kind != "function") {
+        return Err(AssistantError::InvalidModelResponse);
+    }
+    let function = &call["function"];
+    let name = function["name"]
+        .as_str()
+        .filter(|name| tools.iter().any(|tool| tool.name == *name))
+        .ok_or(AssistantError::InvalidModelResponse)?;
+    let arguments: Value = match &function["arguments"] {
+        Value::String(text) => {
+            serde_json::from_str(text).map_err(|_| AssistantError::InvalidModelResponse)?
+        }
+        value => value.clone(),
+    };
+    if !arguments.is_object() || arguments.to_string().len() > MAX_REPLY_BYTES {
+        return Err(AssistantError::InvalidModelResponse);
+    }
+    Ok(ModelReply::ToolCall {
+        name: name.to_owned(),
+        arguments,
+    })
 }
 
 fn validate_address(address: SocketAddr) -> Result<(), AssistantError> {
@@ -370,22 +437,17 @@ struct Reply {
 }
 
 #[derive(Deserialize)]
-struct Message {
-    content: String,
-}
-
-#[derive(Deserialize)]
 struct OpenAiReply {
     choices: Vec<OpenAiChoice>,
 }
 
 #[derive(Deserialize)]
 struct OpenAiChoice {
-    message: OpenAiMessage,
+    message: Message,
 }
 
 #[derive(Deserialize)]
-struct OpenAiMessage {
+struct Message {
     content: Option<String>,
     tool_calls: Option<Vec<serde_json::Value>>,
     function_call: Option<serde_json::Value>,

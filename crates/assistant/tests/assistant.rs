@@ -699,3 +699,69 @@ fn write_model_reply(stream: &mut TcpStream, reply: &str) {
     )
     .unwrap();
 }
+
+#[test]
+fn explicit_tool_requests_accept_only_one_offered_function_with_object_arguments() {
+    use ndms_assistant::{ModelReply, ToolDescriptor};
+    let tool = ToolDescriptor {
+        name: "search_skills".into(),
+        group: "Skills".into(),
+        description: "Search the local registry".into(),
+        schema: json!({"type":"object","properties":{"query":{"type":"string"}}}),
+        read_only: true,
+    };
+    for protocol in [LocalModelProtocol::OpenAi, LocalModelProtocol::Ollama] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let model = protocol
+            .model(listener.local_addr().unwrap(), "fixture")
+            .unwrap();
+        let expected = tool.function();
+        let server = thread::spawn(move || {
+            let openai = protocol == LocalModelProtocol::OpenAi;
+            let args = json!({"query":"filter"});
+            let call = json!({"type":"function","function":{"name":"search_skills","arguments":if openai {json!(args.to_string())} else {args}}});
+            for calls in [
+                json!([call]),
+                json!([call, call]),
+                json!([{"function":{"name":"undo","arguments":{}}}]),
+                json!([{"function":{"name":"search_skills","arguments":"[]"}}]),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_request_at(
+                    &mut stream,
+                    if openai {
+                        "/v1/chat/completions"
+                    } else {
+                        "/api/chat"
+                    },
+                );
+                assert_eq!(request["tools"], json!([expected]));
+                assert_eq!(
+                    request["messages"],
+                    json!([{"role":"user","content":"Find a filter"}])
+                );
+                let message = json!({"content":null,"tool_calls":calls});
+                let response = if openai {
+                    json!({"choices":[{"message":message}]})
+                } else {
+                    json!({"message":message})
+                };
+                write_model_reply(&mut stream, &response.to_string());
+            }
+        });
+        let send = || {
+            model.reply_with_tools(
+                "Find a filter",
+                std::slice::from_ref(&tool),
+                &Cancellation::default(),
+            )
+        };
+        assert!(
+            matches!(send(),Ok(ModelReply::ToolCall{name,arguments}) if name=="search_skills" && arguments==json!({"query":"filter"}))
+        );
+        for _ in 0..3 {
+            assert!(matches!(send(), Err(AssistantError::InvalidModelResponse)));
+        }
+        server.join().unwrap();
+    }
+}
