@@ -984,6 +984,8 @@ impl crate::VoiceEngine for Sampler {
             if voice.envelope.stage == Stage::Off {
                 continue;
             }
+            // Waveform clicks have no matching note-off to end a Gate loop.
+            let looping_slice = looping_slice && !voice.audition;
             let slice_length = (voice.end - voice.start).max(1.0);
             let stretch = self.stretch.as_mut().and_then(|bank| bank.get_mut(index));
             let bounded = stretch.is_some() || self.program.sliced;

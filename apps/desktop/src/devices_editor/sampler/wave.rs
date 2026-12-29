@@ -121,10 +121,28 @@ pub(super) fn show(ui: &mut Ui, stamp: Stamp, wave: Wave<'_>) -> Option<Change> 
         Sense::click_and_drag(),
     );
     let response = response.on_hover_text(
-        "Drag a handle to move it. Double-click to reset a handle or add or remove a marker. Scroll to zoom, Shift-scroll to pan.",
+        "Drag a handle to move it. Double-click to reset a handle or add or remove a marker. Middle-drag to zoom and pan. Scroll to zoom, Shift-scroll to pan.",
     );
     let mut view = ui.data(|data| data.get_temp::<View>(id).unwrap_or_default());
-    if response.hovered() {
+    if response.dragged_by(PointerButton::Middle) {
+        let key = id.with("pan");
+        if response.drag_started_by(PointerButton::Middle)
+            && let Some(origin) = ui.input(|input| input.pointer.press_origin())
+        {
+            ui.data_mut(|data| data.insert_temp(key, (stamp, view, origin)));
+        }
+        if let Some((at, initial, origin)) =
+            ui.data(|data| data.get_temp::<(Stamp, View, egui::Pos2)>(key))
+            && at == stamp
+            && let Some(pos) = response.interact_pointer_pos()
+        {
+            let fraction = |x: f32| f64::from(((x - rect.left()) / rect.width()).clamp(0., 1.));
+            let anchor = initial.start + fraction(origin.x) * initial.span;
+            let zoom = (f64::from(pos.y - origin.y) * 0.012).exp();
+            view.span = (initial.span * zoom).clamp(1. / 128., 1.);
+            view.start = (anchor - fraction(pos.x) * view.span).clamp(0., 1. - view.span);
+        }
+    } else if response.hovered() {
         let (scroll, shift, zoom) = ui.input(|input| {
             (
                 input.smooth_scroll_delta,
