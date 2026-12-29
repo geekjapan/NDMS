@@ -212,7 +212,7 @@ impl Downloads {
         )
     }
 
-    pub(crate) fn show(&mut self, ctx: &Context, open: &mut bool, language: Language) {
+    pub(crate) fn show(&mut self, ctx: &Context, open: &mut bool, language: Language) -> bool {
         self.poll();
         if std::mem::take(&mut self.initializing) && self.store.is_some() {
             self.refresh(ctx);
@@ -221,8 +221,9 @@ impl Downloads {
             self.confirmation = None;
             self.typed.clear();
             self.preview = None;
-            return;
+            return false;
         }
+        let mut manage_models = false;
         egui::Window::new(language.text("Downloads"))
             .id(Id::new("downloads"))
             .default_width(720.0)
@@ -268,6 +269,9 @@ impl Downloads {
                         View::BuiltInSkills,
                         language.text("Built-in skills"),
                     );
+                    manage_models = ui
+                        .add_enabled(self.active.is_none(), egui::Button::new("AI models…"))
+                        .clicked();
                 });
                 if self.view == View::BuiltInSkills {
                     self.show_bundled_skills(ui, language);
@@ -289,6 +293,7 @@ impl Downloads {
             });
         self.show_confirmation(ctx);
         self.show_preview(ctx, language);
+        manage_models
     }
 
     fn show_catalog(
@@ -1091,7 +1096,7 @@ mod tests {
     fn click_catalog(downloads: &mut Downloads, labels: &[&str]) -> egui::FullOutput {
         let mut open = true;
         click_labels(labels, |ctx| {
-            downloads.show(ctx, &mut open, Language::English)
+            downloads.show(ctx, &mut open, Language::English);
         })
     }
 

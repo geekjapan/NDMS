@@ -72,7 +72,8 @@ impl Desktop {
             ClipAnalysis::Midi(_) => self.analysis.local_model_folder(Model::BasicPitch),
             ClipAnalysis::DrumMidi(_) => None,
             ClipAnalysis::Stems => self.analysis.local_model_folder(Model::HtDemucs),
-        };
+        }
+        .map(std::path::Path::to_owned);
         if matches!(kind, ClipAnalysis::Stems) && folder.is_none() {
             if self.analysis.operation != Operation::Separation {
                 self.analysis.operation = Operation::Separation;
@@ -168,13 +169,17 @@ impl Desktop {
 }
 
 impl AnalysisPanel {
-    fn local_model_folder(&self, model: Model) -> Option<std::path::PathBuf> {
+    pub(crate) fn can_transcribe(&self) -> bool {
+        self.local_model_folder(Model::BasicPitch).is_some()
+    }
+
+    fn local_model_folder(&self, model: Model) -> Option<&std::path::Path> {
         self.assets
             .as_ref()
             .filter(|assets| {
                 ndms_analysis::ONNX_ENABLED && runtime_pin().is_some() && assets.ready(model)
             })
-            .map(|assets| assets.folder.clone())
+            .map(|assets| assets.folder.as_path())
     }
 
     pub(super) fn finish_clip_analysis(

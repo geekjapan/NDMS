@@ -217,14 +217,17 @@ mod tests {
 
     #[test]
     fn corrupt_library_is_rejected_before_loading() {
-        let file = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(file.path(), b"broken library").unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let file = root
+            .path()
+            .join(runtime_pin().map_or("unknown", |p| p.library.name));
+        std::fs::write(&file, b"broken library").unwrap();
         let cancellation = Cancellation::default();
         let mut job = Job {
             cancellation: &cancellation,
             progress: &mut |_| {},
         };
-        let result = OnnxRuntime::load_pinned(file.path(), &mut job);
+        let result = OnnxRuntime::load_pinned(&file, &mut job);
         if runtime_pin().is_some() {
             assert!(matches!(
                 result,

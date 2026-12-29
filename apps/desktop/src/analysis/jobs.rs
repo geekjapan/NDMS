@@ -137,18 +137,31 @@ fn pinned_file(folder: &Path, pin: Pin<'_>) -> Result<PathBuf, AnalysisError> {
     }
 }
 
-pub(crate) fn open_lilt(
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct LiltModels {
+    pub(super) folder: PathBuf,
+    pub(super) pair: lilt::DecoderPair,
+}
+
+impl LiltModels {
+    pub(crate) fn open(&self, job: &mut Job<'_>) -> Result<[OnnxSession; 2], AnalysisError> {
+        open_lilt(&self.folder, Some(&self.pair), job)
+    }
+}
+
+pub(super) fn open_lilt(
     folder: &Path,
+    pair: Option<&lilt::DecoderPair>,
     job: &mut Job<'_>,
 ) -> Result<[OnnxSession; 2], AnalysisError> {
     job.cancellation.check()?;
     let runtime = runtime_pin().ok_or(AnalysisError::Runtime)?.library;
-    let [vibrato, expression] =
-        lilt::decoder_pins().ok_or(AnalysisError::Asset(AssetStatus::InvalidPin))?;
+    let pair = pair.ok_or(AnalysisError::Asset(AssetStatus::InvalidPin))?;
+    let [vibrato, expression] = pair.pins();
     let runtime = pinned_file(folder, runtime)?;
     let vibrato = pinned_file(folder, vibrato)?;
     let expression = pinned_file(folder, expression)?;
-    lilt::open_decoders(&runtime, [&vibrato, &expression], job)
+    pair.open(&runtime, [&vibrato, &expression], job)
 }
 
 #[cfg(test)]

@@ -157,6 +157,7 @@ pub struct Arrangement {
     pub(crate) show_time: bool,
     pub(crate) track_headers: TrackHeadersSide,
     pub(crate) freeze_availability: crate::freeze::Availability,
+    pub(crate) can_transcribe: bool,
     clipboard: Vec<ClipClipboard>,
     range_clipboard: bool,
     clipboard_error: Option<&'static str>,
@@ -214,6 +215,7 @@ impl Default for Arrangement {
             show_time: false,
             track_headers: TrackHeadersSide::default(),
             freeze_availability: Default::default(),
+            can_transcribe: false,
             clipboard: Vec::new(),
             range_clipboard: false,
             clipboard_error: None,
@@ -280,6 +282,7 @@ pub struct ArrangementInput {
     pub consolidate: bool,
     pub(crate) clip_location: Option<crate::file_reveal::ClipLocation>,
     pub(crate) clip_analysis: Option<(TrackId, usize, crate::analysis::ClipAnalysis)>,
+    pub(crate) setup_transcription: bool,
     pub(crate) selection_detail: Option<SelectionDetail>,
     pub(crate) track_edit: Option<(TrackEdit, Vec<TrackId>)>,
     pub(crate) track_freeze: Option<(crate::freeze::Edit, Vec<TrackId>)>,
@@ -3069,6 +3072,11 @@ impl Arrangement {
                 use crate::analysis::{ClipAnalysis, DrumMidiMode, MidiMode};
 
                 ui.menu_button("Convert", |ui| {
+                    ui.strong(if self.can_transcribe {
+                        "Melody and harmony · Basic Pitch"
+                    } else {
+                        "Local conversion · lower accuracy"
+                    });
                     for (label, analysis) in [
                         (
                             "Melody to new MIDI track",
@@ -3078,14 +3086,24 @@ impl Arrangement {
                             "Harmony to new MIDI track",
                             ClipAnalysis::Midi(MidiMode::Harmony),
                         ),
-                        ("Convert Drums", ClipAnalysis::DrumMidi(DrumMidiMode::Drums)),
-                        (
-                            "Slice to New MIDI Track",
-                            ClipAnalysis::DrumMidi(DrumMidiMode::Slice),
-                        ),
                     ] {
                         if ui.button(label).clicked() {
                             input.clip_analysis = Some((track.id, index, analysis));
+                            ui.close();
+                        }
+                    }
+                    if !self.can_transcribe && ui.button("Set up Basic Pitch…").clicked() {
+                        input.setup_transcription = true;
+                        ui.close();
+                    }
+                    ui.separator();
+                    for (label, mode) in [
+                        ("Convert Drums", DrumMidiMode::Drums),
+                        ("Slice to New MIDI Track", DrumMidiMode::Slice),
+                    ] {
+                        if ui.button(label).clicked() {
+                            input.clip_analysis =
+                                Some((track.id, index, ClipAnalysis::DrumMidi(mode)));
                             ui.close();
                         }
                     }

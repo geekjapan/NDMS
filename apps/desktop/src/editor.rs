@@ -314,8 +314,8 @@ impl Editor {
         }
     }
 
-    pub(crate) fn set_lilt_model_folder(&mut self, folder: Option<&std::path::Path>) {
-        self.pitch_expression.lilt.set_model_folder(folder);
+    pub(crate) fn set_lilt_models(&mut self, models: Option<crate::analysis::LiltModels>) {
+        self.pitch_expression.lilt.set_models(models);
     }
 
     pub(crate) fn cancel_gestures(&mut self) {

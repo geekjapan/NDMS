@@ -5,7 +5,6 @@
 use std::{
     collections::BTreeSet,
     f64::consts::TAU,
-    path::{Path, PathBuf},
     sync::{Arc, mpsc},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -17,7 +16,10 @@ use ndms_analysis::{
 };
 use ndms_session::{ClipId, Command, NoteId, NoteLiltEdit, Stamp};
 
-use crate::editor::{SelectedClip, array, number};
+use crate::{
+    analysis::LiltModels,
+    editor::{SelectedClip, array, number},
+};
 
 pub(in crate::editor) struct Decoders {
     pub vibrato: Box<dyn TensorRunner>,
@@ -57,7 +59,7 @@ pub(in crate::editor) struct Lilt {
     controls: Take,
     pending: Option<Pending>,
     message: Option<String>,
-    model_folder: Option<PathBuf>,
+    models: Option<LiltModels>,
     #[cfg(test)]
     pub(in crate::editor) decoder: Option<DecoderFactory>,
 }
@@ -69,9 +71,9 @@ impl Drop for Lilt {
 }
 
 impl Lilt {
-    pub(in crate::editor) fn set_model_folder(&mut self, folder: Option<&Path>) {
-        if self.model_folder.as_deref() != folder {
-            self.model_folder = folder.map(Path::to_owned);
+    pub(in crate::editor) fn set_models(&mut self, models: Option<LiltModels>) {
+        if self.models != models {
+            self.models = models;
             if self
                 .pending
                 .as_ref()
@@ -210,10 +212,14 @@ impl Lilt {
         if self.decoder.is_some() {
             return None;
         }
-        if decoder_pins().is_none() {
-            return Some(MISSING_MODEL_IDENTITY);
+        if self.models.is_some() {
+            return None;
         }
-        self.model_folder.is_none().then_some(SELECT_MODEL_FOLDER)
+        Some(if decoder_pins().is_none() {
+            MISSING_MODEL_IDENTITY
+        } else {
+            SELECT_MODEL_FOLDER
+        })
     }
 
     fn start(
@@ -228,7 +234,7 @@ impl Lilt {
         {
             return Err(reason.into());
         }
-        let folder = self.model_folder.clone();
+        let models = self.models.clone();
         #[cfg(test)]
         let fixture = self.decoder;
         let inputs = selected_takes(target, selection, action, self.controls)?;
@@ -251,11 +257,11 @@ impl Lilt {
                         cancellation: &worker_cancel,
                         progress: &mut |_| {},
                     };
-                    let [vibrato, expression] = crate::analysis::open_lilt(
-                        folder.as_deref().ok_or(SELECT_MODEL_FOLDER)?,
-                        &mut job,
-                    )
-                    .map_err(|error| error.to_string())?;
+                    let [vibrato, expression] = models
+                        .as_ref()
+                        .ok_or(SELECT_MODEL_FOLDER)?
+                        .open(&mut job)
+                        .map_err(|error| error.to_string())?;
                     Ok(Decoders {
                         vibrato: Box::new(vibrato),
                         expression: Box::new(expression),

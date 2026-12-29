@@ -386,14 +386,17 @@ fn f0840_audio_clip_menu_runs_both_model_free_workers() {
     }
 }
 
-fn from_menu(seed: &ProjectSession, label: &str) -> Workspace {
+fn convert_menu(
+    seed: &ProjectSession,
+    models: Option<crate::analysis::Assets>,
+) -> (Desktop, Context, FullOutput) {
     let ctx = Context::default();
     crate::theme::install_offscreen(&ctx, false);
     ctx.enable_accesskit();
     ctx.style_mut(|style| style.animation_time = 0.0);
     let mut app = Desktop::empty(None, Vec::new());
     app.workspace = Some(Workspace::new(seed.document().clone(), &ctx, false));
-    assert!(app.analysis.assets.is_none());
+    app.analysis.assets = models;
     let view = frame(&mut app, &ctx, vec![]);
     click_at(
         &mut app,
@@ -409,6 +412,13 @@ fn from_menu(seed: &ProjectSession, label: &str) -> Workspace {
         PointerButton::Primary,
     );
     let submenu = frame(&mut app, &ctx, vec![]);
+    (app, ctx, submenu)
+}
+
+fn from_menu(seed: &ProjectSession, label: &str) -> Workspace {
+    let (mut app, ctx, submenu) = convert_menu(seed, None);
+    assert!(has_text(&submenu, "Local conversion · lower accuracy"));
+    node(&submenu, "Set up Basic Pitch…");
     frame(
         &mut app,
         &ctx,
@@ -428,6 +438,93 @@ fn from_menu(seed: &ProjectSession, label: &str) -> Workspace {
     let workspace = app.workspace.take().unwrap();
     assert_eq!(workspace.selected_track(), workspace.session.track_id(1));
     workspace
+}
+
+fn has_text(frame: &FullOutput, text: &str) -> bool {
+    frame
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .any(|(_, node)| [node.label(), node.value()].contains(&Some(text)))
+}
+
+#[test]
+fn convert_menu_opens_model_setup_without_editing_or_enabling_a_partial_pair() {
+    use ndms_analysis::AssetStatus::{Missing, Verified};
+    let (scratch, seed) = fixture(percussion);
+    for (pitch, runtime) in [(Verified, Missing), (Missing, Verified)] {
+        let models = crate::analysis::Assets {
+            folder: scratch.path().into(),
+            pitch,
+            runtime: Some(runtime),
+            demucs: Verified,
+            lilt: None,
+        };
+        let (mut app, ctx, menu) = convert_menu(&seed, Some(models));
+        assert!(has_text(&menu, "Local conversion · lower accuracy"));
+        assert!(!has_text(&menu, "Melody and harmony · Basic Pitch"));
+        let stamp = app.workspace.as_ref().unwrap().session.stamp();
+        frame(
+            &mut app,
+            &ctx,
+            vec![Event::AccessKitActionRequest(accesskit::ActionRequest {
+                target: node(&menu, "Set up Basic Pitch…").0,
+                action: accesskit::Action::Click,
+                data: None,
+            })],
+        );
+        let screen = frame(&mut app, &ctx, vec![]);
+        assert!(app.analysis_visible);
+        node(&screen, "Install Basic Pitch…");
+        assert!(!app.analysis.converting());
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(session.stamp(), stamp);
+        assert!(!session.can_undo());
+    }
+}
+
+#[test]
+fn verified_pitch_menu_never_switches_to_local_when_assets_disappear() {
+    use ndms_analysis::AssetStatus::{Missing, Verified};
+    if ndms_analysis::runtime_pin().is_none() {
+        return;
+    }
+    let (scratch, seed) =
+        fixture(|i| (i as f32 * 440.0 * std::f32::consts::TAU / RATE as f32).sin() * 0.2);
+    let models = crate::analysis::Assets {
+        folder: scratch.path().into(),
+        pitch: Verified,
+        runtime: Some(Verified),
+        demucs: Missing,
+        lilt: None,
+    };
+    let (mut app, ctx, menu) = convert_menu(&seed, Some(models));
+    assert!(has_text(&menu, "Melody and harmony · Basic Pitch"));
+    assert!(!has_text(&menu, "Set up Basic Pitch…"));
+    assert!(!has_text(&menu, "Local conversion · lower accuracy"));
+    let stamp = app.workspace.as_ref().unwrap().session.stamp();
+    frame(
+        &mut app,
+        &ctx,
+        vec![Event::AccessKitActionRequest(accesskit::ActionRequest {
+            target: node(&menu, "Melody to new MIDI track").0,
+            action: accesskit::Action::Click,
+            data: None,
+        })],
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.analysis.converting() {
+        app.tick_clip_analysis(&ctx);
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(!app.analysis.can_transcribe());
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(session.stamp(), stamp);
+    assert!(!session.can_undo());
 }
 
 #[test]
