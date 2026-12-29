@@ -1045,6 +1045,58 @@ fn sampler_external_trim_while_disabled_rebuilds_the_selected_grid_on_enable() {
 }
 
 #[test]
+fn sampler_range_field_previews_cuts_and_commits_only_on_release() {
+    let mut h = Harness::new();
+    let mut program = h.program();
+    program.sliced = true;
+    h.set_program(program);
+    let (_, shapes) = h.waveform();
+    let edits = h.click(card_test::text_position(&shapes, "Equal regions"));
+    h.apply(&edits);
+    let before = h.program();
+    let (wave, shapes) = h.waveform();
+    assert!(
+        h.click(card_test::text_position(&shapes, "Range (frames)"))
+            .is_empty()
+    );
+    let (_, shapes) = h.waveform();
+    let from = card_test::text_position(&shapes, "4800");
+    let to = from - egui::vec2(160., 0.);
+    for events in [
+        vec![Event::PointerMoved(from), button(from, true)],
+        vec![Event::PointerMoved(from.lerp(to, 0.5))],
+        vec![Event::PointerMoved(to)],
+    ] {
+        assert!(
+            h.frame(events).1.is_empty(),
+            "range field edited during drag"
+        );
+    }
+    let (shapes, edits) = h.frame(vec![]);
+    assert!(edits.is_empty());
+    let marker = shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Rect(r)
+                if r.rect.size() == egui::vec2(7., 9.) && wave.contains(r.rect.center()) =>
+            {
+                Some(((r.rect.center().x - wave.left()) / wave.width() * 4800.).round() as i64)
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert!(marker < 600);
+    let edits = h.frame(vec![button(to, false)]).1;
+    h.apply(&edits);
+    assert_eq!(h.program().cuts()[0], -marker);
+    assert!(h.controls()[5] < 1.);
+    h.session.undo(h.session.stamp()).unwrap();
+    assert!(h.frame(vec![]).1.is_empty());
+    assert_eq!(h.program(), before);
+    assert_eq!(h.controls()[5], 1.);
+}
+
+#[test]
 fn sampler_range_drag_previews_the_new_grid_before_one_undoable_edit() {
     for (method, expected) in [
         ("Beat cuts", vec![1200, -9000, 10000, -15000, -21000]),
