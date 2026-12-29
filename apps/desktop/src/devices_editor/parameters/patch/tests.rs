@@ -173,7 +173,7 @@ fn every_patch_value_reads_and_types_back() {
 
 #[test]
 fn the_voice_count_names_the_limit_of_the_mode() {
-    // SynthInstrumentCard.cs:383-390, ConsortInstrumentCard.cs:72-85, TwinInstrumentCard.cs:140-147.
+    // SynthInstrumentCard.cs:383-390, TwinInstrumentCard.cs:140-147.
     let label = |kind: i32, values: &[(&str, f64)], active| {
         let parameters: Vec<_> = registered(kind)
             .iter()
@@ -197,19 +197,7 @@ fn the_voice_count_names_the_limit_of_the_mode() {
     let text = |kind, values: &[(&str, f64)], active| label(kind, values, active).unwrap();
     assert_eq!(text(0, &[("voicemode", 0.)], 5), "5/16");
     assert_eq!(text(0, &[("voicemode", 0.5)], 3), "1/1");
-    assert_eq!(text(15, &[("voicemode", 0.), ("truepoly", 0.)], 1), "Mono");
-    assert_eq!(
-        text(15, &[("voicemode", 0.5), ("truepoly", 0.)], 2),
-        "Duo 2/2"
-    );
-    assert_eq!(
-        text(15, &[("voicemode", 1.), ("truepoly", 0.)], 3),
-        "Para 3/4"
-    );
-    assert_eq!(
-        text(15, &[("voicemode", 0.), ("truepoly", 1.)], 9),
-        "Poly 9/16"
-    );
     assert_eq!(text(18, &[("voices", 0.5)], 6), "6/8");
     assert_eq!(label(1, &[], 6), None);
+    assert_eq!(label(15, &[], 6), None);
 }

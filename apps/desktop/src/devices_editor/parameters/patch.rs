@@ -21,7 +21,8 @@ const DIVISIONS: Quantity = Choices(&[
 const RATES: Quantity = Choices(&["1/4", "1/8", "1/8T", "1/16", "1/16T", "1/32"]);
 const SHAPE: Quantity = Choices(&["Lin", "Exp"]);
 
-/// How many voices play, out of how many (the VoiceLabel of each card).
+/// How many voices play, out of how many (the VoiceLabel of each card). The Consort's own panel
+/// has its count.
 pub(in crate::devices_editor) fn voices(
     kind: i32,
     parameters: &[Parameter],
@@ -38,12 +39,6 @@ pub(in crate::devices_editor) fn voices(
     Some(match kind {
         0 if mode()? == 0. => format!("{active}/16"),
         0 => format!("{}/1", active.min(1)),
-        15 if value("truepoly")? > 0.5 => format!("Poly {active}/16"),
-        15 => match mode()? {
-            0. => "Mono".into(),
-            1. => format!("Duo {active}/2"),
-            _ => format!("Para {active}/4"),
-        },
         18 => format!("{active}/{:.0}", 4. + (value("voices")? * 8.).round()),
         _ => return None,
     })
