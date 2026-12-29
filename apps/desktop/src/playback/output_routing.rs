@@ -1110,6 +1110,35 @@ fn f0038_silent_playback_retries_a_virtual_default_on_next_play() {
     assert_eq!(output.config().buffer_frames, Some(256));
     diagnostics::check_virtual_output(&mut playback, false);
     playback.stop();
+    drop(playback);
+
+    // A saved, now unplugged device must not redirect Main to a different default.
+    let selected = "alsa:ndms_virtual".to_owned();
+    let mut restored = Playback::default();
+    restored.route.settings.device_id = Some(selected.clone());
+    restored.preferred = device_settings::Preference::native(&restored.route);
+    assert!(Output::negotiate_playback(&restored.route.settings).is_err());
+    restored.play(&ctx, &session, &tempo, 0.0).unwrap();
+    wait(&mut restored);
+    assert!(restored.silent_output_message().is_some());
+    assert_eq!(restored.preferred.device_id.as_ref(), Some(&selected));
+    restored.pause(&tempo);
+    // CPAL resolves selected IDs through ALSA hints, even for a null PCM.
+    std::fs::write(
+        &config,
+        r#"
+        pcm.!default { type null }
+        pcm.ndms_virtual { type null hint { show on description "Synthetic device" } }
+    "#,
+    )
+    .unwrap();
+    restored.play(&ctx, &session, &tempo, 0.0).unwrap();
+    wait(&mut restored);
+    assert_eq!(
+        restored.output.as_ref().unwrap().config().device_id,
+        selected
+    );
+    restored.stop();
     assert_eq!(session.document().manifest(), &edited);
     session.undo(session.stamp()).unwrap();
     assert_eq!(session.document().manifest(), &original);

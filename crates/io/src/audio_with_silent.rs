@@ -126,6 +126,11 @@ pub(super) fn playback(
         defaults.buffer_frames = None;
         result = negotiate(&defaults);
     }
+    allow_silent(result)
+}
+
+#[cfg(target_os = "linux")]
+fn allow_silent(result: Result<OutputNegotiation, IoError>) -> Result<OutputNegotiation, IoError> {
     match result {
         Ok(OutputNegotiation {
             device: Device::Native(device),
@@ -134,8 +139,22 @@ pub(super) fn playback(
             device: Device::Automatic(device),
             config,
         }),
+        Err(IoError::AudioDeviceUnavailable(_)) => Ok(Output::negotiate_silent()),
         Err(error) if unavailable(&error) => Ok(Output::negotiate_silent()),
         other => other,
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Output {
+    /// Keep a transport clock if a previously selected device is missing. Only
+    /// retry the same device. Explicit connection requests still report errors.
+    pub fn negotiate_resume(settings: &OutputSettings) -> Result<OutputNegotiation, IoError> {
+        if settings.device_id.is_some() {
+            allow_silent(Self::negotiate(settings))
+        } else {
+            Self::negotiate_playback(settings)
+        }
     }
 }
 

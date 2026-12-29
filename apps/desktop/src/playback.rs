@@ -367,6 +367,13 @@ impl From<OutputSettings> for OutputRoute {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NativeConnection {
+    Select,
+    Resume,
+    ChangeBuffer,
+}
+
 #[derive(Clone, Default, PartialEq, Eq)]
 enum OutputMode {
     #[default]
@@ -1837,7 +1844,7 @@ impl Playback {
             }
         }
         self.selecting_mapped_output = true;
-        let result = self.connect_at(ctx, session, route, None, false);
+        let result = self.connect_at(ctx, session, route, None, NativeConnection::Select);
         if result.is_err() {
             self.selecting_mapped_output = false;
         } else {
@@ -1852,7 +1859,7 @@ impl Playback {
         session: &ProjectSession,
         mut route: OutputRoute,
         start_at: Option<f64>,
-        change_buffer: bool,
+        reason: NativeConnection,
     ) -> Result<(), String> {
         if asio_id(&route.settings).is_some() {
             return Err("Connect the ASIO driver again in Audio and MIDI devices.".into());
@@ -1861,19 +1868,20 @@ impl Playback {
         let settings = &route.settings;
         let plan = self.hosted_plan(session)?;
         let target = stamp(session);
-        let negotiation = if change_buffer
-            || (cfg!(target_os = "macos")
-                && self.selecting_mapped_output
-                && settings.buffer_frames.is_some())
-        {
-            Output::negotiate_buffer_change(settings)
-        } else {
-            Output::negotiate_playback(settings)
+        let negotiation = match reason {
+            NativeConnection::ChangeBuffer => Output::negotiate_buffer_change(settings),
+            #[cfg(target_os = "macos")]
+            NativeConnection::Select if settings.buffer_frames.is_some() => {
+                Output::negotiate_buffer_change(settings)
+            }
+            #[cfg(target_os = "linux")]
+            NativeConnection::Resume => Output::negotiate_resume(settings),
+            _ => Output::negotiate_playback(settings),
         };
         if let Ok(next) = &negotiation {
             Self::verify_pairs_device(pairs_device.as_deref(), next)?;
         }
-        if change_buffer
+        if reason == NativeConnection::ChangeBuffer
             && let (Some(output), Ok(next)) = (&self.output, &negotiation)
             && output.config().device_id != next.config().device_id
         {
@@ -2278,7 +2286,13 @@ impl Playback {
             return self.prepare_open(ctx, session, plan, native, route, Some(self.beat));
         }
         if needs_reconnect || self.external_midi.graph_dirty {
-            self.connect_at(ctx, session, self.route.clone(), Some(self.beat), false)?;
+            self.connect_at(
+                ctx,
+                session,
+                self.route.clone(),
+                Some(self.beat),
+                NativeConnection::Resume,
+            )?;
             if self.preparing {
                 return Ok(());
             }
@@ -3859,14 +3873,13 @@ impl Playback {
     pub(crate) fn probe_startup_output(&mut self, ctx: &Context) {
         let missing = Arc::new(AtomicBool::new(false));
         self.startup_output_missing = Some(missing.clone());
+        let settings = self.route.settings.clone();
         let ctx = ctx.clone();
         let _ = std::thread::Builder::new()
             .name("ndms-output-discovery".into())
             .spawn(move || {
                 // ALSA advertises virtual plugins even when there is no default PCM.
-                if Output::negotiate_playback(&OutputSettings::default())
-                    .is_ok_and(|plan| plan.config().is_silent())
-                {
+                if Output::negotiate_resume(&settings).is_ok_and(|plan| plan.config().is_silent()) {
                     missing.store(true, Ordering::Relaxed);
                     ctx.request_repaint();
                 }
