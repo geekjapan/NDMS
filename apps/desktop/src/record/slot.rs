@@ -9,7 +9,7 @@ use std::{
 use eframe::egui::Context;
 use ndms_engine::SceneError;
 use ndms_mcp::{HostOutcome, TakeRetryResult};
-use ndms_realtime::{SessionOutcome, SessionRequestId, Snapshot};
+use ndms_realtime::{SessionEventKind, SessionOutcome, SessionRequestId, Snapshot};
 use ndms_recording::RecordingError;
 use ndms_session::{SessionTakeFollow, SessionTakeKind, SessionTakePlan, Stamp, TrackId};
 
@@ -138,10 +138,17 @@ impl Active {
         }
     }
 
-    /// The output's frame on the take's clock, which runs on while the song loops.
-    /// `None` once this output can no longer be the one that the take started on.
-    fn frame_at(&self, clock: &Snapshot) -> Option<u64> {
-        elapsed(&self.plan, clock)
+    /// The output's frame on the take's clock, which runs on while the song loops or changes
+    /// tempo. `None` once this output can no longer be the one that the take started on.
+    fn frame_at(
+        &self,
+        capture: &Capture,
+        session: &ndms_session::ProjectSession,
+        clock: &Snapshot,
+    ) -> Option<u64> {
+        let frame = elapsed(&self.plan, clock)?;
+        capture
+            .slot_position(session, clock, frame, self.frame)
             .filter(|&frame| frame >= self.frame && clock.device_rate() == Some(self.plan.rate))
     }
 
@@ -197,9 +204,69 @@ impl RemoteSlotTake<'_> {
         }
         self.capture.take_preview()
     }
+
+    /// The beats that the take has recorded at a capture sample.
+    pub(crate) fn beats(&self, tempo: &ndms_transport::TempoMap, sample: i128) -> f64 {
+        self.capture.slot_beats(&self.plan, tempo, sample)
+    }
+
+    pub(crate) fn length(&self, tempo: &ndms_transport::TempoMap, now: u64) -> Option<f64> {
+        self.capture.slot_length(&self.plan, tempo, now)
+    }
+
+    /// The slot's own position while the playhead stands on `beat`. A MIDI slot plays on where a
+    /// tempo edit moves the playhead.
+    pub(super) fn position(&self, beat: f64) -> f64 {
+        (self.capture.slot_counter(&self.plan))
+            .unwrap_or_else(|| (beat - self.plan.start_beat).max(0.0))
+    }
 }
 
 impl RecordingState {
+    /// Whether every slot of the take is recording and can continue through a tempo edit.
+    pub(super) fn slots_take_tempo(&self, project: &ndms_session::ProjectSession) -> bool {
+        let takes = |active: &Active, capture: &Capture| {
+            !active.cancelled
+                && active.retry_boundary.is_none()
+                && active.count_in_clock.is_none()
+                && !active.pending(capture)
+                && capture.slot_takes_tempo(project)
+        };
+        let primary = match (&self.active_slot, &self.phase) {
+            (Some(active), Phase::Capturing(capture)) => takes(active, capture),
+            (None, Phase::Idle) => true,
+            _ => false,
+        };
+        primary
+            && (self.joined_slots.iter())
+                .all(|slot| (slot.capture()).is_some_and(|capture| takes(&slot.active, capture)))
+    }
+
+    fn slot_lanes_mut(&mut self) -> impl Iterator<Item = (&mut Active, &mut Capture)> {
+        let primary = match (&mut self.active_slot, &mut self.phase) {
+            (Some(active), Phase::Capturing(capture)) => Some((active, capture.as_mut())),
+            _ => None,
+        };
+        let joined = (self.joined_slots.iter_mut()).filter_map(|slot| match &mut slot.phase {
+            JoinPhase::Capturing(capture) => Some((&mut slot.active, capture.as_mut())),
+            JoinPhase::Finishing(..) => None,
+        });
+        primary.into_iter().chain(joined)
+    }
+
+    pub(super) fn slots_follow_tempo(
+        &mut self,
+        project: &ndms_session::ProjectSession,
+        before: &ndms_transport::TempoMap,
+        loss: Option<u64>,
+    ) {
+        for (active, capture) in self.slot_lanes_mut() {
+            capture.slot_follows_tempo(&mut active.plan, project, before, loss);
+        }
+        // The tempo is an undo step of its own between two landings.
+        self.previous_slot_landing = None;
+    }
+
     pub(super) fn awaiting_slot_retry(&self) -> bool {
         self.active_slot
             .as_ref()
@@ -479,7 +546,7 @@ impl Desktop {
         Ok(plan)
     }
 
-    fn start_slot_join(
+    pub(super) fn start_slot_join(
         &mut self,
         plan: SessionTakePlan,
         open: OpenSlotCapture,
@@ -545,17 +612,11 @@ impl Desktop {
         if self.recording.joined_slots.is_empty() {
             return;
         }
-        let clock = self.workspace.as_ref().and_then(|workspace| {
-            let session = &workspace.session;
-            let clock = self
-                .playback
-                .live_slot_take_clock(session, self.recording.slot_take_start?)?;
-            let beat = session
-                .playback_tempo()
-                .ok()?
-                .frame_to_beat(clock.position, clock.sample_rate);
-            (clock.playing && (clock.session_beat - beat).abs() <= 1e-4)
-                .then_some((session.stamp(), clock))
+        let project = self.workspace.as_ref().map(|workspace| &workspace.session);
+        let clock = project.and_then(|session| {
+            self.playback
+                .live_slot_take_clock(session, self.recording.slot_take_start?)
+                .filter(|clock| clock.playing)
         });
         let awaiting = self.recording.awaiting_slot_retry();
         let mut index = 0;
@@ -564,9 +625,10 @@ impl Desktop {
             match &mut slot.phase {
                 JoinPhase::Capturing(capture) => {
                     if !capture.stopping() {
-                        let current = clock
-                            .filter(|(stamp, _)| *stamp == slot.active.plan.stamp)
-                            .and_then(|(_, clock)| slot.active.frame_at(&clock));
+                        let current = clock.zip(project).and_then(|(clock, session)| {
+                            (session.stamp() == slot.active.plan.stamp)
+                                .then(|| slot.active.frame_at(capture, session, &clock))?
+                        });
                         if let Some(frame) = current {
                             slot.active.frame = frame;
                         } else {
@@ -918,6 +980,25 @@ impl Desktop {
         Ok(())
     }
 
+    /// Place the callback's tempo changes in every slot take that waits for one.
+    pub(super) fn poll_slot_tempo(&mut self) {
+        if !self.recording.awaits_tempo() {
+            return;
+        }
+        while let Some(event) = self.playback.recording_session_event() {
+            self.playback.accept_scene_snapshot_event(event);
+            if let SessionEventKind::TakeTempo { next, frame, clock } = event.kind {
+                for (active, capture) in self.recording.slot_lanes_mut() {
+                    capture.slot_tempo_event(&mut active.plan, next, frame, clock);
+                }
+            }
+        }
+        let loss = self.playback.recording_session_loss();
+        for (_, capture) in self.recording.slot_lanes_mut() {
+            capture.slot_tempo_loss(loss);
+        }
+    }
+
     pub(super) fn poll_slot_recording(&mut self, open: OpenSlotCapture) {
         let retry_cancelled = self
             .recording
@@ -954,13 +1035,10 @@ impl Desktop {
             let clock = self
                 .playback
                 .live_slot_take_clock(session, self.recording.slot_take_start?)?;
-            let map = session.playback_tempo().ok()?;
-            let beat = map.frame_to_beat(clock.position, clock.sample_rate);
-            ((clock.session_beat - beat).abs() <= 1e-4).then_some(clock)
+            let frame = active.frame_at(capture, session, &clock)?;
+            Some((clock, frame))
         });
-        if let Some(clock) = clock
-            && let Some(frame) = active.frame_at(&clock)
-        {
+        if let Some((clock, frame)) = clock {
             if clock.playing
                 && active
                     .count_in_clock
@@ -1081,17 +1159,25 @@ impl Desktop {
         let awaiting = self.recording.awaiting_slot_retry();
         // Input may lead the transport. Use the same output snapshot for every lane,
         // even when Stop arrives between the callback and the next UI tick.
-        if let Some(clock) = self.workspace.as_ref().and_then(|workspace| {
-            self.playback
-                .live_slot_take_clock(&workspace.session, self.recording.slot_take_start?)
-        }) {
-            for lane in self.recording.active_slot.iter_mut().chain(
-                self.recording
-                    .joined_slots
-                    .iter_mut()
-                    .map(|slot| &mut slot.active),
-            ) {
-                lane.frame = lane.frame_at(&clock).unwrap_or(lane.frame);
+        if let Some(workspace) = &self.workspace
+            && let Some(first) = self.recording.slot_take_start
+            && let Some(clock) = self
+                .playback
+                .live_slot_take_clock(&workspace.session, first)
+        {
+            let recording = &mut self.recording;
+            if let (Some(lane), Phase::Capturing(capture)) =
+                (&mut recording.active_slot, &recording.phase)
+            {
+                let frame = lane.frame_at(capture, &workspace.session, &clock);
+                lane.frame = frame.unwrap_or(lane.frame);
+            }
+            for slot in &mut recording.joined_slots {
+                if let JoinPhase::Capturing(capture) = &slot.phase {
+                    let lane = &mut slot.active;
+                    let frame = lane.frame_at(capture, &workspace.session, &clock);
+                    lane.frame = frame.unwrap_or(lane.frame);
+                }
             }
         }
         if target.is_none()
@@ -1239,7 +1325,10 @@ impl Desktop {
                     landing.track,
                     landing.scene,
                 ) {
-                    Ok(frame) if landing.follow.is_some() => {
+                    // A new graph drops launches the callback has not taken yet.
+                    Ok(frame)
+                        if landing.follow.is_some() || self.recording.tapped_tempo.is_some() =>
+                    {
                         landing.launched = Some(frame);
                         true
                     }
@@ -1974,6 +2063,124 @@ mod tests {
             assert!(Instant::now() < until, "the recorded slot did not start");
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn f0140_a_tapped_tempo_waits_until_the_recorded_slots_land_and_relaunch() {
+        let ctx = Context::default();
+        let root = tempfile::tempdir().unwrap();
+        let document = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion": 39, "transport": {"bpm":120},
+                "session": {"launchQuant":0}, "sceneCount": 1,
+                "tracks": [
+                    {"type":0,"armed":true,"inputFirst":1,"inputWidth":1},
+                    {"type":1,"armed":true,"instrument":{"kind":0}}
+                ]
+            }))
+            .unwrap();
+        let mut app = Desktop::empty(None, Vec::new());
+        app.workspace = Some(Workspace::new(document.clone(), &ctx, false));
+        app.recording.recovery_root = Some(root.path().to_owned());
+        let session = &app.workspace.as_ref().unwrap().session;
+        let tracks = [session.track_id(0).unwrap(), session.track_id(1).unwrap()];
+        let stamp = session.stamp();
+        app.playback.connect_recording_test_clock(session);
+        app.playback.play_recording_test_clock();
+        let until = Instant::now() + Duration::from_secs(12);
+        let tick = |app: &mut Desktop| {
+            assert!(Instant::now() < until, "{:?}", app.recording.message);
+            let workspace = app.workspace.as_mut().unwrap();
+            let end = workspace.end_beat();
+            app.playback.tick(
+                &ctx,
+                &mut workspace.session,
+                &workspace.song.tempo,
+                end,
+                crate::playback::RecordingActivity {
+                    transport: app.recording.holds_transport(),
+                    strata: false,
+                },
+                |_| {},
+            );
+            app.recording_tick(&ctx);
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        let bpm = |app: &Desktop| app.workspace.as_ref().unwrap().song.base_bpm;
+        while app
+            .plan_slot(tracks[0], 0)
+            .map_or(true, |(_, count)| count.is_some())
+        {
+            tick(&mut app);
+        }
+        let (audio, _) = app.plan_slot(tracks[0], 0).unwrap();
+        app.start_slot_plan(stamp, audio, None, None, Capture::synthetic_slot)
+            .unwrap();
+        let midi = loop {
+            let plan = app.plan_slot_join(tracks[1], 0).unwrap();
+            if plan.start_frame > audio.start_frame {
+                break plan;
+            }
+            tick(&mut app);
+        };
+        app.start_slot_join(midi, Capture::synthetic_slot).unwrap();
+
+        app.dispatch(
+            Action::Recording(RecordingAction::StopSlot(tracks[0])),
+            &ctx,
+        );
+        while app.recording.active_slot.is_some() {
+            tick(&mut app);
+        }
+        assert!(app.recording.busy());
+        assert_eq!(bpm(&app), 120.0);
+        app.dispatch(Action::Recording(RecordingAction::Stop), &ctx);
+        let stopped = app.workspace.as_ref().unwrap().session.stamp();
+        app.dispatch(Action::TapTempo(10.0), &ctx);
+        app.dispatch(Action::TapTempo(10.4), &ctx);
+        assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stopped);
+        let mut waited = false;
+        while bpm(&app) == 120.0 {
+            waited |= app
+                .recording
+                .slot_landings
+                .iter()
+                .any(|landing| landing.launched.is_some());
+            tick(&mut app);
+        }
+        assert!(waited, "the tempo did not wait for the slot to launch");
+        assert_eq!(bpm(&app), 150.0);
+        assert!(!app.recording.busy() && app.recording.slot_landings.is_empty());
+        while !app
+            .playback
+            .slot_recording_clock(&app.workspace.as_ref().unwrap().session)
+            .is_some_and(|clock| clock.session_slots_active)
+        {
+            tick(&mut app);
+        }
+
+        let rows = |app: &Desktop| {
+            let session = &app.workspace.as_ref().unwrap().session;
+            session.document().manifest()["tracks"].clone()
+        };
+        let recorded = rows(&app);
+        let sample = Path::new(
+            recorded[0]["sessionSlots"][0]["audio"]["sample"]
+                .as_str()
+                .unwrap(),
+        );
+        let (wav, _) = ndms_media::Audio::read_with_channels(sample).unwrap();
+        assert_eq!(wav.frames, vec![[0.25; 2]; 2_048]);
+        let onset = &recorded[1]["sessionSlots"][0]["notes"][0]["start"];
+        assert!((onset.as_f64().unwrap() - 0.005).abs() < 1e-12);
+
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(bpm(&app), 120.0);
+        assert_eq!(rows(&app), recorded);
+        app.dispatch(Action::Undo, &ctx);
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(session.document().manifest(), document.manifest());
+        assert!(!session.can_undo());
     }
 
     #[test]

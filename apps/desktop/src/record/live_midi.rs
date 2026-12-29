@@ -5,7 +5,6 @@
 use eframe::egui::{self, Color32, Painter, Rect, Sense, Stroke, Ui, pos2, vec2};
 use ndms_recording::{MidiReplay, RecordingSpan, TakePreview};
 use ndms_session::{ProjectSession, SessionTakeKind, TrackId};
-use ndms_transport::TempoMap;
 
 use super::{Phase, RecordingState};
 use crate::arrangement::Selection;
@@ -181,18 +180,10 @@ impl RecordingState {
                     return None;
                 }
                 let (preview, now) = take.preview()?;
-                let elapsed = now.saturating_sub(plan.count_in_frames);
-                let relative = |sample: i128| {
-                    let frame = (sample - i128::from(plan.count_in_frames))
-                        .max(i128::from(plan.start_frame));
-                    (tempo.beat_at_sample(frame as f64, plan.rate) - plan.start_beat).max(0.0)
-                };
+                let relative = |sample: i128| take.beats(&tempo, sample);
                 let notes = MidiTake::notes(&preview, now.into(), plan.rate, relative);
                 let position = relative(now.into());
-                let length = plan
-                    .clip_length(&tempo, elapsed)
-                    .unwrap_or(4.0)
-                    .max(position);
+                let length = (take.length(&tempo, now)).unwrap_or(4.0).max(position);
                 Some(MidiTake {
                     track: plan.track,
                     scene: Some(plan.scene),
@@ -213,18 +204,25 @@ impl MidiTake {
         !self.notes.is_empty()
     }
 
+    #[cfg(test)]
+    pub(super) fn note_spans(&self) -> Vec<(f64, f64)> {
+        self.notes
+            .iter()
+            .map(|note| (note.start, note.end))
+            .collect()
+    }
+
     pub(super) fn arrangement(
         session: &ProjectSession,
         preview: &TakePreview,
         span: RecordingSpan,
         now: i128,
         rate: u32,
-        tempo: &TempoMap,
+        beat: impl Fn(i128) -> f64,
         replace: Option<u64>,
     ) -> Option<Self> {
         let track = session.track_id(preview.track())?;
         let begin = span.punch_in.unwrap_or(span.start);
-        let beat = |frame: i128| tempo.beat_at_sample(frame as f64, rate);
         let row = &session.document().manifest()["tracks"][preview.track()];
         let target_clip = ndms_recording::midi_recording_target(
             crate::song::array(&row["midiClips"]),
@@ -257,7 +255,11 @@ impl MidiTake {
                 let until = stop.min(boundary);
                 let shift = i128::from(part.frame) - i128::from(frame);
                 let left = beat(sample + shift);
-                let right = beat(until + shift);
+                let mut right = beat(until + shift);
+                if right <= left && until > sample {
+                    // A slower tempo took the playhead back past the start of the note.
+                    right = left + ndms_recording::RETURNED_NOTE_BEATS;
+                }
                 if until == boundary
                     && release != Some(until)
                     && right - left < ndms_recording::MIN_LOOP_HEAD_BEATS

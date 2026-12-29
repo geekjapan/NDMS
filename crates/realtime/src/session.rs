@@ -226,6 +226,13 @@ pub enum SessionEventKind {
         next: GraphStamp,
         frame: u64,
     },
+    /// The take continues on a graph with another project tempo. `frame` is the outgoing
+    /// position. `clock` gives the position and tempo of the same instant in the next graph.
+    TakeTempo {
+        next: GraphStamp,
+        frame: u64,
+        clock: SessionTempo,
+    },
     RenderFault {
         frame: u64,
     },
@@ -394,6 +401,7 @@ pub(crate) struct SessionAudio {
     closed_through: Arc<AtomicU64>,
     event_sequence: u64,
     capture_clock: Option<(GraphStamp, SessionRequestId)>,
+    // Modulo 2^64: a faster tempo moves the position back, a slower one moves it ahead.
     capture_wrap_offset: u64,
     /// Frames removed from the transport by every song loop wrap so far.
     pub looped_frames: u64,
@@ -560,7 +568,7 @@ impl SessionObserver for Performance<'_> {
     fn wrapped(&mut self, end: u64, landing: u64) {
         self.audio.looped_frames += end - landing;
         if let Some(stamp) = self.audio.recording_stamp() {
-            self.audio.capture_wrap_offset += end - landing;
+            self.audio.shift_capture_clock(end, landing);
             self.audio
                 .event(stamp, SessionEventKind::Wrapped { end, landing });
         }
@@ -588,7 +596,42 @@ impl SessionAudio {
     pub fn recording_position(&self, position: u64) -> Option<(SessionRequestId, u64)> {
         let (_, request) = self.capture_clock?;
         self.recording_stamp()?;
-        Some((request, position + self.capture_wrap_offset))
+        Some((request, position.wrapping_add(self.capture_wrap_offset)))
+    }
+
+    fn shift_capture_clock(&mut self, from: u64, to: u64) {
+        self.capture_wrap_offset = self.capture_wrap_offset.wrapping_add(from).wrapping_sub(to);
+    }
+
+    /// Keep the pass open across a tempo change. Slots the next graph could not continue stop.
+    pub fn carry_tempo(
+        &mut self,
+        stamp: GraphStamp,
+        previous: &Renderer,
+        frame: u64,
+        next: GraphStamp,
+        renderer: &Renderer,
+    ) {
+        let landing = renderer.position();
+        self.shift_capture_clock(frame, landing);
+        let clock = SessionTempo::new(landing, renderer.session_beat(), renderer.session_bpm());
+        self.event(stamp, SessionEventKind::TakeTempo { next, frame, clock });
+        for track in 0..previous.session_track_count() {
+            if let Some(scene) = previous.active_slot(track)
+                && renderer.active_slot(track).is_none()
+            {
+                self.transition(
+                    stamp,
+                    SessionTransition {
+                        track,
+                        scene,
+                        frame: landing,
+                        started: false,
+                        capture: None,
+                    },
+                );
+            }
+        }
     }
 
     pub fn count(&self) -> usize {
@@ -645,9 +688,9 @@ impl SessionAudio {
                 self.capture_clock = None;
                 original.unwrap_or(stamp)
             }
-            SessionEventKind::Transition(_) | SessionEventKind::RenderFault { .. } => {
-                self.recording_stamp().unwrap_or(stamp)
-            }
+            SessionEventKind::Transition(_)
+            | SessionEventKind::TakeTempo { .. }
+            | SessionEventKind::RenderFault { .. } => self.recording_stamp().unwrap_or(stamp),
             _ => stamp,
         };
         self.event_sequence = self.event_sequence.wrapping_add(1);

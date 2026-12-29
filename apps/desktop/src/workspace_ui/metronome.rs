@@ -216,9 +216,10 @@ impl Editor {
         workspace: &Workspace,
         playback: &mut Playback,
         settings: &mut crate::settings::Settings,
-        blocked: bool,
+        recording: Option<&mut crate::record::RecordingState>,
         actions: &mut Vec<Action>,
     ) {
+        let blocked = recording.is_none();
         let language = settings.preview().ui_language();
         let translation = settings.preview().translation();
         let preferences = &mut settings.current;
@@ -327,6 +328,10 @@ impl Editor {
                 }
                 Tab::Options => {
                     Self::set_preview(&mut self.panel, playback, None);
+                    if let Some(recording) = recording {
+                        recording.show_count_in(ui, language);
+                        ui.separator();
+                    }
                     if let Some(edited) = crate::edit_grid::meter_accent_editor(ui, marker) {
                         actions.push(Action::PanelCommands(
                             stamp,

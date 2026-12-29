@@ -285,9 +285,16 @@ impl TrackInstrument {
     }
 
     /// The song loops `beats` away, to `beat`.
-    pub(crate) fn time_jump(&mut self, beats: f64, beat: f64) {
+    pub(crate) fn midi_time_jump(&mut self, beats: f64) {
+        if let Self::Rack(rack, _) = self {
+            rack.midi_time_jump(beats);
+        }
+    }
+
+    /// The song looped to `beat`, with nothing cut off.
+    pub(crate) fn loop_to(&mut self, beat: f64) {
         match self {
-            Self::Rack(rack, _) => rack.time_jump(beats, beat),
+            Self::Rack(rack, _) => rack.loop_to(beat),
             Self::Leaf(leaf) => leaf.loop_to(beat),
             _ => {}
         }
@@ -898,13 +905,21 @@ impl TrackMidi {
         }
     }
 
-    /// The song looped `beats` away, to `start`, with nothing cut off.
-    pub(crate) fn time_jump(&mut self, beats: f64, start: u64) {
+    pub(crate) fn time_jump(&mut self, beats: f64) {
         for stage in &mut self.stages {
             match stage {
                 MidiStage::Leaf(_, chain) => chain.time_jump(beats),
                 MidiStage::Rack(_, rack) => rack.time_jump(beats),
-                MidiStage::Custom(_, custom) => custom.continue_midi_at(start),
+                MidiStage::Custom(..) => {}
+            }
+        }
+    }
+
+    /// The song looped to `start`, with nothing cut off. Custom effects count frames, not beats.
+    pub(crate) fn loop_to(&mut self, start: u64) {
+        for stage in &mut self.stages {
+            if let MidiStage::Custom(_, custom) = stage {
+                custom.continue_midi_at(start);
             }
         }
     }
