@@ -51,6 +51,7 @@ fn new(state: Option<&[u8]>, dto: Value, rate: u32) -> Result<Instrument, Instru
             ("text.wav", &b"not audio"[..]),
             ("cut.wav", &wav[..wav.len() - 100]),
             ("empty.wav", &[]),
+            ("other.wav", &wav[..]),
         ] {
             std::fs::write(bundle.join("samples").join(name), bytes).unwrap();
         }
@@ -589,3 +590,5 @@ fn observed_rhythm_pad_insert_requires_routing_fallback() {
 
 #[path = "rhythm/automation.rs"]
 mod automation;
+#[path = "rhythm/edits.rs"]
+mod edits;

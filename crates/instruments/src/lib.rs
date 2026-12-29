@@ -225,6 +225,9 @@ pub(crate) trait VoiceEngine: Send {
     fn rhythm_mut(&mut self) -> Option<&mut rhythm::Rhythm> {
         None
     }
+    fn twin_mut(&mut self) -> Option<&mut twin::Twin> {
+        None
+    }
     fn rhythm(&self) -> Option<&rhythm::Rhythm> {
         None
     }
@@ -722,17 +725,55 @@ impl Instrument {
         }
     }
 
-    /// Keep a queued bank change when a sample slot is replaced in a running Rhythm.
-    pub fn continue_rhythm_from(&mut self, previous: &mut Self) {
-        if let (Some(next), Some(old)) = (
+    /// Continue what a new program can take over from the running device: the voices of a
+    /// Sampler, a Rhythm or a Twin, or only the pattern position of a Rhythm with a new sample.
+    /// Returns whether the voices play on.
+    pub fn continue_program_from(&mut self, previous: &mut Self) -> bool {
+        self.continue_rhythm_from(previous)
+            || self.continue_twin_from(previous)
+            || self.continue_sampler_from(previous)
+    }
+
+    /// Let a running Rhythm play on through an edit of its steps, sources, effects or macros.
+    /// A new sample only keeps a queued bank change.
+    pub fn continue_rhythm_from(&mut self, previous: &mut Self) -> bool {
+        let (Some(next), Some(old)) = (
             self.device.as_deref_mut().and_then(VoiceEngine::rhythm_mut),
             previous
                 .device
                 .as_deref_mut()
                 .and_then(VoiceEngine::rhythm_mut),
-        ) {
-            next.continue_pattern_from(old);
+        ) else {
+            return false;
+        };
+        if let Some(actions) = &mut previous.actions {
+            actions.drain(|action| old.apply_action(action));
         }
+        next.continue_from(old)
+    }
+
+    /// Give the running Twin the edited patterns and controls. Nota publishes both to the
+    /// playing device (TwinSeq.cpp:369-498, Twin.cpp:757-812).
+    fn continue_twin_from(&mut self, previous: &mut Self) -> bool {
+        let live = self.follows_control_edits
+            && self.control_values.len() == previous.control_values.len()
+            && (self.control_values.iter().zip(&previous.control_values))
+                .enumerate()
+                .all(|(index, (next, old))| {
+                    next == old || twin_authoring::twin_automation_parameter_supported(index)
+                });
+        let (Some(next), Some(old)) = (
+            self.device.as_deref_mut().and_then(VoiceEngine::twin_mut),
+            (previous.device.as_deref_mut()).and_then(VoiceEngine::twin_mut),
+        ) else {
+            return false;
+        };
+        if !live {
+            return false;
+        }
+        next.exchange_patterns(old);
+        self.continue_midi_routing_from(previous);
+        true
     }
 
     /// Preserve a Sampler's voice cursors when replacing its prepared program.

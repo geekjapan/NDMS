@@ -1121,7 +1121,19 @@ pub(super) fn mod_fx_preview(
     Ok(voices)
 }
 
+impl Twin {
+    pub(crate) fn exchange_patterns(&mut self, other: &mut Self) {
+        self.sequence.exchange_patterns(&mut other.sequence);
+        self.quiet_frames = 0;
+        other.quiet_frames = 0;
+    }
+}
+
 impl VoiceEngine for Twin {
+    fn twin_mut(&mut self) -> Option<&mut Twin> {
+        Some(self)
+    }
+
     fn editor_actions_survive_seek(&self) -> bool {
         true
     }

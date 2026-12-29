@@ -1939,7 +1939,7 @@ impl Renderer {
                 (self.tracks.get_mut(track), previous.tracks.get_mut(track))
         {
             let changed = next.bypassed != old.bypassed;
-            let mut continued_sampler = false;
+            let mut continued_program = false;
             if !next.bypassed
                 && !old.bypassed
                 && let (
@@ -1947,13 +1947,12 @@ impl Renderer {
                     crate::rack::TrackInstrument::Leaf(old),
                 ) = (&mut next.instrument, &mut old.instrument)
             {
-                next.continue_rhythm_from(old);
-                continued_sampler = next.continue_sampler_from(old);
+                continued_program = next.continue_program_from(old);
             } else if next.bypassed && !old.bypassed {
                 next.fade_from(old);
                 self.bypass_fade_track = Some(track);
             }
-            if !changed && !continued_sampler {
+            if !changed && !continued_program {
                 return;
             }
             if changed
@@ -1975,7 +1974,7 @@ impl Renderer {
                 {
                     next.chain.continue_grouped(&mut old.chain, 0, 0, 0, None);
                     if (index != track && next.instrument.continue_unchanged(&mut old.instrument))
-                        || (index == track && continued_sampler)
+                        || (index == track && continued_program)
                     {
                         if let (Some(midi), Some(old)) = (&mut self.midi, &mut previous.midi) {
                             midi.continue_track_notes(old, index);

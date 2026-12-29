@@ -1097,3 +1097,80 @@ fn live_pattern_selection_before_a_swung_note_is_still_immediate() {
     assert_eq!(pcm.iter().position(|v| v[0].abs() > 1e-6), Some(4502));
     assert!(pcm[4500..].iter().flatten().any(|v| v.abs() > 0.01));
 }
+
+/// Nota ea4778c2, TwinSeq.cpp:369-498 and Twin.cpp:808: an edit publishes the patterns to the
+/// playing device, so its voices, its effects and the place in the pattern stay.
+#[test]
+fn a_pattern_edit_keeps_the_voices_the_effects_and_the_place() {
+    use ndms_instruments::twin_authoring::{TwinProgram, TwinStep, twin_parameter_index};
+
+    const BLOCK: usize = 256;
+    const TEMPO: f64 = 8192.0; // frames per beat, 2048 for a step at the default rate
+    let program = |later: &[u8], cutoff: f32| {
+        let mut state = None;
+        for (id, value) in [
+            ("seq.on", 1.0),
+            ("lo.a.dlyon", 1.0),
+            ("lo.a.revon", 1.0),
+            ("lo.a.ldcut", cutoff),
+        ] {
+            let index = twin_parameter_index(id).unwrap();
+            let edited = ndms_instruments::with_parameter_value(18, state.as_deref(), index, value);
+            state = Some(edited.unwrap());
+        }
+        let mut program = TwinProgram::read(state.as_deref()).unwrap();
+        let mut steps = vec![
+            TwinStep {
+                notes: vec![48, 55],
+                velocity: 100,
+                gate: 101,
+            },
+            TwinStep {
+                notes: vec![48],
+                velocity: 100,
+                gate: 80,
+            },
+        ];
+        steps.extend([vec![], vec![], later.to_vec()].map(|notes| TwinStep {
+            notes,
+            velocity: 100,
+            gate: 50,
+        }));
+        program.replace_pattern(0, &steps, false).unwrap();
+        program.capture_state().unwrap()
+    };
+    let play = |synth: &mut Instrument, blocks: std::ops::Range<usize>| {
+        let mut output = Vec::new();
+        for block in blocks {
+            synth.set_transport((block * BLOCK) as f64 / TEMPO, TEMPO, true);
+            let mut audio = [[0.0; 2]; BLOCK];
+            allocator::assert_no_heap(|| synth.process(&mut audio, &[]));
+            output.extend(audio);
+        }
+        output
+    };
+    let (before, after) = (program(&[], 0.5), program(&[60, 67], 0.5));
+    for at in [12, 24] {
+        let mut reference = new(Some(&after), 48_000).unwrap();
+        play(&mut reference, 0..at);
+        let expected = play(&mut reference, at..80);
+        assert!(expected[..BLOCK].iter().flatten().any(|v| v.abs() > 0.001));
+        let mut old = new(Some(&before), 48_000).unwrap();
+        play(&mut old, 0..at);
+        let mut next = new(Some(&after), 48_000).unwrap();
+        allocator::assert_no_heap(|| assert!(next.continue_program_from(&mut old)));
+        assert!(play(&mut next, at..80) == expected, "{at}");
+    }
+
+    // A preset brings both: its controls move on the playing device too.
+    let mut reference = new(Some(&after), 48_000).unwrap();
+    let mut old = new(Some(&before), 48_000).unwrap();
+    for synth in [&mut reference, &mut old] {
+        play(synth, 0..12);
+    }
+    let cutoff = twin_parameter_index("lo.a.ldcut").unwrap();
+    reference.set_automated_parameter(cutoff, 0.9);
+    let mut next = new(Some(&program(&[60, 67], 0.9)), 48_000).unwrap();
+    assert!(next.continue_program_from(&mut old));
+    assert!(play(&mut next, 12..80) == play(&mut reference, 12..80));
+}
