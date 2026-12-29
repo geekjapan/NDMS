@@ -2362,3 +2362,54 @@ fn zoomed_reversed_waveforms_anchor_scroll_trim_and_restore_the_sample_view() {
         assert_eq!(view.editor.take_seek(), None);
     }
 }
+
+#[test]
+fn sample_zoom_resolves_two_transients_inside_one_overview_bin_in_both_directions() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::create_dir(temp.path().join("samples")).unwrap();
+    let mut frames = vec![[0.; 2]; 96_000];
+    frames[48_001] = [0.9; 2];
+    frames[48_009] = [0.8; 2];
+    ndms_media::Audio {
+        sample_rate: 48000,
+        frames: frames.clone(),
+    }
+    .write_wav(&temp.path().join(SAMPLE))
+    .unwrap();
+    let mut manifest = ProjectDocument::new().manifest().clone();
+    manifest["tracks"] = json!([{"type":0,"audioClips":[
+        {"sample":SAMPLE,"lengthFrames":96000},
+        {"sample":SAMPLE,"startBeat":4,"lengthFrames":96000,"warpEnabled":1,"warpBeats":4,"reversed":true,
+        "warpMarkers":[{"src":0,"beat":0},{"src":48000,"beat":2},{"src":96000,"beat":4}]}
+    ]}]);
+    std::fs::write(temp.path().join("project.json"), manifest.to_string()).unwrap();
+    let session = ProjectSession::new(ProjectDocument::open(temp.path()).unwrap());
+    let mut view = EnvelopeView::new();
+    view.assets = assets(frames);
+    for index in [0, 1] {
+        let (output, _) = view.draw(&session, index, 10., vec![]);
+        let center = wave_rect(&output).center();
+        let mut events = vec![Event::PointerMoved(center), Event::Zoom(4096.)];
+        let start = std::time::Instant::now();
+        loop {
+            let (output, commands) = view.draw(&session, index, 10., std::mem::take(&mut events));
+            assert!(commands.is_empty());
+            let rect = wave_rect(&output);
+            let mid = rect.center().y + TIME_HEADER * 0.5;
+            let px = 8.; // Maximum zoom, in points per sample.
+            let x =
+                |sample: f32| rect.center().x + if index == 0 { px } else { -px } * (sample + 0.5);
+            let has_peak = |frame| {
+                output.shapes.iter().any(|s|matches!(&s.shape,Shape::Mesh(m) if m.vertices.iter().any(|v| (v.pos.x-x(frame)).abs()<0.75 && v.pos.y < mid - rect.height()*0.23)))
+            };
+            if has_peak(1.) && !has_peak(5.) && has_peak(9.) {
+                break;
+            }
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(5),
+                "missing sample detail for clip {index}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+}

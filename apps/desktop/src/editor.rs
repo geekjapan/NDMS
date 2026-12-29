@@ -3118,13 +3118,18 @@ impl Editor {
             wave_area.center().y,
             Stroke::new(1.0, GRID),
         );
+        let source_at = |x| window.mirror(axis.at(x));
+        let (detail, base) = self
+            .audio_tools
+            .detail
+            .visible(target, wave, &painter, wave_area, source_at);
         audio_view::waveform_with_envelope(
             &painter,
             wave_area,
-            wave,
+            detail,
             (WaveformStyle::Smooth, track_color(target.track.color)),
             edit.preview != ClipAdsr::default() || !volume.is_empty(),
-            |x| window.mirror(window.played_start() + played_at(x)),
+            |x| source_at(x) - base,
             |x| {
                 let beat = beat_at(x) - target.clip.start;
                 *gain as f32

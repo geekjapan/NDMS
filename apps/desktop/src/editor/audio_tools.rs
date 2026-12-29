@@ -9,6 +9,7 @@ use super::{SelectedClip, audio_view::primary_release, tools::Tool, *};
 
 mod commands;
 mod controls;
+mod detail;
 mod edits;
 mod trim;
 mod view;
@@ -39,6 +40,7 @@ enum Line {
 
 #[derive(Default)]
 pub(super) struct AudioTools {
+    pub(super) detail: detail::Detail,
     pub(super) view: view::WaveView,
     primary: Tool,
     lane: Option<Lane>,

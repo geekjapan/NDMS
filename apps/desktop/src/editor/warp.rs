@@ -424,7 +424,7 @@ pub(crate) fn read_mapping(
 pub(super) fn waveform(
     ui: &mut Ui,
     target: SelectedClip<'_>,
-    wave: &Waveform,
+    wave: &std::sync::Arc<Waveform>,
     mut timing: Timing,
     (position, seek): (f64, &mut Option<f64>),
     settings: &mut GridSettings,
@@ -782,13 +782,17 @@ pub(super) fn waveform(
     let wave_area =
         Rect::from_min_max(pos2(rect.left(), rect.top() + super::TIME_HEADER), rect.max);
     let volume = audio_tools::read_points(target.data, ndms_session::ClipEnvelopeLane::Volume);
+    let source = |x| source_at(&mapping.markers, mirror(played_at(x)));
+    let (detail, base) = tools
+        .detail
+        .visible(target, wave, &painter, wave_area, source);
     audio_view::waveform_with_envelope(
         &painter,
         wave_area,
-        wave,
+        detail,
         (WaveformStyle::Smooth, track_color(target.track.color)),
         edit.preview != ClipAdsr::default() || !volume.is_empty(),
-        |x| source_at(&mapping.markers, mirror(played_at(x))),
+        |x| source(x) - base,
         |x| {
             let played = played_at(x) - played_start;
             let level = if (0.0..=length).contains(&played) {
