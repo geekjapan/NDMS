@@ -16,6 +16,7 @@ use crate::units::physical::{CONTACT, DECAY, MODES, NOISE_HZ, NOTE_OFF, TUNE_SEM
 use crate::{InstrumentError, Parameter, Registration, VoiceEngine, decode_params};
 
 const SEED: u32 = 0x2545_F491;
+/// The smallest release gain that is rendered.
 const RELEASE_FLOOR: f32 = 1e-10;
 /// Four meters, two banks of ratio, amplitude and ring rows, and the noise contour.
 pub const PHYSICAL_SCOPE_VALUES: usize = 4 + 6 * MODES + 2;
@@ -523,8 +524,7 @@ impl Physical {
                     .0
             });
         let p = &self.params;
-        let tune =
-            (f64::from(p[31]) - 0.5) * (2. * TUNE_SEMITONES) + (f64::from(p[32]) - 0.5) * 2.0;
+        let tune = f64::from(p[31] - 0.5) * (2. * TUNE_SEMITONES) + f64::from((p[32] - 0.5) * 2.0);
         let fundamental = 440.0 * pitch_ratio(f64::from(key.pitch) - 69.0 + tune);
         self.last_voice = Some(index);
         self.fundamental = fundamental as f32;
@@ -803,25 +803,34 @@ impl VoiceEngine for Physical {
                     exciter += voice.bow_lp * pressure * pressure * voice.banks[0].bow_gain;
                 }
 
-                let first = voice.banks[0].tick(exciter, false);
-                let mut sample = if second_body {
-                    let input = if serial { first } else { exciter };
-                    mix[0] * first + mix[1] * voice.banks[1].tick(input, serial)
+                // A damped voice is silent, but it keeps its place and its noise until the
+                // peak follower rings out, as in PhysicalSynth.cpp:311-330.
+                let damped = voice.strike == Strike::Released && voice.release < RELEASE_FLOOR;
+                let mut sample = if damped {
+                    0.0
                 } else {
-                    first
-                };
-                if matches!(voice.strike, Strike::Choked | Strike::Released) {
-                    sample *= voice.release;
-                    let (coefficient, floor) = if voice.strike == Strike::Choked {
-                        (self.choke, 1e-4)
+                    let first = voice.banks[0].tick(exciter, false);
+                    if second_body {
+                        let input = if serial { first } else { exciter };
+                        mix[0] * first + mix[1] * voice.banks[1].tick(input, serial)
                     } else {
-                        (self.release, RELEASE_FLOOR)
-                    };
-                    voice.release *= coefficient;
-                    if voice.release < floor {
-                        voice.strike = Strike::Silent;
-                        continue;
+                        first
                     }
+                };
+                match voice.strike {
+                    Strike::Choked => {
+                        sample *= voice.release;
+                        voice.release *= self.choke;
+                        if voice.release < 1e-4 {
+                            voice.strike = Strike::Silent;
+                            continue;
+                        }
+                    }
+                    Strike::Released if !damped => {
+                        sample *= voice.release;
+                        voice.release *= self.release;
+                    }
+                    _ => {}
                 }
                 let sample = sample * voice.velocity * (1.0 + 0.5 * pressure);
                 mono += sample;
