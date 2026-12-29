@@ -522,6 +522,10 @@ impl HostedEffect for RackPlugin {
         self.processor.latency_frames()
     }
 
+    fn pipeline_frames(&self) -> usize {
+        BLOCK_FRAMES
+    }
+
     fn reset(&mut self) {
         self.processor.reset();
         self.capture_error();
@@ -580,6 +584,10 @@ impl HostedInstrument for RackPlugin {
 
     fn latency_frames(&self) -> usize {
         self.processor.latency_frames()
+    }
+
+    fn pipeline_frames(&self) -> usize {
+        BLOCK_FRAMES
     }
 
     fn reset(&mut self) {

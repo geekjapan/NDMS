@@ -37,6 +37,7 @@ pub struct AudioRack {
     buffers: [Vec<Frame>; 3],
     dry_delay: Compensation,
     latency: usize,
+    reported: usize,
     tail: u64,
     sample_rate: f64,
     ramp_frames: usize,
@@ -137,6 +138,11 @@ pub fn continue_builtin_effect(current: &mut Effect, previous: &mut Effect) {
 }
 
 impl AudioRack {
+    /// The latency without the time that plug-in workers add.
+    pub fn reported_latency(&self) -> usize {
+        self.reported
+    }
+
     pub fn can_attach_hosted_from(&self, previous: &Self) -> bool {
         self.sample_rate == previous.sample_rate
             && self.mode == previous.mode
@@ -326,6 +332,7 @@ impl AudioRack {
         }
         let any_solo = state.chains.iter().any(|chain| chain.solo);
         let mut latency = 0usize;
+        let mut reported = 0usize;
         let mut tail = 0u64;
         let mut timings = Vec::with_capacity(state.chains.len());
         let mut chains = Vec::with_capacity(state.chains.len());
@@ -357,16 +364,21 @@ impl AudioRack {
             let chain_latency = devices
                 .iter()
                 .fold(0usize, |sum, dev| sum.saturating_add(dev.latency()));
+            let chain_reported = devices.iter().fold(0usize, |sum, dev| {
+                sum.saturating_add(dev.reported_latency())
+            });
             let chain_tail = devices.iter().fold(chain_latency as u64, |sum, dev| {
                 sum.saturating_add(dev.tail())
             });
             if mode == Mode::Series {
                 if active {
                     latency = latency.saturating_add(chain_latency);
+                    reported = reported.saturating_add(chain_reported);
                     tail = tail.saturating_add(chain_tail);
                 }
             } else {
                 latency = latency.max(chain_latency);
+                reported = reported.max(chain_reported);
             }
             timings.push((chain_latency, chain_tail));
             chains.push(PreparedChain {
@@ -382,6 +394,7 @@ impl AudioRack {
         }
         if !state.pdc {
             latency = 0;
+            reported = 0;
         }
         if mode != Mode::Series {
             for (chain, (chain_latency, chain_tail)) in chains.iter_mut().zip(timings) {
@@ -431,6 +444,7 @@ impl AudioRack {
             buffers: std::array::from_fn(|_| vec![[0.; 2]; cap]),
             dry_delay: Compensation::new(latency),
             latency,
+            reported,
             tail: tail.max(latency.min(MAX_COMPENSATION) as u64),
             readback: None,
             ramp_frames: 0,
@@ -874,6 +888,14 @@ impl AudioChild {
             Self::Custom(effect) => effect.latency_frames(),
             Self::Effect(effect) => effect.latency_frames(),
             Self::Hosted(host) => host.latency_frames(),
+        }
+    }
+
+    /// The latency without the time that plug-in workers add.
+    pub(crate) fn reported_latency(&self) -> usize {
+        match self {
+            Self::Hosted(host) => host.latency_frames() - host.pipeline_frames(),
+            _ => self.latency(),
         }
     }
 

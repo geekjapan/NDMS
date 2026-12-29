@@ -277,6 +277,11 @@ pub struct Renderer {
         all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
     ))]
     hosted_clock: Option<Arc<hosted::HostedClock>>,
+    #[cfg(any(
+        unix,
+        all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    tap_pipeline: Vec<usize>,
     #[cfg(unix)]
     audio_units: Vec<ndms_plugins::AudioUnitTarget>,
     bypass_fade_track: Option<usize>,

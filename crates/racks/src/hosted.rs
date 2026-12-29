@@ -43,6 +43,10 @@ pub trait HostedEffect: Send + std::any::Any {
     fn identifier(&self) -> &str;
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>);
     fn latency_frames(&self) -> usize;
+    /// The part of the latency that the worker adds and the plug-in does not report.
+    fn pipeline_frames(&self) -> usize {
+        0
+    }
     fn reset(&mut self);
     /// Validates and reserves a saved rack parameter index during graph preparation.
     fn bind_macro_parameter(&mut self, _index: u32) -> bool {
@@ -109,6 +113,10 @@ pub trait HostedInstrument: Send + std::any::Any {
         self.process(frames, events, context);
     }
     fn latency_frames(&self) -> usize;
+    /// The part of the latency that the worker adds and the plug-in does not report.
+    fn pipeline_frames(&self) -> usize {
+        0
+    }
     fn reset(&mut self);
     fn can_continue_from(&self, _previous: &dyn HostedInstrument) -> bool {
         false
