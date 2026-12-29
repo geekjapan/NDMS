@@ -491,3 +491,23 @@ fn session_slot_uses_the_same_host_route_on_each_iteration() {
         ]
     );
 }
+
+#[test]
+fn midi_from_track_keeps_the_source_note_route() {
+    let original = document(json!([{
+        "pitch":60,"start":0,"length":32.0/SPB,
+        "mpe":{"bendRoute":[0,1536],"bend":[0,12],"pressure":[0,0.5],"slide":[0,1]}
+    }]));
+    let mut manifest = original.manifest().clone();
+    let source = manifest["tracks"][0].clone();
+    manifest["tracks"] = json!([{"type":1,"instrument":{"kind":0},"midiFromTracks":[1]},source]);
+    let from_track = original.clone().with_manifest(manifest).unwrap();
+    let received = |doc| {
+        let (mut live, sink) = render(doc);
+        live.process(&mut [[0.0; 2]; 64]);
+        wire(&sink)
+    };
+    let direct = received(&original);
+    assert_eq!(direct.len(), 8);
+    assert_eq!(received(&from_track), direct);
+}

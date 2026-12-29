@@ -1528,6 +1528,7 @@ impl MidiRender {
                         instrument.instrument.output_manages_note_releases(),
                     ),
                     instrument.instrument.custom_device().is_some(),
+                    Some(&self.timeline),
                 )?;
                 if capture_controllers {
                     for &event in events.iter().filter(|event| {
