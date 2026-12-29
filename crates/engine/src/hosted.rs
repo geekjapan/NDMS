@@ -989,7 +989,17 @@ impl HostedProcessor {
         }
     }
 
-    pub(crate) fn process(&mut self, frames: &mut [Frame], start: u64, mut events: &[MidiEvent]) {
+    pub(crate) fn process(&mut self, frames: &mut [Frame], start: u64, events: &[MidiEvent]) {
+        self.process_instrument(frames, start, events, None);
+    }
+
+    pub(crate) fn process_instrument(
+        &mut self,
+        frames: &mut [Frame],
+        start: u64,
+        mut events: &[MidiEvent],
+        timeline: Option<&ndms_midi::MidiTimeline>,
+    ) {
         for (index, frame) in frames.iter_mut().enumerate() {
             let absolute = start.saturating_add(index as u64);
             if self.tile_offset == 0 {
@@ -1018,7 +1028,7 @@ impl HostedProcessor {
                         break;
                     }
                     self.invalid_tile |= event.frame_offset as usize != index
-                        || (!self.invalid_tile && !midi.push(event, offset));
+                        || (!self.invalid_tile && !midi.push(event, offset, timeline));
                     events = rest;
                 }
             }
@@ -1041,7 +1051,8 @@ impl HostedProcessor {
                 if event.frame_offset as usize != frames.len() {
                     break;
                 }
-                self.invalid_tile |= !self.invalid_tile && !midi.push(event, self.tile_offset);
+                self.invalid_tile |=
+                    !self.invalid_tile && !midi.push(event, self.tile_offset, timeline);
             }
         }
         self.check_offline_events();

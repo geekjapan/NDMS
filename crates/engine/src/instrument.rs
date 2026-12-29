@@ -1599,6 +1599,7 @@ impl MidiRender {
         }
         crate::midi_effects::update_cc(cc, instrument);
         let keys = InstrumentKeys {
+            timeline: Some(&self.timeline),
             rack_replays: self.live.pending_at(start),
             external_replays: &self.live.replayed_notes,
             stopped: self.live.preview,

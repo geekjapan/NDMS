@@ -134,6 +134,7 @@ pub use hosted::{
 use instrument::{MidiRender, PlayedInstrument, SessionClip};
 use ndms_instruments::InstrumentError;
 use ndms_media::{Audio, MediaError};
+pub use ndms_midi::BendRoute;
 use ndms_midi::MidiError;
 use ndms_midi_effects::MidiEffectError;
 use ndms_project::{ProjectDocument, ProjectError};
@@ -2559,6 +2560,7 @@ impl TrackSource {
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct InstrumentKeys<'a> {
+    pub timeline: Option<&'a ndms_midi::MidiTimeline>,
     pub pool: Option<&'a rayon_core::ThreadPool>,
     pub prepared: Option<(&'a [Frame], &'a [ndms_midi::MidiEvent])>,
     pub stopped: bool,
@@ -2664,6 +2666,7 @@ fn keyed_source<'a>(
     (
         target_track,
         InstrumentKeys {
+            timeline: None,
             pool: None,
             prepared: None,
             stopped: false,

@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// Hosted expression follows Nota ea4778c2, PluginInstrument.cpp.
+// Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
+
 use std::collections::VecDeque;
 
-use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind, PedalRoutes};
+use ndms_midi::{
+    BendRoute, ExpressionDimension, MidiEvent, MidiEventKind, MidiTimeline, PedalRoutes,
+    velocity_byte,
+};
 use ndms_plugins::{MidiEvent as Message, wire::MAX_MIDI_EVENTS};
 
 const MAX_KEYS: usize = 512;
@@ -16,8 +22,23 @@ struct Key {
     articulation: bool,
 }
 
+#[derive(Clone, Copy)]
+struct Held {
+    key: Key,
+    output: u8,
+}
+
+#[derive(Clone, Copy)]
+struct Voice {
+    key: Key,
+    route: BendRoute,
+    pressure: bool,
+    slide: bool,
+}
+
 pub(super) struct MidiBlock {
-    keys: [Option<Key>; MAX_KEYS],
+    keys: [Option<Held>; MAX_KEYS],
+    voices: [Option<Voice>; 16],
     releasing: [bool; MAX_KEYS],
     messages: [Message; MAX_MIDI_EVENTS],
     len: usize,
@@ -31,6 +52,7 @@ impl MidiBlock {
     pub(super) fn new() -> Self {
         Self {
             keys: [None; MAX_KEYS],
+            voices: [None; 16],
             releasing: [false; MAX_KEYS],
             messages: [Message::default(); MAX_MIDI_EVENTS],
             len: 0,
@@ -67,6 +89,7 @@ impl MidiBlock {
     pub(super) fn reset(&mut self) {
         self.len = 0;
         self.keys.fill(None);
+        self.voices.fill(None);
         self.releasing.fill(false);
         self.pedals.fill(PedalRoutes::default());
         self.deferred.clear();
@@ -74,7 +97,12 @@ impl MidiBlock {
         self.dropped = false;
     }
 
-    pub(super) fn push(&mut self, event: &MidiEvent, offset: usize) -> bool {
+    pub(super) fn push(
+        &mut self,
+        event: &MidiEvent,
+        offset: usize,
+        timeline: Option<&MidiTimeline>,
+    ) -> bool {
         let channel = event.channel;
         if channel >= 16 || offset >= ndms_plugins::BLOCK_FRAMES {
             return false;
@@ -88,6 +116,11 @@ impl MidiBlock {
                 return self.pedal(channel, controller, value, true, offset);
             }
             kind => (kind, false),
+        };
+        let route = |id| {
+            timeline
+                .filter(|_| !articulation)
+                .and_then(|t| t.bend_route(id))
         };
         let kind = match kind {
             MidiEventKind::NoteOn {
@@ -113,7 +146,8 @@ impl MidiBlock {
                     pitch,
                     articulation,
                 },
-                ndms_midi::velocity_byte(velocity).max(1),
+                route(id),
+                velocity_byte(velocity).max(1),
                 offset,
             ),
             MidiEventKind::NoteOff {
@@ -127,8 +161,12 @@ impl MidiBlock {
                     pitch,
                     articulation,
                 };
-                if let Some(index) = self.keys.iter().position(|active| *active == Some(key)) {
-                    self.release_key(channel, pitch, velocity, index, offset)
+                if let Some(index) = self
+                    .keys
+                    .iter()
+                    .position(|active| active.is_some_and(|held| held.key == key))
+                {
+                    self.release_key(velocity, index, offset)
                 } else if let Some(index) = self
                     .suppressed
                     .iter()
@@ -167,8 +205,8 @@ impl MidiBlock {
             }
             MidiEventKind::AllNotesOff => {
                 for index in 0..self.keys.len() {
-                    if let Some(key) = self.keys[index].filter(|key| key.channel == channel)
-                        && !self.release_key(channel, key.pitch, 0, index, offset)
+                    if self.keys[index].is_some_and(|held| held.key.channel == channel)
+                        && !self.release_key(0, index, offset)
                     {
                         return false;
                     }
@@ -176,19 +214,23 @@ impl MidiBlock {
                 self.release(message(offset, [0xb0 | channel, 123, 0], None))
             }
             MidiEventKind::Expression {
+                note_id,
                 pitch,
-                dimension: ExpressionDimension::Pressure,
+                dimension,
                 value,
-                ..
-            } if value.is_finite() => self.optional(message(
-                offset,
-                [
-                    0xa0 | channel,
-                    pitch,
-                    (value.clamp(0.0, 1.0) * 127.0).round() as u8,
-                ],
-                None,
-            )),
+            } if value.is_finite() => {
+                if let Some(route) = route(note_id) {
+                    self.expression(note_id, route, dimension, value, offset)
+                } else if dimension == ExpressionDimension::Pressure {
+                    self.optional(message(
+                        offset,
+                        [0xa0 | channel, pitch, velocity_byte(value)],
+                        None,
+                    ))
+                } else {
+                    true
+                }
+            }
             MidiEventKind::Articulation { .. }
             | MidiEventKind::ArticulationAction(_)
             | MidiEventKind::Expression { .. } => true,
@@ -226,8 +268,11 @@ impl MidiBlock {
         }
     }
 
-    fn press(&mut self, key: Key, velocity: u8, offset: usize) -> bool {
-        let existing = self.keys.iter().position(|active| *active == Some(key));
+    fn press(&mut self, key: Key, route: Option<BendRoute>, velocity: u8, offset: usize) -> bool {
+        let existing = self
+            .keys
+            .iter()
+            .position(|active| active.is_some_and(|held| held.key == key));
         let retrigger = existing.is_some() && !key.articulation;
         let free = existing.or_else(|| self.keys.iter().position(Option::is_none));
         let Some(index) = free.filter(|index| {
@@ -242,13 +287,24 @@ impl MidiBlock {
             }
             return true;
         };
-        let note_id = Some(index as i32);
-        let on = message(offset, [0x90 | key.channel, key.pitch, velocity], note_id);
-        if !on.is_valid() {
+        if retrigger && !self.release_key(0, index, offset) {
             return false;
         }
-        if retrigger {
-            self.append(message(offset, [0x80 | key.channel, key.pitch, 0], note_id));
+        if self.len == MAX_MIDI_EVENTS {
+            self.dropped = true;
+            return true;
+        }
+        let output = match route {
+            Some(route) => self.assign(key, route),
+            None => key.channel,
+        };
+        let on = message(
+            offset,
+            [0x90 | output, key.pitch, velocity],
+            Some(index as i32),
+        );
+        if !on.is_valid() {
+            return false;
         }
         if let Some(index) = self
             .suppressed
@@ -257,27 +313,98 @@ impl MidiBlock {
         {
             self.suppressed.swap_remove(index);
         }
-        self.keys[index] = Some(key);
+        self.keys[index] = Some(Held { key, output });
         self.append(on);
         true
     }
 
-    fn release_key(
+    fn assign(&mut self, key: Key, route: BendRoute) -> u8 {
+        let member = match route.channel() {
+            0 => (1..16).find(|&i| self.voices[i].is_none()),
+            fixed => Some(usize::from(fixed - 1)).filter(|&i| self.voices[i].is_none()),
+        };
+        let Some(index) = member else {
+            return 0;
+        };
+        self.voices[index] = Some(Voice {
+            key,
+            route,
+            pressure: false,
+            slide: false,
+        });
+        index as u8
+    }
+
+    fn expression(
         &mut self,
-        channel: u8,
-        pitch: u8,
-        velocity: u8,
-        index: usize,
+        id: u64,
+        route: BendRoute,
+        dimension: ExpressionDimension,
+        value: f32,
         offset: usize,
     ) -> bool {
+        for index in 0..self.voices.len() {
+            let Some(mut voice) = self.voices[index].filter(|voice| voice.key.id == id) else {
+                continue;
+            };
+            let channel = index as u8;
+            if voice.route.controller() != route.controller()
+                && let Some(reset) = bend(channel, voice.route, 0.0, offset)
+                && !self.release(reset)
+            {
+                return false;
+            }
+            voice.route = route;
+            let event = match dimension {
+                ExpressionDimension::Pitch => bend(channel, route, value, offset),
+                ExpressionDimension::Pressure => {
+                    voice.pressure = true;
+                    Some(message(
+                        offset,
+                        [0xd0 | channel, velocity_byte(value), 0],
+                        None,
+                    ))
+                }
+                ExpressionDimension::Timbre if route.controller() != Some(74) => {
+                    voice.slide = true;
+                    Some(message(
+                        offset,
+                        [0xb0 | channel, 74, velocity_byte(value)],
+                        None,
+                    ))
+                }
+                ExpressionDimension::Timbre => None,
+            };
+            self.voices[index] = Some(voice);
+            if let Some(event) = event
+                && !self.optional(event)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn release_key(&mut self, velocity: u8, index: usize, offset: usize) -> bool {
         if self.releasing[index] {
             return true;
         }
+        let Held { key, output } = self.keys[index].expect("active MIDI key");
+        let routed = self.voices[output as usize].is_some_and(|voice| voice.key == key);
         self.release(message(
             offset,
-            [0x80 | channel, pitch, velocity],
+            [0x80 | output, key.pitch, velocity],
             Some(index as i32),
-        ))
+        )) && (!routed || self.release_route(output, offset))
+    }
+
+    fn release_route(&mut self, channel: u8, offset: usize) -> bool {
+        let Some(voice) = self.voices[channel as usize].take() else {
+            return true;
+        };
+        bend(channel, voice.route, 0.0, offset).is_none_or(|event| self.release(event))
+            && (!voice.pressure || self.release(message(offset, [0xd0 | channel, 0, 0], None)))
+            && (!voice.slide || self.release(message(offset, [0xb0 | channel, 74, 64], None)))
     }
 
     fn release(&mut self, mut event: Message) -> bool {
@@ -325,6 +452,19 @@ impl MidiBlock {
     }
 }
 
+fn bend(channel: u8, route: BendRoute, semitones: f32, offset: usize) -> Option<Message> {
+    let wheel = (semitones / f32::from(route.range())).clamp(-1.0, 1.0);
+    let data = match route.controller() {
+        None => {
+            let value = ((wheel + 1.0) * 8191.5).round() as u16;
+            [0xe0 | channel, (value & 127) as u8, (value >> 7) as u8]
+        }
+        Some(6 | 38 | 64..=69 | 96..=101) => return None,
+        Some(cc) => [0xb0 | channel, cc, velocity_byte((wheel + 1.0) * 0.5)],
+    };
+    Some(message(offset, data, None))
+}
+
 fn message(offset: usize, data: [u8; 3], note_id: Option<i32>) -> Message {
     Message {
         frame_offset: offset as u32,
@@ -332,3 +472,6 @@ fn message(offset: usize, data: [u8; 3], note_id: Option<i32>) -> Message {
         note_id,
     }
 }
+
+#[cfg(test)]
+mod tests;
