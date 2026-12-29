@@ -133,6 +133,7 @@ impl Playback {
         self.asio_fallback = None;
         self.asio_recovery = None;
         self.asio_stopped = None;
+        self.asio_was_reset = false;
         self.asio_resets = Resets::default();
         self.release_output_to_reopen();
         let id = saved.device_id();
@@ -296,6 +297,7 @@ impl Playback {
         }
         let _ = self.asio_start.begin(&selection.driver.id);
         let settings = self.route.settings.clone();
+        self.asio_was_reset = true;
         self.open_asio(ctx, session, selection, settings, start_at)
     }
 
@@ -448,18 +450,25 @@ impl Playback {
         })
     }
 
-    /// Tell the main window once why the chosen driver or exclusive device is not in use.
-    pub(crate) fn take_output_notice(&mut self) -> Option<String> {
+    /// Tell the main window once why the chosen driver or exclusive device is not in use, or
+    /// that the driver changed its settings. True marks a problem.
+    pub(crate) fn take_output_notice(&mut self) -> Option<(String, bool)> {
         if self.preparing {
             return None;
         }
         if let Some(notice) = self.exclusive_notice.take() {
-            return Some(notice).filter(|_| self.output.is_some());
+            return self.output.is_some().then_some((notice, true));
+        }
+        if std::mem::take(&mut self.asio_was_reset) && self.asio_fallback.is_none() {
+            let frames = self.output.as_ref()?.config().buffer_frames?;
+            let notice =
+                format!("The ASIO driver settings changed. The buffer is {frames} frames.");
+            return Some((notice, false));
         }
         let status = self.fallback_status()?;
         let fallback = self.asio_fallback.as_mut()?;
         (!std::mem::replace(&mut fallback.reported, true))
-            .then(|| format!("{}. {status}", fallback.reason))
+            .then(|| (format!("{}. {status}", fallback.reason), true))
     }
 }
 

@@ -211,7 +211,7 @@ impl Launches {
     }
 
     /// Start the app without drawing its first frame.
-    fn launch(&self, preferences: Preferences) -> Desktop {
+    pub(in crate::playback) fn launch(&self, preferences: Preferences) -> Desktop {
         let mut app = Desktop::initialize_preferences(
             &self.ctx,
             Some(self.root.path()),
@@ -551,6 +551,8 @@ fn f0035_driver_resets_reopen_until_they_repeat_without_pause() {
         launches.settle(&mut app);
         assert_eq!(opened().len(), 1 + reset);
         assert_eq!(route(&app), Some(DEVICE));
+        assert_eq!(notice(&app), RESET);
+        assert!(!app.notice.take().unwrap().error);
     }
 
     let start = Instant::now();
@@ -594,6 +596,7 @@ fn defaults_opened() -> usize {
     script(|script| script.defaults_opened)
 }
 
+const RESET: &str = "The ASIO driver settings changed. The buffer is 512 frames.";
 const STOPPED: &str = "Selected ASIO driver Synthetic ASIO failed. The driver stopped sending audio. Using the WASAPI default output.";
 
 #[test]
@@ -621,7 +624,7 @@ fn f0035_driver_that_stops_sending_audio_leaves_playback_on_the_default_output()
 fn f0035_driver_failure_during_a_take_reopens_an_output_after_the_take() {
     for (problem, drivers, defaults, device, message) in [
         (OutputProblem::DeviceUnavailable, 1, 1, None, STOPPED),
-        (OutputProblem::DeviceChanged, 2, 0, Some(DEVICE), ""),
+        (OutputProblem::DeviceChanged, 2, 0, Some(DEVICE), RESET),
     ] {
         let launches = Launches::with_saved_driver();
         let mut app = launches.start();

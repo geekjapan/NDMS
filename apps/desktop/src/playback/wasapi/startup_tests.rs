@@ -161,6 +161,19 @@ fn f0035_refused_exclusive_output_is_tried_once_per_launch() {
 }
 
 #[test]
+fn f0035_project_opened_during_the_shared_fallback_does_not_retry_exclusive_mode() {
+    let launches = with_saved_exclusive(Some(DEVICE));
+    script(|script| script.exclusive_failure = Some(|| IoError::UnsupportedOutputConfig));
+    let mut app = launches.launch(Default::default());
+    app.tick(&launches.ctx);
+    assert!(app.playback.connecting_output());
+    app.replace(crate::project_template::new(), &launches.ctx);
+    launches.settle(&mut app);
+    assert_eq!((exclusive().len(), shared().len()), (1, 1));
+    assert!(app.playback.preferred.exclusive);
+}
+
+#[test]
 fn f0035_missing_exclusive_device_plays_shared_on_the_default_and_then_silently() {
     let mut launches = with_saved_exclusive(Some(DEVICE));
     for (failures, status) in [

@@ -5213,15 +5213,15 @@ impl Desktop {
             self.finish_transport_automation(ctx);
         }
         #[cfg(any(all(windows, target_pointer_width = "64"), test))]
-        if let Some(fallback) = self.playback.take_output_notice() {
-            // At startup this follows a notice about plug-ins or recovery. Keep both.
-            let message = match self.notice.take() {
-                Some(earlier) => format!("{} {fallback}", earlier.message),
-                None => fallback,
-            };
-            self.notice = Some(Notice {
-                message,
-                error: true,
+        if let Some((message, error)) = self.playback.take_output_notice() {
+            self.notice = Some(match self.notice.take() {
+                // At startup this follows a notice about plug-ins or recovery. Keep both.
+                Some(earlier) if error => Notice {
+                    message: format!("{} {message}", earlier.message),
+                    error,
+                },
+                Some(earlier) if earlier.error => earlier,
+                _ => Notice { message, error },
             });
         }
         self.recording.sync_asio_input(self.playback.asio_input());

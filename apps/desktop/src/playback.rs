@@ -898,6 +898,9 @@ pub struct Playback {
     asio_start: asio::StartGuard,
     #[cfg(any(all(windows, target_pointer_width = "64"), test))]
     asio_resets: asio::Resets,
+    /// The driver opened again after a reset, and the main window has not said so.
+    #[cfg(any(all(windows, target_pointer_width = "64"), test))]
+    asio_was_reset: bool,
     #[cfg(any(all(windows, target_pointer_width = "64"), test))]
     output_resume: bool,
     /// Why the exclusive device is not in use, until the main window shows it.
