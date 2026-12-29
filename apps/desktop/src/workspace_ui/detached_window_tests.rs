@@ -2110,3 +2110,68 @@ fn f1880_device_ime_commit_never_applies_or_dismisses_the_pending_result() {
     assert_ne!(ui.app.workspace.as_ref().unwrap().session.stamp(), before);
     assert!(!palette_drawn(&ui, device));
 }
+
+#[test]
+fn f1916_palette_paints_the_skin_in_the_device_window_and_reverts_live() {
+    use egui::Color32;
+    let mut ui = DesktopWindows::new();
+    ui.ctx.style_mut(|style| style.animation_time = 0.0);
+    ui.idle(ROOT);
+    ui.click(ROOT, "Devices");
+    ui.click(ROOT, "Synth: Open this device in a separate window");
+    let device = *ui.children.borrow().output.keys().next().unwrap();
+    let mut draft = templates().studio.data().clone();
+    for (name, value) in [
+        ("Seam", "#82335A"),
+        ("GraphBorder", "#009DAD"),
+        ("TextSecondary", "#E5EAE0"),
+        ("TextFaint", "#96949D"),
+        ("TextStrong", "#DBEADA"),
+        ("TextDisabled", "#848589"),
+        ("DangerBright", "#FFA199"),
+        ("Rule", "#575A63"),
+        ("Accent", "#52DDB2"),
+        ("SurfaceHover", "#364050"),
+    ] {
+        draft["colors"][name] = serde_json::json!(value);
+    }
+    let trial = ndms_mcp::ThemeDraft::parse(&draft.to_string()).unwrap();
+    assert!(ui.app.settings.try_mcp_theme(&ui.ctx, &trial));
+    ui.frame(raw(device, true, palette_chord()));
+    ui.idle(device);
+    ui.idle(device);
+    fn has_color(shape: &Shape, color: Color32) -> bool {
+        match shape {
+            Shape::Vec(shapes) => shapes.iter().any(|part| has_color(part, color)),
+            Shape::Rect(rect) => rect.fill == color || rect.stroke.color == color,
+            Shape::LineSegment { stroke, .. } => stroke.color == color,
+            _ => false,
+        }
+    }
+    let painted = |ui: &DesktopWindows, color| {
+        ui.inspect(device, |output| {
+            output.shapes.iter().any(|s| has_color(&s.shape, color))
+        })
+    };
+    let accent = Color32::from_rgb(0x52, 0xDD, 0xB2);
+    assert_eq!(
+        ui.ctx.style().visuals.text_cursor.stroke,
+        Stroke::new(1.0, accent)
+    );
+    let colors = [
+        accent,
+        Color32::from_rgb(0x82, 0x33, 0x5A),
+        Color32::from_rgb(0x00, 0x9D, 0xAD),
+        Color32::from_rgb(0x57, 0x5A, 0x63),
+        Color32::from_rgb(0x36, 0x40, 0x50),
+    ];
+    for color in colors {
+        assert!(painted(&ui, color), "missing {color:?}");
+    }
+    ui.app.settings.revert_mcp_theme();
+    ui.idle(device);
+    assert!(palette_drawn(&ui, device));
+    for color in colors {
+        assert!(!painted(&ui, color), "retained {color:?}");
+    }
+}

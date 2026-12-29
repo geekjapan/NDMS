@@ -40,7 +40,7 @@ const ROLES: [(&str, Color32); 20] = [
     ("ReturnB", RETURN_B),
 ];
 
-fn paint_roles(classic: bool) -> [(&'static str, Color32); 15] {
+fn paint_roles(classic: bool) -> [(&'static str, Color32); 22] {
     [
         ("SurfaceAbyss", WELL),
         ("SurfaceCard", PANEL),
@@ -50,6 +50,13 @@ fn paint_roles(classic: bool) -> [(&'static str, Color32); 15] {
         ("GridBeat", super::mix(CANVAS, GRID, 0.80)),
         ("GridBar", GRID),
         ("TextHeading", INK),
+        ("TextStrong", INK),
+        ("TextSecondary", MUTED),
+        ("TextDisabled", SUBTLE),
+        ("TextFaint", SUBTLE),
+        ("DangerBright", DANGER),
+        ("Seam", LINE),
+        ("GraphBorder", LINE),
         (
             "TextOnAccent",
             super::contrast_ink(super::surface(AMBER, classic)),
@@ -276,6 +283,7 @@ impl SkinPreview {
         };
         v.window_stroke = Stroke::new(1.0, border.unwrap_or_else(|| stroke(LINE)));
         v.selection.stroke = Stroke::new(1.0, stroke(AMBER));
+        v.text_cursor.stroke = v.selection.stroke;
         v.window_corner_radius = CornerRadius::same(patch.radii.pixels(RadiusStep::Card, card));
         let widgets = &mut v.widgets;
         if let Some(border) = border {

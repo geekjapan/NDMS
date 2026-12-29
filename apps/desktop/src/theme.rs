@@ -9,6 +9,7 @@ mod builtin;
 #[cfg(any(test, target_os = "windows", target_os = "linux"))]
 mod japanese_fonts;
 pub(crate) mod menu;
+pub(crate) mod palette;
 mod preview;
 pub(crate) mod track_palette;
 mod typography;
@@ -75,7 +76,9 @@ pub fn strong(text: impl Into<String>, size: f32) -> RichText {
 }
 
 pub fn secondary(text: impl Into<String>) -> RichText {
-    RichText::new(text).font(readable(12.0)).color(color(MUTED))
+    RichText::new(text)
+        .font(readable(12.0))
+        .color(role_color("TextSecondary", color(MUTED)))
 }
 
 pub fn digits(text: impl Into<String>, size: f32) -> RichText {
@@ -308,6 +311,7 @@ fn appearance_style(
     visuals.faint_bg_color = shade(CANVAS);
     visuals.selection.bg_fill = shade(AMBER_WELL);
     visuals.selection.stroke = Stroke::new(1.0, builtin::color(AMBER).unwrap_or(AMBER));
+    visuals.text_cursor.stroke = visuals.selection.stroke;
     let widgets = &mut visuals.widgets;
     for (widget, fill, outline, ink) in [
         (&mut widgets.noninteractive, PANEL, LINE, MUTED),

@@ -1213,11 +1213,12 @@ impl Contents<'_> {
         if !self.can_edit && palette.form.take().is_some() {
             palette.focus_search = true;
         }
-        let modal = egui::Modal::new(Id::new("command-palette")).show(ctx, |ui| {
+        let modal = theme::palette::modal(ctx).show(ctx, |ui| {
             let width = (ui.ctx().content_rect().width() - 36.0).clamp(0.0, 640.0);
             ui.set_width(width);
             ui.set_max_width(width);
-            ui.heading(self.heading);
+            ui.spacing_mut().item_spacing.y = 5.0;
+            ui.label(theme::strong(self.heading, 14.0));
             if let Some(form) = &mut palette.form {
                 let current = self.tools.iter().find(|tool| **tool == form.tool);
                 let outcome = form.show(ui, current, workspace);
@@ -1376,7 +1377,7 @@ impl Palette {
             self.query = filters[index].into_iter().chain(query.chars()).collect();
             self.focus_search = true;
         }
-        let search = theme::text_edit(
+        let search = theme::palette::field(
             ui,
             egui::TextEdit::singleline(&mut self.query)
                 .hint_text("Search commands, tracks, devices and presets")
@@ -1598,7 +1599,10 @@ impl Palette {
             ..
         } = selected
         {
-            ui.label(*reason);
+            ui.label(theme::secondary(*reason).color(theme::role_color(
+                "DangerBright",
+                theme::color(theme::DANGER),
+            )));
         }
         if let (ResultItem::Device(entry), Some(workspace)) = (selected, workspace) {
             let target = self
@@ -1606,15 +1610,20 @@ impl Palette {
                 .destination(entry, mode, workspace)
                 .map(|destination| destination.label(entry, workspace))
                 .unwrap_or_else(str::to_owned);
-            ui.label(target);
+            ui.label(
+                theme::digits(target, 11.0)
+                    .color(theme::role_color("TextStrong", theme::color(theme::INK))),
+            );
             let new_track = ui
                 .ctx()
                 .format_shortcut(&egui::KeyboardShortcut::new(Modifiers::COMMAND, Key::Enter));
-            ui.label(if entry.stage == ndms_session::DeviceKind::Instrument {
-                format!("{new_track} New track · Shift+Enter Keep open")
-            } else {
-                "Alt+Enter Replace · Shift+Enter Keep open".into()
-            });
+            ui.label(theme::secondary(
+                if entry.stage == ndms_session::DeviceKind::Instrument {
+                    format!("{new_track} New track · Shift+Enter Keep open")
+                } else {
+                    "Alt+Enter Replace · Shift+Enter Keep open".into()
+                },
+            ));
         }
         if let ResultItem::Node { .. } = selected
             && let Some(target) = modular
@@ -1630,70 +1639,80 @@ impl Palette {
             };
             ui.label(text);
         }
-        egui::ScrollArea::vertical()
-            .max_height((ui.ctx().content_rect().height() - 170.0).clamp(48.0, 260.0))
-            .show(ui, |ui| {
-                for (index, (_, hit, _, layout, item)) in hits.iter().enumerate() {
-                    if recent_count > 0 && index == 0 {
-                        ui.strong("Recent");
-                    } else if recent_count > 0 && index == recent_count {
-                        ui.separator();
-                    }
-                    let (name, description, category) = item.text();
-                    let query = if *layout {
-                        alternate_meaning.as_ref().unwrap()
-                    } else {
-                        &meaning
-                    };
-                    let reason = query.reason(*hit);
-                    let mut label = format!("{name}   ·   {category}");
-                    if !reason.is_empty() {
-                        label.push_str("   ·   ");
-                        label.push_str(&reason);
-                    }
-                    let mut button =
-                        egui::Button::selectable(index == self.index, label).truncate();
-                    if let ResultItem::Command { shortcut, .. } = item
-                        && !shortcut.is_empty()
-                    {
-                        button = button.shortcut_text(shortcut.as_str());
-                    }
-                    let destination = match (item, workspace) {
-                        (ResultItem::Device(entry), Some(workspace)) => {
-                            Some(self.device_target.destination(entry, mode, workspace))
-                        }
-                        _ => None,
-                    };
-                    let mut row = ui.add_enabled(
-                        item.enabled() && !matches!(destination, Some(Err(_))),
-                        button,
-                    );
-                    if let Some(Err(reason)) = destination {
-                        row = row.on_disabled_hover_text(reason);
-                    }
-                    if let ResultItem::Command {
-                        disabled_reason: Some(reason),
-                        ..
-                    } = item
-                    {
-                        row = row.on_disabled_hover_text(*reason);
-                    }
-                    if !reason.is_empty() {
-                        row = row.on_hover_text(reason);
-                    }
-                    if matches!(item, ResultItem::Transform { .. }) {
-                        row = row
-                            .on_hover_text(description)
-                            .on_disabled_hover_text("Select a MIDI clip");
-                    }
-                    if (query_changed || up || down) && index == self.index {
-                        row.scroll_to_me(None);
-                    }
-                    if row.clicked() {
-                        picked = Some(index);
-                    }
+        theme::palette::results(ui).show(ui, |ui| {
+            for (index, (_, hit, _, layout, item)) in hits.iter().enumerate() {
+                if recent_count > 0 && index == 0 {
+                    ui.strong("Recent");
+                } else if recent_count > 0 && index == recent_count {
+                    ui.separator();
                 }
-            });
+                let (name, description, category) = item.text();
+                let query = if *layout {
+                    alternate_meaning.as_ref().unwrap()
+                } else {
+                    &meaning
+                };
+                let reason = query.reason(*hit);
+                let mut label = format!("{name}   ·   {category}");
+                if !reason.is_empty() {
+                    label.push_str("   ·   ");
+                    label.push_str(&reason);
+                }
+                let destination = match (item, workspace) {
+                    (ResultItem::Device(entry), Some(workspace)) => {
+                        Some(self.device_target.destination(entry, mode, workspace))
+                    }
+                    _ => None,
+                };
+                let enabled = item.enabled() && !matches!(destination, Some(Err(_)));
+                let mut label = egui::RichText::new(label).font(theme::readable(12.0));
+                if !enabled {
+                    label = label.color(theme::role_color(
+                        "TextDisabled",
+                        theme::color(theme::SUBTLE),
+                    ));
+                }
+                let mut button = egui::Button::selectable(index == self.index, label)
+                    .min_size(egui::vec2(ui.available_width(), 32.0))
+                    .stroke(egui::Stroke::NONE)
+                    .truncate();
+                if let ResultItem::Command { shortcut, .. } = item
+                    && !shortcut.is_empty()
+                {
+                    button = button.shortcut_text(
+                        theme::digits(shortcut, 10.0).color(theme::color(theme::MUTED)),
+                    );
+                }
+                let mut row = ui.add_enabled(enabled, button);
+                if index == self.index {
+                    theme::palette::selection_edge(ui, row.rect);
+                }
+                if let Some(Err(reason)) = destination {
+                    row = row.on_disabled_hover_text(reason);
+                }
+                if let ResultItem::Command {
+                    disabled_reason: Some(reason),
+                    ..
+                } = item
+                {
+                    row = row.on_disabled_hover_text(*reason);
+                }
+                if !reason.is_empty() {
+                    row = row.on_hover_text(reason);
+                }
+                if matches!(item, ResultItem::Transform { .. }) {
+                    row = row
+                        .on_hover_text(description)
+                        .on_disabled_hover_text("Select a MIDI clip");
+                }
+                if (query_changed || up || down) && index == self.index {
+                    row.scroll_to_me(None);
+                }
+                if row.clicked() {
+                    picked = Some(index);
+                }
+            }
+        });
         let item = &hits.get(picked?)?.4;
         if ime || !item.enabled() || !ui.input(input_focused) || egui::Popup::is_any_open(ui.ctx())
         {
