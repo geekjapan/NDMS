@@ -27,6 +27,8 @@ mod sample_index;
 mod sample_player;
 mod spectrum;
 mod tags;
+#[path = "theme/offscreen/browser.rs"]
+mod theme_preview;
 mod track;
 mod user_dirs;
 

@@ -10,7 +10,7 @@ use std::{
 };
 
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
-use ndms_mcp::{AppearanceLook, HostRequestError, ThemePreview};
+use ndms_mcp::{HostRequestError, ThemePreview};
 
 use super::{render_surfaces, surface_info};
 
@@ -40,7 +40,7 @@ impl ScriptPreviews {
         &mut self,
         ctx: &egui::Context,
         request: &ThemePreview,
-        look: (AppearanceLook, crate::theme::Appearance),
+        scene: super::PreviewScene,
         lease: Weak<()>,
     ) -> Result<(), &'static str> {
         if request.surfaces().is_empty() {
@@ -59,26 +59,28 @@ impl ScriptPreviews {
         let worker_visible = Arc::downgrade(&visible);
         let worker_lease = lease.clone();
         let (sender, receiver) = mpsc::sync_channel(1);
-        let worker = thread::Builder::new()
-            .name("ndms-script-theme-preview".into())
-            .spawn(move || {
-                let cancelled =
-                    || worker_lease.strong_count() == 0 || worker_visible.strong_count() == 0;
-                let result =
-                    render_surfaces(&request, look, cancelled, |canvas| Ok(canvas.color_image()))
-                        .map(|images| {
-                            request
-                                .surfaces()
-                                .iter()
-                                .map(|&surface| surface_info(surface).0)
-                                .zip(images)
-                                .collect()
-                        });
-                if !cancelled() {
-                    let _ = sender.send(result);
-                }
-            })
-            .map_err(|_| "Could not start theme preview")?;
+        let worker =
+            thread::Builder::new()
+                .name("ndms-script-theme-preview".into())
+                .spawn(move || {
+                    let cancelled =
+                        || worker_lease.strong_count() == 0 || worker_visible.strong_count() == 0;
+                    let result = render_surfaces(&request, scene, cancelled, |canvas| {
+                        Ok(canvas.color_image())
+                    })
+                    .map(|images| {
+                        request
+                            .surfaces()
+                            .iter()
+                            .map(|&surface| surface_info(surface).0)
+                            .zip(images)
+                            .collect()
+                    });
+                    if !cancelled() {
+                        let _ = sender.send(result);
+                    }
+                })
+                .map_err(|_| "Could not start theme preview")?;
         self.worker = Some(worker);
         self.panel = Some(Preview {
             lease,
@@ -174,7 +176,7 @@ mod tests {
         Event, FullOutput, RawInput,
         accesskit::{Action, ActionRequest},
     };
-    use ndms_mcp::{HostAction, ThemeAction, parse_script_theme_action};
+    use ndms_mcp::{AppearanceLook, HostAction, ThemeAction, parse_script_theme_action};
     use serde_json::json;
 
     use super::*;
@@ -235,7 +237,7 @@ mod tests {
             };
             render_surfaces(
                 preview,
-                (AppearanceLook::New, style),
+                (AppearanceLook::New, style).into(),
                 || false,
                 |canvas| Ok(canvas.color_image()),
             )
@@ -264,7 +266,7 @@ mod tests {
             .start(
                 &ctx,
                 &request(&["browser", "unknown surface", "top-bar", "browser"]),
-                (AppearanceLook::New, Default::default()),
+                (AppearanceLook::New, Default::default()).into(),
                 Arc::downgrade(&lease),
             )
             .unwrap();
@@ -330,7 +332,7 @@ mod tests {
             .start(
                 &ctx,
                 &request,
-                (AppearanceLook::Classic, Default::default()),
+                (AppearanceLook::Classic, Default::default()).into(),
                 lease.clone(),
             )
             .unwrap();
@@ -351,7 +353,7 @@ mod tests {
                 .start(
                     &ctx,
                     &request,
-                    (AppearanceLook::Classic, Default::default()),
+                    (AppearanceLook::Classic, Default::default()).into(),
                     lease
                 )
                 .is_err()
@@ -362,7 +364,7 @@ mod tests {
                 .start(
                     &ctx,
                     &self::request(&["unknown surface"]),
-                    (AppearanceLook::New, Default::default()),
+                    (AppearanceLook::New, Default::default()).into(),
                     Arc::downgrade(&owner),
                 )
                 .is_err()

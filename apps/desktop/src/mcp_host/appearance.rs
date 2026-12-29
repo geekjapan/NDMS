@@ -94,8 +94,9 @@ impl Reviews {
                     let HostAction::Theme(ThemeAction::Render(preview)) = request.action() else {
                         unreachable!();
                     };
-                    let images =
-                        crate::workspace_ui::render_theme(preview, look, || request.is_cancelled());
+                    let images = crate::workspace_ui::render_theme(preview, look.into(), || {
+                        request.is_cancelled()
+                    });
                     request.finish_theme_preview(stamp, images);
                 })
                 .ok();
@@ -176,7 +177,7 @@ pub(crate) fn prompt(action: &HostAction) -> (String, &'static str) {
 
         HostAction::Theme(ThemeAction::Render(preview)) => (
             format!(
-                "Render {} synthetic views using {} for this panel",
+                "Show {} previews of {} here. Overview, transport and browser use your current workspace. The script receives no images.",
                 preview.surfaces().len(),
                 name(&preview.theme)
             ),

@@ -49,7 +49,7 @@ mod transport_readouts_tests;
 
 #[path = "theme/offscreen.rs"]
 mod theme_offscreen;
-pub(crate) use theme_offscreen::{ScriptPreviews, render_theme};
+pub(crate) use theme_offscreen::{PreviewScene, ScriptPreviews, render_theme};
 
 pub(crate) const PLAYING_BEAT_ID: &str = "playing-beat";
 

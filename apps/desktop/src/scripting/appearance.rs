@@ -11,6 +11,39 @@ use ndms_session::ProjectSession;
 use super::{Completion, Intent, RunConfirmation, ScriptAction, ScriptPanel};
 use crate::mcp_host::appearance::{filename, save_fresh};
 use crate::settings::Settings;
+use crate::workspace_ui::PreviewScene;
+
+impl crate::Desktop {
+    pub(crate) fn resolve_script_theme(
+        &mut self,
+        action: &ScriptAction,
+        ctx: &Context,
+        allowed: bool,
+    ) -> bool {
+        let Intent::ResolveEdits { id, confirm: true } = action.intent else {
+            return false;
+        };
+        let Some(pending) = self.scripts.confirmation.as_ref().filter(|c| c.id == id) else {
+            return false;
+        };
+        let scene = match pending.theme.as_deref() {
+            Some(HostAction::Theme(ThemeAction::Render(request))) if allowed => {
+                Some(self.theme_preview_scene(ctx, request))
+            }
+            _ => None,
+        };
+        self.workspace.as_mut().is_some_and(|ws| {
+            self.scripts.resolve_theme(
+                action,
+                &mut ws.session,
+                (ctx, scene),
+                &mut self.settings,
+                allowed,
+                crate::mcp_host::appearance::choose_destination,
+            )
+        })
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Access {
@@ -106,11 +139,11 @@ impl ScriptPanel {
         Ok(Some(Box::new(request)))
     }
 
-    pub(crate) fn resolve_theme(
+    fn resolve_theme(
         &mut self,
         action: &ScriptAction,
         session: &mut ProjectSession,
-        ctx: &Context,
+        (ctx, mut scene): (&Context, Option<PreviewScene>),
         settings: &mut Settings,
         allowed: bool,
         choose: impl FnOnce(&str) -> Option<PathBuf>,
@@ -224,7 +257,12 @@ impl ScriptPanel {
                         }
                         ThemeAction::Render(preview) => {
                             self.theme_previews
-                                .start(ctx, preview, settings.offscreen_appearance(), lease.clone())
+                                .start(
+                                    ctx,
+                                    preview,
+                                    scene.take().ok_or(unavailable)?,
+                                    lease.clone(),
+                                )
                                 .map_err(ScriptError::Input)?;
                         }
                     }
@@ -337,7 +375,7 @@ mod tests {
         assert!(panel.resolve_theme(
             &action,
             &mut session,
-            &ctx,
+            (&ctx, None),
             &mut settings,
             true,
             |_| panic!("not saving")
@@ -350,7 +388,7 @@ mod tests {
         assert!(panel.resolve_theme(
             &stale_save,
             &mut session,
-            &ctx,
+            (&ctx, None),
             &mut settings,
             true,
             |_| panic!("an expired save must never open a chooser"),
@@ -365,13 +403,19 @@ mod tests {
                     }
                     panic!("missing {op} request");
                 });
-                assert!(
-                    panel.resolve_theme(&action, &mut session, &ctx, settings, true, |name| {
+                let scene = settings.offscreen_appearance().into();
+                assert!(panel.resolve_theme(
+                    &action,
+                    &mut session,
+                    (&ctx, Some(scene)),
+                    settings,
+                    true,
+                    |name| {
                         assert_eq!(op, "save");
                         assert_eq!(name, "synthetic.json");
                         Some(dir.path().join(name))
-                    })
-                );
+                    }
+                ));
                 match panel.feedback.as_ref().unwrap() {
                     Ok(done) => {
                         assert!(expected, "unexpected success for {op}");

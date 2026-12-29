@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+#[path = "offscreen/live.rs"]
+mod live;
+pub(crate) use live::PreviewScene;
 #[path = "offscreen/raster.rs"]
 mod raster;
 #[path = "offscreen/script_previews.rs"]
@@ -26,19 +29,19 @@ use self::raster::Canvas;
 
 pub(crate) fn render_theme(
     preview: &ThemePreview,
-    owner_look: (AppearanceLook, theme::Appearance),
+    scene: PreviewScene,
     cancelled: impl Fn() -> bool,
 ) -> Result<Vec<Vec<u8>>, HostRequestError> {
-    render_surfaces(preview, owner_look, cancelled, Canvas::png)
+    render_surfaces(preview, scene, cancelled, Canvas::png)
 }
 
 fn render_surfaces<T>(
     preview: &ThemePreview,
-    owner_look: (AppearanceLook, theme::Appearance),
+    scene: PreviewScene,
     cancelled: impl Fn() -> bool,
     finish: impl Fn(Canvas) -> Result<T, HostRequestError>,
 ) -> Result<Vec<T>, HostRequestError> {
-    let (owner_look, appearance) = owner_look;
+    let (owner_look, appearance) = scene.look;
     let look = preview.look.unwrap_or(owner_look);
     let classic = look == AppearanceLook::Classic;
     let templates = theme::templates();
@@ -56,6 +59,10 @@ fn render_surfaces<T>(
     if !theme::SkinPreview::applicable(look, theme) {
         return Err(HostRequestError::Unavailable);
     }
+    if cancelled() {
+        return Err(HostRequestError::Disconnected);
+    }
+    let mut live = scene.live.map(|snapshot| snapshot.into_desktop(classic));
     preview
         .surfaces()
         .iter()
@@ -74,6 +81,8 @@ fn render_surfaces<T>(
                 } else {
                     Some(appearance)
                 },
+                live.as_mut()
+                    .and_then(|(desktop, sizes)| sizes.get(surface).map(|size| (desktop, size))),
                 &cancelled,
             )
             .and_then(&finish)
@@ -87,15 +96,27 @@ fn render_surface(
     look: AppearanceLook,
     theme: &ThemeDraft,
     accent: Option<theme::Appearance>,
+    live: Option<(&mut Desktop, [usize; 2])>,
     cancelled: &impl Fn() -> bool,
 ) -> Result<Canvas, HostRequestError> {
     let classic = look == AppearanceLook::Classic;
-    theme::apply_appearance(ctx, classic, accent.unwrap_or_default());
+    let mut appearance = accent.unwrap_or_default();
+    if let Some((desktop, _)) = &live {
+        appearance.clip_style = desktop.settings.current.appearance.clip_style;
+        appearance.waveform_style = desktop.settings.current.appearance.waveform_style;
+    }
+    theme::apply_appearance(ctx, classic, appearance);
     ctx.style_mut(|style| style.animation_time = 0.0);
     let _skin = theme::SkinPreview::apply(ctx, look, theme, accent.is_none())
         .ok_or(HostRequestError::Unavailable)?;
-    let mut desktop = sample_desktop(classic, surface);
-    let (_, [width, height]) = surface_info(surface);
+    let mut sample;
+    let (desktop, [width, height]) = match live {
+        Some(view) => view,
+        None => {
+            sample = sample_desktop(classic, surface);
+            (&mut sample, surface_info(surface).1)
+        }
+    };
     let mut canvas = Canvas::new([width, height], ctx.style().visuals.panel_fill);
     let screen = Some(Rect::from_min_size(
         Pos2::ZERO,
@@ -109,7 +130,7 @@ fn render_surface(
                 time: Some(f64::from(frame) / 60.0),
                 ..Default::default()
             },
-            |ctx| draw(&mut desktop, ctx, surface),
+            |ctx| draw(desktop, ctx, surface),
         );
         canvas.update_textures(output.textures_delta)?;
         if frame == 2 {
@@ -142,15 +163,7 @@ fn draw(desktop: &mut Desktop, ctx: &Context, surface: ThemePreviewSurface) {
     use ThemePreviewSurface::*;
     let mut actions = Vec::new();
     match surface {
-        Overview => {
-            desktop.top(ctx, &mut actions);
-            desktop.footer(ctx, &mut actions);
-            desktop.transport(ctx, &mut actions);
-            desktop.mixer_dock(ctx, &mut actions);
-            desktop.browser_panel(ctx, &mut Vec::new());
-            desktop.inspect(ctx, &mut actions);
-            desktop.timeline(ctx, &mut actions);
-        }
+        Overview => desktop.draw(ctx, &mut actions),
         TopBar => desktop.transport(ctx, &mut actions),
         Arrangement => desktop.timeline(ctx, &mut actions),
         Mixer => desktop.mixer_dock(ctx, &mut actions),
@@ -166,10 +179,7 @@ fn draw(desktop: &mut Desktop, ctx: &Context, surface: ThemePreviewSurface) {
             });
         }
         DeviceRack | PianoRoll | Browser => {
-            let workspace = desktop
-                .workspace
-                .as_mut()
-                .expect("synthetic preview project");
+            let workspace = desktop.workspace.as_mut().expect("preview project");
             egui::CentralPanel::default().show(ctx, |ui| match surface {
                 DeviceRack => desktop.device_editor.show(
                     ui,
@@ -259,22 +269,12 @@ fn sample_desktop(classic: bool, surface: ThemePreviewSurface) -> Desktop {
         }))),
     );
     assets.validation = Some(Ok(192_000));
-    let song = Song::read(&session, &assets);
     let mut arrangement = crate::arrangement::Arrangement::default();
     arrangement.selection = Some(Selection {
         track: session.track_id(0).expect("synthetic keys"),
         clip: Some(0),
     });
-    desktop.workspace = Some(Workspace {
-        known_instruments: crate::arrangement::add_track::instrument_devices(&session).collect(),
-        session,
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        working_copy: None,
-        song,
-        assets,
-        arrangement,
-        editor: Default::default(),
-    });
+    desktop.workspace = Some(preview_workspace(session, assets, arrangement));
     match surface {
         ThemePreviewSurface::Preferences => desktop.settings.open(),
         ThemePreviewSurface::Dialog => desktop.modal = Some(Modal::Changes(Transition::New)),
@@ -286,6 +286,23 @@ fn sample_desktop(classic: bool, surface: ThemePreviewSurface) -> Desktop {
         _ => {}
     }
     desktop
+}
+
+fn preview_workspace(
+    session: ProjectSession,
+    assets: Assets,
+    arrangement: crate::arrangement::Arrangement,
+) -> Workspace {
+    Workspace {
+        known_instruments: crate::arrangement::add_track::instrument_devices(&session).collect(),
+        song: Song::read(&session, &assets),
+        session,
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        working_copy: None,
+        assets,
+        arrangement,
+        editor: Default::default(),
+    }
 }
 
 #[cfg(test)]

@@ -662,6 +662,7 @@ fn f1916_offscreen_preview_rasterizes_both_font_roles_and_scaled_and_explicit_ra
             AppearanceLook::New,
             &file,
             None,
+            None,
             &|| false,
         )
         .and_then(Canvas::png)
@@ -725,6 +726,7 @@ fn f1916_installed_fonts_change_the_offscreen_png_independently() {
             ThemePreviewSurface::TopBar,
             AppearanceLook::New,
             &file,
+            None,
             None,
             &|| false,
         )
@@ -818,4 +820,103 @@ fn f1916_text_size_changes_editors_but_keeps_device_card_text_fixed() {
             );
         }
     }
+}
+
+#[test]
+fn theme_preview_reflects_the_open_workspace_without_editing_it_or_its_audio() {
+    use ndms_mcp::{HostAction, ThemeAction, parse_script_theme_action};
+    use ndms_session::Command;
+    let ctx = Context::default();
+    theme::install_offscreen(&ctx, false);
+    let mut app = Desktop::empty(None, Vec::new());
+    let document = ProjectDocument::new();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"] = json!([{
+        "name":"Visible project track","type":1,"instrument":{"kind":0},
+        "midiClips":[{"startBeat":0,"lengthBeats":2,"active":true,
+            "notes":[{"pitch":60,"start":0,"length":1,"velocity":0.7}]}]
+    }]);
+    app.workspace = Some(Workspace::new(
+        document.with_manifest(manifest).unwrap(),
+        &ctx,
+        false,
+    ));
+    app.browser_visible = true;
+    let args = json!({
+        "theme": theme::templates().studio.data().to_string(),
+        "surfaces":["overview","top-bar","arrangement","browser"],
+    });
+    let HostAction::Theme(ThemeAction::Render(preview)) =
+        parse_script_theme_action("preview_theme", &args, None).unwrap()
+    else {
+        unreachable!()
+    };
+    let audio = |app: &Desktop| {
+        ndms_engine::Renderer::prepare(app.workspace.as_ref().unwrap().session.document(), 48000)
+            .unwrap()
+            .render(1024, 128)
+            .unwrap()
+            .frames
+    };
+    let capture = |app: &Desktop| {
+        let look = app.theme_preview_scene(&ctx, &preview);
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| render_theme(&preview, look, || false))
+                .join()
+                .unwrap()
+                .unwrap()
+        })
+    };
+    let original = audio(&app);
+    assert!(original.iter().flatten().any(|s| *s != 0.));
+    let before = capture(&app);
+    let workspace = app.workspace.as_mut().unwrap();
+    let track = workspace.session.track_id(0).unwrap();
+    workspace
+        .session
+        .apply(
+            workspace.session.stamp(),
+            &[Command::RenameTrack {
+                track,
+                name: "Renamed project track".into(),
+            }],
+        )
+        .unwrap();
+    workspace.refresh();
+    let renamed = capture(&app);
+    assert!(
+        before[0] != renamed[0],
+        "overview must show the renamed track"
+    );
+    assert!(
+        before[2] == renamed[2],
+        "the arrangement sample stays deterministic"
+    );
+
+    app.playback.beat = 1.25;
+    app.browser.reveal_manual_tab("ui:browser.tab.instruments");
+    let session = &app.workspace.as_ref().unwrap().session;
+    let stamp = session.stamp();
+    let edited = session.document().manifest().clone();
+    let changed = capture(&app);
+    assert!(renamed[1] != changed[1], "transport position is visible");
+    assert!(renamed[3] != changed[3], "active browser tab is visible");
+    assert!(renamed[2] == changed[2]);
+    assert_eq!(session.stamp(), stamp);
+    assert_eq!(session.document().manifest(), &edited);
+    assert_eq!(audio(&app), original);
+    assert_eq!(app.playback.beat, 1.25);
+
+    let workspace = app.workspace.as_mut().unwrap();
+    let undone = workspace.session.undo(stamp).unwrap();
+    assert_eq!(
+        workspace.session.document().manifest()["tracks"][0]["name"],
+        "Visible project track"
+    );
+    let _ = capture(&app);
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    session.redo(undone).unwrap();
+    assert_eq!(session.document().manifest(), &edited);
+    assert_eq!(audio(&app), original);
 }
