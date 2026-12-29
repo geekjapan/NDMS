@@ -2843,16 +2843,11 @@ impl Arrangement {
                 crate::editor::LaneKind::Parameter,
             );
         } else if let Some(names) = players.as_deref().filter(|_| type_line) {
-            let right = if group_link.is_some() {
-                link_left
-            } else {
-                target.right()
-            };
             player_pill(
                 &painter.with_clip_rect(target),
                 Align2::LEFT_CENTER,
-                rect.left_top() + vec2(title_x, 43.0),
-                right - rect.left() - title_x - 3.0,
+                rect.left_top() + vec2(detail_x, 43.0),
+                target.width() - detail_x - 3.0,
                 names,
             );
         } else if type_line {
