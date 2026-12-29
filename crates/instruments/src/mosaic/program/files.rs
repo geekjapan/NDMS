@@ -87,11 +87,8 @@ pub struct MosaicSoundFont(SoundFont);
 
 impl MosaicSoundFont {
     pub fn open(file: File) -> Result<Self, InstrumentError> {
-        let metadata = file.metadata()?;
-        if !metadata.is_file() || metadata.len() > crate::soundfont::MAX_SF2_INPUT_BYTES as u64 {
-            return Err(InstrumentError::Invalid(
-                "Mosaic SoundFont input exceeds limit",
-            ));
+        if !file.metadata()?.is_file() {
+            return Err(InstrumentError::Invalid("Mosaic SoundFont is not a file"));
         }
         SoundFont::read(file).map(Self)
     }
