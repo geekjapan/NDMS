@@ -1522,6 +1522,7 @@ impl BrowserState {
                 self.dirty |= view_changed | drop_changed;
             },
         );
+        crate::connections::assistant_manual::outline(ui, &search, "ui:browser.search");
         let mut filter_changed = search.changed();
         let mut mode = if self.files.key == Some(KeyAction::EditPath) {
             Mode::Browse

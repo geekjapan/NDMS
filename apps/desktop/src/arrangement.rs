@@ -2484,7 +2484,7 @@ impl Arrangement {
             };
             TrackMenu::caption(ui, caption, color);
             self.track_color_menu(ui, language, session, &targets, &mut result.commands);
-            self.track_height_menu(ui, &targets, language);
+            self.track_height_menu(ui, song, &targets, language);
 
             if single {
                 ui.separator();

@@ -21,6 +21,7 @@ mod placing;
 mod playhead;
 mod scale;
 mod side_panel;
+mod stretch;
 mod tools;
 mod velocity;
 mod velocity_wheel;
@@ -88,6 +89,13 @@ impl From<f64> for EditorTransport<'_> {
     }
 }
 
+pub(crate) type SessionSlot<'a> = (TrackId, usize, &'a Clip, &'a Value);
+
+pub(crate) enum DetachedClip<'a> {
+    Arrangement(Option<Selection>),
+    Session(Option<(SessionSlot<'a>, Option<f64>)>),
+}
+
 pub(crate) struct DetachedDevices<'a> {
     pub(crate) shown: &'a mut bool,
     pub(crate) label: &'a str,
@@ -130,6 +138,7 @@ pub(crate) struct Editor {
     follow_origin: Option<f64>,
     pub(crate) grid_settings: GridSettings,
     pub(crate) grid_scale: Option<crate::edit_grid::GridScale>,
+    pub(crate) roll_grid_id: Option<egui::Id>,
     scale: scale::Scale,
     note_clipboard: tools::note_actions::Clipboard,
     note_menu: Option<(Stamp, NoteId, f64)>,
@@ -592,7 +601,7 @@ impl Editor {
         session: &ProjectSession,
         song: &Song,
         assets: &Assets,
-        selection: Option<Selection>,
+        selection: DetachedClip<'_>,
         transport: impl Into<EditorTransport<'a>>,
         devices: DetachedDevices<'_>,
         mut show_chain: impl FnMut(&mut Ui, Option<TrackId>, &mut Vec<Command>),
@@ -639,14 +648,34 @@ impl Editor {
             let clip = Rect::from_min_max(bounds.min, pos2(bounds.right(), split));
             let mut clip_ui = ui.new_child(egui::UiBuilder::new().id_salt("clip").max_rect(clip));
             clip_ui.set_clip_rect(clip.intersect(ui.clip_rect()));
-            let (edits, track) = self.content(
-                &mut clip_ui,
-                session,
-                song,
-                assets,
-                DetailSelection::Arrangement(selection),
-                &mut transport,
-            );
+            let (edits, track) = match selection {
+                DetachedClip::Arrangement(selection) => self.content(
+                    &mut clip_ui,
+                    session,
+                    song,
+                    assets,
+                    DetailSelection::Arrangement(selection),
+                    &mut transport,
+                ),
+                DetachedClip::Session(Some((slot, pattern_position))) => (
+                    self.show_session_slot(
+                        &mut clip_ui,
+                        session,
+                        song,
+                        assets,
+                        slot,
+                        pattern_position,
+                    ),
+                    Some(slot.0),
+                ),
+                DetachedClip::Session(None) => {
+                    self.cancel_gestures();
+                    self.grid_scale = None;
+                    self.audio_tools.context = None;
+                    clip_ui.label(secondary("Select a Session clip."));
+                    (Vec::new(), None)
+                }
+            };
             displayed_track = track;
             commands.extend(edits);
             if chain_height > 8.0 {
@@ -661,6 +690,12 @@ impl Editor {
                 chain_ui.set_clip_rect(chain.intersect(ui.clip_rect()));
                 show_chain(&mut chain_ui, track, &mut commands);
             }
+            if track.is_some() {
+                for anchor in ["ui:clip-editor", "ui:pattern-editor", "ui:audio-editor"] {
+                    crate::connections::assistant_manual::outline_rect(ui, clip, anchor);
+                }
+            }
+            crate::connections::assistant_manual::outline_rect(ui, bounds, "ui:detail");
             ui.advance_cursor_after_rect(bounds);
             self.publish_shape_preview(ui.ctx());
         };
@@ -1266,6 +1301,7 @@ impl Editor {
             None
         };
         let grid_id = ui.id().with("piano-roll-grid");
+        self.roll_grid_id = Some(grid_id);
         let keyboard = ui.memory(|memory| {
             memory.has_focus(grid_id) || self.lanes.cc_focus.is_some_and(|id| memory.has_focus(id))
         }) && ui.input(|input| input.focused)
@@ -5793,7 +5829,7 @@ mod tests {
                                 &session,
                                 &changed,
                                 &assets,
-                                arrangement.selection,
+                                DetachedClip::Arrangement(arrangement.selection),
                                 0.0,
                                 DetachedDevices {
                                     shown: &mut false,
