@@ -1153,8 +1153,8 @@ fn mosaic_group_exclusion_stops_the_other_layer_on_the_next_note() {
     assert_eq!(rendered_pcm(h.session.document()), after);
 }
 
-#[path = "../../../../../crates/mcp/tests/support/synthetic_sf2.rs"]
-mod soundfont_fixture;
+// Reuse the generated SoundFont bytes without relying on the MCP host test module.
+include!("../../../../../crates/mcp/tests/support/synthetic_sf2.rs");
 
 #[test]
 fn mosaic_soundfont_failure_keeps_the_program_and_a_retry_embeds_the_samples() {
@@ -1170,7 +1170,7 @@ fn mosaic_soundfont_failure_keeps_the_program_and_a_retry_embeds_the_samples() {
     assert_eq!(h.session.stamp(), stamp);
     assert_eq!(h.zones(), before);
 
-    std::fs::write(&file, soundfont_fixture::synthetic_sf2()).unwrap();
+    std::fs::write(&file, synthetic_sf2()).unwrap();
     h.import(vec![file]);
     h.wait_for("Replace program");
     drop(dir);
