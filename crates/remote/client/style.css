@@ -102,11 +102,16 @@ input[type="checkbox"] { border-radius: var(--radius-switch); }
 #surface { margin-bottom: .75rem; min-height: 6rem; }
 .section-bar { justify-content: space-between; margin-bottom: .6rem; }
 .section-bar h2 { margin: 0 auto 0 0; }
-.grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .55rem; }
-button.note { border-radius: var(--radius-cell); min-height: clamp(3rem, 15vw, 5.2rem); touch-action: none; user-select: none; -webkit-user-select: none; overflow-wrap: anywhere; padding-inline: .2rem; font-weight: 600; }
-.pad-roll:not(:empty) { display: block; font-size: .7rem; font-variant-numeric: tabular-nums; }
-button.note.lit, button.note.held { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
-button.note.lit:not(.held) { opacity: .74; }
+.pads-bar { flex-wrap: wrap; gap: .35rem; }
+.pad-banks { display: flex; gap: .15rem; }
+.pads-bar button { min-width: 44px; font-size: .8rem; padding-inline: .5rem; }
+.grid { display: grid; gap: .375rem; }
+button.note { display: grid; grid-template-columns: auto minmax(0, 1fr); grid-template-rows: 1fr auto auto; text-align: left; min-height: clamp(4rem, 11vh, 7rem); border-radius: var(--radius-cell); touch-action: none; user-select: none; -webkit-user-select: none; padding: .35rem; line-height: 1.15; }
+.note small { font-size: .625rem; }
+.pad-name { grid-column: 1 / -1; font-size: .75rem; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pad-roll { text-align: right; font-size: .7rem; }
+button.note.held { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+button.note.lit:not(.held) { background: var(--track-value, var(--accent)); color: var(--track-value-ink, var(--accent-ink)); border-color: transparent; }
 .keys-bar { flex-wrap: wrap; justify-content: flex-start; }
 .keys-modes, .keys-octave { display: flex; align-items: center; gap: .25rem; }
 .keys-modes button { padding-inline: .45rem; }

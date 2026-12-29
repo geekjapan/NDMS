@@ -18,6 +18,8 @@ const major = [0, 2, 4, 5, 7, 9, 11];
 const minor = [0, 2, 3, 5, 7, 8, 10];
 const flatNames = ['C', 'D♭', 'D', 'E♭', 'E', 'F', 'F♯', 'G', 'A♭', 'A', 'B♭', 'B'];
 const keysPrefsStorage = 'ndms-remote-keys';
+const padPrefsStorage = 'ndms-remote-pads';
+const padBanks = [36, 48, 60, 72];
 const sessionGridStorage = 'ndms-remote-session-grid';
 const openGroupsStorage = 'ndms-remote-open-groups';
 
@@ -42,6 +44,7 @@ const model = {
   screen: 'Pads',
   screenPicked: false,
   keys: restoreKeysPrefs(),
+  pads: restorePadPrefs(),
   link: 'pair',
   host: '',
   via: '',
@@ -117,9 +120,13 @@ function heldPitches() {
 
 function noteOn(key, pitches, velocity, target) {
   if (!live() || !midiTrack() || presses.has(key)) return;
+  if (model.screen === 'Pads' && model.pads.fullVel) velocity = 1;
   const held = heldPitches();
-  const sounding = pitches.filter(pitch => isPitch(pitch) &&
-    (held.includes(pitch) || send({ t: 'on', p: pitch, v: velocity })));
+  const sounding = pitches.filter(pitch => {
+    if (!isPitch(pitch)) return false;
+    if (!held.includes(pitch)) return send({ t: 'on', p: pitch, v: velocity });
+    return model.screen !== 'Pads' || retriggerPad(pitch, velocity);
+  });
   if (sounding.length) {
     presses.set(key, { pitches: sounding, target });
     if (model.screen === 'Pads' && padRepeat && key !== 'activation') {
@@ -605,8 +612,8 @@ function refresh() {
     view === 'Macros' ? [macro?.id, macro?.di, macro?.pg, macro?.k.map(knob => knob.n), macro?.devs, macro?.pgs] :
     view === 'XY' ? [current?.id, xyShape(model.xy)] :
     view === 'CC' ? [current?.id, current?.kind, ccSelection, ccEditing, showArt, showArt && model.art] :
-    view === 'Keys' ? [current?.id, current?.kind, current?.mpe, model.keys, projectKey(), keysForm()] :
-    [current?.id, current?.pads];
+    view === 'Keys' ? [current?.id, current?.kind, current?.mpe, model.keys, projectKey(), deviceForm()] :
+    [current?.id, current?.kind, current?.pads, model.pads.bank, deviceForm()];
   const nextKey = JSON.stringify([view, shape, canControl()]);
   if (surfaceKey !== nextKey) {
     surfaceKey = nextKey;
@@ -640,6 +647,29 @@ function refresh() {
   updateLights();
 }
 
+function restorePadPrefs() {
+  let saved;
+  try { saved = JSON.parse(localStorage.getItem(padPrefsStorage)); } catch { /* Use defaults. */ }
+  return {
+    bank: Number.isInteger(saved?.bank) && padBanks[saved.bank] !== undefined ? saved.bank : 0,
+    fullVel: saved?.fullVel === true,
+  };
+}
+
+function changePadPrefs(change) {
+  Object.assign(model.pads, change);
+  try { localStorage.setItem(padPrefsStorage, JSON.stringify(model.pads)); } catch { /* Keep in memory. */ }
+  refresh();
+}
+
+function retriggerPad(pitch, velocity) {
+  if (!send({ t: 'off', p: pitch }) || !send({ t: 'on', p: pitch, v: velocity })) return false;
+  noteExpression.delete(pitch * 4);
+  const bend = padRolls.get(pitch)?.bend;
+  if (bend) send({ t: 'x', p: pitch, d: 0, v: Math.round(bend * 1000) / 1000 });
+  return true;
+}
+
 // Schedule from the last due hit. A throttled timer starts a new grid without catch-up.
 function armPadRoll(pitch, roll) {
   const bpm = model.transport?.bpm;
@@ -647,12 +677,10 @@ function armPadRoll(pitch, roll) {
   const due = roll.last + step;
   clearTimeout(roll.timer);
   roll.timer = setTimeout(() => {
-    if (!send({ t: 'off', p: pitch }) || !send({ t: 'on', p: pitch, v: roll.velocity })) {
+    if (!retriggerPad(pitch, roll.velocity)) {
       stopPadRoll(pitch);
       return;
     }
-    noteExpression.delete(pitch * 4);
-    if (roll.bend) send({ t: 'x', p: pitch, d: 0, v: Math.round(roll.bend * 1000) / 1000 });
     const now = performance.now();
     roll.last = now - due < step / 2 ? due : now;
     armPadRoll(pitch, roll);
@@ -706,6 +734,20 @@ function buildNotes(view, current) {
     return;
   }
   if (view === 'Pads') {
+    heading.classList.add('pads-bar');
+    const banks = node('div', undefined, 'pad-banks');
+    banks.setAttribute('role', 'group');
+    banks.setAttribute('aria-label', 'Bank');
+    padBanks.forEach((base, bank) => {
+      const pick = button(title(base), () => changePadPrefs({ bank }));
+      pick.setAttribute('aria-pressed', String(bank === model.pads.bank));
+      banks.append(pick);
+    });
+    const full = button('Full velocity', () => {
+      changePadPrefs({ fullVel: !model.pads.fullVel });
+      full.setAttribute('aria-pressed', String(model.pads.fullVel));
+    });
+    full.setAttribute('aria-pressed', String(model.pads.fullVel));
     const rate = button(padRates[padRate][0], () => {
       padRate = (padRate + 1) % padRates.length;
       rate.textContent = padRates[padRate][0];
@@ -723,17 +765,24 @@ function buildNotes(view, current) {
       }
     });
     repeat.setAttribute('aria-pressed', String(padRepeat));
-    heading.append(repeat, rate);
+    heading.append(banks, full, repeat, rate);
   }
   const noteGrid = node('div', undefined, 'grid');
-  const data = current.pads?.length ? current.pads :
-    Array.from({ length: 16 }, (_, i) => [36 + i, String(i + 1)]);
-  for (const [pitch, label] of data) {
-    if (!isPitch(pitch)) continue;
-    const pad = noteButton(label, 'note', [pitch], 0.8);
+  const form = deviceForm();
+  const cols = form === 'portrait' ? 4 : 8;
+  const count = form === 'tablet' ? 32 : 16;
+  noteGrid.style.gridTemplateColumns = `repeat(${cols}, minmax(0, 1fr))`;
+  const names = new Map(current.pads ?? []);
+  for (let i = 0; i < count; i++) {
+    const row = Math.floor(i / cols);
+    const pitch = padBanks[model.pads.bank] + count - (row + 1) * cols + i % cols;
+    const label = names.get(pitch) || title(pitch);
+    const pad = noteButton('', 'note', [pitch], .8);
+    pad.setAttribute('aria-label', label);
     const rollReadout = node('span', undefined, 'pad-roll');
     rollReadout.setAttribute('aria-hidden', 'true');
-    pad.append(rollReadout);
+    pad.append(node('small', String(pitch - 35)), rollReadout,
+      node('span', label, 'pad-name'), node('small', title(pitch)));
     pad.addEventListener('pointerdown', event => {
       if (event.button !== 0 || !pad.isConnected) return;
       event.preventDefault();
@@ -824,7 +873,7 @@ function changeKeysPrefs(change) {
   refresh();
 }
 
-function keysForm() {
+function deviceForm() {
   if (Math.min(window.innerWidth, window.innerHeight) >= 600) return 'tablet';
   return window.innerWidth > window.innerHeight ? 'landscape' : 'portrait';
 }
@@ -837,7 +886,7 @@ function buildKeys() {
   const { mode, octave, expressive, key: override } = model.keys;
   const project = projectKey();
   const key = override ?? project ?? { root: 0, minor: false };
-  const form = keysForm();
+  const form = deviceForm();
   const canExpress = track()?.mpe === true && mode !== 'Chords';
   const base = 12 * (octave + 1);
   const heading = node('div', undefined, 'section-bar keys-bar');
@@ -2235,7 +2284,7 @@ function buildMacros() {
 }
 
 function updateSurface(themeChanged = false) {
-  if (model.screen === 'XY' || model.screen === 'Macros') {
+  if (['XY', 'Macros', 'Pads'].includes(model.screen)) {
     const color = track()?.color;
     if (validColor(color)) {
       surface.style.setProperty('--track-value', color);
@@ -2387,7 +2436,7 @@ xyLandscape.addEventListener('change', () => {
   finishCc(true);
 });
 window.addEventListener('resize', () => {
-  if (model.screen === 'Keys') refresh();
+  if (model.screen === 'Keys' || model.screen === 'Pads') refresh();
 });
 window.addEventListener('keyup', event => noteOff(`k${event.code}`));
 window.addEventListener('blur', () => {

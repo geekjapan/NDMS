@@ -38,7 +38,7 @@ test('remote gestures follow one connection and one project generation', { timeo
   const token = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64url');
   const tracks = [
     { id: 5, name: 'Test Synth', kind: 'inst', color: '#416600', mpe: true },
-    { id: 8, name: 'Test Drums', kind: 'drum', color: '#952e1c' },
+    { id: 8, name: 'Test Drums', kind: 'drum', color: '#952e1c', pads: [[48, 'Synthetic drum']] },
     { id: 12, name: 'Test Group', kind: 'group' },
   ];
   const scenes = { n: 1, tr: [
@@ -969,9 +969,33 @@ test('remote gestures follow one connection and one project generation', { timeo
     await page.getByRole('button', { name: 'Pads', exact: true }).click();
     await until(() => ccMessages().length === 12, 'leaving CC releases the pedal');
     assert.deepEqual(ccMessages().slice(8), [cc(127), cc(127, 8), cc(127), cc(0)]);
-    const pad = page.locator('[data-pitch]').first();
+    const pad = page.locator('.note[data-pitch="36"]');
+    const banks = page.getByRole('group', { name: 'Bank', exact: true });
+    const grid = page.locator('.note');
+    const pitches = () => grid.evaluateAll(pads => pads.map(p => Number(p.dataset.pitch)));
+    assert.deepEqual(await pitches(), [48,49,50,51,44,45,46,47,40,41,42,43,36,37,38,39]);
+    await grid.last().scrollIntoViewIfNeeded();
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [
+      { ...await point(pad), id: 1 }, { ...await point(grid.first()), id: 2 },
+    ] });
+    await until(() => held.has(36) && held.has(48), 'two pads sound together');
+    await banks.getByText('C3').click();
+    await until(() => !held.size, 'changing banks releases both fingers including the overlapping pitch');
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await page.getByRole('button', { name: 'Full velocity' }).tap();
+    await page.setViewportSize({ width: 812, height: 375 });
+    await page.locator('.note[data-pitch="56"]:first-child').waitFor();
+    assert.deepEqual(await pitches(), [56,57,58,59,60,61,62,63,48,49,50,51,52,53,54,55]);
+    await page.setViewportSize({ width: 768, height: 1024 });
+    await page.locator('.note[data-pitch="79"]').waitFor();
+    assert.equal(await grid.count(), 32);
+    await page.setViewportSize({ width: 375, height: 812 });
+    await banks.getByText('C2').tap();
+    await pad.waitFor();
+    const beforeTap = seen.length;
     await pad.tap();
-    await until(() => seen.some(message => message.t === 'off' && message.p === 36), 'touch tap releases the pad');
+    await until(() => seen.slice(beforeTap).some(message => message.t === 'off' && message.p === 36), 'touch tap releases the pad');
+    assert.equal(seen.slice(beforeTap).find(m => m.t === 'on').v, 1);
     await pointer(pad, 'pointerdown', 6);
     await until(() => held.has(36), 'held pad before project rotation');
     held.clear();
@@ -992,6 +1016,9 @@ test('remote gestures follow one connection and one project generation', { timeo
 
     await page.locator('#tracks').selectOption('8');
     await until(() => selected === 8 && !following, 'track selection is confirmed');
+    await banks.getByText('C3').tap();
+    await page.locator('.note[data-pitch="48"][aria-label="Synthetic drum"]').waitFor();
+    assert.equal(await grid.count(), 16);
     await page.getByRole('button', { name: 'Macros', exact: true }).click();
     await page.getByText('40%', { exact: true }).waitFor();
     peer.close();
@@ -1028,7 +1055,7 @@ test('remote gestures follow one connection and one project generation', { timeo
     await until(() => resumed, 'reload in the same tab re-authenticates');
     await page.getByText('Connected · Wi-Fi', { exact: false }).waitFor();
     assert.deepEqual(await page.evaluate(() => Object.keys(localStorage).sort()), [
-      'ndms-remote-cc-sliders', 'ndms-remote-keys', 'ndms-remote-open-groups', 'ndms-remote-session-grid',
+      'ndms-remote-cc-sliders', 'ndms-remote-keys', 'ndms-remote-open-groups', 'ndms-remote-pads', 'ndms-remote-session-grid',
     ]);
     assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem('ndms-remote-open-groups'))), [12]);
     assert.equal(await page.evaluate(() => localStorage.getItem('ndms-remote-session-grid')), 'nota');
@@ -1053,6 +1080,9 @@ test('remote gestures follow one connection and one project generation', { timeo
       mode: 'Chords', octave: 3, expressive: true, key: null,
     });
     project(peer);
+    await page.locator('[data-screen="Pads"]').tap();
+    assert.equal(await banks.getByText('C3').getAttribute('aria-pressed'), 'true');
+    assert.equal(await page.getByRole('button', { name: 'Full velocity' }).getAttribute('aria-pressed'), 'true');
     await ccTab.click();
     await sustain.waitFor();
     assert.equal(await sustain.inputValue(), '0');
