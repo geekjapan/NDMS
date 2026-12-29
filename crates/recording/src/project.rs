@@ -230,6 +230,19 @@ impl Recording {
         document: &ProjectDocument,
         parameters: Option<&RecordedParameters>,
     ) -> Result<(ProjectDocument, RecordedPass), RecordingError> {
+        match self.on_project_tracks() {
+            Some(moved) => moved.place(document, parameters, true),
+            None => self.place(document, parameters, false),
+        }
+    }
+
+    /// `edited` allows for a slot that was deleted after it played.
+    fn place(
+        &self,
+        document: &ProjectDocument,
+        parameters: Option<&RecordedParameters>,
+        edited: bool,
+    ) -> Result<(ProjectDocument, RecordedPass), RecordingError> {
         let selected = &self.takes[self.selected_take().ok_or(RecordingError::Empty)?];
         let mut timeline = Timeline::new(self.take_tempo(document)?, self.config.sample_rate);
         let mut manifest = document.manifest().clone();
@@ -283,7 +296,9 @@ impl Recording {
                 media.set_playback_clock(timeline.session_tempo.as_ref().unwrap_or(&timeline.map));
             }
             if self.config.session_slots {
-                self.place_session(&mut pass, selected, &timeline, &base, &input, &mut media)?;
+                self.place_session(
+                    &mut pass, selected, &timeline, &base, &input, &mut media, edited,
+                )?;
             }
             if !self.config.audio.is_empty() {
                 let (start, frames) = match (self.config.project_loop, self.config.loop_frames) {
@@ -633,6 +648,7 @@ impl Recording {
         Ok(input)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn place_session(
         &self,
         pass: &mut RecordedPass,
@@ -641,6 +657,7 @@ impl Recording {
         document: &ProjectDocument,
         input: &BTreeMap<usize, Vec<MidiPlacement>>,
         media: &mut ndms_session::SessionMedia<'_>,
+        edited: bool,
     ) -> Result<(), RecordingError> {
         let end = take.capture_start + take.frame_count;
         let mut active = BTreeMap::new();
@@ -696,14 +713,15 @@ impl Recording {
                 continue;
             }
             let track = &document.manifest()["tracks"][track_index];
-            let slot = track["sessionSlots"]
-                .as_array()
-                .and_then(|slots| {
-                    slots
-                        .iter()
-                        .find(|slot| slot["scene"].as_u64().unwrap_or(0) == scene as u64)
-                })
-                .ok_or(RecordingError::Data("Session slot"))?;
+            let slot = track["sessionSlots"].as_array().and_then(|slots| {
+                slots
+                    .iter()
+                    .find(|slot| slot["scene"].as_u64().unwrap_or(0) == scene as u64)
+            });
+            let slot = match slot {
+                None if edited => continue,
+                slot => slot.ok_or(RecordingError::Data("Session slot"))?,
+            };
             let placed_beat = |frame| {
                 if !project_loop && timeline.anchors.is_empty() {
                     timeline.beat(take.start_frame + (frame - take.capture_start))
