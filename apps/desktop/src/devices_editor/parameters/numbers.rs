@@ -15,7 +15,8 @@ pub(in crate::devices_editor) struct Numbers {
 
 impl Numbers {
     pub(in crate::devices_editor) fn new(ui: &Ui, stamp: Option<Stamp>, order: Vec<usize>) -> Self {
-        let id = ui.id().with("effect-numbers");
+        // Sibling wrapped rows share ui.id(), but each has its own Tab order.
+        let id = ui.id().with(("effect-numbers", &order));
         let frame = ui.ctx().cumulative_frame_nr();
         let focus = ui
             .data_mut(|d| d.remove_temp::<(Option<Stamp>, u64, usize)>(id))

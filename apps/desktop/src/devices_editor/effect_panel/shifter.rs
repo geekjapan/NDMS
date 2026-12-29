@@ -5,7 +5,8 @@
 use eframe::egui::{self, Align2, ComboBox, FontId, Shape, Stroke, Ui};
 use ndms_effects::{ShifterReadback, shifter_lfo_preview};
 
-use super::{Panel, auto_shift::note_name, tabs};
+use super::{Panel, auto_shift::note_name, physical::Dial, tabs};
+use crate::devices_editor::parameters::{graph_entry::option_clicked, units::BEATS};
 use crate::theme::{AMBER, GRID, INK, MUTED, SOLO};
 
 const MODE: usize = 0;
@@ -14,11 +15,17 @@ const WAVE: usize = 13;
 const SYNC: usize = 14;
 const RATE: usize = 15;
 const BEAT: usize = 16;
+const DEPTH: usize = 17;
+const DEPTH_HZ: usize = 18;
 const DUTY: usize = 19;
 const SPIN_MODE: usize = 20;
 const PHASE: usize = 21;
 const SPIN: usize = 22;
 const WIDTH: usize = 23;
+const OFFSET: usize = 24;
+const ENVELOPE: usize = 25;
+const ENV_AMOUNT: usize = 28;
+const ENV_HZ: usize = 29;
 const MIDI: usize = 33;
 const GLIDE: usize = 34;
 const BEND: usize = 35;
@@ -34,9 +41,6 @@ const SHAPES: [&str; 10] = [
     "Rectangle",
     "Random",
     "Hold",
-];
-const BEATS: [&str; 13] = [
-    "1/32", "1/16T", "1/16", "1/8T", "3/32", "1/8", "1/4", "3/8", "1/2", "5/8", "3/4", "7/8", "1/1",
 ];
 
 pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
@@ -56,10 +60,34 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
     });
     tuning(ui, panel, mode, midi, readback.as_ref());
 
+    let pitch = mode == 0;
+    let amount = if pitch { DEPTH } else { DEPTH_HZ };
+    let env = if pitch { ENV_AMOUNT } else { ENV_HZ };
+    let lfo_active = panel.value(amount) > 0.0;
+    let follower = panel.value(ENVELOPE) >= 0.5;
+    let env_active = follower && panel.value(env) != 0.5;
     if compact || tabs(ui, &["LFO", "MIDI"]) == 0 {
-        wave(ui, panel, readback.as_ref());
+        let shape = (9.0 * panel.value(WAVE)).round() as usize;
+        let (stereo, label) = match shape {
+            9 => (WIDTH, "Width"),
+            0..=7 if panel.value(SPIN_MODE) >= 0.5 => (SPIN, "Spin"),
+            _ => (PHASE, "Phase"),
+        };
+        let sync = panel.value(SYNC) >= 0.5;
+        let rate = if sync { BEAT } else { RATE };
+        wave(ui, panel, readback.as_ref(), stereo, rate, amount);
         if !compact {
-            wave_controls(ui, panel);
+            wave_controls(ui, panel, shape);
+            panel.dials(
+                ui,
+                &[
+                    Dial::new(DUTY, "Duty").enabled(stereo != WIDTH),
+                    Dial::new(stereo, label),
+                    Dial::new(OFFSET, "Offset").enabled(sync),
+                    Dial::new(rate, "Rate"),
+                    Dial::new(amount, "Amount").highlight(lfo_active),
+                ],
+            );
         }
     } else {
         midi_controls(ui, panel, midi);
@@ -67,6 +95,44 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
     if compact {
         midi_controls(ui, panel, midi);
     }
+    ui.horizontal_wrapped(|ui| {
+        for (index, label) in [(WIDE, "Wide"), (ENVELOPE, "Follower")] {
+            let mut enabled = panel.value(index) >= 0.5;
+            if ui
+                .add_enabled(
+                    index != WIDE || !midi,
+                    egui::Checkbox::new(&mut enabled, label),
+                )
+                .changed()
+            {
+                panel.set(index, f64::from(enabled));
+            }
+        }
+    });
+    let coarse = if pitch { 1 } else { 3 };
+    let fine = if pitch { 2 } else { 4 };
+    let fine_label = if panel.value(WIDE) >= 0.5 {
+        "Spread"
+    } else {
+        "Fine"
+    };
+    panel.dials(
+        ui,
+        &[
+            Dial::new(coarse, "Coarse")
+                .highlight(lfo_active || env_active)
+                .enabled(!midi),
+            Dial::new(fine, fine_label).enabled(!midi),
+            if compact {
+                Dial::new(amount, "LFO").highlight(lfo_active)
+            } else {
+                Dial::new(env, "Env amount")
+                    .highlight(env_active)
+                    .enabled(follower)
+            },
+            Dial::new(32, "Dry/Wet"),
+        ],
+    );
 }
 
 fn tuning(
@@ -137,8 +203,7 @@ fn midi_controls(ui: &mut Ui, panel: &mut Panel<'_>, midi: bool) {
     }
 }
 
-fn wave_controls(ui: &mut Ui, panel: &mut Panel<'_>) {
-    let shape = (9.0 * panel.value(WAVE)).round() as usize;
+fn wave_controls(ui: &mut Ui, panel: &mut Panel<'_>, shape: usize) {
     ui.horizontal_wrapped(|ui| {
         ComboBox::from_id_salt("shifter-waveform")
             .selected_text(SHAPES[shape])
@@ -163,27 +228,28 @@ fn wave_controls(ui: &mut Ui, panel: &mut Panel<'_>) {
     });
 }
 
-fn wave(ui: &mut Ui, panel: &mut Panel<'_>, readback: Option<&ShifterReadback>) {
-    let shape = (9.0 * panel.value(WAVE)).round() as usize;
-    let stereo = match shape {
-        9 => WIDTH,
-        0..=7 if panel.value(SPIN_MODE) >= 0.5 => SPIN,
-        _ => PHASE,
-    };
+fn wave(
+    ui: &mut Ui,
+    panel: &mut Panel<'_>,
+    readback: Option<&ShifterReadback>,
+    stereo: usize,
+    rate_index: usize,
+    amount: usize,
+) {
     let Some(plot) = panel.plot(
         ui,
         100.0,
         if stereo == WIDTH {
-            "Drag vertically to set stereo width · double-click to reset"
+            "Drag vertically to set stereo width · Option-click to type · Double-click to reset"
         } else {
-            "Drag horizontally for duty and vertically for stereo · double-click to reset"
+            "Drag horizontally for duty and vertically for stereo · Option-click to type · Double-click to reset"
         },
     ) else {
         return;
     };
     let rect = plot.rect.shrink(4.0);
     let mut params = std::array::from_fn(|i| panel.value(i) as f32);
-    if let Some(g) = plot.gesture {
+    if let Some(g) = plot.gesture.filter(|_| !option_clicked(ui, &plot.response)) {
         let delta = g.at - g.start;
         let fine = if ui.input(|i| i.modifiers.shift || i.modifiers.command || i.modifiers.ctrl) {
             0.1
@@ -258,7 +324,7 @@ fn wave(ui: &mut Ui, panel: &mut Panel<'_>, readback: Option<&ShifterReadback>) 
     ] {
         painter.text(pos, align, label, FontId::monospace(9.0), color);
     }
-    let stereo = match stereo {
+    let stereo_text = match stereo {
         WIDTH => format!("Width {:.0}%", params[WIDTH] * 100.0),
         SPIN => format!("Spin {:.0}%", params[SPIN] * 50.0),
         _ => format!("Phase {:.0}°", params[PHASE] * 360.0),
@@ -267,10 +333,28 @@ fn wave(ui: &mut Ui, panel: &mut Panel<'_>, readback: Option<&ShifterReadback>) 
         painter.text(
             rect.left_bottom(),
             Align2::LEFT_BOTTOM,
-            stereo,
+            stereo_text,
             FontId::monospace(9.0),
             MUTED,
         );
+    }
+    let center = rect.center();
+    let rate = (rate_index, rect.right_bottom());
+    let depth = (amount, center);
+    let pan = (stereo, rect.left_bottom());
+    let hit = plot.response.interact_pointer_pos().map(|pos| {
+        if pos.y >= rect.bottom() - 14.0 {
+            if pos.x > center.x { 0 } else { 2 }
+        } else if stereo == WIDTH {
+            2
+        } else {
+            3
+        }
+    });
+    if stereo == WIDTH {
+        panel.graph_fields(ui, &plot, [rate, depth, pan], hit);
+    } else {
+        panel.graph_fields(ui, &plot, [rate, depth, pan, (DUTY, center)], hit);
     }
 }
 

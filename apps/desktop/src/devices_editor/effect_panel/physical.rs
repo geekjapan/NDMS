@@ -79,6 +79,11 @@ impl Dial {
         self.active = active;
         self
     }
+
+    pub(super) fn enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
 }
 
 impl Panel<'_> {

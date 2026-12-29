@@ -260,6 +260,124 @@ fn crush_graph_types_bits_and_rate_in_two_steps_with_save_and_redo() {
 }
 
 #[test]
+fn shifter_lfo_types_duty_phase_and_switches_rate_and_amount_with_mode() {
+    let ctx = editor::test_context();
+    let mut song = session(30);
+    let render = |song: &ProjectSession, events| frame(&ctx, song, events);
+    let at =
+        |song: &ProjectSession, label| editor::text_position(&render(song, vec![]).0.shapes, label);
+    let edit = |song: &mut ProjectSession, text: &str, index, expected: f64, end| {
+        render(song, vec![]);
+        assert!(ctx.wants_keyboard_input(), "{text}");
+        assert!(render(song, vec![Event::Text(text.into())]).1.is_empty());
+        let edits = render(song, key(end, Modifiers::NONE)).1;
+        assert!(
+            matches!(&edits[..], [Command::SetDeviceParameter{index: actual,value,..}]
+            if *actual == index && (*value-expected).abs() < 1e-6),
+            "{text} {edits:?}"
+        );
+        song.apply(song.stamp(), &edits).unwrap();
+    };
+    let start = |song: &ProjectSession, label| {
+        let pos = at(song, label);
+        assert!(
+            render(song, click(pos, PointerButton::Primary, Modifiers::ALT))
+                .1
+                .is_empty()
+        );
+    };
+    let press = |song: &mut ProjectSession, label| {
+        let pos = at(song, label);
+        let edits = render(song, click(pos, PointerButton::Primary, Modifiers::NONE)).1;
+        song.apply(song.stamp(), &edits).unwrap();
+    };
+    start(&song, "0%");
+    edit(&mut song, "−50%", 19, 0.25, egui::Key::Tab);
+    edit(&mut song, "90°", 21, 0.25, egui::Key::Enter);
+    start(&song, "0.63 Hz");
+    edit(
+        &mut song,
+        "2 Hz",
+        15,
+        200f64.ln() / 4000f64.ln(),
+        egui::Key::Tab,
+    );
+    edit(&mut song, "6 st", 17, 0.25, egui::Key::Enter);
+    press(&mut song, "Sync");
+    start(&song, "1/4");
+    edit(&mut song, "1/8T", 16, 0.25, egui::Key::Enter);
+    start(&song, "0°");
+    edit(&mut song, "270°", 24, 0.75, egui::Key::Enter);
+    press(&mut song, "Freq");
+    start(&song, "0 Hz");
+    edit(&mut song, "2.5 kHz", 18, 0.5, egui::Key::Enter);
+    song.undo(song.stamp()).unwrap();
+    at(&song, "0 Hz");
+    song.redo(song.stamp()).unwrap();
+    at(&song, "2500 Hz");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shifter.nota");
+    ndms_storage::save_as(song.document(), &path).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    for label in ["-50%", "90°", "1/8T", "270°", "2500 Hz"] {
+        at(&reopened, label);
+    }
+}
+
+#[test]
+fn shifter_uses_spin_then_hold_width_and_skips_inactive_controls() {
+    let ctx = editor::test_context();
+    let mut song = session(30);
+    let render = |song: &ProjectSession, events| frame(&ctx, song, events);
+    let find =
+        |song: &ProjectSession, label| editor::text_position(&render(song, vec![]).0.shapes, label);
+    let press = |song: &ProjectSession, label| {
+        let at = find(song, label);
+        render(song, click(at, PointerButton::Primary, Modifiers::NONE)).1
+    };
+    let select = press(&song, "Spin");
+    song.apply(song.stamp(), &select).unwrap();
+    let spin = find(&song, "5%");
+    render(&song, click(spin, PointerButton::Primary, Modifiers::ALT));
+    render(&song, vec![]);
+    render(&song, vec![Event::Text("25%".into())]);
+    let edits = render(&song, key(egui::Key::Tab, Modifiers::NONE)).1;
+    assert!(
+        matches!(&edits[..], [Command::SetDeviceParameter{index:22,value,..}] if (*value-0.5).abs()<1e-7),
+        "{edits:?}"
+    );
+    song.apply(song.stamp(), &edits).unwrap();
+    render(&song, vec![]);
+    render(&song, vec![Event::Text("1 Hz".into())]);
+    let edits = render(&song, key(egui::Key::Enter, Modifiers::NONE)).1;
+    assert!(
+        matches!(&edits[..], [Command::SetDeviceParameter { index: 15, .. }]),
+        "{edits:?}"
+    );
+    song.apply(song.stamp(), &edits).unwrap();
+    assert!(press(&song, "Sine").is_empty());
+    render(&song, vec![]);
+    let hold = press(&song, "Hold");
+    song.apply(song.stamp(), &hold).unwrap();
+    find(&song, "Width");
+    let graph = plot(&render(&song, vec![]).0);
+    let edits = drag(
+        &ctx,
+        &song,
+        graph.center(),
+        graph.center() + egui::vec2(30., 25.),
+    );
+    assert!(
+        matches!(&edits[..], [Command::SetDeviceParameter{index:23,value,..}] if (*value-0.25).abs()<1e-7),
+        "{edits:?}"
+    );
+    song.apply(song.stamp(), &edits).unwrap();
+    find(&song, "Width 25%");
+    song.undo(song.stamp()).unwrap();
+    find(&song, "Width 50%");
+}
+
+#[test]
 fn crush_and_shifter_general_fields_type_units_tab_and_preserve_raw_values() {
     use crate::devices_editor::{Chain, parameters::parameter_groups};
     use crate::settings::Language;
