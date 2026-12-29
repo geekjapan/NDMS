@@ -51,6 +51,9 @@ fn pack() -> Tar {
         .file("./outside.wav", &wav(1))
 }
 
+/// The files of `pack()`, compressed by bzip2.
+const BZ2: &[u8] = include_bytes!("fixtures/kit.tar.bz2");
+
 fn gz(bytes: &[u8]) -> Vec<u8> {
     let mut out = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     out.write_all(bytes).unwrap();
@@ -107,6 +110,8 @@ fn f2080_tar_packs_install_like_zip_packs() {
         ("kit.tar.gz", gz(&plain), Some("tar")),
         ("kit.tgz", gz(&plain), None),
         ("kit.tar.xz", xz(&plain), None),
+        ("kit.tar.bz2", BZ2.to_vec(), None),
+        ("kit.tar.bz2", BZ2.to_vec(), Some("tar")),
     ] {
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path().canonicalize().unwrap();

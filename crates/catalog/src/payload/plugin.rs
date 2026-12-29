@@ -20,6 +20,7 @@ use crate::{
     source,
 };
 
+mod bzip2;
 #[cfg(target_os = "macos")]
 mod macos;
 
@@ -71,7 +72,7 @@ impl Format {
         let ends = |suffixes: &[&str]| suffixes.iter().any(|suffix| name.ends_with(suffix));
         if ends(&[".zip"]) {
             Some(Self::Zip)
-        } else if ends(&[".tar", ".tar.gz", ".tgz", ".tar.xz", ".txz"]) {
+        } else if ends(&[".tar", ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2"]) {
             Some(Self::Tar)
         } else if ends(&[".deb"]) {
             Some(Self::Deb)
@@ -85,9 +86,6 @@ impl Format {
     }
 
     fn outer(asset: &Asset) -> Option<Self> {
-        if asset.archive == "tar" && asset.location.to_ascii_lowercase().ends_with(".bz2") {
-            return None;
-        }
         Self::of(&format!(".{}", asset.archive))
     }
 }
@@ -235,7 +233,7 @@ pub(super) fn each_in_tar(
                 .map_err(|_| Error::Invalid("The Zstandard data is damaged"))?,
         )
     } else if start.starts_with(b"BZh") {
-        return Err(Error::Invalid("bzip2 archives are not supported"));
+        Box::new(bzip2::Decoder::new(file))
     } else {
         Box::new(file)
     };

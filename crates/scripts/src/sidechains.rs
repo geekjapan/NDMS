@@ -286,7 +286,8 @@ impl Sidechains {
         }
     }
 
-    pub(crate) fn replace_instrument(&mut self, id: u32, kind: i64, bypassed: bool) {
+    /// Leave the keys on the instrument's parts without one, as the session does.
+    fn retire_parts(&mut self, id: u32) {
         for input in self.tracks.values_mut().chain(self.master.iter_mut()) {
             for key in std::iter::once(&mut input.instrument)
                 .chain(input.effects.iter_mut().map(|effect| &mut effect.key))
@@ -297,35 +298,18 @@ impl Sidechains {
                 }
             }
         }
+    }
+
+    pub(crate) fn replace_instrument(&mut self, id: u32, kind: i64, bypassed: bool) {
+        self.retire_parts(id);
         if let Some(input) = self.tracks.get_mut(&id) {
             input.set_instrument(kind, bypassed);
         }
     }
 
-    pub(crate) fn set_hosted_instrument(
-        &mut self,
-        id: u32,
-        replaces_existing: bool,
-    ) -> Result<(), &'static str> {
-        if replaces_existing && !self.stale {
-            let uses_part = |key: Key| key.source == Some(id) && key.part >= 0;
-            if self
-                .tracks
-                .values()
-                .any(|input| input.flux && uses_part(input.instrument))
-            {
-                return Err("instrument is a Flux sidechain part source");
-            }
-            if self.tracks.values().chain(self.master.iter()).any(|input| {
-                input
-                    .effects
-                    .iter()
-                    .map(|effect| effect.key)
-                    .chain(input.nested.iter().map(|(_, key)| *key))
-                    .any(uses_part)
-            }) {
-                return Err("instrument is an effect sidechain part source");
-            }
+    pub(crate) fn set_hosted_instrument(&mut self, id: u32, replaces_existing: bool) {
+        if replaces_existing {
+            self.retire_parts(id);
         }
         if let Some(input) = self.tracks.get_mut(&id) {
             if replaces_existing {
@@ -333,7 +317,6 @@ impl Sidechains {
             }
             input.set_instrument(-1, true);
         }
-        Ok(())
     }
 
     pub(crate) fn after_grouping(&mut self, track_id: u32) {
