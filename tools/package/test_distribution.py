@@ -206,6 +206,8 @@ class DistributionTest(unittest.TestCase):
         self.assertEqual(code, 0, stderr)
         report = json.loads(stdout)
         self.assertEqual(report["local_check"]["status"], "PASS")
+        hashes = report["local_check"]["release_documents_sha256"]
+        self.assertEqual(hashes["docs/release-notes/1.2.3.ja.md"], sha256(self.repo / "docs/release-notes/1.2.3.ja.md"))
         self.assertEqual(report["status"], "UNRESOLVED")
         self.assertIn("published_update_destination", report["unresolved"]["distribution_evidence_missing"])
         self.assertIn("cargo_notices_requiring_review", report["unresolved"])

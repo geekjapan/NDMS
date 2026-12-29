@@ -10,20 +10,29 @@ use std::{
         mpsc::{self, Receiver},
     },
     thread,
+    time::Duration,
 };
 
 use ndms_plugins::{ApprovedBinary, OpenCancellation, PluginDescriptor, PluginError, PluginId};
 
-use super::{WORKER_TIMEOUT, worker};
-use crate::settings::plugin_scan::Roots;
+use super::worker;
+use crate::settings::plugin_scan::{Roots, Store};
 
 const MAX_WORKERS: usize = 4;
+const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+const SOLO_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Clone)]
 pub(super) struct Job {
     pub approval: ApprovedBinary,
     pub from_settings: bool,
-    pub ids: Vec<PluginId>,
+    pub classes: Classes,
+}
+
+#[derive(Clone)]
+pub(super) enum Classes {
+    Refresh(Vec<PluginId>),
+    Retry(Option<PluginId>),
 }
 
 pub(super) enum Outcome {
@@ -31,6 +40,8 @@ pub(super) enum Outcome {
     OutOfScope,
     Expired,
     Timeout,
+    NoAnswer,
+    Unavailable,
     Failed,
 }
 
@@ -56,7 +67,7 @@ impl Counts {
             Outcome::Found(_) => self.refreshed += 1,
             Outcome::OutOfScope | Outcome::Expired => self.removed += 1,
             Outcome::Timeout => self.timed_out += 1,
-            Outcome::Failed => self.failed += 1,
+            Outcome::NoAnswer | Outcome::Unavailable | Outcome::Failed => self.failed += 1,
         }
     }
 }
@@ -113,14 +124,16 @@ impl Scan {
         jobs: Vec<Job>,
         roots: Roots,
         log_dir: Option<PathBuf>,
+        store: Arc<Store>,
     ) -> io::Result<Self> {
-        Self::start_with(jobs, roots, log_dir, || worker("ndms-plugin-scan"))
+        Self::start_with(jobs, roots, log_dir, store, || worker("ndms-plugin-scan"))
     }
 
     fn start_with(
         jobs: Vec<Job>,
         roots: Roots,
         log_dir: Option<PathBuf>,
+        store: Arc<Store>,
         scanner: impl FnOnce() -> Result<PathBuf, String> + Send + 'static,
     ) -> io::Result<Self> {
         let total = jobs.len();
@@ -137,13 +150,13 @@ impl Scan {
                     ..Counts::default()
                 });
                 let counts_for_log = &counts;
-                let run = |job: &Job, cancellation: &OpenCancellation| {
+                let run = |job: &Job, cancellation: &OpenCancellation, timeout: Duration| {
                     let approval = &job.approval;
                     if job.from_settings {
                         match roots.contains(approval.format(), approval.source_path()) {
                             Some(true) => {}
                             Some(false) => return Outcome::OutOfScope,
-                            None => return Outcome::Failed,
+                            None => return Outcome::Unavailable,
                         }
                     }
                     let result = scanner.as_ref().map_or_else(
@@ -152,20 +165,44 @@ impl Scan {
                             ndms_plugins::scan_binary_cancellable(
                                 path,
                                 approval,
-                                WORKER_TIMEOUT,
+                                timeout,
                                 cancellation,
                             )
                         },
                     );
                     match result {
+                        Ok(descriptors) if descriptors.is_empty() => Outcome::Failed,
                         Ok(descriptors) => Outcome::Found(descriptors),
                         Err(_) if running.cancelled() => Outcome::Failed,
                         Err(_) if approval.validate_for_launch().is_err() => Outcome::Expired,
+                        Err(PluginError::Io(_) | PluginError::InvalidRequest(_)) => {
+                            Outcome::Unavailable
+                        }
                         Err(PluginError::Timeout) => Outcome::Timeout,
+                        Err(PluginError::WorkerExit(_) | PluginError::Protocol(_)) => {
+                            Outcome::NoAnswer
+                        }
                         Err(_) => Outcome::Failed,
                     }
                 };
-                let report = |job: &Job, outcome: Outcome| {
+                let report = |job: &Job, mut outcome: Outcome| {
+                    match &mut outcome {
+                        Outcome::Found(items) => {
+                            // The catalog describes the binary. Only return the requested class
+                            // to the project that originally approved a specific device.
+                            store.record(&job.approval, job.from_settings, Some(items));
+                            if let Classes::Retry(Some(expected)) = job.classes {
+                                items.retain(|item| item.id == expected);
+                                if items.is_empty() {
+                                    outcome = Outcome::Failed;
+                                }
+                            }
+                        }
+                        Outcome::Timeout | Outcome::NoAnswer | Outcome::Failed => {
+                            store.record(&job.approval, job.from_settings, None)
+                        }
+                        Outcome::OutOfScope | Outcome::Expired | Outcome::Unavailable => {}
+                    }
                     counts_for_log.lock().unwrap().record(&outcome);
                     let _ = tx.send(Event::Completed(job.clone(), outcome));
                 };
@@ -205,19 +242,24 @@ fn run_jobs(
     jobs: &[Job],
     workers: usize,
     control: &Control,
-    scan: &(impl Fn(&Job, &OpenCancellation) -> Outcome + Sync),
+    scan: &(impl Fn(&Job, &OpenCancellation, Duration) -> Outcome + Sync),
     report: impl Fn(&Job, Outcome) + Sync,
 ) -> usize {
     let next = AtomicUsize::new(0);
     let retries = Mutex::new(Vec::new());
+    let timeout = if jobs.len() == 1 {
+        SOLO_TIMEOUT
+    } else {
+        PROBE_TIMEOUT
+    };
     let work = |slot| {
         while !control.cancelled() {
             let index = next.fetch_add(1, Ordering::Relaxed);
             let Some(job) = jobs.get(index) else { break };
-            let Some(outcome) = control.run(slot, |cancel| scan(job, cancel)) else {
+            let Some(outcome) = control.run(slot, |cancel| scan(job, cancel, timeout)) else {
                 break;
             };
-            if matches!(outcome, Outcome::Timeout) && jobs.len() > 1 {
+            if matches!(outcome, Outcome::Timeout | Outcome::NoAnswer) && jobs.len() > 1 {
                 retries.lock().unwrap().push(index);
             } else {
                 report(job, outcome);
@@ -234,7 +276,7 @@ fn run_jobs(
     let mut attempted = 0;
     for index in retries.into_inner().unwrap() {
         let job = &jobs[index];
-        let Some(outcome) = control.run(0, |cancel| scan(job, cancel)) else {
+        let Some(outcome) = control.run(0, |cancel| scan(job, cancel, SOLO_TIMEOUT)) else {
             break;
         };
         attempted += 1;
@@ -243,7 +285,12 @@ fn run_jobs(
     attempted
 }
 
-fn write_log(dir: &Path, counts: &Counts, retries: usize, cancelled: bool) -> io::Result<()> {
+pub(super) fn write_log(
+    dir: &Path,
+    counts: &Counts,
+    retries: usize,
+    cancelled: bool,
+) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     let mut log = tempfile::NamedTempFile::new_in(dir)?;
     writeln!(
@@ -264,7 +311,7 @@ fn write_log(dir: &Path, counts: &Counts, retries: usize, cancelled: bool) -> io
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Condvar, time::Duration};
+    use std::sync::Condvar;
 
     use ndms_plugins::{BinaryFormat, StagedBinary};
 
@@ -290,22 +337,22 @@ mod tests {
             .map(|index| Job {
                 approval: approval.clone(),
                 from_settings: false,
-                ids: vec![PluginId::Vst2(index)],
+                classes: Classes::Retry(Some(PluginId::Vst2(index))),
             })
             .collect();
         let calls = Mutex::new([0usize; 6]);
         let initial_wave = (Mutex::new(0), Condvar::new());
         let active = AtomicUsize::new(0);
-        let completed = Mutex::new(Vec::new());
+        let completed = AtomicUsize::new(0);
         let retries = run_jobs(
             &jobs,
             4,
             &Control::default(),
-            &|job, _| {
-                let [PluginId::Vst2(index)] = job.ids.as_slice() else {
+            &|job, _, timeout| {
+                let Classes::Retry(Some(PluginId::Vst2(index))) = job.classes else {
                     panic!("wrong fixture")
                 };
-                let index = *index as usize;
+                let index = index as usize;
                 let attempt = {
                     let mut calls = calls.lock().unwrap();
                     calls[index] += 1;
@@ -323,24 +370,28 @@ mod tests {
                         .unwrap();
                     assert_eq!(*arrivals, 4, "four scans must overlap");
                 }
+                assert_eq!(
+                    timeout,
+                    Duration::from_secs(if attempt == 2 { 120 } else { 30 })
+                );
                 if attempt == 2 {
                     assert_eq!(parallel, 1, "the timeout retry must run alone");
                 }
                 active.fetch_sub(1, Ordering::SeqCst);
-                if index == 0 && attempt == 1 {
-                    Outcome::Timeout
-                } else {
-                    Outcome::Found(Vec::new())
+                match (index, attempt) {
+                    (0, 1) => Outcome::Timeout,
+                    (1, 1) => Outcome::NoAnswer,
+                    _ => Outcome::Found(Vec::new()),
                 }
             },
-            |job, outcome| {
+            |_, outcome| {
                 assert!(matches!(outcome, Outcome::Found(_)));
-                completed.lock().unwrap().push(job.ids[0]);
+                completed.fetch_add(1, Ordering::Relaxed);
             },
         );
-        assert_eq!(retries, 1);
-        assert_eq!(calls.into_inner().unwrap(), [2, 1, 1, 1, 1, 1]);
-        assert_eq!(completed.into_inner().unwrap().len(), 6);
+        assert_eq!(retries, 2);
+        assert_eq!(calls.into_inner().unwrap(), [2, 2, 1, 1, 1, 1]);
+        assert_eq!(completed.into_inner(), 6);
     }
 
     #[test]
@@ -351,7 +402,7 @@ mod tests {
             Job {
                 approval,
                 from_settings: false,
-                ids: vec![]
+                classes: Classes::Retry(None)
             };
             8
         ];
@@ -361,7 +412,7 @@ mod tests {
             &jobs,
             1,
             &control,
-            &|_, _| {
+            &|_, _, _| {
                 ran.fetch_add(1, Ordering::Relaxed);
                 control.cancel();
                 Outcome::Timeout
@@ -373,6 +424,33 @@ mod tests {
     }
 
     #[test]
+    fn f1676_missing_worker_does_not_mark_the_binary_as_broken() {
+        let root = tempfile::tempdir().unwrap();
+        let scanner = root.path().join("unavailable");
+        let scan = Scan::start_with(
+            vec![Job {
+                approval: fixture(root.path()),
+                from_settings: false,
+                classes: Classes::Retry(None),
+            }],
+            Roots::default(),
+            None,
+            Arc::new(Store::new(Some(root.path()))),
+            move || Ok(scanner),
+        )
+        .unwrap();
+        let Event::Completed(_, outcome) =
+            scan.events.recv_timeout(Duration::from_secs(3)).unwrap()
+        else {
+            panic!("missing job result");
+        };
+        let mut counts = Counts::default();
+        counts.record(&outcome);
+        assert_eq!(counts.failed, 1);
+        assert!(!root.path().join("plugin-catalog-v1").exists());
+    }
+
+    #[test]
     fn plugin_scan_expires_missing_receipt_and_saves_only_counts() {
         let scratch = tempfile::tempdir().unwrap();
         let approval = fixture(scratch.path());
@@ -380,12 +458,16 @@ mod tests {
         let job = Job {
             approval,
             from_settings: false,
-            ids: vec![PluginId::Vst2(10)],
+            classes: Classes::Retry(Some(PluginId::Vst2(10))),
         };
         let log_dir = scratch.path().join("logs");
-        let scan = Scan::start_with(vec![job], Roots::default(), Some(log_dir.clone()), || {
-            Err("sensitive worker diagnostic".into())
-        })
+        let scan = Scan::start_with(
+            vec![job],
+            Roots::default(),
+            Some(log_dir.clone()),
+            Arc::default(),
+            || Err("sensitive worker diagnostic".into()),
+        )
         .unwrap();
         assert!(matches!(
             scan.events.recv_timeout(Duration::from_secs(3)).unwrap(),
@@ -418,10 +500,11 @@ mod tests {
             vec![Job {
                 approval: fixture(scratch.path()),
                 from_settings: false,
-                ids: vec![PluginId::Vst2(7)],
+                classes: Classes::Retry(Some(PluginId::Vst2(7))),
             }],
             Roots::default(),
             None,
+            Arc::default(),
             move || Ok(scanner),
         )
         .unwrap();
@@ -441,5 +524,141 @@ mod tests {
                 log_failed: false
             }
         ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a sibling scanner and the self-built VST2 fixture"]
+    fn f1676_completed_job_is_durable_while_another_worker_is_blocked() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let root = tempfile::tempdir().unwrap();
+        let scanner = root.path().join("scanner");
+        symlink(
+            worker("ndms-plugin-scan").unwrap(),
+            scanner.with_extension("real"),
+        )
+        .unwrap();
+        fs::write(
+            &scanner,
+            br#"#!/bin/sh
+if /bin/mkdir "$0.once" 2>/dev/null; then exec "$0.real" "$@"; fi
+: > "$0.blocked"
+exec /bin/sleep 30
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&scanner, fs::Permissions::from_mode(0o700)).unwrap();
+        let jobs = two_fixtures(root.path());
+        let scan = Scan::start_with(
+            jobs,
+            Roots::default(),
+            None,
+            Arc::new(Store::new(Some(root.path()))),
+            move || Ok(scanner),
+        )
+        .unwrap();
+        let Event::Completed(job, Outcome::Found(plugins)) =
+            scan.events.recv_timeout(Duration::from_secs(5)).unwrap()
+        else {
+            panic!("first scan did not return a plug-in");
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !root.path().join("scanner.blocked").exists() {
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        let records = || {
+            fs::read_dir(root.path().join("plugin-catalog-v1"))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect::<Vec<_>>()
+        };
+        let paths = records();
+        assert_eq!(paths.len(), 1);
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(&paths[0]).unwrap()).unwrap();
+        assert_eq!(
+            saved["source"],
+            job.approval.source_path().to_str().unwrap()
+        );
+        assert_eq!(saved["plugins"][0]["id"], plugins[0].id.to_string());
+        assert_eq!(saved["failed"], false);
+        assert!(scan.events.try_recv().is_err());
+        scan.cancel();
+        assert!(matches!(
+            scan.events.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Event::Finished {
+                cancelled: true,
+                ..
+            }
+        ));
+        assert_eq!(records(), paths);
+    }
+    #[cfg(target_os = "linux")]
+    fn two_fixtures(root: &Path) -> Vec<Job> {
+        ["one.so", "two.so"]
+            .into_iter()
+            .map(|name| {
+                let path = root.join(name);
+                fs::copy(std::env::var_os("NDMS_TEST_VST2_FIXTURE").unwrap(), &path).unwrap();
+                Job {
+                    approval: StagedBinary::stage(BinaryFormat::Vst2, &path)
+                        .unwrap()
+                        .approve(),
+                    from_settings: false,
+                    classes: Classes::Retry(None),
+                }
+            })
+            .collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a sibling scanner and the self-built VST2 fixture"]
+    fn f1676_no_reply_retries_alone_and_records_only_the_final_results() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = tempfile::tempdir().unwrap();
+        let scanner = root.path().join("probe");
+        symlink(
+            worker("ndms-plugin-scan").unwrap(),
+            scanner.with_extension("real"),
+        )
+        .unwrap();
+        fs::write(
+            &scanner,
+            br#"#!/bin/sh
+if /bin/mkdir "$0.first" 2>/dev/null; then exit 17; fi
+exec "$0.real" "$@"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&scanner, fs::Permissions::from_mode(0o700)).unwrap();
+        let logs = root.path().join("logs");
+        let scan = Scan::start_with(
+            two_fixtures(root.path()),
+            Roots::default(),
+            Some(logs.clone()),
+            Arc::new(Store::new(Some(root.path()))),
+            move || Ok(scanner),
+        )
+        .unwrap();
+        for _ in 0..2 {
+            assert!(matches!(
+                scan.events.recv_timeout(Duration::from_secs(5)).unwrap(),
+                Event::Completed(_, Outcome::Found(_))
+            ));
+        }
+        assert!(matches!(
+            scan.events.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Event::Finished {
+                cancelled: false,
+                log_failed: false
+            }
+        ));
+        assert_eq!(
+            fs::read_to_string(logs.join("plugin-scan.log")).unwrap(),
+            "approved_scan total=2 completed=2 refreshed=2 removed=0 failed=0 timed_out=0 retried=1 cancelled=false\n"
+        );
     }
 }

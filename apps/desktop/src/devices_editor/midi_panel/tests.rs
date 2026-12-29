@@ -438,3 +438,21 @@ fn random_readback_survives_midi_processor_handoff_and_stale_meter_is_hidden() {
         &format!("Bar 1 · 1 notes · {count:.0} changed · {drops:.0} dropped"),
     );
 }
+
+#[test]
+fn midi_picker_lists_the_sound_parameters_including_learn_and_both_end_steps() {
+    for (kind, indices) in
+        MidiEffectKind::ALL
+            .into_iter()
+            .zip([0..126, 0..24, 0..20, 2..12, 0..8, 0..11])
+    {
+        let session = project(kind);
+        let doc = session.document();
+        let node = &doc.manifest()["tracks"][0]["midiEffects"][0];
+        let offered =
+            crate::devices_editor::parameters::automation_parameters(doc, DeviceKind::Midi, node)
+                .map(|(index, ..)| index)
+                .collect::<Vec<_>>();
+        assert_eq!(offered, indices.collect::<Vec<_>>(), "{kind:?}");
+    }
+}

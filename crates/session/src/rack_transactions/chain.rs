@@ -68,22 +68,26 @@ pub(super) fn apply(
             Ok(set(&mut at_mut(rack, *chain)?.name, name.clone()))
         }
         RackEdit::AddChain { instrument_kind } => {
-            let limit = if rack.kind == RackKind::Midi { 16 } else { 128 };
-            if rack.chains.len() >= limit {
-                return Err(SessionError::InvalidEdit("rack chain capacity reached"));
-            }
             let kind = if rack.kind == RackKind::Audio {
                 -1
             } else {
                 instrument_kind.unwrap_or(-1)
             };
-            let instrument = instrument(rack.kind, kind)?;
-            *chain_remap = Some((0..rack.chains.len()).map(Some).collect());
-            rack.chains.push(Chain {
-                instrument,
-                ..Chain::default()
-            });
-            Ok(true)
+            add_chain(rack, instrument(rack.kind, kind)?, chain_remap)
+        }
+        RackEdit::AddHostedInstrumentChain { plugin_id } => {
+            if !matches!(rack.kind, RackKind::Instrument | RackKind::Drum)
+                || !plugin_id.supports_role(true)
+            {
+                return Err(SessionError::InvalidEdit(
+                    "expected a rack and a binary instrument",
+                ));
+            }
+            let instrument = Child {
+                plugin_id: plugin_id.to_string(),
+                ..Child::default()
+            };
+            add_chain(rack, instrument, chain_remap)
         }
         RackEdit::RemoveChain { chain } => {
             let count = rack.chains.len();
@@ -178,7 +182,24 @@ pub(super) fn apply(
     }
 }
 
-fn at_mut(rack: &mut RackState, chain: usize) -> Result<&mut Chain, SessionError> {
+fn add_chain(
+    rack: &mut RackState,
+    instrument: Child,
+    chain_remap: &mut Option<Vec<Option<usize>>>,
+) -> Result<bool, SessionError> {
+    let limit = if rack.kind == RackKind::Midi { 16 } else { 128 };
+    if rack.chains.len() >= limit {
+        return Err(SessionError::InvalidEdit("rack chain capacity reached"));
+    }
+    *chain_remap = Some((0..rack.chains.len()).map(Some).collect());
+    rack.chains.push(Chain {
+        instrument,
+        ..Chain::default()
+    });
+    Ok(true)
+}
+
+pub(super) fn at_mut(rack: &mut RackState, chain: usize) -> Result<&mut Chain, SessionError> {
     rack.chains
         .get_mut(chain)
         .ok_or(SessionError::InvalidEdit("unknown rack chain"))
@@ -252,21 +273,24 @@ fn replace_instrument(
             &vec![None; nested.chains.len()],
         )?;
     }
-    let LinkOwner::Track(track) = owner else {
-        unreachable!()
-    };
-    clear_instrument_addresses(manifest, track, host, position);
+    clear_instrument_addresses(manifest, owner, host, position);
     rack.replace_chain_instrument(position, replacement)?;
     Ok(true)
 }
 
-fn clear_instrument_addresses(manifest: &mut Value, edited_track: usize, host: i32, chain: usize) {
+fn clear_instrument_addresses(
+    manifest: &mut Value,
+    edited_track: LinkOwner,
+    host: i32,
+    chain: usize,
+) {
     let chain = Some(chain as u64);
     let host = SubAddress {
         host: i64::from(host),
         chain,
     };
-    if let Some(track) = manifest["tracks"].get_mut(edited_track) {
+    {
+        let track = crate::device::bus_mut(manifest, edited_track);
         if let Some(rows) = track["automation"].as_array_mut() {
             rows.retain(|row| !host.matches(row, "deviceIndex", "chain", "slot"));
         }
@@ -276,11 +300,11 @@ fn clear_instrument_addresses(manifest: &mut Value, edited_track: usize, host: i
     }
     if let Some(tracks) = manifest["tracks"].as_array_mut() {
         for (index, track) in tracks.iter_mut().enumerate() {
-            clear_cv(track, Some(index), edited_track, host);
+            clear_cv(track, LinkOwner::Track(index), edited_track, host);
         }
     }
     if let Some(master) = manifest.get_mut("master") {
-        clear_cv(master, None, edited_track, host);
+        clear_cv(master, LinkOwner::Master, edited_track, host);
     }
 }
 
@@ -298,15 +322,15 @@ impl SubAddress {
     }
 }
 
-fn clear_cv(bus: &mut Value, index: Option<usize>, track: usize, removed: SubAddress) {
+fn clear_cv(bus: &mut Value, index: LinkOwner, track: LinkOwner, removed: SubAddress) {
     if let Some(rows) = bus.get_mut("cvLinks").and_then(Value::as_array_mut) {
         rows.retain(|row| {
             let target = match row["targetTrack"].as_i64().unwrap_or(-1) {
-                -1 => index,
-                track => usize::try_from(track).ok(),
+                -1 => Some(index),
+                -2 => Some(LinkOwner::Master),
+                track => usize::try_from(track).ok().map(LinkOwner::Track),
             };
-            !(index == Some(track)
-                && removed.matches(row, "sourceDevice", "sourceChain", "sourceSlot")
+            !(index == track && removed.matches(row, "sourceDevice", "sourceChain", "sourceSlot")
                 || target == Some(track)
                     && removed.matches(row, "device", "targetChain", "targetSlot"))
         });

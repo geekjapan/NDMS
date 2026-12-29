@@ -203,6 +203,7 @@ impl Desktop {
         if let Some(import) = self.midi_drop.take() {
             import.shutdown(&mut self.shutdown);
         }
+        self.settings.updates.shutdown(&mut self.shutdown);
         self.analysis.shutdown(&mut self.shutdown);
         self.browser.shutdown(&mut self.shutdown);
         let server = self.mcp.server.take();
@@ -296,6 +297,19 @@ impl Desktop {
             && recovery.end_clean().is_err()
         {
             self.shutdown.failed("clean recovery close");
+        }
+        if let Some(ready) = self.settings.updates.take_ready() {
+            if self.exit_approved
+                && self.recovery_offer.is_none()
+                && self.shutdown.failures.unresolved.is_empty()
+            {
+                self.restart
+                    .borrow_mut()
+                    .get_or_insert_with(Default::default)
+                    .update = Some(ready);
+            } else {
+                self.restart.take();
+            }
         }
     }
 }

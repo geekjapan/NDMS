@@ -222,6 +222,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         match action {
                             ThemeAction::TryOn(draft) => preview = Some(draft.id().to_owned()),
                             ThemeAction::Revert => preview = None,
+                            ThemeAction::Update(_) => saved = false,
                             ThemeAction::Render(_) => return Err(HostRequestError::Unavailable),
                             ThemeAction::Save(draft) => {
                                 let target = output.path().join(format!("{}.json", draft.id()));
@@ -280,6 +281,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     | HostAction::Controller(_)
                     | HostAction::ScriptDraft(_)
                     | HostAction::PluginEditor(_)
+                    | HostAction::PluginParameters(_)
                     | HostAction::FilePreview(_) => Err(HostRequestError::Denied),
                 };
                 request.finish(outcome, session.stamp());

@@ -92,6 +92,19 @@ impl State {
         }
     }
 
+    pub fn end_pass(&mut self, arrangement: impl Fn(usize) -> bool) {
+        for (track, latch) in self.latch.iter_mut().enumerate() {
+            if arrangement(track) {
+                *latch = None;
+            }
+        }
+        for key in self.held.keys() {
+            if arrangement(key.track) {
+                self.flush[key.track] = true;
+            }
+        }
+    }
+
     pub fn has_holds(&self) -> bool {
         !self.held.is_empty()
     }

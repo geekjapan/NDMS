@@ -818,7 +818,7 @@ impl crate::Desktop {
     pub(crate) fn sync_hardware_surface_tracks(&mut self) {
         let transport = profiles::Transport {
             playing: self.playback.playing,
-            recording: self.surface_recording(),
+            recording: self.record_button_active(),
         };
         for controller in [
             &mut self.midi_monitor.controller,
@@ -842,14 +842,8 @@ impl crate::Desktop {
         }
     }
 
-    fn surface_recording(&self) -> bool {
-        self.tempo_recording.transport_armed
-            || self.recording.session_capture()
-            || self.recording.arrangement_rolling_transport()
-    }
-
     pub(crate) fn update_hardware_surface(&mut self, ctx: &Context) {
-        let recording = self.surface_recording();
+        let recording = self.record_button_active();
         self.update_minilab_output(ctx, recording);
         for controller in [
             &mut self.midi_monitor.controller,
@@ -992,6 +986,19 @@ impl crate::Desktop {
         self.midi_monitor.companion.applying_profile_at = None;
     }
 
+    pub(crate) fn step_device(&mut self, ctx: &Context, direction: i8) {
+        if let Some(workspace) = &self.workspace {
+            self.device_editor.controller_focus(
+                &workspace.session,
+                workspace.selected_track(),
+                Some(direction),
+            );
+            self.midi_monitor.controller.profile.surface_page = 0;
+            self.midi_monitor.controller.profile.reset_pickup();
+            ctx.request_repaint();
+        }
+    }
+
     fn dispatch_profile_action(&mut self, ctx: &Context, action: profiles::ProfileAction) {
         use crate::{
             Action, View,
@@ -1111,14 +1118,7 @@ impl crate::Desktop {
                 Action::ControllerCommands(vec![command])
             }
             Device(direction) => {
-                self.device_editor.controller_focus(
-                    &workspace.session,
-                    workspace.selected_track(),
-                    Some(direction),
-                );
-                self.midi_monitor.controller.profile.surface_page = 0;
-                self.midi_monitor.controller.profile.reset_pickup();
-                ctx.request_repaint();
+                self.step_device(ctx, direction);
                 return;
             }
             Page(direction) => {
@@ -1127,7 +1127,10 @@ impl crate::Desktop {
                 return;
             }
             SessionTrack(_) | Scene(_) | SurfaceChannel(_) if self.view != View::Session => return,
-            Track(direction) | SessionTrack(direction) | SurfaceChannel(direction) => {
+            SessionTrack(direction) => {
+                Action::MoveSession(crate::palette::SessionStep::Track(direction))
+            }
+            Track(direction) | SurfaceChannel(direction) => {
                 let (order, selection) = if self.view == View::Session {
                     (
                         self.studio.controller_track_order(ctx, &workspace.session),
@@ -1180,37 +1183,10 @@ impl crate::Desktop {
                 return;
             }
             Scene(direction) => {
-                self.dispatch_profile_action(ctx, Jog(i16::from(direction)));
-                return;
+                Action::MoveSession(crate::palette::SessionStep::Scene(direction.into()))
             }
             Jog(steps) if self.view == View::Session => {
-                let move_scene = |scene: usize| {
-                    scene
-                        .saturating_add_signed(isize::from(steps.clamp(-8, 8)))
-                        .min(studio::scene_count(&workspace.session).saturating_sub(1))
-                };
-                let target = match self.studio.session_selection(&workspace.session) {
-                    Some(SessionSelection::Slot { track, scene }) => SessionSelection::Slot {
-                        track,
-                        scene: move_scene(scene),
-                    },
-                    Some(SessionSelection::Scene(scene)) => {
-                        SessionSelection::Scene(move_scene(scene))
-                    }
-                    None => {
-                        let Some(track) = workspace.selected_track() else {
-                            return;
-                        };
-                        SessionSelection::Slot {
-                            track,
-                            scene: move_scene(0),
-                        }
-                    }
-                };
-                self.studio
-                    .set_session_selection(&workspace.session, target);
-                ctx.request_repaint();
-                return;
+                Action::MoveSession(crate::palette::SessionStep::Scene(steps.clamp(-8, 8)))
             }
             ToggleSlot if self.view == View::Session => {
                 self.toggle_profile_session_selection(ctx);
@@ -1687,12 +1663,12 @@ fn f1022_surface_record_led_tracks_hardware_automation_without_an_armed_track() 
     let (mut app, ctx) = keylab_for_test(serde_json::json!({
         "formatVersion": 39, "tracks": [{"type": 0, "volume": 0.0}]
     }));
-    assert!(!app.surface_recording());
+    assert!(!app.record_button_active());
     poll_keylab_for_test(&mut app, &ctx, &[[0xb0, 22, 127]]);
-    assert!(app.surface_recording());
+    assert!(app.record_button_active());
     assert!(!app.recording.busy());
     poll_keylab_for_test(&mut app, &ctx, &[[0xb0, 22, 0], [0xb0, 22, 127]]);
-    assert!(!app.surface_recording());
+    assert!(!app.record_button_active());
 }
 
 #[cfg(all(

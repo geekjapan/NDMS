@@ -43,7 +43,7 @@ struct PendingSelection {
 
 enum SelectionEdit {
     Group(Vec<(DeviceKind, Option<i32>, DeviceId)>),
-    Ungroup(DeviceId),
+    Ungroup(DeviceId, egui::Context, String),
     Insert(usize),
     Cut(Vec<DeviceId>),
 }
@@ -110,7 +110,10 @@ impl DeviceEditor {
             {
                 self.compare.wrap(added[0].id, original);
             }
-            SelectionEdit::Ungroup(id) if removed(id) => self.compare.unwrap_cards(id, &added),
+            SelectionEdit::Ungroup(id, ctx, notice) if removed(id) => {
+                self.compare.unwrap_cards(id, &added);
+                clipboard::report_ungroup(&ctx, stamp, notice);
+            }
             SelectionEdit::Insert(count) if added.len() == count => {}
             SelectionEdit::Cut(ids) if added.is_empty() && ids.iter().copied().all(removed) => {}
             _ => return,
@@ -290,6 +293,16 @@ impl DeviceEditor {
                                 .collect();
                             move_to_track_menu(ui, chain, &selected, commands);
                         });
+                        #[cfg(any(
+                            target_os = "macos",
+                            all(
+                                any(windows, target_os = "linux"),
+                                any(target_arch = "x86_64", target_arch = "aarch64")
+                            )
+                        ))]
+                        if self.selected == Some(card.id) {
+                            self.plugins.show_master_parameters(ui, session, card);
+                        }
                     });
                 }
             });
@@ -427,7 +440,7 @@ impl DeviceEditor {
             .iter()
             .any(|member| member.value["builtinKind"] == 28);
         let notice = custom.then_some(
-            "Custom audio effects stay bypassed in racks. Ungroup to review and enable them.",
+            "Custom effects start bypassed. Review and approve each effect in its rack, then clear Bypass device.",
         );
         if clipboard::apply(ui, chain.session, commands, vec![group], notice) {
             self.follow_edit(
@@ -449,10 +462,27 @@ impl DeviceEditor {
         commands: &mut Vec<Command>,
         rack: DeviceId,
     ) {
-        let ungroup = Command::UngroupDeviceCard { rack };
-        if clipboard::apply(ui, chain.session, commands, vec![ungroup], None) {
-            self.follow_edit(chain, SelectionEdit::Ungroup(rack));
-        }
+        let result = match chain.session.preview_ungroup_device_card(rack) {
+            Ok(result) => result,
+            Err(error) => {
+                clipboard::report(ui, chain.session.stamp(), Some(error.to_string()));
+                return;
+            }
+        };
+        let count = result.restored;
+        let noun = if count == 1 { "device" } else { "devices" };
+        let removed = match (result.macros_dropped, result.chain_mix_dropped) {
+            (true, true) => " Removed macro mappings and chain settings.",
+            (true, false) => " Removed macro mappings.",
+            (false, true) => " Removed chain settings.",
+            (false, false) => "",
+        };
+        let notice = format!("Ungrouped {count} {noun}.{removed}");
+        commands.push(Command::UngroupDeviceCard { rack });
+        self.follow_edit(
+            chain,
+            SelectionEdit::Ungroup(rack, ui.ctx().clone(), notice),
+        );
     }
 
     pub(super) fn header_keys(

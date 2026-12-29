@@ -336,6 +336,13 @@ struct PalettePatch {
     radii: Radii,
 }
 
+fn role_names(classic: bool) -> impl Iterator<Item = &'static str> {
+    paint_roles(classic)
+        .into_iter()
+        .map(|(role, _)| role)
+        .chain(["WellTrack", "SurfaceDeep"])
+}
+
 fn prepare(look: AppearanceLook, theme: &ThemeDraft) -> Option<PalettePatch> {
     let classic = look == AppearanceLook::Classic;
     let templates = templates();
@@ -353,7 +360,6 @@ fn prepare(look: AppearanceLook, theme: &ThemeDraft) -> Option<PalettePatch> {
         return None;
     }
     let supported: BTreeMap<_, _> = supported_names().collect();
-    let paint = paint_roles(classic);
     let theme_colors = data["colors"].as_object()?;
     let unchanged = |base: &ThemeDraft, name: &str| {
         matches!(
@@ -364,7 +370,7 @@ fn prepare(look: AppearanceLook, theme: &ThemeDraft) -> Option<PalettePatch> {
     let base = bases.into_iter().find(|base| {
         theme_colors.keys().all(|name| {
             supported.contains_key(name)
-                || paint.iter().any(|(role, _)| role == name)
+                || role_names(classic).any(|role| role == name)
                 || unchanged(base, name)
         })
     })?;
@@ -396,10 +402,9 @@ fn palette_patch(
         colors.insert(stock.to_array(), shade);
         colors.insert(super::surface(stock, classic).to_array(), shade);
     }
-    let role_colors = paint_roles(classic)
-        .into_iter()
-        .filter(|(role, _)| include(role))
-        .map(|(role, _)| Some((role, file_color(&data["colors"], role)?)))
+    let role_colors = role_names(classic)
+        .filter(|role| include(role))
+        .map(|role| Some((role, file_color(&data["colors"], role)?)))
         .collect::<Option<_>>()?;
     Some(PalettePatch {
         colors,

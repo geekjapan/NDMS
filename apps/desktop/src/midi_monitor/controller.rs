@@ -1128,7 +1128,11 @@ impl Controller {
                 if ui.add(quiet_button("Cancel learning")).clicked() {
                     self.pending = None;
                 }
-                ui.label(secondary("Move a control or press a button."));
+                ui.label(secondary(if self.song.learn && self.song.phone_connected {
+                    "Move a Remote knob, XY or tilt axis, or a MIDI control."
+                } else {
+                    "Move a control or press a button."
+                }));
             } else if self.script_rack_pick(u64::MAX).is_some() {
                 if ui.add(quiet_button("Cancel learning")).clicked()
                     && let Some(learn) = &mut self.script_learn
@@ -1138,7 +1142,9 @@ impl Controller {
                 ui.label(secondary("Move a control on the selected MIDI input."));
             } else if ui
                 .add_enabled(
-                    self.learn_input_available() && target.is_some(),
+                    (self.learn_input_available()
+                        || (self.song.learn && self.song.phone_connected))
+                        && target.is_some(),
                     quiet_button("Learn"),
                 )
                 .clicked()
@@ -1301,7 +1307,6 @@ impl Controller {
         }
         self.cutoff = midi_host_time();
         self.learn_since = self.cutoff;
-        self.gamepads.start_learning();
     }
 
     pub(super) fn script_learn_available(&self) -> bool {
@@ -3159,6 +3164,7 @@ mod tests {
         let session = &app.workspace.as_ref().unwrap().session;
         let track = session.track_id(0).unwrap();
         let before = session.stamp();
+        let original = ndms_session::ProjectSession::new(session.document().clone());
         let controller = &mut app.midi_monitor.controller;
         controller.sync_project(Some(session));
         controller.test = Some(TestPort::default());
@@ -3267,7 +3273,11 @@ mod tests {
         }
         let session = &app.workspace.as_ref().unwrap().session;
         let recording = ndms_recording::recover(&journal).unwrap();
-        let (candidate, _) = recording.prepare_for_adoption(session, before).unwrap();
+        let (candidate, _) = recording
+            .prepare_for_adoption(&original, original.stamp())
+            .unwrap();
+        assert!(session.is_dirty());
+        assert_eq!(session.document().manifest(), candidate.manifest());
         let row = &candidate.manifest()["tracks"][0];
         assert_eq!(row["volume"], 1.5);
         assert_eq!(

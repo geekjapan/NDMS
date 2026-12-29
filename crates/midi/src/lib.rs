@@ -3,6 +3,7 @@
 // Scheduling behavior derived from Nota ea4778c2.
 
 mod articulation;
+mod bend_route;
 mod clip;
 mod manifest;
 pub mod mpe;
@@ -10,6 +11,7 @@ mod pedal;
 mod player;
 
 pub use articulation::{articulation_buffer_check, articulation_pending_check};
+pub use bend_route::BendRoute;
 pub use pedal::PedalRoutes;
 
 use ndms_project::ProjectDocument;
@@ -255,6 +257,57 @@ struct Slot {
     rules: player::SlotRules,
 }
 
+/// A reversible note-only update for one Session slot. Prepare outside the audio callback.
+pub struct SlotNotes {
+    track: usize,
+    scene: usize,
+    length: f64,
+    looped: bool,
+    channels: u16,
+    notes: Vec<clip::Note>,
+    max_shift_ms: f64,
+    tail: f64,
+}
+
+impl SlotNotes {
+    pub fn prepare(
+        document: &ProjectDocument,
+        tempo: &TempoMap,
+        sample_rate: f64,
+        track: usize,
+        scene: usize,
+    ) -> Result<Self, MidiError> {
+        let timeline = manifest::parse(document.manifest(), tempo, sample_rate)?;
+        let row = timeline
+            .tracks
+            .into_iter()
+            .nth(track)
+            .ok_or(MidiError::Track(track))?;
+        let slot = row
+            .slots
+            .into_iter()
+            .find(|s| s.scene == scene)
+            .ok_or(MidiError::Scene(scene))?;
+        let SlotContent::Midi(clip) = slot.content else {
+            return Err(MidiError::SlotTrack(track));
+        };
+        Ok(Self {
+            track,
+            scene,
+            length: clip.length,
+            looped: clip.loop_region.is_some(),
+            channels: row.channels,
+            notes: clip.notes,
+            max_shift_ms: clip.max_shift_ms,
+            tail: clip.tail,
+        })
+    }
+
+    pub fn target(&self) -> (usize, usize) {
+        (self.track, self.scene)
+    }
+}
+
 impl Slot {
     fn length(&self) -> f64 {
         match &self.content {
@@ -289,9 +342,9 @@ struct Track {
 }
 
 impl Track {
-    fn release_events(&self, mut emit: impl FnMut(MidiEvent)) {
+    fn release_events(&self, channels: u16, mut emit: impl FnMut(MidiEvent)) {
         for channel in 0..16 {
-            if self.channels & (1 << channel) == 0 {
+            if channels & (1 << channel) == 0 {
                 continue;
             }
             emit(self.destination.event(
@@ -331,6 +384,7 @@ pub struct MidiTimeline {
     has_articulations: bool,
     arrangement_tracks: Vec<Vec<usize>>,
     arrangement_notes: Vec<Option<NoteIndex>>,
+    bend_routes: Vec<Option<BendRoute>>,
     edit: player::EditIndex,
     duration: u64,
     scenes: Vec<Scene>,
@@ -676,6 +730,12 @@ impl MidiTimeline {
             <= MAX_BLOCK_EVENTS
     }
 
+    /// Look up the current arrangement or Session route for a playing voice.
+    pub fn bend_route(&self, note_id: u64) -> Option<BendRoute> {
+        let source = self.edit.source(note_id) >> 32;
+        self.bend_routes.get(source as usize).copied().flatten()
+    }
+
     pub fn arrangement_note_length_beats(&self, note_id: u64) -> Option<f64> {
         let note_id = self.edit.source(note_id);
         let source = (note_id >> 32) as usize;
@@ -687,7 +747,7 @@ impl MidiTimeline {
     /// Release channels on this snapshot's destinations before switching graphs or bindings.
     pub fn release_events(&self, mut emit: impl FnMut(MidiEvent)) {
         for track in &self.tracks {
-            track.release_events(&mut emit);
+            track.release_events(track.channels, &mut emit);
         }
     }
 

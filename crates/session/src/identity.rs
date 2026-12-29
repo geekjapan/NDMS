@@ -139,6 +139,18 @@ impl Identities {
         )
     }
 
+    pub(crate) fn same_audio_order(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+            || (self.0.len() == other.0.len()
+                && self.0.iter().zip(&other.0).all(|(a, b)| {
+                    a.id == b.id
+                        && a.audio
+                            .iter()
+                            .map(|clip| clip.id)
+                            .eq(b.audio.iter().map(|clip| clip.id))
+                }))
+    }
+
     pub fn track_index(&self, id: TrackId) -> Option<usize> {
         self.0.iter().position(|track| track.id == id)
     }

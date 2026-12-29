@@ -2364,6 +2364,131 @@ fn zoomed_reversed_waveforms_anchor_scroll_trim_and_restore_the_sample_view() {
 }
 
 #[test]
+fn f0904_reversed_split_gain_matches_both_views_and_the_rendered_audio() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::create_dir(temp.path().join("samples")).unwrap();
+    let mut frames = vec![[0.5, -0.5]; 96_000];
+    frames[48_000..].fill([0.25, -0.25]);
+    ndms_media::Audio {
+        sample_rate: 48_000,
+        frames: frames.clone(),
+    }
+    .write_wav(&temp.path().join(SAMPLE))
+    .unwrap();
+    let mut manifest = ProjectDocument::new().manifest().clone();
+    manifest["transport"]["bpm"] = json!(120);
+    manifest["tracks"] = json!([{"type":0,"audioClips":[
+        {"sample":SAMPLE,"startBeat":0,"lengthFrames":96000,"reversed":true}
+    ]}]);
+    std::fs::write(temp.path().join("project.json"), manifest.to_string()).unwrap();
+    let mut session = ProjectSession::new(ProjectDocument::open(temp.path()).unwrap());
+    let track = session.track_id(0).unwrap();
+    let at = |s: &ProjectSession, i| s.clip_id(track, ndms_session::ClipKind::Audio, i).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::SplitAudioClipAtBeat {
+                clip: at(&session, 0),
+                beat: 2.,
+                fade_at_cut: false,
+            }],
+        )
+        .unwrap();
+    let mut view = EnvelopeView::new();
+    view.assets = assets(frames);
+    let mut lane = Arrangement::default();
+    lane.pixels_per_beat = 100.;
+    let (out, _) = view.draw(&session, 1, 3., vec![]);
+    let anchor = wave_rect(&out).center();
+    view.draw(
+        &session,
+        1,
+        3.,
+        vec![Event::PointerMoved(anchor), Event::Zoom(4.)],
+    );
+
+    let mut measure = |session: &ProjectSession| {
+        let song = Song::read(session, &view.assets);
+        let ink = track_color(song.tracks[0].color).gamma_multiply(140. / 255.);
+        let (arrangement, _) = frame(&view.ctx, vec![], |ui| {
+            lane.show(
+                ui,
+                session,
+                &song,
+                &view.assets,
+                (3., false),
+                TrackMenu {
+                    language: Language::English,
+                    recent: &[],
+                },
+                &crate::mixer::CueOutput::Disabled,
+            )
+            .commands
+        });
+        let (editor, _) = view.draw(session, 1, 3., vec![]);
+        // The inner vertices sit half a pixel inside the peak outline.
+        let peaks = |output: &FullOutput| {
+            output
+                .shapes
+                .iter()
+                .filter_map(|s| {
+                    let Shape::Mesh(mesh) = &s.shape else {
+                        return None;
+                    };
+                    let mid = s.clip_rect.center().y;
+                    let top = mesh
+                        .vertices
+                        .iter()
+                        .filter(|v| v.color == ink && s.clip_rect.contains(v.pos))
+                        .map(|v| v.pos.y)
+                        .min_by(f32::total_cmp)?;
+                    Some(mid - top + 0.5)
+                })
+                .collect::<Vec<_>>()
+        };
+        let lanes = peaks(&arrangement);
+        let detail = peaks(&editor);
+        assert_eq!(lanes.len(), 2);
+        assert_eq!(detail.len(), 1);
+        let pcm = ndms_engine::Renderer::prepare(session.document(), 48_000)
+            .unwrap()
+            .render(96_000, 128)
+            .unwrap()
+            .frames;
+        [
+            lanes[0],
+            lanes[1],
+            detail[0],
+            pcm[24_000][0],
+            pcm[72_000][0],
+        ]
+    };
+    let before = measure(&session);
+    assert!((before[1] / before[0] - 2.).abs() < 0.02, "{before:?}");
+    assert!((before[4] / before[3] - 2.).abs() < 0.02, "{before:?}");
+    session
+        .apply(
+            session.stamp(),
+            &[Command::SetClipGain {
+                clip: at(&session, 1),
+                gain: 0.25,
+            }],
+        )
+        .unwrap();
+    let after = measure(&session);
+    for (i, ratio) in [1., 0.25, 0.25, 1., 0.25].into_iter().enumerate() {
+        assert!(
+            (after[i] / before[i] - ratio).abs() < 0.02,
+            "{before:?} -> {after:?}"
+        );
+    }
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(measure(&session), before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(measure(&session), after);
+}
+
+#[test]
 fn sample_zoom_resolves_two_transients_inside_one_overview_bin_in_both_directions() {
     let temp = tempfile::tempdir().unwrap();
     std::fs::create_dir(temp.path().join("samples")).unwrap();
@@ -2403,6 +2528,31 @@ fn sample_zoom_resolves_two_transients_inside_one_overview_bin_in_both_direction
                 output.shapes.iter().any(|s|matches!(&s.shape,Shape::Mesh(m) if m.vertices.iter().any(|v| (v.pos.x-x(frame)).abs()<0.75 && v.pos.y < mid - rect.height()*0.23)))
             };
             if has_peak(1.) && !has_peak(5.) && has_peak(9.) {
+                // Seek on the second impulse. The cursor must cross its peak in
+                // the same repaint, including in the reversed warp.
+                let ruler = pos2(x(9.), rect.top() + 4.);
+                let (seeking, edits) = view.draw(
+                    &session,
+                    index,
+                    10.,
+                    vec![Event::PointerMoved(ruler), button(ruler, true)],
+                );
+                assert!(edits.is_empty());
+                let expected = if index == 0 {
+                    2. + 9.5 / 24_000.
+                } else {
+                    6. - 9.5 / 24_000.
+                };
+                let beat = view.editor.take_seek().expect("ruler seek");
+                assert!((beat - expected).abs() < 1e-6, "{beat} vs {expected}");
+                assert!(seeking.shapes.iter().any(|shape| {
+                    matches!(&shape.shape, Shape::LineSegment { points: [a,b], stroke }
+                        if stroke.color == SUBTLE && a.x == b.x && (a.x-ruler.x).abs() < 0.5
+                        && a.y.min(b.y) <= rect.top()+1. && a.y.max(b.y) >= rect.bottom()-1.)
+                }));
+                let (_, edits) = view.draw(&session, index, beat, vec![button(ruler, false)]);
+                assert!(edits.is_empty());
+                assert!(!session.can_undo());
                 break;
             }
             assert!(
@@ -2649,4 +2799,101 @@ fn envelope_refits_after_reverse_until_the_user_zooms_manually() {
     let (_, edits) = view.draw(&session, 0, 2., vec![]);
     assert!(edits.is_empty());
     assert!((view.editor.audio_tools.view.zoom() - 2.4).abs() < 1e-6);
+}
+
+#[test]
+fn shapes_command_targets_a_shift_drag_even_when_it_contains_no_points() {
+    let mut session = session(json!({
+        "sample": SAMPLE, "startBeat": 0, "lengthFrames": 96_000,
+        "volumeEnvelope": [{"beat":0., "value":0.25}, {"beat":4., "value":0.75}]
+    }));
+    let mut view = EnvelopeView::new();
+    let (output, _) = view.draw(&session, 0, 0., vec![]);
+    let (output, _) = view.click(&session, 0, 0., &output, "Envelope");
+    let line = envelope_path(&output);
+    let at = |t| line[0].lerp(*line.last().unwrap(), t) - vec2(0., 20.);
+    let (start, end) = (at(0.25), at(0.75));
+    for events in [
+        vec![
+            Event::PointerMoved(start),
+            envelope_click(start, Modifiers::SHIFT, true),
+        ],
+        vec![Event::PointerMoved(end)],
+        vec![envelope_click(end, Modifiers::SHIFT, false)],
+    ] {
+        assert!(view.draw(&session, 0, 0., events).1.is_empty());
+    }
+    let context = view.editor.envelope_context(session.stamp()).unwrap();
+    assert!(context.can(EnvelopeCommand::ResetRange));
+    view.editor
+        .queue_envelope_command(context.target, EnvelopeCommand::InsertShape);
+    assert!(view.draw(&session, 0, 0., vec![]).1.is_empty());
+    let (output, _) = view.draw(&session, 0, 0., vec![]);
+    assert!(output.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == "Into range" && s.clip_rect.contains(t.visual_bounding_rect().center()))));
+    assert!(!session.can_undo());
+    let (_, commands) = view.click(&session, 0, 0., &output, "Insert shape");
+    let [Command::SetClipEnvelope { points, .. }] = commands.as_slice() else {
+        panic!("{commands:?}")
+    };
+    assert_eq!(points[0].value, 0.25);
+    assert_eq!(points.last().unwrap().value, 0.75);
+    for beat in [1., 3.] {
+        assert!(
+            points
+                .iter()
+                .any(|p| (p.beat - beat).abs() < 1e-5 && p.value == 0.2)
+        );
+    }
+    session.apply(session.stamp(), &commands).unwrap();
+    let inserted = session.document().manifest().clone();
+    session.undo(session.stamp()).unwrap();
+    assert!(!session.can_undo());
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &inserted);
+}
+
+#[test]
+fn f2043_envelope_remapped_fine_motion_is_one_quarter_step_and_undoable() {
+    let initial = json!([
+        {"beat": 0.0, "value": 0.2, "curve": 0.35},
+        {"beat": 1.0, "value": 0.35, "curve": -0.6},
+        {"beat": 4.0, "value": 0.8, "curve": 0.0}
+    ]);
+    let mut session = session(json!({
+        "sample": SAMPLE, "startBeat": 0, "lengthFrames": 96_000, "volumeEnvelope": initial
+    }));
+    let authored = |session: &ProjectSession| {
+        session.document().manifest()["tracks"][0]["audioClips"][0]["volumeEnvelope"].clone()
+    };
+    let mut view = EnvelopeView::new();
+    let (output, _) = view.draw(&session, 0, 0.0, vec![]);
+    let (output, _) = view.click(&session, 0, 0.0, &output, "Envelope");
+    let line = envelope_path(&output);
+    let pointer = line[0].lerp(*line.last().unwrap(), 0.4) + vec2(0.0, 30.0);
+    view.draw(
+        &session,
+        0,
+        0.0,
+        vec![
+            Event::PointerMoved(pointer),
+            button(pointer, true),
+            button(pointer, false),
+        ],
+    );
+
+    let chord = egui::KeyboardShortcut::new(Modifiers::NONE, Key::F7);
+    let prefs = serde_json::from_value(json!({
+        "shortcuts": {"envelope.moveUpFine": chord}
+    }))
+    .unwrap();
+    crate::settings::editor_keys::install(&view.ctx, &prefs);
+    let mut keys = |key, mods| view.draw(&session, 0, 0.0, vec![envelope_key(key, mods)]).1;
+    assert!(keys(Key::A, Modifiers::COMMAND).is_empty());
+    assert!(keys(Key::ArrowUp, Modifiers::SHIFT).is_empty());
+    let fine = keys(Key::F7, Modifiers::NONE);
+    assert_eq!(fine.len(), 1);
+    session.apply(session.stamp(), &fine).unwrap();
+    assert!((authored(&session)[0]["value"].as_f64().unwrap() - 0.205).abs() < 1e-6);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(authored(&session), initial);
 }

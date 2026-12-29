@@ -20,6 +20,9 @@ use serde::{Deserialize, Serialize};
 
 use super::Language;
 
+mod catalog;
+pub(crate) use catalog::Store;
+
 const FORMAT_COUNT: usize = if cfg!(target_os = "macos") { 3 } else { 2 };
 const FORMATS: [BinaryFormat; FORMAT_COUNT] = [
     BinaryFormat::Vst3,
@@ -106,7 +109,7 @@ impl Paths {
     }
 }
 
-fn label(format: BinaryFormat) -> &'static str {
+pub(crate) fn label(format: BinaryFormat) -> &'static str {
     match format {
         BinaryFormat::Vst3 => "VST3",
         BinaryFormat::Vst2 => "VST2",
@@ -222,6 +225,13 @@ fn discover(Roots(roots): Roots, cancelled: &AtomicBool) -> Results {
             if cancelled.load(Ordering::Relaxed) {
                 return results;
             }
+            // Staging records the resolved parent, including aliases of a configured folder.
+            #[cfg(unix)]
+            let path = if depth == 0 && path.is_absolute() {
+                fs::canonicalize(&path).unwrap_or(path)
+            } else {
+                path
+            };
             if !path.is_absolute() || !visited.insert(path.clone()) {
                 continue;
             }
@@ -286,13 +296,43 @@ impl Drop for Discovery {
 #[derive(Default)]
 pub(super) struct Editor {
     selected: usize,
+    catalog: catalog::View,
+    rescan: bool,
+    all_formats: bool,
     scan: Option<Discovery>,
     results: Option<Results>,
     error: Option<String>,
 }
 
 impl Editor {
-    pub(super) fn search(&mut self, roots: Roots, lang: Language) {
+    pub(super) fn check_history(
+        &mut self,
+        ui: &mut egui::Ui,
+        store: &Arc<Store>,
+        roots: impl FnOnce() -> Roots,
+        lang: Language,
+    ) {
+        self.catalog.poll(ui, store, roots, lang, self.rescan);
+    }
+
+    pub(super) fn ready(&self) -> bool {
+        self.catalog.ready()
+    }
+
+    pub(super) fn previous(
+        &self,
+    ) -> impl Iterator<Item = (&ndms_plugins::PluginDescriptor, &Path)> {
+        self.catalog.history.records.values().flat_map(|record| {
+            record
+                .plugins
+                .iter()
+                .map(|plugin| (plugin, record.source.as_path()))
+        })
+    }
+
+    pub(super) fn search(&mut self, roots: Roots, lang: Language, rescan: bool) {
+        self.catalog = catalog::View::default();
+        self.rescan = rescan;
         self.scan = None;
         let (sender, receiver) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -417,7 +457,7 @@ impl Editor {
             )
             .clicked()
         {
-            self.search(paths.roots(state_root), lang);
+            self.search(paths.roots(state_root), lang, false);
             ui.ctx().request_repaint_after(Duration::from_millis(50));
         }
         if let Some(scan) = &self.scan {
@@ -444,38 +484,75 @@ impl Editor {
                 "Some folders could not be searched within the scan limits.",
             ));
         }
-        let found = &results.candidates[self.selected];
-        if found.is_empty() {
-            ui.weak(tr("No plug-in candidates found."));
-        } else {
-            ui.weak(tr("Review each binary before scanning it."));
+        if !self.catalog.ready() {
+            return None;
         }
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut self.all_formats, tr("All formats"));
+            for (format, paths) in FORMATS.into_iter().zip(&results.candidates) {
+                ui.weak(format!("{} {}", label(format), paths.len()));
+            }
+        });
+        let mut skipped = 0;
+        let mut found = Vec::new();
+        for (kind, paths) in FORMATS.into_iter().zip(&results.candidates) {
+            if kind != format && !self.all_formats {
+                continue;
+            }
+            for path in paths {
+                if !self.rescan
+                    && self
+                        .catalog
+                        .history
+                        .records
+                        .get(path)
+                        .is_some_and(|entry| entry.failed)
+                {
+                    skipped += 1;
+                } else {
+                    found.push((kind, path));
+                }
+            }
+        }
+        if skipped > 0 {
+            ui.weak(format!(
+                "{} {skipped}",
+                tr("Previous failures skipped. Rescan to retry.")
+            ));
+        }
+        if found.is_empty() {
+            if skipped == 0 {
+                ui.weak(tr("No plug-in candidates found."));
+            }
+            return None;
+        }
+        ui.weak(tr("Review each binary before scanning it."));
         let mut selected = None;
-        let found: Vec<_> = found.iter().collect();
         let row_height = ui.spacing().interact_size.y;
         egui::ScrollArea::vertical()
             .id_salt("discovered-plugins")
             .max_height(120.0)
             .show_rows(ui, row_height, found.len(), |ui, rows| {
-                for path in &found[rows] {
+                for &(kind, path) in &found[rows] {
                     ui.push_id(path, |ui| {
                         let name = path
                             .file_name()
                             .unwrap_or(path.as_os_str())
                             .to_string_lossy();
+                        let mut button = format!("{} · {name}", tr("Review binary"));
+                        if self.all_formats {
+                            button.push_str(" · ");
+                            button.push_str(label(kind));
+                        }
                         if ui
-                            .add_enabled(
-                                can_review,
-                                egui::Button::new(format!("{} · {name}", tr("Review binary")))
-                                    .truncate(),
-                            )
+                            .add_enabled(can_review, egui::Button::new(button).truncate())
                             .on_disabled_hover_text(tr(
                                 "Open a project or wait for the current binary scan to finish.",
                             ))
                             .on_hover_text(path.display().to_string())
                             .clicked()
                         {
-                            selected = Some((format, (*path).clone()));
+                            selected = Some((kind, path.clone()));
                         }
                     });
                 }
@@ -571,6 +648,9 @@ mod tests {
     fn plugin_scan_discovery_filters_nested_candidates_without_opening_bundles() {
         let scratch = tempfile::tempdir().unwrap();
         let root = scratch.path().join("root");
+        fs::create_dir(&root).unwrap();
+        #[cfg(unix)]
+        let root = root.canonicalize().unwrap();
         let nested = root.join("nested");
         let bundle = nested.join("実験.vst3");
         fs::create_dir_all(bundle.join("should-not-discover.vst3")).unwrap();

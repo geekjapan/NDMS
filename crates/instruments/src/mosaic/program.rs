@@ -4,6 +4,7 @@
 
 mod cache;
 mod load;
+mod relink;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -78,6 +79,65 @@ impl Zone {
 pub struct MosaicLayout {
     pub groups: Vec<MosaicGroupLayout>,
     pub zones: Vec<MosaicZoneLayout>,
+    pub import: Option<ImportInfo>,
+    soundfont: Option<relink::LinkedFont>,
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct ImportInfo {
+    pub file: String,
+    pub label: String,
+    pub catalog: Option<u64>,
+    pub preset_index: Option<usize>,
+    pub preset_address: Option<(u16, u16)>,
+    pub controllers: BTreeMap<u8, u8>,
+    pub ignored: Vec<(String, usize)>,
+}
+
+impl ImportInfo {
+    fn read(text: &str) -> Option<Self> {
+        let mut info = Self::default();
+        let mut source = false;
+        for line in text.lines() {
+            let mut fields = line.split_ascii_whitespace();
+            match fields.next() {
+                Some("source") => {
+                    let kind = fields.next()?;
+                    source = matches!(kind, "sf2" | "sfz");
+                    if kind == "sf2" {
+                        if let Some(path) = fields.next().and_then(|path| unescape(path).ok()) {
+                            info.file = path.rsplit(['/', '\\']).next()?.to_owned();
+                        }
+                        info.preset_address = fields.next().and_then(|s| {
+                            let (bank, program) = s.split_once(':')?;
+                            Some((bank.parse().ok()?, program.parse().ok()?))
+                        });
+                    }
+                }
+                Some("pidx") => info.preset_index = fields.next().and_then(|s| s.parse().ok()),
+                Some("ccs") => info.controllers.extend(fields.filter_map(|s| {
+                    let (cc, value) = s.split_once('=')?;
+                    let pair = (cc.parse::<u8>().ok()?, value.parse::<u8>().ok()?);
+                    (pair.0 < 128 && pair.1 < 128).then_some(pair)
+                })),
+                Some("report") => {
+                    for (key, value) in fields.filter_map(|s| s.split_once('=')) {
+                        match key {
+                            "file" => info.file = unescape(value).ok()?,
+                            "label" => info.label = unescape(value).ok()?,
+                            "catalog" => info.catalog = value.parse().ok(),
+                            _ => {}
+                        }
+                    }
+                }
+                Some("rign") => info
+                    .ignored
+                    .push((unescape(fields.next()?).ok()?, fields.next()?.parse().ok()?)),
+                _ => {}
+            }
+        }
+        (source && !info.file.is_empty()).then_some(info)
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -95,9 +155,11 @@ impl MosaicLayout {
             return Ok(Self {
                 groups: Vec::new(),
                 zones: Vec::new(),
+                import: None,
+                soundfont: None,
             });
         }
-        let (program, _) = Program::parse(text)?;
+        let (program, files) = Program::parse(text)?;
         let mut names = text.lines().filter_map(|line| {
             let mut fields = line.split_ascii_whitespace();
             (fields.next() == Some("group")).then(|| {
@@ -129,6 +191,8 @@ impl MosaicLayout {
         Ok(Self {
             groups,
             zones: program.zone_layout(),
+            import: ImportInfo::read(text),
+            soundfont: relink::LinkedFont::read(text, files),
         })
     }
 }
@@ -226,14 +290,25 @@ impl MosaicReadback {
     }
 }
 
+#[derive(Debug, PartialEq)]
 struct Reference {
     reference: String,
     index: i32,
     pre: u64,
     post: u64,
+    copy: Option<usize>,
+    imported: bool,
 }
 
 impl Reference {
+    fn playback(mut self) -> Self {
+        if let Some(slot) = self.copy {
+            self.reference = format!("{MOSAIC_SAMPLE_PREFIX}{slot}");
+            self.index = -1;
+        }
+        self
+    }
+
     fn disk_key(&self, path: PathBuf, metadata: &std::fs::Metadata) -> MosaicSourceKey {
         MosaicSourceKey {
             canonical_path: path,
@@ -282,18 +357,30 @@ impl Reference {
                 }
                 Ok(Some(canonical))
             }
+            (Err(ProjectError::MissingSample(_)), None)
+                if self.imported
+                    || self.copy.is_some()
+                    || self.reference.starts_with("samples:")
+                    || (self.index >= 0 && !self.reference.starts_with(MOSAIC_SAMPLE_PREFIX)) =>
+            {
+                Ok(None)
+            }
             (Err(ProjectError::MissingSample(_) | ProjectError::UnsafeReference(_)), None)
-                if absolute.is_absolute()
-                    && !reference.contains(['\\', '\0'])
-                    && !absolute
-                        .components()
-                        .any(|part| part == std::path::Component::ParentDir) =>
+                if external_path(reference) =>
             {
                 Ok(None)
             }
             (Err(error), None) => Err(error.into()),
         }
     }
+}
+
+fn external_path(name: &str) -> bool {
+    let windows = matches!(name.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic())
+        || name.starts_with(r"\\");
+    (windows || name.starts_with('/'))
+        && !name.contains('\0')
+        && !name.split(['/', '\\']).any(|part| part == "..")
 }
 
 pub const MOSAIC_SAMPLE_PREFIX: &str = "bundleSample:";
@@ -364,6 +451,7 @@ impl Program {
         }
         let mut program = Self::default();
         let mut references = Vec::new();
+        let mut imported = false;
         for line in text.lines() {
             let mut fields = line.split_ascii_whitespace();
             let Some(record) = fields.next() else {
@@ -398,6 +486,7 @@ impl Program {
                 Ok(range)
             };
             match record {
+                "source" => imported = matches!(fields.next(), Some("sf2" | "sfz")),
                 "file" => {
                     if references.len() >= MAX_FILES {
                         return Err(InstrumentError::Invalid("Mosaic file count exceeds limit"));
@@ -406,12 +495,26 @@ impl Program {
                         .clone()
                         .next()
                         .ok_or(InstrumentError::Invalid("Mosaic sample reference"))?;
-                    let sample = int("sf2", -1.0)?;
+                    let mut copies = fields
+                        .clone()
+                        .skip(1)
+                        .filter_map(|v| v.strip_prefix("copy="));
+                    let copy = if let Some(token) = copies.next() {
+                        Some(
+                            bundle_sample_index(token)?
+                                .filter(|_| copies.next().is_none())
+                                .ok_or(InstrumentError::Invalid("Mosaic copy reference"))?,
+                        )
+                    } else {
+                        None
+                    };
                     references.push(Reference {
                         reference: unescape(reference)?,
-                        index: sample,
+                        index: int("sf2", -1.0)?,
                         pre: values("pre", 0.0)?.max(0.0) as u64,
                         post: values("post", 0.0)?.max(0.0) as u64,
+                        copy,
+                        imported,
                     });
                 }
                 "group" => program.groups.push(Group {
@@ -467,7 +570,7 @@ impl Program {
                         return Err(InstrumentError::Unsupported("Mosaic program version"));
                     }
                 }
-                "name" | "source" | "pidx" | "pack" | "ccs" | "report" | "rign" => {}
+                "name" | "pidx" | "pack" | "ccs" | "report" | "rign" => {}
                 _ => return Err(InstrumentError::Unsupported("Mosaic program record")),
             }
         }
@@ -557,7 +660,8 @@ impl Program {
         loading: Option<(&MosaicLoader, MosaicAddress)>,
     ) -> Result<Self, InstrumentError> {
         let (program, references) = Self::parse(text)?;
-        program.load(doc, references, sample_references, loading)
+        let sources = references.into_iter().map(Reference::playback).collect();
+        program.load(doc, sources, sample_references, loading)
     }
 
     pub(super) fn zone_sample(
@@ -571,7 +675,7 @@ impl Program {
             .zones
             .get(index)
             .ok_or(InstrumentError::Invalid("unknown Mosaic zone"))?;
-        let reference = references.swap_remove(zone.file);
+        let reference = references.swap_remove(zone.file).playback();
         let source = if reference.index < 0 {
             let name = reference.name(sample_references)?;
             if name.starts_with("data:") {

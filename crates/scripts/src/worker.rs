@@ -37,9 +37,42 @@ const MAX_LOG_BYTES: usize = 16 * 1024;
 // A complete factory preset listing fits within the existing bounded reply.
 const MAX_RESULT_BYTES: usize = MAX_RESPONSE / 2;
 const MAX_OPERATION_BYTES: usize = 512;
-const MAX_GROUP_OPERATION_BYTES: usize = MAX_EDITS * 11 + 16;
 const MAX_RHYTHM_OPERATION_BYTES: usize = 4 * 1024;
 const MAX_TWIN_OPERATION_BYTES: usize = 20 * 1024;
+
+// Array edits share the run's reply budget. Leave room for JSON field names,
+// decimal values and (for sections) escaped UTF-8 names.
+struct BatchLimit {
+    field: &'static str,
+    items: usize,
+    bytes: usize,
+}
+
+fn batch_limit(operation: &str) -> Option<BatchLimit> {
+    use crate::arrangement::{MAX_CONTROLLER_POINTS_PER_CLIP, MAX_NOTES_PER_CLIP};
+
+    let (field, items, bytes) = match operation {
+        "add_notes" | "set_clip_notes" | "set_session_notes" => {
+            ("notes", MAX_NOTES_PER_CLIP, MAX_RESPONSE)
+        }
+        "set_clip_controller" => ("points", MAX_CONTROLLER_POINTS_PER_CLIP, MAX_RESPONSE),
+        "set_automation_points" => (
+            "points",
+            ndms_session::MAX_BUILTIN_AUTOMATION_POINTS,
+            32 * 1024,
+        ),
+        "set_sections" => ("sections", MAX_EDITS, 256 * 1024),
+        "set_device_params" => ("raw", MAX_EDITS, 64 * 1024),
+        "group_tracks" => ("trackIds", MAX_EDITS, MAX_EDITS * 11 + 16),
+        "consolidate_clips" => ("trackIds", MAX_EDITS, MAX_EDITS * 11 + 128),
+        _ => return None,
+    };
+    Some(BatchLimit {
+        field,
+        items,
+        bytes,
+    })
+}
 
 /// Run a single framed job after the executable has entered its OS sandbox.
 pub fn serve(input: impl Read, mut output: impl Write) -> io::Result<()> {
@@ -183,6 +216,14 @@ fn evaluate(mut request: Request) -> Outcome<Failure> {
     }
     let mut state = state.borrow_mut();
     if let Some(reason) = state.rejected {
+        if state.local_run
+            && state.project.patch_diagnostics
+            && let Err(Failure::Source(mut diagnostic)) = result
+            && diagnostic.message == reason
+        {
+            diagnostic.log = std::mem::take(&mut state.log);
+            return Err(Failure::Source(diagnostic));
+        }
         return Err(reason.into());
     }
     if (state.history.is_some() || state.transport_action.is_some())
@@ -232,7 +273,14 @@ fn evaluate(mut request: Request) -> Outcome<Failure> {
     if state.project.can_annotate_versions && !state.edits.is_empty() {
         return Err("a version request must be the only edit in a run".into());
     }
-    let result = result?;
+    let result = result.map_err(|mut failure| {
+        if state.local_run
+            && let Failure::Source(diagnostic) = &mut failure
+        {
+            diagnostic.log = std::mem::take(&mut state.log);
+        }
+        failure
+    })?;
     let result = if state.theme_action.is_some() || state.host_request.is_some() {
         serde_json::Value::Null
     } else {
@@ -295,6 +343,7 @@ impl ExecutionBudget {
 #[derive(Default)]
 struct Staging {
     edits: Vec<Edit>,
+    edit_argument_bytes: usize,
     version_request: Option<crate::VersionRequest>,
     history: Option<crate::HistoryAction>,
     transport_action: Option<PlaybackAction>,
@@ -429,6 +478,9 @@ fn stage_edit<'js>(
         && (state.listener || (state.accepting_declarations && edit.mosaic_import().is_none()))
     {
         return Err(state.reject(&ctx, "this edit requires a change tool run"));
+    }
+    if state.listener && !edit.listener_edit() {
+        return Err(state.reject(&ctx, "listeners can only change restorable values"));
     }
     if let Some(output) = output {
         let serde_json::Value::String(output_uid) = output else {
@@ -959,20 +1011,38 @@ fn stage_operation<'js>(
             | "set_twin_morph_side"
     );
     let rhythm = crate::rhythm::is_edit(&operation);
-    let max_bytes = match operation.as_str() {
-        _ if twin => MAX_TWIN_OPERATION_BYTES,
-        _ if rhythm => MAX_RHYTHM_OPERATION_BYTES,
-        "group_tracks" => MAX_GROUP_OPERATION_BYTES,
-        _ => MAX_OPERATION_BYTES,
+    let batch = batch_limit(&operation);
+    let max_bytes = if twin {
+        MAX_TWIN_OPERATION_BYTES
+    } else if rhythm {
+        MAX_RHYTHM_OPERATION_BYTES
+    } else {
+        batch
+            .as_ref()
+            .map_or(MAX_OPERATION_BYTES, |limit| limit.bytes)
     };
     if arguments.len() > max_bytes || state.edits.len() >= MAX_EDITS {
         return Err(state.reject(&ctx, "edit size or count limit reached"));
+    }
+    // All nested tools use the same staging area. Charge after any getters
+    // have finished and before allocating a second copy in the JSON parser.
+    state.edit_argument_bytes += arguments.len();
+    if state.edit_argument_bytes > MAX_RESPONSE {
+        return Err(state.reject(&ctx, "total edit argument size limit reached"));
     }
     let Ok(mut fields) =
         serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(arguments)
     else {
         return Err(state.reject(&ctx, "expected plain edit arguments"));
     };
+    if let Some(limit) = batch
+        && fields
+            .get(limit.field)
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|items| items.len() > limit.items)
+    {
+        return Err(state.reject(&ctx, "edit item count limit reached"));
+    }
     if crate::mosaic::is_edit(&operation) {
         if state.listener || state.accepting_declarations {
             return Err(state.reject(&ctx, "this edit requires a change tool run"));
@@ -1661,18 +1731,24 @@ fn install_bridge<'js>(
             let params = value
                 .into_object()
                 .and_then(|item| item.get::<_, rquickjs::Object>("params").ok());
-            declaration.first_numeric = params
+            declaration.parameter_order = params
                 .into_iter()
                 .flat_map(|params| params.keys::<String>())
                 .filter_map(Result::ok)
+                .filter(|name| declaration.params.contains_key(name))
+                .collect();
+            declaration.first_numeric = declaration
+                .parameter_order
+                .iter()
                 .find(|name| {
-                    declaration.params.get(name).is_some_and(|param| {
+                    declaration.params.get(*name).is_some_and(|param| {
                         matches!(
                             param.kind,
                             crate::ParameterKind::Number | crate::ParameterKind::Int
                         )
                     })
-                });
+                })
+                .cloned();
             state.declaration = Some(declaration);
             Ok(())
         }
@@ -2556,7 +2632,7 @@ fn install_bridge<'js>(
         commands.set(
             "callUserTool",
             Function::new(ctx.clone(), move |ctx, name, value, check_number| {
-                user_tools::invoke(ctx, &state, name, value, check_number)
+                user_tools::invoke(ctx, &state, tool_id, name, value, check_number)
             })?,
         )?;
     }
@@ -2616,6 +2692,14 @@ fn is_session_playback_operation(name: &str) -> bool {
 }
 
 fn script_definition(catalog: &ndms_mcp::Toolsets, name: &str) -> Option<serde_json::Value> {
+    if name == "arrangement_clip_to_session" {
+        let mut tool = catalog.definition(name)?;
+        tool["description"] =
+            "Copy an arrangement clip into an empty Session slot. An occupied slot rejects the edit."
+                .into();
+        tool["annotations"]["destructiveHint"] = false.into();
+        return Some(tool);
+    }
     if crate::tool_draft::OPERATIONS
         .iter()
         .any(|(op, _)| *op == name)
@@ -2809,6 +2893,9 @@ fn script_definition(catalog: &ndms_mcp::Toolsets, name: &str) -> Option<serde_j
     }
     crate::wire::operation_fields(name)?;
     let mut tool = catalog.definition(name)?;
+    if let Some(limit) = batch_limit(name) {
+        tool["inputSchema"]["properties"][limit.field]["maxItems"] = limit.items.into();
+    }
     if name == "run_device_action" {
         let fields = &mut tool["inputSchema"]["properties"];
         let device = &mut fields["device"]["properties"];

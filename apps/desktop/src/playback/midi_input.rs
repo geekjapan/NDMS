@@ -23,7 +23,7 @@ const PEDALS: [u8; 3] = [64, 66, 67];
 #[derive(Default)]
 pub(super) struct Inputs {
     ports: BTreeMap<i32, (Subscription, Port)>,
-    retry_at: Option<Instant>,
+    retry_at: BTreeMap<i32, Instant>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -59,6 +59,7 @@ impl Inputs {
     ) -> Option<String> {
         let Some(control) = control else {
             self.ports.clear();
+            self.retry_at.clear();
             return None;
         };
         let mut desired = ready.map_or_else(BTreeMap::new, |session| {
@@ -77,22 +78,28 @@ impl Inputs {
             }
         });
 
-        if desired.is_empty() {
-            self.retry_at = None;
-        } else {
-            let now = Instant::now();
-            if self.retry_at.is_none_or(|next| now >= next) {
-                self.retry_at = Some(now + Duration::from_secs(1));
-                for (id, binding) in desired {
-                    if let Ok(subscription) = open(id) {
-                        self.ports
-                            .insert(id, (subscription, Port::new(id, binding)));
-                    }
+        self.retry_at.retain(|id, _| desired.contains_key(id));
+        let now = Instant::now();
+        for (id, binding) in desired {
+            if self.retry_at.get(&id).is_some_and(|next| now < *next) {
+                continue;
+            }
+            match open(id) {
+                Ok(subscription) => {
+                    self.retry_at.remove(&id);
+                    self.ports
+                        .insert(id, (subscription, Port::new(id, binding)));
+                }
+                Err(_) => {
+                    self.retry_at.insert(id, now + Duration::from_secs(1));
                 }
             }
-            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+        if let Some(next) = self.retry_at.values().min() {
+            ctx.request_repaint_after(next.saturating_duration_since(now));
         }
 
+        let had_ports = !self.ports.is_empty();
         let packets_per_port = 1024 / self.ports.len().max(1);
         self.ports.retain(|_, (source, port)| {
             for _ in 0..packets_per_port {
@@ -121,6 +128,8 @@ impl Inputs {
         });
         if !self.ports.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(8));
+        } else if had_ports {
+            ctx.request_repaint_after(Duration::from_secs(1));
         }
         error
     }
@@ -563,7 +572,6 @@ mod tests {
         assert!(labels.contains("Keyboard 1 · Not connected (16 MIDI input limit)"));
 
         app.settings.current.set_performance_midi_input(2, false);
-        app.playback.midi_input.retry_at = Some(Instant::now());
         opened.clear();
         let keyboard = Subscription::synthetic_for_test();
         app.poll_performance_midi(&ctx, |id| {
@@ -589,10 +597,33 @@ mod tests {
         });
         assert!(frame(&mut app).contains("Keyboard 1 · Connected"));
 
+        app.playback.play_recording_test_clock();
+        app.playback.stop();
+        app.poll_performance_midi(&ctx, |_| panic!("transport stop keeps subscriptions"));
+        assert!(frame(&mut app).contains("Keyboard 1 · Connected"));
+
         keyboard.queue_poll_for_test(MidiInputPoll::Disconnected);
         app.poll_performance_midi(&ctx, |_| panic!("an existing connection should be polled"));
         let labels = frame(&mut app);
         assert!(labels.contains("Keyboard 1 · Waiting for connection"));
+
+        app.playback.release_output();
+        app.poll_performance_midi(&ctx, |_| panic!("output is stopped"));
+        assert!(frame(&mut app).contains("Keyboard 17 · Waiting for connection"));
+
+        app.settings.current.set_performance_midi_input(2, false);
+        app.playback
+            .connect_recording_test_clock(&app.workspace.as_ref().unwrap().session);
+        app.playback.snapshot = app.playback.output.as_ref().map(|output| output.snapshot());
+        opened.clear();
+        app.poll_performance_midi(&ctx, |id| {
+            opened.push(id);
+            Ok(Subscription::synthetic_for_test())
+        });
+        assert_eq!(opened, (1..=17).filter(|&id| id != 2).collect::<Vec<_>>());
+        let labels = frame(&mut app);
+        assert!(labels.contains("Keyboard 1 · Connected"));
+        assert!(labels.contains("Keyboard 17 · Connected"));
     }
 
     #[test]
@@ -779,6 +810,43 @@ mod tests {
         poll(&mut input, &mut control, &mut audio);
         assert_eq!(control.pressed_pitches(graph, 0), (1 << 60) | (1 << 61));
         assert_eq!(control.pressed_pitches(graph, 1), 0);
+    }
+
+    #[test]
+    fn a_missing_input_does_not_delay_a_new_keyboard_or_a_changed_route() {
+        let (session, mut control, mut audio) = setup();
+        let graph = stamp(&session);
+        let ctx = Context::default();
+        let mut input = Inputs::default();
+        let mut settings = Preferences::default();
+        settings.set_performance_midi_input(-35, true);
+        let mut poll = |settings: &Preferences, keyboard: &Subscription| {
+            let result = input.poll(&ctx, Some(&mut control), Some(&session), settings, |id| {
+                if id == 71 {
+                    Ok(keyboard.musical_peer_for_test())
+                } else {
+                    Err(ndms_io::IoError::MidiPortUnavailable(id))
+                }
+            });
+            audio.process(&mut [[0.; 2]; 128]);
+            (control.pressed_pitches(graph, 0), result.is_some())
+        };
+        let old = Subscription::synthetic_for_test();
+        assert_eq!(poll(&settings, &old), (0, false));
+        settings.set_performance_midi_input(71, true);
+        old.queue_packet_for_test(packet(0x91, 60, 96));
+        assert_eq!(poll(&settings, &old), (1 << 60, false));
+
+        settings.midi_mpe.enabled = false;
+        old.queue_packet_for_test(packet(0x91, 61, 96));
+        let current = Subscription::synthetic_for_test();
+        current.queue_packet_for_test(packet(0x91, 62, 96));
+        assert_eq!(poll(&settings, &current), (1 << 62, false));
+        current.queue_poll_for_test(MidiInputPoll::Disconnected);
+        assert_eq!(poll(&settings, &current), (0, true));
+        let returned = Subscription::synthetic_for_test();
+        returned.queue_packet_for_test(packet(0x91, 63, 96));
+        assert_eq!(poll(&settings, &returned), (1 << 63, false));
     }
 
     #[test]

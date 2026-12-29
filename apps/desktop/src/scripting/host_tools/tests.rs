@@ -524,30 +524,49 @@ fn f2315_analyze_cancel_and_revoke_cannot_commit_late_results() {
 
 #[test]
 #[ignore = "requires sibling ndms-script-host and its native sandbox"]
-fn f2315_analyze_silence_and_overlong_input_cannot_report_success() {
-    for (frames, button, operation) in [
-        (12_000, "Transcribe melody", "melody"),
-        (30 * 48_000 + 1, "Transcribe harmony", "harmony"),
-        (30 * 48_000 + 1, "Separate stems", "stems"),
+fn f2315_analyze_long_clips_undo_once_and_reject_silent_midi_or_overlong_stems() {
+    const RATE: usize = 44_100;
+    for (frames, button, operation, accepted) in [
+        (12_000, "Transcribe melody", "melody", false),
+        (31 * RATE, "Transcribe harmony", "harmony", true),
+        (31 * RATE, "Separate stems", "stems", true),
+        (600 * RATE + 1, "Separate stems", "stems", false),
     ] {
-        let mut data = vec![[0.0; 2]; frames];
-        if frames > 12_000 {
+        let mut data = vec![[0.0; 2]; 12_000];
+        if frames > data.len() {
             data[257] = [0.25, -0.5];
         }
         let (_root, ctx, mut app) = project_with_frames(ANALYZE, data);
-        let original = app
-            .workspace
-            .as_ref()
-            .unwrap()
-            .session
-            .document()
-            .manifest()
-            .clone();
+        let session = &app.workspace.as_ref().unwrap().session;
+        let original = session.document().manifest().clone();
+        let stamp = session.stamp();
+        let input = session.document().resolve_sample("pulse.wav").unwrap();
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&input)
+                .unwrap();
+            ndms_media::Audio::write_wav_header(&mut file, RATE as u32, frames, 2).unwrap();
+            file.set_len(44 + 8 * frames as u64).unwrap();
+        }
         share_models(&mut app, &ctx);
         submit(&mut app, &ctx, json!({"operation":operation}));
         host_button(&mut app, &ctx, button);
         finish_analysis(&mut app, &ctx);
-        assert!(app.scripts.feedback.as_ref().unwrap().is_err());
+        if accepted {
+            let receipt = result(&app);
+            if operation == "stems" {
+                assert_eq!(receipt["stemTrackIds"].as_array().unwrap().len(), 4);
+            } else {
+                assert_eq!(receipt["notes"], 2);
+            }
+            let session = &mut app.workspace.as_mut().unwrap().session;
+            assert_ne!(session.document().manifest(), &original);
+            session.undo(session.stamp()).unwrap();
+        } else {
+            assert!(app.scripts.feedback.as_ref().unwrap().is_err());
+            assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+        }
         let session = &app.workspace.as_ref().unwrap().session;
         assert!(!session.can_undo());
         assert_eq!(session.document().manifest(), &original);

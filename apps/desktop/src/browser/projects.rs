@@ -82,6 +82,7 @@ fn bundle_name(path: &Path) -> bool {
 
 #[derive(Default)]
 pub(super) struct Projects {
+    preview: bool,
     query: String,
     sources: Sources,
     interactive: bool,
@@ -369,7 +370,7 @@ impl BrowserState {
                         let label = if restorable {
                             "Restore to original location"
                         } else {
-                            "Move to Trash…"
+                            "Move to Project Trash…"
                         };
                         if ui
                             .add_enabled(
@@ -469,6 +470,17 @@ impl BrowserState {
 }
 
 impl Projects {
+    pub(super) fn theme_preview(&self) -> Self {
+        Self {
+            preview: true,
+            query: self.query.clone(),
+            sources: self.sources.clone(),
+            show_trash: self.show_trash,
+            rows: self.rows.clone(),
+            ..Default::default()
+        }
+    }
+
     pub(super) fn refresh(&mut self) {
         self.refresh_at = None;
         if let Some(job) = &self.worker {
@@ -477,6 +489,9 @@ impl Projects {
     }
 
     fn poll(&mut self, ctx: &Context, state_root: Option<&Path>) {
+        if self.preview {
+            return;
+        }
         if let Some(job) = &self.worker {
             match job.result.try_recv() {
                 Ok(rows) => {

@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 import json
+import shutil
 from pathlib import Path
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -76,6 +78,74 @@ class LocalDependencyTest(unittest.TestCase):
             with patch("inventory.text", side_effect=[empty, tree, empty]):
                 with self.assertRaisesRegex(ValueError, "Missing Cargo package metadata"):
                     collect(root, "aarch64-pc-windows-msvc", Path(out))
+
+    def test_declared_license_text_is_pinned_and_distinct_from_upstream_notices(self):
+        root = Path(__file__).resolve().parents[2]
+        lock = tomllib.loads((root / "Cargo.lock").read_text(encoding="utf-8"))
+        missing = {
+            "block": "MIT", "malloc_buf": "MIT", "hexf-parse": "CC0-1.0",
+            **{name: "MIT OR Apache-2.0" for name in
+               ("gpu-alloc", "gpu-alloc-types", "gpu-descriptor", "gpu-descriptor-types")},
+        }
+        with tempfile.TemporaryDirectory() as out:
+            repo = Path(out) / "repo"
+            store = repo / "packaging/cargo-notices"
+            shutil.copytree(root / "packaging/cargo-notices", store)
+            shutil.copyfile(root / "Cargo.lock", repo / "Cargo.lock")
+            packages = [
+                {**p, "license": missing[p["name"]], "repository": None, "authors": ["Author <test@example.org>"],
+                 "manifest_path": str(Path(out) / p["name"] / "Cargo.toml")}
+                for p in lock["package"] if p["name"] in missing
+            ]
+
+            def inventory():
+                metadata = json.dumps({"packages": packages})
+                tree = "\n".join(f"{p['name']} v{p['version']}" for p in packages)
+                with patch("inventory.text", side_effect=[metadata, tree]):
+                    return collect(repo, "x86_64-unknown-linux-gnu", Path(out))
+
+            records = inventory()
+            self.assertEqual({r["name"] for r in records}, set(missing))
+            for record in records:
+                self.assertNotIn("upstream_notice_source", record)
+                self.assertEqual(record["declared_license_source"]["authors"], ["Author"])
+                self.assertIn("REVIEW", record["notice_review"])
+                [notice] = record["notices"]
+                text = (Path(out) / notice).read_text(encoding="utf-8")
+                self.assertIn(missing[record["name"]].split(" OR ")[-1], notice)
+                self.assertIn({"MIT": "Permission is hereby granted", "Apache-2.0": "Grant of Patent License",
+                               "CC0-1.0": "CC0 1.0 Universal"}[record["declared_license_source"]["text"]], text)
+            packages[0]["license"] = "different"
+            lock_path = repo / "Cargo.lock"
+            lock_path.write_text(lock_path.read_text().replace(packages[1]["checksum"], "0" * 64))
+            self.assertFalse(any(r["notices"] for r in inventory()[:2]))
+            (store / "declared/LICENSE-CC0-1.0.txt").write_text("changed")
+            with self.assertRaisesRegex(ValueError, "Invalid declared license"):
+                inventory()
+
+    def test_gpu_credits_keep_the_full_license_alongside_the_upstream_notice(self):
+        root = Path(__file__).resolve().parents[2]
+        revision = "61020bdcb4eb04fca6bbf748aeb9570e859236e0"
+        with tempfile.TemporaryDirectory() as out:
+            crate = Path(out) / "crate"
+            crate.mkdir()
+            (crate / ".cargo_vcs_info.json").write_text(json.dumps({
+                "git": {"sha1": revision}, "path_in_vcs": "gpu-alloc",
+            }))
+            package = {
+                "name": "gpu-alloc", "version": "0.6.2", "license": "MIT OR Apache-2.0",
+                "authors": ["Zakarum"], "repository": "https://github.com/zakarumych/gpu-alloc",
+                "source": "registry+https://github.com/rust-lang/crates.io-index",
+                "manifest_path": str(crate / "Cargo.toml"),
+            }
+            with patch("inventory.text", side_effect=[json.dumps({"packages": [package]}), "gpu-alloc v0.6.2"]):
+                [record] = collect(root, "x86_64-unknown-linux-gnu", Path(out))
+            self.assertEqual(record["upstream_notice_source"]["commit"], revision)
+            texts = {Path(p).name: (Path(out) / p).read_text(encoding="utf-8") for p in record["notices"]}
+            self.assertIn("The gpu-alloc Project Developers", texts["COPYING"])
+            self.assertIn("Copyright", texts["MIT"])
+            self.assertIn("Copyright", texts["APACHE"])
+            self.assertIn("Grant of Patent License", texts["LICENSE-Apache-2.0.txt"])
 
     def test_only_the_pinned_local_dispatch_uses_the_ndms_notice(self):
         root = Path(__file__).resolve().parents[2]

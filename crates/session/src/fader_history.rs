@@ -61,7 +61,7 @@ impl Fader {
             object.remove(key);
         }
         Ok(Snapshot {
-            document: Arc::new(snapshot.document.with_session_manifest(manifest)?),
+            document: Arc::new(snapshot.document.with_same_audio_order(manifest)?),
             ids: snapshot.ids.clone(),
         })
     }

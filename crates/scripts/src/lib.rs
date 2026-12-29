@@ -25,9 +25,10 @@ mod mosaic;
 mod patch;
 mod plugin_edits;
 pub use patch::{
-    MAX_TOOL_PATCH_BLOCKS, MAX_TOOL_PATCH_WIRES, ToolPatchPorts, preview_tool_patch,
-    preview_tool_patch_with_tools, tool_patch_block_kinds, tool_patch_ports,
-    tool_patch_value_wire_error, validate_reviewable_tool_patch, validate_tool_patch,
+    MAX_TOOL_PATCH_BLOCKS, MAX_TOOL_PATCH_WIRES, PatchValueKind, ToolPatchPorts,
+    preview_tool_patch, preview_tool_patch_with_tools, tool_patch_block_at, tool_patch_block_kinds,
+    tool_patch_ports, tool_patch_value_wire_error, validate_reviewable_tool_patch,
+    validate_tool_patch,
 };
 mod process;
 #[cfg(all(windows, feature = "worker"))]
@@ -166,6 +167,8 @@ pub struct SourceDiagnostic {
     pub line: std::num::NonZeroU32,
     pub column: Option<std::num::NonZeroU32>,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub log: Vec<String>,
 }
 
 impl std::fmt::Display for SourceDiagnostic {
@@ -296,6 +299,19 @@ impl ScriptHost {
         source: String,
         cancel: &Cancellation,
     ) -> Result<CheckedJavaScript, ScriptError> {
+        self.check_javascript_with_source_diagnostics(source, cancel)
+            .map_err(|error| match error {
+                ScriptError::Source(diagnostic) => ScriptError::Rejected(diagnostic.to_string()),
+                other => other,
+            })
+    }
+
+    /// Check the exact editor text without evaluating it or changing approval.
+    pub fn check_javascript_with_source_diagnostics(
+        &self,
+        source: String,
+        cancel: &Cancellation,
+    ) -> Result<CheckedJavaScript, ScriptError> {
         Fingerprint::of(&source)?;
         if cancel.is_cancelled() {
             return Err(ScriptError::Cancelled);
@@ -317,10 +333,7 @@ impl ScriptHost {
             }
         })?;
         let output = result.map_err(|failure| {
-            match failure.into_error(javascript_line_breaks(&request.source).count() + 1) {
-                ScriptError::Source(diagnostic) => ScriptError::Rejected(diagnostic.to_string()),
-                error => error,
-            }
+            failure.into_error(javascript_line_breaks(&request.source).count() + 1)
         })?;
         if !output.result.is_null()
             || !output.edits.is_empty()
@@ -563,15 +576,11 @@ impl ScriptHost {
             review.fingerprint(),
             &inspection.approval,
         )?;
-        let tool_grants = if review.kind() == BundleScriptKind::ToolPatch {
-            inspection.tool_grants.check()?;
-            inspection.tool_grants.clone()
-        } else {
-            ToolGrants::default()
-        };
+        inspection.tool_grants.check()?;
         Ok(ListenerSession {
             review: review.clone(),
-            tool_grants,
+            tool_grants: inspection.tool_grants.clone(),
+            declaration: inspection.tool.clone(),
             generation: session.stamp().generation,
             cancel: Cancellation::default(),
             preview: None,
@@ -656,7 +665,6 @@ impl ScriptHost {
         }
         let grants = ToolGrants(tools.iter().map(Arc::downgrade).collect());
         grants.check()?;
-        let callable = matches!(mode, RunMode::Run | RunMode::Published { .. });
         let code = Self::lower(review, tools)?;
         let mut run = self.prepare_run(
             session,
@@ -669,7 +677,7 @@ impl ScriptHost {
             arguments,
             mode,
         )?;
-        if callable {
+        if run.request.mode.allows_user_tools() {
             run.request.user_tools = Self::lower_tools(Some(review), tools)?;
         }
         run.tool_grants = grants;
@@ -892,6 +900,9 @@ impl ScriptHost {
                     sample_infos,
                     shared_versions: None,
                     can_annotate_versions: false,
+                    patch_diagnostics: review
+                        .as_ref()
+                        .is_some_and(|bundle| bundle.kind() == BundleScriptKind::ToolPatch),
                     can_copy_versions: false,
                     draft_id: None,
                     history_actions: None,
@@ -2142,9 +2153,16 @@ impl ScriptHost {
         for tool in &tools {
             tool.verify_session(session)?;
         }
+        enum Preview {
+            Project(EditPreview),
+            Listener(ndms_session::ListenerEdit),
+        }
         let preview = match staged.prepared.take() {
-            Some(preview) => preview,
-            None => session.preview(staged.stamp, &staged.commands)?,
+            None if matches!(staged.mode, RunMode::Event { .. }) => {
+                Preview::Listener(session.preview_listener_edit(staged.stamp, &staged.commands)?)
+            }
+            Some(preview) => Preview::Project(preview),
+            None => Preview::Project(session.preview(staged.stamp, &staged.commands)?),
         };
         let cancelled = cancel.0.lock().unwrap();
         if *cancelled {
@@ -2286,12 +2304,13 @@ impl ScriptHost {
         } else {
             None
         };
-        let stamp = if let CommitKind::Controller(previous) = kind {
-            session.commit_controller_preview(preview, previous, tempo)?
-        } else if tempo {
-            session.commit_tempo_preview(preview)?
-        } else {
-            session.commit_preview(preview)?
+        let stamp = match (preview, kind) {
+            (Preview::Listener(edit), _) => session.commit_listener_edit(edit)?,
+            (Preview::Project(edit), CommitKind::Controller(previous)) => {
+                session.commit_controller_preview(edit, previous, tempo)?
+            }
+            (Preview::Project(edit), _) if tempo => session.commit_tempo_preview(edit)?,
+            (Preview::Project(edit), _) => session.commit_preview(edit)?,
         };
         if let Some(keep) = keep_presets {
             keep();
@@ -2385,6 +2404,26 @@ fn validate_edit_access(
     let mut destructive = Vec::new();
     let mut validate_clip_edits = false;
     for (index, edit) in output.edits.iter().enumerate() {
+        if matches!(request.mode, RunMode::Event { .. })
+            && (!edit.listener_edit()
+                || output
+                    .declaration
+                    .as_ref()
+                    .is_some_and(|tool| tool.can == ToolAccess::Read))
+        {
+            return Err(denied());
+        }
+        // These edits may also come from a plain script, without a tool
+        // declaration. Replay their clip and linked-row limits in either case.
+        if matches!(
+            edit,
+            wire::Edit::AddNotes { .. } | wire::Edit::SetClipController { .. }
+        ) {
+            if !granted_change {
+                return Err(denied());
+            }
+            validate_clip_edits = true;
+        }
         let operation = edit.destructive_operation();
         let requires_change = edit.requires_change_tool();
         let grant = provenance.next_if(|grant| grant.index == index);

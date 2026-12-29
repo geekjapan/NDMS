@@ -601,6 +601,9 @@ fn clip_press(ui: &mut Harness, pos: Pos2, modifiers: Modifiers) {
     );
 }
 
+#[path = "command_key_tests.rs"]
+mod command_key_tests;
+
 #[test]
 fn move_drag_lifts_automation_and_carves_the_destination_in_one_edit() {
     let mut ui = Harness::new(48.);
@@ -672,6 +675,8 @@ fn move_drag_lifts_automation_and_carves_the_destination_in_one_edit() {
 #[test]
 fn dragging_below_the_last_row_previews_then_moves_in_source_order() {
     let mut ui = Harness::new(48.);
+    // Keep the two new rows in view above the measured mixer without scrolling.
+    ui.screen.max.y = 1120.;
     let initial = ui.frame(vec![]);
     let a = bounds(control(&initial, "Phrase").1);
     let b = bounds(control(&initial, "Alternate").1);
@@ -993,3 +998,6 @@ fn f1933_clip_menu_orders_edits_before_clipboard_then_delete_and_duplicates_once
     ui.app.dispatch(Action::Redo, &ui.ctx);
     assert_eq!(ui.workspace().session.document().manifest(), &after);
 }
+
+#[path = "clip_edit_tests.rs"]
+mod clip_edit_tests;

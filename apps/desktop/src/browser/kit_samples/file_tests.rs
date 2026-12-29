@@ -29,6 +29,8 @@ fn factory_sound_file_and_fallback_survive_history_and_portable_save() {
     assert!(!library.root().exists());
     let kit = &factory_kits()[0];
     let files = kit.files().unwrap();
+    assert!(published_folder(Path::new(ROOT)).is_none());
+    assert!(published_folder(Path::new("Nota Kits/Volta")).is_none());
     let (fallback, channels) = kit.load_pcm24_pad(0).unwrap();
     assert_eq!(channels, 1);
     assert_eq!(files.ensure().unwrap(), 16);
@@ -45,6 +47,9 @@ fn factory_sound_file_and_fallback_survive_history_and_portable_save() {
         prepared.audio().frames == expected.frames,
         "drop must use the PCM24 file"
     );
+    assert!(published_folder(Path::new("Nota Kits/Kompakt")).is_none());
+    assert!(published_folder(Path::new("Nota Kits/Volta/..")).is_none());
+    check_kit_folders(&state, files.directory());
     check_preview_and_menu(&state, path);
     let mut tree = Files::default();
     tree.roots.push(state.canonicalize().unwrap());
@@ -153,7 +158,7 @@ fn check_preview_and_menu(state: &Path, disk: &Path) {
     let row = loop {
         let output = frame(vec![]);
         if label(&output, "1.89 s · 48k · 24-bit · M").is_some() {
-            break label(&output, "Kick.wav").unwrap();
+            break label(&output, disk.file_name().unwrap().to_str().unwrap()).unwrap();
         }
         assert!(Instant::now() < deadline, "no PCM24 preview for favorite");
         std::thread::yield_now();
@@ -183,5 +188,80 @@ fn check_preview_and_menu(state: &Path, disk: &Path) {
         matches!(command, egui::OutputCommand::CopyText(path) if Path::new(path)==disk)
     }));
     assert_eq!(std::fs::read(settings).unwrap(), original);
+    assert!(!session.can_undo());
+}
+
+fn check_kit_folders(state: &Path, directory: &Path) {
+    use crate::browser::{BrowserState, Request};
+    use egui::{Event, PointerButton, Pos2, vec2};
+
+    let mut browser = BrowserState::default();
+    browser.configure(Some(state.to_path_buf()));
+    browser.files.change_mode(Mode::Browse, None);
+    browser.preferences.sample_player.auto = false;
+    let ctx = egui::Context::default();
+    crate::theme::install_offscreen(&ctx, false);
+    ctx.style_mut(|style| style.animation_time = 0.);
+    let session = ProjectSession::new(ProjectDocument::new());
+    let frame = |browser: &mut BrowserState, events| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(720., 720.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .show(ctx, |ui| browser.show_files(ui, &session, None, 0.));
+            },
+        )
+    };
+    let click = |browser: &mut BrowserState, label: &str, button| {
+        let output = frame(browser, vec![]);
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|paint| match &paint.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    Some(text.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {label} in {:?}", browser.files.location));
+        let event = |pressed| Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(browser, vec![Event::PointerMoved(pos)]);
+        frame(browser, vec![event(true)]);
+        frame(browser, vec![event(false)])
+    };
+    let library = KitLibrary::active().unwrap();
+    for (label, disk) in [("▸ Nota Kits", library.root()), ("▸ Volta", directory)] {
+        click(&mut browser, label, PointerButton::Secondary);
+        let output = click(&mut browser, "Copy path", PointerButton::Primary);
+        assert!(output.platform_output.commands.iter().any(|command| {
+            matches!(command, egui::OutputCommand::CopyText(path) if Path::new(path)==disk)
+        }));
+        click(&mut browser, label, PointerButton::Primary);
+    }
+    click(&mut browser, "01 Kick.wav", PointerButton::Primary);
+    assert_eq!(
+        browser.selected.as_deref(),
+        Some(Path::new("Nota Kits/Volta/Kick.wav"))
+    );
+    browser.browse_to(Some(ROOT.into()));
+    click(&mut browser, "▸ Volta", PointerButton::Secondary);
+    click(
+        &mut browser,
+        &format!("Show in {}", crate::file_reveal::manager_name()),
+        PointerButton::Primary,
+    );
+    assert!(
+        matches!(browser.requests.as_slice(), [Request::RevealFile(key)] if key == Path::new("Nota Kits/Volta"))
+    );
+    assert!(browser.preferences.roots.is_empty());
     assert!(!session.can_undo());
 }

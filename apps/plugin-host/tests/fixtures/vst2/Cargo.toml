@@ -13,6 +13,8 @@ crate-type = ["cdylib"]
 editor = ["dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation"]
 invalid-editor = ["editor"]
 transport = []
+sidechain = []
+mono = ["sidechain"]
 instrument = []
 
 [dependencies]

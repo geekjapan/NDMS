@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use ndms_engine::{ModulatorObservers, NodeId, Renderer};
+use ndms_engine::{CvParameterObserver, ModulatorObservers, NodeId, Renderer};
 use ndms_realtime::{GraphStamp, Snapshot};
-use ndms_session::{ProjectSession, TrackId};
+use ndms_session::{DeviceId, DeviceKind, ProjectSession, TrackId};
 
 use super::stamp;
 
@@ -13,6 +13,7 @@ pub(crate) struct CvMonitors {
     pub(super) graph: GraphStamp,
     stream: Arc<()>,
     nodes: BTreeMap<(Option<TrackId>, i32), ModulatorObservers>,
+    parameters: HashMap<(DeviceId, usize), CvParameterObserver>,
 }
 
 #[derive(Clone, Copy)]
@@ -35,10 +36,22 @@ impl CvMonitors {
                 Some(((track, observer.id), observer))
             })
             .collect::<BTreeMap<_, _>>();
-        (!nodes.is_empty()).then(|| Self {
+        let parameters = renderer
+            .cv_parameter_observers()
+            .filter_map(|observer| {
+                let (kind, slot) = match observer.slot {
+                    Some(slot) => (DeviceKind::Audio, slot),
+                    None => (DeviceKind::Instrument, 0),
+                };
+                let device = session.device_id_at_track_index(observer.track, kind, slot)?;
+                Some(((device, observer.parameter as usize), observer.clone()))
+            })
+            .collect::<HashMap<_, _>>();
+        (!nodes.is_empty() || !parameters.is_empty()).then(|| Self {
             graph: stamp(session),
             stream: Arc::new(()),
             nodes,
+            parameters,
         })
     }
 
@@ -66,6 +79,18 @@ impl CvMonitors {
 }
 
 impl<'a> CvReadback<'a> {
+    pub(crate) fn parameter(
+        self,
+        session: &ProjectSession,
+        device: DeviceId,
+        param: usize,
+    ) -> Option<f32> {
+        if !self.running || self.monitors.graph != stamp(session) {
+            return None;
+        }
+        self.monitors.parameters.get(&(device, param))?.get()
+    }
+
     pub(crate) fn stream(self) -> &'a Arc<()> {
         &self.monitors.stream
     }

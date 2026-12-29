@@ -24,9 +24,7 @@ impl Catalog {
         mode: &RunMode,
         budget: Rc<ExecutionBudget>,
     ) -> Result<Self, Failure> {
-        if tools.len() > MAX_USER_TOOLS
-            || (!tools.is_empty() && !matches!(mode, RunMode::Run | RunMode::Published { .. }))
-        {
+        if tools.len() > MAX_USER_TOOLS || (!tools.is_empty() && !mode.allows_user_tools()) {
             return Err("invalid user tool catalogue".into());
         }
         let mut ids = HashSet::new();
@@ -73,6 +71,7 @@ impl Catalog {
 pub(super) fn invoke<'js>(
     ctx: Ctx<'js>,
     state: &Rc<RefCell<Staging>>,
+    caller: Option<[u8; 16]>,
     name: String,
     value: Value<'js>,
     check_number: Function<'js>,
@@ -84,8 +83,9 @@ pub(super) fn invoke<'js>(
         .ok_or_else(|| reject("user tool is unavailable"))?;
     {
         let mut state = state.borrow_mut();
-        if (state.accepting_declarations && (!state.local_run || state.declaration.is_some()))
-            || state.listener
+        // A getter in the caller's realm can run while encoding a child's arguments.
+        if (state.listener && state.user_tools.active.last().copied() != caller)
+            || (state.accepting_declarations && (!state.local_run || state.declaration.is_some()))
             || (tool.declaration.can == ToolAccess::Change && !state.allow_edits)
         {
             return Err(state.reject(&ctx, "user tool exceeds the current run capability"));

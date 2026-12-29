@@ -28,9 +28,11 @@ mod modulation;
 pub use modulation::{auto_filter_lfo_value, auto_filter_sample_hold};
 mod observation;
 mod rhythmic;
+pub use rhythmic::AutoShiftScale;
 mod spectral;
 pub use spectral::{ShifterReadback, shifter_lfo_preview};
 mod utility;
+pub use utility::UtilityGain;
 
 use serde_json::Value;
 use thiserror::Error;
@@ -188,12 +190,25 @@ pub struct MidiNoteKey {
     pub onset: Option<u8>,
 }
 
+/// Auto Shift tracks the held chord and the last onset separately for latch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MidiTuningInput {
+    pub pitch: Option<u8>,
+    pub mask: u16,
+    pub held: u8,
+    pub velocity: u8,
+    pub last_pitch: Option<u8>,
+    pub last_velocity: u8,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MidiKey {
     PitchClasses(u16),
     Note(MidiNoteKey),
     Tuning { pitch: Option<u8>, mask: u16 },
     Trigger(bool),
+    Scale(Option<AutoShiftScale>),
+    TuningInput(MidiTuningInput),
 }
 
 /// The longest block gain ramp.
@@ -236,6 +251,11 @@ pub trait Processor: Send + std::any::Any {
         if let MidiKey::PitchClasses(mask) = key {
             self.set_midi_key_mask(Some(mask));
         }
+    }
+
+    /// Read-only CV value from the last completed processing span.
+    fn cv_output(&self, _index: u32) -> Option<f32> {
+        None
     }
 
     fn supports_parameter(&self, index: u32) -> bool {
@@ -308,6 +328,10 @@ pub trait Processor: Send + std::any::Any {
         None
     }
 
+    fn utility_gain_match(&self) -> Option<UtilityGain> {
+        None
+    }
+
     fn observed_gain(&self) -> f32 {
         0.0
     }
@@ -376,6 +400,27 @@ pub fn builtin_id(kind: u32) -> Option<&'static str> {
     DEVICE_IDS.get(kind as usize).copied()
 }
 
+/// A read-only parameter produced by the DSP, identified even on a bypassed insert.
+#[derive(Clone, Copy)]
+pub enum CvOutput {
+    ShutterPattern,
+}
+
+impl CvOutput {
+    pub fn from_parameter(kind: u32, parameter: usize) -> Option<Self> {
+        match (builtin_id(kind)?, parameter) {
+            ("shutter", rhythmic::PATTERN_OUT) => Some(Self::ShutterPattern),
+            _ => None,
+        }
+    }
+
+    pub fn depends_on(self, parameter: usize) -> bool {
+        match self {
+            Self::ShutterPattern => matches!(parameter, 6 | 16..=24 | 28..=59),
+        }
+    }
+}
+
 pub fn builtin_is_supported(kind: u32) -> bool {
     builtin_id(kind).and_then(factory).is_some()
 }
@@ -430,7 +475,7 @@ pub fn builtin_parameter_mappable_with(
         Some("eq") => eq::supports_authored_parameter(parameter, authored),
         Some("compressor") => parameter != 7,
         Some("utility") => parameter != 15,
-        Some("auto-shift") => !matches!(parameter, 8 | 9),
+        Some("auto-shift") => true,
         Some("dynamic-eq") => parameter != 135,
         Some("ceiling") => !matches!(parameter, 5 | 7),
         Some("auto-gain") => !matches!(parameter, 4 | 7),
@@ -536,7 +581,7 @@ impl Effect {
             });
         }
         let id = id.ok_or_else(|| EffectError::Unsupported(format!("builtinKind {kind}")))?;
-        let processor = Self::prepare_active(
+        let mut processor = Self::prepare_active(
             id,
             device,
             bytes,
@@ -549,6 +594,10 @@ impl Effect {
             id,
             source: Box::new(source),
         })?;
+        if kind == 10 && device["sidechainSource"].as_u64().is_some() {
+            // Control-thread snapshots also need the routing status before first render.
+            processor.set_midi_key(MidiKey::TuningInput(MidiTuningInput::default()));
+        }
         Ok(Self {
             id: Some(id),
             processor: Some(processor),
@@ -649,6 +698,10 @@ impl Effect {
             .is_some_and(Processor::has_pending_update)
     }
 
+    pub fn cv_output(&self, index: u32) -> Option<f32> {
+        self.processor.as_deref()?.cv_output(index)
+    }
+
     pub fn supports_parameter(&self, index: u32) -> bool {
         self.processor
             .as_deref()
@@ -723,6 +776,10 @@ impl Effect {
 
     pub fn level_measurement(&self) -> Option<LevelMeasurement> {
         self.processor.as_deref()?.level_measurement()
+    }
+
+    pub fn utility_gain_match(&self) -> Option<UtilityGain> {
+        self.processor.as_deref()?.utility_gain_match()
     }
 
     pub fn device_action(&mut self, id: u32, index: i32, value: f32) -> bool {

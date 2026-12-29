@@ -160,7 +160,7 @@ pub(crate) fn bend(a: f64, b: f64, bpm: f64) -> f64 {
     (-0.25 * (1.0 / fraction - 1.0).ln()).clamp(-1.0, 1.0)
 }
 
-fn lane_index(manifest: &Value) -> Option<usize> {
+pub(super) fn lane_index(manifest: &Value) -> Option<usize> {
     crate::song::array(&manifest["master"]["automation"])
         .iter()
         .position(|lane| AutomationLaneKey::from_lane(lane) == Some(TEMPO))

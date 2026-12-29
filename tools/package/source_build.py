@@ -6,6 +6,7 @@ import gzip
 import hashlib
 import os
 from pathlib import Path
+import shlex
 import shutil
 import tarfile
 
@@ -90,19 +91,8 @@ def cargo_args(target, *, bundled=True):
             *(("--config", CONFIG) if bundled else ())]
 
 
-def compile_source(repo, target, work, names):
-    # A target-specific AWS-LC override takes precedence over Cargo's generic setting.
-    for suffix in ("", "_" + target.replace("-", "_").lower()):
-        if (any("AWS_LC_SYS_" + name + suffix in os.environ for name in ("SYSTEM_DIR", "SYSTEM_BINDINGS"))
-                or os.environ.get("AWS_LC_SYS_USE_SYSTEM" + suffix, "0").lower() not in ("0", "false", "no")):
-            raise ValueError("Source builds require the bundled AWS-LC library")
-    checkout = source(repo)
-    if checkout["checkout_dirty"]:
-        raise ValueError("Commit local source changes before building from source")
-    commit = checkout["checkout_commit"]
-    archive = work / ARCHIVE
-    crates = dependency_archives(repo, commit)
-    git_tar = work / "source.tar"
+def create_archive(repo, commit, archive, crates):
+    git_tar = archive.with_suffix(".tmp")
     command("git", "-c", "core.autocrlf=false", "-c", "core.eol=lf", "-c", "tar.umask=0022",
             "archive", "--format=tar", "-o", git_tar, commit, cwd=repo)
     if crates:
@@ -117,8 +107,79 @@ def compile_source(repo, target, work, names):
         with gzip.GzipFile(filename="", fileobj=output, mode="wb", mtime=0) as compressed:
             shutil.copyfileobj(data, compressed)
     git_tar.unlink()
+
+
+def prepare_source(repo, archive, *, source_archive=None, destination=None):
+    checkout = source(repo)
+    if checkout["checkout_dirty"]:
+        raise ValueError("Commit local source changes before building from source")
+    commit = checkout["checkout_commit"]
+    crates = dependency_archives(repo, commit)
+    if source_archive is None:
+        create_archive(repo, commit, archive, crates)
+    else:
+        shutil.copyfile(source_archive, archive)
+    count = verify_archive(repo, commit, archive, destination, crates=crates)
+    return checkout, count, len(crates)
+
+
+def linux_toolchain(target, root, work):
+    root = root.resolve()
+    work = work.resolve()
+    gnu = target.replace("-unknown", "")
+    libraries = [root / name for name in (f"usr/lib/{gnu}", f"lib/{gnu}", "usr/lib64", "lib64", "usr/lib", "lib")]
+    libraries = [path for path in libraries if path.is_dir() and path.resolve().is_relative_to(root)]
+    if not libraries or not (root / "usr/include").is_dir() or not (root / "usr/include").resolve().is_relative_to(root):
+        raise ValueError("Linux sysroot needs target libraries and usr/include")
+    tools = {}
+    suffix = target.replace("-", "_")
+    flags = [f"--sysroot={root}", *(f"-B{path}/" for path in libraries)]
+    for tool in ("gcc", "g++", "ar"):
+        name = f"{gnu}-{tool}"
+        requested = name
+        if tool == "g++":
+            requested = os.environ.get(f"CXX_{target}") or os.environ.get(f"CXX_{suffix}") or name
+        compiler = shutil.which(requested)
+        if not compiler:
+            raise ValueError(f"Missing tool for the Linux sysroot: {requested}")
+        if tool == "ar":
+            tools[tool] = compiler
+            continue
+        wrapper = work / name
+        wrapper.write_text("#!/bin/sh\nexec " + shlex.join([compiler, *flags]) + ' "$@"\n', encoding="utf-8")
+        wrapper.chmod(0o755)
+        tools[tool] = str(wrapper)
+
+    # Native GCC can prefer the host multiarch directory even with --sysroot.
+    probe = work / "sysroot.c"
+    probe.write_text("int main(void) { return 0; }\n", encoding="ascii")
+    linked = text(tools["gcc"], "-Wl,-t", probe, "-o", work / "sysroot-probe")
+    libc = {Path(line).resolve() for line in linked.splitlines() if line.endswith("/libc.so.6")}
+    if len(libc) != 1 or not all(path.is_relative_to(root) for path in libc):
+        raise ValueError("Compiler did not link libc.so.6 from the requested sysroot")
+    pkg_dirs = [path / "pkgconfig" for path in libraries] + [root / "usr/share/pkgconfig"]
+    settings = {
+        "CC": tools["gcc"], "CXX": tools["g++"], "AR": tools["ar"],
+        "PKG_CONFIG_SYSROOT_DIR": str(root), "PKG_CONFIG_PATH": "",
+        "PKG_CONFIG_LIBDIR": os.pathsep.join(str(path) for path in pkg_dirs),
+    }
+    env = {f"{key}_{form}": value for key, value in settings.items() for form in (target, suffix)}
+    env[f"CARGO_TARGET_{suffix.upper()}_LINKER"] = tools["gcc"]
+    return env, {"gnu_target": gnu, "gcc": text(tools["gcc"], "-dumpfullversion").strip(),
+                 "cxx": text(tools["g++"], "--version").splitlines()[0],
+                 "libc_sha256": sha256(libc.pop())}
+
+
+def compile_source(repo, target, work, names, *, source_archive=None, sysroot=None):
+    # A target-specific AWS-LC override takes precedence over Cargo's generic setting.
+    for suffix in ("", "_" + target.replace("-", "_").lower()):
+        if (any("AWS_LC_SYS_" + name + suffix in os.environ for name in ("SYSTEM_DIR", "SYSTEM_BINDINGS"))
+                or os.environ.get("AWS_LC_SYS_USE_SYSTEM" + suffix, "0").lower() not in ("0", "false", "no")):
+            raise ValueError("Source builds require the bundled AWS-LC library")
+    toolchain = linux_toolchain(target, sysroot, work) if sysroot is not None else None
+    archive = work / ARCHIVE
     extracted = work / "source"
-    count = verify_archive(repo, commit, archive, extracted, crates=crates)
+    checkout, count, locked = prepare_source(repo, archive, source_archive=source_archive, destination=extracted)
     prepare_offline(extracted)
     # The Cargo output lock is released before we hash and copy the executables.
     target_dir = work / "target"
@@ -129,13 +190,16 @@ def compile_source(repo, target, work, names):
     rustc = os.path.abspath(rustc)
     args = cargo_args(target)
     record = {
-        "method": METHOD, "command": args, "commit": commit, "source_files": count,
-        "archive_sha256": sha256(archive), "locked_crates": len(crates),
+        "method": METHOD, "command": args, "commit": checkout["checkout_commit"], "source_files": count,
+        "archive_sha256": sha256(archive), "locked_crates": locked,
         "rustc": text(rustc, "--version", cwd=extracted).strip(),
         "cargo": text("cargo", "--version", cwd=extracted).strip(),
     }
     env = {**os.environ, "RUSTC": rustc, "CARGO_BUILD_BUILD_DIR": str(target_dir),
            "CARGO_HOME": str(work / "cargo-home")}
+    if toolchain:
+        overrides, record["linux_sysroot"] = toolchain
+        env.update(overrides)
     command(*args, "--target-dir", target_dir, cwd=extracted, env=env)
     if checkout != source(repo):
         raise ValueError("Source checkout changed during compilation")

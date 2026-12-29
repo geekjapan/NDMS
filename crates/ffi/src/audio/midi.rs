@@ -2,7 +2,12 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // Port, claim, and control surface behavior follows Nota ea4778c2.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+#[cfg(test)]
+mod driver;
+#[cfg(not(test))]
+use ndms_io as driver;
+
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::{CString, c_char};
 use std::mem::{align_of, offset_of, size_of};
 use std::ptr;
@@ -17,6 +22,7 @@ use super::parser::{ChannelMessage, Message, Parser, output_messages};
 use super::utf8;
 use ndms_midi::mpe::{self, Mpe, Performance};
 
+const FILE: &str = "midi.json";
 const SOURCES: usize = 16;
 const EVENT_CAP: usize = 1024;
 const SYSEX_CAP: usize = 16;
@@ -64,16 +70,43 @@ impl Device {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Inventory {
     inputs: Vec<Device>,
     outputs: Vec<Device>,
+    last_scan: Option<Instant>,
+}
+
+impl Inventory {
+    fn refresh(&mut self) -> Result<(), NotaResult> {
+        self.last_scan = Some(Instant::now());
+        let devices = driver::inventory().map_err(|_| NotaResult::Unknown)?;
+        let inputs = devices
+            .inputs
+            .into_iter()
+            .filter_map(Device::from_native)
+            .collect();
+        let outputs = devices
+            .outputs
+            .into_iter()
+            .filter_map(Device::from_native)
+            .collect();
+        if self.inputs != inputs || self.outputs != outputs {
+            self.inputs = inputs;
+            self.outputs = outputs;
+            GENERATION.fetch_add(1, Relaxed);
+        }
+        Ok(())
+    }
 }
 
 static INVENTORY: Mutex<Inventory> = Mutex::new(Inventory {
     inputs: Vec::new(),
     outputs: Vec::new(),
+    last_scan: None,
 });
+// The C ABI keeps input name pointers valid across hot-plug polls until explicit refresh.
+static INPUT_LIST: Mutex<Vec<Device>> = Mutex::new(Vec::new());
 static GENERATION: AtomicU32 = AtomicU32::new(0);
 
 struct TestPort {
@@ -96,12 +129,13 @@ struct PortRow {
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 struct Input {
     source: i32,
-    device: ndms_io::MidiInput,
+    device: driver::MidiInput,
     parser: Parser,
 }
 
 #[derive(Clone, Default)]
 struct Claims {
+    native_uid: Option<CString>,
     whole: bool,
     keys: HashSet<(u8, u8, u8)>,
 }
@@ -129,14 +163,14 @@ impl Claims {
 }
 
 pub(super) struct MidiState {
-    disabled: HashSet<String>,
+    disabled: BTreeSet<String>,
     mpe: bool,
     bend_range: u8,
     decoder: [Mpe; SOURCES],
     claims: [Claims; SOURCES],
     learn_listening: bool,
     surface: VecDeque<[i32; 5]>,
-    controls: VecDeque<[i32; 4]>,
+    controls: VecDeque<(i32, [i32; 4])>,
     instrument: VecDeque<(i32, u8, Performance)>,
     input_releases: [bool; SOURCES],
     sysex: VecDeque<(i32, Vec<u8>)>,
@@ -155,7 +189,7 @@ pub(super) struct MidiState {
 impl Default for MidiState {
     fn default() -> Self {
         Self {
-            disabled: HashSet::new(),
+            disabled: BTreeSet::new(),
             mpe: true,
             bend_range: 48,
             decoder: std::array::from_fn(|_| Mpe::new(true, 48)),
@@ -181,6 +215,39 @@ impl Default for MidiState {
 }
 
 impl MidiState {
+    pub(super) fn load_preferences(&mut self, directory: &std::path::Path) {
+        let Ok(data) = super::config::read(directory, FILE) else {
+            return;
+        };
+        if let Some(disabled) = data["disabledInputUids"].as_array() {
+            self.disabled = disabled
+                .iter()
+                .filter_map(|uid| uid.as_str().map(str::to_owned))
+                .collect();
+        }
+        self.mpe = data["mpe"]
+            .as_bool()
+            .or_else(|| data["mpe"].as_f64().map(|n| n != 0.0))
+            .unwrap_or(self.mpe);
+        if let Some(range) = data["mpeBendRange"].as_f64() {
+            self.bend_range = range.clamp(1.0, 96.0) as u8;
+        }
+        self.reset_decoders();
+    }
+
+    fn write_preferences(&self, directory: &std::path::Path) -> std::io::Result<()> {
+        let mut data = super::config::read(directory, FILE)?;
+        data["disabledInputUids"] = serde_json::json!(self.disabled);
+        data["mpe"] = self.mpe.into();
+        data["mpeBendRange"] = self.bend_range.into();
+        let text = serde_json::to_string_pretty(&data)? + "\n";
+        crate::settings::atomic_text(directory, FILE, &text)
+    }
+
+    fn reset_decoders(&mut self) {
+        self.decoder = std::array::from_fn(|_| Mpe::new(self.mpe, self.bend_range));
+    }
+
     fn set_claims(&mut self, entries: &[NotaMidiClaim]) -> Result<(), NotaResult> {
         let mut claims: [Claims; SOURCES] = Default::default();
         for &entry in entries {
@@ -205,6 +272,11 @@ impl MidiState {
                     entry.data1 as u8
                 },
             ));
+        }
+        for row in &self.live_rows {
+            if row.source >= 0 {
+                claims[row.source as usize].native_uid = Some(row.uid.clone());
+            }
         }
         self.claims = claims;
         Ok(())
@@ -261,7 +333,7 @@ impl MidiState {
                     }
                 {
                     self.controls
-                        .push_back([kind, ch.into(), first.into(), value.into()]);
+                        .push_back((source, [kind, ch.into(), first.into(), value.into()]));
                 }
             }
             Message::SysEx(bytes) => {
@@ -342,6 +414,7 @@ impl MidiState {
         let Ok(name) = CString::new(name) else {
             return -1;
         };
+        self.claims[source as usize] = Claims::default();
         self.ports.push(TestPort {
             source,
             name,
@@ -366,10 +439,8 @@ impl MidiState {
         };
         port.removed = true;
         port.parser = Parser::default();
-        self.decoder[port.source as usize] = Mpe::new(self.mpe, self.bend_range);
-        self.identity[port.source as usize] = None;
-        self.instrument
-            .retain(|(origin, _, _)| *origin != port.source);
+        let source = port.source;
+        self.clear_input_events(source);
         GENERATION.fetch_add(1, Relaxed);
         true
     }
@@ -455,36 +526,41 @@ impl MidiState {
     }
 
     fn invalidate_input(&mut self, source: i32) {
-        let index = source as usize;
-        self.input_releases[index] = true;
-        self.decoder[index] = Mpe::new(self.mpe, self.bend_range);
-        self.instrument.retain(|(origin, _, _)| *origin != source);
+        self.input_releases[source as usize] = true;
+        self.clear_input_events(source);
     }
 
-    fn apply(&mut self) -> Result<(), NotaResult> {
-        let mut previous = [false; SOURCES];
-        for port in &self.live_rows {
+    fn clear_input_events(&mut self, source: i32) {
+        let index = source as usize;
+        self.decoder[index] = Mpe::new(self.mpe, self.bend_range);
+        self.instrument.retain(|(origin, _, _)| *origin != source);
+        self.controls.retain(|(origin, _)| *origin != source);
+        self.surface.retain(|event| event[0] != source);
+        self.sysex.retain(|(origin, _)| *origin != source);
+        self.identity[index] = None;
+    }
+
+    fn close(&mut self) {
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        self.live.clear();
+        for port in std::mem::take(&mut self.live_rows) {
             if port.source >= 0 {
-                previous[port.source as usize] = true;
+                self.invalidate_input(port.source);
             }
         }
-        self.reopen()?;
-        self.decoder = std::array::from_fn(|_| Mpe::new(self.mpe, self.bend_range));
-        for (source, connected) in previous.into_iter().enumerate() {
-            if connected {
-                self.invalidate_input(source as i32);
-            }
-        }
-        Ok(())
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-    fn reopen(&mut self) -> Result<(), NotaResult> {
-        let inventory = INVENTORY.lock().map_err(|_| NotaResult::Unknown)?;
+    fn open(&mut self) -> Result<(), NotaResult> {
+        let inventory = {
+            let mut devices = INVENTORY.lock().map_err(|_| NotaResult::Unknown)?;
+            devices.refresh()?;
+            devices.clone()
+        };
         let mut slots = (0..SOURCES as i32)
             .filter(|source| !self.ports.iter().any(|port| port.source == *source));
         let mut rows = Vec::new();
-        let mut devices = Vec::new();
+        let mut live = Vec::new();
         for port in inventory.inputs.iter().filter(|port| {
             port.uid
                 .to_str()
@@ -492,7 +568,11 @@ impl MidiState {
         }) {
             let source = source_for_index(slots.next().unwrap_or(-1));
             if source >= 0 {
-                devices.push((source, port.id));
+                live.push(Input {
+                    source,
+                    device: driver::MidiInput::open(port.id).map_err(|_| NotaResult::Unknown)?,
+                    parser: Parser::default(),
+                });
             }
             let mut paired = inventory
                 .outputs
@@ -510,15 +590,14 @@ impl MidiState {
                 output_uid,
             });
         }
-        drop(inventory);
-        let mut live = Vec::new();
-        for (source, id) in devices {
-            let device = ndms_io::MidiInput::open(id).map_err(|_| NotaResult::Unknown)?;
-            live.push(Input {
-                source,
-                device,
-                parser: Parser::default(),
-            });
+        for row in &rows {
+            if row.source >= 0 {
+                self.decoder[row.source as usize] = Mpe::new(self.mpe, self.bend_range);
+                let claim = &mut self.claims[row.source as usize];
+                if claim.native_uid.as_ref() != Some(&row.uid) {
+                    *claim = Claims::default();
+                }
+            }
         }
         self.live_rows = rows;
         self.live = live;
@@ -526,7 +605,7 @@ impl MidiState {
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    fn reopen(&mut self) -> Result<(), NotaResult> {
+    fn open(&mut self) -> Result<(), NotaResult> {
         Ok(())
     }
 
@@ -569,6 +648,17 @@ impl MidiState {
 
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     fn pump(&mut self) {}
+}
+
+impl Engine {
+    pub(crate) fn close_midi_inputs(&mut self) -> Result<(), NotaResult> {
+        self.audio.midi.close();
+        drain_input_releases(self)
+    }
+
+    pub(crate) fn open_midi_inputs(&mut self) -> Result<(), NotaResult> {
+        self.audio.midi.open()
+    }
 }
 
 pub(crate) fn poll_input(engine: &mut Engine) -> Result<(), NotaResult> {
@@ -697,42 +787,26 @@ fn wire_from_ump(words: &[u32]) -> ([u8; 8], usize) {
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_midi_refresh_devices() {
     guarded((), || {
-        if let Ok(devices) = ndms_io::enumerate()
-            && let Ok(mut inventory) = INVENTORY.lock()
+        if let Ok(mut devices) = INVENTORY.lock()
+            && devices.refresh().is_ok()
+            && let Ok(mut inputs) = INPUT_LIST.lock()
         {
-            let inputs = devices
-                .midi
-                .inputs
-                .into_iter()
-                .filter_map(Device::from_native)
-                .collect();
-            let outputs = devices
-                .midi
-                .outputs
-                .into_iter()
-                .filter_map(Device::from_native)
-                .collect();
-            if inventory.inputs != inputs || inventory.outputs != outputs {
-                *inventory = Inventory { inputs, outputs };
-                GENERATION.fetch_add(1, Relaxed);
-            }
+            inputs.clone_from(&devices.inputs);
         }
     });
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_midi_input_device_count() -> i32 {
-    INVENTORY
-        .lock()
-        .map_or(0, |inventory| inventory.inputs.len() as i32)
+    INPUT_LIST.lock().map_or(0, |inputs| inputs.len() as i32)
 }
 
 fn input_field(index: i32, uid: bool) -> *const c_char {
-    INVENTORY
+    INPUT_LIST
         .lock()
         .ok()
-        .and_then(|inventory| {
-            let device = inventory.inputs.get(index as usize)?;
+        .and_then(|inputs| {
+            let device = inputs.get(index as usize)?;
             Some(if uid {
                 device.uid.as_ptr()
             } else {
@@ -828,13 +902,20 @@ pub extern "C" fn nota_mpe_selftest() -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_midi_apply(handle: *mut NotaEngine) -> NotaResult {
     change(handle, |engine| {
-        engine.audio.midi.apply()?;
-        drain_input_releases(engine)
+        engine.close_midi_inputs()?;
+        let midi = &mut engine.audio.midi;
+        if let Some(directory) = crate::settings::data_directory() {
+            midi.write_preferences(&directory)
+                .map_err(|_| NotaResult::Unknown)?;
+        }
+        midi.reset_decoders();
+        engine.open_midi_inputs()
     })
 }
 
-fn write_events<const WIDTH: usize>(
-    queue: &mut VecDeque<[i32; WIDTH]>,
+fn write_events<T, const WIDTH: usize>(
+    queue: &mut VecDeque<T>,
+    data: impl Fn(T) -> [i32; WIDTH],
     out: *mut i32,
     max: i32,
 ) -> i32 {
@@ -846,7 +927,7 @@ fn write_events<const WIDTH: usize>(
         return 0;
     }
     let count = (max as usize).min(queue.len());
-    for (index, event) in queue.drain(..count).enumerate() {
+    for (index, event) in queue.drain(..count).map(data).enumerate() {
         unsafe { ptr::copy_nonoverlapping(event.as_ptr(), out.add(index * WIDTH), WIDTH) };
     }
     count as i32
@@ -863,12 +944,21 @@ pub unsafe extern "C" fn nota_midi_poll_control_events(
     access(handle, 0, 0, |engine| {
         let midi = &mut engine.audio.midi;
         midi.pump();
-        write_events(&mut midi.controls, out, max)
+        write_events(&mut midi.controls, |(_, event)| event, out, max)
     })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_midi_ports_generation() -> u32 {
+    guarded((), || {
+        if let Ok(mut inventory) = INVENTORY.lock()
+            && inventory
+                .last_scan
+                .is_none_or(|time| time.elapsed() >= Duration::from_secs(1))
+        {
+            let _ = inventory.refresh();
+        }
+    });
     GENERATION.load(Relaxed)
 }
 
@@ -1044,7 +1134,7 @@ pub unsafe extern "C" fn nota_midi_poll_surface_events(
     access(handle, 0, 0, |engine| {
         let midi = &mut engine.audio.midi;
         midi.pump();
-        write_events(&mut midi.surface, out, max)
+        write_events(&mut midi.surface, |event| event, out, max)
     })
 }
 
@@ -1324,7 +1414,7 @@ pub extern "C" fn nota_midi_surface_selftest() -> i32 {
             return 1;
         }
         if midi.surface.pop_front() != Some([source, 0xb0, 2, 20, 30])
-            || midi.controls.pop_front() != Some([0, 2, 21, 40])
+            || midi.controls.pop_front() != Some((source, [0, 2, 21, 40]))
             || !matches!(
                 midi.instrument.pop_front(),
                 Some((_, 2, Performance::Controller { controller: 21, .. }))
@@ -1343,7 +1433,7 @@ pub extern "C" fn nota_midi_surface_selftest() -> i32 {
                 .is_ok()
             || !midi.input_feed(source, &[0x93, 60, 0])
             || midi.surface.pop_front() != Some([source, 0x80, 3, 60, 0])
-            || midi.controls.pop_front() != Some([1, 3, 60, 0])
+            || midi.controls.pop_front() != Some((source, [1, 3, 60, 0]))
         {
             return 3;
         }

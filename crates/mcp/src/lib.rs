@@ -62,8 +62,8 @@ pub use host_request::{
     SessionActionKind, TakeRetryResult,
 };
 pub use local_catalog::{
-    ApprovedModelInventory, ApprovedSample, ApprovedSampleCatalog, AssetStatus, SampleKind,
-    SamplePublication, TempoSource, Timbre,
+    ApprovedModelInventory, ApprovedSample, ApprovedSampleCatalog, AssetStatus, SampleFolderIndex,
+    SampleKind, SamplePublication, TempoSource, Timbre,
 };
 pub use mosaic_import::{
     MosaicImportEdit, MosaicImportFormat, MosaicImportGrant, MosaicImportOptions,
@@ -82,7 +82,8 @@ pub use server::McpServer;
 pub use theme_validation::{ThemeDraft, theme_template};
 pub use tools::device::{
     DeviceActionReadback, DeviceActionRequest, DeviceActionTarget, DeviceParameterEdit,
-    RackLayoutView, ScriptDeviceParameters, name_for as builtin_device_name,
+    PluginParameterHost, PluginParameterRequest, PreparedPluginParameters, RackLayoutView,
+    ScriptDeviceParameters, name_for as builtin_device_name,
 };
 pub use tools::midi_routes::{
     MidiRouteView, ScriptMidiAccess, SelectedMidiInput, SelectedMidiOutput,
@@ -101,7 +102,7 @@ pub use tools::{
     SessionSlotView, Toolsets,
 };
 pub use tools::{AudioInputView, CpuLoad, EngineDiagnosticsView, MeterLevels, MeterView};
-pub use tools::{BundledSkill, bundled_skills};
+pub use tools::{BundledSkill, SkillDocument, SkillSource, bundled_skills};
 pub use user_tool::{UserTool, UserToolInvocation};
 
 #[derive(Clone, Copy, Debug, Default)]

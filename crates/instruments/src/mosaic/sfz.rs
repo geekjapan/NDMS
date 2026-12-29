@@ -44,6 +44,7 @@ pub struct SfzSummary {
     pub inactive: usize,
     pub cc_state: BTreeMap<u8, u8>,
     pub cc_labels: BTreeMap<u8, String>,
+    pub cc_ranges: BTreeMap<u8, BTreeSet<(u8, u8)>>,
     pub ignored: BTreeMap<String, usize>,
 }
 
@@ -119,18 +120,30 @@ pub fn convert_sfz(
             continue;
         }
         let mut active = true;
+        let mut ranges = BTreeMap::new();
         for (&key, &value) in &ops {
             let low = controller(key, "locc");
             if let Some(n) = low.or_else(|| controller(key, "hicc")) {
-                let current = cc.get(&n).copied().unwrap_or_default();
-                summary.cc_state.insert(n, current);
+                let range = ranges.entry(n).or_insert((0.0, 127.0));
                 if low.is_some() {
-                    active &= f64::from(current) >= number(Some(value), 0.0);
+                    range.0 = number(Some(value), 0.0).ceil().max(0.0);
                 } else {
-                    active &= f64::from(current) <= number(Some(value), 127.0);
+                    range.1 = number(Some(value), 127.0).floor().min(127.0);
                 }
             } else if key.starts_with("on_locc") || key.starts_with("on_hicc") {
                 active = false;
+            }
+        }
+        for (n, (lo, hi)) in ranges {
+            let current = cc.get(&n).copied().unwrap_or_default();
+            summary.cc_state.insert(n, current);
+            active &= (lo..=hi).contains(&f64::from(current));
+            if lo <= hi {
+                summary
+                    .cc_ranges
+                    .entry(n)
+                    .or_default()
+                    .insert((lo as u8, hi as u8));
             }
         }
         if let (Some(expected), Some(selected)) = (get("sw_last").and_then(note), keyswitch) {

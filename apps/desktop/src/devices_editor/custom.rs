@@ -11,6 +11,7 @@ use ndms_session::{Command, ProjectSession, Stamp};
 
 use crate::custom_devices::{
     Action, Device, Notice, ReplacementReview, Review, SampleSlots, Target,
+    export::Confirmation,
     library::{Card, CardLibrary},
     source_edit,
 };
@@ -19,6 +20,60 @@ use crate::theme::{self, WARNING};
 
 mod faceplate;
 mod patch;
+
+fn parameter_control(
+    ui: &Ui,
+    session: &ProjectSession,
+    device: Device,
+    parameter: &ndms_custom::Parameter,
+    response: &egui::Response,
+    normalized: f32,
+) -> Option<Command> {
+    use ndms_session::{AutomationTarget, DeviceKind};
+    let key = device.automation_key(session, parameter.slot)?;
+    let command = |normalized| Command::SetCustomDeviceParameter {
+        device: device.id,
+        parameter_id: parameter.id,
+        normalized,
+    };
+    let control = crate::control_automation::Control {
+        session,
+        track: Some(device.track),
+        key,
+        target: AutomationTarget::Device {
+            device: device.id,
+            param: usize::from(parameter.slot),
+        },
+        reset: command(parameter.normalized(parameter.default) as f32),
+    };
+    if device.stage == DeviceKind::Instrument {
+        let owner = &session.document().manifest()["tracks"][session.track_index(device.track)?];
+        let name = owner["automation"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|lane| crate::control_automation::named_slot(lane, -1))
+            .filter_map(|lane| lane["pluginParamId"].as_str())
+            .find(|id| {
+                Review::controller_parameters(session, device).and_then(|p| p.instrument_slot(id))
+                    == Some(usize::from(parameter.slot))
+            })
+            .unwrap_or(&parameter.name);
+        control.named(ui, response, name);
+    } else {
+        control.show(ui, response);
+    }
+    if response.dragged() || response.drag_stopped() {
+        crate::record::parameters::touch(
+            ui.ctx(),
+            session.stamp(),
+            command(normalized),
+            response.drag_stopped(),
+        );
+    }
+    (response.drag_stopped() || response.changed() && !response.dragged())
+        .then(|| command(normalized))
+}
 
 #[derive(Default)]
 pub(super) struct Inspector {
@@ -53,6 +108,7 @@ struct Selection {
     remembered: bool,
     library: CardLibrary,
     save_name: Option<String>,
+    export: Option<Confirmation<Option<Arc<Review>>>>,
     feedback: Option<Result<&'static str, String>>,
     draft: Option<Draft>,
     replacement: Option<Box<ReplacementReview>>,
@@ -103,14 +159,16 @@ impl Inspector {
             .device_id(track, stage, slot)
             .ok_or("Unknown audio effect.")?;
         validate(source, Kind::Audio)?;
+        let target = Device { track, id, stage };
+        let applied = Review::read(session, target).ok();
         self.proposal = Some(Proposal {
             origin,
-            target: Device { track, id, stage },
+            target,
             draft: Draft {
                 stamp,
                 source: source.to_owned(),
                 samples: None,
-                patch_editor: patch::Editor::default(),
+                patch_editor: patch::Editor::new(applied.as_ref().map(|r| r.source.as_str())),
                 validation: None,
                 submitted: false,
             },
@@ -159,11 +217,16 @@ impl Inspector {
         {
             match asset {
                 Asset::Export => {
+                    let (path, reviewed) = Confirmation::select(
+                        &mut selection.export,
+                        path,
+                        selection.review.clone(),
+                    )?;
                     return Some(Action::Export {
                         stamp,
                         device,
                         path,
-                        reviewed: selection.review.clone(),
+                        reviewed,
                     });
                 }
                 Asset::Source(kind) => match crate::custom_devices::import::draft(&path, kind) {
@@ -172,7 +235,9 @@ impl Inspector {
                             stamp,
                             source: file.source,
                             samples: file.samples.map(Arc::from),
-                            patch_editor: patch::Editor::default(),
+                            patch_editor: patch::Editor::new(
+                                selection.review.as_ref().map(|r| r.source.as_str()),
+                            ),
                             validation: None,
                             submitted: false,
                         });
@@ -344,6 +409,7 @@ impl Inspector {
                 remembered: false,
                 library: CardLibrary::default(),
                 save_name: None,
+                export: None,
                 feedback: None,
                 draft: None,
                 replacement: None,
@@ -370,11 +436,21 @@ impl Inspector {
             }
             selection.library = CardLibrary::default();
             selection.save_name = None;
+            selection.export = None;
             selection.telemetry = None;
             selection.remembered = false;
             selection.feedback = None;
             selection.knobs.clear();
             self.faceplate.refresh();
+        }
+        if let Some((path, reviewed)) = Confirmation::show(&mut selection.export, ui) {
+            self.request = Some(Action::Export {
+                stamp,
+                device,
+                path,
+                reviewed,
+            });
+            ui.ctx().request_repaint();
         }
         ui.separator();
         ui.horizontal_wrapped(|ui| {
@@ -435,7 +511,7 @@ impl Inspector {
                     source: review
                         .map_or_else(|| starter(kind).to_owned(), |review| review.source.clone()),
                     samples: None,
-                    patch_editor: patch::Editor::default(),
+                    patch_editor: patch::Editor::new(review.map(|r| r.source.as_str())),
                     validation: None,
                     submitted: false,
                 });
@@ -459,14 +535,40 @@ impl Inspector {
             && selection.library.available
             && let Some(review) = &selection.review
         {
-            ui.label(theme::strong(&selection.library.name, 13.0));
+            let library = &mut selection.library;
+            ui.label(theme::strong(&library.name, 13.0));
+            if library.copies.len() > 1 {
+                ui.menu_button("Choose saved copy…", |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(240.0)
+                        .show(ui, |ui| {
+                            for (index, copy) in library.copies.iter().enumerate() {
+                                let entry = &copy.entry;
+                                if ui
+                                    .selectable_label(library.selected == Some(index), &entry.file)
+                                    .on_hover_text(&entry.description)
+                                    .clicked()
+                                {
+                                    library.selected = Some(index);
+                                    ui.close();
+                                }
+                            }
+                        });
+                });
+                if let Some(copy) = library.matching() {
+                    ui.label(theme::secondary(&copy.entry.file));
+                }
+            }
             let mut intent = None;
             let mut focus_name = false;
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .add_enabled(selection.library.can_save, egui::Button::new("Save"))
+                    .add_enabled(
+                        library.copies.is_empty() || library.matching().is_some(),
+                        egui::Button::new("Save"),
+                    )
                     .on_hover_text("Save this project version in the device library.")
-                    .on_disabled_hover_text("Several saved copies share this name. Use Save as.")
+                    .on_disabled_hover_text("Choose which saved copy to replace, or use Save as.")
                     .clicked()
                 {
                     intent = Some(Card::Save);
@@ -475,7 +577,9 @@ impl Inspector {
                     selection.save_name = Some(String::new());
                     focus_name = true;
                 }
-                if selection.library.differs && ui.button("Use the saved version").clicked() {
+                if library.matching().is_some_and(|copy| copy.differs)
+                    && ui.button("Use the saved version").clicked()
+                {
                     intent = Some(Card::UseSaved);
                 }
             });
@@ -512,7 +616,7 @@ impl Inspector {
                     stamp,
                     device,
                     review: Arc::clone(review),
-                    expected: selection.library.matching.clone(),
+                    expected: library.matching().map(|copy| copy.entry.clone()),
                     intent,
                 });
             }
@@ -607,7 +711,9 @@ impl Inspector {
                 if !has_faceplate && !program.parameters.is_empty() {
                     ui.collapsing("Program parameters", |ui| {
                         for parameter in &program.parameters {
-                            let current = review.normalized(parameter);
+                            let current = device
+                                .live_parameter(ui.ctx(), session, parameter.slot)
+                                .unwrap_or_else(|| review.normalized(parameter));
                             let value = selection
                                 .knobs
                                 .entry(parameter.id)
@@ -617,15 +723,14 @@ impl Inspector {
                                     .text(&parameter.name),
                             );
                             let normalized = parameter.normalized(*value) as f32;
-                            if (response.drag_stopped()
-                                || response.changed() && !response.dragged())
-                                && normalized != current as f32
+                            if let Some(command) = parameter_control(
+                                ui, session, device, parameter, &response, normalized,
+                            ) && (response.drag_stopped() || normalized != current as f32)
                             {
-                                commands.push(Command::SetCustomDeviceParameter {
-                                    device: device.id,
-                                    parameter_id: parameter.id,
-                                    normalized,
-                                });
+                                commands.push(command);
+                            }
+                            if !response.dragged() {
+                                selection.knobs.remove(&parameter.id);
                             }
                         }
                     });
@@ -640,6 +745,17 @@ impl Inspector {
             && (!review.sample_labels.is_empty() || review.samples.iter().any(|d| *d != [0; 32]))
         {
             ui.collapsing("Sample slots", |ui| {
+                if let Some(bytes) = review.sample_pcm_bytes {
+                    const MIB: usize = 1024 * 1024;
+                    let limit = ndms_custom::MAX_SAMPLE_PCM_BYTES;
+                    ui.label(format!("Sample PCM · {:.2} / {} MiB", bytes as f64 / MIB as f64, limit / MIB))
+                        .on_hover_text(format!(
+                            "{} mono frames available. Each occupied slot counts, even if it uses the same sample. Replacing a slot frees its current frames.",
+                            limit.saturating_sub(bytes) / size_of::<f32>()
+                        ));
+                } else {
+                    ui.label(RichText::new("Sample PCM unavailable. Check the bound WAV files.").color(WARNING));
+                }
                 for (slot, fingerprint) in review.samples.iter().enumerate() {
                     let declared = review.sample_labels.get(slot);
                     if declared.is_none() && *fingerprint == [0; 32] { continue; }
@@ -708,7 +824,7 @@ impl Inspector {
                 review.validation.is_ok() && !selection.remembered,
                 egui::Button::new("Approve and remember on this computer"),
             )
-            .on_hover_text("Allow the same validated Custom DSP and samples when opening any project on this computer.")
+            .on_hover_text("Allow these exact Custom DSP and sample contents when adding a saved device or opening a project on this computer.")
             .clicked()
         {
             self.request = Some(Action::Remember {
@@ -799,27 +915,7 @@ fn edit_source(
             .color(WARNING),
         );
     }
-    let patch_source = ndms_session::device_patch::DevicePatch::looks_like(&draft.source);
-    let changed = if patch_source {
-        // Keep the JSON disclosure and draft actions reachable below the graph.
-        let remaining = ui.clip_rect().bottom() - ui.next_widget_position().y;
-        let mut changed = egui::ScrollArea::vertical()
-            .id_salt("custom-patch-board")
-            .max_height((remaining - 6.0 * ui.spacing().interact_size.y).max(236.0))
-            .show(ui, |ui| draft.patch_editor.edit(ui, &mut draft.source))
-            .inner;
-        egui::CollapsingHeader::new("Patch JSON")
-            .default_open(true)
-            .show(ui, |ui| {
-                if source_text(ui, &mut draft.source) {
-                    draft.patch_editor = patch::Editor::default();
-                    changed = true;
-                }
-            });
-        changed
-    } else {
-        source_text(ui, &mut draft.source)
-    };
+    let changed = draft.patch_editor.show(ui, &mut draft.source, kind);
     if changed {
         draft.validation = None;
         draft.submitted = false;
@@ -858,11 +954,13 @@ fn edit_source(
                 ));
                 draft.submitted = true;
             }
+            // The replacement preview validates the draft against the current
+            // parameter slots and samples before offering approval.
             let review = matches!(kind, Kind::Audio | Kind::Instrument)
                 && ui
-                    .add_enabled(valid, egui::Button::new("Review and apply…"))
+                    .add_enabled(!reverted, egui::Button::new("Review and apply…"))
                     .on_hover_text(
-                        "Review the exact source and samples before approving them for this project. During playback, the current device must already be approved.",
+                        "Validate the draft, then review its source and samples before approving them for this project. During playback, the current device must already be approved.",
                     )
                     .clicked();
             (ui.button("Discard draft").clicked(), review)
@@ -874,18 +972,19 @@ fn edit_source(
     review && !close
 }
 
-fn source_text(ui: &mut Ui, source: &mut String) -> bool {
+fn source_text(ui: &mut Ui, editor: &mut patch::Editor, source: &mut String) -> bool {
+    let mut text = source.clone();
     egui::ScrollArea::vertical()
         .id_salt("custom-draft-text")
         .max_height(220.0)
         .show(ui, |ui| {
-            crate::theme::text_edit(
+            let response = crate::theme::text_edit(
                 ui,
-                egui::TextEdit::multiline(source)
+                egui::TextEdit::multiline(&mut text)
                     .code_editor()
                     .desired_width(f32::INFINITY),
-            )
-            .changed()
+            );
+            response.changed() && editor.commit(source, text, Some(response.id))
         })
         .inner
 }
@@ -923,6 +1022,20 @@ fn starter(kind: Kind) -> &'static str {
   kind: 'instrument',
   voice: { process() { return [0, 0]; } },
 });"
+        }
+    }
+}
+
+impl super::DeviceEditor {
+    pub(crate) fn capture_patch_shortcuts(&mut self, ctx: &egui::Context) {
+        let Some(current) = self.custom.current.as_mut() else {
+            return;
+        };
+        if current.replacement.is_none()
+            && let Some(draft) = current.draft.as_mut()
+            && !draft.submitted
+        {
+            draft.patch_editor.capture(ctx);
         }
     }
 }

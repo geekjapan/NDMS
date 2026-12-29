@@ -67,12 +67,16 @@ pub(super) fn show(
     let slot = &editor.macros[selected];
     let stamp = chain.session.stamp();
     ui.push_id(selected, |ui| {
-        if let Some(value) = normalized_number(ui, stamp, &slot.name, f64::from(slot.value)) {
-            edit(RhythmEdit::SetMacro {
-                index: slot.index,
-                name: None,
-                value: Some(value as f32),
-            });
+        if let Some(change) =
+            normalized_number(ui, chain, &slot.name, f64::from(slot.value), |value| {
+                RhythmEdit::SetMacro {
+                    index: slot.index,
+                    name: None,
+                    value: Some(value),
+                }
+            })
+        {
+            edit(change);
         }
         let layout = if ui.available_width() < 314. {
             egui::Layout::top_down(egui::Align::Min)

@@ -37,8 +37,17 @@ pub(crate) fn evaluate(
     #[cfg(not(windows))]
     let response = run_worker(executable, request, timeout, &check)?;
     check()?;
-    let response: serde_json::Value = serde_json::from_slice(&response)?;
-    Ok(serde_json::from_value(response)?)
+    // Tagged edits need the Value pass for arbitrary-precision JSON numbers.
+    // Reject duplicate fields or lossy coercions before replaying the edits.
+    let value: serde_json::Value = serde_json::from_slice(&response)?;
+    let outcome: Outcome<Failure> = serde_json::from_value(value)?;
+    if outcome.as_ref().is_ok_and(|out| !out.edits.is_empty())
+        && serde_json::to_vec(&outcome)? != response
+    {
+        return Err(ScriptError::Input("inconsistent worker edit response"));
+    }
+    check()?;
+    Ok(outcome)
 }
 
 #[cfg(not(windows))]

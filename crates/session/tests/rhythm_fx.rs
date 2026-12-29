@@ -341,6 +341,45 @@ fn macro_map_rename_and_turn_apply_values_to_every_target_in_one_revision() {
 }
 
 #[test]
+fn resending_a_macro_keeps_implicit_insert_defaults_when_the_last_mapping_matches() {
+    let (session, mut bytes) = fixture(true);
+    // The old Utility record stores only gain. Width defaults to 100.
+    let count = bytes.windows(4).position(|tag| tag == b"RMC1").unwrap() + 4;
+    bytes[count..count + 4].copy_from_slice(&2_u32.to_le_bytes());
+    let records = [50_f32, 100.].into_iter().flat_map(|width| {
+        [0, 0, 0, 2, width.to_bits(), 0, 0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+    });
+    bytes.splice(count + 4..count + 4 + 28, records);
+    let (doc, state) = session.document().with_plugin_state(&bytes).unwrap();
+    let mut raw = doc.manifest().clone();
+    raw["tracks"][0]["instrument"]["state"] = json!(state);
+    let mut session = ProjectSession::new(doc.with_manifest(raw).unwrap());
+    let track = session.track_id(0).unwrap();
+    let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let write = |value| Command::SetDeviceParameter {
+        device,
+        index: 85,
+        value,
+    };
+    let stamp = session.stamp();
+    assert_eq!(
+        session.rhythm_voice_fx(track, 0).unwrap()[0].parameters[2],
+        100.
+    );
+    assert_eq!(session.apply(stamp, &[write(0.)]).unwrap(), stamp);
+    assert_eq!(read_blob(&session), bytes);
+    session.apply(stamp, &[write(0.25)]).unwrap();
+    assert_eq!(
+        session.rhythm_voice_fx(track, 0).unwrap()[0].parameters[2],
+        75.
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(read_blob(&session), bytes);
+}
+
+#[test]
 fn rhythm_range_reapplies_one_macro_preserving_mapping_order_curve_and_history() {
     let (mut session, _) = fixture(false);
     let track = session.track_id(0).unwrap();

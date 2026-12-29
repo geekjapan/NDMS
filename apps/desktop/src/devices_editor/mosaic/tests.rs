@@ -9,6 +9,7 @@ use ndms_project::{PreparedAudio, ProjectDocument};
 use serde_json::json;
 
 use super::*;
+mod picker;
 use crate::devices_editor::{
     DeviceEditor,
     tests::{frame_with_events_at_height, test_context, text_position},
@@ -1486,4 +1487,137 @@ fn f2014_mosaic_types_release_and_velocity_curves_without_moving_zones() {
         h.session.redo(h.session.stamp()).unwrap();
     }
     assert_eq!(h.session.document().manifest(), &after);
+}
+
+#[test]
+fn mosaic_locate_soundfont_requires_a_confirmed_selection_and_keeps_the_map() {
+    use std::fs;
+    let folder = tempfile::tempdir().unwrap();
+    let moved = folder.path().join("Name 1.sf2");
+    let other = folder.path().join("Other.sf2");
+    fs::write(&moved, synthetic_sf2()).unwrap();
+    fs::write(&other, b"not an SF2").unwrap();
+    let text = "mosaic 1\nsource sf2 D:\\Fonts\\Name%201.SF2 0:5\npidx 0\n\
+                file D:\\Fonts\\Name%201.SF2 sf2=0\nzone f=0 root=57 gain=-3 s=100\n";
+    let state = ndms_instruments::with_mosaic_program(None, text).unwrap();
+    let (doc, reference) = ProjectDocument::new().with_plugin_state(&state).unwrap();
+    let doc = doc.with_manifest(json!({
+        "formatVersion":39, "tracks":[{"type":1,"instrument":{"kind":17,"state":reference},"midiClips":[{
+            "startBeat":0,"lengthBeats":1,"notes":[{"pitch":60,"start":0,"length":1,"velocity":0.8}]
+        }]}]
+    })).unwrap();
+    let output = tempfile::tempdir().unwrap();
+    let original = output.path().join("Original.nota");
+    ndms_storage::save_as(&doc, &original).unwrap();
+    let mut h = Harness::with_session(ProjectSession::new(
+        ProjectDocument::open(&original).unwrap(),
+    ));
+    let stamp = h.session.stamp();
+    let zones = h.zones();
+    let silent = rendered_pcm(h.session.document());
+    assert!(silent.iter().flatten().all(|&v| v == 0.));
+    let panel = h.render();
+    text_position(&panel.shapes, "External SF2 · Name 1.SF2");
+    let select = |h: &mut Harness, files| {
+        let pos = text_position(&h.render().shapes, "Locate SF2…");
+        h.click(pos);
+        h.editor
+            .mosaic
+            .import
+            .as_mut()
+            .unwrap()
+            .select_for_test(files);
+    };
+    select(&mut h, vec![other.clone()]);
+    let failed = h.wait_for("Dismiss");
+    h.click(text_position(&failed.shapes, "Dismiss"));
+    select(&mut h, vec![moved.clone()]);
+    let ready = h.wait_for("Relink & copy");
+    h.click(text_position(&ready.shapes, "Cancel"));
+    assert_eq!(h.session.stamp(), stamp);
+    select(&mut h, vec![other, moved.clone()]);
+    let ready = h.wait_for("Relink & copy");
+    text_position(&ready.shapes, "Name 1.sf2");
+    assert_eq!(rendered_pcm(h.session.document()), silent);
+    h.click_edit("Relink & copy");
+    assert_eq!(h.zones(), zones);
+    text_position(&h.render().shapes, "WAV copy · Name 1.sf2");
+    let restored = rendered_pcm(h.session.document());
+    assert!(restored.iter().flatten().any(|v| v.abs() > 0.001));
+    fs::write(&moved, b"changed").unwrap();
+    assert_eq!(rendered_pcm(h.session.document()), restored);
+    h.session.undo(h.session.stamp()).unwrap();
+    assert_eq!(rendered_pcm(h.session.document()), silent);
+    h.session.redo(h.session.stamp()).unwrap();
+    let saved = output.path().join("Saved.nota");
+    ndms_storage::save_as(h.session.document(), &saved).unwrap();
+    drop(folder);
+    let reopened = ProjectDocument::open(&saved).unwrap();
+    assert_eq!(rendered_pcm(&reopened), restored);
+    assert_eq!(
+        rendered_pcm(&ProjectDocument::open(&original).unwrap()),
+        silent
+    );
+}
+
+#[test]
+fn mosaic_portable_imports_do_not_follow_moved_sources_or_replace_a_lost_copy() {
+    use std::fs;
+
+    for ext in ["sf2", "sfz"] {
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path();
+        let source = dir.join(format!("Test.{ext}"));
+        let wav = dir.join("selected.wav");
+        let inputs = if ext == "sf2" {
+            fs::write(&source, synthetic_sf2()).unwrap();
+            vec![source.clone()]
+        } else {
+            fs::write(&source, "<region> sample=selected.wav key=60").unwrap();
+            synthetic_wav(&wav);
+            vec![source.clone(), wav.clone()]
+        };
+        let mut h = Harness::new();
+        h.import(inputs);
+        h.wait_for("Replace program");
+        h.click_edit("Replace program");
+        let pcm = rendered_pcm(h.session.document());
+        assert!(pcm.iter().flatten().any(|s| s.abs() > 0.001));
+        let bundle = dir.join("Portable.nota");
+        ndms_storage::save_as(h.session.document(), &bundle).unwrap();
+        let moved = dir.join(format!("Moved.{ext}"));
+        fs::rename(&source, &moved).unwrap();
+        fs::write(&source, b"replacement").unwrap();
+        let reopened = ProjectDocument::open(&bundle).unwrap();
+        let sample = &reopened.manifest()["tracks"][0]["instrument"]["mosaicSamples"][0]["sample"];
+        let copy = reopened.resolve_sample(sample.as_str().unwrap()).unwrap();
+        assert_eq!(rendered_pcm(&reopened), pcm);
+        fs::remove_file(&copy).unwrap();
+
+        let doc = ProjectDocument::open(&bundle).unwrap();
+        let mut h = Harness::with_session(ProjectSession::new(doc));
+        let silent = rendered_pcm(h.session.document());
+        assert!(silent.iter().flatten().all(|&v| v == 0.));
+        let stamp = h.session.stamp();
+        h.wait_for("Sample unavailable");
+        h.import(if ext == "sf2" {
+            vec![moved]
+        } else {
+            vec![moved, wav]
+        });
+        h.wait_for("Replace program");
+        assert_eq!(h.session.stamp(), stamp);
+        assert_eq!(rendered_pcm(h.session.document()), silent);
+        h.click_edit("Replace program");
+        assert_eq!(rendered_pcm(h.session.document()), pcm);
+        h.session.undo(h.session.stamp()).unwrap();
+        assert_eq!(rendered_pcm(h.session.document()), silent);
+        h.session.redo(h.session.stamp()).unwrap();
+        let recovered = dir.join("Recovered.nota");
+        ndms_storage::save_as(h.session.document(), &recovered).unwrap();
+        assert_eq!(
+            rendered_pcm(&ProjectDocument::open(&recovered).unwrap()),
+            pcm
+        );
+    }
 }

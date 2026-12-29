@@ -681,3 +681,210 @@ fn rhythm_drop_selects_the_voice_and_keeps_its_approved_name_after_save() {
     session.redo(session.stamp()).unwrap();
     assert_eq!(session.rhythm_state(track).unwrap(), after);
 }
+
+#[test]
+fn f1621_sample_replaces_only_the_sound_on_an_occupied_drum_pad() {
+    use ndms_racks::MacroMapping;
+    for kind in [6, 17, -1, 1] {
+        let mut rack = RackState::empty(RackKind::Drum);
+        let mut child = Child {
+            kind,
+            ..Child::default()
+        };
+        if kind == 1 {
+            let mut state = Vec::new();
+            for (index, value) in [
+                (2, 0.75),
+                (4, 0.2),
+                (5, 0.8),
+                (6, 1.0),
+                (8, 0.3),
+                (9, 0.7),
+                (10, 0.6),
+                (15, 0.4),
+                (18, 0.9),
+            ] {
+                state = ndms_instruments::sampler_control_state(
+                    &serde_json::Value::Null,
+                    &state,
+                    index,
+                    value,
+                )
+                .unwrap();
+            }
+            child.payload = Payload::Bytes(state);
+        }
+        rack.chains.push(Chain {
+            instrument: child,
+            name: "Previous".into(),
+            trigger: 42,
+            gain: 0.45,
+            pan: -0.25,
+            choke_group: 3,
+            tune: 7,
+            decay: 0.4,
+            mute: true,
+            solo: true,
+            effects: vec![Child {
+                kind: 4,
+                bypassed: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        rack.chains.push(Chain {
+            trigger: 44,
+            name: "Other".into(),
+            ..Default::default()
+        });
+        for device in [-2, 0, -1] {
+            if kind < 0 && device == -1 {
+                continue;
+            }
+            rack.mappings.push(MacroMapping {
+                macro_index: 0,
+                device,
+                chain: 0,
+                parameter: 0,
+                min: 0.0,
+                max: 1.0,
+                curve: 0,
+            });
+        }
+        let (doc, state) = ProjectDocument::new()
+            .with_plugin_state(&rack.encode().unwrap())
+            .unwrap();
+        let mut session = ProjectSession::new(
+            doc.with_manifest(json!({
+                "formatVersion":39, "tracks":[{"type":1, "instrument":{"kind":4, "state":state},
+                "automation":[{"target":3,"deviceIndex":-1,"chain":0,"slot":-1,"points":[]},
+                {"target":3,"deviceIndex":-1,"chain":0,"slot":0,"points":[]}]}]
+            }))
+            .unwrap(),
+        );
+        let track = session.track_id(0).unwrap();
+        let id = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+        let before = session.rack_state(id).unwrap();
+        let stamp = session.stamp();
+        let target = PreparedSampleTarget::RackInsert {
+            rack: id,
+            drum_pad: Some(42),
+        };
+        session
+            .assign_prepared_sample(stamp, target, audio(), 60, "Sample 2")
+            .unwrap();
+        assert_eq!(session.stamp().revision, stamp.revision + 1);
+        let after = session.rack_state(id).unwrap();
+        let pad = &after.chains[0];
+        assert_eq!(pad.instrument.kind, 1);
+        let sample = pad.sampler.as_ref().unwrap();
+        assert_eq!((sample.root, sample.frames, sample.channels), (42, 2400, 1));
+        assert_eq!(sample.samples[0], -0.25);
+        let mut expected = before.clone();
+        expected.chains[0].name = "Sample 2".into();
+        expected.chains[0].instrument = pad.instrument.clone();
+        expected.chains[0].sampler = Some(sample.clone());
+        if kind != 1 {
+            expected.mappings.retain(|m| m.device != -1);
+        }
+        assert_eq!(after, expected);
+        let lanes = session.document().manifest()["tracks"][0]["automation"]
+            .as_array()
+            .unwrap();
+        assert_eq!(lanes.len(), if kind == 1 { 2 } else { 1 });
+        assert_eq!(lanes.last().unwrap()["slot"], 0);
+        if kind == 1 {
+            let values = ndms_instruments::sampler_controls(
+                &sample.editor_settings(),
+                pad.instrument.payload.bytes(),
+            )
+            .unwrap();
+            assert_eq!([values[2], values[10], values[15]], [0.75, 0.6, 0.4]);
+            assert_eq!(&values[4..10], &[0., 1., 0., 0., 0., 1.]);
+            assert_eq!(values[18], 0.1);
+        }
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.rack_state(id).unwrap(), before);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.rack_state(id).unwrap(), after);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("replaced.nota");
+        ndms_storage::save_as(session.document(), &path).unwrap();
+        let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+        let id = reopened
+            .device_id(reopened.track_id(0).unwrap(), DeviceKind::Instrument, 0)
+            .unwrap();
+        assert_eq!(reopened.rack_state(id).unwrap(), after);
+    }
+}
+
+#[test]
+fn f1621_nested_drum_drop_adds_a_pad_and_replaces_mosaic_without_touching_siblings() {
+    let mut drum = RackState::empty(RackKind::Drum);
+    drum.chains.push(Chain {
+        trigger: 36,
+        instrument: Child {
+            kind: 17,
+            ..Default::default()
+        },
+        choke_group: 5,
+        ..Default::default()
+    });
+    let mut root = RackState::empty(RackKind::Instrument);
+    root.chains.push(Chain {
+        instrument: Child {
+            kind: 6,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    root.chains.push(Chain {
+        instrument: Child {
+            kind: 4,
+            payload: Payload::Rack(Box::new(drum)),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let (doc, state) = ProjectDocument::new()
+        .with_plugin_state(&root.encode().unwrap())
+        .unwrap();
+    let mut session = ProjectSession::new(
+        doc.with_manifest(json!({
+            "formatVersion":39, "tracks":[{"type":1, "instrument":{"kind":3, "state":state}}]
+        }))
+        .unwrap(),
+    );
+    let track = session.track_id(0).unwrap();
+    let rack = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let pad = |outer_chain, note| PreparedSampleTarget::NestedDrumPad {
+        rack,
+        outer_chain,
+        note,
+    };
+    for target in [pad(0, 36), pad(1, 100), pad(2, 42)] {
+        assert!(
+            session
+                .assign_prepared_sample(session.stamp(), target, audio(), 60, "Sample 2")
+                .is_err()
+        );
+        assert!(!session.can_undo());
+    }
+    for (note, slot) in [(99, 1), (36, 0)] {
+        let before = session.rack_state(rack).unwrap();
+        session
+            .assign_prepared_sample(session.stamp(), pad(1, note), audio(), 60, "Sample 2")
+            .unwrap();
+        let after = session.rack_state(rack).unwrap();
+        assert_eq!(after.chains[0], before.chains[0]);
+        let pads = &after.chains[1].instrument.payload.rack().unwrap().chains;
+        assert_eq!(pads.len(), 2);
+        assert_eq!(pads[0].choke_group, 5);
+        assert_eq!(pads[slot].trigger, i32::from(note));
+        assert_eq!(pads[slot].sampler.as_ref().unwrap().root, i32::from(note));
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.rack_state(rack).unwrap(), before);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.rack_state(rack).unwrap(), after);
+    }
+}

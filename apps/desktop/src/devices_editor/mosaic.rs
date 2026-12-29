@@ -2,6 +2,8 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // Zone map interaction follows MosaicViews.cs and MosaicInstrumentCard.cs at ea4778c2.
 
+use std::sync::Arc;
+
 use eframe::egui::{self, Align2, FontId, PointerButton, Rect, Sense, Ui, pos2, vec2};
 use ndms_instruments::{
     MosaicActivity, MosaicAddress, MosaicLayout, MosaicProgress, MosaicZoneLayout,
@@ -16,6 +18,7 @@ use crate::{editor::note_name, mixer, settings::Language, theme};
 
 mod groups;
 mod import;
+pub(crate) use import::FileImport;
 mod map;
 mod rail;
 #[cfg(test)]
@@ -95,7 +98,7 @@ pub(super) fn init_button(ui: &mut Ui, language: Language) -> bool {
     ui.button("Init").on_hover_text(help).clicked()
 }
 
-type ZoneCache = ((Stamp, Target), Result<MosaicLayout, String>);
+type ZoneCache = ((Stamp, Target), Result<Arc<MosaicLayout>, String>);
 
 #[derive(Default)]
 pub(super) struct Editor {
@@ -176,7 +179,7 @@ impl Editor {
             .as_ref()
             .is_some_and(|(cached, _)| *cached == key)
         {
-            self.cached = Some((key, target.layout(session)));
+            self.cached = Some((key, target.layout(session).map(Arc::new)));
         }
         let Some((_, Ok(layout))) = &self.cached else {
             if let Some((_, Err(error))) = &self.cached {
@@ -195,12 +198,12 @@ impl Editor {
             })
             .is_some_and(|param| param.value() >= 0.5);
 
-        ui.push_id(("mosaic-zones", target, stamp.generation), |ui| {
+        let card = ui.push_id(("mosaic-zones", target, stamp.generation), |ui| {
             let id = ui.id();
             let mut selection = ui
                 .data(|data| data.get_temp::<Selection>(id))
                 .unwrap_or_default();
-            import::show(ui, &mut self.import, key, commands);
+            import::show(ui, &mut self.import, key, layout, commands);
             if let Some((_, progress)) = self.loading.filter(|(target, _)| *target == key) {
                 show_loading(ui, progress);
             }
@@ -387,6 +390,10 @@ impl Editor {
             }
             ui.data_mut(|data| data.insert_temp(id, selection));
         });
+        if let Some(import) = import::drop_on(ui, card.response.rect, key) {
+            self.import = Some(import);
+            ui.ctx().request_repaint();
+        }
     }
 }
 

@@ -329,6 +329,8 @@ pub struct Sampler {
     voices: [Voice; VOICES],
     held: Held,
     last_note: Option<u8>,
+    loudest: Option<usize>,
+    envelope_trace: [f32; 2],
     random: u32,
     lfo_phase: f64,
     global: [f32; 3],
@@ -411,15 +413,7 @@ pub fn validate_geometry(frames: Option<usize>, controls: [f32; 5]) -> Result<()
 
 impl Sampler {
     fn loudest_voice(&self) -> Option<&Voice> {
-        let mut strongest: Option<&Voice> = None;
-        for voice in &self.voices {
-            if voice.envelope.stage != Stage::Off
-                && strongest.is_none_or(|best| voice.envelope.level > best.envelope.level)
-            {
-                strongest = Some(voice);
-            }
-        }
-        strongest
+        self.loudest.map(|index| &self.voices[index])
     }
 
     fn can_play_one_shot(&self, looping: bool, mono: bool) -> bool {
@@ -618,6 +612,8 @@ impl Sampler {
             voices: [Voice::default(); VOICES],
             held: Held::default(),
             last_note: None,
+            loudest: None,
+            envelope_trace: [4., 0.],
             random: RANDOM_SEED,
             lfo_phase: 0.0,
             global: [0.0; 3],
@@ -647,6 +643,8 @@ impl Sampler {
         std::mem::swap(&mut self.held, &mut previous.held);
         self.pending_audition = previous.pending_audition.take();
         self.last_note = previous.last_note;
+        self.loudest = previous.loudest;
+        self.envelope_trace = previous.envelope_trace;
         self.random = previous.random;
         self.lfo_phase = previous.lfo_phase;
         self.global = previous.global;
@@ -669,6 +667,8 @@ impl Sampler {
     }
 
     fn all_notes_off(&mut self) {
+        self.loudest = None;
+        self.envelope_trace = [4., 0.];
         self.voices.fill(Voice::default());
         self.held = Held::default();
         self.global = [0.0; 3];
@@ -1016,8 +1016,8 @@ impl VoiceEngine for Sampler {
                 .map_or(-1.0, |voice| voice.cutoff as f32),
             0.0,
             self.held.keys().len() as f32,
-            stage,
-            envelope.stage_progress(self.envelope.sustain),
+            self.envelope_trace[0],
+            self.envelope_trace[1],
         ]))
     }
 
@@ -1196,6 +1196,7 @@ impl VoiceEngine for Sampler {
             && self.program.policy == Policy::Gate
             && self.program.loop_mode != LoopMode::Off;
 
+        let mut loudest: Option<(usize, f32)> = None;
         for (index, voice) in self.voices.iter_mut().enumerate() {
             if voice.envelope.stage == Stage::Off {
                 continue;
@@ -1471,7 +1472,16 @@ impl VoiceEngine for Sampler {
                     }
                 }
             }
+            if voice.envelope.stage != Stage::Off
+                && loudest.is_none_or(|(_, level)| voice.envelope.level > level)
+            {
+                loudest = Some((index, voice.envelope.level));
+            }
         }
+        self.loudest = loudest.map(|(index, _)| index);
+        self.envelope_trace = self.loudest.map_or([4., 0.], |i| {
+            self.voices[i].envelope.trace(self.envelope.sustain)
+        });
         self.lfo_phase += lfo_inc * output.len() as f64 / CONTROL_RATE as f64;
         self.lfo_phase -= self.lfo_phase.floor();
     }

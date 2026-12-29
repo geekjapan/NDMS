@@ -58,7 +58,16 @@ fn frame(
     let output = ctx.run(input, |ctx| {
         commands.clear();
         CentralPanel::default().show(ctx, |ui| {
-            show(ui, card, session.stamp(), &params, &mut commands, scope)
+            let tracks = super::super::array(&session.document().manifest()["tracks"]);
+            let chain = Chain {
+                session,
+                track,
+                tracks,
+                node: &tracks[0],
+                len: 1,
+                language: crate::settings::Language::English,
+            };
+            show(ui, card, chain, &params, &mut commands, scope)
         });
     });
     (output, commands)
@@ -532,4 +541,333 @@ fn f2014_envelope_resets_a_whole_decay_segment_in_one_edit() {
     assert_eq!(*song.document().manifest(), modified);
     song.redo(song.stamp()).unwrap();
     assert_eq!(*song.document().manifest(), reset);
+}
+
+#[test]
+fn f1121_curve_chips_edit_only_the_matching_envelope_and_survive_reload() {
+    for (kind, ids) in [
+        (1, &["envexp"][..]),
+        (2, &["noiseenvexp"]),
+        (5, &["envexp", "env2exp"]),
+        (6, &["envexp", "fenvexp"]),
+        (7, &["envexp", "fenvexp"]),
+        (9, &["denvexp"]),
+        (13, &["fenvexp", "aenvexp"]),
+        (14, &["fenvexp", "aenvexp"]),
+        (15, &["fenvexp", "aenvexp"]),
+        (17, &["envexp"]),
+        (18, &["lo.a.fenvexp", "lo.a.aenvexp", "lo.a.menvexp"]),
+    ] {
+        let mut song = session(kind as u32);
+        let ctx = crate::devices_editor::tests::test_context();
+        let values = |s: &ProjectSession| {
+            ndms_instruments::read_parameter_values(s.document(), instrument(s)).unwrap()
+        };
+        let before = values(&song);
+        let mut expected = before.clone();
+        for (bank, id) in ids.iter().enumerate() {
+            let index = parameter_index(kind, id);
+            let (label, target) = if expected[index] >= 0.5 {
+                ("Lin", 0.)
+            } else {
+                ("Exp", 1.)
+            };
+            let (output, _) = frame(&ctx, &song, vec![], &[]);
+            let position = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == label => {
+                        Some(t.pos + t.galley.size() * 0.5)
+                    }
+                    _ => None,
+                })
+                .nth(bank)
+                .unwrap_or_else(|| panic!("missing {label} on {kind} {id}"));
+            let click = |pressed| vec![Event::PointerMoved(position), primary(position, pressed)];
+            assert!(frame(&ctx, &song, click(true), &[]).1.is_empty());
+            let commands = frame(&ctx, &song, click(false), &[]).1;
+            assert!(
+                matches!(commands.as_slice(),[Command::SetDeviceParameter{ index:i,value,.. }] if *i==index && *value==target),
+                "{kind} {id} {commands:?}"
+            );
+            song.apply(song.stamp(), &commands).unwrap();
+            expected[index] = target as f32;
+            assert_eq!(values(&song), expected);
+        }
+        for _ in ids {
+            song.undo(song.stamp()).unwrap();
+        }
+        assert_eq!(values(&song), before);
+        for _ in ids {
+            song.redo(song.stamp()).unwrap();
+        }
+        assert_eq!(values(&song), expected);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("curves.nota");
+        ndms_storage::save_as(song.document(), &path).unwrap();
+        let restored = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+        assert_eq!(values(&restored), expected);
+    }
+}
+
+#[test]
+fn f1121_segment_bar_spans_the_stages_and_lights_the_held_zone() {
+    let ctx = Context::default();
+    let song = session(2);
+    let segments = |out: &FullOutput| {
+        out.shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Rect(r) if r.rect.height() == 9. => Some((r.rect, r.fill)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let (idle, _) = frame(&ctx, &song, vec![], &[]);
+    let bars = segments(&idle);
+    assert_eq!(bars.len(), 4);
+    let handles = circles(&idle, 3.5);
+    for (i, x) in [(0, handles[0].x), (1, handles[1].x), (3, handles[2].x)] {
+        assert!((bars[i].0.right() + 0.5 - x).abs() < 0.01);
+    }
+    assert!((bars[2].0.width() + 1. - 448. * 0.18).abs() < 0.01);
+    let (hover, _) = frame(
+        &ctx,
+        &song,
+        vec![Event::PointerMoved(bars[2].0.center())],
+        &[],
+    );
+    let lit = segments(&hover);
+    assert_ne!(lit[2].1, bars[2].1);
+    for i in [0, 1, 3] {
+        assert_eq!(lit[i], bars[i]);
+    }
+    assert!(hover.shapes.iter().any(|s|matches!(&s.shape,Shape::Text(t) if t.galley.text().ends_with('%') && !t.galley.text().contains('·'))));
+}
+
+fn initial_envelopes(kind: i32) -> Vec<Spec> {
+    let selection = if kind == 9 { 3 } else { 0 };
+    specs(kind, selection)
+}
+
+fn playable_session(kind: i32) -> ProjectSession {
+    use ndms_project::PreparedAudio;
+    use ndms_session::{PreparedSampleTarget, SampleInstrumentKind};
+    let mut song = session(kind as u32);
+    let track = song.track_id(0).unwrap();
+    if matches!(kind, 1 | 17) {
+        let audio = ndms_media::Audio {
+            sample_rate: 48000,
+            frames: (0..4800)
+                .map(|i| [((i % 64) as f32 - 32.) * 0.01; 2])
+                .collect(),
+        };
+        let sample = PreparedAudio::stage(std::sync::Arc::new(audio), 1).unwrap();
+        if kind == 1 {
+            song.assign_prepared_sample(
+                song.stamp(),
+                PreparedSampleTarget::Instrument {
+                    track,
+                    kind: SampleInstrumentKind::Sampler,
+                },
+                sample,
+                60,
+                "Sample 1",
+            )
+            .unwrap();
+        } else {
+            let (preview, _) = song
+                .preview_mosaic_program(
+                    song.stamp(),
+                    Some(track),
+                    "Pulse",
+                    "mosaic 1\nfile bundleSample:0\ngroup\nzone f=0 root=60 klo=0 khi=127\n",
+                    vec![sample],
+                    &[],
+                )
+                .unwrap();
+            song.commit_preview(preview).unwrap();
+        }
+    }
+    let device = song.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let mut commands = Vec::new();
+    for spec in initial_envelopes(kind) {
+        let bank = if kind == 18 { "lo.a." } else { "" };
+        let index = parameter_index(kind, &format!("{bank}{}{}", spec.prefix, spec.ids[0]));
+        commands.push(Command::SetDeviceParameter {
+            device,
+            index,
+            value: 0.5,
+        });
+    }
+    if kind == 2 {
+        commands.push(Command::SetDeviceParameter {
+            device,
+            index: parameter_index(2, "noisevol"),
+            value: 0.75,
+        });
+    }
+    song.apply(song.stamp(), &commands).unwrap();
+    song
+}
+
+#[test]
+fn f1121_live_cards_follow_rendered_notes_then_stop_and_reopen_idle() {
+    use crate::devices_editor::{
+        DeviceEditor,
+        tests::{frame_with_events_at_height, test_context, text_position},
+    };
+    use ndms_engine::{LiveMidiEvent, Renderer};
+    use ndms_midi::{MidiEvent, MidiEventKind};
+    for kind in [2, 9, 14, 5, 6, 7, 13, 15, 18, 1, 17] {
+        let song = playable_session(kind);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live.nota");
+        ndms_storage::save_as(song.document(), &path).unwrap();
+        let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+        let ctx = test_context();
+        for session in [&song, &reopened] {
+            let track = session.track_id(0).unwrap();
+            let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+            let stamp = session.stamp();
+            let mut renderer = Renderer::prepare(session.document(), 48000).unwrap();
+            let mut editor = DeviceEditor {
+                selected: Some(device),
+                device_meters: crate::playback::DeviceMeters::observe(
+                    &mut renderer,
+                    ndms_realtime::GraphStamp {
+                        generation: stamp.generation,
+                        revision: stamp.revision,
+                    },
+                )
+                .unwrap(),
+                ..Default::default()
+            };
+            let mut draw = |events| {
+                let (out, commands) =
+                    frame_with_events_at_height(&ctx, &mut editor, session, track, events, 3000.);
+                assert!(commands.is_empty(), "{kind} {commands:?}");
+                out
+            };
+            let initial = draw(vec![]);
+            if matches!(kind, 1 | 5 | 6 | 9 | 14 | 15) {
+                let pos = text_position(&initial.shapes, "Env");
+                draw(vec![
+                    Event::PointerMoved(pos),
+                    primary(pos, true),
+                    primary(pos, false),
+                ]);
+            }
+            let idle = draw(vec![]);
+            text_position(&idle.shapes, "Exp");
+            assert!(circles(&idle, 3.2).is_empty(), "idle {kind}");
+            renderer
+                .queue_live_midi(&[LiveMidiEvent::new(MidiEvent {
+                    frame_offset: 0,
+                    track: 0,
+                    role: 0,
+                    channel: 0,
+                    kind: MidiEventKind::NoteOn {
+                        note_id: 1,
+                        pitch: 60,
+                        velocity: 0.85,
+                    },
+                })])
+                .unwrap();
+            let mut output = [[0.; 2]; 128];
+            let mut last = Vec::<Pos2>::new();
+            for block in 0..=1 {
+                renderer.process_live_preview(&mut output, None);
+                let live = draw(vec![]);
+                let dots = circles(&live, 3.2);
+                assert_eq!(
+                    dots.len(),
+                    initial_envelopes(kind).len(),
+                    "kind {kind} block {block}"
+                );
+                assert!(
+                    live.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+                        <= std::time::Duration::from_millis(32)
+                );
+                if block == 1 {
+                    assert!(
+                        output.iter().flatten().any(|v| v.abs() > 1e-7),
+                        "silent {kind}"
+                    );
+                    assert!(
+                        dots.iter()
+                            .zip(&last)
+                            .all(|(now, old)| now.x > old.x && now.y < old.y),
+                        "{kind} {last:?} → {dots:?}"
+                    );
+                }
+                last = dots;
+            }
+            renderer.stop_with_session_changes(0, |_| {});
+            assert!(circles(&draw(vec![]), 3.2).is_empty(), "stopped {kind}");
+            assert_eq!(session.stamp(), stamp);
+        }
+    }
+}
+
+#[test]
+fn f1121_selectors_follow_the_requested_scope_and_edit_its_release_diamond() {
+    use crate::devices_editor::tests::{test_context, text_position};
+    for (kind, initial, selected, position, id) in [
+        (9, "D", "A", 32, "arcurve"),
+        (9, "D", "B", 34, "brcurve"),
+        (9, "D", "C", 36, "crcurve"),
+        (9, "D", "D", 38, "drcurve"),
+        (18, "Lower A", "Lower B", 26, "lo.b.fenvrcurve"),
+        (18, "Lower A", "Upper A", 32, "up.a.fenvrcurve"),
+        (18, "Lower A", "Upper B", 32, "up.b.fenvrcurve"),
+    ] {
+        let song = session(kind as u32);
+        let ctx = test_context();
+        let mut scope = [4.; 40];
+        scope[position..position + 2].copy_from_slice(&[3., 0.5]);
+        let draw = |events| frame(&ctx, &song, events, &scope);
+        let click = |pos| {
+            vec![
+                Event::PointerMoved(pos),
+                primary(pos, true),
+                primary(pos, false),
+            ]
+        };
+        let (out, _) = draw(vec![]);
+        let combo = text_position(&out.shapes, initial);
+        if kind != 9 {
+            draw(click(combo));
+        }
+        let option = text_position(&draw(vec![]).0.shapes, selected);
+        draw(click(option));
+        let (out, _) = draw(vec![]);
+        text_position(&out.shapes, selected);
+        let dots = circles(&out, 3.2);
+        assert_eq!(dots.len(), 1, "{selected}");
+        let release = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Path(path) if path.closed && path.points.len() == 4 => {
+                    Some(path.points[0] + egui::vec2(0., 3.5))
+                }
+                _ => None,
+            })
+            .nth(1)
+            .unwrap();
+        assert!(
+            release.distance(dots[0]) < 0.01,
+            "{selected} {release:?} {dots:?}"
+        );
+        let to = release - egui::vec2(0., 18.);
+        draw(vec![Event::PointerMoved(release), primary(release, true)]);
+        draw(vec![Event::PointerMoved(to)]);
+        let commands = draw(vec![primary(to, false)]).1;
+        assert!(
+            matches!(commands.as_slice(),[Command::SetDeviceParameter{index,..}] if *index==parameter_index(kind,id)),
+            "{selected} {commands:?}"
+        );
+    }
 }

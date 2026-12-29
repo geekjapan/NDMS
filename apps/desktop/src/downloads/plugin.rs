@@ -2,8 +2,12 @@
 
 use super::{Downloads, Key, Kind, Store};
 use eframe::egui::{self, Context, Id};
+use ndms_catalog::Error;
 use ndms_plugins::{BinaryFormat, StagedBinary};
-use std::{path::PathBuf, task::Poll};
+use std::{
+    path::{Path, PathBuf},
+    task::Poll,
+};
 
 pub(crate) enum PluginSource {
     File(PathBuf),
@@ -12,15 +16,34 @@ pub(crate) enum PluginSource {
 
 impl PluginSource {
     pub(crate) fn stage(self, format: BinaryFormat) -> Result<StagedBinary, String> {
-        let path = match self {
-            Self::File(path) => path,
-            Self::Installed(store, key) => store
-                .installed_plugin_path(&key)
-                .map_err(|error| error.to_string())?
-                .ok_or("The selected bundle is no longer installed.")?,
-        };
-        StagedBinary::stage(format, &path).map_err(|error| error.to_string())
+        match self {
+            Self::File(path) => {
+                StagedBinary::stage(format, &path).map_err(|error| error.to_string())
+            }
+            Self::Installed(store, key) => {
+                stage_installed(&store, &key, None, format).map_err(|error| error.to_string())
+            }
+        }
     }
+}
+
+pub(super) fn stage_installed(
+    store: &Store,
+    key: &Key,
+    directory: Option<&Path>,
+    format: BinaryFormat,
+) -> Result<StagedBinary, Error> {
+    let path = store
+        .installed_plugin_path(key)?
+        .filter(|path| directory.is_none_or(|dir| path.parent() == Some(dir)))
+        .ok_or(Error::Changed)?;
+    let staged = StagedBinary::stage(format, &path)
+        .map_err(|error| Error::Io(std::io::Error::other(error)))?;
+    // Bind the snapshot shown for approval to the same verified installation.
+    if store.installed_plugin_path(key)?.as_ref() != Some(&path) {
+        return Err(Error::Changed);
+    }
+    Ok(staged)
 }
 
 impl Downloads {

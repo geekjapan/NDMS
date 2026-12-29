@@ -22,6 +22,7 @@ pub enum BuiltinDeviceAction {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BuiltinDeviceOutcome {
     Applied,
+    UtilityGain(Option<ndms_effects::UtilityGain>),
     LevelMeasurement(ndms_effects::LevelMeasurement),
     Unmeasured,
     Unsupported,
@@ -53,6 +54,18 @@ impl Renderer {
                     BuiltinDeviceOutcome::Unmeasured,
                     BuiltinDeviceOutcome::LevelMeasurement,
                 );
+            }
+            BuiltinDeviceAction::Audio {
+                effect,
+                kind: 4,
+                action,
+            } if action.id == 0 => {
+                if !ndms_effects::accepts_builtin_action(4, action)
+                    || self.effects.effect_kind_id(effect) != Some("utility")
+                {
+                    return BuiltinDeviceOutcome::Unsupported;
+                }
+                return BuiltinDeviceOutcome::UtilityGain(self.effects.utility_gain_match(effect));
             }
             BuiltinDeviceAction::Audio {
                 effect,

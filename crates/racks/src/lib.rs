@@ -17,10 +17,10 @@ mod state;
 
 pub use audio::{AudioRack, continue_builtin_effect};
 pub use hosted::{
-    HostedEffect, HostedEffectAddress, HostedEffects, HostedInstrument, HostedInstrumentAddress,
-    HostedInstruments, HostedTelemetry, RackHosts,
+    CustomEffect, HostedEffect, HostedEffectAddress, HostedEffects, HostedInstrument,
+    HostedInstrumentAddress, HostedInstruments, HostedTelemetry, RackHosts,
 };
-pub use instrument::InstrumentRack;
+pub use instrument::{InstrumentRack, NoteTimelines};
 pub use loading_midi::{LoadingMidi, MAX_LOADING_REPLAY_EVENTS};
 pub use midi::MidiRack;
 pub use observation::RackReadback;

@@ -7,7 +7,7 @@ use super::edits::{
 };
 use super::{
     ClipId, Frame, Key, Lane, Modifiers, Point, Pos2, Rect, Response, Stamp, Ui, egui, minimum,
-    pos2,
+    pos2, side_panel,
 };
 
 #[derive(Clone, Copy)]
@@ -256,7 +256,7 @@ impl Controls {
         if self.section == Section::Edit {
             self.commands(ui, has_selection, can_transform, None);
         } else {
-            self.show_section(ui, self.section, items, bounds, owner);
+            self.show_section(ui, self.section, items, bounds, owner, true);
         }
     }
 
@@ -267,18 +267,43 @@ impl Controls {
         items: &[Item],
         bounds: Bounds,
         owner: (ClipId, Stamp),
+        picked: bool,
     ) {
+        use super::side_panel::Section as Panel;
         let section = match section {
-            super::super::side_panel::Section::EnvelopeTransform => Section::Transform,
-            super::super::side_panel::Section::EnvelopeShapes => Section::Shapes,
-            super::super::side_panel::Section::EnvelopeCleanUp => Section::Clean,
+            Panel::EnvelopeTransform => Section::Transform,
+            Panel::EnvelopeShapes => {
+                let destination = if self.range.is_some() {
+                    "Into range"
+                } else if edits::selected_range(items, bounds).is_some() {
+                    "Into selection"
+                } else {
+                    "Into clip"
+                };
+                section.heading(ui, destination);
+                Section::Shapes
+            }
+            Panel::EnvelopeCleanUp => {
+                if items.len() > 2 && (self.clean.smooth > 0. || self.clean.simplify > 0.) {
+                    let count = self.clean.apply(items, self.range, bounds).len();
+                    section.heading(ui, &format!("{} → {count} points", items.len()));
+                } else {
+                    let detail = if self.clean.leave_selected
+                        || !items.iter().any(|i| i.selected) && self.range.is_none()
+                    {
+                        "Envelope"
+                    } else if self.range.is_some() {
+                        "Range"
+                    } else {
+                        "Selection"
+                    };
+                    section.heading(ui, detail);
+                }
+                Section::Clean
+            }
             _ => return,
         };
-        egui::ScrollArea::vertical()
-            .max_height(ui.available_height())
-            .show(ui, |ui| {
-                self.show_section(ui, section, items, bounds, owner);
-            });
+        self.show_section(ui, section, items, bounds, owner, picked);
     }
 
     fn show_section(
@@ -288,6 +313,7 @@ impl Controls {
         items: &[Item],
         bounds: Bounds,
         owner: (ClipId, Stamp),
+        picked: bool,
     ) {
         match section {
             Section::Transform => {
@@ -295,25 +321,21 @@ impl Controls {
                     || items.iter().filter(|item| item.selected).nth(1).is_some()
                 {
                     self.transform_options(ui, items, bounds, owner);
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button("Reverse time").clicked() {
-                            self.pending = Some(Action::Transform(Transform::Reverse));
-                        }
-                        if ui.button("Flip values").clicked() {
-                            self.pending = Some(Action::Transform(Transform::Flip));
-                        }
-                    });
                 } else {
                     ui.label("Select two points or a time range.");
                 }
             }
             Section::Shapes => {
-                self.view = Some(Preview::Shape);
+                if picked {
+                    self.view = Some(Preview::Shape);
+                }
                 self.shape_options(ui);
             }
             Section::Clean => {
                 if items.len() >= 3 {
-                    self.view = Some(Preview::Clean);
+                    if picked {
+                        self.view = Some(Preview::Clean);
+                    }
                     self.clean_options(ui, items, bounds);
                 } else {
                     ui.label("At least three points are needed.");
@@ -422,6 +444,54 @@ impl Controls {
         if bounds.lane == Lane::Volume && self.value == ValueAnchor::Zero {
             self.value = ValueAnchor::Middle;
         }
+        let value = match self.value {
+            ValueAnchor::Low => low,
+            ValueAnchor::Middle => (low + high) * 0.5,
+            ValueAnchor::High => high,
+            ValueAnchor::Zero => 0.0,
+        };
+        let menu = egui::containers::menu::is_in_menu(ui);
+        let all = [Amount::Stretch, Amount::Tilt, Amount::Scale];
+        let shown = if menu || side_panel::fits(ui, 4.) {
+            3
+        } else if side_panel::fits(ui, 2.) {
+            1
+        } else {
+            0
+        };
+        self.amounts(ui, &all[..shown], bounds.lane, owner, anchor, value);
+        let mirror_rows = if ui.available_width() >= 175. { 1. } else { 2. };
+        let scaling_rows = if bounds.lane == Lane::Volume { 2. } else { 1. };
+        if shown == all.len() && (menu || side_panel::fits(ui, mirror_rows + scaling_rows)) {
+            self.scaling(ui, bounds.lane);
+            self.mirrors(ui);
+        } else {
+            let show_mirrors = side_panel::fits(ui, mirror_rows + 1.);
+            if show_mirrors {
+                self.mirrors(ui);
+            }
+            side_panel::more_menu(ui, |ui| {
+                self.amounts(ui, &all[shown..], bounds.lane, owner, anchor, value);
+                if !show_mirrors {
+                    self.mirrors(ui);
+                }
+                self.scaling(ui, bounds.lane);
+            });
+        }
+    }
+
+    fn mirrors(&mut self, ui: &mut Ui) {
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Reverse time").clicked() {
+                self.pending = Some(Action::Transform(Transform::Reverse));
+            }
+            if ui.button("Flip values").clicked() {
+                self.pending = Some(Action::Transform(Transform::Flip));
+            }
+        });
+    }
+
+    fn scaling(&mut self, ui: &mut Ui, lane: Lane) {
         egui::ComboBox::from_id_salt("clip-envelope-value-anchor")
             .selected_text(match self.value {
                 ValueAnchor::Low => "Low",
@@ -433,20 +503,25 @@ impl Controls {
                 ui.selectable_value(&mut self.value, ValueAnchor::Low, "Low");
                 ui.selectable_value(&mut self.value, ValueAnchor::Middle, "Middle");
                 ui.selectable_value(&mut self.value, ValueAnchor::High, "High");
-                if bounds.lane == Lane::Pan {
+                if lane == Lane::Pan {
                     ui.selectable_value(&mut self.value, ValueAnchor::Zero, "Zero");
                 }
             });
-        let value = match self.value {
-            ValueAnchor::Low => low,
-            ValueAnchor::Middle => (low + high) * 0.5,
-            ValueAnchor::High => high,
-            ValueAnchor::Zero => 0.0,
-        };
-        if bounds.lane == Lane::Volume {
+        if lane == Lane::Volume {
             ui.checkbox(&mut self.db, "Scale in dB");
         }
-        for amount in [Amount::Stretch, Amount::Tilt, Amount::Scale] {
+    }
+
+    fn amounts(
+        &mut self,
+        ui: &mut Ui,
+        amounts: &[Amount],
+        lane: Lane,
+        owner: (ClipId, Stamp),
+        anchor: f64,
+        value: f64,
+    ) {
+        for &amount in amounts {
             let (label, setting, limits, rest) = match amount {
                 Amount::Stretch => ("Stretch time", &mut self.stretch, 0.05..=10.0, 1.0),
                 Amount::Tilt => ("Tilt", &mut self.tilt, -1.0..=1.0, 0.0),
@@ -472,12 +547,12 @@ impl Controls {
                 },
                 Amount::Tilt => Transform::Tilt {
                     anchor,
-                    rise: *setting * (1.0 - minimum(bounds.lane)),
+                    rise: *setting * (1.0 - minimum(lane)),
                 },
                 Amount::Scale => Transform::Scale {
                     anchor: value,
                     factor: *setting,
-                    db: self.db && bounds.lane == Lane::Volume,
+                    db: self.db && lane == Lane::Volume,
                 },
             };
             if response.drag_started() {
@@ -499,41 +574,87 @@ impl Controls {
     }
 
     fn shape_options(&mut self, ui: &mut Ui) {
-        ui.horizontal_wrapped(|ui| {
-            for (shape, label) in [
-                (Shape::Ramp, "Ramp"),
-                (Shape::Sine, "Sine"),
-                (Shape::Triangle, "Triangle"),
-                (Shape::Square, "Square"),
-                (Shape::Adsr, "ADSR"),
-            ] {
+        let choices = [
+            (Shape::Ramp, "Ramp"),
+            (Shape::Sine, "Sine"),
+            (Shape::Triangle, "Triangle"),
+            (Shape::Square, "Square"),
+            (Shape::Adsr, "ADSR"),
+        ];
+        let label = choices
+            .iter()
+            .find(|(s, _)| *s == self.shape.shape)
+            .unwrap()
+            .1;
+        let shapes = |ui: &mut Ui| {
+            for (shape, label) in choices {
                 ui.selectable_value(&mut self.shape.shape, shape, label);
             }
-        });
+        };
+        let menu = egui::containers::menu::is_in_menu(ui);
+        if !menu && (!side_panel::fits(ui, 5.) || ui.available_width() < 160.) {
+            egui::ComboBox::from_id_salt("envelope-shape")
+                .selected_text(label)
+                .show_ui(ui, shapes);
+        } else {
+            ui.horizontal_wrapped(shapes);
+        }
         ui.horizontal(|ui| {
             ui.label("Repeats");
             ui.add(egui::DragValue::new(&mut self.shape.repeats).range(1..=16));
         });
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Low / high");
-            ui.add(
-                egui::DragValue::new(&mut self.shape.low)
-                    .range(0.0..=self.shape.high)
-                    .speed(0.01),
-            );
-            ui.add(
-                egui::DragValue::new(&mut self.shape.high)
-                    .range(self.shape.low..=1.0)
-                    .speed(0.01),
-            );
-        });
-        ui.checkbox(&mut self.shape.combine, "Combine with envelope");
-        if ui.button("Insert shape").clicked() {
-            self.pending = Some(Action::Shape);
-            if egui::containers::menu::is_in_menu(ui) {
-                ui.close();
-            }
+        let heights = |ui: &mut Ui, shape: &mut ShapeOptions| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Low / high");
+                ui.add(
+                    egui::DragValue::new(&mut shape.low)
+                        .range(0.0..=shape.high)
+                        .speed(0.01),
+                );
+                ui.add(
+                    egui::DragValue::new(&mut shape.high)
+                        .range(shape.low..=1.0)
+                        .speed(0.01),
+                );
+            });
+        };
+        let mode = |ui: &mut Ui, shape: &mut ShapeOptions| {
+            ui.checkbox(&mut shape.combine, "Combine with envelope");
+        };
+        let wide = ui.available_width() >= 160.;
+        let show_heights = menu || side_panel::fits(ui, if wide { 3. } else { 5. });
+        let show_mode = show_heights || side_panel::fits(ui, if wide { 2. } else { 3. });
+        if show_heights {
+            heights(ui, &mut self.shape);
         }
+        if show_mode {
+            mode(ui, &mut self.shape);
+        }
+        ui.horizontal(|ui| {
+            let short = ui.available_width() < 150. && !show_heights;
+            let insert = ui.button(if short { "Insert" } else { "Insert shape" });
+            insert.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::WidgetType::Button,
+                    insert.enabled(),
+                    "Insert shape",
+                )
+            });
+            if insert.clicked() {
+                self.pending = Some(Action::Shape);
+                if menu {
+                    ui.close();
+                }
+            }
+            if !show_heights {
+                side_panel::more_menu(ui, |ui| {
+                    if !show_mode {
+                        mode(ui, &mut self.shape);
+                    }
+                    heights(ui, &mut self.shape);
+                });
+            }
+        });
     }
 
     fn clean_options(&mut self, ui: &mut Ui, items: &[Item], bounds: Bounds) {
@@ -553,21 +674,42 @@ impl Controls {
                     .speed(0.01),
             );
         });
-        ui.checkbox(&mut self.clean.leave_selected, "Leave selected points");
-        let count = self.clean.apply(items, self.range, bounds).len();
-        ui.label(format!("{} → {count} points", items.len()));
-        if ui
-            .add_enabled(
-                self.clean.smooth > 0.0 || self.clean.simplify > 0.0,
-                egui::Button::new("Apply clean up"),
-            )
-            .clicked()
-        {
-            self.pending = Some(Action::Clean);
-            if egui::containers::menu::is_in_menu(ui) {
-                ui.close();
-            }
+        let leave = |ui: &mut Ui, options: &mut CleanOptions| {
+            ui.checkbox(&mut options.leave_selected, "Leave selected points");
+        };
+        let menu = egui::containers::menu::is_in_menu(ui);
+        let inline =
+            menu || side_panel::fits(ui, if ui.available_width() < 165. { 3. } else { 2. });
+        if inline {
+            leave(ui, &mut self.clean);
         }
+        if menu {
+            let count = self.clean.apply(items, self.range, bounds).len();
+            ui.label(format!("{} → {count} points", items.len()));
+        }
+        ui.horizontal(|ui| {
+            let short = !inline && ui.available_width() < 165.;
+            let apply = ui.add_enabled(
+                self.clean.smooth > 0.0 || self.clean.simplify > 0.0,
+                egui::Button::new(if short { "Apply" } else { "Apply clean up" }),
+            );
+            apply.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::WidgetType::Button,
+                    apply.enabled(),
+                    "Apply clean up",
+                )
+            });
+            if apply.clicked() {
+                self.pending = Some(Action::Clean);
+                if menu {
+                    ui.close();
+                }
+            }
+            if !inline {
+                side_panel::more_menu(ui, |ui| leave(ui, &mut self.clean));
+            }
+        });
     }
 
     pub fn keyboard(&mut self, response: &Response) {

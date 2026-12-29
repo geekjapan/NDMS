@@ -16,11 +16,20 @@ pub(super) struct Plan {
     pub mpe: MpeInputPreferences,
     pub ports: Vec<(i32, Vec<(usize, u16)>)>,
     pub gamepad_tracks: Vec<(usize, u16)>,
+    pub virtual_tracks: Vec<(usize, u16)>,
+}
+
+enum VirtualTime {
+    Live(u64),
+    Held { pressed_while_playing: Option<u64> },
 }
 
 pub(super) struct Source {
     sink: RecordingMidiInput,
     hardware: Vec<(Subscription, Routes)>,
+    virtual_routes: BTreeMap<usize, Routes>,
+    virtual_events: VecDeque<(VirtualTime, MidiEvent)>,
+    keyboard_seeded: bool,
     gamepad: Routes,
     gamepad_events: VecDeque<(u64, MidiEventKind)>,
     gamepad_through: Option<u64>,
@@ -164,25 +173,28 @@ impl PhysicalNotes {
 
 struct StartGate {
     frame: u64,
-    held: BTreeMap<(u8, u8), MidiEventKind>,
+    held: BTreeMap<(u8, u8, u64), MidiEventKind>,
 }
 
 impl StartGate {
     fn observe(&mut self, channel: u8, event: MidiEventKind) {
         match event {
             MidiEventKind::NoteOn {
-                pitch, velocity, ..
+                pitch,
+                velocity,
+                note_id,
             } if velocity > 0.0 => {
-                self.held.insert((channel, pitch), event);
+                self.held.insert((channel, pitch, note_id), event);
             }
-            MidiEventKind::NoteOff { pitch, .. } | MidiEventKind::NoteOn { pitch, .. } => {
-                self.held.remove(&(channel, pitch));
+            MidiEventKind::NoteOff { pitch, note_id, .. }
+            | MidiEventKind::NoteOn { pitch, note_id, .. } => {
+                self.held.remove(&(channel, pitch, note_id));
             }
             MidiEventKind::AllNotesOff
             | MidiEventKind::ControlChange {
                 controller: 120, ..
             } => {
-                self.held.retain(|(ch, _), _| *ch != channel);
+                self.held.retain(|(ch, _, _), _| *ch != channel);
             }
             _ => (),
         }
@@ -244,6 +256,18 @@ impl Source {
         Ok(Self {
             sink,
             hardware,
+            virtual_routes: plan
+                .virtual_tracks
+                .into_iter()
+                .map(|(track, channels)| {
+                    (
+                        track,
+                        Routes::new(vec![(track, channels)], quantized_start, None),
+                    )
+                })
+                .collect(),
+            virtual_events: VecDeque::new(),
+            keyboard_seeded: false,
             gamepad: Routes::new(plan.gamepad_tracks, quantized_start, None),
             gamepad_events: VecDeque::new(),
             gamepad_through: None,
@@ -253,6 +277,92 @@ impl Source {
             output_clock,
             arrangement_lead_in,
         })
+    }
+
+    pub(super) fn tracks(&self) -> impl Iterator<Item = usize> + '_ {
+        self.virtual_routes.keys().copied().chain(
+            self.hardware
+                .iter()
+                .flat_map(|(_, routes)| routes.tracks.iter().map(|&(track, _)| track)),
+        )
+    }
+
+    pub(super) fn close_track(&mut self, track: usize, generation: u64, frame: u64) {
+        self.virtual_routes.remove(&track);
+        self.virtual_events
+            .retain(|(_, event)| event.track != track);
+        self.gamepad.tracks.retain(|&(id, _)| id != track);
+        self.hardware.retain_mut(|(_, routes)| {
+            routes.tracks.retain(|&(id, _)| id != track);
+            !routes.tracks.is_empty()
+        });
+        for channel in 0..16 {
+            route_midi(
+                &mut self.sink,
+                &[(track, u16::MAX)],
+                generation,
+                frame,
+                None,
+                (channel, MidiEventKind::AllNotesOff),
+                None,
+            );
+        }
+    }
+
+    pub(super) fn virtual_midi(&mut self, host_time: u64, event: MidiEvent) -> Result<(), String> {
+        let Some(routes) = self.virtual_routes.get(&event.track) else {
+            return Ok(());
+        };
+        if event.channel >= 16 || routes.tracks[0].1 & (1 << event.channel) == 0 {
+            return Ok(());
+        }
+        Self::queue(
+            &mut self.virtual_events,
+            VirtualTime::Live(host_time),
+            event,
+        )
+    }
+
+    pub(super) fn seed_keyboard(
+        &mut self,
+        held: impl Iterator<Item = (Option<u64>, MidiEventKind)> + Clone,
+    ) -> Result<(), String> {
+        if self.keyboard_seeded {
+            return Ok(());
+        }
+        self.keyboard_seeded = true;
+        for (pressed_while_playing, kind) in held {
+            for (&track, routes) in &self.virtual_routes {
+                if routes.tracks[0].1 & 1 != 0 {
+                    Self::queue(
+                        &mut self.virtual_events,
+                        VirtualTime::Held {
+                            pressed_while_playing,
+                        },
+                        MidiEvent {
+                            track,
+                            channel: 0,
+                            role: 0,
+                            frame_offset: 0,
+                            kind,
+                        },
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn queue(
+        events: &mut VecDeque<(VirtualTime, MidiEvent)>,
+        time: VirtualTime,
+        event: MidiEvent,
+    ) -> Result<(), String> {
+        if events.len() >= ndms_engine::LIVE_MIDI_CAPACITY {
+            return Err("Virtual MIDI input overflowed. Recorded notes may be incomplete.".into());
+        }
+        events.push_back((time, event));
+        Ok(())
     }
 
     pub(super) fn gamepad_start(&self) -> Option<u64> {
@@ -325,12 +435,68 @@ impl Source {
         )
     }
 
+    fn fold_keys_before_start(&mut self, start: u64) {
+        if !self
+            .virtual_events
+            .iter()
+            .any(|(time, _)| matches!(time, VirtualTime::Live(at) if *at < start))
+        {
+            return;
+        }
+        let mut held = BTreeMap::new();
+        self.virtual_events.retain(|(time, event)| {
+            let pressed_while_playing = match *time {
+                VirtualTime::Live(at) if at >= start => return true,
+                VirtualTime::Live(at) => Some(at),
+                VirtualTime::Held {
+                    pressed_while_playing,
+                } => pressed_while_playing,
+            };
+            let track = event.track;
+            let channel = event.channel;
+            match event.kind {
+                MidiEventKind::NoteOn {
+                    pitch,
+                    note_id,
+                    velocity,
+                } if velocity > 0. => {
+                    held.insert(
+                        (track, channel, pitch, note_id),
+                        (
+                            VirtualTime::Held {
+                                pressed_while_playing,
+                            },
+                            *event,
+                        ),
+                    );
+                }
+                MidiEventKind::NoteOn { pitch, note_id, .. }
+                | MidiEventKind::NoteOff { pitch, note_id, .. } => {
+                    held.remove(&(track, channel, pitch, note_id));
+                }
+                MidiEventKind::AllNotesOff
+                | MidiEventKind::ControlChange {
+                    controller: 120 | 123,
+                    ..
+                } => {
+                    held.retain(|&(t, ch, _, _), _| t != track || ch != channel);
+                }
+                _ => {}
+            }
+            false
+        });
+        for press in held.into_values().rev() {
+            self.virtual_events.push_front(press);
+        }
+    }
+
     pub(super) fn poll(
         &mut self,
         status: Option<InputStatus>,
         rate: u32,
         generation: u64,
         stop: Option<u64>,
+        punch_in: Option<u64>,
         punch_out: Option<u64>,
     ) -> Result<(), String> {
         let rolling = self
@@ -379,6 +545,40 @@ impl Source {
         let now = status
             .map_or_else(|| self.now(rate), |input| Ok(input.next_frame))
             .map_err(|error| error.to_string())?;
+        if rolling {
+            self.fold_keys_before_start(clock.host_time);
+        }
+        while let Some((time, event)) = self.virtual_events.pop_front() {
+            let host_time = match time {
+                VirtualTime::Live(at) => at,
+                VirtualTime::Held {
+                    pressed_while_playing,
+                } => {
+                    if rolling
+                        && punch_in.is_none_or(|frame| frame == clock.frame)
+                        && let Some(at) = pressed_while_playing
+                    {
+                        let before = ndms_io::midi_host_delta_frames(at, clock.host_time, rate)
+                            .map_err(|error| error.to_string())?;
+                        if before > 0 {
+                            self.sink.push_pickup(generation, before as u64, &[event]);
+                            continue;
+                        }
+                    }
+                    clock.host_time
+                }
+            };
+            if let Some(routes) = self.virtual_routes.get_mut(&event.track) {
+                capture.event(&mut self.sink, routes, host_time, event.channel, event.kind)?;
+            }
+        }
+        for routes in self
+            .virtual_routes
+            .values_mut()
+            .filter(|routes| routes.gate.is_some())
+        {
+            capture.forward(&mut self.sink, routes, now, None);
+        }
         let per_port_limit = 4096 / self.hardware.len().max(1);
         for (input, routes) in &mut self.hardware {
             for _ in 0..per_port_limit {
@@ -588,7 +788,7 @@ fn forward(
         }
         let waiting = gate.take().expect("checked MIDI gate");
         if stop.is_none_or(|end| end > waiting.frame) {
-            for ((channel, _), kind) in waiting.held {
+            for ((channel, _, _), kind) in waiting.held {
                 push(waiting.frame, channel, kind);
             }
         }
@@ -698,6 +898,7 @@ mod tests {
                 mpe: MpeInputPreferences::default(),
                 ports: vec![(-35, vec![(0, u16::MAX)]), (71, vec![(0, u16::MAX)])],
                 gamepad_tracks: vec![],
+                virtual_tracks: vec![],
             },
             stream.midi,
             0,
@@ -725,14 +926,14 @@ mod tests {
         send(&surface, 0, 0x2090_3c7f);
         send(&keyboard, 0, 0x2090_407f);
         capture
-            .poll(None, rate, stamp.generation, None, None)
+            .poll(None, rate, stamp.generation, None, None, None)
             .unwrap();
 
         surface.claim_at_for_test(origin + 20_000_000);
         send(&surface, 21_000_000, 0x2090_5e7f);
         send(&keyboard, 40_000_000, 0x2080_4000);
         capture
-            .poll(None, rate, stamp.generation, None, None)
+            .poll(None, rate, stamp.generation, None, None, None)
             .unwrap();
         drop(capture);
 
@@ -789,7 +990,7 @@ mod tests {
                     ndms_io::MidiEvent::new(origin + offset, &[word]).unwrap(),
                 );
                 capture
-                    .poll(None, rate, stamp.generation, None, None)
+                    .poll(None, rate, stamp.generation, None, None, None)
                     .unwrap();
             }
             if loss == MidiInputPoll::Overrun {
@@ -798,7 +999,7 @@ mod tests {
 
             keyboard.queue_poll_for_test(loss);
             assert_eq!(
-                capture.poll(None, rate, stamp.generation, None, None),
+                capture.poll(None, rate, stamp.generation, None, None, None),
                 Err(expected_error.into()),
             );
             drop(capture);

@@ -53,6 +53,10 @@ pub struct Installed {
     sample_path: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     plugin_bundle: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vst3_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bundle_sha256: Option<String>,
     primary_sha256: Option<String>,
 }
 
@@ -60,6 +64,25 @@ impl Installed {
     /// Informational only. Reading or modifying the folder requires separate user approval.
     pub fn sample_path(&self) -> Option<&Path> {
         self.sample_path.as_deref()
+    }
+
+    fn valid_plugin_receipt(&self) -> bool {
+        let official = self.catalog_source == source::index_url(Kind::Plugin);
+        let valid_digest = match &self.bundle_sha256 {
+            Some(hash) => valid_hash(hash),
+            None => !official && self.vst3_names.is_empty(),
+        };
+        valid_digest
+            && self.primary_sha256.is_none()
+            && self
+                .plugin_bundle
+                .as_deref()
+                .is_some_and(payload::valid_bundle_name)
+            && if official {
+                crate::catalog::plugin_version(&self.version).is_some()
+            } else {
+                valid_version(Kind::Plugin, &self.version)
+            }
     }
 }
 
@@ -183,6 +206,11 @@ impl Store {
         {
             return Err(Error::Invalid("Staged VST3 bundle is missing or damaged"));
         }
+        if let Some(expected) = &item.bundle_sha256
+            && payload::bundle_sha256(&bundle, &Cancellation::default())? != *expected
+        {
+            return Err(Error::Invalid("The installed VST3 contents have changed"));
+        }
         Ok(Some(bundle))
     }
 
@@ -208,17 +236,49 @@ impl Store {
         Ok(bundled.map(|(_, text)| Cow::Borrowed(text)))
     }
 
-    /// Read the published themes without locking out an install or collecting its staged files.
-    pub fn theme_snapshot(&self) -> Result<Vec<(Installed, String)>, Error> {
+    /// Only the main document has a digest in the installation receipt.
+    pub fn official_skill_snapshot(&self) -> Result<Vec<(Installed, String)>, Error> {
+        let before = self.published_receipts()?;
+        let registry = Source::nota(Kind::Skill);
+        let skills = before
+            .installed
+            .iter()
+            .filter(|item| {
+                item.key.kind == Kind::Skill
+                    && item.catalog_source == source::index_url(Kind::Skill)
+                    && registry.asset(&item.asset_source).is_ok()
+                    && (1..=crate::catalog::MAX_SKILL_ZIP_BYTES).contains(&item.size)
+                    && !item.author.is_empty()
+                    && !item.publisher_source.is_empty()
+                    && self.has_directory(item)
+            })
+            .filter_map(|item| {
+                self.read_data(item, "SKILL.md", payload::MAX_SKILL_FILE_BYTES)
+                    .ok()
+                    .map(|text| (item.clone(), text))
+            })
+            .collect();
+        if self.receipts()? != before {
+            return Err(Error::Busy);
+        }
+        Ok(skills)
+    }
+
+    fn published_receipts(&self) -> Result<Snapshot, Error> {
         match fs::symlink_metadata(&self.root) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Snapshot::default()),
             Err(error) => return Err(error.into()),
             Ok(meta) if !meta.is_dir() => {
                 return Err(Error::Invalid("Catalog storage must be a directory"));
             }
             _ => (),
         }
-        self.read_themes(&self.receipts()?)
+        self.receipts()
+    }
+
+    /// Read the published themes without locking out an install or collecting its staged files.
+    pub fn theme_snapshot(&self) -> Result<Vec<(Installed, String)>, Error> {
+        self.read_themes(&self.published_receipts()?)
     }
 
     fn read_themes(&self, before: &Snapshot) -> Result<Vec<(Installed, String)>, Error> {
@@ -295,7 +355,9 @@ impl Store {
                 .iter()
                 .find(|package| &package.key == key)
                 .ok_or(Error::Unavailable)?;
-            let unavailable = if desktop {
+            let unavailable = if desktop && package.key.kind == Kind::Plugin {
+                catalog.desktop_unavailable_reason(package)
+            } else if desktop {
                 package.desktop_unavailable_reason()
             } else {
                 package.unavailable_reason()
@@ -306,9 +368,6 @@ impl Store {
                 } else {
                     Error::Unavailable
                 });
-            }
-            if package.key.kind == Kind::Plugin && !catalog.source.is_file() {
-                return Err(Error::Invalid("VST3 ZIPs require a local file catalog"));
             }
             if let Some(asset) = package.asset.as_ref()
                 && asset.inline.is_none()
@@ -463,6 +522,10 @@ impl Store {
                         ),
                         None => (None, None),
                     };
+                    let bundle_sha256 = plugin_bundle
+                        .as_ref()
+                        .map(|name| payload::bundle_sha256(&directory.path().join(name), cancel))
+                        .transpose()?;
                     payload::sync_tree(directory.path())?;
                     snapshot.installed.retain(|item| item.key != package.key);
                     snapshot.installed.push(Installed {
@@ -479,6 +542,8 @@ impl Store {
                         primary_sha256,
                         sample_path,
                         plugin_bundle,
+                        vst3_names: package.vst3_names,
+                        bundle_sha256,
                         sha256: asset.sha256.clone(),
                         size: asset.size,
                         installed_at: SystemTime::now()
@@ -611,7 +676,6 @@ impl Store {
                     || !valid_hash(&item.sha256)
                     || !valid_hash(&item.catalog_sha256)
                     || !valid_license(&item.license)
-                    || !valid_version(item.key.kind, &item.version)
                     || match item.key.kind {
                         Kind::Skill | Kind::Theme => item
                             .primary_sha256
@@ -622,15 +686,13 @@ impl Store {
                             .as_deref()
                             .is_none_or(|hash| !valid_hash(hash)),
                         Kind::SamplePack => item.primary_sha256.is_some(),
-                        Kind::Plugin => {
-                            item.primary_sha256.is_some()
-                                || item
-                                    .plugin_bundle
-                                    .as_deref()
-                                    .is_none_or(|name| !payload::valid_bundle_name(name))
-                        }
+                        Kind::Plugin => !item.valid_plugin_receipt(),
                     }
-                    || (item.key.kind != Kind::Plugin && item.plugin_bundle.is_some())
+                    || (item.key.kind != Kind::Plugin
+                        && (!valid_version(item.key.kind, &item.version)
+                            || item.plugin_bundle.is_some()
+                            || item.bundle_sha256.is_some()
+                            || !item.vst3_names.is_empty()))
                     || item.sample_path().is_some_and(|path| {
                         item.key.kind != Kind::SamplePack
                             || !packs::valid_path(path)

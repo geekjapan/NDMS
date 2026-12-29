@@ -151,12 +151,12 @@ pub(in crate::device) fn apply(
 
 enum Placement {
     Standard(PresetTarget),
-    Dormant(DeviceId),
+    Reviewed(DeviceId),
 }
 
 impl ProjectSession {
     /// Prepare the exact same-kind rack edit for explicit desktop confirmation.
-    pub fn preview_dormant_rack_replacement(
+    pub fn preview_rack_replacement(
         &self,
         expected: Stamp,
         rack: DeviceId,
@@ -167,7 +167,7 @@ impl ProjectSession {
         self.check_stamp(expected)?;
         self.build_preview(
             expected,
-            |edit| apply_preset(edit, Placement::Dormant(rack), kind, builtin, preset),
+            |edit| apply_preset(edit, Placement::Reviewed(rack), kind, builtin, preset),
             false,
         )
     }
@@ -183,21 +183,17 @@ fn apply_preset(
     let (rack_kind, label) = rack_kind(kind, builtin).ok_or(UNSUPPORTED)?;
     let (target, reviewed_before) = match placement {
         Placement::Standard(target) => (target, None),
-        Placement::Dormant(rack) => {
+        Placement::Reviewed(rack) => {
             let position = device::position(edit, rack)?;
             let node = device::get(edit, position);
             if position.kind != kind || device::code(node, kind)? != builtin {
                 return Err(UNSUPPORTED);
             }
             let before = rack_edit::read_at(&edit.document, node, position)?;
-            if device::replaceable_rack(&before)
-                || edit.ids.1.contains_key(&rack)
-                || !node["mosaicSamples"].is_null()
-                || !node["rackGrainSamples"].is_null()
-            {
+            if device::replaceable_rack(&before) {
                 return Err(PROTECTED);
             }
-            validate_known_leaves(&before, true)?;
+            validate_known_leaves(&before)?;
             let mut portable = before.clone();
             let mut sources = BTreeSet::new();
             let mut remaining = MAX_STATE_BYTES;
@@ -211,6 +207,29 @@ fn apply_preset(
                 }
                 Ok(())
             })?;
+            // Undo owns the original document and its assets. Check the referenced
+            // slots without decoding or duplicating their PCM for the dialog.
+            let check_sample = |reference: &str| {
+                if edit
+                    .document
+                    .resident_sample(Path::new(reference))
+                    .is_none()
+                {
+                    edit.document.resolve_sample(reference)?;
+                }
+                Ok(0)
+            };
+            visit_mosaic(&mut portable, &mut |slot| {
+                let reference = node["mosaicSamples"][slot]["sample"]
+                    .as_str()
+                    .ok_or(EXTERNAL_MOSAIC)?;
+                check_sample(reference)?;
+                Ok(slot)
+            })?;
+            grain::capture(&portable, &node["rackGrainSamples"], check_sample)?;
+            // The same plug-in in the same slot, even with identical saved bytes,
+            // belongs to a new instance. Only Undo may recover the old identity.
+            edit.ids.1.remove(&rack);
             let track = edit.ids.0[position.track].id;
             (
                 PresetTarget::InPlace {
@@ -225,8 +244,9 @@ fn apply_preset(
         .checked_sub(preset.state.len())
         .ok_or(LIMIT)?;
     let mut state = RackState::decode(rack_kind, &preset.state)?;
-    if reviewed_before.is_some() {
-        validate_known_leaves(&state, false)?;
+    let reviewed = reviewed_before.is_some();
+    if reviewed {
+        validate_known_leaves(&state)?;
     }
     let mut used_sources = BTreeSet::new();
     make_portable(&mut state, &mut |saved| {
@@ -315,7 +335,10 @@ fn apply_preset(
                 }
             };
             check_grain_sources(&before, &edit.document, track, None)?;
-            if before == state
+            // Explicit replacement retires the old children and their assignments
+            // even when the portable bytes happen to match.
+            if !reviewed
+                && before == state
                 && samples.is_empty()
                 && grains.is_empty()
                 && node["mosaicSamples"].is_null()
@@ -323,6 +346,11 @@ fn apply_preset(
                 && preset.bypassed == node["bypassed"].as_bool().unwrap_or(false)
             {
                 return Ok(());
+            }
+            if !known_grouped_cards(&node[crate::rack_grouping::cards::FIELD]) {
+                return Err(SessionError::InvalidEdit(
+                    "rack has unknown grouped card data",
+                ));
             }
             let old_samples: Vec<_> = ["mosaicSamples", "rackGrainSamples"]
                 .into_iter()
@@ -340,12 +368,7 @@ fn apply_preset(
                 &removed,
             )?;
             edit.sync_track_sidecars()?;
-            crate::rack_transactions::midi_learn::remap_chains(
-                edit.document.to_mut(),
-                track,
-                host,
-                &removed,
-            )?;
+            clear_chain_mappings(edit.document.to_mut(), track, host, rack_kind)?;
             (track, index)
         }
         _ => return Err(UNSUPPORTED),
@@ -354,8 +377,14 @@ fn apply_preset(
     for (digest, source) in &preset.custom_sources {
         custom::stage(edit, digest, source)?;
     }
-    rack_edit::stage(edit, position, &state)?;
+    if let Placement::Reviewed(rack) = placement {
+        rack_edit::stage_with_hosted(edit, position, rack, &state, None)?;
+    } else {
+        rack_edit::stage(edit, position, &state)?;
+    }
     let row = crate::edit::object(device::get_mut(edit, position)?, "rack")?;
+    // Ungroup must not restore old labels, bypass settings or parameters by slot.
+    row.remove(crate::rack_grouping::cards::FIELD);
     row.insert("bypassed".into(), json!(preset.bypassed));
     if grains.is_empty() {
         row.remove("rackGrainSamples");
@@ -370,9 +399,75 @@ fn apply_preset(
     Ok(())
 }
 
-// Portable presets normalize hosted leaves. A destination must already be dormant,
-// and any native leaf state without a validated format stays outside this path.
-fn validate_known_leaves(rack: &RackState, destination: bool) -> Result<(), SessionError> {
+// Only discard the metadata that rack_grouping::cards can reconstruct.
+fn known_grouped_cards(group: &Value) -> bool {
+    let card = |value: &Value| {
+        value.is_null()
+            || value.as_object().is_some_and(|fields| {
+                fields.iter().all(|(key, value)| match key.as_str() {
+                    "kind" | "pluginId" | "pluginName" | "folded" | "bypassed" => {
+                        !value.is_object() && !value.is_array()
+                    }
+                    "params" => value
+                        .as_array()
+                        .is_some_and(|items| items.iter().all(Value::is_number)),
+                    "preset" => value.as_object().is_some_and(|tag| {
+                        tag.iter().all(|(key, field)| match key.as_str() {
+                            "id" | "name" => field.is_string(),
+                            "loaded" => field
+                                .as_array()
+                                .is_some_and(|items| items.iter().all(Value::is_number)),
+                            _ => false,
+                        })
+                    }),
+                    _ => false,
+                })
+            })
+    };
+    group.is_null()
+        || group.as_object().is_some_and(|sections| {
+            sections.iter().all(|(key, value)| match key.as_str() {
+                "instrument" => card(value),
+                "devices" | "midiEffects" => {
+                    value.as_array().is_some_and(|items| items.iter().all(card))
+                }
+                _ => false,
+            })
+        })
+}
+
+// MidiLearn.cs stores chain gain/mute/solo by rack address, child parameters
+// by rack address and Sub, and nested pad parameters by outer chain instead.
+// The rack itself survives the edit, so its volume and macro bindings stay.
+fn clear_chain_mappings(
+    document: &mut ProjectDocument,
+    track: usize,
+    host: i32,
+    kind: RackKind,
+) -> Result<(), SessionError> {
+    let removed = |row: &Value| {
+        if crate::launch_mapping::row_index(row, "TrackIndex") != Some(track) {
+            return false;
+        }
+        let address = row["DeviceIndex"].as_i64();
+        match row["Kind"].as_u64() {
+            Some(12..=14) => address == Some(i64::from(host)) && row["ParamIndex"].is_u64(),
+            Some(23 | 24) => address == Some(i64::from(host)) && row["Sub"].is_u64(),
+            Some(27 | 29) => {
+                kind == RackKind::Instrument && row["DeviceIndex"].is_u64() && row["Sub"].is_u64()
+            }
+            _ => false,
+        }
+    };
+    if document.midi_map_rows().iter().any(removed) {
+        crate::launch_mapping::editable(document)?.retain(|row| !removed(row));
+    }
+    Ok(())
+}
+
+// Hosted and Custom state is checked and bypassed by make_portable.
+// Keep opaque native state outside the reviewed replacement path.
+fn validate_known_leaves(rack: &RackState) -> Result<(), SessionError> {
     let plain = |child: &Child| {
         child.preview.is_empty()
             && child.plugin_id.is_empty()
@@ -387,8 +482,16 @@ fn validate_known_leaves(rack: &RackState, destination: bool) -> Result<(), Sess
             if !instrument.preview.is_empty() {
                 return Err(NONPORTABLE);
             }
-            validate_known_leaves(nested, destination)?;
-        } else if (instrument.kind != -1 || instrument.plugin_id.is_empty()) && !plain(instrument) {
+            validate_known_leaves(nested)?;
+        } else if instrument.kind >= 0 {
+            let state = instrument.payload.bytes().ok_or(NONPORTABLE)?;
+            if !instrument.preview.is_empty() || !instrument.plugin_id.is_empty() {
+                return Err(NONPORTABLE);
+            }
+            if !state.is_empty() {
+                ndms_instruments::parameter_values(instrument.kind, Some(state))?;
+            }
+        } else if instrument.plugin_id.is_empty() && !plain(instrument) {
             return Err(NONPORTABLE);
         }
         if !chain.midi.iter().all(plain) {
@@ -396,10 +499,9 @@ fn validate_known_leaves(rack: &RackState, destination: bool) -> Result<(), Sess
         }
         for child in &chain.effects {
             if (child.kind == -1 && !child.plugin_id.is_empty()) || child.kind == 28 {
-                if destination && !child.bypassed {
-                    return Err(PROTECTED);
-                }
-            } else if child.kind == -1 || !plain(child) {
+                continue;
+            }
+            if child.kind == -1 || !plain(child) {
                 return Err(NONPORTABLE);
             }
         }
@@ -445,11 +547,7 @@ fn make_portable(
 
 fn make_hosted_portable(child: &mut Child, kind: DeviceKind) -> Result<(), SessionError> {
     let id: PluginId = child.plugin_id.parse().map_err(|_| NONPORTABLE)?;
-    if matches!(
-        (kind, id),
-        (DeviceKind::Instrument, PluginId::AppleLowPass)
-            | (DeviceKind::Audio, PluginId::AuInstrument { .. })
-    ) {
+    if !id.supports_role(kind == DeviceKind::Instrument) {
         return Err(NONPORTABLE);
     }
     let state = child.payload.bytes().ok_or(NONPORTABLE)?;

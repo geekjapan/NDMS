@@ -23,7 +23,7 @@ fn capture(row: &mut Value, kind: DeviceKind) -> Result<Value, SessionError> {
     }
     let extra = metadata(row, kind);
     if kind == DeviceKind::Audio && row["builtinKind"] == 28 {
-        // Only a top-level Custom card can request approval for its program.
+        // Grouped effects start bypassed until explicitly enabled in their new location.
         row["bypassed"] = json!(true);
     }
     Ok(extra)
@@ -163,6 +163,23 @@ pub(crate) fn remap(rack: &mut Value, edit: &RackEdit) {
         return;
     };
     let (kind, slot, index) = match *edit {
+        RackEdit::SetChildBypass {
+            chain: 0,
+            kind: DeviceKind::Audio,
+            slot,
+            ..
+        } => {
+            // A deliberate change in the rack supersedes the original group-time default.
+            if let Some(card) = saved
+                .get_mut("devices")
+                .and_then(|cards| cards.get_mut(slot))
+                .and_then(Value::as_object_mut)
+                && card.get("kind").and_then(Value::as_i64) == Some(28)
+            {
+                card.remove("bypassed");
+            }
+            return;
+        }
         RackEdit::MoveChild {
             chain: 0,
             kind,
@@ -186,6 +203,7 @@ pub(crate) fn remap(rack: &mut Value, edit: &RackEdit) {
         }
         RackEdit::RemoveChain { .. }
         | RackEdit::DuplicateChain { .. }
+        | RackEdit::AddHostedInstrumentChain { .. }
         | RackEdit::AddChain { .. } => {
             // Multi-chain racks cannot be ungrouped. Never apply the old
             // single-chain extras to a different chain after a later removal.

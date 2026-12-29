@@ -55,6 +55,20 @@ impl ExportFormat {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StemRouting {
+    /// Nota 0.64.1 mutes every other non-return track, including group buses.
+    Nota,
+    /// Keep the path through parent buses open and print groups with their members.
+    GroupMix,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StemDestination {
+    NewFolder,
+    ExistingFolder,
+}
+
 #[derive(Clone, Debug)]
 pub struct ExportOptions {
     pub format: ExportFormat,
@@ -62,6 +76,8 @@ pub struct ExportOptions {
     /// Half-open range in frames at the export rate. Defaults to the full arrangement.
     pub range: Option<Range<u64>>,
     pub one_bar_tail: bool,
+    pub stem_routing: StemRouting,
+    pub stem_destination: StemDestination,
     pub normalize: bool,
     pub dither: bool,
     pub mp3_bitrate_kbps: u16,
@@ -77,6 +93,8 @@ impl Default for ExportOptions {
             sample_rate: 48_000,
             range: None,
             one_bar_tail: false,
+            stem_routing: StemRouting::Nota,
+            stem_destination: StemDestination::NewFolder,
             normalize: false,
             dither: false,
             mp3_bitrate_kbps: 320,
@@ -205,8 +223,9 @@ pub fn export_mix_with_progress<R: ExportRenderer>(
     })
 }
 
-/// Each source is rendered through the same group, return and master path as the mix.
-/// The complete stem set is published to a new directory in one operation.
+/// Render each non-return track with the selected group routing and the original returns.
+/// A new folder is published atomically. In a selected existing folder, each
+/// complete file is published without replacement after checking the entire set.
 pub fn export_stems(
     doc: &ProjectDocument,
     destination: &Path,
@@ -238,7 +257,14 @@ pub fn export_stems_with_progress<R: ExportRenderer>(
     mut prepare: impl FnMut(&ProjectDocument, u32) -> Result<R, ExportError>,
     mut progress: impl FnMut(ExportProgress),
 ) -> Result<ExportReport, ExportError> {
-    let parent = publish::destination_parent(destination, cancel)?;
+    let parent = match options.stem_destination {
+        StemDestination::NewFolder => publish::destination_parent(destination, cancel)?,
+        StemDestination::ExistingFolder => {
+            check_cancel(cancel)?;
+            publish::existing_folder(destination)?;
+            destination
+        }
+    };
     progress(ExportProgress::Preparing);
     let mut mix = Offline::with_renderer(doc, options, cancel, &mut prepare)?;
     let stem_options = ExportOptions {
@@ -252,12 +278,10 @@ pub fn export_stems_with_progress<R: ExportRenderer>(
     let stems: Vec<_> = tracks
         .iter()
         .enumerate()
-        .filter(|(_, track)| matches!(track["type"].as_i64().unwrap_or(0), 0 | 1))
+        .filter(|(_, track)| track["type"] != 2)
         .collect();
     if stems.is_empty() {
-        return Err(ExportError::Invalid(
-            "there are no audio or instrument tracks",
-        ));
+        return Err(ExportError::Invalid("there are no non-return tracks"));
     }
     let gain = if options.normalize {
         mix.scan(|completed, total| progress(ExportProgress::MeasuringPeak { completed, total }))?
@@ -272,14 +296,7 @@ pub fn export_stems_with_progress<R: ExportRenderer>(
     let mut files = Vec::with_capacity(count);
     for (index, track) in stems {
         check_cancel(cancel)?;
-        let mut manifest = doc.manifest().clone();
-        let tracks = manifest["tracks"].as_array_mut().expect("validated tracks");
-        for (track_index, track) in tracks.iter_mut().enumerate() {
-            if index != track_index && matches!(track["type"].as_i64().unwrap_or(0), 0 | 1) {
-                clear_track_sources(track);
-            }
-        }
-        let isolated = doc.with_manifest(manifest)?;
+        let isolated = stem_snapshot(doc, index, files.is_empty(), options.stem_routing)?;
         let name = format!(
             "{:02} {} {}.{}",
             files.len() + 1,
@@ -291,6 +308,10 @@ pub fn export_stems_with_progress<R: ExportRenderer>(
             track["id"].as_i64().unwrap_or(index as i64),
             options.format.extension()
         );
+        let path = destination.join(&name);
+        if options.stem_destination == StemDestination::ExistingFolder {
+            publish::require_vacant(&path)?;
+        }
         let mut file = File::create_new(stage.path().join(&name))?;
         progress(ExportProgress::Preparing);
         let mut render = Offline::with_renderer(&isolated, &stem_options, cancel, &mut prepare)?;
@@ -304,13 +325,30 @@ pub fn export_stems_with_progress<R: ExportRenderer>(
             });
         })?;
         file.sync_all()?;
-        files.push(destination.join(name));
+        files.push(path);
     }
     progress(ExportProgress::Publishing);
     check_cancel(cancel)?;
-    publish::directory(stage.path(), destination)
-        .map_err(|error| publish::destination_error(destination, error))?;
-    let _ = stage.keep();
+    match options.stem_destination {
+        StemDestination::NewFolder => {
+            publish::rename_noreplace(stage.path(), destination)
+                .map_err(|error| publish::destination_error(destination, error))?;
+            let _ = stage.keep();
+        }
+        StemDestination::ExistingFolder => {
+            publish::existing_folder(destination)?;
+            for path in &files {
+                publish::require_vacant(path)?;
+            }
+            for path in &files {
+                let staged = stage
+                    .path()
+                    .join(path.file_name().expect("generated stem name"));
+                publish::rename_noreplace(&staged, path)
+                    .map_err(|error| publish::destination_error(path, error))?;
+            }
+        }
+    }
     Ok(ExportReport {
         frames,
         gain,
@@ -318,12 +356,47 @@ pub fn export_stems_with_progress<R: ExportRenderer>(
     })
 }
 
-fn clear_track_sources(track: &mut Value) {
-    for key in ["audioClips", "midiClips", "takes", "sessionSlots"] {
-        if track.get(key).is_some() {
-            track[key] = json!([]);
+fn ancestors(tracks: &[Value], index: usize) -> impl Iterator<Item = usize> + '_ {
+    std::iter::successors(Some(index), |&i| {
+        let parent = usize::try_from(tracks[i]["groupId"].as_u64()?).ok()?;
+        (parent < tracks.len()).then_some(parent)
+    })
+    .skip(1)
+    .take(tracks.len())
+}
+
+fn stem_snapshot(
+    doc: &ProjectDocument,
+    target: usize,
+    first: bool,
+    routing: StemRouting,
+) -> Result<ProjectDocument, ExportError> {
+    let mut manifest = doc.manifest().clone();
+    let tracks = manifest["tracks"].as_array_mut().expect("validated tracks");
+    let original = doc.manifest()["tracks"]
+        .as_array()
+        .expect("validated tracks");
+    for (i, track) in tracks.iter_mut().enumerate() {
+        if track["type"] == 2 {
+            continue;
         }
+        // SetMute(true) clears Solo. Only the first target has never been muted
+        // by a previous pass. Keep clips intact for MIDI routing and pre-fader keys.
+        if !first || i != target || track["solo"] != true {
+            track["solo"] = json!(false);
+            track["muteBeforeSolo"] = json!(false);
+        }
+        let muted = if i == target {
+            false
+        } else if routing == StemRouting::GroupMix {
+            !ancestors(original, target).any(|parent| parent == i)
+                && (track["mute"] == true || !ancestors(original, i).any(|parent| parent == target))
+        } else {
+            true
+        };
+        track["mute"] = json!(muted);
     }
+    Ok(doc.with_session_manifest(manifest)?)
 }
 
 struct Offline<'a, R> {

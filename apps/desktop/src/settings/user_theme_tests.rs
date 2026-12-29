@@ -552,6 +552,11 @@ fn f2080_catalog_themes_can_be_selected_and_removed_without_copying_to_themes() 
     assert!(button(&page, "Local Theme").is_some());
     assert!(button(&page, "Conflicting Catalog Name").is_none());
     assert!(button(&page, "Reserved Catalog Name").is_none());
+    assert_eq!(appearance_node(&page, "Catalog Night").1.has_popup(), None);
+    assert_eq!(
+        appearance_node(&page, "Local Theme").1.has_popup(),
+        Some(accesskit::HasPopup::Menu)
+    );
     let description = button(&page, "Catalog Night").unwrap().1.unwrap();
     for field in [
         "Example Designer",

@@ -12,7 +12,9 @@ from unittest.mock import patch
 
 from check_rollup import COMMON, FORMATS, PLATFORM, ledger
 from inventory import release_version, sha256
+from native import command
 from package import ARTIFACT_CONTENT_CHECKS, ROOT, TARGETS, container, file_names, layout
+from source_build import cargo_args
 
 
 class EvidenceRollupTest(unittest.TestCase):
@@ -30,7 +32,7 @@ class EvidenceRollupTest(unittest.TestCase):
         result = subprocess.run([sys.executable, "-B", Path(__file__).with_name("check_rollup.py"), *args],
                                 capture_output=True, text=True, check=False)
         self.assertEqual(result.returncode, code, result.stderr)
-        return result.stderr if code == 1 else json.loads(result.stdout)
+        return json.loads(result.stdout) if result.stdout else result.stderr
 
     @staticmethod
     def write_elf(path, arch):
@@ -79,6 +81,8 @@ class EvidenceRollupTest(unittest.TestCase):
                   "evidence": {capture.name: sha256(capture)},
                   "checks": {name: {"status": "PASS", "evidence": capture.name} for name in (*COMMON, *PLATFORM[kind])}}
         if kind == "linux":
+            for dep in distribution["verified"]["native_dependencies"].values():
+                dep["maximum_glibc_symbol_version"] = "2.28"
             output = directory / ("a" * 32 + f"-ndms-{self.version}")
             binaries = output / "bin"
             resources = output / "share/ndms"
@@ -151,6 +155,55 @@ class EvidenceRollupTest(unittest.TestCase):
             self.assertEqual(evidence["gaps"], [])
             self.assertEqual(evidence["distribution"]["status"], "UNRESOLVED")
         self.assertEqual(result["targets"]["x86_64-apple-darwin"]["ledger_status"], "NOT RUN")
+
+    def test_local_builds_need_six_stages_matching_both_notes_and_one_source_archive(self):
+        tag = "v" + self.version
+        args = ["--check-builds", tag]
+        plan = self.run_rollup(args, 2)
+        self.assertEqual(set(plan["targets"]), set(TARGETS))
+        self.assertTrue(all(row["status"] == "NOT RUN" for row in plan["targets"].values()))
+        self.assertIn(tag, self.run_rollup(["--check-builds", tag + "-rc"], 1))
+        head = command("git", "rev-parse", "HEAD", cwd=ROOT).decode().strip()
+        documents = ["CHANGELOG.md", *(f"docs/release-notes/{self.version}.{lang}.md" for lang in ("en", "ja"))]
+        hashes = {name: hashlib.sha256(command("git", "show", f"{head}:{name}", cwd=ROOT)).hexdigest()
+                  for name in documents}
+        for lang, name in zip(("en", "ja"), documents[1:], strict=True):
+            self.assertEqual(plan["release_notes"][lang], (ROOT / name).read_text(encoding="utf-8"))
+        for target in sorted(TARGETS, key=lambda key: TARGETS[key][0] == "linux"):
+            artifact, reports = self.build_receipts(target)
+            report = reports["distribution"]
+            report["local_check"] = {"status": "PASS", "issues": [], "tag": tag, "release_documents_sha256": hashes}
+            report["source_checkout"] = {
+                "checkout_commit": head, "cargo_lock_sha256": sha256(ROOT / "Cargo.lock"),
+                "binary_build_source": {
+                    "method": "cargo-release-from-archive-v2", "archive_sha256": "8" * 64,
+                    "command": cargo_args(target), "commit": head,
+                    "executables": dict.fromkeys(file_names(TARGETS[target][0]), "e" * 64),
+                },
+            }
+            path = artifact.with_name("stage.json")
+            args.extend(self.command("distribution", path, report))
+        self.assertEqual(self.run_rollup(args, 0)["status"], "PASS")
+        self.assertEqual(self.run_rollup(args[:-3], 2)["status"], "INCOMPLETE")
+
+        def issue():
+            command_args = [*args[:-3], *self.command("distribution", path, report)]
+            return self.run_rollup(command_args, 1)["targets"][target]["issues"]
+
+        original = hashes[documents[-1]]
+        hashes[documents[-1]] = "0" * 64
+        self.assertIn("release_documents", issue())
+        hashes[documents[-1]] = original
+        build = report["source_checkout"]["binary_build_source"]
+        build["archive_sha256"] = "9" * 64
+        self.assertIn("source_archive", issue())
+        build["archive_sha256"] = "8" * 64
+        helper = report["verified"]["native_dependencies"]["ndms-script-host"]
+        helper["maximum_glibc_symbol_version"] = "2.34"
+        self.assertEqual(issue(), ["glibc_symbols"])
+        helper["maximum_glibc_symbol_version"] = "2.28"
+        report["local_check"]["status"] = "FAIL"
+        self.assertIn("local_payload", issue())
 
     def test_preserves_notice_inventory_and_verifies_packaged_runtime(self):
         target = "x86_64-unknown-linux-gnu"

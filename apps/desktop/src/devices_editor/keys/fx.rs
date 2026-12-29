@@ -3,18 +3,23 @@
 // KeysInstrumentCard and KeysTremView at ea4778c2.
 
 use super::*;
-use crate::devices_editor::parameters::{instrument_control, record_touch};
 use egui::{Align, Layout, RichText, pos2, vec2};
-
-pub(super) struct Panel<'a> {
-    pub card: Card<'a>,
-    pub chain: Chain<'a>,
-    pub parameter: &'a dyn Fn(&str) -> Option<(usize, f64)>,
-    pub commands: &'a mut Vec<Command>,
-}
+use ndms_instruments::keys_authoring::{CABINETS, DIVISIONS};
 
 impl Panel<'_> {
-    pub fn show(&mut self, ui: &mut Ui, phase: Option<f32>) {
+    pub(super) fn fx(&mut self, ui: &mut Ui, phase: Option<f32>) {
+        let cab = (self.value("cab") * 3.).round() as usize;
+        let mut chain = Vec::new();
+        for (id, name) in [
+            ("preon", "preamp"),
+            ("tremon", "trem"),
+            ("phaseron", "phaser"),
+            ("choruson", "chorus"),
+        ] {
+            chain.push(if self.value(id) >= 0.5 { name } else { "—" });
+        }
+        chain.push(CABINETS[cab]);
+        ui.small(chain.join(" → "));
         let gap = 4.0;
         let width = ui.available_width();
         let widths = [80.0, 62.0, 62.0, 72.0, 92.0];
@@ -30,42 +35,29 @@ impl Panel<'_> {
         ui.with_layout(
             Layout::left_to_right(Align::Min).with_main_wrap(true),
             |ui| {
-                ui.spacing_mut().item_spacing = vec2(gap, 2.0);
-                ui.spacing_mut().interact_size.y = 18.0;
-                ui.spacing_mut().button_padding.x = 3.0;
                 self.section(ui, preamp, "Preamp", Some("preon"), |this, ui| {
-                    this.number(ui, "drive", "Drive %", 0.0, 100.0);
-                    this.number(ui, "bass", "Bass dB", -12.0, 12.0);
-                    this.number(ui, "treble", "Treble dB", -12.0, 12.0);
+                    this.knob(ui, "drive", "Drive", PERCENT);
+                    this.knob(ui, "bass", "Bass", Quantity::Linear(-12., 12., "dB", 1));
+                    this.knob(ui, "treble", "Treble", Quantity::Linear(-12., 12., "dB", 1));
                 });
                 self.section(ui, trem, "Tremolo", Some("tremon"), |this, ui| {
                     this.tremolo(ui, phase);
                 });
                 self.section(ui, phaser, "Phaser", Some("phaseron"), |this, ui| {
-                    this.number(ui, "phaserrate", "Rate Hz", 0.05, 5.0);
-                    this.number(ui, "phaserdepth", "Depth %", 0.0, 100.0);
+                    this.knob(ui, "phaserrate", "Rate", Quantity::Log(0.05, 5., "Hz", 2));
+                    this.knob(ui, "phaserdepth", "Depth", PERCENT);
                 });
                 self.section(ui, chorus, "Chorus", Some("choruson"), |this, ui| {
-                    this.number(ui, "chorusmix", "Mix %", 0.0, 100.0);
+                    this.knob(ui, "chorusmix", "Mix", PERCENT);
                     ui.small("2× BBD");
                 });
                 self.section(ui, cabinet, "Cabinet", None, |this, ui| {
-                    this.choices(ui, "cab", &["Off", "Suitcase", "Combo", "DI"]);
+                    this.choices(ui, "cab", &CABINETS);
+                    ui.small(["bypass", "2×12″ wood", "Wurli speaker", "line"][cab]);
                 });
                 self.section(ui, output, "Output", None, |this, ui| {
-                    this.number(ui, "volume", "Volume %", 0.0, 100.0);
-                    let volume = this.value("volume");
-                    if volume <= 0.001 {
-                        ui.small("−∞ dB");
-                    } else {
-                        let db = if volume >= 0.8 {
-                            (volume - 0.8) * 30.0
-                        } else {
-                            60.0 * (volume / 0.8).log10()
-                        };
-                        ui.small(format!("{db:+.1} dB"));
-                    }
-                    this.number(ui, "pan", "Pan %", -100.0, 100.0);
+                    this.knob(ui, "volume", "Volume", Quantity::Keys(Scale::Volume));
+                    this.knob(ui, "pan", "Pan", Quantity::Keys(Scale::Pan));
                 });
             },
         );
@@ -86,14 +78,7 @@ impl Panel<'_> {
                     ui.set_width(ui.available_width());
                     let title = RichText::new(title).small().strong();
                     if let Some(id) = power {
-                        let on = self.value(id) >= 0.5;
-                        let response = ui
-                            .selectable_label(on, title)
-                            .on_hover_text("Toggle effect");
-                        if response.clicked() {
-                            self.set(id, f64::from(!on));
-                        }
-                        if !on {
+                        if !self.toggle(ui, id, title, false) {
                             ui.multiply_opacity(0.65);
                         }
                     } else {
@@ -103,81 +88,6 @@ impl Panel<'_> {
                     body(self, ui);
                 });
         });
-    }
-
-    fn value(&self, id: &str) -> f64 {
-        (self.parameter)(id).map_or(0.0, |(_, value)| value)
-    }
-
-    fn set(&mut self, id: &str, value: f64) {
-        if let Some((index, current)) = (self.parameter)(id)
-            && (value - current).abs() > 1e-7
-        {
-            self.commands.push(Command::SetDeviceParameter {
-                device: self.card.id,
-                index,
-                value,
-            });
-        }
-    }
-
-    fn number(&mut self, ui: &mut Ui, id: &str, label: &str, min: f64, max: f64) {
-        let Some((index, value)) = (self.parameter)(id) else {
-            return;
-        };
-        let exponential = min > 0.0;
-        let scaled = if exponential {
-            min * (max / min).powf(value)
-        } else {
-            min + (max - min) * value
-        };
-        let normalized = |v: f64| {
-            if exponential {
-                (v / min).ln() / (max / min).ln()
-            } else {
-                (v - min) / (max - min)
-            }
-        };
-        let decimals = if exponential {
-            2
-        } else {
-            usize::from(max == 12.0)
-        };
-        ui.push_id(id, |ui| {
-            ui.small(label);
-            let (edit, response, touch) = mixer::number_response_with_touch(
-                ui,
-                scaled,
-                min..=max,
-                (max - min) / 250.0,
-                decimals,
-                label,
-            );
-            instrument_control(ui, &response, self.card, self.chain, index);
-            record_touch(
-                ui,
-                self.card,
-                self.chain,
-                index,
-                touch.map(|(v, released)| (normalized(v), released)),
-            );
-            if let Some(edit) = edit {
-                self.set(id, normalized(edit).clamp(0.0, 1.0));
-            }
-        });
-    }
-
-    fn choices(&mut self, ui: &mut Ui, id: &str, labels: &[&str]) {
-        let limit = (labels.len() - 1) as f64;
-        let current = (self.value(id) * limit).round() as usize;
-        for (i, label) in labels.iter().enumerate() {
-            if ui
-                .selectable_label(i == current, RichText::new(*label).small())
-                .clicked()
-            {
-                self.set(id, i as f64 / limit);
-            }
-        }
     }
 
     fn tremolo(&mut self, ui: &mut Ui, phase: Option<f32>) {
@@ -200,13 +110,16 @@ impl Panel<'_> {
             let (rect, _) =
                 ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::hover());
             let painter = window(ui, rect);
-            let depth = self.value("tremdepth") as f32
-                * if self.value("tremon") >= 0.5 {
-                    1.0
-                } else {
-                    0.15
-                };
-            let plot = rect.shrink(4.0);
+            let on = self.value("tremon") >= 0.5;
+            let stereo = self.value("tremmode") >= 0.5;
+            let depth = self.value("tremdepth") as f32 * if on { 1.0 } else { 0.15 };
+            let mut plot = rect.shrink(4.);
+            plot.max.y -= 12.;
+            painter.hline(
+                plot.x_range(),
+                plot.center().y,
+                Stroke::new(1., theme::GRID),
+            );
             let line = |sign, color| {
                 let points = samples[..count]
                     .iter()
@@ -214,37 +127,50 @@ impl Panel<'_> {
                     .map(|(i, sample)| {
                         pos2(
                             plot.left() + i as f32 * plot.width() / (count - 1) as f32,
-                            plot.center().y - sign * sample * depth * plot.height() * 0.5,
+                            plot.center().y - sign * sample * depth * (plot.height() * 0.5 - 4.),
                         )
                     })
                     .collect();
                 painter.add(Shape::line(points, Stroke::new(1.3, theme::color(color))));
             };
-            if self.value("tremmode") >= 0.5 {
+            if stereo {
                 line(-1.0, theme::MUTED);
             }
-            line(1.0, theme::AMBER);
+            let ink = if on { theme::AMBER } else { theme::MUTED };
+            line(1.0, ink);
             painter.vline(
                 plot.left() + preview.phase * plot.width(),
                 plot.y_range(),
                 Stroke::new(1.0, theme::color(theme::SUBTLE)),
             );
+            painter.text(
+                plot.min,
+                Align2::LEFT_TOP,
+                if stereo { "L R" } else { "mono" },
+                FontId::proportional(9.),
+                theme::MUTED,
+            );
+            let bar = Rect::from_center_size(
+                pos2(rect.center().x, rect.bottom() - 8.),
+                vec2(rect.width() - 16., 6.),
+            );
+            painter.rect_filled(bar, 3., theme::GRID);
+            let pan = if stereo && on {
+                preview.value * depth
+            } else {
+                0.
+            };
+            painter.circle_filled(bar.center() + vec2(pan * bar.width() * 0.5, 0.), 3., ink);
         }
         ui.horizontal_wrapped(|ui| {
             self.choices(ui, "tremmode", &["Mono", "Stereo"]);
             self.choices(ui, "tremsync", &["Free", "Tempo"]);
         });
         if self.value("tremsync") >= 0.5 {
-            ui.horizontal_wrapped(|ui| {
-                self.choices(
-                    ui,
-                    "tremrate",
-                    &["1/1", "1/2", "1/4", "1/8", "1/8T", "1/16", "1/16T", "1/32"],
-                )
-            });
+            ui.horizontal_wrapped(|ui| self.choices(ui, "tremrate", &DIVISIONS));
         } else {
-            self.number(ui, "tremrate", "Rate Hz", 0.5, 15.0);
+            self.knob(ui, "tremrate", "Rate", Quantity::Log(0.5, 15., "Hz", 1));
         }
-        self.number(ui, "tremdepth", "Depth %", 0.0, 100.0);
+        self.knob(ui, "tremdepth", "Depth", PERCENT);
     }
 }

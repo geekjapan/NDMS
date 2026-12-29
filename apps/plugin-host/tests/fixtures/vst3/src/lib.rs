@@ -25,6 +25,13 @@ type ControllerGain = std::sync::Arc<AtomicU64>;
 type ControllerGain = AtomicU64;
 
 const INSTRUMENT: bool = cfg!(feature = "instrument");
+const SIDECHAIN: bool = cfg!(feature = "sidechain") && !INSTRUMENT;
+const KEY_CHANNELS: i32 = if cfg!(feature = "mono") { 1 } else { 2 };
+const KEY_LAYOUT: SpeakerArrangement = if KEY_CHANNELS == 1 {
+    SpeakerArr::kMono
+} else {
+    SpeakerArr::kStereo
+};
 const CLASS_ID: TUID = if INSTRUMENT {
     uid(0x4e444d53, 0x54455354, 0x4e4f5445, 0x56335431)
 } else {
@@ -104,6 +111,7 @@ struct Gain {
     #[cfg(feature = "mode")]
     cursor: std::sync::atomic::AtomicUsize,
     key: AtomicI32,
+    aux_active: std::sync::atomic::AtomicBool,
     #[cfg(all(feature = "editor", target_os = "macos"))]
     editor: editor::Controller,
     #[cfg(all(feature = "editor", any(target_os = "linux", target_os = "windows")))]
@@ -122,6 +130,7 @@ impl Gain {
             #[cfg(feature = "mode")]
             cursor: Default::default(),
             key: AtomicI32::new(-1),
+            aux_active: Default::default(),
             #[cfg(all(feature = "editor", target_os = "macos"))]
             editor: editor::Controller::default(),
             #[cfg(all(feature = "editor", any(target_os = "linux", target_os = "windows")))]
@@ -173,6 +182,9 @@ impl IComponentTrait for Gain {
     }
 
     unsafe fn getBusCount(&self, kind: MediaType, direction: BusDirection) -> i32 {
+        if SIDECHAIN && kind == AUDIO && direction == INPUT {
+            return 2;
+        }
         i32::from(if INSTRUMENT {
             (kind == AUDIO && direction != INPUT) || (kind == EVENT && direction == INPUT)
         } else {
@@ -187,12 +199,19 @@ impl IComponentTrait for Gain {
         index: i32,
         info: *mut BusInfo,
     ) -> tresult {
-        if unsafe { self.getBusCount(kind, direction) } == 0 || index != 0 || info.is_null() {
+        if !(0..unsafe { self.getBusCount(kind, direction) }).contains(&index) || info.is_null() {
             return kInvalidArgument;
         }
         let info = unsafe { &mut *info };
         info.mediaType = kind;
         info.direction = direction;
+        if index == 1 {
+            info.channelCount = KEY_CHANNELS;
+            info.busType = BusTypes_::kAux as i32;
+            info.flags = 0;
+            utf16(&mut info.name, "Key");
+            return kResultOk;
+        }
         info.channelCount = if kind == EVENT { 16 } else { 2 };
         info.busType = BusTypes_::kMain as i32;
         info.flags = BusInfo_::BusFlags_::kDefaultActive as _;
@@ -206,7 +225,16 @@ impl IComponentTrait for Gain {
     unsafe fn getRoutingInfo(&self, _: *mut RoutingInfo, _: *mut RoutingInfo) -> tresult {
         kNotImplemented
     }
-    unsafe fn activateBus(&self, _: MediaType, _: BusDirection, _: i32, _: TBool) -> tresult {
+    unsafe fn activateBus(
+        &self,
+        kind: MediaType,
+        direction: BusDirection,
+        index: i32,
+        state: TBool,
+    ) -> tresult {
+        if kind == AUDIO && direction == INPUT && index == 1 {
+            self.aux_active.store(state != 0, Ordering::Relaxed);
+        }
         kResultOk
     }
     unsafe fn setActive(&self, _: TBool) -> tresult {
@@ -240,11 +268,12 @@ impl IAudioProcessorTrait for Gain {
         output: *mut SpeakerArrangement,
         outputs: i32,
     ) -> tresult {
-        if inputs != i32::from(!INSTRUMENT) || outputs != 1 || output.is_null() {
+        if inputs != unsafe { self.getBusCount(AUDIO, INPUT) } || outputs != 1 || output.is_null() {
             return kResultFalse;
         }
         if unsafe {
             *output == SpeakerArr::kStereo
+                && (!SIDECHAIN || (!input.is_null() && *input.add(1) == KEY_LAYOUT))
                 && (INSTRUMENT || (!input.is_null() && *input == SpeakerArr::kStereo))
         } {
             kResultOk
@@ -254,14 +283,21 @@ impl IAudioProcessorTrait for Gain {
     }
     unsafe fn getBusArrangement(
         &self,
-        _: BusDirection,
+        direction: BusDirection,
         index: i32,
         layout: *mut SpeakerArrangement,
     ) -> tresult {
-        if index != 0 || layout.is_null() {
+        if !(0..unsafe { self.getBusCount(AUDIO, direction) }).contains(&index) || layout.is_null()
+        {
             return kInvalidArgument;
         }
-        unsafe { *layout = SpeakerArr::kStereo };
+        unsafe {
+            *layout = if index == 1 {
+                KEY_LAYOUT
+            } else {
+                SpeakerArr::kStereo
+            }
+        };
         kResultOk
     }
     unsafe fn canProcessSampleSize(&self, size: i32) -> tresult {
@@ -338,7 +374,7 @@ impl IAudioProcessorTrait for Gain {
             }
             return kResultOk;
         }
-        if data.numInputs != i32::from(!INSTRUMENT)
+        if data.numInputs != unsafe { self.getBusCount(AUDIO, INPUT) }
             || data.numOutputs != 1
             || (!INSTRUMENT && data.inputs.is_null())
             || data.outputs.is_null()
@@ -362,6 +398,15 @@ impl IAudioProcessorTrait for Gain {
                 return kInvalidArgument;
             }
             Some(unsafe { input.__field0.channelBuffers32 })
+        };
+        let aux = if SIDECHAIN && self.aux_active.load(Ordering::Relaxed) {
+            let bus = unsafe { &*data.inputs.add(1) };
+            if bus.numChannels != KEY_CHANNELS {
+                return kInvalidArgument;
+            }
+            Some(unsafe { bus.__field0.channelBuffers32 })
+        } else {
+            None
         };
         let output_channels = unsafe { output.__field0.channelBuffers32 };
         let events = unsafe { ComRef::from_raw(data.inputEvents) };
@@ -404,7 +449,10 @@ impl IAudioProcessorTrait for Gain {
                     || if key == -1 { 0.0 } else { 1.0 },
                     |input| unsafe { *(*input.add(channel)).add(frame) },
                 );
-                let value = sample * gain as f32;
+                let sidechain = aux.map_or(0.0, |channels| unsafe {
+                    *(*channels.add(channel.min(KEY_CHANNELS as usize - 1))).add(frame)
+                });
+                let value = sample * gain as f32 + sidechain;
                 // Sign distinguishes the requested process mode even when PDC aligns the output.
                 #[cfg(feature = "mode")]
                 let value = delay.map_or(value, |start| {

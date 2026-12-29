@@ -73,6 +73,37 @@ fn preview_loops_and_saturated_cancel_releases_generated_voices() {
 }
 
 #[test]
+fn pattern_slot_preview_replaces_notes_and_restores_the_original_without_heap_work() {
+    let base = document(None, false);
+    let mut renderer = Renderer::prepare(&base, RATE).unwrap();
+    let readback = renderer.observe_instruments().unwrap().unwrap();
+    let (mut control, mut audio) = connect(renderer, FIRST);
+    let mut frames = [[0.; 2]; 128];
+    control.play();
+    control.queue_slot(FIRST, 0, 0).unwrap();
+    audio.process(&mut frames);
+    assert_eq!(readback.sounding_notes(0), Some([0, 1 << 8]));
+
+    for (pitch, muted) in [(60, false), (62, false), (62, true)] {
+        let mut manifest = base.manifest().clone();
+        let hit = &mut manifest["tracks"][0]["sessionSlots"][0]["notes"][0];
+        hit["pitch"] = json!(pitch);
+        hit["muted"] = json!(muted);
+        let edited = base.with_manifest(manifest).unwrap();
+        let edit = MidiPreview::prepare_slot_notes(&edited, f64::from(RATE), 0, 0).unwrap();
+        control.preview_midi(FIRST, edit).unwrap();
+        assert_eq!(memory_operations(|| audio.process(&mut frames)), (0, 0));
+        let keys = if muted { 0 } else { 1 << pitch };
+        assert_eq!(readback.sounding_notes(0), Some([keys, 0]));
+    }
+    control.cancel_midi_preview();
+    assert_eq!(memory_operations(|| audio.process(&mut frames)), (0, 0));
+    assert_eq!(readback.sounding_notes(0), Some([0, 1 << 8]));
+    assert_eq!(control.snapshot().position, 5 * 128);
+    assert!(!control.snapshot().render_faulted);
+}
+
+#[test]
 fn scene_launch_and_new_revision_discard_preview_without_note_leaks() {
     let base = document(Some(55), false);
     let mut renderer = Renderer::prepare(&base, RATE).unwrap();

@@ -4,7 +4,13 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 
-use super::{Entry, kit_samples, library::OtherFile};
+use std::sync::{Arc, OnceLock};
+
+use super::{
+    Entry, Scan, ScanResult, kit_samples,
+    library::{self, OtherFile},
+    user_dirs,
+};
 
 const HISTORY_CAP: usize = 100;
 type Location = Option<PathBuf>;
@@ -30,10 +36,13 @@ pub(super) enum KeyAction {
     Audition,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Files {
     pub(super) mode: Mode,
     pub(super) volumes: Option<Vec<PathBuf>>,
+    // A one-level read belongs only to this visit. It never joins the library index.
+    listing: Option<Arc<OnceLock<ScanResult>>>,
+    pub(super) pending_file: Option<PathBuf>,
     pub(super) cursor: Option<PathBuf>,
     pub(super) edit_path: Option<String>,
     pub(super) focus_path: bool,
@@ -96,6 +105,42 @@ impl<'a> Row<'a> {
     }
 }
 
+pub(super) fn file_icon(ui: &mut eframe::egui::Ui, path: Option<&Path>) {
+    use eframe::egui::{Sense, Stroke, StrokeKind, vec2};
+    let (rect, _) = ui.allocate_exact_size(vec2(12., 12.), Sense::hover());
+    let ink = ui.visuals().weak_text_color();
+    let painter = ui.painter();
+    match path {
+        None => {
+            painter.rect_stroke(
+                rect.shrink2(vec2(2., 0.)),
+                1.,
+                Stroke::new(1., ink),
+                StrokeKind::Inside,
+            );
+        }
+        Some(path) if super::is_midi(path) => {
+            for (x, y) in [(0., 8.), (4., 5.), (7., 2.)] {
+                painter.hline(
+                    rect.left() + x..=rect.left() + x + 4.,
+                    rect.top() + y,
+                    Stroke::new(2., ink),
+                );
+            }
+        }
+        Some(_) => {
+            for (i, h) in [2., 4., 6., 3., 1.].into_iter().enumerate() {
+                let y = rect.center().y;
+                painter.vline(
+                    rect.left() + 1. + 2.5 * i as f32,
+                    y - h..=y + h,
+                    Stroke::new(1.5, ink),
+                );
+            }
+        }
+    }
+}
+
 pub(super) fn name(path: &Path) -> &str {
     path.file_name()
         .and_then(|name| name.to_str())
@@ -145,6 +190,22 @@ impl Files {
                 entries.push(pack.clone());
             }
         }
+        let retained = |path: &Path| {
+            directories.contains_key(path)
+                || kit_samples::is_folder(path)
+                || path.is_absolute() && !self.directories.contains_key(path)
+        };
+        self.back.retain(|p| p.as_deref().is_none_or(retained));
+        self.forward.retain(|p| p.as_deref().is_none_or(retained));
+        if self.location.as_deref().is_some_and(|p| !retained(p)) {
+            self.set_location(None);
+        } else if self
+            .location
+            .as_ref()
+            .is_some_and(|p| directories.contains_key(p))
+        {
+            self.listing = None;
+        }
         self.roots = roots;
         self.directories = directories;
         self.other_files
@@ -157,14 +218,56 @@ impl Files {
                 self.files.entry(parent.to_owned()).or_default().push(index);
             }
         }
-        let listed =
-            |path: &Path| kit_samples::is_folder(path) || self.directories.contains_key(path);
-        self.back.retain(|p| p.as_deref().is_none_or(listed));
-        self.forward.retain(|p| p.as_deref().is_none_or(listed));
-        self.expanded.retain(|p| listed(p));
-        if self.location.as_ref().is_some_and(|p| !self.can_browse(p)) {
-            self.set_location(None);
+        self.expanded
+            .retain(|p| kit_samples::is_folder(p) || self.directories.contains_key(p));
+    }
+
+    pub(super) fn refresh_listing(&mut self, ctx: &eframe::egui::Context) {
+        let Some(path) = &self.location else {
+            self.volumes.get_or_insert_with(user_dirs::volumes);
+            return;
+        };
+        if self.listing.is_some() || self.can_browse(path) || !path.is_absolute() {
+            return;
         }
+        let result = Arc::new(OnceLock::new());
+        self.listing = Some(result.clone());
+        let path = path.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let read = library::list_folder(&path).map_err(|e| e.to_string());
+            let _ = result.set(read);
+            ctx.request_repaint();
+        });
+    }
+
+    pub(super) fn loading(&self) -> bool {
+        self.listing.as_ref().is_some_and(|job| job.get().is_none())
+    }
+
+    pub(super) fn listing_failed(&self) -> bool {
+        self.listing
+            .as_ref()
+            .is_some_and(|job| matches!(job.get(), Some(Err(_))))
+    }
+
+    fn listed(&self) -> Option<&Scan> {
+        self.listing.as_ref()?.get()?.as_ref().ok()
+    }
+
+    pub(super) fn listed_file(&self, path: &Path) -> bool {
+        self.mode == Mode::Browse
+            && self
+                .listed()
+                .is_some_and(|listing| listing.files.iter().any(|entry| entry.path == path))
+    }
+
+    pub(super) fn listed_folder(&self, path: &Path) -> bool {
+        self.mode == Mode::Browse
+            && (self.location.as_deref() == Some(path) && self.listed().is_some()
+                || self
+                    .listed()
+                    .is_some_and(|listing| listing.directories.iter().any(|p| p == path)))
     }
 
     pub(super) fn replace_other_files(
@@ -178,13 +281,14 @@ impl Files {
     }
 
     pub(super) fn indexed_other_file(&self, path: &Path) -> bool {
-        path.parent()
-            .and_then(|folder| self.other_files.get(folder))
-            .is_some_and(|files| {
-                files
-                    .iter()
-                    .any(|file| Some(file.name.as_os_str()) == path.file_name())
-            })
+        contains_other(&self.other_files, path)
+    }
+
+    pub(super) fn listed_other_file(&self, path: &Path) -> bool {
+        self.mode == Mode::Browse
+            && self
+                .listed()
+                .is_some_and(|scan| contains_other(&scan.other_files, path))
     }
 
     pub(super) fn has_children(&self, path: &Path) -> bool {
@@ -201,6 +305,10 @@ impl Files {
             return;
         }
         self.mode = mode;
+        if mode == Mode::Tree && self.listing.take().is_some() {
+            self.cursor = None;
+            self.pending_file = None;
+        }
         self.edit_path = None;
         self.scroll_to_top = true;
         if self.mode == Mode::Browse {
@@ -236,12 +344,23 @@ impl Files {
         }
     }
 
+    fn browse_parent<'a>(&'a self, path: &'a Path) -> Option<&'a Path> {
+        if let Some(parent) = self.pack_parents.get(path) {
+            return Some(parent);
+        }
+        #[cfg(target_os = "macos")]
+        if path.parent() == Some(Path::new("/Volumes")) {
+            return None;
+        }
+        path.parent().filter(|p| !p.as_os_str().is_empty())
+    }
+
     pub(super) fn breadcrumbs(&self) -> Vec<&Path> {
         let mut segments = Vec::new();
         let mut current = self.location.as_deref();
         while let Some(folder) = current {
             segments.push(folder);
-            current = self.display_parent(folder);
+            current = self.browse_parent(folder);
         }
         segments.reverse();
         segments
@@ -276,7 +395,11 @@ impl Files {
     }
 
     pub(super) fn go(&mut self, location: Location) {
-        if self.location == location || location.as_ref().is_some_and(|p| !self.can_browse(p)) {
+        if self.location == location
+            || location
+                .as_ref()
+                .is_some_and(|p| !p.is_absolute() && !self.can_browse(p))
+        {
             return;
         }
         self.forward.clear();
@@ -300,7 +423,7 @@ impl Files {
             }
             KeyAction::Up => {
                 if let Some(folder) = &self.location {
-                    self.go(self.parent(folder));
+                    self.go(self.browse_parent(folder).map(Path::to_owned));
                 }
             }
             _ => {}
@@ -309,6 +432,8 @@ impl Files {
 
     fn set_location(&mut self, location: Location) {
         self.location = location;
+        self.listing = None;
+        self.pending_file = None;
         self.cursor = None;
         self.edit_path = None;
         self.scroll_to_top = true;
@@ -367,25 +492,33 @@ impl Files {
             // Approved local drives may be stored with the verbatim Windows prefix.
             path = PathBuf::from(format!(r"\\?\{}", path.to_str()?.replace('/', "\\")));
         }
-        if !self.roots.iter().any(|root| path.starts_with(root)) {
+        if self.roots.iter().any(|root| path.starts_with(root)) {
+            if let Some((path, _)) = self.directories.get_key_value(&path) {
+                return Some((Some(path.clone()), None));
+            }
+            if let Ok(index) = library.binary_search_by(|entry| entry.path.cmp(&path)) {
+                let entry = &library[index];
+                let parent = entry.path.parent()?;
+                if entry.playable() && self.indexed_folder(parent) {
+                    return Some((Some(parent.to_owned()), Some(entry.path.clone())));
+                }
+            }
+        }
+        if !path.is_absolute() || path.canonicalize().ok()? != path {
             return None;
         }
-        // Only paths already indexed under approved roots are available to navigation.
-        if let Some((path, _)) = self.directories.get_key_value(&path) {
-            return Some((Some(path.clone()), None));
+        if path.is_dir() {
+            return Some((Some(path), None));
         }
-        let index = library
-            .binary_search_by(|entry| entry.path.cmp(&path))
-            .ok()?;
-        let entry = &library[index];
-        if !entry.playable() {
+        let parent = path.parent()?;
+        if self.indexed_folder(parent)
+            || !path.is_file()
+            || !(library::supported(&path) || super::is_midi(&path))
+            || name(&path).starts_with('.')
+        {
             return None;
         }
-        let file = &entry.path;
-        let folder = file
-            .parent()
-            .filter(|folder| self.directories.contains_key(*folder))?;
-        Some((Some(folder.to_owned()), Some(file.clone())))
+        Some((Some(parent.to_owned()), Some(path)))
     }
 
     pub(super) fn tree_rows<'a>(
@@ -393,6 +526,7 @@ impl Files {
         library: &'a [Entry],
         matches: &[&'a Entry],
         query: &str,
+        single_root: Option<&Path>,
         folder_matches: impl Fn(&Path) -> bool,
     ) -> Vec<Row<'a>> {
         let mut rows = Vec::new();
@@ -423,7 +557,9 @@ impl Files {
             if searching && !visible.contains(row.path) {
                 continue;
             }
-            if row.file.is_none() && (searching || self.expanded.contains(row.path)) {
+            let hide = Some(row.path) == single_root;
+            if row.file.is_none() && (hide || searching || self.expanded.contains(row.path)) {
+                let child_depth = if hide { 0 } else { row.depth + 1 };
                 if let Some(files) = self.files.get(row.path) {
                     stack.extend(
                         files
@@ -431,7 +567,7 @@ impl Files {
                             .rev()
                             .map(|&index| &library[index])
                             .filter(|entry| entry.playable())
-                            .map(|entry| Row::file(entry, row.depth + 1)),
+                            .map(|entry| Row::file(entry, child_depth)),
                     );
                 }
                 if let Some(children) = self.directories.get(row.path) {
@@ -440,11 +576,13 @@ impl Files {
                             .iter()
                             .rev()
                             .filter(|p| self.display_parent(p) == Some(row.path))
-                            .map(|p| Row::folder(p, row.depth + 1)),
+                            .map(|p| Row::folder(p, child_depth)),
                     );
                 }
             }
-            rows.push(row);
+            if !hide {
+                rows.push(row);
+            }
         }
         rows
     }
@@ -456,8 +594,12 @@ impl Files {
         sample_matches: impl Fn(&Entry) -> bool,
         other_terms: Option<&[&str]>,
     ) -> Vec<Row<'a>> {
+        let listing = self.listed();
         let directories = match self.location.as_ref() {
-            Some(folder) => self.directories.get(folder).map_or(&[][..], Vec::as_slice),
+            Some(folder) => listing
+                .map(|scan| &scan.directories)
+                .or_else(|| self.directories.get(folder))
+                .map_or(&[][..], Vec::as_slice),
             None => &self.roots,
         };
         let mut rows: Vec<_> = directories
@@ -466,7 +608,25 @@ impl Files {
             .filter(|path| folder_matches(path))
             .map(|path| Row::folder(path, 0))
             .collect();
+        if self.location.is_none()
+            && let Some(volumes) = &self.volumes
+        {
+            rows.extend(
+                volumes
+                    .iter()
+                    .filter(|path| !self.roots.contains(path) && folder_matches(path))
+                    .map(|path| Row::folder(path, 0)),
+            );
+        }
         let first_file = rows.len();
+        if let Some(scan) = listing {
+            rows.extend(
+                scan.files
+                    .iter()
+                    .filter(|entry| sample_matches(entry))
+                    .map(|entry| Row::file(entry, 0)),
+            );
+        }
         if let Some(files) = self
             .location
             .as_ref()
@@ -487,10 +647,11 @@ impl Files {
             rows.push(Row::file(entry, 0));
         }
         if let Some(terms) = other_terms
-            && let Some(files) = self
-                .location
-                .as_ref()
-                .and_then(|folder| self.other_files.get(folder))
+            && let Some(files) = self.location.as_ref().and_then(|folder| {
+                self.other_files
+                    .get(folder)
+                    .or_else(|| listing?.other_files.get(folder))
+            })
         {
             rows.extend(
                 files
@@ -502,6 +663,16 @@ impl Files {
         }
         rows
     }
+}
+
+fn contains_other(entries: &BTreeMap<PathBuf, Vec<OtherFile>>, path: &Path) -> bool {
+    path.parent()
+        .and_then(|folder| entries.get(folder))
+        .is_some_and(|files| {
+            files
+                .iter()
+                .any(|file| Some(file.name.as_os_str()) == path.file_name())
+        })
 }
 
 fn local_file_uri(suffix: &str) -> Option<PathBuf> {
