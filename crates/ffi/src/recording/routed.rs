@@ -13,7 +13,7 @@ pub(super) struct Press {
     source: i32,
     token: u64,
     pitch: u8,
-    velocity: u8,
+    velocity: f32,
     start: Option<f64>,
     expression: [Option<f32>; 3],
 }
@@ -57,7 +57,7 @@ fn held(press: &Press, beat: f64) -> HeldNote {
             pitch: i32::from(press.pitch),
             source: press.source,
             start_beat: beat,
-            velocity: f32::from(press.velocity) / 127.0,
+            velocity: press.velocity,
         },
         token: Some(press.token),
         down: true,
@@ -199,7 +199,7 @@ fn apply(
                 source,
                 token: note_id,
                 pitch,
-                velocity: ndms_midi::velocity_byte(velocity).max(1),
+                velocity,
                 start: playing.then_some(beat),
                 expression: [None; 3],
             };
@@ -469,9 +469,17 @@ mod tests {
         assert_eq!(nota_engine_set_recording(handle, 0), NotaResult::Ok);
 
         let mut notes = Vec::new();
+        let mut velocities = Vec::new();
         assert_eq!(
             change(handle, |engine| {
                 let index = engine.track_index(destination).unwrap();
+                velocities.extend(
+                    engine.document().manifest()["tracks"][index]["midiClips"][0]["notes"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|note| note["velocity"].as_f64().unwrap() as f32),
+                );
                 notes.extend(
                     engine.document().manifest()["tracks"][index]["midiClips"][0]["notes"]
                         .as_array()
@@ -492,5 +500,7 @@ mod tests {
         nota_engine_destroy(handle);
         notes.sort_by_key(|note| note.0);
         assert_eq!(notes, [(60, 0.002, 0.0625), (64, 0.0, 0.25)]);
+        // Routed notes record the float velocity after the source's MIDI effects.
+        assert_eq!(velocities, [0.8, 0.8]);
     }
 }

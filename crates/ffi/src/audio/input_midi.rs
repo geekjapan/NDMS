@@ -119,25 +119,9 @@ pub(super) fn dispatch(
                     pitch,
                     velocity,
                 },
-                Performance::Controller { controller, value } if controller < 128 => {
-                    MidiEventKind::ControlChange {
-                        controller,
-                        value: (value * 127.0).round() as u8,
-                    }
+                Performance::Controller { controller, value } => {
+                    MidiEventKind::controller(controller, value)
                 }
-                Performance::Controller {
-                    controller: 128,
-                    value,
-                } => MidiEventKind::PitchBend {
-                    value: (8192.0 + value * 8192.0).round().clamp(0.0, 16383.0) as u16,
-                },
-                Performance::Controller {
-                    controller: 129,
-                    value,
-                } => MidiEventKind::ChannelPressure {
-                    value: (value * 127.0).round() as u8,
-                },
-                Performance::Controller { .. } => continue,
                 Performance::Expression {
                     pitch,
                     dimension,

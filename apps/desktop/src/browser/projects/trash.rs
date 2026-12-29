@@ -5,6 +5,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
+use ndms_project::LockedFile;
 use ndms_scripts::LibraryDirectory;
 use serde::{Deserialize, Serialize};
 
@@ -145,9 +146,9 @@ pub(super) fn store(target: &ProjectTarget) -> io::Result<()> {
 }
 
 impl ProjectTarget {
-    pub(in crate::browser) fn lock_for_system_trash(&self) -> io::Result<File> {
+    pub(in crate::browser) fn lock_for_system_trash(&self) -> io::Result<LockedFile> {
         let (manifest, bundle) = super::manifest_file(&self.path)?;
-        bundle.try_lock().map_err(io::Error::other)?;
+        let bundle = LockedFile::try_exclusive(bundle).map_err(io::Error::other)?;
         self.verify_revision(&bundle, &manifest)?;
         if self.original_path().is_none()
             || recovery(&self.path, &bundle, Some(self.revision)) != Some(Recovery::Ready)
@@ -213,7 +214,7 @@ pub(super) fn relocate_unix(
         flags,
         Mode::empty(),
     )?);
-    bundle.try_lock().map_err(io::Error::other)?;
+    let bundle = LockedFile::try_exclusive(bundle).map_err(io::Error::other)?;
     let manifest = bundle_file(&bundle, Path::new("project.json"))?;
     target.verify_revision(&bundle, &manifest)?;
 

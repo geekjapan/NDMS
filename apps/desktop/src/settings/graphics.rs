@@ -2,7 +2,7 @@
 
 use std::{
     cell::RefCell,
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
     rc::Rc,
@@ -10,6 +10,7 @@ use std::{
 };
 
 use eframe::{egui, egui_wgpu, glow, wgpu};
+use ndms_project::LockedFile;
 use serde::{Deserialize, Serialize};
 
 use super::Language;
@@ -568,25 +569,15 @@ fn is_graphics_error(error: &eframe::Error) -> bool {
     )
 }
 
-struct StartLock(File);
-
-impl Drop for StartLock {
-    fn drop(&mut self) {
-        // Closing the file alone leaves the lock with any process that was
-        // launched meanwhile and still inherits the descriptor until exec.
-        let _ = self.0.unlock();
-    }
-}
-
 struct Pending {
-    lock: RefCell<Option<StartLock>>,
+    lock: RefCell<Option<LockedFile>>,
     path: PathBuf,
 }
 
 impl Pending {
     const FILE_NAME: &str = "graphics-start.pending";
 
-    fn lock(root: &Path) -> io::Result<StartLock> {
+    fn lock(root: &Path) -> io::Result<LockedFile> {
         fs::create_dir_all(root)?;
         let file = OpenOptions::new()
             .read(true)
@@ -594,11 +585,10 @@ impl Pending {
             .create(true)
             .truncate(false)
             .open(root.join("graphics-start.lock"))?;
-        file.try_lock().map_err(io::Error::from)?;
-        Ok(StartLock(file))
+        Ok(LockedFile::try_exclusive(file)?)
     }
 
-    fn begin(root: &Path, lock: StartLock, options: Options) -> io::Result<Option<Self>> {
+    fn begin(root: &Path, lock: LockedFile, options: Options) -> io::Result<Option<Self>> {
         let path = root.join(Self::FILE_NAME);
         if Self::read(&path)? == Some(options) {
             // The lock excludes live trials. Re-read the preferences because a
@@ -1518,7 +1508,7 @@ mod tests {
                 assert_eq!(attempt.mode, Mode::Saved);
                 *app_started = true;
                 let lock = attempt.pending.as_ref().unwrap().lock.borrow();
-                inherited.push(lock.as_ref().unwrap().0.try_clone().unwrap());
+                inherited.push(lock.as_ref().unwrap().try_clone().unwrap());
                 assert!(Pending::lock(path).is_err());
                 result.take().unwrap()
             })
@@ -1529,7 +1519,7 @@ mod tests {
         trial(Ok(())).unwrap();
 
         let lock = Pending::lock(path).unwrap();
-        inherited.push(lock.0.try_clone().unwrap());
+        inherited.push(lock.try_clone().unwrap());
         drop(Pending::begin(path, lock, saved).unwrap().unwrap());
         Startup::load(Some(path), false)
             .launch(|attempt, _| {

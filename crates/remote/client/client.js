@@ -29,6 +29,7 @@ const model = {
   socket: null,
   connection: 0,
   token: '',
+  kept: false,
   code: '',
   project: null,
   fresh: false,
@@ -212,19 +213,43 @@ function clearSnapshots() {
   surfaceKey = undefined;
 }
 
+// A host that remembers this phone lets it return in a new tab. Otherwise the token stays in this one.
 function savePairing(value) {
-  try {
-    if (value) sessionStorage.setItem(pairingKey, value);
-    else sessionStorage.removeItem(pairingKey);
-  } catch {
-    // Browsers that disallow storage can still reconnect within this page.
+  for (const [store, used] of [[() => localStorage, model.kept], [() => sessionStorage, !model.kept]]) {
+    try {
+      if (value && used) store().setItem(pairingKey, value);
+      else store().removeItem(pairingKey);
+    } catch {
+      // Browsers that disallow storage can still reconnect within this page.
+    }
+  }
+}
+
+function loadPairing() {
+  for (const [store, kept] of [[() => sessionStorage, false], [() => localStorage, true]]) {
+    try {
+      model.token = store().getItem(pairingKey) ?? '';
+    } catch {
+      // Continue to manual pairing.
+    }
+    if (model.token) {
+      model.kept = kept;
+      return;
+    }
   }
 }
 
 function forgetPairing({ keepTheme = false } = {}) {
   model.token = '';
   savePairing('');
+  model.kept = false;
   if (!keepTheme) remoteTheme.forget();
+}
+
+function pairWith(code) {
+  // A remembered phone shows its earlier token with the code, and keeps it if the code fails.
+  if (!model.kept) forgetPairing({ keepTheme: true });
+  model.code = code;
 }
 
 function forgetProject() {
@@ -301,7 +326,7 @@ function connect() {
       track: Number.isSafeInteger(previous?.you) && previous.you > 0 ? previous.you : 0,
       screen: model.screen, follow: previous?.follow !== false, fc: model.macroFollow, pg: 1,
     };
-    raw(model.code ? { t: 'pair', code: model.code, ...identity } : {
+    raw(model.code ? { t: 'pair', code: model.code, token: model.token || undefined, ...identity } : {
       t: 'hello', token: model.token, ...identity,
     });
   });
@@ -330,6 +355,7 @@ const denied = {
   code: 'Pairing code expired or incorrect. Open NDMS for a new code.',
   expired: 'Pairing code expired. Open NDMS for a new code.',
   locked: 'Too many attempts. Wait and try a new code from NDMS.',
+  replaced: 'Opened in another tab. Reconnect to use this one.',
   rate: 'Too many attempts. Wait and try a new code from NDMS.',
   version: 'This version cannot connect to the host.',
 };
@@ -340,6 +366,7 @@ function receive(message) {
       clearTimeout(handshakeTimer);
       model.code = '';
       if (typeof message.token === 'string') model.token = message.token;
+      model.kept = message.keep === true;
       savePairing(model.token);
       model.connection = message.conn;
       byId('player-name').value = message.name ?? 'NDMS Remote';
@@ -366,7 +393,7 @@ function receive(message) {
       setStatus('blocked', denied[message.why] ?? 'Connection refused. Check the host and pair again.');
       return;
     case 'kicked':
-      forgetPairing();
+      if (!model.kept) forgetPairing();
       clearPresses(false);
       finishGestures(false);
       finishCc(false);
@@ -2519,9 +2546,8 @@ byId('pair-form').addEventListener('submit', event => {
   const code = field.value.trim();
   field.value = '';
   if (/^[0-9]{4}$/.test(code)) {
-    forgetPairing({ keepTheme: true });
+    pairWith(code);
     forgetProject();
-    model.code = code;
     connect();
   }
 });
@@ -2531,7 +2557,7 @@ byId('leave').addEventListener('click', () => {
   finishGestures(true);
   finishCc(true);
   send({ t: 'bye' });
-  forgetPairing();
+  if (!model.kept) forgetPairing();
   forgetProject();
   stopSocket();
   setStatus('pair', 'Disconnected');
@@ -2681,16 +2707,10 @@ bindSessionGrid(byId('session-grid'));
 
 const fragment = new URLSearchParams(location.hash.slice(1));
 const code = fragment.get('p');
+loadPairing();
 if (code !== null) {
   history.replaceState(null, '', location.pathname + location.search);
-  forgetPairing({ keepTheme: true });
-  if (/^[0-9]{4}$/.test(code)) model.code = code;
-} else {
-  try {
-    model.token = sessionStorage.getItem(pairingKey) ?? '';
-  } catch {
-    // Continue to manual pairing.
-  }
+  pairWith(/^[0-9]{4}$/.test(code) ? code : '');
 }
 connect();
 if (navigator.serviceWorker && window.isSecureContext) {

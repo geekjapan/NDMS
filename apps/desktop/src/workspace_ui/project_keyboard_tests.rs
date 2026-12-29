@@ -280,9 +280,13 @@ fn keyboard_can_save_before_opening_another_project() {
 
 #[test]
 fn keyboard_focus_scrolls_the_welcome_recent_list_to_the_last_project() {
+    let fixture = tempfile::tempdir().unwrap();
     let recent: Vec<_> = (1..=8)
-        .map(|index| std::path::PathBuf::from(format!("Project {index}.nota")))
+        .map(|index| fixture.path().join(format!("Project {index}.nota")))
         .collect();
+    for path in &recent {
+        std::fs::create_dir(path).unwrap();
+    }
     let last = recent.last().unwrap().clone();
     let mut keyboard = Keyboard::new(recent);
     keyboard.viewport = vec2(940.0, 620.0);

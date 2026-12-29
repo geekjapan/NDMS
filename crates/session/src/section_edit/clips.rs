@@ -525,14 +525,17 @@ fn slice_midi(
     to: f64,
     keep_late_onsets: bool,
 ) -> Result<Option<Vec<usize>>, SessionError> {
+    // Nota's midiSlice takes the length between the timeline beats. Rebasing both ends first
+    // rounds twice, and the piece can then end one bit before or after the original clip.
+    let length = to - from;
     let (from, to) = (from - start, to - start);
-    set_number(clip, "lengthBeats", to - from, 0.)?;
+    set_number(clip, "lengthBeats", length, 0.)?;
     lanes::slice_envelope(clip, "volumeEnvelope", from, to)?;
     if !clip["loop"].is_null() {
         let previous = number(&clip["loop"], "offset", Some(0.))?;
         set_number(&mut clip["loop"], "offset", previous + from, 0.)?;
         if !clip["loop"]["duration"].is_null() {
-            set_number(&mut clip["loop"], "duration", to - from, 0.)?;
+            set_number(&mut clip["loop"], "duration", length, 0.)?;
         }
         return Ok(None);
     }

@@ -14,9 +14,13 @@ impl Pedals {
 
     /// A built-in voice engine has one switch for each pedal, shared across channels.
     pub(crate) fn message(&mut self, event: MidiEvent) -> Option<MidiEvent> {
-        let (controller, value, addressed) = match event.kind {
-            MidiEventKind::ControlChange { controller, value } => (controller, value, false),
-            MidiEventKind::AddressedPedal { controller, value } => (controller, value, true),
+        let (controller, value, addressed) = match event.kind.with_normalized_controller() {
+            MidiEventKind::Controller {
+                controller, value, ..
+            } => (controller, value, false),
+            MidiEventKind::AddressedPedal { controller, value } => {
+                (controller, ndms_midi::normalized_velocity(value), true)
+            }
             _ => return Some(event),
         };
         let slot = match controller {
@@ -25,10 +29,10 @@ impl Pedals {
             _ => return Some(event),
         };
         self.down[slot]
-            .apply(event.channel, addressed, value >= 64)
+            .apply(event.channel, addressed, value >= 0.5)
             .0
             .then_some(MidiEvent {
-                kind: MidiEventKind::ControlChange { controller, value },
+                kind: MidiEventKind::controller(controller, value),
                 ..event
             })
     }

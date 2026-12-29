@@ -51,8 +51,8 @@ pub(crate) struct HeldPedals(BTreeMap<(i32, u8, i32, u8), Option<String>>);
 impl HeldPedals {
     pub(crate) fn includes(kind: MidiEventKind) -> bool {
         matches!(
-            kind,
-            MidiEventKind::ControlChange {
+            kind.with_normalized_controller(),
+            MidiEventKind::Controller {
                 controller: 64 | 66 | 67,
                 ..
             }
@@ -67,15 +67,17 @@ impl HeldPedals {
         channel: u8,
         kind: MidiEventKind,
     ) -> bool {
-        let MidiEventKind::ControlChange { controller, value } = kind else {
+        let MidiEventKind::Controller {
+            controller: controller @ (64 | 66 | 67),
+            value,
+            ..
+        } = kind.with_normalized_controller()
+        else {
             return true;
         };
-        if !Self::includes(kind) {
-            return true;
-        }
         let address = (track, controller, source, channel);
         let was_held = self.held(track, controller);
-        if value >= 64 {
+        if value >= 0.5 {
             self.0
                 .entry(address)
                 .or_insert_with(|| uid.map(str::to_owned));
@@ -772,20 +774,8 @@ fn valid_controller(controller: i32) -> bool {
 }
 
 fn controller_event(controller: i32, value: f32) -> MidiEventKind {
-    match controller {
-        128 => MidiEventKind::PitchBend {
-            value: (8192.0 + 8192.0 * value.clamp(-1.0, 1.0))
-                .round()
-                .min(16383.0) as u16,
-        },
-        129 => MidiEventKind::ChannelPressure {
-            value: midi_velocity(value),
-        },
-        _ => MidiEventKind::ControlChange {
-            controller: controller as u8,
-            value: midi_velocity(value),
-        },
-    }
+    let min = if controller == 128 { -1.0 } else { 0.0 };
+    MidiEventKind::controller(controller as u8, value.clamp(min, 1.0))
 }
 
 fn send_controller(
@@ -1060,6 +1050,40 @@ mod tests {
         let quiet = render(0.7175);
         let loud = render(0.72);
         assert!(quiet.iter().zip(loud).any(|(a, b)| (a - b).abs() > 1e-6));
+    }
+
+    #[test]
+    fn live_wheel_and_pressure_reach_the_synth_between_midi_steps() {
+        let render = |controller, value: f32| {
+            let engine = nota_engine_create();
+            let track = nota_engine_add_instrument_track(engine);
+            assert_eq!(
+                nota_track_controller(engine, track, controller, value),
+                NotaResult::Ok
+            );
+            assert_eq!(nota_track_note_on(engine, track, 60, 0.8), NotaResult::Ok);
+            let mut samples = [0.0; 8192];
+            assert_eq!(
+                unsafe {
+                    crate::nota_engine_render_offline_at(
+                        engine,
+                        samples.as_mut_ptr(),
+                        4096,
+                        48_000.0,
+                    )
+                },
+                NotaResult::Ok
+            );
+            assert_eq!(
+                nota_track_delivered_controller(engine, track, controller),
+                value
+            );
+            nota_engine_destroy(engine);
+            samples
+        };
+        for (controller, low, high) in [(128, 0.5, 0.50002), (129, 0.749, 0.751)] {
+            assert!(render(controller, low) != render(controller, high));
+        }
     }
 
     #[test]

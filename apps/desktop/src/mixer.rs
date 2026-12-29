@@ -1598,6 +1598,7 @@ mod tests {
                     .collect(),
                 tempo: TempoMap::constant(120.0).unwrap(),
                 meter: MeterMap::default(),
+                bars: MeterMap::default(),
                 base_bpm: 120.0,
                 automated_tempo: false,
                 end_beat: 0.0,
