@@ -36,9 +36,14 @@ impl<'a> Clock<'a> {
     /// The clock of the song. Without a tempo lane a clip beat falls on
     /// `clip start * spb + beat * spb`, truncated as it is (RenderMidiAndSynth.cpp 126-153).
     pub fn new(map: &'a TempoMap, rate: f64) -> Self {
+        Self::displaced(map, rate, 0.0)
+    }
+
+    /// The song clock for a render whose frames lie `sample_phase` after whole samples.
+    pub fn displaced(map: &'a TempoMap, rate: f64, sample_phase: f64) -> Self {
         Self {
             fixed: (!map.has_tempo_lane()).then(|| rate * 60.0 / map.bpm_at(0.0)),
-            ..Self::anchored(map, rate, 0.0, 0.0, 0.0, None)
+            ..Self::anchored(map, rate, 0.0, sample_phase, 0.0, None)
         }
     }
 
@@ -81,13 +86,15 @@ impl<'a> Clock<'a> {
     fn sample_in(&self, origin: f64, beat: f64, offset_ms: f64) -> f64 {
         self.fixed.map_or_else(
             || self.sample(origin + beat, offset_ms),
-            |spb| beat.mul_add(spb, origin * spb) + self.sample_offset(offset_ms),
+            |spb| {
+                beat.mul_add(spb, origin * spb) + self.sample_offset(offset_ms) - self.sample_phase
+            },
         )
     }
 
     fn sample(&self, beat: f64, offset_ms: f64) -> f64 {
         if let Some(spb) = self.fixed {
-            return beat * spb + self.sample_offset(offset_ms);
+            return beat * spb + self.sample_offset(offset_ms) - self.sample_phase;
         }
         snap_sample(
             self.anchor_sample + self.time_at(beat) * self.rate + self.sample_offset(offset_ms)
