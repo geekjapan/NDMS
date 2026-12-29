@@ -154,3 +154,137 @@ fn transport_keeps_the_input_and_device_stop_closes_it() {
     send(11, 0x20b1_0702);
     assert_eq!(session.controls(), [[0, 1, 7, 2]]);
 }
+
+fn unplug(id: i32) {
+    if let Some(queue) = PORTS.with_borrow_mut(|ports| ports.remove(&id).unwrap().upgrade()) {
+        queue.lock().unwrap().push_back(MidiInputPoll::Disconnected);
+    }
+}
+
+#[test]
+fn unplug_discards_only_the_old_controller_and_learn_messages() {
+    let session = Session::new();
+    let handle = session.0;
+    attach(11);
+    attach(22);
+    assert_eq!(nota_midi_apply(handle), NotaResult::Ok);
+    let claim = NotaMidiClaim {
+        source: 0,
+        whole_port: 0,
+        status: 0xb0,
+        channel: 1,
+        data1: 7,
+    };
+    let surface = || {
+        let mut event = [0; 5];
+        (unsafe { nota_midi_poll_surface_events(handle, event.as_mut_ptr(), 1) } == 1)
+            .then_some(event)
+    };
+    assert_eq!(
+        unsafe { nota_midi_set_claims(handle, &claim, 1) },
+        NotaResult::Ok
+    );
+    nota_midi_set_learn_listening(handle, 1);
+    assert_eq!(nota_midi_apply(handle), NotaResult::Ok);
+    send(11, 0x20b1_0764);
+    assert_eq!(surface(), Some([0, 0xb0, 1, 7, 100]));
+    assert_eq!(session.controls(), [[0, 1, 7, 100]]);
+
+    send(11, 0x20b1_0701);
+    send(22, 0x20b1_0702);
+    assert_eq!(nota_engine_poll(handle), NotaResult::Ok);
+    unplug(11);
+    assert_eq!(nota_engine_poll(handle), NotaResult::Ok);
+    assert_eq!(nota_midi_port_count(handle), 1);
+    assert_eq!(nota_midi_port_source(handle, 0), 1);
+    assert_eq!(surface(), None);
+    assert_eq!(session.controls(), [[0, 1, 7, 2]]);
+    nota_midi_set_learn_listening(handle, 0);
+    assert_eq!(nota_midi_apply(handle), NotaResult::Ok);
+    assert_eq!(nota_midi_port_count(handle), 1);
+    assert_eq!(nota_midi_port_source(handle, 0), 0);
+    send(22, 0x20b1_0703);
+    assert_eq!(surface(), None);
+    assert_eq!(session.controls(), [[0, 1, 7, 3]]);
+}
+
+#[test]
+fn failed_reopen_ends_the_held_take_and_allows_retry_and_undo() {
+    use crate::{history::*, recording::*};
+    let session = Session::new();
+    let handle = session.0;
+    attach(11);
+    assert_eq!(nota_midi_apply(handle), NotaResult::Ok);
+    nota_engine_clear_undo_history(handle);
+    assert_eq!(nota_engine_set_recording(handle, 1), NotaResult::Ok);
+    let held = || unsafe {
+        nota_engine_record_held_notes(
+            handle,
+            ptr::null_mut(),
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    };
+    let render = || {
+        let mut out = [0.0; 1024];
+        assert_eq!(
+            unsafe { crate::nota_engine_render_device_block(handle, out.as_mut_ptr(), 512) },
+            NotaResult::Ok
+        );
+        out.iter().any(|sample| sample.abs() > 0.001)
+    };
+    send(11, 0x20b0_407f);
+    send(11, 0x2090_3c7f);
+    assert_eq!(nota_engine_poll(handle), NotaResult::Ok);
+    assert!(render());
+    let pedals = || {
+        access(handle, None, None, |engine| {
+            let track = engine.track_info(0)?.id;
+            Some(engine.live_midi.held_pedals.for_track(track).count())
+        })
+    };
+    assert_eq!(held(), 1);
+    assert_eq!(pedals(), Some(1));
+
+    attach(22);
+    let busy = MidiInput::open(22).unwrap();
+    assert_eq!(nota_midi_apply(handle), NotaResult::Unknown);
+    assert_eq!(nota_midi_port_count(handle), 0);
+    assert!(!connected(11));
+    assert_eq!(held(), 0);
+    assert_eq!(pedals(), Some(0));
+    assert!(session.controls().is_empty());
+    drop(busy);
+    assert_eq!(nota_midi_apply(handle), NotaResult::Ok);
+    assert_eq!(nota_midi_port_count(handle), 2);
+    render();
+    send(22, 0x2090_3e60);
+    assert_eq!(nota_engine_poll(handle), NotaResult::Ok);
+    assert_eq!(held(), 1);
+    assert!(render());
+    unplug(22);
+    assert_eq!(nota_engine_poll(handle), NotaResult::Ok);
+    assert_eq!(held(), 0);
+    render();
+    assert_eq!(nota_transport_stop(handle), NotaResult::Ok);
+    assert!(connected(11));
+    let notes = || {
+        access(handle, None, None, |engine| {
+            let clips = &engine.document().manifest()["tracks"][0]["midiClips"];
+            let notes = &clips[0]["notes"];
+            Some((
+                clips.as_array().map_or(0, Vec::len),
+                notes.as_array().map_or(0, Vec::len),
+                notes[0]["pitch"].as_i64(),
+                notes[1]["pitch"].as_i64(),
+            ))
+        })
+    };
+    assert_eq!(notes(), Some((1, 2, Some(60), Some(62))));
+    assert_eq!(nota_engine_undo(handle), NotaResult::Ok);
+    assert_eq!(notes(), Some((0, 0, None, None)));
+    assert_eq!(nota_engine_redo(handle), NotaResult::Ok);
+    assert_eq!(notes(), Some((1, 2, Some(60), Some(62))));
+}
