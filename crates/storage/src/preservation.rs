@@ -3,6 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 
+use ndms_project::ProjectDocument;
 use serde_json::{Map, Value};
 
 use crate::SaveError;
@@ -12,14 +13,22 @@ use schema::{Shape, field};
 
 pub(crate) fn validate(
     before: &Value,
-    after: &Value,
+    source: &ProjectDocument,
+    document: &ProjectDocument,
     bundle: &Path,
     managed_pattern: bool,
-    managed_midi_map: bool,
-    managed_overrides: bool,
     managed_freeze: bool,
 ) -> Result<(), SaveError> {
-    preserve(before, after, Shape::Object("ProjectDocument"), "")?;
+    let after = document.manifest();
+    let managed_midi_map = document.midi_map_tracks_managed();
+    let managed_overrides = document.controller_overrides_managed();
+    preserve(
+        before,
+        after,
+        Shape::Object("ProjectDocument"),
+        "",
+        document.has_source_audio_order(source),
+    )?;
     let sidecar = [
         ndms_project::CONTROLLER_OVERRIDES_SIDECAR,
         ndms_project::FREEZE_LINKS_SIDECAR,
@@ -51,7 +60,13 @@ pub(crate) fn validate(
     Ok(())
 }
 
-fn preserve(before: &Value, after: &Value, shape: Shape, path: &str) -> Result<(), SaveError> {
+fn preserve(
+    before: &Value,
+    after: &Value,
+    shape: Shape,
+    path: &str,
+    same_audio_order: bool,
+) -> Result<(), SaveError> {
     if before == after || !contains_opaque(before, shape) {
         return Ok(());
     }
@@ -67,7 +82,7 @@ fn preserve(before: &Value, after: &Value, shape: Shape, path: &str) -> Result<(
                 let shape = field(record, key);
                 let path = format!("{path}/{key}");
                 match after.get(key) {
-                    Some(updated) => preserve(value, updated, shape, &path)?,
+                    Some(updated) => preserve(value, updated, shape, &path, same_audio_order)?,
                     None if contains_opaque(value, shape) => return Err(SaveError::Metadata(path)),
                     None => {}
                 }
@@ -76,6 +91,20 @@ fn preserve(before: &Value, after: &Value, shape: Shape, path: &str) -> Result<(
         Shape::Array(record) if before.is_array() && after.is_array() => {
             let old = before.as_array().expect("array");
             let new = after.as_array().expect("array");
+            // A moved clip can land exactly on a peer's former beat. Consult the
+            // session's proven ordering before attempting any content matches.
+            if record == "AudioClipDto" && same_audio_order && old.len() == new.len() {
+                for (index, (original, updated)) in old.iter().zip(new).enumerate() {
+                    preserve(
+                        original,
+                        updated,
+                        Shape::Object(record),
+                        &format!("{path}/{index}"),
+                        false,
+                    )?;
+                }
+                return Ok(());
+            }
             let mut pairing = Pairing::new(old, new);
             for (index, value) in old.iter().enumerate() {
                 if pairing.exact[index].is_none() && contains_opaque(value, Shape::Object(record)) {
@@ -83,7 +112,13 @@ fn preserve(before: &Value, after: &Value, shape: Shape, path: &str) -> Result<(
                     let matched = pairing
                         .match_record(record, index)
                         .ok_or_else(|| SaveError::Metadata(path.clone()))?;
-                    preserve(value, &new[matched], Shape::Object(record), &path)?;
+                    preserve(
+                        value,
+                        &new[matched],
+                        Shape::Object(record),
+                        &path,
+                        same_audio_order && index == matched,
+                    )?;
                 }
             }
         }

@@ -515,3 +515,23 @@ fn repeated_sample_without_proven_identity_cannot_transfer_metadata() {
     reject(session.document());
     assert_eq!(ProjectDocument::open(&root).unwrap().manifest(), &outside);
 }
+
+#[test]
+fn distinct_sample_paths_that_merge_on_save_still_identify_each_placement() {
+    let (dir, session) = project();
+    let root = session.document().root();
+    std::fs::copy(root.join("samples/test.wav"), root.join("samples/loop.wav")).unwrap();
+    let mut session = ProjectSession::new(ProjectDocument::open(root).unwrap());
+    let saved = ndms_storage::save_as(session.document(), &dir.path().join("Merged.nota")).unwrap();
+    session.mark_saved_as(saved).unwrap();
+    assert_eq!(clips(&session)[0]["sample"], clips(&session)[1]["sample"]);
+    session
+        .apply_manual(session.stamp(), &[Command::SetTempo { bpm: 60. }])
+        .unwrap();
+    let saved = ndms_storage::save_as(session.document(), &dir.path().join("Moved.nota")).unwrap();
+    let rows = &saved.manifest()["tracks"][0]["audioClips"];
+    assert!(rows[0].get("unknown").is_none());
+    assert_eq!(rows[1]["unknown"], 42);
+    assert_eq!(rows[1]["startBeat"], 5.);
+    assert_eq!(rows[1]["loop"]["duration"], 0.75);
+}
