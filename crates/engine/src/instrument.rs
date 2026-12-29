@@ -320,7 +320,7 @@ impl PlayedInstrument {
         }
         let clock = |frame| {
             let beat = tempo.frame_to_beat(frame, rate);
-            (beat, tempo.bpm_at(beat))
+            (beat, tempo.clock_bpm(beat))
         };
         if !self.dynamic_clock {
             let (beat, bpm) = clock(start);

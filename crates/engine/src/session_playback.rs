@@ -924,7 +924,7 @@ impl Renderer {
         {
             return midi.player.bpm();
         }
-        self.tempo.bpm_at(self.session_beat())
+        self.tempo.clock_bpm(self.session_beat())
     }
 }
 

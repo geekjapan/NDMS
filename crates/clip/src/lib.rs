@@ -289,10 +289,12 @@ impl Clip {
         let start_beat = retained
             .as_ref()
             .map_or(start_beat, |timing| tempo.beat_at(timing.seconds.start));
-        let start = retained
-            .as_ref()
-            .map_or_else(|| tempo.seconds_at(start_beat), |t| t.seconds.start)
-            * rate;
+        let start = settle(
+            retained
+                .as_ref()
+                .map_or_else(|| tempo.seconds_at(start_beat), |t| t.seconds.start)
+                * rate,
+        );
         validate_frame(start)?;
         let reversed = active && setting(clip, "reversed", false)?;
         let warped = active && setting(clip, "warpEnabled", 0_i32)? != 0;
@@ -666,7 +668,7 @@ impl Clip {
             // The warp cache uses the nearest integer sample on the prepared clock.
             Playback::Warp(_) => return self.range.clone(),
         };
-        (extent.start - phase).ceil() as u64..(extent.end - phase).ceil() as u64
+        settle(extent.start - phase).ceil() as u64..settle(extent.end - phase).ceil() as u64
     }
 
     fn mix_with_disk(
@@ -870,6 +872,17 @@ fn sample_grid(origin: f64, frames: usize) -> Option<(Range<u64>, f64)> {
         first..first.saturating_add(frames as u64),
         origin - first as f64,
     ))
+}
+
+/// A position that rounding error moved off its frame. Without this, a clip that starts a hair
+/// late leaves its first frame silent, and the halves of a cut have a gap between them.
+fn settle(frame: f64) -> f64 {
+    let whole = frame.round();
+    if (frame - whole).abs() < 1e-7 {
+        whole
+    } else {
+        frame
+    }
 }
 
 fn validate_frame(frame: f64) -> Result<(), ClipError> {

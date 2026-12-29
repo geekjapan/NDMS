@@ -10,7 +10,7 @@ use ndms_project::ProjectDocument;
 use ndms_transport::TempoMap;
 use serde_json::{Value, json};
 
-use crate::audio_clock::{beat_at_seconds, lane_clock, seconds_at, split_fade_beats, whole_frames};
+use crate::audio_clock::{split_fade_beats, whole_frames};
 use crate::audio_region::{AudioRegion, AudioSource, end_moved_timing};
 use crate::edit::{Candidate, list, object, set_number, source_id, validate_number, validate_span};
 use crate::identity::{ClipIdentity, ClipPosition, items};
@@ -427,7 +427,7 @@ fn trim_audio(
     let clock = edit.audio_clock()?;
     // Such a clip stays at its own seconds, so a held tempo moves it from the saved beat.
     let previous_start = match clip["retainedTiming"]["startSeconds"].as_f64() {
-        Some(seconds) => beat_at_seconds(&clock, seconds),
+        Some(seconds) => clock.beat_at_seconds(seconds),
         None => beat(clip, "startBeat", 0.)?,
     };
     let delta = start - previous_start;
@@ -492,7 +492,7 @@ fn trim_audio(
                     * (beat(clip, "pitchSemitones", 0.)? / 12.).exp2(),
                 reversed,
             };
-            let wanted = ((seconds_at(&clock, start + length) - seconds_at(&clock, start))
+            let wanted = ((clock.seconds_at(start + length) - clock.seconds_at(start))
                 * source.rate)
                 .round();
             if !wanted.is_finite() || wanted < 1. {
@@ -842,16 +842,16 @@ fn split(
     let clock = edit.audio_clock()?;
     let sample_rate = f64::from(geometry.sample_rate);
     let speed = (pitch / 12.).exp2();
-    let start_seconds = seconds_at(&clock, start);
+    let start_seconds = clock.seconds_at(start);
     let elapsed = split_frame as f64 / sample_rate / speed;
-    let beat = beat_at_seconds(&clock, start_seconds + elapsed);
+    let beat = clock.beat_at_seconds(start_seconds + elapsed);
     if !beat.is_finite() || beat <= start {
         return Err(SessionError::InvalidEdit(
             "split does not produce a positive clip span",
         ));
     }
     let split_adsr = editor_fade.map(|enabled| {
-        let end = beat_at_seconds(&clock, start_seconds + length as f64 / sample_rate / speed);
+        let end = clock.beat_at_seconds(start_seconds + length as f64 / sample_rate / speed);
         let fade = if enabled {
             split_fade_beats(&edit.manifest)
         } else {
@@ -900,7 +900,7 @@ fn split_at_beat(
     let clock = edit.audio_clock()?;
     if ensure_source_geometry_editable(original, true).is_ok() {
         let start = original["startBeat"].as_f64().unwrap_or(0.0);
-        let seconds = seconds_at(&clock, beat) - seconds_at(&clock, start);
+        let seconds = clock.seconds_at(beat) - clock.seconds_at(start);
         let rate = f64::from(audio_geometry(&edit.document, original)?.sample_rate);
         let speed = (original["pitchSemitones"].as_f64().unwrap_or(0.0) / 12.0).exp2();
         return split(
@@ -1320,12 +1320,10 @@ fn take_start(edit: &Candidate<'_>, take: &Value) -> Result<Value, SessionError>
         .ok_or(SessionError::MalformedField("take.lengthFrames"))?;
     let wav = WavReader::open(File::open(edit.document.resolve_sample(sample)?)?)?;
     check_region(offset.floor(), length, wav.len() as u64)?;
-    let clock = lane_clock(&edit.manifest)?;
+    let clock = TempoMap::from_manifest(&edit.manifest)?;
     // Nota AudioTake::beatAtFrame anchors source frame zero at originBeat.
-    let start = beat_at_seconds(
-        &clock,
-        seconds_at(&clock, origin) + offset / f64::from(wav.sample_rate()),
-    );
+    let start =
+        clock.beat_at_seconds(clock.seconds_at(origin) + offset / f64::from(wav.sample_rate()));
     if !start.is_finite() {
         return Err(SessionError::InvalidEdit("take start is not representable"));
     }

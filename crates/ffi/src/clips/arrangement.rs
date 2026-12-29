@@ -5,7 +5,7 @@ use ndms_session::{AudioRegion, AudioSource, end_moved_timing, whole_frames};
 use serde_json::{Value, json};
 
 use crate::state::Engine;
-use crate::transport::{clock, placement::split_fade_beats};
+use crate::transport::placement::split_fade_beats;
 use crate::{NotaEngine, NotaResult, access, change};
 
 use super::media::{region, source_sample};
@@ -243,9 +243,8 @@ fn retained_slice(
                 })
             })
             .collect::<Result<Vec<_>, NotaResult>>()?;
-        let mut tempo = ndms_transport::TempoMap::from_points(&points).map_err(|_| INVALID)?;
-        tempo.prepare_playback();
-        let local = |seconds| clock::beat_at_seconds(&tempo, seconds) - original_start;
+        let tempo = ndms_transport::TempoMap::from_points(&points).map_err(|_| INVALID)?;
+        let local = |seconds| tempo.beat_at_seconds(seconds) - original_start;
         (local(seconds_start), local(seconds_end))
     };
     Ok(RetainedSlice {

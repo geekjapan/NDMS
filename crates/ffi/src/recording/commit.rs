@@ -6,10 +6,10 @@ use std::{collections::BTreeMap, path::Path};
 
 use ndms_media::Audio;
 use ndms_session::SessionMedia;
+use ndms_transport::TempoMap;
 use serde_json::{Value, json};
 
 use super::{AudioLane, LoopWindow, MidiLane, Take};
-use crate::transport::clock;
 use crate::{NotaResult, state::Engine};
 
 struct FilePlacement {
@@ -177,21 +177,20 @@ pub(super) fn place(
             } else {
                 engine.tempo()
             };
-            let seconds =
-                clock::seconds_at(tempo, take.audio_start) - f64::from(latency_frames) / rate;
+            let seconds = tempo.seconds_at(take.audio_start) - f64::from(latency_frames) / rate;
             let offset = (-seconds * rate).round() as usize;
             let len = lane.captured.len().saturating_sub(offset);
             if len == 0 {
                 continue;
             }
             let seconds = seconds.max(0.0);
-            let start = clock::beat_at_seconds(tempo, seconds);
+            let start = tempo.beat_at_seconds(seconds);
             carves.push(make_carve(
                 engine,
                 take,
                 track,
                 start,
-                clock::beat_at_seconds(tempo, seconds + len as f64 / rate),
+                tempo.beat_at_seconds(seconds + len as f64 / rate),
             )?);
             files.push(FilePlacement {
                 track,
@@ -259,7 +258,7 @@ pub(super) fn place(
         place_midi_lane(clips, take, lane, stop_beat)?;
     }
     let map = match &tempo {
-        Some(points) => clock::tempo_of(&json!({
+        Some(points) => TempoMap::from_manifest(&json!({
             "master": {"automation": [{"target":6,"points":points}]}
         }))
         .map_err(|_| NotaResult::InvalidArg)?,

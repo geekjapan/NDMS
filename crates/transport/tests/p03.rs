@@ -156,10 +156,49 @@ fn a_flat_tempo_lane_still_has_an_automation_origin() {
     assert!(automated.has_tempo_lane());
 }
 
+/// `secondsAt(0.08)` printed by Nota's TempoMap.h (111) at ea4778c2 for each curve below. Beat
+/// 0.08 falls between two table nodes, where Nota plays the straight line and not the integral.
+const BETWEEN_NODES: [[f64; 6]; 4] = [
+    [
+        0.039999064388107554,
+        0.0398255392079492,
+        0.03970279336318735,
+        0.039702793211186846,
+        0.03953404048280269,
+        0.037828536765903524,
+    ],
+    [
+        0.0160003266809128,
+        0.016043937604075395,
+        0.01607526691977789,
+        0.016075266958899107,
+        0.01611910468866517,
+        0.016611935768072697,
+    ],
+    [
+        0.23995348611513195,
+        0.23069427368435308,
+        0.2246197365175366,
+        0.22461972923661486,
+        0.2168578968857144,
+        0.1621082177557815,
+    ],
+    [
+        0.03428600893672623,
+        0.034325260231154772,
+        0.03435335622249292,
+        0.034353356257523386,
+        0.034392527282758975,
+        0.03482178733824331,
+    ],
+];
+
 #[test]
 fn curved_segments_match_independent_quadrature_and_inverse() {
-    for (from, to) in [(120.0, 300.0), (300.0, 20.0), (20.0, 300.0), (140.0, 85.0)] {
-        for curve in [-1.0, -0.125, 0.0, 0.000_000_13, 0.125, 1.0] {
+    let ramps = [(120.0, 300.0), (300.0, 20.0), (20.0, 300.0), (140.0, 85.0)];
+    let curves = [-1.0, -0.125, 0.0, 0.000_000_13, 0.125, 1.0];
+    for ((from, to), between_nodes) in ramps.into_iter().zip(BETWEEN_NODES) {
+        for (curve, between_nodes) in curves.into_iter().zip(between_nodes) {
             let tempo = TempoMap::from_points(&[
                 TempoPoint {
                     beat: 0.0,
@@ -173,7 +212,7 @@ fn curved_segments_match_independent_quadrature_and_inverse() {
                 },
             ])
             .unwrap();
-            for fraction in [0.0, 0.01, 0.25, 0.5, 0.875, 1.0] {
+            for fraction in [0.0, 0.01, 0.125, 0.25, 0.5, 0.875, 1.0] {
                 let beat = 8.0 * fraction;
                 let slices = 16_384;
                 let h = beat / f64::from(slices);
@@ -191,8 +230,13 @@ fn curved_segments_match_independent_quadrature_and_inverse() {
                     integral += if step % 2 == 0 { 2.0 } else { 4.0 } * rate(f64::from(step) * h);
                 }
                 let seconds = tempo.seconds_at(beat);
+                let expected = if fraction == 0.01 {
+                    between_nodes
+                } else {
+                    integral * h / 3.0
+                };
                 assert!(
-                    (seconds - integral * h / 3.0).abs() < 1e-8,
+                    (seconds - expected).abs() < 1e-8,
                     "{from} {to} {curve} {beat}: {seconds}"
                 );
                 assert!((tempo.beat_at_seconds(seconds) - beat).abs() < 1e-10);

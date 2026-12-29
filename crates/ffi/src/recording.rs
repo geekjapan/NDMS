@@ -21,7 +21,6 @@ use ndms_midi::ExpressionDimension;
 use ndms_transport::TempoMap;
 use serde_json::Value;
 
-use crate::transport::clock as song_clock;
 use crate::{NotaEngine, NotaResult, access, change, state::Engine, track_io};
 
 use capture::{Capture, Device};
@@ -132,9 +131,8 @@ struct Take {
 
 impl Take {
     fn beat_after_frames(&self, origin: f64, frames: usize) -> f64 {
-        let seconds =
-            song_clock::seconds_at(&self.tempo, origin) + frames as f64 / f64::from(self.rate);
-        song_clock::beat_at_seconds(&self.tempo, seconds)
+        let seconds = self.tempo.seconds_at(origin) + frames as f64 / f64::from(self.rate);
+        self.tempo.beat_at_seconds(seconds)
     }
 
     fn replace_earlier_passes(&mut self) {
@@ -229,18 +227,14 @@ fn capture_window(
         let begin = transport["loopStart"].as_f64().unwrap_or(0.0);
         let end = transport["loopEnd"].as_f64().unwrap_or(4.0);
         if end > begin && start < end {
-            let frames = ((song_clock::seconds_at(tempo, end)
-                - song_clock::seconds_at(tempo, begin))
-                * f64::from(rate))
-            .round() as usize;
+            let frames = ((tempo.seconds_at(end) - tempo.seconds_at(begin)) * f64::from(rate))
+                .round() as usize;
             if frames > MAX_TAKE_FRAMES {
                 return Err(NotaResult::InvalidArg);
             }
             let local = begin + (start - begin).rem_euclid(end - begin);
-            let offset = ((song_clock::seconds_at(tempo, local)
-                - song_clock::seconds_at(tempo, begin))
-                * f64::from(rate))
-            .round() as usize;
+            let offset = ((tempo.seconds_at(local) - tempo.seconds_at(begin)) * f64::from(rate))
+                .round() as usize;
             (frames > 0).then(|| LoopWindow {
                 beat: begin,
                 frames,
@@ -303,7 +297,7 @@ fn setup_take(engine: &Engine, start: f64) -> Result<Take, NotaResult> {
         counted_in: false,
         attempt: None,
         rate,
-        session_clock: clock::RecordedClock::new(tempo.bpm_at(start)),
+        session_clock: clock::RecordedClock::new(tempo.clock_bpm(start)),
         tempo,
         loop_window,
         audio: Vec::new(),
@@ -1191,9 +1185,9 @@ pub(crate) fn finish_taps(engine: &mut Engine) {
                 now
             };
             if let Some(frames) = frames {
-                let seconds = song_clock::seconds_at(&take.tempo, start)
-                    + f64::from(frames) / f64::from(take.rate);
-                end = end.min(song_clock::beat_at_seconds(&take.tempo, seconds));
+                let seconds =
+                    take.tempo.seconds_at(start) + f64::from(frames) / f64::from(take.rate);
+                end = end.min(take.tempo.beat_at_seconds(seconds));
             }
             if end <= start {
                 return false;
@@ -1268,7 +1262,7 @@ pub(crate) fn advance_arrangement(engine: &mut Engine, advance: ArrangementAdvan
         } => {
             let begin = take
                 .tempo
-                .playback_sample_at(window.beat, f64::from(take.rate))
+                .sample_at(window.beat, f64::from(take.rate))
                 .round() as u64;
             let end = begin.saturating_add(window.frames as u64);
             let first = if first_frame >= end {
@@ -1371,7 +1365,7 @@ pub(crate) fn session_transition(engine: &mut Engine, event: &SessionTransition)
     };
     let beat = take.session_clock.transition_beat(
         take.tempo
-            .playback_beat_at_sample(event.frame as f64, f64::from(take.rate)),
+            .beat_at_sample(event.frame as f64, f64::from(take.rate)),
         session_beat,
     );
     if event.started {
@@ -1717,9 +1711,9 @@ fn preview_peaks(
             return 0;
         }
         let origin = take.preview_origin();
-        let start_seconds = song_clock::seconds_at(&take.tempo, origin);
-        let first = song_clock::seconds_at(&take.tempo, origin + from);
-        let last = song_clock::seconds_at(&take.tempo, origin + to);
+        let start_seconds = take.tempo.seconds_at(origin);
+        let first = take.tempo.seconds_at(origin + from);
+        let last = take.tempo.seconds_at(origin + to);
         (points, Some((start_seconds, first, last)))
     } else {
         (points.min(total), None)

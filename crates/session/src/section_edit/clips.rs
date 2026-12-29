@@ -11,7 +11,7 @@ use ndms_transport::{TempoMap, TempoPoint};
 use serde_json::{Value, json};
 
 use super::{END, EPSILON, Region, Remap, array, lanes, number};
-use crate::audio_clock::{beat_at_seconds, seconds_at, whole_frames};
+use crate::audio_clock::whole_frames;
 use crate::clip_edit::{AudioGeometry, audio_geometry, check_region};
 use crate::edit::{Candidate, object, set_number, validate_position, validate_span};
 use crate::identity::ClipIdentity;
@@ -46,8 +46,7 @@ pub struct Media<'a> {
 }
 
 impl<'a> Media<'a> {
-    pub fn new(document: &'a ProjectDocument, mut tempo: TempoMap) -> Self {
-        tempo.prepare_playback();
+    pub fn new(document: &'a ProjectDocument, tempo: TempoMap) -> Self {
         Self {
             document,
             files: HashMap::new(),
@@ -349,7 +348,7 @@ impl Media<'_> {
         let clock = self.playback.unwrap_or(&self.tempo);
         let rate = audio.source.rate;
         let actual_seconds = slice["lengthFrames"].as_u64().unwrap_or(0) as f64 / rate;
-        let requested_seconds = seconds_at(clock, to) - seconds_at(clock, from);
+        let requested_seconds = clock.seconds_at(to) - clock.seconds_at(from);
         (requested_seconds - actual_seconds).clamp(0., 1. / rate)
     }
 
@@ -454,7 +453,7 @@ impl Piece {
 fn pieces(remap: &Remap, span: Span, tempo: &TempoMap) -> Vec<Piece> {
     let tolerance = |beat: f64| match span.rate {
         Some(rate) if beat.is_finite() => {
-            (beat_at_seconds(tempo, seconds_at(tempo, beat) + 1. / rate) - beat).max(EPSILON)
+            (tempo.beat_at_seconds(tempo.seconds_at(beat) + 1. / rate) - beat).max(EPSILON)
         }
         _ => EPSILON,
     };
@@ -625,7 +624,7 @@ pub(crate) fn audio_placement(
         Some(placement) => placement,
         None => (
             start,
-            beat_at_seconds(tempo, seconds_at(tempo, start) + frames as f64 / rate) - start,
+            tempo.beat_at_seconds(tempo.seconds_at(start) + frames as f64 / rate) - start,
         ),
     };
     let span = if virtual_origin && start < 0.0 && start.is_finite() {
@@ -656,12 +655,12 @@ fn audio_timing_override(
     let start = if retained.is_null() {
         start
     } else {
-        beat_at_seconds(tempo, number(retained, "startSeconds", None)?)
+        tempo.beat_at_seconds(number(retained, "startSeconds", None)?)
     };
     let duration = if !clip["loop"].is_null() {
         number(&clip["loop"], "duration", None)?
     } else if !retained.is_null() {
-        beat_at_seconds(tempo, number(retained, "endSeconds", None)?) - start
+        tempo.beat_at_seconds(number(retained, "endSeconds", None)?) - start
     } else if let Some((from, to)) = warp {
         to - from
     } else {
@@ -710,11 +709,11 @@ impl Media<'_> {
         let start_seconds = if timing.is_null() {
             let beat = number(clip, "startBeat", Some(0.0))?;
             let audio = audio_span(self, clip, beat, false)?;
-            let start_seconds = self.tempo.playback_sample_at(audio.start(), 1.);
+            let start_seconds = self.tempo.seconds_at(audio.start());
             // A loop repeats the source window on the new grid. Its arrangement
             // duration is independent of the source clock saved with the clip.
             let end_seconds = if let Some((from, to)) = audio.warp {
-                self.tempo.playback_sample_at(beat + (to - from), 1.)
+                self.tempo.seconds_at(beat + (to - from))
             } else {
                 start_seconds + audio.source.frames as f64 / audio.source.rate
             };
@@ -737,7 +736,7 @@ impl Media<'_> {
         } else {
             number(timing, "startSeconds", None)?
         };
-        let beat = next.playback_beat_at_sample(start_seconds, 1.);
+        let beat = next.beat_at_seconds(start_seconds);
         crate::edit::validate_number(beat, 0.0, 1e8, "invalid audio position for tempo mapping")?;
         clip["startBeat"] = json!(beat);
         Ok(())
@@ -752,7 +751,7 @@ impl Media<'_> {
         let geometry = *self.geometry(clip)?;
         let tempo = self.playback.unwrap_or(&self.tempo);
         let audio = audio_placement(clip, &geometry, tempo, start, false)?;
-        let excess = seconds_at(tempo, audio.end()) - seconds_at(tempo, beats.end);
+        let excess = tempo.seconds_at(audio.end()) - tempo.seconds_at(beats.end);
         if (audio.start() - start).abs() > EPSILON || excess * audio.source.rate > 1.0 + EPSILON {
             return Err(SessionError::InvalidEdit(
                 "recorded audio outside its launch",
@@ -778,7 +777,7 @@ impl Media<'_> {
             if to - from <= EPSILON
                 || audio.span.rate.is_some_and(|rate| {
                     audio.warp.is_none()
-                        && (seconds_at(tempo, to) - seconds_at(tempo, from)) * rate < 1.0
+                        && (tempo.seconds_at(to) - tempo.seconds_at(from)) * rate < 1.0
                 })
             {
                 continue;
@@ -858,9 +857,9 @@ fn slice_audio(
         }
         return Ok(true);
     }
-    let mut source_start = seconds_at(tempo, span.start);
-    let from_seconds = seconds_at(tempo, from);
-    let to_seconds = seconds_at(tempo, to);
+    let mut source_start = tempo.seconds_at(span.start);
+    let from_seconds = tempo.seconds_at(from);
+    let to_seconds = tempo.seconds_at(to);
     if mode != AudioSlice::Section && audio.retained {
         source_start = number(&clip["retainedTiming"], "startSeconds", None)?;
         let original_warp = audio.warp.filter(|_| clip["warpSourceWindow"].is_null());
@@ -961,7 +960,7 @@ fn retained_clock(timing: &Value) -> Result<impl Fn(f64) -> f64 + use<>, Session
     let start = number(timing, "startSeconds", None)?;
     let rows = array(&timing["tempoPoints"], "tempoPoints")?;
     let flat = rows.is_empty();
-    let mut clock = if flat {
+    let clock = if flat {
         TempoMap::constant(number(timing, "flatBpm", None)?)?
     } else {
         let points = rows
@@ -976,12 +975,11 @@ fn retained_clock(timing: &Value) -> Result<impl Fn(f64) -> f64 + use<>, Session
             .collect::<Result<Vec<_>, SessionError>>()?;
         TempoMap::from_points(&points)?
     };
-    clock.prepare_playback();
     Ok(move |seconds| {
         if flat {
-            beat_at_seconds(&clock, seconds - start)
+            clock.beat_at_seconds(seconds - start)
         } else {
-            beat_at_seconds(&clock, seconds) - original_beat
+            clock.beat_at_seconds(seconds) - original_beat
         }
     })
 }

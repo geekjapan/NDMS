@@ -3244,8 +3244,7 @@ impl Editor {
             // The cut plays the whole frames before the playhead, as Nota's split does
             // (ClipHelpers.h:186, 217).
             wave.map_or(0, |wave| {
-                let elapsed =
-                    tempo.playback_sample_at(position, 1.) - tempo.playback_sample_at(anchor, 1.);
+                let elapsed = tempo.seconds_at(position) - tempo.seconds_at(anchor);
                 ndms_session::whole_frames(elapsed * f64::from(wave.sample_rate) * ratio) as u64
             })
         };
@@ -3593,7 +3592,13 @@ impl Editor {
                     * audio_tools::volume_at(&shown.volume, beat)
             },
         );
-        material.paint_adsr(&painter, frame, &edit, adsr_handles, tempo.bpm_at(position));
+        material.paint_adsr(
+            &painter,
+            frame,
+            &edit,
+            adsr_handles,
+            tempo.clock_bpm(position),
+        );
         paint_audio_ruler(
             &painter,
             rect,
