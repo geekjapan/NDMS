@@ -151,6 +151,30 @@ fn child_parameters(id: DeviceId, stage: DeviceKind, child: &Child) -> Vec<Param
         .collect()
 }
 
+/// A macro goes by its number, whatever the musician calls it.
+pub(super) fn macros(rack: &RackState, id: DeviceId) -> Vec<Parameter> {
+    let values = rack.macro_values.iter().enumerate();
+    values
+        .map(|(index, &value)| Parameter {
+            id,
+            index,
+            name: format!("Macro {}", index + 1),
+            current: value.into(),
+            min: 0.0,
+            max: 1.0,
+        })
+        .collect()
+}
+
+/// What a person reads for a macro: its number, and the name it was given (MacroPanel.cs 165).
+pub(super) fn macro_label(rack: &RackState, index: usize) -> String {
+    let number = format!("Macro {}", index + 1);
+    match rack.macro_names[index].as_str() {
+        "" => number,
+        name => format!("{number} · {name}"),
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Gain {
@@ -208,36 +232,12 @@ impl Gain {
     }
 }
 
-pub(super) fn macros(id: DeviceId, state: &RackState) -> [Parameter; 8] {
-    std::array::from_fn(|index| Parameter {
-        id,
-        index,
-        name: match state.macro_names[index].as_str() {
-            "" => format!("Macro {}", index + 1),
-            name => format!("Macro {} · {name}", index + 1),
-        },
-        current: state.macro_values[index].into(),
-        min: 0.0,
-        max: 1.0,
-    })
-}
-
 pub(super) fn choices(
     root: &RackState,
     host: Target,
     host_slot: usize,
     choices: &mut Vec<(Target, String)>,
 ) {
-    choices.extend(macros(host.id, root).map(|parameter| {
-        let target = Target {
-            index: parameter.index,
-            ..host
-        };
-        (
-            target,
-            format!("{} Rack · {}", host_slot + 1, parameter.name),
-        )
-    }));
     if root.kind != RackKind::Midi {
         let mut add = |path: Gain| {
             let target = Target {
@@ -256,6 +256,15 @@ pub(super) fn choices(
                 layout: layout(row, None),
             });
         }
+    }
+    for knob in macros(root, host.id) {
+        let target = Target {
+            child: Some(ChildPath::Macros),
+            index: knob.index,
+            ..host
+        };
+        let label = macro_label(root, knob.index);
+        choices.push((target, format!("{} Rack · {label}", host_slot + 1)));
     }
     let nested = root.chains.iter().enumerate().filter_map(|(outer, chain)| {
         let rack = chain.instrument.payload.rack()?;

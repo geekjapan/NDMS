@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::midi_inputs::Subscription;
-use crate::record::stepped::{BLOCK, SteppedClock};
+use crate::record::stepped::{BLOCK, SteppedClock, host_time};
 use crate::record::{Phase, RecordingAction};
 use crate::{Action, Desktop, Workspace};
 use eframe::egui::{Context, Event, RawInput};
@@ -39,8 +39,8 @@ struct Studio {
     ports: BTreeMap<i32, Subscription>,
     /// Whether the first gamepad button is down, once a gamepad is connected.
     pad: Option<bool>,
-    /// The host time of the take's first frame, and the rendered frames before it.
-    origin: Option<(u64, usize)>,
+    /// The rendered frames before the take's first one.
+    origin: Option<usize>,
     _recovery: tempfile::TempDir,
 }
 
@@ -90,12 +90,12 @@ impl Studio {
     /// Render one block, then let the window look at its inputs.
     fn step(&mut self) {
         let before = self.clock.heard().len();
-        self.clock.step(&mut self.app);
+        self.clock.step();
         if self.origin.is_none()
             && let Phase::Capturing(capture) = &self.app.recording.phase
-            && let Some(host) = capture.test_take_host_time()
+            && capture.test_take_has_begun()
         {
-            self.origin = Some((host, before));
+            self.origin = Some(before);
         }
         self.window(vec![]);
     }
@@ -148,14 +148,6 @@ impl Studio {
         });
     }
 
-    /// The host time between the last rendered block and the next one.
-    fn host_time(&self) -> u64 {
-        match self.origin {
-            Some((host, start)) => host_time_after(host, (self.clock.heard().len() - start) as i64),
-            None => ndms_io::midi_host_time(),
-        }
-    }
-
     fn connect_pad(&mut self) {
         self.app.settings.current.synthetic_gamepads = true;
         self.app.settings.current.gamepad_enabled = true;
@@ -175,8 +167,7 @@ impl Studio {
             buttons,
             axes: [0.; 6],
         };
-        let at = self.host_time();
-        self.app.playback.sample_gamepads(&[sample], at);
+        self.app.playback.sample_gamepads(&[sample], host_time());
     }
 
     /// Press or let go of middle C.
@@ -202,12 +193,11 @@ impl Studio {
 
     /// Press or let go of middle C on one of the phones.
     fn phone(&mut self, connection: u64, down: bool) {
-        let host_time = Some(self.host_time());
         let app = &mut self.app;
         let session = &app.workspace.as_ref().unwrap().session;
         let track = session.track_id(0).unwrap();
         let event = ndms_remote::RemoteEvent {
-            host_time,
+            host_time: Some(host_time()),
             connection,
             generation: session.stamp().generation,
             action: if down {
@@ -229,16 +219,16 @@ impl Studio {
     /// Send a message now, between two blocks.
     fn send(&mut self, port: i32, bytes: [u8; 3]) -> usize {
         let now = self.clock.heard().len();
-        let host = self.host_time();
         let word = u32::from_be_bytes([0x20, bytes[0], bytes[1], bytes[2]]);
-        self.ports[&port].queue_packet_for_test(ndms_io::MidiEvent::new(host, &[word]).unwrap());
+        let packet = ndms_io::MidiEvent::new(host_time(), &[word]).unwrap();
+        self.ports[&port].queue_packet_for_test(packet);
         self.window(vec![]);
         now
     }
 
     /// The note that a key held between two frames of `heard` lands, `lead` frames after Record.
     fn landed(&self, (from, until): (usize, usize), lead: usize) -> (u64, i64, i64) {
-        let start = (self.origin.unwrap().1 + lead) as i64;
+        let start = (self.origin.unwrap() + lead) as i64;
         (60, from as i64 - start, until as i64 - start)
     }
 
@@ -282,27 +272,6 @@ impl Studio {
             })
             .collect()
     }
-}
-
-/// The host time that is `frames` of audio after `origin`.
-fn host_time_after(origin: u64, frames: i64) -> u64 {
-    let after = |ticks: u64| {
-        ndms_io::midi_host_delta_frames(origin, origin + ticks, RATE as u32).unwrap() < frames
-    };
-    let mut low = 0;
-    let mut high = 1;
-    while after(high) {
-        high *= 2;
-    }
-    while low < high {
-        let middle = low + (high - low) / 2;
-        if after(middle) {
-            low = middle + 1;
-        } else {
-            high = middle;
-        }
-    }
-    origin + low
 }
 
 fn loudness(samples: &[f32]) -> f32 {
@@ -591,7 +560,7 @@ fn f0772_a_key_that_two_phones_hold_starts_the_take_once() {
     studio.phone(2, false);
     studio.run(5);
     studio.stop();
-    let from = studio.origin.unwrap().1;
+    let from = studio.origin.unwrap();
     assert_eq!(studio.notes(0), [studio.landed((from, until), 0)]);
     assert_silent(&mut studio);
 }
@@ -612,7 +581,7 @@ fn f0863_a_key_held_at_record_starts_the_take() {
             let lead = usize::from(bars) * 4 * BEAT;
             studio.run(lead / BLOCK as usize);
             studio.stop();
-            let from = studio.origin.unwrap().1;
+            let from = studio.origin.unwrap();
             let (pitch, start, end) = studio.landed((from, until), lead);
             let notes = studio.notes(0);
             assert_eq!(notes.len(), 1, "{player:?} {bars} {notes:?}");
@@ -653,7 +622,7 @@ fn f0863_record_arms_a_track_and_starts_with_the_key_that_is_down() {
             let mut notes = studio.notes(0);
             assert_eq!(notes.pop(), Some(studio.landed(key, 0)), "{player:?}");
             assert_eq!(notes.len(), usize::from(held), "{player:?} {notes:?}");
-            let (_, from) = studio.origin.unwrap();
+            let from = studio.origin.unwrap();
             for (pitch, start, end) in notes {
                 assert_eq!((pitch, start), (60, 0), "{player:?}");
                 if player == Player::Keyboard {
@@ -689,30 +658,17 @@ fn f0863_a_key_held_on_a_running_transport_keeps_the_time_it_went_down() {
         studio.connect_pad();
         studio.app.playback.play_recording_test_clock();
         studio.run(20);
-        let before = ndms_io::midi_host_time();
+        let position = |studio: &mut Studio| studio.app.playback.input_clock().unwrap().1 as i64;
+        let pressed = position(&mut studio);
         studio.key(player, true);
-        let after = ndms_io::midi_host_time();
         studio.run(5);
         studio.record();
-        let first = studio.app.playback.test_clock_position() as i64;
-        studio.step();
-        let (origin, _) = studio.origin.expect("the take joins the transport");
-        studio.run(5);
+        studio.run(6);
+        let released = position(&mut studio);
         studio.key(player, false);
         studio.run(5);
         studio.stop();
-        let pressed =
-            |at| first - ndms_io::midi_host_delta_frames(at, origin, RATE as u32).unwrap();
-        let notes = studio.notes(0);
-        assert_eq!(notes.len(), 1, "{player:?} {notes:?}");
-        let (pitch, start, end) = notes[0];
-        assert_eq!((pitch, end), (60, first + 6 * BLOCK as i64), "{player:?}");
-        assert!(
-            (pressed(before)..=pressed(after)).contains(&start),
-            "{player:?} {start} {}..{}",
-            pressed(before),
-            pressed(after)
-        );
+        assert_eq!(studio.notes(0), [(60, pressed, released)], "{player:?}");
     }
 }
 
@@ -820,7 +776,7 @@ fn f0863_a_held_controller_leaves_its_automation_lane_until_it_moves() {
         let moved = moves.then(|| studio.send(PORT, [0xb0, 1, 100]));
         play_a_key(&mut studio, PORT);
         studio.stop();
-        let start = studio.origin.unwrap().1;
+        let start = studio.origin.unwrap();
         let session = &studio.app.workspace.as_ref().unwrap().session;
         let track = &session.document().manifest()["tracks"][0];
         let curves = crate::song::array(&track["midiClips"][0]["controllers"]);

@@ -45,12 +45,7 @@ fn frame(app: &mut Desktop, ctx: &Context, events: Vec<Event>) {
 
 fn finish(mut app: Desktop, ctx: &Context) -> Value {
     app.dispatch(Action::Recording(RecordingAction::Stop), ctx);
-    let until = Instant::now() + Duration::from_secs(5);
-    while app.recording.capturing() {
-        app.recording_tick(ctx);
-        assert!(Instant::now() < until);
-        std::thread::yield_now();
-    }
+    app.finish_take(ctx);
     let Phase::Review(review) = std::mem::take(&mut app.recording.phase) else {
         panic!("missing take: {:?}", app.recording.message);
     };
@@ -419,7 +414,7 @@ fn f0691_session_slot_receives_a_held_key_through_count_in_on_its_own_track() {
         SessionTakePlan::from_stop(session, session.track_id(1).unwrap(), 0, 48000, 100, 240)
             .unwrap();
     let clock = ndms_io::RecordingClock::default();
-    let (capture, _) = Capture::start(
+    let (mut capture, _) = Capture::start(
         root.path(),
         Origin::from_session(session),
         session,
@@ -428,6 +423,7 @@ fn f0691_session_slot_receives_a_held_key_through_count_in_on_its_own_track() {
         Target::Slot(plan, Some(clock.clone())),
     )
     .unwrap();
+    capture.place_slot(&plan);
     clock.start(ndms_io::midi_host_time());
     app.recording.phase = Phase::Capturing(Box::new(capture));
     frame(&mut app, &ctx, vec![]);

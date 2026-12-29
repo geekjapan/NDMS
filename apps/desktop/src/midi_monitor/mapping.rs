@@ -11,6 +11,7 @@ use ndms_session::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::card_learn::OnScreen;
 use super::cue_learn::Transport;
 use super::{gamepad::PadControl, hosted, minilab, profiles, tool_learn};
 use crate::devices_editor::RackChild;
@@ -506,6 +507,23 @@ impl Binding {
         match self.source()? {
             Source::Midi(_, control) => Some(control),
             Source::Gamepad(_) => None,
+        }
+    }
+
+    /// The control on screen that this mapping moves.
+    pub(super) fn control(&self, session: &ProjectSession) -> Option<OnScreen> {
+        match &self.scope {
+            Scope::Fixed { id: Some(id), .. } => Some(OnScreen::Known(profiles::Target::Track(
+                *id,
+                self.parameter,
+            ))),
+            Scope::Device {
+                target: Some(target),
+                ..
+            } => target.control(session).map(OnScreen::Known),
+            Scope::CueLevel { .. } => Some(OnScreen::CueLevel),
+            Scope::Transport(button) => Some(OnScreen::Transport(*button)),
+            _ => None,
         }
     }
 
@@ -1276,7 +1294,7 @@ impl LearnTarget {
                 let param = target.parameter(session)?;
                 let value = param.value(value);
                 target
-                    .state_edit(value)
+                    .child_edit(value)
                     .unwrap_or(Command::SetDeviceParameter {
                         device: param.id,
                         index: param.index,
@@ -1285,6 +1303,41 @@ impl LearnTarget {
             }
             _ => return None,
         })
+    }
+
+    /// The control on screen that this target is.
+    pub(super) fn control(&self, session: &ProjectSession) -> Option<OnScreen> {
+        Some(OnScreen::Known(match self {
+            Self::Fixed(track, parameter) => profiles::Target::Track(*track, *parameter),
+            Self::Master => profiles::Target::Master,
+            Self::Device(target) | Self::Hosted(target, _) => target.control(session)?,
+            Self::CueLevel => return Some(OnScreen::CueLevel),
+            Self::Transport(button) => return Some(OnScreen::Transport(*button)),
+            _ => return None,
+        }))
+    }
+
+    pub(super) fn from_control(control: OnScreen, session: &ProjectSession) -> Option<Self> {
+        let target = match control {
+            OnScreen::Known(target) => target,
+            OnScreen::CueLevel => return Some(Self::CueLevel),
+            OnScreen::Transport(button) => return Some(Self::Transport(button)),
+        };
+        match target {
+            profiles::Target::Track(track, parameter) => Some(Self::Fixed(track, parameter)),
+            profiles::Target::Master => Some(Self::Master),
+            profiles::Target::Device { id, index } => {
+                device::Target::for_control(session, id, index).map(Self::Device)
+            }
+            profiles::Target::Macro { rack, index } => {
+                device::Target::for_macro(session, rack, index).map(Self::Device)
+            }
+            // The card names the parameter of a plug-in itself. A device in a rack is picked in
+            // the list.
+            profiles::Target::Send(..)
+            | profiles::Target::Hosted(_)
+            | profiles::Target::Child { .. } => None,
+        }
     }
 
     pub(super) fn song_label(&self, session: &ProjectSession) -> String {
@@ -1392,7 +1445,7 @@ fn apply(
             };
             if change.write_continuous {
                 let next = parameter.value(value);
-                if let Some(command) = target.state_edit(next) {
+                if let Some(command) = target.child_edit(next) {
                     let entry = edits
                         .rack_parameters
                         .iter_mut()

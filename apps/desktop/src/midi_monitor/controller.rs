@@ -93,6 +93,8 @@ pub(super) struct Controller {
     pub(super) test: Option<TestPort>,
     pub(super) listening_paused: bool,
     pub(super) learn_armed: Option<LearnOrigin>,
+    /// MIDI Learn has just started here, so the list of mappings comes into view.
+    pub(super) reveal_mappings: bool,
     pub(super) script_learn: Option<ScriptLearn>,
     pub(super) profile_revision: u64,
     pub(super) connection_revision: u64,
@@ -523,6 +525,27 @@ impl Controller {
                 } else {
                     BTreeMap::new()
                 },
+                picked: self
+                    .pending
+                    .as_ref()
+                    .and_then(|target| target.control(session)),
+                assigned: if self.learn_armed.is_some() {
+                    self.preferences
+                        .bindings
+                        .iter()
+                        .filter(|binding| {
+                            binding.visible(self.preferences.source.as_ref(), Some(session))
+                        })
+                        .filter_map(|binding| binding.control(session))
+                        .chain(
+                            self.song
+                                .targets()
+                                .filter_map(|target| target.control(session)),
+                        )
+                        .collect()
+                } else {
+                    Vec::new()
+                },
                 error: self.learn_error,
             });
         card_learn::prepare(ctx, state);
@@ -547,13 +570,20 @@ impl Controller {
                     self.pending = None;
                     self.learn_error = None;
                     self.arm(Some(LearnOrigin::Local));
+                    self.reveal_mappings = true;
                 }
                 card_learn::Intent::Cancel if state.armed => {
-                    if let Some(LearnTarget::Device(target)) = &self.pending
-                        && state.pending.is_some()
-                        && state.pending == target.card_parameter()
-                    {
+                    let pending = self
+                        .pending
+                        .as_ref()
+                        .and_then(|target| target.control(session));
+                    if pending.is_some() && pending == state.picked {
                         self.pending = None;
+                    }
+                }
+                card_learn::Intent::PickControl(target) if state.armed => {
+                    if let Some(target) = LearnTarget::from_control(target, session) {
+                        self.learn_target(target);
                     }
                 }
                 card_learn::Intent::Pick(track, device, index) if state.armed => {
@@ -3295,10 +3325,12 @@ mod tests {
     fn check_recorded_controls(use_gamepad: bool) {
         use crate::{
             Action, Desktop, Workspace,
-            record::{RecordingAction, RecordingState},
+            record::{
+                RecordingAction, RecordingState,
+                stepped::{SteppedClock, host_time},
+            },
         };
         use ndms_io::gamepad::{AXES, STICK_AXES, Sample};
-        use std::time::{Duration, Instant};
 
         let temp = tempfile::tempdir().unwrap();
         let ctx = Context::default();
@@ -3360,15 +3392,13 @@ mod tests {
                 )
                 .unwrap();
         }
-        app.playback.connect_recording_test_clock(session);
+        let mut clock = SteppedClock::connect(&mut app);
         app.poll_midi_controller(&ctx);
         app.dispatch(Action::Recording(RecordingAction::Start), &ctx);
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while app.recording.arrangement_parameter_position().is_none() {
+        clock.run_until(&mut app, "a recorded parameter position", |app| {
             app.recording_tick(&ctx);
-            assert!(Instant::now() < deadline);
-            std::thread::yield_now();
-        }
+            app.recording.arrangement_parameter_position().is_some()
+        });
         let journal = app.recording.active_take_journal().unwrap().to_owned();
         app.midi_monitor
             .controller
@@ -3400,7 +3430,7 @@ mod tests {
                         buttons: [false; 12],
                         axes,
                     }],
-                    midi_host_time() + frame,
+                    host_time() + frame,
                 );
                 let _ = ctx.run(Default::default(), |ctx| app.typing_input(ctx));
             }
@@ -3414,17 +3444,15 @@ mod tests {
                 .push_back([0xb2, 10, 127]);
             app.poll_midi_controller(&ctx);
         }
-        while app.recording.arrangement_parameter_position().unwrap().1 < 0.04 {
+        clock.run_until(&mut app, "beat 0.04", |app| {
             app.recording_tick(&ctx);
-            assert!(Instant::now() < deadline);
-            std::thread::yield_now();
-        }
+            app.recording.arrangement_parameter_position().unwrap().1 >= 0.04
+        });
         app.dispatch(Action::Recording(RecordingAction::Stop), &ctx);
-        while app.recording.capturing() {
+        clock.run_until(&mut app, "the finished take", |app| {
             app.recording_tick(&ctx);
-            assert!(Instant::now() < deadline);
-            std::thread::yield_now();
-        }
+            !app.recording.capturing()
+        });
         let session = &app.workspace.as_ref().unwrap().session;
         let recording = ndms_recording::recover(&journal).unwrap();
         let (candidate, _) = recording

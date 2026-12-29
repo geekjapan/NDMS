@@ -190,7 +190,7 @@ impl Subscription {
     }
 
     fn open_reader(id: i32, musical: bool) -> Result<Self, IoError> {
-        let since = ndms_io::midi_host_time();
+        let since = crate::record::host_time();
         SOURCES.with(|sources| {
             let mut sources = sources.borrow_mut();
             sources.retain(|_, source| source.strong_count() != 0);

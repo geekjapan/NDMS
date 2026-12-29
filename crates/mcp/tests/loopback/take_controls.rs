@@ -34,7 +34,6 @@ fn take_controls_are_core_owner_requests_and_keep_the_project_stamp() {
     server.poll(&mut session);
 
     let client = Client(server.local_addr());
-    let mut replace = false;
     let mut replies = [
         Err(HostRequestError::Denied),
         Ok(TakeRetryResult::None),
@@ -62,27 +61,28 @@ fn take_controls_are_core_owner_requests_and_keep_the_project_stamp() {
                 assert_eq!(recent(&retry), recent(&before));
             }
         });
-        let deadline = Instant::now() + TIMEOUT;
-        while !calls.is_finished() && Instant::now() < deadline {
+        while !calls.is_finished() {
+            let mut requests = Vec::new();
             server.poll_during_session_recording(
                 &mut session,
                 TransportView::default(),
-                |session, request| match request.action() {
-                    HostAction::Recorder(RecorderAction::SetLoopRecordMode { replace: value }) => {
-                        assert!(*value);
-                        replace = *value;
-                        request.finish(Ok(HostOutcome::RecorderDone), session.stamp());
+                |_, request| requests.push(request),
+            );
+            for request in requests {
+                let outcome = match request.action() {
+                    HostAction::Recorder(RecorderAction::SetLoopRecordMode { replace }) => {
+                        assert!(*replace);
+                        // The owner publishes the mode before it answers, as the desktop does.
+                        server.set_loop_record_mode_view(*replace);
+                        Ok(HostOutcome::RecorderDone)
                     }
                     HostAction::Recorder(RecorderAction::RetryTake) => {
-                        request.finish(
-                            replies.next().unwrap().map(HostOutcome::TakeRetried),
-                            session.stamp(),
-                        );
+                        replies.next().unwrap().map(HostOutcome::TakeRetried)
                     }
                     other => panic!("unrelated action reached the host: {other:?}"),
-                },
-            );
-            server.set_loop_record_mode_view(replace);
+                };
+                request.finish(outcome, session.stamp());
+            }
             thread::sleep(Duration::from_millis(1));
         }
         calls.join().unwrap();

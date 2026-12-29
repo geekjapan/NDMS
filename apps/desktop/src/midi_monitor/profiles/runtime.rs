@@ -18,7 +18,7 @@ use super::{
 use crate::midi_monitor::mapping::{Control, Edits, Parameter, Port, Signal, current, tracks};
 use crate::midi_monitor::surface::Protocol;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::midi_monitor) enum Target {
     Track(TrackId, Parameter),
     Send(TrackId, u8),

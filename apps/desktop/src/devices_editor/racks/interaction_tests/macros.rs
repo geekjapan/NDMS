@@ -133,6 +133,95 @@ fn macro_preview_and_inverted_range_show_the_shaped_position() {
     }
 }
 
+/// MacroPanel.cs ReceiverRow and RackCardView.Drum.cs DrumMacroSurface, Nota ea4778c2.
+#[test]
+fn drum_macro_targets_show_their_range_in_musical_units_and_drag_it() {
+    use ndms_session::RackMixParameter::{Decay, Gain, Pan, Tune};
+    let ctx = test_context();
+    let (mut session, track, rack) = graph_rack(DeviceKind::Instrument, 4);
+    let edit = |edit| Command::EditRack { rack, edit };
+    let mut edits = vec![edit(RackEdit::SetMacro {
+        index: 0,
+        name: None,
+        value: Some(0.5),
+    })];
+    for (parameter, min, max) in [
+        (Gain, 0.0, 2.0),
+        (Pan, -1.0, 0.5),
+        (Tune, -12.0, 12.0),
+        (Decay, 0.1, 1.0),
+    ] {
+        edits.push(edit(RackEdit::AddMapping {
+            macro_index: 0,
+            target: RackMappingTarget::ChainMix {
+                chain: 0,
+                parameter,
+            },
+            min,
+            max,
+        }));
+    }
+    apply(&mut session, &edits);
+    let name = &session.rack_state(rack).unwrap().chains[0].name;
+    let name = if name.is_empty() { "Chain 1" } else { name }.to_owned();
+    let mut editor = DeviceEditor {
+        selected: Some(rack),
+        ..DeviceEditor::default()
+    };
+    load(&mut editor, &session, track);
+    for label in ["Macro", "Macro 1"] {
+        assert!(click(&ctx, &mut editor, &session, track, label).is_empty());
+    }
+    // The tune bar covers ±24 st of the ±48 st that a pad can store.
+    for (title, text, mark) in [
+        ("Gain", "−∞–+6\u{2009}dB", 0.5),
+        ("Pan", "50L–25R", 0.375),
+        ("Pad tune", "−12–+12\u{2009}st", 0.5),
+        ("Pad decay", "10–100\u{2009}%", 0.55),
+    ] {
+        let title = format!("{name} • {title}");
+        assert!(click(&ctx, &mut editor, &session, track, &title).is_empty());
+        let (shapes, _) = frame_at_height(&ctx, &mut editor, &session, track, None, 900.0);
+        let axis = graph_axis(&shapes, "Mapping range");
+        assert!(axis.contains(text_position(&shapes, text)), "{title}");
+        let x = axis_position(axis, mark).x;
+        assert!(
+            shapes.iter().any(|s| matches!(&s.shape,
+                egui::Shape::LineSegment { points, stroke }
+                    if stroke.color == theme::color(theme::AMBER)
+                        && points.iter().all(|p| (p.x - x).abs() < 0.6))),
+            "{title} has no mark at {mark}"
+        );
+        if title.ends_with("tune") {
+            let edits = drag_graph(
+                &ctx,
+                &mut editor,
+                &session,
+                track,
+                "Mapping range",
+                0.75,
+                1.0,
+            );
+            assert!(
+                matches!(
+                    edits[..],
+                    [Command::EditRack {
+                        edit: RackEdit::SetMapping {
+                            index: 2,
+                            min: Some(-12.0),
+                            max: Some(24.0),
+                            curve: None
+                        },
+                        ..
+                    }]
+                ),
+                "{edits:?}"
+            );
+        }
+        assert!(click(&ctx, &mut editor, &session, track, &title).is_empty());
+    }
+}
+
 #[test]
 fn picking_child_controls_maps_only_the_selected_instance_through_reorder_and_history() {
     use crate::devices_editor::tests::frame_with_events;
@@ -813,7 +902,7 @@ fn f1037_a_macro_is_learned_from_the_rack_card() {
         poll(&mut monitor, &session);
         crate::midi_monitor::card_learn::toggle(&ctx);
         poll(&mut monitor, &session);
-        assert!(click(&ctx, &mut editor, &session, track, "Learn Macro 2").is_empty());
+        assert!(click(&ctx, &mut editor, &session, track, "Macro 2").is_empty());
         poll(&mut monitor, &session);
         monitor.queue_controller_for_test(&session, &[[0xb0, 21, 0]]);
         assert!(poll(&mut monitor, &session).is_empty());
