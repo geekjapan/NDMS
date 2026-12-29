@@ -111,6 +111,7 @@ impl PaletteFixture {
         let deadline = Instant::now() + Duration::from_secs(6);
         while self.desktop.scripts.pending.is_some()
             || self.desktop.scripts.pending_approval.is_some()
+            || self.desktop.scripts.project_trust.is_verifying()
         {
             assert!(Instant::now() < deadline, "script operation did not finish");
             self.desktop.poll_panels(&self.ctx);
@@ -566,4 +567,82 @@ fn f2320_form_and_midi_use_the_same_declaration_order() {
     let actions = app.enter();
     app.apply(actions);
     assert_eq!(app.session().playback_tempo().unwrap().bpm_at(0.0), 121.);
+}
+
+impl PaletteFixture {
+    fn reopen_with_state(&mut self) {
+        let root = self.session().document().root().to_owned();
+        let state = self._directory.path().canonicalize().unwrap().join("state");
+        self.desktop = Desktop::empty(Some(&state), Vec::new());
+        self.desktop.workspace = Some(Workspace::new(
+            ProjectDocument::open(&root).unwrap(),
+            &self.ctx,
+            false,
+        ));
+        self.desktop.show_welcome = false;
+        self.desktop.poll_panels(&self.ctx);
+        self.settle();
+        self.assert_no_error();
+    }
+
+    fn remember(&mut self, index: usize) {
+        self.intent(Intent::Review(index));
+        self.intent(Intent::ApproveAndRemember);
+        self.settle();
+        self.assert_no_error();
+    }
+}
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn f2320_reopen_reinspects_multiple_local_tools_without_publishing_or_running() {
+    let mut app = PaletteFixture::new();
+    app.reopen_with_state();
+    app.remember(0);
+    app.remember(1);
+    app.remember(2);
+    let before = app.session().document().manifest().clone();
+    app.reopen_with_state();
+    assert!(!app.desktop.scripts_visible);
+    assert!(app.desktop.scripts.review.is_none());
+    assert!(app.desktop.scripts.mcp_publications().next().is_none());
+    assert!(app.desktop.scripts.script_calls.is_empty());
+    assert!(app.desktop.mcp.server.is_none());
+    assert_eq!(app.session().document().manifest(), &before);
+    assert!(!app.session().can_undo());
+
+    let nodes = app.search("your tools");
+    assert!(has(&nodes, READ) && has(&nodes, EDIT));
+    assert!(!has(&nodes, DESTROY));
+    let actions = app.enter();
+    app.apply(actions);
+    assert_eq!(app.result().as_f64(), Some(120.));
+    assert!(has(&app.search("user_renameretime"), EDIT));
+    assert!(app.enter().is_empty());
+    app.frame(vec![]);
+    let actions = app.enter();
+    app.apply(actions);
+    assert_eq!(app.result(), &json!({"versions":"undefined"}));
+    let session = app.session();
+    assert_eq!(session.playback_tempo().unwrap().bpm_at(0.), 146.);
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["name"],
+        "Renamed"
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    assert!(!session.can_undo());
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.playback_tempo().unwrap().bpm_at(0.), 146.);
+    session.undo(session.stamp()).unwrap();
+
+    let stale = app.palette_action(EDIT, Map::new());
+    app.intent(Intent::Review(1));
+    app.intent(Intent::Revoke);
+    app.desktop.dispatch(stale, &app.ctx);
+    assert!(matches!(app.desktop.scripts.feedback, Some(Err(_))));
+    assert!(!app.session().can_undo());
+    app.reopen_with_state();
+    let nodes = app.search("your tools");
+    assert!(has(&nodes, READ) && !has(&nodes, EDIT));
 }

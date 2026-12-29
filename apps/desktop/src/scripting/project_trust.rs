@@ -38,7 +38,14 @@ struct Item {
     selected: bool,
 }
 
+enum Inspection {
+    None,
+    Pending,
+    Ready(Arc<ScriptInspection>),
+}
+
 struct Grant {
+    inspection: Inspection,
     bundle: BundleScript,
     host: ScriptHost,
 }
@@ -81,10 +88,65 @@ impl ProjectTrust {
             .map(|grant| grant.host.clone())
     }
 
-    pub(super) fn grant(&mut self, bundle: BundleScript, host: ScriptHost) {
+    pub(super) fn grant(&mut self, bundle: BundleScript, host: ScriptHost, inspect: bool) {
         self.grants.retain(|grant| !grant.bundle.same_item(&bundle));
         host.approve(bundle.fingerprint());
-        self.grants.push(Grant { bundle, host });
+        self.grants.push(Grant {
+            bundle,
+            host,
+            inspection: if inspect {
+                Inspection::Pending
+            } else {
+                Inspection::None
+            },
+        });
+    }
+
+    pub(super) fn inspection(&self, bundle: &BundleScript) -> Option<Arc<ScriptInspection>> {
+        self.grants
+            .iter()
+            .find_map(|grant| match &grant.inspection {
+                Inspection::Ready(inspection)
+                    if grant.bundle == *bundle && grant.host.is_approved(bundle.fingerprint()) =>
+                {
+                    Some(inspection.clone())
+                }
+                _ => None,
+            })
+    }
+
+    pub(super) fn local_tools(
+        &self,
+        session: &ProjectSession,
+    ) -> impl Iterator<Item = (KeptPaletteTool, ToolRef<'_>)> {
+        self.grants.iter().filter_map(move |grant| {
+            let Inspection::Ready(inspection) = &grant.inspection else {
+                return None;
+            };
+            let declaration = inspection.tool.as_ref()?;
+            let bundle = &grant.bundle;
+            if declaration.can == ToolAccess::Destroy
+                || !grant.host.is_approved(bundle.fingerprint())
+            {
+                return None;
+            }
+            let bundle = match bundle.verified_relocation(session) {
+                Ok(Some(bundle)) => Cow::Owned(bundle),
+                Ok(None) => Cow::Borrowed(bundle),
+                Err(_) => {
+                    grant.host.revoke(bundle.fingerprint());
+                    return None;
+                }
+            };
+            Some((
+                KeptPaletteTool::Local(Arc::downgrade(inspection)),
+                ToolRef {
+                    host: &grant.host,
+                    bundle,
+                    declaration,
+                },
+            ))
+        })
     }
 
     pub(super) fn revoke(&mut self, bundle: &BundleScript) {
@@ -238,6 +300,84 @@ pub(super) fn verify_hosts(count: usize) -> Result<Vec<ScriptHost>, String> {
 }
 
 impl ScriptPanel {
+    pub(super) fn inspect_next(&mut self, session: &ProjectSession, ctx: &Context) {
+        if self.busy() {
+            return;
+        }
+        for grant in &mut self.project_trust.grants {
+            if !matches!(grant.inspection, Inspection::Pending) {
+                continue;
+            }
+            grant.inspection = Inspection::None;
+            let run = grant
+                .host
+                .prepare_bundle_inspection(session, &grant.bundle)
+                .map_err(|error| error.to_string())
+                .and_then(|run| {
+                    Pending::spawn(
+                        session,
+                        ctx,
+                        grant.host.clone(),
+                        run,
+                        Cancellation::default(),
+                        Purpose::Reinspect(Box::new(grant.bundle.clone())),
+                        RunInputs::default(),
+                    )
+                });
+            match run {
+                Ok(run) => {
+                    self.pending = Some(run);
+                    return;
+                }
+                Err(error) => {
+                    grant.host.revoke(grant.bundle.fingerprint());
+                    self.feedback = Some(Err(error));
+                }
+            }
+        }
+    }
+
+    pub(super) fn finish_reinspection(
+        &mut self,
+        session: &ProjectSession,
+        bundle: &BundleScript,
+        staged: Result<StagedRun, ScriptError>,
+        cancel: &Cancellation,
+    ) {
+        let Some(grant) = self
+            .project_trust
+            .grants
+            .iter_mut()
+            .find(|grant| grant.bundle == *bundle)
+        else {
+            return;
+        };
+        let result = staged.and_then(|staged| {
+            bundle.verify_session(session)?;
+            grant.host.finish_inspection(staged, cancel)
+        });
+        match result {
+            Ok(inspection) => {
+                let inspection = Arc::new(inspection);
+                if let Some(review) = &mut self.review
+                    && review.bundle == *bundle
+                {
+                    review.inspection = Some(inspection.clone());
+                }
+                grant.inspection = Inspection::Ready(inspection);
+            }
+            Err(error) => {
+                self.project_trust.revoke(bundle);
+                if let Some(review) = &mut self.review
+                    && review.bundle == *bundle
+                {
+                    review.revoke();
+                }
+                self.feedback = Some(Err(format!("Could not recheck {}. {error}", bundle.name())));
+            }
+        }
+    }
+
     pub(super) fn restore_approvals(
         &mut self,
         session: &ProjectSession,
@@ -399,7 +539,8 @@ impl ScriptPanel {
                     review.revoke();
                     review.approval = Some(host.clone());
                 }
-                self.project_trust.grant(bundle, host);
+                self.project_trust
+                    .grant(bundle, host, !matches!(mode, Mode::Session));
             }
             Ok(())
         }) {

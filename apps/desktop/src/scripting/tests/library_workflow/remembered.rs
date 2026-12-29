@@ -196,3 +196,82 @@ fn f2352_unreadable_store_cannot_grant_or_overwrite_approval() {
     assert!(view.send(&mut session, Intent::Run).is_err());
     assert_eq!(fs::read_to_string(file).unwrap(), "{broken");
 }
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn f2320_library_tool_survives_reopening_until_source_changes_or_permission_ends() {
+    let (root, _, mut session) = fixture(PROJECT.as_bytes());
+    let state = root.path().canonicalize().unwrap().join("state");
+    let id = "11111111-0000-4000-8000-000000000002";
+    let directory = legacy(&state, id, "script", TOOL);
+    let mut view = View::new(&state);
+    view.click(&mut session, "Open script library");
+    view.click(&mut session, "Review library tool");
+    view.click(&mut session, REMEMBER);
+    view.settle(&mut session);
+    let mut view = View::new(&state);
+    view.settle(&mut session);
+    let tools = view.panel.keyboard_tools(&session);
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].title, "Library example");
+    assert!(view.panel.mcp_publications().next().is_none());
+    assert!(!session.can_undo());
+    let tool = tools[0].clone();
+    view.panel.dispatch(
+        tool.run(Default::default()),
+        &mut session,
+        &view.ctx,
+        ScriptTransport::default(),
+    );
+    view.settle(&mut session);
+    assert_eq!(session.playback_tempo().unwrap().bpm_at(0.), 135.);
+    session.undo(session.stamp()).unwrap();
+    let action = view
+        .panel
+        .palette_tools(&session)
+        .pop()
+        .unwrap()
+        .run(Default::default());
+    fs::write(
+        directory.join(format!("{id}.js")),
+        TOOL.replace("135", "190"),
+    )
+    .unwrap();
+    view.panel
+        .dispatch(action, &mut session, &view.ctx, ScriptTransport::default());
+    assert!(matches!(view.panel.feedback, Some(Err(_))));
+    assert!(!session.can_undo());
+    assert!(view.panel.palette_tools(&session).is_empty());
+    let mut view = View::new(&state);
+    view.settle(&mut session);
+    assert!(view.panel.palette_tools(&session).is_empty());
+    view.click(&mut session, "Open script library");
+    view.click(&mut session, "Review library tool");
+    assert!(view.shows(&mut session, "Changes since last approval on this PC"));
+}
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn f2352_source_changed_during_reinspection_keeps_the_project_unchanged() {
+    let (root, path, mut session) = fixture(TOOL.as_bytes());
+    let state = root.path().canonicalize().unwrap().join("state");
+    let mut view = View::new(&state);
+    view.click(&mut session, "Review Synthetic");
+    view.click(&mut session, REMEMBER);
+    view.settle(&mut session);
+    let mut view = View::new(&state);
+    view.panel.poll(&mut session, &view.ctx);
+    finish_group_verification(&mut view, &mut session);
+    assert!(view.panel.pending.is_some());
+    fs::write(path, TOOL.replace("135", "140")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while view.panel.busy() {
+        assert!(Instant::now() < deadline);
+        view.panel.poll(&mut session, &view.ctx);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(view.panel.keyboard_tools(&session).is_empty());
+    view.click(&mut session, "Review Synthetic");
+    assert!(view.send(&mut session, Intent::Run).is_err());
+    assert!(!session.can_undo());
+}
