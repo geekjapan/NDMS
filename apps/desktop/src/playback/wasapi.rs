@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use super::{OutputMode, OutputPairs, OutputRoute};
+use super::{OutputMode, OutputPairs, OutputRoute, host};
 use crate::theme::WARNING;
 use eframe::egui::{RichText, Ui};
 use ndms_io::{IoError, OutputSettings};
 
-const EXCLUSIVE_IMPACT: &str =
-    "WASAPI exclusive mode may prevent other applications from playing audio on this device.";
+const EXCLUSIVE_IMPACT: &str = "WASAPI exclusive mode may prevent other applications from playing audio on this device. NDMS opens this device again at launch and on Play.";
 
 impl OutputMode {
     pub(super) fn wasapi_label(&self) -> &'static str {
@@ -38,15 +37,21 @@ impl OutputRoute {
             && matches!(
                 error,
                 IoError::AudioBackend { .. }
+                    | IoError::AudioDeviceUnavailable(_)
+                    | IoError::NoDefaultOutput
                     | IoError::UnsupportedOutputConfig
                     | IoError::UnknownSetting(_)
             ))
-        .then(|| Self {
+        .then(|| self.shared_after(error))
+    }
+
+    fn shared_after(&self, reason: impl std::fmt::Display) -> Self {
+        Self {
             settings: self.settings.clone(),
             mode: OutputMode::WasapiSharedFallback(format!(
-                "WASAPI exclusive output failed. {error}"
+                "WASAPI exclusive output failed. {reason}"
             )),
-        })
+        }
     }
 }
 
@@ -71,8 +76,38 @@ fn negotiate_exclusive_profile<T>(
     }
 }
 
-#[cfg(all(windows, target_pointer_width = "64"))]
 impl super::Playback {
+    /// Reopen the exclusive output the user connected in Settings, for a launch, a new project
+    /// or Play. An exclusive stream silences other applications, so unlike Nota it does not
+    /// follow the system default to another device.
+    pub(super) fn resume_wasapi_exclusive(
+        &mut self,
+        ctx: &eframe::egui::Context,
+        session: &ndms_session::ProjectSession,
+        start_at: Option<f64>,
+    ) -> Result<(), String> {
+        if !self.preferred.exclusive {
+            return Err("Reconnect WASAPI exclusive output in Audio and MIDI devices.".into());
+        }
+        let route = self.route.clone();
+        let default_changed = route.settings.device_id.is_none()
+            && self.preferred.exclusive_device.as_ref().is_some_and(|id| {
+                !host::devices().is_ok_and(|devices| {
+                    devices
+                        .iter()
+                        .any(|device| device.is_default_output && device.id == *id)
+                })
+            });
+        self.release_output_to_reopen();
+        if default_changed {
+            let route = route.shared_after("The system default output changed");
+            self.open_wasapi_shared_fallback(ctx, session, route, start_at)
+        } else {
+            self.connect_wasapi_exclusive(ctx, session, route, start_at)
+        }
+        .inspect_err(|_| self.retire_unconnected_loads())
+    }
+
     pub(super) fn connect_wasapi_exclusive(
         &mut self,
         ctx: &eframe::egui::Context,
@@ -84,26 +119,22 @@ impl super::Playback {
         let saved = pairs_device
             .as_deref()
             .and_then(|id| self.output_pairs.get(id).copied());
-        let mut negotiation = match negotiate_exclusive_profile(
-            &route.settings,
-            saved,
-            ndms_io::Output::negotiate_wasapi_exclusive,
-        ) {
-            Ok(negotiation) => negotiation,
-            Err(error) => {
-                return match route.wasapi_fallback(&error) {
-                    Some(fallback) => {
-                        self.open_wasapi_shared_fallback(ctx, session, fallback, start_at)
-                    }
-                    None => Err(error.to_string()),
-                };
-            }
-        };
+        let mut negotiation =
+            match negotiate_exclusive_profile(&route.settings, saved, host::exclusive) {
+                Ok(negotiation) => negotiation,
+                Err(error) => {
+                    return match route.wasapi_fallback(&error) {
+                        Some(fallback) => {
+                            self.open_wasapi_shared_fallback(ctx, session, fallback, start_at)
+                        }
+                        None => Err(error.to_string()),
+                    };
+                }
+            };
         Self::verify_pairs_device(pairs_device.as_deref(), &negotiation)?;
         if let Some(saved) = saved {
             let available = saved.available(negotiation.config().channels);
-            negotiation
-                .set_wasapi_output_pairs(available.main, available.cue)
+            host::set_exclusive_pairs(&mut negotiation, available)
                 .map_err(|error| error.to_string())?;
             available.write(&mut route.settings);
         }
@@ -111,26 +142,55 @@ impl super::Playback {
         self.prepare_open(ctx, session, plan, negotiation, route, start_at)
     }
 
+    /// Play in shared mode on the requested device, then on the system default in its own
+    /// format, then on the silent clock.
     pub(super) fn open_wasapi_shared_fallback(
         &mut self,
         ctx: &eframe::egui::Context,
         session: &ndms_session::ProjectSession,
-        mut route: OutputRoute,
+        route: OutputRoute,
         start_at: Option<f64>,
     ) -> Result<(), String> {
+        // Only a new launch or connection tries exclusive mode again.
+        self.route = route.clone();
         let devices = (!self.output_pairs.is_empty())
-            .then(ndms_io::enumerate_audio)
-            .and_then(Result::ok);
-        let pairs_device = devices
-            .as_deref()
-            .and_then(|devices| self.apply_saved_device_pairs(&mut route.settings, devices));
-        let negotiation = ndms_io::Output::negotiate(&route.settings)
-            .map_err(|error| route.mode.open_error(error))?;
-        Self::verify_pairs_device(pairs_device, &negotiation)?;
+            .then(host::devices)
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        let mode = route.mode.clone();
+        let default = OutputRoute {
+            mode: mode.clone(),
+            ..Default::default()
+        };
+        let mut opened = None;
+        for (mut route, status) in [
+            (route, "Using WASAPI shared output."),
+            (default.clone(), "Using the WASAPI default output."),
+        ] {
+            let pairs_device = self.apply_saved_device_pairs(&mut route.settings, &devices);
+            if let Ok(negotiation) = host::shared(&route.settings) {
+                Self::verify_pairs_device(pairs_device, &negotiation)?;
+                opened = Some((route, negotiation, status));
+                break;
+            }
+        }
+        let (route, negotiation, status) = opened.unwrap_or_else(|| {
+            (
+                default,
+                ndms_io::Output::negotiate_silent(),
+                "Playback is silent. Connect an audio output to hear it.",
+            )
+        });
+        if let OutputMode::WasapiSharedFallback(reason) = mode {
+            self.exclusive_notice = Some(format!("{}. {status}", reason.trim_end_matches('.')));
+        }
         let plan = self.hosted_plan(session)?;
         self.prepare_open(ctx, session, plan, negotiation, route, start_at)
     }
 }
+
+#[cfg(test)]
+mod startup_tests;
 
 #[cfg(test)]
 mod tests {

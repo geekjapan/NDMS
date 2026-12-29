@@ -46,6 +46,14 @@ fn new(state: Option<&[u8]>, dto: Value, rate: u32) -> Result<Instrument, Instru
         }
         .write_wav(&bundle.join("samples/synthetic.wav"))
         .unwrap();
+        let wav = std::fs::read(bundle.join("samples/synthetic.wav")).unwrap();
+        for (name, bytes) in [
+            ("text.wav", &b"not audio"[..]),
+            ("cut.wav", &wav[..wav.len() - 100]),
+            ("empty.wav", &[]),
+        ] {
+            std::fs::write(bundle.join("samples").join(name), bytes).unwrap();
+        }
         instrument["voiceSamples"] = dto;
     }
     let doc = ProjectDocument::open(&bundle).unwrap();
@@ -313,7 +321,7 @@ fn malformed_and_unsafe_pad_sources_are_errors() {
     for rows in [
         json!([{"voice":0,"sample":42}]),
         json!([{"voice":0,"sample":"../outside.wav"}]),
-        json!([{"voice":0,"sample":"samples/synthetic.wav"},{"voice":0,"sample":"samples/synthetic.wav"}]),
+        json!([{"voice":"0","sample":"samples/synthetic.wav"}]),
     ] {
         assert!(new(Some(STATE), rows, 48000).is_err());
     }
@@ -358,6 +366,54 @@ fn rhythm_missing_file_leaves_the_other_sample_playable() {
     let expected = render(json!([valid]));
     assert_ne!(expected, render(Value::Null));
     assert_eq!(render(partial), expected);
+}
+
+// Nota reloads each row on its own (ProjectService.cs 1025-1057). A row that cannot be decoded
+// leaves the pad as it was, and a pad without a buffer plays its synth (RhythmVoiceDsp.cpp 31).
+#[test]
+fn rhythm_damaged_file_leaves_its_pad_on_the_synth_and_the_other_sample_playable() {
+    let valid = json!({"voice":0,"sample":"samples/synthetic.wav"});
+    let render = |rows| {
+        let mut rhythm = new(Some(STATE), rows, 48_000).unwrap();
+        let mut frames = [[0.; 2]; 512];
+        rhythm.process(&mut frames, &[note(0, 36), note(0, 38)]);
+        frames
+    };
+    let expected = render(json!([valid]));
+    assert_ne!(expected, render(Value::Null));
+    for damaged in ["text.wav", "cut.wav", "empty.wav"] {
+        let row = json!({"voice":1,"sample":format!("samples/{damaged}")});
+        assert_eq!(render(json!([row, valid])), expected, "{damaged}");
+        let row = json!({"voice":0,"sample":format!("samples/{damaged}")});
+        assert_eq!(render(json!([valid, row])), expected, "{damaged}");
+    }
+}
+
+// Nota ignores a pad number outside the machine (RhythmMachine.cpp 278), reads an absent one as
+// zero (ProjectModel.cs 493) and lets a later row replace an earlier one.
+#[test]
+fn rhythm_out_of_range_rows_are_skipped_and_the_last_duplicate_plays() {
+    let sample = "samples/synthetic.wav";
+    let render = |rows| {
+        let mut rhythm = new(Some(STATE), rows, 48_000).unwrap();
+        let mut frames = [[0.; 2]; 512];
+        rhythm.process(&mut frames, &[note(0, 36)]);
+        frames
+    };
+    let sampled = render(json!([{"voice":0,"sample":sample}]));
+    let synth = render(json!([{"voice":0,"sample":sample,"synth":true}]));
+    assert_ne!(sampled, synth);
+    for voice in [json!(8), json!(-1), json!(i32::MAX)] {
+        let rows = json!([{"voice":voice,"sample":sample},{"voice":0,"sample":sample}]);
+        assert_eq!(render(rows), sampled, "{voice}");
+    }
+    assert_eq!(render(json!([{"sample":sample}])), sampled);
+    let duplicate = |first: bool, second: bool| {
+        json!([{"voice":0,"sample":sample,"synth":first},
+               {"voice":0,"sample":sample,"synth":second}])
+    };
+    assert_eq!(render(duplicate(true, false)), sampled);
+    assert_eq!(render(duplicate(false, true)), synth);
 }
 
 #[test]

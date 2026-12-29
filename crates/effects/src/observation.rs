@@ -146,6 +146,11 @@ impl EffectObserver {
         self.2.load(Ordering::Relaxed)
     }
 
+    /// Whether both handles read the same prepared effect, rather than a rebuilt one.
+    pub fn same_source(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.2, &other.2)
+    }
+
     pub fn bind_device_telemetry(&self, policy: &DeviceTelemetryPolicy) {
         match &self.0 {
             Source::Compressor(observer) => observer.bind_device_telemetry(policy),

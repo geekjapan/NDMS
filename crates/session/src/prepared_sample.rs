@@ -339,14 +339,14 @@ pub(crate) fn assign(
             "prepared sample exceeds frame or MIDI root bounds",
         ));
     }
-    if asset.chamber_right_input().is_some()
+    if asset.source_channels() > 2
         && !matches!(
             target,
             PreparedSampleTarget::Chamber { .. } | PreparedSampleTarget::RackChamber { .. }
         )
     {
         return Err(SessionError::InvalidEdit(
-            "four-channel audio requires a Chamber device",
+            "audio with more than two channels requires a Chamber device",
         ));
     }
     match target {
@@ -594,14 +594,29 @@ fn chamber_state(
             .zip(&right.frames)
             .map(|(&[ll, lr], &[rl, rr])| [ll, lr, rl, rr])
             .collect::<Vec<_>>();
-        ndms_effects::encode_chamber_ir(name, &quad, audio.sample_rate, 4)
+        encode_ir(asset, name, &quad, 4)
     } else {
-        ndms_effects::encode_chamber_ir(name, &audio.frames, audio.sample_rate, asset.channels())
+        encode_ir(asset, name, &audio.frames, asset.channels())
     }
     .map_err(|_| SessionError::InvalidEdit("sample is not a valid Chamber impulse response"))?;
     ndms_effects::Effect::prepare_with_state(effect, Some(&state), 48_000, 128)
         .map_err(|_| SessionError::InvalidEdit("Chamber could not prepare the impulse response"))?;
     Ok(state)
+}
+
+fn encode_ir<const N: usize>(
+    asset: &PreparedAudio,
+    name: &str,
+    frames: &[[f32; N]],
+    channels: u16,
+) -> Result<Vec<u8>, ndms_effects::EffectError> {
+    // The decoder cut a source with other channels, whose sound also decides the start.
+    let encode = if asset.source_channels() == channels {
+        ndms_effects::encode_chamber_ir
+    } else {
+        ndms_effects::encode_cut_chamber_ir
+    };
+    encode(name, frames, asset.audio().sample_rate, channels)
 }
 
 fn load_chamber(
