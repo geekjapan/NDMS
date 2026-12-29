@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AutomationBreakpoint, AutomationPoint, AutomationTarget, Command, CommandSnapshot, DeviceKind,
-    EditPreview, HostedEffect, PluginId, ProjectSession, SessionError, Snapshot, Stamp, device,
+    EditPreview, PluginId, ProjectSession, SessionError, Snapshot, Stamp, device,
     edit::Candidate,
     section_edit::{check_automation_overdub_start, overdub_automation},
 };
@@ -43,8 +43,8 @@ fn change(command: &Command) -> Option<(AutomationTarget, f64)> {
             value,
             ..
         } => (
-            HostedEffect {
-                effect: crate::HostedEffect::Track(device),
+            HostedDevice {
+                device,
                 plugin,
                 parameter,
             },
@@ -172,9 +172,10 @@ enum CheckpointTarget {
         track: usize,
         parameter: usize,
     },
-    HostedEffect {
-        track: usize,
-        index: usize,
+    /// Master has no track. An instrument has no insert slot.
+    Hosted {
+        track: Option<usize>,
+        slot: Option<usize>,
         plugin: PluginId,
         parameter: u32,
     },
@@ -272,10 +273,15 @@ impl CheckpointTarget {
                 parameter,
                 ..
             } => {
-                let position = snapshot.ids.device_position(*device)?;
-                Self::HostedEffect {
-                    track: position.track,
-                    index: position.index,
+                let (track, slot, _) = crate::hosted::automation_at(
+                    snapshot.document.manifest(),
+                    &snapshot.ids,
+                    *device,
+                    *plugin,
+                )?;
+                Self::Hosted {
+                    track,
+                    slot,
                     plugin: *plugin,
                     parameter: *parameter,
                 }
@@ -402,13 +408,21 @@ impl CheckpointTarget {
                 track: session.track_id(track)?,
                 edit: device::rhythm::automation_edit(parameter, value as f32),
             },
-            Self::HostedEffect {
+            Self::Hosted {
                 track,
-                index,
+                slot,
                 plugin,
                 parameter,
             } => Command::RecordHostedParameter {
-                device: session.device_id_at_track_index(track, DeviceKind::Audio, index)?,
+                device: match (track, slot) {
+                    (None, slot) => session.master_audio_device_id(slot?)?,
+                    (Some(track), Some(slot)) => {
+                        session.device_id_at_track_index(track, DeviceKind::Audio, slot)?
+                    }
+                    (Some(track), None) => {
+                        session.device_id_at_track_index(track, DeviceKind::Instrument, 0)?
+                    }
+                },
                 plugin,
                 parameter,
                 value,
@@ -581,9 +595,9 @@ impl Snapshot {
             }
             _ => change(command)?,
         };
-        if let AutomationTarget::HostedEffect { effect, plugin, .. } = target {
-            crate::hosted::automated_effect(self.document.manifest(), &self.ids, effect, plugin)
-                .ok()?;
+        if let AutomationTarget::HostedDevice { device, plugin, .. } = target {
+            crate::hosted::automation_at(self.document.manifest(), &self.ids, device, plugin)
+                .filter(|(_, _, node)| node["bypassed"] != true)?;
         }
         if let AutomationTarget::Device { device, param } = target {
             let location = device::Location::resolve(&self.ids, device).ok()?;
@@ -627,8 +641,8 @@ impl Snapshot {
                     AutomationTarget::Device { device, param } => {
                         Some(ManualTarget::Parameter(device, param))
                     }
-                    AutomationTarget::HostedEffect {
-                        effect: HostedEffect::Track(device),
+                    AutomationTarget::HostedDevice {
+                        device,
                         plugin,
                         parameter,
                     } => Some(ManualTarget::HostedParameter(device, plugin, parameter)),
@@ -720,7 +734,7 @@ fn record(
             device::parameter_before_recording(edit, device::Location::Master(index), param)?
         }
         // The value plays in the plug-in and not in the project, so the recorder reports it.
-        AutomationTarget::HostedEffect { .. } => match *command {
+        HostedDevice { .. } => match *command {
             Command::RecordHostedParameter { before, .. } => before.unwrap_or(captured[0].value),
             _ => {
                 return Err(SessionError::InvalidEdit(
@@ -754,7 +768,7 @@ fn record(
             before,
         )?
     };
-    if !matches!(target, AutomationTarget::HostedEffect { .. }) {
+    if !matches!(target, HostedDevice { .. }) {
         edit.apply_all(std::slice::from_ref(command))?;
     }
     Ok(simplified)

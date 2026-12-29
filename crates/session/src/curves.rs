@@ -197,8 +197,17 @@ impl LaneAddress {
                 plugin,
                 parameter,
             } => {
-                let (track, index) =
-                    crate::hosted::automated_effect(&edit.manifest, &edit.ids, effect, plugin)?;
+                let (track, index, node) =
+                    crate::hosted::effect_at(&edit.manifest, &edit.ids, effect, plugin)
+                        .ok_or(SessionError::InvalidEdit("hosted effect identity changed"))?;
+                if node["sidechainSource"]
+                    .as_i64()
+                    .is_some_and(|source| source >= 0)
+                {
+                    return Err(SessionError::InvalidEdit(
+                        "hosted effect sidechain is unsupported",
+                    ));
+                }
                 parameter_id = Some(ParameterId::Plugin(plugin, parameter));
                 (track, 3, index as i64, -1, (0.0, 1.0))
             }

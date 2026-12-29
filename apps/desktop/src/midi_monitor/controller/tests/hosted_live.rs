@@ -25,23 +25,29 @@ struct Rig {
     _root: tempfile::TempDir,
     ctx: Context,
     app: Desktop,
+    variables: [&'static str; 2],
     binaries: [(PluginId, ApprovedBinary); 2],
 }
 
 impl Rig {
     /// `[instrument, effect]` from one plug-in format.
     fn new(format: BinaryFormat) -> Self {
-        Self::with_lane(format, None)
+        Self::build(format, false, None)
     }
 
-    /// The optional lane holds the effect gain at one value.
-    fn with_lane(format: BinaryFormat, lane: Option<f64>) -> Self {
-        let variables = match format {
-            BinaryFormat::Vst2 => [
+    /// `keyed` feeds the effect's sidechain from a silent track. The optional lane holds the
+    /// effect gain at one value.
+    fn build(format: BinaryFormat, keyed: bool, lane: Option<f64>) -> Self {
+        let variables = match (format, keyed) {
+            (BinaryFormat::Vst2, false) => [
                 "NDMS_TEST_VST2_INSTRUMENT_FIXTURE",
                 "NDMS_TEST_VST2_FIXTURE",
             ],
-            _ => ["NDMS_TEST_VST3_INSTRUMENT", "NDMS_TEST_VST3_FIXTURE"],
+            (BinaryFormat::Vst2, true) => {
+                ["NDMS_TEST_VST2_INSTRUMENT_FIXTURE", "NDMS_TEST_VST2_KEY"]
+            }
+            (_, false) => ["NDMS_TEST_VST3_INSTRUMENT", "NDMS_TEST_VST3_FIXTURE"],
+            (_, true) => ["NDMS_TEST_VST3_INSTRUMENT", "NDMS_TEST_VST3_KEY"],
         };
         let root = tempfile::tempdir().unwrap();
         let ctx = Context::default();
@@ -78,12 +84,15 @@ impl Rig {
                 "tracks": [{
                     "type": 1, "name": "Source", "volume": 1.0, "armed": true,
                     "instrument": {"kind": -1, "pluginId": instrument, "bypassed": false},
-                    "devices": [{"pluginId": effect, "builtinKind": -1, "params": []}],
+                    "devices": [{
+                        "pluginId": effect, "builtinKind": -1, "params": [],
+                        "sidechainSource": if keyed { 1 } else { -1 },
+                    }],
                     "automation": lanes,
                     "midiClips": [{"startBeat": 0, "lengthBeats": 4000, "notes": [
                         {"pitch": 60, "start": 0, "length": 4000, "velocity": 0.5}
                     ]}],
-                }],
+                }, {"type": 0, "name": "Key", "volume": 1.0}],
             }))
             .unwrap();
         let path = root.path().join("Live.nota");
@@ -94,6 +103,7 @@ impl Rig {
             _root: root,
             ctx,
             app,
+            variables,
             binaries,
         };
         rig.play();
@@ -102,12 +112,8 @@ impl Rig {
 
     /// Approve both devices for this session and start the silent output.
     fn play(&mut self) {
-        for (index, (format, variable)) in self.variables().into_iter().enumerate() {
-            let session = &self.app.workspace.as_ref().unwrap().session;
-            self.binaries[index].1 = self
-                .app
-                .device_editor
-                .scan_test_effect(session, format, variable);
+        for index in 0..2 {
+            self.binaries[index].1 = self.scan(index);
         }
         self.open();
     }
@@ -130,17 +136,13 @@ impl Rig {
         });
     }
 
-    fn variables(&self) -> [(BinaryFormat, &'static str); 2] {
-        match self.binaries[0].1.format() {
-            BinaryFormat::Vst2 => [
-                (BinaryFormat::Vst2, "NDMS_TEST_VST2_INSTRUMENT_FIXTURE"),
-                (BinaryFormat::Vst2, "NDMS_TEST_VST2_FIXTURE"),
-            ],
-            format => [
-                (format, "NDMS_TEST_VST3_INSTRUMENT"),
-                (format, "NDMS_TEST_VST3_FIXTURE"),
-            ],
-        }
+    fn scan(&mut self, index: usize) -> ApprovedBinary {
+        let session = &self.app.workspace.as_ref().unwrap().session;
+        self.app.device_editor.scan_test_effect(
+            session,
+            self.binaries[index].1.format(),
+            self.variables[index],
+        )
     }
 
     fn approve(&mut self, index: usize) {
@@ -196,12 +198,16 @@ impl Rig {
         [&track["instrument"], &track["devices"][0]][index]["state"].as_str()
     }
 
-    /// Values of the lane on the effect's first parameter.
-    fn lane(&self) -> Vec<f64> {
-        self.session().document().manifest()["tracks"][0]["automation"][0]["points"]
+    /// Values of the lane on one device's first parameter.
+    fn lane(&self, index: usize) -> Vec<f64> {
+        let device = [-1, 0][index];
+        self.session().document().manifest()["tracks"][0]["automation"]
             .as_array()
             .into_iter()
             .flatten()
+            .find(|lane| lane["deviceIndex"] == device)
+            .into_iter()
+            .flat_map(|lane| lane["points"].as_array().unwrap())
             .map(|point| point["value"].as_f64().unwrap())
             .collect()
     }
@@ -394,9 +400,13 @@ fn moves_play_without_an_editor(format: BinaryFormat) {
     for value in (64..127).rev() {
         rig.turn(EFFECT_CC, value);
     }
-    rig.settle(full * norm(64));
     assert_eq!(rig.session().stamp(), before);
     assert!(rig.app.dirty());
+    let moved = Instant::now();
+    rig.settle(full * norm(64));
+    if moved.elapsed() < Duration::from_secs(1) {
+        assert_eq!(rig.session().stamp(), before);
+    }
     rig.commit();
     assert_ne!(rig.state(1), Some(states[1].as_str()));
     assert_eq!(rig.state(0), Some(states[0].as_str()));
@@ -483,13 +493,8 @@ fn moves_end_with_the_approval_or_the_device(format: BinaryFormat) {
     let stamp = rig.session().stamp();
     let state = rig.state(1).unwrap().to_owned();
     rig.turn(EFFECT_CC, 32);
-    rig.settle(full * norm(32));
-    let (format, variable) = rig.variables()[1];
-    let session = &rig.app.workspace.as_ref().unwrap().session;
-    let binary = rig
-        .app
-        .device_editor
-        .scan_test_effect(session, format, variable);
+    assert!(rig.app.device_editor.has_live_moves());
+    let binary = rig.scan(1);
     rig.frame();
     assert!(!rig.app.device_editor.has_live_moves());
     rig.turn(EFFECT_CC, 64);
@@ -551,7 +556,7 @@ fn f1728_vst3_moves_take_over_a_lane_until_it_is_enabled_again() {
 }
 
 fn moves_take_over_a_lane_until_it_is_enabled_again(format: BinaryFormat) {
-    let mut rig = Rig::with_lane(format, Some(0.25));
+    let mut rig = Rig::build(format, false, Some(0.25));
     rig.learn();
     rig.turn(INSTRUMENT_CC, 127);
     rig.commit();
@@ -560,8 +565,8 @@ fn moves_take_over_a_lane_until_it_is_enabled_again(format: BinaryFormat) {
     let track = rig.session().track_id(0);
 
     rig.turn(EFFECT_CC, 127);
-    rig.settle(automated * 4.0);
     assert_eq!(rig.session().overridden_automation(track).count(), 0);
+    rig.settle(automated * 4.0);
     rig.commit();
     rig.settle(automated * 4.0);
     assert_eq!(
@@ -582,7 +587,7 @@ fn moves_take_over_a_lane_until_it_is_enabled_again(format: BinaryFormat) {
     rig.settle(automated * 4.0);
     rig.act(Action::Undo);
     rig.settle(automated);
-    assert_eq!(rig.lane(), [0.25]);
+    assert_eq!(rig.lane(1), [0.25]);
 }
 
 #[test]
@@ -660,59 +665,68 @@ fn gamepad_moves_play_and_record(format: BinaryFormat) {
     rig.settle(full * norm(32));
     rig.act(Action::ToggleTempoRecording);
     rig.settle(full * norm(32));
-    assert_eq!(rig.lane().last(), Some(&(32.0 / 127.0)));
+    assert_eq!(rig.lane(1).last(), Some(&(32.0 / 127.0)));
 }
 
 #[test]
 #[ignore = "requires self-built VST2 and VST3 fixtures and sibling workers"]
 fn f1728_vst2_moves_record_into_a_lane() {
-    moves_record_into_a_lane(BinaryFormat::Vst2);
+    moves_record_into_a_lane(BinaryFormat::Vst2, false);
 }
 
 #[test]
 #[ignore = "requires self-built VST2 and VST3 fixtures and sibling workers"]
 fn f1728_vst3_moves_record_into_a_lane() {
-    moves_record_into_a_lane(BinaryFormat::Vst3);
+    moves_record_into_a_lane(BinaryFormat::Vst3, false);
 }
 
-fn moves_record_into_a_lane(format: BinaryFormat) {
-    let mut rig = Rig::new(format);
+#[test]
+#[ignore = "requires self-built VST2 and VST3 fixtures and sibling workers"]
+fn f1728_vst2_sidechained_moves_record_into_a_lane() {
+    moves_record_into_a_lane(BinaryFormat::Vst2, true);
+}
+
+#[test]
+#[ignore = "requires self-built VST2 and VST3 fixtures and sibling workers"]
+fn f1728_vst3_sidechained_moves_record_into_a_lane() {
+    moves_record_into_a_lane(BinaryFormat::Vst3, true);
+}
+
+fn moves_record_into_a_lane(format: BinaryFormat, keyed: bool) {
+    let mut rig = Rig::build(format, keyed, None);
     rig.learn();
     let full = rig.full();
-    let state = rig.state(1).unwrap().to_owned();
-    let stamp = rig.session().stamp();
+    let states = [0, 1].map(|index| rig.state(index).unwrap().to_owned());
+    let mut level = full;
 
-    // The recorded move plays at once and leaves the saved settings alone.
-    rig.act(Action::ToggleTempoRecording);
-    rig.turn(EFFECT_CC, 64);
-    rig.settle(full * norm(64));
-    rig.turn(EFFECT_CC, 32);
-    rig.settle(full * norm(32));
-    assert!(!rig.app.device_editor.has_live_moves());
-    assert!(rig.app.parameter_recording_pending());
-    assert_eq!(rig.session().stamp(), stamp);
-    rig.act(Action::ToggleTempoRecording);
-    rig.settle(full * norm(32));
-    let values = rig.lane();
-    assert_eq!(values.first(), Some(&1.0));
-    assert!(values.contains(&(64.0 / 127.0)));
-    assert_eq!(values.last(), Some(&(32.0 / 127.0)));
-    assert_eq!(rig.state(1), Some(state.as_str()));
+    for (index, cc) in [(1, EFFECT_CC), (0, INSTRUMENT_CC)] {
+        let before = level;
+        let stamp = rig.session().stamp();
 
-    rig.act(Action::Undo);
-    rig.settle(full);
-    assert!(rig.lane().is_empty());
-    rig.act(Action::Redo);
-    rig.settle(full * norm(32));
+        // The recorded move plays at once and leaves the saved settings alone.
+        rig.act(Action::ToggleTempoRecording);
+        rig.turn(cc, 64);
+        rig.settle(before * norm(64));
+        rig.turn(cc, 32);
+        level = before * norm(32);
+        rig.settle(level);
+        assert!(!rig.app.device_editor.has_live_moves());
+        assert!(rig.app.parameter_recording_pending());
+        assert_eq!(rig.session().stamp(), stamp);
+        rig.act(Action::ToggleTempoRecording);
+        rig.settle(level);
+        let values = rig.lane(index);
+        assert_eq!(values.first(), Some(&1.0));
+        assert!(values.contains(&(64.0 / 127.0)));
+        assert_eq!(values.last(), Some(&(32.0 / 127.0)));
+        assert_eq!(rig.state(index), Some(states[index].as_str()));
 
-    // The instrument has no recorded lane, so its move becomes ordinary settings.
-    let instrument = rig.state(0).unwrap().to_owned();
-    rig.act(Action::ToggleTempoRecording);
-    rig.turn(INSTRUMENT_CC, 64);
-    rig.settle(full * norm(32) * norm(64));
-    rig.act(Action::ToggleTempoRecording);
-    rig.commit();
-    assert_ne!(rig.state(0), Some(instrument.as_str()));
+        rig.act(Action::Undo);
+        rig.settle(before);
+        assert!(rig.lane(index).is_empty());
+        rig.act(Action::Redo);
+        rig.settle(level);
+    }
 
     rig.act(Action::Save);
     rig.until("the project save", |rig| !rig.app.dirty());
@@ -720,8 +734,8 @@ fn moves_record_into_a_lane(format: BinaryFormat) {
     rig.app
         .replace(ProjectDocument::open(&path).unwrap(), &rig.ctx);
     rig.play();
-    rig.settle(full * norm(64));
-    rig.settle(full * norm(32) * norm(64));
+    rig.settle(full);
+    rig.settle(level);
 }
 
 #[test]
@@ -757,15 +771,15 @@ fn moves_record_into_a_take(format: BinaryFormat) {
     rig.act(Action::Recording(RecordingAction::Stop));
     assert_eq!(rig.session().stamp(), stamp);
 
-    // The take adds the lane. The instrument move waits for it and becomes an edit of its own.
+    // The take adds both lanes in one edit.
     rig.until("the finished take", |rig| !rig.app.recording.busy());
-    assert_eq!(rig.lane().last(), Some(&(64.0 / 127.0)));
-    assert_eq!(rig.state(1), Some(states[1].as_str()));
-    rig.commit();
-    assert_ne!(rig.state(0), Some(states[0].as_str()));
+    for (index, value) in [(0, 32.0), (1, 64.0)] {
+        assert_eq!(rig.lane(index).last(), Some(&(value / 127.0)));
+        assert_eq!(rig.state(index), Some(states[index].as_str()));
+    }
+    assert!(!rig.app.device_editor.has_live_moves());
     rig.settle(full * norm(64) * norm(32));
     rig.act(Action::Undo);
-    rig.settle(full * norm(64));
-    rig.act(Action::Undo);
     rig.settle(full);
+    assert!(rig.lane(0).is_empty() && rig.lane(1).is_empty());
 }

@@ -21,6 +21,7 @@ fn session(sidechain: i64) -> (ProjectSession, DeviceId) {
                 },
                 {"type": 0},
             ],
+            "master": {"devices": [{"builtinKind": -1, "pluginId": PLUGIN}]},
         }))
         .unwrap();
     let session = ProjectSession::new(document);
@@ -48,7 +49,11 @@ fn point(beat: f64, value: f64) -> AutomationBreakpoint {
 }
 
 fn points(session: &ProjectSession) -> Vec<(f64, f64)> {
-    session.document().manifest()["tracks"][0]["automation"][0]["points"]
+    lane_points(&session.document().manifest()["tracks"][0]["automation"][0])
+}
+
+fn lane_points(lane: &serde_json::Value) -> Vec<(f64, f64)> {
+    lane["points"]
         .as_array()
         .into_iter()
         .flatten()
@@ -117,6 +122,58 @@ fn recording_takes_back_a_lane_from_a_manual_move() {
 }
 
 #[test]
+fn every_enabled_device_records_its_own_lane() {
+    let (mut session, effect) = session(1);
+    let track = session.track_id(0).unwrap();
+    let instrument = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let master = session.master_audio_device_id(0).unwrap();
+    let before = session.document().manifest().clone();
+    let devices = [instrument, effect, master];
+    let writes: Vec<_> = devices
+        .iter()
+        .zip([0.25, 0.5, 0.75])
+        .map(|(&device, value)| (moved(device, value, Some(1.0)), vec![point(2.0, value)]))
+        .collect();
+    let snapshot = session.command_snapshot();
+    let checkpoint = snapshot
+        .checkpoint_parameters(&[(0, writes.clone())].into())
+        .unwrap();
+    session
+        .apply_recorded_parameters(session.stamp(), &writes)
+        .unwrap();
+    let recorded = session.document().manifest().clone();
+    for (owner, index, device, value) in [
+        (&recorded["tracks"][0], 0, -1, 0.25),
+        (&recorded["tracks"][0], 1, 0, 0.5),
+        (&recorded["master"], 0, 0, 0.75),
+    ] {
+        let lane = &owner["automation"][index];
+        assert_eq!(lane["deviceIndex"], device);
+        assert_eq!(lane["pluginParamId"], PLUGIN.automation_parameter_id(7));
+        assert_eq!(lane_points(lane), [(2.0, 1.0), (2.0, value)]);
+    }
+    for device in devices {
+        assert!(session.hosted_parameter_automated(device, PLUGIN, 7));
+    }
+
+    let reopened = ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(before.clone())
+            .unwrap(),
+    );
+    let checkpoint: ndms_session::ParameterCheckpoint =
+        serde_json::from_str(&serde_json::to_string(&checkpoint).unwrap()).unwrap();
+    let recovered = checkpoint
+        .prepare(&reopened, reopened.stamp(), 0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovered.document().manifest(), &recorded);
+
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+}
+
+#[test]
 fn a_recovered_take_rebinds_the_recorded_move() {
     let (source, device) = session(-1);
     let writes = vec![(moved(device, 0.5, Some(0.75)), vec![point(3.0, 0.5)])];
@@ -140,26 +197,32 @@ fn a_recovered_take_rebinds_the_recorded_move() {
 
 #[test]
 fn a_move_without_a_playable_lane_is_not_recordable() {
-    let (plain, device) = session(-1);
+    let (mut session, device) = session(-1);
+    let mut other = moved(device, 0.5, None);
+    if let Command::RecordHostedParameter { plugin, .. } = &mut other {
+        *plugin = PluginId::Vst3([9; 16]);
+    }
+    assert!(session.recordable_parameter(&other).is_none());
     assert!(
-        plain
+        session
             .recordable_parameter(&moved(device, 0.5, None))
             .is_some()
     );
-    let track = plain.track_id(0).unwrap();
-    let instrument = plain.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::SetDeviceBypass {
+                device,
+                bypassed: true,
+            }],
+        )
+        .unwrap();
     assert!(
-        plain
-            .recordable_parameter(&moved(instrument, 0.5, None))
-            .is_none()
-    );
-    let (mut keyed, device) = session(1);
-    assert!(
-        keyed
+        session
             .recordable_parameter(&moved(device, 0.5, None))
             .is_none()
     );
-    let stamp = keyed.stamp();
-    assert!(keyed.apply(stamp, &[moved(device, 0.5, None)]).is_err());
-    assert_eq!(keyed.stamp(), stamp);
+    let stamp = session.stamp();
+    assert!(session.apply(stamp, &[moved(device, 0.5, None)]).is_err());
+    assert_eq!(session.stamp(), stamp);
 }

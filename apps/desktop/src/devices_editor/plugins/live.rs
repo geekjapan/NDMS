@@ -505,11 +505,10 @@ impl crate::Desktop {
                 let stamp = session.stamp();
                 self.device_editor
                     .release_recorded_moves(session, |device, plugin, parameter| {
-                        let effect = ndms_session::HostedEffect::Track(device);
                         self.parameter_recording.owns(
                             stamp,
-                            ndms_session::AutomationTarget::HostedEffect {
-                                effect,
+                            ndms_session::AutomationTarget::HostedDevice {
+                                device,
                                 plugin,
                                 parameter,
                             },
