@@ -21,24 +21,29 @@ fn project() -> (tempfile::TempDir, ProjectSession) {
     }
     .write_wav(&bundle.join("samples/test.wav"))
     .unwrap();
+    std::fs::copy(
+        bundle.join("samples/test.wav"),
+        bundle.join("samples/loop.wav"),
+    )
+    .unwrap();
     let manifest = json!({
         "formatVersion":39, "transport":{"bpm":120},
         "tracks":[
-            {"type":0,"audioClips":[
+            {"type":0,"name":"Natural","audioClips":[
                 {"sample":"samples/test.wav","startBeat":8,"lengthFrames":12000,
                  "volumeEnvelope":[{"beat":0,"value":1},{"beat":0.75,"value":0.2}],
                  "panEnvelope":[{"beat":0,"value":0},{"beat":0.5,"value":-0.75}]},
-                {"sample":"samples/test.wav","startBeat":10,"lengthFrames":12000,
+                {"sample":"samples/loop.wav","startBeat":10,"lengthFrames":12000,
                  "loop":{"begin":0.125,"end":0.625,"offset":0.25,"duration":1.5},
                  "loopTiming":{"offset":0.125,"duration":2,"fades":3},
                  "adsr":{"attack":0.25,"decay":0.125,"sustain":0.5,"release":1},"unknown":42}
             ]},
-            {"type":0,"audioClips":[
+            {"type":0,"name":"Warped","audioClips":[
                 {"sample":"samples/test.wav","startBeat":8,"lengthFrames":12000,
                  "warpEnabled":1,"warpMode":5,"warpBeats":1,
                  "warpMarkers":[{"src":0,"beat":0},{"src":12000,"beat":1}]}
             ]},
-            {"type":1,"instrument":{"kind":0},"midiClips":[
+            {"type":1,"name":"Volt","instrument":{"kind":0},"midiClips":[
                 {"startBeat":8,"lengthBeats":1,"notes":[{"pitch":60,"start":0,"length":0.5}]}
             ]}
         ]
@@ -118,4 +123,74 @@ fn flat_bpm_keeps_unwarped_pcm_and_moves_warped_and_midi_by_beats() {
     ndms_storage::save_as(session.document(), &saved).unwrap();
     let reopened = ProjectDocument::open(&saved).unwrap();
     assert!(samples(&reopened, 0, true) == before);
+}
+
+#[test]
+fn empty_lane_changes_flat_geometry_and_a_kept_bpm_survives_unrelated_undo() {
+    let (_dir, session) = project();
+    let mut manifest = session.document().manifest().clone();
+    manifest["master"] = json!({"automation":[{"target":6,"points":[]}]});
+    let mut session = ProjectSession::new(session.document().with_manifest(manifest).unwrap());
+    session
+        .apply(session.stamp(), &[Command::SetMasterVolume { volume: 0.5 }])
+        .unwrap();
+    let kept = session
+        .preview_listener_edit(session.stamp(), &[Command::SetTempo { bpm: 90. }])
+        .unwrap();
+    session.commit_listener_edit(kept).unwrap();
+    let changed = clips(&session).clone();
+    assert_eq!(changed[0]["startBeat"], 6.);
+    session.undo(session.stamp()).unwrap();
+    assert!(!session.can_undo());
+    assert_eq!(clips(&session), &changed);
+    assert_eq!(session.playback_tempo().unwrap().bpm_at(0.), 90.);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(clips(&session), &changed);
+}
+
+#[test]
+fn manual_tempo_takeover_leaves_lane_beats_ready_to_resume() {
+    let (_dir, session) = project();
+    let mut manifest = session.document().manifest().clone();
+    manifest["master"] = json!({"automation":[{"target":6,"points":[{"beat":0,"value":120}]}]});
+    let mut session = ProjectSession::new(session.document().with_manifest(manifest).unwrap());
+    let original = clips(&session).clone();
+    session
+        .apply_manual(session.stamp(), &[Command::SetTempo { bpm: 60. }])
+        .unwrap();
+    assert!(session.tempo_overridden());
+    assert_eq!(clips(&session), &original);
+    assert_eq!(
+        onset(&samples(&session.playback_document().unwrap(), 0, false)),
+        2 * START + 1
+    );
+    session.reenable_all_automation(session.stamp()).unwrap();
+    assert_eq!(clips(&session), &original);
+    assert_eq!(
+        onset(&samples(&session.playback_document().unwrap(), 0, false)),
+        START + 1
+    );
+}
+
+#[test]
+fn overflowing_a_clip_time_cancels_the_whole_tempo_edit() {
+    let (_dir, session) = project();
+    let mut manifest = session.document().manifest().clone();
+    manifest["tracks"][0]["audioClips"][1]["loopTiming"]["duration"] = json!(f64::MAX);
+    let mut session =
+        ProjectSession::new(session.document().with_manifest(manifest.clone()).unwrap());
+    let stamp = session.stamp();
+    assert!(
+        session
+            .apply(
+                stamp,
+                &[
+                    Command::SetMasterVolume { volume: 0.7 },
+                    Command::SetTempo { bpm: 300. }
+                ]
+            )
+            .is_err()
+    );
+    assert_eq!(session.document().manifest(), &manifest);
+    assert_eq!(session.stamp(), stamp);
 }

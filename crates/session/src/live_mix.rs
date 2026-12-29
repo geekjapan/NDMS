@@ -212,6 +212,10 @@ impl Snapshot {
         for &control in mix {
             let row = control.row(live)?;
             let index = control.owner(self)?;
+            if control == LiveMix::Tempo {
+                let bpm = row["bpm"].as_f64().unwrap_or(120.);
+                crate::curves::mapping::place_for_bpm(&mut manifest, bpm)?;
+            }
             let target = match index {
                 Some(i) => &mut manifest["tracks"][i],
                 None => &mut manifest["transport"],

@@ -120,3 +120,78 @@ pub(crate) fn validate_audio(manifest: &Value) -> Result<(), SessionError> {
     }
     Ok(())
 }
+
+pub(crate) fn place_for_bpm(manifest: &mut Value, bpm: f64) -> Result<(), SessionError> {
+    let clock = TempoMap::from_manifest(manifest)?;
+    let from = clock.bpm_at(0.);
+    if clock.has_tempo_lane() || from == bpm {
+        return Ok(());
+    }
+    if let Some(tracks) = manifest.get_mut("tracks").and_then(Value::as_array_mut) {
+        for track in tracks {
+            place_audio_clips(track, from, bpm)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn place_audio_clips(track: &mut Value, from: f64, to: f64) -> Result<(), SessionError> {
+    let ratio = to / from;
+    if let Some(clips) = track.get_mut("audioClips").and_then(Value::as_array_mut) {
+        for clip in clips {
+            if let Some(time) = clip["retainedTiming"]["startSeconds"].as_f64() {
+                let beat = time * to / 60.0;
+                validate_position(beat)?;
+                crate::edit::set_number(clip, "startBeat", beat, 0.)?;
+                continue;
+            }
+            let warped = clip["warpEnabled"]
+                .as_bool()
+                .unwrap_or_else(|| clip["warpEnabled"].as_i64().unwrap_or_default() != 0);
+            if warped || !clip["retainedTiming"].is_null() {
+                continue;
+            }
+            scale_beats(clip, &["startBeat"], ratio)?;
+            for name in ["volumeEnvelope", "panEnvelope"] {
+                if let Some(points) = clip.get_mut(name).and_then(Value::as_array_mut) {
+                    for point in points {
+                        scale_beats(point, &["beat"], ratio)?;
+                    }
+                }
+            }
+            for (name, fields) in [
+                ("adsr", &["attack", "decay", "release"][..]),
+                ("loop", &["begin", "end", "offset", "duration"][..]),
+                ("loopTiming", &["offset", "duration"][..]),
+            ] {
+                if let Some(node) = clip.get_mut(name) {
+                    scale_beats(node, fields, ratio)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn scale_beats(
+    row: &mut Value,
+    fields: &[&str],
+    ratio: f64,
+) -> Result<(), SessionError> {
+    for field in fields {
+        if let Some(slot) = row.get_mut(field)
+            && let Some(number) = slot.as_f64()
+        {
+            let scaled = number * ratio;
+            if !scaled.is_finite() {
+                return Err(SessionError::InvalidEdit(
+                    "audio position exceeds the tempo range",
+                ));
+            }
+            if number != scaled {
+                *slot = json!(scaled);
+            }
+        }
+    }
+    Ok(())
+}
