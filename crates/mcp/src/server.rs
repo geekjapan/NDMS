@@ -933,6 +933,26 @@ impl McpServer {
             });
     }
 
+    /// Publish the current graph's insert meters for get_device_state. An empty list clears them.
+    pub fn set_effect_observers(
+        &mut self,
+        stamp: Stamp,
+        observers: impl IntoIterator<Item = (ndms_session::DeviceId, f64, ndms_effects::EffectObserver)>,
+    ) {
+        let readings = tools::device::EffectReadings {
+            stamp,
+            effects: observers
+                .into_iter()
+                .map(|(id, rate, observer)| (id, (rate, observer)))
+                .collect(),
+        };
+        self.catalogs
+            .lock()
+            .expect("MCP catalog lock")
+            .host
+            .effect_readings = (!readings.effects.is_empty()).then(|| Arc::new(readings));
+    }
+
     /// Publish only the Session operations the owner can execute through its current engine.
     pub fn set_session_actions(&mut self, actions: &[SessionActionKind]) {
         let allowed = self.toolsets.includes("session");

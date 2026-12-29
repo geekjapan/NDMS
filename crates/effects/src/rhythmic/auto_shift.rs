@@ -743,19 +743,22 @@ impl AutoShift {
             }
         }
     }
-}
 
-impl Processor for AutoShift {
-    fn is_idle(&self) -> bool {
-        self.quiet.elapsed(self.tail_frames() as usize)
-    }
-
-    fn device_text(&self, id: i32) -> Option<String> {
+    fn summary(&self, observer: Option<&crate::EffectObserver>) -> String {
         use std::fmt::Write;
-        if id != 0 {
-            return None;
+        let mut p = self.params;
+        // In MIDI mode the scope carries the held notes, not the correction scale.
+        if p[8] < 0.75
+            && (p[9] >= 0.5 || p[8] < 0.25)
+            && let Some(scope) = crate::device_text::scope::<28>(observer)
+            && (0.0..=11.0).contains(&scope[27])
+            && let root = scope[27] as usize
+            && (root != steps(p[0], 11) || scope[26] as u16 != scale_mask(&p))
+            && let Some(scale) =
+                AutoShiftScale::new(root as u8, rotate_mask(scope[26] as u16, 12 - root))
+        {
+            scale.copy_to(|i, value| p[i] = value);
         }
-        let p = self.params;
         let notes = [
             "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
         ];
@@ -822,7 +825,13 @@ impl Processor for AutoShift {
         if p[9] >= 0.5 {
             text.push_str(" - follows a Nota Scale");
         }
-        Some(text)
+        text
+    }
+}
+
+impl Processor for AutoShift {
+    fn is_idle(&self) -> bool {
+        self.quiet.elapsed(self.tail_frames() as usize)
     }
 
     fn device_text_observed(
@@ -832,7 +841,7 @@ impl Processor for AutoShift {
     ) -> Option<String> {
         use std::fmt::Write;
         if id != 1 {
-            return self.device_text(id);
+            return (id == 0).then(|| self.summary(observer));
         }
         let t = crate::device_text::scope::<32>(observer)?;
         let names = [
