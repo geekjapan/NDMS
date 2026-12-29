@@ -1478,6 +1478,10 @@ impl Language {
             "Record" => "録音",
             "Zoom out" => "縮小",
             "Zoom in" => "拡大",
+            "Grid" => "グリッド",
+            "Clip editor grid" => "クリップエディターのグリッド",
+            "Arrangement grid" => "アレンジのグリッド",
+            "Snap off" => "スナップ無効",
             "Octave down" => "オクターブを下げる",
             "Octave up" => "オクターブを上げる",
             "Velocity down" => "ベロシティを下げる",
@@ -2628,6 +2632,9 @@ impl Preferences {
                         | Record
                         | RetryTake
                         | Metronome
+                        | GridTriplets
+                        | GridSnap
+                        | GridAdaptive
                 ) && matches!(event, Event::Key { repeat: true, .. }));
             !matches
         });
@@ -4914,7 +4921,14 @@ mod tests {
                 ..Default::default()
             },
             |ctx| {
-                ctx.input_mut(|input| prefs.clip_grid.shortcut(input, &Preferences::default()));
+                let mut actions = Vec::new();
+                crate::edit_grid::shortcuts(ctx, &prefs, &mut actions);
+                for action in actions {
+                    let crate::Action::Grid(id, _) = action else {
+                        unreachable!()
+                    };
+                    prefs.clip_grid.apply(id);
+                }
             },
         );
         prefs.phrase_bars = PhraseBars::Sixteen;

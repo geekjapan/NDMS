@@ -7,6 +7,14 @@ use std::time::Duration;
 
 use eframe::egui::{self, Rect, Sense, Stroke, Ui};
 use ndms_effects::ActionSender;
+use ndms_instruments::units::{
+    Exponential,
+    pendulum::{
+        ATTACK, DECAY, DETUNE_CENTS, DIVISIONS, FREE_SECONDS, MOTIONS, NOTE_SECONDS, QUANTIZATIONS,
+        RELEASE, TONE_HZ, WAVES, ball_count, ball_count_norm,
+    },
+    selection,
+};
 use ndms_instruments::{PENDULUM_RESET_PHASE, PendulumSnapshot, PendulumWall};
 use ndms_session::Command;
 use ndms_transport::MeterMap;
@@ -18,9 +26,6 @@ use super::{
 use crate::{mixer, theme};
 
 pub(super) const KIND: i32 = 8;
-const DIVISIONS: &[&str] = &["1/1", "1/2", "1/4", "1/8", "1/16"];
-const MOTIONS: &[&str] = &["Linear", "Pendulum", "Ease", "Bounce"];
-const QUANTIZATIONS: &[&str] = &["Off", "1/16", "1/8"];
 const ROOTS: &[&str] = &[
     "C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B",
 ];
@@ -90,7 +95,7 @@ pub(super) fn show(
                 if synced {
                     controls.choice(ui, 3, "Division", DIVISIONS);
                 } else {
-                    controls.exponential(ui, 4, "Swing time (s)", 0.1, 4.0);
+                    controls.exponential(ui, 4, "Swing time (s)", FREE_SECONDS);
                 }
                 controls.number(ui, 1, "Rate (%)", -100.0, 100.0);
                 controls.choice(ui, 5, "Motion", MOTIONS);
@@ -114,7 +119,7 @@ pub(super) fn show(
                     note_strip(ui, live, &meter);
                 }
                 ui.separator();
-                let count = 2 + (controls.value(0) * 4.0).round() as usize;
+                let count = ball_count(controls.value(0) as f32);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(format!("Ball count · {count}"));
                     for (button, delta) in [("−", -1), ("+", 1)] {
@@ -123,7 +128,7 @@ pub(super) fn show(
                             ui.add_enabled((2..=6).contains(&next), egui::Button::new(button));
                         instrument_control(ui, &response, card, chain, 0);
                         if response.clicked() {
-                            controls.set(0, f64::from(next - 2) / 4.0);
+                            controls.set(0, ball_count_norm(next));
                         }
                     }
                 });
@@ -155,9 +160,8 @@ pub(super) fn show(
                 }
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Wave");
-                    let selected = (controls.value(15) * 4.0).round() as usize;
-                    for (index, wave) in ["Keys", "Glass", "Saw", "Sqr", "Bell"].iter().enumerate()
-                    {
+                    let selected = selection(controls.value(15) as f32, WAVES.len());
+                    for (index, wave) in WAVES.iter().enumerate() {
                         let response = ui.selectable_label(index == selected, *wave);
                         instrument_control(ui, &response, card, chain, 15);
                         if response.clicked() && (recording || index != selected) {
@@ -165,14 +169,14 @@ pub(super) fn show(
                         }
                     }
                 });
-                controls.exponential(ui, 10, "Tone (Hz)", 300.0, 12000.0);
+                controls.exponential(ui, 10, "Tone (Hz)", TONE_HZ);
                 controls.number(ui, 16, "Brightness (%)", 0.0, 100.0);
                 controls.number(ui, 17, "FM (%)", 0.0, 100.0);
-                controls.exponential(ui, 9, "Note length (s)", 0.05, 1.5);
+                controls.exponential(ui, 9, "Note length (s)", NOTE_SECONDS);
                 ui.separator();
-                controls.exponential(ui, 11, "Attack (s)", 0.001, 1.0);
-                controls.exponential(ui, 18, "Decay (s)", 0.01, 2.0);
-                controls.exponential(ui, 12, "Release (s)", 0.02, 3.0);
+                controls.exponential(ui, 11, "Attack (s)", ATTACK);
+                controls.exponential(ui, 18, "Decay (s)", DECAY);
+                controls.exponential(ui, 12, "Release (s)", RELEASE);
                 controls.number(ui, 14, "Volume (%)", 0.0, 100.0);
                 let volume = controls.value(14);
                 ui.small(if volume <= 0.001 {
@@ -182,7 +186,7 @@ pub(super) fn show(
                 });
                 ui.separator();
                 controls.number(ui, 8, "Rate spread (%)", 0.0, 100.0);
-                controls.number(ui, 13, "Detune (cents)", 0.0, 14.0);
+                controls.number(ui, 13, "Detune (cents)", 0.0, DETUNE_CENTS);
                 controls.number(ui, 19, "Pan spread (%)", 0.0, 100.0);
                 controls.number(ui, 20, "Humanize (%)", 0.0, 100.0);
                 controls.choice(ui, 23, "Root", ROOTS);
@@ -267,7 +271,11 @@ impl Controls<'_, '_> {
 
     fn choice(&mut self, ui: &mut Ui, index: usize, label: &str, options: &[&str]) -> usize {
         let last = (options.len() - 1) as f64;
-        let current = (self.value(index) * last).round() as usize;
+        let current = if options.len() == 2 {
+            usize::from(self.value(index) >= 0.5)
+        } else {
+            selection(self.value(index) as f32, options.len())
+        };
         let mut value = current;
         ui.horizontal_wrapped(|ui| {
             let label = ui.label(label);
@@ -315,13 +323,18 @@ impl Controls<'_, '_> {
         });
     }
 
-    fn exponential(&mut self, ui: &mut Ui, index: usize, label: &str, min: f64, max: f64) {
-        let ratio = max / min;
-        let value = min * ratio.powf(self.value(index));
+    fn exponential(&mut self, ui: &mut Ui, index: usize, label: &str, range: Exponential) {
+        let value = range.display(self.value(index));
         ui.horizontal_wrapped(|ui| {
-            let (edit, response, touch) =
-                mixer::number_response_with_touch(ui, value, min..=max, 0.01 * value, 3, label);
-            let normalize = |value: f64| ((value / min).ln() / ratio.ln()).clamp(0., 1.);
+            let (edit, response, touch) = mixer::number_response_with_touch(
+                ui,
+                value,
+                range.0..=range.1,
+                0.01 * value,
+                3,
+                label,
+            );
+            let normalize = |value| range.normalize(value);
             instrument_control(ui, &response, self.card, self.chain, index);
             super::parameters::record_touch(
                 ui,

@@ -4,8 +4,18 @@
 
 use eframe::egui::{self, Align2, FontId, Rect, Shape, Stroke, Ui};
 
-use super::{Panel, fraction, frequency};
+use super::{
+    Panel,
+    compact::{
+        Controls, PERCENT,
+        Scale::{Linear, Log},
+    },
+    fraction, frequency,
+    spectral::meter,
+};
+use crate::devices_editor::sidechain;
 use crate::theme::{AMBER, GRID, LINE, MUTED, SOLO, SUBTLE};
+use ndms_session::Command;
 
 const RANGE: [(f64, f64); 2] = [(20.0, 1000.0), (2000.0, 20_000.0)];
 const MAX_BANDS: usize = 32;
@@ -22,6 +32,145 @@ fn observed_bands(scope: &[f32]) -> impl Iterator<Item = (f32, f32, f32)> + '_ {
 }
 
 pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
+    let controls = Controls::new(panel);
+    if ui.available_width() >= 550. {
+        ui.columns(2, |cols| {
+            bands(&mut cols[0], panel, &controls);
+            carrier(&mut cols[1], panel, &controls);
+        });
+    } else {
+        bands(ui, panel, &controls);
+        carrier(ui, panel, &controls);
+    }
+}
+
+pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
+    graph(ui, panel);
+    carrier_choice(ui, panel, controls);
+    ui.horizontal_wrapped(|ui| {
+        band_controls(ui, panel, controls);
+        output(ui, panel, controls);
+    });
+}
+
+fn band_controls(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
+    controls.number(ui, panel, 0, ("Bands", ""), Linear(24., 8.), 0);
+    controls.number(ui, panel, 4, ("Formant st", "st"), Linear(24., -12.), 0);
+}
+
+fn output(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
+    controls.number(ui, panel, 12, ("Dry/wet %", "%"), PERCENT, 0);
+    controls.number(ui, panel, 13, ("Gain dB", "db"), Linear(24., -12.), 1);
+}
+
+fn bands(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
+    graph(ui, panel);
+    ui.horizontal_wrapped(|ui| {
+        band_controls(ui, panel, controls);
+        controls.toggle(ui, panel, 14, "Hold");
+    });
+    ui.horizontal_wrapped(|ui| {
+        controls.number(ui, panel, 3, ("Q", ""), Linear(9., 1.), 1);
+        controls.number(ui, panel, 5, ("Attack ms", "ms"), Log(0.5, 100.), 1);
+        controls.number(ui, panel, 6, ("Release ms", "ms"), Log(5., 1000.), 1);
+    });
+}
+
+fn carrier_choice(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
+    let current = (panel.value(8) * 2.).round() as usize;
+    ui.horizontal_wrapped(|ui| {
+        for (i, name) in ["Saw", "Noise", "Track"].iter().enumerate() {
+            let response = ui.add_enabled(
+                i != 2 || controls.track.is_some(),
+                egui::Button::selectable(current == i, *name),
+            );
+            controls.automation(ui, panel, 8, &response, None);
+            if response.clicked() {
+                panel.set(8, i as f64 / 2.);
+            }
+        }
+    });
+}
+
+fn carrier(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
+    carrier_choice(ui, panel, controls);
+    if let Some(track) = controls.track {
+        carrier_track(ui, panel, track);
+    }
+    let mode = (panel.value(8) * 2.).round() as usize;
+    ui.horizontal_wrapped(|ui| {
+        ui.add_enabled_ui(mode != 1, |ui| {
+            controls.number(ui, panel, 9, ("Tilt dB", "db"), Linear(24., -12.), 1);
+        });
+        ui.add_enabled_ui(mode == 0, |ui| {
+            super::compact::cell(ui, |ui| {
+                let mut pitch = (panel.value(10) * 84.).round() as usize;
+                let response = egui::ComboBox::from_id_salt("vocoder-pitch")
+                    .width(ui.available_width())
+                    .show_index(ui, &mut pitch, 85, |i| {
+                        crate::editor::note_name(i as u8 + 12)
+                    });
+                let label = ui.label("Pitch");
+                let response = response.labelled_by(label.id);
+                controls.automation(ui, panel, 10, &response, None);
+                if response.changed() {
+                    panel.set(10, pitch as f64 / 84.);
+                }
+            });
+        });
+        controls.number(ui, panel, 7, ("Mod gain dB", "db"), Linear(48., -24.), 1);
+    });
+    meter(ui, "Key", panel.scope.first().map(|&key| [key; 2]));
+    meter(ui, "Out", panel.scope.get(1..3).map(|s| [s[0], s[1]]));
+    ui.horizontal_wrapped(|ui| {
+        controls.number(ui, panel, 11, ("Unvoiced %", "%"), PERCENT, 0);
+        output(ui, panel, controls);
+    });
+}
+
+fn carrier_track(ui: &mut Ui, panel: &mut Panel<'_>, track: ndms_session::TrackId) {
+    let label = ui
+        .horizontal(|ui| {
+            let tracks =
+                crate::devices_editor::array(&panel.session.document().manifest()["tracks"]);
+            if let Some(index) = panel.card.value["sidechainSource"]
+                .as_u64()
+                .map(|i| i as usize)
+                .filter(|&i| i < tracks.len())
+            {
+                let color =
+                    crate::theme::track_color(crate::song::track_palette_index(tracks, index));
+                ui.colored_label(color, "●");
+            }
+            ui.label("Carrier track")
+        })
+        .inner;
+    let Some(change) = sidechain::picker(
+        ui,
+        panel.session,
+        track,
+        sidechain::Route::carrier(panel.card.value),
+        (label.id, "None"),
+        true,
+        true,
+    ) else {
+        return;
+    };
+    panel.commands.push(Command::SetTrackSidechain {
+        track,
+        device_index: Some(panel.card.slot),
+        source: change.source,
+        part: change.part,
+        tap_pre: change.pre,
+        gain_db: None,
+    });
+    // Selecting a source and activating it are a single session edit. Tap edits keep the oscillator.
+    if change.source.is_some() && change.pre.is_none() && (panel.value(8) * 2.).round() != 2. {
+        panel.set(8, 1.);
+    }
+}
+
+fn graph(ui: &mut Ui, panel: &mut Panel<'_>) {
     let Some(plot) = panel.plot(ui, 116.0, "Drag a range edge · double-click to reset") else {
         return;
     };

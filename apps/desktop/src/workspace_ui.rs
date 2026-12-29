@@ -7,7 +7,7 @@ use eframe::egui::{
 use ndms_session::{Command, TrackId};
 use std::{path::PathBuf, time::Instant};
 
-use crate::edit_grid::GridTarget;
+use crate::edit_grid::{GridScale, GridTarget};
 use crate::palette::DetachedOrigin;
 use crate::record::live_midi::MidiTake;
 use crate::settings::{
@@ -175,23 +175,55 @@ impl Desktop {
         }
     }
 
-    pub(super) fn grid_target(&self, ctx: &Context) -> Option<GridTarget> {
+    pub(super) fn grid_target(
+        &self,
+        ctx: &Context,
+        host: ViewportId,
+    ) -> Option<(GridTarget, GridScale)> {
         let workspace = self.workspace.as_ref()?;
-        let clip_ready = self.editor_visible
-            && !self.devices_detail_visible
-            && !workspace.editor.is_floating()
-            && workspace.editor.grid_available;
-        if self.clip_maximized {
-            clip_ready.then_some(GridTarget::Clip)
-        } else if clip_ready && GridTarget::last(ctx) == GridTarget::Clip {
-            Some(GridTarget::Clip)
-        } else if self.view == View::Arrangement {
-            Some(GridTarget::Arrangement)
-        } else if clip_ready {
-            Some(GridTarget::Clip)
+        let clip_active = if workspace.editor.is_floating() {
+            host == ViewportId::from_hash_of(CLIP_WINDOW_ID)
         } else {
-            None
+            self.editor_visible
+                && !self.devices_detail_visible
+                && (self.clip_maximized || GridTarget::last(ctx) == GridTarget::Clip)
+        };
+        if let Some(scale) = workspace.editor.grid_scale.filter(|_| clip_active) {
+            return Some((GridTarget::Clip, scale));
         }
+        let arrangement = &workspace.arrangement;
+        Some((
+            GridTarget::Arrangement,
+            GridScale {
+                zoom: arrangement.pixels_per_beat,
+                bar: workspace
+                    .song
+                    .meter
+                    .at_beat(arrangement.first_beat)
+                    .marker
+                    .beats_per_bar(),
+            },
+        ))
+    }
+
+    pub(super) fn step_grid(&mut self, ctx: &Context, host: ViewportId, id: Shortcut) {
+        let Some((target, scale)) = self.grid_target(ctx, host) else {
+            return;
+        };
+        let tr = self.settings.current.translation();
+        let grid = self.settings.current.grid_mut(target);
+        grid.apply(id);
+        let label = if grid.snap {
+            grid.resolution_label(scale)
+        } else {
+            tr.text("Snap off").to_owned()
+        };
+        let name = tr.text(match target {
+            GridTarget::Clip => "Clip editor grid",
+            GridTarget::Arrangement => "Arrangement grid",
+        });
+        self.status(format!("{name} · {label}"));
+        ctx.request_repaint_of(host);
     }
 
     pub fn draw(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
@@ -1841,7 +1873,7 @@ impl Desktop {
                         open && next == Tab::Clip
                     });
                     if slot_options != Some(false) {
-                        workspace.editor.grid_available = false;
+                        workspace.editor.grid_scale = None;
                         let commands =
                             self.studio
                                 .show_clip_detail(ui, &workspace.session, blocked, language);
@@ -2054,13 +2086,8 @@ impl Desktop {
             },
         );
         let active = workspace.editor.is_floating() && floating;
-        if active
-            && editing
-            && detached_keys::edits(ctx, window_shortcuts, &mut window_actions)
-            && workspace.editor.grid_available
-            && let Some(prefs) = window_shortcuts
-        {
-            ctx.input_mut(|input| workspace.editor.grid_settings.shortcut(input, prefs));
+        if active && editing {
+            detached_keys::edits(ctx, window_shortcuts, &mut window_actions);
         }
         if can_toggle_devices {
             self.settings.current.detached_clip_show_devices = show_devices;
@@ -2224,6 +2251,7 @@ impl Desktop {
                             folded_groups: &workspace.arrangement.folded_groups,
                             beat: self.playback.beat,
                             master: self.playback.mixer_master_controls(&workspace.session),
+                            cue: self.playback.cue_monitor(&workspace.session),
                         }),
                         mixer::CueOutput::read(&self.playback),
                     );
@@ -2330,6 +2358,7 @@ impl Desktop {
                                 folded_groups: &workspace.arrangement.folded_groups,
                                 beat: self.playback.beat,
                                 master: self.playback.mixer_master_controls(&workspace.session),
+                                cue: self.playback.cue_monitor(&workspace.session),
                             }),
                             mixer::CueOutput::read(&self.playback),
                         ),

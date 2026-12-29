@@ -17,7 +17,7 @@ use crate::{
     custom_devices::{self, Device, Review, Target},
     devices_editor::HostedFocus,
     edit_grid::EditGrid,
-    editor::AutomationPreview,
+    editor::{AutomationChange, AutomationPreview},
     song::Track,
 };
 use eframe::egui::{self, Key, PointerButton};
@@ -58,8 +58,8 @@ struct Row {
     racks: std::cell::OnceCell<HashMap<usize, rack::Lane>>,
     warning_until: f64,
     edit: Lanes,
-    drag: Option<Drag>,
-    bend_preview: Option<AutomationPreview>,
+    drag: Option<(Drag, u64)>,
+    drag_preview: Option<AutomationPreview>,
     visible: bool,
     selection_target: Option<AutomationTarget>,
     paste_beat: Option<f64>,
@@ -89,7 +89,7 @@ impl Control {
 #[derive(Clone, Copy)]
 enum Drag {
     Point(usize),
-    Bend { index: usize, started: u64 },
+    Bend(usize),
 }
 
 struct Owner<'a> {
@@ -377,6 +377,7 @@ impl<'a> Owner<'a> {
             name,
             lane: AutomationLane {
                 target,
+                device_lane: None,
                 range,
                 current: value.clamp(range[0], range[1]),
                 levels,
@@ -442,6 +443,7 @@ impl<'a> Owner<'a> {
                         name,
                         lane: AutomationLane {
                             target,
+                            device_lane: None,
                             range: [low, high],
                             current: current.clamp(low, high),
                             levels,
@@ -506,6 +508,7 @@ impl<'a> Owner<'a> {
                         name: format!("{} · {}", effect.label, parameter.name),
                         lane: AutomationLane {
                             target: AutomationTarget::RackCustom { rack, control },
+                            device_lane: None,
                             range: [0., 1.],
                             current: parameter.current,
                             levels: parameter.levels,
@@ -900,7 +903,7 @@ impl Row {
 
     fn clear_drag(&mut self) {
         self.drag = None;
-        self.bend_preview = None;
+        self.drag_preview = None;
         self.edit.cancel_range_gesture();
     }
 }
@@ -1017,7 +1020,7 @@ impl ArrangementLanes {
             return None;
         }
         self.rows.values().find_map(|row| {
-            row.bend_preview
+            row.drag_preview
                 .as_ref()
                 .or_else(|| row.edit.automation_preview(stamp))
         })
@@ -1260,9 +1263,26 @@ impl ArrangementLanes {
                 owner.choose(ui, row, key, false);
             });
         }
-        let Some((control, mut points)) = data else {
+        let Some((mut control, mut points)) = data else {
             return;
         };
+        if overridden.is_none()
+            && !points.is_empty()
+            && matches!(
+                control.lane.target,
+                AutomationTarget::Device { .. }
+                    | AutomationTarget::MasterDevice { .. }
+                    | AutomationTarget::RackCustom { .. }
+            )
+        {
+            let node = owner.track.map_or(ndms_engine::NodeId::Master, |track| {
+                ndms_engine::NodeId::Track(track.number - 1)
+            });
+            control.lane.device_lane = array(&owner.node["automation"])
+                .iter()
+                .position(|lane| owner.lane_key(lane) == key)
+                .map(|index| (node, index));
+        }
         if row.drag.is_none() && row.edit.range_gesture.is_none() {
             let action = context_action
                 .map(|action| {
@@ -1336,7 +1356,7 @@ impl ArrangementLanes {
         );
         if let Some(Address(3, slot, _)) = key {
             let pending = row
-                .bend_preview
+                .drag_preview
                 .as_ref()
                 .or_else(|| row.edit.automation_preview(session.stamp()));
             let commands = if before != out.len() {
@@ -1397,7 +1417,7 @@ impl Row {
         overridden: bool,
         out: &mut Vec<Command>,
     ) {
-        self.bend_preview = None;
+        self.drag_preview = None;
         let area = response.rect;
         let segment::Plot {
             mut lane,
@@ -1529,25 +1549,23 @@ impl Row {
                 && let Some((press, bend)) = press
             {
                 self.edit.automation_range = None;
-                self.drag = if let Some(index) = near(press) {
+                let drag = if let Some(index) = near(press) {
                     Some(Drag::Point(index))
                 } else if bend {
-                    plot.hit(points, press).map(|index| Drag::Bend {
-                        index,
-                        started: ui.ctx().cumulative_frame_nr(),
-                    })
+                    plot.hit(points, press).map(Drag::Bend)
                 } else {
                     None
                 };
+                self.drag = drag.map(|drag| (drag, ui.ctx().cumulative_frame_nr()));
             } else if response.clicked() && !alt {
                 self.drag = None;
                 self.edit.automation_range = None;
             }
-            if let Some((drag, p)) = self.drag.zip(pointer)
+            if let Some(((drag, started), p)) = self.drag.zip(pointer)
                 && (response.dragged_by(primary) || response.drag_stopped_by(primary))
             {
                 let edited = view.to_mut();
-                match drag {
+                let (index, change) = match drag {
                     Drag::Point(index) => {
                         let group = beat_group(points, points[index].time);
                         let from = if group.len() > 1 {
@@ -1563,37 +1581,37 @@ impl Row {
                             .input(|i| i.modifiers.shift)
                             .then_some(points[index].value);
                         edited[index].value = value(p, fine);
+                        (
+                            index,
+                            AutomationChange::Point {
+                                beat: edited[index].time,
+                                value: edited[index].value,
+                            },
+                        )
                     }
-                    Drag::Bend { index, started } => {
+                    Drag::Bend(index) => {
                         let a = points[index];
                         let b = points[index + 1];
                         let moved =
                             lo + f64::from((rect.bottom() - p.y) / rect.height()) * (hi - lo);
                         edited[index].curve = crate::arrangement::bend(a.value, b.value, moved);
                         highlighted = Some(index);
-                        if !released && edited[index].curve != a.curve {
-                            self.bend_preview = Some(AutomationPreview {
-                                gesture: (response.id, started),
-                                shift: edited[index].curve - a.curve,
-                                target: lane.target,
-                                commands: vec![change_point(
-                                    lane.target,
-                                    points,
-                                    index,
-                                    Some(edited[index]),
-                                )],
-                            });
-                        }
+                        (index, AutomationChange::Bend(edited[index].curve))
                     }
-                }
-                let (Drag::Point(index) | Drag::Bend { index, .. }) = drag;
-                if released && points[index] != edited[index] {
-                    out.push(change_point(
-                        lane.target,
-                        points,
-                        index,
-                        Some(edited[index]),
-                    ));
+                };
+                if points[index] != edited[index] {
+                    let command = change_point(lane.target, points, index, Some(edited[index]));
+                    if released {
+                        out.push(command);
+                    } else {
+                        self.drag_preview = Some(AutomationPreview {
+                            gesture: (response.id, started),
+                            change,
+                            target: lane.target,
+                            device_lane: lane.device_lane,
+                            commands: vec![command],
+                        });
+                    }
                 }
                 if points[index].time != edited[index].time {
                     edited.sort_by(|a, b| a.time.total_cmp(&b.time));

@@ -189,6 +189,157 @@ fn shows_color(output: &egui::FullOutput, color: egui::Color32) -> bool {
 }
 
 #[test]
+fn f1765_files_options_control_tree_extensions_and_all_device_categories_after_restart() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut app = BrowserTest::new(temp.path(), 600.0);
+    let files = || {
+        ["Pulse.WAV", "Guide.mid"]
+            .map(|name| super::super::library::Entry::new(temp.path().join(name), String::new()))
+            .to_vec()
+    };
+    app.browser.library = files();
+    let stamp = app.session.stamp();
+    app.press("Shape");
+    let output = app.press("Files");
+    for label in ["Pulse.WAV", "Guide.mid", "wav", "mid"] {
+        assert!(text_position(&output, label).is_some(), "{label}");
+    }
+    let output = app.press("Browser view options");
+    for label in [
+        "Show type tags",
+        "Show categories",
+        "Group by source",
+        "Favorites first",
+        "Edit Tags",
+        "Warp loops to project tempo",
+        "Transpose to project key",
+    ] {
+        assert!(text_position(&output, label).is_some(), "{label}");
+    }
+    app.press("Show type tags");
+    app.press("Warp loops to project tempo");
+    app.press("Transpose to project key");
+    app.press("Show categories");
+    let output = app.press("MIDI Effects");
+    assert!(text_position(&output, "Generate").is_none());
+    assert!(text_position(&output, "Arp").is_some());
+    assert!(text_position(&output, "Stacked intervals").is_none());
+    assert_eq!(app.session.stamp(), stamp);
+    app.persist();
+    let mut reopened = BrowserTest::new(temp.path(), 600.0);
+    assert_eq!(reopened.browser.preferences.warp_loops, Some(false));
+    assert!(reopened.browser.preferences.match_key);
+    reopened.browser.library = files();
+    let output = reopened.press("Files");
+    assert!(text_position(&output, "Pulse.WAV").is_some());
+    assert!(text_position(&output, "Guide.mid").is_some());
+    assert!(text_position(&output, "wav").is_none());
+    assert!(text_position(&output, "mid").is_none());
+    reopened.press("Presets");
+    reopened.press("Browser view options");
+    reopened.press("Show categories");
+    let output = reopened.press("MIDI Effects");
+    assert!(text_position(&output, "Generate").is_some());
+    assert!(text_position(&output, "Arp").is_some());
+    reopened.press("Projects");
+    reopened.press("Browser view options");
+    reopened.press("Edit Tags");
+    assert!(text_position(&reopened.frame(vec![]), "Add tag").is_some());
+}
+
+#[test]
+fn f1765_a_long_file_name_keeps_the_row_before_its_type_tag() {
+    let temp = tempfile::tempdir().unwrap();
+    let name = "Synthetic impulse for a narrow row.wav";
+    let mut app = BrowserTest::new(temp.path(), 600.0);
+    app.browser.library = vec![super::super::library::Entry::new(
+        temp.path().join(name),
+        String::new(),
+    )];
+    app.press("Files");
+    let mut shown = Vec::new();
+    for width in (200..=600).step_by(5) {
+        app.width = width as f32;
+        app.frame(vec![]);
+        let output = app.frame(vec![]);
+        shown.push((
+            text_position(&output, name).is_some(),
+            text_position(&output, "wav").is_some(),
+        ));
+    }
+    assert!(shown.is_sorted());
+    for row in [(false, false), (true, false), (true, true)] {
+        assert!(shown.contains(&row), "{row:?}");
+    }
+    assert!(!shown.contains(&(false, true)));
+}
+
+#[test]
+fn f1836_one_filter_follows_the_device_tabs_and_clears_on_delete() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut app = BrowserTest::new(temp.path(), 600.0);
+    let stamp = app.session.stamp();
+    app.browser.preferences.devices = serde_json::from_value(json!({
+        "favorites": ["instrument:aurora", "audio:utility", "midi:scale"],
+        "tags": {"instrument:volt": ["Lead"], "audio:amp": ["Lead"], "midi:chord": ["Lead"]}
+    }))
+    .unwrap();
+    app.press("Generate");
+    let output = app.press("Favorites");
+    assert!(text_position(&output, "No matches").is_some());
+    for (tab, expected) in [("Instruments", "★ Aurora"), ("Audio Effects", "★ Utility")] {
+        let output = app.press(tab);
+        assert!(text_position(&output, "1 built-in · 0 plug-ins").is_some());
+        assert!(text_position(&output, expected).is_some());
+    }
+    app.press("Lead");
+    app.press("Files");
+    for (tab, expected) in [
+        ("Instruments", "Volt"),
+        ("MIDI Effects", "Chord"),
+        ("Audio Effects", "Valve"),
+    ] {
+        let output = app.press(tab);
+        assert!(text_position(&output, "1 built-in · 0 plug-ins").is_some());
+        assert!(text_position(&output, expected).is_some());
+    }
+    app.press("Browser view options");
+    app.press("Edit Tags");
+    app.press_lower("Lead");
+    app.press("Delete tag…");
+    app.press("Delete tag");
+    app.press("Close");
+    let output = app.press("MIDI Effects");
+    assert!(text_position(&output, "Lead").is_none());
+    assert!(text_position(&output, "Arp").is_some());
+    assert!(text_position(&output, "★ Scale").is_none());
+    assert_eq!(app.session.stamp(), stamp);
+}
+
+#[test]
+fn f1836_a_seventeenth_long_tag_persists_and_filters_the_assigned_device() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut app = BrowserTest::new(temp.path(), 900.0);
+    let tags: Vec<_> = (0..16).map(|index| format!("Tag {index}")).collect();
+    app.browser.preferences.devices = serde_json::from_value(json!({
+        "tags": {"midi:arpeggiator": tags}
+    }))
+    .unwrap();
+    let title = "Arpeggiators for expressive chords";
+    app.open_row_tags("Arp");
+    app.press("New tag…");
+    app.edit_title(title);
+    app.press("Save tag");
+    app.press("Close");
+    app.persist();
+    let mut restarted = BrowserTest::new(temp.path(), 900.0);
+    let output = restarted.press(title);
+    assert!(text_position(&output, "Arp").is_some());
+    assert!(text_position(&output, "Scale").is_none());
+    assert!(text_position(&output, "Tag 0").is_some());
+}
+
+#[test]
 fn tag_editor_renames_recolors_and_rejects_duplicate_without_losing_assignments() {
     let temp = tempfile::tempdir().unwrap();
     let mut app = BrowserTest::new(temp.path(), 900.0);
@@ -207,7 +358,7 @@ fn tag_editor_renames_recolors_and_rejects_duplicate_without_losing_assignments(
     assert!(text_position(&output, "Arp").is_some());
     assert!(text_position(&output, "Scale").is_none());
 
-    app.press("Device view options");
+    app.press("Browser view options");
     app.press("Edit Tags");
     app.press_lower("legacy");
     app.edit_title("ＯＴＨＥＲ");
@@ -358,7 +509,7 @@ fn tagging_from_device_context_menu_creates_assigns_clears_and_deletes() {
     assert!(text_position(&output, "Scale").is_some());
     assert!(text_position(&output, "Arp").is_none());
 
-    app.press("Device view options");
+    app.press("Browser view options");
     app.press("Edit Tags");
     app.press_lower("Groove");
     let output = app.press("Delete tag…");

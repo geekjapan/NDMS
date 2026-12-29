@@ -306,10 +306,7 @@ impl Desktop {
                 Action::ClipEdit(stamp, edit)
             }
             GridNarrower | GridWider | GridTriplets | GridSnap | GridAdaptive => {
-                let target = self
-                    .grid_target(ctx)
-                    .ok_or("Open Arrangement or a clip editor first.")?;
-                Action::Grid(target, id)
+                Action::Grid(id, host)
             }
             TapTempo if self.can_tap_tempo() => Action::TapTempo(ctx.input(|input| input.time)),
             TapTempo => return Err("Finish the current tempo edit first."),

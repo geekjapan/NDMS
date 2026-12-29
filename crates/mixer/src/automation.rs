@@ -194,3 +194,29 @@ impl ParameterLane {
         }
     }
 }
+
+impl crate::Mixer {
+    pub fn swap_effect_automation(
+        &mut self,
+        effect: crate::EffectId,
+        child: Option<(usize, usize)>,
+        parameter: usize,
+        curve: &mut Automation,
+    ) -> bool {
+        let Some(lane) = self.graph.stages.iter_mut().find_map(|stage| {
+            let crate::graph::Operation::Effect { id, lanes } = &mut stage.operation else {
+                return None;
+            };
+            if *id != effect {
+                return None;
+            }
+            lanes.iter_mut().find(|lane| {
+                lane.child == child && lane.parameter() == Parameter::Builtin(parameter)
+            })
+        }) else {
+            return false;
+        };
+        std::mem::swap(&mut lane.curve, curve);
+        true
+    }
+}
