@@ -12,7 +12,7 @@ use eframe::egui::{self, Color32, Context, Id, Ui};
 use ndms_catalog::{
     Cancellation, Catalog, Error, Installed, Key, Kind, Package, Plan, Progress, Source, Store,
 };
-use ndms_mcp::{BundledSkill, SkillDocument, bundled_skills};
+use ndms_mcp::{BundledSkill, SkillDocument, SkillSource, bundled_skills};
 use semver::Version;
 
 use crate::settings::Language;
@@ -1181,6 +1181,12 @@ fn matching_bundled_skills(query: &str) -> impl Iterator<Item = BundledSkill> {
                 .any(|field| field.to_lowercase().contains(term))
         })
     })
+}
+
+/// The bundled skills with the verified ones the user installed.
+pub(crate) fn skill_source(state_root: &Path) -> SkillSource {
+    let store = Store::new(state_root.join("catalog"));
+    SkillSource::new(move || official_skills(&store))
 }
 
 fn official_skills(store: &Store) -> Vec<SkillDocument> {

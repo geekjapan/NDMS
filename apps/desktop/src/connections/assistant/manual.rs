@@ -54,6 +54,12 @@ fn citation(hit: &ManualHit) -> String {
     answer
 }
 
+/// The section whose steps a link in an answer starts.
+pub(super) fn walkthrough(link: &str) -> Option<ManualTopic> {
+    let section = link.strip_prefix(SHOW_ME)?;
+    manual_topic(&format!("nota-manual:{section}")).filter(|topic| !topic.steps.is_empty())
+}
+
 /// Whole blocks while they fit, else the first one up to the end of a sentence.
 fn quote(markdown: &str) -> String {
     let mut blocks = Vec::<String>::new();
@@ -126,17 +132,10 @@ impl Reader {
         self.fallback = None;
     }
 
-    fn begin(&mut self, topic: ManualTopic) -> AssistantAction {
+    pub(super) fn begin(&mut self, topic: ManualTopic) -> AssistantAction {
         self.walk = Some((topic, 0));
         self.entered = true;
         AssistantAction::Guide(self.anchor().unwrap())
-    }
-
-    /// Starts the walkthrough that a link in an answer names.
-    pub(super) fn show_me(&mut self, target: &str) -> Option<AssistantAction> {
-        let section = target.strip_prefix(SHOW_ME)?;
-        let topic = manual_topic(&format!("nota-manual:{section}"))?;
-        (!topic.steps.is_empty()).then(|| self.begin(topic))
     }
 
     fn follow(&mut self, ui: &Ui, target: &str) {

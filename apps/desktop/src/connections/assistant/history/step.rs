@@ -5,10 +5,13 @@ use super::{Turn, valid_text};
 use crate::settings::loc;
 use crate::theme;
 use eframe::egui::{self, Ui};
+use ndms_assistant::SkillNote;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 const MAX_RESULT: usize = 64 * 1024;
+const SKILL: &str = "get_skill";
+const MAX_SUBJECT_CHARS: usize = 40;
 /// How much of an earlier step a later request repeats.
 const MAX_NOTE_CHARS: usize = 600;
 
@@ -45,6 +48,9 @@ impl Turn {
         Self {
             question,
             answer: String::new(),
+            before_tools: false,
+            summary: false,
+            guides: Vec::new(),
             step: Some(Step {
                 tool,
                 arguments,
@@ -52,6 +58,13 @@ impl Turn {
                 outcome: Outcome::Running,
             }),
         }
+    }
+
+    /// A skill that goes along with the request, shown as the call it stands for.
+    pub(in super::super) fn skill(question: String, skill: &SkillNote) -> Self {
+        let mut turn = Self::tool(question, SKILL.into(), json!({"id":skill.id}), true);
+        turn.finish_tool(Ok(json!({"title":skill.title,"version":skill.version})), 0);
+        turn
     }
 
     pub(in super::super) fn finish_tool(
@@ -93,6 +106,27 @@ impl Step {
                 Outcome::Completed { result, .. } => result.to_string().len() <= MAX_RESULT,
                 Outcome::Failed { error } => valid_text(error, 4096),
             }
+    }
+
+    pub(super) fn is_skill(&self, id: &str) -> bool {
+        self.tool == SKILL && self.arguments["id"] == id
+    }
+
+    /// What the call works on, for its row: a skill's title, or a name or query it passes.
+    fn subject(&self) -> Option<&str> {
+        let title = match &self.outcome {
+            Outcome::Completed { result, .. } if self.tool == SKILL => &result["title"],
+            _ => &Value::Null,
+        };
+        [
+            title,
+            &self.arguments["name"],
+            &self.arguments["query"],
+            &self.arguments["id"],
+        ]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .find(|text| (1..=MAX_SUBJECT_CHARS).contains(&text.chars().count()))
     }
 
     pub(super) fn for_model(&self) -> String {
@@ -167,6 +201,9 @@ impl Step {
             }));
             if ui.add(egui::Button::new(title).frame(false)).clicked() {
                 expanded = !expanded;
+            }
+            if let Some(subject) = self.subject() {
+                ui.label(theme::secondary(subject));
             }
             match &self.outcome {
                 Outcome::Running => ui.label(theme::secondary("Running")),

@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, LazyLock, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Ui};
 use ndms_assistant::{
-    ActProposal, Cancellation, Conversation, Decision, Grounding, Mode, ToolDescriptor,
+    ActProposal, Cancellation, Conversation, Decision, Grounding, Mode, ToolCall, ToolDescriptor,
     ToolSelector, propose_act,
 };
-use ndms_mcp::{Toolsets, TransportView, UserTool};
+use ndms_mcp::{SkillSource, Toolsets, TransportView, UserTool};
 use ndms_scripts::{ApprovalLease, ScriptTransport, StagedRun};
 use ndms_session::{ProjectSession, Stamp, TrackId, UndoGroup};
 use serde::Deserialize;
@@ -199,6 +199,12 @@ pub(super) struct Run {
     pub grounding: Grounding,
     /// The user approved the latest result and its destination together with the edit.
     pub send: bool,
+    /// What the model wrote beside the calls of its latest reply.
+    words: String,
+    /// The calls of that reply that still have to run, in the model's order.
+    waiting: VecDeque<ToolCall>,
+    /// The calls that ran, with what the model hears of each.
+    done: Vec<(ToolCall, Value)>,
 }
 
 impl Offer {
@@ -307,6 +313,22 @@ impl Offer {
 }
 
 impl Run {
+    pub fn new(offer: Offer, chat: Conversation, grounding: Grounding) -> Self {
+        Self {
+            offer,
+            chat,
+            grounding,
+            send: false,
+            words: String::new(),
+            waiting: VecDeque::new(),
+            done: Vec::new(),
+        }
+    }
+
+    pub fn steps(&self) -> usize {
+        self.chat.steps() + self.done.len()
+    }
+
     pub fn progress(&self, ui: &mut Ui) {
         ui.ctx().request_repaint_after(Duration::from_secs(1));
         let left = self
@@ -316,35 +338,58 @@ impl Run {
             .as_secs();
         ui.label(theme::secondary(format!(
             "{} of {} steps complete · expires in {}:{:02}",
-            self.chat.steps(),
+            self.steps(),
             Conversation::MAX_STEPS,
             left / 60,
             left % 60,
         )));
     }
 
-    pub fn proposal(self, id: Option<String>, name: &str, arguments: Value) -> Option<Call> {
-        let tool = self
+    /// Take the calls of the model's latest reply.
+    pub fn take(&mut self, words: String, calls: Vec<ToolCall>) {
+        self.words = words;
+        self.waiting = calls.into();
+        self.done.clear();
+    }
+
+    /// The next call of the reply, or why the request ends before it.
+    pub fn next_call(mut self) -> Result<Call, &'static str> {
+        if self.steps() >= Conversation::MAX_STEPS {
+            return Err("Tool step limit reached. Start a new request.");
+        }
+        let asked = self
+            .waiting
+            .pop_front()
+            .ok_or("The model asked for no tool.")?;
+        let offered = self
             .offer
             .tools
             .iter()
-            .find(|tool| tool.name == name)?
-            .clone();
-        if !arguments.is_object() || (tool.group == "User" && !self.offer.grants.contains_key(name))
-        {
-            return None;
-        }
-        let phase = if runs_on_arrival(&tool) {
-            Phase::Running {
+            .find(|tool| tool.name == asked.name)
+            .filter(|tool| tool.group != "User" || self.offer.grants.contains_key(&tool.name))
+            .cloned();
+        let phase = match &offered {
+            None => Phase::Refused("This tool was not offered."),
+            Some(_) if asked.arguments.is_none() => {
+                Phase::Refused("The arguments are not a JSON object.")
+            }
+            Some(tool) if runs_on_arrival(tool) => Phase::Running {
                 started: Instant::now(),
                 worker: None,
                 approved: None,
                 send: None,
-            }
-        } else {
-            Phase::Review
+            },
+            Some(_) => Phase::Review,
         };
-        Some(Call {
+        let tool = offered.unwrap_or_else(|| ToolDescriptor {
+            name: asked.name.clone(),
+            description: String::new(),
+            schema: Value::Null,
+            group: String::new(),
+            read_only: false,
+        });
+        let arguments = asked.arguments.clone().unwrap_or_else(|| json!({}));
+        Ok(Call {
             turn: Turn::tool(
                 self.offer.question.clone(),
                 tool.name.clone(),
@@ -352,11 +397,31 @@ impl Run {
                 tool.read_only,
             ),
             run: self,
-            id,
+            asked,
             tool,
             arguments,
             phase,
         })
+    }
+
+    /// Put the results of the whole reply into the chat for the model.
+    fn finish_reply(&mut self) -> Result<(), ndms_assistant::AssistantError> {
+        self.chat
+            .push_results(&self.words, &std::mem::take(&mut self.done))?;
+        self.chat.fit(&self.offer.tools);
+        Ok(())
+    }
+
+    /// The results that the user has not agreed to send yet.
+    pub fn unsent_results(&self) -> impl Iterator<Item = &str> {
+        let messages = self.chat.messages();
+        let from = messages
+            .iter()
+            .rposition(|message| message["role"] != "tool")
+            .map_or(0, |last| last + 1);
+        messages[from..]
+            .iter()
+            .filter_map(|message| message["content"].as_str())
     }
 }
 
@@ -422,6 +487,8 @@ impl ProjectEdit {
 }
 
 enum Phase {
+    /// The call cannot run. The model hears why.
+    Refused(&'static str),
     Review,
     Running {
         started: Instant,
@@ -439,15 +506,20 @@ enum Phase {
 pub(super) struct Call {
     turn: Turn,
     run: Run,
-    id: Option<String>,
+    asked: ToolCall,
     tool: ToolDescriptor,
     arguments: Value,
     phase: Phase,
 }
 
 impl Call {
+    #[cfg(test)]
+    pub fn expire(&mut self) {
+        self.run.offer.expires = Instant::now();
+    }
+
     pub fn running(&self) -> Option<&Turn> {
-        matches!(self.phase, Phase::Running { .. }).then_some(&self.turn)
+        matches!(self.phase, Phase::Running { .. } | Phase::Refused(_)).then_some(&self.turn)
     }
 
     fn elapsed(&self) -> u64 {
@@ -459,6 +531,11 @@ impl Call {
 
     fn mode(&self) -> Mode {
         self.run.offer.mode
+    }
+
+    /// Whether this is the only call of the model's reply.
+    fn alone(&self) -> bool {
+        self.run.done.is_empty() && self.run.waiting.is_empty()
     }
 
     /// The tracks this request may change: the selected one and those it created.
@@ -477,8 +554,12 @@ impl Call {
         scripts: &ScriptPanel,
         transport: ScriptTransport,
         meters: Option<&DeviceMeters>,
+        skills: &SkillSource,
         pinned: &mut Vec<String>,
     ) -> Result<Option<Value>, String> {
+        if let Phase::Refused(reason) = self.phase {
+            return Err(reason.into());
+        }
         if !self.tool.allowed(self.mode()) {
             return Err("The project changed. Send a fresh request.".into());
         }
@@ -671,14 +752,17 @@ impl Call {
                         .collect(),
                 )
             }
-            _ => tools.assistant_read(
-                name,
-                args,
-                session,
-                view,
-                transport.loop_record_replace,
-                selection,
-            )?,
+            _ => match tools.assistant_reference(name, args.clone(), skills) {
+                Some(found) => found?,
+                None => tools.assistant_read(
+                    name,
+                    args,
+                    session,
+                    view,
+                    transport.loop_record_replace,
+                    selection,
+                )?,
+            },
         };
         Ok(Some(value))
     }
@@ -730,6 +814,13 @@ impl AssistantPanel {
                 "Undo will also revert earlier changes in this request.",
             ));
         }
+        let waiting = call.run.waiting.len();
+        if waiting > 0 {
+            let calls = if waiting == 1 { "call" } else { "calls" };
+            ui.label(theme::secondary(format!(
+                "The model asked for {waiting} more {calls} after this one. Declining ends the request."
+            )));
+        }
         egui::ScrollArea::vertical()
             .max_height(140.)
             .id_salt("tool-args")
@@ -756,9 +847,10 @@ impl AssistantPanel {
             _ if call.tool.read_only => "Run tool",
             _ => "Run and apply approved tool",
         };
-        let preview = matches!(call.phase, Phase::Preview { .. });
+        // Other results of the same reply still need the user's review before they go out.
+        let sendable = matches!(call.phase, Phase::Preview { .. }) && call.alone();
         let apply = ui.add(theme::primary_button(label)).clicked();
-        let send = preview
+        let send = sendable
             && ui
                 .add(theme::quiet_button("Apply and send result"))
                 .on_hover_text("Apply this edit, then send the result shown above and the messages so far to the model.")
@@ -810,22 +902,23 @@ impl AssistantPanel {
         let Some(call) = self.tool.as_mut() else {
             return;
         };
-        let rejected;
+        let refused = match call.phase {
+            Phase::Refused(reason) => Some(reason),
+            _ => None,
+        };
         let value = match &result {
             Ok(value) => {
                 call.run.offer.failures = 0;
-                value
+                value.clone()
             }
-            Err(reason) if call.tool.group == "User" => {
+            Err(reason) if call.tool.group == "User" && refused.is_none() => {
                 self.stop_tool(reason);
                 return;
             }
             Err(_) => {
                 call.run.offer.failures += 1;
                 // Keep local diagnostics out of the model request.
-                rejected =
-                    json!({"error":"Tool call failed. Check the arguments and selected target."});
-                &rejected
+                json!({"error": refused.unwrap_or("Tool call failed. Check the arguments and selected target.")})
             }
         };
         // Send without another click only what the user already saw and approved.
@@ -833,29 +926,32 @@ impl AssistantPanel {
             &call.phase,
             Phase::Running { send: Some(approved), .. } if result.as_ref().ok() == Some(approved)
         );
-        let resume =
-            call.run
-                .chat
-                .push_result(call.id.take(), &call.tool.name, &call.arguments, value);
-        call.run.chat.fit(&call.run.offer.tools);
-        let Some(run) = self.record_step(result) else {
+        call.run.done.push((call.asked.clone(), value));
+        let Some(mut run) = self.record_step(result) else {
             return;
         };
-        let reason = if run.offer.failures >= 3 {
-            "Stopped after three consecutive tool errors."
-        } else if resume.is_err() {
-            "Result too large to send. Start a new request."
+        let failed = run.offer.failures > 0;
+        let (reason, error) = if run.offer.failures >= 3 {
+            ("Stopped after three consecutive tool errors.", true)
         } else if self.history.full() {
-            "Chat full. Start a new chat to continue."
-        } else if run.chat.steps() >= Conversation::MAX_STEPS {
-            "Tool step limit reached. Start a new request."
+            ("Chat full. Start a new chat to continue.", failed)
+        } else if !run.waiting.is_empty() {
+            match run.next_call() {
+                Ok(call) => {
+                    self.tool = Some(Box::new(call));
+                    return;
+                }
+                Err(reason) => (reason, failed),
+            }
+        } else if run.finish_reply().is_err() {
+            ("Result too large to send. Start a new request.", true)
         } else {
             self.local.continuation = Some(run);
             return;
         };
         self.status = Some(Status {
             text: reason.into(),
-            error: run.offer.failures > 0 || resume.is_err(),
+            error,
         });
     }
 
@@ -894,7 +990,9 @@ impl AssistantPanel {
             return false;
         }
         let stamp = session.stamp();
-        match call.execute(session, scripts, transport, meters, &mut self.local.pinned) {
+        let local = &mut self.local;
+        let (skills, pinned) = (&local.skills.source, &mut local.pinned);
+        match call.execute(session, scripts, transport, meters, skills, pinned) {
             Ok(None) => return false,
             Ok(Some(result)) => {
                 call.run.offer.stamp = session.stamp();
