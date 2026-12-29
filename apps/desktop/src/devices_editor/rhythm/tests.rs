@@ -226,7 +226,8 @@ fn accent_quiet_keyboard_and_scope_stay_bank_local() {
     let head = |shapes: &[ClippedShape]| {
         shapes.iter().any(|shape| matches!(
         &shape.shape, egui::Shape::Rect(rect)
-            if rect.stroke.color == crate::theme::color(crate::theme::SOLO) && rect.rect.contains(step)
+            // RhythmViews.cs:411.
+            if rect.stroke.color == crate::theme::role("TextSecondary") && rect.rect.contains(step)
     ))
     };
     assert!(head(&shapes));
