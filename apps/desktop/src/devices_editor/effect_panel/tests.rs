@@ -1325,7 +1325,10 @@ fn f2014_shutter_takes_envelope_stages_and_filter_edges_in_handle_order() {
             view.shapes
                 .iter()
                 .find_map(|s| match &s.shape {
-                    Shape::Circle(c) if c.radius == 3.5 && c.fill == crate::theme::INK => {
+                    // ShutterViews.cs:322
+                    Shape::Circle(c)
+                        if c.radius == 3.5 && c.fill == crate::theme::role("TextSecondary") =>
+                    {
                         Some(c.center)
                     }
                     _ => None,

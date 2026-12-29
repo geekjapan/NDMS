@@ -8,7 +8,7 @@ use super::{
     ATTACK, FLOOR, HOLD, HP, LP, MODE, Panel, RELEASE, RETRIGGER, RETURN, SCOPE_LEN, SHAPE,
     THRESHOLD, exp, threshold_db,
 };
-use crate::theme::{GRID, INK, MUTED, SOLO};
+use crate::theme::role;
 
 const HISTORY: usize = 128;
 const HEIGHT: f32 = 120.0;
@@ -87,12 +87,18 @@ fn point_x(rect: Rect, i: usize, count: usize) -> f32 {
 }
 
 fn plot_label(p: &Painter, rect: Rect, anchor: Align2, value: &str) {
+    // NotaGraph.cs:39-40, ShutterViews.cs:190
+    let ink = role(match anchor {
+        Align2::LEFT_TOP => "TextMuted",
+        Align2::RIGHT_TOP => "TextTertiary",
+        _ => "TextAxis",
+    });
     p.text(
         anchor.pos_in_rect(&rect.shrink(4.0)),
         anchor,
         value,
         FontId::monospace(9.0),
-        MUTED,
+        ink,
     );
 }
 
@@ -101,12 +107,12 @@ fn grid(p: &Painter, rect: Rect) {
         p.hline(
             rect.x_range(),
             egui::lerp(rect.y_range(), ratio),
-            Stroke::new(1.0, GRID),
+            Stroke::new(1.0, role("VizGrid")),
         );
         p.vline(
             egui::lerp(rect.x_range(), ratio),
             rect.y_range(),
-            Stroke::new(1.0, GRID),
+            Stroke::new(1.0, role("VizGrid")),
         );
     }
 }
@@ -148,13 +154,14 @@ pub(super) fn signal(ui: &mut Ui, panel: &mut Panel<'_>, height: f32) {
     let scope = frozen.as_deref().unwrap_or(panel.scope);
     if let (Some(input), Some(output)) = (history(scope, INPUT), history(scope, SCOPE_LEN)) {
         let count = input.len();
+        let input_ink = role("TextTertiary").gamma_multiply_u8(0x99);
         for (i, &db) in input.iter().enumerate() {
             let x = point_x(rect, i, count);
             p.line_segment(
                 [egui::pos2(x, y(db.into())), egui::pos2(x, rect.bottom())],
                 Stroke::new(
                     (rect.width() / count as f32 * 0.55).clamp(1.0, 2.4),
-                    MUTED.gamma_multiply(0.55),
+                    input_ink,
                 ),
             );
         }
@@ -164,21 +171,29 @@ pub(super) fn signal(ui: &mut Ui, panel: &mut Panel<'_>, height: f32) {
                 .enumerate()
                 .map(|(i, &db)| egui::pos2(point_x(rect, i, count), y(db.into())))
                 .collect(),
-            Stroke::new(1.5, INK),
+            Stroke::new(1.5, role("VizInk")),
         ));
     }
     dash(
         &p,
         rect,
         y(threshold),
-        if active == Some(THRESHOLD) { SOLO } else { INK },
+        role(if active == Some(THRESHOLD) {
+            "Accent"
+        } else {
+            "VizInk"
+        }),
         4.0,
     );
     dash(
         &p,
         rect,
         y(threshold - return_db),
-        if active == Some(RETURN) { SOLO } else { MUTED },
+        role(if active == Some(RETURN) {
+            "Accent"
+        } else {
+            "BorderStrong"
+        }),
         2.0,
     );
     let name = if panel.value(MODE) >= 0.5 {
@@ -242,7 +257,12 @@ pub(super) fn meters(ui: &mut Ui, panel: &Panel<'_>) {
     ui.group(|ui| {
         ui.horizontal_wrapped(|ui| {
             ui.colored_label(
-                if data[4] >= 0.5 { SOLO } else { INK },
+                // ShutterDeviceBody.cs:624
+                role(if data[4] >= 0.5 {
+                    "AccentBright"
+                } else {
+                    "TextPrimary"
+                }),
                 format!("{state} · {:.0}%", data[1] * 100.0),
             );
             ui.label(format!(
@@ -406,12 +426,26 @@ pub(super) fn envelope(ui: &mut Ui, panel: &mut Panel<'_>) {
     times.sort_by(f64::total_cmp);
     p.add(Shape::line(
         times.into_iter().map(|t| envelope.point(rect, t)).collect(),
-        Stroke::new(1.5, INK),
+        Stroke::new(1.5, role("VizInk")),
     ));
-    dash(&p, rect, Envelope::y(rect, envelope.floor), MUTED, 4.0);
+    dash(
+        &p,
+        rect,
+        Envelope::y(rect, envelope.floor),
+        role("TextTertiary"),
+        4.0,
+    );
     for (i, node) in envelope.nodes(rect).into_iter().enumerate() {
         if rect.expand(1.0).contains(node) {
-            p.circle_filled(node, 3.5, if active == Some(i) { SOLO } else { INK });
+            // ShutterViews.cs:322-323
+            let ink = role(if active == Some(i) {
+                "Accent"
+            } else if i == 3 {
+                "TextTertiary"
+            } else {
+                "TextSecondary"
+            });
+            p.circle_filled(node, 3.5, ink);
         }
     }
     let name = if envelope.duck {
@@ -495,7 +529,7 @@ pub(super) fn sidechain(ui: &mut Ui, panel: &mut Panel<'_>) {
                     )
                 })
                 .collect(),
-            Stroke::new(1.0, MUTED),
+            Stroke::new(1.0, role("TextTertiary")),
         ));
     }
     let y = |hz| {
@@ -513,14 +547,25 @@ pub(super) fn sidechain(ui: &mut Ui, panel: &mut Panel<'_>) {
                 egui::pos2(x(hz), y(hz))
             })
             .collect(),
-        Stroke::new(1.5, INK),
+        Stroke::new(
+            1.5,
+            role(if enabled {
+                "TextSecondary"
+            } else {
+                "TextDisabled"
+            }),
+        ),
     ));
     if enabled {
         for (i, cutoff) in [(HP, hp), (LP, lp)] {
             p.circle_filled(
                 egui::pos2(x(cutoff), y(cutoff)),
                 3.5,
-                if active == Some(i) { SOLO } else { INK },
+                role(if active == Some(i) {
+                    "Accent"
+                } else {
+                    "TextSecondary"
+                }),
             );
         }
     }
