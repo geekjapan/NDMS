@@ -1020,6 +1020,14 @@ fn write_parameter(
         ));
     }
     if pos.kind == DeviceKind::Instrument && code != 1 {
+        // A direct edit can move a macro target without moving the knob.
+        if code == 12
+            && let Some(request) = rhythm::macro_edit(index, value as f32)
+        {
+            let before = node["state"].clone();
+            rhythm::apply(edit, edit.ids.0[pos.track].id, &request)?;
+            return Ok(get(edit, pos)["state"] != before);
+        }
         let old_state = read_native_state(edit, pos)?;
         let values = if code == 10 {
             ndms_instruments::grain_controls(&node["sampler"], old_state.as_deref())?

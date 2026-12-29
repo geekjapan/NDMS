@@ -175,6 +175,9 @@ impl Fx<'_> {
                     changed.push((index, value));
                 }
             }
+            if changed.is_empty() && bypassed.is_none() {
+                return Ok(());
+            }
             if let Some(last) = changed.iter().map(|(index, _)| *index).max() {
                 let record = self.record.to_mut();
                 let count = (record.len() - 9) / 4;
@@ -544,6 +547,8 @@ impl<'a> Tail<'a> {
         let Some(block) = &self.macros else {
             return Ok(());
         };
+        // Resolve the last assignment before extending a legacy insert record.
+        let mut inserts = BTreeMap::new();
         for (_, raw) in block
             .mappings()
             .filter(|(_, raw)| number(raw, 0) == index as u32)
@@ -560,20 +565,23 @@ impl<'a> Tail<'a> {
                 parameters.insert(parameter, target.clamp(0., 1.));
             } else {
                 let voice = number(raw, 4) as usize;
-                let effect = self
-                    .effects
-                    .get_mut(voice)
-                    .and_then(|voice| voice.get_mut(device as usize))
-                    .ok_or_else(invalid_state)?;
-                let info = builtin_parameters(effect.kind())
-                    .and_then(|meta| meta.get(parameter))
-                    .filter(|info| info.flags & ndms_effects::ParameterInfo::CONFIG == 0)
-                    .ok_or_else(invalid_state)?;
-                effect.set(
-                    &[(parameter, target.clamp(info.minimum, info.maximum))],
-                    None,
-                )?;
+                inserts.insert((voice, device as usize, parameter), target);
             }
+        }
+        for ((voice, device, parameter), target) in inserts {
+            let effect = self
+                .effects
+                .get_mut(voice)
+                .and_then(|voice| voice.get_mut(device))
+                .ok_or_else(invalid_state)?;
+            let info = builtin_parameters(effect.kind())
+                .and_then(|meta| meta.get(parameter))
+                .filter(|info| info.flags & ndms_effects::ParameterInfo::CONFIG == 0)
+                .ok_or_else(invalid_state)?;
+            effect.set(
+                &[(parameter, target.clamp(info.minimum, info.maximum))],
+                None,
+            )?;
         }
         Ok(())
     }

@@ -98,6 +98,98 @@ fn every_rhythm_card_parameter_records_as_one_named_lane() {
 }
 
 #[test]
+fn resending_a_rhythm_macro_recalls_only_its_targets_and_undo_restores_manual_edits() {
+    for dedicated in [false, true] {
+        let mut s = session();
+        let track = s.track_id(0).unwrap();
+        let device = s.device_id(track, DeviceKind::Instrument, 0).unwrap();
+        let edit = |edit| Command::EditRhythm { track, edit };
+        let set = |index, value| Command::SetDeviceParameter {
+            device,
+            index,
+            value,
+        };
+        let turn = |value: f32| {
+            if dedicated {
+                edit(RhythmEdit::SetMacro {
+                    index: 7,
+                    name: None,
+                    value: Some(value),
+                })
+            } else {
+                set(92, f64::from(value))
+            }
+        };
+        let stamp = s.stamp();
+        assert_eq!(s.apply(stamp, &[turn(0.)]).unwrap(), stamp);
+        assert!(s.document().manifest()["tracks"][0]["instrument"]["state"].is_null());
+        s.apply(
+            stamp,
+            &[
+                edit(RhythmEdit::AddVoiceFx { voice: 0, kind: 4 }),
+                edit(RhythmEdit::MapMacro {
+                    index: 7,
+                    target: RhythmMacroDestination::Parameter { index: 5 },
+                    minimum: 0.,
+                    maximum: 1.,
+                }),
+                edit(RhythmEdit::MapMacro {
+                    index: 7,
+                    target: RhythmMacroDestination::VoiceEffect {
+                        voice: 0,
+                        device: 0,
+                        parameter: 0,
+                    },
+                    minimum: 0.,
+                    maximum: -12.,
+                }),
+                turn(0.75),
+            ],
+        )
+        .unwrap();
+        let gain = |s: &ProjectSession| s.rhythm_voice_fx(track, 0).unwrap()[0].parameters[0];
+        let level = |s: &ProjectSession| s.rhythm_state(track).unwrap().parameters[5];
+        assert_eq!((level(&s), gain(&s)), (0.75, -9.));
+        s.apply(s.stamp(), &[set(5, 0.25), set(6, 0.625)]).unwrap();
+        let manual = render(s.document());
+        s.apply(s.stamp(), &[turn(0.75)]).unwrap();
+        assert_eq!(level(&s), 0.75);
+        assert_eq!(s.rhythm_state(track).unwrap().parameters[6], 0.625);
+        let recalled = render(s.document());
+        assert_ne!(recalled, manual);
+        let stamp = s.stamp();
+        assert_eq!(s.apply(stamp, &[turn(0.75)]).unwrap(), stamp);
+        s.undo(stamp).unwrap();
+        assert_eq!(render(s.document()), manual);
+        assert_eq!(s.rhythm_state(track).unwrap().parameters[92], 0.75);
+        s.redo(s.stamp()).unwrap();
+        assert_eq!(render(s.document()), recalled);
+
+        s.apply(
+            s.stamp(),
+            &[edit(RhythmEdit::SetVoiceFx {
+                voice: 0,
+                index: 0,
+                values: vec![(0, -3.)],
+                bypassed: None,
+            })],
+        )
+        .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("manual.nota");
+        ndms_storage::save_as(s.document(), &path).unwrap();
+        let reopened = ProjectDocument::open(&path).unwrap();
+        assert_eq!(render(&reopened), render(s.document()));
+        assert_ne!(render(&reopened), recalled);
+        s.apply(s.stamp(), &[turn(0.75)]).unwrap();
+        assert_eq!(gain(&s), -9.);
+        assert_eq!(render(s.document()), recalled);
+        s.undo(s.stamp()).unwrap();
+        assert_eq!(gain(&s), -3.);
+    }
+}
+
+#[test]
 fn mapped_macro_recovers_its_take_and_survives_manual_override_and_reopen() {
     let mut s = session();
     let track = s.track_id(0).unwrap();
