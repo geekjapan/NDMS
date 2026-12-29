@@ -113,6 +113,7 @@ pub(super) fn prepare(
     }
     let max_len = (rate * 16.0).round() as usize;
     let mut len = 0;
+    let mut stride = 0;
     let mut bars = 1;
     let mut count = 0;
     let mut metadata = &[][..];
@@ -130,7 +131,9 @@ pub(super) fn prepare(
             return Err(invalid());
         }
         let native_len = word(8) as usize;
-        len = native_len;
+        // A loop saved at a higher rate keeps its first 16 seconds of frames.
+        len = native_len.min(max_len);
+        stride = native_len;
         bars = word(12);
         count = word(16) as usize;
         let metadata_end = 20 + count * 12;
@@ -139,7 +142,7 @@ pub(super) fn prepare(
             .and_then(|n| n.checked_mul(8))
             .and_then(|n| n.checked_add(metadata_end))
             .ok_or_else(invalid)?;
-        if bytes.len() != expected_len || native_len > max_len {
+        if bytes.len() != expected_len {
             return Err(invalid());
         }
         metadata = &bytes[20..metadata_end];
@@ -162,7 +165,7 @@ pub(super) fn prepare(
         layer.muted = muted != 0;
         layer.status = if status == 2 { 0 } else { status };
         layer.written = len;
-        for (position, bytes) in samples[index * len * 8..][..len * 8]
+        for (position, bytes) in samples[index * stride * 8..][..len * 8]
             .chunks_exact(8)
             .enumerate()
         {

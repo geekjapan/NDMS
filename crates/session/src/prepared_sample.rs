@@ -944,7 +944,7 @@ pub(crate) fn slice_to_drum_rack(
     let length = offset(end).max(0.25);
     crate::edit::validate_span(start_beat, length)?;
     let name = name.to_owned();
-    let rack_state = edit.stage_tracked_state(&rack.encode()?)?;
+    let rack_state = edit.stage_rack_state(&rack)?;
     crate::track_authoring::instrument(edit, 4, None)?;
     let index = edit.ids.0.len() - 1;
     let track = edit.track_mut(edit.ids.0[index].id)?;

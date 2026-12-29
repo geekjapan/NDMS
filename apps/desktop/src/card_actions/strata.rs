@@ -192,7 +192,7 @@ impl Desktop {
                 Some(
                     capture
                         .observer
-                        .read_strata_loop(ndms_project::MAX_STATE_BYTES)
+                        .read_strata_loop(ndms_project::MAX_STRATA_STATE_BYTES)
                         .ok_or("The loop changed or exceeds the project size limit.")?,
                 )
             };

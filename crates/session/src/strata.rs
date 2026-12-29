@@ -4,7 +4,7 @@
 
 use std::io::Read;
 
-use ndms_project::MAX_STATE_BYTES;
+use ndms_project::MAX_STRATA_STATE_BYTES;
 use serde_json::{Value, json};
 
 use crate::edit::{Candidate, object};
@@ -48,7 +48,7 @@ pub struct StrataStateInfo {
 impl StrataStateInfo {
     /// Reads metadata and checks the declared file size, leaving the reader at the first PCM frame.
     pub fn read(reader: &mut impl Read, size: u64) -> Result<Self, SessionError> {
-        if !(HEADER_BYTES as u64..=MAX_STATE_BYTES as u64).contains(&size) {
+        if !(HEADER_BYTES as u64..=MAX_STRATA_STATE_BYTES as u64).contains(&size) {
             return Err(invalid_state());
         }
         let [version, rate, frames, bars, count] = words(reader)?.map(i32::from_le_bytes);
@@ -233,7 +233,7 @@ fn read_state(
     document: &ndms_project::ProjectDocument,
     node: &Value,
 ) -> Result<Option<Vec<u8>>, SessionError> {
-    device::read_native_state_with_limit(document, node, MAX_STATE_BYTES as u64)
+    device::read_native_state_with_limit(document, node, MAX_STRATA_STATE_BYTES as u64)
 }
 
 fn require_strata(node: &Value, kind: DeviceKind) -> Result<(), SessionError> {
@@ -256,7 +256,7 @@ fn replace_state(
     }
     let previous = node["state"].as_str().map(str::to_owned);
     let reference = bytes
-        .map(|bytes| candidate.stage_tracked_state(bytes))
+        .map(|bytes| candidate.stage_tracked_state_within(bytes, MAX_STRATA_STATE_BYTES))
         .transpose()?;
     let fields = object(device::get_mut(candidate, pos)?, "Strata effect")?;
     if let Some(reference) = reference {

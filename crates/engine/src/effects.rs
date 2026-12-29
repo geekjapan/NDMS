@@ -36,7 +36,6 @@ use crate::{
 use crate::{HostedTelemetry, hosted::HostedProcessor};
 
 const SAMPLE_TOLERANCE: f64 = 1e-7;
-const MAX_STATE_BYTES: u64 = 128 * 1024 * 1024;
 
 pub(crate) mod waves;
 
@@ -1647,7 +1646,14 @@ fn prepare_insert(
     }
     let bytes = match device.get("state") {
         None | Some(Value::Null) => None,
-        Some(Value::String(path)) if !path.is_empty() => Some(read_state(doc, path, location)?),
+        Some(Value::String(path)) if !path.is_empty() => {
+            let limit = if kind == 15 {
+                ndms_project::MAX_STRATA_STATE_BYTES
+            } else {
+                ndms_project::MAX_STATE_BYTES
+            };
+            Some(read_state(doc, path, limit as u64, location)?)
+        }
         Some(_) => {
             return Err(invalid(
                 location,
@@ -1660,7 +1666,12 @@ fn prepare_insert(
         .map_err(|error| effect_error(location, error))
 }
 
-fn read_state(doc: &ProjectDocument, state: &str, location: &str) -> Result<Vec<u8>, RenderError> {
+fn read_state(
+    doc: &ProjectDocument,
+    state: &str,
+    limit: u64,
+    location: &str,
+) -> Result<Vec<u8>, RenderError> {
     if !state.replace('\\', "/").starts_with("plugin-states/") {
         return Err(invalid(location, "state must be in plugin-states/"));
     }
@@ -1669,9 +1680,9 @@ fn read_state(doc: &ProjectDocument, state: &str, location: &str) -> Result<Vec<
         .map_err(|error| invalid(location, format!("state {state:?}: {error}")))?;
     let mut bytes = Vec::new();
     File::open(path)
-        .and_then(|file| file.take(MAX_STATE_BYTES + 1).read_to_end(&mut bytes))
+        .and_then(|file| file.take(limit + 1).read_to_end(&mut bytes))
         .map_err(|error| invalid(location, format!("state {state:?}: {error}")))?;
-    if bytes.len() as u64 > MAX_STATE_BYTES {
+    if bytes.len() as u64 > limit {
         return Err(invalid(location, "effect state exceeds maximum size"));
     }
     Ok(bytes)

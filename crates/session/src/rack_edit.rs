@@ -359,7 +359,7 @@ pub(super) fn stage(
     position: impl Into<Location>,
     state: &RackState,
 ) -> Result<(), SessionError> {
-    let reference = edit.stage_tracked_state(&state.encode()?)?;
+    let reference = edit.stage_rack_state(state)?;
     object(position.into().get_mut(edit)?, "rack")?.insert("state".into(), json!(reference));
     Ok(())
 }

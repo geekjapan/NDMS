@@ -334,7 +334,7 @@ fn maximum_length_strata_take_and_overdub_reopen_with_the_same_reversed_mix() {
         }
         assert!(!observer.strata_status().unwrap().recording);
         let bytes = observer
-            .read_strata_loop(ndms_project::MAX_STATE_BYTES)
+            .read_strata_loop(ndms_project::MAX_STRATA_STATE_BYTES)
             .unwrap();
         let edit = song
             .command_snapshot()
