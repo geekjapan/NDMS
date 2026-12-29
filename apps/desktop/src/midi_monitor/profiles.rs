@@ -17,7 +17,10 @@ use super::surface::Protocol;
 
 mod arturia;
 mod classifier;
+mod command_picker;
 mod editor;
+mod feedback;
+mod functions;
 mod high_resolution;
 use high_resolution::Address;
 mod runtime;
@@ -45,7 +48,7 @@ pub(super) enum Mode {
     Send(u8),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Role {
     Fader(usize),
     Knob(usize),
@@ -53,6 +56,7 @@ enum Role {
     Bank(isize),
     Mode(Mode),
     Action(ProfileAction),
+    Pair(functions::Pair),
     Free,
 }
 
@@ -77,6 +81,20 @@ pub(crate) enum ProfileAction {
     Redo,
     Metronome,
     TapTempo,
+    Tempo(i8),
+    Device(i8),
+    Page(i8),
+    Scene(i8),
+    SessionTrack(i8),
+    LaunchScene,
+    StopTrack,
+    StopAll,
+    Save,
+    ShowView(crate::View),
+    ShowPlayhead,
+    AudioSettings,
+    ShortcutSettings,
+    Steps(functions::Pair, i8),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,6 +169,7 @@ pub(super) struct Profile {
     controls: BTreeMap<Control, Declaration>,
     extended: BTreeMap<Address, Declaration>,
     original_controls: Option<BTreeMap<Address, Declaration>>,
+    hardware: feedback::Hardware,
     assignment_key: Option<ProfileKey>,
     learned_port: Option<Port>,
 }
@@ -619,6 +638,7 @@ impl Catalog {
                 controls: BTreeMap::new(),
                 extended: BTreeMap::new(),
                 original_controls: None,
+                hardware: feedback::Hardware::default(),
                 assignment_key: None,
                 learned_port: None,
             }));
@@ -725,17 +745,17 @@ impl Catalog {
                     }
                 });
             runtime.show_knob_mode(ui);
-            if let Some(protocol) = runtime.protocol() {
+            if runtime.active.is_some() {
                 let mut pickup = runtime.pickup_enabled();
                 if ui
                     .checkbox(&mut pickup, "Fader pickup")
-                    .on_hover_text("Enable soft takeover for surfaces with non-motorized faders.")
+                    .on_hover_text("Wait until an absolute control reaches the current value.")
                     .changed()
                 {
                     runtime.pickup_choice = Some(pickup);
                     runtime.reset_pickup();
                 }
-                if protocol == Protocol::Hui {
+                if runtime.protocol() == Some(Protocol::Hui) {
                     ui.label("HUI has eight faders.");
                 }
             }
@@ -854,12 +874,13 @@ fn parse(
         warn("Ignored MIDI identity matching.");
     }
     let mut declarations = BTreeMap::new();
+    let mut hardware = feedback::Hardware::default();
     if let Some(entries) = root["controls"].as_array() {
         if entries.len() > MAX_CONTROLS {
             return Err("Too many profile controls.");
         }
         for (index, entry) in entries.iter().enumerate() {
-            match declaration(entry, !user) {
+            match declaration(entry, !user || learned) {
                 Ok((address, decl)) => {
                     if let Some(&used) = declarations.keys().find(|&&used| address.conflicts(used))
                     {
@@ -871,15 +892,9 @@ fn parse(
                         warn(&format!("Control {}: {message}", index + 1));
                     } else {
                         declarations.insert(address, decl);
-                    }
-                    if ["feedback", "motorised"]
-                        .iter()
-                        .any(|key| entry.get(key).is_some())
-                    {
-                        warn(&format!(
-                            "Control {}: ignored feedback or motorisation.",
-                            index + 1
-                        ));
+                        if let Err(error) = hardware.read(address, entry) {
+                            warn(&format!("Control {}: {error}", index + 1));
+                        }
                     }
                 }
                 Err(error) => warn(&format!("Control {}: {error}", index + 1)),
@@ -888,12 +903,15 @@ fn parse(
     } else if root.get("controls").is_some() {
         return Err("Expected an array of controls.");
     }
-    if !declarations.values().any(|decl| {
-        matches!(
-            decl.role,
-            Role::Fader(_) | Role::Knob(_) | Role::MasterFader
-        )
-    }) {
+    if declarations.is_empty()
+        || !learned
+            && !declarations.values().any(|decl| {
+                matches!(
+                    decl.role,
+                    Role::Fader(_) | Role::Knob(_) | Role::MasterFader
+                )
+            })
+    {
         return Err("Profile has no supported mixer controls.");
     }
     let mut controls = BTreeMap::new();
@@ -916,6 +934,7 @@ fn parse(
         controls,
         extended,
         original_controls: None,
+        hardware,
         learned_port,
         assignment_key: Some(ProfileKey {
             location,
@@ -930,7 +949,7 @@ fn text(value: &Value, max: usize) -> Option<&str> {
         .filter(|s| !s.trim().is_empty() && s.len() <= max && !s.chars().any(char::is_control))
 }
 
-fn declaration(entry: &Value, shipped: bool) -> Result<(Address, Declaration), &'static str> {
+fn declaration(entry: &Value, allow_actions: bool) -> Result<(Address, Declaration), &'static str> {
     let index = |max| {
         entry["index"]
             .as_u64()
@@ -938,7 +957,7 @@ fn declaration(entry: &Value, shipped: bool) -> Result<(Address, Declaration), &
             .map(|i| i as usize - 1)
             .ok_or("Invalid one-based role index.")
     };
-    if !shipped
+    if !allow_actions
         && ["roleLeft", "command", "commandLeft"]
             .iter()
             .any(|key| entry.get(key).is_some())
@@ -949,8 +968,8 @@ fn declaration(entry: &Value, shipped: bool) -> Result<(Address, Declaration), &
         Some("fader") => Role::Fader(index(8)?),
         Some("knob") => Role::Knob(index(8)?),
         Some("master-fader") => Role::MasterFader,
-        Some("bank-next") => Role::Bank(8),
-        Some("bank-prev") => Role::Bank(-8),
+        Some("bank-next") if !allow_actions => Role::Bank(8),
+        Some("bank-prev") if !allow_actions => Role::Bank(-8),
         Some("mode-device") => Role::Mode(Mode::Device),
         Some("mode-volume") => Role::Mode(Mode::Volume),
         Some("mode-pan") => Role::Mode(Mode::Pan),
@@ -958,26 +977,9 @@ fn declaration(entry: &Value, shipped: bool) -> Result<(Address, Declaration), &
             index(128)?;
             Role::Free
         }
-        Some(role) if shipped => Role::Action(match role {
-            "play" => ProfileAction::Play,
-            "stop" => ProfileAction::Stop,
-            "record" => ProfileAction::Record,
-            "loop" => ProfileAction::Loop,
-            "rewind" => ProfileAction::Bar(-1),
-            "forward" => ProfileAction::Bar(1),
-            "track-prev" => ProfileAction::Track(-1),
-            "track-next" => ProfileAction::Track(1),
-            "jog" => ProfileAction::Jog(0),
-            "command" => match entry["command"].as_str() {
-                Some("edit.undo") => ProfileAction::Undo,
-                Some("edit.redo") => ProfileAction::Redo,
-                Some("transport.metronome") => ProfileAction::Metronome,
-                Some("transport.tapTempo") => ProfileAction::TapTempo,
-                Some("session.toggleSlot") => ProfileAction::ToggleSlot,
-                _ => return Err("Unsupported bundled controller command."),
-            },
-            _ => return Err("Unsupported mixer role."),
-        }),
+        Some(_) if allow_actions => {
+            functions::read(entry).ok_or("Unsupported controller role or command.")?
+        }
         _ => return Err("Unsupported mixer role."),
     };
     let channel = entry["channel"]
@@ -1017,6 +1019,17 @@ fn declaration(entry: &Value, shipped: bool) -> Result<(Address, Declaration), &
         Some(Some("relative-offset-direction")) if plain_cc => Encoder::OffsetDirection,
         _ => return Err("Unsupported encoder mode."),
     };
+    if matches!(role, Role::Pair(_))
+        && matches!(
+            address,
+            Address::Plain(Control {
+                kind: Kind::Note,
+                ..
+            })
+        )
+    {
+        return Err("Two-way controls require an encoder.");
+    }
     Ok((address, Declaration { role, encoder }))
 }
 

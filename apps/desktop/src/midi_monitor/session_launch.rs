@@ -1055,4 +1055,103 @@ mod tests {
             Some(Action::Recording(RecordingAction::RecordSlot { track: id, scene: 2 })) if id == track
         ));
     }
+    #[test]
+    fn f1037_gate_and_repeat_follow_midi_press_release_and_reopened_assignments() {
+        for note_scene in 0..=1 {
+            check_midi_release(note_scene);
+        }
+    }
+
+    fn check_midi_release(note_scene: usize) {
+        use crate::midi_monitor::profiles::{Catalog, ProfileFiles};
+        let ctx = Context::default();
+        let mut session = session();
+        let track = session.track_id(0).unwrap();
+        let mut controller = Controller::default();
+        controller.preferences.source = Some(Port {
+            id: 1,
+            name: "Synthetic MIDI".into(),
+        });
+        controller.test = Some(TestPort::default());
+        controller.sync_project(Some(&session));
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("synthetic.json");
+        std::fs::write(
+            &profile,
+            json!({
+                "format":1, "id":"synthetic.session", "name":"Synthetic", "pickup":false,
+                "match":{"portNames":["Synthetic MIDI"]},
+                "controls":[{"role":"fader","index":1,"message":"cc14","channel":2,"number":7}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut files = ProfileFiles::default();
+        files.select(vec![profile]);
+        controller.rematch_profile(&Catalog::load(&files));
+        // The same poll carries both halves of the automatic fader. Once Learn takes
+        // the low byte, the high byte must not also produce a volume command.
+        let cc14 = [[0xb1, 39, 100], [0xb1, 7, 2]];
+        let (commands, _) = midi(&mut controller, &ctx, &session, &cc14, true, None);
+        assert!(matches!(commands.as_slice(), [Command::SetVolume { .. }]));
+        let note = [[0x91, 62, 65]];
+        for (scene, packets) in [
+            (note_scene, note.as_slice()),
+            (1 - note_scene, cc14.as_slice()),
+        ] {
+            let target = LaunchTarget::Slot { track, scene };
+            controller.learn_target(LearnTarget::Session(Learn {
+                stamp: session.stamp(),
+                target,
+            }));
+            let (commands, edges) = midi(&mut controller, &ctx, &session, packets, true, None);
+            assert!(edges.is_empty());
+            assert_eq!(commands.len(), 1);
+            session.apply_manual(session.stamp(), &commands).unwrap();
+            session.undo(session.stamp()).unwrap();
+            assert!(!session.launch_mappings().any(|(t, _)| t == target));
+            session.redo(session.stamp()).unwrap();
+            assert!(session.launch_mappings().any(|(t, _)| t == target));
+        }
+        let path = temp.path().join("slots.nota");
+        ndms_storage::save_as(session.document(), &path).unwrap();
+        let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+        let track = reopened.track_id(0).unwrap();
+        controller.sync_project(Some(&reopened));
+        let (commands, edges) = midi(
+            &mut controller,
+            &ctx,
+            &reopened,
+            &[
+                [0x91, 62, 65],
+                [0x91, 62, 77],
+                [0x81, 62, 0],
+                [0x91, 62, 0],
+                [0xb1, 39, 100],
+                [0xb1, 39, 120],
+                [0xb1, 39, 32],
+                [0xb1, 39, 0],
+            ],
+            true,
+            None,
+        );
+        assert!(commands.is_empty());
+        assert_eq!(edges.len(), 4);
+        for (scene, pair) in [note_scene, 1 - note_scene]
+            .into_iter()
+            .zip(edges.chunks_exact(2))
+        {
+            let expected = if scene == note_scene {
+                (65.0_f64 / 127. * 65535.).round() as u16
+            } else {
+                u16::MAX
+            };
+            assert!(matches!(launch_action(&reopened,pair[0],false,None),
+                Some(Action::Studio(StudioPlayback::LaunchSlotWithVelocity {track:t,scene:s,velocity}))
+                    if t==track && s==scene && velocity==expected));
+            assert!(matches!(launch_action(&reopened,pair[1],false,None),
+                Some(Action::Studio(StudioPlayback::ReleaseSlot {track:t,scene:s}))
+                    if t==track && s==scene));
+        }
+    }
 }

@@ -309,7 +309,7 @@ enum Scope {
         id: Option<TrackId>,
     },
     Device {
-        location: device::Location,
+        location: Box<device::Location>,
         #[serde(skip)]
         target: Option<device::Target>,
         #[serde(skip)]
@@ -731,7 +731,7 @@ impl Preferences {
                             Some(location.parameter_name()),
                         ) {
                             *persistence = DevicePersistence::for_device(session, &current, target);
-                            *location = current;
+                            **location = current;
                         } else {
                             if saved.is_some() {
                                 location.invalidate(session);
@@ -846,7 +846,7 @@ impl Preferences {
                 (
                     Parameter::Device,
                     Scope::Device {
-                        location,
+                        location: Box::new(location),
                         target: Some(device),
                         persistence,
                         hosted_missing: false,
@@ -989,7 +989,7 @@ impl Preferences {
         selected: Option<TrackId>,
         auto_mixer: bool,
         hosted: Option<&hosted::Surface<'_>>,
-    ) -> BTreeMap<Control, u8> {
+    ) -> BTreeMap<Control, u16> {
         let mapped = self.bindings.iter().filter_map(|binding| {
             binding
                 .belongs_to(port, Some(session))
@@ -1014,7 +1014,10 @@ impl Preferences {
                     Destination::Tool(_) => return None,
                 };
                 let value = range.unapply(normalized);
-                Some((control, Signal { control, value }.feedback_value()))
+                Some((
+                    control,
+                    u16::from(Signal { control, value }.feedback_value()),
+                ))
             })
             .collect()
     }
@@ -1140,10 +1143,23 @@ fn apply(
                 return false;
             };
             if change.write_continuous {
-                edits.devices.insert(
-                    (parameter.id, parameter.index),
-                    (parameter.current, parameter.value(value)),
-                );
+                let next = parameter.value(value);
+                if let Some(command) = target.child_edit(next) {
+                    let entry = edits
+                        .rack_parameters
+                        .iter_mut()
+                        .find(|(old, _)| *old == target);
+                    let edit = (parameter.current != next).then_some(command);
+                    if let Some((_, existing)) = entry {
+                        *existing = edit;
+                    } else {
+                        edits.rack_parameters.push((target, edit));
+                    }
+                } else {
+                    edits
+                        .devices
+                        .insert((parameter.id, parameter.index), (parameter.current, next));
+                }
             }
         }
         Destination::Tool(id) => {
@@ -1256,6 +1272,7 @@ pub(super) struct Edits {
     pub launch_mappings: Vec<Command>,
     pub rack_mix: BTreeMap<super::rack_learn::Target, (bool, bool)>,
     pub rack_mappings: Vec<Command>,
+    rack_parameters: Vec<(device::Target, Option<Command>)>,
 }
 
 impl Edits {
@@ -1369,6 +1386,11 @@ impl Edits {
             )
             .chain(self.launch_mappings)
             .chain(self.rack_mappings)
+            .chain(
+                self.rack_parameters
+                    .into_iter()
+                    .filter_map(|(_, edit)| edit),
+            )
             .chain(
                 self.rack_mix
                     .into_iter()

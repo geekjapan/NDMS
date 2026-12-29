@@ -969,6 +969,14 @@ impl crate::Desktop {
         };
         use profiles::ProfileAction::*;
 
+        if let Steps(pair, steps) = action {
+            if let Some(action) = pair.action(steps) {
+                for _ in 0..steps.unsigned_abs() {
+                    self.dispatch_profile_action(ctx, action);
+                }
+            }
+            return;
+        }
         if let TouchFader(target, _) = action {
             let ndms_session::AutomationTarget::Volume { track } = target else {
                 return;
@@ -1012,6 +1020,10 @@ impl crate::Desktop {
         let Some(workspace) = &self.workspace else {
             return;
         };
+        if let Some(command) = action.palette_command() {
+            self.run_palette_command(command, workspace.session.stamp(), self.palette_host, ctx);
+            return;
+        }
         if self.view == View::Session {
             self.studio.follow_clip_revision(&workspace.session);
         }
@@ -1067,8 +1079,24 @@ impl crate::Desktop {
                 };
                 Action::ControllerCommands(vec![command])
             }
-            SurfaceChannel(_) if self.view != View::Session => return,
-            Track(direction) | SurfaceChannel(direction) => {
+            Device(direction) => {
+                self.device_editor.controller_focus(
+                    &workspace.session,
+                    workspace.selected_track(),
+                    Some(direction),
+                );
+                self.midi_monitor.controller.profile.surface_page = 0;
+                self.midi_monitor.controller.profile.reset_pickup();
+                ctx.request_repaint();
+                return;
+            }
+            Page(direction) => {
+                self.midi_monitor.controller.step_knob_page(direction);
+                ctx.request_repaint();
+                return;
+            }
+            SessionTrack(_) | Scene(_) | SurfaceChannel(_) if self.view != View::Session => return,
+            Track(direction) | SessionTrack(direction) | SurfaceChannel(direction) => {
                 let (order, selection) = if self.view == View::Session {
                     (
                         self.studio.controller_track_order(ctx, &workspace.session),
@@ -1120,6 +1148,10 @@ impl crate::Desktop {
                 ctx.request_repaint();
                 return;
             }
+            Scene(direction) => {
+                self.dispatch_profile_action(ctx, Jog(i16::from(direction)));
+                return;
+            }
             Jog(steps) if self.view == View::Session => {
                 let move_scene = |scene: usize| {
                     scene
@@ -1156,6 +1188,27 @@ impl crate::Desktop {
             Jog(steps) if !self.playback.playing => {
                 Action::Seek((position + f64::from(steps) * 0.25).max(0.0))
             }
+            LaunchScene if self.view == View::Session => {
+                let Some(SessionSelection::Slot { scene, .. } | SessionSelection::Scene(scene)) =
+                    self.studio.session_selection(&workspace.session)
+                else {
+                    return;
+                };
+                Action::Studio(studio::StudioPlayback::LaunchScene(scene))
+            }
+            StopTrack if self.view == View::Session => {
+                let Some(SessionSelection::Slot { track, .. }) =
+                    self.studio.session_selection(&workspace.session)
+                else {
+                    return;
+                };
+                Action::Studio(studio::StudioPlayback::StopSlot(track))
+            }
+            StopAll => Action::Studio(studio::StudioPlayback::StopAll),
+            Tempo(direction) => Action::ControllerCommands(vec![Command::SetTempo {
+                bpm: (workspace.song.base_bpm + f64::from(direction)).clamp(20.0, 300.0),
+            }]),
+            Save => Action::Save,
             Undo => Action::Undo,
             Redo => Action::Redo,
             Metronome => Action::ToggleMetronome,
@@ -3607,4 +3660,47 @@ fn f1055_unknown_controller_setup_applies_only_saved_profile() {
         PORT
     );
     verify_mapping(&mut reopened);
+
+    // Setup from an existing profile stages edits. Neither Cancel path should
+    // change the live binding or replace the originally learned profile.
+    let output = tick(&mut reopened);
+    let output = click(&mut reopened, &output, "Edit controller assignments…");
+    let output = click(&mut reopened, &output, "Learn everything again…");
+    let output = click(&mut reopened, &output, "Knobs");
+    let output = click(&mut reopened, &output, "Skip group");
+    let output = click(&mut reopened, &output, "Cancel setup");
+    let output = click(&mut reopened, &output, "Learn everything again…");
+    let output = click(&mut reopened, &output, "Knobs");
+    let output = click(&mut reopened, &output, "Keep assignment");
+    let output = click(&mut reopened, &output, "Review profile");
+    let output = click(&mut reopened, &output, "Apply to assignments");
+    click(&mut reopened, &output, "Cancel editing");
+    verify_mapping(&mut reopened);
+    assert!(!reopened.save_pending_profile(&mut storage));
+
+    let output = tick(&mut reopened);
+    let output = click(&mut reopened, &output, "Edit controller assignments…");
+    let output = click(&mut reopened, &output, "Learn everything again…");
+    let output = click(&mut reopened, &output, "Knobs");
+    click(&mut reopened, &output, "Listen for control");
+    queue(&reopened, midi_host_time(), 43, 127);
+    let output = tick(&mut reopened);
+    let output = click(&mut reopened, &output, "Use control");
+    let output = click(&mut reopened, &output, "Review profile");
+    let output = click(&mut reopened, &output, "Apply to assignments");
+    assert!(!reopened.save_pending_profile(&mut storage));
+    verify_mapping(&mut reopened);
+    click(&mut reopened, &output, "Save assignments");
+    assert!(reopened.save_pending_profile(&mut storage));
+    let mut edited = Monitor::load(Some(&storage), None);
+    connect(&mut edited);
+    assert!(edited.profiles.warnings.is_empty());
+    queue(&edited, midi_host_time(), 42, 127);
+    assert!(poll(&mut edited).is_empty());
+    queue(&edited, midi_host_time(), 43, 0);
+    queue(&edited, midi_host_time(), 43, 127);
+    assert_eq!(
+        poll(&mut edited),
+        [Command::SetVolume { track, value: 1.5 }]
+    );
 }

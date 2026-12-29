@@ -7,6 +7,8 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 
 use super::classifier::{Candidate, Capture};
+use super::command_picker::{Picker, covers};
+use super::functions::{FUNCTIONS, function};
 use super::high_resolution::{Address, nrpn_packet};
 use super::{Declaration, Encoder, MAX_CONTROLS, MAX_FILES, Mode, Profile, ProfileKey, Role};
 use crate::midi_monitor::mapping::{Control, Kind, Signal};
@@ -20,14 +22,49 @@ struct Assignment<T> {
 }
 
 #[derive(Deserialize, Serialize)]
+struct AddedCommand {
+    id: String,
+    control: Address,
+}
+
+impl AddedCommand {
+    fn declaration(&self) -> Option<Declaration> {
+        let f = FUNCTIONS
+            .iter()
+            .find(|f| f.is_command() && f.id == self.id)?;
+        Some(Declaration {
+            role: f.role,
+            encoder: Encoder::Absolute,
+        })
+    }
+}
+
+#[derive(Deserialize, Serialize)]
 struct SavedAssignments {
     definition: String,
     changes: Vec<Assignment<Control>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     extended_changes: Vec<Assignment<Address>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    commands: Vec<AddedCommand>,
+    // The same declarative format as a locally learned controller profile.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    learned: Vec<String>,
 }
 
 impl SavedAssignments {
+    fn added(&self) -> impl Iterator<Item = Option<(Address, Declaration)>> + '_ {
+        self.commands
+            .iter()
+            .map(|command| Some((command.control, command.declaration()?)))
+            .chain(self.learned.iter().map(|entry| {
+                let (address, declaration) =
+                    super::declaration(&serde_json::from_str(entry).ok()?, true).ok()?;
+                (!matches!(declaration.role, Role::Free | Role::Mode(Mode::Device)))
+                    .then_some((address, declaration))
+            }))
+    }
+
     fn changes(&self) -> impl Iterator<Item = Assignment<Address>> {
         self.changes
             .iter()
@@ -80,6 +117,7 @@ impl Overrides {
             .len()
             .saturating_add(saved.extended_changes.len())
             > MAX_CONTROLS
+            || saved.commands.len().saturating_add(saved.learned.len()) > MAX_CONTROLS
         {
             return Err("Saved controller assignments exceed the control limit.");
         }
@@ -99,6 +137,22 @@ impl Overrides {
                 }
                 assignments.insert(address, declaration);
             }
+        }
+
+        for added in saved.added() {
+            let (control, declaration) =
+                added.ok_or("Saved assignments contain an unknown function.")?;
+            if assignments.len() >= MAX_CONTROLS
+                || !can_assign(control, declaration)
+                || assignments.iter().any(|(used, existing)| {
+                    used.conflicts(control)
+                        || covers(existing.role, declaration.role)
+                        || covers(declaration.role, existing.role)
+                })
+            {
+                return Err("Added controls conflict with an existing assignment.");
+            }
+            assignments.insert(control, declaration);
         }
 
         profile.controls.clear();
@@ -121,7 +175,11 @@ fn can_assign(address: Address, declaration: Declaration) -> bool {
             control.channel < 16
                 && match control.kind {
                     Kind::Cc => control.number < 120,
-                    Kind::Note => control.number < 128 && absolute,
+                    Kind::Note => {
+                        control.number < 128
+                            && absolute
+                            && !matches!(declaration.role, Role::Pair(_))
+                    }
                     _ => false,
                 }
         }
@@ -154,7 +212,10 @@ impl Role {
             Self::Mode(Mode::Volume) => "Volume mode".into(),
             Self::Mode(Mode::Pan) => "Pan mode".into(),
             Self::Mode(Mode::Send(index)) => format!("Send {} mode", index + 1),
-            Self::Action(action) => format!("{action:?}"),
+            Self::Action(action) => {
+                function(self).map_or_else(|| format!("{action:?}"), |f| f.title.to_owned())
+            }
+            Self::Pair(pair) => pair.roles().map(Role::label).join(" / "),
             Self::Free => "Button or pad".into(),
         }
     }
@@ -163,7 +224,9 @@ impl Role {
 pub(in crate::midi_monitor) struct Editor {
     id: String,
     key: ProfileKey,
-    rows: Vec<(Address, Declaration)>,
+    rows: Vec<(Option<Address>, Declaration)>,
+    picker: Option<Picker>,
+    reveal: bool,
     assigned: Vec<Option<Address>>,
     selected: usize,
     capture: Option<Capture<Address>>,
@@ -176,37 +239,93 @@ impl Editor {
         if !profile.has_editable_assignments() {
             return None;
         }
-        let rows: Vec<_> = if let Some(originals) = &profile.original_controls {
+        let mut rows: Vec<_> = if let Some(originals) = &profile.original_controls {
             originals
                 .iter()
-                .map(|(&address, &declaration)| (address, declaration))
+                .map(|(&address, &declaration)| (Some(address), declaration))
                 .collect()
         } else {
-            profile.assignments().collect()
+            profile.assignments().map(|(a, d)| (Some(a), d)).collect()
         };
         let key = profile.assignment_key.clone()?;
-        let changes: BTreeMap<_, _> = profile
+        let saved = profile
             .original_controls
             .as_ref()
             .and_then(|_| overrides.for_profile(&key))
+            .filter(|saved| saved.definition == key.definition);
+        let changes: BTreeMap<_, _> = saved
             .into_iter()
             .flat_map(SavedAssignments::changes)
             .map(|change| (change.original, change.control))
             .collect();
-        let assigned = rows
+        let mut assigned: Vec<_> = rows
             .iter()
-            .map(|(original, _)| changes.get(original).copied().unwrap_or(Some(*original)))
+            .map(|(original, _)| original.and_then(|a| changes.get(&a).copied().unwrap_or(Some(a))))
             .collect();
+        if let Some(saved) = saved {
+            for added in saved.added() {
+                let (control, declaration) = added?;
+                rows.push((None, declaration));
+                assigned.push(Some(control));
+            }
+        }
         Some(Self {
             id: profile.id.clone(),
             key,
             rows,
+            picker: None,
+            reveal: false,
             assigned,
             selected: 0,
             capture: None,
             conflict: None,
             error: None,
         })
+    }
+
+    pub(super) fn controls(&self) -> impl Iterator<Item = (usize, Address, Declaration)> + '_ {
+        self.assigned
+            .iter()
+            .enumerate()
+            .filter_map(|(index, address)| Some((index, (*address)?, self.rows[index].1)))
+    }
+
+    pub(super) fn replace(
+        &mut self,
+        retained: impl Iterator<Item = usize>,
+        learned: impl Iterator<Item = (Role, Address, Encoder)>,
+    ) {
+        // Keep the original rows so a reset can still recover the shipped addresses.
+        let retained: BTreeSet<_> = retained.collect();
+        for index in (0..self.rows.len()).rev() {
+            if retained.contains(&index) {
+                continue;
+            }
+            if self.rows[index].0.is_some() {
+                self.assigned[index] = None;
+            } else {
+                self.rows.remove(index);
+                self.assigned.remove(index);
+            }
+        }
+        for (role, address, encoder) in learned {
+            if let Some(index) = self.rows.iter().enumerate().position(|(index, (_, d))| {
+                self.assigned[index].is_none() && d.role == role && d.encoder == encoder
+            }) {
+                self.assigned[index] = Some(address);
+            } else {
+                self.rows.push((None, Declaration { role, encoder }));
+                self.assigned.push(Some(address));
+            }
+        }
+        self.selected = self.assigned.iter().position(Option::is_some).unwrap_or(0);
+        self.reveal = true;
+        self.error = None;
+        self.capture = None;
+    }
+
+    pub fn can_relearn(&self) -> bool {
+        self.picker.is_none() && !self.learning() && self.conflict.is_none()
     }
 
     fn assign(&mut self, address: Address) {
@@ -297,12 +416,50 @@ impl Editor {
     }
 
     fn save(&self, overrides: &mut Overrides) -> Result<(), &'static str> {
+        if self.controls().count() > MAX_CONTROLS {
+            return Err("At most 128 assigned controls can be saved.");
+        }
+        for (index, _, declaration) in self
+            .controls()
+            .filter(|(i, _, _)| self.rows[*i].0.is_none())
+        {
+            if self.controls().any(|(other, _, d)| {
+                other != index
+                    && (covers(d.role, declaration.role) || covers(declaration.role, d.role))
+            }) {
+                return Err("Clear the other assignment for this function before saving.");
+            }
+        }
         let mut saved = SavedAssignments {
             definition: self.key.definition.clone(),
             changes: Vec::new(),
             extended_changes: Vec::new(),
+            commands: Vec::new(),
+            learned: Vec::new(),
         };
-        for (&(original, _), &control) in self.rows.iter().zip(&self.assigned) {
+        for (&(original, declaration), &control) in self.rows.iter().zip(&self.assigned) {
+            let Some(original) = original else {
+                if let Some(control) = control {
+                    if let Some(command) = function(declaration.role).filter(|f| f.is_command())
+                        && declaration.encoder == Encoder::Absolute
+                    {
+                        saved.commands.push(AddedCommand {
+                            id: command.id.to_owned(),
+                            control,
+                        });
+                    } else {
+                        saved.learned.push(
+                            super::wizard::definition(
+                                declaration.role,
+                                control,
+                                declaration.encoder,
+                            )
+                            .to_string(),
+                        );
+                    }
+                }
+                continue;
+            };
             if control == Some(original) {
                 continue;
             }
@@ -324,7 +481,11 @@ impl Editor {
                     .push(Assignment { original, control }),
             }
         }
-        if saved.changes.is_empty() && saved.extended_changes.is_empty() {
+        if saved.changes.is_empty()
+            && saved.extended_changes.is_empty()
+            && saved.commands.is_empty()
+            && saved.learned.is_empty()
+        {
             overrides.0.remove(&self.key.location);
         } else {
             if overrides.0.len() >= MAX_FILES && !overrides.0.contains_key(&self.key.location) {
@@ -339,6 +500,41 @@ impl Editor {
     pub fn show(&mut self, ui: &mut egui::Ui, overrides: &mut Overrides) -> Option<bool> {
         let title = format!("{} assignments", self.id);
         ui.label(title);
+        if let Some(picker) = &mut self.picker {
+            if let Some(role) = picker.show(
+                ui,
+                self.rows.iter().map(|(_, declaration)| declaration.role),
+            ) {
+                self.selected = self.rows.len();
+                self.reveal = true;
+                self.rows.push((
+                    None,
+                    Declaration {
+                        role,
+                        encoder: Encoder::Absolute,
+                    },
+                ));
+                self.assigned.push(None);
+                self.capture = Some(Capture::new(ndms_io::midi_host_time()));
+                self.picker = None;
+            } else if ui.button("Cancel command").clicked()
+                || ui.input(|i| i.key_pressed(egui::Key::Escape))
+            {
+                self.picker = None;
+            }
+            return None;
+        }
+        if ui
+            .add_enabled(
+                self.rows.len() < MAX_CONTROLS && !self.learning() && self.conflict.is_none(),
+                egui::Button::new("+ Command…"),
+            )
+            .clicked()
+        {
+            self.error = None;
+            self.capture = None;
+            self.picker = Some(Picker::default());
+        }
         egui::ScrollArea::vertical()
             .id_salt("profile-assignments")
             .max_height(185.0)
@@ -348,9 +544,16 @@ impl Editor {
                         let assignment = self.assigned[index]
                             .map_or_else(|| "Unassigned".into(), Address::label);
                         let label = format!("{} · {assignment}", declaration.role.label());
-                        if ui
-                            .selectable_label(self.selected == index, label)
-                            .on_hover_text(format!("Original assignment: {}", original.label()))
+                        let row = ui.selectable_label(self.selected == index, label);
+                        if self.reveal && self.selected == index {
+                            row.scroll_to_me(Some(egui::Align::Center));
+                            self.reveal = false;
+                        }
+                        if row
+                            .on_hover_text(original.map_or_else(
+                                || "Added assignment".into(),
+                                |a| format!("Original assignment: {}", a.label()),
+                            ))
                             .clicked()
                         {
                             self.selected = index;
@@ -381,9 +584,27 @@ impl Editor {
                 self.conflict = None;
                 self.error = None;
             }
-            if ui.button("Restore assignment").clicked() {
+            if let Some(original) = self.rows[self.selected].0 {
+                if ui.button("Restore assignment").clicked() {
+                    self.capture = None;
+                    self.assign(original);
+                }
+            } else if ui
+                .button(
+                    if function(self.rows[self.selected].1.role).is_some_and(|f| f.is_command()) {
+                        "Remove command"
+                    } else {
+                        "Remove control"
+                    },
+                )
+                .clicked()
+            {
                 self.capture = None;
-                self.assign(self.rows[self.selected].0);
+                self.conflict = None;
+                self.error = None;
+                self.rows.remove(self.selected);
+                self.assigned.remove(self.selected);
+                self.selected = self.selected.min(self.rows.len() - 1);
             }
         });
         if self.capture.is_some() {
@@ -701,6 +922,8 @@ mod tests {
                     control: Some(fine_cc),
                 }],
                 extended_changes: Vec::new(),
+                commands: Vec::new(),
+                learned: Vec::new(),
             },
         );
         catalog.apply_assignments(&overrides);
@@ -782,7 +1005,7 @@ mod tests {
         editor.capture(signal(42, 64), 101);
         editor.finish_capture();
         assert_eq!(editor.candidate(), Candidate::Interrupted);
-        assert_eq!(editor.assigned[0], Some(editor.rows[0].0));
+        assert_eq!(editor.assigned[0], editor.rows[0].0);
 
         editor.capture = Some(Capture::new(100));
         editor.capture(signal(99, 2), 100);
@@ -797,7 +1020,7 @@ mod tests {
         editor.finish_capture();
         assert!(!editor.learning());
         assert_eq!(editor.candidate(), Candidate::Interrupted);
-        assert_eq!(editor.assigned[0], Some(editor.rows[0].0));
+        assert_eq!(editor.assigned[0], editor.rows[0].0);
 
         editor.capture = Some(Capture::new(100));
         for (number, value) in [
@@ -1136,5 +1359,307 @@ mod tests {
             changed.warnings,
             ["behringer.x-touch-mini: Saved assignments no longer match this profile."]
         );
+    }
+
+    #[test]
+    fn f1055_setup_distinguishes_two_buttons_and_a_turn_and_persists_history() {
+        use super::super::{ProfileAction, ProfileFiles, Runtime, Wizard};
+        use crate::midi_monitor::mapping::Port;
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let port = Port {
+            id: 91,
+            name: "Synthetic paired controls".into(),
+        };
+        let catalog = Catalog::default();
+        let mut files = ProfileFiles::default();
+        let mut wizard = Wizard::new(port.clone());
+        let mut click_setup = |wizard: &mut Wizard, label| {
+            let mut result = None;
+            click(&ctx, label, |ui| {
+                result = wizard.show(ui, &catalog, &mut files, |_| true)
+            });
+            result
+        };
+        let press = |wizard: &mut Wizard, number| {
+            for value in [127, 0] {
+                wizard.capture(signal(number, value), ndms_io::midi_host_time());
+            }
+        };
+        click_setup(&mut wizard, "Extra");
+        click_setup(&mut wizard, "Listen for control");
+        press(&mut wizard, 73);
+        click_setup(&mut wizard, "Use control");
+        wizard.finish_capture();
+        assert!(wizard.learning());
+        press(&mut wizard, 73);
+        wizard.finish_capture();
+        assert!(wizard.learning());
+        click_setup(&mut wizard, "Back");
+        click_setup(&mut wizard, "Listen for control");
+        press(&mut wizard, 74);
+        click_setup(&mut wizard, "Use control");
+        wizard.finish_capture();
+        press(&mut wizard, 74);
+        press(&mut wizard, 75);
+        click_setup(&mut wizard, "Use control");
+        wizard.finish_capture();
+        assert!(!wizard.learning());
+        click_setup(&mut wizard, "Listen for control");
+        for value in [1, 1, 127, 127] {
+            wizard.capture(signal(76, value), ndms_io::midi_host_time());
+        }
+        click_setup(&mut wizard, "Use control");
+        wizard.finish_capture();
+        assert!(!wizard.learning());
+        click_setup(&mut wizard, "Review profile");
+        assert_eq!(click_setup(&mut wizard, "Save profile"), Some(true));
+        let mut storage = TestStorage::default();
+        files.save_learned(&mut storage);
+        let catalog = Catalog::load(&ProfileFiles::load_learned(Some(&storage)));
+        assert!(catalog.warnings.is_empty(), "{:?}", catalog.warnings);
+        let mut runtime = Runtime::default();
+        assert!(runtime.rematch_input(&catalog, &port.name, true, Some(&port)));
+        let mut run = |number, value, held| {
+            runtime
+                .decode(signal(number, value), held, |_| false)
+                .and_then(|x| x.action())
+        };
+        assert_eq!(run(73, 127, false), None);
+        assert_eq!(run(74, 127, false), Some(ProfileAction::Undo));
+        assert_eq!(run(74, 127, true), None);
+        assert_eq!(run(75, 127, false), Some(ProfileAction::Redo));
+        assert_eq!(run(76, 1, false), Some(ProfileAction::Tempo(1)));
+        assert_eq!(run(76, 127, false), Some(ProfileAction::Tempo(-1)));
+    }
+
+    #[test]
+    fn f1055_relearning_switches_buttons_to_an_encoder_and_back_without_losing_a_pad() {
+        use super::super::{ProfileAction, ProfileFiles, Runtime, Wizard};
+        use crate::midi_monitor::mapping::Port;
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let port = Port {
+            id: 13,
+            name: "Synthetic re-learn".into(),
+        };
+        let mut files = ProfileFiles::default();
+        files.learned.push(
+            serde_json::json!({
+                "format": 1, "id":"learned.synthetic", "name":port.name,
+                "match":{"portNames":[],"exactPortName":port.name,"portId":port.id},
+                "controls":[
+                    {"message":"cc","channel":1,"number":71,"role":"command","command":"edit.undo"},
+                    {"message":"cc","channel":1,"number":72,"role":"command","command":"edit.redo"},
+                    {"message":"note","channel":1,"number":42,"role":"pad","index":1}
+                ]
+            })
+            .to_string(),
+        );
+        let original = files.learned.clone();
+        let mut storage = TestStorage::default();
+        for encoder in [true, false] {
+            let mut catalog = Catalog::load(&files);
+            let mut overrides = Overrides::load(Some(&storage));
+            catalog.apply_assignments(&overrides);
+            let editor = Editor::new(catalog.matched_port(&port).unwrap(), &overrides).unwrap();
+            let mut wizard = Wizard::relearn(port.clone(), editor);
+            let mut setup = |wizard: &mut Wizard, label| {
+                let mut result = None;
+                click(&ctx, label, |ui| {
+                    result = wizard.show(ui, &catalog, &mut files, |_| true)
+                });
+                result
+            };
+            setup(&mut wizard, "Extra");
+            setup(&mut wizard, "Listen for control");
+            let gestures: &[(u8, &[u8])] = if encoder {
+                &[(74, &[1, 1, 127, 127])]
+            } else {
+                &[(75, &[127, 0]), (76, &[127, 0])]
+            };
+            for &(number, values) in gestures {
+                for &value in values {
+                    wizard.capture(signal(number, value), ndms_io::midi_host_time());
+                }
+                setup(&mut wizard, "Use control");
+                wizard.finish_capture();
+            }
+            setup(&mut wizard, "Review profile");
+            assert_eq!(setup(&mut wizard, "Apply to assignments"), Some(true));
+            let editor = wizard.finish_edit(true).unwrap();
+            editor.save(&mut overrides).unwrap();
+            overrides.save(&mut storage);
+            assert_eq!(files.learned, original);
+            let mut reloaded = Catalog::load(&files);
+            reloaded.apply_assignments(&Overrides::load(Some(&storage)));
+            assert!(reloaded.warnings.is_empty(), "{:?}", reloaded.warnings);
+            let profile = reloaded.matched_port(&port).unwrap();
+            let pad = Control {
+                kind: Kind::Note,
+                channel: 0,
+                number: 42,
+            };
+            assert!(matches!(profile.controls[&pad].role, Role::Free));
+            let mut runtime = Runtime::default();
+            assert!(runtime.rematch_input(&reloaded, &port.name, true, Some(&port)));
+            let mut run = |number, value| {
+                runtime
+                    .decode(signal(number, value), false, |_| false)
+                    .and_then(|x| x.action())
+            };
+            assert_eq!(run(71, 127), None);
+            assert_eq!(run(72, 127), None);
+            if encoder {
+                assert_eq!(run(74, 1), Some(ProfileAction::Redo));
+                assert_eq!(run(74, 127), Some(ProfileAction::Undo));
+            } else {
+                assert_eq!(run(74, 1), None);
+                assert_eq!(run(75, 127), Some(ProfileAction::Undo));
+                assert_eq!(run(76, 127), Some(ProfileAction::Redo));
+            }
+        }
+    }
+
+    #[test]
+    fn f1055_command_picker_learns_nrpn_reopens_and_removes_only_the_added_command() {
+        use super::super::{ProfileAction, Runtime};
+        let port = "MiniLab 3 MIDI";
+        let mut catalog = Catalog::default();
+        let mut overrides = Overrides::default();
+        let mut editor = Editor::new(catalog.matched(port).unwrap(), &overrides).unwrap();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        click(&ctx, "+ Command…", |ui| {
+            editor.show(ui, &mut overrides);
+        });
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                editor.show(ui, &mut overrides);
+            });
+        });
+        let nodes = output.platform_output.accesskit_update.unwrap().nodes;
+        for caption in ["Command", "Category", "Session", "Launch scene"] {
+            assert!(nodes.iter().any(|(_,node)|node.label()==Some(caption) || node.value()==Some(caption)), "{caption}");
+        }
+        click(&ctx, "Launch scene", |ui| {
+            editor.show(ui, &mut overrides);
+        });
+        assert!(editor.learning());
+        let packets = [(99, 2), (98, 44), (6, 127), (38, 2)];
+        for (n, v) in packets {
+            editor.capture(signal(n, v), ndms_io::midi_host_time());
+        }
+        click(&ctx, "Use control", |ui| {
+            editor.show(ui, &mut overrides);
+        });
+        editor.finish_capture();
+        click(&ctx, "Save assignments", |ui| {
+            editor.show(ui, &mut overrides);
+        });
+        let mut storage = TestStorage::default();
+        overrides.save(&mut storage);
+        let mut overrides = Overrides::load(Some(&storage));
+        catalog.apply_assignments(&overrides);
+        let mut runtime = Runtime::default();
+        assert!(runtime.rematch(&catalog, port, true));
+        let received = |runtime: &mut Runtime| {
+            packets
+                .into_iter()
+                .filter_map(|(n, v)| runtime.decode(signal(n, v), false, |_| false)?.action())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(received(&mut runtime), [ProfileAction::LaunchScene]);
+        let mut editor = Editor::new(catalog.matched(port).unwrap(), &overrides).unwrap();
+        click(&ctx, "Launch scene · NRPN 300 · Ch 1", |ui| {
+            editor.show(ui, &mut overrides);
+        });
+        click(&ctx, "Remove command", |ui| {
+            editor.show(ui, &mut overrides);
+        });
+        click(&ctx, "Save assignments", |ui| {
+            editor.show(ui, &mut overrides);
+        });
+        overrides.save(&mut storage);
+        let mut restored = Catalog::default();
+        restored.apply_assignments(&Overrides::load(Some(&storage)));
+        assert!(runtime.rematch(&restored, port, true));
+        assert!(received(&mut runtime).is_empty());
+        assert_eq!(
+            runtime
+                .decode(signal(29, 65), false, |_| false)
+                .unwrap()
+                .action(),
+            Some(ProfileAction::Track(1))
+        );
+    }
+
+    #[test]
+    fn f1055_profile_pickup_checkbox_reloads_and_rearms_after_learn() {
+        use super::super::{ProfileFiles, Runtime};
+        use crate::midi_monitor::{
+            controller::Controller,
+            mapping::{Edits, Port},
+        };
+        use ndms_project::ProjectDocument;
+        use ndms_session::ProjectSession;
+        let port = Port {
+            id: 95,
+            name: "Synthetic pickup".to_owned(),
+        };
+        let files = ProfileFiles {
+            learned: vec![json!({
+            "format":1, "name":port.name, "id":"learned.pickup","pickup":false,
+            "match":{"portNames":[],"portId":port.id,"exactPortName":port.name},
+            "controls":[{"role":"fader","index":1,"message":"cc14","number":7,"channel":1},
+                        {"role":"fader","index":1,"message":"nrpn","number":300,"channel":1}]
+        }).to_string()],
+            ..Default::default()
+        };
+        let catalog = Catalog::load(&files);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut controller = Controller::default();
+        controller.preferences.source = Some(port.clone());
+        controller.verified_profile_port = Some(port.clone());
+        controller.rematch_profile(&catalog);
+        assert!(controller.profile.active.is_some());
+        assert!(!controller.profile.pickup_enabled());
+        click(&ctx, "Fader pickup", |ui| {
+            controller.show_profile(ui, &catalog)
+        });
+        let mut storage = TestStorage::default();
+        controller.save(&mut storage);
+        let mut restored = Controller::load(Some(&storage));
+        restored.verified_profile_port = Some(port);
+        restored.rematch_profile(&catalog);
+        assert!(restored.profile.pickup_enabled());
+
+        let session = ProjectSession::new(
+            ProjectDocument::new()
+                .with_manifest(json!({
+                    "formatVersion":39,"tracks":[{"type":0,"volume":0.75}]
+                }))
+                .unwrap(),
+        );
+        let apply = |runtime: &mut Runtime, packets: &[(u8, u8)]| {
+            let mut edits = Edits::default();
+            for &(number, value) in packets {
+                if let Some(input) = runtime.decode(signal(number, value), false, |_| false) {
+                    runtime.apply(input, &session, &mut edits, |_, _| false);
+                }
+            }
+            edits.commands()
+        };
+        let runtime = &mut restored.profile;
+        for (selector, coarse, fine) in [(&[][..], 7, 39), (&[(99, 2), (98, 44)][..], 6, 38)] {
+            assert!(apply(runtime, selector).is_empty());
+            assert!(apply(runtime, &[(coarse, 1), (fine, 0)]).is_empty());
+            assert!(!apply(runtime, &[(coarse, 64), (fine, 0)]).is_empty());
+            runtime.discard_extended_packet(signal(fine, 1).control);
+            assert!(apply(runtime, selector).is_empty());
+            assert!(apply(runtime, &[(coarse, 1), (fine, 60)]).is_empty());
+            assert!(!apply(runtime, &[(coarse, 90), (fine, 12)]).is_empty());
+        }
     }
 }

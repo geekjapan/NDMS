@@ -311,11 +311,12 @@ impl Controller {
         }
         let setup_available = !capture_active
             && self.verified_profile_port.is_some()
-            && self.verified_profile_port == self.preferences.source
-            && self.profile.choice.is_none()
-            && self.profile.active.is_none();
+            && self.verified_profile_port == self.preferences.source;
         if let Some(ProfileEditor::Setup(wizard)) = &self.profile_editor
-            && (!setup_available || Some(&wizard.port) != self.preferences.source.as_ref())
+            && (!setup_available
+                || Some(&wizard.port) != self.preferences.source.as_ref()
+                || wizard.editing() != self.profile.active.is_some()
+                || !wizard.editing() && self.profile.choice.is_some())
         {
             self.close_profile_editor();
         }
@@ -344,16 +345,42 @@ impl Controller {
             return false;
         };
         let id = ui.make_persistent_id("controller-profile-editor");
+        let mut relearn = false;
         let result = ui
             .scope_builder(egui::UiBuilder::new().id(id), |ui| match editor {
-                ProfileEditor::Assignments(editor) => editor.show(ui, overrides),
+                ProfileEditor::Assignments(editor) => {
+                    if editor.can_relearn() {
+                        relearn = ui
+                            .add_enabled(
+                                setup_available,
+                                egui::Button::new("Learn everything again…"),
+                            )
+                            .on_disabled_hover_text(
+                                "Finish recording and verify this MIDI input to start setup.",
+                            )
+                            .clicked();
+                    }
+                    editor.show(ui, overrides)
+                }
                 ProfileEditor::Setup(wizard) => wizard.show(ui, catalog, files, |port| {
                     verify_port(port)
                         && Self::drain_setup_input(&mut self.input, &mut self.input_head)
                 }),
             })
             .inner;
-        if let Some(saved) = result {
+        if relearn
+            && let Some(port) = &self.verified_profile_port
+            && let Some(ProfileEditor::Assignments(editor)) = self.profile_editor.take()
+        {
+            self.profile_editor = Some(ProfileEditor::Setup(Wizard::relearn(port.clone(), editor)));
+        } else if let Some(saved) = result {
+            if let Some(ProfileEditor::Setup(wizard)) = &mut self.profile_editor
+                && let Some(editor) = wizard.finish_edit(saved)
+            {
+                self.profile_editor = Some(ProfileEditor::Assignments(editor));
+                self.sync_profile_learning(was_learning);
+                return false;
+            }
             self.close_profile_editor();
             return saved;
         }
@@ -547,10 +574,24 @@ impl Controller {
         )
     }
 
+    pub(super) fn step_knob_page(&mut self, direction: i8) {
+        let pages = self.remote_pages.as_ref().map_or_else(
+            || self.device_knobs.len().div_ceil(8),
+            |layout| layout.pages.len(),
+        );
+        let next = self
+            .profile
+            .surface_page
+            .saturating_add_signed(direction.into())
+            .min(pages.saturating_sub(1));
+        if next != self.profile.surface_page {
+            self.profile.surface_page = next;
+            self.profile.reset_pickup();
+        }
+    }
+
     pub(super) fn needs_device_knobs(&self) -> bool {
-        self.surface_device_mode()
-            || self.profile.is_minilab()
-                && self.profile.knob_mode() == super::profiles::Mode::Device
+        self.profile.has_knobs() && self.profile.knob_mode() == super::profiles::Mode::Device
     }
 
     pub(super) fn refresh_minilab_pair(&mut self, inventory: &MidiInventory) {
@@ -848,10 +889,13 @@ impl Controller {
             }
         });
         ui.horizontal_wrapped(|ui| {
-            let devices = session
-                .zip(selected)
-                .map(|(session, track)| device::choices(session, track))
-                .unwrap_or_default();
+            // A closed mixer picker should not decode the track's entire rack tree.
+            let devices = std::cell::LazyCell::new(|| {
+                session
+                    .zip(selected)
+                    .map(|(session, track)| device::choices(session, track))
+                    .unwrap_or_default()
+            });
             let label = match self.picker {
                 LearnPicker::Mixer(parameter) => parameter.label(),
                 LearnPicker::Cue => Parameter::Cue.label(),
@@ -880,7 +924,7 @@ impl Controller {
                     if !devices.is_empty() {
                         ui.separator();
                     }
-                    for (target, label) in &devices {
+                    for (target, label) in devices.iter() {
                         ui.selectable_value(&mut self.picker, LearnPicker::Device(*target), label);
                     }
                 });
@@ -1521,6 +1565,8 @@ impl Controller {
         let mut disconnected = false;
         let mut drained = false;
         let source = self.preferences.source.clone();
+        // Rack and Session edits become visible to routing only after this poll.
+        let mut learned_source = None;
         while *budget > 0 {
             if let Some(peer) = peer {
                 match Self::peek_input(&mut self.input, &mut self.input_head) {
@@ -1750,6 +1796,9 @@ impl Controller {
                         };
                         let captured = target.is_some();
                         if let Some(target) = target {
+                            if matches!(target, LearnTarget::Rack(_) | LearnTarget::Session(_)) {
+                                learned_source = Some(signal.control);
+                            }
                             self.profile.discard_extended_packet(signal.control);
                             let result = match target {
                                 LearnTarget::Rack(pick) => signal.control.launch_source()
@@ -1814,13 +1863,19 @@ impl Controller {
                             if matched || rack_matched || explicit {
                                 self.profile.discard_extended_packet(signal.control);
                             }
-                            if (matched || rack_matched) && !explicit {
+                            if (matched || rack_matched || learned_source == Some(signal.control))
+                                && !explicit
+                            {
                                 continue;
                             }
                             if protocol.is_none() && self.profile.active.is_some() && !explicit {
                                 let Some(profile_input) =
                                     self.profile.decode(signal, was_pressed, |control| {
-                                        self.preferences.binding(port, control, session).is_some()
+                                        learned_source == Some(control)
+                                            || self
+                                                .preferences
+                                                .binding(port, control, session)
+                                                .is_some()
                                             || control.launch_source().is_some_and(|source| {
                                                 (!self.companion_input
                                                     && rack_learn::claims(
@@ -1853,7 +1908,7 @@ impl Controller {
                                 if mapping {
                                     let target = if let Some(knob) = self
                                         .profile
-                                        .minilab_knob(profile_input)
+                                        .device_knob(profile_input)
                                         .and_then(|index| page.get(index))
                                     {
                                         let key = knob.key();
@@ -1996,6 +2051,25 @@ impl Controller {
                             .any(|(_, mapping)| Some(mapping.source) == control.launch_source())
                     });
                 }
+                self.profile.value_feedback(
+                    session,
+                    &page,
+                    |control| {
+                        self.preferences.binding(source, control, session).is_some()
+                            || claims_default_feedback(session, source, control)
+                            || launch_routing.is_some_and(|routing| {
+                                routing
+                                    .mappings
+                                    .iter()
+                                    .any(|(_, entry)| Some(entry.source) == control.launch_source())
+                            })
+                    },
+                    |track, parameter| {
+                        self.preferences
+                            .has_target(source, session, selected, track, parameter)
+                    },
+                    &mut values,
+                );
                 values
             });
             feedback
@@ -2175,7 +2249,7 @@ impl LaunchkeyMode {
 }
 
 #[derive(Default)]
-struct SentFeedback(BTreeMap<Control, (u8, u64)>);
+struct SentFeedback(BTreeMap<Control, (u16, u64)>);
 
 fn in_echo_window(sent: u64, received: u64) -> bool {
     received >= sent && midi_host_delta_frames(sent, received, 1_000).is_ok_and(|ms| ms <= 100)
@@ -2184,13 +2258,13 @@ fn in_echo_window(sent: u64, received: u64) -> bool {
 impl SentFeedback {
     fn is_echo(&self, signal: Signal, received: u64) -> bool {
         self.0.get(&signal.control).is_some_and(|(value, sent)| {
-            *value == signal.feedback_value() && in_echo_window(*sent, received)
+            *value == u16::from(signal.feedback_value()) && in_echo_window(*sent, received)
         })
     }
 
     fn send(
         &mut self,
-        mut values: BTreeMap<Control, u8>,
+        mut values: BTreeMap<Control, u16>,
         mut send: impl FnMut(MidiEvent) -> Result<(), ndms_io::IoError>,
     ) -> Result<(), ndms_io::IoError> {
         for (control, (value, _)) in &self.0 {
@@ -2203,7 +2277,17 @@ impl SentFeedback {
                 continue;
             }
             let now = midi_host_time();
-            if let Some(word) = control.word(value) {
+            let word = if control.kind == Kind::PitchBend {
+                Some(u32::from_be_bytes([
+                    0x20,
+                    0xE0 | control.channel,
+                    (value & 127) as u8,
+                    (value >> 7) as u8,
+                ]))
+            } else {
+                u8::try_from(value).ok().and_then(|v| control.word(v))
+            };
+            if let Some(word) = word {
                 send(MidiEvent::new(0, &[word])?)?;
                 self.0.insert(*control, (value, now));
             }

@@ -1743,7 +1743,9 @@ impl Capture {
     }
 
     pub(super) fn parameter_position(&self) -> Option<ParameterPosition> {
-        if self.stopping() || self.count_in_waiting {
+        let before_downbeat =
+            self.count_in_waiting && self.count_in.as_ref().is_some_and(|plan| plan.frames > 0);
+        if self.stopping() || before_downbeat {
             return None;
         }
         self.arrangement_beat?;
@@ -2267,6 +2269,8 @@ mod tests {
         };
         let journal = capture.directory().to_owned();
         assert!(app.playback.slot_count_pending());
+        assert!(capture.takes_parameters());
+        assert!(capture.parameter_position().is_none());
         app.dispatch(crate::Action::Stop, &ctx);
         let deadline = Instant::now() + Duration::from_secs(2);
         while app.recording.capturing() && Instant::now() < deadline {
@@ -3882,6 +3886,11 @@ mod tests {
         app.playback.beat = 1.0;
         app.dispatch(Action::Recording(RecordingAction::Toggle), &ctx);
         assert!(app.playback.playing, "{:?}", app.recording.message);
+        let (_, first_beat) = app
+            .recording
+            .arrangement_parameter_position()
+            .expect("a zero-bar start accepts controls before the first UI tick");
+        assert!(first_beat >= 1.0);
         let deadline = Instant::now() + Duration::from_secs(2);
         while app.playback.input_clock().unwrap().1 < 24_512 {
             assert!(Instant::now() < deadline);

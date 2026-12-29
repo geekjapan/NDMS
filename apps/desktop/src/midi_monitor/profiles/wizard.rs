@@ -6,48 +6,103 @@ use ndms_custom::ProgramDigest;
 use serde_json::{Value, json};
 
 use super::classifier::{Candidate, Capture};
+use super::command_picker::covers;
+use super::functions::{Pair, function};
 use super::high_resolution::Address;
-use super::{Catalog, Encoder, MAX_FILES, Mode, ProfileFiles, Role, parse, text};
+use super::{
+    Catalog, Declaration, Editor, Encoder, MAX_CONTROLS, MAX_FILES, Mode, ProfileAction as Action,
+    ProfileFiles, Role, parse, text,
+};
 use crate::midi_monitor::mapping::{Control, Kind, Port, Signal};
 
 #[derive(Clone, Copy)]
 struct Step {
     role: Role,
-    key: &'static str,
-    index: usize,
+    group: &'static str,
 }
 
 impl Step {
     fn continuous(self) -> bool {
         matches!(
             self.role,
-            Role::Fader(_) | Role::Knob(_) | Role::MasterFader
+            Role::Fader(_) | Role::Knob(_) | Role::MasterFader | Role::Action(Action::Jog(_))
         )
-    }
-
-    fn definition(self, address: Address, encoder: Encoder) -> Value {
-        let (message, channel, number) = address.fields();
-        json!({
-            "role": self.key,
-            "index": self.index + 1,
-            "message": message,
-            "channel": channel + 1,
-            "number": number,
-            "encoder": match encoder {
-                Encoder::Absolute => "absolute",
-                Encoder::Twos => "relative-twos",
-                Encoder::SignBit => "relative-signbit",
-                Encoder::Offset => "relative-offset",
-                Encoder::OffsetDirection => "relative-offset-direction",
-            },
-        })
     }
 }
 
+pub(super) fn definition(role: Role, address: Address, encoder: Encoder) -> Value {
+    let (message, channel, number) = address.fields();
+    let mut entry = json!({
+        "message": message, "channel": channel + 1, "number": number,
+        "encoder": match encoder {
+            Encoder::Absolute => "absolute",
+            Encoder::Twos => "relative-twos",
+            Encoder::SignBit => "relative-signbit",
+            Encoder::Offset => "relative-offset",
+            Encoder::OffsetDirection => "relative-offset-direction",
+        },
+    });
+    match role {
+        Role::Fader(index) | Role::Knob(index) => {
+            entry["role"] = if matches!(role, Role::Fader(_)) {
+                "fader"
+            } else {
+                "knob"
+            }
+            .into();
+            entry["index"] = (index + 1).into();
+        }
+        Role::MasterFader => entry["role"] = "master-fader".into(),
+        Role::Mode(Mode::Volume) => entry["role"] = "mode-volume".into(),
+        Role::Mode(Mode::Pan) => entry["role"] = "mode-pan".into(),
+        Role::Pair(pair) => {
+            let [left, right] = pair.roles();
+            function(right).unwrap().write(&mut entry, false);
+            function(left).unwrap().write(&mut entry, true);
+        }
+        _ => function(role).unwrap().write(&mut entry, false),
+    }
+    entry
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Learned {
+    Single(Address, Encoder),
+    Buttons(Address, Address),
+}
+
+impl Learned {
+    fn controls(self, step: Step) -> impl Iterator<Item = (Role, Address, Encoder)> {
+        match (self, step.role) {
+            (Self::Buttons(left, right), Role::Pair(pair)) => {
+                let [l, r] = pair.roles();
+                [
+                    Some((l, left, Encoder::Absolute)),
+                    Some((r, right, Encoder::Absolute)),
+                ]
+            }
+            (Self::Single(address, encoder), role) => [Some((role, address, encoder)), None],
+            _ => unreachable!(),
+        }
+        .into_iter()
+        .flatten()
+    }
+}
+
+struct Seed {
+    row: usize,
+    step: Option<usize>,
+    address: Address,
+    declaration: Declaration,
+}
+
 pub(in crate::midi_monitor) struct Wizard {
+    original: Option<Box<Editor>>,
+    retained: Vec<Seed>,
     pub port: Port,
     steps: Vec<Step>,
-    assigned: Vec<Option<(Address, Encoder)>>,
+    assigned: Vec<Option<Learned>>,
+    pending_left: Option<Address>,
     index: usize,
     last_step: usize,
     capture: Option<Capture<(Address, Encoder)>>,
@@ -57,21 +112,52 @@ pub(in crate::midi_monitor) struct Wizard {
 
 impl Wizard {
     pub fn new(port: Port) -> Self {
-        let steps: Vec<_> = (0..8)
-            .map(|i| (Role::Fader(i), "fader", i))
-            .chain([(Role::MasterFader, "master-fader", 0)])
-            .chain((0..8).map(|i| (Role::Knob(i), "knob", i)))
-            .chain([
-                (Role::Bank(-8), "bank-prev", 0),
-                (Role::Bank(8), "bank-next", 0),
-                (Role::Mode(Mode::Volume), "mode-volume", 0),
-                (Role::Mode(Mode::Pan), "mode-pan", 0),
-            ])
-            .map(|(role, key, index)| Step { role, key, index })
-            .collect();
+        let mut steps = Vec::new();
+        let mut add = |group, role| steps.push(Step { role, group });
+        for index in 0..8 {
+            add("Faders", Role::Fader(index));
+        }
+        add("Faders", Role::MasterFader);
+        for index in 0..8 {
+            add("Knobs", Role::Knob(index));
+        }
+        for action in [Action::Play, Action::Stop, Action::Record, Action::Loop] {
+            add("Transport", Role::Action(action));
+        }
+        add("Transport", Role::Pair(Pair::Wind));
+        for pair in [Pair::Tracks, Pair::Banks, Pair::Pages, Pair::Devices] {
+            add("Navigation", Role::Pair(pair));
+        }
+        add("Navigation", Role::Mode(Mode::Volume));
+        add("Navigation", Role::Mode(Mode::Pan));
+        for pair in [Pair::Scenes, Pair::SessionTracks] {
+            add("Session", Role::Pair(pair));
+        }
+        for action in [
+            Action::ToggleSlot,
+            Action::StopTrack,
+            Action::LaunchScene,
+            Action::StopAll,
+        ] {
+            add("Session", Role::Action(action));
+        }
+        for pair in [Pair::History, Pair::Tempo] {
+            add("Extra", Role::Pair(pair));
+        }
+        for action in [
+            Action::Metronome,
+            Action::Save,
+            Action::TapTempo,
+            Action::Jog(0),
+        ] {
+            add("Extra", Role::Action(action));
+        }
         Self {
             port,
+            original: None,
+            retained: Vec::new(),
             assigned: vec![None; steps.len()],
+            pending_left: None,
             steps,
             index: 0,
             last_step: 0,
@@ -81,12 +167,57 @@ impl Wizard {
         }
     }
 
+    pub fn relearn(port: Port, editor: Editor) -> Self {
+        let mut wizard = Self::new(port);
+        wizard.retained = editor
+            .controls()
+            .map(|(row, address, declaration)| Seed {
+                row,
+                step: wizard
+                    .steps
+                    .iter()
+                    .position(|step| covers(step.role, declaration.role)),
+                address,
+                declaration,
+            })
+            .collect();
+        wizard.original = Some(Box::new(editor));
+        wizard
+    }
+
+    pub fn editing(&self) -> bool {
+        self.original.is_some()
+    }
+
+    pub fn finish_edit(&mut self, apply: bool) -> Option<Editor> {
+        let mut editor = self.original.take()?;
+        if apply {
+            editor.replace(self.retained.iter().map(|seed| seed.row), self.learned());
+        }
+        Some(*editor)
+    }
+
+    fn skip_to(&mut self, end: usize) {
+        self.assigned[self.index..end].fill(None);
+        self.retained.retain(|seed| {
+            !seed
+                .step
+                .is_some_and(|step| (self.index..end).contains(&step))
+        });
+        self.go_to(end);
+    }
+
     pub fn learning(&self) -> bool {
         self.capture.is_some()
     }
 
     pub fn capture(&mut self, signal: Signal, timestamp: u64) {
         if let Some(capture) = &mut self.capture {
+            if self.pending_left == Some(Address::Plain(signal.control)) {
+                self.error = Some("Press a different button for the right side.");
+                return;
+            }
+            self.error = None;
             capture.record(signal, timestamp);
         }
     }
@@ -98,7 +229,8 @@ impl Wizard {
     }
 
     fn encoder(&self, address: Address, suggestion: Option<Encoder>) -> Encoder {
-        if self.steps[self.index].continuous()
+        if (self.steps[self.index].continuous()
+            || matches!(self.steps[self.index].role, Role::Pair(_)) && self.pending_left.is_none())
             && matches!(address, Address::Plain(Control { kind: Kind::Cc, .. }))
         {
             self.encoder_override
@@ -116,16 +248,47 @@ impl Wizard {
         let Some((requested, encoder)) = capture.requested.take() else {
             return;
         };
-        if let Candidate::Single(address, suggestion) = capture.candidate(&self.port.name)
-            && requested == address
-            && encoder == self.encoder(address, suggestion)
+        let Candidate::Single(address, suggestion) = capture.candidate(&self.port.name) else {
+            capture.interrupt();
+            return;
+        };
+        let pair = matches!(self.steps[self.index].role, Role::Pair(_));
+        let button = pair && !capture.looks_like_encoder(address, encoder);
+        if requested != address
+            || encoder != self.encoder(address, suggestion)
+            || !self.available(self.index, address)
         {
-            self.assigned[self.index] = Some((requested, encoder));
-            self.go_to(self.index + 1);
-        } else {
-            // A late LSB can change an ordinary CC into a different, 14-bit control.
             self.interrupt_capture();
+            return;
         }
+        if self.pending_left.is_none()
+            && self
+                .retained
+                .iter()
+                .any(|seed| seed.step == Some(self.index) && seed.address == address)
+        {
+            self.go_to(self.index + 1);
+            return;
+        }
+        let learned = if let Some(left) = self.pending_left {
+            Learned::Buttons(left, address)
+        } else if button {
+            self.pending_left = Some(address);
+            self.capture = Some(Capture::new(ndms_io::midi_host_time()));
+            self.encoder_override = None;
+            return;
+        } else {
+            Learned::Single(address, encoder)
+        };
+        // Only supersede the prior assignment once both sides have been captured.
+        self.retained.retain(|seed| {
+            seed.step != Some(self.index)
+                && !learned
+                    .controls(self.steps[self.index])
+                    .any(|(_, a, _)| a == seed.address)
+        });
+        self.assigned[self.index] = Some(learned);
+        self.go_to(self.index + 1);
     }
 
     fn go_to(&mut self, index: usize) {
@@ -133,15 +296,50 @@ impl Wizard {
             self.last_step = self.index.min(self.steps.len() - 1);
         }
         self.index = index;
+        self.pending_left = None;
         self.capture = None;
         self.error = None;
         self.encoder_override = None;
     }
 
     fn available(&self, index: usize, address: Address) -> bool {
-        !self.assigned.iter().enumerate().any(|(i, assigned)| {
-            i != index && assigned.is_some_and(|(used, _)| used.conflicts(address))
-        })
+        !self
+            .pending_left
+            .is_some_and(|left| left.conflicts(address))
+            && !self.retained.iter().any(|seed| {
+                seed.step != Some(index)
+                    && seed.address.conflicts(address)
+                    && !(seed.address == address && seed.step.is_some_and(|i| i > index))
+            })
+            && !self.assigned.iter().enumerate().any(|(i, assigned)| {
+                i != index
+                    && assigned.is_some_and(|assignment| {
+                        assignment
+                            .controls(self.steps[i])
+                            .any(|(_, used, _)| used.conflicts(address))
+                    })
+            })
+    }
+
+    fn controls(&self) -> impl Iterator<Item = (Role, Address, Encoder)> + '_ {
+        self.retained
+            .iter()
+            .map(|seed| {
+                (
+                    seed.declaration.role,
+                    seed.address,
+                    seed.declaration.encoder,
+                )
+            })
+            .chain(self.learned())
+    }
+
+    fn learned(&self) -> impl Iterator<Item = (Role, Address, Encoder)> + '_ {
+        self.steps
+            .iter()
+            .zip(&self.assigned)
+            .filter_map(|(&step, assigned)| assigned.map(|a| a.controls(step)))
+            .flatten()
     }
 
     fn save(&self, catalog: &Catalog, files: &mut ProfileFiles) -> Result<(), &'static str> {
@@ -158,12 +356,8 @@ impl Wizard {
             return Err("At most 16 learned controller profiles can be saved.");
         }
         let controls: Vec<_> = self
-            .steps
-            .iter()
-            .zip(&self.assigned)
-            .filter_map(|(step, assignment)| {
-                assignment.map(|(control, encoder)| step.definition(control, encoder))
-            })
+            .controls()
+            .map(|(role, address, encoder)| definition(role, address, encoder))
             .collect();
         let definition = json!({
             "format": 1,
@@ -203,8 +397,58 @@ impl Wizard {
             self.steps.len(),
             step.role.label()
         ));
-        if let Some((control, _)) = self.assigned[self.index] {
-            ui.label(format!("Assigned to {}", control.label()));
+        ui.horizontal_wrapped(|ui| {
+            for group in [
+                "Faders",
+                "Knobs",
+                "Transport",
+                "Navigation",
+                "Session",
+                "Extra",
+            ] {
+                if ui.selectable_label(group == step.group, group).clicked() {
+                    self.go_to(self.steps.iter().position(|s| s.group == group).unwrap());
+                }
+            }
+        });
+        let step = self.steps[self.index];
+        let mut seeded = false;
+        for seed in self
+            .retained
+            .iter()
+            .filter(|seed| seed.step == Some(self.index))
+        {
+            seeded = true;
+            ui.label(format!(
+                "{} · {}",
+                seed.declaration.role.label(),
+                seed.address.label()
+            ));
+        }
+        if seeded && self.pending_left.is_none() && ui.button("Keep assignment").clicked() {
+            self.go_to(self.index + 1);
+            return None;
+        }
+        if let Some(assignment) = self.assigned[self.index] {
+            for (role, address, _) in assignment.controls(step) {
+                ui.label(format!("{} · {}", role.label(), address.label()));
+            }
+        }
+        if let Role::Pair(pair) = step.role {
+            let [left, right] = pair.roles().map(Role::label);
+            if let Some(address) = self.pending_left {
+                ui.label(format!(
+                    "{left} · {}. Press the right button for {right}.",
+                    address.label()
+                ));
+            } else {
+                ui.label(format!(
+                    "Turn one encoder right, then left, or press the left button for {left}."
+                ));
+            }
+        }
+        if let Some(error) = self.error {
+            ui.label(error);
         }
         let candidate =
             self.capture
@@ -231,7 +475,7 @@ impl Wizard {
                         None
                     }
                 });
-        if step.continuous()
+        if (step.continuous() || matches!(step.role, Role::Pair(_)) && self.pending_left.is_none())
             && let Some((address @ Address::Plain(Control { kind: Kind::Cc, .. }), suggestion)) =
                 candidate
         {
@@ -276,6 +520,11 @@ impl Wizard {
             {
                 ui.label("Move a fader or knob for this step.");
                 None
+            } else if matches!(step.role, Role::Action(Action::Jog(_)))
+                && self.encoder(address, suggestion) == Encoder::Absolute
+            {
+                ui.label("Turn a relative encoder for the jog wheel.");
+                None
             } else if !self.available(self.index, address) {
                 ui.label("This MIDI address is already assigned to another function.");
                 None
@@ -283,6 +532,17 @@ impl Wizard {
                 Some((address, self.encoder(address, suggestion)))
             }
         });
+        if let Some((address, encoder)) = candidate
+            && let Some(capture) = &mut self.capture
+            && step.role != Role::Action(Action::Jog(0))
+            && capture.settled(ndms_io::midi_host_time())
+            && matches!(
+                capture.candidate(&self.port.name),
+                Candidate::Single(_, Some(_))
+            )
+        {
+            capture.requested = Some((address, encoder));
+        }
         ui.horizontal_wrapped(|ui| {
             let listen = if self.learning() {
                 "Listen again"
@@ -301,13 +561,26 @@ impl Wizard {
                     capture.requested = candidate;
                 }
             } else if ui.button("Skip step").clicked() {
-                self.assigned[self.index] = None;
-                self.go_to(self.index + 1);
+                self.skip_to(self.index + 1);
+            } else if ui.button("Skip group").clicked() {
+                let end = self.steps[self.index..]
+                    .iter()
+                    .take_while(|s| s.group == step.group)
+                    .count()
+                    + self.index;
+                self.skip_to(end);
             } else if ui
-                .add_enabled(self.index > 0, egui::Button::new("Back"))
+                .add_enabled(
+                    self.index > 0 || self.pending_left.is_some(),
+                    egui::Button::new("Back"),
+                )
                 .clicked()
             {
-                self.go_to(self.index - 1);
+                self.go_to(if self.pending_left.is_some() {
+                    self.index
+                } else {
+                    self.index - 1
+                });
             }
         });
         ui.horizontal_wrapped(|ui| {
@@ -327,22 +600,25 @@ impl Wizard {
         verify_port: impl FnOnce(&Port) -> bool,
     ) -> Option<bool> {
         ui.label("Review learned assignments");
-        let complete = self
-            .steps
-            .iter()
-            .zip(&self.assigned)
-            .any(|(step, assignment)| step.continuous() && assignment.is_some());
-        if !complete {
-            ui.label("Learn at least one fader or knob to save this profile.");
+        let count = self.controls().count();
+        let complete = (self.editing() || count > 0) && count <= MAX_CONTROLS;
+        let submit = if self.editing() {
+            ui.label("Apply changes to the draft, then save them in the assignment editor.");
+            "Apply to assignments"
+        } else {
+            "Save profile"
+        };
+        if count > MAX_CONTROLS {
+            ui.label("At most 128 assigned controls can be saved.");
+        } else if !complete {
+            ui.label("Learn at least one control to save this profile.");
         }
         egui::ScrollArea::vertical()
             .id_salt("learned-assignments")
             .max_height(150.0)
             .show(ui, |ui| {
-                for (step, assignment) in self.steps.iter().zip(&self.assigned) {
-                    if let Some((control, _)) = assignment {
-                        ui.label(format!("{} · {}", step.role.label(), control.label()));
-                    }
+                for (role, address, _) in self.controls() {
+                    ui.label(format!("{} · {}", role.label(), address.label()));
                 }
             });
         if let Some(error) = self.error {
@@ -350,12 +626,15 @@ impl Wizard {
         }
         ui.horizontal_wrapped(|ui| {
             if ui
-                .add_enabled(complete, egui::Button::new("Save profile"))
+                .add_enabled(complete, egui::Button::new(submit))
                 .clicked()
             {
                 if !verify_port(&self.port) {
                     self.error = Some("The MIDI port changed or is unavailable. Refresh MIDI inputs and set up the controller again.");
                     return None;
+                }
+                if self.editing() {
+                    return Some(true);
                 }
                 match self.save(catalog, files) {
                     Ok(()) => return Some(true),
@@ -484,7 +763,13 @@ mod tests {
         let suggested = record(&mut wizard, &[[0xb3, 17, 65], [0xb3, 17, 63]]);
         use_control(&mut wizard, suggested);
 
-        wizard.go_to(20);
+        wizard.go_to(
+            wizard
+                .steps
+                .iter()
+                .position(|s| s.role == Role::Mode(Mode::Pan))
+                .unwrap(),
+        );
         let pan_mode = record(&mut wizard, &[[0x94, 80, 127], [0x84, 80, 0]]);
         use_control(&mut wizard, pan_mode);
 
@@ -673,7 +958,7 @@ mod tests {
         use_control(&mut wizard, nrpn);
         assert_eq!(
             wizard.assigned[4],
-            Some((
+            Some(Learned::Single(
                 Address::Nrpn {
                     channel: 1,
                     parameter: 300
@@ -728,7 +1013,7 @@ mod tests {
         use_control(&mut wizard, candidate);
         assert_eq!(
             wizard.assigned[0],
-            Some((
+            Some(Learned::Single(
                 Address::Cc14 {
                     channel: 0,
                     number: 7
