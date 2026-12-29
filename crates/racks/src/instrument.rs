@@ -1360,13 +1360,19 @@ impl BlockRouting<'_> {
             } else {
                 self.pads
             };
+            let hosted =
+                branch.loading.is_some() || matches!(branch.source, Some(Source::Hosted(_)));
+            let damper = match &branch.source {
+                Some(Source::Instrument(instrument)) => instrument.has_damper(),
+                _ => hosted,
+            };
             route_pad(
                 pad,
                 pads,
                 self.groups,
                 self.events,
                 routed,
-                branch.loading.is_some() || matches!(branch.source, Some(Source::Hosted(_))),
+                (hosted, damper),
             );
         } else if !self.drum {
             let incoming = if branch.midi.is_some() {
@@ -1676,21 +1682,24 @@ fn route_pad(
     groups: &[i32; 128],
     input: &[MidiEvent],
     output: &mut Vec<MidiEvent>,
-    hosted: bool,
+    (hosted, damper): (bool, bool),
 ) {
     let mut last_hit = None;
     let tune = pad.tune.get() as i32;
     for event in input.iter().take(EVENT_CAPACITY) {
         let tuned = |pitch| (i32::from(pitch) + tune).clamp(0, 127) as u8;
         let kind = match event.kind.with_normalized_controller() {
-            MidiEventKind::ArticulationAction(_)
-            | MidiEventKind::Controller {
+            MidiEventKind::ArticulationAction(_) if hosted => event.kind,
+            // A Drum Rack leaves the pedal to its pads (DrumRack.h:29): it holds no note of a
+            // pad that has no damper.
+            MidiEventKind::Controller {
                 controller: 64 | 66,
                 ..
             }
-            | MidiEventKind::AddressedPedal { .. }
-                if hosted =>
-            {
+            | MidiEventKind::AddressedPedal { .. } => {
+                if !damper {
+                    continue;
+                }
                 event.kind
             }
             MidiEventKind::Expression {
@@ -1761,6 +1770,10 @@ fn route_pad(
                 controller: 120 | 123,
                 ..
             } => MidiEventKind::AllNotesOff,
+            // Every pad hears the wheels, the other controllers and a program change
+            // (RackInstrument.cpp:394-425).
+            MidiEventKind::Controller { .. } | MidiEventKind::ProgramChange { .. } => event.kind,
+            MidiEventKind::Expression { .. } if !hosted => event.kind,
             _ => continue,
         };
         output.push(MidiEvent { kind, ..*event });

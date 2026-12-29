@@ -1118,6 +1118,13 @@ impl Instrument {
             .is_some_and(|device| device.plays_one_shot())
     }
 
+    /// Whether this instrument hears the sustain pedal itself.
+    pub fn has_damper(&self) -> bool {
+        self.device
+            .as_ref()
+            .is_some_and(|device| device.has_damper())
+    }
+
     /// Evaluate interacting controls together, without changing the prepared voice.
     pub fn tail_frames_with_automation(&self, bounds: &AutomationBounds) -> u64 {
         self.device

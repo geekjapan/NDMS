@@ -282,6 +282,54 @@ fn restores_nested_drum_pcm_note_off_and_pad_choke() {
     no_allocations(|| rack.reset());
 }
 
+/// A Drum Rack passes controllers to every pad and leaves the pedal to it (DrumRack.h:29,
+/// RackInstrument.cpp:394-425).
+#[test]
+fn pads_hear_the_wheels_and_only_a_damper_hears_the_pedal() {
+    let play = |instrument: Child, extra: &[MidiEvent]| {
+        let mut drum = RackState::empty(RackKind::Drum);
+        drum.chains.push(Chain {
+            instrument,
+            trigger: 36,
+            tune: 12,
+            ..Chain::default()
+        });
+        let mut events = vec![note(0, 36, 100), note(1_024, 36, 0)];
+        events.extend(extra);
+        events.sort_by_key(|event| event.frame_offset);
+        let mut frames = vec![[0.0; 2]; 24_000];
+        prepare(&drum, 24_000).process(&mut frames, &events, context(0));
+        assert!(frames[..1_024].iter().any(|frame| *frame != [0.0; 2]));
+        frames
+    };
+    let synth = || Child {
+        kind: 0,
+        ..Child::default()
+    };
+    let keys = || Child {
+        kind: 16,
+        ..Child::default()
+    };
+    let at = |frame, controller, value| midi(frame, MidiEventKind::controller(controller, value));
+
+    let plain = play(synth(), &[]);
+    let bent = play(synth(), &[at(512, 128, 1.0)]);
+    assert_eq!(plain[..512], bent[..512]);
+    assert_ne!(plain[512..], bent[512..]);
+    let expression = MidiEventKind::Expression {
+        note_id: 36,
+        pitch: 48,
+        dimension: ndms_midi::ExpressionDimension::Pitch,
+        value: 2.0,
+    };
+    assert_ne!(play(synth(), &[midi(512, expression)]), plain);
+    assert_eq!(play(synth(), &[at(512, 64, 1.0)]), plain);
+
+    let plain = play(keys(), &[]);
+    let held = play(keys(), &[at(512, 64, 1.0)]);
+    assert_ne!(held[1_024..], plain[1_024..]);
+}
+
 #[test]
 fn muted_pad_retains_independent_pre_and_post_keys() {
     let state = RackState::decode(RackKind::Instrument, DRUM).unwrap();
