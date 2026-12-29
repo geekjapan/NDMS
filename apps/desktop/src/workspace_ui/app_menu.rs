@@ -377,7 +377,7 @@ impl Desktop {
             menu(
                 ui,
                 tr("Command palette…"),
-                &crate::palette::shortcut_label(ctx),
+                &self.settings.current.label(ctx, Shortcut::CommandPalette),
                 self.palette_available(),
                 Action::TogglePalette,
                 actions,

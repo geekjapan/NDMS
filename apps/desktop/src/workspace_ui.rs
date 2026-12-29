@@ -196,6 +196,7 @@ impl Desktop {
 
     pub fn draw(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         crate::devices_editor::TrackDrop::cancel_interrupted_drag(ctx);
+        detached_keys::set_palette_keys(ctx, &self.settings.current);
         documentation::set_language(ctx, &self.settings.preview().translation());
         let anchor = self.assistant.manual_anchor();
         if !self.assistant_visible()
@@ -2332,7 +2333,11 @@ impl Desktop {
     }
 
     fn detached_palette_shortcut(&self, ctx: &Context, ime: bool) -> bool {
-        !ime && self.detached_palette_available() && crate::palette::shortcut(ctx)
+        !ime && self.detached_palette_available()
+            && crate::palette::shortcut(
+                ctx,
+                self.settings.current.bindings(Shortcut::CommandPalette),
+            )
     }
 
     fn detached_palette_available(&self) -> bool {
@@ -2391,7 +2396,13 @@ impl Desktop {
             |ctx, before_contents| {
                 if before_contents {
                     ime = detached_keys::ime_for_frame(ctx);
-                    if !ime && palette_available && crate::palette::shortcut(ctx) {
+                    if !ime
+                        && palette_available
+                        && crate::palette::shortcut(
+                            ctx,
+                            self.settings.current.bindings(Shortcut::CommandPalette),
+                        )
+                    {
                         toggle = Some(ctx.memory(|memory| memory.focused()));
                     }
                     detached_keys::transport(

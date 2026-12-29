@@ -33,6 +33,8 @@ pub enum Shortcut {
     SaveAs,
     Export,
     Quit,
+    #[serde(rename = "view.palette")]
+    CommandPalette,
     #[serde(rename = "view.openMenu")]
     OpenMenu,
     #[serde(rename = "view.fullscreen")]
@@ -229,6 +231,11 @@ const COMMANDS: &[(Shortcut, &str, KeyboardShortcut)] = &[
         OpenMenu,
         "Open menu",
         KeyboardShortcut::new(Modifiers::NONE, Key::F10),
+    ),
+    (
+        CommandPalette,
+        "Command palette…",
+        KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::P),
     ),
     (Fullscreen, "Toggle full screen", FULLSCREEN_BINDING),
     (
@@ -483,6 +490,7 @@ impl Language {
             "Graphics" => "グラフィックス",
             "Settings: Audio" => "設定：オーディオ",
             "Settings: Graphics" => "設定：グラフィックス",
+            "Command palette…" => "コマンドパレット…",
             "Settings: Shortcuts" => "設定：ショートカット",
             "Finish recording before running this command." => {
                 "録音を終了してから、このコマンドを実行してください。"
@@ -1865,6 +1873,10 @@ impl Preferences {
         })
     }
 
+    pub(crate) fn bindings(&self, id: Shortcut) -> [Option<KeyboardShortcut>; 2] {
+        Slot::ALL.map(|slot| self.slot_binding(id, slot))
+    }
+
     pub fn label(&self, ctx: &Context, command: Shortcut) -> String {
         Slot::ALL
             .into_iter()
@@ -1891,7 +1903,7 @@ impl Preferences {
         command: Shortcut,
         text_focused: bool,
     ) -> bool {
-        let bindings = Slot::ALL.map(|slot| self.slot_binding(command, slot));
+        let bindings = self.bindings(command);
         let mut found = false;
         input.events.retain(|event| {
             let matches = matches!(event, Event::Key { key, pressed: true, modifiers, .. }

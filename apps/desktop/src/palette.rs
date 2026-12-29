@@ -579,30 +579,33 @@ fn input_focused(input: &egui::InputState) -> bool {
         && !input.events.contains(&egui::Event::WindowFocused(false))
 }
 
-pub(crate) fn shortcut(ctx: &Context) -> bool {
-    let chord = Modifiers::COMMAND | Modifiers::SHIFT;
+type PaletteKeys = [Option<egui::KeyboardShortcut>; 2];
+
+pub(crate) fn shortcut(ctx: &Context, keys: PaletteKeys) -> bool {
     ctx.input_mut(|input| {
         if !input_focused(input) {
             return false;
         }
-        let pressed = input.events.iter().any(|event| {
-            matches!(event,
-                egui::Event::Key { key: Key::P, repeat: false, pressed: true, modifiers, .. }
-                    if modifiers.matches_exact(chord)
-            )
+        let mut pressed = false;
+        input.events.retain(|event| {
+            if let egui::Event::Key {
+                key,
+                pressed: true,
+                repeat,
+                modifiers,
+                ..
+            } = event
+                && keys.iter().flatten().any(|binding| {
+                    *key == binding.logical_key && modifiers.matches_exact(binding.modifiers)
+                })
+            {
+                pressed |= !repeat;
+                return false;
+            }
+            true
         });
-        if pressed {
-            input.consume_key(chord, Key::P);
-        }
         pressed
     })
-}
-
-pub(crate) fn shortcut_label(ctx: &Context) -> String {
-    ctx.format_shortcut(&egui::KeyboardShortcut::new(
-        Modifiers::COMMAND | Modifiers::SHIFT,
-        Key::P,
-    ))
 }
 
 impl Desktop {

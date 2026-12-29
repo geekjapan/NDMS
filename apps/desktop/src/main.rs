@@ -5110,7 +5110,12 @@ impl Desktop {
         }
         if self.palette_host_available(ctx.viewport_id())
             && !egui::Popup::is_any_open(ctx)
-            && palette::shortcut(ctx)
+            && palette::shortcut(
+                ctx,
+                self.settings
+                    .current
+                    .bindings(settings::Shortcut::CommandPalette),
+            )
         {
             actions.push(Action::TogglePalette);
             return;

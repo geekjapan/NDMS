@@ -685,3 +685,59 @@ fn session_step_shortcuts_start_unbound_and_survive_capture_apply_and_reload() {
         pane = SettingsPane::new();
     }
 }
+
+#[test]
+fn f2043_palette_key_capture_changes_the_opener_after_restart() {
+    let mut pane = SettingsPane::new();
+    pane.ctx
+        .memory_mut(|m| m.request_focus(egui::Id::new("ndms.shortcut-filter")));
+    pane.frame(vec![Event::Text("command palette".into())]);
+    let old = KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::P);
+    pane.click(&format!(
+        "Command palette… · Primary shortcut · {}",
+        pane.ctx.format_shortcut(&old)
+    ));
+    pane.press(Key::K, Modifiers::COMMAND);
+    pane.click("Confirm");
+    pane.click("Apply");
+    let mut store = super::super::tests::Store::default();
+    eframe::set_value(&mut store, "preferences", &pane.settings.current);
+    let mut app = crate::Desktop::empty(None, Vec::new());
+    app.settings.current = Preferences::load(Some(&store));
+    let ctx = Context::default();
+    app.workspace = Some(crate::Workspace::new(
+        ndms_project::ProjectDocument::new(),
+        &ctx,
+        false,
+    ));
+    app.show_welcome = false;
+    for (binding, focused, ime, opens) in [
+        (old, true, false, false),
+        (command(Key::K), false, false, false),
+        (command(Key::K), true, true, false),
+        (command(Key::K), true, false, true),
+    ] {
+        let mut actions = Vec::new();
+        app.ime_active = ime;
+        let _ = ctx.run(
+            egui::RawInput {
+                events: [true, false]
+                    .map(|pressed| Event::Key {
+                        key: binding.logical_key,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: binding.modifiers,
+                    })
+                    .to_vec(),
+                focused,
+                ..Default::default()
+            },
+            |ctx| app.shortcuts(ctx, &mut actions),
+        );
+        assert_eq!(
+            matches!(actions.as_slice(), [crate::Action::TogglePalette]),
+            opens
+        );
+    }
+}
