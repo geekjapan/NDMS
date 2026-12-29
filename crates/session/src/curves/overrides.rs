@@ -188,9 +188,9 @@ impl ProjectSession {
         commands: &[Command],
     ) -> Result<Stamp, SessionError> {
         if self.preview_group.is_none()
-            && let Some(control) = crate::LiveMix::single(commands)
+            && let Some(controls) = crate::LiveMix::manual(commands)
         {
-            return self.apply_live_mix(expected, commands, control);
+            return self.apply_live_mix(expected, commands, controls);
         }
         self.apply_with_overrides(
             expected,

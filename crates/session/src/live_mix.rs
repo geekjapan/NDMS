@@ -10,24 +10,34 @@ use crate::{Command, History, ProjectSession, SessionError, Snapshot, Stamp, Tra
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LiveMix {
-    Mute(TrackId),
+    MuteSolo(TrackId),
     Send(TrackId, u8),
 }
 
-const MUTE_FIELDS: [&str; 3] = ["mute", "solo", "muteBeforeSolo"];
+const MUTE_SOLO_FIELDS: [&str; 3] = ["mute", "solo", "muteBeforeSolo"];
 
 impl LiveMix {
-    pub(super) fn single(commands: &[Command]) -> Option<Self> {
-        match *commands {
-            [Command::SetMute { track, .. }] => Some(Self::Mute(track)),
-            [Command::SetSend { track, bus, .. }] => Some(Self::Send(track, bus)),
-            _ => None,
+    pub(super) fn manual(commands: &[Command]) -> Option<Vec<Self>> {
+        if commands.is_empty() {
+            return None;
         }
+        commands
+            .iter()
+            .map(|command| match *command {
+                Command::SetMute { track, .. } | Command::SetSolo { track, .. } => {
+                    Some(Self::MuteSolo(track))
+                }
+                Command::SetSend { track, bus, .. } if commands.len() == 1 => {
+                    Some(Self::Send(track, bus))
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     fn track(self) -> TrackId {
         match self {
-            Self::Mute(track) | Self::Send(track, _) => track,
+            Self::MuteSolo(track) | Self::Send(track, _) => track,
         }
     }
 
@@ -41,7 +51,7 @@ impl LiveMix {
         let a = &before.document.manifest()["tracks"][source];
         let b = &other.document.manifest()["tracks"][index];
         match self {
-            Self::Mute(_) => MUTE_FIELDS.iter().all(|&key| a[key] == b[key]),
+            Self::MuteSolo(_) => MUTE_SOLO_FIELDS.iter().all(|&key| a[key] == b[key]),
             Self::Send(_, bus) => {
                 let destination = |snapshot: &Snapshot| {
                     snapshot
@@ -78,13 +88,16 @@ impl ProjectSession {
         &mut self,
         expected: Stamp,
         commands: &[Command],
-        control: LiveMix,
+        controls: Vec<LiveMix>,
     ) -> Result<Stamp, SessionError> {
         let mut preview = self.preview(expected, commands)?;
         preview.record_history = false;
         let before = self.current.clone();
         let stamp = self.commit_preview(preview)?;
-        if stamp != expected {
+        for control in controls {
+            if control.unchanged(&before, &self.current) {
+                continue;
+            }
             control.carry(&before, self.undo.iter_mut().rev());
             control.carry(&before, self.redo.iter_mut().rev());
         }
@@ -112,9 +125,9 @@ impl Snapshot {
             let row = &live.document.manifest()["tracks"][source];
             let target = &mut manifest["tracks"][index];
             match control {
-                LiveMix::Mute(_) => {
+                LiveMix::MuteSolo(_) => {
                     let target = crate::edit::object(target, "track")?;
-                    for key in MUTE_FIELDS {
+                    for key in MUTE_SOLO_FIELDS {
                         if let Some(value) = row.get(key) {
                             target.insert(key.into(), value.clone());
                         } else {
