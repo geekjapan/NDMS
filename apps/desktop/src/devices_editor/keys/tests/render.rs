@@ -105,9 +105,68 @@ fn f1264_factory_modulation_matches_native_keys_in_both_channels() {
     }
 }
 
+fn observe(ui: &mut Harness) -> ndms_engine::Renderer {
+    let stamp = ui.session.stamp();
+    let graph = ndms_realtime::GraphStamp {
+        generation: stamp.generation,
+        revision: stamp.revision,
+    };
+    let mut renderer = ndms_engine::Renderer::prepare(ui.session.document(), 48_000).unwrap();
+    ui.editor.device_meters = crate::playback::DeviceMeters::observe(&mut renderer, graph).unwrap();
+    renderer
+}
+
+#[test]
+fn f1264_tremolo_indicator_tracks_the_playing_stereo_pan_and_centres_in_mono() {
+    use ndms_engine::LiveMidiEvent;
+    use ndms_midi::{MidiEvent, MidiEventKind};
+    let mut ui = Harness::new("keys/Fast Pan");
+    ui.height = 940.;
+    ui.pick("FX");
+    let pan = |frame: &[ClippedShape], label| {
+        let graph = bounds(frame, 46.);
+        editor::text_position(frame, label);
+        frame
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                Shape::Circle(point) if graph.contains(point.center) => {
+                    Some(point.center.x - graph.center().x)
+                }
+                _ => None,
+            })
+            .expect("tremolo pan indicator")
+    };
+    assert!(pan(&ui.frame(vec![]).0, "L R").abs() < 0.5);
+    let mut renderer = observe(&mut ui);
+    renderer
+        .queue_live_midi(&[LiveMidiEvent::new(MidiEvent {
+            frame_offset: 0,
+            track: 0,
+            role: 0,
+            channel: 0,
+            kind: MidiEventKind::NoteOn {
+                note_id: 1,
+                pitch: 57,
+                velocity: 0.5,
+            },
+        })])
+        .unwrap();
+    let mut block = [[0.; 2]; 128];
+    for _ in 0..12 {
+        renderer.process_live_preview(&mut block, None);
+    }
+    assert!(pan(&ui.frame(vec![]).0, "L R") > 10.);
+    for _ in 0..28 {
+        renderer.process_live_preview(&mut block, None);
+    }
+    assert!(pan(&ui.frame(vec![]).0, "L R") < -10.);
+    ui.pick("Mono");
+    assert!(pan(&ui.frame(vec![]).0, "mono").abs() < 0.5);
+}
+
 #[test]
 fn f1264_voice_pool_and_pedal_follow_the_renderer_and_ignore_stale_meters() {
-    use ndms_engine::{LiveMidiEvent, Renderer};
+    use ndms_engine::LiveMidiEvent;
     use ndms_midi::{MidiEvent, MidiEventKind};
     let mut ui = Harness::new("keys/Mk I Stage");
     ui.height = 940.;
@@ -135,14 +194,7 @@ fn f1264_voice_pool_and_pedal_follow_the_renderer_and_ignore_stale_meters() {
         ui.session.redo(ui.session.stamp()).unwrap();
         assert_eq!(values(&ui.session), after);
 
-        let stamp = ui.session.stamp();
-        let graph = ndms_realtime::GraphStamp {
-            generation: stamp.generation,
-            revision: stamp.revision,
-        };
-        let mut renderer = Renderer::prepare(ui.session.document(), 48_000).unwrap();
-        ui.editor.device_meters =
-            crate::playback::DeviceMeters::observe(&mut renderer, graph).unwrap();
+        let mut renderer = observe(&mut ui);
         let mut block = [[0.; 2]; 128];
         let notes: Vec<_> = (32..=32 + limit)
             .map(|pitch| {

@@ -111,13 +111,16 @@ impl Panel<'_> {
             let (rect, _) =
                 ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::hover());
             let painter = window(ui, rect);
-            let depth = self.value("tremdepth") as f32
-                * if self.value("tremon") >= 0.5 {
-                    1.0
-                } else {
-                    0.15
-                };
-            let plot = rect.shrink(4.0);
+            let on = self.value("tremon") >= 0.5;
+            let stereo = self.value("tremmode") >= 0.5;
+            let depth = self.value("tremdepth") as f32 * if on { 1.0 } else { 0.15 };
+            let mut plot = rect.shrink(4.);
+            plot.max.y -= 12.;
+            painter.hline(
+                plot.x_range(),
+                plot.center().y,
+                Stroke::new(1., theme::GRID),
+            );
             let line = |sign, color| {
                 let points = samples[..count]
                     .iter()
@@ -125,21 +128,40 @@ impl Panel<'_> {
                     .map(|(i, sample)| {
                         pos2(
                             plot.left() + i as f32 * plot.width() / (count - 1) as f32,
-                            plot.center().y - sign * sample * depth * plot.height() * 0.5,
+                            plot.center().y - sign * sample * depth * (plot.height() * 0.5 - 4.),
                         )
                     })
                     .collect();
                 painter.add(Shape::line(points, Stroke::new(1.3, theme::color(color))));
             };
-            if self.value("tremmode") >= 0.5 {
+            if stereo {
                 line(-1.0, theme::MUTED);
             }
-            line(1.0, theme::AMBER);
+            let ink = if on { theme::AMBER } else { theme::MUTED };
+            line(1.0, ink);
             painter.vline(
                 plot.left() + preview.phase * plot.width(),
                 plot.y_range(),
                 Stroke::new(1.0, theme::color(theme::SUBTLE)),
             );
+            painter.text(
+                plot.min,
+                Align2::LEFT_TOP,
+                if stereo { "L R" } else { "mono" },
+                FontId::proportional(9.),
+                theme::MUTED,
+            );
+            let bar = Rect::from_center_size(
+                pos2(rect.center().x, rect.bottom() - 8.),
+                vec2(rect.width() - 16., 6.),
+            );
+            painter.rect_filled(bar, 3., theme::GRID);
+            let pan = if stereo && on {
+                preview.value * depth
+            } else {
+                0.
+            };
+            painter.circle_filled(bar.center() + vec2(pan * bar.width() * 0.5, 0.), 3., ink);
         }
         ui.horizontal_wrapped(|ui| {
             self.choices(ui, "tremmode", &["Mono", "Stereo"]);
