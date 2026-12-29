@@ -325,7 +325,7 @@ pub struct Sampler {
     global: [f32; 3],
     mod_wheel: f32,
     pedal: bool,
-    drum_pad: bool,
+    pad_min_pitch: Option<u8>,
 }
 
 struct Geometry {
@@ -413,27 +413,56 @@ impl Sampler {
         strongest
     }
 
-    fn slice_tail(&self, range: &dyn Fn(&str, f32) -> [f32; 2]) -> u64 {
+    fn can_play_one_shot(&self, looping: bool, mono: bool) -> bool {
+        self.program.policy != Policy::Gate
+            && (self.program.sliced || (!looping && (self.program.one_shot_pad || !mono)))
+    }
+
+    fn one_shot_tail(&self, range: &dyn Fn(&str, f32) -> [f32; 2]) -> u64 {
         let Some(audio) = &self.sample else { return 0 };
-        if !self.program.sliced || self.program.policy == Policy::Gate {
+        if !self.program.sliced && !self.program.one_shot_pad && self.pad_min_pitch.is_none() {
             return 0;
         }
         let p = &self.params;
+        let always_looping = steps(range("loopmode", p.loopmode)[0], 2.) != 0;
+        let always_mono = range("voicemode", p.voicemode).map(|v| steps(v, 2.)) == [1, 1];
+        if !self.can_play_one_shot(always_looping, always_mono) {
+            return 0;
+        }
+        let frames = audio.frames.len() as f64 * self.sample_rate / f64::from(audio.sample_rate);
+        if !self.program.sliced && self.program.playback != Playback::Repitch {
+            let speed = if self.program.warp_markers().len() >= 2 {
+                *crate::sampler_program::STRETCH_RATIO.start()
+            } else {
+                self.program.stretch_ratio(
+                    (f64::from(audio.sample_rate), self.sample_rate),
+                    self.samples_per_beat,
+                    0.,
+                    1.,
+                    CONTROL_RATE,
+                )
+            };
+            return (frames / speed).ceil() as u64;
+        }
         let low = |id, saved| f64::from(range(id, saved)[0]);
         let depth = |id, saved| {
             let [lo, hi] = range(id, saved);
             (f64::from(lo) - 0.5).abs().max((f64::from(hi) - 0.5).abs())
         };
         let bend_range = (24. * f64::from(range("bendrange", p.bendrange)[1])).round();
+        let pitch = if self.program.sliced {
+            (low("bend", p.bend) - 1.) * 2. * bend_range - 128.
+        } else {
+            let interval = f64::from(self.pad_min_pitch.unwrap_or(0)) - self.root;
+            let [a, b] = range("pitchtrack", p.pitchtrack).map(|v| f64::from(v) * interval);
+            a.min(b) + (low("bend", p.bend) - 0.5).min(0.) * 2. * bend_range
+        };
         let slowest = pitch_ratio(
-            (low("transpose", p.transpose) - 0.5) * 48. + low("detune", p.detune) - 0.5
-                + (low("bend", p.bend) - 1.) * 2. * bend_range
-                - 128.
+            (low("transpose", p.transpose) - 0.5) * 48. + low("detune", p.detune) - 0.5 + pitch
                 - depth("lfopitch", p.lfopitch) * 48.
                 - depth("penvamt", p.penvamt) * 96.,
         );
-        (audio.frames.len() as f64 * self.sample_rate / (f64::from(audio.sample_rate) * slowest))
-            .ceil() as u64
+        (frames / slowest).ceil() as u64
     }
 
     pub fn prepare(
@@ -584,7 +613,7 @@ impl Sampler {
             lfo_phase: 0.0,
             global: [0.0; 3],
             pedal: false,
-            drum_pad: false,
+            pad_min_pitch: None,
         })
     }
 }
@@ -757,12 +786,12 @@ impl Sampler {
         }
     }
 
-    pub(super) fn enable_pad(&mut self) {
-        self.drum_pad = true;
+    pub(super) fn enable_pad(&mut self, lowest_pitch: u8) {
+        self.pad_min_pitch = Some(lowest_pitch);
     }
 
     fn note_off(&mut self, key: Key) {
-        if self.drum_pad && self.plays_one_shot() {
+        if self.pad_min_pitch.is_some() && self.plays_one_shot() {
             for voice in &mut self.voices {
                 if voice.key.pitch == key.pitch && voice.envelope.playing() {
                     voice.key_up = true;
@@ -1007,14 +1036,11 @@ impl VoiceEngine for Sampler {
     }
 
     fn plays_one_shot(&self) -> bool {
-        self.program.policy != Policy::Gate
-            && (self.program.sliced
-                || (self.loop_mode == LoopMode::Off
-                    && (self.program.one_shot_pad || self.voice_mode != 1)))
+        self.can_play_one_shot(self.loop_mode != LoopMode::Off, self.voice_mode == 1)
     }
 
     fn reserve_automation_tail(&mut self, range: &dyn Fn(&str, f32) -> [f32; 2]) {
-        self.automation_tail = self.slice_tail(range);
+        self.automation_tail = self.one_shot_tail(range);
     }
 
     fn tail_frames(&self) -> u64 {
@@ -1024,7 +1050,7 @@ impl VoiceEngine for Sampler {
         self.envelope
             .tail_frames()
             .max(self.automation_tail)
-            .max(self.slice_tail(&|_, value| [value; 2]))
+            .max(self.one_shot_tail(&|_, value| [value; 2]))
     }
 
     fn event(&mut self, event: &MidiEvent) {

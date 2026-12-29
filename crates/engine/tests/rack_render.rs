@@ -230,6 +230,44 @@ fn drum_exports_cover_unsliced_one_shots_at_the_played_pitch() {
 }
 
 #[test]
+fn synced_drum_pad_uses_the_song_tempo_until_a_gate_owns_the_release() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut drum = sampler_drum(16384);
+    let track = instrument(4, "drum.bin", json!([note(60, 127, 0, 256)]));
+    let mut program = ndms_instruments::SamplerProgram::default();
+    program.playback = ndms_instruments::SamplerPlayback::Sync;
+    program.source_bpm = 120.;
+    for gated in [false, true] {
+        if gated {
+            program.policy = ndms_instruments::SamplerSlicePolicy::Gate;
+        }
+        drum.chains[0].instrument.payload = Payload::Bytes(
+            ndms_instruments::sampler_program_state(&json!({}), None, &program).unwrap(),
+        );
+        let doc = project(
+            folder.path(),
+            json!([track]),
+            &[("drum.bin", &drum.encode().unwrap())],
+        );
+        let mut manifest = doc.manifest().clone();
+        manifest["transport"]["bpm"] = json!(60);
+        let doc = doc.with_manifest(manifest).unwrap();
+        let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+        let end = renderer.duration_frames() as usize;
+        let pcm = renderer.render(end, 128).unwrap().frames;
+        assert!(pcm[..256].iter().any(|frame| frame[0].abs() > 0.001));
+        if gated {
+            assert!(end < 16384);
+            assert!(pcm[1024..].iter().all(|frame| *frame == [0.; 2]));
+        } else {
+            assert!(end >= 32768);
+            assert!(pcm[30000..].iter().any(|frame| frame[0].abs() > 0.001));
+        }
+        assert_eq!(pcm.last(), Some(&[0.; 2]));
+    }
+}
+
+#[test]
 fn midi_rack_transposition_reaches_synth_in_its_effect_chain_position() {
     let folder = tempfile::tempdir().unwrap();
     let synth = include_bytes!("../../instruments/tests/reference/synth.bin");

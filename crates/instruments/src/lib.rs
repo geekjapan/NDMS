@@ -930,12 +930,17 @@ impl Instrument {
 
     /// Route pad key-ups to Sampler even while playback is in one-shot mode.
     pub fn enable_sampler_pad(&mut self) {
+        self.enable_sampler_pad_at(0);
+    }
+
+    /// Reserve a drum pad's playback time at its lowest routed MIDI note.
+    pub fn enable_sampler_pad_at(&mut self, lowest_pitch: u8) {
         if let Some(sampler) = self
             .device
             .as_deref_mut()
             .and_then(VoiceEngine::sampler_mut)
         {
-            sampler.enable_pad();
+            sampler.enable_pad(lowest_pitch);
         }
     }
 

@@ -528,6 +528,7 @@ impl InstrumentRack {
         let mut branches = Vec::with_capacity(state.chains.len());
         let mut pad_groups = [0; 128];
         let mut loading_pad_groups = [0; 128];
+        let mut longest_beat = None;
         let mut tail = 0;
         let mut latent = 0;
         for (index, chain) in state.chains.iter().enumerate() {
@@ -556,8 +557,24 @@ impl InstrumentRack {
                 None
             };
             let pad = if drum && chain.trigger >= 0 {
-                if let Some(Source::Instrument(leaf)) = &mut source {
-                    leaf.enable_sampler_pad();
+                if chain.instrument.kind == 1
+                    && let Some(Source::Instrument(leaf)) = &mut source
+                {
+                    let lowest_tune = state
+                        .mappings
+                        .iter()
+                        .filter(|m| m.chain == index as i32 && m.device == -2 && m.parameter == 2)
+                        .map(|m| m.min.min(m.max).round() as i32)
+                        .fold(chain.tune, i32::min)
+                        .clamp(-48, 48);
+                    leaf.enable_sampler_pad_at((chain.trigger + lowest_tune).clamp(0, 127) as u8);
+                    leaf.set_samples_per_beat(*longest_beat.get_or_insert_with(|| {
+                        let slowest = tempo
+                            .change_beats()
+                            .map(|beat| tempo.bpm_at(beat).min(tempo.bpm_before(beat)))
+                            .fold(f64::INFINITY, f64::min);
+                        sample_rate * 60. / slowest
+                    }));
                 }
                 if source.is_some() {
                     pad_groups[chain.trigger as usize] |= 1_u128 << index;

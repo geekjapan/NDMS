@@ -6,7 +6,7 @@ use std::ops::{Range, RangeInclusive};
 use crate::dsp::VOICES;
 use crate::{InstrumentError, decode_params};
 
-const STRETCH_RATIO: RangeInclusive<f64> = 0.1..=10.0;
+pub(super) const STRETCH_RATIO: RangeInclusive<f64> = 0.1..=10.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Policy {
