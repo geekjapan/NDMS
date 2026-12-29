@@ -564,6 +564,13 @@ fn envelope(ui: &mut Ui, panel: &mut Panel<'_>, height: f32) {
     } else {
         ui.label("No live envelope");
     }
+    if panel.value(TARGET) >= 0.25 {
+        ui.label(format!(
+            "Resonance {:.0}% {:+.0}%",
+            panel.value(1) * 100.,
+            (amount - 0.5) * 200.
+        ));
+    }
     panel.graph_fields(ui, &plot, [(ENV_AMOUNT, rect.center())], Some(0));
     ui.label(format!(
         "{window} ms · Envelope {:+.0}%",

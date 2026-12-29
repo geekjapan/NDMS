@@ -176,6 +176,10 @@ fn auto_filter_envelope_hold_and_key_gain_reach_the_rendered_track() {
     ui.click("Up", 5, 0.69);
     ui.click("Hold", 8, 1.);
     ui.type_value("∞", "100 ms", 22, 0.5);
+    ui.click("Both", 21, 1.);
+    editor::text_position(&ui.frame(vec![]).0.shapes, "Resonance 10% +38%");
+    ui.click("Cutoff", 21, 0.);
+    assert!(editor::find_text_position(&ui.frame(vec![]).0.shapes, "Resonance 10% +38%").is_none());
     ui.verify_audio_edit(|ui| {
         let commands = ui.set_value("Key gain dB", 12.);
         assert_eq!(commands.len(), 1);
