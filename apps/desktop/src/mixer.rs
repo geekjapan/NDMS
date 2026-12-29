@@ -19,6 +19,7 @@ use crate::song::{Song, Track, array};
 use crate::theme::*;
 use crate::workspace_ui::project_focus;
 
+pub(crate) mod compact;
 mod cue;
 mod devices;
 mod folds;

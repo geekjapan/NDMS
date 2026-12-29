@@ -114,6 +114,20 @@ impl Outline {
             .take(self.parents.len())
     }
 
+    /// The tracks in a group, those of its nested groups included but not the groups themselves.
+    pub(super) fn tracks_inside(&self, song: &Song, group: &Track) -> usize {
+        song.tracks
+            .iter()
+            .enumerate()
+            .filter(|(index, track)| {
+                track.kind != "Group"
+                    && self
+                        .ancestors(*index)
+                        .any(|owner| owner == group.number - 1)
+            })
+            .count()
+    }
+
     // Group membership is separate from the track's explicit Main output.
     fn move_to(
         &self,

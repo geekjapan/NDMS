@@ -472,7 +472,7 @@ impl Desktop {
         #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
         let surface_meters = false;
         self.playback
-            .show_mixer_meters(mixer_visible || surface_meters);
+            .show_mixer_meters(mixer_visible || surface_meters || self.view != View::Modular);
         self.playback
             .show_stereo_meter(mixer_visible && mixer::map_selected(ctx));
         if !mixer_visible {
@@ -1443,6 +1443,7 @@ impl Desktop {
                         recording: &self.live_midi_takes,
                         session_recording: &session_recording,
                         pending_audio_track: Some(audio_imports),
+                        mixer: mixer::compact::Readout::of(&self.playback, &workspace.session),
                     },
                     track_menu,
                     &mixer::CueOutput::read(&self.playback),

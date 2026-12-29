@@ -58,14 +58,14 @@ pub(super) struct Rows {
 impl Rows {
     pub(super) fn new(
         sizing: &Sizing,
-        outline: &Outline,
+        tracks: &[usize],
         song: &Song,
         extra_height: impl Fn(&Track) -> f32,
     ) -> Self {
-        let mut edges = Vec::with_capacity(outline.rows.len() + 1);
-        let mut clip_heights = Vec::with_capacity(outline.rows.len());
+        let mut edges = Vec::with_capacity(tracks.len() + 1);
+        let mut clip_heights = Vec::with_capacity(tracks.len());
         edges.push(0.0);
-        for &index in &outline.rows {
+        for &index in tracks {
             let track = &song.tracks[index];
             let height = sizing.height(track.id);
             clip_heights.push(height);
@@ -163,6 +163,8 @@ enum Resize {
         y: f32,
         targets: Vec<TrackId>,
         moving_edges: f32,
+        /// The rows sit in the pinned footer, which stays in place while they grow.
+        pinned: bool,
     },
 }
 
@@ -181,7 +183,15 @@ impl Sizing {
         self.master.min(cap)
     }
 
-    fn set_master_height(&mut self, height: f32) -> bool {
+    /// The Returns take what they need, up to half of the space together with Master
+    /// (CapFooterHeight), and always keep one low row in view.
+    pub(super) fn returns_height(&self, body: f32, master: f32, wanted: f32) -> f32 {
+        let most = (body * 0.5).floor() - master;
+        let room = (body - master - MIN_ROW).max(0.);
+        wanted.min(most.max(MIN_ROW)).min(room)
+    }
+
+    pub(super) fn set_master_height(&mut self, height: f32) -> bool {
         let height = height.clamp(MIN_ROW, MAX_ROW);
         if self.master == height {
             return false;
@@ -307,8 +317,8 @@ impl Sizing {
         }
     }
 
-    pub(super) fn scroll_resize(&self, ui: &Ui) {
-        if matches!(self.gesture, Some(Resize::Rows { .. }))
+    pub(super) fn scroll_resize(&self, ui: &Ui, pane: bool) {
+        if matches!(self.gesture, Some(Resize::Rows { pinned, .. }) if pinned == pane)
             && ui.input(|input| {
                 input.pointer.primary_down()
                     && input.pointer.delta().y > 0.0
@@ -354,8 +364,10 @@ impl Sizing {
                     y,
                     targets,
                     moving_edges,
+                    pinned,
                 } => {
-                    let height = start + (pos.y - row_top - y) / moving_edges;
+                    let origin = if *pinned { 0. } else { row_top };
+                    let height = start + (pos.y - origin - y) / moving_edges;
                     self.set_heights(targets, snap_height(height))
                 }
             };
@@ -473,6 +485,7 @@ impl Arrangement {
         song: &Song,
         outline: &Outline,
         row_top: f32,
+        pinned: bool,
     ) {
         let mut grip = header;
         grip.min.y = header.bottom() - SEAM;
@@ -549,9 +562,10 @@ impl Arrangement {
         } else if let Some(pos) = ui.input(|input| input.pointer.press_origin()) {
             self.sizing.gesture = Some(Resize::Rows {
                 start,
-                y: pos.y - row_top,
+                y: pos.y - if pinned { 0. } else { row_top },
                 targets,
                 moving_edges: moving_edges as f32,
+                pinned,
             });
         }
     }

@@ -820,7 +820,9 @@ impl Language {
             "Enter a start before the end and a whole number of repeats." => {
                 "開始は終了より前に、繰り返し回数は整数で入力してください。"
             }
-            "The loop does not fit before the next clip." => "次のクリップまでにループが収まりません。",
+            "The loop does not fit before the next clip." => {
+                "次のクリップまでにループが収まりません。"
+            }
             "{count} clips" => "{count} 個のクリップ",
             "Activate" => "有効にする",
             "Deactivate" => "無効にする",

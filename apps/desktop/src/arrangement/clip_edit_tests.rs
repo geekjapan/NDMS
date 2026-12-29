@@ -1190,3 +1190,12 @@ fn f0170_shift_after_select_all_limits_edits_to_the_new_rectangle() {
 
 #[path = "clip_loop_tests.rs"]
 mod clip_loop_tests;
+
+#[path = "header_mix_tests.rs"]
+mod header_mix_tests;
+
+#[path = "footer_tests.rs"]
+mod footer_tests;
+
+#[path = "drag_scroll_tests.rs"]
+mod drag_scroll_tests;

@@ -399,7 +399,7 @@ fn f0170_layout_reopens_and_malformed_or_older_layouts_have_safe_defaults() {
         ui.frame(vec![])
     };
     let frame = open(&mut reopened);
-    assert_eq!(lane(&frame, "Lead").left(), 314.0);
+    assert_eq!(lane(&frame, "Lead").left(), 362.0);
     assert_eq!(lane(&frame, "Lead").height(), 128.0);
     assert_eq!(lane(&frame, "Bus").height(), 72.0);
 
@@ -416,7 +416,8 @@ fn f0170_layout_reopens_and_malformed_or_older_layouts_have_safe_defaults() {
     let layout = saved.join("ndms-arrangement-layout.json");
     std::fs::write(&layout, b"{broken").unwrap();
     let frame = open(&mut reopened);
-    assert_eq!(lane(&frame, "Lead").left(), 204.0);
+    // The header starts 252 wide (ArrangementView.Sizing.cs:41).
+    assert_eq!(lane(&frame, "Lead").left(), 252.0);
     assert_eq!(lane(&frame, "Lead").height(), 72.0);
     assert_eq!(std::fs::read(&layout).unwrap(), b"{broken");
 
@@ -425,7 +426,8 @@ fn f0170_layout_reopens_and_malformed_or_older_layouts_have_safe_defaults() {
     let original = br#"{"trackHeights":[{"index":1,"height":54}],"collapsedGroups":[7]}"#;
     std::fs::write(&legacy, original).unwrap();
     let frame = open(&mut reopened);
-    assert_eq!(lane(&frame, "Lead").left(), 204.0);
+    // The header starts 252 wide (ArrangementView.Sizing.cs:41).
+    assert_eq!(lane(&frame, "Lead").left(), 252.0);
     assert_eq!(lane(&frame, "Lead").height(), 72.0);
     assert_eq!(lane(&frame, "Bus").height(), 54.0);
     assert_eq!(std::fs::read(legacy).unwrap(), original);
