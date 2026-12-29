@@ -852,3 +852,96 @@ fn f1814_rhythm_activation_loads_the_preview_kit_in_one_undo_step() {
 #[cfg(target_os = "linux")]
 #[path = "tests/preview_monitor.rs"]
 mod preview_monitor;
+
+#[test]
+fn f1817_confirming_a_factory_or_saved_patch_adds_a_sound_without_erasing_the_current_one() {
+    use ndms_session::{DeviceKind, preset};
+    for (tab, label, stage, kind, enter) in [
+        (
+            Tab::Instruments,
+            "Shimmer Arp",
+            DeviceKind::Instrument,
+            5,
+            false,
+        ),
+        (Tab::Presets, "User sound", DeviceKind::Instrument, 6, true),
+        (Tab::Presets, "User effect", DeviceKind::Audio, 0, false),
+    ] {
+        let ctx = context();
+        let mut app = editable_target(&ctx, tab);
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        let track = session.track_id(0).unwrap();
+        session
+            .apply(
+                session.stamp(),
+                &[
+                    Command::ReplaceBuiltinInstrument { track, kind: 6 },
+                    Command::InsertDevice {
+                        track,
+                        kind: DeviceKind::Audio,
+                        builtin_kind: 0,
+                        index: 0,
+                    },
+                ],
+            )
+            .unwrap();
+        session.mark_saved();
+        let stamp = session.stamp();
+        let before = session.document().manifest().clone();
+        if tab == Tab::Presets {
+            let (_, mut params) = preset::capture(session, track, stage, 0).unwrap();
+            params[0] = 0.25;
+            app.browser.preferences.presets.push(
+                serde_json::from_value(json!({
+                    "name":label, "family":format!("{stage:?}"), "kind":kind, "params":params
+                }))
+                .unwrap(),
+            );
+        }
+        app.workspace.as_mut().unwrap().refresh();
+        app.browser.preferences.preset_preview.auto = true;
+        if tab == Tab::Instruments {
+            search_devices(&ctx, &mut app, "Shimmer Ar");
+        }
+        let frame = desktop_draw(&ctx, &mut app, vec![]);
+        let pos = text_position(&frame, label).unwrap();
+        row_click(&ctx, &mut app, pos, false);
+        prepared_audio(&ctx, &mut app);
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(session.stamp(), stamp);
+        assert!(!session.is_dirty());
+        assert_eq!(session.document().manifest(), &before);
+        if enter {
+            press_key(&ctx, &mut app, egui::Key::Enter);
+        } else {
+            row_click(&ctx, &mut app, pos, false);
+        }
+        assert_stopped(&ctx, &mut app);
+        let workspace = app.workspace.as_mut().unwrap();
+        let session = &workspace.session;
+        assert_eq!(session.stamp().revision, stamp.revision + 1, "{label}");
+        let after = session.document().manifest().clone();
+        let (destination, index) = if stage == DeviceKind::Instrument {
+            assert_eq!(after["tracks"][0], before["tracks"][0]);
+            assert_eq!(after["tracks"][1]["instrument"]["kind"], kind);
+            let new_track = session.track_id(1).unwrap();
+            assert_eq!(workspace.selected_track(), Some(new_track));
+            (new_track, 0)
+        } else {
+            assert_eq!(
+                after["tracks"][0]["devices"][0],
+                before["tracks"][0]["devices"][0]
+            );
+            (track, 1)
+        };
+        assert_eq!(
+            preset::state(session, destination, stage, index).name,
+            label
+        );
+        let session = &mut workspace.session;
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &after);
+    }
+}
