@@ -2590,3 +2590,55 @@ fn f0138_multi_clip_q_uses_the_numerator_and_nearest_grid_inside_each_owner() {
     roll.undo();
     assert_eq!(roll.session.document().manifest(), &before);
 }
+
+#[test]
+fn f0138_q_does_not_erase_an_unselected_note_when_the_selection_is_released() {
+    let mut roll = Roll::with_note_fixture(false, |notes| {
+        notes[0]["start"] = json!(0.61);
+        notes[1] = json!({"pitch":60, "start":1.68, "length":0.5, "velocity":0.7});
+    });
+    roll.editor.clip_panel.quantize_step = 3;
+    let before = roll.session.document().manifest().clone();
+    roll.click(roll.at(1., 60), Modifiers::NONE);
+    let changes = key(&mut roll, Key::Q, Modifiers::NONE);
+    roll.apply(&changes);
+    assert!(key(&mut roll, Key::Escape, Modifiers::NONE).is_empty());
+    for clip in 0..2 {
+        assert_eq!(
+            roll.notes(clip)[1],
+            before["tracks"][0]["midiClips"][clip]["notes"][1]
+        );
+    }
+    roll.undo();
+    assert_eq!(roll.session.document().manifest(), &before);
+}
+
+#[test]
+fn f0138_q_settles_a_paste_before_quantizing_the_copy_as_a_separate_edit() {
+    let mut roll = Roll::with_note_fixture(false, |notes| {
+        notes[2]["start"] = json!(2.69);
+    });
+    let before = roll.session.document().manifest().clone();
+    roll.click(roll.at(2.9, 62), Modifiers::NONE);
+    assert!(key(&mut roll, Key::C, Modifiers::COMMAND).is_empty());
+    let paste = key(&mut roll, Key::V, Modifiers::COMMAND);
+    roll.apply(&paste);
+    let stacked = roll.session.document().manifest().clone();
+    let copy = roll.ids(0)[3];
+    let settle = key(&mut roll, Key::Q, Modifiers::NONE);
+    roll.session.apply(roll.session.stamp(), &settle).unwrap();
+    let settled = roll.session.document().manifest().clone();
+    assert_eq!(roll.notes(0).len(), 3);
+    close(&roll.notes(0)[2]["start"], 2.69);
+    let (_, changes) = roll.frame(Vec::new());
+    roll.apply(&changes);
+    close(&roll.notes(0)[2]["start"], 2.75);
+    assert_eq!(roll.ids(0)[2], copy);
+    assert_eq!(roll.editor.selected_notes, BTreeSet::from([copy]));
+    roll.session.undo(roll.session.stamp()).unwrap();
+    assert_eq!(roll.session.document().manifest(), &settled);
+    roll.session.undo(roll.session.stamp()).unwrap();
+    assert_eq!(roll.session.document().manifest(), &stacked);
+    roll.undo();
+    assert_eq!(roll.session.document().manifest(), &before);
+}
