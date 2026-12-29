@@ -157,7 +157,7 @@ fn ceiling_level(ui: &mut Ui, panel: &mut Panel<'_>, scope: &[f32]) {
     let level_y = |db| y(rect, db, -36.0, hi);
     let mut ceiling = panel.value(0) as f32;
     let gesture = plot
-        .gesture
+        .drag(ui)
         .filter(|g| (g.start.y - level_y(ceiling)).abs() <= 5.0);
     if let Some(g) = gesture {
         let db = hi - (g.at.y - rect.top()) / rect.height() * (hi + 36.0);
@@ -212,6 +212,7 @@ fn ceiling_level(ui: &mut Ui, panel: &mut Panel<'_>, scope: &[f32]) {
         readout(scope, 1, "dBFS"),
         readout(scope, 6, "dBTP")
     ));
+    panel.pad_fields(ui, &plot, [0]);
 }
 
 fn ceiling_reduction(ui: &mut Ui, panel: &Panel<'_>, scope: &[f32]) {
@@ -297,7 +298,7 @@ fn ceiling_loudness(ui: &mut Ui, panel: &mut Panel<'_>, scope: &[f32]) {
     let mut target = center;
     let loudness_y = |lufs| y(rect, lufs, center - 10.0, center + 10.0);
     if let Some(g) = plot
-        .gesture
+        .drag(ui)
         .filter(|g| (g.start.y - rect.center().y).abs() <= 5.0)
     {
         let next = target + (rect.center().y - g.at.y) * 20.0 / rect.height();
@@ -341,6 +342,7 @@ fn ceiling_loudness(ui: &mut Ui, panel: &mut Panel<'_>, scope: &[f32]) {
         readout(scope, 4, "LUFS"),
         readout(scope, 5, "LUFS")
     ));
+    panel.pad_fields(ui, &plot, [10]);
 }
 
 #[derive(Clone, Copy)]
@@ -602,7 +604,7 @@ fn level_loudness(
     let p = ui.painter().with_clip_rect(plot.rect);
     let loudness_y = |lufs| y(rect, lufs, -40.0, 0.0);
     let mut target = target;
-    let drag = plot.gesture.filter(|_| !reference);
+    let drag = plot.drag(ui).filter(|_| !reference);
     if let Some(g) = drag {
         let fine = ui.input(|input| {
             input.modifiers.shift || input.modifiers.ctrl || input.modifiers.command
@@ -668,6 +670,9 @@ fn level_loudness(
         format!("Target {target:.1} LUFS")
     });
     legend(ui, &[("In", SUBTLE), ("Out", INK), ("Target", AMBER)]);
+    if !reference {
+        panel.pad_fields(ui, &plot, [0]);
+    }
 }
 
 fn level_meters(ui: &mut Ui, panel: &Panel<'_>, scope: &[f32], target: f32) {

@@ -27,6 +27,7 @@ pub(in crate::devices_editor) enum Quantity {
     Log(f64, f64, &'static str, usize),
     Square(f64, &'static str),
     SignedHz,
+    GateFloor,
     Choices(&'static [&'static str]),
     Sixteenths { wrap: bool },
 }
@@ -42,6 +43,15 @@ impl Quantity {
             (3, 16) => Log(20., 2000., "Hz", 0),
             (3, 17) => Log(200., 20000., "Hz", 0),
             (26, 2) => Log(2000., 20000., "Hz", 0),
+            (17, 0) => Linear(0., 30., "dB", 1),
+            (19, 0) => Linear(-70., 0., "dB", 1),
+            (19, 1) => Linear(0., 24., "dB", 1),
+            (19, 2) => Log(0.01, 100., "ms", 2),
+            (19, 3) => Log(0.1, 500., "ms", 2),
+            (19, 4) => Log(1., 2000., "ms", 1),
+            (19, 5) => GateFloor,
+            (19, 8) => Log(20., 2000., "Hz", 0),
+            (19, 9) => Log(200., 20000., "Hz", 0),
             (7, 0) => Log(30., 18_000., "Hz", 0),
             (7, 1 | 4 | 9 | 12..=14) => Linear(0., 100., "%", 0),
             (7, 5) => Linear(-100., 100., "%", 0),
@@ -111,6 +121,8 @@ impl Quantity {
             Self::Linear(lo, hi, u, p) => (lo + raw * (hi - lo), u, p),
             Self::Log(lo, hi, u, p) => (lo * (hi / lo).powf(raw), u, p),
             Self::Square(max, u) => (max * raw * raw, u, 2),
+            Self::GateFloor if raw <= 0.001 => return "−∞ dB".to_owned(),
+            Self::GateFloor => (raw * 70. - 70., "dB", 1),
             Self::SignedHz => {
                 let signed = raw * 2. - 1.;
                 (10_000. * signed * signed.abs(), "Hz", 2)
@@ -142,6 +154,19 @@ impl Quantity {
             | Self::Linear(_, _, u, _)
             | Self::Log(_, _, u, _)
             | Self::Square(_, u) => u,
+            Self::GateFloor => {
+                if matches!(
+                    text.trim()
+                        .to_lowercase()
+                        .replace(' ', "")
+                        .replace('−', "-")
+                        .as_str(),
+                    "-∞db" | "-∞"
+                ) {
+                    return Some(0.);
+                }
+                "dB"
+            }
             Self::SignedHz => "Hz",
             Self::Sixteenths { .. } => {
                 return Some((parse_parameter_quantity(text, "/16")?.round() / 16.).clamp(0., 1.));
@@ -161,6 +186,7 @@ impl Quantity {
             .replace('¢', "ct");
         let value = parse_parameter_quantity(&text, &unit.to_ascii_lowercase())?;
         let raw = match self {
+            Self::GateFloor => (value + 70.) / 70.,
             Self::Native(..) => return Some(value),
             Self::Linear(lo, hi, "st", 0) => (value.round() - lo) / (hi - lo),
             Self::Linear(lo, hi, _, _) => (value - lo) / (hi - lo),

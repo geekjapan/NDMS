@@ -1139,3 +1139,53 @@ fn f2014_eq_band_enters_frequency_gain_and_q_in_band_order() {
         );
     }
 }
+
+#[test]
+fn f2014_shutter_takes_envelope_stages_and_filter_edges_in_handle_order() {
+    type_graph(
+        19,
+        None,
+        |r| r.left_top() + egui::vec2(20., 20.),
+        &[("-35 dB", 0, 0.5), ("9 dB", 1, 0.375)],
+    );
+    type_graph_at(
+        19,
+        Some("Envelope"),
+        |view| {
+            view.shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Circle(c) if c.radius == 3.5 && c.fill == crate::theme::INK => {
+                        Some(c.center)
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        },
+        &[
+            ("1 ms", 2, 0.5),
+            ("20 ms", 3, 200f64.log(5000.)),
+            ("0.1 s", 4, 100f64.log(2000.)),
+            ("-35 dB", 5, 0.5),
+        ],
+    );
+    type_graph(
+        19,
+        Some("Sidechain"),
+        |r| r.left_center() + egui::vec2(20., 0.),
+        &[("200 Hz", 8, 0.5), ("2 kHz", 9, 0.5)],
+    );
+}
+
+#[test]
+fn f2014_level_graphs_use_native_ceiling_and_scaled_gain_units() {
+    type_graph(17, None, |r| r.center(), &[("15 dB", 0, 0.5)]);
+    type_graph(14, None, |r| r.center(), &[("-2.5 dB", 0, -2.5)]);
+    type_graph(
+        14,
+        Some("Loudness"),
+        |r| r.center(),
+        &[("-17 LUFS", 10, -17.)],
+    );
+    type_graph(18, None, |r| r.center(), &[("-18 LUFS", 0, 0.5)]);
+}

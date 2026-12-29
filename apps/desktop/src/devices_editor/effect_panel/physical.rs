@@ -37,6 +37,13 @@ impl Panel<'_> {
 
     fn quantity(&self, index: usize) -> Quantity {
         let kind = kind(self.card).unwrap();
+        if kind == 14 {
+            return if index == 0 {
+                Quantity::Native("dB", 1)
+            } else {
+                Quantity::Native("LUFS", 0)
+            };
+        }
         if kind == 1 {
             return match index {
                 0 => Quantity::Native("dB", 1),
