@@ -6,7 +6,7 @@ use eframe::egui::{self, Ui};
 use ndms_session::{AutomationLaneKey, AutomationTarget, Command, TrackId};
 
 use super::{
-    Panel, auto_filter, auto_shift, beat_repeat, color, compressor, crush, delay, levels,
+    Panel, auto_filter, auto_shift, beat_repeat, color, compressor, crush, delay, eq3, levels,
     modulation, orbit, reverb, utility, valve, vintage,
 };
 use crate::devices_editor::{
@@ -34,6 +34,7 @@ pub(super) fn layout(kind: u32) -> Option<Draw> {
         12 => crush::small,
         27 => color::small,
         23..=25 => modulation::small,
+        16 => eq3::small,
         _ => return None,
     })
 }
@@ -42,8 +43,8 @@ pub(in crate::devices_editor) fn view(card: Card<'_>) -> Option<(usize, bool)> {
     if card.stage != ndms_session::DeviceKind::Audio || is_plugin(card) {
         return None;
     }
-    let kind = u32::try_from(kind(card)?).ok()?;
-    layout(kind)?;
+    let kind = kind(card).filter(|&kind| super::supports_compact(kind))?;
+    let kind = u32::try_from(kind).ok()?;
     let info = ndms_effects::builtin_parameters(kind)?;
     let index = info.iter().position(|parameter| {
         parameter.name == "View" && parameter.flags & ndms_effects::ParameterInfo::EDITOR_VIEW != 0

@@ -50,7 +50,7 @@ impl Window {
         for (x, edge, direction) in [(a.min(b), area.left(), 1.), (a.max(b), area.right(), -1.)] {
             let inactive = Rect::from_x_y_ranges(edge.min(x)..=edge.max(x), area.y_range());
             painter.rect_filled(inactive, 0., egui::Color32::from_black_alpha(120));
-            let stroke = Stroke::new(1.5, INK);
+            let stroke = Stroke::new(1.5, crate::theme::color(INK));
             painter.vline(x, area.y_range(), stroke);
             let tip = x + direction * 7.;
             for y in [area.top() + 1., area.bottom() - 1.] {
@@ -91,7 +91,7 @@ impl AudioTools {
         if !enabled
             || cancel
             || !response.enabled()
-            || !matches!(self.primary, Tool::Select | Tool::Draw)
+            || !matches!(self.active_tool(), Tool::Select | Tool::Draw)
             || self.trim.is_some_and(|(owner, _)| owner != stamp)
         {
             self.trim = None;

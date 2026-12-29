@@ -507,7 +507,7 @@ mod tests {
                 0,
                 TrackSource::Frozen {
                     audio: audio.into(),
-                    latency: Some(0),
+                    latency: ndms_mixer::SourceLatency::Frozen(Some(0)).into(),
                 },
             )],
             cancellation.clone(),

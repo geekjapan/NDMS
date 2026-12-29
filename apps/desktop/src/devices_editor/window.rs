@@ -384,6 +384,7 @@ impl DeviceEditor {
         let width = match view {
             Some((_, true)) => 280.0,
             Some((_, false)) => 720.0,
+            None if stage == DeviceKind::Audio && matches!(builtin, 0 | 13) => 960.0,
             None => 480.0,
         };
         let title = format!("{name} · {track_name}");

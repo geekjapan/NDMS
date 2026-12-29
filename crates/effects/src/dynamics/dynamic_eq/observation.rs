@@ -99,9 +99,11 @@ impl Meter {
         store(23, latency as f32);
     }
 
-    pub(super) fn set_controls(&self, mode: f32, peak: f32, freeze: f32) {
-        let flags =
-            mode.round() as u32 | (u32::from(peak >= 0.5) << 2) | (u32::from(freeze >= 0.5) << 3);
+    pub(super) fn set_controls(&self, params: &[f32; super::COUNT]) {
+        let flags = params[125].round() as u32
+            | (u32::from(params[127] >= 0.5) << 2)
+            | (u32::from(params[129] >= 0.5) << 3)
+            | ((params[136].round() as u32) << 4);
         self.readback.controls.store(flags, Ordering::Release);
     }
 
@@ -153,7 +155,8 @@ impl Readback {
         let peak = controls & 4 != 0;
         let freeze = controls & 8 != 0;
         let has_key = output[21] >= 0.5;
-        let [valid, key_valid] = spectrum.update(&self.wave, mode, peak, freeze, has_key, 1.0);
+        let speed = [0.35, 1.0, 2.8][((controls >> 4) as usize).min(2)];
+        let [valid, key_valid] = spectrum.update(&self.wave, mode, peak, freeze, has_key, speed);
         output[18] = u8::from(valid).into();
         output[24] = u8::from(key_valid).into();
         HEADER + spectrum.write(&mut output[HEADER..], mode, (!extended).then_some(LEGACY))

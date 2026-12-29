@@ -52,11 +52,13 @@ fn only_the_open_tracks_live_key_and_matching_row_are_highlighted() {
             let Shape::Rect(rect) = &shape.shape else {
                 continue;
             };
-            if rect.rect.size() == vec2(PIANO_GUTTER - 1.0, PITCH_ROW - 1.0) && rect.fill == AMBER {
+            if rect.rect.size() == vec2(PIANO_GUTTER - 1.0, PITCH_ROW - 1.0)
+                && rect.fill == themed(AMBER)
+            {
                 keys.push(rect.rect);
             } else if rect.rect.height() == PITCH_ROW - 1.0
                 && rect.rect.width() > PIANO_GUTTER
-                && rect.fill == mix(WELL, AMBER, 0.19)
+                && rect.fill == mix(role_color("KeyBlack", themed(WELL)), themed(AMBER), 0.19)
             {
                 rows.push(rect.rect);
             }

@@ -141,6 +141,7 @@ fn deserialize_kind<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Device
 
 struct Resolved<'a> {
     midi_observer: Option<ndms_midi_effects::MidiEffectObserver>,
+    instrument_scope: Option<ndms_instruments::InstrumentScope>,
     address: DeviceRef,
     id: DeviceId,
     node: &'a Value,
@@ -235,6 +236,7 @@ fn resolve(address: DeviceRef, session: &ProjectSession) -> Result<Resolved<'_>,
     let kind = builtin_kind(node, address.chain).ok_or("Invalid built-in device kind")?;
     Ok(Resolved {
         midi_observer: None,
+        instrument_scope: None,
         address,
         id,
         node,
@@ -255,6 +257,29 @@ impl Resolved<'_> {
             self.midi_observer = reader(session, self.address.track, self.address.index as usize);
         }
         self
+    }
+
+    fn observe_instrument(
+        mut self,
+        session: &ProjectSession,
+        transport: crate::TransportView,
+        view: Option<&crate::host_request::InstrumentView>,
+    ) -> Self {
+        if self.address.chain == DeviceKind::Instrument
+            && self.address.rack.is_none()
+            && let Some(view) = view
+            && view.stamp == session.stamp()
+            && view.playing == transport.playing
+        {
+            self.instrument_scope = (view.read)(session, self.address.track)
+                .filter(|scope| scope.kind() == Some(self.kind));
+        }
+        self
+    }
+
+    fn read_instrument_scope<const N: usize>(&self) -> Option<[f32; N]> {
+        let mut values = [0.; N];
+        (self.instrument_scope.as_ref()?.read(&mut values) == N).then_some(values)
     }
 
     fn identity(&self) -> Value {
@@ -361,7 +386,8 @@ impl Resolved<'_> {
                     sampler::sample(self, session, host),
                 );
             } else if keys::supports(self) {
-                view["readouts"] = keys::readouts(parameters, None);
+                let scope = self.read_instrument_scope();
+                view["readouts"] = keys::readouts(parameters, scope.as_ref());
             }
             if let Some((_, observer)) = observed {
                 eq_meters::read(&mut view["readouts"], self.kind, observer);
@@ -937,7 +963,11 @@ pub(super) fn query(
         }
         "get_device_state" => {
             let raw = args["raw"] == true;
-            let resolved = resolve_arg(args, session)?;
+            let resolved = resolve_arg(args, session)?.observe_instrument(
+                session,
+                transport,
+                host.instruments.as_ref(),
+            );
             let text_ids = text::parse(&args["text"])?;
             if !text_ids.is_empty()
                 && (resolved.address.chain != DeviceKind::Audio || resolved.address.rack.is_some())
@@ -1142,6 +1172,7 @@ pub(crate) fn edit_parameters(
     let staged = Resolved {
         node,
         midi_observer: None,
+        instrument_scope: None,
         ..target
     };
     let raw = !staged.has_eq3_profile()

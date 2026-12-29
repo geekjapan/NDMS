@@ -468,6 +468,15 @@ impl DeviceMeters {
         self.midi_effects.get(&(session.track_index(track)?, slot))
     }
 
+    pub(crate) fn instrument_scope(
+        &self,
+        session: &ProjectSession,
+        track: TrackId,
+    ) -> Option<&ndms_instruments::InstrumentScope> {
+        let (index, reader) = self.instrument_reader(session, track)?;
+        reader.instrument_scope(index)
+    }
+
     pub(crate) fn grain<'a>(
         &self,
         session: &ProjectSession,
@@ -1869,11 +1878,11 @@ impl Playback {
         })
     }
 
-    pub(crate) fn allow_external_midi(&mut self, permission: Option<(u64, i32)>) {
+    pub(crate) fn allow_external_midi(&mut self, permission: impl IntoIterator<Item = (u64, i32)>) {
         self.external_midi.allow(permission);
     }
 
-    pub(crate) fn external_midi_failed(&self) -> bool {
+    pub(crate) fn external_midi_failed(&self) -> impl Iterator<Item = i32> + '_ {
         self.external_midi.failed()
     }
 
@@ -4050,12 +4059,12 @@ impl Playback {
 
     pub fn set_record_monitor(
         &mut self,
-        monitor: Option<ndms_io::OutputMonitor>,
+        monitor: Option<Vec<ndms_io::OutputMonitor>>,
     ) -> Result<(), String> {
         self.output
             .as_mut()
             .ok_or("Connect an audio output before enabling monitoring.")?
-            .set_monitor(monitor)
+            .set_monitors(monitor.unwrap_or_default())
             .map_err(|error| error.to_string())
     }
 
