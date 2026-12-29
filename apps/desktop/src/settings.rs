@@ -9,6 +9,7 @@ use std::{
 
 mod appearance;
 pub(crate) use appearance::catalog_theme_card;
+mod connections;
 pub(crate) mod graphics;
 pub(crate) mod input_setup;
 pub(crate) mod plugin_scan;
@@ -641,6 +642,71 @@ impl Language {
             "Smooth" => "滑らか",
             "Bars" => "バー",
             "Colour theme" => "配色テーマ",
+            "Connections" => "接続",
+            "GitHub for public theme submissions" => "テーマの公開投稿に使う GitHub アカウント",
+            "Connect to GitHub" => "GitHub に接続",
+            "Submit theme…" => "テーマを投稿…",
+            "Review theme submission" => "テーマの投稿内容を確認",
+            "This creates a public fork if needed, commits the theme and opens a pull request. Project files are excluded." => {
+                "必要に応じて公開フォークを作り、テーマをコミットしてプルリクエストを作成します。プロジェクトファイルは送りません。"
+            }
+            "Preview public JSON" => "公開する JSON を確認",
+            "I own this theme and agree to publish it." => {
+                "自分が権利を持つテーマです。公開に同意します。"
+            }
+            "Open pull request" => "プルリクエストを作成",
+            "Cancel submission" => "投稿をキャンセル",
+            "Submitting the theme…" => "テーマを投稿しています…",
+            "This theme ID is already published." => "このテーマ ID は公開済みです。",
+            "View pull request" => "プルリクエストを表示",
+            "The submission failed. Check the registry and your fork before retrying." => {
+                "投稿できませんでした。レジストリと自分のフォークを確認してから再試行してください。"
+            }
+            "Could not prepare the theme for publication." => {
+                "テーマの投稿データを作成できませんでした。"
+            }
+            "Disconnect" => "切断",
+            "Copy code" => "コードをコピー",
+            "Open GitHub" => "GitHub を開く",
+            "Restore saved connection" => "保存した接続を復元",
+            "Cancel connection" => "接続をキャンセル",
+            "Retry removal" => "削除を再試行",
+            "Set NDMS_GITHUB_CLIENT_ID to your OAuth app’s client ID and restart NDMS. Enable Device Flow in the app." => {
+                "自分の OAuth アプリで Device Flow を有効にし、クライアント ID を NDMS_GITHUB_CLIENT_ID に設定して NDMS を再起動してください。"
+            }
+            "GitHub’s public_repo permission allows writes to public repositories. NDMS uses it only for theme submissions you approve." => {
+                "GitHub の public_repo は公開リポジトリへの書き込みを許可します。NDMS は承認したテーマの投稿にだけ使います。"
+            }
+            "NDMS saves the connection in the system password store. Restore checks the saved account with GitHub." => {
+                "接続は OS のパスワード保管庫に保存します。復元時は GitHub にアカウントを照会します。"
+            }
+            "No system password store. The connection lasts for this session only." => {
+                "OS の保管庫がないため、接続は今回の起動中だけ有効です。"
+            }
+            "Enter this code on GitHub to approve the connection." => {
+                "GitHub でこのコードを入力して接続を承認してください。"
+            }
+            "Requesting a code…" => "コードを取得しています…",
+            "Checking the saved connection…" => "保存した接続を確認しています…",
+            "Saving the connection…" => "接続を保存しています…",
+            "Removing the saved connection…" => "保存した接続を削除しています…",
+            "No saved connection was found." => "保存した接続が見つかりません。",
+            "Could not remove the saved connection. It may still be available after restart." => {
+                "保存した接続を削除できませんでした。再起動後も残っている可能性があります。"
+            }
+            "GitHub rejected the connection. Connect again." => {
+                "GitHub が接続を拒否しました。再接続してください。"
+            }
+            "Approval was denied or the code expired." => {
+                "承認が拒否されたか、コードの期限が切れました。"
+            }
+            "GitHub request failed. Try again." => {
+                "GitHub と通信できませんでした。再試行してください。"
+            }
+            "Saved in the system password store." => "OS のパスワード保管庫に保存済みです。",
+            "Connected for this session only. The password store is unavailable or refused the save." => {
+                "保管庫に保存できなかったため、今回の起動中だけ接続します。"
+            }
             "User themes" => "ユーザーテーマ",
             "User theme" => "ユーザーテーマ",
             "Duplicate" => "複製",
@@ -2051,6 +2117,7 @@ enum Page {
     Editing,
     Library,
     Updates,
+    Connections,
     Shortcuts,
     AudioEngine,
     Midi,
@@ -2086,6 +2153,7 @@ const SETTINGS_NAVIGATION: &[(&str, &[Page])] = &[
             Page::Editing,
             Page::Library,
             Page::Updates,
+            Page::Connections,
             Page::Shortcuts,
         ],
     ),
@@ -2105,6 +2173,7 @@ impl Page {
             ),
             Self::Library => ("Library", "Project version history", '☰'),
             Self::Updates => ("Updates", "Check for new versions of NDMS", '↻'),
+            Self::Connections => ("Connections", "GitHub for public theme submissions", '↗'),
             Self::Shortcuts => ("Shortcuts", "Customize keyboard shortcuts", '⌨'),
             Self::AudioEngine => ("Audio engine", "Audio playback from disk or memory", '♪'),
             Self::Connection(ConnectionPage::Inputs) => {
@@ -2171,6 +2240,7 @@ impl Page {
             Page::Layout => draft.dock_placement.show(ui, &translation),
             Page::Language => unreachable!("Language uses the translation library"),
             Page::Updates => unreachable!("Updates use the release checker"),
+            Page::Connections => unreachable!("Connections use the signed-in session"),
             Page::AudioEngine => {
                 ui.add_enabled(
                     can_change_storage,
@@ -2421,6 +2491,7 @@ pub(crate) enum Restart {
 pub struct Settings {
     pub current: Preferences,
     pub(crate) updates: updates::Updates,
+    connections: connections::Connections,
     draft: Option<Preferences>,
     startup_translation: Translation,
     translation_error: Option<String>,
@@ -2620,6 +2691,7 @@ impl Settings {
         let root = root.and_then(|root| std::path::absolute(root).ok());
         Self {
             plugin_scan_root: root.clone(),
+            connections: connections::Connections::configured(),
             themes_root: root.as_ref().map(|root| root.join("Themes")),
             catalog_themes: theme::user::CatalogThemes::new(root.as_deref()),
             ..Self::default()
@@ -3090,6 +3162,8 @@ impl Settings {
                                 }
                             } else if self.page == Page::Updates {
                                 self.updates.show(ui, draft, self.current.last_update_check);
+                            } else if self.page == Page::Connections {
+                                self.connections.show(ui, &translation);
                             } else if self.page == Page::Language {
                                 if draft.language_restart_pending(&self.startup_translation) {
                                     ui.small(tr("Restart NDMS to apply the language everywhere."));
@@ -3207,6 +3281,15 @@ impl Settings {
             return;
         }
         let close = apply || cancel || modal.should_close();
+        if !close && let Some(theme) = self.appearance_editor.submission.take() {
+            self.connections.review(&theme);
+            self.page = Page::Connections;
+            self.reveal_settings_page = true;
+            ctx.request_repaint();
+        }
+        if close || self.page != Page::Connections {
+            self.connections.leave();
+        }
         if close {
             self.translation_catalog.discard();
             self.plugin_scan_editor = plugin_scan::Editor::default();
@@ -3332,6 +3415,7 @@ mod tests {
                 "Editing",
                 "Library",
                 "Updates",
+                "Connections",
                 "Shortcuts",
             ],
         );
@@ -3383,12 +3467,22 @@ mod tests {
             .0;
 
         let mut update = frame(&mut settings, None);
-        for _ in 0..16 {
+        let pages: usize = SETTINGS_NAVIGATION
+            .iter()
+            .map(|(_, pages)| pages.len())
+            .sum();
+        let mut visited_connections = false;
+        for _ in 0..=pages {
             if update.focus == shortcut {
                 break;
             }
             update = frame(&mut settings, Some(Key::Tab));
+            visited_connections |= update
+                .nodes
+                .iter()
+                .any(|(id, node)| *id == update.focus && node.label() == Some("接続"));
         }
+        assert!(visited_connections);
         assert_eq!(update.focus, shortcut);
         let focused = frame(&mut settings, None);
         let bounds = |id| {
