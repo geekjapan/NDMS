@@ -12,6 +12,8 @@ use serde_json::{Value, json};
 
 #[path = "loopback/catalog_filter.rs"]
 mod catalog_filter;
+#[path = "loopback/skills.rs"]
+mod skills;
 
 #[path = "loopback/automation_controls.rs"]
 mod automation_controls;

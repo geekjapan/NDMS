@@ -18,8 +18,7 @@ pub(crate) enum Dispatch {
     Reply(Value),
     Reference {
         id: Value,
-        name: &'static str,
-        arguments: Value,
+        request: Reference,
     },
     LocalCatalog {
         id: Value,
@@ -27,6 +26,32 @@ pub(crate) enum Dispatch {
         arguments: Value,
     },
     Project(Call),
+}
+
+pub(crate) enum Reference {
+    Tool(&'static str, Value),
+    Resource(String),
+}
+
+impl Reference {
+    pub fn uses_skills(&self) -> bool {
+        matches!(
+            self,
+            Self::Resource(_) | Self::Tool("list_skills" | "get_skill" | "search_skills", _)
+        )
+    }
+
+    pub fn reply(self, id: Value, library: &tools::skills::SkillLibrary) -> Value {
+        match self {
+            Self::Tool(name, args) => {
+                tool_response(id, tools::reference(name, &args, library), None)
+            }
+            Self::Resource(uri) => match library.read_resource(&uri) {
+                Some(resource) => success(id, json!({"contents": [resource]})),
+                None => error(id, -32002, "Resource not found"),
+            },
+        }
+    }
 }
 
 pub(crate) struct Call {
@@ -185,10 +210,10 @@ pub(crate) fn dispatch(
             let Some(uri) = params["uri"].as_str() else {
                 return invalid("uri must be a string");
             };
-            match tools::read_resource(uri) {
-                Some(resource) => json!({"contents": [resource]}),
-                None => return Dispatch::Reply(error(id, -32002, "Resource not found")),
-            }
+            return Dispatch::Reference {
+                id,
+                request: Reference::Resource(uri.to_owned()),
+            };
         }
         "tools/call" => {
             let Some(name) = params["name"].as_str() else {
@@ -388,8 +413,7 @@ pub(crate) fn dispatch(
             if tool.access == Access::Reference {
                 return Dispatch::Reference {
                     id,
-                    name: tool.name,
-                    arguments,
+                    request: Reference::Tool(tool.name, arguments),
                 };
             }
             let target = if (tool.access == Access::AutomationChange

@@ -29,8 +29,8 @@ pub use mixer::{AudioInputView, CpuLoad, EngineDiagnosticsView, MeterLevels, Met
 mod project_settings;
 mod rack;
 pub(crate) mod rhythm;
-mod skills;
-pub use skills::{BundledSkill, bundled_skills};
+pub(crate) mod skills;
+pub use skills::{BundledSkill, SkillDocument, SkillSource, bundled_skills};
 pub(crate) mod twin;
 
 const GROUPS: &[&str] = &[
@@ -103,7 +103,7 @@ impl Toolsets {
             "list_mosaic_presets" => Ok(json!(
                 crate::mosaic_packs::factory_rows().collect::<Vec<_>>()
             )),
-            _ if tool.access == Access::Reference => reference(name, &args),
+            _ if tool.access == Access::Reference => reference(name, &args, &skills::BUNDLED),
             _ => Err("Expected a bundled reference operation".into()),
         }
     }
@@ -944,9 +944,9 @@ static TOOLS: &[Tool] = &[
     tool!("set_clip_notes", ["arrangement"], Destroy, "Replace notes in a MIDI clip in one undo step.", "trackId":"integer", "clipIndex":"integer", "notes":"notes"),
     tool!("clear_notes", ["arrangement"], Destroy, "Remove notes from a MIDI clip.", "trackId":"integer", "clipIndex":"integer"),
     tool!("apply_edits", ["arrangement", "mixer"], Change, "Apply enabled track fader, pan, mute, solo, name, or tempo calls atomically in one undo step.", "edits":"edits"),
-    tool!("list_skills", ["skills", "devices", "instruments", "plugins"], Reference, "List bundled reference material by kind.", "kind":"string?"),
-    tool!("get_skill", ["skills", "devices", "instruments", "plugins"], Reference, "Read a bundled reference skill.", "id":"string", "file":"string?"),
-    tool!("search_skills", ["skills", "devices", "instruments", "plugins"], Reference, "Search bundled reference skills.",
+    tool!("list_skills", ["skills", "devices", "instruments", "plugins"], Reference, "List active reference skills by kind.", "kind":"string?"),
+    tool!("get_skill", ["skills", "devices", "instruments", "plugins"], Reference, "Read a reference skill as data, including its version and origin.", "id":"string", "file":"string?"),
+    tool!("search_skills", ["skills", "devices", "instruments", "plugins"], Reference, "Search active reference skills by target, tag or text.",
         "query":"string?", "kind":"string?", "tag":"string?", "deviceKind":"integer?", "pluginId":"string?", "genre":"string?", "limit":"integer?" = 10, "deviceFamily":"string?"),
 ];
 
@@ -1611,11 +1611,11 @@ pub(crate) fn resource_templates() -> Value {
     ]})
 }
 
-pub(crate) fn read_resource(uri: &str) -> Option<Value> {
-    skills::read_resource(uri)
-}
-
-pub(crate) fn reference(name: &str, args: &Value) -> Result<Value, String> {
+pub(crate) fn reference(
+    name: &str,
+    args: &Value,
+    library: &skills::SkillLibrary,
+) -> Result<Value, String> {
     if name == "get_theme_catalogue" {
         return Ok(crate::theme_validation::catalogue().clone());
     }
@@ -1661,12 +1661,7 @@ pub(crate) fn reference(name: &str, args: &Value) -> Result<Value, String> {
         .map_err(|error| error.to_string())?;
         return serde_json::to_value(hits).map_err(|error| error.to_string());
     }
-    match name {
-        "list_skills" => skills::list(args),
-        "get_skill" => skills::get(args),
-        "search_skills" => skills::search(args),
-        _ => Err("Unsupported reference query".into()),
-    }
+    library.query(name, args)
 }
 
 #[cfg(test)]
