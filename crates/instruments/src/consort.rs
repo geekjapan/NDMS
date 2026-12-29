@@ -5,6 +5,7 @@
 
 mod analog;
 mod delay;
+mod parallel;
 mod sequence;
 mod voice;
 
@@ -726,6 +727,7 @@ smoothed_controls! {
     feedback: p.dlyfb;
 }
 
+#[derive(Clone, Copy, Default)]
 struct FrameControl {
     sources: [f32; SOURCES],
     pitch: f32,
@@ -739,6 +741,24 @@ struct FrameControl {
     noise: f32,
     external: f32,
     duty: f32,
+}
+
+/// What the voices of one frame share, and the controls of the stages after them.
+#[derive(Clone, Copy, Default)]
+struct Span {
+    control: FrameControl,
+    noise: [f32; 4],
+    delay: [f32; 3],
+    volume: f32,
+}
+
+/// The controls that move from frame to frame.
+struct Motion {
+    sources: [f32; SOURCES],
+    smoothed: Smoothed,
+    target: Smoothed,
+    waveform: usize,
+    lfo_increment: f64,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1188,6 +1208,198 @@ fn start_poly(
     }
 }
 
+impl Consort {
+    fn render_spans(&mut self, output: &mut [[f32; 2]], helpers: Option<&dyn crate::Helpers>) {
+        self.sync_controls();
+        self.patch.refresh();
+        let sr = self.circuit.sample_rate;
+        let sync = self.params.lfosync > 0.5 && self.transport_known;
+        let division = lfo_division(self.params.lforate);
+        let lfo_increment = if sync {
+            // The host can set automation after transport, before the first sample.
+            if self.playing && self.transport_frames == 0 {
+                self.lfo.phase = (self.transport_beat / division).rem_euclid(1.0);
+            }
+            1.0 / (division * self.samples_per_beat)
+        } else {
+            f64::from(exp_map(self.params.lforate, 0.05, 30.0) as f32) / sr
+        };
+        let target = Smoothed::targets(&self.params);
+        let mut motion = Motion {
+            sources: [0.; SOURCES],
+            smoothed: self.smoothed.unwrap_or(target),
+            target,
+            waveform: steps(self.params.lfowave, 5.0),
+            lfo_increment,
+        };
+        for frames in output.chunks_mut(parallel::FRAMES) {
+            if let Some(helpers) = helpers.filter(|_| self.can_share_voices(frames.len())) {
+                let mut spans = [Span::default(); parallel::FRAMES];
+                let spans = &mut spans[..frames.len()];
+                for (offset, span) in spans.iter_mut().enumerate() {
+                    *span = self.advance(&mut motion, offset == 0);
+                }
+                let mixes = self.share_voices(helpers, spans);
+                for ((output, span), mix) in frames.iter_mut().zip(spans).zip(&mixes) {
+                    self.finish(span, mix, output);
+                }
+                continue;
+            }
+            for (offset, output) in frames.iter_mut().enumerate() {
+                let span = self.advance(&mut motion, offset == 0);
+                let mut mix = [[0.0; 2]; 4];
+                self.add_voices(&span, &mut mix);
+                self.finish(&span, &mix, output);
+            }
+        }
+        self.smoothed = Some(motion.smoothed);
+    }
+
+    /// Move the sequencer and every control that the voices share by one frame.
+    fn advance(&mut self, motion: &mut Motion, first: bool) -> Span {
+        let event = self.sequence_tick();
+        let Motion {
+            sources,
+            smoothed: sm,
+            target,
+            waveform,
+            lfo_increment,
+        } = motion;
+        if first || event {
+            self.delay.update_bandwidth();
+            // Native global modulation reads the focus voice before rendering
+            // this span. Local patches still read the previous oscillator sample.
+            if !self.patch.global.is_empty() {
+                self.voices[self.focus].sources(sources, self.patch.atten, self.noise_last);
+            }
+        }
+        sm.advance(target, self.smoothing);
+        self.fill_globals(sources, self.lfo.last, sm);
+        let mut global_patch = [0.0; 4];
+        for cable in &self.patch.global {
+            let slot = if cable.destination == DST_LFO_RATE {
+                0
+            } else {
+                cable.destination - DST_DELAY + 1
+            };
+            global_patch[slot] += cable.depth * sources[cable.source];
+        }
+        let lfo = self.lfo.tick(
+            *lfo_increment * f64::from(exp2_fast(global_patch[0].clamp(-8.0, 8.0))),
+            *waveform,
+        );
+        sources[SRC_LFO] = lfo;
+        self.sequence.clock = self.sequence.clock.saturating_sub(1);
+        let control = FrameControl {
+            sources: *sources,
+            pitch: sm.pitch,
+            lfo_pitch: lfo * (sm.lfo_pitch + sm.wheel * 0.5),
+            vibrato: lfo * sm.wheel * 0.5,
+            cut: sm.cut
+                + lfo * sm.lfo_cut
+                + if self.params.atcut > 0.5 {
+                    2.0 * sm.pressure
+                } else {
+                    0.0
+                },
+            resonance: sm.resonance,
+            spacing: sm.spacing,
+            fenv: sm.fenv,
+            mix: [sm.mix1, sm.mix2, sm.mix3, sm.mix4],
+            noise: sm.noise,
+            external: sm.external,
+            duty: 0.5 - 0.45 * sm.pw - lfo * sm.lfo_pwm * 0.5,
+        };
+        let os = self.circuit.os;
+        let mut noise = [0.0; 4];
+        for value in &mut noise[..os] {
+            let white = self.noise.bipolar();
+            *value = if self.params.noisecolor > 0.5 {
+                self.pink[0] = 0.99765 * self.pink[0] + white * 0.0990460;
+                self.pink[1] = 0.96300 * self.pink[1] + white * 0.2965164;
+                self.pink[2] = 0.57000 * self.pink[2] + white * 1.0526913;
+                (self.pink.iter().sum::<f32>() + white * 0.1848) * 0.3
+            } else {
+                white
+            };
+        }
+        self.noise_last = noise[os - 1];
+        Span {
+            control,
+            noise,
+            delay: [
+                global_patch[1],
+                (sm.feedback + global_patch[2]).clamp(0.0, 1.05),
+                (sm.delay_mix + global_patch[3]).clamp(0.0, 1.0),
+            ],
+            volume: sm.volume,
+        }
+    }
+
+    /// Add one frame of every voice in slot order.
+    fn add_voices(&mut self, span: &Span, mix: &mut [[f32; 2]; 4]) {
+        let os = self.circuit.os;
+        let voices = if self.is_poly() { VOICES } else { 1 };
+        for (index, voice) in self.voices[..voices]
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, voice)| voice.active)
+        {
+            let mut fade = 1.0;
+            if voice.fade > 0 {
+                voice.fade -= 1;
+                fade = voice.fade as f32 / self.circuit.steal_frames as f32;
+                if voice.fade == 0 {
+                    if let Some((pitch, velocity, glide)) = voice.pending.take() {
+                        voice.clear_envelopes();
+                        start_poly(
+                            voice,
+                            &self.circuit,
+                            &mut self.order,
+                            pitch,
+                            velocity,
+                            glide,
+                        );
+                        self.focus = index;
+                    } else {
+                        voice.end();
+                        continue;
+                    }
+                }
+            }
+            voice.tick(
+                &self.circuit,
+                &span.control,
+                &self.patch,
+                &span.noise[..os],
+                &mut mix[..os],
+                fade,
+            );
+        }
+    }
+
+    /// Decimate one frame, run it through the delay and move the clocks.
+    fn finish(&mut self, span: &Span, mix: &[[f32; 2]; 4], output: &mut [f32; 2]) {
+        let dry = self.decimator.tick(&mix[..self.circuit.os]);
+        let [time, feedback, wet] = span.delay;
+        let wet = self.delay.tick(dry, time, feedback, wet);
+        for (out, sample) in output.iter_mut().zip(wet) {
+            let sample = sample * span.volume;
+            if sample.is_finite() {
+                *out += sample;
+            }
+        }
+        if !self.playing {
+            self.sequence.internal_beat += self.samples_per_beat.recip();
+        }
+        self.transport_frames = self.transport_frames.saturating_add(1);
+    }
+
+    fn is_poly(&self) -> bool {
+        self.params.truepoly > 0.5
+    }
+}
+
 impl VoiceEngine for Consort {
     fn can_restart_release(&self, index: usize, bounds: &crate::AutomationBounds) -> bool {
         crate::dsp::can_restart_release(
@@ -1367,154 +1579,21 @@ impl VoiceEngine for Consort {
         }
     }
 
+    fn helper_tasks(&self) -> usize {
+        parallel::GROUPS
+    }
+
     fn render(&mut self, output: &mut [[f32; 2]]) {
-        self.sync_controls();
-        self.patch.refresh();
-        let sr = self.circuit.sample_rate;
-        let waveform = steps(self.params.lfowave, 5.0);
-        let sync = self.params.lfosync > 0.5 && self.transport_known;
-        let division = lfo_division(self.params.lforate);
-        let lfo_increment = if sync {
-            // The host can set automation after transport, before the first sample.
-            if self.playing && self.transport_frames == 0 {
-                self.lfo.phase = (self.transport_beat / division).rem_euclid(1.0);
-            }
-            1.0 / (division * self.samples_per_beat)
-        } else {
-            f64::from(exp_map(self.params.lforate, 0.05, 30.0) as f32) / sr
-        };
-        let target = Smoothed::targets(&self.params);
-        let mut sm = self.smoothed.unwrap_or(target);
-        let os = self.circuit.os;
-        let poly = self.params.truepoly > 0.5;
-        let voices = if poly { VOICES } else { 1 };
-        let mut sources = [0.; SOURCES];
-        for frames in output.chunks_mut(64) {
-            for (offset, output) in frames.iter_mut().enumerate() {
-                let event = self.sequence_tick();
-                if offset == 0 || event {
-                    self.delay.update_bandwidth();
-                    // Native global modulation reads the focus voice before rendering
-                    // this span. Local patches still read the previous oscillator sample.
-                    if !self.patch.global.is_empty() {
-                        self.voices[self.focus].sources(
-                            &mut sources,
-                            self.patch.atten,
-                            self.noise_last,
-                        );
-                    }
-                }
-                sm.advance(&target, self.smoothing);
-                self.fill_globals(&mut sources, self.lfo.last, &sm);
-                let mut global_patch = [0.0; 4];
-                if !self.patch.global.is_empty() {
-                    for cable in &self.patch.global {
-                        let slot = if cable.destination == DST_LFO_RATE {
-                            0
-                        } else {
-                            cable.destination - DST_DELAY + 1
-                        };
-                        global_patch[slot] += cable.depth * sources[cable.source];
-                    }
-                }
-                let lfo = self.lfo.tick(
-                    lfo_increment * f64::from(exp2_fast(global_patch[0].clamp(-8.0, 8.0))),
-                    waveform,
-                );
-                sources[SRC_LFO] = lfo;
-                self.sequence.clock = self.sequence.clock.saturating_sub(1);
-                let control = FrameControl {
-                    sources,
-                    pitch: sm.pitch,
-                    lfo_pitch: lfo * (sm.lfo_pitch + sm.wheel * 0.5),
-                    vibrato: lfo * sm.wheel * 0.5,
-                    cut: sm.cut
-                        + lfo * sm.lfo_cut
-                        + if self.params.atcut > 0.5 {
-                            2.0 * sm.pressure
-                        } else {
-                            0.0
-                        },
-                    resonance: sm.resonance,
-                    spacing: sm.spacing,
-                    fenv: sm.fenv,
-                    mix: [sm.mix1, sm.mix2, sm.mix3, sm.mix4],
-                    noise: sm.noise,
-                    external: sm.external,
-                    duty: 0.5 - 0.45 * sm.pw - lfo * sm.lfo_pwm * 0.5,
-                };
-                let mut oversampled = [[0.0; 2]; 4];
-                let mut noise = [0.0; 4];
-                for value in &mut noise[..os] {
-                    let white = self.noise.bipolar();
-                    *value = if self.params.noisecolor > 0.5 {
-                        self.pink[0] = 0.99765 * self.pink[0] + white * 0.0990460;
-                        self.pink[1] = 0.96300 * self.pink[1] + white * 0.2965164;
-                        self.pink[2] = 0.57000 * self.pink[2] + white * 1.0526913;
-                        (self.pink.iter().sum::<f32>() + white * 0.1848) * 0.3
-                    } else {
-                        white
-                    };
-                }
-                self.noise_last = noise[os - 1];
-                for (index, voice) in self.voices[..voices]
-                    .iter_mut()
-                    .enumerate()
-                    .filter(|(_, voice)| voice.active)
-                {
-                    let mut fade = 1.0;
-                    if voice.fade > 0 {
-                        voice.fade -= 1;
-                        fade = voice.fade as f32 / self.circuit.steal_frames as f32;
-                        if voice.fade == 0 {
-                            if let Some((pitch, velocity, glide)) = voice.pending.take() {
-                                voice.clear_envelopes();
-                                start_poly(
-                                    voice,
-                                    &self.circuit,
-                                    &mut self.order,
-                                    pitch,
-                                    velocity,
-                                    glide,
-                                );
-                                self.focus = index;
-                            } else {
-                                voice.active = false;
-                                voice.release();
-                                voice.clear_envelopes();
-                                continue;
-                            }
-                        }
-                    }
-                    voice.tick(
-                        &self.circuit,
-                        &control,
-                        &self.patch,
-                        &noise[..os],
-                        &mut oversampled[..os],
-                        fade,
-                    );
-                }
-                let dry = self.decimator.tick(&oversampled[..os]);
-                let wet = self.delay.tick(
-                    dry,
-                    global_patch[1],
-                    (sm.feedback + global_patch[2]).clamp(0.0, 1.05),
-                    (sm.delay_mix + global_patch[3]).clamp(0.0, 1.0),
-                );
-                for (out, sample) in output.iter_mut().zip(wet) {
-                    let sample = sample * sm.volume;
-                    if sample.is_finite() {
-                        *out += sample;
-                    }
-                }
-                if !self.playing {
-                    self.sequence.internal_beat += self.samples_per_beat.recip();
-                }
-                self.transport_frames = self.transport_frames.saturating_add(1);
-            }
-        }
-        self.smoothed = Some(sm);
+        self.render_spans(output, None);
+    }
+
+    fn render_with_helpers(
+        &mut self,
+        output: &mut [[f32; 2]],
+        _: Option<&[[f32; 2]]>,
+        helpers: &dyn crate::Helpers,
+    ) {
+        self.render_spans(output, Some(helpers));
     }
 
     fn reset(&mut self) {

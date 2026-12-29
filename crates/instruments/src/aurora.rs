@@ -1295,7 +1295,7 @@ impl VoiceEngine for Aurora {
     }
 
     fn helper_tasks(&self) -> usize {
-        VOICES.div_ceil(parallel::GROUP)
+        parallel::GROUPS
     }
 
     fn render_with_helpers(

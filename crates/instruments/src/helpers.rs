@@ -46,6 +46,16 @@ pub fn for_each<T: Send>(
     items: &mut [T],
     task: impl Fn(usize, &mut T) + Sync,
 ) {
+    for_each_in_groups(helpers, items, items.len(), task);
+}
+
+/// Hands the items out in at most `groups` runs of neighbours.
+pub(crate) fn for_each_in_groups<T: Send>(
+    helpers: &dyn Helpers,
+    items: &mut [T],
+    groups: usize,
+    task: impl Fn(usize, &mut T) + Sync,
+) {
     struct Items<T>(*mut T);
     // SAFETY: each index is used by one call, so no two threads share an item.
     unsafe impl<T: Send> Sync for Items<T> {}
@@ -56,11 +66,14 @@ pub fn for_each<T: Send>(
         }
     }
     let count = items.len();
+    let size = count.div_ceil(groups.max(1)).max(1);
     let items = Items(items.as_mut_ptr());
-    helpers.run(count, &|index| {
-        assert!(index < count);
-        // SAFETY: run gives out every index once and ends before the slice's borrow does.
-        task(index, unsafe { &mut *items.at(index) });
+    helpers.run(count.div_ceil(size), &|group| {
+        for index in group * size..((group + 1) * size).min(count) {
+            // SAFETY: run gives out every group once and ends before the slice's borrow
+            // does. Different groups hold different indexes, all below count.
+            task(index, unsafe { &mut *items.at(index) });
+        }
     });
 }
 
@@ -75,12 +88,14 @@ mod tests {
             .build()
             .unwrap();
         for count in [0, 1, 2, 7, 64] {
-            let mut items = vec![(0, 0); count];
-            for_each(&pool, &mut items, |index, item| {
-                *item = (item.0 + 1, index);
-            });
-            let expected: Vec<_> = (0..count).map(|index| (1, index)).collect();
-            assert_eq!(items, expected);
+            for groups in [1, 3, 8, 64] {
+                let mut items = vec![(0, 0); count];
+                for_each_in_groups(&pool, &mut items, groups, |index, item| {
+                    *item = (item.0 + 1, index);
+                });
+                let expected: Vec<_> = (0..count).map(|index| (1, index)).collect();
+                assert_eq!(items, expected);
+            }
         }
     }
 }

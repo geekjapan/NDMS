@@ -413,6 +413,13 @@ impl Voice {
         });
     }
 
+    /// Silence a voice that has faded out.
+    pub(super) fn end(&mut self) {
+        self.active = false;
+        self.release();
+        self.clear_envelopes();
+    }
+
     pub(super) fn tick(
         &mut self,
         cfg: &Circuit,
