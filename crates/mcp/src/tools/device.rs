@@ -24,6 +24,7 @@ mod hosted;
 mod keys;
 mod midi;
 pub use hosted::{PluginParameterHost, PluginParameterRequest, PreparedPluginParameters};
+mod mosaic;
 mod raw;
 mod sampler;
 mod text;
@@ -294,6 +295,10 @@ impl Resolved<'_> {
         } else if keys::supports(self) {
             identity["name"] = json!(keys::SLUG);
             identity["profile"] = json!(keys::SLUG);
+            identity["profileVersion"] = json!(1);
+        } else if mosaic::supports(self) {
+            identity["name"] = json!(mosaic::SLUG);
+            identity["profile"] = json!(mosaic::SLUG);
             identity["profileVersion"] = json!(1);
         } else if let Some(profile) = midi::profile(self) {
             profile.identify(&mut identity);
@@ -941,6 +946,8 @@ pub(super) fn query(
                     sampler::profile()
                 } else if keys::supports(&resolved) {
                     keys::profile()
+                } else if mosaic::supports(&resolved) {
+                    mosaic::profile()
                 } else if let Some(profile) = midi::profile(&resolved) {
                     profile.describe()
                 } else {
@@ -952,8 +959,8 @@ pub(super) fn query(
             }
             let mut result = json!({"identity":identity,"profile":profile,"parameterCount":count,
                 "parameters":parameters,"skill":null,"notes":notes});
-            if keys::supports(&resolved) {
-                result["skill"] = json!(keys::SLUG);
+            if keys::supports(&resolved) || mosaic::supports(&resolved) {
+                result["skill"] = result["identity"]["profile"].clone();
                 result["notes"] = json!([]);
             }
             if !numbered.is_empty() {
@@ -973,6 +980,17 @@ pub(super) fn query(
                 && (resolved.address.chain != DeviceKind::Audio || resolved.address.rack.is_some())
             {
                 return Err("text: text ids exist only on top-level built-in audio effects".into());
+            }
+            if mosaic::supports(&resolved) {
+                return mosaic::state(
+                    &resolved,
+                    session,
+                    session.document(),
+                    raw,
+                    transport.playing,
+                    mosaic::include_zones(&args["options"])?,
+                    None,
+                );
             }
             if resolved.address.chain == DeviceKind::Instrument && resolved.address.rack.is_none() {
                 if resolved.kind == 18 {
@@ -1116,6 +1134,8 @@ pub(crate) fn edit_parameters(
         eq8::changes(&target, &parameters, args)?
     } else if sampler::supports(&target) {
         sampler::changes(&target, &parameters, &args["values"], &args["raw"], sample)?
+    } else if mosaic::supports(&target) {
+        mosaic::changes(&target, &parameters, args)?
     } else {
         if keys::supports(&target) && !args["values"].is_null() {
             keys::changes(&parameters, &args["values"], &args["raw"])?
@@ -1176,19 +1196,32 @@ pub(crate) fn edit_parameters(
         ..target
     };
     let raw = !staged.has_eq3_profile()
+        && (!mosaic::supports(&staged) || args["values"].is_null())
         && (!eq8::supports(&staged) || args["values"].is_null())
         && (midi::profile(&staged).is_none()
             || (args["values"].is_null() && args["part"].is_null()))
         && (!sampler::supports(&staged) || args["values"].is_null())
         && (!keys::supports(&staged) || args["values"].is_null());
-    let state = staged.state(
-        raw,
-        transport,
-        &[],
-        (!commands.is_empty()).then_some(document),
-        session,
-        host,
-    )?;
+    let state = if mosaic::supports(&staged) {
+        mosaic::state(
+            &staged,
+            session,
+            document,
+            raw,
+            transport.playing,
+            false,
+            None,
+        )?
+    } else {
+        staged.state(
+            raw,
+            transport,
+            &[],
+            (!commands.is_empty()).then_some(document),
+            session,
+            host,
+        )?
+    };
     if !commands.is_empty() {
         apply(session, DeviceParameterEdit { commands, preview })?;
     }

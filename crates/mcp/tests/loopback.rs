@@ -32,6 +32,8 @@ mod device_actions;
 mod midi_profiles;
 #[path = "loopback/mosaic_import.rs"]
 mod mosaic_import;
+#[path = "loopback/mosaic_profile.rs"]
+mod mosaic_profile;
 #[path = "loopback/prepared_samples.rs"]
 mod prepared_samples;
 
