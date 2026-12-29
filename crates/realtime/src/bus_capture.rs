@@ -4,7 +4,7 @@ use std::sync::{
     Arc,
     atomic::{
         AtomicU64,
-        Ordering::{AcqRel, Acquire},
+        Ordering::{AcqRel, Acquire, Release},
     },
 };
 
@@ -20,6 +20,8 @@ const FRAMES_MASK: u64 = (1 << STATUS_SHIFT) - 1;
 const SEALED: u64 = 1 << STATUS_SHIFT;
 
 type Frame = [f32; 2];
+
+const SILENCE: [Frame; 256] = [[0.0; 2]; 256];
 
 struct Sample {
     index: u64,
@@ -51,11 +53,15 @@ pub enum BusCaptureFault {
 }
 
 #[derive(Default)]
-struct Publication(AtomicU64);
+struct Publication {
+    state: AtomicU64,
+    // One more than the frames committed before the source was deleted, or zero while it exists.
+    source_end: AtomicU64,
+}
 
 impl Publication {
     fn load(&self) -> u64 {
-        self.0.load(Acquire)
+        self.state.load(Acquire)
     }
 
     fn open(&self) -> bool {
@@ -72,7 +78,7 @@ impl Publication {
                 end | status
             };
             // The control thread can only win by sealing this prefix, so no retry is needed.
-            let _ = self.0.compare_exchange(current, next, AcqRel, Acquire);
+            let _ = self.state.compare_exchange(current, next, AcqRel, Acquire);
         }
     }
 
@@ -81,7 +87,7 @@ impl Publication {
     }
 
     fn seal(&self, status: u64) {
-        let _ = self.0.fetch_update(AcqRel, Acquire, |current| {
+        let _ = self.state.fetch_update(AcqRel, Acquire, |current| {
             (current <= FRAMES_MASK).then_some(current | status)
         });
     }
@@ -101,6 +107,14 @@ impl BusCapture {
     pub fn available_frames(&self) -> usize {
         let end = self.publication.load() & FRAMES_MASK;
         usize::try_from(end - self.consumed).unwrap_or(usize::MAX)
+    }
+
+    /// Committed frames after the source track was deleted. They read as silence.
+    pub fn silent_frames(&self) -> u64 {
+        match self.publication.source_end.load(Acquire) {
+            0 => 0,
+            end => (self.publication.load() & FRAMES_MASK) + 1 - end,
+        }
     }
 
     /// Number of dropped frames read as silence in this capture.
@@ -363,8 +377,15 @@ impl Audio {
     }
 
     /// Continue the running take on the graph that replaces its own, on the same source track.
+    /// `source` finds that track again after it was deleted and restored.
     /// A take armed just before that graph was published may still be queued.
-    pub(super) fn carry(&mut self, from: GraphStamp, to: GraphStamp, tracks: Option<&TrackMap>) {
+    pub(super) fn carry(
+        &mut self,
+        from: GraphStamp,
+        to: GraphStamp,
+        tracks: Option<&TrackMap>,
+        source: Option<usize>,
+    ) {
         for _ in 0..QUEUE_CAPACITY {
             if self.active.is_none() {
                 self.active = self.pending.pop().ok();
@@ -393,9 +414,14 @@ impl Audio {
             && let Some(writer) = &mut active.writer
             && let NodeId::Track(track) = writer.node
         {
-            match tracks.next(track) {
-                Some(track) => writer.node = NodeId::Track(track),
-                None => writer.publication.fail(BusCaptureFault::SourceUnavailable),
+            let deleted = writer.publication.source_end.load(Acquire) != 0;
+            let next = (!deleted).then(|| tracks.next(track)).flatten().or(source);
+            if let Some(track) = next {
+                writer.node = NodeId::Track(track);
+                writer.publication.source_end.store(0, Release);
+            } else if !deleted {
+                let frames = writer.publication.load() & FRAMES_MASK;
+                writer.publication.source_end.store(frames + 1, Release);
             }
         }
     }
@@ -484,16 +510,16 @@ impl Writer {
         emit: impl SessionObserver,
         monitor: Option<&mut ndms_engine::MonitorSource<'_>>,
     ) -> bool {
-        let source = self.node;
+        let source = (self.publication.source_end.load(Acquire) == 0).then_some(self.node);
         let start = self.publication.load() & FRAMES_MASK;
         let mut received = 0;
         let mut written = 0;
-        renderer.set_device_recording_source(Some(source));
+        renderer.set_device_recording_source(source);
         let result = renderer.process_device_with_track_monitor(
             frames,
             cue,
             |node, _, samples| {
-                if node == source && source != NodeId::Master {
+                if source == Some(node) && node != NodeId::Master {
                     if written == received {
                         written += self.stage(start + received as u64, samples);
                     }
@@ -508,9 +534,18 @@ impl Writer {
             self.publication.fail(BusCaptureFault::RenderFailed);
             return false;
         }
-        if source == NodeId::Master {
-            received = frames.len();
-            self.stage(start, frames);
+        match source {
+            Some(NodeId::Master) => {
+                received = frames.len();
+                self.stage(start, frames);
+            }
+            Some(_) => {}
+            None => {
+                for block in frames.chunks(SILENCE.len()) {
+                    self.stage(start + received as u64, &SILENCE[..block.len()]);
+                    received += block.len();
+                }
+            }
         }
         if received != frames.len() {
             self.publication.fail(BusCaptureFault::SourceUnavailable);

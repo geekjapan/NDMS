@@ -672,7 +672,6 @@ impl MidiPlayer {
 
         if self.timeline_identity != old.identity
             || replacement.timeline_identity != next.identity
-            || self.audio_enabled != replacement.audio_enabled
             || self.sample_rate != next.sample_rate
         {
             return false;
@@ -739,6 +738,7 @@ impl MidiPlayer {
             replacement.edited_channels[track] =
                 self.edited_channels[from] | if same_voices { 0 } else { before.channels };
         }
+        swap(&mut self.audio_enabled, &mut replacement.audio_enabled);
         swap(&mut self.sources, &mut replacement.sources);
         swap(&mut self.launches, &mut replacement.launches);
         swap(&mut self.repeats, &mut replacement.repeats);

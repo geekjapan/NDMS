@@ -1816,6 +1816,64 @@ fn project_loop_comps_partial_passes_and_defers_midi_replace_until_transport_wra
 }
 
 #[test]
+fn project_loop_passes_end_where_the_internal_source_was_deleted() {
+    let scratch = tempfile::tempdir().unwrap();
+    let source = session(&[TrackKind::Audio, TrackKind::Instrument]);
+    let mut config = project_loop_recording(100);
+    config.audio[0].source = Source::Internal;
+    let (mut stream, recorder) = open(scratch.path(), config).unwrap();
+    // The source goes away 120 frames into the second pass. A third pass is silent.
+    let frames = [[0.25; 2]; 100]
+        .into_iter()
+        .chain([[0.5; 2]; 120])
+        .chain([[0.0; 2]; 130])
+        .collect::<Vec<_>>();
+    assert_eq!(stream.audio[0].push(7, 100, &frames), 350);
+    let mut recording = recorder.finish(450).unwrap();
+    recording.end_internal_audio(320);
+    let place = |recording: &ndms_recording::Recording| {
+        let (saved, _) = recording
+            .prepare_for_adoption(&source, source.stamp())
+            .unwrap();
+        let track = saved.manifest()["tracks"][0].clone();
+        let takes = track["takes"].as_array().cloned().unwrap_or_default();
+        let clips = track["audioClips"].as_array().unwrap();
+        let clips = clips
+            .iter()
+            .map(|clip| {
+                (
+                    clip["startBeat"].clone(),
+                    clip["takeId"].clone(),
+                    saved_audio(&saved, clip),
+                )
+            })
+            .collect::<Vec<_>>();
+        (takes, clips)
+    };
+    let (takes, clips) = place(&recording);
+    assert_eq!(
+        takes
+            .iter()
+            .map(|take| &take["lengthFrames"])
+            .collect::<Vec<_>>(),
+        [&json!(100), &json!(120)]
+    );
+    assert_eq!(
+        clips,
+        [
+            (json!(4.0), takes[1]["id"].clone(), vec![[0.5; 2]; 120]),
+            (json!(6.4), takes[0]["id"].clone(), vec![[0.25; 2]; 80]),
+        ]
+    );
+
+    // It was already gone when the second pass began.
+    recording.end_internal_audio(200);
+    let (takes, clips) = place(&recording);
+    assert!(takes.is_empty());
+    assert_eq!(clips, [(json!(6.0), json!(null), vec![[0.25; 2]; 100])]);
+}
+
+#[test]
 fn interrupted_project_loop_recovery_leaves_unrecorded_space_between_partial_passes() {
     let scratch = tempfile::tempdir().unwrap();
     let (mut stream, recorder) = open(scratch.path(), project_loop_recording(300)).unwrap();

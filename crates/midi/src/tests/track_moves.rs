@@ -215,3 +215,34 @@ fn held_articulation_keys_move_with_their_track() {
         assert_eq!(keys(&run(&mut player, &next, 3000)), [(released, 1, false)]);
     }
 }
+
+#[test]
+fn a_playing_slot_continues_when_the_first_audio_track_arrives_or_leaves() {
+    // The engine prepares the audio part of the player only for a project that has audio.
+    let keys = || {
+        json!({"type":1, "sessionSlots":[{"scene":0, "lengthBeats":1, "notes":[
+            {"pitch":60, "start":0, "length":0.5}
+        ]}]})
+    };
+    let plain = timeline(json!([keys()]), json!({"launchQuant":0}));
+    let audio = timeline(
+        json!([{"type":0,"sessionSlots":[{"scene":0,"lengthBeats":1,"audio":{}}]}, keys()]),
+        json!({"launchQuant":0}),
+    );
+    let mut alone = plain.new_player();
+    alone.queue_slot(&plain, 0, 0).unwrap();
+    let expected = edges(&run(&mut alone, &plain, 3000));
+
+    let mut player = plain.new_player();
+    player.queue_slot(&plain, 0, 0).unwrap();
+    let mut events = run(&mut player, &plain, 600);
+    let mut prepared = audio.new_player_with_audio();
+    assert!(player.rebind_session_tracks(&plain, &audio, &mut prepared, |t| t.checked_sub(1)));
+    events.extend(run(&mut player, &audio, 1100));
+    player.queue_slot(&audio, 0, 0).unwrap();
+    events.extend(run(&mut player, &audio, 100));
+    let mut prepared = plain.new_player();
+    assert!(player.rebind_session_tracks(&audio, &plain, &mut prepared, |t| Some(t + 1)));
+    events.extend(run(&mut player, &plain, 1200));
+    assert_eq!(edges(&events), expected);
+}

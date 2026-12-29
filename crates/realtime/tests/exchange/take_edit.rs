@@ -240,26 +240,41 @@ fn a_recorded_track_is_followed_when_tracks_are_added_removed_and_reordered() {
 }
 
 #[test]
-fn removing_the_recorded_bus_keeps_its_frames_and_the_session_pass() {
+fn a_removed_source_records_silence_until_it_comes_back() {
+    // Nota ea4778c2 stops feeding the lane of a deleted source and keeps the take running
+    // (RenderMainAudio.cpp:105). Silence keeps later frames at the time they were heard.
     let material = material("removed");
     let mut plain = Take::start(material.gains(&[0.5, 1.0]), NodeId::Track(1));
-    plain.run(4);
-    let expected = plain.recorded();
+    plain.run(12);
+    let mut expected = plain.recorded();
 
     let mut take = Take::start(material.gains(&[0.5, 1.0]), NodeId::Track(1));
     take.run(4);
+    assert_eq!(take.bus.silent_frames(), 0);
     take.control
         .carry_take(revision(1), TrackMap::new(&["a", "b"], &["a"]));
     take.control
         .publish(revision(1), material.gains(&[0.5]))
         .unwrap();
     take.run(4);
-    assert_eq!(take.bus.fault(), Some(BusCaptureFault::SourceUnavailable));
-    assert_eq!(take.recorded(), expected);
+    assert_eq!(take.bus.fault(), None);
+    assert_eq!(take.bus.silent_frames(), 4 * BLOCK as u64);
     assert_eq!(
         take.control.snapshot().session_recording_position,
         Some((take.pass.id(), START + 9 * BLOCK as u64))
     );
+    // The map from the previous graph knows nothing about the restored track.
+    take.control
+        .carry_take(revision(2), TrackMap::new(&["a"], &["b", "a"]));
+    take.control.set_take_source(revision(2), 0);
+    take.control
+        .publish(revision(2), material.gains(&[1.0, 0.5]))
+        .unwrap();
+    take.run(4);
+    assert_eq!(take.bus.fault(), None);
+    assert_eq!(take.bus.silent_frames(), 0);
+    expected[4 * BLOCK..8 * BLOCK].fill([0.; 2]);
+    assert_eq!(take.recorded(), expected);
 }
 
 #[test]

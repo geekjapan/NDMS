@@ -18,7 +18,7 @@ impl Desktop {
             return;
         };
         if self.recording.active_slot.is_none() && !capture.follow_project(&workspace.session) {
-            self.playback.follow_take(None);
+            self.playback.leave_take();
         }
     }
 

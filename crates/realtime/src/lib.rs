@@ -271,6 +271,8 @@ struct Graph {
     effect_previews: Arc<effect_preview::Previews>,
     // The new index of every outgoing track, when the running take continues here.
     take_tracks: Option<TrackMap>,
+    // The track that a running take records, if it exists in this graph.
+    take_source: Option<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -695,6 +697,7 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
         previews,
         effect_previews,
         take_tracks: None,
+        take_source: None,
     };
     let snapshot = graph.snapshot([0.0; 2], false, false, 0);
     let (session_control, session_audio) = session::connect();
@@ -744,6 +747,7 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
             pending_hosted_attach: None,
             listener_applied: None,
             take_tracks: None,
+            take_source: None,
             rejected: 0,
             sample_rate: snapshot.sample_rate,
             cached: Cell::new(snapshot),
@@ -798,6 +802,7 @@ pub struct Control {
     listener_applied: Option<Arc<AtomicBool>>,
     // The track order that the next publication gives a running take.
     take_tracks: Option<(GraphStamp, TrackMap)>,
+    take_source: Option<(GraphStamp, usize)>,
     rejected: u64,
     sample_rate: f64,
     cached: Cell<Snapshot>,
@@ -964,6 +969,12 @@ impl Control {
     /// `tracks` starts from the graph published before it.
     pub fn carry_take(&mut self, stamp: GraphStamp, tracks: TrackMap) {
         self.take_tracks = Some((stamp, tracks));
+    }
+
+    /// The index of the track that the running take records, in the publication with this stamp.
+    /// It lets a take continue on a source that was deleted and then restored.
+    pub fn set_take_source(&mut self, stamp: GraphStamp, track: usize) {
+        self.take_source = Some((stamp, track));
     }
 
     /// Queue a prepared graph. A new generation resets the transport. Rejected graphs are
@@ -1283,6 +1294,9 @@ impl Control {
             .take()
             .filter(|(carried, _)| *carried == stamp)
             .map(|(_, tracks)| tracks);
+        let take_source = (self.take_source.take())
+            .filter(|(carried, _)| *carried == stamp)
+            .map(|(_, track)| track);
         let carries_take = take_tracks.is_some() || matches!(position, GraphPosition::TakeTempo);
         let result = if !self.shared.accepting_graphs.load(Acquire) {
             Err(PublishError::Closed)
@@ -1327,6 +1341,7 @@ impl Control {
                 previews,
                 effect_previews,
                 take_tracks,
+                take_source,
             })]);
             if let Some(receipt) = hosted_attach {
                 self.pending_hosted_attach = Some(PendingHostedAttach {
@@ -2691,6 +2706,7 @@ impl AudioEndpoint {
                     current.render_stamp,
                     graph.render_stamp,
                     graph.take_tracks.as_ref(),
+                    graph.take_source,
                 );
             }
             graph

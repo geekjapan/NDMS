@@ -300,19 +300,23 @@ impl Recording {
                     &mut pass, selected, &timeline, &base, &input, &mut media, edited,
                 )?;
             }
-            if !self.config.audio.is_empty() {
-                let (start, frames) = match (self.config.project_loop, self.config.loop_frames) {
-                    (Some(region), Some(length))
-                        if self.takes.len() > 1 && self.explicit_take.is_none() =>
-                    {
-                        (region.start_frame, length)
-                    }
-                    _ => (selected.start_frame, selected.frame_count),
+            for (index, route) in self.config.audio.iter().enumerate() {
+                let whole_loop = self.config.project_loop.is_some()
+                    && self.takes.len() > 1
+                    && self.explicit_take.is_none();
+                let lane = self.audio_lane(index);
+                let mut passes = (lane.iter())
+                    .filter(|(pass, ..)| whole_loop || Some(*pass) == self.selected_take())
+                    .map(|(_, take, frames)| take.start_frame..take.start_frame + frames);
+                let Some(first) = passes.next() else {
+                    continue;
                 };
-                let span = timeline.audio_beat(start, 0)..timeline.audio_beat(start, frames);
-                for route in &self.config.audio {
-                    pass.punch_audio(&mut media, route.track, span.clone())?;
-                }
+                let recorded = passes.fold(first, |span, pass| {
+                    span.start.min(pass.start)..span.end.max(pass.end)
+                });
+                let start = timeline.audio_beat(recorded.start, 0);
+                let end = timeline.audio_beat(recorded.start, recorded.end - recorded.start);
+                pass.punch_audio(&mut media, route.track, start..end)?;
             }
         }
         pass.apply_to(&mut manifest)?;
@@ -345,25 +349,29 @@ impl Recording {
                 self.place_project_loop_audio(track, route_index, timeline)?;
                 continue;
             }
+            let length = self.audio_frames(selected, route_index);
+            if length == 0 {
+                continue;
+            }
             let start = timeline.audio_beat(selected.start_frame, 0);
             let recorded = &selected.audio[route_index];
             let sample = sample_ref(&recorded.path)?;
             let mut clip = json!({
                 "sample": sample, "startBeat": start, "active": true,
-                "sourceOffsetFrames": 0, "lengthFrames": selected.frame_count, "gain": 1
+                "sourceOffsetFrames": 0, "lengthFrames": length, "gain": 1
             });
             if self.config.loop_frames.is_some() {
                 let takes = array(&mut track["takes"])?;
                 let group = next_take_number(takes, "group")?;
                 let first_id = next_take_number(takes, "id")?;
-                for (index, take) in self.takes.iter().enumerate() {
+                for (index, take, length) in self.audio_lane(route_index) {
                     let id = first_id
                         .checked_add(index as i32)
                         .ok_or(RecordingError::TakeSize)?;
                     let audio = &take.audio[route_index];
                     takes.push(json!({
                         "id": id, "number": index + 1, "group": group, "sample": sample_ref(&audio.path)?,
-                        "originBeat": start, "sourceOffsetFrames": 0, "lengthFrames": take.frame_count
+                        "originBeat": start, "sourceOffsetFrames": 0, "lengthFrames": length
                     }));
                     if Some(index) == self.selected_take() {
                         clip["takeId"] = json!(id);
@@ -375,44 +383,62 @@ impl Recording {
         Ok(())
     }
 
+    /// The length of one audio lane. It is shorter than the take once its source was deleted.
+    fn audio_frames(&self, take: &Take, route: usize) -> u64 {
+        match (self.internal_end, &self.config.audio[route].source) {
+            (Some(end), crate::Source::Internal) => {
+                end.saturating_sub(take.capture_start).min(take.frame_count)
+            }
+            _ => take.frame_count,
+        }
+    }
+
+    /// The takes in which one audio lane holds anything, with their index and lane length.
+    fn audio_lane(&self, route: usize) -> Vec<(usize, &Take, u64)> {
+        (self.takes.iter().enumerate())
+            .map(|(index, take)| (index, take, self.audio_frames(take, route)))
+            .filter(|&(_, _, frames)| frames != 0)
+            .collect()
+    }
+
     fn place_project_loop_audio(
         &self,
         track: &mut Value,
         route: usize,
         timeline: &Timeline,
     ) -> Result<(), RecordingError> {
-        let mut group = Vec::new();
-        if self.takes.len() > 1 {
+        let mut lane = (self.audio_lane(route).into_iter())
+            .map(|(index, take, frames)| (index, take, frames, None))
+            .collect::<Vec<_>>();
+        let count = lane.len();
+        if count > 1 {
             let saved = array(&mut track["takes"])?;
             let group_id = next_take_number(saved, "group")?;
             let mut id = next_take_number(saved, "id")?;
             let mut number = next_take_number(saved, "number")?;
-            for (index, take) in self.takes.iter().enumerate() {
+            for (index, (_, take, frames, take_id)) in lane.iter_mut().enumerate() {
                 let sample = sample_ref(&take.audio[route].path)?;
                 saved.push(json!({
                     "id": id, "number": number, "group": group_id, "sample": sample,
                     "originBeat": timeline.beat(take.start_frame),
-                    "sourceOffsetFrames": 0, "lengthFrames": take.frame_count
+                    "sourceOffsetFrames": 0, "lengthFrames": *frames
                 }));
-                group.push(id);
-                if index + 1 < self.takes.len() {
+                *take_id = Some(id);
+                if index + 1 < count {
                     id = id.checked_add(1).ok_or(RecordingError::TakeSize)?;
                     number = number.checked_add(1).ok_or(RecordingError::TakeSize)?;
                 }
             }
         }
-        let last = self.takes.len() - 1;
-        let indices = match self.explicit_take {
-            Some(index) => index..=index,
-            None => 0..=last,
-        };
+        if let Some(selected) = self.explicit_take {
+            lane.retain(|&(index, ..)| index == selected);
+        }
         let clips = array(&mut track["audioClips"])?;
         let first_clip = clips.len();
         let mut covered_until = 0;
-        for index in indices.rev() {
-            let take = &self.takes[index];
+        for (_, take, frames, take_id) in lane.into_iter().rev() {
             let start = take.start_frame.max(covered_until);
-            let end = take.start_frame + take.frame_count;
+            let end = take.start_frame + frames;
             if start >= end {
                 continue;
             }
@@ -422,7 +448,7 @@ impl Recording {
                 "sourceOffsetFrames": start - take.start_frame,
                 "lengthFrames": end - start, "gain": 1
             });
-            if let Some(id) = group.get(index) {
+            if let Some(id) = take_id {
                 clip["takeId"] = json!(id);
             }
             if clips.len() > first_clip && start == covered_until {

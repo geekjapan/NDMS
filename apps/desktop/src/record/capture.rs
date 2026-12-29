@@ -557,6 +557,12 @@ impl BusInput {
         self.next_frame + self.capture.available_frames() as u64
     }
 
+    /// Where the recorded track was deleted. Only silence follows.
+    fn source_end(&self) -> Option<u64> {
+        let silent = self.capture.silent_frames();
+        (silent != 0).then(|| self.end_frame() - silent)
+    }
+
     fn pump(&mut self, generation: u64) {
         let mut samples = [[0.0; 2]; 1024];
         let mut remaining = self.capture.available_frames();
@@ -2460,6 +2466,7 @@ impl Capture {
             origin: self.origin,
             recorder: self.recorder,
             end,
+            internal_end: self.bus.as_ref().and_then(BusInput::source_end),
             report: self.report,
         }
     }
@@ -2470,6 +2477,7 @@ pub(super) struct Finalize {
     origin: Origin,
     recorder: Recorder,
     end: u64,
+    internal_end: Option<u64>,
     report: CaptureReport,
 }
 
@@ -2479,11 +2487,12 @@ impl Finalize {
     }
 
     pub(super) fn finish(mut self) -> Finished {
-        if !self.origin.parameters.is_empty() {
+        let parameters = self.origin.landing_parameters();
+        if !parameters.is_empty() {
             let result = self
                 .origin
                 .parameter_snapshot
-                .checkpoint_parameters(&self.origin.parameters)
+                .checkpoint_parameters(&parameters)
                 .map_err(RecordingError::from)
                 .and_then(|checkpoint| self.recorder.checkpoint_parameters(&checkpoint));
             if let Err(error) = result {
@@ -2494,6 +2503,9 @@ impl Finalize {
         }
         let mut recording = self.recorder.finish(self.end);
         if let Ok(take) = &mut recording {
+            if let Some(end) = self.internal_end {
+                take.end_internal_audio(end);
+            }
             self.origin.place_tracks(take);
         }
         let prepared = recording

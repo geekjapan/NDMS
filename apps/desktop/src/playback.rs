@@ -923,6 +923,8 @@ pub struct Playback {
     arrangement_bus_recording: bool,
     /// The tracks of the last published graph, while a take continues on every later one.
     take_tracks: Option<Vec<TrackId>>,
+    /// The track that the running take records inside the app.
+    take_source: Option<TrackId>,
     arrangement_play_anchor: f64,
     pub(crate) transport_epoch: u64,
     // Unlike callback state, explicit commands do not advance as an owned stop settles.
@@ -3262,6 +3264,12 @@ impl Playback {
                     } else {
                         if let Some(previous) = &self.take_tracks {
                             control.carry_take(target, TrackMap::new(previous, &tracks));
+                            let source = (self.take_source).and_then(|source| {
+                                tracks.iter().position(|track| *track == source)
+                            });
+                            if let Some(source) = source {
+                                control.set_take_source(target, source);
+                            }
                         }
                         match change {
                             GraphChange::Routing

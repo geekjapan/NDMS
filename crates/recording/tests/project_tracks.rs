@@ -195,3 +195,29 @@ fn a_slot_deleted_during_the_take_leaves_the_other_lanes_in_place() {
     }
     assert_eq!(material(&edited, "Slots").1, named(1, "Slots"));
 }
+
+#[test]
+fn a_lane_whose_source_was_deleted_ends_there() {
+    // Nota ea4778c2 makes the clip as long as the lane (EngineRecordingAudio.cpp materialiseCaptureLane).
+    let root = tempfile::tempdir().unwrap();
+    let mut take = take(root.path());
+    let plain = placed(&take, started());
+    take.end_internal_audio(START + 30_007);
+    let ended = placed(&take, started());
+    for name in ["First", "Second"] {
+        let (_, mut expected) = material(&plain, name);
+        assert_eq!(expected["audioClips"][0]["lengthFrames"], END - START);
+        expected["audioClips"][0]["lengthFrames"] = json!(30_007);
+        assert_eq!(material(&ended, name).1, expected);
+    }
+    for name in ["Keys", "Slots"] {
+        assert_eq!(material(&ended, name), material(&plain, name));
+    }
+
+    take.end_internal_audio(START);
+    let silent = placed(&take, started());
+    for (name, track) in [("First", 0), ("Second", 3)] {
+        assert_eq!(material(&silent, name), (vec![], started()[track].clone()));
+    }
+    assert_eq!(material(&silent, "Keys"), material(&plain, "Keys"));
+}

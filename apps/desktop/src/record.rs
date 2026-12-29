@@ -175,11 +175,11 @@ impl Origin {
     ) -> Result<(ProjectDocument, ndms_session::RecordedPass), String> {
         let writes = recording
             .selected_take()
-            .and_then(|index| self.parameters.get(&index));
+            .and_then(|index| self.landing_parameters().remove(&index));
         let candidate = if let Some(writes) = writes {
             let (parameters, _) = self
                 .parameter_snapshot
-                .prepare_recorded_parameters(writes)
+                .prepare_recorded_parameters(&writes)
                 .map_err(|error| error.to_string())?;
             recording.prepare_with_parameters(&parameters)
         } else {
@@ -187,6 +187,18 @@ impl Origin {
             recording.prepare_for_adoption(&snapshot, snapshot.stamp())
         };
         candidate.map_err(|error| error.to_string())
+    }
+
+    /// The recorded automation of each pass, without the controls that were deleted since.
+    fn landing_parameters(&self) -> std::collections::BTreeMap<usize, Vec<parameters::Write>> {
+        let mut passes = self.parameters.clone();
+        if self.landing.is_some() {
+            passes.retain(|_, writes| {
+                writes.retain(|(command, _)| self.parameter_snapshot.records_parameter(command));
+                !writes.is_empty()
+            });
+        }
+        passes
     }
 
     fn place_tracks(&self, recording: &mut Recording) {
@@ -999,7 +1011,7 @@ impl Desktop {
                 self.playback.accept_scene_snapshot_event(event);
             }
         }
-        let capture = if self.playback.playing {
+        let (capture, source) = if self.playback.playing {
             let plan = self
                 .playback
                 .plan_arrangement_rolling(&workspace.session, rolling_retake.then_some(beat))?;
@@ -1029,7 +1041,7 @@ impl Desktop {
                 bus.is_some(),
                 |capture, playback| capture.arm_rolling(playback, bus, follow_session),
             )?;
-            capture
+            (capture, bus)
         } else {
             let bars = self.recording.settings.count_in_bars;
             let source = capture::arrangement_bus(&workspace.session, &input_settings, beat)?;
@@ -1066,14 +1078,15 @@ impl Desktop {
                 }
                 Ok(())
             })?;
-            capture
+            (capture, source)
         };
         if capture.takes_parameters() {
             self.midi_monitor.end_automation_pass();
         }
         self.recording.phase = Phase::Capturing(Box::new(capture));
-        self.playback
-            .follow_take(self.workspace.as_ref().map(|workspace| &workspace.session));
+        if let Some(workspace) = &self.workspace {
+            self.playback.follow_take(&workspace.session, source);
+        }
         Ok(())
     }
 
@@ -1288,7 +1301,7 @@ impl Desktop {
                         }
                     }
                 }
-                self.playback.follow_take(None);
+                self.playback.leave_take();
                 let mut stopped = capture.stop_streams();
                 if self.recording.retry.is_none()
                     && let Some(origin) = stopped.arrangement_origin_mut()

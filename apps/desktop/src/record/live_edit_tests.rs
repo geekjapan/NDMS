@@ -50,6 +50,18 @@ fn until(app: &mut Desktop, ctx: &Context, what: &str, ready: impl Fn(&mut Deskt
     }
 }
 
+/// The beats between which the callback took over the graph of an edit.
+fn while_published(
+    app: &mut Desktop,
+    ctx: &Context,
+    edit: impl FnOnce(&mut Desktop, &Context),
+) -> std::ops::RangeInclusive<f64> {
+    let before = app.playback.recording_test_snapshot().session_beat;
+    edit(app, ctx);
+    play_to(app, ctx, before);
+    before..=app.playback.recording_test_snapshot().session_beat
+}
+
 fn capture(app: &Desktop) -> &Capture {
     let Phase::Capturing(capture) = &app.recording.phase else {
         panic!("the take ended: {:?}", app.recording.message);
@@ -342,4 +354,440 @@ fn an_edit_during_a_midi_take_keeps_every_note_where_it_was_played() {
     assert_eq!(plain.len(), 1);
     assert_eq!(plain[0]["notes"].as_array().unwrap().len(), 1);
     assert_eq!(run(true), plain);
+}
+
+fn name(app: &Desktop, name: &str) -> TrackId {
+    let tracks = manifest(app)["tracks"].as_array().unwrap();
+    track(
+        app,
+        tracks
+            .iter()
+            .position(|track| track["name"] == name)
+            .unwrap(),
+    )
+}
+
+fn names(app: &Desktop) -> Vec<&str> {
+    let tracks = manifest(app)["tracks"].as_array().unwrap();
+    tracks
+        .iter()
+        .map(|track| track["name"].as_str().unwrap())
+        .collect()
+}
+
+#[test]
+fn tracks_move_around_a_running_take_without_changing_a_sample_of_it() {
+    let ctx = Context::default();
+    let transport = json!({"bpm":120});
+    let expected = unedited(&ctx, &transport, 6.0);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = open(bus_project(tmp.path(), transport), &ctx, tmp.path());
+    start_rolling(&mut app, &ctx, 1.0);
+    let edits = [
+        Command::MoveTrack {
+            track: name(&app, "Source"),
+            index: 3,
+        },
+        Command::CreateTrack {
+            kind: ndms_session::TrackKind::Instrument,
+            name: "New".into(),
+        },
+        Command::MoveTrack {
+            track: name(&app, "Take"),
+            index: 2,
+        },
+        Command::DeleteTrack {
+            track: name(&app, "Other"),
+        },
+        Command::DeleteTrack {
+            track: name(&app, "Keys"),
+        },
+    ];
+    let mut beat = 1.5;
+    play_to(&mut app, &ctx, beat);
+    for command in edits {
+        edit(&mut app, &ctx, vec![command]);
+        beat += 0.5;
+        play_to(&mut app, &ctx, beat);
+    }
+    assert_eq!(names(&app), ["Take", "Source", "New"]);
+    history(&mut app, &ctx, ProjectSession::undo);
+    history(&mut app, &ctx, ProjectSession::undo);
+    play_to(&mut app, &ctx, 5.0);
+    history(&mut app, &ctx, ProjectSession::redo);
+    play_to(&mut app, &ctx, 6.0);
+    let edited = manifest(&app)["tracks"].clone();
+    let order = names(&app).join(",");
+    assert_eq!(order, "Keys,Take,Source,New");
+    land(&mut app, &ctx);
+    let take = recorded(&app);
+    assert_same_samples(&take, &expected);
+    assert_eq!(names(&app).join(","), order);
+    assert_eq!(
+        clip(&app, "Take")["startBeat"].as_f64().unwrap(),
+        take.0 as f64 / 24_000.0
+    );
+    history(&mut app, &ctx, ProjectSession::undo);
+    assert_eq!(manifest(&app)["tracks"], edited);
+}
+
+#[test]
+fn a_take_lands_nothing_on_a_deleted_track_and_lands_as_usual_after_undo() {
+    let ctx = Context::default();
+    let transport = json!({"bpm":120});
+    let expected = unedited(&ctx, &transport, 4.0);
+    for restored in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = bus_project(tmp.path(), transport.clone());
+        let mut app = open(project, &ctx, tmp.path());
+        start_rolling(&mut app, &ctx, 1.0);
+        play_to(&mut app, &ctx, 1.5);
+        let target = name(&app, "Take");
+        edit(&mut app, &ctx, vec![Command::DeleteTrack { track: target }]);
+        play_to(&mut app, &ctx, 2.5);
+        let deleted = manifest(&app).clone();
+        if restored {
+            history(&mut app, &ctx, ProjectSession::undo);
+        }
+        play_to(&mut app, &ctx, 4.0);
+        app.recording_action(RecordingAction::Stop, &ctx);
+        until(&mut app, &ctx, "the take", |app| !app.recording.capturing());
+        assert_same_samples(&recorded(&app), &expected);
+        if restored {
+            assert_eq!(clip(&app, "Take")["lengthFrames"], recorded(&app).1.len());
+            continue;
+        }
+        // Nota ea4778c2 lands nothing (EngineRecordingAudio.cpp:212). The journal stays.
+        assert_eq!(manifest(&app), &deleted);
+        let message = app.recording.message.as_ref().unwrap();
+        assert!(message.contains("Recovery journal"), "{message}");
+        let Phase::Review(review) = &app.recording.phase else {
+            unreachable!()
+        };
+        assert!(review.applied.is_none());
+        let journal = ndms_recording::recover(review.recording.directory()).unwrap();
+        assert_eq!(journal.takes()[0].audio.len(), 1);
+    }
+}
+
+#[test]
+fn deleting_the_recorded_source_ends_its_audio_and_the_take_goes_on() {
+    let ctx = Context::default();
+    let transport = json!({"bpm":120});
+    let expected = unedited(&ctx, &transport, 6.0);
+    for restored in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = slots_project(tmp.path(), transport.clone());
+        let mut app = open(project, &ctx, tmp.path());
+        start_rolling(&mut app, &ctx, 1.0);
+        play_to(&mut app, &ctx, 2.5);
+        let source = name(&app, "Source");
+        let deleted = while_published(&mut app, &ctx, |app, ctx| {
+            edit(app, ctx, vec![Command::DeleteTrack { track: source }]);
+        });
+        play_to(&mut app, &ctx, 3.0);
+        launch(&mut app, &ctx, "Keys");
+        play_to(&mut app, &ctx, 4.0);
+        let undone = restored.then(|| {
+            while_published(&mut app, &ctx, |app, ctx| {
+                history(app, ctx, ProjectSession::undo);
+            })
+        });
+        play_to(&mut app, &ctx, 6.0);
+        land(&mut app, &ctx);
+        let (first, last) = slot_clip(&app, "Keys");
+        assert!(first >= 3.0 && last >= 6.0, "{first}..{last}");
+
+        let (start, frames) = recorded(&app);
+        let heard = &expected.1[start - expected.0..];
+        let silent = frames.iter().zip(heard).position(|(a, b)| a != b).unwrap();
+        let beat = |frame: usize| (start + frame) as f64 / 24_000.0;
+        assert!(
+            deleted.contains(&beat(silent)),
+            "{deleted:?} {}",
+            beat(silent)
+        );
+        let length = clip(&app, "Take")["lengthFrames"].as_u64().unwrap() as usize;
+        if let Some(undone) = undone {
+            // Nota ea4778c2 would close the gap and play the rest too early.
+            let back = silent
+                + frames[silent..]
+                    .iter()
+                    .position(|f| *f != [0.0; 2])
+                    .unwrap();
+            assert!(undone.contains(&beat(back)), "{undone:?} {}", beat(back));
+            assert_eq!(frames[back..], heard[back..frames.len()]);
+            assert_eq!(length, frames.len());
+        } else {
+            assert_eq!(length, silent);
+            assert!(frames[silent..].iter().all(|frame| *frame == [0.0; 2]));
+        }
+    }
+}
+
+/// `bus_project` with one looped slot on "Keys", launched on the beat.
+fn slots_project(root: &Path, transport: Value) -> ProjectDocument {
+    let project = bus_project(root, transport);
+    let mut manifest = project.manifest().clone();
+    manifest["session"] = json!({"launchQuant":0.5});
+    manifest["tracks"][2]["midiClips"] = json!([]);
+    manifest["tracks"][2]["sessionSlots"] = json!([{"scene":0,"lengthBeats":1,
+        "notes":[{"pitch":60,"start":0.25,"length":0.5}]}]);
+    project.with_manifest(manifest).unwrap()
+}
+
+fn launch(app: &mut Desktop, ctx: &Context, track: &str) {
+    let track = name(app, track);
+    // These ticks outpace the callback, so slot readbacks can fill the request queue.
+    until(app, ctx, "room for a launch", |app| {
+        app.notice = None;
+        app.dispatch(
+            Action::Studio(crate::studio::StudioPlayback::LaunchSlot { track, scene: 0 }),
+            ctx,
+        );
+        app.notice.is_none()
+    });
+    until(app, ctx, "the slot", |app| {
+        !app.recording.session_clips(session(app)).is_empty()
+    });
+}
+
+fn slot_clips(app: &Desktop, name: &str) -> Vec<Value> {
+    let tracks = manifest(app)["tracks"].as_array().unwrap();
+    let track = tracks.iter().find(|track| track["name"] == name).unwrap();
+    track["midiClips"].as_array().unwrap().clone()
+}
+
+/// The only landed clip of a launched slot.
+fn slot_clip(app: &Desktop, name: &str) -> (f64, f64) {
+    let clips = slot_clips(app, name);
+    assert_eq!(clips.len(), 1, "{clips:?}");
+    let start = clips[0]["startBeat"].as_f64().unwrap();
+    (start, start + clips[0]["lengthBeats"].as_f64().unwrap())
+}
+
+#[test]
+fn a_launched_slot_is_recorded_as_one_clip_while_tracks_move() {
+    let ctx = Context::default();
+    for deleted in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = slots_project(tmp.path(), json!({"bpm":120}));
+        let mut app = open(project, &ctx, tmp.path());
+        start_rolling(&mut app, &ctx, 1.0);
+        launch(&mut app, &ctx, "Keys");
+        play_to(&mut app, &ctx, 2.0);
+        let keys = name(&app, "Keys");
+        edit(
+            &mut app,
+            &ctx,
+            vec![Command::MoveTrack {
+                track: keys,
+                index: 0,
+            }],
+        );
+        play_to(&mut app, &ctx, 2.5);
+        let new = Command::CreateTrack {
+            kind: ndms_session::TrackKind::Instrument,
+            name: "New".into(),
+        };
+        edit(
+            &mut app,
+            &ctx,
+            vec![
+                new,
+                Command::MoveTrack {
+                    track: keys,
+                    index: 2,
+                },
+            ],
+        );
+        play_to(&mut app, &ctx, 3.0);
+        if deleted {
+            edit(
+                &mut app,
+                &ctx,
+                vec![Command::ClearSessionSlot {
+                    track: keys,
+                    scene: 0,
+                }],
+            );
+        }
+        play_to(&mut app, &ctx, 4.0);
+        let stop = app.playback.recording_test_snapshot().session_beat;
+        land(&mut app, &ctx);
+        if deleted {
+            // Nota ea4778c2 writes the slot as it is at the end (EngineSessionPass.cpp, hasClip).
+            assert_eq!(slot_clips(&app, "Keys"), Vec::<Value>::new());
+            continue;
+        }
+        let (start, end) = slot_clip(&app, "Keys");
+        assert_eq!(start.rem_euclid(0.5), 0.0);
+        assert!(end >= stop, "{end} {stop}");
+    }
+}
+
+/// Three armed MIDI tracks, each with an audio effect, and a take that starts at frame 0.
+fn midi_take(root: &Path, ctx: &Context) -> (Desktop, ndms_recording::MidiInput) {
+    let lane = |name: &str| {
+        json!({"type":1, "name":name, "armed":true, "instrument":{"kind":0},
+            "devices":[{"builtinKind":4}]})
+    };
+    let project = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39, "uid":"0f8fad5b-d9cb-469f-a165-70867728950e",
+            "transport":{"bpm":120}, "tracks":[lane("A"), lane("B"), lane("C")]
+        }))
+        .unwrap();
+    let mut app = open(project, ctx, root);
+    let span = ndms_recording::RecordingSpan {
+        start: 0,
+        punch_in: None,
+        punch_out: None,
+        loop_frames: None,
+        project_loop: None,
+    };
+    let (take, input) =
+        Capture::synthetic_midi_preview(root, session(&app), span, &[0, 1, 2], true);
+    app.recording.phase = Phase::Capturing(Box::new(take));
+    (app, input)
+}
+
+fn clock(app: &mut Desktop, ctx: &Context, frame: u64) {
+    let Phase::Capturing(take) = &mut app.recording.phase else {
+        panic!("the take ended: {:?}", app.recording.message);
+    };
+    take.preview_test_clock(frame);
+    tick(app, ctx);
+}
+
+#[test]
+fn midi_lanes_land_on_their_own_tracks_after_one_is_deleted_and_the_rest_moved() {
+    let ctx = Context::default();
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, mut input) = midi_take(tmp.path(), &ctx);
+    let generation = session(&app).stamp().generation;
+    let keys = |released| [0, 1, 2].map(|track| event(track, released));
+    assert_eq!(input.push(generation, 6_001, &keys(false)), 3);
+    clock(&mut app, &ctx, 12_000);
+    let (first, third) = (name(&app, "A"), name(&app, "C"));
+    let delete = Command::DeleteTrack { track: first };
+    let front = Command::MoveTrack {
+        track: third,
+        index: 0,
+    };
+    edit(&mut app, &ctx, vec![delete, front]);
+    assert_eq!(input.push(generation, 36_007, &keys(true)), 3);
+    clock(&mut app, &ctx, 60_000);
+    until(&mut app, &ctx, "both live notes", |app| {
+        let tempo = session(app).playback_tempo().unwrap();
+        capture(app)
+            .arrangement_midi_previews(session(app), &tempo)
+            .len()
+            == 2
+    });
+    land(&mut app, &ctx);
+    assert_eq!(names(&app), ["C", "B"]);
+    // "B" played one semitone above "A", and "C" two.
+    let tracks = manifest(&app)["tracks"].as_array().unwrap();
+    for (track, pitch) in tracks.iter().zip([63, 62]) {
+        let clips = track["midiClips"].as_array().unwrap();
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0]["startBeat"], 0.0);
+        let note = &clips[0]["notes"][0];
+        assert_eq!(note["pitch"], pitch);
+        assert_eq!(note["start"].as_f64().unwrap(), 6_001.0 / 24_000.0);
+        assert_eq!(
+            note["length"].as_f64().unwrap(),
+            36_007.0 / 24_000.0 - 6_001.0 / 24_000.0
+        );
+    }
+}
+
+#[test]
+fn recorded_automation_lands_without_the_controls_that_were_deleted() {
+    // Nota ea4778c2 writes automation into the track or device, so it leaves with them.
+    let ctx = Context::default();
+    let run = |deleted: bool, restored: bool| {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, mut input) = midi_take(tmp.path(), &ctx);
+        let stamp = session(&app).stamp();
+        let keys = |released| [0, 1, 2].map(|track| event(track, released));
+        assert_eq!(input.push(stamp.generation, 6_000, &keys(false)), 3);
+        let track = name(&app, "A");
+        let device = session(&app)
+            .device_id(name(&app, "C"), ndms_session::DeviceKind::Audio, 0)
+            .unwrap();
+        // One finished pointer gesture per control.
+        let gestures = [
+            Command::SetVolume { track, value: 0.25 },
+            Command::SetVolume {
+                track: name(&app, "B"),
+                value: 0.5,
+            },
+            Command::SetDeviceParameter {
+                device,
+                index: 0,
+                value: -3.0,
+            },
+        ];
+        for (command, frame) in gestures.into_iter().zip([12_000, 24_000, 36_000]) {
+            clock(&mut app, &ctx, frame);
+            for released in [false, true] {
+                let _ = ctx.run(Default::default(), |ctx| {
+                    super::parameters::touch(ctx, stamp, command.clone(), released);
+                    app.record_parameter_drags(ctx);
+                    if released {
+                        app.finish_parameter_pointer(ctx);
+                    }
+                });
+                clock(&mut app, &ctx, frame + 6_000);
+            }
+        }
+        if deleted {
+            let edits = vec![
+                Command::DeleteTrack { track },
+                Command::RemoveDevice { device },
+            ];
+            edit(&mut app, &ctx, edits);
+        }
+        assert_eq!(input.push(stamp.generation, 48_000, &keys(true)), 3);
+        clock(&mut app, &ctx, 60_000);
+        if restored {
+            history(&mut app, &ctx, ProjectSession::undo);
+        }
+        land(&mut app, &ctx);
+        let journal = {
+            let Phase::Review(review) = &app.recording.phase else {
+                unreachable!()
+            };
+            ndms_recording::recover(review.recording.directory()).unwrap()
+        };
+        assert!(journal.parameter_recovery_issue().is_none());
+        let tracks = manifest(&app)["tracks"].as_array().unwrap();
+        (tracks.iter())
+            .map(|track| {
+                (
+                    track["automation"].clone(),
+                    track["midiClips"][0]["notes"][0].clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let plain = run(false, false);
+    assert!(
+        plain
+            .iter()
+            .all(|(lanes, note)| lanes[0].is_object() && note.is_object()),
+        "{plain:?}"
+    );
+    assert_eq!(run(true, true), plain);
+    let left = run(true, false);
+    assert_eq!(left[0], plain[1]);
+    assert_eq!(left[1].1, plain[2].1);
+    assert!(
+        left[1].0.as_array().is_none_or(Vec::is_empty),
+        "{:?}",
+        left[1]
+    );
 }

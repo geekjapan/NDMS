@@ -424,6 +424,8 @@ pub struct Recording {
     interrupted: bool,
     // The project's index of every take track, once the project was edited during the take.
     pub(crate) tracks: Option<Vec<Option<usize>>>,
+    // Where the internal lanes end if their source was deleted during the take.
+    pub(crate) internal_end: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -475,6 +477,11 @@ impl Recording {
     /// index of every track of the take, or nothing for a deleted track.
     pub fn follow_tracks(&mut self, tracks: Vec<Option<usize>>) {
         self.tracks = Some(tracks);
+    }
+
+    /// End every internal lane at this capture frame, where its source was deleted.
+    pub fn end_internal_audio(&mut self, frame: u64) {
+        self.internal_end = Some(frame);
     }
 
     /// The same material in the project's track order, without the lanes of deleted tracks.
@@ -540,6 +547,7 @@ impl Recording {
             stats: self.stats,
             interrupted: self.interrupted,
             tracks: None,
+            internal_end: self.internal_end,
         })
     }
 
@@ -937,6 +945,7 @@ fn recover_locked(directory: &Path, stop: Option<Stop>) -> Result<Recording, Rec
             stats,
             interrupted: partial,
             tracks: None,
+            internal_end: None,
         });
     }
 
@@ -1010,6 +1019,7 @@ fn recover_locked(directory: &Path, stop: Option<Stop>) -> Result<Recording, Rec
         stats,
         interrupted: partial,
         tracks: None,
+        internal_end: None,
     })
 }
 

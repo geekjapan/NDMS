@@ -312,9 +312,22 @@ impl Playback {
     }
 
     /// Carry the running take through every graph published from now on, starting from the graph
-    /// of this project. `None` lets the next publication end it.
-    pub(crate) fn follow_take(&mut self, session: Option<&ndms_session::ProjectSession>) {
-        self.take_tracks = session.map(super::track_order);
+    /// of this project.
+    pub(crate) fn follow_take(
+        &mut self,
+        session: &ndms_session::ProjectSession,
+        bus: Option<ndms_engine::NodeId>,
+    ) {
+        self.take_tracks = Some(super::track_order(session));
+        self.take_source = match bus {
+            Some(ndms_engine::NodeId::Track(track)) => session.track_id(track),
+            _ => None,
+        };
+    }
+
+    /// Let the next publication end the running take.
+    pub(crate) fn leave_take(&mut self) {
+        self.take_tracks = None;
     }
 
     pub(crate) fn finish_arrangement_rolling(&mut self) {
