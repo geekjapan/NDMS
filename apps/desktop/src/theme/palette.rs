@@ -65,8 +65,9 @@ pub(crate) fn results(ui: &mut Ui, settings_only: bool) -> egui::ScrollArea {
     let bottom = ui.ctx().content_rect().bottom() - 12.0;
     // An anchored Area remembers the previous result height, even after an
     // empty query. Allow the list to grow again, then shrink to its content.
+    // The list of Settings fits all 17 pages.
     let height = (bottom - ui.next_widget_position().y)
-        .clamp(32.0, if settings_only { 560.0 } else { 404.0 });
+        .clamp(32.0, if settings_only { 595.0 } else { 404.0 });
     egui::ScrollArea::vertical()
         .min_scrolled_height(height)
         .max_height(height)

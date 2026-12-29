@@ -2425,10 +2425,11 @@ fn f1880_reopening_after_a_single_hit_shows_every_settings_page_without_scrollin
             _ => None,
         })
         .collect::<Vec<_>>();
-    // Connections is a page of its own (PreferencesWindow.cs 104).
-    assert_eq!(pages.len(), 16, "{pages:?}");
+    // Assistant and Connections are pages of their own (PreferencesWindow.cs 86 and 104).
+    assert_eq!(pages.len(), 17, "{pages:?}");
     for title in [
         "Audio",
+        "Assistant",
         "Language",
         "Shortcuts",
         "Plug-ins",
