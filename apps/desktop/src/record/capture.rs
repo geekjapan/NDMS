@@ -455,22 +455,6 @@ impl CaptureReport {
     }
 }
 
-impl super::RecordingState {
-    pub(crate) fn seed_keyboard(
-        &mut self,
-        _held: impl Iterator<Item = (Option<u64>, ndms_midi::MidiEventKind)> + Clone,
-    ) {
-        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-        for capture in self.captures_mut() {
-            if let Some(midi) = &mut capture.midi
-                && let Err(error) = midi.seed_keyboard(_held.clone())
-            {
-                capture.report.problem.get_or_insert(error);
-            }
-        }
-    }
-}
-
 pub(super) struct Capture {
     origin: Origin,
     recorder: Recorder,
@@ -928,6 +912,7 @@ impl Capture {
             None
         } else {
             Some(midi::Plan {
+                rolling_since: rolling.as_ref().and_then(|plan| plan.playing_since),
                 ports: midi_masks.into_iter().collect(),
                 mpe: settings.midi_mpe,
                 gamepad_tracks: pad_masks,
@@ -1841,10 +1826,30 @@ impl Capture {
         false
     }
 
-    pub(super) fn virtual_midi(&mut self, _host_time: u64, _event: ndms_midi::MidiEvent) {
+    /// Begin this take with the keys that are already down.
+    pub(super) fn hold(&mut self, _presses: &[crate::held_input::Press]) {
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        if let Some(midi) = &mut self.midi {
+            midi.hold(_presses);
+        }
+    }
+
+    pub(super) fn hold_keyboard(&mut self, _presses: &[crate::held_input::Press]) {
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        if let Some(midi) = &mut self.midi {
+            midi.hold_keyboard(_presses);
+        }
+    }
+
+    pub(super) fn virtual_midi(
+        &mut self,
+        _host_time: u64,
+        _input: crate::held_input::Input,
+        _event: ndms_midi::MidiEvent,
+    ) {
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         if let Some(midi) = &mut self.midi
-            && let Err(error) = midi.virtual_midi(_host_time, _event)
+            && let Err(error) = midi.virtual_midi(_host_time, _input, _event)
         {
             self.report.problem.get_or_insert(error);
         }
@@ -2039,9 +2044,13 @@ impl Capture {
         self.count_in.is_some()
     }
 
+    /// When the callback rendered the first block of this take or of its count-in.
     #[cfg(test)]
     pub(super) fn test_take_host_time(&self) -> Option<u64> {
-        self.count_in.as_ref()?.clock.host_time()
+        match &self.rolling {
+            Some(rolling) => rolling.timing.plan.clock.host_time(),
+            None => self.count_in.as_ref()?.clock.host_time(),
+        }
     }
 
     pub(super) fn count_in_waiting(&self) -> bool {

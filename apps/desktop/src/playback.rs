@@ -11,6 +11,7 @@ mod device_settings;
 mod diagnostics;
 mod dsp_monitor;
 pub(crate) mod external_midi;
+mod held_keys;
 #[cfg(any(
     unix,
     all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
@@ -863,6 +864,8 @@ pub struct Playback {
     midi_input: midi_input::Inputs,
     piano_preview: piano_preview::PianoPreview,
     remote_input: remote::Input,
+    held_keys: held_keys::HeldKeys,
+    rolling_since: Option<u64>,
     output: Option<Output>,
     dropouts: status_audio::DropoutCounter,
     diagnostics: diagnostics::Diagnostics,
@@ -2634,6 +2637,7 @@ impl Playback {
         }
         self.dsp_monitor.stream_changed();
         self.remote_input = remote::Input::default();
+        self.held_keys = Default::default();
         if !self.route.mode.is_exclusive() {
             self.route.mode = OutputMode::Default;
         }
@@ -2729,6 +2733,7 @@ impl Playback {
         }
         self.graph_target = Some(target);
         self.typing.advance_fold(old, target);
+        self.held_keys.advance_fold(old, target);
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         self.midi_input.advance_fold(old, target);
         for stamp in [

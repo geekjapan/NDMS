@@ -7,9 +7,9 @@ use std::rc::{Rc, Weak};
 #[cfg(test)]
 use ndms_io::MidiEvent;
 use ndms_io::{IoError, MidiInput, MidiInputPoll};
+use ndms_midi::MidiEventKind;
 
-mod held;
-pub(crate) use held::{Held, Input};
+use crate::held_input::{Down, Input};
 
 const CAPACITY: usize = 4096;
 
@@ -24,6 +24,8 @@ struct Source {
     #[cfg(test)]
     synthetic: Option<VecDeque<MidiInputPoll>>,
     readers: Vec<Weak<RefCell<Reader>>>,
+    /// What music on this port holds down, for a take that starts later.
+    down: Down,
     surface_claims: usize,
     released_at: Option<u64>,
     disconnected_while_claimed: Option<bool>,
@@ -63,12 +65,10 @@ impl Source {
         self.native.is_some()
     }
 
-    fn drain_before_claim_change(&mut self) {
+    fn dispatch_pending(&mut self) {
         if !self.connected() {
             return;
         }
-        // The backend reports queue loss without a timestamp, so resolve pending input
-        // under the current claim before its owner changes.
         for _ in 0..CAPACITY {
             if matches!(
                 self.poll_and_dispatch(),
@@ -96,6 +96,19 @@ impl Source {
             }
             _ => false,
         };
+        match event {
+            Delivery::Midi(MidiInputPoll::Event(packet)) => {
+                if !claimed && let Some((channel, kind)) = decode(packet.words()[0]) {
+                    self.down
+                        .fold(Some(packet.host_time), Input { device: 0, channel }, kind);
+                }
+            }
+            Delivery::SurfaceClaimed(_)
+            | Delivery::Midi(MidiInputPoll::Overrun | MidiInputPoll::Disconnected) => {
+                self.down.clear();
+            }
+            _ => {}
+        }
         self.readers.retain(|reader| {
             let Some(reader) = reader.upgrade() else {
                 return false;
@@ -186,7 +199,11 @@ impl Subscription {
                 .and_then(Weak::upgrade)
                 .filter(|source| source.borrow().connected());
             let source = match source {
-                Some(source) => source,
+                Some(source) => {
+                    // The new reader starts from what the port already holds down.
+                    source.borrow_mut().dispatch_pending();
+                    source
+                }
                 None => {
                     let source = Rc::new(RefCell::new(Source {
                         native: Some(MidiInput::open(id)?),
@@ -217,6 +234,11 @@ impl Subscription {
         }
     }
 
+    /// The keys and controllers that music on this port holds down.
+    pub(crate) fn down(&self) -> Down {
+        self.source.borrow().down.clone()
+    }
+
     pub(crate) fn surface_claimed(&self) -> bool {
         self.source.borrow().surface_claims != 0
     }
@@ -231,7 +253,9 @@ impl Subscription {
         }
         let mut source = self.source.borrow_mut();
         if matches!((active, source.surface_claims), (true, 0) | (false, 1)) {
-            source.drain_before_claim_change();
+            // The backend reports queue loss without a timestamp, so resolve pending input
+            // under the current claim before its owner changes.
+            source.dispatch_pending();
         }
         if active {
             source.surface_claims += 1;
@@ -337,6 +361,41 @@ impl Subscription {
         }
         Delivery::Midi(MidiInputPoll::Empty)
     }
+}
+
+/// The channel message of a MIDI 1.0 packet.
+pub(crate) fn decode(word: u32) -> Option<(u8, MidiEventKind)> {
+    if word >> 28 != 2 {
+        return None;
+    }
+    let channel = ((word >> 16) & 15) as u8;
+    let a = ((word >> 8) & 127) as u8;
+    let b = (word & 127) as u8;
+    let kind = match (word >> 20) & 15 {
+        9 if b != 0 => MidiEventKind::NoteOn {
+            note_id: 0,
+            pitch: a,
+            velocity: ndms_midi::normalized_velocity(b),
+        },
+        8 | 9 => MidiEventKind::NoteOff {
+            note_id: 0,
+            pitch: a,
+            velocity: b,
+        },
+        10 => MidiEventKind::PolyPressure { pitch: a, value: b },
+        11 if a == 123 => MidiEventKind::AllNotesOff,
+        11 => MidiEventKind::ControlChange {
+            controller: a,
+            value: b,
+        },
+        12 => MidiEventKind::ProgramChange { program: a },
+        13 => MidiEventKind::ChannelPressure { value: a },
+        14 => MidiEventKind::PitchBend {
+            value: u16::from(a) | (u16::from(b) << 7),
+        },
+        _ => return None,
+    };
+    Some((channel, kind))
 }
 
 impl Drop for Subscription {

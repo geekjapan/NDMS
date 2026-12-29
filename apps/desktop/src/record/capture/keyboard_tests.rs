@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::*;
+use crate::held_input::{Input, Press};
 use crate::record::{Phase, RecordingAction};
 use crate::{Action, Desktop, Workspace};
 use eframe::egui::{Context, Event, Key, RawInput};
@@ -137,6 +138,7 @@ fn f0691_virtual_input_respects_the_destination_and_channel_without_a_monitor() 
     for (track, channel, pitch) in [(1, 1, 66), (1, 0, 67), (2, 0, 68), (3, 0, 69), (0, 16, 70)] {
         app.recording.record_virtual_midi(
             host_time,
+            Input::KEYBOARD,
             MidiEvent {
                 track,
                 channel,
@@ -153,6 +155,7 @@ fn f0691_virtual_input_respects_the_destination_and_channel_without_a_monitor() 
     std::thread::sleep(Duration::from_millis(10));
     app.recording.record_virtual_midi(
         ndms_io::midi_host_time(),
+        Input::KEYBOARD,
         MidiEvent {
             track: 1,
             channel: 1,
@@ -543,6 +546,12 @@ fn f0120_auto_arm_keeps_a_held_key_through_the_graph_change_and_allows_cancel() 
                 .pressed_pitches(&app.workspace.as_ref().unwrap().session, track)
                 == Some(1 << 60)
         });
+        // The graph is ready at once, so the first block of the take can still be ahead.
+        until_audio(
+            &mut app,
+            &ctx,
+            |app| matches!(&app.recording.phase, Phase::Capturing(capture) if !capture.count_in_waiting()),
+        );
         frame(&mut app, &ctx, vec![key(Key::A, false)]);
         let saved = finish(app, &ctx);
         let notes = saved["tracks"][0]["midiClips"][0]["notes"]
@@ -709,13 +718,22 @@ fn f0691_rolling_boundary_keeps_only_keys_still_down_when_the_callback_starts() 
     let change = ndms_io::midi_host_time();
     std::thread::sleep(Duration::from_millis(5));
     app.dispatch(Action::Recording(RecordingAction::Toggle), &ctx);
+    let Phase::Capturing(capture) = &mut app.recording.phase else {
+        panic!("missing take: {:?}", app.recording.message);
+    };
+    capture.hold(&[Press {
+        at: press,
+        track: None,
+        input: Input::KEYBOARD,
+        kind: event(60, true).kind,
+    }]);
     app.recording
-        .seed_keyboard(std::iter::once((Some(press), event(60, true).kind)));
-    app.recording.record_virtual_midi(change, event(60, false));
-    app.recording.record_virtual_midi(change, event(64, true));
+        .record_virtual_midi(change, Input::KEYBOARD, event(60, false));
+    app.recording
+        .record_virtual_midi(change, Input::KEYBOARD, event(64, true));
     until_rolling(&mut app, &ctx, 0.02);
     app.recording
-        .record_virtual_midi(ndms_io::midi_host_time(), event(64, false));
+        .record_virtual_midi(ndms_io::midi_host_time(), Input::KEYBOARD, event(64, false));
     app.recording_tick(&ctx);
     std::thread::sleep(Duration::from_millis(10));
     let saved = finish(app, &ctx);

@@ -16,11 +16,29 @@ const BEAT: usize = 24_000;
 const PORT: i32 = 42;
 const OTHER: i32 = 43;
 
+/// Something that can hold a key.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Player {
+    Port,
+    Keyboard,
+    Gamepad,
+    Remote,
+}
+
+const PLAYERS: [Player; 4] = [
+    Player::Port,
+    Player::Keyboard,
+    Player::Gamepad,
+    Player::Remote,
+];
+
 struct Studio {
     ctx: Context,
     app: Desktop,
     clock: SteppedClock,
     ports: BTreeMap<i32, Subscription>,
+    /// Whether the first gamepad button is down, once a gamepad is connected.
+    pad: Option<bool>,
     /// The host time of the take's first frame, and the rendered frames before it.
     origin: Option<(u64, usize)>,
     _recovery: tempfile::TempDir,
@@ -61,6 +79,7 @@ impl Studio {
             app,
             clock,
             ports: ports.into(),
+            pad: None,
             origin: None,
             _recovery: recovery,
         };
@@ -82,6 +101,7 @@ impl Studio {
     }
 
     fn window(&mut self, events: Vec<Event>) {
+        self.sample_pad();
         let app = &mut self.app;
         let input = RawInput {
             events,
@@ -111,13 +131,85 @@ impl Studio {
         );
     }
 
+    /// The host time between the last rendered block and the next one.
+    fn host_time(&self) -> u64 {
+        match self.origin {
+            Some((host, start)) => host_time_after(host, (self.clock.heard().len() - start) as i64),
+            None => ndms_io::midi_host_time(),
+        }
+    }
+
+    fn connect_pad(&mut self) {
+        self.app.settings.current.synthetic_gamepads = true;
+        self.app.settings.current.gamepad_enabled = true;
+        self.app.recording.settings.gamepad = true;
+        self.window(vec![]);
+        self.pad = Some(false);
+        self.window(vec![]);
+    }
+
+    fn sample_pad(&mut self) {
+        let Some(down) = self.pad else { return };
+        let mut buttons = [false; 12];
+        buttons[0] = down;
+        let sample = ndms_io::gamepad::Sample {
+            token: 1,
+            name: c"Synthetic controller",
+            buttons,
+            axes: [0.; 6],
+        };
+        let at = self.host_time();
+        self.app.playback.sample_gamepads(&[sample], at);
+    }
+
+    /// Press or let go of middle C.
+    fn key(&mut self, player: Player, down: bool) -> usize {
+        let now = self.clock.heard().len();
+        match player {
+            Player::Port => return self.send(PORT, [if down { 0x90 } else { 0x80 }, 60, 100]),
+            Player::Keyboard => self.window(vec![Event::Key {
+                key: eframe::egui::Key::A,
+                physical_key: None,
+                pressed: down,
+                repeat: false,
+                modifiers: Default::default(),
+            }]),
+            Player::Gamepad => {
+                self.pad = Some(down);
+                self.window(vec![]);
+            }
+            Player::Remote => {
+                let host_time = Some(self.host_time());
+                let app = &mut self.app;
+                let session = &app.workspace.as_ref().unwrap().session;
+                let track = session.track_id(0).unwrap();
+                let event = ndms_remote::RemoteEvent {
+                    host_time,
+                    connection: 7,
+                    generation: session.stamp().generation,
+                    action: if down {
+                        ndms_remote::HostAction::NoteOn {
+                            track,
+                            pitch: 60,
+                            velocity: 100. / 127.,
+                        }
+                    } else {
+                        ndms_remote::HostAction::NoteOff { track, pitch: 60 }
+                    },
+                };
+                app.playback
+                    .remote_input(session, &event, &mut app.recording);
+                assert_eq!(app.playback.error, None);
+                self.window(vec![]);
+            }
+        }
+        now
+    }
+
     /// Send a message now, between two blocks.
     fn send(&mut self, port: i32, bytes: [u8; 3]) -> usize {
         let now = self.clock.heard().len();
-        let host = match self.origin {
-            Some((host, start)) => host_time_after(host, (now - start) as i64),
-            None => ndms_io::midi_host_time(),
-        };
+        let host = self.host_time();
         let word = u32::from_be_bytes([0x20, bytes[0], bytes[1], bytes[2]]);
         self.ports[&port].queue_packet_for_test(ndms_io::MidiEvent::new(host, &[word]).unwrap());
         self.window(vec![]);
@@ -372,5 +464,231 @@ fn f0863_a_key_held_through_record_and_stop_ends_when_it_is_let_go() {
     studio.run(5);
     studio.send(PORT, [0x80, 60, 0]);
     studio.run(50);
+    assert_silent(&mut studio);
+}
+
+/// Every player presses the key in turn, and `last` lets go last.
+fn share_a_key(studio: &mut Studio, players: &[Player], last: Player) -> (usize, usize) {
+    let from = studio.clock.heard().len();
+    for &player in players {
+        studio.key(player, true);
+        studio.run(5);
+    }
+    for &player in players.iter().filter(|&&player| player != last) {
+        studio.key(player, false);
+        studio.run(5);
+    }
+    let until = studio.key(last, false);
+    studio.run(20);
+    (from, until)
+}
+
+#[test]
+fn f0863_every_player_on_a_key_shares_one_note_at_rest() {
+    let tracks = json!([track(json!({}))]);
+    let blocks = 5 * (2 * PLAYERS.len() - 1);
+    let expected = played_at_rest(tracks.clone(), blocks, 20);
+    for last in PLAYERS {
+        let mut studio = Studio::new(tracks.clone(), json!({}));
+        studio.connect_pad();
+        let (from, _) = share_a_key(&mut studio, &PLAYERS, last);
+        let heard = &studio.clock.heard()[from..];
+        assert_eq!(difference(heard, &expected), (0., 0), "{last:?}");
+        assert_silent(&mut studio);
+    }
+}
+
+#[test]
+fn f0863_players_on_a_key_record_the_note_they_play() {
+    // A computer key has the time of its frame, which a stepped clock does not follow.
+    let players = [Player::Port, Player::Gamepad, Player::Remote];
+    let tracks = json!([track(json!({}))]);
+    let expected = played_at_rest(tracks.clone(), 5 * (2 * players.len() - 1), 20);
+    for last in players {
+        let mut studio = Studio::new(tracks.clone(), json!({}));
+        studio.connect_pad();
+        studio.record();
+        studio.run(10);
+        let key = share_a_key(&mut studio, &players, last);
+        let heard = &studio.clock.heard()[key.0..];
+        assert_eq!(difference(heard, &expected), (0., 0), "{last:?}");
+        studio.stop();
+        assert_eq!(studio.notes(0), [studio.landed(key, 0)], "{last:?}");
+        assert_silent(&mut studio);
+    }
+}
+
+#[test]
+fn f0863_a_key_held_at_record_starts_the_take() {
+    for bars in [0, 1] {
+        for player in PLAYERS {
+            let mut studio = Studio::new(json!([track(json!({}))]), json!({}));
+            studio.connect_pad();
+            studio.app.recording.settings.count_in_bars = bars;
+            studio.key(player, true);
+            studio.run(5);
+            studio.record();
+            studio.run(20);
+            let until = studio.key(player, false);
+            studio.run(5);
+            let lead = usize::from(bars) * 4 * BEAT;
+            studio.run(lead / BLOCK as usize);
+            studio.stop();
+            let from = studio.origin.unwrap().1;
+            let (pitch, start, end) = studio.landed((from, until), lead);
+            let notes = studio.notes(0);
+            assert_eq!(notes.len(), 1, "{player:?} {bars} {notes:?}");
+            assert_eq!(
+                (notes[0].0, notes[0].1),
+                (pitch, start),
+                "{player:?} {bars}"
+            );
+            if player == Player::Keyboard {
+                assert!(notes[0].2 > start, "{bars} {notes:?}");
+            } else {
+                assert_eq!(notes[0].2, end, "{player:?} {bars}");
+            }
+            assert_silent(&mut studio);
+        }
+    }
+}
+
+#[test]
+fn f0863_a_key_let_go_before_record_stays_out_of_the_take() {
+    for player in PLAYERS {
+        let mut studio = Studio::new(json!([track(json!({}))]), json!({}));
+        studio.connect_pad();
+        studio.key(player, true);
+        studio.key(player, false);
+        studio.record();
+        studio.run(5);
+        let key = play_a_key(&mut studio, OTHER);
+        studio.stop();
+        assert_eq!(studio.notes(0), [studio.landed(key, 0)], "{player:?}");
+    }
+}
+
+#[test]
+fn f0863_a_key_held_on_a_running_transport_keeps_the_time_it_went_down() {
+    for player in [Player::Port, Player::Gamepad, Player::Remote] {
+        let mut studio = Studio::new(json!([track(json!({}))]), json!({}));
+        studio.connect_pad();
+        studio.app.playback.play_recording_test_clock();
+        studio.run(20);
+        let before = ndms_io::midi_host_time();
+        studio.key(player, true);
+        let after = ndms_io::midi_host_time();
+        studio.run(5);
+        studio.record();
+        let first = studio.app.playback.test_clock_position() as i64;
+        studio.step();
+        let (origin, _) = studio.origin.expect("the take joins the transport");
+        studio.run(5);
+        studio.key(player, false);
+        studio.run(5);
+        studio.stop();
+        let pressed =
+            |at| first - ndms_io::midi_host_delta_frames(at, origin, RATE as u32).unwrap();
+        let notes = studio.notes(0);
+        assert_eq!(notes.len(), 1, "{player:?} {notes:?}");
+        let (pitch, start, end) = notes[0];
+        assert_eq!((pitch, end), (60, first + 6 * BLOCK as i64), "{player:?}");
+        assert!(
+            (pressed(before)..=pressed(after)).contains(&start),
+            "{player:?} {start} {}..{}",
+            pressed(before),
+            pressed(after)
+        );
+    }
+}
+
+#[test]
+fn f0863_a_take_starts_with_the_controllers_that_are_away_from_rest() {
+    let mut studio = Studio::new(json!([track(json!({}))]), json!({}));
+    for bytes in [
+        [0xb0, 64, 127],
+        [0xb0, 1, 80],
+        [0xe0, 0, 96],
+        // These are back at rest.
+        [0xb0, 11, 90],
+        [0xb0, 11, 0],
+        [0xd0, 60, 0],
+        [0xd0, 0, 0],
+    ] {
+        studio.send(PORT, bytes);
+    }
+    studio.run(5);
+    studio.record();
+    studio.run(10);
+    let key = play_a_key(&mut studio, PORT);
+    studio.stop();
+    assert_eq!(studio.notes(0), [studio.landed(key, 0)]);
+    let session = &studio.app.workspace.as_ref().unwrap().session;
+    let clip = &session.document().manifest()["tracks"][0]["midiClips"][0];
+    let first: Vec<_> = crate::song::array(&clip["controllers"])
+        .iter()
+        .map(|curve| {
+            let first = |points: &str| curve[points][0].as_f64().unwrap();
+            (
+                curve["ctl"].as_u64().unwrap(),
+                first("beats"),
+                first("values"),
+            )
+        })
+        .collect();
+    let expected = [
+        (1, 0., 80. / 127.),
+        (64, 0., 1.),
+        (128, 0., f64::from(ndms_midi::normalized_wheel(96 << 7))),
+    ];
+    assert_eq!(first, expected, "{clip}");
+}
+
+#[test]
+fn f0863_arming_and_a_new_input_keep_the_graph_and_every_other_note() {
+    let tracks = json!([
+        track(json!({})),
+        track(json!({"armed":false})),
+        track(json!({"midiInputUid": crate::record::midi_source_uid(OTHER)})),
+    ]);
+    let take = |edit: bool| {
+        let mut studio = Studio::new(tracks.clone(), json!({}));
+        let from = studio.key(Player::Port, true);
+        studio.run(5);
+        if edit {
+            let session = &studio.app.workspace.as_ref().unwrap().session;
+            let [_, b, c] = [0, 1, 2].map(|index| session.track_id(index).unwrap());
+            let commands = vec![
+                ndms_session::Command::SetArmed {
+                    track: b,
+                    value: true,
+                },
+                ndms_session::Command::SetTrackMidiInput {
+                    track: c,
+                    input: ndms_session::MidiInputRouting::All(!0),
+                },
+            ];
+            let stamp = session.stamp();
+            studio
+                .app
+                .dispatch(Action::PanelCommands(stamp, commands), &studio.ctx);
+            let session = &studio.app.workspace.as_ref().unwrap().session;
+            assert!(studio.app.playback.studio_ready(session));
+        }
+        studio.run(20);
+        studio.key(Player::Port, false);
+        studio.run(20);
+        (studio.clock.heard()[from..].to_vec(), studio)
+    };
+    let (expected, _) = take(false);
+    let (heard, mut studio) = take(true);
+    assert_eq!(difference(&heard, &expected), (0., 0));
+    // The next key plays all three tracks.
+    let from = studio.key(Player::Port, true);
+    studio.run(5);
+    let once = loudness(&expected[..5 * BLOCK as usize]);
+    let thrice = loudness(&studio.clock.heard()[from..]);
+    assert!((thrice / once - 3.).abs() < 1e-3, "{once} {thrice}");
+    studio.key(Player::Port, false);
     assert_silent(&mut studio);
 }

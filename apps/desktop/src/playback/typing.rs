@@ -5,7 +5,9 @@ use ndms_engine::LiveMidiEvent;
 use ndms_midi::{MidiEvent, MidiEventKind};
 use ndms_realtime::{Control, GraphStamp, LiveMidiSubmitError};
 
+use super::held_keys::Live;
 use super::{array, stamp};
+use crate::held_input::{Input, Press};
 use crate::{Desktop, devices_editor::VoltBendPreview, focused_text};
 
 mod gamepad;
@@ -16,6 +18,9 @@ const PIANO_KEYS: usize = 2 * PIANO_ACTIONS;
 const LOCAL: usize = 0;
 const EDITOR: usize = 1;
 const DETACHED: usize = 2;
+
+/// The held notes of one kind of input, with the time each was pressed.
+type Presses = std::collections::BTreeMap<u8, (u64, MidiEventKind)>;
 
 #[derive(Clone, Default)]
 pub(crate) struct TypingInput {
@@ -72,15 +77,34 @@ impl TypingInput {
     }
 }
 
+fn presses(input: Input, presses: &Presses) -> impl Iterator<Item = Press> + '_ {
+    presses.values().map(move |&(at, kind)| Press {
+        at,
+        track: None,
+        input,
+        kind,
+    })
+}
+
+/// The clock that stamps live input.
+pub(super) fn host_time() -> u64 {
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    return ndms_io::midi_host_time();
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    0
+}
+
 pub(super) struct Typing {
     stamp: Option<GraphStamp>,
     armed: Vec<usize>,
+    /// Record armed a track for the keys that are already down.
+    armed_by_record: bool,
     audition: Option<(usize, u8)>,
     volt_bend: VoltBendPreview,
     keys: Option<[Option<Key>; PIANO_KEYS]>,
     holds: [[Option<u8>; PIANO_KEYS]; 3],
     key_events: Vec<MidiEventKind>,
-    presses: std::collections::BTreeMap<u8, (Option<u64>, MidiEventKind)>,
+    presses: Presses,
     detached_viewport: Option<ViewportId>,
     octave: i8,
     velocity: u8,
@@ -92,6 +116,7 @@ impl Default for Typing {
         Self {
             stamp: None,
             armed: Vec::new(),
+            armed_by_record: false,
             audition: None,
             volt_bend: VoltBendPreview::default(),
             keys: None,
@@ -116,7 +141,7 @@ impl Typing {
 
     fn bind(
         &mut self,
-        mut control: Option<&mut Control>,
+        mut live: Option<&mut Live<'_>>,
         ready: Option<&ndms_session::ProjectSession>,
         keys: [Option<Key>; PIANO_KEYS],
         keep_held: bool,
@@ -126,10 +151,10 @@ impl Typing {
             let continuing = keep_held && self.keys == Some(keys);
             if !continuing {
                 for hand in [LOCAL, EDITOR, DETACHED] {
-                    self.release(control.as_deref_mut(), hand);
+                    self.release(live.as_deref_mut(), hand);
                 }
             }
-            let _ = self.audition(control, None);
+            let _ = self.audition(live.map(|live| &mut *live.control), None);
             self.keys = Some(keys);
             self.stamp = target;
             self.armed.clear();
@@ -141,113 +166,66 @@ impl Typing {
         false
     }
 
-    fn change_arms(&mut self, control: Option<&mut Control>, next: Vec<usize>) {
+    /// Follow the armed tracks and return the new ones.
+    fn change_arms(&mut self, live: Option<&mut Live<'_>>, next: Vec<usize>) -> Vec<usize> {
         if next == self.armed {
-            return;
+            return Vec::new();
         }
-        if let (Some(control), Some(graph)) = (control, self.stamp) {
-            let removed = self
-                .armed
-                .iter()
-                .copied()
-                .filter(|i| !next.contains(i))
-                .collect::<Vec<_>>();
-            if !removed.is_empty() {
-                for &pitch in self.presses.keys() {
-                    let _ = Self::send_note(
-                        control,
-                        graph,
-                        &removed,
-                        self.note_kind(None, pitch, false),
-                    );
-                }
-            }
+        if let Some(live) = live {
+            let _ = live.let_go(|track, input| input == Input::KEYBOARD && !next.contains(&track));
         }
-        self.armed = next;
+        let last = std::mem::replace(&mut self.armed, next);
+        let joined = self.armed.iter().filter(|track| !last.contains(track));
+        joined.copied().collect()
     }
 
-    fn send(
+    /// Play one track for an editor. Its note is apart from the keys that players hold.
+    fn send_audition(
         &self,
         control: Option<&mut Control>,
-        row_track: Option<usize>,
-        pitch: u8,
-        down: bool,
-        audition_velocity: Option<f32>,
+        (track, pitch): (usize, u8),
+        velocity: Option<f32>,
     ) -> Result<(), LiveMidiSubmitError> {
         let (Some(control), Some(graph)) = (control, self.stamp) else {
             return Ok(());
         };
-        let mut kind = self.note_kind(row_track, pitch, down);
-        if let (MidiEventKind::NoteOn { velocity, .. }, Some(value)) =
-            (&mut kind, audition_velocity)
-        {
-            *velocity = value;
-        }
-        let tracks = row_track
-            .as_ref()
-            .map_or(self.armed.as_slice(), std::slice::from_ref);
-        Self::send_note(control, graph, tracks, kind)
-    }
-
-    fn send_note(
-        control: &mut Control,
-        graph: GraphStamp,
-        tracks: &[usize],
-        kind: MidiEventKind,
-    ) -> Result<(), LiveMidiSubmitError> {
-        let batch = tracks
-            .iter()
-            .map(|&track| {
-                LiveMidiEvent::new(MidiEvent {
-                    frame_offset: 0,
-                    track,
-                    role: 0,
-                    channel: 0,
-                    kind,
-                })
-            })
-            .collect::<Vec<_>>();
-        let result = control.enqueue_live_midi(graph, &batch);
-        if matches!(kind, MidiEventKind::NoteOff { .. }) && result == Err(LiveMidiSubmitError::Full)
-        {
+        let note_id = 0xc000_0000_0000_0080 | u64::from(pitch);
+        let kind = match velocity {
+            Some(velocity) => MidiEventKind::NoteOn {
+                note_id,
+                pitch,
+                velocity,
+            },
+            None => MidiEventKind::NoteOff {
+                note_id,
+                pitch,
+                velocity: 0,
+            },
+        };
+        let event = LiveMidiEvent::new(MidiEvent {
+            frame_offset: 0,
+            track,
+            role: 0,
+            channel: 0,
+            kind,
+        });
+        let result = control.enqueue_live_midi(graph, &[event]);
+        if velocity.is_none() && result == Err(LiveMidiSubmitError::Full) {
             control.release_live_voices();
         }
         result
     }
 
-    fn note_kind(&self, row_track: Option<usize>, pitch: u8, down: bool) -> MidiEventKind {
-        // A Pattern row and the typing keyboard can hold the same pitch independently.
-        let note_id =
-            0xc000_0000_0000_0000 | (u64::from(row_track.is_some()) << 7) | u64::from(pitch);
-        if down {
-            MidiEventKind::NoteOn {
-                note_id,
-                pitch,
-                velocity: ndms_midi::normalized_velocity(if row_track.is_some() {
-                    127
-                } else {
-                    self.velocity
-                }),
-            }
-        } else {
-            MidiEventKind::NoteOff {
-                note_id,
-                pitch,
-                velocity: 0,
-            }
-        }
+    fn press(&self, input: Input, pitch: u8) -> MidiEventKind {
+        input.press(pitch, ndms_midi::normalized_velocity(self.velocity))
     }
 
     fn pitch_held(&self, pitch: u8) -> bool {
-        self.keyboard_pitch_held(pitch) || self.gamepads.held.values().any(|&p| p == pitch)
-    }
-
-    fn keyboard_pitch_held(&self, pitch: u8) -> bool {
         self.holds.iter().flatten().any(|&p| p == Some(pitch))
     }
 
     fn continued_press(&self, pitch: u8) -> bool {
-        self.keyboard_pitch_held(pitch)
+        self.pitch_held(pitch)
             && !self.key_events.iter().any(|kind| {
                 matches!(kind, MidiEventKind::NoteOff { pitch: released, .. } if *released == pitch)
             })
@@ -266,10 +244,10 @@ impl Typing {
             return Ok(());
         }
         if let Some((track, pitch)) = self.audition.take() {
-            self.send(control.as_deref_mut(), Some(track), pitch, false, None)?;
+            self.send_audition(control.as_deref_mut(), (track, pitch), None)?;
         }
         if let Some((track, pitch, velocity)) = pressed {
-            self.send(control, Some(track), pitch, true, Some(velocity))?;
+            self.send_audition(control, (track, pitch), Some(velocity))?;
             self.audition = Some((track, pitch));
         }
         Ok(())
@@ -277,7 +255,7 @@ impl Typing {
 
     fn key(
         &mut self,
-        control: Option<&mut Control>,
+        live: Option<&mut Live<'_>>,
         hand: usize,
         step: usize,
         down: bool,
@@ -287,8 +265,10 @@ impl Typing {
                 && pitch != CONTROL
                 && !self.pitch_held(pitch)
             {
-                self.key_events.push(self.note_kind(None, pitch, false));
-                self.send(control, None, pitch, false, None)?;
+                self.key_events.push(Input::KEYBOARD.lift(pitch, 0));
+                if let Some(live) = live {
+                    live.lift(Input::KEYBOARD, pitch)?;
+                }
             }
             return Ok(());
         }
@@ -315,9 +295,14 @@ impl Typing {
             note => {
                 let pitch = (60 + self.octave * 12 + note as i8) as u8;
                 if !self.pitch_held(pitch) {
-                    self.key_events.push(self.note_kind(None, pitch, true));
+                    let press = self.press(Input::KEYBOARD, pitch);
+                    self.key_events.push(press);
                     self.holds[hand][step] = Some(pitch);
-                    return self.send(control, None, pitch, true, None);
+                    let (Some(live), Some(graph)) = (live, self.stamp) else {
+                        return Ok(());
+                    };
+                    let armed = self.armed.iter().copied();
+                    return live.play(graph, armed, Input::KEYBOARD, &[press]);
                 }
                 pitch
             }
@@ -326,14 +311,19 @@ impl Typing {
         Ok(())
     }
 
-    fn release(&mut self, mut control: Option<&mut Control>, hand: usize) {
+    fn release(&mut self, mut live: Option<&mut Live<'_>>, hand: usize) {
         for step in 0..self.holds[hand].len() {
-            let _ = self.key(control.as_deref_mut(), hand, step, false);
+            let _ = self.key(live.as_deref_mut(), hand, step, false);
         }
     }
 }
 
 impl super::Playback {
+    /// The next frame sounds the held keys on the track that Record has just armed.
+    pub(crate) fn record_armed_a_track(&mut self) {
+        self.typing.armed_by_record = true;
+    }
+
     pub(crate) fn keyboard_pitches(&self) -> u128 {
         self.typing
             .holds
@@ -341,8 +331,21 @@ impl super::Playback {
             .flatten()
             .filter_map(|&pitch| pitch)
             .filter(|&pitch| pitch != CONTROL)
-            .chain(self.typing.gamepads.held.values().copied())
+            .chain(self.typing.gamepads.playing())
             .fold(0, |mask, pitch| mask | (1 << pitch))
+    }
+
+    /// The keys that are down on gamepads and Remote.
+    pub(crate) fn held_presses(&self) -> Vec<Press> {
+        let gamepads = &self.typing.gamepads.presses;
+        presses(Input::GAMEPAD, gamepads)
+            .chain(self.remote_input.presses())
+            .collect()
+    }
+
+    /// Note when the running transport started, as the players' keys see it.
+    fn follow_transport(&mut self, now: u64) {
+        self.rolling_since = self.playing.then(|| self.rolling_since.unwrap_or(now));
     }
 
     pub(crate) fn keyboard_status(&self) -> Option<String> {
@@ -389,7 +392,7 @@ impl Desktop {
         let gamepad_project = available || (project_available && self.settings.showing_gamepads());
         let editing = available && !self.recording.busy();
         let taking_keys =
-            available && (self.recording.preparing_arm() || self.recording.accepts_live_input());
+            available && (self.recording.preparing() || self.recording.accepts_live_input());
         let keyboard_available = editing || taking_keys;
         let gamepad_enabled = !self.exit_approved && self.settings.current.gamepad_input_enabled();
         let take = self
@@ -402,8 +405,8 @@ impl Desktop {
                 || ctx.input(|input| {
                     input.focused && !input.events.contains(&Event::WindowFocused(false))
                 }));
-        let gamepad_available =
-            gamepad_mapping_available && (!self.recording.busy() || take.is_some());
+        let gamepad_available = gamepad_mapping_available
+            && (keyboard_available || take.is_some() || !self.recording.busy());
         let ready = self.workspace.as_ref().filter(|w| {
             (keyboard_available || gamepad_available) && self.playback.studio_ready(&w.session)
         });
@@ -477,32 +480,40 @@ impl Desktop {
                 tracks: armed_tracks(&w.session).collect(),
                 take: take.clone(),
             });
+        let now = host_time();
+        self.playback.follow_transport(now);
         let typing = &mut self.playback.typing;
-        let mut control = self.playback.output.as_mut().map(|output| output.control());
-        if let Err(error) =
-            self.playback
-                .piano_preview
-                .update(ctx, control.as_deref_mut(), piano_preview)
-        {
+        let mut live = self.playback.output.as_mut().map(|output| Live {
+            control: output.control(),
+            keys: &mut self.playback.held_keys,
+        });
+        if let Err(error) = self.playback.piano_preview.update(
+            ctx,
+            live.as_mut().map(|live| &mut *live.control),
+            piano_preview,
+        ) {
             self.playback.error = Some(error);
         }
-        let now = gamepad::host_time();
+        if let (Some(live), Some(workspace)) = (&mut live, &self.workspace) {
+            live.follow(&workspace.session);
+        }
         let mut output = gamepad::Output {
-            control,
+            live,
             take: take.as_ref().map(|(path, start)| (path.as_path(), *start)),
             notes: Vec::new(),
             error: None,
         };
         let overrun = poll.overrun;
         let sampled_at = poll.sampled_at;
-        let receiving =
-            typing.gamepad_bind(&mut output, route, typing.keys != Some(keys), &poll, now);
+        let receiving = typing.gamepad_bind(&mut output, route, &poll, now);
+        let armed_by_record = ready.is_some() && std::mem::take(&mut typing.armed_by_record);
         let restore_keys = typing.bind(
-            output.control.as_deref_mut(),
+            output.live.as_mut(),
             ready.map(|w| &w.session),
             keys,
             taking_keys,
         );
+        let mut joined = Vec::new();
         if let Some(workspace) = ready {
             let pending = self.recording.pending_arms(&workspace.session);
             let tracks = keyboard_tracks(&workspace.session, |index, armed| {
@@ -513,17 +524,17 @@ impl Desktop {
                     .copied()
                     .unwrap_or(armed)
             });
-            typing.change_arms(output.control.as_deref_mut(), tracks.collect());
+            joined = typing.change_arms(output.live.as_mut(), tracks.collect());
         }
         if let Err(error) = typing.audition(
-            output.control.as_deref_mut(),
+            output.live.as_mut().map(|live| &mut *live.control),
             ready.filter(|_| editing).and(audition),
         ) {
             self.playback.error = Some(format!("Note audition was dropped. {error}"));
         }
         typing.volt_bend.update(
             ctx,
-            output.control.as_deref_mut(),
+            output.live.as_mut().map(|live| &mut *live.control),
             self.workspace.as_ref().map(|workspace| &workspace.session),
             editing && ready.is_some(),
         );
@@ -541,16 +552,16 @@ impl Desktop {
         let detached = detached.filter(|_| keyboard_available);
         let viewport = detached.as_ref().map(|input| input.viewport);
         if typing.detached_viewport != viewport {
-            typing.release(output.control.as_deref_mut(), DETACHED);
+            typing.release(output.live.as_mut(), DETACHED);
             typing.detached_viewport = viewport;
         }
         for (hand, active) in [(LOCAL, local.is_some()), (EDITOR, editor.is_some())] {
             if !active {
-                typing.release(output.control.as_deref_mut(), hand);
+                typing.release(output.live.as_mut(), hand);
             }
         }
         let mut submit = |hand, step, down| {
-            if let Err(e) = typing.key(output.control.as_deref_mut(), hand, step, down) {
+            if let Err(e) = typing.key(output.live.as_mut(), hand, step, down) {
                 self.playback.error = Some(format!("Keyboard note was dropped. {e}"));
             }
         };
@@ -570,24 +581,33 @@ impl Desktop {
                 }
             }
         }
-        if restore_keys
-            && let (Some(control), Some(graph)) = (output.control.as_deref_mut(), typing.stamp)
+        let silent = if restore_keys {
+            typing.armed.clone()
+        } else if armed_by_record && taking_keys {
+            joined
+        } else {
+            Vec::new()
+        };
+        if !silent.is_empty()
+            && let (Some(live), Some(graph)) = (&mut output.live, typing.stamp)
         {
-            for (&pitch, &(_, kind)) in &typing.presses {
-                if typing.continued_press(pitch)
-                    && let Err(error) = Typing::send_note(control, graph, &typing.armed, kind)
-                {
-                    self.playback.error = Some(format!("Keyboard note was dropped. {error}"));
-                }
+            let presses = typing
+                .presses
+                .iter()
+                .filter(|&(&pitch, _)| typing.continued_press(pitch))
+                .map(|(_, &(_, kind))| kind);
+            if let Err(error) = live.restore(graph, &silent, Input::KEYBOARD, presses) {
+                self.playback.error = Some(format!("Keyboard note was dropped. {error}"));
             }
         }
         if self.recording.accepts_live_input() {
-            self.recording.seed_keyboard(
-                typing
-                    .presses
-                    .iter()
-                    .filter_map(|(&pitch, &press)| typing.continued_press(pitch).then_some(press)),
-            );
+            let held: Vec<_> = presses(Input::KEYBOARD, &typing.presses)
+                .filter(|press| match press.kind {
+                    MidiEventKind::NoteOn { pitch, .. } => typing.continued_press(pitch),
+                    _ => false,
+                })
+                .collect();
+            self.recording.hold_keyboard(&held);
         }
         if !typing.key_events.is_empty()
             && self.recording.accepts_live_input()
@@ -597,6 +617,7 @@ impl Desktop {
                 for &kind in &typing.key_events {
                     self.recording.record_virtual_midi(
                         now,
+                        Input::KEYBOARD,
                         MidiEvent {
                             track,
                             frame_offset: 0,
@@ -611,9 +632,7 @@ impl Desktop {
         for kind in typing.key_events.drain(..) {
             match kind {
                 MidiEventKind::NoteOn { pitch, .. } => {
-                    typing
-                        .presses
-                        .insert(pitch, (self.playback.playing.then_some(now), kind));
+                    typing.presses.insert(pitch, (now, kind));
                 }
                 MidiEventKind::NoteOff { pitch, .. } => {
                     typing.presses.remove(&pitch);
@@ -688,6 +707,7 @@ fn typing_key_token(key: Key) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    use super::super::held_keys::HeldKeys;
     use super::*;
     use crate::settings::Preferences;
     use ndms_engine::{LIVE_MIDI_CAPACITY, Renderer};
@@ -712,9 +732,10 @@ mod tests {
             Renderer::prepare(session.document(), 48_000).unwrap(),
             stamp(&session),
         );
+        let mut held = HeldKeys::default();
         let mut typing = Typing::default();
         typing.bind(
-            Some(&mut control),
+            Some(&mut held.on(&mut control)),
             Some(&session),
             Preferences::default().piano_keys(),
             false,
@@ -733,9 +754,14 @@ mod tests {
     #[test]
     fn quick_typing_tap_reaches_the_armed_track_then_releases() {
         let (mut typing, session, mut control, mut audio) = setup();
+        let mut held = HeldKeys::default();
         let graph = stamp(&session);
-        typing.key(Some(&mut control), LOCAL, 0, true).unwrap();
-        typing.key(Some(&mut control), LOCAL, 0, false).unwrap();
+        typing
+            .key(Some(&mut held.on(&mut control)), LOCAL, 0, true)
+            .unwrap();
+        typing
+            .key(Some(&mut held.on(&mut control)), LOCAL, 0, false)
+            .unwrap();
         assert!(peak(&mut audio, 1) > 1e-4);
         assert_eq!(control.pressed_pitches(graph, 1), 1 << 60);
         peak(&mut audio, 1);
@@ -793,13 +819,14 @@ mod tests {
                 _ => None,
             })
             .unwrap();
+        let mut held = HeldKeys::default();
         let mut typing = Typing::default();
         let (mut control, mut audio) = connect(
             Renderer::prepare(session.document(), 48000).unwrap(),
             stamp(&session),
         );
         typing.bind(
-            Some(&mut control),
+            Some(&mut held.on(&mut control)),
             Some(&session),
             Preferences::default().piano_keys(),
             false,
@@ -833,6 +860,7 @@ mod tests {
     #[test]
     fn pattern_auditions_one_unarmed_track_and_releases_independently() {
         let (mut typing, session, mut control, mut audio) = setup();
+        let mut held = HeldKeys::default();
         let graph = stamp(&session);
         typing
             .audition(Some(&mut control), Some((0, 60, 1.0)))
@@ -840,7 +868,9 @@ mod tests {
         assert!(peak(&mut audio, 5) > 1e-3);
         assert_eq!(control.pressed_pitches(graph, 0), 1 << 60);
         assert_eq!(control.pressed_pitches(graph, 1), 0);
-        typing.key(Some(&mut control), LOCAL, 0, true).unwrap();
+        typing
+            .key(Some(&mut held.on(&mut control)), LOCAL, 0, true)
+            .unwrap();
         typing
             .audition(Some(&mut control), Some((1, 60, 1.0)))
             .unwrap();
@@ -849,12 +879,12 @@ mod tests {
         typing.audition(Some(&mut control), None).unwrap();
         assert!(peak(&mut audio, 1300) > 1e-3);
         assert_eq!(control.pressed_pitches(graph, 1), 1 << 60);
-        typing.release(Some(&mut control), LOCAL);
+        typing.release(Some(&mut held.on(&mut control)), LOCAL);
         typing
             .audition(Some(&mut control), Some((0, 72, 1.0)))
             .unwrap();
         let keys = typing.keys.unwrap();
-        typing.bind(Some(&mut control), None, keys, false);
+        typing.bind(Some(&mut held.on(&mut control)), None, keys, false);
         assert!(peak(&mut audio, 1300) < 1e-6);
         assert!(!control.snapshot().playing);
         assert_eq!(control.snapshot().position, 0);
@@ -863,17 +893,26 @@ mod tests {
     #[test]
     fn local_and_editor_holds_share_pitch_and_do_not_move_the_playhead() {
         let (mut typing, _session, mut control, mut audio) = setup();
+        let mut held = HeldKeys::default();
         assert_eq!(typing.armed, [1]);
-        typing.key(Some(&mut control), LOCAL, 0, true).unwrap();
-        typing.key(Some(&mut control), EDITOR, 0, true).unwrap();
+        typing
+            .key(Some(&mut held.on(&mut control)), LOCAL, 0, true)
+            .unwrap();
+        typing
+            .key(Some(&mut held.on(&mut control)), EDITOR, 0, true)
+            .unwrap();
         assert!(peak(&mut audio, 4) > 1e-3);
-        typing.key(Some(&mut control), LOCAL, 14, true).unwrap();
-        typing.key(Some(&mut control), LOCAL, 14, true).unwrap();
+        typing
+            .key(Some(&mut held.on(&mut control)), LOCAL, 14, true)
+            .unwrap();
+        typing
+            .key(Some(&mut held.on(&mut control)), LOCAL, 14, true)
+            .unwrap();
         assert_eq!(typing.octave, 1);
         assert_eq!(typing.holds[LOCAL][0], Some(60));
-        typing.release(Some(&mut control), LOCAL);
+        typing.release(Some(&mut held.on(&mut control)), LOCAL);
         assert!(peak(&mut audio, 1300) > 1e-3);
-        typing.release(Some(&mut control), EDITOR);
+        typing.release(Some(&mut held.on(&mut control)), EDITOR);
         assert!(peak(&mut audio, 1300) < 1e-6);
         assert!(!control.snapshot().playing);
         assert_eq!(control.snapshot().position, 0);
@@ -882,6 +921,7 @@ mod tests {
     #[test]
     fn rebind_focus_loss_and_full_release_queue_cannot_strand_notes() {
         let (mut typing, session, mut control, mut audio) = setup();
+        let mut held = HeldKeys::default();
         let mut keys = typing.keys.unwrap();
         let ctx = Context::default();
         let frame = |focused, event| {
@@ -908,34 +948,53 @@ mod tests {
         )
         .unwrap();
         assert_eq!(input.keys, [(keys[0].unwrap(), true)]);
-        typing.key(Some(&mut control), LOCAL, 0, true).unwrap();
+        typing
+            .key(Some(&mut held.on(&mut control)), LOCAL, 0, true)
+            .unwrap();
         peak(&mut audio, 1);
         assert_eq!(control.pressed_pitches(stamp(&session), 0), 0);
         assert_eq!(control.pressed_pitches(stamp(&session), 1), 1 << 60);
         assert!(frame(false, Event::WindowFocused(false)).is_none());
-        typing.release(Some(&mut control), LOCAL);
+        typing.release(Some(&mut held.on(&mut control)), LOCAL);
         peak(&mut audio, 1);
         assert_eq!(control.pressed_pitches(stamp(&session), 1), 0);
-        typing.key(Some(&mut control), EDITOR, 12, true).unwrap();
+        typing
+            .key(Some(&mut held.on(&mut control)), EDITOR, 12, true)
+            .unwrap();
         assert!(peak(&mut audio, 4) > 1e-3);
         keys[12] = Some(Key::R);
-        typing.bind(Some(&mut control), Some(&session), keys, false);
+        typing.bind(
+            Some(&mut held.on(&mut control)),
+            Some(&session),
+            keys,
+            false,
+        );
         assert!(peak(&mut audio, 1300) < 1e-6);
         for _ in 0..20 {
             for step in [13, 15] {
-                typing.key(Some(&mut control), LOCAL, step, true).unwrap();
-                typing.key(Some(&mut control), LOCAL, step, false).unwrap();
+                typing
+                    .key(Some(&mut held.on(&mut control)), LOCAL, step, true)
+                    .unwrap();
+                typing
+                    .key(Some(&mut held.on(&mut control)), LOCAL, step, false)
+                    .unwrap();
             }
         }
         assert_eq!((typing.octave, typing.velocity), (-4, 1));
         for _ in 0..20 {
             for step in [14, 16] {
-                typing.key(Some(&mut control), LOCAL, step, true).unwrap();
-                typing.key(Some(&mut control), LOCAL, step, false).unwrap();
+                typing
+                    .key(Some(&mut held.on(&mut control)), LOCAL, step, true)
+                    .unwrap();
+                typing
+                    .key(Some(&mut held.on(&mut control)), LOCAL, step, false)
+                    .unwrap();
             }
         }
         assert_eq!((typing.octave, typing.velocity), (4, 127));
-        typing.key(Some(&mut control), LOCAL, 3, true).unwrap();
+        typing
+            .key(Some(&mut held.on(&mut control)), LOCAL, 3, true)
+            .unwrap();
         assert!(peak(&mut audio, 4) > 1e-3);
         let filler = LiveMidiEvent::new(MidiEvent {
             frame_offset: 0,
@@ -950,7 +1009,7 @@ mod tests {
         control
             .enqueue_live_midi(stamp(&session), &vec![filler; LIVE_MIDI_CAPACITY])
             .unwrap();
-        typing.bind(Some(&mut control), None, keys, false);
+        typing.bind(Some(&mut held.on(&mut control)), None, keys, false);
         assert!(typing.armed.is_empty());
         assert_eq!(peak(&mut audio, 1), 0.);
         assert_eq!(control.pressed_pitches(stamp(&session), 1), 0);

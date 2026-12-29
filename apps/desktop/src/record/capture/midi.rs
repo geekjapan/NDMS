@@ -9,7 +9,8 @@ use ndms_midi::{
 };
 use ndms_recording::MidiInput as RecordingMidiInput;
 
-use crate::midi_inputs::{Delivery, Held, Input, Subscription};
+use crate::held_input::{Down, Held, Input, Press};
+use crate::midi_inputs::{Delivery, Subscription, decode};
 use crate::settings::MpeInputPreferences;
 
 #[cfg(test)]
@@ -24,15 +25,12 @@ pub(crate) fn set_input_frame(frame: Option<u64>) {
 }
 
 pub(super) struct Plan {
+    /// When the running transport started, for a take that joins it.
+    pub rolling_since: Option<u64>,
     pub mpe: MpeInputPreferences,
     pub ports: Vec<(i32, Vec<(usize, u16)>)>,
     pub gamepad_tracks: Vec<(usize, u16)>,
     pub virtual_tracks: Vec<(usize, u16)>,
-}
-
-enum VirtualTime {
-    Live(u64),
-    Held { pressed_while_playing: Option<u64> },
 }
 
 /// The take's side of the live inputs. Ports are read one after another, so their events
@@ -43,10 +41,19 @@ struct Lanes {
     held: BTreeMap<usize, Held>,
 }
 
+/// Where an event lands in the take.
+#[derive(Clone, Copy)]
+struct Moment {
+    frame: u64,
+    /// Frames before the take, for a note that started earlier.
+    pickup: Option<u64>,
+    /// The key or controller was down before the take.
+    held: bool,
+}
+
 struct Played {
     generation: u64,
-    frame: u64,
-    pickup: Option<u64>,
+    at: Moment,
     track: usize,
     input: Input,
     kind: MidiEventKind,
@@ -54,7 +61,7 @@ struct Played {
 
 impl Played {
     fn sample(&self) -> i128 {
-        i128::from(self.frame) - i128::from(self.pickup.unwrap_or(0))
+        i128::from(self.at.frame) - i128::from(self.at.pickup.unwrap_or(0))
     }
 }
 
@@ -80,9 +87,9 @@ impl Lanes {
                     channel,
                     kind,
                 }];
-                let accepted = match event.pickup {
+                let accepted = match event.at.pickup {
                     Some(before) => self.sink.push_pickup(event.generation, before, &events),
-                    None => self.sink.push(event.generation, event.frame, &events),
+                    None => self.sink.push(event.generation, event.at.frame, &events),
                 };
                 if accepted == 0
                     && let MidiEventKind::NoteOn { pitch, .. } = kind
@@ -117,8 +124,10 @@ pub(super) struct Source {
     lanes: Lanes,
     hardware: Vec<(Subscription, Routes)>,
     virtual_routes: BTreeMap<usize, Routes>,
-    virtual_events: VecDeque<(VirtualTime, MidiEvent)>,
-    keyboard_seeded: bool,
+    virtual_events: VecDeque<(u64, usize, Input, MidiEventKind)>,
+    rolling_since: Option<u64>,
+    held: Vec<Press>,
+    keyboard_held: bool,
     gamepad: Routes,
     gamepad_events: VecDeque<(u64, MidiEventKind)>,
     gamepad_through: Option<u64>,
@@ -133,6 +142,8 @@ struct Routes {
     tracks: Vec<(usize, u16)>,
     gate: Option<StartGate>,
     physical: Option<PhysicalNotes>,
+    /// What is down before the take's first moment, until the take reaches it.
+    before: Option<Down>,
 }
 
 impl Routes {
@@ -152,7 +163,24 @@ impl Routes {
                 note_id: 0x8000_0000_0000_0000 | u64::from(port as u32),
                 mpe: Mpe::new(mpe.enabled, mpe.bend_range.semitones()),
             }),
+            before: Some(Down::default()),
         }
+    }
+}
+
+impl Routes {
+    /// The port's input on one channel.
+    fn input(&self, channel: u8) -> Input {
+        let device = self.physical.as_ref().map_or(0, |port| port.note_id);
+        Input { device, channel }
+    }
+
+    fn takes(&self, channel: u8) -> bool {
+        channel < 16
+            && self
+                .tracks
+                .iter()
+                .any(|&(_, channels)| channels & (1 << channel) != 0)
     }
 }
 
@@ -266,29 +294,25 @@ impl PhysicalNotes {
 
 struct StartGate {
     frame: u64,
-    held: BTreeMap<(u8, u8, u64), MidiEventKind>,
+    held: BTreeMap<(Input, u8), MidiEventKind>,
 }
 
 impl StartGate {
-    fn observe(&mut self, channel: u8, event: MidiEventKind) {
+    fn observe(&mut self, input: Input, event: MidiEventKind) {
         match event {
             MidiEventKind::NoteOn {
-                pitch,
-                velocity,
-                note_id,
+                pitch, velocity, ..
             } if velocity > 0.0 => {
-                self.held.insert((channel, pitch, note_id), event);
+                self.held.insert((input, pitch), event);
             }
-            MidiEventKind::NoteOff { pitch, note_id, .. }
-            | MidiEventKind::NoteOn { pitch, note_id, .. } => {
-                self.held.remove(&(channel, pitch, note_id));
+            MidiEventKind::NoteOff { pitch, .. } | MidiEventKind::NoteOn { pitch, .. } => {
+                self.held.remove(&(input, pitch));
             }
             MidiEventKind::AllNotesOff
             | MidiEventKind::ControlChange {
-                controller: 120, ..
-            } => {
-                self.held.retain(|(ch, _, _), _| *ch != channel);
-            }
+                controller: 120 | 123,
+                ..
+            } => self.held.retain(|&(owner, _), _| owner != input),
             _ => (),
         }
     }
@@ -331,10 +355,12 @@ impl Source {
         let mut unavailable = None;
         for (device, tracks) in plan.ports {
             match open(device) {
-                Ok(input) => hardware.push((
-                    input,
-                    Routes::new(tracks, quantized_start, Some((device, plan.mpe))),
-                )),
+                Ok(input) => {
+                    let mut routes = Routes::new(tracks, quantized_start, Some((device, plan.mpe)));
+                    let device = routes.input(0).device;
+                    routes.before = Some(input.down().played_by(device, plan.rolling_since));
+                    hardware.push((input, routes));
+                }
                 Err(error) => {
                     unavailable = Some(error);
                 }
@@ -360,7 +386,9 @@ impl Source {
                 })
                 .collect(),
             virtual_events: VecDeque::new(),
-            keyboard_seeded: false,
+            rolling_since: plan.rolling_since,
+            held: Vec::new(),
+            keyboard_held: false,
             gamepad: Routes::new(plan.gamepad_tracks, quantized_start, None),
             gamepad_events: VecDeque::new(),
             gamepad_through: None,
@@ -382,8 +410,7 @@ impl Source {
 
     pub(super) fn close_track(&mut self, track: usize, generation: u64, frame: u64) {
         self.virtual_routes.remove(&track);
-        self.virtual_events
-            .retain(|(_, event)| event.track != track);
+        self.virtual_events.retain(|&(_, index, ..)| index != track);
         self.gamepad.tracks.retain(|&(id, _)| id != track);
         self.hardware.retain_mut(|(_, routes)| {
             routes.tracks.retain(|&(id, _)| id != track);
@@ -392,59 +419,71 @@ impl Source {
         self.lanes.close(track, generation, frame);
     }
 
-    pub(super) fn virtual_midi(&mut self, host_time: u64, event: MidiEvent) -> Result<(), String> {
-        let Some(routes) = self.virtual_routes.get(&event.track) else {
-            return Ok(());
-        };
-        if event.channel >= 16 || routes.tracks[0].1 & (1 << event.channel) == 0 {
-            return Ok(());
-        }
-        Self::queue(
-            &mut self.virtual_events,
-            VirtualTime::Live(host_time),
-            event,
-        )
-    }
-
-    pub(super) fn seed_keyboard(
+    pub(super) fn virtual_midi(
         &mut self,
-        held: impl Iterator<Item = (Option<u64>, MidiEventKind)> + Clone,
+        host_time: u64,
+        input: Input,
+        event: MidiEvent,
     ) -> Result<(), String> {
-        if self.keyboard_seeded {
+        let input = Input {
+            channel: event.channel,
+            ..input
+        };
+        if !self
+            .virtual_routes
+            .get(&event.track)
+            .is_some_and(|routes| routes.takes(input.channel))
+        {
             return Ok(());
         }
-        self.keyboard_seeded = true;
-        for (pressed_while_playing, kind) in held {
-            for (&track, routes) in &self.virtual_routes {
-                if routes.tracks[0].1 & 1 != 0 {
-                    Self::queue(
-                        &mut self.virtual_events,
-                        VirtualTime::Held {
-                            pressed_while_playing,
-                        },
-                        MidiEvent {
-                            track,
-                            channel: 0,
-                            role: 0,
-                            frame_offset: 0,
-                            kind,
-                        },
-                    )?;
-                }
-            }
+        if self.virtual_events.len() >= ndms_engine::LIVE_MIDI_CAPACITY {
+            return Err("Virtual MIDI input overflowed. Recorded notes may be incomplete.".into());
         }
+        self.virtual_events
+            .push_back((host_time, event.track, input, event.kind));
         Ok(())
     }
 
-    fn queue(
-        events: &mut VecDeque<(VirtualTime, MidiEvent)>,
-        time: VirtualTime,
-        event: MidiEvent,
-    ) -> Result<(), String> {
-        if events.len() >= ndms_engine::LIVE_MIDI_CAPACITY {
-            return Err("Virtual MIDI input overflowed. Recorded notes may be incomplete.".into());
+    /// Begin with the keys that are already down.
+    pub(super) fn hold(&mut self, presses: &[Press]) {
+        self.held.extend_from_slice(presses);
+    }
+
+    /// Begin with the keys of the computer keyboard. Its events carry no time, so the first
+    /// frame of a take tells which of them were let go before it.
+    pub(super) fn hold_keyboard(&mut self, presses: &[Press]) {
+        if !std::mem::replace(&mut self.keyboard_held, true) {
+            self.hold(presses);
         }
-        events.push_back((time, event));
+    }
+
+    fn begin_with(&mut self, press: Press, capture: &CaptureTime) -> Result<(), String> {
+        let Press {
+            at,
+            track,
+            input,
+            kind,
+        } = press;
+        let at = Some(at).filter(|&at| self.rolling_since.is_some_and(|start| at >= start));
+        let gamepad = input == Input::GAMEPAD;
+        let others = self
+            .virtual_routes
+            .iter_mut()
+            .filter(|&(&index, _)| !gamepad && track.is_none_or(|only| only == index))
+            .map(|(_, routes)| routes);
+        for routes in gamepad
+            .then_some(&mut self.gamepad)
+            .into_iter()
+            .chain(others)
+        {
+            if !routes.takes(input.channel) {
+                continue;
+            }
+            match &mut routes.before {
+                Some(before) => before.fold(at, input, kind),
+                None => capture.held(&mut self.lanes, routes, at, (input, kind))?,
+            }
+        }
         Ok(())
     }
 
@@ -522,61 +561,6 @@ impl Source {
         )
     }
 
-    fn fold_keys_before_start(&mut self, start: u64) {
-        if !self
-            .virtual_events
-            .iter()
-            .any(|(time, _)| matches!(time, VirtualTime::Live(at) if *at < start))
-        {
-            return;
-        }
-        let mut held = BTreeMap::new();
-        self.virtual_events.retain(|(time, event)| {
-            let pressed_while_playing = match *time {
-                VirtualTime::Live(at) if at >= start => return true,
-                VirtualTime::Live(at) => Some(at),
-                VirtualTime::Held {
-                    pressed_while_playing,
-                } => pressed_while_playing,
-            };
-            let track = event.track;
-            let channel = event.channel;
-            match event.kind {
-                MidiEventKind::NoteOn {
-                    pitch,
-                    note_id,
-                    velocity,
-                } if velocity > 0. => {
-                    held.insert(
-                        (track, channel, pitch, note_id),
-                        (
-                            VirtualTime::Held {
-                                pressed_while_playing,
-                            },
-                            *event,
-                        ),
-                    );
-                }
-                MidiEventKind::NoteOn { pitch, note_id, .. }
-                | MidiEventKind::NoteOff { pitch, note_id, .. } => {
-                    held.remove(&(track, channel, pitch, note_id));
-                }
-                MidiEventKind::AllNotesOff
-                | MidiEventKind::ControlChange {
-                    controller: 120 | 123,
-                    ..
-                } => {
-                    held.retain(|&(t, ch, _, _), _| t != track || ch != channel);
-                }
-                _ => {}
-            }
-            false
-        });
-        for press in held.into_values().rev() {
-            self.virtual_events.push_front(press);
-        }
-    }
-
     pub(super) fn poll(
         &mut self,
         status: Option<InputStatus>,
@@ -623,13 +607,18 @@ impl Source {
             generation,
             stop: stop.into_iter().chain(punch_out).min(),
             rolling,
-            follows_output: self.output_clock.is_some(),
+            pickups: rolling && punch_in.is_none_or(|frame| frame == clock.frame),
             arrangement_lead_in: self.arrangement_lead_in,
         };
+        for press in std::mem::take(&mut self.held) {
+            self.begin_with(press, &capture)?;
+        }
         if self.gamepad_start().is_some() {
             while let Some((host_time, kind)) = self.gamepad_events.pop_front() {
-                capture.event(&mut self.lanes, &mut self.gamepad, host_time, 0, kind)?;
+                let event = (Input::GAMEPAD, kind);
+                capture.event(&mut self.lanes, &mut self.gamepad, host_time, event)?;
             }
+            capture.begin(&mut self.lanes, &mut self.gamepad)?;
             if let Some(host_time) = self.gamepad_through {
                 let offset = ndms_io::midi_host_delta_frames(clock.host_time, host_time, rate)
                     .map_err(|error| error.to_string())?;
@@ -646,55 +635,16 @@ impl Source {
         let now = status
             .map_or_else(|| self.now(rate), |input| Ok(input.next_frame))
             .map_err(|error| error.to_string())?;
-        if rolling {
-            self.fold_keys_before_start(clock.host_time);
-        }
-        while let Some((time, event)) = self.virtual_events.pop_front() {
-            let host_time = match time {
-                VirtualTime::Live(at) => at,
-                VirtualTime::Held {
-                    pressed_while_playing,
-                } => {
-                    if rolling
-                        && punch_in.is_none_or(|frame| frame == clock.frame)
-                        && let Some(at) = pressed_while_playing
-                    {
-                        let before = ndms_io::midi_host_delta_frames(at, clock.host_time, rate)
-                            .map_err(|error| error.to_string())?;
-                        if before > 0 {
-                            self.lanes.played.push(Played {
-                                generation,
-                                frame: clock.frame,
-                                pickup: Some(before as u64),
-                                track: event.track,
-                                input: Input {
-                                    device: virtual_device(event.kind),
-                                    channel: event.channel,
-                                },
-                                kind: event.kind,
-                            });
-                            continue;
-                        }
-                    }
-                    clock.host_time
-                }
-            };
-            if let Some(routes) = self.virtual_routes.get_mut(&event.track) {
-                capture.event(
-                    &mut self.lanes,
-                    routes,
-                    host_time,
-                    event.channel,
-                    event.kind,
-                )?;
+        while let Some((host_time, track, input, kind)) = self.virtual_events.pop_front() {
+            if let Some(routes) = self.virtual_routes.get_mut(&track) {
+                capture.event(&mut self.lanes, routes, host_time, (input, kind))?;
             }
         }
-        for routes in self
-            .virtual_routes
-            .values_mut()
-            .filter(|routes| routes.gate.is_some())
-        {
-            capture.forward(&mut self.lanes, routes, now, None);
+        for routes in self.virtual_routes.values_mut() {
+            capture.begin(&mut self.lanes, routes)?;
+            if routes.gate.is_some() {
+                capture.forward(&mut self.lanes, routes, now, None);
+            }
         }
         let per_port_limit = 4096 / self.hardware.len().max(1);
         for (input, routes) in &mut self.hardware {
@@ -703,13 +653,8 @@ impl Source {
                     Delivery::Midi(MidiInputPoll::Event(packet)) => packet,
                     Delivery::SurfaceClaimed(host_time) => {
                         for channel in 0..16 {
-                            capture.event(
-                                &mut self.lanes,
-                                routes,
-                                host_time.max(clock.host_time),
-                                channel,
-                                MidiEventKind::AllNotesOff,
-                            )?;
+                            let event = (routes.input(channel), MidiEventKind::AllNotesOff);
+                            capture.event(&mut self.lanes, routes, host_time, event)?;
                         }
                         continue;
                     }
@@ -726,9 +671,11 @@ impl Source {
                     }
                 };
                 if let Some((channel, kind)) = decode(packet.words()[0]) {
-                    capture.event(&mut self.lanes, routes, packet.host_time, channel, kind)?;
+                    let event = (routes.input(channel), kind);
+                    capture.event(&mut self.lanes, routes, packet.host_time, event)?;
                 }
             }
+            capture.begin(&mut self.lanes, routes)?;
             capture.forward(&mut self.lanes, routes, now, None);
         }
         Ok(())
@@ -741,7 +688,8 @@ struct CaptureTime {
     generation: u64,
     stop: Option<u64>,
     rolling: bool,
-    follows_output: bool,
+    /// A held key keeps the time it was pressed on the running transport.
+    pickups: bool,
     arrangement_lead_in: Option<i64>,
 }
 
@@ -751,8 +699,75 @@ impl CaptureTime {
         lanes: &mut Lanes,
         routes: &mut Routes,
         host_time: u64,
-        channel: u8,
-        kind: MidiEventKind,
+        (input, kind): (Input, MidiEventKind),
+    ) -> Result<(), String> {
+        if host_time < self.clock.host_time
+            && let Some(before) = &mut routes.before
+        {
+            before.fold(self.rolling.then_some(host_time), input, kind);
+            return Ok(());
+        }
+        self.start(lanes, routes)?;
+        // The driver can deliver a packet from before the first moment after the take began.
+        let host_time = host_time.max(self.clock.host_time);
+        self.place(lanes, routes, host_time, false, (input, kind))
+    }
+
+    /// Start the take on these inputs once its first moment has passed.
+    fn begin(&self, lanes: &mut Lanes, routes: &mut Routes) -> Result<(), String> {
+        if ndms_io::midi_host_time() < self.clock.host_time {
+            return Ok(());
+        }
+        self.start(lanes, routes)
+    }
+
+    /// Give the take what its inputs already hold down (render/RenderLiveMidi.cpp:645-705).
+    /// A key starts where it was pressed if the transport was running, else with the take.
+    fn start(&self, lanes: &mut Lanes, routes: &mut Routes) -> Result<(), String> {
+        let Some(before) = routes.before.take() else {
+            return Ok(());
+        };
+        for event in before.controllers() {
+            self.place(lanes, routes, self.clock.host_time, true, event)?;
+        }
+        for (at, input, kind) in before.keys() {
+            self.held(lanes, routes, at, (input, kind))?;
+        }
+        Ok(())
+    }
+
+    /// Start a key that was down before the take.
+    fn held(
+        &self,
+        lanes: &mut Lanes,
+        routes: &mut Routes,
+        at: Option<u64>,
+        event: (Input, MidiEventKind),
+    ) -> Result<(), String> {
+        let pickup = match at.filter(|_| self.pickups) {
+            Some(at) => ndms_io::midi_host_delta_frames(at, self.clock.host_time, self.rate)
+                .map_err(|error| error.to_string())?,
+            None => 0,
+        };
+        if pickup <= 0 {
+            return self.place(lanes, routes, self.clock.host_time, true, event);
+        }
+        let moment = Moment {
+            frame: self.clock.frame,
+            pickup: Some(pickup as u64),
+            held: true,
+        };
+        self.route(lanes, routes, moment, event);
+        Ok(())
+    }
+
+    fn place(
+        &self,
+        lanes: &mut Lanes,
+        routes: &mut Routes,
+        host_time: u64,
+        held: bool,
+        event: (Input, MidiEventKind),
     ) -> Result<(), String> {
         let Some(offset) =
             capture_midi_offset(self.clock.host_time, host_time, self.rate, self.rolling)
@@ -764,33 +779,30 @@ impl CaptureTime {
             if let Some((frame, pickup)) =
                 arrangement_midi_time(self.clock.frame, lead_in, offset, self.stop)
             {
-                route_midi(
-                    lanes,
-                    &routes.tracks,
-                    self.generation,
+                let moment = Moment {
                     frame,
                     pickup,
-                    (channel, kind),
-                    routes.physical.as_mut(),
-                );
+                    held,
+                };
+                self.route(lanes, routes, moment, event);
             }
-            return Ok(());
-        }
-        if offset < 0 && self.follows_output {
-            if let Some(gate) = &mut routes.gate {
-                gate.observe(channel, kind);
-                if let Some(physical) = &mut routes.physical {
-                    physical.prime(channel, kind);
-                }
-            }
-            return Ok(());
-        }
-        if let Some(frame) = self.clock.frame.checked_add_signed(offset)
+        } else if let Some(frame) = self.clock.frame.checked_add_signed(offset)
             && frame >= self.clock.frame
         {
-            self.forward(lanes, routes, frame, Some((channel, kind)));
+            self.forward(lanes, routes, frame, Some((held, event)));
         }
         Ok(())
+    }
+
+    fn route(
+        &self,
+        lanes: &mut Lanes,
+        routes: &mut Routes,
+        at: Moment,
+        event: (Input, MidiEventKind),
+    ) {
+        let physical = routes.physical.as_mut();
+        route_midi(lanes, &routes.tracks, self.generation, at, event, physical);
     }
 
     fn forward(
@@ -798,29 +810,35 @@ impl CaptureTime {
         lanes: &mut Lanes,
         routes: &mut Routes,
         frame: u64,
-        event: Option<(u8, MidiEventKind)>,
+        event: Option<(bool, (Input, MidiEventKind))>,
     ) {
         if let Some(gate) = &routes.gate
             && frame < gate.frame
-            && let Some((channel, kind)) = event
+            && let Some((_, (input, kind))) = event
             && let Some(physical) = &mut routes.physical
         {
-            physical.prime(channel, kind);
+            physical.prime(input.channel, kind);
         }
+        let held = event.is_some_and(|(held, _)| held);
         forward(
             &mut routes.gate,
             frame,
             self.stop,
-            event,
-            |frame, channel, kind| {
+            event.map(|(_, event)| event),
+            |frame, input, kind| {
+                let at = Moment {
+                    frame,
+                    pickup: None,
+                    held,
+                };
+                let physical = routes.physical.as_mut();
                 route_midi(
                     lanes,
                     &routes.tracks,
                     self.generation,
-                    frame,
-                    None,
-                    (channel, kind),
-                    routes.physical.as_mut(),
+                    at,
+                    (input, kind),
+                    physical,
                 );
             },
         );
@@ -854,36 +872,24 @@ fn arrangement_midi_time(
     Some((frame, pickup))
 }
 
-/// Typing, gamepad and Remote notes carry an ID for the input that plays them.
-fn virtual_device(kind: MidiEventKind) -> u64 {
-    match kind {
-        MidiEventKind::NoteOn { note_id, .. }
-        | MidiEventKind::NoteOff { note_id, .. }
-        | MidiEventKind::Expression { note_id, .. } => note_id,
-        _ => 0,
-    }
-}
-
 fn route_midi(
     lanes: &mut Lanes,
     tracks: &[(usize, u16)],
     generation: u64,
-    frame: u64,
-    pickup: Option<u64>,
-    (channel, kind): (u8, MidiEventKind),
+    at: Moment,
+    (input, kind): (Input, MidiEventKind),
     physical: Option<&mut PhysicalNotes>,
 ) {
-    let device = physical
-        .as_ref()
-        .map_or_else(|| virtual_device(kind), |physical| physical.note_id);
-    let input = Input { device, channel };
     let mut push = |kind| {
+        // A held key brings no expression until its player moves again.
+        if at.held && matches!(kind, MidiEventKind::Expression { .. }) {
+            return;
+        }
         for &(track, channels) in tracks {
-            if channels & (1 << channel) != 0 {
+            if channels & (1 << input.channel) != 0 {
                 lanes.played.push(Played {
                     generation,
-                    frame,
-                    pickup,
+                    at,
                     track,
                     input,
                     kind,
@@ -892,7 +898,7 @@ fn route_midi(
         }
     };
     if let Some(physical) = physical {
-        physical.route(channel, kind, push);
+        physical.route(input.channel, kind, push);
     } else {
         push(kind);
     }
@@ -902,67 +908,45 @@ fn forward(
     gate: &mut Option<StartGate>,
     frame: u64,
     stop: Option<u64>,
-    event: Option<(u8, MidiEventKind)>,
-    mut push: impl FnMut(u64, u8, MidiEventKind),
+    event: Option<(Input, MidiEventKind)>,
+    mut push: impl FnMut(u64, Input, MidiEventKind),
 ) {
     if let Some(waiting) = gate {
         if frame < waiting.frame {
-            if let Some((channel, kind)) = event {
-                waiting.observe(channel, kind);
+            if let Some((input, kind)) = event {
+                waiting.observe(input, kind);
             }
             return;
         }
         let waiting = gate.take().expect("checked MIDI gate");
         if stop.is_none_or(|end| end > waiting.frame) {
-            for ((channel, _, _), kind) in waiting.held {
-                push(waiting.frame, channel, kind);
+            for ((input, _), kind) in waiting.held {
+                push(waiting.frame, input, kind);
             }
         }
     }
-    if let Some((channel, kind)) = event
+    if let Some((input, kind)) = event
         && stop.is_none_or(|end| frame < end)
     {
-        push(frame, channel, kind);
+        push(frame, input, kind);
     }
-}
-
-fn decode(word: u32) -> Option<(u8, MidiEventKind)> {
-    if word >> 28 != 2 {
-        return None;
-    }
-    let channel = ((word >> 16) & 15) as u8;
-    let a = ((word >> 8) & 127) as u8;
-    let b = (word & 127) as u8;
-    let kind = match (word >> 20) & 15 {
-        9 if b != 0 => MidiEventKind::NoteOn {
-            note_id: 0,
-            pitch: a,
-            velocity: ndms_midi::normalized_velocity(b),
-        },
-        8 | 9 => MidiEventKind::NoteOff {
-            note_id: 0,
-            pitch: a,
-            velocity: b,
-        },
-        10 => MidiEventKind::PolyPressure { pitch: a, value: b },
-        11 if a == 123 => MidiEventKind::AllNotesOff,
-        11 => MidiEventKind::ControlChange {
-            controller: a,
-            value: b,
-        },
-        12 => MidiEventKind::ProgramChange { program: a },
-        13 => MidiEventKind::ChannelPressure { value: a },
-        14 => MidiEventKind::PitchBend {
-            value: u16::from(a) | (u16::from(b) << 7),
-        },
-        _ => return None,
-    };
-    Some((channel, kind))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn deliver(
+        capture: &CaptureTime,
+        lanes: &mut Lanes,
+        routes: &mut Routes,
+        frame: u64,
+        word: u32,
+    ) {
+        let (channel, kind) = decode(word).unwrap();
+        let event = (false, (routes.input(channel), kind));
+        capture.forward(lanes, routes, frame, Some(event));
+    }
 
     #[test]
     fn rolling_midi_drops_a_subframe_pre_arm_packet() {
@@ -1021,6 +1005,7 @@ mod tests {
         .unwrap();
         let capture = Source::open_with(
             Plan {
+                rolling_since: None,
                 mpe: MpeInputPreferences::default(),
                 ports: vec![(-35, vec![(0, u16::MAX)]), (71, vec![(0, u16::MAX)])],
                 gamepad_tracks: vec![],
@@ -1211,8 +1196,14 @@ mod tests {
                 &mut gate,
                 frame,
                 None,
-                Some((0, kind)),
-                |frame, channel, kind| {
+                Some((
+                    Input {
+                        device: 0,
+                        channel: 0,
+                    },
+                    kind,
+                )),
+                |frame, input, kind| {
                     assert_eq!(
                         stream.midi.push(
                             plan.stamp.generation,
@@ -1221,7 +1212,7 @@ mod tests {
                                 track: 0,
                                 frame_offset: 0,
                                 role: 0,
-                                channel,
+                                channel: input.channel,
                                 kind,
                             }]
                         ),
@@ -1320,9 +1311,12 @@ mod tests {
                         &mut lanes,
                         &[(0, 1)],
                         stamp.generation,
-                        frame,
-                        pickup,
-                        (0, kind),
+                        Moment {
+                            frame,
+                            pickup,
+                            held: false,
+                        },
+                        (Input::GAMEPAD, kind),
                         None,
                     );
                 }
@@ -1421,7 +1415,7 @@ mod tests {
             generation: stamp.generation,
             stop: None,
             rolling: false,
-            follows_output: false,
+            pickups: false,
             arrangement_lead_in: None,
         };
         let mut routes = [None, Some(10), Some(-10)].map(|port| {
@@ -1461,7 +1455,12 @@ mod tests {
         ];
         let mut lanes = Lanes::new(stream.midi);
         for (frame, event) in pad {
-            capture.forward(&mut lanes, &mut routes[0], frame, Some((0, event)));
+            capture.forward(
+                &mut lanes,
+                &mut routes[0],
+                frame,
+                Some((false, (Input::GAMEPAD, event))),
+            );
         }
         // Poll each input separately, as CaptureTime does for connected ports.
         for (frame, word) in [
@@ -1472,14 +1471,14 @@ mod tests {
             (18_000, 0x20b0_7b00),
             (21_000, 0x2080_3c20),
         ] {
-            capture.forward(&mut lanes, &mut routes[1], frame, decode(word));
+            deliver(&capture, &mut lanes, &mut routes[1], frame, word);
         }
         for (frame, word) in [
             (6_000, 0x2090_3c46),
             (10_500, 0x20a0_3c20),
             (24_000, 0x2080_3c20),
         ] {
-            capture.forward(&mut lanes, &mut routes[2], frame, decode(word));
+            deliver(&capture, &mut lanes, &mut routes[2], frame, word);
         }
         lanes.flush();
         let recording = recorder.finish(30_000).unwrap();
@@ -1574,7 +1573,7 @@ mod tests {
                 generation: stamp.generation,
                 stop: None,
                 rolling: false,
-                follows_output: false,
+                pickups: false,
                 arrangement_lead_in: None,
             };
             let mpe = MpeInputPreferences {
@@ -1600,7 +1599,7 @@ mod tests {
                 (650, 0x20e0_0040), // Ordinary wheel back at the center, raw 8192.
                 (800, 0x20e0_7e7f), // One step below the top, raw 16382.
             ] {
-                capture.forward(&mut lanes, &mut routes, frame, decode(word));
+                deliver(&capture, &mut lanes, &mut routes, frame, word);
             }
             lanes.flush();
             let saved = recorder
