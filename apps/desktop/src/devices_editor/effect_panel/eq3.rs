@@ -205,16 +205,28 @@ fn graph(ui: &mut Ui, panel: &mut Panel<'_>, height: f32, offset: f64) {
     }
     p.add(Shape::line(sum, Stroke::new(1.7, role("AccentBright"))));
 
-    for hz in cutoffs {
+    // Eq3Views.cs:429-431, NotaGraph.cs:139
+    let hot = match plot.gesture.filter(|_| !typing) {
+        Some(g) => ui
+            .data(|data| data.get_temp::<Option<Handle>>(target))
+            .unwrap_or_else(|| fields.hit(g.start)),
+        None => plot.response.hover_pos().and_then(|at| fields.hit(at)),
+    };
+    for (i, hz) in cutoffs.into_iter().enumerate() {
+        let [line, node] = if hot == Some(Handle::Crossover(i)) {
+            ["AccentBright", "Accent"].map(role)
+        } else {
+            ["BorderStrong", "TextSecondary"].map(role)
+        };
         let edge = x(hz);
         let foot = egui::pos2(edge, graph.bottom());
         p.extend(Shape::dashed_line(
             &[egui::pos2(edge, graph.top()), foot],
-            Stroke::new(1.0, role("BorderStrong")),
+            Stroke::new(1.0, line),
             3.0,
             3.0,
         ));
-        p.circle_filled(foot, 3.5, role("Accent"));
+        p.circle_filled(foot, 3.5, node);
     }
     if graph.width() >= 210.0 {
         for (label, align, point) in [

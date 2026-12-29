@@ -218,13 +218,22 @@ fn gain(ui: &mut Ui, panel: &mut Panel<'_>, index: usize, offset: f64, knob: boo
         let zero = y((offset / span) as f32);
         p.rect_filled(rail, 3., role("Groove"));
         if !killed {
+            // Eq3Views.cs:162-177
+            let soft = role("AccentSoft");
+            let lift = if response.is_pointer_button_down_on() {
+                0.45
+            } else if response.hovered() {
+                0.2
+            } else {
+                0.
+            };
             p.rect_filled(
                 Rect::from_two_pos(
                     egui::pos2(rail.left(), zero),
                     egui::pos2(rail.right(), y(pos)),
                 ),
                 2.,
-                role("AccentSoft"),
+                crate::theme::mix(soft, role("Accent"), lift),
             );
         }
         let tick = role("BorderStrong");
@@ -260,8 +269,10 @@ fn gain(ui: &mut Ui, panel: &mut Panel<'_>, index: usize, offset: f64, knob: boo
             role("TextDisabled")
         } else if killed {
             role("TextTertiary")
-        } else {
+        } else if knob || db.abs() > 0.05 {
             role("TextPrimary")
+        } else {
+            role("TextSecondary") // Eq3DeviceBody.cs:160
         },
     );
     response.widget_info(|| egui::WidgetInfo::slider(response.enabled(), db, format!("{name} dB")));
