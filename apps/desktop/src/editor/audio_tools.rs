@@ -185,7 +185,7 @@ impl AudioTools {
         target: SelectedClip<'_>,
         section: side_panel::Section,
         material: Material<'_>,
-        show_time: bool,
+        time_bpm: Option<f64>,
         picked: bool,
     ) {
         if let Some(lane) = self.lane() {
@@ -211,7 +211,7 @@ impl AudioTools {
                                 ui,
                                 target,
                                 material,
-                                show_time,
+                                time_bpm,
                                 &items,
                                 bounds,
                                 self.controls.range,

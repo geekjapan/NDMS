@@ -106,19 +106,7 @@ fn reversed_warp_mirrors_asymmetric_source_peak_and_edits_the_visible_marker() {
     };
 
     let (output, _) = draw(vec![]);
-    let marker_positions = |output: &FullOutput| {
-        output
-            .shapes
-            .iter()
-            .filter_map(|shape| match shape.shape {
-                Shape::LineSegment {
-                    points: [a, b],
-                    stroke,
-                } if stroke.color == color(MUTED) && a.x == b.x => Some(a.lerp(b, 0.5)),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-    };
+    let marker_positions = |output: &FullOutput| warp_marks(output, MUTED);
     let marks = marker_positions(&output);
     let [right, mark, left] = marks.as_slice() else {
         panic!("{marks:?}")
@@ -1177,17 +1165,7 @@ fn audio_sample_draw_and_erase_sweep_warp_markers_as_single_edits() {
         })
     };
     let (output, _) = draw(vec![]);
-    let marks = output
-        .shapes
-        .iter()
-        .filter_map(|shape| match shape.shape {
-            Shape::LineSegment {
-                points: [a, b],
-                stroke,
-            } if stroke.color == color(MUTED) && a.x == b.x => Some(a.lerp(b, 0.5)),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
+    let marks = warp_marks(&output, MUTED);
     let [left, one, two, right] = marks.as_slice() else {
         panic!("{marks:?}")
     };
@@ -1374,6 +1352,33 @@ impl EnvelopeView {
         commands.extend(edits);
         (output, commands)
     }
+}
+
+/// The warp markers on screen, at the middle of the wave. AudioClipEditorView.cs:1897 keeps a
+/// triangle five points inside the view, so one that touches the edge stands on the edge.
+pub(crate) fn warp_marks(output: &FullOutput, ink: Color32) -> Vec<Pos2> {
+    let rect = wave_rect(output);
+    output
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            Shape::Path(path) if path.closed && path.fill == color(ink) => match path.points[..] {
+                [a, b, tip] if a.y == b.y && b.x - a.x == 10.0 && tip.y - a.y == 8.0 => Some(tip.x),
+                _ => None,
+            },
+            _ => None,
+        })
+        .map(|x| {
+            let x = if x - rect.left() <= 5.0 {
+                rect.left()
+            } else if rect.right() - x <= 5.0 {
+                rect.right()
+            } else {
+                x
+            };
+            pos2(x, rect.center().y)
+        })
+        .collect()
 }
 
 fn wave_rect(output: &FullOutput) -> Rect {
@@ -2581,7 +2586,8 @@ fn zoomed_reversed_waveforms_anchor_scroll_trim_and_restore_the_sample_view() {
         assert!(commands.is_empty());
         assert!(has_line(&output, color(INK), 0.13));
         if warp {
-            assert!(has_line(&output, color(MUTED), 0.43));
+            let marks = warp_marks(&output, MUTED);
+            assert!(marks.iter().any(|mark| (mark.x - at(0.43).x).abs() < 0.6));
         }
         let (output, _) = view.click(&session, 0, 4., &output, "Envelope");
         assert!(has_line(&output, color(AMBER), 0.0));

@@ -19,7 +19,8 @@ use super::{
 use crate::edit_grid::{EditGrid, GridScale, GridSettings, PhraseBars, project_bar};
 use crate::song::{ClipContent, Waveform, array};
 use crate::theme::{
-    AMBER, GRID, MUTED, SUBTLE, WELL, WaveformStyle, color as themed, secondary, track_color,
+    AMBER, GRID, MUTED, SUBTLE, WELL, WaveformStyle, color as themed, role_color, secondary,
+    track_color,
 };
 use serde_json::Value;
 
@@ -455,6 +456,7 @@ pub(super) fn waveform(
     wave: &std::sync::Arc<Waveform>,
     (mut timing, retained): (Timing, Option<&audio_tools::RetainedTime>),
     (position, seek): (f64, &mut Option<f64>),
+    playing_bpm: f64,
     settings: &mut GridSettings,
     show_time: bool,
     drag: &mut Option<MarkerDrag>,
@@ -832,13 +834,7 @@ pub(super) fn waveform(
             gain as f32 * level
         },
     );
-    material.paint_adsr(
-        &painter,
-        frame,
-        &edit,
-        adsr_handles,
-        target.song.tempo.clock_bpm(position),
-    );
+    material.paint_adsr(&painter, frame, &edit, adsr_handles, playing_bpm);
     paint_audio_ruler(
         &painter,
         rect,
@@ -854,17 +850,39 @@ pub(super) fn waveform(
             Stroke::new(1.0, themed(AMBER)),
         );
     }
+    let hovered = response
+        .hover_pos()
+        .filter(|_| editable && !envelope && !adsr_handles && !trimming)
+        .map(|pointer| pointer.x);
     for mark in &mapping.markers {
         if !rect.expand(6.).x_range().contains(x(mark.beat)) {
             continue;
         }
-        // AudioClipEditorView.cs:790-791: a marker is neutral until the hand holds it.
-        let color = if moved == Some(mark.beat) && drag.is_some() {
-            themed(AMBER)
-        } else {
-            themed(MUTED)
-        };
-        painter.vline(x(mark.beat), rect.y_range(), Stroke::new(1.0, color));
+        // AudioClipEditorView.cs:1893-1912: a marker is a triangle that stays inside the view.
+        // It is neutral until the hand is on it, and the held one has a line through the wave.
+        let at = x(mark.beat).clamp(
+            rect.left() + 5.0,
+            (rect.right() - 5.0).max(rect.left() + 5.0),
+        );
+        let held = moved == Some(mark.beat) && drag.is_some();
+        if held {
+            painter.vline(
+                at,
+                wave_area.y_range(),
+                Stroke::new(1.0, role_color("AccentDim", themed(AMBER))),
+            );
+        }
+        let hot = held || hovered.is_some_and(|px| (x(mark.beat) - px).abs() <= 7.0);
+        let top = wave_area.top() + 6.0;
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                pos2(at - 5.0, top),
+                pos2(at + 5.0, top),
+                pos2(at, top + 8.0),
+            ],
+            themed(if hot { AMBER } else { MUTED }),
+            Stroke::NONE,
+        ));
     }
     if brackets {
         window.paint(&painter, wave_area, axis);
@@ -1540,13 +1558,7 @@ mod tests {
                 session.apply(session.stamp(), &edits).unwrap();
             }
             let (screen, _) = frame(&session, vec![]);
-            let mut lines = screen.shapes.iter().filter_map(|shape| match shape.shape {
-                Shape::LineSegment {
-                    points: [a, b],
-                    stroke,
-                } if stroke.color == themed(MUTED) && a.x == b.x => Some(a.lerp(b, 0.5)),
-                _ => None,
-            });
+            let mut lines = crate::editor::audio_view_tests::warp_marks(&screen, MUTED).into_iter();
             let (left, middle, right) = (
                 lines.next().unwrap(),
                 lines.next().unwrap(),
