@@ -16,7 +16,7 @@ pub(super) const ROUTE_START: usize = 8 + MACROS;
 pub(super) const SIDE_HEAD: usize = 100;
 pub(super) const SIDE_V1: usize = SIDE_HEAD + ROUTES;
 pub(super) const SIDE: usize = SIDE_V1 + 9;
-const PART: usize = PART_HEAD + 2 * SIDE;
+pub(super) const PART: usize = PART_HEAD + 2 * SIDE;
 const PART_V1: usize = PART_HEAD + 2 * SIDE_V1;
 pub(super) const COUNT: usize = GLOBALS + 2 * PART;
 pub(super) const LEGACY_COUNT: usize = GLOBALS + 2 * PART_V1;
@@ -31,6 +31,7 @@ macro_rules! globals {
         #[repr(usize)]
         #[derive(Clone, Copy)]
         pub(super) enum Global { $($variant),* }
+        pub(super) const GLOBAL_KEYS: [Global; GLOBALS] = [$(Global::$variant),*];
         const GLOBAL_PARAMETERS: [Parameter; GLOBALS] = {
             let mut parameters = [descriptor("", 0.0, ""); GLOBALS];
             $(parameters[Global::$variant as usize] = descriptor($id, $default, $units);)*

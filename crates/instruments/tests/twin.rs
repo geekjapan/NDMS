@@ -577,3 +577,85 @@ fn twin_first_step_edit_keeps_the_empty_block_suffix_and_removes_all_matching_pi
     assert_eq!(restored.pattern(0).unwrap().steps[0].notes, [62]);
     assert!(program.edited_state().unwrap().ends_with(b"suffix"));
 }
+
+fn automate(device: &mut Instrument, id: &str, value: f32) {
+    let index = ndms_instruments::twin_authoring::twin_parameter_index(id).unwrap();
+    device.set_automated_parameter(index, value);
+}
+
+#[test]
+fn held_voice_follows_new_macro_routes_and_ignores_unassigned_slots() {
+    let play = |edits: &[(&str, f32)]| {
+        let mut device = new(None, 48000).unwrap();
+        let mut output = [[0.; 2]; 512];
+        device.process(&mut output, &[on(0, 69)]);
+        allocator::assert_no_heap(|| {
+            for &(id, value) in edits {
+                automate(&mut device, id, value);
+            }
+            device.process(&mut output, &[]);
+        });
+        assert_eq!(device.active_voices(), Some(1));
+        output
+    };
+    let plain = play(&[]);
+    for id in [
+        "lo.vol",
+        "lo.a.o1wave",
+        "lo.a.o1coarse",
+        "lo.octave",
+        "lo.a.drive",
+    ] {
+        assert_ne!(plain, play(&[(id, 0.25)]), "{id}");
+    }
+    let mut route = vec![
+        ("lo.m64.src", 26. / 63.),
+        ("lo.m64.dst", 2. / 255.),
+        ("lo.macro8", 0.5),
+        ("lo.a.m64amt", 1.),
+    ];
+    let shifted = play(&route);
+    assert_ne!(plain, shifted);
+    for (id, value) in [
+        ("lo.m64.src", 1.),
+        ("lo.m64.dst", 1.),
+        ("lo.macro8", 0.),
+        ("lo.a.m64amt", 0.5),
+    ] {
+        route.push((id, value));
+        assert_eq!(plain, play(&route), "{id}");
+        route.pop();
+    }
+    route.extend([("lo.morph", 1.), ("lo.b.m64amt", 1.)]);
+    assert_eq!(shifted, play(&route));
+    route.push(("lo.b.m64amt", 0.5));
+    assert_eq!(plain, play(&route));
+}
+
+#[test]
+fn all_matrix_rows_can_be_reconnected_during_playback_without_allocating() {
+    let mut device = new(None, 48000).unwrap();
+    let mut output = [[0.; 2]; 512];
+    device.process(&mut output, &[on(0, 69)]);
+    let rows = (1..=64)
+        .map(|slot| {
+            [
+                format!("lo.m{slot}.src"),
+                format!("lo.m{slot}.dst"),
+                format!("lo.a.m{slot}amt"),
+            ]
+        })
+        .collect::<Vec<_>>();
+    allocator::assert_no_heap(|| {
+        for depth in [0.501, 0.5, 0.499] {
+            for [src, dst, amt] in &rows {
+                automate(&mut device, src, 7. / 63.);
+                automate(&mut device, dst, 2. / 255.);
+                automate(&mut device, amt, depth);
+            }
+            device.process(&mut output, &[]);
+            assert!(output.iter().flatten().all(|v| v.is_finite()));
+            assert!(output.iter().flatten().any(|v| v.abs() > 0.01));
+        }
+    });
+}

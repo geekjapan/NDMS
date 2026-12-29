@@ -24,7 +24,7 @@ use crate::{InstrumentError, VoiceEngine};
 use effects::{FxControls, Inserts};
 pub(crate) use parameters::REGISTRATION;
 use parameters::{
-    DESTINATIONS, Global, MACROS, PartParam, ROUTE_START, ROUTES, SIDE, SIDE_HEAD, SideParam,
+    DESTINATIONS, Global, PART_HEAD, PartParam, ROUTE_START, ROUTES, SIDE, SIDE_HEAD, SideParam,
     Values, part_index, read_state, side_index, stepped,
 };
 use sequence::{Event as SequenceEvent, Sequence};
@@ -48,10 +48,10 @@ type MotionValues = [Option<(usize, f32)>; 4];
 
 struct Patch {
     index: usize,
-    fixed: [f32; 8],
-    macros: [f32; MACROS],
+    fixed: [f32; PART_HEAD],
     sides: [[f32; SIDE]; 2],
     routes: Vec<Route>,
+    routes_dirty: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -82,30 +82,38 @@ impl Patch {
             let start = side_index(part, side);
             values[start..][..SIDE].try_into().unwrap()
         });
-        let mut routes = Vec::new();
-        for idx in 0..ROUTES {
-            let src = steps(values[start + ROUTE_START + idx * 2], 63.0);
-            let dst = steps(values[start + ROUTE_START + idx * 2 + 1], 255.0);
-            let depth = sides
+        Self {
+            index: part,
+            fixed: values[start..][..PART_HEAD].try_into().unwrap(),
+            sides,
+            routes: Vec::with_capacity(ROUTES),
+            routes_dirty: true,
+        }
+    }
+
+    fn refresh_routes(&mut self) {
+        if !self.routes_dirty {
+            return;
+        }
+        self.routes_dirty = false;
+        self.routes.clear();
+        for (idx, pair) in self.fixed[ROUTE_START..].chunks_exact(2).enumerate() {
+            let source = steps(pair[0], 63.0);
+            let destination = steps(pair[1], 255.0);
+            let depth = self
+                .sides
                 .each_ref()
                 .map(|side| (side[SIDE_HEAD + idx] - 0.5) * 2.0);
-            if (1..29).contains(&src)
-                && (1..6 + DESTINATIONS.len()).contains(&dst)
+            if (1..route_names::TWIN_ROUTE_SOURCES.len()).contains(&source)
+                && (1..6 + DESTINATIONS.len()).contains(&destination)
                 && depth != [0.0; 2]
             {
-                routes.push(Route {
-                    source: src,
-                    destination: dst,
+                self.routes.push(Route {
+                    source,
+                    destination,
                     depth,
                 });
             }
-        }
-        Self {
-            index: part,
-            fixed: values[start..][..8].try_into().unwrap(),
-            macros: values[start + 8..][..MACROS].try_into().unwrap(),
-            sides,
-            routes,
         }
     }
 
@@ -436,7 +444,7 @@ impl Part {
             15 => (pad[0] - 0.5) * 2.0,
             16 => (pad[1] - 0.5) * 2.0,
             17 => pad[2],
-            19..=26 => self.patch.macros[source - 19],
+            19..=26 => self.patch.fixed[8 + source - 19],
             27..=28 => sequence[source - 27],
             _ => 0.0,
         }
@@ -856,6 +864,7 @@ impl Twin {
         }
         for part_index in 0..if self.layout == 0 { 1 } else { 2 } {
             let part = &mut self.parts[part_index];
+            part.patch.refresh_routes();
             let base = part.patch.eval(
                 part.patch.morph(&motion),
                 tempo,

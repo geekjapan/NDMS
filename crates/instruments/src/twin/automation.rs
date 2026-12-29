@@ -1,82 +1,88 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::Twin;
-use super::parameters::{Global, PartParam, SideParam, part_index, side_index};
+use super::parameters::{
+    COUNT, DESTINATIONS, GLOBAL_KEYS, GLOBALS, Global, PART, PART_HEAD, PartParam, ROUTE_START,
+    SIDE, SIDE_HEAD, SIDE_V1, SideParam,
+};
 
 enum Control {
-    Enabled,
-    Latch(bool),
-    Pattern,
-    Rate,
-    Pad(usize),
-    Part(usize, PartParam),
-    Side {
-        part: usize,
-        side: usize,
-        offset: usize,
-    },
+    Global(Global),
+    Part(usize, usize),
+    Side(usize, usize, usize),
 }
 
 fn control(index: usize) -> Option<Control> {
-    use SideParam::*;
-
-    if index == Global::GSeqOn as usize {
-        return Some(Control::Enabled);
+    if index >= COUNT {
+        return None;
     }
-    if index == Global::GSeqLatch as usize || index == Global::GArpHold as usize {
-        return Some(Control::Latch(index == Global::GArpHold as usize));
+    if let Some(&key) = GLOBAL_KEYS.get(index) {
+        return Some(Control::Global(key));
     }
-    if index == Global::GSeqPattern as usize {
-        return Some(Control::Pattern);
+    let part = (index - GLOBALS) / PART;
+    let offset = (index - GLOBALS) % PART;
+    if offset < PART_HEAD {
+        Some(Control::Part(part, offset))
+    } else {
+        let offset = offset - PART_HEAD;
+        Some(Control::Side(part, offset / SIDE, offset % SIDE))
     }
-    if index == Global::GSeqRate as usize {
-        return Some(Control::Rate);
-    }
-    let pad = index.wrapping_sub(Global::GPadX as usize);
-    if pad < 3 {
-        return Some(Control::Pad(pad));
-    }
-    for part in 0..2 {
-        for parameter in [PartParam::Morph, PartParam::Pan] {
-            if index == part_index(part) + parameter as usize {
-                return Some(Control::Part(part, parameter));
-            }
-        }
-        for side in 0..2 {
-            let offset = index.wrapping_sub(side_index(part, side));
-            if [
-                O1Level, O2Level, NoiseLevel, O1Bal, O2Bal, NoiseBal, MmCut, MmRes, LdCut, LdRes,
-            ]
-            .into_iter()
-            .any(|parameter| parameter.index() == offset)
-            {
-                return Some(Control::Side { part, side, offset });
-            }
-        }
-    }
-    None
 }
 
-/// These controls can change on an existing voice without preparing a device or graph.
+// Pattern motion overrides only the pad, part morph and modulation destinations.
+pub(super) fn motion_target(index: usize) -> bool {
+    match control(index) {
+        Some(Control::Global(Global::GPadX | Global::GPadY | Global::GPadZ)) => true,
+        Some(Control::Part(_, offset)) => offset == PartParam::Morph as usize,
+        Some(Control::Side(_, _, offset)) => DESTINATIONS.iter().any(|p| p.index() == offset),
+        _ => false,
+    }
+}
+
 pub fn twin_automation_parameter_supported(index: usize) -> bool {
-    control(index).is_some()
+    use Global::*;
+    match control(index) {
+        Some(Control::Global(
+            GPadX | GPadY | GPadZ | GSeqOn | GSeqLatch | GArpHold | GSeqPattern | GSeqRate,
+        )) => true,
+        Some(Control::Part(_, offset)) => {
+            offset != PartParam::VoiceMode as usize && offset != PartParam::FxOn as usize
+        }
+        Some(Control::Side(_, _, offset)) => {
+            !(SideParam::ModFxType.index()..SIDE_HEAD).contains(&offset)
+        }
+        _ => false,
+    }
 }
 
 impl Twin {
     pub(super) fn apply_automation(&mut self, index: usize, value: f32) {
+        use Global::*;
+        if !twin_automation_parameter_supported(index) {
+            return;
+        }
         match control(index) {
-            Some(Control::Enabled) => self.sequence.set_enabled(value >= 0.5),
-            Some(Control::Latch(arp)) => self.sequence.set_latch(arp, value >= 0.5),
-            Some(Control::Pattern) => self.sequence.select_pattern(value),
-            Some(Control::Rate) => self.sequence.set_rate(value),
-            Some(Control::Pad(pad)) => self.pad[pad] = value,
-            Some(Control::Part(part, parameter)) => {
-                self.parts[part].patch.fixed[parameter as usize] = value
+            Some(Control::Global(GSeqOn)) => self.sequence.set_enabled(value >= 0.5),
+            Some(Control::Global(GArpHold | GSeqLatch)) => self
+                .sequence
+                .set_latch(index == GArpHold as usize, value >= 0.5),
+            Some(Control::Global(GSeqPattern)) => self.sequence.select_pattern(value),
+            Some(Control::Global(GSeqRate)) => self.sequence.set_rate(value),
+            Some(Control::Global(GPadX | GPadY | GPadZ)) => {
+                self.pad[index - GPadX as usize] = value
             }
-            Some(Control::Side { part, side, offset }) => {
-                self.parts[part].patch.sides[side][offset] = value
+            Some(Control::Part(part, offset)) => {
+                let patch = &mut self.parts[part].patch;
+                patch.routes_dirty |= offset >= ROUTE_START && patch.fixed[offset] != value;
+                patch.fixed[offset] = value;
             }
-            None => {}
+            Some(Control::Side(part, side, offset)) => {
+                let patch = &mut self.parts[part].patch;
+                patch.routes_dirty |=
+                    (SIDE_HEAD..SIDE_V1).contains(&offset) && patch.sides[side][offset] != value;
+                patch.sides[side][offset] = value;
+            }
+            _ => {}
         }
     }
 }
