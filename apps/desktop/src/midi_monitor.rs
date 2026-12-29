@@ -38,7 +38,7 @@ pub(crate) use mcp::{ControllerInputScope, InputActivity, ScriptControllerSnapsh
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod minilab;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-mod profiles;
+pub(crate) mod profiles;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub(crate) mod rack_learn;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -839,6 +839,7 @@ impl crate::Desktop {
             else {
                 return;
             };
+            self.follow_controller(std::slice::from_ref(&command), ctx);
             if self.sample_hardware_fader(stamp, &command) {
                 continue;
             }
@@ -1092,9 +1093,9 @@ impl crate::Desktop {
                 .as_f64()
                 .unwrap_or(1.0);
             let stamp = workspace.session.stamp();
-            if !self.sample_hardware_fader(stamp, &Command::SetVolume { track, value })
-                && !self.recording.busy()
-            {
+            let touched = Command::SetVolume { track, value };
+            self.follow_controller(std::slice::from_ref(&touched), ctx);
+            if !self.sample_hardware_fader(stamp, &touched) && !self.recording.busy() {
                 self.edit(ctx, |session| session.touch_track_volume(stamp, track));
             }
             return;

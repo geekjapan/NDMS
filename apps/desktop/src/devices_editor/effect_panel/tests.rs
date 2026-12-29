@@ -10,6 +10,7 @@ use super::*;
 use crate::devices_editor::{parameters::parameters, tests as editor};
 
 mod authoring;
+mod menu;
 
 pub(in crate::devices_editor) fn session(kind: u32) -> ProjectSession {
     ProjectSession::new(
