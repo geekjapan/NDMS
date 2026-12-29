@@ -191,7 +191,6 @@ struct TrackReadback {
     actions: Option<ndms_effects::ActionSender>,
     output: Option<OutputTap>,
     mosaic: Option<MosaicReadback>,
-    lfo: Option<ndms_instruments::LfoReadback>,
 }
 
 impl TrackReadback {
@@ -203,7 +202,6 @@ impl TrackReadback {
             .as_deref_mut()
             .and_then(TrackInstrument::instrument_actions);
         let instrument = instrument.as_deref();
-        let sampler_lfo = synth_scope.as_ref().and_then(|scope| scope.sampler_lfo());
         Self {
             synth_scope,
             actions,
@@ -224,9 +222,6 @@ impl TrackReadback {
             mosaic: instrument
                 .and_then(TrackInstrument::mosaic_readback)
                 .cloned(),
-            lfo: instrument
-                .filter(|instrument| sampler_lfo.is_none() && instrument.supports_lfo_preview())
-                .map(|_| Default::default()),
         }
     }
 }
@@ -242,11 +237,8 @@ impl InstrumentReadback {
         part: usize,
         lfo: usize,
     ) -> Option<ndms_instruments::LfoPlayback> {
-        let track = self.tracks.get(track)?;
-        if part == 0 && lfo == 0 && track.lfo.is_none() {
-            return track.synth_scope.as_ref()?.sampler_lfo();
-        }
-        track.lfo.as_ref()?.read(part, lfo)
+        let scope = self.tracks.get(track)?.synth_scope.as_ref()?;
+        scope.lfo_playback(part, lfo)
     }
 
     pub fn mosaic(&self, track: usize) -> Option<&MosaicReadback> {
@@ -562,9 +554,6 @@ impl LiveMidi {
                 if let Some(scope) = &readback.grain_scope {
                     scope.reset();
                 }
-                if let Some(lfo) = &readback.lfo {
-                    lfo.publish(|_, _| None);
-                }
                 if let Some(output) = &readback.output {
                     output.reset();
                 }
@@ -671,9 +660,6 @@ impl LiveMidi {
             }
             if let Some(output) = &readback.output {
                 output.publish(frames);
-            }
-            if let Some(lfo) = &readback.lfo {
-                lfo.publish(|part, lfo| instrument.lfo_playback(part, lfo));
             }
             if !events.is_empty() {
                 let mut pitches = [0; MIDI_PITCHES];

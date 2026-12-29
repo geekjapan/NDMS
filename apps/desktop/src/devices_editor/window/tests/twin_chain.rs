@@ -4,7 +4,7 @@
 use ndms_engine::{LiveMidiEvent, LiveMidiKind, MidiWireEvent, Renderer};
 use ndms_instruments::twin_authoring::twin_parameter_index;
 use ndms_racks::{Chain as RackChain, Child, RackKind, RackState};
-use ndms_session::twin::{TwinPart, TwinView};
+use ndms_session::twin::{TwinPart, TwinPattern, TwinSource};
 use serde_json::json;
 
 use super::super::child::{ChildAddress, Context as PageContext, Editors, PageMode};
@@ -118,7 +118,7 @@ impl Page {
                     meters: self.meters.as_ref(),
                 };
                 let editors = Editors {
-                    aurora: &mut Default::default(),
+                    own: &mut Default::default(),
                     sampler: &mut Default::default(),
                     mosaic: &mut Default::default(),
                 };
@@ -141,18 +141,33 @@ impl Page {
         self.session.apply(self.session.stamp(), &commands).unwrap();
     }
 
-    fn twin(&self) -> (TwinView, Vec<f32>) {
+    fn state(&self) -> Vec<u8> {
         let track = self.session.track_id(0).unwrap();
         let rack = self.session.device_id(track, DeviceKind::Instrument, 0);
         let rack = self.session.rack_state(rack.unwrap()).unwrap();
         let state = rack.chains[1].instrument.payload.bytes();
-        let state = state.filter(|bytes| !bytes.is_empty());
-        let values = ndms_instruments::parameter_values(18, state).unwrap();
-        (TwinView::read(state).unwrap(), values)
+        state.unwrap_or_default().to_vec()
+    }
+
+    fn pattern(&self) -> TwinPattern {
+        let state = self.state();
+        let pattern = self.session.twin_pattern(TwinSource::Chain(&state), 0);
+        pattern.unwrap()
+    }
+
+    fn routes(&self) -> usize {
+        let source = self.state();
+        let routes = self
+            .session
+            .twin_routes(TwinSource::Chain(&source), TwinPart::Lower);
+        routes.unwrap().len()
     }
 
     fn value(&self, id: &str) -> f32 {
-        self.twin().1[twin_parameter_index(id).unwrap()]
+        let state = self.state();
+        let state = Some(&state[..]).filter(|state| !state.is_empty());
+        let values = ndms_instruments::parameter_values(18, state).unwrap();
+        values[twin_parameter_index(id).unwrap()]
     }
 }
 
@@ -165,14 +180,14 @@ fn a_twin_on_a_chain_edits_its_pattern_sides_and_parts() {
     let mut page = Page::new();
     page.press("Seq");
     page.edit("Add C4");
-    assert_eq!(page.twin().0.pattern(0).unwrap().steps[0].notes, [60]);
-    let refused = page.press("To clip");
-    let error = page.session.apply(page.session.stamp(), &refused);
-    let error = error.unwrap_err().to_string();
-    assert!(error.contains("every chain"), "{error}");
+    assert_eq!(page.pattern().steps[0].notes, [60]);
+    assert!(
+        page.press("To clip").is_empty(),
+        "it would play every chain"
+    );
 
     page.press("Matrix");
-    let before = page.twin().0.routes(TwinPart::Lower).unwrap().len();
+    let before = page.routes();
     let grid = page.draw(vec![]).0.shapes;
     let cell = egui::pos2(
         editor_tests::text_position(&grid, "Pitch").x,
@@ -183,10 +198,7 @@ fn a_twin_on_a_chain_edits_its_pattern_sides_and_parts() {
     assert!(page.draw(vec![Event::PointerMoved(end)]).1.is_empty());
     let route = page.draw(vec![button(end, false)]).1;
     page.session.apply(page.session.stamp(), &route).unwrap();
-    assert_eq!(
-        page.twin().0.routes(TwinPart::Lower).unwrap().len(),
-        before + 1
-    );
+    assert_eq!(page.routes(), before + 1);
 
     page.press("Single");
     page.edit("Layer");
@@ -206,9 +218,17 @@ fn a_twin_on_a_chain_edits_its_pattern_sides_and_parts() {
     assert_eq!(page.value("up.b.ldcut"), 0.123);
     assert_ne!(page.value("lo.b.ldcut"), 0.123);
     page.press("B");
+    // The envelope above the card and the filter graph below it turn with it.
+    page.draw(vec![]);
+    let shown = page.draw(vec![]).0.shapes;
+    let turned = shown
+        .iter()
+        .filter(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "Upper B"))
+        .count();
+    assert_eq!(turned, 2);
     page.edit("B → A");
     assert_eq!(page.value("up.a.ldcut"), 0.123);
-    assert_eq!(page.twin().0.pattern(0).unwrap().steps[0].notes, [60]);
+    assert_eq!(page.pattern().steps[0].notes, [60]);
 }
 
 #[test]
@@ -266,7 +286,7 @@ fn a_twin_on_a_chain_shows_its_lfo_and_records_the_notes_it_gets() {
     let recorded = page.draw(vec![]).1;
     assert_eq!(recorded.len(), 1, "{recorded:?}");
     page.session.apply(page.session.stamp(), &recorded).unwrap();
-    let steps = page.twin().0.pattern(0).unwrap().steps;
+    let steps = page.pattern().steps;
     assert_eq!(steps[0].notes, [79, 83]);
     assert!(steps[1].notes.is_empty());
 }

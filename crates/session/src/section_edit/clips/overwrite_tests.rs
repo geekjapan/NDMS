@@ -76,7 +76,7 @@ fn audio_document() -> (tempfile::TempDir, ProjectDocument, String) {
 }
 
 #[test]
-fn overwrite_accepts_a_fractional_final_frame_and_rejects_an_overrun() {
+fn overwrite_plays_a_saved_region_to_the_end_of_the_file() {
     let (_temp, document, sample) = audio_document();
     let mut clip = json!({"sample":sample,"sourceOffsetFrames":38000.5,"lengthFrames":12000});
     let pieces = media(&document)
@@ -86,7 +86,16 @@ fn overwrite_accepts_a_fractional_final_frame_and_rejects_an_overrun() {
     assert_eq!(pieces.len(), 2);
     assert_eq!(pieces[1]["sourceOffsetFrames"], 46000.5);
     assert_eq!(pieces[1]["lengthFrames"], 4000);
+    // A longer saved length plays what the file has (effectiveLength, Track.cpp:73).
     clip["lengthFrames"] = json!(12001);
+    let longer = media(&document)
+        .overwrite_remainders(&clip, ClipKind::Audio, 1., 2.)
+        .unwrap()
+        .unwrap();
+    assert_eq!(longer[1]["sourceOffsetFrames"], 46000.5);
+    assert_eq!(longer[1]["lengthFrames"], 4000);
+    // A start past the file plays nothing, so it stays refused.
+    clip["sourceOffsetFrames"] = json!(50001);
     assert!(
         media(&document)
             .overwrite_remainders(&clip, ClipKind::Audio, 1., 2.)

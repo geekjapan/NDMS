@@ -5,11 +5,12 @@
 use std::sync::Arc;
 
 use eframe::egui::{self, Button, ComboBox, Id, Key, PointerButton, Sense, Stroke, Ui};
+use ndms_instruments::{LfoPlayback, twin_authoring::TwinProgram};
 use ndms_session::{
     Command, Stamp,
     twin::{
         TWIN_ROUTE_DESTINATIONS, TWIN_ROUTE_SOURCES, TwinEdit, TwinPart, TwinRoute, TwinSide,
-        TwinView,
+        TwinSource,
     },
 };
 
@@ -26,25 +27,17 @@ mod views;
 #[derive(Default, Clone, Copy)]
 pub(super) struct Live<'a> {
     pub scope: &'a [f32],
-    pub reader: Option<(usize, &'a ndms_engine::InstrumentReadback)>,
+    /// The notes the instrument gets, for step recording.
+    pub input: Option<&'a Arc<ndms_engine::TwinInput>>,
+    pub actions: Option<&'a ndms_effects::ActionSender>,
+    pub lfos: [[LfoPlayback; 3]; 2],
 }
 
-/// A Twin on a rack chain, with its own program and readback.
-#[derive(Clone, Copy)]
-pub(super) struct Rack<'a> {
-    pub program: &'a Program,
-    pub live: Option<(&'a ndms_racks::RackReadback, usize)>,
+/// The three LFOs of both parts. One that is not running has a negative phase.
+pub(super) fn lfos(read: impl Fn(usize, usize) -> Option<LfoPlayback>) -> [[LfoPlayback; 3]; 2] {
+    std::array::from_fn(|part| std::array::from_fn(|lfo| read(part, lfo).unwrap_or_default()))
 }
 
-pub(super) struct Program(TwinView);
-
-impl Program {
-    pub(super) fn read(chain: &ndms_racks::Chain) -> Option<Self> {
-        let state = chain.instrument.payload.bytes();
-        let state = state.filter(|bytes| !bytes.is_empty());
-        TwinView::read(state).ok().map(Self)
-    }
-}
 #[cfg(test)]
 mod tests;
 
@@ -67,38 +60,18 @@ struct Controls<'a> {
     chain: Chain<'a>,
     params: &'a [Parameter],
     commands: &'a mut Vec<Command>,
-    program: &'a TwinView,
-    rack: Option<Rack<'a>>,
+    source: TwinSource<'a>,
 }
 
 impl<'a> Controls<'a> {
-    fn actions(&self, live: Live<'a>) -> Option<&'a ndms_effects::ActionSender> {
-        match self.rack {
-            Some(rack) => rack.live.and_then(|(rack, i)| rack.instrument_actions(i)),
-            None => live.reader.and_then(|(i, r)| r.instrument_actions(i)),
-        }
+    /// The state that the shown values make, for the graphs that the synth draws.
+    fn state(&self) -> Result<Vec<u8>, ndms_instruments::InstrumentError> {
+        let values = self.params.iter().map(|p| Some(p.value() as f32));
+        let mut program = TwinProgram::read(None)?;
+        program.apply_preset(&values.collect::<Vec<_>>(), None)?;
+        program.capture_state()
     }
 
-    /// The notes the instrument gets.
-    fn input(&self, live: Live<'a>) -> Option<&'a Arc<ndms_engine::TwinInput>> {
-        match self.rack {
-            Some(rack) => rack.live.and_then(|(rack, i)| rack.twin_input(i)),
-            None => live.reader.and_then(|(i, r)| r.twin_input(i)),
-        }
-    }
-
-    fn lfo_playback(
-        &self,
-        live: Live<'_>,
-        [part, lfo]: [usize; 2],
-    ) -> Option<ndms_instruments::LfoPlayback> {
-        match self.rack {
-            Some(rack) => rack
-                .live
-                .and_then(|(rack, i)| rack.lfo_playback(i, part, lfo)),
-            None => live.reader.and_then(|(i, r)| r.lfo_playback(i, part, lfo)),
-        }
-    }
     fn parameter(&self, id: &str) -> (usize, f64) {
         let index =
             ndms_instruments::twin_authoring::twin_parameter_index(id).expect("Twin control");
@@ -221,13 +194,15 @@ impl<'a> Controls<'a> {
 
 pub(super) const KIND: i32 = 18;
 
-/// The side the card has just turned to, for the graphs under it.
+/// The side the card has just turned to, for the graphs around it. A graph above the card
+/// follows on the next frame.
 pub(super) fn turned_to(ui: &Ui, card: Card<'_>) -> Option<usize> {
     let turned = ui.data(|data| data.get_temp::<(u64, usize)>(Id::new(("twin-turned", card.id))));
     turned
-        .filter(|(frame, _)| *frame == ui.ctx().cumulative_frame_nr())
+        .filter(|(frame, _)| frame + 1 >= ui.ctx().cumulative_frame_nr())
         .map(|(_, side)| side)
 }
+
 const EDIT_BEAT: &str = "twin-edit-beat";
 
 impl super::DeviceEditor {
@@ -253,46 +228,8 @@ pub(super) fn show(
     chain: Chain<'_>,
     params: &[Parameter],
     commands: &mut Vec<Command>,
+    source: TwinSource<'_>,
     live: Live<'_>,
-) {
-    match chain.session.twin_view(chain.track) {
-        Ok(program) => draw(ui, card, chain, params, commands, live, (&program, None)),
-        Err(error) => {
-            ui.colored_label(theme::color(theme::WARNING), error.to_string());
-        }
-    }
-}
-
-/// The same card on a rack chain (InstrumentEdit.cs:25-83 at ea4778c2).
-pub(super) fn show_in_rack(
-    ui: &mut Ui,
-    card: Card<'_>,
-    chain: Chain<'_>,
-    params: &[Parameter],
-    commands: &mut Vec<Command>,
-    live: Live<'_>,
-    rack: Rack<'_>,
-) {
-    let program = &rack.program.0;
-    draw(
-        ui,
-        card,
-        chain,
-        params,
-        commands,
-        live,
-        (program, Some(rack)),
-    );
-}
-
-fn draw(
-    ui: &mut Ui,
-    card: Card<'_>,
-    chain: Chain<'_>,
-    params: &[Parameter],
-    commands: &mut Vec<Command>,
-    live: Live<'_>,
-    (program, rack): (&TwinView, Option<Rack<'_>>),
 ) {
     let Some(registration) = ndms_instruments::REGISTRATIONS
         .iter()
@@ -381,8 +318,15 @@ fn draw(
         });
         let edited = 2 * part as usize + side as usize;
         let frame = ui.ctx().cumulative_frame_nr();
+        let turned = ui
+            .data(|data| data.get_temp(key.with("edited")))
+            .unwrap_or(0)
+            != edited;
+        if turned {
+            ui.ctx().request_repaint();
+        }
         ui.data_mut(|data| {
-            if data.get_temp(key.with("edited")).unwrap_or(0) != edited {
+            if turned {
                 data.insert_temp(key.with("edited"), edited);
                 data.insert_temp(Id::new(("twin-turned", card.id)), (frame, edited));
             }
@@ -397,14 +341,12 @@ fn draw(
             chain,
             params,
             commands,
-            program,
-            rack,
+            source,
         };
         ui.horizontal_wrapped(|ui| {
             controls.choice(ui, "mode", &["Single", "Layer", "Split"]);
             controls.number(ui, &format!("{prefix}.morph"), "Morph");
-            views::Morph::read(&controls, live.scope, part == TwinPart::Upper)
-                .show(ui, side == TwinSide::B);
+            parts::morph_strip(ui, &controls, (part, side), live.scope);
             if !compact {
                 parts::sides(ui, &mut controls, part);
             }
@@ -424,7 +366,7 @@ fn draw(
         }
         if matches!(tab, Tab::Osc | Tab::Filter | Tab::Env | Tab::Lfo | Tab::Fx) && !compact {
             ui.push_id((tab as u8, side as u8, part as u8), |ui| {
-                sound::show(ui, &mut controls, live, tab, prefix, bank)
+                sound::show(ui, &mut controls, tab, (part, side), &live.lfos)
             });
         } else if tab == Tab::Voice && !compact {
             parts::voice(ui, &mut controls, key, prefix, bank, live.scope);
@@ -433,7 +375,7 @@ fn draw(
                 sequencer::show(ui, &mut controls, live, &format!("{prefix}.{bank}."))
             });
         } else if tab == Tab::Matrix && !compact {
-            match program.routes(part) {
+            match chain.session.twin_routes(source, part) {
                 Ok(routes) => {
                     show_matrix(ui, stamp, side, part, &routes, |edit| controls.edit(edit));
                     sound::macros(ui, &mut controls, prefix);

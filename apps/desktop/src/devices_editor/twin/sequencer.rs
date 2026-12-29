@@ -4,7 +4,7 @@
 use eframe::egui::{self, ComboBox, PointerButton, Sense, Ui};
 use ndms_session::{
     Stamp,
-    twin::{TwinEdit, TwinSequenceEdit as Edit, TwinStep},
+    twin::{TwinEdit, TwinSequenceEdit as Edit, TwinSource, TwinStep},
 };
 
 use super::{Controls, Gesture};
@@ -78,7 +78,7 @@ pub(super) fn show(ui: &mut Ui, controls: &mut Controls<'_>, live: super::Live<'
         })
         .inner;
     let chain = controls.chain;
-    let data = match controls.program.pattern(pattern) {
+    let data = match chain.session.twin_pattern(controls.source, pattern) {
         Ok(data) => data,
         Err(error) => {
             ui.colored_label(theme::color(theme::WARNING), error.to_string());
@@ -95,16 +95,17 @@ pub(super) fn show(ui: &mut Ui, controls: &mut Controls<'_>, live: super::Live<'
     });
     let cursor = ui
         .horizontal_wrapped(|ui| {
-            let input = controls.input(live);
             let beat = ui
                 .data(|d| d.get_temp::<f64>(egui::Id::new(super::EDIT_BEAT)))
                 .unwrap_or_default();
             let start_beat = (beat.max(0.) / 4.).floor() * 4.;
+            let on_track = matches!(controls.source, TwinSource::Track(_));
             if ui
-                .button("To clip")
+                .add_enabled(on_track, egui::Button::new("To clip"))
                 .on_hover_text(format!(
                     "Write notes and motion at beat {start_beat} and turn off the sequencer"
                 ))
+                .on_disabled_hover_text("A clip on this track would play every chain of the rack")
                 .clicked()
             {
                 controls.edit(TwinEdit::PatternToClip {
@@ -112,7 +113,7 @@ pub(super) fn show(ui: &mut Ui, controls: &mut Controls<'_>, live: super::Live<'
                     start_beat,
                 });
             }
-            super::record::show(ui, controls, pattern, length, input)
+            super::record::show(ui, controls, pattern, length, live.input)
         })
         .inner;
     let mut edit = |change| controls.edit(TwinEdit::Sequence { pattern, change });

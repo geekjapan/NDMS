@@ -277,48 +277,6 @@ fn bake_ties_swing_and_tail_and_restore_sequencer_with_the_clip() {
     assert!(!session.twin_pattern(track, 0).unwrap().sequencer_on);
 }
 
-/// TwinPatterns.cs:235-276 at ea4778c2 names each case, and the card shows it.
-#[test]
-fn a_pattern_a_clip_cannot_repeat_says_which_part_it_would_play() {
-    // Mode is Single, Layer or Split and the target Lower, Upper or both, in halves.
-    for (mode, target, split, reason) in [
-        (0.0, 1.0, 0.0, None),
-        (0.5, 1.0, 0.0, None),
-        (0.5, 0.0, 0.0, Some("both in Layer")),
-        (1.0, 1.0, 0.0, Some("one per key in Split")),
-        (1.0, 0.5, 60.0, None),
-        (1.0, 0.0, 65.0, None),
-        (1.0, 0.0, 64.0, Some("across the split key")),
-        (1.0, 0.5, 61.0, Some("across the split key")),
-    ] {
-        let mut source = FACTORY.to_vec();
-        set_raw(&mut source, "mode", mode);
-        set_raw(&mut source, "seq.target", target);
-        set_raw(&mut source, "splitkey", split / 127.0);
-        let (mut session, track) = new(&source);
-        apply(
-            &mut session,
-            track,
-            TwinEdit::ReplacePattern {
-                pattern: 0,
-                play: true,
-                steps: vec![note(&[60, 64], 91, 50)],
-            },
-        );
-        let edit = TwinEdit::PatternToClip {
-            pattern: 0,
-            start_beat: 0.0,
-        };
-        let result = session.apply(session.stamp(), &[Command::EditTwin { track, edit }]);
-        let error = result.err().map(|error| error.to_string());
-        match (reason, &error) {
-            (None, None) => {}
-            (Some(reason), Some(error)) if error.contains(reason) => {}
-            _ => panic!("{mode} {target} {split}: {error:?}"),
-        }
-    }
-}
-
 #[test]
 fn invalid_batch_mutates_neither_the_manifest_nor_native_state() {
     let (mut session, track) = new(FACTORY);
@@ -976,10 +934,89 @@ fn motion_edit_preserves_unassigned_lanes_and_bakes_only_real_targets() {
     );
 }
 
-/// Nota opens the same card on a rack chain, where only To clip is refused
-/// (TwinPatterns.cs:241,248 at ea4778c2).
 #[test]
-fn a_twin_on_a_rack_chain_takes_the_edits_of_a_track_except_to_clip() {
+fn rack_twin_edits_change_one_chain_and_refuse_a_clip() {
+    use ndms_racks::{Chain, Child, RackKind, RackState};
+    use ndms_session::{DeviceKind, RackEdit, twin::TwinSource};
+
+    let twin = || Chain {
+        instrument: Child {
+            kind: 18,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut nested = RackState::empty(RackKind::Drum);
+    nested.chains = vec![twin(), twin()];
+    let mut root = RackState::empty(RackKind::Instrument);
+    root.chains = vec![twin(), Chain::default()];
+    root.chains[1].instrument = Child {
+        kind: 4,
+        payload: ndms_racks::Payload::Rack(Box::new(nested)),
+        ..Default::default()
+    };
+    let (doc, state) = ProjectDocument::new()
+        .with_plugin_state(&root.encode().unwrap())
+        .unwrap();
+    let mut session = ProjectSession::new(
+        doc.with_manifest(json!({"formatVersion":39,"tracks":[
+            {"type":1,"instrument":{"kind":3,"state":state}}]}))
+            .unwrap(),
+    );
+    let track = session.track_id(0).unwrap();
+    let rack = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let add = |pitch| TwinEdit::Sequence {
+        pattern: 0,
+        change: TwinSequenceEdit::AddNote { step: 2, pitch },
+    };
+    let commands = [
+        Command::EditRack {
+            rack,
+            edit: RackEdit::EditTwin {
+                chain: 0,
+                edit: add(61),
+            },
+        },
+        Command::EditNestedDrumRack {
+            rack,
+            outer_chain: 1,
+            edit: RackEdit::EditTwin {
+                chain: 1,
+                edit: add(72),
+            },
+        },
+    ];
+    session.apply(session.stamp(), &commands).unwrap();
+    let root = session.rack_state(rack).unwrap();
+    let nested = root.chains[1].instrument.payload.rack().unwrap();
+    let notes = |child: &Child| {
+        let state = TwinSource::Chain(child.payload.bytes().unwrap_or_default());
+        session.twin_pattern(state, 0).unwrap().steps[2]
+            .notes
+            .clone()
+    };
+    assert_eq!(notes(&root.chains[0].instrument), [61]);
+    assert!(notes(&nested.chains[0].instrument).is_empty());
+    assert_eq!(notes(&nested.chains[1].instrument), [72]);
+
+    let before = session.document().manifest().clone();
+    let clip = TwinEdit::PatternToClip {
+        pattern: 0,
+        start_beat: 0.0,
+    };
+    for (chain, edit) in [(0, clip), (1, add(60))] {
+        let edit = Command::EditRack {
+            rack,
+            edit: RackEdit::EditTwin { chain, edit },
+        };
+        assert!(session.apply(session.stamp(), &[edit]).is_err());
+    }
+    assert_eq!(*session.document().manifest(), before);
+}
+
+/// Nota opens the same card on a rack chain (InstrumentEdit.cs:25-83 at ea4778c2).
+#[test]
+fn a_twin_on_a_rack_chain_takes_the_edits_of_a_track() {
     use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
     use ndms_session::RackEdit;
 
@@ -1042,45 +1079,12 @@ fn a_twin_on_a_rack_chain_takes_the_edits_of_a_track_except_to_clip() {
         session.apply(session.stamp(), &[chain(edit)]).unwrap();
         assert_eq!(bytes(&session), state(&alone));
     }
-    let view = TwinView::read(Some(&bytes(&session))).unwrap();
-    let on_track = alone.twin_view(single).unwrap();
-    assert_eq!(view.pattern(2).unwrap(), on_track.pattern(2).unwrap());
-    assert_eq!(view.pattern(2).unwrap().steps.len(), 8);
-    assert_eq!(
-        view.routes(TwinPart::Lower).unwrap(),
-        on_track.routes(TwinPart::Lower).unwrap()
-    );
-
-    let (stamp, before) = (session.stamp(), bytes(&session));
-    for (command, reason) in [
-        (
-            chain(TwinEdit::PatternToClip {
-                pattern: 2,
-                start_beat: 0.0,
-            }),
-            "every chain",
-        ),
-        (
-            Command::EditRack {
-                rack,
-                edit: RackEdit::EditTwin {
-                    chain: 0,
-                    edit: TwinEdit::CopyPart {
-                        operation: TwinCopy::Swap,
-                    },
-                },
-            },
-            "native Twin",
-        ),
-    ] {
-        let error = session.apply(stamp, &[command]).unwrap_err().to_string();
-        assert!(error.contains(reason), "{error}");
-        assert_eq!((session.stamp(), bytes(&session)), (stamp, before.clone()));
-    }
+    let routes = |session: &ProjectSession| {
+        let state = bytes(session);
+        let routes = session.twin_routes(TwinSource::Chain(&state), TwinPart::Lower);
+        routes.unwrap().len()
+    };
+    let edited = routes(&session);
     session.undo(session.stamp()).unwrap();
-    let undone = TwinView::read(Some(&bytes(&session))).unwrap();
-    assert_eq!(
-        undone.routes(TwinPart::Lower).unwrap().len() + 1,
-        view.routes(TwinPart::Lower).unwrap().len()
-    );
+    assert_eq!(routes(&session) + 1, edited);
 }

@@ -611,7 +611,7 @@ impl HostedClock {
         ndms_plugins::PluginTransport {
             sample_position,
             beat_position: beat,
-            tempo: self.tempo.bpm_at(beat),
+            tempo: self.tempo.clock_bpm(beat),
             numerator,
             denominator,
             playing,

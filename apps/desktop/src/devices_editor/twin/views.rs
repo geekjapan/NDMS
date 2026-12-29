@@ -6,8 +6,7 @@ use eframe::egui::{
     self, Align2, Color32, FontId, Rect, Sense, Shape, Stroke, StrokeKind, Ui, pos2,
 };
 
-use super::{Controls, Gesture, Live};
-use crate::devices_editor::fields::Unit;
+use super::{Controls, Gesture};
 use crate::theme;
 
 /// The width of a graph that shares its row with the fields.
@@ -195,75 +194,22 @@ pub(super) fn route(ui: &mut Ui, controls: &Controls<'_>, side: &str) {
     }
 }
 
-/// One cycle of an LFO, with where the newest voice is in it.
-pub(super) fn lfo(
-    ui: &mut Ui,
-    controls: &Controls<'_>,
-    live: Live<'_>,
-    (part, side, lfo): (usize, usize, usize),
-) {
-    let mut cycle = [0.; 240];
-    let playing = controls.lfo_playback(live, [part, lfo]);
-    let preview = ndms_instruments::instrument_lfo_preview(
-        controls.chain.session.document(),
-        controls.card.value,
-        Some(controls.program.state()),
-        [part, side, lfo],
-        playing,
-        &mut cycle,
-    );
-    let phase = preview.as_ref().map_or(-1., |(_, now)| now.phase);
-    let name = if phase >= 0. {
-        format!("LFO {}, at {:.0}%", lfo + 1, phase * 100.)
-    } else {
-        format!("LFO {}", lfo + 1)
-    };
-    let (rect, _) = window(ui, 96., Sense::hover(), &name);
-    let painter = ui.painter_at(rect);
-    painter.hline(
-        rect.x_range(),
-        rect.center().y,
-        Stroke::new(1., theme::color(theme::GRID)),
-    );
-    let Ok((count @ 2.., _)) = preview else {
-        return;
-    };
-    curve(
-        ui,
-        rect,
-        count,
-        Stroke::new(1.5, theme::color(theme::AMBER)),
-        |x| {
-            let sample = cycle[((x * (count - 1) as f32).round() as usize).min(count - 1)];
-            rect.center().y - sample * (rect.height() / 2. - 4.)
-        },
-    );
-    if phase >= 0. {
-        let area = rect.shrink(3.);
-        painter.vline(
-            area.left() + phase * area.width(),
-            area.y_range(),
-            Stroke::new(1., theme::color(theme::INK)),
-        );
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(32));
-    }
-}
-
 /// The sweep of the mod effect; the ensemble has three.
 pub(super) fn sweep(ui: &mut Ui, controls: &Controls<'_>, side: &str, address: [usize; 2]) {
     let on = controls.parameter(&format!("{side}modfxon")).1 >= 0.5;
     let (rect, _) = window(ui, HEIGHT, Sense::hover(), "Mod effect sweep");
     axis(ui, rect, Align2::RIGHT_TOP, "sweep");
     let mut frames = [[0.; 3]; 145];
-    let voices = ndms_instruments::instrument_mod_fx_preview(
-        controls.chain.session.document(),
-        controls.card.value,
-        Some(controls.program.state()),
-        address[0],
-        address[1],
-        &mut frames,
-    );
+    let voices = controls.state().and_then(|state| {
+        ndms_instruments::instrument_mod_fx_preview(
+            controls.chain.session.document(),
+            &serde_json::json!({"kind": super::KIND}),
+            Some(&state),
+            address[0],
+            address[1],
+            &mut frames,
+        )
+    });
     for voice in (0..voices.unwrap_or_default()).rev() {
         let stroke = Stroke::new(if voice == 0 { 1.2 } else { 0.8 }, ink(on));
         curve(ui, rect, frames.len(), stroke, |x| {
@@ -340,68 +286,6 @@ pub(super) fn tail(ui: &mut Ui, controls: &Controls<'_>, side: &str) {
         rect.top() + 4. + (1. - level) * (rect.height() - 8.)
     });
     axis(ui, rect, Align2::RIGHT_TOP, "tail");
-}
-
-/// Where the part sounds between A and B, and each of its voices, from the running synth.
-pub(super) struct Morph {
-    pub part: Option<f32>,
-    pub voices: Vec<f32>,
-}
-
-impl Morph {
-    pub(super) fn read(controls: &Controls<'_>, scope: &[f32], upper: bool) -> Self {
-        let morph = |slot: usize| {
-            let value = scope.get(slot).copied()?;
-            (value.is_finite() && value >= 0.).then(|| value.min(1.))
-        };
-        let all = 4 + (controls.parameter("voices").1 * 8.).round() as usize;
-        let lower = if controls.parameter("mode").1 < 0.25 {
-            all
-        } else {
-            Unit::lower_voices(controls.parameter("share").1, all)
-        };
-        let voices = if upper { lower..all } else { 0..lower };
-        Self {
-            part: morph(6 + usize::from(upper)),
-            voices: voices.filter_map(|voice| morph(8 + voice)).collect(),
-        }
-    }
-
-    pub(super) fn show(&self, ui: &mut Ui, edits_b: bool) {
-        let end = |ui: &mut Ui, name: &str, edited: bool| {
-            let color = if edited { theme::AMBER } else { theme::MUTED };
-            ui.label(egui::RichText::new(name).small().color(theme::color(color)));
-        };
-        end(ui, "A", !edits_b);
-        let (rect, response) = ui.allocate_exact_size(egui::vec2(92., 12.), Sense::hover());
-        let x = |value: f32| rect.left() + 3. + value * (rect.width() - 6.);
-        let y = rect.center().y;
-        let groove = Stroke::new(3., theme::color(theme::WELL));
-        ui.painter().hline(x(0.)..=x(1.), y, groove);
-        for &voice in &self.voices {
-            let color = theme::color(theme::INK);
-            ui.painter().circle_filled(pos2(x(voice), y), 2., color);
-        }
-        let name = match self.part {
-            Some(part) => {
-                let mark = Stroke::new(2., theme::color(theme::AMBER));
-                ui.painter().vline(x(part), rect.y_range(), mark);
-                format!(
-                    "Morph as it sounds, {:.0}%, voices {}",
-                    part * 100.,
-                    self.voices.len()
-                )
-            }
-            None => "Morph as it sounds, not playing".into(),
-        };
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Other, true, &name));
-        response.on_hover_text(name);
-        end(ui, "B", edits_b);
-        if self.part.is_some() {
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(32));
-        }
-    }
 }
 
 #[cfg(test)]

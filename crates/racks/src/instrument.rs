@@ -371,6 +371,34 @@ impl InstrumentRack {
         }
     }
 
+    pub fn has_strata(&self) -> bool {
+        self.branches.iter().any(|branch| {
+            crate::audio::has_strata(&branch.effects)
+                || matches!(&branch.source, Some(Source::Drum(nested)) if nested.has_strata())
+        })
+    }
+
+    /// Keep the observed Strata loops playing when only the tempo changed. A loop that has moved
+    /// with the voices stays where it is.
+    pub fn continue_strata_from(&mut self, previous: &mut Self) {
+        for (next, old) in self.branches.iter_mut().zip(&mut previous.branches) {
+            if self.readback.is_some() {
+                for (next, old) in next.effects.iter_mut().zip(&mut old.effects) {
+                    if let (AudioChild::Effect(next), AudioChild::Effect(old)) = (next, old)
+                        && next.id() == Some("strata")
+                    {
+                        next.continue_observed_runtime_from(old);
+                    }
+                }
+            }
+            if let (Some(Source::Drum(next)), Some(Source::Drum(old))) =
+                (&mut next.source, &mut old.source)
+            {
+                next.continue_strata_from(old);
+            }
+        }
+    }
+
     /// Move the native voice state when the original instrument becomes the first rack chain.
     pub fn continue_grouped_instrument(&mut self, previous: &mut Instrument) -> bool {
         let Some(Source::Instrument(next)) = self
@@ -1094,8 +1122,6 @@ impl InstrumentRack {
         Some(&(if pre { &part.pre } else { &part.post })[..self.part_frames])
     }
 
-    /// Set where Nota would end the rack call that starts with the next `process`.
-    /// See [`ndms_effects::Processor::set_ramp_frames`].
     /// Hand the signature a launched scene set to every instrument in the rack.
     pub fn set_scene_meter(&mut self, meter: Option<MeterMarker>) {
         for branch in &mut self.branches {
@@ -1107,6 +1133,8 @@ impl InstrumentRack {
         }
     }
 
+    /// Set where Nota would end the rack call that starts with the next `process`.
+    /// See [`ndms_effects::Processor::set_ramp_frames`].
     pub fn set_ramp_frames(&mut self, frames: usize) {
         self.ramp_frames = frames;
     }

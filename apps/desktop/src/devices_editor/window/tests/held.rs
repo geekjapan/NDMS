@@ -13,7 +13,7 @@ use super::{
     Action, Command, DesktopTest, DeviceKind, Duration, Event, Instant, Language, Modifiers,
     ProjectDocument, ProjectSession, RackEdit, egui,
 };
-use crate::devices_editor::{Card, take_effect_previews};
+use crate::devices_editor::{Card, rack_macros, take_effect_previews};
 
 const TRACK: NodeId = NodeId::Track(0);
 const EFFECT_RACK: &str = "Audio Effect Rack";
@@ -654,6 +654,11 @@ fn operator_and_consort_panels_in_a_rack_send_the_values_they_save() {
 }
 
 #[test]
+fn grain_and_flux_panels_in_a_rack_send_the_values_they_save() {
+    panels_send_the_values_they_save(DeviceKind::Instrument, &[10, 11]);
+}
+
+#[test]
 fn keys_panel_in_a_rack_sends_the_values_it_saves() {
     panels_send_the_values_they_save(DeviceKind::Instrument, &[16]);
 }
@@ -684,7 +689,7 @@ struct Panel {
     ctx: egui::Context,
     session: ProjectSession,
     address: ChildAddress,
-    aurora: crate::devices_editor::aurora::Editor,
+    own: crate::devices_editor::window::child::OwnEditors,
     sampler: crate::devices_editor::sampler::Editor,
     mosaic: crate::devices_editor::mosaic::Editor,
 }
@@ -707,7 +712,7 @@ impl Panel {
                 stage,
                 slot: 0,
             },
-            aurora: Default::default(),
+            own: Default::default(),
             sampler: Default::default(),
             mosaic: Default::default(),
         }
@@ -761,7 +766,7 @@ impl Panel {
                         },
                         &mut commands,
                         Editors {
-                            aurora: &mut self.aurora,
+                            own: &mut self.own,
                             sampler: &mut self.sampler,
                             mosaic: &mut self.mosaic,
                         },
@@ -796,8 +801,12 @@ impl Panel {
         take_effect_previews(&self.ctx, &self.session);
         early.extend(self.commands(vec![]));
         let held = take_effect_previews(&self.ctx, &self.session);
-        let saved = self.commands(vec![button(to, false)]);
-        self.commands(vec![Event::PointerMoved(egui::Pos2::ZERO)]);
+        let mut saved = self.commands(vec![button(to, false)]);
+        saved.extend(self.commands(vec![Event::PointerMoved(egui::Pos2::ZERO)]));
+        // The pressure of a Twin pad falls back before the gesture is saved.
+        for _ in 0..4 {
+            saved.extend(self.commands(vec![]));
+        }
         take_effect_previews(&self.ctx, &self.session);
         (early, held, saved)
     }
@@ -843,4 +852,28 @@ fn rect(node: &egui::accesskit::Node) -> Option<egui::Rect> {
         egui::pos2(bounds.x0 as f32, bounds.y0 as f32),
         egui::pos2(bounds.x1 as f32, bounds.y1 as f32),
     ))
+}
+
+#[test]
+fn a_racks_macros_are_found_wherever_the_rack_stands() {
+    for place in [
+        Place::Keys,
+        Place::Kit,
+        Place::Insert,
+        Place::Midi,
+        Place::Master,
+    ] {
+        let document = song(place);
+        let session = ProjectSession::new(document.clone());
+        let track = session.track_id(0).unwrap();
+        let rack = match place {
+            Place::Insert => session.device_id(track, DeviceKind::Audio, 0),
+            Place::Midi => session.device_id(track, DeviceKind::Midi, 0),
+            Place::Master => session.master_audio_device_id(0),
+            _ => session.device_id(track, DeviceKind::Instrument, 0),
+        };
+        let target = rack_macros(&session, rack.unwrap()).unwrap();
+        let held = play(&document, &[(target, 0, 0.9)]);
+        assert!(held != play(&document, &[]), "{place:?}: {target:?}");
+    }
 }

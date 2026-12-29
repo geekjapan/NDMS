@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Nota DAW Team and contributors.
 // TwinParts.LoadIntoPart and TwinInstrumentCard at ea4778c2.
-use eframe::egui::{ComboBox, Context, Id, Ui};
+use eframe::egui::{self, ComboBox, Context, Id, Sense, Stroke, Ui, pos2, vec2};
 use ndms_instruments::twin_authoring::{TwinPart as Part, part_parameter_range};
 use ndms_session::{
     Command, DeviceKind,
     preset::{PresetPatch, PresetTarget, factory_catalog},
-    twin::{TwinCopy, TwinEdit, TwinPart},
+    twin::{TwinCopy, TwinEdit, TwinPart, TwinSide},
 };
 use std::sync::Arc;
 
 use super::{Controls, Gesture, KIND};
-use crate::devices_editor::fields::dimmed;
+use crate::devices_editor::fields::{Unit, dimmed};
+use crate::theme;
 
 type Sounds = Arc<Vec<(String, PresetPatch)>>;
 
@@ -181,6 +182,73 @@ pub(super) fn voice(
     if layout >= 0.75 {
         ui.horizontal_wrapped(|ui| split(ui, controls, scope));
     }
+}
+
+/// The part's morph as it sounds and a dot for each of its voices, from A to B
+/// (TwinInstrumentCard.cs:1097-1105, TwinViews.cs:352-376).
+pub(super) fn morph_strip(
+    ui: &mut Ui,
+    controls: &Controls<'_>,
+    (part, side): (TwinPart, TwinSide),
+    scope: &[f32],
+) {
+    // The end the card edits stands out (TwinInstrumentCard.cs:1087-1092).
+    let end = |ui: &mut Ui, name: &str, edited: bool| {
+        let color = if edited { theme::AMBER } else { theme::MUTED };
+        ui.label(egui::RichText::new(name).small().color(theme::color(color)));
+    };
+    let live = |slot: usize| {
+        let value = scope.get(slot).copied()?;
+        (value.is_finite() && value >= 0.0).then(|| value.min(1.0))
+    };
+    end(ui, "A", side == TwinSide::A);
+    let (rect, response) = ui.allocate_exact_size(vec2(72.0, 10.0), Sense::hover());
+    end(ui, "B", side == TwinSide::B);
+    let painter = ui.painter();
+    let groove = rect.shrink2(vec2(3.0, 0.0));
+    painter.hline(
+        groove.x_range(),
+        rect.center().y,
+        Stroke::new(3.0, theme::color(theme::WELL)),
+    );
+    // The lower part takes the first voices in Layer and Split.
+    let cap = 4 + (controls.parameter("voices").1 * 8.0).round() as usize;
+    let lower = if controls.parameter("mode").1 < 0.25 {
+        cap
+    } else {
+        Unit::lower_voices(controls.parameter("share").1, cap)
+    };
+    let voices = match part {
+        TwinPart::Lower => 0..lower,
+        TwinPart::Upper => lower..cap,
+    };
+    let voices: Vec<_> = voices.filter_map(|voice| live(8 + voice)).collect();
+    let x = |morph: f32| egui::lerp(groove.x_range(), morph);
+    for &morph in &voices {
+        painter.circle_filled(
+            pos2(x(morph), rect.center().y),
+            2.0,
+            theme::color(theme::INK),
+        );
+    }
+    let sounding = live(6 + part as usize);
+    if let Some(sounding) = sounding {
+        painter.vline(
+            x(sounding),
+            rect.y_range(),
+            Stroke::new(2.0, theme::color(theme::AMBER)),
+        );
+    }
+    let name = match sounding {
+        Some(part) => format!(
+            "Morph as it sounds, {:.0}%, voices {}",
+            part * 100.0,
+            voices.len()
+        ),
+        None => "Morph as it sounds, not playing".into(),
+    };
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Other, true, &name));
+    response.on_hover_text(name);
 }
 
 fn split(ui: &mut Ui, controls: &mut Controls<'_>, scope: &[f32]) {

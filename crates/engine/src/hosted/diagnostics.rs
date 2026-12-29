@@ -382,11 +382,10 @@ mod tests {
             let effect = readback.effect(0, 0).unwrap();
             assert_eq!(effect.read_scope(&mut scope), scope.len());
             assert!(scope[0] > 0.0, "the prepared observer saw the queued echo");
-            assert_eq!(
-                readback.effect(1, 0).unwrap().read_scope(&mut [0.0; 32]),
-                0,
-                "the unsupported Reverb meter must report unavailable"
-            );
+            // Reverb.cpp:370-383 always answers from the running reverb.
+            let mut scope = [0.0; 32];
+            assert_eq!(readback.effect(1, 0).unwrap().read_scope(&mut scope), 11);
+            assert!(scope[0] > 0.0, "the prepared observer saw the reverb tail");
         }
         assert!(workers[0].blocks().unwrap().len() > worker_blocks);
         assert!(

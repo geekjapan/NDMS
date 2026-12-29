@@ -105,6 +105,14 @@ fn vintage_uses_real_curve_hiss_and_wear_history_and_handles_partial_scopes() {
     );
     let wear = narrow(8, &scope, 1, show);
     editor::text_position(&wear.shapes, "Wow · Wow + Flutter");
+    // VintageDeviceBody.cs:376
+    let mut now = scope.clone();
+    (now[8], now[9], now[10], now[11]) = (3.0, 4.4, 9_500.0, -46.2);
+    let wear = narrow(8, &now, 1, show);
+    editor::text_position(&wear.shapes, "Now ±7 ¢ · band 9.50 kHz · hiss -46 dB");
+    (now[10], now[11]) = (0.0, -120.0);
+    let wear = narrow(8, &now, 1, show);
+    editor::text_position(&wear.shapes, "Now ±7 ¢ · band open · no hiss");
     let output = narrow(8, &scope, 2, show);
     editor::text_position(&output.shapes, "THD 28.9%");
     editor::text_position(&output.shapes, "Hiss floor -46 dBFS · -45 dBc");

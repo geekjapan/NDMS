@@ -1381,8 +1381,8 @@ impl VoiceEngine for Twin {
         true
     }
 
-    fn supports_lfo_preview(&self) -> bool {
-        true
+    fn lfo_count(&self) -> usize {
+        6
     }
 
     fn lfo_playback(&self, part: usize, lfo: usize) -> Option<crate::LfoPlayback> {

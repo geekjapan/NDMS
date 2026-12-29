@@ -1,47 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // Fractional position and stop anchor follow Nota ea4778c2 Transport.h.
-// Beats and seconds are converted on TempoMap.h's table, the one that playback reads.
 
-use ndms_transport::{TempoMap, TimeError};
-use serde_json::Value;
+use ndms_transport::TempoMap;
 
 use crate::NotaResult;
-
-/// Compile a manifest's tempo together with its table.
-pub(crate) fn tempo_of(manifest: &Value) -> Result<TempoMap, TimeError> {
-    let mut tempo = TempoMap::from_manifest(manifest)?;
-    tempo.prepare_playback();
-    Ok(tempo)
-}
-
-pub(crate) fn seconds_at(tempo: &TempoMap, beat: f64) -> f64 {
-    tempo.playback_sample_at(beat, 1.0)
-}
-
-pub(crate) fn beat_at_seconds(tempo: &TempoMap, seconds: f64) -> f64 {
-    tempo.playback_beat_at_sample(seconds, 1.0)
-}
-
-/// The tempo of the table interval at a beat, which Nota reports as the playing BPM
-/// (`clockBpm`, TempoMap.h:195). On a curve it differs a little from the curve's own value.
-pub(crate) fn bpm_at(tempo: &TempoMap, beat: f64) -> f64 {
-    const STEP: f64 = 1e-6;
-    let exact = tempo.bpm_at(beat);
-    if !tempo.has_playback_table() {
-        return exact;
-    }
-    let from = seconds_at(tempo, beat);
-    let width = seconds_at(tempo, beat + STEP) - from;
-    let measured = 60.0 * STEP / width;
-    // Subtracting two song times leaves rounding error, so a flat interval keeps its value.
-    let rounding = 4.0 * f64::EPSILON * from.abs().max(1.0) / width;
-    if (measured / exact - 1.0).abs() <= rounding {
-        exact
-    } else {
-        measured
-    }
-}
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ClockPosition {
@@ -55,7 +18,7 @@ impl ClockPosition {
         beat: f64,
         rate: impl Into<f64>,
     ) -> Result<Self, NotaResult> {
-        let sample = tempo.playback_sample_at(beat, rate.into());
+        let sample = tempo.sample_at(beat, rate.into());
         if !sample.is_finite() || sample >= u64::MAX as f64 {
             return Err(NotaResult::InvalidArg);
         }
@@ -79,7 +42,7 @@ impl ClockPosition {
     }
 
     pub(crate) fn beat(&self, tempo: &TempoMap, rate: impl Into<f64>) -> f64 {
-        tempo.playback_beat_at_sample(self.samples(), rate.into())
+        tempo.beat_at_sample(self.samples(), rate.into())
     }
 
     // The renderer advances by whole samples relative to its latest seek or loop landing.

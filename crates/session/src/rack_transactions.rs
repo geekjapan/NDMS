@@ -9,7 +9,7 @@ pub(crate) mod midi_learn;
 mod sampler;
 pub(crate) use sampler::install_pad_sampler;
 
-use ndms_racks::{Payload, RackKind, RackState, grouping::DRUM_BASE, links::LinkOwner};
+use ndms_racks::{Child, Payload, RackKind, RackState, grouping::DRUM_BASE, links::LinkOwner};
 use serde::{Deserialize, Serialize};
 
 use crate::{DeviceId, DeviceKind, SessionError, TrackId, device, edit::Candidate, rack_edit};
@@ -207,6 +207,11 @@ pub enum RackEdit {
         edit: ndms_instruments::aurora_authoring::TableEdit,
     },
     #[serde(skip)]
+    EditTwin {
+        chain: usize,
+        edit: crate::twin::TwinEdit,
+    },
+    #[serde(skip)]
     EditSampler {
         chain: usize,
         root: Option<u8>,
@@ -237,11 +242,6 @@ pub enum RackEdit {
     EditMosaic {
         chain: usize,
         edit: crate::MosaicEdit,
-    },
-    #[serde(skip)]
-    EditTwin {
-        chain: usize,
-        edit: crate::twin::TwinEdit,
     },
     SetMacroCurve {
         index: usize,
@@ -277,6 +277,27 @@ pub(crate) fn nested_drum(
         return Err(SessionError::InvalidEdit("unknown nested drum rack"));
     };
     Ok(rack)
+}
+
+/// Finds one built-in effect of a rack, or of a Drum Rack inside it.
+pub(crate) fn builtin_effect(
+    root: &mut RackState,
+    outer_chain: Option<usize>,
+    chain: usize,
+    slot: usize,
+    kind: i32,
+) -> Result<&mut Child, SessionError> {
+    let rack = match outer_chain {
+        Some(outer) => nested_drum(root, outer)?,
+        None => root,
+    };
+    rack.chains
+        .get_mut(chain)
+        .and_then(|chain| chain.effects.get_mut(slot))
+        .filter(|fx| fx.kind == kind && fx.plugin_id.is_empty() && fx.payload.bytes().is_some())
+        .ok_or(SessionError::InvalidEdit(
+            "target is not the expected built-in rack effect",
+        ))
 }
 
 pub(crate) fn apply(
@@ -651,31 +672,7 @@ pub(crate) fn apply(
                 false
             }
         }
-        RackEdit::EditTwin { chain, edit } => {
-            let node = position.node(&batch.manifest);
-            let child = rack
-                .chains
-                .get_mut(*chain)
-                .map(|chain| &mut chain.instrument)
-                .filter(|child| {
-                    matches!(rack.kind, RackKind::Instrument | RackKind::Drum)
-                        && (node["pluginId"].is_null() || node["pluginId"] == "")
-                        && child.kind == ndms_instruments::twin_authoring::KIND
-                        && child.plugin_id.is_empty()
-                })
-                .ok_or(SessionError::InvalidEdit(
-                    "chain needs a native Twin instrument",
-                ))?;
-            let original = child.payload.bytes().filter(|bytes| !bytes.is_empty());
-            if let Some(state) = crate::twin::edit_chain(original, edit)?
-                && Some(state.as_slice()) != original
-            {
-                child.payload = Payload::Bytes(state);
-                true
-            } else {
-                false
-            }
-        }
+        RackEdit::EditTwin { chain, edit } => crate::twin::apply_rack(rack, *chain, edit)?,
         RackEdit::EditSampler {
             chain,
             root,

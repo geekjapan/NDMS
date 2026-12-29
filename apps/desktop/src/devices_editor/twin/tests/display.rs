@@ -43,7 +43,7 @@ impl Device {
         self.time += 0.3;
         let live = Live {
             scope: &self.scope,
-            reader: None,
+            ..Live::default()
         };
         let (output, commands) = full_frame(
             &self.ctx,
@@ -287,8 +287,8 @@ fn the_lfo_graph_shows_where_the_playing_voice_is() {
         }
         device.time += 0.3;
         let live = Live {
-            scope: &[],
-            reader: Some((0, &reader)),
+            lfos: lfos(|part, lfo| reader.lfo_playback(0, part, lfo)),
+            ..Live::default()
         };
         let ignore = |_: &mut Ui, _: Card<'_>, _: Chain<'_>, _: &[Parameter], _: &mut Vec<_>| {};
         let (ctx, session) = (&device.ctx, &device.session);
