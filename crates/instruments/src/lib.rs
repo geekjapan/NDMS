@@ -146,7 +146,9 @@ pub fn named_automation_parameter(kind: i32, index: usize) -> Option<&'static st
         (15, _) if consort::automatable(index) => Some(id),
         (
             5,
-            "fil1type" | "fil2type" | "fil1slope" | "fil2slope" | "filseries" | "routeosc1"
+            "mono" | "modwheel" | "bendrange" | "lfo1rate" | "lfo1depth" | "lfo1shape" | "lfo1sync"
+            | "lfo2rate" | "lfo2depth" | "lfo2shape" | "lfo2sync" | "envexp" | "env2exp"
+            | "fil1type" | "fil2type" | "fil1slope" | "fil2slope" | "filseries" | "routeosc1"
             | "routeosc2" | "routesub" | "gain" | "outpan" | "bend" | "cutoff" | "resonance"
             | "fil1env" | "fil1lfo" | "fil1key" | "fil2freq" | "fil2reso" | "fil2env" | "fil2lfo"
             | "fil2key" | "attack" | "decay" | "sustain" | "release" | "dcurve" | "rcurve"

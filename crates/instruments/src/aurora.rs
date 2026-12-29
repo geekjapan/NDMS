@@ -396,9 +396,27 @@ pub(crate) struct Aurora {
     transport: Transport,
     global: [f32; 3],
     mod_wheel: f32,
-    initial_mod_wheel: f32,
+    midi_bend: f32,
+    params: Params,
     rng: u32,
     quiet_frames: usize,
+}
+
+impl Params {
+    fn bend_range(&self) -> f32 {
+        (1.0 + f64::from(self[BendRange]) * 11.0).round() as f32
+    }
+
+    fn bends(&self, second: bool) -> [f32; 3] {
+        let (dc, rc, exp) = if second {
+            (E2DCurve, E2RCurve, E2EnvExp)
+        } else {
+            (DCurve, RCurve, EnvExp)
+        };
+        let bend = if self[exp] >= 0.5 { 0.6 } else { 0.0 };
+        let curve = |id| ((self[id] - 0.5) * 2.0 + bend).clamp(-1.0, 1.0);
+        [bend, curve(dc), curve(rc)]
+    }
 }
 
 impl Aurora {
@@ -454,20 +472,13 @@ impl Aurora {
             let cents = (f64::from(p[detune]) - 0.5) * 100.0;
             (octave + semitone / 12.0 + cents / 1200.0).exp2()
         };
-        let bend_range = (1.0_f32 + p[BendRange] * 11.0).round();
-        let envelope = |[a, d, s, r, dc, rc, exp]: [Param; 7]| {
-            let bend = if p[exp] >= 0.5 { 0.6 } else { 0.0 };
-            Adsr {
-                attack: rate(p[a], 0.001, 2.0, sample_rate),
-                decay: rate(p[d], 0.002, 3.0, sample_rate),
-                sustain: p[s],
-                release: rate(p[r], 0.002, 4.0, sample_rate),
-                bends: [
-                    bend,
-                    ((p[dc] - 0.5) * 2.0 + bend).clamp(-1.0, 1.0),
-                    ((p[rc] - 0.5) * 2.0 + bend).clamp(-1.0, 1.0),
-                ],
-            }
+        let bend_range = p.bend_range();
+        let envelope = |[a, d, s, r]: [Param; 4], second| Adsr {
+            attack: rate(p[a], 0.001, 2.0, sample_rate),
+            decay: rate(p[d], 0.002, 3.0, sample_rate),
+            sustain: p[s],
+            release: rate(p[r], 0.002, 4.0, sample_rate),
+            bends: p.bends(second),
         };
         let filter = |[kind, slope, env, lfo, key]: [Param; 5]| Filter {
             kind: steps(p[kind], 4.0),
@@ -523,16 +534,8 @@ impl Aurora {
             route: [RouteOsc1, RouteOsc2, RouteSub].map(|id| steps(p[id], 3.0)),
             series: p[FilSeries] > 0.5,
             envelope: [
-                envelope([Attack, Decay, Sustain, Release, DCurve, RCurve, EnvExp]),
-                envelope([
-                    Env2Attack,
-                    Env2Decay,
-                    Env2Sustain,
-                    Env2Release,
-                    E2DCurve,
-                    E2RCurve,
-                    E2EnvExp,
-                ]),
+                envelope([Attack, Decay, Sustain, Release], false),
+                envelope([Env2Attack, Env2Decay, Env2Sustain, Env2Release], true),
             ],
             macro_bus,
             static_pitch,
@@ -566,7 +569,8 @@ impl Aurora {
             transport: Transport::default(),
             global: [0.0; 3],
             mod_wheel: p[ModWheel],
-            initial_mod_wheel: p[ModWheel],
+            midi_bend: 0.,
+            params: p,
             rng: RNG_SEED,
             quiet_frames: 0,
         })
@@ -610,21 +614,16 @@ impl Aurora {
     }
 
     fn release(&mut self, key: Key) {
-        if self.patch.mono {
-            let held = self.held.remove(key);
-            let voice = &mut self.voices[0];
-            if held && let Some(current) = self.held.last() {
-                voice.retune(current);
-                return;
-            }
-            if held || voice.key == key {
-                voice.release();
-            }
-        } else {
-            for voice in &mut self.voices {
-                if voice.envelope[0].playing() && voice.key == key {
+        let held = self.held.remove(key);
+        for (slot, voice) in self.voices.iter_mut().enumerate() {
+            if slot == 0 && self.patch.mono && held {
+                if let Some(current) = self.held.last() {
+                    voice.retune(current);
+                } else {
                     voice.release();
                 }
+            } else if voice.envelope[0].playing() && voice.key == key {
+                voice.release();
             }
         }
     }
@@ -713,6 +712,7 @@ impl Aurora {
         self.sustain = crate::dsp::Sustain::default();
         self.voices.fill(Voice::default());
         self.global = [0.0; 3];
+        self.midi_bend = 0.;
         self.quiet_frames = 0;
     }
 }
@@ -866,17 +866,38 @@ impl VoiceEngine for Aurora {
         let Some(parameter) = PARAMETERS.get(index) else {
             return;
         };
+        self.quiet_frames = 0;
+        if index == ModWheel as usize {
+            self.mod_wheel = value;
+        }
+        if self.params.0[index] == value {
+            return;
+        }
+        self.params.0[index] = value;
         let id = parameter.id;
         let patch = &mut self.patch;
         let v = f64::from(value);
         let which = usize::from(id.starts_with("fil2"));
         let filter = &mut patch.filter[which];
         let target = &mut self.smoothing.target[which];
-        let env = &mut patch.envelope[usize::from(id.starts_with("env2"))];
+        let second_env = id.starts_with("env2");
+        let env = &mut patch.envelope[usize::from(second_env)];
+        let lfo = &mut self.lfo[usize::from(id.starts_with("lfo2"))];
         match id {
             "gain" => self.effects.set_gain(value),
             "outpan" => self.effects.set_pan(value),
-            "bend" => patch.bend = pitch_ratio((v - 0.5) * 2.0 * f64::from(patch.bend_range)),
+            "mono" => patch.mono = value > 0.5,
+            "bend" | "bendrange" => {
+                patch.bend_range = self.params.bend_range();
+                self.global[0] = self.midi_bend * patch.bend_range;
+                patch.bend = pitch_ratio(
+                    (f64::from(self.params[Bend]) - 0.5) * 2.0 * f64::from(patch.bend_range),
+                );
+            }
+            "lfo1rate" | "lfo2rate" => lfo.hz = exp_map(value, 0.05, 20.),
+            "lfo1depth" | "lfo2depth" => lfo.depth = value,
+            "lfo1shape" | "lfo2shape" => lfo.shape = steps(value, 3.),
+            "lfo1sync" | "lfo2sync" => lfo.beats = SYNC_BEATS[steps(value, 7.)],
             "cutoff" | "fil2freq" => target.log_cutoff = exp_map(value, 20., 18_000.).log2(),
             "resonance" | "fil2reso" => target.resonance = v,
             "fil1type" | "fil2type" => filter.kind = steps(value, 4.),
@@ -892,8 +913,9 @@ impl VoiceEngine for Aurora {
             "decay" | "env2decay" => env.decay = rate(value, 0.002, 3., patch.sample_rate),
             "sustain" | "env2sustain" => env.sustain = value,
             "release" | "env2release" => env.release = rate(value, 0.002, 4., patch.sample_rate),
-            "dcurve" | "env2dcurve" => env.set_subtractive(4, value, patch.sample_rate),
-            "rcurve" | "env2rcurve" => env.set_subtractive(5, value, patch.sample_rate),
+            "dcurve" | "env2dcurve" | "rcurve" | "env2rcurve" | "envexp" | "env2exp" => {
+                env.bends = self.params.bends(second_env)
+            }
             _ => {}
         }
     }
@@ -981,7 +1003,8 @@ impl VoiceEngine for Aurora {
                 self.global[2] = velocity(value) - 0.5;
             }
             MidiEventKind::PitchBend { value } => {
-                self.global[0] = wheel(value) * self.patch.bend_range;
+                self.midi_bend = wheel(value);
+                self.global[0] = self.midi_bend * self.patch.bend_range;
             }
             MidiEventKind::ChannelPressure { value } => {
                 self.global[1] = velocity(value);
@@ -1055,7 +1078,7 @@ impl VoiceEngine for Aurora {
             lfo.anchor(0.0);
         }
         self.rng = RNG_SEED;
-        self.mod_wheel = self.initial_mod_wheel;
+        self.mod_wheel = self.params[ModWheel];
     }
 
     fn tail_frames(&self) -> u64 {
