@@ -105,7 +105,7 @@ impl super::Grants {
             });
         }
         if let Some(error) = self.samples.sharing_error {
-            ui.colored_label(crate::theme::DANGER, error);
+            ui.colored_label(crate::theme::role("Danger"), error);
         }
     }
 }

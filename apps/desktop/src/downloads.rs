@@ -310,7 +310,7 @@ impl Downloads {
                             ui.label(text);
                         }
                         Err(text) => {
-                            ui.colored_label(crate::theme::DANGER, text);
+                            ui.colored_label(crate::theme::role("Danger"), text);
                         }
                     }
                 }

@@ -381,7 +381,8 @@ impl Downloads {
                     };
                     let button = egui::Button::new(label);
                     let button = if removing {
-                        button.fill(crate::theme::DANGER)
+                        // InstallApprovalPrompt.cs:58, NotaTheme.axaml:446.
+                        button.fill(crate::theme::role("WellTrack"))
                     } else {
                         button
                     };
