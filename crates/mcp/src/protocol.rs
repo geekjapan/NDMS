@@ -643,6 +643,7 @@ impl Call {
                         stamp,
                         self.toolsets,
                         consolidation_sample_rate,
+                        transport.position_beats,
                     ),
                     Some(_) => Err(
                         "Stale project generation or revision. Read get_overview and retry.".into(),

@@ -91,6 +91,7 @@ impl ProjectSession {
             let row = &manifest["tracks"][track];
             let kind = track_kind(row)?;
             for (index, clip) in rows(&row[kind.field()], kind.field())?.iter().enumerate() {
+                let clip = &*media.heard_clip(clip, kind)?;
                 let Some((span, from, to)) = intersection(&mut media, clip, kind, bounds)? else {
                     continue;
                 };
@@ -507,9 +508,6 @@ fn carve_track(
         let Some((span, from, to)) = intersection(media, clip, kind, bounds)? else {
             continue;
         };
-        if cut {
-            span.validate_clipboard(clip, from, to)?;
-        }
         let mut pieces = Vec::new();
         for (a, b) in [(span.start, from), (to, span.end)] {
             if b <= a {

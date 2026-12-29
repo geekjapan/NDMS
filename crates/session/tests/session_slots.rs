@@ -366,7 +366,11 @@ fn arrangement_midi_conversion_keeps_source_and_full_note_data() {
     let clip = session.clip_id(track, ClipKind::Midi, 0).unwrap();
     apply(
         &mut session,
-        &[Command::ArrangementClipToSession { clip, scene: 1 }],
+        &[Command::ArrangementClipToSession {
+            clip,
+            scene: 1,
+            bpm: 120.,
+        }],
     );
     let track_node = &manifest(&session)["tracks"][0];
     assert_eq!(track_node["midiClips"][0], original);
@@ -382,7 +386,11 @@ fn arrangement_midi_conversion_keeps_source_and_full_note_data() {
         session
             .apply(
                 stamp,
-                &[Command::ArrangementClipToSession { clip, scene: 1 }]
+                &[Command::ArrangementClipToSession {
+                    clip,
+                    scene: 1,
+                    bpm: 120.
+                }]
             )
             .is_err()
     );
@@ -414,7 +422,11 @@ fn arrangement_audio_uses_project_asset_and_source_trim_without_exposing_a_path_
     let clip = session.clip_id(track, ClipKind::Audio, 0).unwrap();
     apply(
         &mut session,
-        &[Command::ArrangementClipToSession { clip, scene: 1 }],
+        &[Command::ArrangementClipToSession {
+            clip,
+            scene: 1,
+            bpm: 120.,
+        }],
     );
     let slot = &manifest(&session)["tracks"][0]["sessionSlots"][0];
     assert_eq!(slot["name"], "Trimmed");
@@ -435,7 +447,11 @@ fn arrangement_audio_uses_project_asset_and_source_trim_without_exposing_a_path_
         session
             .apply(
                 stamp,
-                &[Command::ArrangementClipToSession { clip, scene: 2 }]
+                &[Command::ArrangementClipToSession {
+                    clip,
+                    scene: 2,
+                    bpm: 120.
+                }]
             )
             .is_err()
     );

@@ -44,6 +44,7 @@ struct ControllerLane {
 pub(crate) struct Arrangement {
     tracks: BTreeMap<u32, ClipTrack>,
     scene_count: Option<usize>,
+    /// The saved BPM. With the lanes it times audio, as the owner's edits do.
     bpm: Option<f64>,
     /// The tempo lanes that audio plays on. None when they exceed the snapshot limit.
     tempo_lanes: Option<Value>,
@@ -398,7 +399,7 @@ impl Arrangement {
         }
     }
 
-    pub(crate) fn stage(&mut self, edit: &Edit) -> Result<EditResult, &'static str> {
+    pub(crate) fn stage(&mut self, edit: &Edit, bpm: f64) -> Result<EditResult, &'static str> {
         if let Some((reply, remaps_content)) = self.sections.stage(edit)? {
             self.clips_need_refresh |= remaps_content;
             return Ok(reply);
@@ -443,7 +444,7 @@ impl Arrangement {
                 track_id,
                 clip_index,
                 scene,
-            } => self.stage_arrangement_copy(*track_id, *clip_index, *scene),
+            } => self.stage_arrangement_copy(*track_id, *clip_index, *scene, bpm),
             Edit::ClearSessionSlot { track_id, scene } => self.clear_slot(*track_id, *scene),
             Edit::CopySessionSlot {
                 src_track_id,
@@ -758,6 +759,7 @@ impl Arrangement {
         track_id: u32,
         clip_index: usize,
         scene: usize,
+        bpm: f64,
     ) -> Result<EditResult, &'static str> {
         self.validate_scene(scene)?;
         let Some(track) = self.tracks.get_mut(&track_id) else {
@@ -787,15 +789,9 @@ impl Arrangement {
         let length = if clip.is_midi {
             clip.length_beats.ok_or("missing MIDI clip length")?
         } else {
-            let duration = clip
-                .audio_duration
-                .ok_or("arrangement audio geometry is unavailable in the script snapshot")?;
-            match duration {
-                SessionAudioDuration::Beats(beats) => beats,
-                SessionAudioDuration::Seconds(_) => {
-                    duration.beats(self.bpm.ok_or("invalid project tempo")?)
-                }
-            }
+            clip.audio_duration
+                .ok_or("arrangement audio geometry is unavailable in the script snapshot")?
+                .beats(bpm)
         };
         if !(f64::MIN_POSITIVE..=MAX_BEAT).contains(&length) {
             return Err("arrangement clip length is outside the session beat range");
@@ -816,7 +812,7 @@ impl Arrangement {
         clip.slot_audio = slot_audio;
         track.insert_launcher_slot(scene, metadata)?;
         track.slots_mut()?.insert(scene, clip);
-        Ok(EditResult::ArrangementClipCopy(length))
+        Ok(EditResult::ArrangementClipCopy { length, bpm })
     }
 
     fn stage_scene_layout(&mut self, edit: &Edit) -> Result<EditResult, &'static str> {
@@ -1072,7 +1068,10 @@ pub(crate) enum EditResult {
         )
     )]
     ClipMoved(ClipMove),
-    ArrangementClipCopy(f64),
+    ArrangementClipCopy {
+        length: f64,
+        bpm: f64,
+    },
     Consolidated {
         placed: Value,
         renders_audio: bool,
@@ -1089,7 +1088,7 @@ impl EditResult {
             Self::Void | Self::ClipMoved(_) => (true, None),
             Self::Value(value) => (true, Some(value)),
             Self::Unchanged(value) => (false, Some(value)),
-            Self::ArrangementClipCopy(_) => (true, Some(json!(true))),
+            Self::ArrangementClipCopy { .. } => (true, Some(json!(true))),
             Self::Consolidated { placed, .. } => (true, Some(placed)),
             Self::CaptureScene { at, .. } => (true, Some(json!(at))),
         }

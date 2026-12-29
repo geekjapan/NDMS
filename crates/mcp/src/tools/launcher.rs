@@ -370,6 +370,7 @@ pub(super) fn edit(
     args: &Value,
     session: &mut ProjectSession,
     stamp: Stamp,
+    playhead: f64,
 ) -> Result<Value, String> {
     let (command, result) = match name {
         "set_session_notes" => return set_notes(session, stamp, args),
@@ -589,12 +590,15 @@ pub(super) fn edit(
                 "arrangement_clip_to_session" => {
                     let (kind, index, _) = clip_at(node, args)?;
                     let clip = session.clip_id(track, kind, index).ok_or("Unknown clip")?;
+                    let bpm = session
+                        .playing_bpm(playhead)
+                        .map_err(|error| error.to_string())?;
                     return transfer(
                         session,
                         stamp,
                         track,
                         scene,
-                        Command::ArrangementClipToSession { clip, scene },
+                        Command::ArrangementClipToSession { clip, scene, bpm },
                     );
                 }
                 _ => return Err("Unknown Session clip edit".into()),

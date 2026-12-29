@@ -1987,3 +1987,270 @@ fn f1659_master_rack_chains_accept_effect_drops_and_keep_master_selected() {
     app.dispatch(Action::Redo, &ctx);
     assert_eq!(session(&app).rack_state(rack).unwrap(), after);
 }
+
+/// Import a preset file that Nota could have written.
+fn import_preset(app: &mut Desktop, folder: &std::path::Path, file: serde_json::Value) {
+    let name = file["DisplayName"].as_str().unwrap();
+    let path = folder.join(format!("{name}.notapreset"));
+    std::fs::write(&path, file.to_string()).unwrap();
+    app.browser.import_preset(&path).unwrap();
+}
+
+/// A rack with one chain that holds an effect of `kind`.
+fn portable_rack(rack: ndms_racks::RackKind, kind: i32) -> String {
+    use base64::Engine;
+    let mut state = ndms_racks::RackState::empty(rack);
+    let child = ndms_racks::Child {
+        kind,
+        ..Default::default()
+    };
+    let mut chain = ndms_racks::Chain::default();
+    match rack {
+        ndms_racks::RackKind::Midi => chain.midi.push(child),
+        ndms_racks::RackKind::Audio => chain.effects.push(child),
+        _ => chain.instrument = child,
+    }
+    state.chains.push(chain);
+    base64::engine::general_purpose::STANDARD.encode(state.encode().unwrap())
+}
+
+fn preset_drop_desktop(
+    ctx: &Context,
+    folder: &std::path::Path,
+    manifest: serde_json::Value,
+    file: serde_json::Value,
+) -> Desktop {
+    let mut app = desktop(ctx, manifest, Tab::Presets);
+    app.browser.configure(Some(folder.join("state")));
+    app.browser.tab = Tab::Presets;
+    import_preset(&mut app, folder, file);
+    app
+}
+
+fn drop_preset(ctx: &Context, app: &mut Desktop, name: &str, lane: &str) {
+    let frame = desktop_draw(ctx, app, Vec::new());
+    let target = if lane == "Master" {
+        text_position(&frame, "Master").unwrap()
+    } else {
+        bounds(&frame, &format!("{lane} arrangement lane")).center()
+    };
+    drop(ctx, app, text_position(&frame, name).unwrap(), target);
+}
+
+#[test]
+fn dragged_effect_rack_presets_join_a_track_or_master_in_one_edit() {
+    use ndms_racks::RackKind;
+    let ctx = context();
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().canonicalize().unwrap();
+    let file = json!({
+        "DisplayName":"Rack fixture", "Type":"builtin-effect", "BuiltinKind":5,
+        "StateBase64":portable_rack(RackKind::Audio, 1)
+    });
+    let mut app = preset_drop_desktop(
+        &ctx,
+        &folder,
+        json!({"formatVersion":39,"tracks":[
+            {"type":0,"name":"Audio target","devices":[{"builtinKind":0}]},
+            {"type":0,"name":"Later"}
+        ]}),
+        file,
+    );
+    let before = session(&app).document().manifest().clone();
+    drop_preset(&ctx, &mut app, "Rack fixture", "Audio target");
+    assert_eq!(kinds(session(&app), 0), [0, 5]);
+    let track = session(&app).track_id(0).unwrap();
+    let rack = session(&app).device_id(track, DeviceKind::Audio, 1);
+    let state = session(&app).rack_state(rack.unwrap()).unwrap();
+    assert_eq!(state.chains[0].effects[0].kind, 1);
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(session(&app).document().manifest(), &before);
+
+    // Nota's Master is a track too (DeviceInsertService.cs:134 and 603-638).
+    drop_preset(&ctx, &mut app, "Rack fixture", "Master");
+    let after = session(&app).document().manifest().clone();
+    assert_eq!(after["tracks"], before["tracks"]);
+    assert_eq!(after["master"]["devices"][0]["builtinKind"], 5);
+    let rack = session(&app).device_id(TrackId::MASTER, DeviceKind::Audio, 0);
+    let master = session(&app).rack_state(rack.unwrap()).unwrap();
+    assert_eq!(master, state);
+    ndms_engine::Renderer::prepare(session(&app).document(), 48_000).unwrap();
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(session(&app).document().manifest(), &before);
+    app.dispatch(Action::Redo, &ctx);
+    assert_eq!(session(&app).document().manifest(), &after);
+}
+
+#[test]
+fn dragged_instrument_rack_presets_replace_a_sound_but_never_a_rack() {
+    use ndms_racks::RackKind;
+    let ctx = context();
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().canonicalize().unwrap();
+    let file = json!({
+        "DisplayName":"Rack fixture", "Type":"builtin-instrument", "BuiltinKind":3,
+        "StateBase64":portable_rack(RackKind::Instrument, 9)
+    });
+    let mut app = preset_drop_desktop(
+        &ctx,
+        &folder,
+        json!({"formatVersion":39,"tracks":[
+            {"type":1,"name":"Fresh synth","instrument":{"kind":0}},
+            {"type":1,"name":"Used rack","instrument":{"kind":3}}
+        ]}),
+        file,
+    );
+    let before = session(&app).document().manifest().clone();
+    let state = |app: &Desktop, track: usize| {
+        let track = session(app).track_id(track).unwrap();
+        let rack = session(app).device_id(track, DeviceKind::Instrument, 0);
+        session(app).rack_state(rack.unwrap()).unwrap()
+    };
+    drop_preset(&ctx, &mut app, "Rack fixture", "Fresh synth");
+    if app.modal.is_some() {
+        let modal = desktop_draw(&ctx, &mut app, Vec::new());
+        desktop_draw(&ctx, &mut app, vec![click(&modal, "Replace")]);
+    }
+    let tracks = &session(&app).document().manifest()["tracks"];
+    assert_eq!(tracks.as_array().unwrap().len(), 2);
+    assert_eq!(
+        (&tracks[0]["name"], &tracks[1]),
+        (&json!("Fresh synth"), &before["tracks"][1])
+    );
+    assert_eq!(state(&app, 0).chains[0].instrument.kind, 9);
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(session(&app).document().manifest(), &before);
+
+    // A track with a rack keeps it. The preset gets a track of its own
+    // (DeviceInsertService.cs:139-141 and 610-625).
+    drop_preset(&ctx, &mut app, "Rack fixture", "Used rack");
+    let tracks = &session(&app).document().manifest()["tracks"];
+    assert_eq!(tracks.as_array().unwrap().len(), 3);
+    assert_eq!(
+        [&tracks[0], &tracks[1]],
+        [&before["tracks"][0], &before["tracks"][1]]
+    );
+    assert_eq!(state(&app, 2).chains[0].instrument.kind, 9);
+    let selected = app.workspace.as_ref().unwrap().selected_track();
+    assert_eq!(selected, session(&app).track_id(2));
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(session(&app).document().manifest(), &before);
+}
+
+#[test]
+fn dragged_midi_rack_presets_need_an_instrument_track() {
+    let ctx = context();
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().canonicalize().unwrap();
+    let file = json!({
+        "DisplayName":"Rack fixture", "Type":"builtin-midi-effect", "BuiltinKind":6,
+        "StateBase64":portable_rack(ndms_racks::RackKind::Midi, 2)
+    });
+    let mut app = preset_drop_desktop(
+        &ctx,
+        &folder,
+        json!({"formatVersion":39,"tracks":[
+            {"type":0,"name":"Audio target"},
+            {"type":1,"name":"Notes","instrument":{"kind":0},"midiEffects":[{"kind":4}]}
+        ]}),
+        file,
+    );
+    let before = session(&app).document().manifest().clone();
+    drop_preset(&ctx, &mut app, "Rack fixture", "Audio target");
+    assert_eq!(session(&app).document().manifest(), &before);
+    drop_preset(&ctx, &mut app, "Rack fixture", "Notes");
+    let rows = &session(&app).document().manifest()["tracks"][1]["midiEffects"];
+    assert_eq!((&rows[0]["kind"], &rows[1]["kind"]), (&json!(4), &json!(6)));
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(session(&app).document().manifest(), &before);
+}
+
+#[test]
+fn dragged_custom_presets_wait_for_approval_or_a_script() {
+    use base64::Engine;
+    use device_drop::{RackPlacement, RackTarget, Request, Source, Target};
+    use ndms_session::preset::CustomPreset;
+    let ctx = context();
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().canonicalize().unwrap();
+    let source =
+        "export default device({kind:'midi',params:{up:percent(50)},onNote(n){send(n);}});";
+    let mut author = ProjectSession::new(ProjectDocument::new());
+    let track = Command::CreateInstrumentTrack { kind: 0 };
+    author.apply(author.stamp(), &[track]).unwrap();
+    let track = author.track_id(0).unwrap();
+    let insert = Command::InsertCustomDevice {
+        track: Some(track),
+        kind: DeviceKind::Midi,
+        index: 0,
+        source: source.into(),
+        samples: vec![],
+    };
+    author.apply(author.stamp(), &[insert]).unwrap();
+    let custom = CustomPreset::capture(&author, track, DeviceKind::Midi, 0).unwrap();
+    let state = base64::engine::general_purpose::STANDARD.encode(&custom.state);
+    let file = json!({
+        "DisplayName":"Script fixture", "Type":"builtin-midi-effect", "BuiltinKind":7,
+        "StateBase64":state, "CustomScripts":custom.scripts
+    });
+    let mut app = preset_drop_desktop(
+        &ctx,
+        &folder,
+        json!({"formatVersion":39,"tracks":[
+            {"type":1,"name":"Notes","instrument":{"kind":0}},
+            {"type":0,"name":"Rack track","devices":[{"builtinKind":5}]}
+        ]}),
+        file,
+    );
+    drop_preset(&ctx, &mut app, "Script fixture", "Notes");
+    let track = session(&app).track_id(0).unwrap();
+    let placed = CustomPreset::capture(session(&app), track, DeviceKind::Midi, 0).unwrap();
+    assert_eq!(placed, custom);
+    assert!(!app.playback.has_remembered_custom_approvals());
+
+    // Nota writes a Custom audio effect without its script (PresetService.cs:88-104).
+    import_preset(
+        &mut app,
+        &folder,
+        json!({"DisplayName":"Bare fixture","Type":"builtin-effect","BuiltinKind":28}),
+    );
+    let before = session(&app).document().manifest().clone();
+    drop_preset(&ctx, &mut app, "Bare fixture", "Rack track");
+    assert_eq!(kinds(session(&app), 1), [5, 28]);
+    app.dispatch(Action::Undo, &ctx);
+    let track = session(&app).track_id(1).unwrap();
+    let rack = session(&app)
+        .device_id(track, DeviceKind::Audio, 0)
+        .unwrap();
+    let target = Target::Rack {
+        track,
+        rack: RackTarget {
+            device: rack,
+            outer_chain: None,
+            kind: ndms_racks::RackKind::Audio,
+            placement: RackPlacement::NewChain { pad: None },
+        },
+    };
+    let whole = |preset| {
+        Source::Whole(device_drop::WholeDevice::Custom {
+            kind: DeviceKind::Audio,
+            preset,
+        })
+    };
+    whole(Default::default()).queue(&ctx, session(&app).stamp(), target);
+    app.browser_device_drop(&ctx, Request::take(&ctx).unwrap(), false);
+    let state = session(&app).rack_state(rack).unwrap();
+    assert_eq!(state.chains.last().unwrap().effects[0].kind, 28);
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(session(&app).document().manifest(), &before);
+    // A script needs its own review, so a chain and Master do not take it from a preset.
+    for target in [target, Target::Master] {
+        let preset = std::sync::Arc::new(CustomPreset {
+            state: vec![1],
+            ..CustomPreset::default()
+        });
+        whole(preset).queue(&ctx, session(&app).stamp(), target);
+        app.browser_device_drop(&ctx, Request::take(&ctx).unwrap(), false);
+        assert_eq!(session(&app).document().manifest(), &before);
+    }
+}

@@ -146,7 +146,9 @@ fn warped_range_cut_and_paste_share_the_original_stretch_clock() {
 }
 
 #[test]
-fn range_cut_rejects_a_retained_clip_with_no_valid_clipboard_landing() {
+fn range_cut_takes_a_retained_clip_from_where_it_sounds() {
+    // The saved beat is 4 and the kept seconds play it at beat 2. The clipboard holds an ordinary
+    // clip for that place, so it can land anywhere.
     let (_root, mut session) = fixture(
         json!({
             "startBeat":4,"lengthFrames":48000,"active":true,
@@ -157,44 +159,33 @@ fn range_cut_rejects_a_retained_clip_with_no_valid_clipboard_landing() {
     let track = session.track_id(0).unwrap();
     let bounds = [2., 4.];
     let before = session.document().manifest().clone();
-    let stamp = session.stamp();
-    assert!(session.copy_arrangement_range(&[track], bounds).is_err());
-    assert!(
-        session
-            .apply(
-                stamp,
-                &[Command::CarveClipRange {
-                    tracks: vec![track],
-                    bounds,
-                    cut: true,
-                    manual_tempo: None,
-                }]
-            )
-            .is_err()
-    );
-    assert_eq!(session.stamp(), stamp);
+    let saved = session.copy_arrangement_range(&[track], bounds).unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].start_beat(), 2.);
     assert_eq!(session.document().manifest(), &before);
     assert!(!session.can_undo());
 
-    session
-        .apply(
-            session.stamp(),
-            &[Command::CarveClipRange {
-                tracks: vec![track],
-                bounds,
-                cut: false,
-                manual_tempo: None,
-            }],
-        )
-        .unwrap();
-    assert!(
-        session.document().manifest()["tracks"][0]["audioClips"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
-    session.undo(session.stamp()).unwrap();
-    assert_eq!(session.document().manifest(), &before);
+    for cut in [true, false] {
+        session
+            .apply(
+                session.stamp(),
+                &[Command::CarveClipRange {
+                    tracks: vec![track],
+                    bounds,
+                    cut,
+                    manual_tempo: None,
+                }],
+            )
+            .unwrap();
+        assert!(
+            session.document().manifest()["tracks"][0]["audioClips"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+    }
 }
 
 #[test]

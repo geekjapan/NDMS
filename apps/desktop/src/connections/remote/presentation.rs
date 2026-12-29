@@ -259,6 +259,9 @@ impl Presentation {
                 .map(|track| (track.id, css(theme::track_color(track.color))))
                 .collect();
             hub.set_track_colors(stamp, colors);
+            hub.set_articulation_palette(std::array::from_fn(|base| {
+                css(theme::track_color(base * theme::track_palette::SHADES))
+            }));
         }
         let recording = take
             .as_ref()
@@ -1090,7 +1093,7 @@ fn device_controls(
             let track = session.track_id(track_index)?;
             let mut devices = Vec::new();
             let mut xy = None;
-            for (index, effect) in array(&row["midiEffects"]).iter().take(32).enumerate() {
+            for (index, effect) in array(&row["midiEffects"]).iter().enumerate() {
                 let Some(id) = session.device_id(track, DeviceKind::Midi, index) else {
                     continue;
                 };
@@ -1197,7 +1200,7 @@ fn device_controls(
                     devices.push(other_device(session, track, place, instrument, plugin));
                 }
             }
-            for (index, effect) in array(&row["devices"]).iter().take(32).enumerate() {
+            for (index, effect) in array(&row["devices"]).iter().enumerate() {
                 let Some(id) = session.device_id(track, DeviceKind::Audio, index) else {
                     continue;
                 };
@@ -1312,6 +1315,19 @@ mod tests {
             ],
             "transport":{"bpm":120}
         })).unwrap())
+    }
+
+    #[test]
+    fn f0808_macros_lists_every_device_of_a_long_chain() {
+        let session = ProjectSession::new(
+            ProjectDocument::new()
+                .with_manifest(json!({"formatVersion":39,"tracks":[{"type":0,
+                    "midiEffects":vec![json!({"kind":0}); 33],
+                    "devices":vec![json!({"builtinKind":7,"params":[0.5,0.5]}); 40]}]}))
+                .unwrap(),
+        );
+        let (tracks, _) = device_controls(&session, None);
+        assert_eq!(tracks[0].devices.len(), 73);
     }
 
     #[test]

@@ -96,6 +96,8 @@ fn has_devices(session: &ProjectSession, track: TrackId) -> bool {
 }
 
 /// Any id of an existing track or the Master, as TrackCollection.FindById takes (54-58).
+/// The Master is masterTrackId, which is 1000000 in Nota (Types.h:10) and passes the check for a
+/// positive id (PresetStore.cs:19). Here it is 0.
 fn append_target(kind: DeviceKind, args: &Value, session: &ProjectSession) -> Option<PresetTarget> {
     if kind == DeviceKind::Instrument {
         return Some(PresetTarget::NewTrack);

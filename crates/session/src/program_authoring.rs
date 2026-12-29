@@ -491,6 +491,15 @@ fn set_device_parameter(
         ));
     }
     let pos = device::position(edit, device)?;
+    set_parameter_at(edit, pos, id, normalized)
+}
+
+pub(crate) fn set_parameter_at(
+    edit: &mut Candidate<'_>,
+    pos: crate::identity::DevicePosition,
+    id: u32,
+    normalized: f32,
+) -> Result<(), SessionError> {
     let current_row = device::get(edit, pos);
     let controls = CustomControls::read(&edit.document, &edit.manifest, pos.kind, current_row)?;
     let saved = &controls.saved;

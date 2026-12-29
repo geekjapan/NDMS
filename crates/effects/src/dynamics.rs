@@ -16,11 +16,6 @@ pub(crate) fn prepare(
     state: &DeviceState<'_>,
     spec: DspPrepareSpec,
 ) -> Result<Box<dyn Processor>, EffectError> {
-    if id == "dynamic-eq" {
-        crate::eq::validate_annotations(state)?;
-    } else {
-        state.reject_bytes()?;
-    }
     let rate = spec.sample_rate;
     match id {
         "compressor" => Ok(Box::new(compressor::Compressor::new(state, rate)?)),
