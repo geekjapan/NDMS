@@ -31,7 +31,6 @@ use crate::workspace_ui::project_focus;
 
 const OTHER: &str = "Other";
 const UNKNOWN_VENDOR: &str = "Unknown vendor";
-const CUSTOM_EFFECT: &str = "Custom effect";
 const REVIEW_REQUIRED: &str = "Review required";
 const REVIEW_HINT: &str =
     "Found by an earlier scan. Review its file before using it in this project.";
@@ -404,6 +403,15 @@ pub(super) fn palette_builtins(
         })
 }
 
+#[cfg(test)]
+pub(super) fn builtin_tag(stage: DeviceKind, name: &str) -> Option<&'static str> {
+    let rows = catalog(stage, &[], &[]);
+    rows.iter()
+        .find(|row| row.name == name)
+        .map(|row| row.detail)
+}
+
+/// The words of BuiltinDeviceCatalog.cs 40-215 (`palette.devices.*`), in sentence case.
 fn builtin_type(slug: &str) -> &'static str {
     match slug {
         "physical" => "Physical synth",
@@ -412,14 +420,14 @@ fn builtin_type(slug: &str) -> &'static str {
         "pendulum" => "Arp synth",
         "operator" => "FM synth",
         "grain" => "Granular synth",
-        "flux" => "Vector morph synth",
+        "flux" => "Vector-morph synth",
         "rhythm" => "Drum machine",
         "monolith" => "Mono synth",
         "pentad" => "Poly synth",
         "consort" => "Paraphonic synth",
         "twin" => "Morphing poly",
         "external-midi" => "Hardware synth",
-        "custom-instrument" => "Custom instrument",
+        "custom-instrument" => "Your own instrument",
         "keys" => "Electric piano",
         "mosaic" => "Multisample",
         "eq3" => "3-band EQ",
@@ -430,20 +438,20 @@ fn builtin_type(slug: &str) -> &'static str {
         "auto-gain" => "Gain",
         "shutter" => "Gate",
         "amp" => "Amplifier",
-        "auto-filter" => "Envelope + LFO",
+        "auto-filter" => "Envelope / LFO",
         "vintage" => "Vintage saturator",
         "forge" => "Saturator",
-        "auto-pan" => "Auto pan",
+        "auto-pan" => "Auto-pan",
         "flanger" => "Flanger",
         "phaser" => "Phaser",
         "chorus" => "Chorus",
-        "color" => "Color",
-        "custom-audio-effect" => "Custom",
+        "color" => "Pitch quantizer",
+        "custom-audio-effect" => "Your own effect",
         "vocoder" => "Vocoder",
-        "shifter" => "Shifter",
-        "fusion" => "Fusion",
+        "shifter" => "Pitch shifter",
+        "fusion" => "Morphing and cross-synthesis",
         "auto-shift" => "Pitch correction",
-        "beat-repeat" => "Glitch repeats",
+        "beat-repeat" => "Glitch & repeats",
         "crush" => "Bit crusher",
         "dynamic-eq" => "Dynamic EQ",
         "ceiling" => "Limiter",
@@ -455,7 +463,7 @@ fn builtin_type(slug: &str) -> &'static str {
         "velocity" => "Velocity shaping",
         "random" => "Random transpose",
         "midi-effect-rack" => "Chains of MIDI effects",
-        "custom-midi-effect" => "Custom MIDI",
+        "custom-midi-effect" => "Your own MIDI effect",
         _ => "Built-in",
     }
 }
@@ -723,7 +731,7 @@ impl State {
         let mut commands = Vec::new();
         let mut rows = catalog(stage, target.plugins, &self.unreviewed);
         for row in &mut rows {
-            row.translated = [category_text(tr, row.category), type_text(tr, row.detail)].join(" ");
+            row.translated = [category_text(tr, row.category), tr.text(row.detail)].join(" ");
         }
         if ui.available_height() < 360.0 {
             ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
@@ -1409,7 +1417,7 @@ fn device_row(
 ) -> egui::Response {
     let tr = &Translation::shared(ui.ctx());
     let review = tr.text(REVIEW_REQUIRED);
-    let kind = capital(type_text(tr, row.detail));
+    let kind = capital(tr.text(row.detail));
     let name = if options.favorites.contains(&row.key) {
         format!("★ {}", row.name)
     } else {
@@ -1485,17 +1493,6 @@ fn category_text<'a>(tr: &'a Translation, category: &'a str) -> &'a str {
     match category {
         "External" | "Custom" => category,
         _ => tr.text(category),
-    }
-}
-
-/// The type of a device. "Custom" alone also names an export range, so its type has its own label.
-fn type_text<'a>(tr: &'a Translation, detail: &'a str) -> &'a str {
-    if detail != "Custom" {
-        return tr.text(detail);
-    }
-    match tr.text(CUSTOM_EFFECT) {
-        CUSTOM_EFFECT => detail,
-        translated => translated,
     }
 }
 

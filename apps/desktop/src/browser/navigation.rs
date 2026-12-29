@@ -540,19 +540,19 @@ impl Files {
     }
 
     /// The folders and files of the tree. A folder below a root is left out unless it leads
-    /// to a file, as in GetOrCreateFolder of BrowserViewModel.cs.
+    /// to a file, as in GetOrCreateFolder of BrowserViewModel.cs. With `matches`, every folder
+    /// that leads to one is open (LibraryRows.cs 41-71).
     pub(super) fn tree_rows<'a>(
         &'a self,
         library: &'a [Entry],
-        matches: &[&'a Entry],
-        query: &str,
+        matches: Option<&[&'a Entry]>,
         single_root: Option<&Path>,
         folder_matches: impl Fn(&Path) -> bool,
     ) -> Vec<Row<'a>> {
         let mut rows = Vec::new();
-        let searching = !query.is_empty();
+        let searching = matches.is_some();
         let mut visible = BTreeSet::new();
-        if searching {
+        if let Some(matches) = matches {
             for path in matches.iter().map(|entry| entry.path.as_path()).chain(
                 self.directories
                     .keys()

@@ -567,10 +567,24 @@ fn f1769_bounded_overview_includes_partial_peaks_and_cancels_between_blocks() {
         file.write_all(&0.75f32.to_le_bytes()).unwrap();
         file.write_all(&(-0.5f32).to_le_bytes()).unwrap();
         drop(file);
+        let mut seen = 0;
         let (head, peaks, _) = Preview::open(&path)
             .unwrap()
-            .overview(1024, || false, |_, _| {})
+            .overview(
+                1024,
+                || false,
+                |_, _, _| {},
+                |peaks| {
+                    // A file of this length fills in while it is read (PreviewPlayer.cs 826-833).
+                    assert_eq!(peaks.frame_count, u64::from(total));
+                    let level = &peaks.levels[0];
+                    let read = level.peaks.len() as u64 * level.frames_per_peak;
+                    assert!(read >= seen, "the overview went back");
+                    seen = read;
+                },
+            )
             .unwrap();
+        assert!(seen > 0 && seen < 2 * u64::from(total), "{seen}");
         assert_eq!(head.frames.len(), 1024);
         assert_eq!(peaks.frame_count, u64::from(total));
         for level in peaks.levels {
@@ -591,12 +605,14 @@ fn f1769_bounded_overview_includes_partial_peaks_and_cancels_between_blocks() {
             blocks.set(blocks.get() + 1);
             blocks.get() == 3
         },
-        |prefix, total| {
+        |prefix, total, encoding| {
+            assert_eq!(encoding, Some(ndms_media::WavEncoding::Float32));
             assert_eq!(blocks.get(), 1);
             assert_eq!(prefix.frames.len(), 1024);
             assert_eq!(total, 16_777_217);
             started = true;
         },
+        |_| {},
     );
     assert!(started);
     assert!(

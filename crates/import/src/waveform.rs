@@ -69,7 +69,7 @@ impl Waveform {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct WaveformBuilder {
     frames: u64,
     preview: bool,
@@ -121,6 +121,14 @@ impl WaveformBuilder {
             }
         }
         Ok(())
+    }
+
+    /// What has been read so far of a file that is `total` frames long.
+    pub(crate) fn so_far(&self, total: u64) -> Waveform {
+        Waveform {
+            frame_count: total,
+            ..self.clone().finish()
+        }
     }
 
     pub(crate) fn finish(mut self) -> Waveform {
