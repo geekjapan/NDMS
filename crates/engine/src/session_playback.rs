@@ -561,9 +561,7 @@ impl Renderer {
                     next.instrument
                         .continue_hosted_attachment(&mut old.instrument, fade_displaced)
                 } else {
-                    keep_native_voices
-                        && native_chain
-                        && next.instrument.continue_unchanged(&mut old.instrument)
+                    keep_native_voices && native_chain && next.continue_unchanged(old)
                 };
             #[cfg(any(
                 unix,

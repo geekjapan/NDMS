@@ -131,6 +131,16 @@ impl PlayedInstrument {
         }
     }
 
+    /// Carry the sounding instrument over, then drop what only the old lanes had set.
+    pub(crate) fn continue_unchanged(&mut self, previous: &mut Self) -> bool {
+        if !self.instrument.continue_unchanged(&mut previous.instrument) {
+            return false;
+        }
+        self.automation
+            .release_effects_from(&previous.automation, &mut self.instrument);
+        true
+    }
+
     pub(crate) fn fade_from(&mut self, previous: &mut Self) {
         std::mem::swap(&mut self.instrument, &mut previous.instrument);
         std::mem::swap(&mut self.rack_track_panic, &mut previous.rack_track_panic);

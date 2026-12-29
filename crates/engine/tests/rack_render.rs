@@ -2,6 +2,8 @@
 
 #[path = "rack_render/bend.rs"]
 mod bend;
+#[path = "rack_render/effects.rs"]
+mod effects;
 #[path = "rack_render/grain.rs"]
 mod grain;
 #[path = "rack_render/instrument_cv.rs"]

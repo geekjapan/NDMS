@@ -1913,7 +1913,7 @@ impl Renderer {
                     && old.chain.is_native()
                 {
                     next.chain.continue_grouped(&mut old.chain, 0, 0, 0, None);
-                    if (index != track && next.instrument.continue_unchanged(&mut old.instrument))
+                    if (index != track && next.continue_unchanged(old))
                         || (index == track && continued_sampler)
                     {
                         if let (Some(midi), Some(old)) = (&mut self.midi, &mut previous.midi) {
@@ -2025,7 +2025,7 @@ impl Renderer {
                 && let (TrackSource::Instrument(next), TrackSource::Instrument(old)) = (next, old)
                 && next.chain.is_native()
                 && old.chain.is_native()
-                && next.instrument.continue_unchanged(&mut old.instrument)
+                && next.continue_unchanged(old)
             {
                 next.chain.continue_grouped(&mut old.chain, 0, 0, 0, None);
                 retained.push(track);
@@ -2112,7 +2112,7 @@ impl Renderer {
                     _ => false,
                 }
             }
-            _ => next.instrument.continue_unchanged(&mut old.instrument),
+            _ => next.continue_unchanged(old),
         };
         if unaffected_inserts && !matches!(change, InsertContinuation::GroupAudio { .. }) {
             self.effects

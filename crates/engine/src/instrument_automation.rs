@@ -31,6 +31,8 @@ struct Lane {
     can_restart_release: bool,
     twin_pattern: bool,
     rhythm_bank: bool,
+    /// The value a rack effect returns to when its lane goes away.
+    saved: Option<f32>,
 }
 
 /// An instrument control driven by CV and the range its cables can reach.
@@ -147,6 +149,7 @@ impl InstrumentAutomation {
                     location,
                 )?);
             }
+            let mut saved = None;
             let address = if let Some(path) = effect {
                 let root = rack.as_ref();
                 let rack = match path.drum {
@@ -164,9 +167,20 @@ impl InstrumentAutomation {
                     .as_u64()
                     .and_then(|v| u32::try_from(v).ok())
                     .ok_or_else(|| error("invalid rack audio automation parameter"))?;
-                if child.kind != 28 || !child.plugin_id.is_empty() {
+                if !child.plugin_id.is_empty()
+                    || !matches!(instrument, TrackInstrument::Rack(rack, _)
+                    if effect_owner(rack, path).is_some_and(|rack| {
+                        rack.supports_chain_parameter(path.chain, path.slot, index)
+                    }))
+                {
                     return Err(error("unsupported rack audio automation target"));
                 }
+                let slot = index as usize;
+                saved = child.params.get(slot).copied().or_else(|| {
+                    ndms_effects::builtin_parameters(u32::try_from(child.kind).ok()?)?
+                        .get(slot)
+                        .map(|parameter| parameter.default)
+                });
                 Some(Address::ChainEffect(path, index))
             } else if let Some(chain) = lane["chain"].as_u64() {
                 let chain = chain as usize;
@@ -276,6 +290,7 @@ impl InstrumentAutomation {
                 can_restart_release: false,
                 twin_pattern: target_kind == 18 && id == "seq.pattern",
                 rhythm_bank: target_kind == 12 && id == "bank",
+                saved,
             });
         }
         if !prepared.lanes.is_empty() {
@@ -322,6 +337,7 @@ impl InstrumentAutomation {
                     can_restart_release: false,
                     twin_pattern: false,
                     rhythm_bank: false,
+                    saved: None,
                 })
             })
             .collect::<Result<Vec<_>, RenderError>>()?;
@@ -443,6 +459,22 @@ impl InstrumentAutomation {
             end = end.max(stop.min(end).checked_add(audio)?);
         }
         end.checked_sub(last_note)
+    }
+
+    /// Effects keep their DSP state across an edit, so a lane that is no longer
+    /// there would otherwise leave its last value behind.
+    pub(crate) fn release_effects_from(&self, previous: &Self, instrument: &mut TrackInstrument) {
+        let TrackInstrument::Rack(rack, _) = instrument else {
+            return;
+        };
+        for lane in &previous.lanes {
+            if let (Address::ChainEffect(path, index), Some(value)) = (lane.address, lane.saved)
+                && lane.applied.is_some()
+                && !self.lanes.iter().any(|next| next.address == lane.address)
+            {
+                set_effect(rack, path, index, value);
+            }
+        }
     }
 
     pub(crate) fn driven_by_cv(&mut self, parameter: usize) {
@@ -570,7 +602,11 @@ impl InstrumentAutomation {
             } else {
                 value
             };
-            let value = if matches!(lane.address, Address::ChainMidi(..)) {
+            // Built-in MIDI and audio effects hold their own units, as setLiveParam receives them.
+            let value = if matches!(
+                lane.address,
+                Address::ChainMidi(..) | Address::ChainEffect(..)
+            ) {
                 value
             } else {
                 value.clamp(0.0, 1.0)
@@ -597,13 +633,7 @@ impl InstrumentAutomation {
                     rack.set_chain_instrument_parameter(chain, index, value);
                 }
                 (Address::ChainEffect(path, index), TrackInstrument::Rack(rack, _)) => {
-                    let rack = match path.drum {
-                        Some(outer) => rack.nested_drum_mut(outer),
-                        None => Some(rack.as_mut()),
-                    };
-                    if let Some(rack) = rack {
-                        rack.set_chain_parameter(path.chain, path.slot, index, value);
-                    }
+                    set_effect(rack, path, index, value);
                 }
                 (Address::ChainMidi(chain, slot, index), TrackInstrument::Rack(rack, _)) => {
                     rack.set_chain_midi_parameter(chain, slot, index, value);
@@ -884,6 +914,31 @@ fn instrument_lane(lane: &Value) -> bool {
             }
             _ => false,
         }
+}
+
+fn set_effect(
+    rack: &mut InstrumentRack,
+    path: ndms_racks::HostedEffectAddress,
+    parameter: u32,
+    value: f32,
+) {
+    let rack = match path.drum {
+        Some(outer) => rack.nested_drum_mut(outer),
+        None => Some(rack),
+    };
+    if let Some(rack) = rack {
+        rack.set_chain_parameter(path.chain, path.slot, parameter, value);
+    }
+}
+
+fn effect_owner(
+    rack: &InstrumentRack,
+    path: ndms_racks::HostedEffectAddress,
+) -> Option<&InstrumentRack> {
+    match path.drum {
+        Some(outer) => rack.nested_drum(outer),
+        None => Some(rack),
+    }
 }
 
 pub(crate) fn instrument_effect(lane: &Value) -> Option<ndms_racks::HostedEffectAddress> {
