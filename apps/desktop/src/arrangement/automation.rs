@@ -364,3 +364,24 @@ fn lane_indices(song: &Song) -> impl Iterator<Item = (i64, Option<TrackId>)> + '
             .map(|(index, track)| (index as i64, Some(track.id))),
     )
 }
+
+impl crate::Desktop {
+    /// Show the lane of each control that hardware moves. Nota begins an automation
+    /// write there (ControlApplier.cs:62-69,117,231-254), except for the master fader.
+    pub(crate) fn follow_controller(&mut self, commands: &[Command], ctx: &egui::Context) {
+        let Some(workspace) = &mut self.workspace else {
+            return;
+        };
+        let (session, song) = (&workspace.session, &workspace.song);
+        let view = &mut workspace.arrangement;
+        for command in commands {
+            let followed = match session.recordable_parameter(command) {
+                Some((AutomationTarget::MasterVolume, _)) | None => false,
+                Some((target, _)) => view.follow_automation_control(session, song, target),
+            };
+            if followed {
+                ctx.request_repaint();
+            }
+        }
+    }
+}

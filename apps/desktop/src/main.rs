@@ -4300,6 +4300,7 @@ impl Desktop {
                     }),
                     _ => true,
                 });
+                self.follow_controller(&commands, ctx);
                 let commands = self.controller_parameter_commands(commands);
                 if !commands.is_empty() {
                     self.edit_device_commands(ctx, None, &commands, true);
