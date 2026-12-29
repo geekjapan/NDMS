@@ -221,3 +221,68 @@ fn chamber_eq_response_matches_flat_and_shelving_limits() {
     let high_cut = [[0.0, 0.5], [0.0, 0.5]];
     assert!((eq_db(high_cut, 48_000.0, 1000.0) + 3.0103).abs() < 1e-4);
 }
+
+#[test]
+fn chamber_reports_the_prepared_ir_routing_and_trimmed_kernel() {
+    let mut song = session(20);
+    let device = song
+        .device_id(song.track_id(0).unwrap(), DeviceKind::Audio, 0)
+        .unwrap();
+    let set = |index, value| Command::SetDeviceParameter {
+        device,
+        index,
+        value,
+    };
+    song.apply(song.stamp(), &[set(IR, 1.0), set(END, 0.5)])
+        .unwrap();
+    for (channels, enabled, label) in [
+        (1, true, "stereo · 0.1 s IR"),
+        (2, true, "mono-in stereo · 0.1 s IR"),
+        (4, true, "true stereo · 0.1 s IR"),
+        (4, false, "stereo · 0.1 s IR"),
+    ] {
+        let ctx = test_context();
+        song.apply(song.stamp(), &[set(TRUE_STEREO, f64::from(enabled))])
+            .unwrap();
+        let state = encode_chamber_ir("Synthetic", &[[0.25; 4]; 3200], 16_000, channels).unwrap();
+        let row = &song.document().manifest()["tracks"][0]["devices"][0];
+        let observer = Effect::prepare_with_state(row, Some(&state), 48_000, 64)
+            .unwrap()
+            .enable_observation()
+            .unwrap();
+        let current =
+            |events| frame_with_request(&ctx, &song, events, 184.0, Some((48_000.0, &observer)));
+        let out = current(vec![]).0;
+        text_position(&out.shapes, "IR 0.200 s");
+        text_position(&out.shapes, label);
+        let stereo = text_position(&out.shapes, "True stereo");
+        let edits = current(click(stereo)).1;
+        assert!(
+            matches!(&edits[..], [Command::SetDeviceParameter {index: TRUE_STEREO, value, ..}] if *value == f64::from(!enabled))
+        );
+    }
+}
+
+#[test]
+fn chamber_convolution_switches_use_normalized_params_and_undo() {
+    for (label, param, value) in [
+        ("Conv on", 2, 0.0),
+        ("Reverse IR", REVERSE, 1.0),
+        ("Sync predelay", 12, 1.0),
+        ("Eco", 42, 0.0),
+        ("High", 42, 1.0),
+    ] {
+        let ctx = test_context();
+        let mut song = session(20);
+        let before = song.document().manifest().clone();
+        let out = frame(&ctx, &song, vec![]).0;
+        let edits = frame(&ctx, &song, click(text_position(&out.shapes, label))).1;
+        assert!(
+            matches!(&edits[..], [Command::SetDeviceParameter {index, value: v, ..}] if *index == param && *v == value),
+            "{label} {edits:?}"
+        );
+        song.apply(song.stamp(), &edits).unwrap();
+        song.undo(song.stamp()).unwrap();
+        assert_eq!(*song.document().manifest(), before);
+    }
+}

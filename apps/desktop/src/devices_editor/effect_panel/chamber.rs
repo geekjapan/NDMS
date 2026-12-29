@@ -2,7 +2,7 @@
 // Adapted from Nota's Chamber graphs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use super::{Panel, Plot, fraction, frequency, tabs};
+use super::{Panel, Plot, compact::Controls, fraction, frequency, tabs};
 use crate::{
     browser::{BrowserAudio, ClipSample},
     devices_editor::parameters::cv_control_region,
@@ -19,6 +19,7 @@ const END: usize = 8;
 const ATTACK: usize = 9;
 const SIZE: usize = 10;
 const REVERSE: usize = 13;
+const TRUE_STEREO: usize = 14;
 const DAMPING: usize = 19;
 const FREEZE: usize = 24;
 const EQ_POSITION: usize = 36;
@@ -45,7 +46,10 @@ const IR_NAMES: [&str; 17] = [
 
 pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
     match tabs(ui, &["Convolution", "Algorithm", "EQ · Mod", "Mix"]) {
-        0 => convolution(ui, panel),
+        0 => {
+            convolution(ui, panel);
+            convolution_controls(ui, panel);
+        }
         1 => decay(ui, panel),
         2 => tail_eq(ui, panel),
         _ => mix(ui, panel),
@@ -182,6 +186,26 @@ fn wave(ui: &Ui, rect: Rect, ink: Color32, height: impl Fn(f64) -> f32) {
             );
         }
     }
+}
+
+fn convolution_controls(ui: &mut Ui, panel: &mut Panel<'_>) {
+    let controls = Controls::new(panel);
+    ui.horizontal_wrapped(|ui| {
+        for (index, label) in [
+            (2, "Conv on"),
+            (TRUE_STEREO, "True stereo"),
+            (REVERSE, "Reverse IR"),
+            (12, "Sync predelay"),
+        ] {
+            let enabled = panel.value(index) >= 0.5;
+            let response = ui.selectable_label(enabled, label);
+            controls.automation(ui, panel, index, &response, None);
+            if response.clicked() {
+                panel.set(index, f64::from(!enabled));
+            }
+        }
+    });
+    controls.segments(ui, panel, 42, "Quality", &["Eco", "Mid", "High"]);
 }
 
 fn convolution(ui: &mut Ui, panel: &mut Panel<'_>) {
@@ -347,6 +371,20 @@ fn convolution(ui: &mut Ui, panel: &mut Panel<'_>) {
         }
         if let Some(ir) = &observed {
             ui.small(format!("IR {:.3} s", ir.seconds));
+            if let Some(channels) = scope(panel, 11).filter(|&n| matches!(n, 1.0 | 2.0 | 4.0)) {
+                let routing = if panel.value(TRUE_STEREO) < 0.5 || channels == 1.0 {
+                    "stereo"
+                } else if channels == 4.0 {
+                    "true stereo"
+                } else {
+                    "mono-in stereo"
+                };
+                if ir.kernel_seconds > 0.0 {
+                    ui.small(format!("{routing} · {:.1} s IR", ir.kernel_seconds));
+                } else {
+                    ui.small(routing);
+                }
+            }
         }
         if reverse {
             ui.small("Reversed");
