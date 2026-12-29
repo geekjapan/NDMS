@@ -198,8 +198,15 @@ fn open(place: Place, path: &[&str]) -> DesktopTest {
         let workspace = test.app.workspace.as_mut().unwrap();
         workspace.arrangement.master_selected = true;
     }
+    let mut docked = true;
     for label in path {
         test.open_control(label);
+        if docked && test.app.device_editor.detached_target().is_some() {
+            // The rack stays in the dock below its windows. Leave only the window on screen.
+            docked = false;
+            test.until_visible("Dock device editor");
+            test.dispatch(vec![Action::SelectTrack(test.other_track)]);
+        }
     }
     test
 }

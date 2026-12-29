@@ -16,7 +16,9 @@ mod audition;
 mod grain;
 mod held;
 mod keys;
+mod rhythm;
 mod sampler;
+mod several;
 mod space;
 mod utility;
 
@@ -109,6 +111,7 @@ impl DesktopTest {
         .1
     }
 
+    #[track_caller]
     fn until_visible(&mut self, label: &str) -> (TreeUpdate, NodeId) {
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
@@ -122,6 +125,23 @@ impl DesktopTest {
         }
     }
 
+    /// Wait until this many device windows are drawn.
+    #[track_caller]
+    fn until_windows(&mut self, open: usize) -> TreeUpdate {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let (tree, actions) = self.frame(vec![]);
+            assert!(actions.is_empty());
+            let shown = count(&tree, "Dock device editor");
+            if shown == open {
+                return tree;
+            }
+            assert!(Instant::now() < deadline, "{shown} device windows");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[track_caller]
     fn click_text(&mut self, text: &str) -> Vec<Action> {
         let (_, actions) = self.frame(vec![]);
         assert!(actions.is_empty());
@@ -150,6 +170,7 @@ impl DesktopTest {
         Vec::new()
     }
 
+    #[track_caller]
     fn open_control(&mut self, label: &str) {
         let (_, id) = self.until_visible(label);
         let actions = self.press(id);
@@ -166,6 +187,7 @@ impl DesktopTest {
         &self.app.workspace.as_ref().unwrap().session
     }
 
+    #[track_caller]
     fn detach(&mut self) -> NodeId {
         let (tree, origin) = self.until_visible(POP_OUT);
         assert!(control(&tree, ADD_CHAIN).is_none(), "Rack starts collapsed");
@@ -180,6 +202,22 @@ fn control(tree: &TreeUpdate, label: &str) -> Option<NodeId> {
     tree.nodes.iter().find_map(|(id, node)| {
         (node.label().or(node.value()).map(str::trim_end) == Some(label)).then_some(*id)
     })
+}
+
+fn controls(tree: &TreeUpdate, label: &str) -> Vec<NodeId> {
+    let label = Some(label);
+    // egui repeats the text of some labels in a node below them.
+    let run = egui::accesskit::Role::TextRun;
+    tree.nodes
+        .iter()
+        .filter(|(_, node)| node.role() != run)
+        .filter(|(_, node)| node.label().or(node.value()).map(str::trim_end) == label)
+        .map(|(id, _)| *id)
+        .collect()
+}
+
+fn count(tree: &TreeUpdate, label: &str) -> usize {
+    controls(tree, label).len()
 }
 
 fn project() -> ProjectDocument {
@@ -749,7 +787,8 @@ fn aurora_drum_pad_edit_imports_into_the_selected_pad_and_rejects_a_stale_target
         );
         let (tree, edits) = test.frame(Vec::new());
         assert!(edits.is_empty());
-        assert!(control(&tree, "Dock device editor").is_none());
+        // Nota keeps the window without its device (DeviceEditTarget.cs, RackCardView.cs 254).
+        assert!(control(&tree, "This device is no longer in the rack.").is_some());
         test.dispatch(vec![late]);
         assert!(test.app.notice.take().unwrap().error);
         assert_eq!(test.session().rack_state(rack).unwrap(), remaining);
@@ -914,14 +953,16 @@ fn child_window_edits_rack_insert_presets_and_bypass_with_undo_and_stale_guard()
     assert_eq!(moved.chains[0].effects[0].kind, 1);
     let (tree, actions) = test.frame(vec![]);
     assert!(actions.is_empty());
-    assert!(control(&tree, "Dock device editor").is_none());
+    // The window follows its device (DeviceEditTarget.cs).
+    let followed = "First · Audio Effect Rack · Chain 1 · Lead FX · Effect 2/2";
+    assert!(control(&tree, followed).is_some());
     test.dispatch(late);
     assert_eq!(test.session().rack_state(test.rack).unwrap(), moved);
     assert!(test.app.notice.take().unwrap().error);
 }
 
 #[test]
-fn child_window_closes_when_undo_reorders_identical_compressors_with_different_routes() {
+fn child_window_follows_when_undo_reorders_identical_compressors_with_different_routes() {
     use ndms_racks::{Chain, Child, RackKind, RackState};
 
     let mut audio = RackState::empty(RackKind::Audio);
@@ -1005,8 +1046,9 @@ fn child_window_closes_when_undo_reorders_identical_compressors_with_different_r
     let (tree, edits) = test.frame(vec![]);
     assert!(edits.is_empty());
     assert!(
-        control(&tree, "Dock device editor").is_none(),
-        "Undo moved the routed compressor back to slot 0. Slot 1 must no longer be editable."
+        control(&tree, "First · Audio Effect Rack · Chain 1 · Effect 1/2").is_some(),
+        "Undo moved the routed compressor back to slot 0. The window goes with it, as \
+         DeviceEditTarget.cs does by identity."
     );
     let stamp = test.session().stamp();
     test.dispatch(late_bypass);
@@ -1017,7 +1059,7 @@ fn child_window_closes_when_undo_reorders_identical_compressors_with_different_r
 }
 
 #[test]
-fn child_window_closes_after_an_unrecognized_edit_even_when_the_child_is_unchanged() {
+fn child_window_stays_open_after_an_edit_elsewhere() {
     let mut test = DesktopTest::with_project(child_project());
     test.app.settings.current.language = Language::English;
     test.open_control("Audio Effect Rack");
@@ -1039,7 +1081,8 @@ fn child_window_closes_after_an_unrecognized_edit_even_when_the_child_is_unchang
     );
     let (tree, edits) = test.frame(vec![]);
     assert!(edits.is_empty());
-    assert!(control(&tree, "Dock device editor").is_none());
+    // RackCardView.cs 254: only the user closes the window.
+    assert!(control(&tree, "Dock device editor").is_some());
     assert_eq!(test.session().rack_state(test.rack).unwrap(), before);
 }
 
@@ -1762,12 +1805,25 @@ fn mosaic_card_init_on_rack_children_preserves_sibling_program_and_pad() {
 
     test.open_control("Dock device editor");
     test.open_control("Nested pads");
+    let (tree, _) = test.until_visible("Drum Rack: Dedicated device editor");
+    let docked = controls(&tree, "Mosaic: Dedicated device editor");
     test.open_control("Drum Rack: Dedicated device editor");
     test.until_visible("Dock device editor");
     test.open_control("Chain");
-    test.open_control("Mosaic: Dedicated device editor");
-    test.until_visible("Dock device editor");
-    test.open_control("Next preset");
+    let (tree, _) = test.frame(vec![]);
+    let elsewhere = controls(&tree, "Next preset");
+    // The dock still shows the key of the other chain.
+    let key = "Mosaic: Dedicated device editor";
+    let mut keys = controls(&tree, key);
+    keys.retain(|id| !docked.contains(id));
+    assert_eq!(keys.len(), 1);
+    assert!(test.press(keys[0]).is_empty());
+    let tree = test.until_windows(2);
+    let mut next = controls(&tree, "Next preset");
+    next.retain(|id| !elsewhere.contains(id));
+    assert_eq!(next.len(), 1);
+    let actions = test.press(next[0]);
+    test.dispatch(actions);
     let after = test.session().rack_state(rack_id).unwrap();
     assert_eq!(&after.chains[..2], &kept_layers.chains[..2]);
     assert_eq!(rows(&test), json!([before_rows[1]]));
@@ -2322,7 +2378,8 @@ zone f=0 root={root} klo=56 khi=70
     )]);
     let (tree, actions) = test.frame(vec![]);
     assert!(actions.is_empty());
-    assert!(control(&tree, "Dock device editor").is_none());
+    // Nota keeps the window without its device (DeviceEditTarget.cs, RackCardView.cs 254).
+    assert!(control(&tree, "This device is no longer in the rack.").is_some());
     test.dispatch(vec![late]);
     assert!(test.app.notice.take().unwrap().error);
     let remaining = test.session().rack_state(rack).unwrap();
@@ -2785,7 +2842,8 @@ fn f2013_rack_sampler_popup_edits_only_its_own_sample_and_rejects_stale_edits() 
         )]);
         let (tree, actions) = test.frame(vec![]);
         assert!(actions.is_empty());
-        assert!(control(&tree, "Dock device editor").is_none());
+        // Nota keeps the window without its sampler (RackCardView.cs 505).
+        assert!(control(&tree, "This device is no longer in the rack.").is_some());
         test.dispatch(late);
         assert!(test.app.notice.take().unwrap().error);
         test.app.tick_card_job(&test.ctx);
@@ -2996,6 +3054,7 @@ fn f1121_rack_children_show_live_envelopes_consort_notes_and_pitch_wheels() {
     }
     let mut submitted = Vec::new();
     for (chain, kind) in kinds.into_iter().enumerate() {
+        editor.close_windows();
         editor.open_child(
             &ctx,
             parent,
@@ -3484,7 +3543,7 @@ fn rack_chamber_drop_is_bound_to_the_open_editor_until_the_ir_is_ready() {
         assert_eq!(test.session().rack_state(test.rack).unwrap(), loaded);
     }
     begin(&mut test, &path, true);
-    test.app.device_editor.close_window();
+    test.app.device_editor.close_windows();
     finish(&mut test, true);
     assert_eq!(test.session().rack_state(test.rack).unwrap(), loaded);
 }

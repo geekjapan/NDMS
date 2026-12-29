@@ -650,15 +650,10 @@ impl Desktop {
                     (false, Some(_)) => crate::GraphChange::PreserveRender,
                     (false, None) => crate::GraphChange::Replace,
                 };
-                let previous = rack_sample.map(|_| workspace.session.document_identity());
                 let routing = (change == crate::GraphChange::Replace && self.playback.has_graph())
                     .then(|| crate::RoutingEdit::before(&workspace.session));
                 match workspace.session.commit_preview(*edit) {
                     Ok(after) => {
-                        if let Some(previous) = previous {
-                            self.device_editor
-                                .finish_rack_sample_assignment(&workspace.session, &previous);
-                        }
                         if after != expected {
                             let change = if routing.is_some_and(|before| {
                                 before.morphing_inserts_only(&workspace.session)

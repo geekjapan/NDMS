@@ -3,8 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 use std::{
-    collections::VecDeque,
-    hash::{Hash, Hasher},
+    collections::{HashMap, VecDeque},
     sync::Weak,
 };
 
@@ -12,23 +11,26 @@ use eframe::egui::{self, Ui};
 use ndms_engine::{RackAddress, RackControl};
 use ndms_project::ProjectDocument;
 use ndms_racks::{HostedEffectAddress, RackKind};
-use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, RackEdit, RhythmEdit, Stamp};
+use ndms_session::{
+    Command, DeviceId, DeviceKind, ProjectSession, RackChildAddress, RackChildId, RackEdit,
+    RhythmEdit, Stamp,
+};
 use serde_json::{Value, json};
 
-use super::{Card, Chain, Target, controls};
+use super::{Card, Chain, controls};
 use crate::{
     devices_editor::{
         aurora, device_name,
         effect_panel::preview::Audition,
         mosaic,
         parameters::{Parameter, parameter_groups, parameters},
-        registered_slug, sampler,
+        registered_slug, rhythm, sampler,
     },
     settings::Language,
     theme,
 };
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(in crate::devices_editor) enum ChildAddress {
     Rack {
         outer_chain: Option<usize>,
@@ -42,23 +44,6 @@ pub(in crate::devices_editor) enum ChildAddress {
     },
 }
 
-impl Hash for ChildAddress {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        std::mem::discriminant(self).hash(state);
-        match *self {
-            Self::Rack {
-                outer_chain,
-                chain,
-                stage,
-                slot,
-            } => {
-                (outer_chain, chain, stage as u8, slot).hash(state);
-            }
-            Self::Rhythm { voice, index } => (voice, index).hash(state),
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 pub(in crate::devices_editor) struct ChildOpen {
     pub(in crate::devices_editor) address: ChildAddress,
@@ -67,47 +52,125 @@ pub(in crate::devices_editor) struct ChildOpen {
 
 type PresetId = Option<&'static str>;
 
-pub(in crate::devices_editor) struct ChildWindow {
-    target: Target,
+/// The preset last chosen for each device inside a rack, whether or not it has a window open.
+#[derive(Default)]
+pub(super) struct Presets(HashMap<(DeviceId, RackChildId), Chosen>);
+
+#[derive(Default)]
+struct Chosen {
+    /// Undo and redo show the names that belong to these documents.
+    known: VecDeque<(Weak<ProjectDocument>, PresetId)>,
+    last: PresetId,
+}
+
+impl Presets {
+    /// The preset of the device in this document. Edits elsewhere leave it as it was.
+    pub(super) fn of(&mut self, session: &ProjectSession, child: &ChildWindow) -> PresetId {
+        let chosen = self.0.get_mut(&child.key())?;
+        let document = session.document_identity();
+        if let Some((_, preset)) = chosen.known.iter().find(|(old, _)| old.ptr_eq(&document)) {
+            chosen.last = *preset;
+        } else {
+            chosen.remember(document, chosen.last);
+        }
+        chosen.last
+    }
+
+    fn set(&mut self, session: &ProjectSession, child: &ChildWindow, preset: PresetId) {
+        self.0
+            .entry(child.key())
+            .or_default()
+            .remember(session.document_identity(), preset);
+    }
+}
+
+impl Chosen {
+    fn remember(&mut self, document: Weak<ProjectDocument>, preset: PresetId) {
+        self.last = preset;
+        match self.known.iter_mut().find(|(old, _)| old.ptr_eq(&document)) {
+            Some((_, old)) => *old = preset,
+            None => {
+                self.known.push_front((document, preset));
+                self.known.truncate(256);
+            }
+        }
+    }
+}
+
+pub(super) struct ChildWindow {
+    /// The rack, or the Rhythm instrument, of the track.
+    parent: DeviceId,
+    rhythm: bool,
+    child: RackChildId,
+    /// The title and the size that the window had last.
+    pub(super) shown: (String, [f32; 2]),
     pub(super) mode: PageMode,
     pub(super) entry_mode: PageMode,
-    // Slot indices have no stable child IDs. External routes can move even when the rack blob stays identical.
-    states: VecDeque<(Weak<ProjectDocument>, PresetId)>,
-    page: Option<(Weak<ProjectDocument>, Page)>,
+    page: Option<(Weak<ProjectDocument>, ChildAddress, Page)>,
     pending: Option<(Stamp, Vec<Command>, PresetId)>,
-    aurora: aurora::Editor,
 }
 
 impl ChildWindow {
-    pub(super) fn new(target: Target, session: &ProjectSession, mode: PageMode) -> Self {
-        Self {
-            target,
+    pub(super) fn new(
+        session: &ProjectSession,
+        parent: DeviceId,
+        address: ChildAddress,
+        mode: PageMode,
+    ) -> Option<Self> {
+        Some(Self {
+            parent,
+            rhythm: matches!(address, ChildAddress::Rhythm { .. }),
+            child: session.rack_child_id(parent, address.in_session())?,
+            shown: (String::new(), [480.0, 600.0]),
             mode,
             entry_mode: mode,
-            states: VecDeque::from([(session.document_identity(), None)]),
             page: None,
             pending: None,
-            aurora: aurora::Editor::default(),
-        }
+        })
+    }
+
+    fn key(&self) -> (DeviceId, RackChildId) {
+        (self.parent, self.child)
+    }
+
+    /// Where edits, undo and redo have taken the device. `None` while it is not in its rack.
+    pub(super) fn address(&self, session: &ProjectSession) -> Option<ChildAddress> {
+        let RackChildAddress {
+            outer_chain,
+            chain,
+            kind,
+            slot,
+        } = session.rack_child_address(self.parent, self.child)?;
+        Some(if self.rhythm {
+            ChildAddress::Rhythm {
+                voice: u8::try_from(chain).ok()?,
+                index: u8::try_from(slot).ok()?,
+            }
+        } else {
+            ChildAddress::Rack {
+                outer_chain,
+                chain,
+                stage: kind,
+                slot,
+            }
+        })
     }
 
     pub(super) fn resolve(
         &mut self,
+        address: ChildAddress,
         parent: Card<'_>,
         chain: Chain<'_>,
-    ) -> Option<(&Page, PresetId, &mut aurora::Editor)> {
-        let (current, preset) = self
-            .states
-            .iter()
-            .find(|(known, _)| std::ptr::eq(known.as_ptr(), chain.session.document()))?;
+    ) -> Option<&Page> {
+        let current = chain.session.document_identity();
         if self
             .page
             .as_ref()
-            .is_none_or(|(known, _)| !known.ptr_eq(current))
+            .is_none_or(|(known, at, _)| !known.ptr_eq(&current) || *at != address)
         {
-            self.page = Some((current.clone(), self.target.child?.resolve(parent, chain)?));
+            self.page = Some((current, address, address.resolve(parent, chain)?));
         }
-        Some((&self.page.as_ref()?.1, *preset, &mut self.aurora))
+        self.page.as_ref().map(|(_, _, page)| page)
     }
 
     pub(super) fn expect_edit(&mut self, stamp: Stamp, commands: &[Command], preset: PresetId) {
@@ -118,51 +181,16 @@ impl ChildWindow {
 
     pub(super) fn finish_edit(
         &mut self,
+        presets: &mut Presets,
         session: &ProjectSession,
         stamp: Stamp,
         commands: &[Command],
     ) {
-        let Some((expected, saved, preset)) = &self.pending else {
-            return;
-        };
-        if *expected != stamp || saved.as_slice() != commands {
-            return;
-        }
-        let preset = *preset;
-        self.pending = None;
-        self.remember_document(session, preset);
-    }
-
-    pub(super) fn tracks_document(&self, document: &ProjectDocument) -> bool {
-        self.states
-            .iter()
-            .any(|(known, _)| std::ptr::eq(known.as_ptr(), document))
-    }
-
-    pub(super) fn finish_sample_assignment(
-        &mut self,
-        session: &ProjectSession,
-        previous: &Weak<ProjectDocument>,
-    ) {
-        if let Some((_, preset)) = self.states.iter().find(|(known, _)| known.ptr_eq(previous)) {
-            self.remember_document(session, *preset);
-        }
-    }
-
-    fn remember_document(&mut self, session: &ProjectSession, preset: PresetId) {
-        if self.target.resolve(session).is_none() {
-            return;
-        }
-        let current = session.document_identity();
-        if let Some((_, old)) = self
-            .states
-            .iter_mut()
-            .find(|(known, _)| known.ptr_eq(&current))
+        if let Some((_, _, preset)) = self
+            .pending
+            .take_if(|(expected, saved, _)| *expected == stamp && saved.as_slice() == commands)
         {
-            *old = preset;
-        } else {
-            self.states.push_front((current, preset));
-            self.states.truncate(256);
+            presets.set(session, self, preset);
         }
     }
 }
@@ -212,6 +240,7 @@ enum NativePanel {
     Mosaic(Option<usize>, usize),
     Aurora(Vec<u8>),
     Sampler(sampler::RackSample),
+    Rhythm(ndms_session::RackRhythm),
 }
 
 pub(super) struct Context<'a> {
@@ -531,6 +560,17 @@ impl Page {
                     keys::KIND => {
                         keys::show(ui, card, chain, params, &mut edits, scope);
                     }
+                    rhythm::KIND => {
+                        if let Some(NativePanel::Rhythm(state)) = &self.panel {
+                            let live = rhythm::Live {
+                                waveform: &mut sampler::source::Source::default(),
+                                scope,
+                                actions: rack.and_then(|(rack, i)| rack.instrument_actions(i)),
+                            };
+                            let host = rhythm::Host::Rack(state, address.audition(parent, chain));
+                            rhythm::show(ui, card, chain, params, &mut edits, live, host);
+                        }
+                    }
                     mosaic::KIND => {
                         if let Some(NativePanel::Mosaic(outer_chain, index)) = self.panel {
                             editors.mosaic.show(
@@ -592,6 +632,17 @@ impl Page {
                         RackEdit::EditAuroraWavetable { chain, osc, edit },
                     ));
                 }
+                Command::EditRhythm { edit, .. }
+                    if matches!(self.panel, Some(NativePanel::Rhythm(_))) =>
+                {
+                    if let ChildAddress::Rack {
+                        outer_chain, chain, ..
+                    } = address
+                    {
+                        let edit = RackEdit::EditRhythm { chain, edit };
+                        commands.push(rack_command(parent.id, outer_chain, edit));
+                    }
+                }
                 Command::SetSampleRoot { root: note, .. } => root = Some(note),
                 Command::SetSamplerProgram { program: edit, .. } => program = Some(edit),
                 _ => {}
@@ -606,6 +657,28 @@ impl Page {
 }
 
 impl ChildAddress {
+    fn in_session(self) -> RackChildAddress {
+        match self {
+            Self::Rack {
+                outer_chain,
+                chain,
+                stage: kind,
+                slot,
+            } => RackChildAddress {
+                outer_chain,
+                chain,
+                kind,
+                slot,
+            },
+            Self::Rhythm { voice, index } => RackChildAddress {
+                outer_chain: None,
+                chain: voice.into(),
+                kind: DeviceKind::Audio,
+                slot: index.into(),
+            },
+        }
+    }
+
     fn audition(self, parent: Card<'_>, context: Chain<'_>) -> Audition {
         let Chain { session, track, .. } = context;
         let (drum, chain, stage, slot) = match self {
@@ -663,8 +736,10 @@ impl ChildAddress {
         if stage == DeviceKind::Instrument && builtin == 4 {
             &[PageMode::Gui]
         } else if has_dedicated_panel(stage, builtin)
-            || matches!(builtin, mosaic::KIND | aurora::KIND | sampler::KIND)
-                && self.instrument_chain(parent).is_some()
+            || matches!(
+                builtin,
+                mosaic::KIND | aurora::KIND | sampler::KIND | rhythm::KIND
+            ) && self.instrument_chain(parent).is_some()
         {
             &[PageMode::Gui, PageMode::Params]
         } else {
@@ -783,6 +858,9 @@ impl ChildAddress {
                                 &value["sampler"],
                                 child.payload.bytes(),
                             ))),
+                            rhythm::KIND => ndms_session::RackRhythm::read(child)
+                                .ok()
+                                .map(NativePanel::Rhythm),
                             _ => None,
                         })
                 };

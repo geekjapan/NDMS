@@ -9,8 +9,11 @@ use ndms_session::{
     RhythmMacroTarget, RhythmState, Stamp,
 };
 
-use super::{Chain, KIT_CONTROLS, VOICE_CONTROLS, VOICES, device_name, normalized_number};
+use super::{KIT_CONTROLS, Machine, VOICE_CONTROLS, VOICES, device_name, normalized_number};
 use crate::{mixer, theme};
+
+/// The parameter of the first macro. The others follow it.
+pub(super) const PARAMETER: usize = 85;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Group {
@@ -31,12 +34,12 @@ impl Group {
 
 pub(super) fn show(
     ui: &mut Ui,
-    chain: Chain<'_>,
+    chain: Machine<'_>,
     state: &RhythmState,
     params: &[ndms_instruments::Parameter],
     edit: &mut impl FnMut(RhythmEdit),
 ) {
-    let editor = match chain.session.rhythm_macro_editor(chain.track) {
+    let editor = match chain.macro_editor() {
         Ok(editor) => editor,
         Err(error) => {
             ui.label(theme::secondary(error.to_string()));

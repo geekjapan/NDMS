@@ -186,6 +186,10 @@ impl DeviceEditor {
         self.selection.owner = owner;
     }
 
+    pub(super) fn shows_track(&self, track: (u64, TrackId)) -> bool {
+        self.selection.owner == Some(track)
+    }
+
     pub(super) fn select_one(&mut self, device: Option<DeviceId>) {
         self.selected = device;
         self.selection.members.clear();
@@ -241,10 +245,6 @@ impl DeviceEditor {
         language: crate::settings::Language,
         commands: &mut Vec<Command>,
     ) {
-        if self.detached_target().is_some() {
-            self.show_dock(ui, session, None, language, commands);
-            return;
-        }
         self.track_selection(Some((session.stamp().generation, TrackId::MASTER)));
         self.cancel_instrument_transfer();
         self.refresh(session, Some(TrackId::MASTER));
