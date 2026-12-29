@@ -152,7 +152,7 @@ pub(super) fn small_ceiling(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Contr
     ui.horizontal_wrapped(|ui| {
         controls.number(ui, panel, 1, ("Gain dB", "db"), Scale::Native, 1);
         controls.number(ui, panel, 0, ("Ceiling dB", "db"), Scale::Native, 1);
-        let release = if panel.value(3) > 0.5 {
+        let release = if panel.value(3) >= 0.5 {
             "Auto release ms"
         } else {
             "Release ms"
@@ -167,14 +167,7 @@ pub(super) fn ceiling(ui: &mut Ui, panel: &mut Panel<'_>) {
     match tabs(ui, &["Level", "Reduction", "Loudness"]) {
         1 => {
             ceiling_reduction(ui, panel, scope);
-            toggle(
-                ui,
-                panel,
-                &controls,
-                3,
-                "Auto release",
-                panel.value(3) > 0.5,
-            );
+            toggle(ui, panel, &controls, 3, "Auto release");
         }
         2 => {
             ceiling_loudness(ui, panel, scope);
@@ -184,8 +177,8 @@ pub(super) fn ceiling(ui: &mut Ui, panel: &mut Panel<'_>) {
             ceiling_level(ui, panel, scope, false);
             controls.segments(ui, panel, 4, "Character", CHARACTERS);
             ui.horizontal_wrapped(|ui| {
-                toggle(ui, panel, &controls, 7, "True Peak", panel.value(7) > 0.5);
-                toggle(ui, panel, &controls, 8, "Delta", panel.value(8) > 0.5);
+                toggle(ui, panel, &controls, 7, "True Peak");
+                toggle(ui, panel, &controls, 8, "Delta");
             });
             ceiling_holds(ui, panel, scope, 0, "Reset peaks");
         }
@@ -213,14 +206,8 @@ fn ceiling_holds(ui: &mut Ui, panel: &mut Panel<'_>, scope: &[f32], action: u32,
     }
 }
 
-fn toggle(
-    ui: &mut Ui,
-    panel: &mut Panel<'_>,
-    controls: &Controls,
-    index: usize,
-    label: &str,
-    mut on: bool,
-) {
+fn toggle(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, index: usize, label: &str) {
+    let mut on = panel.value(index) >= 0.5;
     let response = ui.checkbox(&mut on, label);
     controls.automation(ui, panel, index, &response, None);
     if response.changed() {
@@ -392,7 +379,11 @@ fn ceiling_level(ui: &mut Ui, panel: &mut Panel<'_>, scope: &[f32], small: bool)
     if small {
         return;
     }
-    let unit = if panel.value(7) > 0.5 { "dBTP" } else { "dBFS" };
+    let unit = if panel.value(7) >= 0.5 {
+        "dBTP"
+    } else {
+        "dBFS"
+    };
     ui.label(format!("Ceiling {ceiling:.1} {unit}"));
     legend(
         ui,
@@ -472,10 +463,10 @@ fn ceiling_reduction(ui: &mut Ui, panel: &Panel<'_>, scope: &[f32]) {
         readout(scope, 16, "ms"),
         readout(scope, 22, "samples")
     ));
-    if panel.value(8) > 0.5 {
+    if panel.value(8) >= 0.5 {
         ui.colored_label(AMBER, "Delta · input minus output");
     } else {
-        let detector = if panel.value(7) > 0.5 {
+        let detector = if panel.value(7) >= 0.5 {
             "True peak ×4"
         } else {
             "Sample peak"
@@ -488,7 +479,7 @@ fn ceiling_reduction(ui: &mut Ui, panel: &Panel<'_>, scope: &[f32]) {
         ui.label(format!("{detector} · {source}"));
     }
     if let Some(clips) = scope.get(19) {
-        if panel.value(3) > 0.5 {
+        if panel.value(3) >= 0.5 {
             ui.label(format!(
                 "Release range {:.0}–{:.0} ms",
                 scope[17], scope[18]
@@ -791,14 +782,7 @@ fn level_card(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, small: bo
         );
         level_meters(ui, panel, scope, target);
         controls.segments(ui, panel, 4, "Response", &["Fast", "Slow"]);
-        toggle(
-            ui,
-            panel,
-            controls,
-            7,
-            "True-peak safe",
-            panel.value(7) >= 0.5,
-        );
+        toggle(ui, panel, controls, 7, "True-peak safe");
     }
     if read && scope[18] >= 0.5 {
         let reason = if scope[15] > 0.5 {

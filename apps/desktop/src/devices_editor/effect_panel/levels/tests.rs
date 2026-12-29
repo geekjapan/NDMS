@@ -46,6 +46,29 @@ fn check_edit(song: &mut ProjectSession, edits: &[Command]) {
 }
 
 #[test]
+fn ceiling_parameter_list_switch_sets_auto_release_without_a_fractional_edit() {
+    let ctx = editor::test_context();
+    let mut song = panel_tests::session(14);
+    let mut view = crate::devices_editor::DeviceEditor::default();
+    let track = song.track_id(0).unwrap();
+    let mut click = |song: &ProjectSession, label| {
+        let (shapes, edits) = editor::frame_at_height(&ctx, &mut view, song, track, None, 1000.);
+        assert!(edits.is_empty());
+        let at = editor::text_position(&shapes, label);
+        editor::frame_at_height(&ctx, &mut view, song, track, Some(at), 1000.).1
+    };
+    assert!(click(&song, "Ceiling").is_empty());
+    for expected in [1.0, 0.0] {
+        let edits = click(&song, "AutoRelease");
+        assert!(
+            matches!(&edits[..], [Command::SetDeviceParameter { index:3, value, .. }] if *value == expected),
+            "{edits:?}"
+        );
+        check_edit(&mut song, &edits);
+    }
+}
+
+#[test]
 fn ceiling_modes_reach_the_processor_and_round_trip_individually() {
     let ctx = editor::test_context();
     let mut song = panel_tests::session(14);
