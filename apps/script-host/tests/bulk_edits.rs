@@ -234,3 +234,154 @@ fn script_catalog_limits_allow_a_full_clip_but_keep_lane_and_selection_limits() 
         json!([4096, 4096, 4096, 4096, 4096, 256, 256, 256, 256])
     );
 }
+
+#[test]
+fn appending_cannot_overfill_a_clip() {
+    let (host, session) = fixture();
+    let cancel = Cancellation::default();
+    let source = "nota.add_notes({...clip,notes:notes(4096)});";
+    let filled = format!("{source} try {{nota.add_notes({{...clip,notes:notes(1)}})}} catch {{}}");
+    assert!(matches!(
+        stage(&host, &session, &cancel, "change", &filled),
+        Err(ScriptError::Rejected(_))
+    ));
+}
+
+#[test]
+fn linked_notes_count_towards_the_run_limit() {
+    let (host, mut session) = fixture();
+    let cancel = Cancellation::default();
+    let source = "nota.add_notes({...clip,notes:notes(4096)});";
+    let mut manifest = session.document().manifest().clone();
+    let mut linked = manifest["tracks"][0]["midiClips"][0].clone();
+    linked["clipSourceId"] = json!(7);
+    manifest["tracks"][0]["midiClips"] = json!(vec![linked; 3]);
+    session.replace(session.document().with_manifest(manifest).unwrap());
+    assert!(matches!(
+        stage(&host, &session, &cancel, "change", source),
+        Err(ScriptError::Rejected(_))
+    ));
+    let run = stage(
+        &host,
+        &session,
+        &cancel,
+        "change",
+        "nota.add_notes({...clip,notes:notes(1024)});",
+    )
+    .unwrap();
+    host.commit(&mut session, run, &cancel).unwrap();
+    for clip in session.document().manifest()["tracks"][0]["midiClips"]
+        .as_array()
+        .unwrap()
+    {
+        assert_eq!(clip["notes"].as_array().unwrap().len(), 1024);
+    }
+}
+
+#[test]
+fn rejected_batches_preserve_the_project_and_redo_even_when_caught() {
+    use ndms_session::Command;
+    let (host, mut session) = fixture();
+    session
+        .apply(session.stamp(), &[Command::SetTempo { bpm: 148. }])
+        .unwrap();
+    session.undo(session.stamp()).unwrap();
+    let stamp = session.stamp();
+    let before = session.document().manifest().clone();
+    let cancel = Cancellation::default();
+    for action in [
+        "nota.set_clip_notes({...clip,notes:notes(512)})",
+        "nota.set_session_notes({...slot,notes:notes(512)})",
+        "nota.add_notes({...clip,notes:notes(4097)})",
+        "nota.add_notes({...clip,notes:[...notes(512),{pitch:60}]})",
+        "nota.add_notes({...clip,notes:[...notes(512),{...notes(1)[0],length:NaN}]})",
+        "const n = notes(512); n.push(n); nota.add_notes({...clip,notes:n})",
+        "let n = notes(512); for(let i=0;i<140;i++) n=[n]; nota.add_notes({...clip,notes:n})",
+        "const laneIndex=nota.add_automation_lane({trackId,target:'pan'}); nota.set_automation_points({trackId,laneIndex,points:Array.from({length:257},(_,beat)=>({beat,value:0,curve:0}))})",
+        "nota.set_device_params({device:{track:trackId,chain:'instrument'},raw:Array(257).fill({index:0,value:0.5})})",
+        "nota.consolidate_clips({trackIds:Array(257).fill(trackId),startBeat:0,endBeat:4})",
+        "for(let i=0;i<256;i++) nota.set_tempo({bpm:121})",
+        "nota.rename_track({trackId,name:'x'.repeat(513)})",
+    ] {
+        let body = format!("nota.set_tempo({{bpm:133}}); try {{ {action}; }} catch {{}}");
+        assert!(
+            matches!(
+                stage(&host, &session, &cancel, "change", &body),
+                Err(ScriptError::Rejected(_))
+            ),
+            "{action}"
+        );
+    }
+
+    assert!(matches!(
+        stage(
+            &host,
+            &session,
+            &cancel,
+            "change",
+            "nota.add_notes({...clip,notes:notes(512)}); while(true) {}"
+        ),
+        Err(ScriptError::Rejected(_) | ScriptError::Timeout)
+    ));
+    let bad = stage(
+        &host,
+        &session,
+        &cancel,
+        "change",
+        r#"
+        const batch = notes(1024);
+        batch[1023].pitch = 128;
+        nota.set_tempo({bpm:133});
+        nota.add_notes({...clip,notes:batch});
+    "#,
+    )
+    .unwrap();
+    assert!(matches!(
+        host.commit(&mut session, bad, &cancel),
+        Err(ScriptError::Session(_))
+    ));
+    let run = stage(
+        &host,
+        &session,
+        &cancel,
+        "change",
+        "nota.add_notes({...clip,notes:notes(4096)})",
+    )
+    .unwrap();
+    cancel.cancel();
+    assert!(matches!(
+        host.commit(&mut session, run, &cancel),
+        Err(ScriptError::Cancelled)
+    ));
+    assert_eq!(session.stamp(), stamp);
+    assert_eq!(session.document().manifest(), &before);
+    assert!(session.can_redo());
+    session.redo(stamp).unwrap();
+    assert_eq!(session.document().manifest()["transport"]["bpm"], 148.);
+}
+
+#[test]
+fn argument_and_response_budgets_are_independent() {
+    let (host, session) = fixture();
+    for (body, expected) in [
+        (
+            "const batch = notes(3500); for(let i=0;i<3;i++) nota.set_clip_notes({...clip,notes:batch});",
+            "total edit argument size limit",
+        ),
+        (
+            "nota.add_notes({...clip,notes:notes(4096)}); return 'x'.repeat(240*1024);",
+            "response size limit",
+        ),
+        (
+            "nota.add_notes({...clip,notes:notes(512)}); return 'x'.repeat(256*1024);",
+            "result size limit",
+        ),
+    ] {
+        let result = stage(&host, &session, &Cancellation::default(), "destroy", body);
+        assert!(
+            matches!(result,Err(ScriptError::Rejected(reason)) if reason.contains(expected)),
+            "{expected}"
+        );
+    }
+    assert!(!session.can_undo());
+}
