@@ -49,8 +49,11 @@ pub(in crate::devices_editor) fn view(card: Card<'_>) -> Option<(usize, bool)> {
 }
 
 pub(super) struct Controls {
-    track: Option<TrackId>,
+    pub(super) track: Option<TrackId>,
 }
+
+pub(super) const LFO_DIVISIONS: [&str; 8] =
+    ["2/1", "1/1", "1/2", "1/4", "1/8", "1/16", "1/32", "1/64"];
 
 #[derive(Clone, Copy)]
 pub(super) enum Scale {
@@ -192,6 +195,15 @@ impl Controls {
             })
             .inner
         })
+    }
+
+    pub(super) fn toggle(&self, ui: &mut Ui, panel: &mut Panel<'_>, index: usize, label: &str) {
+        let mut on = panel.value(index) >= 0.5;
+        let response = ui.checkbox(&mut on, label);
+        self.automation(ui, panel, index, &response, None);
+        if response.changed() {
+            panel.set(index, f64::from(on));
+        }
     }
 
     pub(super) fn segments(

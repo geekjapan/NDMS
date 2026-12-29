@@ -5,8 +5,8 @@
 use eframe::egui::{self, Align2, Pos2, Rect, Shape, Stroke, Ui};
 use ndms_effects::{LfoReadback, auto_filter_lfo_value, auto_filter_sample_hold};
 
-use super::compact::{Controls, PERCENT, Scale};
-use super::{Panel, tabs};
+use super::compact::{Controls, LFO_DIVISIONS, PERCENT, Scale};
+use super::{Panel, physical::Dial, tabs};
 use crate::devices_editor::filter_graph::{SPECTRUM_SAMPLES, spectrum_bands};
 use crate::theme::{AMBER, GRID, LINE, MUTED, SOLO, numeric};
 
@@ -41,28 +41,201 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
 }
 
 pub(super) fn show_at_height(ui: &mut Ui, panel: &mut Panel<'_>, height: Option<f32>) {
-    match tabs(ui, &["Filter", "Envelope", "LFO"]) {
-        1 => envelope(ui, panel, height.unwrap_or(116.0)),
-        2 => lfo(ui, panel, height.unwrap_or(116.0)),
-        _ => response(ui, panel, height.unwrap_or(120.0)),
+    let controls = Controls::new(panel);
+    let tab = tabs(ui, &["Filter", "Envelope", "LFO"]);
+    if ui.available_width() >= 600. {
+        ui.columns(2, |columns| {
+            plot_tab(&mut columns[0], panel, &controls, tab, height);
+            settings(&mut columns[1], panel, &controls, tab);
+        });
+    } else {
+        plot_tab(ui, panel, &controls, tab, height);
+        settings(ui, panel, &controls, tab);
     }
 }
 
-fn select(ui: &mut Ui, panel: &mut Panel<'_>, index: usize, names: &[&str]) {
-    let max = (names.len() - 1) as f64;
-    let selected = (panel.value(index) * max).round() as usize;
-    for (i, &name) in names.iter().enumerate() {
-        if ui.selectable_label(i == selected, name).clicked() {
-            panel.set(index, i as f64 / max);
+fn plot_tab(
+    ui: &mut Ui,
+    panel: &mut Panel<'_>,
+    controls: &Controls,
+    tab: usize,
+    height: Option<f32>,
+) {
+    match tab {
+        1 => {
+            target(ui, panel, controls, "Envelope →");
+            envelope(ui, panel, height.unwrap_or(116.0));
+        }
+        2 => {
+            target(ui, panel, controls, "LFO →");
+            lfo(ui, panel, height.unwrap_or(116.0));
+        }
+        _ => response(ui, panel, height.unwrap_or(120.0), controls),
+    }
+}
+
+fn settings(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, tab: usize) {
+    match tab {
+        1 => envelope_controls(ui, panel, controls),
+        2 => lfo_controls(ui, panel, controls),
+        _ => {
+            target(ui, panel, controls, "Modulation");
+            panel.dials(
+                ui,
+                &[
+                    Dial::new(ENV_AMOUNT, "Env amount"),
+                    Dial::new(LFO_AMOUNT, "LFO amount"),
+                    Dial::new(23, "Smooth"),
+                ],
+            );
         }
     }
+    if tab != 2 {
+        key_gain(ui, panel, controls);
+    }
+    ui.separator();
+    panel.dials(
+        ui,
+        &[
+            Dial::new(13, "Drive"),
+            Dial::new(14, "Dry/wet"),
+            Dial::new(17, "Gain"),
+        ],
+    );
 }
 
-fn target(ui: &mut Ui, panel: &mut Panel<'_>, label: &str) {
-    ui.horizontal_wrapped(|ui| {
-        ui.label(label);
-        select(ui, panel, TARGET, &TARGETS);
+fn key_gain(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
+    let Some(track) = controls.track else { return };
+    let row = panel.card.value;
+    let Some(source) = row["sidechainSource"]
+        .as_u64()
+        .and_then(|i| panel.session.track_id(i as usize))
+    else {
+        return;
+    };
+    let part = match row["sidechainPart"].as_i64() {
+        None | Some(-1) => None,
+        Some(value) => match u8::try_from(value) {
+            Ok(value) => Some(value),
+            Err(_) => return,
+        },
+    };
+    let current = row["sidechainGain"].as_f64().unwrap_or(0.);
+    ui.push_id(("key-gain", panel.stamp.revision), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Key gain dB");
+            let (gain, response, _) = crate::mixer::number_response_with_unit(
+                ui,
+                current,
+                -24.0..=24.0,
+                0.2,
+                1,
+                "Key gain dB",
+                Some("db"),
+            );
+            let reset = ui.small_button("Reset gain").clicked() || response.double_clicked();
+            let next = if reset { Some(0.) } else { gain };
+            if let Some(gain) = next.filter(|&gain| gain != current) {
+                panel
+                    .commands
+                    .push(ndms_session::Command::SetTrackSidechain {
+                        track,
+                        device_index: Some(panel.card.slot),
+                        source: Some(source),
+                        part,
+                        tap_pre: None,
+                        gain_db: Some(gain),
+                    });
+            }
+        });
     });
+}
+
+fn envelope_controls(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
+    let keyed = panel.card.value["sidechainSource"].as_u64().is_some();
+    ui.horizontal_wrapped(|ui| {
+        controls.toggle(
+            ui,
+            panel,
+            15,
+            if keyed {
+                "Envelope on key"
+            } else {
+                "Envelope on"
+            },
+        );
+        let amount = panel.value(ENV_AMOUNT) - 0.5;
+        for (name, up) in [("Up", true), ("Down", false)] {
+            let response = ui.selectable_label((amount >= 0.) == up, name);
+            controls.automation(ui, panel, ENV_AMOUNT, &response, None);
+            if response.clicked() {
+                let depth = if amount.abs() < 0.004 {
+                    0.19
+                } else {
+                    amount.abs()
+                };
+                panel.set(ENV_AMOUNT, if up { 0.5 + depth } else { 0.5 - depth });
+            }
+        }
+        controls.toggle(ui, panel, 8, "Hold");
+    });
+    panel.dials(
+        ui,
+        &[
+            Dial::new(ENV_AMOUNT, "Env amount"),
+            Dial::new(6, "Attack"),
+            Dial::new(7, "Release"),
+            Dial::new(22, "Hold time"),
+        ],
+    );
+}
+
+fn lfo_controls(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
+    ui.horizontal_wrapped(|ui| {
+        controls.toggle(ui, panel, 16, "LFO on");
+        controls.toggle(ui, panel, 25, "Retrig");
+        let phase = panel.value(20);
+        let enabled = phase > 0.001;
+        let label = if enabled {
+            format!("Stereo {:.0}°", phase * 180.)
+        } else {
+            "Stereo".into()
+        };
+        let stereo = ui
+            .selectable_label(enabled, label)
+            .on_hover_text("Toggle 90° stereo phase · Right-click to advance 45°");
+        if stereo.clicked() {
+            panel.set(20, if enabled { 0. } else { 0.5 });
+        } else if enabled && stereo.secondary_clicked() {
+            panel.set(
+                20,
+                if phase + 0.25 > 1.001 {
+                    0.25
+                } else {
+                    phase + 0.25
+                },
+            );
+        }
+    });
+    controls.segments(ui, panel, 11, "Wave", &["Sine", "Tri", "Saw", "Sqr", "S&H"]);
+    controls.segments(ui, panel, 19, "Rate", &["Free", "Sync"]);
+    let dials = [
+        Dial::new(10, "Rate"),
+        Dial::new(LFO_AMOUNT, "LFO amount"),
+        Dial::new(12, "Morph"),
+        Dial::new(LFO_OFFSET, "Phase"),
+        Dial::new(20, "Stereo phase"),
+    ];
+    let synced = panel.value(19) >= 0.5;
+    if synced {
+        controls.segments(ui, panel, 10, "Rate", &LFO_DIVISIONS);
+    }
+    panel.dials(ui, &dials[usize::from(synced)..]);
+}
+
+fn target(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, label: &str) {
+    ui.label(label);
+    controls.segments(ui, panel, TARGET, label, &TARGETS);
 }
 
 fn hz(value: f64) -> f64 {
@@ -103,15 +276,19 @@ impl Response {
     }
 }
 
-fn response(ui: &mut Ui, panel: &mut Panel<'_>, height: f32) {
+fn response(ui: &mut Ui, panel: &mut Panel<'_>, height: f32, controls: &Controls) {
     response_graph(ui, panel, height);
-    ui.horizontal_wrapped(|ui| select(ui, panel, 2, &["LP", "BP", "HP", "Notch"]));
-    ui.horizontal_wrapped(|ui| {
-        select(ui, panel, 3, &["12 dB/oct", "24 dB/oct"]);
-        ui.separator();
-        select(ui, panel, 18, &["Clean", "Analog"]);
-    });
-    target(ui, panel, "Modulation");
+    controls.segments(ui, panel, 2, "Type", &["LP", "BP", "HP", "Notch"]);
+    controls.segments(ui, panel, 3, "Slope", &["12 dB/oct", "24 dB/oct"]);
+    controls.segments(ui, panel, 18, "Circuit", &["Clean", "Analog"]);
+    panel.dials(
+        ui,
+        &[
+            Dial::new(0, "Freq"),
+            Dial::new(1, "Res"),
+            Dial::new(4, "Morph"),
+        ],
+    );
 }
 
 fn response_graph(ui: &mut Ui, panel: &mut Panel<'_>, height: f32) {
@@ -267,7 +444,6 @@ fn graph_grid(painter: &egui::Painter, rect: Rect, columns: usize) {
 }
 
 fn envelope(ui: &mut Ui, panel: &mut Panel<'_>, height: f32) {
-    target(ui, panel, "Envelope →");
     let Some(plot) = panel.plot(ui, height, "Drag ↕ envelope amount · double-click to reset")
     else {
         return;
@@ -419,7 +595,6 @@ impl LfoPreview {
 }
 
 fn lfo(ui: &mut Ui, panel: &mut Panel<'_>, height: f32) {
-    target(ui, panel, "LFO →");
     let Some(plot) = panel.plot(
         ui,
         height,

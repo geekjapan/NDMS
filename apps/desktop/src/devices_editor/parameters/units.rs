@@ -13,6 +13,8 @@ pub(in crate::devices_editor) enum Quantity {
     Linear(f64, f64, &'static str, usize),
     Log(f64, f64, &'static str, usize),
     Square(f64, &'static str),
+    FilterHold,
+    FilterSmooth,
     SignedHz,
     Division,
 }
@@ -21,6 +23,17 @@ impl Quantity {
     pub(in crate::devices_editor) fn effect(kind: i32, index: usize, rate: f64) -> Option<Self> {
         use Quantity::*;
         Some(match (kind, index) {
+            (7, 0) => Log(30., 18000., "Hz", 0),
+            (7, 1 | 4 | 9 | 12..=14) => Linear(0., 100., "%", 0),
+            (7, 5) => Linear(-100., 100., "%", 0),
+            (7, 6) => Log(0.1, 500., "ms", 2),
+            (7, 7) => Log(1., 2000., "ms", 1),
+            (7, 10) => Log(0.01, 40., "Hz", 2),
+            (7, 17) => Linear(-24., 24., "dB", 1),
+            (7, 20) => Linear(0., 180., "°", 0),
+            (7, 22) => FilterHold,
+            (7, 23) => FilterSmooth,
+            (7, 24) => Linear(0., 360., "°", 0),
             (10, 2 | 5 | 10 | 15) | (12, 3..=5 | 7) | (30, 23 | 32) => Linear(0., 100., "%", 0),
             (10, 3) => Log(2., 300., "ms", 1),
             (10, 4) => Linear(-12., 12., "st", 0),
@@ -68,6 +81,10 @@ impl Quantity {
             Self::Linear(lo, hi, u, p) => (lo + raw * (hi - lo), u, p),
             Self::Log(lo, hi, u, p) => (lo * (hi / lo).powf(raw), u, p),
             Self::Square(max, u) => (max * raw * raw, u, 2),
+            Self::FilterHold if raw as f32 >= 0.995 => return "∞".into(),
+            Self::FilterHold => (400. * raw * raw, "ms", 2),
+            Self::FilterSmooth if raw <= 0.001 => return "off".into(),
+            Self::FilterSmooth => (120. * raw * raw, "ms", 2),
             Self::SignedHz => {
                 let signed = raw * 2. - 1.;
                 (10_000. * signed * signed.abs(), "Hz", 2)
@@ -86,6 +103,9 @@ impl Quantity {
     pub(in crate::devices_editor) fn parse(self, text: &str) -> Option<f64> {
         let unit = match self {
             Self::Linear(_, _, u, _) | Self::Log(_, _, u, _) | Self::Square(_, u) => u,
+            Self::FilterHold if matches!(text.trim(), "∞" | "inf") => return Some(1.),
+            Self::FilterSmooth if text.trim().eq_ignore_ascii_case("off") => return Some(0.),
+            Self::FilterHold | Self::FilterSmooth => "ms",
             Self::SignedHz => "Hz",
             Self::Division => {
                 return BEATS
@@ -106,6 +126,8 @@ impl Quantity {
             Self::Linear(lo, hi, _, _) => (value - lo) / (hi - lo),
             Self::Log(lo, hi, _, _) => (value.max(lo) / lo).ln() / (hi / lo).ln(),
             Self::Square(max, _) => (value.max(0.) / max).sqrt(),
+            Self::FilterHold => (value.max(0.) / 400.).sqrt(),
+            Self::FilterSmooth => (value.max(0.) / 120.).sqrt(),
             Self::SignedHz => 0.5 + 0.5 * value.signum() * (value.abs() / 10_000.).sqrt(),
             Self::Division => unreachable!(),
         };
