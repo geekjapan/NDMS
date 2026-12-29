@@ -30,7 +30,10 @@ use super::{
     results,
 };
 use crate::custom_devices::SOURCE_LIMIT;
-use crate::theme;
+use crate::theme::{
+    self,
+    menu::{self, Glyph},
+};
 use crate::workspace_ui::project_focus;
 
 mod document;
@@ -1129,20 +1132,15 @@ impl PresetState {
                 }
                 let row = project_focus(ui, row);
                 row.context_menu(|ui| {
-                    if ui
-                        .add_enabled(storage_available, egui::Button::new(reveal_label(false)))
-                        .clicked()
-                    {
+                    menu::header(ui, &preset.name, None, "Preset");
+                    let reveal = reveal_label(false);
+                    if menu::item(ui, Glyph::Folder, &reveal, storage_available, "") {
                         self.storage_action =
                             Some(StorageAction::RevealPreset(preset.identity.clone()));
-                        ui.close();
                     }
-                    if ui
-                        .add_enabled(storage_available, egui::Button::new("Delete preset…"))
-                        .clicked()
-                    {
+                    ui.separator();
+                    if menu::danger(ui, "Delete preset…", storage_available) {
                         self.confirm_trash(preset);
-                        ui.close();
                     }
                 });
                 if row.clicked() {

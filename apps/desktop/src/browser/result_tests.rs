@@ -948,7 +948,10 @@ fn f1839_saved_preset_and_folder_menus_reveal_storage_and_confirm_trash() {
     );
 
     let current = ui.frame(vec![]);
-    open_menu(&mut ui, &current, "Menu fixture");
+    let menu = open_menu(&mut ui, &current, "Menu fixture");
+    let kind = visible_text(&menu, "Preset").expect("the header names the kind of row");
+    let delete = visible_text(&menu, "Delete preset…").unwrap();
+    assert!(kind.y < delete.y);
     ui.click("Delete preset…");
     assert!(ui.app.browser.presets.take_storage_action().is_none());
     ui.click("Cancel");
