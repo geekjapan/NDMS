@@ -155,7 +155,16 @@ impl State {
                         .as_u64()
                         .and_then(|argb| u32::try_from(argb).ok())
                         .map_or_else(
-                            || "#5470a2".to_owned(),
+                            || {
+                                // Nota ArticulationColours.PaletteSlot, base shades from the editor.
+                                const BASES: [&str; 9] = [
+                                    "#7bc4ba", "#88abe1", "#be9fdf", "#ca9fb6", "#dcad88",
+                                    "#b5bd80", "#80b3d8", "#a3c09b", "#d49c92",
+                                ];
+                                let index =
+                                    item["sourceColorIndex"].as_i64().unwrap_or(i64::from(art));
+                                BASES[index.rem_euclid(BASES.len() as i64) as usize].to_owned()
+                            },
                             |argb| format!("#{:06x}", argb & 0xff_ffff),
                         );
                     let default = map["defaultArticulationId"].as_u64() == Some(u64::from(art));
@@ -311,4 +320,41 @@ fn name_or(value: &Value, fallback: &str) -> String {
         .chars()
         .take(80)
         .collect()
+}
+
+#[test]
+fn phone_articulation_swatches_follow_source_index_then_id_across_reordering() {
+    let mut items = vec![
+        json!({"id":2}),
+        json!({"id":7,"sourceColorIndex":-1}),
+        json!({"id":1,"sourceColorIndex":9}),
+        json!({"id":3,"sourceColorIndex":4,"colorArgb":0x80336699u32}),
+        json!({"id":4,"enabled":false}),
+    ];
+    let mut state = State::default();
+    for _ in 0..2 {
+        let doc = ndms_project::ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39,"tracks":[{"type":1,"name":"Strings","articulationMap":{
+                    "format":"nota-articulation-map","version":1,"defaultArticulationId":2,
+                    "articulations":items
+                }}]
+            }))
+            .unwrap();
+        let session = ProjectSession::new(doc);
+        state.refresh(&Catalog::from_session(&session), &session);
+        let row = &state.maps[&session.track_id(0).unwrap()].items;
+        assert_eq!(row.len(), 4);
+        for (id, expected) in [
+            (1, "#7bc4ba"),
+            (2, "#be9fdf"),
+            (3, "#336699"),
+            (7, "#d49c92"),
+        ] {
+            let item = row.iter().find(|item| item["id"] == id).unwrap();
+            assert_eq!(item["color"], expected);
+            assert_eq!(item["default"], id == 2);
+        }
+        items.reverse();
+    }
 }
