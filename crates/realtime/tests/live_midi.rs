@@ -115,7 +115,9 @@ fn a_held_control_changes_the_note_played_while_the_transport_is_stopped() {
             for _ in 0..40 {
                 let mut output = [0.0; 1024];
                 check_callback(|| audio.process_interleaved(&mut output, 2));
-                last = output.iter().fold(0.0, |peak, sample| peak.max(sample.abs()));
+                last = output
+                    .iter()
+                    .fold(0.0, |peak, sample| peak.max(sample.abs()));
             }
             assert!(!control.snapshot().playing);
             last
@@ -126,8 +128,14 @@ fn a_held_control_changes_the_note_played_while_the_transport_is_stopped() {
     assert!(saved.iter().all(|peak| *peak > 0.001), "{saved:?}");
     let [held, released] = render(&[(gain, 0, -24.0)]);
     let ratio = 10.0_f32.powf(-24.0 / 20.0);
-    assert!((held / saved[0] - ratio).abs() < 1e-3, "held {held} of {saved:?}");
-    assert!((released / saved[1] - 1.0).abs() < 1e-3, "released {released} of {saved:?}");
+    assert!(
+        (held / saved[0] - ratio).abs() < 1e-3,
+        "held {held} of {saved:?}"
+    );
+    assert!(
+        (released / saved[1] - 1.0).abs() < 1e-3,
+        "released {released} of {saved:?}"
+    );
 }
 
 #[test]
