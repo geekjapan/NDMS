@@ -445,6 +445,118 @@ fn pattern_partly_muted_pitch_is_not_a_solo() {
 }
 
 #[test]
+fn pattern_detects_steps_again_from_current_notes_and_saves_the_pick() {
+    let mut editor = PatternUi::new();
+    let row = editor.text("E4", None);
+    editor.text("1/4", Some("E4"));
+    let track = editor.selection.track;
+    let clip = editor
+        .session
+        .clip_id(track, ndms_session::ClipKind::Midi, 0)
+        .unwrap();
+    editor.apply(&[Command::CreateNote {
+        clip,
+        pitch: 64,
+        start: 1.0 / 3.0,
+        length: 0.125,
+        velocity: 0.9,
+    }]);
+    let notes = editor.notes().clone();
+    editor.text("1/4", Some("E4"));
+    editor.row_menu(row);
+    let detect = editor.text("Detect from notes", None);
+    let commands = editor.click(detect, Modifiers::NONE);
+    editor.apply(&commands);
+    editor.text("1/8T", Some("E4"));
+    assert_eq!(editor.notes(), &notes);
+    editor.session.undo(editor.session.stamp()).unwrap();
+    assert!(
+        editor
+            .session
+            .pattern_rows(track)
+            .unwrap()
+            .resolutions
+            .is_empty()
+    );
+    editor.session.redo(editor.session.stamp()).unwrap();
+    editor.reopen();
+    editor.text("1/8T", Some("E4"));
+    assert_eq!(editor.session.pattern_last_picked(), Some("1/8T"));
+    assert_eq!(editor.notes(), &notes);
+}
+
+#[test]
+fn pattern_clear_keeps_folded_and_unmapped_notes_and_undo_restores_expression() {
+    let mut editor = PatternUi::new();
+    let track = editor.selection.track;
+    let edit = |edit| Command::EditPatternRows { track, edit };
+    let clip = editor
+        .session
+        .clip_id(track, ndms_session::ClipKind::Midi, 0)
+        .unwrap();
+    editor.apply(&[
+        Command::CreateNote {
+            clip,
+            pitch: 61,
+            start: 0.2,
+            length: 0.1,
+            velocity: 0.9,
+        },
+        edit(PatternRowEdit::SeedRows(vec![
+            ndms_session::PatternRow {
+                pitch: 60,
+                name: None,
+            },
+            ndms_session::PatternRow {
+                pitch: 61,
+                name: None,
+            },
+        ])),
+        edit(PatternRowEdit::SetScale(Some(ndms_session::PatternScale {
+            root: 0,
+            mode: 0,
+        }))),
+    ]);
+    let before = editor.notes().clone();
+    let clear = editor.text("Clear pattern", None);
+    let commands = editor.click(clear, Modifiers::NONE);
+    editor.apply(&commands);
+    assert_eq!(array(editor.notes()), &array(&before)[2..]);
+    editor.session.undo(editor.session.stamp()).unwrap();
+    assert_eq!(editor.notes(), &before);
+    editor.session.redo(editor.session.stamp()).unwrap();
+    editor.reopen();
+    assert_eq!(array(editor.notes()), &array(&before)[2..]);
+}
+
+#[test]
+fn pattern_off_grid_only_shows_a_mark_until_a_hit_is_painted() {
+    let mut editor = PatternUi::new();
+    let mut manifest = editor.session.document().manifest().clone();
+    manifest["tracks"][0]["midiClips"][0]["notes"] = json!([
+        {"pitch":60, "start":0.1, "length":0.125, "velocity":0.88, "mpe":{"pressure":[0.0,0.5]}}
+    ]);
+    editor.session =
+        ProjectSession::new(editor.session.document().with_manifest(manifest).unwrap());
+    editor.selection.track = editor.session.track_id(0).unwrap();
+    let original = editor.notes()[0].clone();
+    let cell = editor.text("01", Some("C4"));
+    let output = editor.draw(Vec::new(), Modifiers::NONE).0;
+    assert!(output.shapes.iter().any(|s| matches!(&s.shape, Shape::Circle(c)
+        if c.fill == AMBER && (c.center.x - cell.x).abs() < 10. && c.center.y > cell.y && c.center.y < cell.y + 18.)));
+    let filled = |output: &egui::FullOutput| {
+        output.shapes.iter().any(|s| matches!(&s.shape,
+        Shape::Rect(r) if r.fill == crate::theme::MUTED.gamma_multiply(0.28) && r.rect.contains(cell)))
+    };
+    assert!(!filled(&output));
+    let commands = editor.click(cell, Modifiers::NONE);
+    editor.apply(&commands);
+    assert!(filled(&editor.draw(Vec::new(), Modifiers::NONE).0));
+    assert_eq!(editor.notes()[0], original);
+    assert_eq!(editor.notes()[1]["start"], 0.0);
+}
+
+#[test]
 fn pattern_command_wheel_nudges_a_hit_and_escape_cancels_a_stroke() {
     let mut editor = PatternUi::new();
     let point = editor.text("01", Some("C4"));
