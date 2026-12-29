@@ -182,6 +182,22 @@ impl OpenCancellation {
     }
 
     pub(crate) fn interrupt(&self, include_open_host: bool) {
+        if let Some(child) = self.take_child(include_open_host) {
+            let _ = child.lock().unwrap_or_else(|e| e.into_inner()).kill();
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn terminate_stalled_au(&self) {
+        if let Some(child) = self.take_child(true) {
+            let mut child = child.lock().unwrap_or_else(|e| e.into_inner());
+            if child.kill().is_ok() {
+                let _ = child.wait();
+            }
+        }
+    }
+
+    fn take_child(&self, include_open_host: bool) -> Option<Arc<Mutex<Child>>> {
         let state = std::mem::replace(
             &mut *self.0.lock().unwrap_or_else(|e| e.into_inner()),
             Opening::Cancelled,
@@ -189,11 +205,9 @@ impl OpenCancellation {
         let child = match state {
             Opening::Running(child) => child,
             Opening::Finished(child) if include_open_host => child,
-            _ => return,
+            _ => return None,
         };
-        if let Some(child) = child.upgrade() {
-            let _ = child.lock().unwrap_or_else(|e| e.into_inner()).kill();
-        }
+        child.upgrade()
     }
 }
 
@@ -524,6 +538,15 @@ impl PluginHost {
 
     pub fn reset(&mut self) -> Result<(), PluginError> {
         self.process.expect_done(&Request::Reset)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn set_audio_workgroup(
+        &mut self,
+        device_uid: Option<String>,
+    ) -> Result<(), PluginError> {
+        self.process
+            .expect_done(&Request::SetAudioWorkgroup { device_uid })
     }
 
     pub fn set_offline(&mut self, offline: bool) -> Result<(), PluginError> {

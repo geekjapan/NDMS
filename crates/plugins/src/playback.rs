@@ -19,9 +19,15 @@ use crate::{
     wire::{MAX_EVENTS, MAX_MIDI_EVENTS},
 };
 
+#[cfg(unix)]
+mod workgroup;
+#[cfg(unix)]
+pub use workgroup::{AudioUnitTarget, AudioUnitWorkgroups};
+
 const MAX_CALLBACK_FRAMES: usize = 65_536;
 const SILENCE: AudioBlock = [[0.0; 2]; BLOCK_FRAMES];
 const CONTROL_QUEUE_CAPACITY: usize = 16;
+const SHUTDOWN_GRACE: Duration = Duration::from_millis(40);
 
 /// The binary path belongs to the app installation. The project supplies neither paths nor IDs.
 pub struct PlaybackConfig {
@@ -101,7 +107,7 @@ impl Drop for PluginControl {
         worker.thread().unpark();
         // The control endpoint owns shutdown. Never wait on the audio endpoint.
         if matches!(
-            self.finished.recv_timeout(Duration::from_millis(40)),
+            self.finished.recv_timeout(SHUTDOWN_GRACE),
             Err(mpsc::RecvTimeoutError::Timeout)
         ) {
             self.cancellation.interrupt(true);
@@ -137,6 +143,8 @@ struct InputBlock {
 
 /// Audio callback endpoint. Call once per 64 stereo frames, and reclaim on the control thread.
 pub struct PluginEffect {
+    #[cfg(unix)]
+    audio_unit: Option<AudioUnitTarget>,
     input: Producer<InputBlock>,
     output: Consumer<Block>,
     status: Arc<PlaybackStatus>,
@@ -441,6 +449,14 @@ fn start_worker(
     let (events_out, events) = RingBuffer::new(CONTROL_QUEUE_CAPACITY);
     let id = config.id;
     let sample_rate = config.sample_rate;
+    #[cfg(unix)]
+    let (updates, workgroup) = match id {
+        PluginId::AppleLowPass | PluginId::AuInstrument { .. } => {
+            let (tx, rx) = mpsc::channel();
+            (Some(tx), Some(rx))
+        }
+        _ => (None, None),
+    };
     let async_status = status.clone();
     let async_stop = stop.clone();
     let cancellation = Arc::new(OpenCancellation::default());
@@ -450,6 +466,8 @@ fn start_worker(
         .name("ndms-plugin-playback".into())
         .spawn(move || {
             let mut worker = PlaybackWorker {
+                #[cfg(unix)]
+                workgroup,
                 status: async_status,
                 stop: async_stop,
                 render_input,
@@ -465,6 +483,12 @@ fn start_worker(
             drop(finish);
         })?;
     let effect = PluginEffect {
+        #[cfg(unix)]
+        audio_unit: updates.map(|updates| AudioUnitTarget {
+            updates,
+            thread: worker.thread().clone(),
+            cancellation: cancellation.clone(),
+        }),
         input,
         output,
         status: status.clone(),
@@ -492,6 +516,8 @@ fn start_worker(
 }
 
 struct PlaybackWorker {
+    #[cfg(unix)]
+    workgroup: Option<Receiver<workgroup::Update>>,
     status: Arc<PlaybackStatus>,
     stop: Arc<AtomicBool>,
     render_input: Consumer<InputBlock>,
@@ -529,6 +555,18 @@ impl PlaybackWorker {
         let _ = self.events.push(PluginEvent::Ready(host.info().clone()));
         let mut previous: Option<(u64, u64)> = None;
         while !self.stop.load(Ordering::Acquire) {
+            #[cfg(unix)]
+            if let Some(updates) = &self.workgroup {
+                while let Ok(update) = updates.try_recv() {
+                    match update {
+                        workgroup::Update::Attach(uid) => host.set_audio_workgroup(Some(uid))?,
+                        workgroup::Update::Detach(done) => {
+                            host.set_audio_workgroup(None)?;
+                            let _ = done.send(());
+                        }
+                    }
+                }
+            }
             // Reserve one slot for a terminal error if the control consumer is stalled.
             if self.events.slots() > 1
                 && let Ok(command) = self.commands.try_recv()
@@ -643,6 +681,8 @@ mod tests {
         let dry = [[0.125, 0.25]; BLOCK_FRAMES];
         let wet = [[0.375, 0.5]; BLOCK_FRAMES];
         let mut effect = PluginEffect {
+            #[cfg(unix)]
+            audio_unit: None,
             input,
             output,
             status,
@@ -708,6 +748,8 @@ mod tests {
             continuity: AtomicU64::new(0),
         });
         let mut effect = PluginEffect {
+            #[cfg(unix)]
+            audio_unit: None,
             input,
             output,
             status,

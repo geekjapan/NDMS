@@ -1,0 +1,49 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Synthetic v3 worker. Each test installs a copy in its own scratch directory."""
+import json
+import os
+import pathlib
+import struct
+import sys
+import time
+
+root = pathlib.Path(__file__).parent
+(root / "pid").write_text(str(os.getpid()))
+with (root / "events").open("a", encoding="utf-8") as events:
+    while True:
+        header = sys.stdin.buffer.read(8)
+        if not header:
+            break
+        magic, length = struct.unpack("<4sI", header)
+        assert magic == b"NDP3"
+        request = json.loads(sys.stdin.buffer.read(length))
+        op = request["op"]
+        args = request.get("args")
+        reply = {"result": "done"}
+        if op == "open":
+            reply = {"result": "info", "data": {
+                "descriptor": {"id": args["id"], "name": "Synthetic", "version": 1},
+                "sample_rate": args["sample_rate"], "latency_frames": 17,
+                "parameter_timing": "block_start", "parameters": [],
+            }}
+        elif op == "set_audio_workgroup":
+            uid = args["device_uid"]
+            assert list(args) == ["device_uid"]
+            print(uid or "detach", file=events, flush=True)
+            while (root / ("hold" if uid else "stall")).exists():
+                time.sleep(0.001)
+        elif op == "process":
+            reply = {"result": "audio", "data": args["input"]}
+        elif op in ("close", "set_offline", "open_editor"):
+            print(op, file=events, flush=True)
+            if op == "open_editor":
+                reply = {"result": "rejected", "data": "no synthetic window"}
+        else:
+            assert op == "reset"
+            print(op, file=events, flush=True)
+        payload = json.dumps(reply).encode()
+        sys.stdout.buffer.write(struct.pack("<4sI", magic, len(payload)) + payload)
+        sys.stdout.buffer.flush()
+        if op == "close":
+            break

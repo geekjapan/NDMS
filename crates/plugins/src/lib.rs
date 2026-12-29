@@ -45,6 +45,8 @@ mod playback;
 pub use client::{
     OpenCancellation, PluginHost, probe, probe_binary, scan, scan_binary, scan_binary_cancellable,
 };
+#[cfg(unix)]
+pub use playback::{AudioUnitTarget, AudioUnitWorkgroups};
 #[cfg(any(
     unix,
     all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
