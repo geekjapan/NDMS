@@ -25,6 +25,68 @@ fn audio() -> PreparedAudio {
 }
 
 #[test]
+fn sampler_takes_the_unwarped_source_frames_without_rendering_clip_pitch_or_fades() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("trim.nota");
+    std::fs::create_dir_all(root.join("samples")).unwrap();
+    let source = Audio {
+        sample_rate: 24_000,
+        frames: (0..2048)
+            .map(|i| [(i % 128) as f32 / 128., -(i as f32) / 2048.])
+            .collect(),
+    };
+    source.write_wav(&root.join("samples/trim.wav")).unwrap();
+    for reversed in [true, false] {
+        let manifest = json!({
+            "formatVersion":39,
+            "tracks":[
+                {"type":0,"audioClips":[{"sample":"samples/trim.wav","startBeat":1,
+                    "sourceOffsetFrames":17,"lengthFrames":1600,"reversed":reversed,
+                    "pitchSemitones":12,"gain":0.25}]},
+                {"type":1,"instrument":{"kind":1}}
+            ]
+        });
+        std::fs::write(root.join("project.json"), manifest.to_string()).unwrap();
+        let mut session = ProjectSession::new(ProjectDocument::open(&root).unwrap());
+        let before = session.document().manifest().clone();
+        let clip = session
+            .clip_id(
+                session.track_id(0).unwrap(),
+                ndms_session::ClipKind::Audio,
+                0,
+            )
+            .unwrap();
+        let target = PreparedSampleTarget::Instrument {
+            track: session.track_id(1).unwrap(),
+            kind: SampleInstrumentKind::Sampler,
+        };
+        let job = session
+            .prepare_clip_sample(session.stamp(), clip, target)
+            .unwrap();
+        session.commit_preview(job().unwrap()).unwrap();
+        let mut expected = source.frames[17..1617].to_vec();
+        if reversed {
+            expected.reverse();
+        }
+        let check = |document: &ProjectDocument| {
+            assert_eq!(document.manifest()["tracks"][0], before["tracks"][0]);
+            let path = document.manifest()["tracks"][1]["instrument"]["sampler"]["sample"]
+                .as_str()
+                .unwrap();
+            let audio = Audio::read(&document.resolve_sample(path).unwrap()).unwrap();
+            assert_eq!(audio.sample_rate, source.sample_rate);
+            assert_eq!(audio.frames.len(), expected.len());
+            assert!(audio.frames == expected);
+        };
+        check(session.document());
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+        session.redo(session.stamp()).unwrap();
+        check(session.document());
+    }
+}
+
+#[test]
 fn redo_plays_only_approved_pcm_and_save_rejects_a_replaced_wave() {
     for (kind, code) in [
         (SampleInstrumentKind::Sampler, 1),
