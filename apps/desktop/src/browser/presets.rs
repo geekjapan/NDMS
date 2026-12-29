@@ -1809,6 +1809,9 @@ mod tests {
 }
 
 #[cfg(test)]
+mod grain_tests;
+
+#[cfg(test)]
 mod rack_tests;
 
 #[cfg(test)]
