@@ -3,16 +3,17 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 use ndms_midi_effects::MidiEffectKind;
+use ndms_racks::links::LinkOwner;
 use serde_json::{Value, json};
 
 use crate::edit::{Candidate, list, object};
 use crate::identity::{DevicePosition, items};
 use crate::rack_transactions::midi_learn;
-use crate::{Command, DeviceId, DeviceKind, ProjectSession, SessionError};
+use crate::{Command, DeviceId, DeviceKind, ProjectSession, SessionError, TrackId};
 
 use super::{
-    Address, automation_address, clipboard::DeviceSnapshot, code, decode_index, defaults, field,
-    get, instrument::install_instrument, remap, validate_builtin_instrument_replacement,
+    Address, automation_address, bus_mut, clipboard::DeviceSnapshot, code, decode_index, defaults,
+    field, get, instrument::install_instrument, remap_bus, validate_builtin_instrument_replacement,
 };
 
 /// Moving onto the key source would turn the sidechain into a self-connection.
@@ -33,58 +34,101 @@ pub fn effect_uses_sidechain(track: &Value, stage: DeviceKind, slot: usize, sour
         })
 }
 
+pub(super) fn effect_ids<'a>(
+    edit: &'a mut Candidate<'_>,
+    owner: LinkOwner,
+    kind: DeviceKind,
+) -> &'a mut Vec<DeviceId> {
+    match owner {
+        LinkOwner::Master => edit.ids.master_audio_devices_mut(),
+        LinkOwner::Track(track) => edit.ids.0[track].device_chain_mut(kind),
+    }
+}
+
 pub(super) fn transfer(
     edit: &mut Candidate<'_>,
-    source: DevicePosition,
-    destination: usize,
+    device: DeviceId,
+    track: TrackId,
     index: usize,
     copy: bool,
     desktop: bool,
 ) -> Result<(), SessionError> {
-    if source.track == destination {
+    let source = edit.ids.device_position(device);
+    let (owner, kind, slot) = match source {
+        Some(pos) => (LinkOwner::Track(pos.track), pos.kind, pos.index),
+        None if desktop => (
+            LinkOwner::Master,
+            DeviceKind::Audio,
+            edit.ids
+                .master_audio_device_index(device)
+                .ok_or(SessionError::UnknownDevice(device))?,
+        ),
+        None => return Err(SessionError::UnknownDevice(device)),
+    };
+    let destination = if desktop && track == TrackId::MASTER {
+        if kind != DeviceKind::Audio {
+            return Err(SessionError::InvalidEdit(
+                "Master only accepts audio effects",
+            ));
+        }
+        LinkOwner::Master
+    } else {
+        LinkOwner::Track(edit.track_index(track)?)
+    };
+    if owner == destination {
         return Err(SessionError::InvalidEdit(
             "device transfer needs another track",
         ));
     }
+    let bus = |owner| match owner {
+        LinkOwner::Master => &edit.manifest["master"],
+        LinkOwner::Track(index) => &edit.manifest["tracks"][index],
+    };
     if desktop {
-        let tracks = &edit.manifest["tracks"];
-        if [source.track, destination].iter().any(|&track| {
-            let frozen = &tracks[track]["frozenState"];
+        if [owner, destination].iter().any(|&owner| {
+            let frozen = &bus(owner)["frozenState"];
             !frozen.is_null() && frozen != ""
         }) {
             return Err(SessionError::InvalidEdit(
                 "cannot transfer devices on frozen tracks",
             ));
         }
-        if !DeviceSnapshot::supports_track_device(source.kind, get(edit, source)) {
+        let row = match source {
+            Some(pos) => get(edit, pos),
+            None => &edit.manifest["master"]["devices"][slot],
+        };
+        if !DeviceSnapshot::supports_track_device(kind, row) {
             return Err(SessionError::InvalidEdit("unsupported device transfer"));
         }
     }
-    if source.kind == DeviceKind::Instrument {
+    if let (Some(source), LinkOwner::Track(destination)) = (source, destination)
+        && kind == DeviceKind::Instrument
+    {
         if !desktop {
             validate_builtin_instrument_replacement(edit, source.track)?;
         }
         return transfer_instrument(edit, source, destination, copy);
     }
-    let target = &edit.manifest["tracks"][destination];
-    if source.kind == DeviceKind::Midi && target["type"].as_u64() != Some(1) {
+    let target = bus(destination);
+    if kind == DeviceKind::Midi && target["type"].as_u64() != Some(1) {
         return Err(SessionError::InvalidEdit(
             "MIDI effects require an instrument track",
         ));
     }
-    let target_count = edit.ids.0[destination].devices(source.kind).len();
+    let target_count = items(&target[field(kind)]).len();
     if index > target_count {
         return Err(SessionError::InvalidEdit(
             "device destination is out of bounds",
         ));
     }
-    let effect = get(edit, source);
-    if !desktop && defaults(source.kind, code(effect, source.kind)?).is_none() {
+    let old_track = bus_mut(&mut edit.manifest, owner);
+    let effect = &old_track[field(kind)][slot];
+    if !desktop && defaults(kind, code(effect, kind)?).is_none() {
         return Err(SessionError::InvalidEdit("effect kind is unavailable"));
     }
     let mut effect = transfer_row(effect);
-    if source.kind == DeviceKind::Midi && has_cc_destination(&effect) {
-        if arp_cc_transfer_slot(&edit.manifest["tracks"][source.track], source.index).is_none() {
+    if kind == DeviceKind::Midi && has_cc_destination(&effect) {
+        if arp_cc_transfer_slot(old_track, slot).is_none() {
             return Err(would_disconnect());
         }
         // The destination slot names an insert on the source track.
@@ -92,10 +136,8 @@ pub(super) fn transfer(
         effect["ccDestParam"] = json!(-1);
     }
     let linked = |raw: &Value, address: Address| {
-        raw.as_i64().and_then(|value| decode_index(address, value))
-            == Some((source.kind, source.index))
+        raw.as_i64().and_then(|value| decode_index(address, value)) == Some((kind, slot))
     };
-    let old_track = &mut edit.manifest["tracks"][source.track];
     if items(&old_track["nestedCcRoutes"])
         .iter()
         .any(|row| linked(&row["host"], Address::Host))
@@ -113,64 +155,63 @@ pub(super) fn transfer(
         })?
     };
 
-    let moved = if copy {
-        Vec::new()
-    } else {
-        midi_learn::take_device_rows(edit, source)?
+    let moved = match source {
+        Some(source) if !copy => midi_learn::take_device_rows(edit, source)?,
+        _ => Vec::new(),
     };
     let id = if copy {
         DeviceId::new()
     } else {
-        let count = edit.ids.0[source.track].devices(source.kind).len();
+        let count = effect_ids(edit, owner, kind).len();
         let mapping = (0..count)
-            .map(|old| (old != source.index).then(|| old - usize::from(old > source.index)))
+            .map(|old| (old != slot).then(|| old - usize::from(old > slot)))
             .collect::<Vec<_>>();
         let connections = modulation_count(&edit.manifest);
-        remap(edit, source.track, source.kind, &mapping)?;
+        remap_bus(edit, owner, kind, &mapping)?;
         if modulation_count(&edit.manifest) != connections {
             return Err(would_disconnect());
         }
-        let node = &mut edit.manifest["tracks"][source.track];
-        list(node, field(source.kind))?.remove(source.index);
-        edit.ids.0[source.track]
-            .device_chain_mut(source.kind)
-            .remove(source.index)
+        list(bus_mut(&mut edit.manifest, owner), field(kind))?.remove(slot);
+        effect_ids(edit, owner, kind).remove(slot)
     };
 
     let mapping = (0..target_count)
         .map(|old| Some(old + usize::from(old >= index)))
         .collect::<Vec<_>>();
     if index != target_count {
-        remap(edit, destination, source.kind, &mapping)?;
-    } else if !edit.document.midi_map_rows().is_empty() {
+        remap_bus(edit, destination, kind, &mapping)?;
+    } else if let LinkOwner::Track(track) = destination
+        && !edit.document.midi_map_rows().is_empty()
+    {
         edit.sync_track_sidecars()?;
-        midi_learn::remap_devices(edit.document.to_mut(), destination, source.kind, &mapping)?;
+        midi_learn::remap_devices(edit.document.to_mut(), track, kind, &mapping)?;
     }
-    midi_learn::append_device_rows(
-        edit,
-        DevicePosition {
-            track: destination,
-            index,
-            kind: source.kind,
-        },
-        moved,
-    )?;
-    let target = &mut edit.manifest["tracks"][destination];
-    clear_self_key(&mut effect, "sidechainSource", "sidechainPart", destination);
-    list(target, field(source.kind))?.insert(index, effect);
-    edit.ids.0[destination]
-        .device_chain_mut(source.kind)
-        .insert(index, id);
+    if let LinkOwner::Track(track) = destination {
+        midi_learn::append_device_rows(edit, DevicePosition { track, index, kind }, moved)?;
+        clear_self_key(&mut effect, "sidechainSource", "sidechainPart", track);
+        for row in &mut nested {
+            clear_self_key(row, "source", "part", track);
+        }
+    } else if !moved.is_empty() {
+        return Err(SessionError::InvalidEdit(
+            "Master cannot host rack MIDI mappings",
+        ));
+    }
+    effect_ids(edit, destination, kind).insert(index, id);
+    let target = bus_mut(&mut edit.manifest, destination);
+    if target.is_null() {
+        *target = json!({});
+    }
+    list(target, field(kind))?.insert(index, effect);
     for row in &mut automation {
         let address = automation_address(row).expect("automation was collected by address");
-        row["deviceIndex"] = json!(super::encode_index(address, source.kind, index));
+        row["deviceIndex"] = json!(super::encode_index(address, kind, index));
     }
     if !automation.is_empty() {
         list(target, "automation")?.extend(automation);
     }
     for row in &mut nested {
-        row["host"] = json!(super::encode_index(Address::Host, source.kind, index));
-        clear_self_key(row, "source", "part", destination);
+        row["host"] = json!(super::encode_index(Address::Host, kind, index));
     }
     if !nested.is_empty() {
         list(target, "nestedSidechains")?.extend(nested);
@@ -294,7 +335,7 @@ fn transfer_instrument(
 }
 
 fn direct_instrument_lane(lane: &Value) -> bool {
-    matches!(lane["target"].as_i64(), Some(2 | 3))
+    lane["target"] == 3
         && (lane["deviceIndex"] == -1 || lane["deviceIndex"].is_null())
         && lane["chain"].as_u64().is_none()
 }
@@ -307,7 +348,6 @@ fn merge_instrument_lane(target: &mut Vec<Value>, mut lane: Value) -> Result<(),
     if direct_instrument_lane(&lane)
         && let Some(existing) = target.iter_mut().find(|existing| {
             direct_instrument_lane(existing)
-                && existing["target"] == lane["target"]
                 && parameter_id(existing) == parameter_id(&lane)
                 && (parameter_id(&lane).is_some() || existing["paramIndex"] == lane["paramIndex"])
         })

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use ndms_project::ProjectDocument;
-use ndms_session::{Command, DeviceKind, ProjectSession};
+use ndms_session::{Command, DeviceKind, ProjectSession, TrackId};
 use serde_json::{Value, json};
 
 fn fixture(tracks: Value, master: Value) -> ProjectSession {
@@ -396,16 +396,17 @@ fn conflicting_instrument_lane_metadata_aborts_without_removing_either_track() {
 }
 
 #[test]
-fn moving_instrument_keeps_native_and_plugin_parameter_addresses_distinct() {
+fn f0463_moving_instrument_replaces_only_the_destination_plugin_lane() {
     let native = json!({"target":2,"deviceIndex":-1,"paramIndex":0,
                         "points":[{"beat":2,"value":0.5}]});
     let named = json!({"target":3,"deviceIndex":-1,"paramIndex":0,
                        "points":[{"beat":1,"value":0.25}]});
     let mut session = fixture(
         json!([
-            {"type":1,"instrument":{"kind":1},"automation":[native]},
-            {"type":1,"instrument":{"kind":0},"automation":[named,
-                {"target":2,"deviceIndex":-1,"paramIndex":0,"points":[]}]}
+            {"type":1,"instrument":{"kind":1},"automation":[
+                {"target":2,"deviceIndex":-1,"paramIndex":0,"points":[]},named]},
+            {"type":1,"instrument":{"kind":0},"automation":[
+                {"target":3,"deviceIndex":-1,"paramIndex":0,"points":[]},native]}
         ]),
         json!({}),
     );
@@ -418,7 +419,7 @@ fn moving_instrument_keeps_native_and_plugin_parameter_addresses_distinct() {
     session
         .apply(
             stamp,
-            &[Command::MoveDeviceToTrack {
+            &[Command::TransferDeviceCard {
                 device,
                 track: session.track_id(1).unwrap(),
                 index: 0,
@@ -432,6 +433,50 @@ fn moving_instrument_keeps_native_and_plugin_parameter_addresses_distinct() {
     );
     session.undo(session.stamp()).unwrap();
     assert_eq!(session.document().manifest(), &old);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["automation"],
+        json!([named, native])
+    );
+}
+
+#[test]
+fn f0463_clear_and_replace_keep_unrelated_lanes_with_negative_device_indices() {
+    let local = json!({"target":2,"deviceIndex":-1,"paramIndex":1,"points":[]});
+    let plugin = json!({"target":3,"deviceIndex":-1,"paramIndex":1,"points":[]});
+    let nested = json!({"target":2,"deviceIndex":-1,"chain":0,"slot":0,"paramIndex":1});
+    let other = json!({"target":3,"deviceIndex":0,"paramIndex":1,"points":[]});
+    let mut session = fixture(
+        json!([{"type":1,"instrument":{"kind":0},"devices":[{"builtinKind":4}],
+                "automation":[local,plugin,nested,other]}]),
+        json!({}),
+    );
+    let before = session.document().manifest().clone();
+    let mut row_edit = before.clone();
+    ndms_session::replace_instrument_row(&mut row_edit, 0, json!({"kind":1})).unwrap();
+    assert_eq!(
+        row_edit["tracks"][0]["automation"],
+        before["tracks"][0]["automation"]
+    );
+    ndms_session::replace_instrument_row(&mut row_edit, 0, json!({"kind":-2})).unwrap();
+    assert_eq!(row_edit["tracks"][0]["automation"], json!([local, other]));
+
+    let track = session.track_id(0).unwrap();
+    let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    session
+        .apply(session.stamp(), &[Command::RemoveDevice { device }])
+        .unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["automation"],
+        json!([local, other])
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["automation"],
+        json!([local, other])
+    );
 }
 
 #[test]
@@ -825,4 +870,264 @@ fn arp_transfer_validates_eq_and_shutter_modes_and_allows_chamber_ir_controls() 
             assert!(!session.can_undo());
         }
     }
+}
+
+// Master has its own identity list, and CV uses -2 for an explicit Master target.
+#[test]
+fn f0463_master_transfer_moves_only_device_lanes_and_shifts_cc_cv_and_keys() {
+    let plugin = json!({"builtinKind":-1,"pluginId":"Missing","bypassed":true,"folded":true});
+    let lane =
+        json!({"target":3,"deviceIndex":0,"paramIndex":4,"points":[{"beat":1,"value":0.75}]});
+    let nested = json!({"target":2,"deviceIndex":1,"chain":0,"slot":0,"paramIndex":1,"points":[]});
+    let base = fixture(
+        json!([{"type":1,"instrument":{"kind":0},"devices":[plugin,{"builtinKind":4}],
+            "midiEffects":[{"kind":0,"ccDestDevice":1,"ccDestParam":0,"ccDepth":0.4}],
+            "automation":[lane,{"target":2,"deviceIndex":1,"paramIndex":3,"points":[]}],
+            "cvLinks":[{"sourceKind":1,"sourceDevice":1,"targetTrack":-2,"device":1,"param":0}]},
+            {"type":0}]),
+        json!({"devices":[{"builtinKind":2},{"builtinKind":5}],
+               "automation":[{"target":6,"points":[]},nested],
+               "nestedSidechains":[{"host":1,"chain":0,"slot":0,"source":1}],
+               "cvLinks":[{"sourceKind":1,"sourceDevice":0,"targetTrack":-1,"device":1,"targetChain":0,"targetSlot":0},
+                          {"sourceKind":0,"targetTrack":0,"device":1}]}),
+    );
+    for copy in [true, false] {
+        let mut session = ProjectSession::new(base.document().clone());
+        let track = session.track_id(0).unwrap();
+        let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+        let rack = session.master_audio_device_id(1).unwrap();
+        let before = session.document().manifest().clone();
+        let command = Command::TransferDeviceCard {
+            device,
+            track: TrackId::MASTER,
+            index: 0,
+            copy,
+        };
+        session.apply(session.stamp(), &[command]).unwrap();
+        let landed = session.master_audio_device_id(0).unwrap();
+        assert_eq!(landed == device, !copy);
+        assert_eq!(session.master_audio_device_id(2), Some(rack));
+        let mut expected = before.clone();
+        let master = &mut expected["master"];
+        master["devices"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, plugin.clone());
+        master["automation"][1]["deviceIndex"] = json!(2);
+        master["nestedSidechains"][0]["host"] = json!(2);
+        master["cvLinks"][0]["sourceDevice"] = json!(1);
+        master["cvLinks"][0]["device"] = json!(2);
+        expected["tracks"][0]["cvLinks"][0]["device"] = json!(2);
+        if !copy {
+            expected["master"]["automation"]
+                .as_array_mut()
+                .unwrap()
+                .push(lane.clone());
+            expected["master"]["cvLinks"][1]["device"] = json!(0);
+            let src = &mut expected["tracks"][0];
+            src["devices"].as_array_mut().unwrap().remove(0);
+            src["automation"].as_array_mut().unwrap().remove(0);
+            src["automation"][0]["deviceIndex"] = json!(0);
+            src["midiEffects"][0]["ccDestDevice"] = json!(0);
+            src["cvLinks"][0]["sourceDevice"] = json!(0);
+        }
+        assert_eq!(session.document().manifest(), &expected);
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+        assert_eq!(session.master_audio_device_id(1), Some(rack));
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &expected);
+        assert_eq!(session.master_audio_device_id(0), Some(landed));
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("Master.nota");
+        ndms_storage::save_as(session.document(), &path).unwrap();
+        let reopened = ProjectDocument::open(&path).unwrap();
+        assert_eq!(reopened.manifest()["master"], expected["master"]);
+        assert_eq!(reopened.manifest()["tracks"], expected["tracks"]);
+    }
+}
+
+#[test]
+fn f0463_master_source_keeps_identity_and_sidechains_and_refuses_route_loss() {
+    for copy in [true, false] {
+        let mut session = fixture(
+            json!([{"type":0,"devices":[{"builtinKind":4}],"automation":[
+                {"target":2,"deviceIndex":0,"paramIndex":0,"points":[]}],
+                "cvLinks":[{"sourceKind":0,"targetTrack":-2,"device":1}]},
+                {"type":0}]),
+            json!({"devices":[{"builtinKind":1,"sidechainSource":1,"params":[0.2]},
+                {"builtinKind":3}],"automation":[
+                {"target":2,"deviceIndex":0,"paramIndex":1,"points":[{"beat":1,"value":0.6}]},
+                {"target":2,"deviceIndex":1,"paramIndex":2,"points":[]},
+                {"target":6,"points":[]}]}),
+        );
+        let track = session.track_id(0).unwrap();
+        let device = session.master_audio_device_id(0).unwrap();
+        let other = session.master_audio_device_id(1).unwrap();
+        let before = session.document().manifest().clone();
+        let transfer = |device| Command::TransferDeviceCard {
+            device,
+            track,
+            index: 0,
+            copy,
+        };
+        if !copy {
+            assert!(session.apply(session.stamp(), &[transfer(other)]).is_err());
+            assert_eq!(session.document().manifest(), &before);
+            assert!(!session.can_undo());
+        }
+        session.apply(session.stamp(), &[transfer(device)]).unwrap();
+        let after = session.document().manifest().clone();
+        let target = &after["tracks"][0];
+        assert_eq!(target["devices"][0], before["master"]["devices"][0]);
+        assert_eq!(
+            session.device_id(track, DeviceKind::Audio, 0) == Some(device),
+            !copy
+        );
+        assert_eq!(target["automation"][0]["deviceIndex"], 1);
+        if copy {
+            assert_eq!(after["master"], before["master"]);
+            assert_eq!(target["automation"].as_array().unwrap().len(), 1);
+        } else {
+            assert_eq!(target["automation"][1], before["master"]["automation"][0]);
+            assert_eq!(target["cvLinks"][0]["device"], 0);
+            assert_eq!(after["master"]["automation"][0]["deviceIndex"], 0);
+            assert_eq!(
+                after["master"]["automation"][1],
+                before["master"]["automation"][2]
+            );
+            assert_eq!(session.master_audio_device_id(0), Some(other));
+        }
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &after);
+    }
+}
+
+#[test]
+fn f0463_only_desktop_audio_cards_can_enter_an_empty_master() {
+    let mut session = ProjectSession::new(ProjectDocument::new().with_manifest(
+        json!({"formatVersion":39,"tracks":[{"type":1,"instrument":{"kind":0},"midiEffects":[{"kind":0}],
+            "devices":[{"builtinKind":4}]},
+            {"type":0,"frozenState":"blocked","devices":[{"builtinKind":3}]}]}),
+    ).unwrap());
+    let track = session.track_id(0).unwrap();
+    let audio = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    let before = session.document().manifest().clone();
+    let transfer = |device| Command::TransferDeviceCard {
+        device,
+        track: TrackId::MASTER,
+        index: 0,
+        copy: false,
+    };
+    for command in [
+        transfer(session.device_id(track, DeviceKind::Midi, 0).unwrap()),
+        transfer(session.device_id(track, DeviceKind::Instrument, 0).unwrap()),
+        transfer(
+            session
+                .device_id(session.track_id(1).unwrap(), DeviceKind::Audio, 0)
+                .unwrap(),
+        ),
+        Command::MoveDeviceToTrack {
+            device: audio,
+            track: TrackId::MASTER,
+            index: 0,
+            copy: false,
+        },
+    ] {
+        assert!(session.apply(session.stamp(), &[command]).is_err());
+        assert_eq!(session.document().manifest(), &before);
+        assert!(!session.can_undo());
+    }
+    session.apply(session.stamp(), &[transfer(audio)]).unwrap();
+    assert_eq!(session.master_audio_device_id(0), Some(audio));
+    assert_eq!(
+        session.document().manifest()["master"]["devices"],
+        before["tracks"][0]["devices"]
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+}
+
+#[test]
+fn f0463_master_rack_layout_retains_the_unselected_header_identity_for_transfer() {
+    let mut session = fixture(
+        json!([{"type":0}]),
+        json!({"devices":[{"builtinKind":4},{"builtinKind":2},{"builtinKind":3}]}),
+    );
+    let untouched = session.master_audio_device_id(2).unwrap();
+    let track = session.track_id(0).unwrap();
+    session
+        .group_devices(session.stamp(), None, (0, 0), false, (0, 2))
+        .unwrap();
+    assert_eq!(session.master_audio_device_id(1), Some(untouched));
+    assert_eq!(session.master_audio_device_id(2), None);
+    let rack = session.master_audio_device_id(0).unwrap();
+    session
+        .ungroup_rack(
+            session.stamp(),
+            None,
+            ndms_racks::grouping::Family::Effect,
+            0,
+        )
+        .unwrap();
+    assert_eq!(session.master_audio_device_id(2), Some(untouched));
+    assert_ne!(session.master_audio_device_id(0), Some(rack));
+    session
+        .apply(
+            session.stamp(),
+            &[Command::TransferDeviceCard {
+                device: untouched,
+                track,
+                index: 0,
+                copy: false,
+            }],
+        )
+        .unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["devices"],
+        json!([{"builtinKind":3}])
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.master_audio_device_id(2), Some(untouched));
+}
+
+#[test]
+fn f0463_reordering_master_cards_keeps_local_and_remote_routes_on_their_devices() {
+    let mut session = fixture(
+        json!([{"type":0,"cvLinks":[{"sourceKind":0,"targetTrack":-2,"device":2}]}]),
+        json!({"devices":[{"builtinKind":4},{"builtinKind":3},{"builtinKind":1}],
+            "cvLinks":[{"sourceKind":1,"sourceDevice":0,"targetTrack":-1,"device":1}],
+            "automation":[{"target":2,"deviceIndex":0,"paramIndex":2,"points":[]},
+                          {"target":3,"deviceIndex":1,"paramIndex":0,"points":[]},
+                          {"target":6,"points":[]}]}),
+    );
+    let device = session.master_audio_device_id(2).unwrap();
+    let before = session.document().manifest().clone();
+    let cmd = Command::MoveMasterDeviceCard { device, index: 0 };
+    assert!(serde_json::to_value(&cmd).is_err());
+    session.apply(session.stamp(), &[cmd]).unwrap();
+    let after = session.document().manifest().clone();
+    assert_eq!(
+        session.device_id(TrackId::MASTER, DeviceKind::Audio, 0),
+        Some(device)
+    );
+    assert_eq!(
+        after["master"]["devices"][0],
+        before["master"]["devices"][2]
+    );
+    assert_eq!(after["tracks"][0]["cvLinks"][0]["device"], 0);
+    assert_eq!(after["master"]["cvLinks"][0]["sourceDevice"], 1);
+    assert_eq!(after["master"]["cvLinks"][0]["device"], 2);
+    assert_eq!(after["master"]["automation"][0]["deviceIndex"], 1);
+    assert_eq!(after["master"]["automation"][1]["deviceIndex"], 2);
+    assert_eq!(
+        after["master"]["automation"][2],
+        before["master"]["automation"][2]
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &after);
 }

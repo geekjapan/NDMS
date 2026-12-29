@@ -19,7 +19,7 @@ use super::{
 };
 
 pub(super) struct DeviceDrag {
-    handle: Id,
+    pub(super) header: HeaderDrag,
     pub(super) stamp: Stamp,
     pub(super) track: TrackId,
     pub(super) stage: DeviceKind,
@@ -36,7 +36,7 @@ impl DeviceDrag {
         selected: &[Card<'_>],
     ) -> Self {
         Self {
-            handle,
+            header: HeaderDrag(handle),
             stamp,
             track,
             stage,
@@ -45,6 +45,20 @@ impl DeviceDrag {
         }
     }
 
+    fn accepts(&self, session: &ProjectSession, target: TrackId) -> bool {
+        self.stamp == session.stamp()
+            && self.track != target
+            && transfer_node(session, self.track).is_some()
+            && transfer_node(session, target).is_some_and(|node| {
+                !self.needs_instrument_track || target != TrackId::MASTER && node["type"] == 1
+            })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct HeaderDrag(pub(super) Id);
+
+impl HeaderDrag {
     fn primary_release(event: &Event) -> Option<(Pos2, Modifiers)> {
         match *event {
             Event::PointerButton {
@@ -74,10 +88,10 @@ impl DeviceDrag {
         let ctx = ui.ctx();
         let release = ui.input(|input| input.events.iter().find_map(Self::primary_release));
         let (global, modifiers) = match release {
-            Some((pos, modifiers)) if ctx.drag_stopped_id() == Some(self.handle) => {
+            Some((pos, modifiers)) if ctx.drag_stopped_id() == Some(self.0) => {
                 (pos, Some(modifiers))
             }
-            None if ctx.is_being_dragged(self.handle) => {
+            None if ctx.is_being_dragged(self.0) => {
                 (ui.input(|input| input.pointer.hover_pos())?, None)
             }
             _ => return None,
@@ -90,13 +104,13 @@ impl DeviceDrag {
         (rect.is_positive() && rect.contains(local) && ctx.layer_id_at(global) == Some(layer))
             .then_some((local, modifiers))
     }
+}
 
-    fn accepts(&self, session: &ProjectSession, target: TrackId) -> bool {
-        self.stamp == session.stamp()
-            && self.track != target
-            && unfrozen_track_node(session, self.track).is_some()
-            && unfrozen_track_node(session, target)
-                .is_some_and(|node| !self.needs_instrument_track || node["type"] == 1)
+fn transfer_node(session: &ProjectSession, track: TrackId) -> Option<&Value> {
+    if track == TrackId::MASTER {
+        Some(&session.document().manifest()["master"])
+    } else {
+        unfrozen_track_node(session, track)
     }
 }
 
@@ -112,12 +126,12 @@ impl TrackDrop {
 
     pub(crate) fn cancel_interrupted_drag(ctx: &Context) {
         if ctx.input(|input| {
-            DeviceDrag::input_interrupted(input)
+            HeaderDrag::input_interrupted(input)
                 || input.pointer.button_pressed(PointerButton::Primary)
         }) && let Some(drag) = egui::DragAndDrop::payload::<DeviceDrag>(ctx)
         {
             egui::DragAndDrop::clear_payload(ctx);
-            if ctx.is_being_dragged(drag.handle) {
+            if ctx.is_being_dragged(drag.header.0) {
                 ctx.stop_dragging();
             }
         }
@@ -133,7 +147,7 @@ impl TrackDrop {
         if !drag.accepts(session, track) {
             return false;
         }
-        let Some((_, release)) = drag.pointer_in(ui, rect) else {
+        let Some((_, release)) = drag.header.pointer_in(ui, rect) else {
             return false;
         };
         let copy = release.map_or_else(|| ui.input(|input| input.modifiers.alt), |mods| mods.alt);
@@ -215,17 +229,16 @@ impl DeviceEditor {
             return Ok(Vec::new());
         }
         let source = drop.source();
-        let (Some(source_index), Some(target_index)) =
-            (session.track_index(source), session.track_index(drop.track))
-        else {
+        let (Some(node), Some(target)) = (
+            transfer_node(session, source),
+            transfer_node(session, drop.track),
+        ) else {
             return Err("The device transfer track no longer exists.".into());
         };
         if !drop.drag.accepts(session, drop.track) {
             return Err("The device transfer is no longer available.".into());
         }
 
-        let tracks = &session.document().manifest()["tracks"];
-        let node = &tracks[source_index];
         let selected: Vec<_> = drop
             .drag
             .members
@@ -256,15 +269,16 @@ impl DeviceEditor {
             return Ok(Vec::new());
         }
 
-        if selected
-            .iter()
-            .any(|member| effect_uses_sidechain(node, member.stage, member.slot, target_index))
+        if let Some(target_index) = session.track_index(drop.track)
+            && selected
+                .iter()
+                .any(|member| effect_uses_sidechain(node, member.stage, member.slot, target_index))
         {
             return Err("The transfer would disconnect a sidechain.".into());
         }
-        let commands =
-            effect_transfer_commands(&selected, &tracks[target_index], drop.track, drop.copy);
-        Ok(commands)
+        Ok(effect_transfer_commands(
+            &selected, target, drop.track, drop.copy,
+        ))
     }
 
     pub(super) fn cancel_instrument_transfer(&mut self) {

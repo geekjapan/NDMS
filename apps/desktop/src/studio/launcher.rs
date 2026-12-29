@@ -1742,6 +1742,16 @@ impl GridControls<'_> {
             self.track_menu.language.text("Master"),
             "Out 1/2",
         );
+        if !self.runtime.session_recording
+            && crate::devices_editor::TrackDrop::drop_on(
+                ui,
+                header.rect,
+                self.session,
+                TrackId::MASTER,
+            )
+        {
+            device_drop::highlight(ui, header.rect, None);
+        }
         if header.clicked() {
             self.input.select_master = true;
         }

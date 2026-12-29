@@ -112,9 +112,20 @@ impl AutomationLaneKey {
             return None;
         }
         let kind = device::code(&owner["instrument"], DeviceKind::Instrument).ok()?;
-        let index = builtin_instrument_parameter_index(kind, lane["pluginParamId"].as_str()?)?;
+        Self::instrument_key(kind, lane["pluginParamId"].as_str()?)
+    }
+
+    pub fn instrument_key(kind: i32, id: &str) -> Option<Self> {
+        let index = builtin_instrument_parameter_index(kind, id)?;
         ndms_instruments::named_automation_parameter(kind, index)?;
         Some(Self(2, -1, index as i64))
+    }
+
+    pub fn instrument_parameter_id(self, kind: i32) -> Option<&'static str> {
+        let Self(2, -1, index) = self else {
+            return None;
+        };
+        ndms_instruments::named_automation_parameter(kind, usize::try_from(index).ok()?)
     }
 
     /// Resolve the saved lane address to the numeric key used by built-in editors.

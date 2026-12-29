@@ -287,28 +287,37 @@ impl AutomationView {
         source: u32,
         target: u32,
         copy: bool,
+        old_kind: i32,
+        new_kind: i32,
     ) -> Result<(), &'static str> {
-        let destination = self.owner(target)?;
         let direct =
             |key: AutomationLaneKey| matches!(key, AutomationLaneKey(2 | 3, index, _) if index < 0);
         let nested = |lane: &Lane| {
             lane.hidden
                 .is_some_and(|[_, host, _, _, _]| matches!(host, -1 | ..=-100_000))
         };
-        if destination.lanes.iter().any(nested) {
+        if self.owner(target)?.lanes.iter().any(nested) {
             return Err("instrument replacement would affect hidden automation");
         }
+        let destination = self.owners.get_mut(&target).unwrap().as_mut().unwrap();
+        destination.overridden.retain(|&key| !direct(key));
+        if old_kind != new_kind {
+            for lane in &mut destination.lanes {
+                if lane.removed_with_instrument
+                    && let Some(id) = lane
+                        .key
+                        .and_then(|key| key.instrument_parameter_id(old_kind))
+                {
+                    lane.key = AutomationLaneKey::instrument_key(new_kind, id);
+                    lane.concealed |= lane.key.is_none();
+                }
+            }
+        }
         if copy {
-            self.owners
-                .get_mut(&target)
-                .unwrap()
-                .as_mut()
-                .unwrap()
-                .overridden
-                .retain(|&key| !direct(key));
             return Ok(());
         }
 
+        let destination = self.owner(target)?;
         let original = self.owner(source)?;
         let mut seen = std::collections::BTreeSet::new();
         for lane in &original.lanes {
@@ -318,10 +327,9 @@ impl AutomationView {
             let Some(key) = lane.key.filter(|&key| direct(key)) else {
                 continue;
             };
-            let mut matching = destination
-                .lanes
-                .iter()
-                .filter(|lane| lane.key == Some(key));
+            let mut matching = destination.lanes.iter().filter(|row| {
+                row.removed_with_instrument == lane.removed_with_instrument && row.key == Some(key)
+            });
             if lane.concealed
                 || lane.points.is_none()
                 || !seen.insert((key.0, key.1, key.2))
@@ -335,21 +343,30 @@ impl AutomationView {
         }
         let original = self.owners.remove(&source).flatten().unwrap();
         let destination = self.owners.get_mut(&target).unwrap().as_mut().unwrap();
-        destination.overridden.retain(|&key| !direct(key));
+        let mut moved = std::collections::BTreeSet::new();
         for lane in original
             .lanes
             .into_iter()
-            .filter(|lane| lane.key.is_some_and(direct))
+            .filter(|lane| lane.removed_with_instrument && lane.key.is_some_and(direct))
         {
-            if let Some(existing) = destination.lanes.iter_mut().find(|row| row.key == lane.key) {
+            let AutomationLaneKey(_, _, index) = lane.key.unwrap();
+            moved.insert(index);
+            if let Some(existing) = destination
+                .lanes
+                .iter_mut()
+                .find(|row| row.removed_with_instrument && row.key == lane.key)
+            {
                 *existing = lane;
             } else {
                 destination.lanes.push(lane);
             }
         }
-        destination
-            .overridden
-            .extend(original.overridden.into_iter().filter(|&key| direct(key)));
+        destination.overridden.extend(
+            original
+                .overridden
+                .into_iter()
+                .filter(|&key| direct(key) && moved.contains(&key.2)),
+        );
         Ok(())
     }
 
@@ -643,7 +660,10 @@ mod editing {
                     owner.lanes.push(Lane {
                         key: Some(key),
                         hidden: None,
-                        removed_with_instrument: false,
+                        removed_with_instrument: project
+                            .native_instrument_kind(id)
+                            .and_then(|kind| key.instrument_parameter_id(kind))
+                            .is_some(),
                         hosted_parameter: None,
                         concealed: false,
                         count: 0,

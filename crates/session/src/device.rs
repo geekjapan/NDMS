@@ -2,6 +2,7 @@
 // Device address encodings follow Nota ProjectService.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
+use ndms_racks::links::LinkOwner;
 use serde_json::{Value, json};
 
 use crate::edit::{Candidate, list, object, set_bool, set_number, validate_number};
@@ -56,35 +57,50 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
                 *master = json!({});
             }
             list(master, "devices")?.push(row);
-            edit.ids.append_master_audio_device();
+            edit.ids.master_audio_devices_mut().push(DeviceId::new());
         }
-        MoveDevice { device, index } => {
-            let position = position(edit, *device)?;
-            let count = edit.ids.0[position.track].devices(position.kind).len();
+        MoveDevice { device, index } | MoveMasterDeviceCard { device, index } => {
+            let (owner, kind, slot, count) = if matches!(command, MoveMasterDeviceCard { .. }) {
+                let slot = edit
+                    .ids
+                    .master_audio_device_index(*device)
+                    .ok_or(SessionError::UnknownDevice(*device))?;
+                (
+                    LinkOwner::Master,
+                    DeviceKind::Audio,
+                    slot,
+                    edit.ids.master_audio_devices_mut().len(),
+                )
+            } else {
+                let pos = position(edit, *device)?;
+                (
+                    LinkOwner::Track(pos.track),
+                    pos.kind,
+                    pos.index,
+                    edit.ids.0[pos.track].devices(pos.kind).len(),
+                )
+            };
             if *index >= count {
                 return Err(SessionError::InvalidEdit(
                     "device destination is out of bounds",
                 ));
             }
-            if *index == position.index {
+            if *index == slot {
                 return Ok(());
             }
             let mut order: Vec<_> = (0..count).collect();
-            let from = order.remove(position.index);
+            let from = order.remove(slot);
             order.insert(*index, from);
             let mut mapping = vec![None; count];
             for (new, old) in order.into_iter().enumerate() {
                 mapping[old] = Some(new);
             }
-            remap(edit, position.track, position.kind, &mapping)?;
-            let devices = list(
-                &mut edit.manifest["tracks"][position.track],
-                field(position.kind),
-            )?;
-            let moved = devices.remove(position.index);
+            remap_bus(edit, owner, kind, &mapping)?;
+            let devices = list(bus_mut(&mut edit.manifest, owner), field(kind))?;
+            let moved = devices.remove(slot);
             devices.insert(*index, moved);
-            let ids = edit.ids.0[position.track].device_chain_mut(position.kind);
-            let moved = ids.remove(position.index);
+            let ids = transfer::effect_ids(edit, owner, kind);
+            let moved = ids.remove(slot);
             ids.insert(*index, moved);
         }
         PasteDeviceClipboard {
@@ -105,12 +121,10 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             index,
             copy,
         } => {
-            let source = position(edit, *device)?;
-            let destination = edit.track_index(*track)?;
             transfer::transfer(
                 edit,
-                source,
-                destination,
+                *device,
+                *track,
                 *index,
                 *copy,
                 matches!(command, TransferDeviceCard { .. }),
@@ -1071,14 +1085,32 @@ pub(crate) fn remap(
     kind: DeviceKind,
     mapping: &[Option<usize>],
 ) -> Result<(), SessionError> {
-    edit.sync_track_sidecars()?;
-    crate::rack_transactions::midi_learn::remap_devices(
-        edit.document.to_mut(),
-        track,
-        kind,
-        mapping,
-    )?;
-    let owner = &mut edit.manifest["tracks"][track];
+    remap_bus(edit, LinkOwner::Track(track), kind, mapping)
+}
+
+fn bus_mut(manifest: &mut Value, owner: LinkOwner) -> &mut Value {
+    match owner {
+        LinkOwner::Master => &mut manifest["master"],
+        LinkOwner::Track(index) => &mut manifest["tracks"][index],
+    }
+}
+
+fn remap_bus(
+    edit: &mut Candidate<'_>,
+    bus: LinkOwner,
+    kind: DeviceKind,
+    mapping: &[Option<usize>],
+) -> Result<(), SessionError> {
+    if let LinkOwner::Track(track) = bus {
+        edit.sync_track_sidecars()?;
+        crate::rack_transactions::midi_learn::remap_devices(
+            edit.document.to_mut(),
+            track,
+            kind,
+            mapping,
+        )?;
+    }
+    let owner = bus_mut(&mut edit.manifest, bus);
     rewrite_rows(owner, "automation", |lane| {
         let Some(address) = automation_address(lane) else {
             return Ok(false);
@@ -1105,7 +1137,7 @@ pub(crate) fn remap(
     }
     if let Some(tracks) = edit.manifest["tracks"].as_array_mut() {
         for (index, owner) in tracks.iter_mut().enumerate() {
-            remap_cv(owner, Some(index), track, kind, mapping)?;
+            remap_cv(owner, LinkOwner::Track(index), bus, kind, mapping)?;
         }
     }
     if let Some(master) = edit
@@ -1113,7 +1145,7 @@ pub(crate) fn remap(
         .get_mut("master")
         .filter(|node| !node.is_null())
     {
-        remap_cv(master, None, track, kind, mapping)?;
+        remap_cv(master, LinkOwner::Master, bus, kind, mapping)?;
     }
     Ok(())
 }
@@ -1349,24 +1381,25 @@ pub(crate) fn sidechain_keys(manifest: &Value) -> std::collections::BTreeSet<(us
 
 fn remap_cv(
     owner: &mut Value,
-    owner_index: Option<usize>,
-    track: usize,
+    owner_index: LinkOwner,
+    track: LinkOwner,
     kind: DeviceKind,
     mapping: &[Option<usize>],
 ) -> Result<(), SessionError> {
     rewrite_rows(owner, "cvLinks", |link| {
-        if owner_index == Some(track)
+        if owner_index == track
             && link["sourceKind"].as_u64() == Some(1)
             && rewrite_index(link, "sourceDevice", kind, Address::Host, mapping)?
         {
             return Ok(true);
         }
         let target = match link["targetTrack"].as_i64().unwrap_or(-1) {
+            -2 => LinkOwner::Master,
             -1 => owner_index,
-            index if index >= 0 => Some(index as usize),
-            _ => None,
+            index if index >= 0 => LinkOwner::Track(index as usize),
+            _ => return Ok(false),
         };
-        if target != Some(track) {
+        if target != track {
             return Ok(false);
         }
         let target_kind = match link["targetKind"].as_u64().unwrap_or(0) {
@@ -1413,6 +1446,9 @@ fn automation_address(lane: &Value) -> Option<Address> {
 
 /// Whether removing the root instrument deletes this automation lane.
 pub fn automation_targets_instrument_slot(lane: &Value) -> bool {
+    if lane["target"] == 3 && lane["deviceIndex"].is_null() && lane["chain"].as_u64().is_none() {
+        return true;
+    }
     automation_address(lane)
         .zip(lane["deviceIndex"].as_i64())
         .and_then(|(address, index)| decode_index(address, index))

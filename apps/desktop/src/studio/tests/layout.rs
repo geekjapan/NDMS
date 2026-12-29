@@ -1413,3 +1413,100 @@ fn session_headers_show_parent_counts_and_buses_without_adding_launch_targets() 
         assert_eq!(view.click("Return").select_track, view.session.track_id(5));
     }
 }
+
+#[test]
+fn f0463_session_master_header_checks_the_dragged_kind_and_recording_at_release() {
+    use crate::devices_editor::{DeviceEditor, TrackDrop};
+    use egui::{Event, Modifiers};
+    for (orientation, label, recording, copy, allowed) in [
+        (Down, "Utility", false, false, true),
+        (Across, "Utility", false, true, true),
+        (Down, "Velocity", false, true, false),
+        (Across, "Synth", false, false, false),
+        (Down, "Utility", true, false, false),
+        (Across, "Utility", true, true, false),
+    ] {
+        let mut session = ProjectSession::new(
+            ProjectDocument::new()
+                .with_manifest(json!({
+                    "formatVersion":39,"tracks":[{"name":"Source","type":1,
+                        "midiEffects":[{"kind":4,"folded":true}],
+                        "instrument":{"kind":0,"folded":true},
+                        "devices":[{"builtinKind":4,"folded":true}]}]
+                }))
+                .unwrap(),
+        );
+        let track = session.track_id(0).unwrap();
+        let before = session.document().manifest().clone();
+        let ctx = edit_context();
+        let mut studio = StudioState::default();
+        let mut editor = DeviceEditor::default();
+        let mut draw = |events, recording| {
+            let mut runtime = edit_runtime();
+            runtime.session_recording = recording;
+            frame(&ctx, events, |ui| {
+                egui::SidePanel::right("device-header")
+                    .exact_width(240.)
+                    .show_inside(ui, |ui| {
+                        editor.show_dock(ui, &session, Some(track), Language::English, &mut vec![]);
+                    });
+                studio.show_session_with_layout(
+                    ui,
+                    &session,
+                    &runtime,
+                    TRACK_MENU,
+                    SessionLayout {
+                        orientation,
+                        ..Default::default()
+                    },
+                    &crate::mixer::CueOutput::Disabled,
+                )
+            })
+            .1
+        };
+        let tree = draw(vec![], false);
+        let center = |label| {
+            let rect = control(&tree, label).1.bounds().unwrap();
+            egui::pos2(
+                ((rect.x0 + rect.x1) / 2.) as f32,
+                ((rect.y0 + rect.y1) / 2.) as f32,
+            )
+        };
+        let from = center(label);
+        let to = center("Master");
+        draw(length_pointer(from, true, Modifiers::NONE), false);
+        draw(vec![Event::PointerMoved(to)], false);
+        assert!(egui::DragAndDrop::has_any_payload(&ctx), "{label}");
+        draw(
+            length_pointer(
+                to,
+                false,
+                if copy {
+                    Modifiers::ALT
+                } else {
+                    Modifiers::NONE
+                },
+            ),
+            recording,
+        );
+        let drop = TrackDrop::take(&ctx);
+        assert_eq!(
+            drop.is_some(),
+            allowed,
+            "{orientation:?}, {label}, recording={recording}"
+        );
+        if let Some(drop) = drop {
+            let commands = editor.transfer_to_track(&session, drop).unwrap();
+            session.apply(session.stamp(), &commands).unwrap();
+            let after = session.document().manifest();
+            assert_eq!(after["master"]["devices"], before["tracks"][0]["devices"]);
+            assert_eq!(
+                after["tracks"][0]["devices"].as_array().unwrap().len(),
+                usize::from(copy)
+            );
+            session.undo(session.stamp()).unwrap();
+        }
+        assert_eq!(session.document().manifest(), &before);
+        assert!(!session.can_undo());
+    }
+}

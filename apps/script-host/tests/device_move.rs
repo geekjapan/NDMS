@@ -363,10 +363,12 @@ fn an_instrument_move_replaces_automation_and_keeps_its_identity_in_one_undo() {
     let mut session = session(json!([
         {"type":1,"name":"Source","instrument":{"kind":6,"name":"Moving Volt","bypassed":true,"opaque":"keep"},
             "midiClips":[{"start":0,"length":2,"notes":[]}],
-            "automation":[{"target":2,"deviceIndex":-1,"paramIndex":0,"points":[{"beat":2,"value":0.5}]}]},
+            "automation":[{"target":2,"deviceIndex":-1,"paramIndex":0,"points":[{"beat":4,"value":0.8}]},
+                          {"target":3,"deviceIndex":-1,"pluginParamId":"volume","points":[{"beat":2,"value":0.5}]}]},
         {"type":1,"name":"Destination","instrument":{"kind":6,"name":"Replaced Volt"},
             "automation":[{"target":2,"deviceIndex":-1,"paramIndex":0,"points":[{"beat":1,"value":0.2}]},
-                          {"target":0,"points":[{"beat":1,"value":0.75}]}]}
+                          {"target":0,"points":[{"beat":1,"value":0.75}]},
+                          {"target":3,"deviceIndex":-1,"pluginParamId":"volume","points":[{"beat":1,"value":0.1}]}]}
     ]));
     let from = session.track_id(0).unwrap();
     let to = session.track_id(1).unwrap();
@@ -380,7 +382,7 @@ fn an_instrument_move_replaces_automation_and_keeps_its_identity_in_one_undo() {
             const report = nota.move_device_to_track({trackId,chain:'instrument',index:99,targetTrackId});
             const tracks = nota.get_overview().tracks.map(t=>[t.id,t.instrumentOff]);
             const lanes = nota.list_automation({trackId:targetTrackId}).map(l=>[l.index,l.target,l.pointCount]);
-            const points = nota.get_automation_points({trackId:targetTrackId,laneIndex:0});
+            const points = [0,2].map(laneIndex=>nota.get_automation_points({trackId:targetTrackId,laneIndex}));
             const device = {track:targetTrackId,chain:'instrument'};
             const state = nota.set_device_params({device,raw:[{index:1,value:0.25}]});
             return {report,tracks,lanes,points,name:state.identity.name,value:state.parameters[1].value};
@@ -398,8 +400,8 @@ fn an_instrument_move_replaces_automation_and_keeps_its_identity_in_one_undo() {
         json!({
             "report":{"index":0,"sidechainCleared":false,"linksDropped":false,"sourceTrackRemoved":true},
             "tracks":[[to,true]],
-            "lanes":[[0,"device_param",1],[1,"volume",1]],
-            "points":[{"beat":2,"value":0.5,"curve":0}],
+            "lanes":[[0,"device_param",1],[1,"volume",1],[2,"device_param",1]],
+            "points":[[{"beat":1,"value":0.2,"curve":0}],[{"beat":2,"value":0.5,"curve":0}]],
             "name":"Moving Volt","value":0.25
         })
     );
@@ -412,13 +414,51 @@ fn an_instrument_move_replaces_automation_and_keeps_its_identity_in_one_undo() {
         .builtin_parameter_values(session.document(), &track["instrument"])
         .unwrap();
     assert_eq!(saved[1], 0.25);
-    assert_eq!(track["automation"][0], before["tracks"][0]["automation"][0]);
+    assert_eq!(track["automation"][0], before["tracks"][1]["automation"][0]);
     assert_eq!(track["automation"][1], before["tracks"][1]["automation"][1]);
+    assert_eq!(track["automation"][2], before["tracks"][0]["automation"][1]);
     session.undo(result.stamp).unwrap();
     assert_eq!(session.document().manifest(), &before);
     assert_eq!(session.device_id(from, INSTRUMENT, 0), Some(original));
     assert_eq!(session.device_id(to, INSTRUMENT, 0), Some(replaced));
     assert!(!session.can_undo());
+}
+
+#[test]
+fn scripted_instrument_transfers_follow_the_named_control_across_different_indices() {
+    let host = host();
+    let cancel = Cancellation::default();
+    for copy in [false, true] {
+        let mut session = session(json!([
+            {"type":1,"instrument":{"kind":6,"name":"Volt"}},
+            {"type":1,"instrument":{"kind":7,"name":"Bass"},
+                "automation":[{"target":3,"pluginParamId":"volume","points":[{"beat":1,"value":0.25}]}]}
+        ]));
+        let before = session.document().manifest().clone();
+        let source = r#"
+            tool({can:'destroy',run() {
+                const [trackId,targetTrackId] = nota.get_overview().tracks.map(t=>t.id);
+                const laneIndex = nota.add_instrument_param_automation({trackId,paramId:'volume'});
+                nota.set_automation_points({trackId,laneIndex,points:[{beat:1,value:0.75,curve:0}]});
+                nota.move_device_to_track({trackId,chain:'instrument',index:0,targetTrackId,copy:COPY});
+                const lanes = nota.list_automation({trackId:targetTrackId});
+                return lanes.map(l=>[l.paramIndex,nota.get_automation_points({trackId:targetTrackId,laneIndex:l.index})[0].value]);
+            }});
+        "#.replace("COPY", &copy.to_string());
+        let staged = stage(&host, &session, &source, &cancel).unwrap();
+        let result = host
+            .commit_with_destroy_confirmation(&mut session, staged, &cancel)
+            .unwrap();
+        let expected = if copy { 0.25 } else { 0.75 };
+        assert_eq!(result.result, json!([[42, expected]]));
+        let lanes = &session.document().manifest()["tracks"][usize::from(copy)]["automation"];
+        assert_eq!(lanes.as_array().unwrap().len(), 1);
+        assert_eq!(lanes[0]["pluginParamId"], "volume");
+        assert_eq!(lanes[0]["points"][0]["value"], expected);
+        session.undo(result.stamp).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+        assert!(!session.can_undo());
+    }
 }
 
 #[test]

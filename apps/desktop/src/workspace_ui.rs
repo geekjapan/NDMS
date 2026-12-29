@@ -1684,13 +1684,22 @@ impl Desktop {
                 if next == Tab::Devices {
                     let mut commands = Vec::new();
                     ui.add_enabled_ui(!blocked, |ui| {
-                        self.device_editor.show_dock(
-                            ui,
-                            &workspace.session,
-                            devices_track,
-                            language,
-                            &mut commands,
-                        );
+                        if workspace.arrangement.master_selected {
+                            self.device_editor.show_master_chain(
+                                ui,
+                                &workspace.session,
+                                language,
+                                &mut commands,
+                            );
+                        } else {
+                            self.device_editor.show_dock(
+                                ui,
+                                &workspace.session,
+                                devices_track,
+                                language,
+                                &mut commands,
+                            );
+                        }
                     });
                     if !commands.is_empty() {
                         actions.push(Action::PanelCommands(workspace.session.stamp(), commands));
@@ -2343,13 +2352,22 @@ impl Desktop {
                     }
                     let mut commands = Vec::new();
                     ui.add_enabled_ui(!blocked, |ui| {
-                        self.device_editor.show_dock(
-                            ui,
-                            &workspace.session,
-                            workspace.selected_track(),
-                            language,
-                            &mut commands,
-                        );
+                        if workspace.arrangement.master_selected {
+                            self.device_editor.show_master_chain(
+                                ui,
+                                &workspace.session,
+                                language,
+                                &mut commands,
+                            );
+                        } else {
+                            self.device_editor.show_dock(
+                                ui,
+                                &workspace.session,
+                                workspace.selected_track(),
+                                language,
+                                &mut commands,
+                            );
+                        }
                     });
                     if !commands.is_empty() {
                         actions.push(Action::PanelCommands(workspace.session.stamp(), commands));

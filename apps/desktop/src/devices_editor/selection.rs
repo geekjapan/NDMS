@@ -17,7 +17,7 @@ use super::{
     Card, Chain, DeviceEditor, card_name,
     clipboard::{self, Action},
     is_plugin, kind, rack_kind, stage_values, track_name,
-    transfer::{DeviceDrag, effect_transfer_commands},
+    transfer::{DeviceDrag, HeaderDrag, effect_transfer_commands},
 };
 
 #[derive(Default)]
@@ -223,6 +223,71 @@ impl DeviceEditor {
         self.select_one(Some(device));
     }
 
+    pub(crate) fn show_master_chain(
+        &mut self,
+        ui: &mut Ui,
+        session: &ProjectSession,
+        language: crate::settings::Language,
+        commands: &mut Vec<Command>,
+    ) {
+        if self.detached_target().is_some() {
+            self.show_dock(ui, session, None, language, commands);
+            return;
+        }
+        self.track_selection(Some((session.stamp().generation, TrackId::MASTER)));
+        self.racks.cancel_confirmation();
+        self.cancel_instrument_transfer();
+        let manifest = session.document().manifest();
+        let node = &manifest["master"];
+        let chain = Chain {
+            session,
+            track: TrackId::MASTER,
+            tracks: crate::song::array(&manifest["tracks"]),
+            node,
+            len: stage_values(node, DeviceKind::Audio).len(),
+            language,
+        };
+        ui.label(crate::theme::strong("Master · Audio Effects", 15.0));
+        ui.separator();
+        egui::ScrollArea::vertical()
+            .id_salt("master-device-chain")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let cards = chain_cards(chain);
+                if cards.is_empty() {
+                    ui.label(crate::theme::secondary("No audio effects"));
+                }
+                for &card in &cards {
+                    ui.push_id(card.id, |ui| {
+                        let name = card_name(card);
+                        let title = ui
+                            .add(
+                                Button::new(crate::theme::strong(&name, 13.0))
+                                    .selected(self.is_selected(card.id))
+                                    .sense(egui::Sense::click_and_drag())
+                                    .min_size(egui::vec2(ui.available_width(), 22.0))
+                                    .truncate(),
+                            )
+                            .on_hover_text(name);
+                        if title.clicked() {
+                            self.select_card(card.id, chain, ui.input(|input| input.modifiers));
+                        } else if title.secondary_clicked() && !self.is_selected(card.id) {
+                            self.select_one(Some(card.id));
+                        }
+                        self.header_drag(ui, &title, card, chain, commands);
+                        title.context_menu(|ui| {
+                            let selected: Vec<_> = cards
+                                .iter()
+                                .copied()
+                                .filter(|card| self.is_selected(card.id))
+                                .collect();
+                            move_to_track_menu(ui, chain, &selected, commands);
+                        });
+                    });
+                }
+            });
+    }
+
     pub(super) fn header_drag(
         &self,
         ui: &Ui,
@@ -234,7 +299,7 @@ impl DeviceEditor {
         if !title.enabled()
             || self.racks.has_confirmation()
             || self.instrument_transfer.is_some()
-            || ui.input(DeviceDrag::input_interrupted)
+            || ui.input(HeaderDrag::input_interrupted)
         {
             return;
         }
@@ -265,7 +330,7 @@ impl DeviceEditor {
         if drag.stamp != stamp || drag.track != chain.track || drag.stage != card.stage {
             return;
         }
-        let Some((pointer, release)) = drag.pointer_in(ui, title.interact_rect) else {
+        let Some((pointer, release)) = drag.header.pointer_in(ui, title.interact_rect) else {
             return;
         };
         if release.is_none() && !title.contains_pointer() {
@@ -310,9 +375,11 @@ impl DeviceEditor {
                         .expect("reordered device");
                     let item = current.remove(old);
                     current.insert(index, item);
-                    commands.push(Command::MoveDevice {
-                        device: candidate.id,
-                        index,
+                    let device = candidate.id;
+                    commands.push(if chain.track == TrackId::MASTER {
+                        Command::MoveMasterDeviceCard { device, index }
+                    } else {
+                        Command::MoveDevice { device, index }
                     });
                 }
             }
@@ -778,50 +845,7 @@ impl DeviceEditor {
                 ui.close();
             }
         } else if can_copy {
-            ui.menu_button("Move to track", |ui| {
-                let mut has_destination = false;
-                for (index, destination) in chain.tracks.iter().enumerate() {
-                    let Some(track) = chain
-                        .session
-                        .track_id(index)
-                        .filter(|track| *track != chain.track)
-                    else {
-                        continue;
-                    };
-                    if destination["type"].as_u64() != Some(1)
-                        && selected
-                            .iter()
-                            .any(|member| member.stage == DeviceKind::Midi)
-                    {
-                        continue;
-                    }
-                    has_destination = true;
-                    let name = track_name(destination, index);
-                    if selected.iter().any(|member| {
-                        ndms_session::effect_uses_sidechain(
-                            chain.node,
-                            member.stage,
-                            member.slot,
-                            index,
-                        )
-                    }) {
-                        ui.add_enabled(false, Button::new(format!("{name} (sidechain source)")));
-                        continue;
-                    }
-                    if ui.button(name).clicked() {
-                        commands.extend(effect_transfer_commands(
-                            &selected,
-                            destination,
-                            track,
-                            false,
-                        ));
-                        ui.close();
-                    }
-                }
-                if !has_destination {
-                    ui.label("No compatible destination tracks.");
-                }
-            });
+            move_to_track_menu(ui, chain, &selected, commands);
         }
         let label = if multiple {
             "Remove selected"
@@ -865,6 +889,67 @@ impl DeviceEditor {
             commands.extend(removal);
         }
     }
+}
+
+fn move_to_track_menu(
+    ui: &mut Ui,
+    chain: Chain<'_>,
+    selected: &[Card<'_>],
+    commands: &mut Vec<Command>,
+) {
+    ui.menu_button("Move to track", |ui| {
+        let mut has_destination = false;
+        for (index, destination) in chain.tracks.iter().enumerate() {
+            let Some(track) = chain
+                .session
+                .track_id(index)
+                .filter(|track| *track != chain.track)
+            else {
+                continue;
+            };
+            if destination["type"].as_u64() != Some(1)
+                && selected
+                    .iter()
+                    .any(|member| member.stage == DeviceKind::Midi)
+            {
+                continue;
+            }
+            has_destination = true;
+            let name = track_name(destination, index);
+            if selected.iter().any(|member| {
+                ndms_session::effect_uses_sidechain(chain.node, member.stage, member.slot, index)
+            }) {
+                ui.add_enabled(false, Button::new(format!("{name} (sidechain source)")));
+                continue;
+            }
+            if ui.button(name).clicked() {
+                commands.extend(effect_transfer_commands(
+                    selected,
+                    destination,
+                    track,
+                    false,
+                ));
+                ui.close();
+            }
+        }
+        if chain.track != TrackId::MASTER
+            && selected.iter().all(|card| card.stage == DeviceKind::Audio)
+        {
+            has_destination = true;
+            if ui.button("Master").clicked() {
+                commands.extend(effect_transfer_commands(
+                    selected,
+                    &chain.session.document().manifest()["master"],
+                    TrackId::MASTER,
+                    false,
+                ));
+                ui.close();
+            }
+        }
+        if !has_destination {
+            ui.label("No compatible destination tracks.");
+        }
+    });
 }
 
 fn bypassed(card: Card<'_>) -> bool {

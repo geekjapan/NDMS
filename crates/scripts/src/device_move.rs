@@ -226,7 +226,7 @@ fn stage_instrument_move(
     let kind = selected.kind;
     project
         .automation
-        .transfer_instrument(source, target, copy)?;
+        .transfer_instrument(source, target, copy, to.instrument_kind, kind)?;
     let cleared = project
         .sidechains
         .transfer_instrument(source, target, kind, bypassed)?;

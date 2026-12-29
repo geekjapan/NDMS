@@ -886,6 +886,7 @@ impl<'a> Candidate<'a> {
             | InsertDevice { .. }
             | AppendMasterBuiltinEffect { .. }
             | MoveDevice { .. }
+            | MoveMasterDeviceCard { .. }
             | MoveDeviceToTrack { .. }
             | TransferDeviceCard { .. }
             | PasteDeviceClipboard { .. }
