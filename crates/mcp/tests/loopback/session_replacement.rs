@@ -174,3 +174,54 @@ fn audio_transfer_checks_the_source_before_committing_the_replacement() {
     assert_eq!(session.document().manifest(), &before);
     assert!(session.can_redo());
 }
+
+#[test]
+fn set_session_notes_can_shorten_or_clear_expressive_notes_in_one_undo() {
+    let mut session = project();
+    let mut server =
+        McpServer::start_with_toolsets(0, Toolsets::parse("session").unwrap()).unwrap();
+    let track = session.track_id(0).unwrap();
+    let before = session.document().manifest().clone();
+    let clip = session.session_clip_id(track, 0).unwrap();
+    let short = json!({"pitch":66,"length":0.25,"velocity":0.75,"start":0});
+    let set = |notes: Value| json!({"trackId":track,"scene":0,"notes":notes});
+    for notes in [json!([]), json!([short])] {
+        let stamp = session.stamp();
+        owner(&mut server, &mut session, |client| {
+            let invalid = set(json!([short,{"pitch":200,"length":1,"velocity":0.5,"start":1}]));
+            assert_eq!(
+                client.tool("set_session_notes", invalid, None)["result"]["isError"],
+                true
+            );
+            result(&client.tool("set_session_notes", set(notes.clone()), Some(&json!(stamp))));
+            assert_eq!(
+                client.tool("set_session_notes", set(json!([])), Some(&json!(stamp)))["result"]["isError"],
+                true
+            );
+            let read = result(&client.tool(
+                "get_session_notes",
+                json!({"trackId":track,"scene":0}),
+                None,
+            ));
+            assert_eq!(
+                read.as_array().unwrap().len(),
+                notes.as_array().unwrap().len()
+            );
+        });
+        let after = session.document().manifest().clone();
+        let slot = &after["tracks"][0]["sessionSlots"][0];
+        if notes == json!([]) {
+            assert_eq!(slot["notes"], json!([]));
+        } else {
+            assert_eq!(slot["notes"][0]["length"], 0.25);
+            assert_eq!(slot["notes"][0]["mpe"]["bend"], json!([0, 0, 0.25, 0.5]));
+        }
+        assert_eq!(slot["launchMode"], 1);
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.session_clip_id(track, 0), Some(clip));
+        assert_eq!(session.document().manifest(), &before);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &after);
+        session.undo(session.stamp()).unwrap();
+    }
+}

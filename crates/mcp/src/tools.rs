@@ -435,7 +435,7 @@ static TOOLS: &[Tool] = &[
     tool!("add_session_midi_clip", ["session"], Change, "Create a looping MIDI clip in an empty Session slot.", "trackId":"integer","scene":"integer","lengthBeats":"number?" = 4),
     tool!("clear_session_slot", ["session"], Destroy, "Clear the clip in a Session slot, or return false if it is empty.", "trackId":"integer","scene":"integer"),
     tool!("copy_session_slot", ["session"], Destroy, "Copy or move a Session clip to a track of the same kind. Replace the destination in one undo step.", "srcTrackId":"integer","srcScene":"integer","dstTrackId":"integer","dstScene":"integer","move":"boolean?" = false),
-    tool!("set_session_notes", ["session"], Destroy, "Replace the notes of an existing Session MIDI clip.", "trackId":"integer","scene":"integer","notes":"notes"),
+    tool!("set_session_notes", ["session"], Destroy, "Replace all notes in a Session MIDI clip. Omitted notes are deleted. Shorter notes keep their expression scaled to fit.", "trackId":"integer","scene":"integer","notes":"notes"),
     tool!("set_session_slot_length", ["session"], Change, "Set the loop length of a Session MIDI slot.", "trackId":"integer","scene":"integer","lengthBeats":"number"),
     tool!("session_slot_to_arrangement", ["session"], Change, "Copy a Session slot to an arrangement beat on its own track. Returns the new clip index.", "trackId":"integer","scene":"integer","startBeat":"number"),
     tool!("arrangement_clip_to_session", ["session"], Destroy, "Copy an authored arrangement clip into a Session slot, replacing its clip in one undo step.", "trackId":"integer","clipIndex":"integer","scene":"integer"),
