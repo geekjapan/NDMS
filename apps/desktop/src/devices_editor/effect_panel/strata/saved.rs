@@ -30,6 +30,20 @@ pub(super) struct SavedLoop {
     pub(super) layers: Vec<Layer>,
 }
 
+pub(super) fn bars(ui: &Ui, panel: &Panel<'_>, reference: &str) -> Option<u32> {
+    let key = ui
+        .id()
+        .with(("strata-bars", panel.stamp.generation, reference));
+    if let Some(bars) = ui.data(|d| d.get_temp::<Option<u32>>(key)) {
+        return bars;
+    }
+    let bars = open(panel, reference)
+        .filter(|file| file.length > 0 && !file.layers.is_empty())
+        .map(|file| file.bars);
+    ui.data_mut(|d| d.insert_temp(key, bars));
+    bars
+}
+
 impl Cache {
     fn start(ui: &Ui, panel: &Panel<'_>, reference: &str) -> Self {
         let read = Arc::new(OnceLock::new());
@@ -129,6 +143,7 @@ fn open(panel: &Panel<'_>, reference: &str) -> Option<LoopFile<BufReader<File>>>
 
 struct LoopFile<R> {
     reader: R,
+    bars: u32,
     rate: u32,
     length: usize,
     layers: Vec<Layer>,
@@ -149,6 +164,7 @@ impl<R: Read + Seek> LoopFile<R> {
             .collect();
         Some(Self {
             reader,
+            bars: info.bars,
             rate: info.sample_rate,
             length: info.frames,
             layers,
@@ -176,6 +192,7 @@ impl<R: Read + Seek> LoopFile<R> {
             rate,
             length,
             layers,
+            ..
         } = self;
         let mut sum = Vec::new();
         sum.try_reserve_exact(length).ok()?;

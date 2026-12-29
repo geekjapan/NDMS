@@ -214,6 +214,69 @@ fn feed(effect: &mut Effect, frames: usize, signal: impl Fn(usize) -> [f32; 2]) 
 }
 
 #[test]
+fn small_strata_counts_in_cancels_and_shows_the_queued_transport() {
+    use crate::devices_editor::{
+        effect_panel::tests::frame_with_request, tests::find_text_position,
+    };
+
+    let ctx = test_context();
+    let mut song = session(15);
+    let device = song
+        .device_id(song.track_id(0).unwrap(), DeviceKind::Audio, 0)
+        .unwrap();
+    song.apply(
+        song.stamp(),
+        &[4, 7].map(|index| Command::SetDeviceParameter {
+            device,
+            index,
+            value: 1.0,
+        }),
+    )
+    .unwrap();
+    let mut effect = Effect::prepare(
+        &song.document().manifest()["tracks"][0]["devices"][0],
+        48_000,
+        256,
+    )
+    .unwrap();
+    let observer = effect.enable_observation().unwrap();
+    let draw = |events| frame_with_request(&ctx, &song, events, 146.0, Some((48_000.0, &observer)));
+    let press = |effect: &mut Effect, name| {
+        let pos = text_position(&draw(vec![]).0.shapes, name);
+        let (_, changes, request) = draw(click(pos, PointerButton::Primary));
+        assert!(changes.is_empty());
+        let Some(Request::DeviceAction(action)) = request else {
+            panic!("missing {name}")
+        };
+        assert!(effect.device_action(action.id, action.index, action.value));
+    };
+    press(&mut effect, "Record");
+    feed(&mut effect, 24_000, pulse);
+    let count = draw(vec![]).0;
+    text_position(&count.shapes, "−2");
+    text_position(&count.shapes, "Count-in");
+    assert!(find_text_position(&count.shapes, "Layer 1").is_none());
+    let disabled = text_position(&count.shapes, "Play");
+    assert!(draw(click(disabled, PointerButton::Primary)).2.is_none());
+    press(&mut effect, "Stop");
+    feed(&mut effect, 1, pulse);
+    assert_eq!(observer.strata_status().unwrap().layers, 0);
+    press(&mut effect, "Record");
+    feed(&mut effect, 72_000, |_| [0.0; 2]);
+    feed(&mut effect, 1_000, pulse);
+    press(&mut effect, "Play");
+    feed(&mut effect, 256, pulse);
+    text_position(&draw(vec![]).0.shapes, "Queued · Play");
+    feed(&mut effect, 72_000 - 1_256 + 24_000, pulse);
+    text_position(&draw(vec![]).0.shapes, "1.2");
+    press(&mut effect, "Overdub");
+    feed(&mut effect, 48_000, pulse);
+    let status = observer.strata_status().unwrap();
+    assert!(status.recording);
+    assert_eq!(status.layers, 2);
+}
+
+#[test]
 fn stratas_live_muted_layer_paints_its_wave_and_exports_original_stereo() {
     let ctx = test_context();
     let mut song = session(15);
