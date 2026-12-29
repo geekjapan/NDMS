@@ -33,7 +33,7 @@ pub(super) struct Entry {
     id: String,
     name: String,
     kind: BundleScriptKind,
-    digest: [u8; 32],
+    pub(super) digest: [u8; 32],
     enabled: bool,
     fingerprint: ndms_scripts::Fingerprint,
     directory: LibraryDirectoryIdentity,

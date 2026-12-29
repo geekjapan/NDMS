@@ -1731,18 +1731,24 @@ fn install_bridge<'js>(
             let params = value
                 .into_object()
                 .and_then(|item| item.get::<_, rquickjs::Object>("params").ok());
-            declaration.first_numeric = params
+            declaration.parameter_order = params
                 .into_iter()
                 .flat_map(|params| params.keys::<String>())
                 .filter_map(Result::ok)
+                .filter(|name| declaration.params.contains_key(name))
+                .collect();
+            declaration.first_numeric = declaration
+                .parameter_order
+                .iter()
                 .find(|name| {
-                    declaration.params.get(name).is_some_and(|param| {
+                    declaration.params.get(*name).is_some_and(|param| {
                         matches!(
                             param.kind,
                             crate::ParameterKind::Number | crate::ParameterKind::Int
                         )
                     })
-                });
+                })
+                .cloned();
             state.declaration = Some(declaration);
             Ok(())
         }

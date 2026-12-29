@@ -676,7 +676,7 @@ impl Preferences {
                 && match binding.parameter {
                     Parameter::Device => matches!(binding.scope, Scope::Device { .. }),
                     Parameter::CueLevel => matches!(binding.scope, Scope::CueLevel { .. }),
-                    Parameter::Tool => matches!(&binding.scope, Scope::Tool { id, .. } if crate::scripting::valid_script_id(id)),
+                    Parameter::Tool => matches!(&binding.scope, Scope::Tool { id, .. } if crate::scripting::valid_midi_tool_id(id)),
                     Parameter::Cue => matches!(binding.scope, Scope::Fixed { .. }),
                     _ => matches!(binding.scope, Scope::Selected | Scope::Fixed { .. }),
                 }

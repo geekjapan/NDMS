@@ -3929,6 +3929,7 @@ fn shutdown_waits_for_script_execution_and_verification_without_applying_results
         let cancel = Cancellation::default();
         if checking {
             app.scripts.pending_approval = Some(PendingApproval {
+                remember: false,
                 stamp,
                 result: approval_result,
                 cancelled: false,
