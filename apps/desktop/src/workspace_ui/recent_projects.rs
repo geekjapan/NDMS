@@ -72,6 +72,15 @@ impl RecentProjects {
         }
     }
 
+    /// Lists nothing until the first check finds the folders.
+    pub(crate) fn unchecked(paths: Vec<PathBuf>) -> Self {
+        Self {
+            projects: paths.into_iter().map(RecentProject::unchecked).collect(),
+            due: true,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn paths(&self) -> impl Iterator<Item = &Path> {
         self.projects.iter().map(|project| project.path.as_path())
     }

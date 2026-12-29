@@ -47,6 +47,7 @@ impl Prepared {
 
 pub(crate) struct Launch {
     prepared: Receiver<Prepared>,
+    pub(crate) recent: Vec<PathBuf>,
     pub(crate) state_root: Option<PathBuf>,
     art: OnceCell<art::Art>,
 }
@@ -60,6 +61,7 @@ impl Launch {
     ) -> std::io::Result<Self> {
         let (send, prepared) = mpsc::channel();
         let context = ctx.clone();
+        let saved = recent.clone();
         std::thread::Builder::new()
             .name("ndms-startup".into())
             .spawn(move || {
@@ -69,6 +71,7 @@ impl Launch {
             })?;
         Ok(Self {
             prepared,
+            recent: saved,
             state_root,
             art: OnceCell::new(),
         })

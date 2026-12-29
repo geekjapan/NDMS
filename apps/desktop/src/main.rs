@@ -5494,7 +5494,10 @@ impl eframe::App for Desktop {
                 Ok(prepared) => self.finish_startup(prepared, launch.state_root, ctx),
                 Err(error) => {
                     self.finish_startup(
-                        startup::Prepared::read(Vec::new(), None),
+                        startup::Prepared {
+                            recent: workspace_ui::RecentProjects::unchecked(launch.recent),
+                            project: None,
+                        },
                         launch.state_root,
                         ctx,
                     );
