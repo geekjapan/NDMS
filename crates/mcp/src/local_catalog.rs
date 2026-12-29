@@ -335,6 +335,18 @@ pub(crate) struct LocalCatalogs {
 }
 
 impl LocalCatalogs {
+    pub(crate) async fn wait_for_sample(&self, name: &str, args: &Value) {
+        if matches!(name, "get_sample_info" | "find_similar_samples")
+            && let Some(view) = self
+                .samples
+                .as_ref()
+                .and_then(|catalog| catalog.folders.as_ref())
+            && let Some(path) = args["path"].as_str()
+        {
+            view.wait_for(path).await;
+        }
+    }
+
     pub fn models_visible(&self) -> bool {
         ONNX_ENABLED && self.host.models.is_some() && runtime_pin().is_some()
     }

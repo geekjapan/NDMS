@@ -317,3 +317,178 @@ fn f2267_replaced_files_and_roots_are_invisible_even_before_refresh() {
         assert_eq!(search(&mut app)[0]["name"], "NotApproved.wav");
     }
 }
+
+#[test]
+fn f2267_info_prioritizes_an_approved_pending_file_and_reuses_the_result() {
+    use std::time::Instant;
+    let ctx = Context::default();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let pack = root.join("Pending");
+    fs::create_dir(&pack).unwrap();
+    for i in 0..300 {
+        write(&pack.join(format!("Hit_{i:03}.wav")), 480, 0.08);
+    }
+    let target = pack.join("Z_Hit.wav");
+    write(&target, 4_800, 0.21);
+    let private = root.join("Private");
+    fs::create_dir(&private).unwrap();
+    write(&private.join("Secret.wav"), 4_800, 0.11);
+    let mut app = start(&ctx, &root);
+    app.browser.approve_folder(&ctx, &pack).unwrap();
+    app.browser.approve_folder(&ctx, &private).unwrap();
+    let start = Instant::now();
+    while !app.browser.index.analysing() {
+        app.browser
+            .pump(&ctx, &mut app.workspace.as_mut().unwrap().session, None, 0.)
+            .unwrap();
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::yield_now();
+    }
+    toggle(&mut app, &ctx, "Share folder · Pending");
+    let search = read(&mut app, &ctx, "search_samples", json!({"limit":500}));
+    assert!(search["stillAnalysing"].as_u64().unwrap() > 0);
+    assert_eq!(
+        search["samples"].as_array().unwrap().len() as u64
+            + search["stillAnalysing"].as_u64().unwrap(),
+        301
+    );
+    assert_eq!(
+        call(
+            &mut app,
+            &ctx,
+            "get_sample_info",
+            json!({"path":private.join("Secret.wav")})
+        )["result"]["isError"],
+        true
+    );
+    let wait = Instant::now();
+    let reply = crate::mcp_host::test_call(
+        &mut app,
+        &ctx,
+        "get_sample_info",
+        json!({"path":target}),
+        |app| {
+            if wait.elapsed() >= Duration::from_millis(100) {
+                app.browser
+                    .pump(&ctx, &mut app.workspace.as_mut().unwrap().session, None, 0.)
+                    .unwrap();
+            }
+        },
+    );
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    let info: Value =
+        serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(info["name"], "Z_Hit.wav");
+    finish(&mut app.browser, &ctx);
+    let all = read(&mut app, &ctx, "search_samples", json!({"limit":500}));
+    assert_eq!(all["samples"].as_array().unwrap().len(), 301);
+    assert_eq!(all["stillAnalysing"], 0);
+    assert_eq!(all["samples"][300], info);
+}
+
+#[test]
+fn f2267_cached_then_requested_then_latest_pack_precede_normal_analysis() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let paths = [
+        "A/Hi.wav",
+        "Old/B.wav",
+        "New/z.wav",
+        "New/a.wav",
+        "New/Z2.wav",
+        "Z/Hit.wav",
+        "Z/Keep.wav",
+        "Private.wav",
+    ]
+    .map(|name| root.join(name));
+    for path in &paths {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        write(path, 480, 0.08);
+    }
+    let cache = root.join("cache.json");
+    let (ask, requests) = mpsc::channel();
+    let cancel = Cancellation::default();
+    let mut record = Record::read(&paths[6], signature(&paths[6]).unwrap(), &cancel).unwrap();
+    record.timbre = [0.625; 16];
+    save(
+        &cache,
+        &BTreeMap::from([(paths[6].clone(), record)]),
+        &cancel,
+    )
+    .unwrap();
+    for i in [7, 5, 5] {
+        ask.send(paths[i].clone()).unwrap();
+    }
+    let (send, results) = mpsc::sync_channel(10);
+    index(
+        paths[..7].to_vec(),
+        vec![root.join("New"), root.join("Old")],
+        requests,
+        Some(&cache),
+        &cancel,
+        send,
+    );
+    let received = results
+        .into_iter()
+        .filter_map(|update| match update {
+            Update::File(path, Some(_)) => Some(path),
+            Update::Finished(true) => None,
+            _ => panic!("unexpected analysis failure"),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(received, [6, 5, 3, 2, 4, 1, 0].map(|i| paths[i].clone()));
+    let records = load(&cache).unwrap();
+    assert_eq!(records[&paths[6]].timbre, [0.625; 16]);
+    assert!(!records.contains_key(&paths[7]));
+}
+
+#[test]
+fn f2267_revoke_or_stop_while_loopback_is_waiting_for_a_file() {
+    use ndms_mcp::SampleFolderIndex;
+    use std::net::TcpStream;
+    let ctx = Context::default();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let mut app = start(&ctx, &root);
+    for stop in [false, true] {
+        let mut index = SampleFolderIndex::default();
+        let (started, wait) = mpsc::channel();
+        index.queue("Pending.wav", move || {
+            started.send(()).unwrap();
+        });
+        let server = app.mcp.server.as_mut().unwrap();
+        server.set_sample_catalog(Some(index.catalog())).unwrap();
+        let address = server.local_addr();
+        let mut stream = TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+            "name":"get_sample_info","arguments":{"path":"Pending.wav"}
+        }})
+        .to_string();
+        write!(stream,"POST /mcp HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",body.len()).unwrap();
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        if stop {
+            app.stop_mcp();
+        } else {
+            drop(index);
+            server.set_sample_catalog(None).unwrap();
+        }
+        let mut output = String::new();
+        let read = stream.read_to_string(&mut output);
+        if stop {
+            assert!(output.is_empty(), "A stopped server returned metadata");
+            if let Err(error) = read {
+                assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+            }
+        } else {
+            read.unwrap();
+            let body: Value =
+                serde_json::from_str(output.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(body["result"]["isError"], true, "{body}");
+            assert!(!output.contains("Pending.wav"));
+        }
+    }
+}

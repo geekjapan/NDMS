@@ -14,7 +14,6 @@ pub(super) struct Sharing {
     roots: BTreeMap<PathBuf, Arc<LibraryDirectory>>,
     published: Option<SampleFolderIndex>,
     dirty: bool,
-    pending: usize,
     checked: Option<Instant>,
     error: Option<&'static str>,
 }
@@ -24,7 +23,6 @@ impl Sharing {
         if self.published.take().is_some() {
             self.dirty = true;
         }
-        self.pending = 0;
     }
 
     fn check_roots(&mut self) {
@@ -91,23 +89,24 @@ impl Sharing {
             })
             .is_err()
         {
+            index.skip(absolute);
             self.error = Some("Some sample names or metadata could not be shared.");
         }
     }
 
     pub(super) fn completed(&mut self, path: &Path, item: Option<Indexed>) {
-        if self.published.is_none() || !self.roots.keys().any(|root| path.starts_with(root)) {
-            return;
-        }
-        self.pending = self.pending.saturating_sub(1);
         if let Some(item) = item {
             self.add(path, item);
+        } else if let Some(index) = &mut self.published
+            && let Some(path) = path.to_str()
+        {
+            index.skip(path);
         }
     }
 
-    pub(super) fn progress(&mut self, running: bool) {
+    pub(super) fn finish(&mut self) {
         if let Some(index) = &mut self.published {
-            index.set_pending(if running { self.pending } else { 0 });
+            index.finish();
         }
     }
 }
@@ -186,19 +185,28 @@ impl BrowserState {
         }
         if share.roots.is_empty() {
             server.set_sample_catalog(None)?;
+        } else if self.index.refresh {
+            // A fresh scan will supply both the paths and its priority queue.
+            return Ok(());
         } else {
             share.published = Some(SampleFolderIndex::default());
             for entry in &self.library {
                 if let Some(&item) = self.index.entries.get(&entry.path) {
                     share.add(&entry.path, item);
-                } else if supported(&entry.path)
+                } else if let Some(worker) = &self.index.worker
+                    && supported(&entry.path)
                     && !self.index.skipped.contains(&entry.path)
                     && share.roots.keys().any(|r| entry.path.starts_with(r))
+                    && let Some(path) = entry.path.to_str()
+                    && let Some(index) = &mut share.published
                 {
-                    share.pending += 1;
+                    let priority = worker.prioritize.clone();
+                    let file = entry.path.clone();
+                    index.queue(path, move || {
+                        let _ = priority.try_send(file.clone());
+                    });
                 }
             }
-            share.progress(self.index.worker.is_some() || self.index.refresh);
             server.set_sample_catalog(share.published.as_ref().map(SampleFolderIndex::catalog))?;
         }
         share.dirty = false;

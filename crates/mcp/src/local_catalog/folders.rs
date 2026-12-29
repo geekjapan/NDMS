@@ -3,22 +3,32 @@
 
 use super::*;
 use std::hash::{BuildHasher, RandomState};
-use std::sync::{RwLock, Weak};
+use std::sync::RwLock;
+use tokio::sync::watch;
 
 /// The desktop owns this grant. Dropping it invalidates even an in-flight read.
 /// This view contains metadata only and cannot authorize loading or preview.
-#[derive(Default)]
 pub struct SampleFolderIndex {
     rows: Arc<RwLock<Rows>>,
-    grant: Arc<()>,
+    progress: watch::Sender<()>,
     ids: RandomState,
+}
+
+impl Default for SampleFolderIndex {
+    fn default() -> Self {
+        Self {
+            rows: Arc::default(),
+            progress: watch::channel(()).0,
+            ids: RandomState::new(),
+        }
+    }
 }
 
 #[derive(Default)]
 struct Rows {
     by_id: BTreeMap<String, Arc<Row>>,
     ordered: BTreeMap<(String, String), Arc<Row>>,
-    pending: usize,
+    pending: BTreeMap<String, Box<dyn Fn() + Send + Sync>>,
 }
 
 struct Row {
@@ -29,7 +39,7 @@ struct Row {
 
 pub(super) struct View {
     rows: Arc<RwLock<Rows>>,
-    grant: Weak<()>,
+    progress: watch::Receiver<()>,
     ids: RandomState,
 }
 
@@ -45,7 +55,7 @@ impl SampleFolderIndex {
             still_analysing: 0,
             folders: Some(View {
                 rows: self.rows.clone(),
-                grant: Arc::downgrade(&self.grant),
+                progress: self.progress.subscribe(),
                 ids: self.ids.clone(),
             }),
         }
@@ -72,13 +82,42 @@ impl SampleFolderIndex {
             pitch_only,
             current: Box::new(current),
         });
+        let ready = rows.pending.remove(&id).is_some();
         rows.by_id.insert(id.clone(), row.clone());
         rows.ordered.insert((relative.to_lowercase(), id), row);
+        if ready {
+            self.progress.send_replace(());
+        }
         Ok(())
     }
 
-    pub fn set_pending(&mut self, pending: usize) {
-        self.rows.write().expect("sample index").pending = pending;
+    /// Only files from the owner's scan may be moved to the front of the queue.
+    pub fn queue(&mut self, path: &str, prioritize: impl Fn() + Send + Sync + 'static) {
+        let id = self.id_for(path);
+        self.rows
+            .write()
+            .expect("sample index")
+            .pending
+            .insert(id, Box::new(prioritize));
+    }
+
+    pub fn skip(&mut self, path: &str) {
+        let id = self.id_for(path);
+        if self
+            .rows
+            .write()
+            .expect("sample index")
+            .pending
+            .remove(&id)
+            .is_some()
+        {
+            self.progress.send_replace(());
+        }
+    }
+
+    pub fn finish(&mut self) {
+        self.rows.write().expect("sample index").pending.clear();
+        self.progress.send_replace(());
     }
 }
 
@@ -93,25 +132,51 @@ impl std::fmt::Debug for View {
 }
 
 impl View {
+    fn reference(&self, path: &str) -> String {
+        // Client paths are only lookup keys. They never reach the filesystem.
+        path.strip_prefix(SAMPLE_PREFIX)
+            .map_or_else(|| path_id(&self.ids, path), str::to_owned)
+    }
+
+    pub(super) async fn wait_for(&self, path: &str) {
+        let id = self.reference(path);
+        let mut progress = self.progress.clone();
+        {
+            let rows = self.rows.read().expect("sample index");
+            let Some(prioritize) = rows.pending.get(&id) else {
+                return;
+            };
+            prioritize();
+        }
+        while self
+            .rows
+            .read()
+            .expect("sample index")
+            .pending
+            .contains_key(&id)
+        {
+            if progress.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+
     pub(super) fn query(&self, name: &str, args: &Value) -> Result<Value, String> {
         let check = || {
-            self.grant
-                .upgrade()
+            self.progress
+                .has_changed()
                 .map(|_| ())
-                .ok_or("Sample folder sharing was revoked")
+                .map_err(|_| "Sample folder sharing was revoked")
         };
         check()?;
         let value = match name {
             "search_samples" => self.search(args)?,
             "get_sample_info" | "find_similar_samples" => {
-                // An exact path supplied by the client is only a lookup key. No path
-                // received from MCP is ever passed to the filesystem or the owner.
-                let path = args["path"]
-                    .as_str()
-                    .ok_or("Unknown approved sample reference")?;
-                let id = path
-                    .strip_prefix(SAMPLE_PREFIX)
-                    .map_or_else(|| path_id(&self.ids, path), str::to_owned);
+                let id = self.reference(
+                    args["path"]
+                        .as_str()
+                        .ok_or("Unknown approved sample reference")?,
+                );
                 let row = self
                     .rows
                     .read()
@@ -153,7 +218,7 @@ impl View {
                 })
                 .map(|(_, row)| row.clone())
                 .collect::<Vec<_>>();
-            (matches, rows.pending)
+            (matches, rows.pending.len())
         };
         let samples: Vec<_> = matches
             .iter()
@@ -223,7 +288,9 @@ mod tests {
                 .unwrap();
         }
         assert!(index.insert(sample(0), "duplicate", true, || true).is_err());
-        index.set_pending(9);
+        for i in 0..9 {
+            index.queue(&format!("pending-{i}"), || {});
+        }
         let catalog = index.catalog();
         let query = |args| catalog.query_metadata("search_samples", args).unwrap();
         let results = query(json!({"limit":2}));

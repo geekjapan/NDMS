@@ -133,6 +133,8 @@ enum Update {
 
 fn index(
     paths: Vec<PathBuf>,
+    priority: Vec<PathBuf>,
+    requests: mpsc::Receiver<PathBuf>,
     cache: Option<&Path>,
     cancel: &Cancellation,
     send: mpsc::SyncSender<Update>,
@@ -140,31 +142,57 @@ fn index(
     let mut old = cache.and_then(load).unwrap_or_default();
     let mut records = Records::new();
     let mut changed = old.len() != paths.len();
-    // Only a fresh folder scan can supply paths to open. Cached names grant no access.
+    let order = |path: PathBuf| {
+        let rank = priority
+            .iter()
+            .position(|root| path.starts_with(root))
+            .unwrap_or(priority.len());
+        (rank, path.to_string_lossy().to_lowercase(), path)
+    };
+    let mut pending = BTreeSet::new();
+    // Publish cached facts before decoding new files. A cache entry alone grants no access.
     for path in paths {
         if cancel.is_cancelled() {
             return;
         }
+        let cached = old.remove(&path).filter(|r| {
+            r.duration > 0.
+                && r.bpm >= 0.
+                && (0.0..=4.0).contains(&r.tail_ratio)
+                && Some(r.signature) == signature(&path)
+        });
+        if let Some(record) = cached
+            && let Some(item) = record.indexed(&path)
+        {
+            records.insert(path.clone(), record);
+            if send.send(Update::File(path, Some(item))).is_err() {
+                return;
+            }
+        } else {
+            changed = true;
+            pending.insert(order(path));
+        }
+    }
+    drop(old);
+    while !pending.is_empty() {
+        if cancel.is_cancelled() {
+            return;
+        }
+        // Requests can only reorder this scan, never add files to it.
+        let next = requests
+            .try_iter()
+            .find_map(|path| pending.take(&order(path)));
+        let (_, _, path) = next
+            .or_else(|| pending.pop_first())
+            .expect("pending sample");
         let result = signature(&path).and_then(|current| {
-            let record = old
-                .remove(&path)
-                .filter(|r| {
-                    r.signature == current
-                        && r.duration > 0.
-                        && r.bpm >= 0.
-                        && (0.0..=4.0).contains(&r.tail_ratio)
-                })
-                .or_else(|| {
-                    changed = true;
-                    Record::read(&path, current, cancel)
-                })?;
+            let record = Record::read(&path, current, cancel)?;
             let result = record.indexed(&path)?;
             if path.to_str().is_some() {
                 records.insert(path.clone(), record);
             }
             Some(result)
         });
-        changed |= result.is_none();
         if send.send(Update::File(path, result)).is_err() {
             return;
         }
@@ -174,6 +202,7 @@ fn index(
 }
 
 struct Worker {
+    prioritize: mpsc::SyncSender<PathBuf>,
     cancel: Arc<Cancellation>,
     receive: mpsc::Receiver<Update>,
 }
@@ -211,7 +240,10 @@ impl Index {
     }
 
     pub(super) fn prioritize(&mut self, added: Vec<PathBuf>) {
-        self.priority = added;
+        for path in added {
+            self.priority.retain(|old| old != &path);
+            self.priority.insert(0, path);
+        }
     }
 
     pub(super) fn reset(&mut self) {
@@ -226,25 +258,29 @@ impl Index {
 
     pub(super) fn pump(&mut self, ctx: &Context, library: &[Entry], state: Option<&Path>) {
         if std::mem::take(&mut self.refresh) {
-            let mut paths: Vec<_> = library
+            let paths: Vec<_> = library
                 .iter()
                 .filter(|e| super::supported(&e.path))
                 .map(|e| e.path.clone())
                 .collect();
             self.total = paths.len();
-            if !self.priority.is_empty() {
-                paths.sort_by_key(|file| !self.priority.iter().any(|root| file.starts_with(root)));
-                self.priority.clear();
-            }
+            let priority = std::mem::take(&mut self.priority);
+            let (prioritize, requests) = mpsc::sync_channel(16);
             let cache = state.map(|root| root.join("sample-index-v1.json"));
             let (send, receive) = mpsc::sync_channel(128);
             let cancel = Arc::new(Cancellation::default());
             let token = cancel.clone();
             match std::thread::Builder::new()
                 .name("sample-index".into())
-                .spawn(move || index(paths, cache.as_deref(), &token, send))
+                .spawn(move || index(paths, priority, requests, cache.as_deref(), &token, send))
             {
-                Ok(_) => self.worker = Some(Worker { cancel, receive }),
+                Ok(_) => {
+                    self.worker = Some(Worker {
+                        cancel,
+                        receive,
+                        prioritize,
+                    })
+                }
                 Err(_) => self.error = Some("Could not start sample analysis."),
             }
         }
@@ -266,12 +302,12 @@ impl Index {
                     if !saved {
                         self.error = Some("Sample index could not be saved.");
                     }
-                    self.sharing.progress(false);
+                    self.sharing.finish();
                     self.worker = None;
                     return;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    self.sharing.progress(false);
+                    self.sharing.finish();
                     self.worker = None;
                     self.error = Some("Sample analysis stopped.");
                     return;
@@ -279,7 +315,6 @@ impl Index {
                 Err(mpsc::TryRecvError::Empty) => break,
             }
         }
-        self.sharing.progress(true);
         ctx.request_repaint_after(Duration::from_millis(30));
     }
 
