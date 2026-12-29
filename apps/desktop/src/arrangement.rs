@@ -1171,7 +1171,7 @@ impl Arrangement {
             );
             self.show_sections(
                 ui,
-                (session.stamp(), section_list),
+                (session, section_list),
                 song,
                 preview,
                 lane,

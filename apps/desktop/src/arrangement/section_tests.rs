@@ -332,3 +332,166 @@ fn escape_outside_click_unchanged_enter_and_stale_rename_leave_no_edit() {
         );
     }
 }
+
+fn menu(ui: &mut Harness, at: Pos2) -> FullOutput {
+    for pressed in [true, false] {
+        ui.frame(vec![
+            Event::PointerMoved(at),
+            Event::PointerButton {
+                pos: at,
+                button: PointerButton::Secondary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+    }
+    ui.frame(vec![])
+}
+
+fn choose(ui: &mut Harness, at: Pos2, label: &str) {
+    let output = menu(ui, at);
+    click_control(ui, &output, label);
+    ui.frame(vec![]);
+}
+
+#[test]
+fn section_menu_moves_duplicates_and_deletes_with_one_undo_per_edit() {
+    for (action, at, names, hit, rest) in [
+        ("Move earlier", 5., "BAC", vec![3.], vec![0.]),
+        ("Move later", 2., "BAC", vec![3.], vec![0.]),
+        ("Duplicate", 2., "AABC", vec![1.], vec![8.]),
+        ("Duplicate with content", 2., "AABC", vec![1., 5.], vec![8.]),
+        ("Delete", 2., "BC", vec![1.], vec![4.]),
+        ("Delete with content", 2., "BC", vec![], vec![0.]),
+    ] {
+        let (mut ui, lane) = project(spans());
+        let before = ui.workspace().session.document().manifest().clone();
+        choose(&mut ui, beat(lane, at), action);
+        let after = ui.workspace().session.document().manifest().clone();
+        let actual: String = after["sections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(actual, names, "{action}");
+        let starts = |name: &str| {
+            after["tracks"][0]["midiClips"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|c| c["name"] == name)
+                .map(|c| c["startBeat"].as_f64().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(starts("Hit"), hit, "{action}");
+        assert_eq!(starts("Rest"), rest, "{action}");
+        ui.app.dispatch(Action::Undo, &ui.ctx);
+        assert_eq!(
+            ui.workspace().session.document().manifest(),
+            &before,
+            "{action}"
+        );
+        ui.app.dispatch(Action::Redo, &ui.ctx);
+        assert_eq!(
+            ui.workspace().session.document().manifest(),
+            &after,
+            "{action}"
+        );
+    }
+}
+
+#[test]
+fn section_menu_adds_eight_bars_renames_resets_and_clears_only_markers() {
+    let (mut ui, lane) = project(json!([]));
+    let at = beat(lane, 5.);
+    choose(&mut ui, at, "Add section here");
+    let auto = ui.workspace().session.document().manifest().clone();
+    assert_eq!(
+        auto["sections"],
+        json!([{"name":"","start":4.,"length":32.}])
+    );
+    choose(&mut ui, at, "Rename");
+    ui.frame(vec![Event::Text("Own".into())]);
+    press_key(&mut ui, egui::Key::Enter);
+    let custom = ui.workspace().session.document().manifest().clone();
+    assert_eq!(custom["sections"][0]["name"], "Own");
+    choose(&mut ui, at, "Reset to default name");
+    assert_eq!(ui.workspace().session.document().manifest(), &auto);
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert_eq!(ui.workspace().session.document().manifest(), &custom);
+    ui.frame(vec![]);
+    choose(&mut ui, beat(lane, 1.), "Delete all sections");
+    assert_eq!(
+        ui.workspace().session.document().manifest()["sections"],
+        json!([])
+    );
+    assert_eq!(
+        ui.workspace().session.document().manifest()["tracks"],
+        auto["tracks"]
+    );
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert_eq!(ui.workspace().session.document().manifest(), &custom);
+}
+
+#[test]
+fn overlapping_section_only_duplicates_the_marker_and_disables_content_edits() {
+    let (mut ui, lane) =
+        project(json!([{"start":0,"length":4,"name":"A"},{"start":3,"length":5,"name":"B"}]));
+    let before = ui.workspace().session.document().manifest().clone();
+    let output = menu(&mut ui, beat(lane, 1.));
+    for label in [
+        "Move later",
+        "Duplicate with content",
+        "Delete with content",
+    ] {
+        assert!(control(&output, label).1.is_disabled());
+    }
+    click_control(&mut ui, &output, "Duplicate");
+    let after = ui.workspace().session.document().manifest();
+    assert_eq!(
+        after["sections"][2],
+        json!({"start":4.,"length":4.,"name":"A"})
+    );
+    assert_eq!(after["sections"][1]["start"].as_f64(), Some(3.));
+    assert_eq!(after["tracks"], before["tracks"]);
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert_eq!(ui.workspace().session.document().manifest(), &before);
+}
+
+#[test]
+fn section_loop_snaps_to_the_marker_and_selection_delete_edits_every_track() {
+    let (mut ui, lane) = project(spans());
+    let at = beat(lane, 5.);
+    choose(&mut ui, at, "Loop section");
+    let data = ui.workspace().session.document().manifest();
+    assert_eq!(data["transport"]["loopStart"], 4.);
+    assert_eq!(data["transport"]["loopEnd"], 6.);
+    assert_eq!(data["transport"]["loopOn"], true);
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    let doc = ui.workspace().session.document().clone();
+    let mut before = doc.manifest().clone();
+    before["tracks"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":1,"midiClips":[{"startBeat":4,"lengthBeats":2,"name":"Also"}]}));
+    ui.app.replace(doc.with_manifest(before).unwrap(), &ui.ctx);
+    ui.app
+        .workspace
+        .as_mut()
+        .unwrap()
+        .arrangement
+        .pixels_per_beat = 48.;
+    ui.frame(vec![]);
+    let before = ui.workspace().session.document().manifest().clone();
+    choose(&mut ui, at, "Select section");
+    assert!(!ui.workspace().session.can_undo());
+    press_key(&mut ui, egui::Key::Delete);
+    let data = ui.workspace().session.document().manifest();
+    assert_eq!(data["tracks"][0]["midiClips"].as_array().unwrap().len(), 1);
+    assert_eq!(data["tracks"][0]["midiClips"][0]["name"], "Hit");
+    assert_eq!(data["tracks"][1]["midiClips"], json!([]));
+    assert_eq!(data["sections"], before["sections"]);
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert_eq!(ui.workspace().session.document().manifest(), &before);
+}

@@ -2,6 +2,7 @@
 // Section gestures follow Nota ArrangementView.Sections.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
+mod menu;
 mod rename;
 
 use super::*;
@@ -13,6 +14,7 @@ pub(super) const HEIGHT: f32 = 22.;
 pub(super) struct Lane {
     hidden: bool,
     rename: Option<rename::Rename>,
+    menu: Option<(Stamp, menu::Target)>,
     drag: Option<Drag>,
     pub(super) pending: Option<Stamp>,
     pub(super) end: f64,
@@ -37,6 +39,14 @@ enum Mode {
         index: usize,
         boundary: usize,
     },
+}
+
+fn display_name(section: &Section, index: usize) -> String {
+    if section.automatic {
+        format!("Section {}", index + 1)
+    } else {
+        section.name.clone()
+    }
 }
 
 fn overlaps(sections: &[Section], index: usize) -> bool {
@@ -180,6 +190,7 @@ impl Lane {
             .clicked()
         {
             self.hidden = !self.hidden;
+            self.menu = None;
             self.rename = None;
             self.drag = None;
         }
@@ -190,7 +201,7 @@ impl Arrangement {
     pub(super) fn show_sections(
         &mut self,
         ui: &mut Ui,
-        model: (Stamp, Option<Vec<Section>>),
+        model: (&ProjectSession, Option<Vec<Section>>),
         song: &Song,
         scale: Scale<'_>,
         rect: Rect,
@@ -198,7 +209,7 @@ impl Arrangement {
     ) {
         let painter = ui.painter().with_clip_rect(rect);
         painter.rect_filled(rect, 0., themed(WELL));
-        let (stamp, Some(mut sections)) = model else {
+        let (session, Some(mut sections)) = model else {
             painter.text(
                 rect.left_center(),
                 Align2::LEFT_CENTER,
@@ -208,6 +219,7 @@ impl Arrangement {
             );
             return;
         };
+        let stamp = session.stamp();
         let response = ui.interact(
             rect,
             ui.id().with("arrangement-sections"),
@@ -240,6 +252,16 @@ impl Arrangement {
                 Some(_) => egui::CursorIcon::Grab,
                 None => egui::CursorIcon::Crosshair,
             });
+        }
+        self.section_menu(&response, stamp, &sections, scale, song, result);
+        if response.has_focus()
+            && let Some(range) = self.time_range.clone()
+        {
+            if delete_pressed(ui) {
+                self.delete_range(session, song, range, &mut result.commands);
+            } else if let Some(action) = ui.input_mut(clipboard_shortcut) {
+                self.apply_clipboard(session, song, self.playhead, action, &mut result.commands);
+            }
         }
         if response.double_clicked()
             && let Some((index, _)) = hovered
@@ -343,11 +365,7 @@ fn paint(painter: &Painter, lane: Rect, scale: Scale<'_>, sections: &[Section], 
         let color = themed(if warm { AMBER } else { SOLO });
         painter.rect_filled(rect, 2., color.linear_multiply(0.17));
         painter.vline(rect.left() + 1., rect.y_range(), Stroke::new(2., color));
-        let name = if sections[i].automatic {
-            format!("Section {}", i + 1)
-        } else {
-            sections[i].name.clone()
-        };
+        let name = display_name(&sections[i], i);
         title(
             painter.with_clip_rect(rect),
             rect.left_center() + vec2(7., 0.),

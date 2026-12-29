@@ -32,7 +32,7 @@ impl LoopRegion {
         }
     }
 
-    fn from_span(grid: EditGrid<'_>, start: f64, end: f64) -> Self {
+    pub(super) fn from_span(grid: EditGrid<'_>, start: f64, end: f64) -> Self {
         let start = grid.snap(start);
         let next = if grid.settings.snap {
             grid.nudge(start, 1.0)
@@ -68,7 +68,7 @@ impl LoopRegion {
         }
     }
 
-    fn command(self) -> Command {
+    pub(super) fn command(self) -> Command {
         Command::SetLoop {
             enabled: self.enabled,
             start_beat: self.start,
