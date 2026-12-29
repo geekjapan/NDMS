@@ -526,3 +526,121 @@ fn f2315_analyze_silence_and_overlong_input_cannot_report_success() {
         assert_eq!(session.document().manifest(), &original);
     }
 }
+
+fn finish_review(app: &mut Desktop, ctx: &Context) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.scripts.host_job.is_some() {
+        assert!(Instant::now() < deadline);
+        app.scripts
+            .poll_host(&app.workspace.as_ref().unwrap().session, ctx);
+        if app.scripts.host_job.is_some() {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| app.mcp_reviews(ctx));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn f2315_script_preset_save_needs_both_approvals_and_never_replaces_a_preset() {
+    let (root, _, project) = super::super::tests::fixture(
+        br#"
+        tool({can:'destroy',run({slot}){
+            const trackId = nota.get_overview().tracks[0].id;
+            return nota.save_preset({trackId,deviceIndex:slot,displayName:"Synthetic preset"});
+        }});
+    "#,
+    );
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut manifest = project.document().manifest().clone();
+    manifest["tracks"] = json!([{"type":0,"name":"Fixture","devices":[{"builtinKind":4}]}]);
+    let mut app = setup(
+        &ctx,
+        project.document().clone().with_manifest(manifest).unwrap(),
+    );
+    let stamp = app.workspace.as_ref().unwrap().session.stamp();
+    app.browser.configure(Some(root.path().to_owned()));
+    let path = root.path().join("browser/settings.json");
+    let args = json!({"slot":0});
+    assert!(run(&mut app, &ctx, args.clone()).is_none());
+    app.review_script_preset_saves(true);
+    app.tick_mcp(&ctx);
+    grant(&mut app, "save_preset");
+    let id = run(&mut app, &ctx, args.clone()).unwrap();
+    assert!(!path.exists());
+    dispatch(&mut app, &ctx, Intent::ResolveEdits { id, confirm: false });
+    submit(&mut app, &ctx, args.clone());
+    host_button(&mut app, &ctx, "Deny");
+    finish_review(&mut app, &ctx);
+    assert!(app.scripts.feedback.as_ref().unwrap().is_err());
+    assert!(!path.exists());
+
+    submit(&mut app, &ctx, json!({"slot":4}));
+    host_button(&mut app, &ctx, "Save preset");
+    finish_review(&mut app, &ctx);
+    assert_eq!(result(&app), false);
+    assert!(!path.exists());
+    submit(&mut app, &ctx, args.clone());
+    host_button(&mut app, &ctx, "Save preset");
+    finish_review(&mut app, &ctx);
+    assert_eq!(result(&app), true);
+    let stored = std::fs::read(&path).unwrap();
+    let mut reopened = crate::browser::BrowserState::default();
+    reopened.configure(Some(root.path().to_owned()));
+    assert_eq!(reopened.mcp_user_presets().len(), 1);
+    submit(&mut app, &ctx, args);
+    host_button(&mut app, &ctx, "Save preset");
+    finish_review(&mut app, &ctx);
+    assert!(app.scripts.feedback.as_ref().unwrap().is_err());
+    assert_eq!(std::fs::read(path).unwrap(), stored);
+    assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+}
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn f2315_script_scan_creates_only_missing_presets_after_review() {
+    use std::fs;
+    let (root, ctx, mut app) =
+        audio_project(br#"tool({can:'change',run(){return nota.scan_sample_packs();}});"#);
+    let root = root.path().canonicalize().unwrap();
+    let pack = root.join("Samples/Downloaded/Synthetic");
+    let presets = root.join("Mosaic Packs");
+    fs::create_dir_all(&pack).unwrap();
+    fs::create_dir(&presets).unwrap();
+    fs::write(pack.join(".nota-pack"), "synthetic").unwrap();
+    fs::write(pack.join("main.sfz"), "<region> sample=Pulse.wav key=60\n").unwrap();
+    let wave = pack.join("Pulse.wav");
+    ndms_media::Audio {
+        sample_rate: 48000,
+        frames: vec![[0.2, 0.2]; 2048],
+    }
+    .write_wav_with_channels(&wave, 1)
+    .unwrap();
+    let original = fs::read(&wave).unwrap();
+    let output = presets.join("Synthetic/Synthetic.notapreset");
+    let stamp = app.workspace.as_ref().unwrap().session.stamp();
+    app.share_script_pack_folders(&root);
+    app.tick_mcp(&ctx);
+    grant(&mut app, "scan_sample_packs");
+    submit(&mut app, &ctx, json!({}));
+    host_button(&mut app, &ctx, "Decline");
+    finish_review(&mut app, &ctx);
+    assert!(app.scripts.feedback.as_ref().unwrap().is_err());
+    assert!(!output.exists());
+    submit(&mut app, &ctx, json!({}));
+    host_button(&mut app, &ctx, "Allow");
+    finish_review(&mut app, &ctx);
+    assert_eq!(result(&app), 1);
+    let saved = fs::read_to_string(&output).unwrap();
+    assert!(saved.contains("samples:Downloaded/Synthetic/Pulse.wav"));
+    app.tick_mcp(&ctx);
+    grant(&mut app, "scan_sample_packs");
+    submit(&mut app, &ctx, json!({}));
+    host_button(&mut app, &ctx, "Allow");
+    finish_review(&mut app, &ctx);
+    assert_eq!(result(&app), 0);
+    assert_eq!(fs::read_to_string(output).unwrap(), saved);
+    assert_eq!(fs::read(wave).unwrap(), original);
+    assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+}

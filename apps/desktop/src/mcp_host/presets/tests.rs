@@ -86,3 +86,9 @@ fn desktop_preset_save_http_requires_review_and_persists_the_preset() {
     assert_eq!(session.stamp(), stamp);
     assert_eq!(session.document().manifest(), &manifest);
 }
+
+impl crate::Desktop {
+    pub(crate) fn review_script_preset_saves(&mut self, enabled: bool) {
+        self.mcp.host.presets.review = enabled;
+    }
+}

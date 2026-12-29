@@ -12,8 +12,10 @@ pub(crate) const CHANGE_OPERATIONS: &[(&str, &[&str])] = &[
     ("controller_inject", &["portName", "bytes"]),
     ("convert_audio_to_midi", &["trackId", "clipIndex", "mode"]),
     ("separate_stems", &["trackId", "clipIndex"]),
+    ("scan_sample_packs", &[]),
 ];
 pub(crate) const DESTROY_OPERATIONS: &[(&str, &[&str])] = &[
+    ("save_preset", &["trackId", "deviceIndex", "displayName"]),
     (
         "export_master",
         &[

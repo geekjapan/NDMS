@@ -10,6 +10,8 @@ const SCRIPT_TOOLS: &[&str] = &[
     "export_stems",
     "convert_audio_to_midi",
     "separate_stems",
+    "save_preset",
+    "scan_sample_packs",
 ];
 
 type ScriptReply = Box<dyn FnMut() -> Option<Result<(Stamp, Value), String>> + Send>;
@@ -24,6 +26,9 @@ fn bind(
         .find(|tool| tool.name == name && SCRIPT_TOOLS.contains(&name))
         .ok_or("Unknown script host operation")?;
     tool.bind(arguments)?;
+    if name == "scan_sample_packs" {
+        return Ok(HostAction::MosaicPack(crate::MosaicPackAction::Scan));
+    }
     host_request::parse(name, arguments, tools, host)
 }
 

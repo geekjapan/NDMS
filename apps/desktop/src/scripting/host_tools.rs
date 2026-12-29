@@ -50,6 +50,8 @@ impl Access {
                         "export_stems" => "Request a stem export to a new folder",
                         "convert_audio_to_midi" => "Request local audio to MIDI conversion",
                         "separate_stems" => "Request local stem separation",
+                        "save_preset" => "Request a new Browser preset",
+                        "scan_sample_packs" => "Request Mosaic presets for installed packs",
                         _ => continue,
                     };
                     let mut enabled = self.names.contains(&name);
@@ -70,6 +72,17 @@ impl Access {
 }
 
 pub(super) fn prompt(ui: &mut Ui, name: &str, args: &Value) -> [&'static str; 2] {
+    if name == "save_preset" {
+        ui.strong("Review a new Browser preset?");
+        ui.monospace(args.to_string());
+        ui.label("Confirm the device in the next dialog. Saving a preset is outside project undo.");
+        return ["Review preset", "Cancel"];
+    }
+    if name == "scan_sample_packs" {
+        ui.strong("Review a scan of the shared Samples folder?");
+        ui.label("After approval, new Mosaic presets are written outside project undo. Existing presets are kept.");
+        return ["Review scan", "Cancel"];
+    }
     if matches!(name, "export_master" | "export_stems") {
         ui.strong(if name == "export_master" {
             "Review a master export?"

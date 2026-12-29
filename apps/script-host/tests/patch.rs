@@ -407,6 +407,11 @@ fn local_host_blocks_use_mcp_defaults_and_require_one_live_grant_on_run() {
         ("export_stems", json!({"folder":"stems","totalBeats":1})),
         ("convert_audio_to_midi", json!({"trackId":1,"clipIndex":0})),
         ("separate_stems", json!({"trackId":1,"clipIndex":0})),
+        (
+            "save_preset",
+            json!({"trackId":1,"deviceIndex":-1,"displayName":"Fixture"}),
+        ),
+        ("scan_sample_packs", json!({})),
     ] {
         let mut patch = json!({"format":"nota.patch","formatVersion":1,"kind":"tool",
             "blocks":[{"id":"start","type":"event.run"},
