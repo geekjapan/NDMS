@@ -25,6 +25,7 @@ pub(crate) struct ScriptControllerRun {
     remove: bool,
     mapping_count: Option<usize>,
     snapshot: ScriptControllerSnapshot,
+    pub(crate) focus: Option<ndms_session::DeviceId>,
 }
 
 impl ScriptControllerRun {
@@ -167,6 +168,7 @@ impl Grants {
             mapping_count: (self.scripts && self.physical.as_ref() == Some(&snapshot.scope.uid))
                 .then_some(snapshot.mapping_count()),
             snapshot,
+            focus: None,
         })
     }
 
@@ -176,7 +178,7 @@ impl Grants {
         session: &ProjectSession,
         run: &ScriptControllerRun,
         action: &MidiControllerAction,
-    ) -> Result<(), ScriptError> {
+    ) -> Result<Option<i8>, ScriptError> {
         let grant = self
             .script_controls
             .as_ref()

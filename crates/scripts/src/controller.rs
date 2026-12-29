@@ -115,6 +115,18 @@ pub enum MidiControllerAction {
         max: f64,
         invert: bool,
     },
+    #[serde(rename_all = "camelCase")]
+    SetController {
+        port_uid: String,
+        profile_id: Option<String>,
+        enabled: Option<bool>,
+        pickup: Option<bool>,
+    },
+    #[serde(rename = "step_controller_device", rename_all = "camelCase")]
+    StepDevice {
+        direction: i8,
+        port_uid: Option<String>,
+    },
     SetDeviceEnabled {
         uid: String,
         enabled: bool,
@@ -183,6 +195,31 @@ impl MidiControllerAction {
             {
                 false
             }
+            Self::SetController {
+                port_uid,
+                profile_id,
+                ..
+            } if port_uid != &offer.uid
+                || profile_id.as_ref().is_some_and(|id| {
+                    id.is_empty()
+                        || id.len() > 80
+                        || id.starts_with('.')
+                        || !id.bytes().all(|b| {
+                            b.is_ascii_alphanumeric()
+                                || matches!(b, b' ' | b'-' | b'_' | b':' | b'.')
+                        })
+                }) =>
+            {
+                false
+            }
+            Self::StepDevice {
+                direction,
+                port_uid,
+            } if !matches!(direction, -1 | 1)
+                || port_uid.as_ref().is_some_and(|uid| uid != &offer.uid) =>
+            {
+                false
+            }
             Self::SetDeviceEnabled { uid, .. } if uid != &offer.uid => false,
             _ => matches!(access, Some(ToolAccess::Change | ToolAccess::Destroy)),
         }
@@ -198,6 +235,11 @@ pub(crate) const CHANGE_OPERATIONS: &[(&str, &[&str])] = &[
         &["index", "rangeMin", "rangeMax", "invert"],
     ),
     ("set_midi_device_enabled", &["uid", "enabled"]),
+    (
+        "set_controller",
+        &["portUid", "profileId", "enabled", "pickup"],
+    ),
+    ("step_controller_device", &["direction", "portUid"]),
 ];
 
 #[cfg(feature = "worker")]
@@ -279,6 +321,10 @@ pub(crate) fn parse_control(name: &str, arguments: &str) -> Option<MidiControlle
         "set_midi_learn" => {
             let Learn { armed } = serde_json::from_str(arguments).ok()?;
             Some(SetLearn(armed))
+        }
+        "set_controller" | "step_controller_device" => {
+            let args: serde_json::Value = serde_json::from_str(arguments).ok()?;
+            serde_json::from_value(serde_json::json!({(name): args})).ok()
         }
         "set_midi_device_enabled" => {
             let Device { uid, enabled } = serde_json::from_str(arguments).ok()?;

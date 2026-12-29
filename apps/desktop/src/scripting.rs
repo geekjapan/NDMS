@@ -1940,6 +1940,34 @@ impl ScriptPanel {
                             "Clear the selected input's learned MIDI mappings, including bindings shared across projects? This cannot be undone.",
                             "Clear mappings",
                         ),
+                        SetController {
+                            profile_id,
+                            enabled,
+                            pickup,
+                            ..
+                        } => {
+                            if let Some(profile) = profile_id {
+                                ui.label(format!("Profile: {profile}"));
+                            }
+                            if let Some(enabled) = enabled {
+                                ui.label(format!("Monitoring: {enabled}"));
+                            }
+                            if let Some(pickup) = pickup {
+                                ui.label(format!("Pickup: {pickup}"));
+                            }
+                            (
+                                "Change the selected MIDI controller settings?",
+                                "Change controller",
+                            )
+                        }
+                        StepDevice { direction: 1, .. } => (
+                            "Move controller focus to the next device on the selected track?",
+                            "Next device",
+                        ),
+                        StepDevice { .. } => (
+                            "Move controller focus to the previous device on the selected track?",
+                            "Previous device",
+                        ),
                         SetDeviceEnabled { enabled: true, .. } => (
                             "Resume monitoring the selected MIDI input?",
                             "Resume monitoring",

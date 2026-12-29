@@ -2583,6 +2583,12 @@ fn script_definition(catalog: &ndms_mcp::Toolsets, name: &str) -> Option<serde_j
             "set_midi_learn" => {
                 "Arm or disarm MIDI Learn for the owner-selected input. The owner selects the target in the MIDI monitor."
             }
+            "set_controller" => {
+                "Choose auto, none or a loaded profile ID and optionally change monitoring or pickup for the owner-selected MIDI input. Omitted settings stay unchanged."
+            }
+            "step_controller_device" => {
+                "Move the controller focus to the next (1) or previous (-1) device on the selected track. If supplied, portUid must match the owner-selected input."
+            }
             "set_midi_device_enabled" => {
                 "Resume or pause monitoring the already connected, owner-selected input. Use the approved UID from list_midi_devices."
             }

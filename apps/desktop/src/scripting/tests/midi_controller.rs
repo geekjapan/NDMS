@@ -8,11 +8,12 @@ use crate::{mcp_host::controllers::Grants, midi_monitor::Monitor};
 use super::*;
 
 #[test]
-#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
 fn f2315_midi_controller_scripts_confirm_the_exact_owner_snapshot() {
     let (_directory, _, mut session) = fixture(
         br#"tool({can:"destroy", params:{operation:{type:"text"}, uid:{type:"text"}}, run({operation, uid}) {
             switch (operation) {
+                case "profile": return nota.set_controller({portUid:uid, profileId:"midi-mixer", pickup:false});
                 case "clear": return nota.clear_midi_activity();
                 case "learn": return nota.set_midi_learn({armed:true});
                 case "disarm": return nota.set_midi_learn({armed:false});
@@ -126,7 +127,9 @@ fn f2315_midi_controller_scripts_confirm_the_exact_owner_snapshot() {
                 &ctx,
                 true,
                 |session, scope, action| {
-                    grants.confirm_script_controller(monitor, session, scope, action)
+                    grants
+                        .confirm_script_controller(monitor, session, scope, action)
+                        .map(|_| ())
                 },
             );
         } else {
@@ -205,6 +208,35 @@ fn f2315_midi_controller_scripts_confirm_the_exact_owner_snapshot() {
         json!([])
     );
 
+    for answer in [false, true] {
+        run(&mut panel, &mut session, &mut monitor, &grants, "profile");
+        let before = read(&mut monitor, &session, ControllerAction::Controllers);
+        confirm(
+            &mut panel,
+            &mut session,
+            &mut monitor,
+            &grants,
+            MidiControllerAction::SetController {
+                port_uid: uid.clone(),
+                profile_id: Some("midi-mixer".into()),
+                enabled: None,
+                pickup: Some(false),
+            },
+            answer,
+        );
+        if !answer {
+            assert_eq!(
+                read(&mut monitor, &session, ControllerAction::Controllers),
+                before
+            );
+        } else {
+            outcome(&panel);
+            let row = &read(&mut monitor, &session, ControllerAction::Controllers)[0];
+            assert_eq!(row["profileId"], "midi-mixer");
+            assert_eq!(row["pickup"], false);
+            assert_eq!(row["enabled"], before[0]["enabled"]);
+        }
+    }
     run(&mut panel, &mut session, &mut monitor, &grants, "learn");
     assert!(!monitor.script_controller_learn_armed());
     monitor.seed_script_controller_fixture(&session);
@@ -451,10 +483,11 @@ fn f2315_midi_controller_scripts_confirm_the_exact_owner_snapshot() {
 }
 
 #[test]
-#[ignore = "requires sibling ndms-script-host and macOS sandbox"]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
 fn f2315_desktop_controller_dispatch_rechecks_busy_state_and_active_profile() {
     let (_directory, _, original) = fixture(
-        br#"tool({can:"change", params:{armed:{type:"bool"}}, run({armed}) {
+        br#"tool({can:"change", params:{armed:yesNo(false),step:yesNo(false)}, run({armed,step}) {
+            if (step) return nota.step_controller_device({direction:1});
             return nota.set_midi_learn({armed});
         }});"#,
     );
@@ -462,11 +495,17 @@ fn f2315_desktop_controller_dispatch_rechecks_busy_state_and_active_profile() {
     let mut app = crate::Desktop::empty(None, Vec::new());
     app.show_welcome = false;
     app.scripts_visible = true;
-    app.workspace = Some(crate::Workspace::new(
-        original.document().clone(),
+    let mut manifest = original.document().manifest().clone();
+    manifest["tracks"] = json!([{"type":1,"instrument":{"kind":3},"devices":[{"builtinKind":4}]}]);
+    let mut workspace = crate::Workspace::new(
+        original.document().clone().with_manifest(manifest).unwrap(),
         &ctx,
         false,
-    ));
+    );
+    let track = workspace.session.track_id(0).unwrap();
+    let selection = crate::arrangement::Selection { track, clip: None };
+    workspace.arrangement.selection = Some(selection);
+    app.workspace = Some(workspace);
     let session = &app.workspace.as_ref().unwrap().session;
     let stamp = session.stamp();
     app.midi_monitor
@@ -489,8 +528,8 @@ fn f2315_desktop_controller_dispatch_rechecks_busy_state_and_active_profile() {
         &ctx,
     );
 
-    let request = |app: &mut crate::Desktop, armed| {
-        app.scripts.review.as_mut().unwrap().arguments = json!({"armed": armed}).to_string();
+    let stage = |app: &mut crate::Desktop, arguments: Value| {
+        app.scripts.review.as_mut().unwrap().arguments = arguments.to_string();
         dispatch(app, Intent::Run);
         let deadline = Instant::now() + Duration::from_secs(5);
         while app.scripts.pending.is_some() {
@@ -499,27 +538,37 @@ fn f2315_desktop_controller_dispatch_rechecks_busy_state_and_active_profile() {
                 .poll(&mut app.workspace.as_mut().unwrap().session, &ctx);
             std::thread::sleep(Duration::from_millis(1));
         }
-        let staged = app
-            .scripts
+        app.scripts
             .confirmation
             .as_ref()
-            .expect("controller confirmation");
+            .expect("controller confirmation")
+            .id
+    };
+    let request = |app: &mut crate::Desktop, armed| {
+        let id = stage(app, json!({"armed":armed}));
+        let staged = app.scripts.confirmation.as_ref().unwrap();
         assert_eq!(
             staged.staged.midi_controller_action(),
             Some(&MidiControllerAction::SetLearn(armed))
         );
-        staged.id
+        id
     };
     let confirm =
         |app: &mut crate::Desktop, id| dispatch(app, Intent::ResolveEdits { id, confirm: true });
 
     let id = request(&mut app, true);
+    #[cfg(target_os = "macos")]
     app.analysis.stage_conversion_for_test();
-    assert!(app.operation_modal_active());
+    #[cfg(target_os = "linux")]
+    {
+        app.modal = Some(crate::Modal::Recovery);
+    }
+    assert!(!app.script_controller_idle());
     confirm(&mut app, id);
     assert!(app.scripts.feedback.as_ref().unwrap().is_err());
     assert!(!app.midi_monitor.script_controller_learn_armed());
     app.analysis.discard_conversion();
+    app.modal = None;
 
     let id = request(&mut app, true);
     let session = &app.workspace.as_ref().unwrap().session;
@@ -550,5 +599,25 @@ fn f2315_desktop_controller_dispatch_rechecks_busy_state_and_active_profile() {
     confirm(&mut app, id);
     assert!(app.scripts.feedback.as_ref().unwrap().is_ok());
     assert!(!app.midi_monitor.script_controller_learn_armed());
+    let focused = |app: &mut crate::Desktop| {
+        app.device_editor.controller_focus(
+            &app.workspace.as_ref().unwrap().session,
+            Some(track),
+            None,
+        )["section"]
+            .clone()
+    };
+    let id = stage(&mut app, json!({"step":true}));
+    assert_eq!(focused(&mut app), "instrument");
+    app.workspace.as_mut().unwrap().arrangement.selection = None;
+    confirm(&mut app, id);
+    assert!(app.scripts.feedback.as_ref().unwrap().is_err());
+    assert_eq!(focused(&mut app), "instrument");
+    app.workspace.as_mut().unwrap().arrangement.selection = Some(selection);
+    let id = stage(&mut app, json!({"step":true}));
+    assert_eq!(focused(&mut app), "instrument");
+    confirm(&mut app, id);
+    assert!(app.scripts.feedback.as_ref().unwrap().is_ok());
+    assert_eq!(focused(&mut app), "audio");
     assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
 }

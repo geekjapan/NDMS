@@ -448,7 +448,7 @@ fn patch_review_keeps_original_json_and_shows_validation_errors() {
 
 #[cfg(target_os = "macos")]
 mod cancellation;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod midi_controller;
 
 #[test]

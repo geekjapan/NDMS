@@ -121,6 +121,30 @@ fn isolated_controller_operations_are_typed_standalone_requests() {
             json!([]),
         ),
         (
+            "set_controller",
+            "{portUid:'controller-0123456789abcdef',profileId:'none',pickup:true}",
+            SetController {
+                port_uid: UID.into(),
+                profile_id: Some("none".into()),
+                enabled: None,
+                pickup: Some(true),
+            },
+            "change",
+            "change",
+            json!(["enabled", "pickup", "portUid", "profileId"]),
+        ),
+        (
+            "step_controller_device",
+            "{direction:-1}",
+            StepDevice {
+                direction: -1,
+                port_uid: None,
+            },
+            "change",
+            "change",
+            json!(["direction", "portUid"]),
+        ),
+        (
             "set_midi_device_enabled",
             "{uid:'controller-0123456789abcdef',enabled:false}",
             SetDeviceEnabled {
@@ -196,6 +220,30 @@ fn isolated_controller_operations_reject_other_scopes_and_stale_grants() {
     let lease = Arc::new(());
     let cancel = Cancellation::default();
     for (source, remove) in [
+        (
+            r#"tool({can:"change",run(){nota.set_controller({portUid:"test:other",enabled:false});}});"#,
+            true,
+        ),
+        (
+            r#"tool({can:"change",run(){nota.set_controller({portUid:"controller-0123456789abcdef",profileId:".invalid"});}});"#,
+            true,
+        ),
+        (
+            r#"tool({can:"change",run(){nota.step_controller_device({direction:0});}});"#,
+            true,
+        ),
+        (
+            r#"tool({can:"change",run(){nota.step_controller_device({portUid:"test:other",direction:1});}});"#,
+            true,
+        ),
+        (
+            r#"tool({can:"read",run(){nota.step_controller_device({direction:1});}});"#,
+            true,
+        ),
+        (
+            r#"tool({can:"change",run(){nota.step_controller_device({direction:1});nota.set_tempo({bpm:110});}});"#,
+            true,
+        ),
         (
             r#"tool({can:"change",run(){nota.remove_midi_mapping({index:0});}});"#,
             true,
