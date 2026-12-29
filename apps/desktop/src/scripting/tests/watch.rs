@@ -171,7 +171,98 @@ fn approved_event_watch_handles_tempo_and_separate_stop_modes() {
             .is_none()
     );
     assert_eq!(session.document().manifest()["transport"]["bpm"], 135.);
-    assert!(session.can_undo());
+    assert!(!session.can_undo());
+    assert!(session.is_dirty());
+}
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn kept_listener_edits_survive_save_and_unrelated_undo_redo_without_a_step() {
+    let (root, _, mut session) = fixture(
+        br#"
+        on("midiCc", ({value}) => {
+            const trackId = nota.get_overview().tracks[0].id;
+            nota.set_track_volume({trackId, volume:0.25});
+            nota.set_track_pan({trackId, pan:0.5});
+            nota.set_track_color({trackId, colorIndex:7});
+            nota.set_tempo({bpm:120 + value});
+            if (value === 3) throw Error("abort");
+        }, {onStop:"keep"});
+    "#,
+    );
+    let mut manifest = session.document().manifest().clone();
+    manifest["transport"] = json!({"bpm":120,"custom":91});
+    manifest["tracks"] = json!([{"type":0,"name":"Start","volume":1.0,"unknown":37}]);
+    session.replace(session.document().clone().with_manifest(manifest).unwrap());
+    let track = session.track_id(0).unwrap();
+    let (mut panel, ctx) = start(&mut session);
+    let send = |panel: &mut ScriptPanel, session: &mut ProjectSession, value| {
+        panel.midi_event(&ctx, Some(track), false, 0, 7, value);
+        poll(panel, session, &ctx, false, 0.)
+    };
+    let check = |session: &ProjectSession, name: &str, tempo: f64| {
+        let manifest = session.document().manifest();
+        assert_eq!(manifest["transport"]["bpm"], tempo);
+        assert_eq!(manifest["transport"]["custom"], 91);
+        let row = &manifest["tracks"][0];
+        assert_eq!(row["name"], name);
+        assert_eq!(row["volume"], 0.25);
+        assert_eq!(row["pan"], 0.5);
+        assert_eq!(row["colorIndex"], 7);
+        assert_eq!(row["unknown"], 37);
+    };
+    let rename = |session: &mut ProjectSession, name: &str| {
+        session
+            .apply(
+                session.stamp(),
+                &[Command::RenameTrack {
+                    track,
+                    name: name.into(),
+                }],
+            )
+            .unwrap();
+    };
+    assert!(session.is_saved_revision());
+    rename(&mut session, "First");
+    rename(&mut session, "Second");
+    session.undo(session.stamp()).unwrap();
+    send(&mut panel, &mut session, 1).unwrap();
+    check(&session, "First", 121.);
+    assert!(session.is_dirty() && session.can_redo());
+    session.redo(session.stamp()).unwrap();
+    check(&session, "Second", 121.);
+    send(&mut panel, &mut session, 2).unwrap();
+    session.undo(session.stamp()).unwrap();
+    check(&session, "First", 122.);
+    session.undo(session.stamp()).unwrap();
+    check(&session, "Start", 122.);
+    assert!(!session.can_undo() && session.is_dirty());
+    session.mark_saved();
+    let stamp = session.stamp();
+    assert!(send(&mut panel, &mut session, 3).is_err());
+    assert_eq!(session.stamp(), stamp);
+    assert!(session.is_saved_revision() && !session.is_dirty());
+    session.redo(session.stamp()).unwrap();
+    check(&session, "First", 122.);
+    session.undo(session.stamp()).unwrap();
+    assert!(session.is_saved_revision());
+    rename(&mut session, "Saved");
+    send(&mut panel, &mut session, 4).unwrap();
+    panel.stop_event_watch();
+    let path = root.path().join("Kept.nota");
+    session
+        .mark_saved_as(ndms_storage::save_as(session.document(), &path).unwrap())
+        .unwrap();
+    check(
+        &ProjectSession::new(ProjectDocument::open(&path).unwrap()),
+        "Saved",
+        124.,
+    );
+    session.undo(session.stamp()).unwrap();
+    check(&session, "Start", 124.);
+    assert!(session.is_dirty());
+    session.redo(session.stamp()).unwrap();
+    assert!(session.is_saved_revision() && !session.is_dirty());
 }
 
 #[test]
@@ -335,8 +426,10 @@ fn approved_event_watch_discards_stale_work_but_preserves_fresh_input_on_a_trans
     poll(&mut panel, &mut session, &ctx, true, 0.).unwrap();
     assert_eq!(session.document().manifest()["transport"]["bpm"], 83.);
     session.undo(session.stamp()).unwrap();
-    session.undo(session.stamp()).unwrap();
-    assert_eq!(session.document().manifest()["transport"]["bpm"], 150.);
+    assert!(!session.can_undo());
+    assert!(session.is_saved_revision());
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest()["transport"]["bpm"], 83.);
 }
 
 #[test]

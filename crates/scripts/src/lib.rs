@@ -2131,6 +2131,9 @@ impl ScriptHost {
             tool.verify_session(session)?;
         }
         let preview = match staged.prepared.take() {
+            None if matches!(staged.mode, RunMode::Event { .. }) => {
+                session.preview_listener_edit(staged.stamp, &staged.commands)?
+            }
             Some(preview) => preview,
             None => session.preview(staged.stamp, &staged.commands)?,
         };

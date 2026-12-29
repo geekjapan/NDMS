@@ -404,6 +404,7 @@ pub struct EditPreview {
     snapshot: Snapshot,
     piano_folds: HashMap<TrackId, bool>,
     record_history: bool,
+    live_mix: Vec<LiveMix>,
     kept_device_automation: bool,
     automation_resumes: std::collections::HashSet<ManualTarget>,
     prepared_samples: Vec<PreparedAudio>,
@@ -1239,6 +1240,10 @@ impl ProjectSession {
             backing.check_backing()?;
         }
         let previous = std::mem::replace(&mut self.current, preview.snapshot);
+        for control in preview.live_mix {
+            control.carry(&previous, self.undo.iter_mut().rev());
+            control.carry(&previous, self.redo.iter_mut().rev());
+        }
         if preview.record_history && !continuing {
             self.undo.push_back(History::snapshot(previous));
             History::trim(&mut self.undo, UNDO_LIMIT);
@@ -1640,6 +1645,7 @@ impl Snapshot {
             snapshot,
             piano_folds: HashMap::new(),
             record_history: true,
+            live_mix: Vec::new(),
             kept_device_automation,
             automation_resumes,
             prepared_samples,

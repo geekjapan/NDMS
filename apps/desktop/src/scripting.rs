@@ -2181,7 +2181,7 @@ impl ScriptPanel {
                     intent = Some(Intent::StartWatch);
                 }
                 ui.label(theme::secondary(
-                    "Watches playback, meter, tempo, sections, MIDI, selection and Session launches while this panel is open. Restore previews appear here. Keep listeners create undoable edits.",
+                    "Watches playback, meter, tempo, sections, MIDI, selection and Session launches while this panel is open. Restore previews appear here. Keep changes stay in the project without an Undo step.",
                 ));
             }
             if review.shareable_declaration().is_some()
@@ -2327,6 +2327,9 @@ impl ScriptPanel {
                         CompletionEffect::PreparingVoice { .. } => "Preparing Rhythm preview…",
                         CompletionEffect::AwaitingPlayback(_) => {
                             "Waiting for the audio graph to respond…"
+                        }
+                        CompletionEffect::ProjectEdit if self.watch.is_some() => {
+                            "Listener changes kept without an Undo step."
                         }
                         CompletionEffect::ProjectEdit => {
                             "Edits applied. Undo reverts the entire run."
