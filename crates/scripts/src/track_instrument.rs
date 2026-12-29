@@ -27,6 +27,9 @@ impl ProjectView {
         if track.kind != "instrument" || !track.editable_instrument && track.instrument_kind != -2 {
             return Err("track has no replaceable built-in instrument");
         }
+        if matches!(track.instrument_kind, 3 | 4) {
+            self.automation.remove_rack_child_lanes(id);
+        }
         self.clear_instrument_view(id);
         self.sidechains
             .replace_instrument(id, i64::from(kind), false);

@@ -293,12 +293,7 @@ fn invalid_unauthorized_cancelled_and_stale_runs_leave_the_project_intact() {
             {"type":1,"instrument":{"kind":6,"pluginId":"synthetic"}},
             {"type":0,"name":"Audio"},
             {"type":1,"instrument":{"kind":20}},
-            {"type":1,"instrument":{"kind":3,"state":state}},
-            {"type":1,"instrument":{"kind":3},"nestedSidechains":[{"host":-1,"chain":0,"slot":0,"source":2}]},
-            {"type":1,"instrument":{"kind":4},"nestedCcRoutes":[{"host":-1000,"chain":0,"index":0,
-                "destDevice":-100000,"destChain":0,"destSlot":0,"param":0}]},
-            {"type":1,"instrument":{"kind":4}},
-            {"type":0,"cvLinks":[{"targetTrack":7,"targetKind":0,"device":-100000,"targetChain":0,"targetSlot":0}]}
+            {"type":1,"instrument":{"kind":3,"state":state}}
         ]),
     );
     let track = session.track_id(0).unwrap();
@@ -329,9 +324,6 @@ fn invalid_unauthorized_cancelled_and_stale_runs_leave_the_project_intact() {
         json!({"trackId":session.track_id(2).unwrap(),"kind":2}),
         json!({"trackId":session.track_id(3).unwrap(),"kind":2}),
         json!({"trackId":session.track_id(4).unwrap(),"kind":2}),
-        json!({"trackId":session.track_id(5).unwrap(),"kind":2}),
-        json!({"trackId":session.track_id(6).unwrap(),"kind":2}),
-        json!({"trackId":session.track_id(7).unwrap(),"kind":2}),
     ] {
         let input = json!({"valid":track,"args":invalid_args});
         match stage(&host, &session, invalid, input.clone(), &cancel) {
@@ -384,4 +376,51 @@ fn invalid_unauthorized_cancelled_and_stale_runs_leave_the_project_intact() {
     ));
     assert_eq!(session.stamp(), edited);
     assert_eq!(session.document().manifest(), &current);
+}
+
+#[test]
+fn f1600_a_rack_goes_with_the_links_of_its_children() {
+    // Nota checks nothing here (EngineDevices.cpp:768-800).
+    let host = host();
+    let cancel = Cancellation::default();
+    let mut session = project(
+        ProjectDocument::new(),
+        json!([
+            {"type":0,"name":"Key"},
+            {"type":1,"instrument":{"kind":3},
+             "nestedSidechains":[{"host":-1,"chain":0,"slot":0,"source":0}],
+             "automation":[
+                {"target":2,"deviceIndex":-1,"chain":0,"slot":0,"paramIndex":0,"points":[]},
+                {"target":0,"points":[{"beat":0,"value":0.5}]}]},
+            {"type":1,"instrument":{"kind":4},"nestedCcRoutes":[{"host":-1000,"chain":0,"index":0,
+                "destDevice":-100000,"destChain":0,"destSlot":0,"param":0}]},
+            {"type":1,"instrument":{"kind":4}},
+            {"type":0,"cvLinks":[{"targetTrack":3,"targetKind":0,"device":-100000,"targetChain":0,"targetSlot":0}]}
+        ]),
+    );
+    let before = session.document().manifest().clone();
+    let tracks: Vec<_> = (1..4)
+        .map(|index| session.track_id(index).unwrap())
+        .collect();
+    let source = r#"
+        tool({can:"change",run({tracks}) {
+            const free = nota.list_sidechain_sources().routesFree;
+            for (const trackId of tracks) nota.set_track_instrument({trackId,kind:2});
+            return {freed:nota.list_sidechain_sources().routesFree - free,
+                lanes:nota.list_automation({trackId:tracks[0]}).length};
+        }});
+    "#;
+    let staged = stage(&host, &session, source, json!({"tracks":tracks}), &cancel).unwrap();
+    let result = host.commit(&mut session, staged, &cancel).unwrap();
+    assert_eq!(result.result, json!({"freed":1,"lanes":1}));
+    let after = &session.document().manifest()["tracks"];
+    assert_eq!(after[1]["nestedSidechains"], json!([]));
+    assert_eq!(
+        after[1]["automation"],
+        json!([before["tracks"][1]["automation"][1]])
+    );
+    assert_eq!(after[2]["nestedCcRoutes"], json!([]));
+    assert_eq!(after[4]["cvLinks"], json!([]));
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
 }

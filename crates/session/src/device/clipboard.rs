@@ -771,16 +771,6 @@ fn replace_instrument(
     row: Value,
 ) -> Result<(), SessionError> {
     validate_builtin_instrument_replacement(edit, track)?;
-    if items(&edit.manifest["tracks"][track]["automation"])
-        .iter()
-        .any(|lane| {
-            lane["chain"].as_u64().is_some() && super::automation_targets_instrument_slot(lane)
-        })
-    {
-        return Err(SessionError::InvalidEdit(
-            "target rack has automated children",
-        ));
-    }
     midi_learn::take_device_rows(
         edit,
         DevicePosition {
@@ -790,11 +780,6 @@ fn replace_instrument(
         },
     )?;
     install_instrument(&mut edit.manifest, track, row)?;
-    let bus = &mut edit.manifest["tracks"][track];
-    if !bus["nestedSidechains"].is_null() {
-        let routes = list(bus, "nestedSidechains")?;
-        routes.retain(|row| !row["host"].as_i64().is_some_and(instrument_rack_host));
-    }
     edit.ids.0[track].instrument = Some(DeviceId::new());
     edit.validate_audio_routes = true;
     Ok(())
@@ -1106,7 +1091,8 @@ mod tests {
     }
 
     #[test]
-    fn f0463_clipboard_cannot_replace_a_rack_with_an_outgoing_arp_route() {
+    fn f0463_clipboard_replaces_a_rack_and_the_routes_of_its_children() {
+        // Nota swaps the instrument without a check (EngineDeviceTransfer.cpp:68-76).
         let mut rack = RackState::empty(RackKind::Instrument);
         rack.chains.push(ndms_racks::Chain {
             midi: vec![Child {
@@ -1133,15 +1119,16 @@ mod tests {
             .unwrap();
         let stamp = session.stamp();
         let before = session.document().manifest().clone();
-        assert!(matches!(
-            session.apply(stamp, &[paste_instrument(target, snapshot)]),
-            Err(SessionError::InvalidEdit(
-                "instrument rack has routed children"
-            ))
-        ));
-        assert_eq!(session.stamp(), stamp);
+        session
+            .apply(stamp, &[paste_instrument(target, snapshot)])
+            .unwrap();
+        assert_eq!(session.stamp().revision, stamp.revision + 1);
+        let row = &session.document().manifest()["tracks"][1];
+        assert_eq!(row["instrument"]["kind"], 0);
+        assert_eq!(row["nestedCcRoutes"], json!([]));
+        assert_eq!(row["devices"], before["tracks"][1]["devices"]);
+        session.undo(session.stamp()).unwrap();
         assert_eq!(session.document().manifest(), &before);
-        assert!(!session.can_undo());
     }
 
     #[test]

@@ -1426,3 +1426,54 @@ fn f0463_a_device_that_joins_an_xl_one_opens_in_the_large_view() {
         }
     }
 }
+
+/// A rack track whose children carry a lane, a key, two controller routes and a CV link, beside
+/// a lane and a CV link on the instrument itself.
+fn routed_rack() -> Value {
+    json!([
+        {"type":1,"instrument":{"kind":3},
+         "midiEffects":[{"kind":0,"ccDestDevice":-1,"ccDestParam":0,"ccDestChain":0,"ccDestSlot":0}],
+         "nestedSidechains":[{"host":-1,"chain":0,"slot":0,"source":1}],
+         "nestedCcRoutes":[{"host":-1000,"chain":0,"index":0,
+                            "destDevice":-1,"destChain":0,"destSlot":0,"param":0}],
+         "automation":[
+            {"target":2,"deviceIndex":-1,"chain":0,"slot":0,"paramIndex":0,
+             "points":[{"beat":0,"value":0.5}]},
+            {"target":2,"deviceIndex":-1,"paramIndex":1,"points":[{"beat":0,"value":0.5}]}]},
+        {"type":0,"cvLinks":[
+            {"targetTrack":0,"targetKind":0,"device":-1,"targetChain":0,"targetSlot":0},
+            {"targetTrack":0,"targetKind":1,"device":-1}]},
+        {"type":0,"devices":[{"builtinKind":1,"sidechainSource":0,"sidechainPart":0}]}
+    ])
+}
+
+#[test]
+fn f1600_replacing_a_rack_takes_only_the_links_of_its_children_along() {
+    // Nota checks nothing here (EngineDevices.cpp:768-800). The links on the instrument keep
+    // driving the next one, and those into the old chains go quiet.
+    for kind in [0, 3] {
+        let mut session = fixture(routed_rack(), json!({}));
+        let track = session.track_id(0).unwrap();
+        let before = session.document().manifest().clone();
+        let rack = session.device_id(track, DeviceKind::Instrument, 0);
+        session
+            .apply(
+                session.stamp(),
+                &[Command::ReplaceBuiltinInstrument { track, kind }],
+            )
+            .unwrap();
+        assert_ne!(session.device_id(track, DeviceKind::Instrument, 0), rack);
+        let after = session.document().manifest();
+        let (old, new) = (&before["tracks"], &after["tracks"]);
+        assert_eq!(new[0]["instrument"]["kind"], kind);
+        assert_eq!(new[0]["automation"], json!([old[0]["automation"][1]]));
+        assert_eq!(new[0]["nestedSidechains"], json!([]));
+        assert_eq!(new[0]["nestedCcRoutes"], json!([]));
+        assert_eq!(new[0]["midiEffects"][0]["ccDestDevice"], -2);
+        assert_eq!(new[1]["cvLinks"], json!([old[1]["cvLinks"][1]]));
+        assert_eq!(new[2]["devices"][0]["sidechainSource"], 0);
+        assert_eq!(new[2]["devices"][0]["sidechainPart"], -2);
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+    }
+}

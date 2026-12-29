@@ -129,6 +129,15 @@ impl AutomationView {
         owner.lanes.retain(|lane| !lane.removed_with_instrument);
     }
 
+    /// A replaced instrument rack takes the lanes of its children along.
+    pub(crate) fn remove_rack_child_lanes(&mut self, track: u32) {
+        if let Some(Some(owner)) = self.owners.get_mut(&track) {
+            owner.lanes.retain(|lane| {
+                !matches!(lane.hidden, Some([_, -1 | ..=-100_000, _, 0..=i64::MAX, _]))
+            });
+        }
+    }
+
     pub(crate) fn after_rack_edit(&mut self, track: u32, edit: &ndms_session::RackEdit) {
         use ndms_session::RackEdit::*;
         // Removing hidden lanes can change even the index of a top-level volume lane.

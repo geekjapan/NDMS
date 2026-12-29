@@ -298,6 +298,9 @@ impl Sidechains {
             }
         }
         if let Some(input) = self.tracks.get_mut(&id) {
+            if matches!(input.kind, 3 | 4) {
+                input.nested.retain(|(host, _)| !instrument_host(*host));
+            }
             input.set_instrument(kind, bypassed);
         }
     }
