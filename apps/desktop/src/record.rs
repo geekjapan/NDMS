@@ -48,6 +48,8 @@ mod retry_shortcut_tests;
 #[cfg(test)]
 mod tapped_tempo_tests;
 #[cfg(test)]
+pub(crate) mod tempo_follow_tests;
+#[cfg(test)]
 mod transport_tests;
 
 const RECORDING_STOP_GRACE: Duration = Duration::from_millis(500);

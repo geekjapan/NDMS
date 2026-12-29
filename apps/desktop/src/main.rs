@@ -2064,6 +2064,9 @@ impl Desktop {
         playing: bool,
         route_while_stopped: bool,
     ) -> GraphChange {
+        if let Some(change) = routing.as_ref().and_then(|r| r.tempo_change(session)) {
+            return change;
+        }
         match routing {
             Some(before) if before.presentation_only(session) => GraphChange::Presentation,
             Some(before) if before.instrument_controls(session) => GraphChange::Routing,
