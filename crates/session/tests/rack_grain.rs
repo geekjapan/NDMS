@@ -473,6 +473,12 @@ fn malformed_rack_preset_bindings_never_change_the_destination() {
         assert_eq!(dest.stamp(), stamp);
     };
     reject(&mut dest, invalid);
+    let mut contradictory = valid.clone();
+    let mut second = contradictory.grain_samples[0].clone();
+    second.chain = 1;
+    second.source = Some(GrainSource::Drums);
+    contradictory.grain_samples.push(second);
+    reject(&mut dest, contradictory);
     for field in 0..6 {
         let mut invalid = valid.clone();
         let row = &mut invalid.grain_samples[0];
@@ -486,4 +492,68 @@ fn malformed_rack_preset_bindings_never_change_the_destination() {
         }
         reject(&mut dest, invalid);
     }
+}
+
+#[test]
+fn rack_preset_keeps_embedded_pcm_when_local_grain_synthesis_differs() {
+    use ndms_session::preset::{PresetTarget, capture_rack};
+    use std::{path::Path, sync::Arc};
+
+    let mut src = ProjectSession::new(grain_rack(true));
+    apply(&mut src, Some(1), load(0, GrainSource::Bits));
+    apply(
+        &mut src,
+        Some(1),
+        RackEdit::DuplicateChain { chain: 0, index: 1 },
+    );
+    let kind = DeviceKind::Instrument;
+    let mut preset = capture_rack(&src, src.track_id(0).unwrap(), kind, 0).unwrap();
+    assert_eq!(preset.samples.len(), 1);
+
+    let (asset, _) = GrainSource::Bits.prepare().unwrap();
+    let mut pcm = asset.audio().as_ref().clone();
+    let sample = pcm.frames.iter_mut().find(|f| f[0] > 0.05).unwrap();
+    sample[0] = f32::from_bits(sample[0].to_bits() + 1);
+    let mut wav = Vec::new();
+    pcm.write_wav_to(&mut wav, 2).unwrap();
+    assert!(preset.samples[0] != wav);
+    preset.samples[0] = wav;
+    preset.grain_samples[1].root_note = 72;
+    drop(src);
+
+    let mut session = ProjectSession::new(grain_rack(true));
+    let track = session.track_id(0).unwrap();
+    let request = Command::ApplyRackPreset {
+        target: PresetTarget::InPlace { track, index: 0 },
+        kind,
+        builtin_kind: 3,
+        preset: Arc::new(preset),
+    };
+    session.apply(session.stamp(), &[request]).unwrap();
+    assert_eq!(
+        addresses(&session),
+        [(DRUM_BASE - 1, 0), (DRUM_BASE - 1, 1)]
+    );
+    assert_eq!(table(&session)[1]["rootNote"], 72);
+    for row in table(&session).as_array().unwrap() {
+        let path = Path::new(row["sample"].as_str().unwrap());
+        let (actual, channels) = session.document().resident_sample(path).unwrap();
+        assert_eq!(channels, 2);
+        assert!(actual.frames == pcm.frames);
+        assert!(row.get("ndmsGrainSource").is_none());
+    }
+    let round_trip = capture_rack(&session, track, kind, 0).unwrap();
+    assert!(
+        round_trip
+            .grain_samples
+            .iter()
+            .all(|row| row.source.is_none())
+    );
+    assert_eq!(round_trip.samples.len(), 1);
+    let baseline = play(session.document());
+    assert!(baseline.iter().flatten().any(|x| x.abs() > 1.0e-6));
+    session.undo(session.stamp()).unwrap();
+    assert!(table(&session).is_null());
+    session.redo(session.stamp()).unwrap();
+    assert!(baseline == play(session.document()));
 }

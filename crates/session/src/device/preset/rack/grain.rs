@@ -115,23 +115,37 @@ pub(super) fn index<'a>(
     Ok(by_sample)
 }
 
+fn verified_source(
+    bindings: &[&RackGrainSample],
+    asset: &PreparedAudio,
+) -> Result<Option<GrainSource>, SessionError> {
+    let mut sources = bindings.iter().filter_map(|binding| binding.source);
+    let Some(source) = sources.next() else {
+        return Ok(None);
+    };
+    let actual = asset.info();
+    let expected = source.local_pcm_info().ok_or(INVALID)?;
+    if sources.any(|other| other != source)
+        || actual.channels != expected.channels
+        || actual.sample_rate != expected.sample_rate
+        || actual.frames != expected.frames
+    {
+        return Err(INVALID);
+    }
+    // Math libraries can render different PCM for the same recipe. Keep the
+    // embedded audio and claim a local factory match only for an exact copy.
+    Ok((actual.digest == expected.digest).then_some(source))
+}
+
 pub(super) fn restore(
     rows: &mut Vec<Value>,
     bindings: &[&RackGrainSample],
     asset: &PreparedAudio,
 ) -> Result<(), SessionError> {
-    let mut verified = None;
+    let verified = verified_source(bindings, asset)?;
     for binding in bindings {
-        if let Some(source) = binding.source
-            && verified != Some(source)
-        {
-            let (expected, _) = source.prepare()?;
-            if expected.info() != asset.info() {
-                return Err(INVALID);
-            }
-            verified = Some(source);
-        }
-        let mut row = prepared_sample::grain_sample(asset, binding.root_note, binding.source)?;
+        let source = binding.source.and(verified);
+        let mut row = prepared_sample::grain_sample(asset, binding.root_note, source)?;
         row["deviceIndex"] = json!(binding.device_index);
         row["chain"] = json!(binding.chain);
         rows.push(row);

@@ -292,7 +292,9 @@ impl ItemId {
                 .find(|row| {
                     row.id == *id && row.kind == self.stage && row.builtin_kind == self.builtin
                 })
-                .and_then(|row| Some((row.patch(false)?, (row.id.clone(), row.name().into())))),
+                .and_then(|row| {
+                    Some((row.placement_patch()?, (row.id.clone(), row.name().into())))
+                }),
             Source::User(expected) => browser
                 .palette_presets()
                 .find(|(name, patch)| *name == self.name && patch == expected)
@@ -862,4 +864,46 @@ impl Desktop {
                 });
             });
     }
+}
+
+#[test]
+fn grain_palette_replacement_matches_a_fresh_preset() {
+    let ctx = Context::default();
+    let browser = BrowserState::default();
+    let doc = ndms_project::ProjectDocument::new()
+        .with_manifest(serde_json::json!({
+            "formatVersion":39,"tracks":[{"type":1,"instrument":{"kind":10}}]
+        }))
+        .unwrap();
+    let mut workspace = Workspace::new(doc, &ctx, false);
+    let track = workspace.session.track_id(0).unwrap();
+    let target = Target {
+        track: Some(track),
+        anchor: None,
+    };
+    let mut select = |id: &str| {
+        let entry = factory()
+            .iter()
+            .find(|entry| matches!(entry.source, Source::Factory(name) if name == id))
+            .unwrap();
+        let stamp = workspace.session.stamp();
+        let insert = Insert::new(stamp, target, entry, Mode::default());
+        let (_, _, commands, _) = insert.commands(&workspace, &browser).unwrap();
+        workspace.session.apply_manual(stamp, &commands).unwrap();
+        preset::capture(&workspace.session, track, DeviceKind::Instrument, 0)
+            .unwrap()
+            .1
+    };
+    let fresh = select("grain/Glass Pad");
+    let shimmer = select("grain/Shimmer");
+    assert_ne!(shimmer, fresh);
+    assert_eq!(select("grain/Glass Pad"), fresh);
+    let session = &mut workspace.session;
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(
+        preset::capture(session, track, DeviceKind::Instrument, 0)
+            .unwrap()
+            .1,
+        shimmer
+    );
 }

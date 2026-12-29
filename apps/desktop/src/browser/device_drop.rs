@@ -72,7 +72,7 @@ impl Source {
         let preset = match self {
             Self::Factory(preset) => (
                 preset
-                    .patch(false)
+                    .placement_patch()
                     .ok_or("Factory preset is unavailable.")?,
                 (preset.id.clone(), preset.name().into()),
             ),
@@ -561,8 +561,9 @@ impl Request {
             });
         }
         if let Some((mut patch, _)) = self.source.patch()? {
-            let grain = patch.grain_source.take();
-            if grain.is_some() && !(instrument && builtin == 10) {
+            let source = patch.grain_source.take();
+            let sample = patch.grain_sample.take();
+            if (source.is_some() || sample.is_some()) && !(instrument && builtin == 10) {
                 return Err("This preset needs a Grain instrument.".into());
             }
             let values = patch
@@ -574,7 +575,13 @@ impl Request {
                 slot,
                 values,
             });
-            if let Some(source) = grain {
+            if let Some(sample) = sample {
+                push(RackEdit::LoadGrainSample {
+                    chain,
+                    sample,
+                    source,
+                });
+            } else if let Some(source) = source {
                 push(RackEdit::LoadGrainSource { chain, source });
             }
         }
@@ -741,6 +748,9 @@ pub(crate) fn highlight(ui: &Ui, rect: Rect, insert_at: Option<f32>) {
             .rect_stroke(rect, 2.0, stroke, egui::StrokeKind::Inside);
     }
 }
+
+#[cfg(test)]
+mod grain_tests;
 
 #[cfg(test)]
 mod tests {

@@ -11,7 +11,7 @@ use crate::{
     edit::{Candidate, object},
     identity::DevicePosition,
     prepared_sample,
-    preset::GrainSource,
+    preset::GrainInput,
 };
 
 pub(super) fn load(
@@ -20,7 +20,7 @@ pub(super) fn load(
     rack: &RackState,
     outer: Option<usize>,
     chain: usize,
-    source: GrainSource,
+    input: GrainInput<'_>,
 ) -> Result<(), SessionError> {
     let node = device::get(edit, position);
     if position.kind != DeviceKind::Instrument
@@ -46,8 +46,8 @@ pub(super) fn load(
         ));
     }
     let host = outer.map_or(-1, |index| DRUM_BASE - index as i32);
-    let (asset, root) = source.prepare()?;
-    let sample = prepared_sample::grain_sample(&asset, root, Some(source))?;
+    let (asset, root, source) = input.prepare()?;
+    let sample = prepared_sample::grain_sample(&asset, root, source)?;
     let table = &mut device::get_mut(edit, position)?["rackGrainSamples"];
     if table.is_null() {
         *table = json!([]);
@@ -63,7 +63,9 @@ pub(super) fn load(
             return Err(SessionError::InvalidEdit("duplicate Grain source"));
         }
         let previous = row["sample"].as_str().map(str::to_owned);
-        object(row, "rackGrainSamples")?.extend(sample.as_object().unwrap().clone());
+        let row = object(row, "rackGrainSamples")?;
+        row.remove("ndmsGrainSource");
+        row.extend(sample.as_object().unwrap().clone());
         previous
     } else {
         let mut row = sample;

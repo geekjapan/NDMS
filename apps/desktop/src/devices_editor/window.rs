@@ -3,7 +3,7 @@
 
 use eframe::egui::{self, Context, ScrollArea, Ui, ViewportBuilder, ViewportClass, ViewportId};
 use ndms_session::{
-    Command, DeviceId, DeviceKind, ProjectSession, Stamp, TrackId,
+    Command, DeviceId, DeviceKind, ProjectSession, RackEdit, Stamp, TrackId,
     preset::{self, PresetTarget},
 };
 
@@ -538,6 +538,17 @@ impl DeviceEditor {
                                 address.write_sampler(card, None, None, values, edits);
                             } else {
                                 address.write(card, chain, values, None, edits);
+                                if let Some(source) = patch.grain_source
+                                    && let ChildAddress::Rack {
+                                        outer_chain, chain, ..
+                                    } = address
+                                {
+                                    edits.push(rack_command(
+                                        card.id,
+                                        outer_chain,
+                                        RackEdit::LoadGrainSource { chain, source },
+                                    ));
+                                }
                             }
                             preset_id = Some(&preset.id);
                         } else {
