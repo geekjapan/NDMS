@@ -1003,8 +1003,8 @@ impl Language {
             "Start the selected inputs from the arrangement playhead" => {
                 "アレンジメントの再生位置から、選択した入力の録音を開始"
             }
-            "Tempo automation recording needs Arrangement playback without loop or count-in." => {
-                "テンポの記録には、ループやカウントインのないアレンジメント再生が必要です。"
+            "Tempo automation recording needs Arrangement playback without count-in." => {
+                "テンポの記録には、カウントインのないアレンジメント再生が必要です。"
             }
             "Toggle automation mode" => "オートメーションの表示を切り替え",
             "Re-enable automation" => "オートメーションを再有効化",

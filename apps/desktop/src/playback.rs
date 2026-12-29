@@ -3369,8 +3369,7 @@ impl Playback {
     }
 
     pub(crate) fn tempo_write_available(&self, session: &ProjectSession) -> bool {
-        session.document().manifest()["transport"]["loopOn"] != true
-            && self.parameter_write_available(session)
+        self.parameter_write_available(session)
             && !self.preparing
             && self
                 .snapshot
