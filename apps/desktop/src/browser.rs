@@ -486,7 +486,7 @@ impl BrowserState {
             .presets
             .iter()
             .chain(&self.preferences.preset_trash)
-            .filter_map(presets::Preset::mcp_publication)
+            .filter_map(presets::Preset::mcp_complete)
             .take(ndms_mcp::USER_PRESET_LIMIT)
             .count();
         if used == ndms_mcp::USER_PRESET_LIMIT {

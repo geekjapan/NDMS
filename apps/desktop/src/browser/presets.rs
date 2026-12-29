@@ -287,9 +287,21 @@ impl<'de> Deserialize<'de> for PortableAuroraTables {
     }
 }
 
+impl super::BrowserState {
+    pub(crate) fn mcp_complete_presets(&self) -> Vec<ndms_mcp::UserPreset> {
+        self.preferences
+            .presets
+            .iter()
+            .filter_map(Preset::mcp_complete)
+            .take(ndms_mcp::USER_PRESET_LIMIT)
+            .collect()
+    }
+}
+
 impl Preset {
     pub(super) fn mcp_publication(&self) -> Option<ndms_mcp::UserPreset> {
         if self.rack.is_some()
+            || self.aurora.is_some()
             || self.grain.is_some()
             || (self.family == Family::Instrument
                 && (self.kind == i64::from(AURORA) || self.kind == 10))
@@ -304,29 +316,23 @@ impl Preset {
         )
     }
 
+    pub(super) fn mcp_complete(&self) -> Option<ndms_mcp::UserPreset> {
+        if self.family == Family::Instrument && matches!(self.kind, 5 | 10) {
+            return ndms_mcp::UserPreset::instrument(self.name.clone(), self.load_patch()?);
+        }
+        self.mcp_publication()
+    }
+
     pub(super) fn mcp_capture(
         session: &ProjectSession,
         save: &ndms_mcp::PresetSave,
     ) -> Option<Self> {
-        let (kind, values) =
-            ndms_session::preset::capture(session, save.track, save.kind, save.index).ok()?;
-        let family = match save.kind {
-            DeviceKind::Audio => Family::Audio,
-            DeviceKind::Midi => Family::Midi,
-            DeviceKind::Instrument => Family::Instrument,
-        };
-        let preset = Self {
-            identity: Arc::new(()),
-            trash_position: None,
-            name: save.display_name.clone(),
-            family,
-            kind: i64::from(kind),
-            params: values.into_iter().map(f64::from).collect(),
-            aurora: None,
-            grain: None,
-            rack: None,
-        };
-        preset.mcp_publication()?;
+        let device = devices(session, save.track)
+            .into_iter()
+            .find(|device| device.family.kind() == save.kind && device.index == save.index)?;
+        device.shared_count?;
+        let preset = device.capture(session, save.display_name.clone()).ok()?;
+        preset.mcp_complete()?;
         Some(preset)
     }
 

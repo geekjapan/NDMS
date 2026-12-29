@@ -104,7 +104,13 @@ fn device_index(args: &Value) -> Result<i32, String> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct UserPreset {
     display_name: String,
-    patch: PresetPatch,
+    sound: Sound,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Sound {
+    Controls(PresetPatch),
+    Instrument(PresetPatch),
 }
 
 impl UserPreset {
@@ -117,8 +123,28 @@ impl UserPreset {
         valid_name(&display_name).then_some(())?;
         Some(Self {
             display_name,
-            patch: PresetPatch::from_values(kind, builtin_kind, values)?,
+            sound: Sound::Controls(PresetPatch::from_values(kind, builtin_kind, values)?),
         })
+    }
+
+    pub fn instrument(display_name: String, patch: PresetPatch) -> Option<Self> {
+        (valid_name(&display_name) && patch.kind == DeviceKind::Instrument).then_some(Self {
+            display_name,
+            sound: Sound::Instrument(patch),
+        })
+    }
+
+    fn controls(&self) -> Option<&PresetPatch> {
+        match &self.sound {
+            Sound::Controls(patch) => Some(patch),
+            _ => None,
+        }
+    }
+
+    fn kind(&self) -> DeviceKind {
+        match &self.sound {
+            Sound::Controls(patch) | Sound::Instrument(patch) => patch.kind,
+        }
     }
 }
 
@@ -142,14 +168,23 @@ impl UserPresets {
     }
 
     pub fn listing(&self) -> Value {
+        self.list(|_| true)
+    }
+
+    pub(crate) fn script_listing(&self) -> Value {
+        self.list(|preset| preset.controls().is_some())
+    }
+
+    fn list(&self, include: impl Fn(&UserPreset) -> bool) -> Value {
         json!(
             self.entries
                 .iter()
                 .enumerate()
+                .filter(|(_, preset)| include(preset))
                 .map(|(index, preset)| json!({
                     "path": self.reference(index),
                     "displayName": preset.display_name,
-                    "type": match preset.patch.kind {
+                    "type": match preset.kind() {
                         DeviceKind::Instrument => "builtin-instrument",
                         DeviceKind::Audio => "builtin-effect",
                         DeviceKind::Midi => "builtin-midi-effect",
@@ -167,25 +202,33 @@ impl UserPresets {
         self.entries
             .iter()
             .enumerate()
-            .map(|(index, preset)| (self.reference(index), preset.patch.clone()))
+            .filter_map(|(index, preset)| Some((self.reference(index), preset.controls()?.clone())))
             .collect()
     }
 
     pub(crate) fn patch(&self, path: &str) -> Option<&PresetPatch> {
+        self.resolve(path)?.controls()
+    }
+
+    fn resolve(&self, path: &str) -> Option<&UserPreset> {
         let (_, index) = path.strip_prefix("preset-")?.split_once('-')?;
         let index = index.parse::<usize>().ok()?;
         let preset = self.entries.get(index)?;
-        (path == self.reference(index)).then_some(&preset.patch)
+        (path == self.reference(index)).then_some(preset)
     }
 
     pub fn apply(&self, args: &Value, session: &mut ProjectSession, stamp: Stamp) -> Value {
-        let Some(patch) = args["path"].as_str().and_then(|path| self.patch(path)) else {
+        let Some(preset) = args["path"].as_str().and_then(|path| self.resolve(path)) else {
             return json!(UNKNOWN_USER);
         };
-        let Some(target) = append_target(patch.kind, args) else {
+        let Some(target) = append_target(preset.kind(), args) else {
             return json!("Select a track first.");
         };
-        apply(session, stamp, target, patch.clone(), None)
+        match &preset.sound {
+            Sound::Controls(patch) | Sound::Instrument(patch) => {
+                apply(session, stamp, target, patch.clone(), None)
+            }
+        }
     }
 }
 
