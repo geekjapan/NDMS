@@ -1120,9 +1120,12 @@ impl PresetState {
                         egui::UiBuilder::new().id(row_id.with(Arc::as_ptr(&preset.identity))),
                         |ui| {
                             ui.add(
-                                egui::Button::selectable(self.active == Some(index), label)
-                                    .sense(egui::Sense::click_and_drag())
-                                    .truncate(),
+                                egui::Button::selectable(
+                                    self.active == Some(index),
+                                    theme::secondary(label),
+                                )
+                                .sense(egui::Sense::click_and_drag())
+                                .truncate(),
                             )
                         },
                     )
@@ -1350,13 +1353,13 @@ impl PresetState {
                 let open = devices
                     .values()
                     .any(|rows| search_or_reveal(rows).is_some());
-                let title = tr.text(category);
+                let title = tr.text(category).into();
                 let category_row = show_branch(ui, title, (category, searching), open, |ui| {
                     for (device, rows) in devices {
                         visible += 1;
                         let device_row = show_branch(
                             ui,
-                            &device,
+                            theme::secondary(&*device),
                             (category, &device, searching),
                             search_or_reveal(&rows).is_some(),
                             |ui| {
@@ -1749,13 +1752,14 @@ fn folder_menu(row: &egui::Response, available: bool) -> bool {
 
 fn show_branch(
     ui: &mut Ui,
-    label: &str,
+    label: egui::RichText,
     id: impl Hash,
     force_open: bool,
     body: impl FnOnce(&mut Ui),
 ) -> egui::Response {
     let width =
         (ui.available_width() - ui.spacing().indent - ui.spacing().button_padding.x).max(0.0);
+    let name = label.text().to_owned();
     let title = egui::WidgetText::from(label).into_galley(
         ui,
         Some(egui::TextWrapMode::Truncate),
@@ -1772,7 +1776,7 @@ fn show_branch(
         .is_some_and(|state| state.is_open());
     ui.ctx()
         .accesskit_node_builder(header.id, |node| node.set_expanded(expanded));
-    header.on_hover_text(label)
+    header.on_hover_text(name)
 }
 
 fn confirmation_track_name(name: &Value) -> String {

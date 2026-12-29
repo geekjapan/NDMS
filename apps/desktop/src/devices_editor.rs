@@ -39,7 +39,9 @@ mod master;
 mod parameters;
 pub(crate) use parameters::automation_parameters;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-pub(crate) use parameters::{learnable_effect_parameters, surface_parameters};
+pub(crate) use parameters::{
+    learnable_effect_parameters, learnable_parameters, surface_parameters,
+};
 mod consort;
 mod keys;
 mod midi_panel;
@@ -210,6 +212,8 @@ pub(crate) struct DeviceEditor {
     instrument_transfer: Option<transfer::InstrumentTransfer>,
     transfers: transfer::Transfers,
     instrument_values: Option<InstrumentValues>,
+    /// The controls that running instrument plug-ins offer to CV cables.
+    pub(crate) cv_ports: crate::studio::CvPorts,
     aurora: aurora::Editor,
     sampler: sampler::Editor,
     rhythm_waveform: sampler::source::Source,
@@ -681,6 +685,9 @@ impl DeviceEditor {
         self.plugins.rack_parameters = session.map_or_else(Default::default, |session| {
             playback.rack_hosted_parameters(session)
         });
+        self.cv_ports = session.map_or_else(Default::default, |session| {
+            playback.instrument_cv_ports(session)
+        });
     }
 
     #[cfg(any(
@@ -943,8 +950,9 @@ impl DeviceEditor {
             InstrumentMenu::Insert => ("Choose instrument", None, true),
             InstrumentMenu::Choose { custom } => ("Choose instrument", Some(0), custom),
             InstrumentMenu::Replace { current } => ("Replace instrument", Some(current), false),
+            InstrumentMenu::Swap => ("Replace instrument", None, false),
         };
-        let kind = device_picker(
+        let source = instrument_picker(
             ui,
             label,
             [(EXTERNAL_MIDI_KIND, "external-midi")]
@@ -954,7 +962,29 @@ impl DeviceEditor {
                     !matches!(menu, InstrumentMenu::Replace { current } if *kind == current)
                         && (*kind != 20 || custom)
                 }),
+            || self.instrument_plugins(stamp.generation),
         )?;
+        let kind = match source {
+            device_drop::Source::Builtin(_, kind)
+                if kind != device_drop::RHYTHM && !matches!(menu, InstrumentMenu::Swap) =>
+            {
+                kind
+            }
+            // Rhythm waits for its default kit. A plug-in or Custom instrument on either side
+            // needs the browser's checks for the approved catalog and for lost routing.
+            source => {
+                source.queue(
+                    ui.ctx(),
+                    stamp,
+                    device_drop::Target::Track {
+                        track,
+                        scene: 0,
+                        placement: device_drop::Placement::ReplaceInstrument { ask: true },
+                    },
+                );
+                return None;
+            }
+        };
         if current == Some(kind) {
             return None;
         }
@@ -971,6 +1001,25 @@ impl DeviceEditor {
                 index: 0,
             }
         })
+    }
+
+    /// Enabled plug-in instruments by name, as `DeviceChainView.PluginInstruments` in Nota DAW.
+    fn instrument_plugins(&self, generation: u64) -> Vec<(String, ndms_plugins::PluginDescriptor)> {
+        use crate::settings::plugin_visibility::{Format, plugin_stage};
+        let mut plugins: Vec<_> = self
+            .browser_plugin_catalog(generation)
+            .into_iter()
+            .filter(|plugin| {
+                plugin_stage(plugin) == Some(DeviceKind::Instrument)
+                    && self.rack_plugin_visibility.enabled(plugin.id)
+            })
+            .map(|plugin| {
+                let format = Format::of(plugin.id).label();
+                (format!("{} ({format})", plugin.name), plugin)
+            })
+            .collect();
+        plugins.sort_by_cached_key(|(label, _)| label.to_lowercase());
+        plugins
     }
 
     pub(crate) const XL_DOCK_HEIGHT: f32 = xl::DOCK_HEIGHT;
@@ -1920,6 +1969,23 @@ impl DeviceEditor {
                 cached.stamp == chain.session.stamp() && cached.track == Some(chain.track)
             })
             .and_then(|cached| cached.values.as_ref());
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        if card.stage == DeviceKind::Instrument
+            // Modular nodes keep their own header, without MIDI Learn, as in Nota.
+            && modular_small.is_none()
+            && let Some(0 | keys::KIND | mosaic::KIND) = kind(card)
+            && chain.session.device_id(chain.track, card.stage, card.slot) == Some(card.id)
+            && let Some(Ok(values)) = instrument
+            && crate::midi_monitor::card_learn::header(
+                ui,
+                chain.session.document(),
+                chain.track,
+                (card.id, card.stage, card.value),
+                parameters::compact_view(card.value, values),
+            )
+        {
+            return;
+        }
         match parameters(card.stage, card.value, instrument) {
             Ok(mut params) if !params.is_empty() => {
                 ui.separator();
@@ -2339,8 +2405,14 @@ pub(crate) fn stage_values(track: &Value, stage: DeviceKind) -> &[Value] {
 #[derive(Clone, Copy)]
 enum InstrumentMenu {
     Insert,
-    Choose { custom: bool },
-    Replace { current: i32 },
+    Choose {
+        custom: bool,
+    },
+    Replace {
+        current: i32,
+    },
+    /// A plug-in or Custom instrument, which is removed before the next one goes in.
+    Swap,
 }
 
 pub(crate) fn can_insert_custom_instrument(
@@ -2362,10 +2434,11 @@ fn instrument_menu(
     let manifest = session.document().manifest();
     let node = &manifest["tracks"][index];
     let instrument = &node["instrument"];
-    if (!node["frozenState"].is_null() && node["frozenState"] != "")
-        || !instrument["pluginId"].is_null()
-    {
+    if !node["frozenState"].is_null() && node["frozenState"] != "" {
         return None;
+    }
+    if !instrument["pluginId"].is_null() || instrument["kind"].as_i64() == Some(20) {
+        return Some(InstrumentMenu::Swap);
     }
     if instrument.is_null() || instrument["kind"].as_i64() == Some(-2) {
         return Some(InstrumentMenu::Insert);
@@ -2662,6 +2735,66 @@ fn device_picker(
                     ui.close();
                 }
             }
+        });
+    });
+    selected
+}
+
+/// The built-in instruments and racks, then a submenu of plug-ins when there are any.
+fn instrument_picker(
+    ui: &mut Ui,
+    label: &str,
+    devices: impl IntoIterator<Item = (i32, &'static str)>,
+    plugins: impl FnOnce() -> Vec<(String, ndms_plugins::PluginDescriptor)>,
+) -> Option<device_drop::Source> {
+    let mut selected = None;
+    ui.menu_button(label, |ui| {
+        // The order of ReplaceInstrumentMenu in Nota's DeviceChainView.Move.cs: instruments by
+        // name, then the racks. Only External MIDI and Custom have no "Nota" in their name there.
+        let rack = |kind| matches!(kind, 3 | 4);
+        let mut devices: Vec<_> = devices
+            .into_iter()
+            .map(|(kind, slug)| (kind, device_name(slug)))
+            .collect();
+        devices.sort_by_cached_key(|(kind, name)| {
+            let plain = matches!(*kind, EXTERNAL_MIDI_KIND | 20);
+            (rack(*kind), !plain, name.clone())
+        });
+        let first_rack = devices.iter().position(|(kind, _)| rack(*kind));
+        // A menu starts at 400 points, which would hide the last rows in a taller window.
+        let height = ui.ctx().content_rect().height() * 0.8;
+        let list = ScrollArea::vertical()
+            .max_height(height)
+            .min_scrolled_height(height);
+        list.show(ui, |ui| {
+            for (index, (kind, name)) in devices.into_iter().enumerate() {
+                if first_rack == Some(index) {
+                    ui.separator();
+                }
+                if ui.button(name).clicked() {
+                    selected = Some(device_drop::Source::Builtin(DeviceKind::Instrument, kind));
+                    ui.close();
+                }
+            }
+        });
+        let plugins = plugins();
+        if plugins.is_empty() {
+            return;
+        }
+        ui.separator();
+        ui.menu_button("Plug-ins", |ui| {
+            ScrollArea::vertical().max_height(270.0).show(ui, |ui| {
+                for (label, plugin) in plugins {
+                    if ui.button(label).clicked() {
+                        selected = Some(device_drop::Source::Plugin(
+                            DeviceKind::Instrument,
+                            plugin.id,
+                            plugin.name,
+                        ));
+                        ui.close();
+                    }
+                }
+            });
         });
     });
     selected
