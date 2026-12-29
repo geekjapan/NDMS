@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The meters of a silent, stopped output rest. An output is open from launch on, so reading them
-//! at the meter rate would redraw the window all the time. Nota repaints a bar only when its
-//! reading moved (Controls/MeterBar.cs:52-54).
+//! A silent, stopped output lets the window rest. An output is open from launch on, so reading it at
+//! the meter rate would redraw the window all the time. Nota repaints a bar only when its reading
+//! moved (Controls/MeterBar.cs:52-54).
 
 use super::*;
 use ndms_engine::MixerPeaks;
@@ -16,23 +16,27 @@ use std::{
 const SILENT: f32 = 1e-6;
 const READ: Duration = Duration::from_millis(32);
 const SETTLED: Duration = Duration::from_millis(250);
+/// How soon a resting window notices that its device is gone. Input and sound wake it at once.
+pub(super) const CHECK: Duration = Duration::from_secs(2);
 
 pub(super) fn is_silent<'a>(peaks: impl IntoIterator<Item = &'a [f32; 2]>) -> bool {
     peaks.into_iter().flatten().all(|peak| *peak <= SILENT)
 }
 
-/// Silence that the meters have read from one graph.
+/// Silence that lasts in one graph.
 pub(super) struct Rest {
     pub(super) graph: GraphStamp,
+    pub(super) metered: bool,
     since: Instant,
     /// Set once the meters rest. They then keep their last readings.
     watch: Option<Watch>,
 }
 
 impl Rest {
-    pub(super) fn new(graph: GraphStamp) -> Self {
+    pub(super) fn new(graph: GraphStamp, metered: bool) -> Self {
         Self {
             graph,
+            metered,
             since: Instant::now(),
             watch: None,
         }
@@ -43,9 +47,9 @@ impl Rest {
     }
 
     /// A stopped engine may give no reading at all, and neither does the first read of a graph.
-    /// Only silence that lasts lets the meters rest.
+    /// Only silence that lasts lets the window rest.
     pub(super) fn settle(mut self, ctx: &Context, peaks: &Arc<MixerPeaks>) -> Self {
-        if self.since.elapsed() >= SETTLED {
+        if self.watch.is_none() && self.since.elapsed() >= SETTLED {
             self.watch = Some(Watch::start(ctx, peaks));
         }
         self

@@ -101,10 +101,12 @@ fn f0033_open_output_lets_the_window_rest_until_it_is_heard() {
     let launches = with_saved_output();
     let mut app = launches.start();
     let ctx = &launches.ctx;
-    app.playback.show_mixer_meters(true);
-    let slow = Duration::from_millis(300);
+    let slow = Duration::from_secs(1);
+    for mixer in [false, true] {
+        app.playback.show_mixer_meters(mixer);
+        frames_until(&mut app, ctx, |_, delay| delay > slow);
+    }
     let master = |playback: &Playback| playback.mixer_master_level.map(|(_, level)| level.peak);
-    frames_until(&mut app, ctx, |_, delay| delay > slow);
     assert_eq!(master(&app.playback).unwrap_or_default(), [0.0; 2]);
 
     let (wake, woken) = mpsc::channel();
@@ -170,7 +172,7 @@ fn f0033_open_output_lets_the_window_rest_until_it_is_heard() {
     frames_until(&mut app, ctx, |playback, delay| {
         delay > slow
             && playback
-                .meters_rest
+                .rest
                 .as_ref()
                 .is_some_and(|rest| rest.graph == edited)
     });

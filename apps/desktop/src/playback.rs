@@ -899,7 +899,7 @@ pub struct Playback {
     cv_monitors: Option<cv_monitors::CvMonitors>,
     mixer_reader: Option<(GraphStamp, MixerMeterReader)>,
     mixer_visible: bool,
-    meters_rest: Option<quiet::Rest>,
+    rest: Option<quiet::Rest>,
     mcp_meters: bool,
     stereo_gate: StereoMeasureGate,
     stereo_master: Option<StereoMaster>,
@@ -2684,7 +2684,7 @@ impl Playback {
         self.stereo_gate.set_enabled(false);
         self.mixer_levels.clear();
         self.mixer_master_level = None;
-        self.meters_rest = None;
+        self.rest = None;
         self.unpublished_non_routing_edit = None;
         self.held_mix.clear();
         self.hosted_install = None;
@@ -3590,7 +3590,7 @@ impl Playback {
             .filter(|(graph, _)| *graph == snapshot.stamp && *graph == stamp(session))
             .map_or_else(Vec::new, |(_, meters)| meters.peaks.take());
         let previous = self.mixer_master_level.take();
-        let rest = self.meters_rest.take();
+        let rest = self.rest.take();
         if let Some((graph, meters)) = &mut self.mixer_reader {
             let current = *graph == snapshot.stamp
                 && *graph == stamp(session)
@@ -3604,23 +3604,25 @@ impl Playback {
                 && !snapshot.playing
                 && !snapshot.session_slots_active
                 && quiet::is_silent(std::iter::once(&snapshot.peak).chain(&self.remote_levels));
-            let rest = rest.filter(|rest| still && rest.graph == *graph);
-            if observing && rest.as_ref().is_some_and(quiet::Rest::is_resting) {
-                self.mixer_master_level = previous;
-                self.meters_rest = rest;
-            } else if observing {
-                let master = meters.poll(&mut self.mixer_levels);
-                self.mixer_master_level = master.map(|level| (*graph, level));
-                let levels = self.mixer_levels.iter().chain([&master]).flatten();
-                if let Some((_, tracks)) = &self.track_peaks
-                    && still
-                    && quiet::is_silent(levels.map(|level| &level.peak))
-                {
-                    let rest = rest.unwrap_or_else(|| quiet::Rest::new(*graph));
-                    self.meters_rest = Some(rest.settle(ctx, &tracks.peaks));
-                }
-            } else {
+            let rest = rest.filter(|rest| rest.graph == *graph && rest.metered == observing);
+            if !observing {
                 self.mixer_levels.clear();
+            } else if still && rest.as_ref().is_some_and(quiet::Rest::is_resting) {
+                self.mixer_master_level = previous;
+            } else {
+                self.mixer_master_level = meters
+                    .poll(&mut self.mixer_levels)
+                    .map(|level| (*graph, level));
+            }
+            let master = self.mixer_master_level.as_ref().map(|(_, level)| level);
+            let levels = self.mixer_levels.iter().flatten().chain(master);
+            if let Some((_, tracks)) = &self.track_peaks
+                && current
+                && still
+                && quiet::is_silent(levels.map(|level| &level.peak))
+            {
+                let rest = rest.unwrap_or_else(|| quiet::Rest::new(*graph, observing));
+                self.rest = Some(rest.settle(ctx, &tracks.peaks));
             }
         }
         device_actions::Pending::poll_permission(
@@ -3744,17 +3746,17 @@ impl Playback {
                 self.seek(tempo.frame_to_beat(end_frame, sample_rate));
             }
         }
-        let resting = self
-            .meters_rest
-            .as_ref()
-            .is_some_and(quiet::Rest::is_resting);
+        let resting = self.rest.as_ref().is_some_and(quiet::Rest::is_resting);
         let meters_moving = self.mixer_visible && !unavailable && !resting;
-        let refresh_ms = if self.playing || meters_moving || !self.studio_requests.is_empty() {
-            32
+        let refresh = if self.playing || meters_moving || !self.studio_requests.is_empty() {
+            Duration::from_millis(32)
+        } else if resting && self.hosted_workers.is_empty() {
+            quiet::CHECK
         } else {
-            400
+            // A plug-in's own window can change its settings.
+            Duration::from_millis(400)
         };
-        ctx.request_repaint_after(Duration::from_millis(refresh_ms));
+        ctx.request_repaint_after(refresh);
     }
 
     pub(crate) fn tempo_write_available(&self, session: &ProjectSession) -> bool {
