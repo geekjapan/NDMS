@@ -374,39 +374,46 @@ fn chord(notes: serde_json::Value, routed: bool) -> ProjectDocument {
 
 #[test]
 fn deleting_one_voice_releases_only_that_voice_through_midi_fx_and_routing() {
-    compare_chord_edit(true, false);
+    compare_chord_edit(true, Publication::Commit);
 }
 
 #[test]
 fn moving_one_voice_preserves_the_rest_across_preview_and_commit() {
-    compare_chord_edit(false, true);
+    compare_chord_edit(false, Publication::PreviewThenCommit);
 }
 
-fn compare_chord_edit(routed: bool, retune: bool) {
+enum Publication {
+    Commit,
+    PreviewThenCommit,
+    CommitThenRoute,
+}
+
+fn compare_chord_edit(routed: bool, publication: Publication) {
     // The reference plays the same releases and attacks at frame 3000 without an edit.
     let held = json!({"pitch":60,"start":0,"length":0.375});
     let old = json!({"pitch":64,"start":0,"length":0.25});
     let base = chord(json!([old, held]), routed);
     let mut updated = vec![held.clone()];
     let mut reference = vec![json!({"pitch":64,"start":0,"length":0.125}), held];
-    if retune {
+    if matches!(publication, Publication::PreviewThenCommit) {
         updated.push(json!({"pitch":67,"start":0,"length":0.25}));
         reference.push(json!({"pitch":67,"start":0.125,"length":0.125}));
     }
     let edited = chord(json!(updated), routed);
     let reference = chord(json!(reference), routed);
-    compare_note_edit(base, edited, reference, retune);
+    compare_note_edit(base, edited, reference, publication);
 }
 
 fn compare_note_edit(
     base: ProjectDocument,
     edited: ProjectDocument,
     reference: ProjectDocument,
-    preview: bool,
+    publication: Publication,
 ) {
     let (mut control, mut audio) = connect(Renderer::prepare(&base, RATE).unwrap(), FIRST);
     let mut plain = Renderer::prepare(&reference, RATE).unwrap();
     control.play();
+    let preview = matches!(publication, Publication::PreviewThenCommit);
     let commit_block = if preview { 9 } else { 6 };
     for block in 0..64 {
         if block == 6 && preview {
@@ -418,6 +425,11 @@ fn compare_note_edit(
             control
                 .publish_midi_notes(revision(2), Renderer::prepare(&edited, RATE).unwrap())
                 .unwrap();
+            if matches!(publication, Publication::CommitThenRoute) {
+                control
+                    .publish_routing_edit(revision(3), Renderer::prepare(&edited, RATE).unwrap())
+                    .unwrap();
+            }
         }
         let mut expected = [[0.0; 2]; 500];
         let mut actual = expected;
@@ -517,7 +529,7 @@ fn unisons_keep_their_own_expression_when_a_shorter_voice_is_deleted() {
         ]),
         false,
     );
-    compare_note_edit(base, edited, reference, false);
+    compare_note_edit(base, edited, reference, Publication::Commit);
 }
 
 #[test]
@@ -536,7 +548,7 @@ fn a_newly_audible_note_picks_up_its_bend_at_the_edit() {
         ]),
         false,
     );
-    compare_note_edit(base, edited, reference, false);
+    compare_note_edit(base, edited, reference, Publication::Commit);
 }
 
 #[test]
@@ -554,5 +566,72 @@ fn shifting_4096_held_ids_keeps_their_sound_and_frees_a_slot_for_an_overlapping_
     let reference = chord(json!(notes), false);
     notes.rotate_right(1);
     let edited = chord(json!(notes), false);
-    compare_note_edit(base, edited, reference, false);
+    compare_note_edit(base, edited, reference, Publication::Commit);
+}
+
+#[test]
+fn adding_a_midi_route_after_an_insertion_forwards_the_original_release() {
+    use ndms_engine::{ExternalMidiEvent, ExternalMidiOutput, MidiEventKind};
+
+    struct Sink(rtrb::Producer<(u8, bool)>);
+    impl ExternalMidiOutput for Sink {
+        fn submit(&mut self, events: &[ExternalMidiEvent], _: f64) {
+            for event in events {
+                let edge = match event.kind {
+                    MidiEventKind::NoteOn {
+                        pitch, velocity, ..
+                    } => (pitch, velocity > 0.0),
+                    MidiEventKind::NoteOff { pitch, .. } => (pitch, false),
+                    _ => continue,
+                };
+                self.0.push(edge).unwrap();
+            }
+        }
+        fn flush(&mut self) {}
+    }
+
+    let make = |insert, connected| {
+        let held = json!({"start":0.025,"length":0.225,"pitch":60});
+        let notes = if insert {
+            json!([{"start":0,"length":0.01,"pitch":62},held])
+        } else {
+            json!([held])
+        };
+        let doc = chord(notes, false);
+        let mut manifest = doc.manifest().clone();
+        let sources = if connected { json!([0]) } else { json!([]) };
+        manifest["tracks"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type":1,"instrument":{"kind":19},"midiFromTracks":sources}));
+        Renderer::prepare(&doc.with_manifest(manifest).unwrap(), RATE).unwrap()
+    };
+    let (mut control, mut audio) = connect(make(false, false), FIRST);
+    let (tx, mut rx) = rtrb::RingBuffer::new(16);
+    control.play();
+    let mut block = [[0.0; 2]; 500];
+    for _ in 0..6 {
+        audio.process(&mut block);
+    }
+    control
+        .publish_midi_notes(revision(2), make(true, false))
+        .unwrap();
+    assert_eq!(memory_operations(|| audio.process(&mut block)), (0, 0));
+    let mut routed = make(true, true);
+    assert!(routed.connect_external_midi(1, Box::new(Sink(tx))));
+    control
+        .publish_external_routes(revision(3), routed)
+        .unwrap();
+    for _ in 0..8 {
+        assert_eq!(memory_operations(|| audio.process(&mut block)), (0, 0));
+    }
+    assert!(!control.snapshot().render_faulted);
+    assert_eq!(rx.pop(), Ok((60, true)));
+    assert_eq!(rx.pop(), Ok((60, false)));
+    assert!(rx.is_empty());
+}
+
+#[test]
+fn a_routing_publication_before_the_next_sample_keeps_the_pending_note_change() {
+    compare_chord_edit(false, Publication::CommitThenRoute);
 }

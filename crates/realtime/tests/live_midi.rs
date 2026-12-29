@@ -723,3 +723,48 @@ fn a_full_queue_of_short_chords_survives_note_previews_commits_and_stop() {
     check_callback(|| audio.process(&mut output));
     assert_eq!(output, [[0.0; 2]; 128]);
 }
+
+#[test]
+fn clearing_the_last_clip_note_does_not_drop_an_incoming_live_tap() {
+    let prepare = |notes| {
+        let doc = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39,"tracks":[{"type":1,"instrument":{"kind":0},
+                "midiClips":[{"startBeat":0,"lengthBeats":4,"notes":notes}]}]
+            }))
+            .unwrap();
+        Renderer::prepare(&doc, 48_000).unwrap()
+    };
+    let stamp = GraphStamp {
+        generation: 1,
+        revision: 1,
+    };
+    let next = GraphStamp {
+        revision: 2,
+        ..stamp
+    };
+    let (mut control, mut audio) =
+        connect(prepare(json!([{"pitch":64,"start":0,"length":1}])), stamp);
+    control.play();
+    let mut block = [[0.0; 2]; 256];
+    audio.process(&mut block);
+    let key = |velocity| {
+        event(MidiEventKind::NoteOn {
+            note_id: u64::MAX,
+            pitch: 69,
+            velocity,
+        })
+    };
+    control
+        .enqueue_live_midi(stamp, &[key(0.85), key(0.0)])
+        .unwrap();
+    control
+        .publish_midi_notes(next, prepare(json!([])))
+        .unwrap();
+    check_callback(|| audio.process(&mut block));
+    assert_eq!(control.pressed_pitches(next, 0), 1 << 69);
+    assert!(block.iter().flatten().any(|s| s.abs() > 1e-3));
+    check_callback(|| audio.process(&mut block));
+    assert_eq!(control.pressed_pitches(next, 0), 0);
+    assert_eq!(control.live_midi_stats(), Default::default());
+}
