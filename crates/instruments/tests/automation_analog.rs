@@ -243,6 +243,45 @@ fn monolith_switches_mix_sources_and_contours_on_an_existing_note() {
 }
 
 #[test]
+fn monolith_latches_resonance_and_cutoff_together_every_fifteen_samples() {
+    let render = |change: usize| {
+        let mut synth = prepared(13, &[]);
+        let mut pcm = [[0.; 2]; 768];
+        no_allocations(|| {
+            synth.process(&mut pcm[..change], &[note(0, 69, 127)]);
+            synth.set_automated_parameter(index(13, "emph"), 0.9);
+            synth.process(&mut pcm[change..], &[]);
+        });
+        pcm
+    };
+    let on_tick = render(510);
+    assert!(render(509) == on_tick);
+    assert!(render(511) != on_tick);
+}
+
+#[test]
+fn monolith_sustain_follows_both_knobs_after_decay() {
+    let render = |id, value| {
+        let mut synth = prepared(13, &[("adecay", 0.), ("fdecay", 0.)]);
+        let mut pcm = [[0.; 2]; 1024];
+        no_allocations(|| {
+            synth.process(&mut pcm[..512], &[note(0, 69, 127)]);
+            synth.set_automated_parameter(index(13, id), value);
+            synth.process(&mut pcm[512..768], &[]);
+            synth.set_automated_parameter(index(13, id), parameters(13)[index(13, id)].default);
+            synth.process(&mut pcm[768..], &[]);
+        });
+        pcm
+    };
+    let original = render("asustain", 0.85);
+    let muted = render("asustain", 0.);
+    assert!(original[512..768].iter().any(|s| s[0].abs() > 0.01));
+    assert!(muted[512..768].iter().all(|s| *s == [0.; 2]));
+    assert!(muted[768..] == original[768..]);
+    assert!(render("fsustain", 1.)[512..768] != original[512..768]);
+}
+
+#[test]
 fn monolith_decay_switch_updates_both_contours_and_preserves_the_release() {
     let decay = index(13, "decayon");
     let mut live = prepared(13, &[("adecay", 0.72)]);

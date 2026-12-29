@@ -112,15 +112,18 @@ pub(crate) const REGISTRATION: Registration = Registration {
 struct Ladder {
     poles: [f64; 4],
     coefficient: f64,
+    resonance: f64,
 }
 
 impl Ladder {
-    fn set(&mut self, cutoff: f64, doubled_rate: f64) {
+    fn set(&mut self, cutoff: f64, resonance: f64, doubled_rate: f64) {
         let pole = (cutoff * 1.35).min(doubled_rate * 0.45);
         self.coefficient = (1.0 - (-TAU * pole / doubled_rate).exp()).min(0.995);
+        self.resonance = resonance;
     }
 
-    fn tick(&mut self, input: f64, resonance: f64, bass_compensation: bool) -> f64 {
+    fn tick(&mut self, input: f64, bass_compensation: bool) -> f64 {
+        let resonance = self.resonance;
         let saturate = |value: f64| value.clamp(-4.0, 4.0).tanh();
         for _ in 0..2 {
             let mut signal = saturate(input - resonance * 4.2 * saturate(self.poles[3]));
@@ -461,13 +464,15 @@ impl VoiceEngine for Monolith {
             return;
         }
         let sr = self.sample_rate;
-        let pitch = pitch_ratio(f64::from(p.tune - 0.5) * 5.0)
-            * pitch_ratio(f64::from(self.bend - 0.5) * 2.0 * (2.0 + f64::from(p.bendrange) * 10.0));
+        let pitch = pitch_ratio((f64::from(p.tune) - 0.5) * 5.0)
+            * pitch_ratio(
+                (f64::from(self.bend) - 0.5) * 2.0 * (2.0 + f64::from(p.bendrange) * 10.0),
+            );
         let wave = [p.o1wave, p.o2wave, p.o3wave].map(|w| steps(w, 5.0));
         let [rm1, rm2, rm3] = [p.o1range, p.o2range, p.o3range]
             .map(|r| [0.0625, 0.25, 0.5, 1.0, 2.0, 4.0][steps(r, 5.0)]);
-        let det2 = pitch_ratio(f64::from(p.o2tune - 0.5) * 14.0);
-        let det3 = pitch_ratio(f64::from(p.o3tune - 0.5) * 14.0);
+        let det2 = pitch_ratio((f64::from(p.o2tune) - 0.5) * 14.0);
+        let det3 = pitch_ratio((f64::from(p.o3tune) - 0.5) * 14.0);
         let [l1, l2, l3, noise_level, ext_level] = [
             (p.mix1lvl, p.mix1on),
             (p.mix2lvl, p.mix2on),
@@ -504,6 +509,13 @@ impl VoiceEngine for Monolith {
         for frame in output {
             v.amp.tick_tracked(&self.amp);
             v.filter.tick_tracked(&self.filter);
+            // Monolith tracks the knobs through sustain, even after decay has ended.
+            if v.amp.stage == Stage::Sustain {
+                v.amp.level = self.amp.sustain;
+            }
+            if v.filter.stage == Stage::Sustain {
+                v.filter.level = self.filter.sustain;
+            }
             v.drift_phase += 0.7 / sr;
             if v.drift_phase >= 1.0 {
                 v.drift_phase -= 1.0;
@@ -572,12 +584,15 @@ impl VoiceEngine for Monolith {
                 let octaves = f64::from(p.contour) * 6.0 * f64::from(v.filter.level * vel)
                     + key_amount * key
                     + filt_mod;
-                v.ladder
-                    .set((cutoff * octaves.exp2()).min(sr * 0.48).max(16.0), sr * 2.0);
+                v.ladder.set(
+                    (cutoff * octaves.exp2()).min(sr * 0.48).max(16.0),
+                    f64::from(p.emph),
+                    sr * 2.0,
+                );
                 v.control_count = 15;
             }
             v.control_count -= 1;
-            let filtered = v.ladder.tick(mix, f64::from(p.emph), p.basscomp > 0.5);
+            let filtered = v.ladder.tick(mix, p.basscomp > 0.5);
             v.feedback = filtered as f32 * v.amp.level * (1.0 - p.velvca + p.velvca * v.velocity);
             let sample = v.feedback * p.volume;
             frame[0] += sample;
