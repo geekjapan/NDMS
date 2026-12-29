@@ -94,8 +94,13 @@ impl Recording {
                 if route.track != plan.track_index || !selected.audio.is_empty() {
                     return Err(RecordingError::Data("Session MIDI target"));
                 }
-                let end = tempo.played_frame(plan.start_beat + length);
-                let frame_count = (selected.frame_count).min(end.saturating_sub(plan.start_frame));
+                let overdub = plan.overdub_length();
+                let frame_count = if overdub.is_some() {
+                    selected.frame_count
+                } else {
+                    let end = tempo.played_frame(plan.start_beat + length);
+                    (selected.frame_count).min(end.saturating_sub(plan.start_frame))
+                };
                 // Automation follows the playhead. The slot's notes keep its own beats.
                 let (playhead, slot) = Timeline::slot(tempo, plan.rate);
                 let span = Take {
@@ -127,7 +132,6 @@ impl Recording {
                         }
                         _ => None,
                     });
-                let mut clip = json!({"notes":[]});
                 let mut placement = fold_midi(
                     &mut MidiFold::default(),
                     events,
@@ -139,7 +143,26 @@ impl Recording {
                     .controllers
                     .retain(|&(_, controller), _| !written.contains(&controller));
                 let audible = !placement.notes.is_empty();
-                placement.add_to_clip(&mut clip, 0.0, &slot, None)?;
+                let clip = match overdub {
+                    Some(_) if placement.is_empty() && written.is_empty() => {
+                        return Err(RecordingError::Empty);
+                    }
+                    Some(length) => {
+                        let track = &session.document().manifest()["tracks"][plan.track_index];
+                        let mut clip = (track["sessionSlots"].as_array().into_iter().flatten())
+                            .find(|clip| clip["scene"].as_u64().unwrap_or(0) == plan.scene as u64)
+                            .cloned()
+                            .ok_or(RecordingError::Data("Session MIDI target"))?;
+                        let clip_start = plan.overdub_start.unwrap_or(plan.start_frame);
+                        placement.overdub_slot(&mut clip, length, &slot, clip_start)?;
+                        clip
+                    }
+                    None => {
+                        let mut clip = json!({"notes":[]});
+                        placement.add_to_clip(&mut clip, 0.0, &slot, None)?;
+                        clip
+                    }
+                };
                 (SessionTakeMaterial::Midi { clip }, audible)
             }
         };
@@ -1491,6 +1514,72 @@ impl MidiPlacement {
             .fold(0.0, f64::min)
     }
 
+    /// Add the take to the clip of `length` beats that played while it was recorded. Every beat
+    /// falls where the clip's own loop was (Nota ea4778c2 RecordingMidiFold.cpp 226-254, 428-482).
+    fn overdub_slot(
+        &self,
+        clip: &mut Value,
+        length: f64,
+        timeline: &Timeline,
+        clip_start: u64,
+    ) -> Result<(), RecordingError> {
+        let start = timeline.beat(self.start_frame);
+        let lead = timeline.beat(clip_start) - start;
+        let (pass, local) = (
+            |beat: f64| ((beat - lead).max(0.0) / length + 1e-9).floor(),
+            |beat: f64| {
+                let beat = (beat - lead).max(0.0) % length;
+                if length - beat < 1e-9 { 0.0 } else { beat }
+            },
+        );
+        for note in &self.notes {
+            let mut note = note.clone();
+            note["start"] = json!(local(note["start"].as_f64().expect("recorded note start")));
+            // Nota keeps only what is left of a note that is held for longer than the clip. Here
+            // it fills the clip.
+            if note["length"].as_f64().expect("recorded note duration") > length {
+                note["length"] = json!(length);
+                for key in ["bend", "pressure", "slide"] {
+                    if let Some(points) = note["mpe"][key].as_array_mut() {
+                        let kept = (points.iter().step_by(2))
+                            .take_while(|beat| beat.as_f64().is_some_and(|beat| beat <= length))
+                            .count();
+                        points.truncate(2 * kept);
+                    }
+                }
+            }
+            array(&mut clip["notes"])?.push(note);
+        }
+        for (&(channel, ctl), points) in &self.controllers {
+            let moves = points
+                .iter()
+                .map(|(&frame, &value)| {
+                    (timeline.midi_beat(self.start_frame, frame) - start, value)
+                })
+                .collect::<Vec<_>>();
+            let mut passes = moves
+                .chunk_by(|left, right| pass(left.0) == pass(right.0))
+                .peekable();
+            while let Some(moves) = passes.next() {
+                // The last value of a pass holds to the loop's end, and the take's last move ends
+                // its range.
+                let stop = match passes.peek() {
+                    Some(_) => length,
+                    None => local(moves[moves.len() - 1].0),
+                };
+                let moves = moves.iter().map(|&(beat, value)| (local(beat), value));
+                let run = controller_run(clip, channel, ctl)?;
+                crate::controllers::replace_controller(run, ctl, moves, stop)?;
+            }
+        }
+        for event in &self.events {
+            let mut event = event.clone();
+            event["beat"] = json!(local(event["beat"].as_f64().expect("recorded event beat")));
+            array(&mut clip["events"])?.push(event);
+        }
+        Ok(())
+    }
+
     fn add_to_clip(
         &self,
         clip: &mut Value,
@@ -1546,19 +1635,7 @@ impl MidiPlacement {
                 if moved.peek().is_none() {
                     continue;
                 }
-                let runs = array(&mut clip["controllers"])?;
-                let index = runs.iter().position(|entry| {
-                    entry["ctl"].as_u64() == Some(u64::from(ctl))
-                        && entry["channel"].as_u64().unwrap_or(1).max(1) == u64::from(channel) + 1
-                });
-                let run = if let Some(index) = index {
-                    &mut runs[index]
-                } else {
-                    runs.push(
-                        json!({"channel": channel + 1, "ctl": ctl, "beats": [], "values": []}),
-                    );
-                    runs.last_mut().expect("controller just inserted")
-                };
+                let run = controller_run(clip, channel, ctl)?;
                 crate::controllers::replace_controller(run, ctl, moved, stop)?;
             }
         }
@@ -1573,6 +1650,20 @@ impl MidiPlacement {
         }
         Ok(())
     }
+}
+
+/// The clip's curve of one controller, empty when it has none yet.
+fn controller_run(clip: &mut Value, channel: u8, ctl: u8) -> Result<&mut Value, RecordingError> {
+    let runs = array(&mut clip["controllers"])?;
+    let index = runs.iter().position(|entry| {
+        entry["ctl"].as_u64() == Some(u64::from(ctl))
+            && entry["channel"].as_u64().unwrap_or(1).max(1) == u64::from(channel) + 1
+    });
+    let index = index.unwrap_or_else(|| {
+        runs.push(json!({"channel": channel + 1, "ctl": ctl, "beats": [], "values": []}));
+        runs.len() - 1
+    });
+    Ok(&mut runs[index])
 }
 
 struct Held {

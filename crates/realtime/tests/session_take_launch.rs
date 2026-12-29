@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use ndms_engine::Renderer;
+use ndms_engine::{Renderer, SceneError};
 use ndms_project::ProjectDocument;
 use ndms_realtime::{GraphStamp, PublishError, SessionEventKind, SessionOutcome, connect};
 use serde_json::json;
@@ -66,8 +66,6 @@ fn newly_recorded_slot_relaunches_now_and_follows_at_its_own_quantum() {
 
 #[test]
 fn retake_boundary_stops_only_at_the_reserved_quantum() {
-    use ndms_engine::SceneError;
-
     let project = ProjectDocument::new()
         .with_manifest(json!({
             "formatVersion": 39,
@@ -369,8 +367,6 @@ fn the_snapshot_counts_the_frames_that_song_loops_take_off_the_transport() {
 
 #[test]
 fn a_reserved_take_starts_at_the_loop_seam_when_the_song_wraps_before_its_quantum() {
-    use ndms_engine::SceneError;
-
     let stamp = GraphStamp {
         generation: 1,
         revision: 0,
@@ -424,5 +420,81 @@ fn a_reserved_take_starts_at_the_loop_seam_when_the_song_wraps_before_its_quantu
             }
         }
         assert_eq!(stopped, [0, 1], "{bpm}");
+    }
+}
+
+/// EngineSession.cpp 538-600: the clip that a MIDI take adds to is launched on its own quantum.
+#[test]
+fn f2228_a_take_over_a_midi_clip_plays_it_from_the_boundary() {
+    let project = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39, "sceneCount":2, "transport":{"bpm":120},
+            "session":{"launchQuant":4},
+            "tracks":[{"type":1,"instrument":{"kind":0},"sessionSlots":[
+                {"scene":1,"lengthBeats":1,"quant":0.5,"launchMode":1,"loop":true,
+                 "notes":[{"pitch":60,"start":0,"length":0.5,"velocity":1}]}
+            ]}]
+        }))
+        .unwrap();
+    let stamp = GraphStamp {
+        generation: 1,
+        revision: 0,
+    };
+    // Beat 0.5 on the clip's quantum, beat 4 on the song's, or at once.
+    for (frame, expected) in [
+        (Some(12_000), Some(12_000)),
+        (Some(96_000), Some(96_000)),
+        (Some(24_000), None),
+        (None, Some(4_800)),
+    ] {
+        let (mut control, mut callback) =
+            connect(Renderer::prepare(&project, 48_000).unwrap(), stamp);
+        control.play();
+        callback.process(&mut [[0.0; 2]; 4_800]);
+        let request = control
+            .queue_recording_boundary(stamp, 0, 1, frame)
+            .unwrap();
+        callback.process(&mut [[0.0; 2]; 200]);
+        assert_eq!(control.poll_session_receipt().unwrap().id, request);
+        let outcome = control.recording_boundary_outcome(request).unwrap();
+        let Some(start) = expected else {
+            assert_eq!(
+                outcome,
+                SessionOutcome::Rejected(SceneError::RecordingBoundaryMissed)
+            );
+            continue;
+        };
+        assert_eq!(
+            outcome,
+            SessionOutcome::SlotQueued {
+                track: 0,
+                scene: 1,
+                frame: start
+            }
+        );
+        let mut heard = vec![[0.0; 2]; 110_000];
+        for block in heard.chunks_mut(500) {
+            callback.process(block);
+        }
+        let began = std::iter::from_fn(|| control.poll_session_event())
+            .filter_map(|event| match event.kind {
+                SessionEventKind::Transition(change) if change.started => Some(change.frame),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(began, [start]);
+        assert!(control.snapshot().session_slots_active);
+        // The clip's note sounds in the block after the start, and again one loop later.
+        let first = (start.max(5_000) - 5_000) as usize;
+        let loud = |from: usize| {
+            heard[from..from + 2_000]
+                .iter()
+                .any(|frame| frame[0].abs() > 1e-3)
+        };
+        assert!(first < 2_000 || !loud(first - 2_000), "{frame:?}");
+        assert!(loud(first), "{frame:?}");
+        if first + 26_000 < heard.len() {
+            assert!(loud(first + 24_000), "{frame:?}");
+        }
     }
 }

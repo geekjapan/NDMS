@@ -43,7 +43,8 @@ pub fn replace_controller(
 
     let original = points(run)?;
     let mut before = original.partition_point(|point| point.beat < first.beat - EPSILON);
-    let end = original.partition_point(|point| point.beat < stop - EPSILON);
+    let end = original
+        .partition_point(|point| point.beat < stop - EPSILON || point.beat <= last.beat + EPSILON);
     let mut result = Vec::with_capacity(before + recorded.len() + original.len() - end + 3);
     result.extend_from_slice(&original[..before]);
 

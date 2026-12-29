@@ -14,7 +14,7 @@ use crate::edit::{
     Candidate, list, object, set_number, validate_note_expression_length, validate_number,
     validate_span,
 };
-use crate::identity::{ClipIdentity, ClipPosition, items};
+use crate::identity::{ClipIdentity, ClipPosition, NoteId, items};
 use crate::{ClipKind, Command, SessionError, SessionNote, TrackId, TrackKind};
 
 const DEFAULT_SCENE_COUNT: usize = 8;
@@ -336,6 +336,21 @@ impl Slot {
         };
         self.require_kind(kind)?;
         Ok(index)
+    }
+
+    pub(crate) fn clip<'a>(self, edit: &'a Candidate<'_>) -> Result<&'a Value, SessionError> {
+        Ok(&edit.manifest["tracks"][self.track][SLOTS][self.existing(edit)?])
+    }
+
+    /// Put a changed clip back in its place. Notes that were added to it follow its own.
+    pub(crate) fn replace(self, edit: &mut Candidate<'_>, clip: Value) -> Result<(), SessionError> {
+        let index = self.existing(edit)?;
+        let notes = items(&clip[NOTES]).len();
+        edit.ids.0[self.track].slots[index]
+            .notes
+            .resize_with(notes, NoteId::new);
+        edit.manifest["tracks"][self.track][SLOTS][index] = clip;
+        Ok(())
     }
 
     pub(crate) fn vacant(self, edit: &Candidate<'_>) -> Result<(), SessionError> {

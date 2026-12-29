@@ -36,6 +36,8 @@ pub(super) struct Active {
     pub(super) plan: SessionTakePlan,
     pub(super) cancelled: bool,
     boundary_stamp: Option<Stamp>,
+    /// The unquantized launch of the clip that this take adds to, until its frame is known.
+    clip_launch: Option<SessionRequestId>,
     pub(super) retry_boundary: Option<RetryBoundary>,
     pub(super) count_in_clock: Option<ndms_io::RecordingClock>,
     suppress_landing: bool,
@@ -131,11 +133,18 @@ impl Active {
             plan,
             cancelled: false,
             boundary_stamp: queued.then_some(plan.stamp),
+            clip_launch: None,
             retry_boundary: None,
             count_in_clock: None,
             suppress_landing: false,
             frame: plan.capture_frame,
         }
+    }
+
+    fn launching(mut self, request: Option<SessionRequestId>) -> Self {
+        let unquantized = self.plan.start_frame == self.plan.capture_frame;
+        self.clip_launch = request.filter(|_| unquantized && self.plan.overdub_length().is_some());
+        self
     }
 
     /// The output's frame on the take's clock, which runs on while the song loops or changes
@@ -584,7 +593,7 @@ impl Desktop {
             Target::Slot(plan, Some(clock)),
         )?;
         let immediate = plan.kind == ndms_session::SessionTakeKind::Audio;
-        let boundary_queued = self
+        let launch = self
             .playback
             .queue_recording_boundary(session, plan, immediate)
             .map_err(|error| {
@@ -597,7 +606,7 @@ impl Desktop {
             capture.monitor_result(self.playback.set_record_monitor(Some(monitor)));
         }
         self.recording.joined_slots.push(Joined {
-            active: Active::new(plan, boundary_queued),
+            active: Active::new(plan, launch.is_some()).launching(launch),
             phase: JoinPhase::Capturing(Box::new(capture)),
         });
         Ok(())
@@ -892,11 +901,11 @@ impl Desktop {
         )?;
         let mut joined = Vec::new();
         let mut monitor_lane = None;
-        let (boundary_queued, retry_boundary) = match (count_in.zip(clock.clone()), retry) {
+        let (launch, retry_boundary) = match (count_in.zip(clock.clone()), retry) {
             (Some((count, clock)), _) => self
                 .playback
                 .start_slot_count_in(session, plan, count, clock)
-                .map(|()| (false, None)),
+                .map(|()| (None, None)),
             (None, Some(retry)) => {
                 let mut slots = vec![(plan.track_index, plan.scene)];
                 for lane in retry.others {
@@ -926,7 +935,7 @@ impl Desktop {
                     .reserve_recording_boundary(session, plan, &slots, retry.quantized)
                     .map(|request| {
                         (
-                            true,
+                            Some(request),
                             Some(RetryBoundary {
                                 request,
                                 missed: 0,
@@ -938,7 +947,7 @@ impl Desktop {
             (None, None) => self
                 .playback
                 .queue_recording_boundary(session, plan, false)
-                .map(|queued| (queued, None)),
+                .map(|launch| (launch, None)),
         }
         .map_err(|error| {
             let error = format!(
@@ -966,11 +975,14 @@ impl Desktop {
         if retry_boundary.is_none() {
             self.recording.slot_landings.clear();
         }
+        for slot in &mut joined {
+            slot.active = Active::new(slot.active.plan, true).launching(launch);
+        }
         self.recording.joined_slots = joined;
         self.recording.active_slot = Some(Active {
             retry_boundary,
             count_in_clock: clock,
-            ..Active::new(plan, boundary_queued)
+            ..Active::new(plan, launch.is_some()).launching(launch)
         });
         self.playback.hold_slot_recording_transport();
         self.recording.slot_take_start = Some(plan.stamp);
@@ -998,7 +1010,27 @@ impl Desktop {
         }
     }
 
+    /// Learn on which frame an unquantized launch started the clips that the take adds to.
+    fn poll_clip_launches(&mut self) {
+        let playback = &mut self.playback;
+        for (active, _) in self.recording.slot_lanes_mut() {
+            let Some(outcome) = (active.clip_launch)
+                .and_then(|request| playback.retry_recording_boundary_outcome(request))
+            else {
+                continue;
+            };
+            active.clip_launch = None;
+            if let SessionOutcome::SlotQueued { frame, .. }
+            | SessionOutcome::SlotGroupQueued { frame } = outcome
+            {
+                let started = Some(frame).filter(|&frame| frame > active.plan.start_frame);
+                active.plan.overdub_start = started;
+            }
+        }
+    }
+
     pub(super) fn poll_slot_recording(&mut self, open: OpenSlotCapture) {
+        self.poll_clip_launches();
         let retry_cancelled = self
             .recording
             .active_slot
@@ -1275,7 +1307,8 @@ impl Desktop {
                 for landing in &mut self.recording.slot_landings {
                     landing.stamp = stamp;
                 }
-                if !active.suppress_landing {
+                // The clip of an overdub plays on. Any other take starts as a clip now.
+                if !active.suppress_landing && active.plan.overdub_length().is_none() {
                     self.recording.slot_landings.push(Landing {
                         stamp,
                         track: active.plan.track,
@@ -1413,6 +1446,7 @@ mod tests {
             plan,
             cancelled: false,
             boundary_stamp: None,
+            clip_launch: None,
             retry_boundary: None,
             count_in_clock: None,
             suppress_landing: false,
@@ -1972,6 +2006,7 @@ mod tests {
                 .unwrap(),
             cancelled: false,
             boundary_stamp: None,
+            clip_launch: None,
             retry_boundary: None,
             count_in_clock: None,
             suppress_landing: false,
@@ -2231,6 +2266,119 @@ mod tests {
                 app.recording.slot_indicators().collect::<Vec<_>>(),
                 [(track, 0, kind == SessionTakeKind::Midi)]
             );
+        }
+    }
+
+    /// EngineSession.cpp 538-600: a take into a MIDI clip plays the clip, adds to its loop, and
+    /// leaves it playing when it stops.
+    #[test]
+    fn f2228_a_take_into_a_midi_clip_adds_to_it_while_it_plays() {
+        for (quant, playing) in [(1.0, true), (0.0, true), (0.0, false)] {
+            let ctx = Context::default();
+            let root = tempfile::tempdir().unwrap();
+            let note = json!({"pitch":36,"start":0.5,"length":0.25,"velocity":0.5});
+            let document = ProjectDocument::new()
+                .with_manifest(json!({
+                    "formatVersion":39, "transport":{"bpm":120}, "sceneCount":2,
+                    "session":{"launchQuant":quant},
+                    "tracks":[{"type":1,"armed":true,"instrument":{"kind":0},
+                        "sessionLandingRules":[{"scene":0,"action":1}],
+                        "sessionSlots":[{"scene":0,"lengthBeats":2,"loop":true,"name":"Riff",
+                            "notes":[note]}]}]
+                }))
+                .unwrap();
+            let mut app = Desktop::empty(None, Vec::new());
+            app.workspace = Some(Workspace::new(document.clone(), &ctx, false));
+            app.recording.recovery_root = Some(root.path().to_owned());
+            app.recording.set_test_count_in(0);
+            let track = app.workspace.as_ref().unwrap().session.track_id(0).unwrap();
+            let mut clock = SteppedClock::connect(&mut app);
+            if playing {
+                app.playback.play_recording_test_clock();
+            }
+            clock.step(&mut app);
+            app.tick(&ctx);
+            let case = format!("quantum {quant}, playing {playing}");
+            // The transport moves on while the inputs open, so the clip starts after the take.
+            let late = quant == 0.0 && playing;
+            if late {
+                let (plan, count_in) = app.plan_slot(track, 0).unwrap();
+                assert!(count_in.is_none());
+                clock.render(3);
+                app.start_slot_plan(plan.stamp, plan, None, None, Capture::start)
+                    .unwrap();
+            } else {
+                app.dispatch(
+                    Action::Recording(RecordingAction::RecordSlot { track, scene: 0 }),
+                    &ctx,
+                );
+            }
+            assert!(
+                app.recording.capturing(),
+                "{case}: {:?}",
+                app.recording.message
+            );
+            // The key stays down for longer than the clip.
+            let press = eframe::egui::RawInput {
+                focused: true,
+                events: vec![eframe::egui::Event::Key {
+                    key: eframe::egui::Key::A,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: eframe::egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            };
+            let _ = ctx.run(press, |ctx| app.typing_input(ctx));
+            clock.run_until(&mut app, "the clip under the take", |app| {
+                app.tick(&ctx);
+                app.playback.recording_test_snapshot().session_slots_active
+            });
+            let plan = |app: &Desktop| app.recording.active_slot.as_ref().unwrap().plan;
+            let position = |app: &mut Desktop| app.playback.recording_test_snapshot().position;
+            let started = late.then(|| plan(&app).start_frame + 3 * 512);
+            assert_eq!(plan(&app).overdub_start, started, "{case}");
+            let end = plan(&app).start_frame + 3 * 24_000;
+            clock.run_until(&mut app, "beat 3 of the take", |app| {
+                app.tick(&ctx);
+                assert!(app.playback.recording_test_snapshot().session_slots_active);
+                position(app) >= end
+            });
+            app.dispatch(Action::Recording(RecordingAction::Stop), &ctx);
+            clock.run_until(&mut app, "the landed take", |app| {
+                app.tick(&ctx);
+                assert!(
+                    app.playback.recording_test_snapshot().session_slots_active,
+                    "{case}"
+                );
+                !app.recording.busy()
+            });
+            // Neither the landing rule nor a second launch interrupts the clip.
+            assert!(app.recording.slot_landings.is_empty());
+            let landed = position(&mut app);
+            clock.run_until(&mut app, "another bar", |app| {
+                app.tick(&ctx);
+                let snapshot = app.playback.recording_test_snapshot();
+                assert!(snapshot.session_slots_active && !snapshot.faulted, "{case}");
+                snapshot.position >= landed + 96_000
+            });
+            assert_eq!(app.playback.error, None, "{case}");
+            let session = &mut app.workspace.as_mut().unwrap().session;
+            let slots = &session.document().manifest()["tracks"][0]["sessionSlots"];
+            assert_eq!(slots.as_array().unwrap().len(), 1);
+            assert_eq!(
+                (&slots[0]["name"], &slots[0]["lengthBeats"]),
+                (&json!("Riff"), &json!(2))
+            );
+            let notes = slots[0]["notes"].as_array().unwrap();
+            let landed = &app.recording.message;
+            assert_eq!((notes.len(), &notes[0]), (2, &note), "{case}: {landed:?}");
+            let start = notes[1]["start"].as_f64().unwrap();
+            assert!((0.0..0.1).contains(&start), "{case}: {start}");
+            assert_eq!(notes[1]["length"], 2.0, "{case}");
+            session.undo(session.stamp()).unwrap();
+            assert_eq!(session.document().manifest(), document.manifest());
         }
     }
 

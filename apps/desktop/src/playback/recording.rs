@@ -670,16 +670,18 @@ impl Playback {
         session: &ndms_session::ProjectSession,
         plan: ndms_session::SessionTakePlan,
         immediate: bool,
-    ) -> Result<bool, String> {
+    ) -> Result<Option<ndms_realtime::SessionRequestId>, String> {
         let Some(snapshot) = self.slot_recording_clock(session) else {
             return Err("Playback changed before the Session recording started.".into());
         };
-        if self
-            .slots
-            .get(&plan.track_index)
-            .is_none_or(|slot| slot.active.is_none() && slot.pending.is_none())
+        // An overdub plays the clip that it adds to.
+        if plan.overdub_length().is_none()
+            && self
+                .slots
+                .get(&plan.track_index)
+                .is_none_or(|slot| slot.active.is_none() && slot.pending.is_none())
         {
-            return Ok(false);
+            return Ok(None);
         }
         if plan.start_frame > plan.capture_frame
             && crate::record::elapsed(&plan, &snapshot)
@@ -695,8 +697,8 @@ impl Playback {
             plan,
             &[(plan.track_index, plan.scene)],
             !immediate && plan.start_frame > plan.capture_frame,
-        )?;
-        Ok(true)
+        )
+        .map(Some)
     }
 
     pub(crate) fn reserve_recording_boundary(
@@ -941,7 +943,11 @@ mod tests {
                 position_millibeats: None,
             },
         );
-        assert!(p.queue_recording_boundary(&session, plan, false).unwrap());
+        assert!(
+            p.queue_recording_boundary(&session, plan, false)
+                .unwrap()
+                .is_some()
+        );
         let boundary = *p.studio_requests.keys().next().unwrap();
         let queued = plan.stamp;
         plan.stamp.revision += 1;
