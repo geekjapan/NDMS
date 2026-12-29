@@ -12,7 +12,7 @@ use ndms_racks::{InstrumentRack, MacroMapping, RackKind, RackState};
 use ndms_transport::TempoMap;
 use serde_json::Value;
 
-use crate::{RenderError, TrackSource, rack::TrackInstrument};
+use crate::{RenderError, TrackSource, host_call::HostCall, rack::TrackInstrument};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum Address {
@@ -54,9 +54,9 @@ pub(crate) struct InstrumentAutomation {
 
 pub(crate) fn prepare_tempo(mut tempo: TempoMap, tracks: &[TrackSource]) -> TempoMap {
     if tempo.has_tempo_lane()
-        && tracks.iter().any(
-            |track| matches!(track, TrackSource::Instrument(source) if source.automation.active()),
-        )
+        && tracks
+            .iter()
+            .any(|track| matches!(track, TrackSource::Instrument(_)))
     {
         tempo.prepare_playback();
     }
@@ -976,12 +976,21 @@ pub(crate) enum AutomationClock<'a> {
 }
 
 impl AutomationClock<'_> {
-    pub(crate) fn segment_span(self, end: u64, frame: u64, frames: usize) -> usize {
-        let tempo = match self {
+    /// The call Nota makes into the instrument around `frame`.
+    pub(crate) fn call(self, segment: HostCall, frame: u64, frames: usize) -> HostCall {
+        let lane = match self {
             Self::Song { tempo, rate } => Some((tempo, rate)),
             Self::Session { .. } => None,
         };
-        crate::effects::segment_span(end, tempo, frame, frames)
+        segment.around(lane, frame, frames)
+    }
+
+    /// Beat and tempo the instrument reads at `frame` of `call`.
+    pub(crate) fn at(self, call: HostCall, frame: u64) -> (f64, f64) {
+        match self {
+            Self::Song { tempo, rate } => call.clock(tempo, rate, frame),
+            Self::Session { bpm, .. } => (self.beat(frame), bpm),
+        }
     }
 
     fn instrument_beat(self, frame: u64) -> f64 {

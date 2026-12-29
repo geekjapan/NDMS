@@ -301,8 +301,9 @@ pub(super) fn renderer(
                 ));
             }
             staged_midi |= chain.uses_intermediate();
-            let dynamic_clock = tempo.has_tempo_lane()
-                && (track["instrument"]["kind"].as_i64() == Some(1) || instrument.follows_tempo());
+            // Nota has no custom instruments. Theirs keep the exact tempo of each frame.
+            let dynamic_clock =
+                tempo.has_tempo_lane() && matches!(instrument, TrackInstrument::Custom(_));
             let mut instrument = PlayedInstrument::new(
                 instrument,
                 chain,

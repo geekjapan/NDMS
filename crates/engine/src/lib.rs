@@ -11,6 +11,7 @@ mod device_actions;
 pub use device_actions::{BuiltinDeviceAction, BuiltinDeviceOutcome};
 pub use ndms_effects::DeviceAction;
 mod external_midi;
+mod host_call;
 #[cfg(any(
     unix,
     all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
@@ -1016,10 +1017,10 @@ impl Renderer {
 
     fn begin_segment(&mut self, frames: usize, control: usize) {
         self.effects.begin_segment(self.position, frames, control);
-        let end = self.effects.track_segment_end();
+        let segment = self.effects.track_segment();
         for track in &mut self.tracks {
             if let TrackSource::Instrument(instrument) = track {
-                instrument.segment_end = end;
+                instrument.segment = segment;
             }
         }
     }

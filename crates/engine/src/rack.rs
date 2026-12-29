@@ -290,10 +290,6 @@ impl TrackInstrument {
         }
     }
 
-    pub(crate) fn follows_tempo(&self) -> bool {
-        matches!(self, Self::Rack(..) | Self::Custom(_))
-    }
-
     pub(crate) fn custom_faulted(&self) -> bool {
         matches!(self, Self::Custom(custom) if custom.faulted())
             || matches!(self, Self::Rack(rack, _) if rack.custom_faulted())

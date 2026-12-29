@@ -3,10 +3,11 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use super::{
-    Ring, Sleep, exp_map, finite,
+    Ring, exp_map, finite,
     history::{EchoMeter, LENGTHS},
     index, normalized, one_pole, silent, sin_phase,
 };
+use crate::idle::{SleepGate, replay};
 use crate::{DeviceState, DspPrepareSpec, EffectError, Frame, Fused, ProcessContext, Processor};
 
 #[allow(clippy::approx_constant)] // The persisted preset uses a rounded dry trim.
@@ -77,7 +78,8 @@ pub(super) fn prepare(
         lp: [0.0; 2],
         vintage_lp: 0.0,
         mono: 0.0,
-        sleep: Sleep::default(),
+        gate: SleepGate::default(),
+        call_phase: 0.0,
         meter: None,
     }))
 }
@@ -227,7 +229,9 @@ struct Reverb {
     lp: Frame,
     vintage_lp: f32,
     mono: f32,
-    sleep: Sleep,
+    gate: SleepGate,
+    /// Modulation phase at the start of the current call.
+    call_phase: f64,
     meter: Option<EchoMeter>,
 }
 
@@ -252,7 +256,7 @@ impl Reverb {
         self.lp = [0.0; 2];
         self.vintage_lp = 0.0;
         self.mono = 0.0;
-        self.sleep = Sleep::default();
+        self.gate.edited();
     }
 }
 
@@ -277,7 +281,7 @@ impl Processor for Reverb {
                 let diffusion = self.diffusion.iter().map(|ring| ring.data.len()).sum();
                 self.control = Control::new(self.params, self.rate, diffusion);
             }
-            self.sleep = Sleep::default();
+            self.gate.edited();
         }
     }
 
@@ -367,10 +371,11 @@ impl Processor for Reverb {
         self.rings().for_each(|ring| ring.write = 0);
         self.phase = 0.0;
         self.span = -1.0;
+        self.gate = SleepGate::default();
     }
 
     fn is_idle(&self) -> bool {
-        !self.control.freeze && self.sleep.idle
+        !self.control.freeze && self.gate.is_asleep()
     }
 
     fn tail_frames(&self) -> u64 {
@@ -393,22 +398,60 @@ impl Processor for Reverb {
         }
     }
 
-    fn process(&mut self, frames: &mut [Frame], _context: ProcessContext<'_>) {
+    fn set_ramp_frames(&mut self, frames: usize) {
+        self.gate.call.announce(frames);
+    }
+
+    fn skip_silence(&mut self, frames: usize) {
+        self.gate.skip(frames);
+    }
+
+    fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
         if frames.is_empty() {
             return;
         }
-        let c = &self.control;
-        if self.span < 0.0 {
-            self.span = c.span_target;
+        let remaining = self.gate.enter(frames.len());
+        if self.gate.call.starts() {
+            self.call_phase = self.phase;
         }
+        if self.span < 0.0 {
+            self.span = self.control.span_target;
+        }
+        let freeze = self.control.freeze;
         let in_silent = silent(frames);
-        if in_silent && !c.freeze && self.sleep.idle {
-            self.phase = (self.phase + c.mod_inc * frames.len() as f64).fract();
+        if in_silent && !freeze && self.gate.sleeps() {
+            self.phase = (self.phase + self.control.mod_inc * frames.len() as f64).fract();
             if let Some(meter) = &mut self.meter {
                 meter.silence(frames.len(), self.rate);
             }
+            self.gate.sleep();
             return;
         }
+        let slept = self.gate.wake();
+        if slept > 0 {
+            let meter = self.meter.take();
+            self.phase = self.call_phase;
+            replay(slept, remaining, context, |silence, _, _| {
+                self.run(silence);
+            });
+            self.meter = meter;
+        }
+        let (output_peak, feed_peak) = self.run(frames);
+        let flight = self.pre[0].data.len() as f64
+            + 1617.0 * self.rate / 44100.0 * f64::from(self.control.span_target)
+            + 2000.0;
+        self.gate.observe_tail(
+            in_silent && !freeze && output_peak <= 1.0e-5,
+            feed_peak,
+            flight as usize,
+        );
+    }
+}
+
+impl Reverb {
+    /// Returns the peaks of the output and of the signal that entered the tank.
+    fn run(&mut self, frames: &mut [Frame]) -> (f32, f32) {
+        let c = &self.control;
         let scale = (self.rate / 44100.0) as f32;
         let input_gain = if c.freeze { 0.0 } else { 0.015 };
         let mut output_peak = 0.0_f32;
@@ -506,16 +549,7 @@ impl Processor for Reverb {
         if let Some(meter) = &mut self.meter {
             meter.end();
         }
-        let flight = self.pre[0].data.len() as f64
-            + 1617.0 * self.rate / 44100.0 * f64::from(c.span_target)
-            + 2000.0;
-        self.sleep.observe(
-            in_silent && !c.freeze,
-            output_peak,
-            feed_peak,
-            frames.len(),
-            flight.ceil() as u64,
-        );
+        (output_peak, feed_peak)
     }
 }
 
