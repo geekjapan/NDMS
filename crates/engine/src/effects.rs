@@ -1553,6 +1553,7 @@ fn prepare_insert(
                 midi_keys.connect(id, Some((chain, child)), route, doc, mode)?;
             }
             if !leaf.bypassed
+                && !leaf.is_hosted_effect()
                 && ndms_effects::builtin_accepts_sidechain(leaf.kind as u32) != Some(true)
             {
                 return Err(unsupported(location, "rack child audio sidechain"));

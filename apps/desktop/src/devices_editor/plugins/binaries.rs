@@ -609,12 +609,24 @@ impl crate::devices_editor::DeviceEditor {
         generation: u64,
         row: &serde_json::Value,
     ) -> Option<&str> {
-        let binaries = &self.plugins.binaries;
-        if row["builtinKind"] != -1 || binaries.generation != Some(generation) {
+        if row["builtinKind"] != -1 {
             return None;
         }
         let id = row["pluginId"].as_str()?.parse::<PluginId>().ok()?;
-        let (item, _) = binaries.approved.get(&id)?;
+        self.plugins.sidechain_name(generation, id)
+    }
+}
+
+impl super::PluginInspector {
+    pub(in crate::devices_editor) fn sidechain_name(
+        &self,
+        generation: u64,
+        id: PluginId,
+    ) -> Option<&str> {
+        if self.binaries.generation != Some(generation) {
+            return None;
+        }
+        let (item, _) = self.binaries.approved.get(&id)?;
         (!item.instrument && item.sidechain.is_some()).then_some(item.name.as_str())
     }
 }
