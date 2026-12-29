@@ -3,7 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use eframe::egui::{self, Id, Key, Modifiers, Rect, Ui};
-use ndms_session::{DeviceId, Stamp};
+use ndms_session::Stamp;
 
 #[derive(Clone, Copy)]
 pub(in crate::devices_editor) struct Scope {
@@ -26,13 +26,17 @@ struct Order {
 }
 
 impl Scope {
-    pub(in crate::devices_editor) fn new(ui: &Ui, device: DeviceId, stamp: Stamp) -> Self {
+    pub(in crate::devices_editor) fn new(
+        ui: &Ui,
+        owner: impl std::hash::Hash,
+        stamp: Stamp,
+    ) -> Self {
         Self {
             id: Id::new((
                 "card-fields",
                 ui.ctx().viewport_id(),
                 ui.layer_id(),
-                device,
+                owner,
                 stamp.generation,
             )),
             stamp: Some(stamp),

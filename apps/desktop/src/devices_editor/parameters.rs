@@ -15,7 +15,7 @@ use super::{Card, Chain, array, builtin_kind, effect_panel::preview::Audition, m
 use crate::{mixer, theme};
 
 pub(super) mod focus;
-pub(super) mod graph_entry;
+pub(crate) mod graph_entry;
 pub(super) mod numbers;
 pub(super) mod units;
 use focus::Scope;

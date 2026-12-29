@@ -19,7 +19,7 @@ use crate::browser::{
 };
 use crate::devices_editor::factory_kits::KitDrop;
 use crate::edit_grid::{EditGrid, GridLines, GridSettings, GridTarget, PhraseBars};
-use crate::editor::{audio_tools, audio_view, warp};
+use crate::editor::{adsr_panel, audio_tools, audio_view, warp};
 use crate::mixer::{CueOutput, cue_key, group_link::GroupLinks, midi_source_picker};
 use crate::record::live_midi::MidiTake;
 use crate::settings::{Shortcut, shown_key};
@@ -3206,7 +3206,22 @@ impl Arrangement {
                 input.selection_detail = detail;
             }
         }
-        if let Some(adsr) = adsr_edit.as_ref().and_then(|edit| edit.commit) {
+        let entry = matches!(clip.content, ClipContent::Audio { .. }).then(|| {
+            adsr_panel::handle_entry(
+                ui,
+                &response,
+                (id, session.stamp()),
+                adsr_frame,
+                audio_view::read_adsr(authored),
+                song.tempo.clock_bpm(self.playhead),
+            )
+        });
+        let handle_menu = entry.as_ref().is_some_and(|entry| entry.menu);
+        if let Some(adsr) = adsr_edit
+            .as_ref()
+            .and_then(|edit| edit.commit)
+            .or(entry.and_then(|entry| entry.commit))
+        {
             commands.extend(
                 linked_targets(session, song, track, index, self.picked_alone)
                     .into_iter()
@@ -3248,7 +3263,8 @@ impl Arrangement {
                 .on_hover_text_at_pointer(&clip.title)
         };
         self.clip_keys(ui, &response, session, song, commands);
-        response.context_menu(|ui| {
+        // A handle of the envelope has its own menu.
+        clip_menu(&response, !handle_menu, |ui| {
             let picked = self.selected_scope(session, song);
             if picked.len() > 1 && picked.iter().any(|target| target.id == id) {
                 let count = language
@@ -4019,6 +4035,12 @@ pub(crate) fn link_root(tracks: &[Value], index: usize) -> Option<usize> {
         ancestor = group["groupId"].as_u64();
     }
     root
+}
+
+fn clip_menu(response: &egui::Response, shown: bool, body: impl FnOnce(&mut Ui)) {
+    if shown {
+        response.context_menu(body);
+    }
 }
 
 fn linked_targets<'a>(

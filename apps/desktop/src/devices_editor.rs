@@ -37,7 +37,7 @@ mod flux;
 mod grain;
 mod master;
 mod parameters;
-pub(crate) use parameters::automation_parameters;
+pub(crate) use parameters::{automation_parameters, graph_entry};
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub(crate) use parameters::{
     learnable_effect_parameters, learnable_parameters, surface_parameters,

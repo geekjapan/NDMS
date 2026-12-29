@@ -2,6 +2,7 @@
 // Piano-roll selection and follow behavior adapt Nota PianoRollView.cs and PianoRollView.Follow.cs.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
+pub(crate) mod adsr_panel;
 pub(crate) mod articulation;
 pub(crate) mod audio_tools;
 pub(crate) use audio_tools::{EnvelopeCommand, EnvelopeContext, EnvelopeTarget};
@@ -2943,13 +2944,12 @@ impl Editor {
                         }
                     }
                 }
-                let (value, _, readout) = live_numeric_edit(
+                let (value, readout) = live_numeric_edit(
                     ui,
                     "Velocity",
                     number(&data["velocity"], 1.0),
                     0.0..=1.0,
                     0.01,
-                    false,
                 );
                 if readout.hovered() && !readout.has_focus() {
                     self.wheel_velocity(ui, clips, None, out);
@@ -3367,6 +3367,7 @@ impl Editor {
             (Section::EnvelopeCleanUp, 6.0),
         ];
         let show_point_sections = self.audio_tools.envelope();
+        let clock = target.song.tempo.clock_bpm(self.playhead);
         let adsr_length = if retained.is_some() {
             material.shape_length
         } else {
@@ -3404,7 +3405,14 @@ impl Editor {
                         }
                     }
                     Section::Adsr => {
-                        adsr_control(ui, target, adsr_length, out, true, &mut value_preview);
+                        adsr_control(
+                            ui,
+                            target,
+                            (adsr_length, clock),
+                            out,
+                            true,
+                            &mut value_preview,
+                        );
                     }
                     Section::EnvelopePoints
                     | Section::EnvelopeTransform
@@ -3426,7 +3434,14 @@ impl Editor {
         } else {
             playback(ui, out);
             clip_controls(ui, out, false);
-            inline_adsr = adsr_control(ui, target, adsr_length, out, false, &mut value_preview);
+            inline_adsr = adsr_control(
+                ui,
+                target,
+                (adsr_length, clock),
+                out,
+                false,
+                &mut value_preview,
+            );
             if let Some((source, wave)) = source.zip(wave) {
                 mapping = warp::controls(
                     ui,
@@ -3833,12 +3848,11 @@ fn audio_trim(
 fn adsr_control(
     ui: &mut Ui,
     target: SelectedClip<'_>,
-    displayed_length: f64,
+    (displayed_length, bpm): (f64, f64),
     out: &mut Vec<Command>,
     in_panel: bool,
     preview: &mut Option<ClipAdsr>,
 ) -> bool {
-    let current = audio_view::read_adsr(target.data);
     let length = target.data["loop"]["duration"]
         .as_f64()
         .unwrap_or(displayed_length);
@@ -3847,95 +3861,9 @@ fn adsr_control(
     } else {
         f64::MAX
     };
-    let body = |ui: &mut Ui| {
-        let stamp = target.session.stamp();
-        let mut adsr = current;
-        let mut draft = current;
-        let field = |ui: &mut Ui, name, value: &mut f64, draft: &mut f64, range| {
-            let (commit, held, _) = live_numeric_edit(ui, name, *value, range, 0.01, true);
-            if let Some(held) = held {
-                *draft = held;
-            }
-            if let Some(commit) = commit {
-                *value = commit;
-            }
-        };
-        ui.push_id((stamp.generation, stamp.revision), |ui| {
-            ui.horizontal_wrapped(|ui| {
-                let times = [
-                    (
-                        "Attack (beats)",
-                        &mut adsr.attack,
-                        &mut draft.attack,
-                        (length - current.decay.max(0.0)).max(0.0),
-                    ),
-                    (
-                        "Decay (beats)",
-                        &mut adsr.decay,
-                        &mut draft.decay,
-                        (length - current.attack.max(0.0)).max(0.0),
-                    ),
-                    (
-                        "Release (beats)",
-                        &mut adsr.release,
-                        &mut draft.release,
-                        length,
-                    ),
-                ];
-                for (label, value, draft, limit) in times {
-                    field(ui, label, value, draft, 0.0..=limit);
-                }
-                field(
-                    ui,
-                    "Sustain",
-                    &mut adsr.sustain,
-                    &mut draft.sustain,
-                    0.0..=1.0,
-                );
-            });
-            ui.horizontal_wrapped(|ui| {
-                let curves = [
-                    (
-                        "Attack curve",
-                        &mut adsr.attack_curve,
-                        &mut draft.attack_curve,
-                        adsr.attack,
-                    ),
-                    (
-                        "Decay curve",
-                        &mut adsr.decay_curve,
-                        &mut draft.decay_curve,
-                        adsr.decay,
-                    ),
-                    (
-                        "Release curve",
-                        &mut adsr.release_curve,
-                        &mut draft.release_curve,
-                        adsr.release,
-                    ),
-                ];
-                for (label, value, draft, length) in curves {
-                    ui.add_enabled_ui(length > 0.0, |ui| {
-                        field(ui, label, value, draft, -1.0..=1.0)
-                    });
-                }
-                if ui.button("Reset ADSR").clicked() {
-                    adsr = ClipAdsr::default();
-                }
-            });
-        });
-        if draft != current {
-            *preview = Some(audio_view::clear_empty_curves(draft));
-        }
-        if adsr != current {
-            out.push(Command::SetAudioClipAdsr {
-                clip: target.id,
-                adsr: audio_view::clear_empty_curves(adsr),
-            });
-        }
-    };
+    let body = |ui: &mut Ui| adsr_panel::show(ui, target, (length, bpm), out, preview);
     if in_panel {
-        side_panel::more(ui, 8.0, body);
+        side_panel::more(ui, 7.0, body);
         true
     } else {
         egui::CollapsingHeader::new("ADSR")
@@ -4410,7 +4338,7 @@ fn numeric_edit(
     range: std::ops::RangeInclusive<f64>,
     speed: f64,
 ) -> Option<f64> {
-    live_numeric_edit(ui, name, current, range, speed, false).0
+    live_numeric_edit(ui, name, current, range, speed).0
 }
 
 fn live_numeric_edit(
@@ -4419,13 +4347,11 @@ fn live_numeric_edit(
     current: f64,
     range: std::ops::RangeInclusive<f64>,
     speed: f64,
-    track_adsr_gesture: bool,
-) -> (Option<f64>, Option<f64>, egui::Response) {
+) -> (Option<f64>, egui::Response) {
     let draft_id = ui.make_persistent_id(("numeric-edit", name));
-    type Draft = (f64, f64, Option<Pos2>);
-    let draft: Option<Draft> = ui.data(|data| data.get_temp(draft_id));
-    let draft = draft.filter(|(authored, ..)| *authored == current);
-    let mut value = draft.map_or(current, |(_, value, _)| value);
+    let draft: Option<(f64, f64)> = ui.data(|data| data.get_temp(draft_id));
+    let draft = draft.filter(|(authored, _)| *authored == current);
+    let mut value = draft.map_or(current, |(_, value)| value);
     let keyboard_commit =
         ui.input(|input| input.key_pressed(Key::Enter) || input.key_pressed(Key::Tab));
     let label = ui.label(secondary(name));
@@ -4433,51 +4359,22 @@ fn live_numeric_edit(
         .add(
             DragValue::new(&mut value)
                 .speed(speed)
-                .range(range.clone())
+                .range(range)
                 .clamp_existing_to_range(false)
                 .max_decimals(4)
                 .update_while_editing(false),
         )
         .labelled_by(label.id)
         .on_hover_text("Drag to adjust, or press Enter to confirm an entered value");
-    if track_adsr_gesture
-        && (response.dragged() || draft.is_some())
-        && ui.input(|input| !input.focused || input.key_pressed(Key::Escape))
-    {
-        if response.dragged() {
-            ui.ctx().stop_dragging();
-        }
-        ui.data_mut(|data| data.remove::<Draft>(draft_id));
-        return (None, None, response);
-    }
     if response.dragged() {
-        let draft = (current, value, response.interact_pointer_pos());
-        ui.data_mut(|data| data.insert_temp(draft_id, draft));
-        return (None, value.is_finite().then_some(value), response);
+        ui.data_mut(|data| data.insert_temp(draft_id, (current, value)));
+        return (None, response);
     }
-    ui.data_mut(|data| data.remove::<Draft>(draft_id));
-    if track_adsr_gesture
-        && response.drag_stopped_by(egui::PointerButton::Primary)
-        && let Some((_, last_value, Some(last_pos))) = draft
-        && let Some((released_at, modifiers)) = audio_view::primary_release(&response)
-    {
-        let delta = released_at - last_pos;
-        if delta != egui::Vec2::ZERO {
-            let speed = if modifiers.shift_only() {
-                speed / 10.0
-            } else {
-                speed
-            };
-            let final_value = last_value + f64::from(delta.x - delta.y) * speed;
-            value =
-                egui::emath::round_to_decimals(final_value, 4).clamp(*range.start(), *range.end());
-        }
-    }
+    ui.data_mut(|data| data.remove::<(f64, f64)>(draft_id));
     let committed = response.drag_stopped()
         || response.changed() && (!response.lost_focus() || keyboard_commit);
     (
         (committed && value.is_finite() && value != current).then_some(value),
-        None,
         response,
     )
 }
@@ -5357,30 +5254,23 @@ mod tests {
                 .frames
         };
         for (name, value) in [
-            ("Attack (beats)", 0.5),
-            ("Decay (beats)", 0.5),
+            // A bar at 0.5 stands for a quarter of the two beats (ClipAdsrPanel.cs:53-56).
+            ("Attack", 0.5),
+            ("Decay", 0.5),
             ("Sustain", 0.5),
-            ("Release (beats)", 0.5),
+            ("Release", 0.5),
             ("Attack curve", 0.5),
             ("Decay curve", -0.5),
             ("Release curve", 0.5),
         ] {
             let (tree, _) = frame(&session, vec![]);
-            let label = tree
-                .nodes
-                .iter()
-                .find(|(_, node)| {
-                    node.role() == egui::accesskit::Role::Label && node.value() == Some(name)
-                })
-                .unwrap_or_else(|| panic!("missing ADSR control {name}"))
-                .0;
             let target = tree
                 .nodes
                 .iter()
                 .find(|(_, node)| {
-                    node.labelled_by().contains(&label) && node.supports_action(Action::SetValue)
+                    node.label() == Some(name) && node.supports_action(Action::SetValue)
                 })
-                .unwrap()
+                .unwrap_or_else(|| panic!("missing ADSR control {name}"))
                 .0;
             let (_, edits) = frame(
                 &session,
