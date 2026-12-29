@@ -12,6 +12,7 @@ const INIT: &[u8] = include_bytes!("twin/twin.bin");
 const MORPH: &[u8] = include_bytes!("twin/morph.bin");
 const INIT_PCM: &[u8] = include_bytes!("twin/twin.f32le");
 const MORPH_PCM: &[u8] = include_bytes!("twin/morph.f32le");
+const STEAL: &[u8] = include_bytes!("twin/steal.f32le");
 
 fn new(state: Option<&[u8]>, rate: u32) -> Result<Instrument, InstrumentError> {
     let temp = tempfile::tempdir().unwrap();
@@ -473,7 +474,7 @@ fn single_layout_preserves_upper_delay_after_its_last_voice() {
 }
 
 #[test]
-fn new_layer_voice_fades_a_steal_in_the_previous_part_without_allocating() {
+fn new_layer_voice_fades_a_steal_in_its_new_part_without_allocating() {
     let state = layout_state(&[
         ("lo.pan", 0.0),
         ("up.pan", 1.0),
@@ -497,7 +498,17 @@ fn new_layer_voice_fades_a_steal_in_the_previous_part_without_allocating() {
     });
     assert!(tail.iter().any(|frame| frame[0].abs() > 1e-3));
     assert!(tail.iter().all(|frame| frame[1].abs() < 1e-6));
-    assert!(stolen[..100].iter().all(|frame| frame[1].abs() < 1e-6));
+    // The stolen voice joins its new part before it fades (`TwinVoices.cpp:377-388`), so its
+    // last 4 ms leave through Upper. The right channel is the pinned Twin's.
+    assert_eq!(STEAL.len(), 400);
+    for (frame, reference) in stolen.iter().zip(STEAL.as_chunks().0) {
+        let reference = f32::from_le_bytes(*reference);
+        assert!(
+            (frame[1] - reference).abs() < 1e-6,
+            "{} for {reference}",
+            frame[1]
+        );
+    }
     assert!(stolen[256..].iter().any(|frame| frame[1].abs() > 1e-3));
 }
 

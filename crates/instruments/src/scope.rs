@@ -57,22 +57,7 @@ impl SynthScope {
                 }
                 return;
             }
-            Self::Twin(values) => {
-                let peak = left.max(right);
-                for (i, (slot, value)) in state.values.iter().zip(values).enumerate() {
-                    let v = if i == 23 {
-                        if peak > 1e-9 {
-                            20.0 * peak.log10()
-                        } else {
-                            -180.0
-                        }
-                    } else {
-                        *value
-                    };
-                    slot.store(v.to_bits(), Relaxed);
-                }
-                return;
-            }
+            Self::Twin(values) => values,
             Self::Physical(values) => values,
             Self::Mosaic => {
                 if let Some(snapshot) = &state.snapshot {
@@ -334,10 +319,7 @@ impl ScopeTiming {
             };
             let peaks = if matches!(
                 scope,
-                SynthScope::Consort { .. }
-                    | SynthScope::Mosaic
-                    | SynthScope::Twin(_)
-                    | SynthScope::Sampler(_)
+                SynthScope::Consort { .. } | SynthScope::Mosaic | SynthScope::Sampler(_)
             ) {
                 output.iter().fold([0.0_f32; 2], |[left, right], frame| {
                     [left.max(frame[0].abs()), right.max(frame[1].abs())]

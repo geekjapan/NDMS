@@ -93,9 +93,9 @@ impl Twin {
                 self.parts[part].patch.fixed[PartParam::VoiceMode as usize],
                 3.,
             );
+            // The interval's update takes the new mode over. Until then keys go up as before.
             if mode != self.parts[part].controls.mode {
                 self.release_part(part);
-                self.parts[part].controls.mode = mode;
             }
         }
     }
