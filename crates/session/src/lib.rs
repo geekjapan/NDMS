@@ -32,7 +32,9 @@ mod hosted;
 mod identity;
 mod launch_mapping;
 pub mod live_freeze;
+mod live_mix;
 pub use launch_mapping::{LaunchMapping, LaunchSource, LaunchTarget};
+use live_mix::LiveMix;
 mod midi_import;
 pub use midi_import::{MidiImportTarget, MidiImportWork, PreparedMidiImport, read_midi_audition};
 mod midi_input;
@@ -306,7 +308,7 @@ impl UndoGroup {
                 .saved_identity
                 .as_ref()
                 .is_none_or(|(revision, _)| *revision != session.stamp.revision)
-            && matches!(session.undo.back(), Some(History::Snapshot(_)))
+            && matches!(session.undo.back(), Some(History::Snapshot(..)))
             && session.redo.is_empty()
     }
 
@@ -339,12 +341,16 @@ struct Snapshot {
 
 #[derive(Debug)]
 enum History {
-    Snapshot(Snapshot),
+    Snapshot(Snapshot, Vec<LiveMix>),
     NoteStarts(Arc<NoteStarts>),
     Fader(FaderHistory),
 }
 
 impl History {
+    fn snapshot(snapshot: Snapshot) -> Self {
+        Self::Snapshot(snapshot, Vec::new())
+    }
+
     fn open_fader(&self) -> bool {
         matches!(self, Self::Fader(edit) if edit.is_open())
     }
@@ -371,7 +377,9 @@ impl History {
         let mut out = Vec::new();
         for entry in entries.rev() {
             match entry {
-                Self::Snapshot(previous) => snapshot = previous.clone(),
+                Self::Snapshot(previous, mix) => {
+                    snapshot = previous.keep_live_mix(&snapshot, mix)?
+                }
                 Self::NoteStarts(patch) => {
                     let mut patch = patch.as_ref().clone();
                     Arc::make_mut(&mut snapshot.document).exchange_note_starts(&mut patch)?;
@@ -897,7 +905,7 @@ impl ProjectSession {
         let rebase = assets::Rebase::new(self.document(), document)?;
         let mut sidecars = ndms_project::ScriptSidecarRebase::default();
         let mut map = |snapshot: &Snapshot| -> Result<History, SessionError> {
-            Ok(History::Snapshot(Snapshot {
+            Ok(History::snapshot(Snapshot {
                 document: Arc::new(rebase.apply(
                     &snapshot.document,
                     previous,
@@ -983,7 +991,7 @@ impl ProjectSession {
         )?;
         let rebase = assets::Rebase::from_baseline(&projection, document, baseline)?;
         let map = |snapshot: &Snapshot| -> Result<History, SessionError> {
-            Ok(History::Snapshot(Snapshot {
+            Ok(History::snapshot(Snapshot {
                 document: Arc::new(rebase.apply(&snapshot.document, None, None)?),
                 ids: snapshot.ids.clone(),
             }))
@@ -1229,7 +1237,7 @@ impl ProjectSession {
         }
         let previous = std::mem::replace(&mut self.current, preview.snapshot);
         if preview.record_history && !continuing {
-            self.undo.push_back(History::Snapshot(previous));
+            self.undo.push_back(History::snapshot(previous));
             History::trim(&mut self.undo, UNDO_LIMIT);
             self.redo.clear();
         }
@@ -1271,7 +1279,7 @@ impl ProjectSession {
         if stamp != expected {
             self.velocity_wheel = Some((*start, stamp));
             if continuing
-                && let Some(History::Snapshot(before)) = self.undo.back()
+                && let Some(History::Snapshot(before, _)) = self.undo.back()
                 && self.document().manifest() == before.document.manifest()
             {
                 self.undo.pop_back();
@@ -1290,7 +1298,7 @@ impl ProjectSession {
             .chain(&self.redo)
             .any(|entry| matches!(entry, History::NoteStarts(_)))
         {
-            let keep = |snapshot: &Snapshot| Ok(History::Snapshot(snapshot.clone()));
+            let keep = |snapshot: &Snapshot| Ok(History::snapshot(snapshot.clone()));
             let undo = History::map_snapshots(&self.current, self.undo.iter(), keep)?.into();
             let redo = History::map_snapshots(&self.current, self.redo.iter(), keep)?;
             self.undo = undo;
@@ -1320,10 +1328,12 @@ impl ProjectSession {
 
     fn exchange_history(&mut self, entry: &mut History) -> Result<(), SessionError> {
         match entry {
-            History::Snapshot(snapshot) => {
+            History::Snapshot(snapshot, mix) => {
                 self.saved.consolidate(&self.current.document)?;
-                let next = self.restore_piano_folds(snapshot)?;
+                let next = snapshot.keep_live_mix(&self.current, mix)?;
+                let next = self.restore_piano_folds(&next)?;
                 *snapshot = std::mem::replace(&mut self.current, next);
+                mix.clear();
                 Ok(())
             }
             History::NoteStarts(patch) => self.exchange_note_starts(patch),

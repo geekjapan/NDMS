@@ -274,29 +274,28 @@ fn detached_mixer_and_clip_editor_edit_and_share_one_history() {
     history(&ui, false, false);
     ui.click(ROOT, "M");
     assert_eq!(muted(&ui), Some(Toggled::True));
+    history(&ui, false, false);
     ui.click(mixer_id(), "Mute Keys");
     assert_eq!(muted(&ui), Some(Toggled::False));
+    history(&ui, false, false);
     ui.click(clip_id(), "Add note");
     notes(&ui, 1);
     history(&ui, true, false);
 
+    ui.click(mixer_id(), "Mute Keys");
     ui.shortcut(mixer_id(), Key::Z, Modifiers::COMMAND);
     notes(&ui, 0);
-    history(&ui, true, true);
-    ui.shortcut(clip_id(), Key::Z, Modifiers::COMMAND);
-    assert_eq!(
-        muted(&ui),
-        Some(Toggled::True),
-        "Clip Undo reverses the Mixer edit"
-    );
-    ui.click(ROOT, "Undo");
+    assert_eq!(muted(&ui), Some(Toggled::True));
+    history(&ui, false, true);
+    ui.click(mixer_id(), "Mute Keys");
     assert_eq!(muted(&ui), Some(Toggled::False));
     history(&ui, false, true);
 
     ui.click(ROOT, "Redo");
-    assert_eq!(muted(&ui), Some(Toggled::True));
-    ui.shortcut(clip_id(), Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
+    notes(&ui, 1);
     assert_eq!(muted(&ui), Some(Toggled::False));
+    ui.shortcut(clip_id(), Key::Z, Modifiers::COMMAND);
+    notes(&ui, 0);
     ui.shortcut(mixer_id(), Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
     notes(&ui, 1);
     history(&ui, true, false);

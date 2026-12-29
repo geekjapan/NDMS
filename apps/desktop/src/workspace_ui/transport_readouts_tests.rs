@@ -593,7 +593,7 @@ fn f1022_transport_record_stop_finishes_compatible_writes_across_project_edits()
             ui.app.dispatch(Action::Undo, &ui.ctx);
         }
         assert_eq!(ui.session().document().manifest(), &after_edit);
-        assert!(ui.session().can_undo());
+        assert_eq!(ui.session().can_undo(), tempo_conflict);
     }
 }
 

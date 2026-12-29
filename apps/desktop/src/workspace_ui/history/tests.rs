@@ -128,9 +128,7 @@ fn branch_graph_marks_current_and_browses_each_parent_and_copy_target() {
         let mut choice = None;
         let output = frame(&ctx, events, |ctx| {
             choice = egui::Modal::new("version-history".into())
-                .show(ctx, |ui| {
-                    browser.show(ui, &Translation::default(), false, false)
-                })
+                .show(ctx, |ui| browser.show(ui, &DockControls::default()))
                 .inner;
         });
         (output, choice)
@@ -394,21 +392,14 @@ fn f0100_modifier_selection_requires_confirmation_and_preserves_current_version(
     );
 }
 
-#[test]
-fn f0100_recording_preference_controls_project_saves_and_keeps_existing_history() {
-    let temp = tempfile::tempdir().unwrap();
-    let ctx = context();
-    let mut app = Desktop::empty(None, vec![]);
-    app.replace(ProjectDocument::new(), &ctx);
-    let original = temp.path().join("recorded.nota");
-    assert!(app.save_to(&ctx, &original, false));
-    let initial = read_history(&original).unwrap();
-    assert_eq!(initial.versions.len(), 1);
-
+fn disable_recording(app: &mut Desktop, ctx: &Context) {
     app.settings.open();
     let mut run = |events| {
-        frame(&ctx, events, |ctx| {
-            app.settings_window(ctx, true, &mut Vec::new())
+        frame(ctx, events, |ctx| {
+            let mut actions = Vec::new();
+            app.settings_window(ctx, true, &mut actions);
+            app.dialog(ctx, &mut actions);
+            assert!(actions.is_empty());
         })
     };
     let _ = run(vec![]);
@@ -424,6 +415,135 @@ fn f0100_recording_preference_controls_project_saves_and_keeps_existing_history(
     let output = run(vec![]);
     let _ = run(vec![click(&output, "Apply")]);
     assert!(!app.settings.current.record_version_history);
+}
+
+fn history_dialog(app: &mut Desktop, ctx: &Context, events: Vec<Event>) -> FullOutput {
+    frame(ctx, events, |ctx| app.dialog(ctx, &mut Vec::new()))
+}
+
+#[test]
+fn f0100_disabled_recording_requires_confirmation_to_clear_only_the_working_copy() {
+    let temp = tempfile::tempdir().unwrap();
+    let ctx = context();
+    let mut app = Desktop::empty(None, vec![]);
+    let source = branch(temp.path());
+    let original = source.root().to_owned();
+    let before = read_history(&original).unwrap();
+    app.replace(source, &ctx);
+    let path = temp.path().join("saved.nota");
+    assert!(app.save_to(&ctx, &path, false));
+    app.dispatch(
+        Action::Commands(vec![ndms_session::Command::SetTempo { bpm: 150. }]),
+        &ctx,
+    );
+    assert!(app.save_current(&ctx));
+    let saved = read_history(&path).unwrap();
+    assert_eq!(saved.versions.len(), 4);
+    let bytes = fs::read(path.join("project.json")).unwrap();
+    disable_recording(&mut app, &ctx);
+    history_dialog(&mut app, &ctx, vec![]);
+    let output = history_dialog(&mut app, &ctx, vec![]);
+    assert!(has(&output, "Keep versions"));
+    assert!(has(&output, "Remove all versions"));
+    assert!(has(&output, "Versions to remove · 4"));
+    assert!(has(
+        &output,
+        &path.canonicalize().unwrap().display().to_string()
+    ));
+    assert_eq!(read_history(&path).unwrap(), saved);
+    history_dialog(&mut app, &ctx, vec![click(&output, "Remove all versions")]);
+    assert!(app.modal.is_none());
+    assert!(read_history(&path).unwrap().versions.is_empty());
+    assert!(!path.join(".history").exists());
+    assert_eq!(fs::read(path.join("project.json")).unwrap(), bytes);
+    assert_eq!(read_history(&original).unwrap(), before);
+    let notice = &app.notice.as_ref().unwrap().message;
+    let (_, previous) = notice.split_once("Previous copy in ").unwrap();
+    assert_eq!(read_history(Path::new(previous)).unwrap(), saved);
+    assert!(!app.dirty());
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(
+        app.workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest()["transport"]["bpm"],
+        140.
+    );
+    app.dispatch(Action::Redo, &ctx);
+    assert!(!app.dirty());
+    app.dispatch(Action::Undo, &ctx);
+    assert!(app.save_current(&ctx));
+    assert!(read_history(&path).unwrap().versions.is_empty());
+    app.settings.current.record_version_history = true;
+    app.dispatch(Action::Redo, &ctx);
+    assert!(app.save_current(&ctx));
+    let after = read_history(&path).unwrap();
+    assert_eq!(after.versions.len(), 1);
+    assert!(after.versions[0].parent.is_none());
+}
+
+#[test]
+fn f0100_cleanup_after_disabling_checks_the_working_copy_again_at_confirmation() {
+    let temp = tempfile::tempdir().unwrap();
+    let ctx = context();
+    let mut app = Desktop::empty(None, vec![]);
+    let source = branch(temp.path());
+    let original = source.root().to_owned();
+    let before = read_history(&original).unwrap();
+    app.replace(source, &ctx);
+    disable_recording(&mut app, &ctx);
+    assert!(
+        app.modal.is_none(),
+        "opening a bundle gives no permission to replace it"
+    );
+    let path = temp.path().join("working.nota");
+    assert!(app.save_to(&ctx, &path, false));
+    app.dispatch(Action::History, &ctx);
+    history_dialog(&mut app, &ctx, vec![]);
+    let output = history_dialog(&mut app, &ctx, vec![]);
+    history_dialog(&mut app, &ctx, vec![click(&output, "History options")]);
+    let output = history_dialog(&mut app, &ctx, vec![]);
+    history_dialog(&mut app, &ctx, vec![click(&output, "Remove all versions…")]);
+    let output = history_dialog(&mut app, &ctx, vec![]);
+    assert_eq!(read_history(&path).unwrap(), before);
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    session
+        .apply(
+            session.stamp(),
+            &[ndms_session::Command::SetTempo { bpm: 133. }],
+        )
+        .unwrap();
+    history_dialog(&mut app, &ctx, vec![click(&output, "Remove all versions")]);
+    assert!(app.modal.is_none());
+    assert!(app.dirty());
+    assert!(
+        app.notice
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("project changed")
+    );
+    assert_eq!(read_history(&path).unwrap(), before);
+    assert_eq!(read_history(&original).unwrap(), before);
+}
+
+#[test]
+fn f0100_recording_preference_controls_project_saves_and_keeps_existing_history() {
+    let temp = tempfile::tempdir().unwrap();
+    let ctx = context();
+    let mut app = Desktop::empty(None, vec![]);
+    app.replace(ProjectDocument::new(), &ctx);
+    let original = temp.path().join("recorded.nota");
+    assert!(app.save_to(&ctx, &original, false));
+    let initial = read_history(&original).unwrap();
+    assert_eq!(initial.versions.len(), 1);
+    disable_recording(&mut app, &ctx);
+    history_dialog(&mut app, &ctx, vec![]);
+    let output = history_dialog(&mut app, &ctx, vec![]);
+    history_dialog(&mut app, &ctx, vec![click(&output, "Keep versions")]);
+    assert!(app.modal.is_none());
     let persisted = serde_json::to_vec(&app.settings.current).unwrap();
     let reopened: crate::settings::Preferences = serde_json::from_slice(&persisted).unwrap();
     assert!(!reopened.record_version_history);

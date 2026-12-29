@@ -487,7 +487,7 @@ impl Graph {
             }
             (Jack::Send, Jack::Audio, NodeId::Input(target)) => {
                 let (_, bus) = returns(strips).find(|(id, _)| *id == target)?;
-                Some(Command::SetSend {
+                Some(Command::SetSendConnection {
                     track,
                     bus,
                     value: if connect { 1.0 } else { 0.0 },

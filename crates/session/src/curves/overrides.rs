@@ -187,6 +187,11 @@ impl ProjectSession {
         expected: Stamp,
         commands: &[Command],
     ) -> Result<Stamp, SessionError> {
+        if self.preview_group.is_none()
+            && let Some(control) = crate::LiveMix::single(commands)
+        {
+            return self.apply_live_mix(expected, commands, control);
+        }
         self.apply_with_overrides(
             expected,
             commands.iter().filter_map(ManualTarget::from_command),

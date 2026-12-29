@@ -2753,6 +2753,7 @@ impl Desktop {
         let tools = session
             .filter(|_| self.settings.showing_shortcuts())
             .map_or_else(Vec::new, |session| self.scripts.keyboard_tools(session));
+        let was_recording_versions = self.settings.current.record_version_history;
         self.settings.show(
             ctx,
             can_switch,
@@ -2778,6 +2779,8 @@ impl Desktop {
         );
         if let Some(settings) = self.settings.take_settings_restart() {
             actions.push(Action::Transition(Transition::RestartSettings(settings)));
+        } else if was_recording_versions && !self.settings.current.record_version_history {
+            self.offer_history_cleanup();
         }
     }
 

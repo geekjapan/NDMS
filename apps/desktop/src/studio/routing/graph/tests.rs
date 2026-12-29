@@ -214,7 +214,7 @@ fn patches_main_send_and_sidechain_through_session_validation_and_undo() {
         let before = session.document().manifest().clone();
         let commands = graph.patch(&session, source, target);
         assert_eq!(commands.len(), 1, "{source} → {target}");
-        session.apply(session.stamp(), &commands).unwrap();
+        session.apply_manual(session.stamp(), &commands).unwrap();
         assert_eq!(
             session.document().manifest()["tracks"].pointer(field),
             Some(&expected)

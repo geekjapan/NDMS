@@ -373,7 +373,7 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
                 }
             }
         }
-        SetSend { track, bus, value } => {
+        SetSend { track, bus, value } | SetSendConnection { track, bus, value } => {
             validate_number(*value, 0., 2., "send level must be between 0 and 2")?;
             check_bus(edit, *bus)?;
             set_slot(
@@ -424,7 +424,7 @@ pub(crate) fn check_bus(edit: &Candidate<'_>, bus: u8) -> Result<(), SessionErro
     Ok(())
 }
 
-fn set_slot(
+pub(crate) fn set_slot(
     node: &mut Value,
     key: &'static str,
     index: u8,

@@ -618,6 +618,18 @@ fn f1055_send_mode_cycles_existing_returns_and_follows_undo_redo() {
         }]
     );
     project.apply_manual(project.stamp(), &commands).unwrap();
+    assert!(!project.can_undo());
+    poll(&mut monitor, &project, &[]);
+    project
+        .apply(
+            project.stamp(),
+            &[Command::SetSend {
+                track,
+                bus: 0,
+                value: 0.5,
+            }],
+        )
+        .unwrap();
     poll(&mut monitor, &project, &[]);
     project.undo(project.stamp()).unwrap();
     poll(&mut monitor, &project, &[]);
@@ -631,6 +643,7 @@ fn f1055_send_mode_cycles_existing_returns_and_follows_undo_redo() {
             [0xB3, 16, 127],
             [0xB3, 16, 32],
             [0xB3, 16, 127],
+            [0xB3, 16, 32],
             [0xB3, 16, 95]
         ]
     );

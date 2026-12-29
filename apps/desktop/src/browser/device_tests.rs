@@ -883,7 +883,7 @@ fn device_index_collapses_source_sections_and_filters_plugins() {
 }
 
 #[test]
-fn track_inspector_edits_the_devices_target_and_reads_back_undo() {
+fn track_inspector_keeps_manual_mute_when_undoing_a_track_rename() {
     let ctx = context();
     let mut source = ProjectSession::new(ProjectDocument::new());
     source
@@ -925,6 +925,18 @@ fn track_inspector_edits_the_devices_target_and_reads_back_undo() {
     let output = desktop_draw(&ctx, &mut desktop, Vec::new());
     assert!(text_position(&output, "Audio fixture").is_some());
     assert!(text_position(&output, "Record input").is_some());
+    let session = &mut desktop.workspace.as_mut().unwrap().session;
+    session
+        .apply(
+            session.stamp(),
+            &[Command::RenameTrack {
+                track,
+                name: "Renamed fixture".into(),
+            }],
+        )
+        .unwrap();
+    let output = desktop_draw(&ctx, &mut desktop, Vec::new());
+    assert!(text_position(&output, "Renamed fixture").is_some());
     let mute = text_position(&output, "Mute").unwrap();
     desktop_draw(
         &ctx,
@@ -954,7 +966,10 @@ fn track_inspector_edits_the_devices_target_and_reads_back_undo() {
         .session
         .document()
         .manifest()["tracks"][0]["mute"];
-    assert_eq!(*muted, false);
+    assert_eq!(*muted, true);
+    let session = &desktop.workspace.as_ref().unwrap().session;
+    assert!(!session.can_undo());
+    assert!(session.can_redo());
     desktop.dispatch(Action::SelectTrack(return_track), &ctx);
     let output = desktop_draw(&ctx, &mut desktop, Vec::new());
     assert!(text_position(&output, "Return fixture").is_some());

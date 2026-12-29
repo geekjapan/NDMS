@@ -358,6 +358,210 @@ fn native_instrument_bytes_survive_undo_redo_and_removal() {
 }
 
 #[test]
+fn manual_mix_persists_through_save_undo_and_redo_without_consuming_a_step() {
+    let mut song = session(json!([{"type":0,"volume":1.0},{"type":2,"returnIndex":0}]));
+    let track = song.track_id(0).unwrap();
+    let send = |value| Command::SetSend {
+        track,
+        bus: 0,
+        value,
+    };
+    let mute = |value| Command::SetMute { track, value };
+    let mix = |song: &ProjectSession| {
+        let row = &song.document().manifest()["tracks"][0];
+        (
+            row["volume"].as_f64().unwrap(),
+            row["mute"] == true,
+            row["sends"][0].as_f64(),
+        )
+    };
+    let initial = song.stamp();
+    song.apply_manual(initial, &[mute(true)]).unwrap();
+    assert!(!song.can_undo());
+    assert!(song.is_dirty());
+    assert!(song.apply_manual(initial, &[send(0.2)]).is_err());
+    song.apply_manual(song.stamp(), &[Command::SetVolume { track, value: 0.6 }])
+        .unwrap();
+    song.apply_manual(song.stamp(), &[mute(false)]).unwrap();
+    for level in [0.3, 0.7] {
+        song.apply_manual(song.stamp(), &[send(level)]).unwrap();
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("Mix.nota");
+    song.mark_saved_as(ndms_storage::save_as(song.document(), &path).unwrap())
+        .unwrap();
+    assert!(!song.is_dirty());
+    song.undo(song.stamp()).unwrap();
+    assert_eq!(mix(&song), (1., false, Some(0.7)));
+    assert!(!song.can_undo());
+    assert!(song.is_dirty());
+    song.apply_manual(song.stamp(), &[mute(true)]).unwrap();
+    song.apply_manual(song.stamp(), &[send(0.2)]).unwrap();
+    assert!(song.can_redo());
+    song.redo(song.stamp()).unwrap();
+    assert_eq!(mix(&song), (0.6, true, Some(0.2)));
+    assert!(song.is_dirty());
+    assert_eq!(
+        mix(&ProjectSession::new(ProjectDocument::open(&path).unwrap())),
+        (0.6, false, Some(0.7))
+    );
+}
+
+#[test]
+fn manual_mix_respects_batch_boundaries_and_fader_gestures() {
+    let mut song = session(json!([{"type":0,"volume":1.0},{"type":2,"returnIndex":0}]));
+    let track = song.track_id(0).unwrap();
+    let send = |value| Command::SetSend {
+        track,
+        bus: 0,
+        value,
+    };
+    let mute = |value| Command::SetMute { track, value };
+    let fader = |value| Command::SetVolume { track, value };
+    let original = song.document().manifest().clone();
+    song.apply(song.stamp(), &[mute(true), send(0.3)]).unwrap();
+    let first = song
+        .apply_manual_fader(song.stamp(), &fader(0.4), None)
+        .unwrap();
+    song.apply_manual(song.stamp(), &[Command::SetTempo { bpm: 130. }])
+        .unwrap();
+    song.apply_manual(song.stamp(), &[mute(false)]).unwrap();
+    song.apply_manual(song.stamp(), &[send(0.8)]).unwrap();
+    song.apply_manual_fader(song.stamp(), &fader(0.6), Some(first))
+        .unwrap();
+    song.finish_manual_faders(|_, _| false);
+    for volume in [0.6, 1.] {
+        song.undo(song.stamp()).unwrap();
+        let row = &song.document().manifest()["tracks"][0];
+        assert_eq!(row["volume"], volume);
+        assert_eq!(row["mute"], false);
+        assert_eq!(row["sends"][0], 0.8);
+        assert_eq!(song.document().manifest()["transport"]["bpm"], 120.);
+    }
+    song.undo(song.stamp()).unwrap();
+    assert_eq!(song.document().manifest(), &original);
+    assert!(!song.can_undo());
+    for _ in 0..3 {
+        song.redo(song.stamp()).unwrap();
+    }
+    let row = &song.document().manifest()["tracks"][0];
+    assert_eq!(row["volume"], 0.6);
+    assert_eq!(row["mute"], false);
+    assert_eq!(row["sends"][0], 0.8);
+    assert_eq!(song.document().manifest()["transport"]["bpm"], 130.);
+    assert!(!song.can_redo());
+}
+
+#[test]
+fn manual_mix_follows_the_track_across_reordering_and_keeps_grouped_commands_undoable() {
+    let mut song =
+        session(json!([{"type":0,"solo":true,"muteBeforeSolo":true},{"type":0},{"type":2}]));
+    let track = song.track_id(0).unwrap();
+    song.apply(song.stamp(), &[Command::MoveTrack { track, index: 1 }])
+        .unwrap();
+    assert_eq!(song.track_index(track), Some(1));
+    let mute = |value| Command::SetMute { track, value };
+    let send = |value| Command::SetSend {
+        track,
+        bus: 0,
+        value,
+    };
+    song.apply_manual(song.stamp(), &[mute(true)]).unwrap();
+    song.apply_manual(song.stamp(), &[send(0.4)]).unwrap();
+    song.undo(song.stamp()).unwrap();
+    let tracks = &song.document().manifest()["tracks"];
+    assert_eq!(song.track_index(track), Some(0));
+    assert_eq!(tracks[0]["mute"], true);
+    assert_eq!(tracks[0]["solo"], false);
+    assert!(tracks[0].get("muteBeforeSolo").is_none());
+    assert_eq!(tracks[0]["sends"][0], 0.4);
+    assert!(tracks[1]["mute"].is_null() && tracks[1]["sends"].is_null());
+    let before = song.document().manifest().clone();
+    song.apply_manual(song.stamp(), &[mute(false), send(0.9)])
+        .unwrap();
+    assert!(!song.can_redo());
+    song.undo(song.stamp()).unwrap();
+    assert_eq!(song.document().manifest(), &before);
+    assert!(!song.can_undo());
+    song.apply(song.stamp(), &[mute(false)]).unwrap();
+    song.undo(song.stamp()).unwrap();
+    assert_eq!(song.document().manifest(), &before);
+}
+
+#[test]
+fn manual_mix_keeps_a_valid_set_of_sends_when_undo_restores_an_output() {
+    let mut song = session(json!([
+        {"type":2,"returnIndex":0,"sends":[0,0.5]},
+        {"type":2,"returnIndex":1,"mainOutput":2},
+        {"type":2,"returnIndex":2}
+    ]));
+    let a = song.track_id(0).unwrap();
+    let b = song.track_id(1).unwrap();
+    let c = song.track_id(2).unwrap();
+    song.apply(
+        song.stamp(),
+        &[Command::SetTrackOutput {
+            track: b,
+            output: TrackOutput::Default,
+        }],
+    )
+    .unwrap();
+    // The current paths A -> B and C -> A are safe while B has no output to C.
+    for (track, bus, value) in [(c, 0, 0.7), (a, 1, 0.)] {
+        song.apply_manual(song.stamp(), &[Command::SetSend { track, bus, value }])
+            .unwrap();
+    }
+    song.undo(song.stamp()).unwrap();
+    let tracks = &song.document().manifest()["tracks"];
+    assert_eq!(tracks[1]["mainOutput"], 2);
+    assert_eq!(tracks[0]["sends"][1], 0.);
+    assert_eq!(tracks[2]["sends"][0], 0.7);
+    ndms_session::validate_audio_routes(song.document().manifest()).unwrap();
+}
+
+#[test]
+fn manual_mix_does_not_redirect_a_send_or_create_feedback_on_undo() {
+    let mut song =
+        session(json!([{"type":0},{"type":2,"returnIndex":0},{"type":2,"returnIndex":1}]));
+    let track = song.track_id(0).unwrap();
+    let room = song.track_id(1).unwrap();
+    let send = Command::SetSend {
+        track,
+        bus: 0,
+        value: 0.5,
+    };
+    song.apply(song.stamp(), &[Command::DeleteTrack { track: room }])
+        .unwrap();
+    song.apply_manual(song.stamp(), std::slice::from_ref(&send))
+        .unwrap();
+    song.undo(song.stamp()).unwrap();
+    assert_eq!(song.track_id(1), Some(room));
+    assert!(song.document().manifest()["tracks"][0]["sends"].is_null());
+    let route = |output| Command::SetTrackOutput {
+        track: room,
+        output,
+    };
+    song.apply(song.stamp(), &[route(TrackOutput::Track { track })])
+        .unwrap();
+    let blocked = song.stamp();
+    assert!(
+        song.apply_manual(blocked, std::slice::from_ref(&send))
+            .is_err()
+    );
+    assert_eq!(song.stamp(), blocked);
+    song.apply(song.stamp(), &[route(TrackOutput::Default)])
+        .unwrap();
+    song.apply_manual(song.stamp(), &[send]).unwrap();
+    song.undo(song.stamp()).unwrap();
+    let tracks = &song.document().manifest()["tracks"];
+    assert_eq!(tracks[1]["mainOutput"], 0);
+    assert!(tracks[0]["sends"].is_null());
+    ndms_session::validate_audio_routes(song.document().manifest()).unwrap();
+    song.redo(song.stamp()).unwrap();
+    assert_eq!(song.document().manifest()["tracks"][0]["sends"][0], 0.5);
+}
+
+#[test]
 fn invalid_routing_batch_keeps_prior_state() {
     let mut session = session(json!([{"type":0},{"type":2,"returnIndex":0}]));
     let a = session.track_id(0).unwrap();

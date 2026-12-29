@@ -1122,6 +1122,17 @@ impl Language {
             "Library" => "ライブラリ",
             "Record a version on save" => "保存時に版を記録する",
             "Turning this off keeps existing versions." => "オフにしても既存の版は保持されます。",
+            "Existing versions stay unless you confirm removal. You can also remove them later in History options on a saved working copy." => {
+                "削除を確認するまで既存の版は保持されます。保存済みの作業コピーでは、後から版履歴のオプションで削除できます。"
+            }
+            "Keep versions" => "版を残す",
+            "Versions to remove" => "削除対象の版数",
+            "Remove every version from this project, including starred versions and notes? The current song and audio will stay. A backup will keep the full history." => {
+                "星付きの版とメモを含むすべての版をこのプロジェクトから削除しますか？ 現在の曲と音声素材は残ります。履歴全体はバックアップに保存します。"
+            }
+            "Remove all versions…" => "すべての版を削除…",
+            "Remove all versions" => "すべての版を削除",
+            "Removed all versions." => "すべての版を削除しました。",
             "Version recording is off." => "版の記録はオフです。",
             "No saved versions." => "保存済みの版はありません。",
             "History options" => "版履歴のオプション",
@@ -2170,6 +2181,9 @@ impl Page {
                     &mut draft.record_version_history,
                     tr("Record a version on save"),
                 );
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                ui.small(tr("Existing versions stay unless you confirm removal. You can also remove them later in History options on a saved working copy."));
+                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
                 ui.small(tr("Turning this off keeps existing versions."));
             }
             Page::Shortcuts => shortcut_editor.show(ui, draft, tools),
