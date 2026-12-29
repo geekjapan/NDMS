@@ -185,7 +185,7 @@ pub fn decode_mono_wav_prefix(
     max_pcm_bytes: usize,
 ) -> Result<Vec<u8>, ImportError> {
     const HEADER_BYTES: usize = 44;
-    let blocks = AudioBlocks::open_import(file)?;
+    let blocks = AudioBlocks::open_channels(file, true, Reading::Import)?;
     let metadata = blocks.metadata();
     let sample_rate = metadata.sample_rate;
     if !(8_000..=384_000).contains(&sample_rate) {
@@ -218,8 +218,8 @@ pub fn decode_mono_wav_prefix(
     }
     .write_wav_to(&mut wav, 1)?;
 
-    let frames = blocks.read_up_to(max_frames, |block| {
-        let bytes = block.frames.len() * 4;
+    let frames = blocks.read_mono_up_to(max_frames, |samples| {
+        let bytes = samples.len() * 4;
         if bytes > max_output_bytes - wav.len() {
             return Err(ImportError::TooLarge);
         }
@@ -233,9 +233,7 @@ pub fn decode_mono_wav_prefix(
             wav.try_reserve_exact(capacity - wav.len())
                 .map_err(|_| ImportError::TooLarge)?;
         }
-        for [left, right] in &block.frames {
-            wav.extend_from_slice(&(left * 0.5 + right * 0.5).to_le_bytes());
-        }
+        wav.extend(samples.iter().flat_map(|sample| sample.to_le_bytes()));
         Ok(())
     })?;
     if frames < 2 {
@@ -247,6 +245,24 @@ pub fn decode_mono_wav_prefix(
     wav[4..8].copy_from_slice(&(data_bytes + 36).to_le_bytes());
     wav[40..44].copy_from_slice(&data_bytes.to_le_bytes());
     Ok(wav)
+}
+
+/// Decode the start of a file to the mean of all its channels, and give its sample rate.
+/// `max_frames` gets the sample rate.
+pub fn decode_mono(
+    path: &Path,
+    max_frames: impl FnOnce(u32) -> usize,
+) -> Result<(Vec<f32>, u32), ImportError> {
+    let blocks = AudioBlocks::open_channels(open_file(path)?, true, Reading::Import)?;
+    let sample_rate = blocks.metadata().sample_rate;
+    let mut mono = Vec::new();
+    blocks.read_mono_up_to(max_frames(sample_rate) as u64, |samples| {
+        mono.try_reserve(samples.len())
+            .map_err(|_| ImportError::TooLarge)?;
+        mono.extend_from_slice(samples);
+        Ok(())
+    })?;
+    Ok((mono, sample_rate))
 }
 
 /// Decode a complete input off the audio thread, applying source-signaled gapless trim.
@@ -428,9 +444,35 @@ impl AudioBlocks {
 }
 
 impl AudioBlocks {
+    /// Read the mean of every channel (nota_engine_import.cpp:154).
+    fn read_mono_up_to(
+        self,
+        max_frames: u64,
+        mut emit: impl FnMut(&[f32]) -> Result<(), ImportError>,
+    ) -> Result<u64, ImportError> {
+        let channels = usize::from(self.metadata.channels);
+        let scale = 1.0 / channels as f32;
+        let mut mono = Vec::new();
+        self.read_interleaved_up_to(max_frames, |samples| {
+            mono.clear();
+            // Scaling first keeps loud float samples from overflowing.
+            let mean = |frame: &[f32]| frame.iter().map(|sample| sample * scale).sum::<f32>();
+            mono.extend(samples.chunks_exact(channels).map(mean));
+            emit(&mono).map(ControlFlow::Continue)
+        })
+    }
+
     /// Read every channel in file order until `emit` breaks. Returns the number of frames read.
     fn read_interleaved(
         self,
+        emit: impl FnMut(&[f32]) -> Result<ControlFlow<()>, ImportError>,
+    ) -> Result<u64, ImportError> {
+        self.read_interleaved_up_to(u64::MAX, emit)
+    }
+
+    fn read_interleaved_up_to(
+        self,
+        max_frames: u64,
         mut emit: impl FnMut(&[f32]) -> Result<ControlFlow<()>, ImportError>,
     ) -> Result<u64, ImportError> {
         const BLOCK_SAMPLES: usize = 32_768;
@@ -438,7 +480,7 @@ impl AudioBlocks {
         let mut samples = vec![0.0; BLOCK_SAMPLES / channels * channels];
         type Read = Box<dyn FnMut(u64, &mut [f32]) -> Result<usize, ImportError>>;
         let mut read: Read = match self.source {
-            BlockSource::Compressed(stream) => return stream.read_samples_up_to(u64::MAX, emit),
+            BlockSource::Compressed(stream) => return stream.read_samples_up_to(max_frames, emit),
             BlockSource::Wav(mut reader) => {
                 Box::new(move |start, out| Ok(reader.read_interleaved(start as usize, out)?))
             }
@@ -448,7 +490,8 @@ impl AudioBlocks {
         };
         let mut frames = 0;
         loop {
-            let count = read(frames, &mut samples)?;
+            let wanted = (max_frames - frames).min((samples.len() / channels) as u64) as usize;
+            let count = read(frames, &mut samples[..wanted * channels])?;
             if count == 0 {
                 break;
             }
@@ -457,7 +500,8 @@ impl AudioBlocks {
                 return Ok(frames);
             }
         }
-        if frames == 0 || self.metadata.frames.is_some_and(|total| total != frames) {
+        let total = self.metadata.frames.map(|total| total.min(max_frames));
+        if frames == 0 || total.is_some_and(|total| total != frames) {
             return Err(ImportError::InvalidAudio(
                 "missing or incomplete audio frames",
             ));

@@ -4,7 +4,7 @@ use std::fs::{self, File};
 use std::io::{Seek, SeekFrom, Write};
 
 use ndms_import::{
-    ImportError, ImportJob, InputFormat, Preview, Waveform, decode, decode_chamber_ir,
+    ImportError, ImportJob, InputFormat, Preview, Waveform, decode, decode_chamber_ir, decode_mono,
     decode_mono_wav_prefix, decode_with_metadata, stage_import, stage_import_with_progress,
 };
 use ndms_media::Audio;
@@ -246,6 +246,15 @@ fn f0903_an_import_plays_the_first_two_of_any_number_of_channels() {
         assert_eq!((audio.frames, kept), (expected.clone(), 2));
         let window = Preview::open_import(&path).unwrap().read_frames(490, 100);
         assert_eq!(window.unwrap(), expected[490..]);
+        // A mono use takes the mean of every channel.
+        let scale = 1.0 / count as f32;
+        let mean = |frame: &[f32]| frame.iter().map(|sample| sample * scale).sum::<f32>();
+        let mean: Vec<_> = samples.chunks_exact(count).map(mean).collect();
+        let (mono, rate) = decode_mono(&path, |_| 400).unwrap();
+        assert_eq!((mono.as_slice(), rate), (&mean[..400], 48_000));
+        let wav = decode_mono_wav_prefix(File::open(&path).unwrap(), 1, 4_096).unwrap();
+        let (mono, _) = Audio::read_wav_bytes_with_decoded_limit(&wav, 4_096).unwrap();
+        assert!(mono.frames.iter().map(|frame| &frame[0]).eq(&mean));
         // A song from Nota keeps the original file.
         let (audio, kept) = Audio::read_with_channels(&path).unwrap();
         assert_eq!((audio.frames, kept), (expected, 2));
