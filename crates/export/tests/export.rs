@@ -450,21 +450,14 @@ fn cables_into_a_synth_and_midi_effects_export_as_they_play_with_a_held_arpeggio
         "cvLinks": [link([1, -1, 42], 0.5), link([2, 0, 10], 0.0), link([2, 1, 1], 1.0)]
     }]);
     let doc = ProjectDocument::new().with_manifest(manifest).unwrap();
+    let mut playback = Renderer::prepare(&doc, RATE).unwrap();
+    assert_eq!(playback.duration_frames(), u64::MAX);
     let range = 4079..47_791;
-    let play = |start: usize| {
-        let mut playback = Renderer::prepare(&doc, RATE).unwrap();
-        assert_eq!(playback.duration_frames(), u64::MAX);
-        playback.seek(start as u64);
-        let mut main = vec![[0.0; 2]; range.end - start];
-        let mut tap = main.clone();
-        for (out, pre_fader) in main.chunks_mut(193).zip(tap.chunks_mut(193)) {
-            playback.process_track_tap(out, 0, pre_fader).unwrap();
-        }
-        (main, tap)
-    };
-    let (main, tap) = play(0);
-    // A range export and a bounce seek to their start (AudioExporter.cs 173-175).
-    let (range_main, range_tap) = play(range.start);
+    let mut main = vec![[0.0; 2]; range.end];
+    let mut tap = main.clone();
+    for (out, pre_fader) in main.chunks_mut(193).zip(tap.chunks_mut(193)) {
+        playback.process_track_tap(out, 0, pre_fader).unwrap();
+    }
     assert!(
         main[range.end - 6000..].iter().any(|f| f[0].abs() > 0.01),
         "the arpeggio goes on after its keys are up"
@@ -488,7 +481,15 @@ fn cables_into_a_synth_and_midi_effects_export_as_they_play_with_a_held_arpeggio
     };
     export_mix(&doc, &out, &options, &cancel).unwrap();
     let mixed = Audio::read(&out).unwrap().frames;
-    assert_pcm(&mixed, &range_main, ExportFormat::WavF32, "mix");
+    // A range export and a bounce seek to their start (AudioExporter.cs 173-175,
+    // TrackFreezer.cs 107-112).
+    playback.seek(range.start as u64);
+    let mut sought = vec![[0.0; 2]; range.len()];
+    let mut sought_tap = sought.clone();
+    for (out, pre_fader) in sought.chunks_mut(193).zip(sought_tap.chunks_mut(193)) {
+        playback.process_track_tap(out, 0, pre_fader).unwrap();
+    }
+    assert_pcm(&mixed, &sought, ExportFormat::WavF32, "mix");
     let frozen = freeze_track(&doc, 0, range.end as u64, RATE, &cancel).unwrap();
     assert_pcm(
         &frozen.audio().frames[..range.end],
@@ -498,7 +499,7 @@ fn cables_into_a_synth_and_midi_effects_export_as_they_play_with_a_held_arpeggio
     );
     let bounce =
         bounce_range(&doc, 0, range.start as u64..range.end as u64, RATE, &cancel).unwrap();
-    assert_pcm(&bounce.frames, &range_tap, ExportFormat::WavF32, "bounce");
+    assert_pcm(&bounce.frames, &sought_tap, ExportFormat::WavF32, "bounce");
 }
 
 #[test]

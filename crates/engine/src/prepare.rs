@@ -687,7 +687,7 @@ pub(super) fn renderer(
         modulation,
         metronome,
         click_sounds: Default::default(),
-        stopped_click: Default::default(),
+        stopped_click: crate::metronome::StoppedClick::with_room(),
         tempo,
         midi,
         midi_preview: false,

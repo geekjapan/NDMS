@@ -8,6 +8,7 @@ use eframe::egui::Context;
 use ndms_export::{ExportError, ExportOptions, ExportProgress, ExportReport};
 use ndms_project::ProjectDocument;
 
+use crate::custom_devices::export::Destination;
 use crate::settings::Language;
 
 pub(crate) fn save_copy(
@@ -215,16 +216,25 @@ pub enum ExportMode {
 }
 
 impl ExportMode {
-    fn write_with<R: ndms_export::ExportRenderer>(
+    pub(crate) fn write_with<R: ndms_export::ExportRenderer>(
         self,
         document: &ProjectDocument,
-        target: &Path,
+        destination: &Destination,
         options: &ExportOptions,
         cancel: &AtomicBool,
         prepare: impl FnMut(&ProjectDocument, u32) -> Result<R, ExportError>,
         progress: impl FnMut(ExportProgress),
     ) -> Result<ExportReport, ExportError> {
+        let target = destination.path();
         match self {
+            Self::Mix if destination.replaces() => destination.publish(
+                |file| {
+                    ndms_export::write_mix_with_progress(
+                        document, file, target, options, cancel, prepare, progress,
+                    )
+                },
+                |message| ExportError::Io(std::io::Error::other(message)),
+            ),
             Self::Mix => ndms_export::export_mix_with_progress(
                 document, target, options, cancel, prepare, progress,
             ),
@@ -262,15 +272,16 @@ impl ExportJob {
     pub fn start(
         ctx: &Context,
         document: &ProjectDocument,
-        destination: PathBuf,
+        destination: impl Into<Destination>,
         mode: ExportMode,
         options: ExportOptions,
         hosted: Option<crate::playback::HostedPlan>,
     ) -> std::io::Result<Self> {
+        let destination = destination.into();
         let (sender, incoming) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let job = Self {
-            destination,
+            destination: destination.path().to_owned(),
             mode,
             cancel,
             progress: Arc::new(Mutex::new((ExportProgress::Preparing, None))),
@@ -279,7 +290,6 @@ impl ExportJob {
         let worker_cancel = job.cancel.clone();
         let worker_progress = job.progress.clone();
         let document = document.clone();
-        let destination = job.destination.clone();
         let ctx = ctx.clone();
         std::thread::Builder::new()
             .name("ndms-export".into())

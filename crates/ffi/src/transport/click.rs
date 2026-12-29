@@ -687,12 +687,12 @@ mod order {
         transport::nota_transport_set_loop,
     };
 
-    fn render(block: usize, setup: impl Fn(*mut NotaEngine)) -> Vec<[f32; 2]> {
+    fn render(frames: usize, block: usize, setup: impl Fn(*mut NotaEngine)) -> Vec<[f32; 2]> {
         let engine = nota_engine_create();
         assert_eq!(nota_transport_set_metronome(engine, 1), NotaResult::Ok);
         setup(engine);
         assert_eq!(nota_transport_play(engine), NotaResult::Ok);
-        let mut out = vec![[0.0_f32; 2]; 13_000];
+        let mut out = vec![[0.0_f32; 2]; frames];
         for block in out.chunks_mut(block) {
             let frames = block.len() as i32;
             let result = unsafe {
@@ -717,7 +717,7 @@ mod order {
     #[test]
     fn the_click_fades_with_the_loop_seam() {
         for block in [64, 512, 4096] {
-            let pcm = render(block, |engine| {
+            let pcm = render(13_000, block, |engine| {
                 assert_eq!(
                     nota_transport_set_loop(engine, 1, 0.0, 0.26),
                     NotaResult::Ok
@@ -741,9 +741,26 @@ mod order {
         }
     }
 
+    /// Nota gives a device the caller's whole block at once (RenderBlockLoop.cpp 676-700), so
+    /// Level and Compressor wake for all of it.
+    #[test]
+    fn a_long_block_is_one_call_for_the_main_devices() {
+        for (kind, block, expected) in [
+            (18, 512, [(24_962, 0.0654185712), (48_973, 0.538437784)]),
+            (18, 4_096, [(24_962, 0.0666073263), (48_973, 0.556877911)]),
+            (1, 512, [(24_500, 0.129951596), (48_276, -0.374877155)]),
+            (1, 4_096, [(24_500, 0.130994812), (48_276, -0.378173947)]),
+        ] {
+            let pcm = render(49_152, block, |engine| {
+                assert_eq!(nota_track_add_builtin_device(engine, MAIN, kind), 0);
+            });
+            assert_native(&pcm, &expected);
+        }
+    }
+
     #[test]
     fn the_click_runs_through_the_main_devices() {
-        let pcm = render(512, |engine| {
+        let pcm = render(13_000, 512, |engine| {
             assert_eq!(nota_track_add_builtin_device(engine, MAIN, 6), 0);
             assert_eq!(
                 nota_device_set_param(engine, MAIN, 0, 0, 0.4),

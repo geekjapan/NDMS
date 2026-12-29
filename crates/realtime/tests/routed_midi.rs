@@ -209,7 +209,7 @@ fn keys_played_while_stopped_and_during_a_count_in_keep_the_clock_going() {
     assert_eq!(keys(&items), [(512, None, 72, false)]);
     assert_eq!(
         transport(&items),
-        [mark(512, Kind::Restarted), mark(1_256, rolling(0, 0))]
+        [mark(256, Kind::Restarted), mark(1_256, rolling(0, 0))]
     );
     assert_eq!(through, 1_536);
 }

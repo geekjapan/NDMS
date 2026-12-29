@@ -294,6 +294,8 @@ pub(crate) struct Engine {
     gate_renderer: Option<RendererHandoff>,
     simulated_hybrid_revision: Option<u64>,
     simulated_device: bool,
+    /// Length of the call that starts with the next frame. Nota renders it as one block.
+    pub(crate) call: Option<usize>,
     insert_continuation: Option<(Renderer, EffectId, ndms_engine::InsertContinuation)>,
     rate: f64,
     position: ClockPosition,
@@ -367,6 +369,7 @@ impl Engine {
             gate_renderer: None,
             simulated_hybrid_revision: None,
             simulated_device: false,
+            call: None,
             insert_continuation: None,
             rate: DEFAULT_RATE,
             position: ClockPosition::default(),
@@ -3694,6 +3697,9 @@ impl Engine {
             if let Some(click) = click.as_deref_mut() {
                 renderer.swap_host_click(click);
             }
+            if let Some(frames) = self.call.take() {
+                renderer.begin_device_output_callback(frames);
+            }
             renderer.process_live_preview(out, cue);
             if let Some(click) = click {
                 renderer.swap_host_click(click);
@@ -3841,6 +3847,9 @@ impl Engine {
         let mut recorded = Ok(());
         let record_clock = self.playing && crate::recording::wants_session_clock(&self.recording);
         let renderer = self.renderer.as_mut().expect("prepared renderer");
+        if let Some(frames) = self.call.take() {
+            renderer.begin_device_output_callback(frames);
+        }
         if record_clock {
             renderer
                 .observe_session_clock(out.len())

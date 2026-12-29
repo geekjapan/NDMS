@@ -8,6 +8,7 @@ use eframe::egui::{self, RichText, Ui};
 use ndms_export::{ExportFormat, ExportOptions, StemDestination, StemRouting};
 use ndms_transport::{MeterMap, TempoMap};
 
+use crate::custom_devices::export::Confirmation;
 use crate::settings::Translation;
 use crate::theme::{DANGER, primary_button, quiet_button, secondary, strong, text_edit};
 use crate::{ExportDraft, Workspace, files};
@@ -21,6 +22,8 @@ enum RangeMode {
 
 pub(crate) struct ExportForm {
     pub(super) draft: ExportDraft,
+    /// An existing file that the mix would replace, until the user agrees.
+    pub(super) replacement: Option<Confirmation<()>>,
     new_folder: String,
     has_groups: bool,
     range: RangeMode,
@@ -80,6 +83,7 @@ impl ExportForm {
                 beats: None,
                 stems_folder: String::new(),
             },
+            replacement: None,
             new_folder: format!("{} stems", workspace.title()),
             has_groups: crate::song::array(&workspace.session.document().manifest()["tracks"])
                 .iter()
