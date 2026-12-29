@@ -370,10 +370,12 @@ impl Desktop {
         let detached = TypingInput::take_detached(ctx);
         let audition = self.workspace.as_mut().and_then(|w| {
             let pattern = w.editor.take_pattern_audition();
+            let roll = w.editor.take_roll_audition();
             let drum = crate::devices_editor::take_drum_audition(ctx, &w.session);
             let mosaic = crate::devices_editor::take_mosaic_audition(ctx, &w.session);
             mosaic
                 .map(|(track, pitch)| (track, pitch, 0.75))
+                .or(roll)
                 .or_else(|| drum.or(pattern).map(|(track, pitch)| (track, pitch, 1.0)))
         });
         let available = self.workspace.is_some()
@@ -745,6 +747,92 @@ mod tests {
         assert_eq!(control.pressed_pitches(graph, 1), 0);
         assert!(peak(&mut audio, 1300) < 1e-6);
         assert_eq!(control.snapshot().position, 0);
+    }
+
+    #[test]
+    fn piano_roll_mouse_drives_the_unarmed_instrument_and_releases_without_transport() {
+        use crate::arrangement::Selection;
+        use crate::song::{Assets, Song};
+        use eframe::egui;
+        let session=ProjectSession::new(ProjectDocument::new().with_manifest(json!({
+            "formatVersion":39, "tracks":[{"type":1,"instrument":{"kind":0},"midiClips":[
+                {"startBeat":0,"lengthBeats":4,"notes":[{"pitch":60,"start":1,"length":1,"velocity":0.65}]}
+            ]}]})).unwrap());
+        let ctx = Context::default();
+        let assets = Assets::load(session.document(), &ctx);
+        let song = Song::read(&session, &assets);
+        let selection = Selection {
+            track: session.track_id(0).unwrap(),
+            clip: Some(0),
+        };
+        let mut editor = crate::editor::Editor::default();
+        let mut frame = |events| {
+            let output = ctx.run(
+                egui::RawInput {
+                    events,
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(940., 360.),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        assert!(
+                            editor
+                                .show(ui, &session, &song, &assets, Some(selection), 0.)
+                                .is_empty()
+                        );
+                    });
+                },
+            );
+            (output, editor.take_roll_audition())
+        };
+        let tone = crate::theme::track_color(song.tracks[0].color).gamma_multiply(0.8);
+        let point = frame(vec![])
+            .0
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.fill == tone => Some(r.rect.center()),
+                _ => None,
+            })
+            .unwrap();
+        let mut typing = Typing::default();
+        let (mut control, mut audio) = connect(
+            Renderer::prepare(session.document(), 48000).unwrap(),
+            stamp(&session),
+        );
+        typing.bind(
+            Some(&mut control),
+            Some(&session),
+            Preferences::default().piano_keys(),
+            false,
+        );
+        for down in [true, false] {
+            let (_, sound) = frame(vec![
+                Event::PointerMoved(point),
+                Event::PointerButton {
+                    pos: point,
+                    button: egui::PointerButton::Primary,
+                    pressed: down,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+            assert_eq!(sound, down.then_some((0, 60, 0.65)));
+            typing.audition(Some(&mut control), sound).unwrap();
+            if down {
+                assert!(peak(&mut audio, 5) > 1e-4)
+            } else {
+                assert!(peak(&mut audio, 1300) < 1e-6)
+            }
+            assert_eq!(
+                control.pressed_pitches(stamp(&session), 0),
+                if down { 1 << 60 } else { 0 }
+            );
+            assert_eq!(control.snapshot().position, 0);
+        }
+        assert!(!session.can_undo());
     }
 
     #[test]

@@ -325,6 +325,17 @@ pub struct NoteLiltEdit {
     pub layers: [Option<Vec<[f64; 2]>>; 4],
 }
 
+/// A piano-roll copy retains the complete source note, including private extensions
+/// that can differ between linked clips. Only the destination geometry is editable.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NoteSnapshot {
+    pub start: f64,
+    pub length: f64,
+    pub pitch: u8,
+    pub(crate) generation: u64,
+    pub(crate) originals: std::sync::Arc<[(ClipId, serde_json::Value)]>,
+}
+
 /// Authored properties of a Session MIDI note.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -868,6 +879,12 @@ pub enum Command {
         clip: ClipId,
         changes: Vec<(NoteId, Option<SessionNote>)>,
         additions: Vec<(Option<NoteId>, SessionNote)>,
+    },
+    #[serde(skip)]
+    PasteNotes {
+        clip: ClipId,
+        notes: Vec<NoteSnapshot>,
+        duplicate: bool,
     },
     MoveNote {
         note: NoteId,

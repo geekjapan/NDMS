@@ -749,6 +749,11 @@ impl<'a> Candidate<'a> {
                 changes,
                 additions,
             } => note_transform::apply(self, *clip, changes, additions)?,
+            PasteNotes {
+                clip,
+                notes,
+                duplicate,
+            } => note_transform::paste(self, *clip, notes, *duplicate)?,
             MoveNote { note, start } => {
                 let (position, index) = self.note_position(*note)?;
                 self.move_note_at(position, index, *start)?;
@@ -1341,6 +1346,7 @@ impl<'a> Candidate<'a> {
                     | SetNoteArticulation { .. }
                     | SetNoteExpression { .. }
                     | TransformMidiNotes { .. }
+                    | PasteNotes { .. }
                     | ReplaceClipControllerCurve { .. }
                     | GenerateNoteVibrato { .. }
                     | StoreNoteLilt { .. }
@@ -1672,7 +1678,8 @@ impl<'a> Candidate<'a> {
             }
         }
         for peer in peers {
-            let change = edit.apply(list(self.clip_mut(peer)?, "notes")?)?;
+            let clip = self.ids.clip(peer).id;
+            let change = edit.apply(clip, list(self.clip_mut(peer)?, "notes")?)?;
             match change {
                 NoteIdentityChange::Append(count) => self
                     .ids
@@ -2010,6 +2017,12 @@ enum NoteEdit<'a> {
         value: Value,
     },
     Append(&'a [Value]),
+    Paste {
+        notes: &'a [crate::NoteSnapshot],
+        duplicate: bool,
+        seconds: f64,
+        generation: u64,
+    },
     Replace(&'a [Value]),
     Move {
         index: usize,
@@ -2062,7 +2075,7 @@ enum NoteIdentityChange {
 impl NoteEdit<'_> {
     fn index(&self) -> Option<usize> {
         match self {
-            Self::Append(_) | Self::Replace(_) => None,
+            Self::Append(_) | Self::Replace(_) | Self::Paste { .. } => None,
             Self::Move { index, .. }
             | Self::Field { index, .. }
             | Self::Duplicate { index, .. }
@@ -2076,7 +2089,11 @@ impl NoteEdit<'_> {
         }
     }
 
-    fn apply(&self, notes: &mut Vec<Value>) -> Result<NoteIdentityChange, SessionError> {
+    fn apply(
+        &self,
+        clip: ClipId,
+        notes: &mut Vec<Value>,
+    ) -> Result<NoteIdentityChange, SessionError> {
         match *self {
             Self::Field {
                 index,
@@ -2095,6 +2112,19 @@ impl NoteEdit<'_> {
                     note.insert(key.into(), value.clone());
                 }
                 Ok(NoteIdentityChange::Keep)
+            }
+            Self::Paste {
+                notes: added,
+                duplicate,
+                seconds,
+                generation,
+            } => {
+                for snapshot in added {
+                    notes.push(note_transform::pasted_note(
+                        clip, snapshot, duplicate, seconds, generation,
+                    )?);
+                }
+                Ok(NoteIdentityChange::Append(added.len()))
             }
             Self::Append(added) => {
                 notes.extend_from_slice(added);

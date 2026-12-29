@@ -1987,3 +1987,541 @@ fn mpe_stays_below_the_keys_in_a_small_dock_and_cancels_when_the_lane_disappears
     );
     assert!(!roll.session.can_undo());
 }
+
+#[test]
+fn f0611_right_click_assigns_only_the_hit_track_in_open_clips_and_track_mode() {
+    for track_mode in [false, true] {
+        let mut roll = roll_with_clips(false, false, |manifest| {
+            manifest["tracks"][0]["articulationMap"] = json!({
+                "format":"nota-articulation-map","version":1,"name":"Synthetic","id":"test",
+                "articulations":[{"id":2,"name":"Short","colorArgb":0xffa3427cu32,"trigger":"momentary","triggerLeadMs":20,"actions":[{"kind":"keyswitch","channel":2,"data1":24,"data2":99}]}]
+            });
+            manifest["tracks"][0]["midiClips"][0]["controllers"] =
+                json!([{"ctl":11,"beats":[0.2],"values":[0.7]}]);
+            [(0, 1), (1, 0)]
+        });
+        roll.editor.clip_panel.track_mode = track_mode;
+        let initial = roll.session.document().manifest().clone();
+        let tone = track_color(Song::read(&roll.session, &roll.assets).tracks[0].color)
+            .gamma_multiply(0.8);
+        let rects: Vec<_> = roll
+            .frame(vec![])
+            .0
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Rect(r)
+                    if r.fill == tone && r.rect.height() <= PITCH_ROW && r.rect.width() > 10.0 =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .collect();
+        let hit = rects[2].center();
+        roll.click(rects[0].center(), Modifiers::NONE);
+        key(&mut roll, Key::A, Modifiers::COMMAND);
+        for down in [true, false] {
+            assert!(
+                roll.button(hit, PointerButton::Secondary, down, Modifiers::NONE)
+                    .is_empty()
+            );
+        }
+        let mut click_menu = |label: &str| {
+            let pos = roll
+                .frame(vec![])
+                .0
+                .shapes
+                .into_iter()
+                .find_map(|s| match s.shape {
+                    Shape::Text(text) if text.galley.text() == label => {
+                        Some(text.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {label}"));
+            roll.click(pos, Modifiers::NONE)
+        };
+        assert!(click_menu("Articulation").is_empty());
+        let edits = click_menu("Short");
+        assert_eq!(edits.len(), 3);
+        roll.apply(&edits);
+        let mut expected = initial.clone();
+        for clip in expected["tracks"][0]["midiClips"].as_array_mut().unwrap() {
+            for note in clip["notes"].as_array_mut().unwrap() {
+                note["articulation"] = json!(2);
+            }
+        }
+        assert_eq!(
+            roll.session.document().manifest()["tracks"],
+            expected["tracks"]
+        );
+        roll.undo();
+        assert_eq!(
+            roll.session.document().manifest()["tracks"],
+            initial["tracks"]
+        );
+        roll.session.redo(roll.session.stamp()).unwrap();
+        assert_eq!(
+            roll.session.document().manifest()["tracks"],
+            expected["tracks"]
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let saved = ndms_storage::save_as(
+            roll.session.document(),
+            &dir.path().join("right-click.nota"),
+        )
+        .unwrap();
+        let reopened = ProjectDocument::open(saved.root()).unwrap();
+        assert_eq!(reopened.manifest()["tracks"], expected["tracks"]);
+        let timeline = ndms_midi::MidiTimeline::prepare(
+            &reopened,
+            &roll.session.playback_tempo().unwrap(),
+            1000,
+        )
+        .unwrap();
+        let mut events = Vec::new();
+        timeline.arrangement_track_events(0, 0, 4000, |e| match e.kind {
+            ndms_midi::MidiEventKind::ArticulationAction(
+                ndms_midi::ArticulationAction::KeyOn {
+                    pitch: 24,
+                    velocity: 99,
+                    ..
+                },
+            ) => events.push((e.frame_offset, 24)),
+            ndms_midi::MidiEventKind::NoteOn { pitch, .. } => events.push((e.frame_offset, pitch)),
+            _ => {}
+        });
+        assert_eq!(
+            events,
+            [
+                (1230, 24),
+                (1250, 60),
+                (2730, 24),
+                (2750, 62),
+                (3605, 24),
+                (3625, 58)
+            ]
+        );
+    }
+}
+
+#[test]
+fn f0495_marquee_copy_cut_and_paste_are_local_and_preserve_linked_expression() {
+    let mut roll = Roll::new();
+    let before = roll.session.document().manifest().clone();
+    let selection = [roll.at(0.3, 61), roll.at(2.35, 57)];
+    assert!(roll.stroke(&selection).is_empty());
+    assert_eq!(roll.editor.selected_notes.len(), 2);
+    let (copied, edits) = roll.frame(vec![Event::Copy]);
+    assert!(edits.is_empty());
+    let marker = copied
+        .platform_output
+        .commands
+        .iter()
+        .find_map(|cmd| match cmd {
+            egui::OutputCommand::CopyText(text) => Some(text.clone()),
+            _ => None,
+        })
+        .expect("Native paste requires non-empty clipboard text");
+    assert_eq!(marker, "NDMS piano roll (2)");
+    let edits = roll.frame(vec![Event::Paste(marker)]).1;
+    assert!(!edits.is_empty());
+    roll.apply(&edits);
+    for i in [0, 1] {
+        assert_eq!(&roll.notes(i)[3..], &roll.notes(i)[..2]);
+    }
+    assert_eq!(
+        roll.editor.selected_notes,
+        roll.ids(0)[3..].iter().copied().collect()
+    );
+    let edits = key(&mut roll, Key::ArrowUp, Modifiers::NONE);
+    roll.apply(&edits);
+    assert_eq!(roll.notes(0)[3]["pitch"], 61);
+    assert_eq!(roll.notes(0)[4]["pitch"], 59);
+    let moved = roll.session.document().manifest().clone();
+    let edits = key(&mut roll, Key::X, Modifiers::COMMAND);
+    roll.apply(&edits);
+    assert_eq!(
+        roll.session.document().manifest()["tracks"],
+        before["tracks"]
+    );
+    assert!(roll.editor.selected_notes.is_empty());
+    let edits = key(&mut roll, Key::V, Modifiers::COMMAND);
+    roll.apply(&edits);
+    assert_eq!(
+        roll.session.document().manifest()["tracks"],
+        moved["tracks"]
+    );
+    for _ in 0..4 {
+        roll.session.undo(roll.session.stamp()).unwrap();
+    }
+    assert_eq!(
+        roll.session.document().manifest()["tracks"],
+        before["tracks"]
+    );
+    for _ in 0..4 {
+        roll.session.redo(roll.session.stamp()).unwrap();
+    }
+    assert_eq!(
+        roll.session.document().manifest()["tracks"],
+        moved["tracks"]
+    );
+}
+
+#[test]
+fn f0495_cut_restores_each_source_clip_or_uses_the_active_clip_and_trims() {
+    for fallback in [false, true] {
+        let mut roll = roll_with_clips(false, false, |m| {
+            m["tracks"][0]["midiClips"][0]["controllers"] =
+                json!([{"ctl":11,"beats":[0.2],"values":[0.7]}]);
+            m["tracks"][0]["midiClips"][1]["lengthBeats"] = json!(3.75);
+            [(0, 1), (1, 0)]
+        });
+        let before = roll.session.document().manifest().clone();
+        let (canvas, _) = grid(&mut roll);
+        roll.click(at(canvas, 5.625, 62), Modifiers::NONE);
+        roll.click(at(canvas, 8.375, 63), Modifiers::SHIFT);
+        let cut = roll.frame(vec![Event::Cut]).1;
+        assert_eq!(cut.len(), 2);
+        roll.apply(&cut);
+        if fallback {
+            roll.editor.tool_clips.clear();
+            roll.selection.clip = Some(1);
+            let tone = track_color(Song::read(&roll.session, &roll.assets).tracks[0].color)
+                .gamma_multiply(0.8);
+            let point = roll
+                .frame(vec![])
+                .0
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Rect(r) if r.fill == tone => Some(r.rect.center()),
+                    _ => None,
+                })
+                .unwrap();
+            roll.click(point, Modifiers::NONE);
+        }
+        let edits = key(&mut roll, Key::V, Modifiers::COMMAND);
+        assert!(
+            !edits.is_empty(),
+            "fallback={fallback}, selected={:?}",
+            roll.editor.selected_notes
+        );
+        roll.apply(&edits);
+        assert_eq!(roll.editor.selected_notes.len(), 2);
+        if fallback {
+            assert_eq!(roll.notes(1)[1]["length"], 0.25);
+            assert_eq!(roll.notes(1)[1]["mpe"]["pressure"], json!([0.125, 0.5]));
+            assert_eq!(roll.notes(1)[2]["start"], 0.25);
+        } else {
+            assert_eq!(
+                roll.notes(0)[1],
+                before["tracks"][0]["midiClips"][0]["notes"][1]
+            );
+            assert_eq!(roll.notes(1).len(), 1);
+            assert_eq!(
+                roll.session.document().manifest()["tracks"][1]["midiClips"][0]["notes"][1]["pitch"],
+                63
+            );
+        }
+        assert_eq!(
+            roll.session.document().manifest()["tracks"][0]["midiClips"][0]["controllers"],
+            before["tracks"][0]["midiClips"][0]["controllers"]
+        );
+        roll.session.undo(roll.session.stamp()).unwrap();
+        roll.undo();
+        assert_eq!(
+            roll.session.document().manifest()["tracks"],
+            before["tracks"]
+        );
+    }
+}
+
+#[test]
+fn f0495_q_ignores_pointer_snap_and_bounds_the_grid_to_the_source() {
+    let mut roll = Roll::with_note_fixture(false, |notes| {
+        notes[1]["start"] = json!(0.71);
+        notes[2]["start"] = json!(3.37);
+        notes[2]["length"] = json!(0.6);
+    });
+    roll.editor.grid_settings.snap = false;
+    roll.click(roll.at(1., 58), Modifiers::NONE);
+    roll.click(roll.at(3.5, 62), Modifiers::SHIFT);
+    let changes = key(&mut roll, Key::Q, Modifiers::NONE);
+    assert_eq!(changes.len(), 2);
+    roll.apply(&changes);
+    assert_eq!(roll.notes(0)[1]["start"], 0.75);
+    assert_eq!(roll.notes(0)[2]["start"], 3.25);
+    roll.undo();
+}
+
+#[test]
+fn f0495_command_drag_copies_linked_expression_or_crosses_a_clip_seam() {
+    for multi in [false, true] {
+        let mut roll = if multi {
+            selected_roll(false, false)
+        } else {
+            Roll::new()
+        };
+        let before = roll.session.document().manifest().clone();
+        let (from, to, source, dest, pitch) = if multi {
+            let (canvas, _) = grid(&mut roll);
+            (at(canvas, 5.75, 62), at(canvas, 6.75, 63), 1, 1, 63)
+        } else {
+            (roll.at(1., 60), roll.at(2., 61), 0, 0, 61)
+        };
+        let id = roll.ids(0)[source];
+        let index = roll.ids(dest).len();
+        let primary = PointerButton::Primary;
+        let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+        assert!(roll.button(from, primary, true, ctrl).is_empty());
+        assert!(roll.frame(vec![Event::PointerMoved(to)]).1.is_empty());
+        let stamp = roll.session.stamp();
+        let (_, pending) = roll.editor.piano_preview(stamp).unwrap();
+        let expected = roll
+            .session
+            .preview(stamp, pending)
+            .unwrap()
+            .document()
+            .manifest()
+            .clone();
+        assert_eq!(roll.session.document().manifest(), &before);
+        let commands = roll.button(to, primary, false, ctrl);
+        roll.apply(&commands);
+        assert_eq!(roll.session.document().manifest(), &expected);
+        assert!(roll.editor.piano_preview(stamp).is_none());
+        let copy = roll.ids(dest)[index];
+        assert_ne!(copy, id);
+        assert_eq!(roll.editor.selected_notes, BTreeSet::from([copy]));
+        assert_eq!(roll.notes(dest)[index]["pitch"], pitch);
+        assert_eq!(
+            roll.notes(dest)[index]["start"],
+            if multi { 0.5 } else { 1.5 }
+        );
+        let original = &before["tracks"][0]["midiClips"][0]["notes"][source];
+        assert_eq!(&roll.notes(0)[source], original);
+        assert_eq!(roll.notes(dest)[index]["mpe"], original["mpe"]);
+        if !multi {
+            assert_eq!(roll.notes(1)[index]["extension"]["tag"], 6);
+        }
+        roll.undo();
+        assert_eq!(roll.session.document().manifest(), &before);
+        roll.session.redo(roll.session.stamp()).unwrap();
+        assert_eq!(roll.session.document().manifest(), &expected);
+    }
+}
+
+#[test]
+fn f0495_save_shortcut_settles_a_fresh_paste_before_the_project_snapshot() {
+    let mut roll = selected_roll(false, false);
+    let (canvas, _) = grid(&mut roll);
+    let before = roll.session.document().manifest()["tracks"].clone();
+    let at_note = at(canvas, 5.75, 62);
+    assert!(roll.click(at_note, Modifiers::NONE).is_empty());
+    assert!(key(&mut roll, Key::C, Modifiers::COMMAND).is_empty());
+    let paste = key(&mut roll, Key::V, Modifiers::COMMAND);
+    roll.apply(&paste);
+    assert_eq!(roll.notes(0).len(), 3);
+    let placed = roll.ids(0)[2];
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("Placement.nota");
+    let ctx = roll.ctx;
+    let mut app = crate::Desktop::empty(None, vec![]);
+    app.replace(roll.session.document().clone(), &ctx);
+    let workspace = app.workspace.as_mut().unwrap();
+    workspace.session = roll.session;
+    workspace.editor = roll.editor;
+    let modifiers = Modifiers::COMMAND;
+    let mut input = egui::RawInput {
+        modifiers,
+        events: [true, false]
+            .map(|pressed| Event::Key {
+                key: Key::S,
+                physical_key: Some(Key::S),
+                pressed,
+                repeat: false,
+                modifiers,
+            })
+            .into(),
+        ..Default::default()
+    };
+    eframe::App::raw_input_hook(&mut app, &ctx, &mut input);
+    let mut actions = Vec::new();
+    let _ = ctx.run(input, |ctx| app.shortcuts(ctx, &mut actions));
+    assert!(matches!(actions.as_slice(), [crate::Action::Save]));
+    crate::files::TEST_DESTINATION.with_borrow_mut(|dest| *dest = Some(path.clone()));
+    app.dispatch(actions.pop().unwrap(), &ctx);
+    assert_eq!(app.path(), Some(path.as_path()));
+    let saved = crate::ProjectDocument::open(&path).unwrap();
+    assert_eq!(saved.manifest()["tracks"], before);
+    assert!(!app.dirty());
+    let workspace = app.workspace.as_mut().unwrap();
+    assert!(
+        workspace
+            .editor
+            .settle_note_placement(workspace.session.stamp())
+            .is_empty()
+    );
+    assert!(workspace.editor.selected_notes.contains(&placed));
+    app.dispatch(crate::Action::Undo, &ctx);
+    assert!(app.dirty());
+    app.dispatch(crate::Action::Redo, &ctx);
+    assert!(!app.dirty());
+}
+
+#[test]
+fn f0495_placed_notes_cover_only_their_owner_when_released_or_saved() {
+    for save in [false, true] {
+        let mut roll = selected_roll(false, false);
+        let (canvas, _) = grid(&mut roll);
+        let before = roll.session.document().manifest().clone();
+        let at_note = at(canvas, 5.75, 62);
+        assert!(roll.click(at_note, Modifiers::NONE).is_empty());
+        assert!(key(&mut roll, Key::C, Modifiers::COMMAND).is_empty());
+        let paste = key(&mut roll, Key::V, Modifiers::COMMAND);
+        roll.apply(&paste);
+        let placed = roll.ids(0)[2];
+        assert_eq!(roll.notes(0).len(), 3);
+        let stacked = roll.session.document().manifest().clone();
+        let edits = if save {
+            roll.editor.settle_note_placement(roll.session.stamp())
+        } else {
+            key(&mut roll, Key::Escape, Modifiers::NONE)
+        };
+        assert!(!edits.is_empty());
+        roll.apply(&edits);
+        assert_eq!(roll.ids(0)[1], placed);
+        assert_eq!(roll.notes(0).len(), 2);
+        assert_eq!(
+            roll.session.document().manifest()["tracks"],
+            before["tracks"]
+        );
+        assert!(
+            roll.editor
+                .settle_note_placement(roll.session.stamp())
+                .is_empty()
+        );
+        roll.session.undo(roll.session.stamp()).unwrap();
+        assert_eq!(roll.session.document().manifest(), &stacked);
+        roll.session.redo(roll.session.stamp()).unwrap();
+        assert_eq!(roll.ids(0)[1], placed);
+    }
+}
+
+#[test]
+fn f0495_move_then_click_truncates_linked_mpe_and_undo_restores_it() {
+    let mut roll = Roll::new();
+    let before = roll.session.document().manifest().clone();
+    let edits = roll.stroke(&[roll.at(3., 62), roll.at(1.25, 60)]);
+    assert!(!edits.is_empty());
+    roll.apply(&edits);
+    let stacked = roll.session.document().manifest().clone();
+    assert_eq!(roll.notes(0)[0]["length"], 1.);
+    let edits = roll.click(roll.at(3., 58), Modifiers::NONE);
+    assert!(!edits.is_empty());
+    roll.apply(&edits);
+    for i in [0, 1] {
+        let note = &roll.notes(i)[0];
+        close(&note["length"], 0.5);
+        assert_eq!(note["extension"]["tag"], 5 + i);
+        assert_eq!(note["mpe"]["extra"], "keep");
+        close(&note["mpe"]["pressure"][2], 0.375);
+    }
+    roll.session.undo(roll.session.stamp()).unwrap();
+    assert_eq!(roll.session.document().manifest(), &stacked);
+    roll.session.undo(roll.session.stamp()).unwrap();
+    assert_eq!(roll.session.document().manifest(), &before);
+}
+
+#[test]
+fn f0495_auto_expand_restores_edges_notes_and_control_messages_in_one_undo() {
+    for left in [true, false] {
+        let mut roll = roll_with_clips(false, false, |m| {
+            m["tracks"][0]["midiClips"][0]["controllers"] =
+                json!([{"ctl":11,"beats":[0.2],"values":[0.7]}]);
+            [(0, 1), (1, 0)]
+        });
+        roll.editor.tool_clips.clear();
+        roll.editor.clip_panel.expand_notes = true;
+        let before = roll.session.document().manifest().clone();
+        let original = roll.ids(0);
+        roll.frame(Vec::new());
+        roll.editor.first = -1.;
+        roll.editor.zoom = 95.;
+        let tone = track_color(Song::read(&roll.session, &roll.assets).tracks[0].color)
+            .gamma_multiply(0.8);
+        let notes: Vec<_> = roll
+            .frame(Vec::new())
+            .0
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Rect(r)
+                    if r.fill == tone && r.rect.height() <= PITCH_ROW && r.rect.width() > 40. =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notes.len(), 2);
+        let edits = if left {
+            let pos = notes[0].left_center() - vec2(95., PITCH_ROW);
+            assert!(roll.click(pos, Modifiers::NONE).is_empty());
+            roll.click(pos, Modifiers::NONE)
+        } else {
+            let edge = notes[1].right_center() - vec2(2., 0.);
+            roll.stroke(&[edge, edge + vec2(47.5, 0.)])
+        };
+        assert_eq!(edits.len(), 2, "{edits:?}");
+        roll.apply(&edits);
+        let after = roll.session.document().manifest().clone();
+        let clip = &after["tracks"][0]["midiClips"][0];
+        close(&clip["lengthBeats"], 4.5);
+        if left {
+            close(&clip["startBeat"], 1.5);
+            close(&clip["notes"][0]["start"], 1.);
+            close(&clip["notes"][2]["start"], 0.);
+            close(&clip["controllers"][0]["beats"][0], 0.7);
+            assert_eq!(roll.editor.note, Some(roll.ids(0)[2]));
+        } else {
+            close(&clip["startBeat"], 2.);
+            close(&clip["notes"][1]["length"], 1.);
+            close(&clip["controllers"][0]["beats"][0], 0.2);
+        }
+        assert_eq!(
+            clip["notes"][1]["mpe"],
+            before["tracks"][0]["midiClips"][0]["notes"][1]["mpe"]
+        );
+        assert_eq!(&roll.ids(0)[..2], original);
+        roll.undo();
+        assert_eq!(roll.session.document().manifest(), &before);
+        roll.session.redo(roll.session.stamp()).unwrap();
+        assert_eq!(roll.session.document().manifest(), &after);
+    }
+}
+
+#[test]
+fn f0495_repeated_paste_keeps_the_last_copy_selected_and_undo_drops_old_overlap() {
+    let mut roll = Roll::new();
+    roll.click(roll.at(1., 60), Modifiers::NONE);
+    let before = roll.session.document().manifest().clone();
+    assert!(key(&mut roll, Key::C, Modifiers::COMMAND).is_empty());
+    let mut last = roll.ids(0)[0];
+    for _ in 0..3 {
+        let edits = key(&mut roll, Key::V, Modifiers::COMMAND);
+        roll.apply(&edits);
+        assert_eq!(roll.notes(0).len(), 4);
+        assert_eq!(roll.ids(0)[3], roll.editor.note.unwrap());
+        assert_ne!(roll.ids(0)[3], last);
+        last = roll.ids(0)[3];
+    }
+    for _ in 0..3 {
+        roll.session.undo(roll.session.stamp()).unwrap();
+        assert!(roll.frame(vec![]).1.is_empty());
+    }
+    assert!(key(&mut roll, Key::Escape, Modifiers::NONE).is_empty());
+    assert_eq!(roll.session.document().manifest(), &before);
+}

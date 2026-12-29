@@ -41,6 +41,9 @@ impl Editor {
         grid: Option<RollGeometry<'_>>,
         out: &mut Vec<Command>,
     ) -> bool {
+        if grid.is_some() && self.clip_panel.wheel_quarters == 0 {
+            return false;
+        }
         if !out.is_empty()
             || self.dragging_notes()
             || self.tools.active()
@@ -77,7 +80,7 @@ impl Editor {
                         egui::MouseWheelUnit::Page => d * input.viewport_rect().height() / 50.,
                     };
                     if notches.is_finite() && notches != 0. {
-                        ticks.push((f64::from(notches.clamp(-1.8, 1.8)), modifiers.shift));
+                        ticks.push((f64::from(notches.clamp(-2., 2.)), modifiers.shift));
                     }
                 }
             }
@@ -120,6 +123,11 @@ impl Editor {
             &mut wheel.readout_carry
         };
         for (notches, shift) in ticks {
+            let notches = if grid.is_some() {
+                notches * f64::from(self.clip_panel.wheel_quarters.min(8)) / 4.
+            } else {
+                notches
+            };
             *carry += if grid.is_some() && self.velocity_wheel_reversed {
                 -notches
             } else {

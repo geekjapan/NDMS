@@ -64,8 +64,13 @@ impl Editor {
             let (p, keys) = press.unwrap_or((pointer, modifiers));
             let on_line = |width| cursor.is_some_and(|beat| (grid.x(beat) - p.x).abs() <= width);
             let mode = if ruler.contains(p) {
-                Trim::hit(clips, grid, p).map_or(Scrub::Ruler, Scrub::Trim)
-            } else if !keys.shift
+                match Trim::hit(clips, grid, p) {
+                    Some(trim) => Scrub::Trim(trim),
+                    None if target.session_slot.is_some() => return false,
+                    None => Scrub::Ruler,
+                }
+            } else if target.session_slot.is_none()
+                && !keys.shift
                 && grid.canvas.contains(p)
                 && on_line(3.)
                 && matches!(tool, tools::Tool::Select | tools::Tool::Draw)
@@ -180,13 +185,16 @@ impl Trim {
     fn hit(clips: &ClipSet<'_>, grid: RollGeometry<'_>, point: Pos2) -> Option<Self> {
         let target = clips.active.target;
         let top = grid.canvas.top() - clips.strip_height() - TIME_HEADER;
-        if target.session_slot.is_some() || point.y > top + 7. {
+        if point.y > top + 7. {
             return None;
         }
         let clip = target.clip;
         [(Edge::Start, clip.start), (Edge::End, clip.end)]
             .into_iter()
             .filter_map(|(edge, beat)| {
+                if target.session_slot.is_some() && matches!(edge, Edge::Start) {
+                    return None;
+                }
                 let x = grid.x(beat - clips.origin);
                 let distance = (point.x - x).abs();
                 (distance <= 7. && grid.canvas.x_range().expand(1.).contains(x)).then_some((
@@ -221,6 +229,24 @@ impl Trim {
         let length = clip.end - clip.start;
         let minimum = if snap { grid.step(original) } else { 0. };
         let minimum = minimum.max(0.0001).min(length);
+        let target = clips.active.target;
+        if let Some(scene) = target.session_slot {
+            // A Session clip has a loop length, no movable origin or arrangement seek.
+            let bar = target.song.meter.at_beat(0.).marker.beats_per_bar().max(1.);
+            let length = if x == self.anchor_x {
+                length
+            } else {
+                (next - clip.start).clamp(0.25, 256. * bar)
+            };
+            self.beat = clip.start + length;
+            return ((self.beat - original).abs() > 1e-8).then_some(
+                Command::SetSessionSlotLength {
+                    track: target.track.id,
+                    scene,
+                    length_beats: length,
+                },
+            );
+        }
         self.beat = if x == self.anchor_x {
             original
         } else {
@@ -291,7 +317,10 @@ impl Editor {
         } else {
             false
         };
-        for beat in [start, end] {
+        for beat in [start, end]
+            .into_iter()
+            .skip(usize::from(target.session_slot.is_some()))
+        {
             let x = grid.x(beat - clips.origin);
             if dragging || ruler.x_range().expand(1.).contains(x) {
                 let x = (x - 2.).clamp(left, (ruler.right() - 5.).max(left));

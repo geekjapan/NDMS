@@ -1354,6 +1354,24 @@ impl Desktop {
             }
             return false;
         }
+        if let Some(workspace) = &mut self.workspace {
+            let stamp = workspace.session.stamp();
+            let notes = workspace.editor.settle_note_placement(stamp);
+            if !notes.is_empty() {
+                let mut applied = false;
+                self.edit(ctx, |session| {
+                    let next = session.apply_manual(stamp, &notes)?;
+                    applied = true;
+                    Ok(next)
+                });
+                if !applied {
+                    if let Some(transition) = transition {
+                        self.finish_save_transition(transition, false, ctx);
+                    }
+                    return false;
+                }
+            }
+        }
         if !self.finish_parameter_recording(ctx) {
             if let Some(transition) = transition {
                 self.finish_save_transition(transition, false, ctx);

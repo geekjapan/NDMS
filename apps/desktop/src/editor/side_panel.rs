@@ -16,6 +16,13 @@ pub(crate) enum Side {
 pub(crate) struct Preferences {
     pub(super) midi: Panel,
     pub(crate) track_mode: bool,
+    pub(super) articulation_colours: bool,
+    pub(super) hear: bool,
+    pub(super) wheel_quarters: u8,
+    pub(super) expand_notes: bool,
+    pub(super) quantize_step: usize,
+    pub(super) quantize_triplet: bool,
+    pub(super) quantize_strength: u8,
     pub(super) audio: Panel,
 }
 
@@ -24,6 +31,13 @@ impl Default for Preferences {
         Self {
             midi: Panel::new(Section::Notes),
             track_mode: false,
+            articulation_colours: false,
+            hear: true,
+            wheel_quarters: 4,
+            expand_notes: false,
+            quantize_step: 1,
+            quantize_triplet: false,
+            quantize_strength: 80,
             audio: Panel::new(Section::Clip),
         }
     }
