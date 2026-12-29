@@ -118,18 +118,8 @@ impl<'a> Owner<'a> {
     }
 
     fn lane_key(&self, lane: &Value) -> Option<Address> {
-        if lane["target"].as_i64() == Some(3)
-            && lane["deviceIndex"].as_i64().unwrap_or(-1) == -1
-            && lane["chain"].is_null()
-            && (lane["slot"].is_null() || lane["slot"].as_i64() == Some(-1))
-        {
-            let kind = i32::try_from(self.node["instrument"]["kind"].as_i64()?).ok()?;
-            let id = lane["pluginParamId"].as_str()?;
-            let index = ndms_session::builtin_instrument_parameter_index(kind, id)?;
-            ndms_instruments::named_automation_parameter(kind, index)?;
-            return Some(Address(2, -1, index as i64));
-        }
-        Address::from_lane(lane).filter(|key| !matches!(key, Address(2, -1, _)))
+        Address::named_instrument(self.node, lane)
+            .or_else(|| Address::from_lane(lane).filter(|key| !matches!(key, Address(2, -1, _))))
     }
 
     fn points(&self, key: Address) -> Option<&[Value]> {

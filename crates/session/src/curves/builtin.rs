@@ -101,6 +101,31 @@ impl AutomationLaneKey {
         ))
     }
 
+    /// Translate Nota's stable instrument ID to the control index used by the editor.
+    /// Rack leaves and hosted plug-ins have their own addressing rules.
+    pub fn named_instrument(owner: &Value, lane: &Value) -> Option<Self> {
+        if lane["target"] != 3
+            || !(lane["deviceIndex"].is_null() || lane["deviceIndex"] == -1)
+            || !lane["chain"].is_null()
+            || !(lane["slot"].is_null() || lane["slot"] == -1)
+        {
+            return None;
+        }
+        let kind = device::code(&owner["instrument"], DeviceKind::Instrument).ok()?;
+        let index = builtin_instrument_parameter_index(kind, lane["pluginParamId"].as_str()?)?;
+        ndms_instruments::named_automation_parameter(kind, index)?;
+        Some(Self(2, -1, index as i64))
+    }
+
+    pub(super) fn builtin(owner: &Value, lane: &Value) -> Option<Self> {
+        Self::named_instrument(owner, lane).or_else(|| Self::from_lane(lane))
+    }
+
+    pub(super) fn editable(owner: &Value, lane: &Value) -> bool {
+        !Self::concealed(lane)
+            || (lane["suppressRead"] != true && Self::named_instrument(owner, lane).is_some())
+    }
+
     pub fn owner_range(self, owner: &Value, master: bool) -> Result<(f64, f64), SessionError> {
         self.range(master, owner["type"] == 1 && !master, |kind, index| {
             let node = match kind {
@@ -254,7 +279,7 @@ pub(crate) fn apply(
 
         BuiltinAutomationEdit::Remove { index } | BuiltinAutomationEdit::Replace { index, .. } => {
             let lane = lanes.get(*index).ok_or_else(unavailable)?;
-            AutomationLaneKey::from_lane(lane).ok_or_else(unavailable)?
+            AutomationLaneKey::builtin(owner, lane).ok_or_else(unavailable)?
         }
     };
     if key != expected {
@@ -264,10 +289,10 @@ pub(crate) fn apply(
     let mut matching = lanes
         .iter()
         .enumerate()
-        .filter(|(_, lane)| AutomationLaneKey::from_lane(lane) == Some(key));
+        .filter(|(_, lane)| AutomationLaneKey::builtin(owner, lane) == Some(key));
     let existing = matching.next();
     if matching.next().is_some()
-        || existing.is_some_and(|(_, lane)| AutomationLaneKey::concealed(lane))
+        || existing.is_some_and(|(_, lane)| !AutomationLaneKey::editable(owner, lane))
     {
         return Err(unavailable());
     }
@@ -313,6 +338,12 @@ pub(crate) fn apply(
         BuiltinAutomationEdit::Remove { index } => super::remove_automation(edit, track, *index),
         BuiltinAutomationEdit::Replace { index, points } => {
             let lane = &lanes[*index];
+            if matches!(key, AutomationLaneKey(2, -1, _))
+                && !points.is_empty()
+                && AutomationLaneKey::named_instrument(owner, lane).is_none()
+            {
+                return Err(unavailable());
+            }
             if !lane["points"].is_null() && !lane["points"].is_array() {
                 return Err(SessionError::MalformedField("automation points"));
             }

@@ -246,6 +246,12 @@ pub(crate) fn automation(
         );
     }
     let address = LaneAddress::read(edit, target)?;
+    // Numeric instrument placeholders can be retained or cleared, but have no audio target.
+    if address.kind == 2 && address.device == -1 && value.is_some() {
+        return Err(SessionError::InvalidEdit(
+            "instrument parameter cannot be automated",
+        ));
+    }
     validate_point(value, address.range.0, address.range.1)?;
     let index = address.matching(automation_owner(&edit.manifest, address.track))?;
     if index.is_none() && value.is_none() && occurrence.is_none() {
