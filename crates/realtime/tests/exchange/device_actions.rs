@@ -337,8 +337,13 @@ fn strata_tempo_graph_keeps_the_playing_loop_and_retires_the_replacement_off_aud
     let before = control.snapshot().session_beat;
     control.publish_applied_revision(revision(1)).unwrap();
     let map = mapped.then(|| GraphMap::in_place(&song(120), &song(150)));
+    let mut next = prepare(150, RATE);
+    if mapped {
+        // The app observes every graph. The running loop keeps its own reader.
+        next.observe_effects();
+    }
     control
-        .publish_strata_tempo(revision(2), prepare(150, RATE), (revision(1), effect), map)
+        .publish_strata_tempo(revision(2), next, (revision(1), effect), map)
         .unwrap();
     control.publish_applied_revision(revision(3)).unwrap();
     let mut next = [[0.0; 2]; 17];
@@ -524,8 +529,13 @@ fn strata_tempo_continues_concurrent_strata_and_session_pcm_at_the_same_sample_o
     assert!((expected[1] - 0.5 * pan).abs() < 1e-6);
 
     let map = mapped.then(|| GraphMap::in_place(&song(120), &song(150)));
+    let mut next = prepare(150);
+    if mapped {
+        // The app observes every graph. The running loops keep their own readers.
+        next.observe_effects();
+    }
     control
-        .publish_strata_tempo(revision(1), prepare(150), (FIRST, effects[0]), map)
+        .publish_strata_tempo(revision(1), next, (FIRST, effects[0]), map)
         .unwrap();
     let mut next = [[0.0; 2]; 17];
     assert_eq!(memory_operations(|| audio.process(&mut next)), (0, 0));

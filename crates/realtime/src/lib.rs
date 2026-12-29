@@ -2500,11 +2500,16 @@ impl AudioEndpoint {
             if alone && (recording_blocks_attach || intent_blocks_attach) {
                 break;
             }
+            // The transport can start in this callback, where the playhead already is.
+            let starts_here = || {
+                let intent = self.shared.intent.read().map(Intent::from_words);
+                intent.is_some_and(|next| next.playing && next.seek_version == self.seek_version)
+            };
             let attach_ready = if streamed_attach {
                 graph
                     .renderer
                     .stream_pages_ready(&current.renderer, frames, None)
-            } else if can_defer && self.playing && graph.edit.is_some() {
+            } else if can_defer && graph.edit.is_some() && (self.playing || starts_here()) {
                 graph
                     .renderer
                     .stream_pages_ready(&current.renderer, frames, graph.edit.as_ref())

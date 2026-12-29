@@ -2148,10 +2148,10 @@ impl Renderer {
             return Ok(true);
         };
         streams.check_status()?;
-        // An empty command poll cannot tell us how many frames a resume needs.
-        if frames == 0 {
-            return Ok(false);
-        }
+        // An empty command poll cannot tell us how many frames a resume needs. It can still ask
+        // for the first pages.
+        let polled = frames == 0;
+        let frames = if polled { MIX_FRAMES } else { frames };
         let retimed = !self.tempo.same_tempo(&previous.tempo);
         let (position, phase, window) = if retimed {
             let (position, phase) = self.tempo_position(previous);
@@ -2214,7 +2214,7 @@ impl Renderer {
                 ))
             });
         }
-        Ok(ready)
+        Ok(ready && !polled)
     }
 
     fn session_stream_pages_ready(

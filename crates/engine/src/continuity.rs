@@ -179,7 +179,9 @@ impl GraphMap {
     /// The map between two versions of a project whose tracks and devices keep their places.
     pub fn in_place(previous: &ProjectDocument, next: &ProjectDocument) -> Self {
         let strip = |id: usize, row: &Value| {
-            let slots = |key| (0..devices(row, key).len() as u64).collect();
+            // A device keeps its number on every strip it moves to, so no two may share one.
+            let first = (id as u64) << 32;
+            let slots = |key| (first..first + devices(row, key).len() as u64).collect();
             StripIds {
                 id: id as u64,
                 instrument: id as u64,
@@ -192,7 +194,9 @@ impl GraphMap {
                 .map(|(track, row)| strip(track, row))
                 .collect()
         };
-        let master = |document: &ProjectDocument| strip(0, &document.manifest()["master"]).effects;
+        let master = |document: &ProjectDocument| {
+            strip(u32::MAX as usize, &document.manifest()["master"]).effects
+        };
         let (old, new) = (strips(previous), strips(next));
         let (old_master, new_master) = (master(previous), master(next));
         Self::new(
