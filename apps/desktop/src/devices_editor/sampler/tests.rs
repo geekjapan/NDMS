@@ -414,6 +414,82 @@ fn sampler_waveform_preserves_manual_cuts_when_regenerating_and_double_click_rem
 }
 
 #[test]
+fn sampler_region_grid_follows_trim_in_one_edit_and_manual_mode_keeps_it() {
+    let mut h = Harness::new();
+    let mut program = h.program();
+    program.sliced = true;
+    program.playback = SamplerPlayback::Stretch;
+    program.set_cuts(vec![200, 1200]);
+    h.set_program(program);
+    let (_, shapes) = h.waveform();
+    let edits = h.click(card_test::text_position(&shapes, "Equal regions"));
+    h.apply(&edits);
+    let untrimmed = h.program();
+    let (_, shapes) = h.waveform();
+    let trim = h.click(card_test::text_position(&shapes, "Trim silence"));
+    h.apply(&trim);
+    let trimmed = h.program();
+    assert_eq!(
+        trimmed.cuts(),
+        &[200, -1040, 1200, -1440, -1840, -2240, -2640, -3040, -3440]
+    );
+    assert_eq!(trimmed.playback, SamplerPlayback::Stretch);
+    h.session.undo(h.session.stamp()).unwrap();
+    assert_eq!(h.program(), untrimmed);
+    assert_eq!(h.controls()[4], 0.);
+    h.session.redo(h.session.stamp()).unwrap();
+    assert_eq!(h.program(), trimmed);
+    assert_eq!(h.controls()[5], 0.8);
+    h.session.undo(h.session.stamp()).unwrap();
+    let (_, shapes) = h.waveform();
+    assert!(
+        h.click(card_test::text_position(&shapes, "Manual"))
+            .is_empty()
+    );
+    let (_, shapes) = h.waveform();
+    let edits = h.click(card_test::text_position(&shapes, "Trim silence"));
+    h.apply(&edits);
+    assert_eq!(h.program(), untrimmed);
+    let (_, shapes) = h.waveform();
+    let edits = h.click(card_test::text_position(&shapes, "Slice"));
+    h.apply(&edits);
+    assert!(!h.program().sliced);
+    assert_eq!(h.program().playback, SamplerPlayback::Stretch);
+}
+
+#[test]
+fn sampler_beat_grid_requires_source_tempo_and_reacts_to_bpm_buttons() {
+    let mut h = Harness::with_audio(vec![[0.25, -0.25]; 24_000]);
+    let mut program = h.program();
+    program.sliced = true;
+    program.set_cuts(vec![1200, -3600]);
+    h.set_program(program);
+    let (_, shapes) = h.waveform();
+    assert!(
+        h.click(card_test::text_position(&shapes, "Beat cuts"))
+            .is_empty()
+    );
+    let (_, shapes) = h.waveform();
+    card_test::text_position(&shapes, "Set source BPM first");
+    let edits = h.click(card_test::text_position(&shapes, "Set 120 BPM"));
+    h.apply(&edits);
+    let original = h.program();
+    assert_eq!(original.cuts(), &[1200, -6000, -12_000, -18_000]);
+    let (_, shapes) = h.waveform();
+    let edits = h.click(card_test::text_position(&shapes, "÷2"));
+    h.apply(&edits);
+    assert_eq!(h.program().source_bpm, 60.);
+    assert_eq!(h.program().cuts(), &[1200, -12_000]);
+    h.session.undo(h.session.stamp()).unwrap();
+    assert_eq!(h.program(), original);
+    let (_, shapes) = h.waveform();
+    let edits = h.click(card_test::text_position(&shapes, "×2"));
+    h.apply(&edits);
+    assert_eq!(h.program().source_bpm, 240.);
+    assert_eq!(h.program().cuts().len(), 8);
+}
+
+#[test]
 fn sampler_waveform_beat_grid_uses_sixteenths_and_preserves_original_manual_flags() {
     let mut h = Harness::with_audio(vec![[0.25, -0.25]; 24_000]);
     let mut program = h.program();
