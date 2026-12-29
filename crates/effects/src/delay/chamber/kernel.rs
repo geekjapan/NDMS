@@ -489,28 +489,65 @@ mod tests {
         }
     }
 
+    fn delayed_tap(length: usize, tap: usize, zero: bool) -> Kernel {
+        let mut ir = vec![0.0; length];
+        ir[tap] = 1.0;
+        let paths = vec![Path {
+            input: 0,
+            output: 0,
+            impulse: 0,
+        }];
+        Kernel::new(&[ir], paths, false, zero, 1024)
+    }
+
+    #[test]
+    fn chamber_regrowth_keeps_recent_input_without_reviving_discarded_history() {
+        for zero in [true, false] {
+            let mut first = delayed_tap(16_384, 12_000, zero);
+            for i in 0..1023 {
+                first.tick([if i == 0 { 1.0 } else { 0.0 }, 0.0]);
+            }
+            let mut short = delayed_tap(3072, 0, zero);
+            let warmup = short.transplant(&mut first).unwrap();
+            for i in 0..warmup + 1536 {
+                let input = if i == 2500 { 0.5 } else { 0.0 };
+                short.tick_morph([input, 0.0], &mut first);
+            }
+            short.finish_morph(&mut first);
+            let mut grown = delayed_tap(16_384, 12_000, zero);
+            let warmup = grown.transplant(&mut short).unwrap();
+            let echo = 12_000 + grown.latency + 2500 - (warmup + 1536);
+            for i in 0..17_000 {
+                let output = if i < warmup + 1536 {
+                    grown.tick_morph([0.0; 2], &mut short).0
+                } else {
+                    if i == warmup + 1536 {
+                        grown.finish_morph(&mut short);
+                    }
+                    grown.tick([0.0; 2])
+                };
+                let expected = if i == echo { 0.5 } else { 0.0 };
+                assert!((output[0] - expected).abs() < 1e-6, "sample {i}");
+            }
+        }
+    }
+
     #[test]
     fn reprocessed_tail_matches_the_new_ir_with_a_partial_block_and_wrapped_history() {
-        let build = |length, tap, zero| {
-            let mut ir = vec![0.0; length];
-            ir[tap] = 1.0;
-            let paths = vec![Path {
-                input: 0,
-                output: 0,
-                impulse: 0,
-            }];
-            Kernel::new(&[ir], paths, false, zero, 1024)
-        };
         for zero in [true, false] {
-            let mut old = build(6700, 0, zero);
-            let mut next = build(9000, 5071, zero);
-            let mut reference = build(9000, 5071, zero);
+            let mut old = delayed_tap(6700, 0, zero);
+            let mut next = delayed_tap(9000, 5071, zero);
+            let mut reference = delayed_tap(9000, 5071, zero);
             for i in 0..12_345 {
                 let input = [if i == 10_001 || i == 12_332 { 1.0 } else { 0.0 }, 0.0];
                 old.tick(input);
                 reference.tick(input);
             }
-            assert!(build(9000, 5071, !zero).transplant(&mut old).is_none());
+            assert!(
+                delayed_tap(9000, 5071, !zero)
+                    .transplant(&mut old)
+                    .is_none()
+            );
             let warmup = next.transplant(&mut old).unwrap();
             let mut peaks = 0;
             for i in 0..8000 {
