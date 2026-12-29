@@ -918,6 +918,7 @@ impl ProjectSession {
                     &snapshot.document,
                     previous,
                     Some(&mut sidecars),
+                    self.current.ids.same_audio_order(&snapshot.ids),
                 )?),
                 ids: snapshot.ids.clone(),
             }))
@@ -971,7 +972,7 @@ impl ProjectSession {
         let rebase = assets::Rebase::from_baseline(&projection, document, baseline)?;
         let map = |snapshot: &Snapshot| -> Result<History, SessionError> {
             Ok(History::snapshot(Snapshot {
-                document: Arc::new(rebase.apply(&snapshot.document, None, None)?),
+                document: Arc::new(rebase.apply(&snapshot.document, None, None, false)?),
                 ids: snapshot.ids.clone(),
             }))
         };
@@ -1378,7 +1379,7 @@ impl ProjectSession {
             }
         }
         if let Some(manifest) = manifest {
-            snapshot.document = Arc::new(snapshot.document.with_session_manifest(manifest)?);
+            snapshot.document = Arc::new(snapshot.document.with_same_audio_order(manifest)?);
         }
         Ok(snapshot)
     }
@@ -1606,7 +1607,11 @@ impl Snapshot {
                 self.clone()
             } else {
                 Snapshot {
-                    document: Arc::new(base.with_session_manifest(manifest)?),
+                    document: Arc::new(if self.ids.same_audio_order(&ids) {
+                        base.with_same_audio_order(manifest)?
+                    } else {
+                        base.with_session_manifest(manifest)?
+                    }),
                     ids,
                 }
             }

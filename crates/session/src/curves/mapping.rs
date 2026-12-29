@@ -4,7 +4,7 @@
 
 use std::{borrow::Cow, collections::BTreeSet};
 
-use ndms_engine::freeze_blob::FrozenState;
+use ndms_engine::freeze_blob::{FrozenState, Mapping, capture_profile};
 use ndms_project::ProjectDocument;
 use ndms_transport::{MeterMap, TempoMap, TempoMapping, TempoPoint, TimeError};
 use serde_json::{Value, json};
@@ -25,12 +25,14 @@ pub(crate) fn apply(
     }
     let meter = MeterMap::from_manifest(&edit.manifest)?;
     let next_bar = meter.beat_at_bar(meter.bar_at_beat(beat).saturating_add(1));
-    let original = TempoMap::from_manifest(&edit.manifest)?;
+    let mut original = TempoMap::from_manifest(&edit.manifest)?;
     let mapping = TempoMapping::new(&edit.manifest, beat, next_bar)?;
     let Some((_, candidate)) = mapping.preview(seconds, sample_rate) else {
         return Err(TimeError::Tempo.into());
     };
-    let Some(candidate) = candidate else {
+    edit.automation_resumes
+        .insert(super::overrides::ManualTarget::Tempo);
+    let Some(mut candidate) = candidate else {
         return Ok(());
     };
     validate_audio(&edit.manifest)?;
@@ -40,6 +42,18 @@ pub(crate) fn apply(
     } else {
         json!([])
     };
+    let source = capture_profile(&edit.manifest, f64::from(sample_rate), 0.)
+        .ok_or(SessionError::InvalidEdit("invalid tempo mapping source"))?;
+    retain_frozen(
+        &mut edit.document,
+        &mut edit.manifest,
+        flat_bpm,
+        source.as_ref(),
+        true,
+    )?;
+    // Clip and take positions use the same interpolation as the playback clock.
+    original.prepare_playback();
+    candidate.map.prepare_playback();
     let mut media = SessionMedia::new(&edit.document, original.clone());
     for track in edit
         .manifest
@@ -48,13 +62,13 @@ pub(crate) fn apply(
         .into_iter()
         .flatten()
     {
-        let Some(clips) = track.get_mut("audioClips").and_then(Value::as_array_mut) else {
-            continue;
-        };
-        if clips.is_empty() {
+        let frozen = track["type"].as_i64().unwrap_or(0) == 0
+            && track["frozenState"].as_str().is_some_and(|s| !s.is_empty());
+        let clips = track.get_mut("audioClips").and_then(Value::as_array_mut);
+        if !frozen && clips.as_ref().is_none_or(|clips| clips.is_empty()) {
             continue;
         }
-        for clip in clips {
+        for clip in clips.into_iter().flatten() {
             media.retain_mapping_clock(clip, &candidate.map, flat_bpm, &source_points)?;
         }
         for take in track
@@ -66,7 +80,8 @@ pub(crate) fn apply(
             let before = take["originBeat"]
                 .as_f64()
                 .ok_or(SessionError::MalformedField("originBeat"))?;
-            let after = candidate.map.beat_at_seconds(original.seconds_at(before));
+            let seconds = original.playback_sample_at(before, 1.);
+            let after = candidate.map.playback_beat_at_sample(seconds, 1.);
             validate_number(after, -1e8, 1e8, "invalid take position for tempo mapping")?;
             take["originBeat"] = json!(after);
         }
@@ -108,18 +123,24 @@ fn point_rows(points: &[TempoPoint]) -> Value {
 pub(crate) fn validate_audio(manifest: &Value) -> Result<(), SessionError> {
     for track in crate::identity::items(&manifest["tracks"]) {
         let frozen = &track["frozenState"];
-        if frozen.is_object() || frozen.as_str().is_some_and(|state| !state.is_empty()) {
-            return Err(SessionError::InvalidEdit(
-                "unfreeze track audio before tempo mapping",
-            ));
+        if !frozen.is_null() && !frozen.is_string() {
+            return Err(SessionError::MalformedField("frozenState"));
         }
-        if crate::identity::items(&track["audioClips"])
-            .iter()
-            .any(|clip| !clip["loop"].is_null())
-        {
-            return Err(SessionError::InvalidEdit(
-                "render looped audio before tempo mapping",
-            ));
+        for clip in crate::identity::items(&track["audioClips"]) {
+            let region = &clip["loop"];
+            if !region.is_null() {
+                let begin = region["begin"].as_f64().unwrap_or(0.);
+                if begin < 0.
+                    || region["end"].as_f64().is_none_or(|end| end <= begin)
+                    || region["duration"]
+                        .as_f64()
+                        .is_none_or(|duration| duration <= 0.)
+                {
+                    return Err(SessionError::InvalidEdit(
+                        "invalid audio loop for tempo mapping",
+                    ));
+                }
+            }
         }
     }
     Ok(())
@@ -135,17 +156,34 @@ pub(crate) fn place_for_bpm(
     if clock.has_tempo_lane() || from == bpm {
         return Ok(());
     }
+    if let Some(tracks) = manifest.get_mut("tracks").and_then(Value::as_array_mut) {
+        for track in tracks {
+            place_audio_clips(track, from, bpm)?;
+        }
+    }
+    retain_frozen(document, manifest, from, None, false)
+}
+
+fn retain_frozen(
+    document: &mut Cow<'_, ProjectDocument>,
+    manifest: &mut Value,
+    bpm: f64,
+    source: Option<&Mapping>,
+    map_grid: bool,
+) -> Result<(), SessionError> {
     let mut replaced = BTreeSet::new();
     if let Some(tracks) = manifest.get_mut("tracks").and_then(Value::as_array_mut) {
         for (index, track) in tracks.iter_mut().enumerate() {
-            place_audio_clips(track, from, bpm)?;
             if let Some(reference) = track["frozenState"].as_str().filter(|s| !s.is_empty())
                 && track["type"].as_i64().unwrap_or(0) == 0
-                && track["audioClips"].as_array().is_some_and(|clips| {
-                    !clips.is_empty() && clips.iter().all(|clip| !warped(clip))
-                })
-                && let Some(state) = FrozenState::retain_bpm(document, index, reference, from)
-                    .map_err(|_| SessionError::InvalidEdit("cannot preserve frozen audio timing"))?
+                && (map_grid
+                    || track["audioClips"].as_array().is_some_and(|clips| {
+                        !clips.is_empty() && clips.iter().all(|clip| !warped(clip))
+                    }))
+                && let Some(state) = FrozenState::retain_clock(
+                    document, index, reference, bpm, source,
+                )
+                .map_err(|_| SessionError::InvalidEdit("cannot preserve frozen audio timing"))?
             {
                 let (next, name, _) = document.with_retained_plugin_state(state.bytes())?;
                 replaced.insert(reference.to_owned());

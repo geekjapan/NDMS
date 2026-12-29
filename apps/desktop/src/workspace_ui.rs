@@ -566,6 +566,17 @@ impl Desktop {
         );
         menu(
             ui,
+            tr("Save version with note…"),
+            &self
+                .settings
+                .current
+                .label(ctx, Shortcut::SaveVersionWithNote),
+            self.workspace.is_some() && !self.show_welcome,
+            Action::SaveVersionWithNote,
+            actions,
+        );
+        menu(
+            ui,
             tr("Save version as…"),
             "",
             self.workspace.is_some()
@@ -3459,7 +3470,7 @@ impl Desktop {
             Modal::Changes(transition @ (Transition::Quit | Transition::RestartSettings(_))) => {
                 match self.quit_dialog(ctx, now, false) {
                     Some(QuitChoice::Save) => {
-                        self.save_project(ctx, Some(transition));
+                        self.save_project(ctx, Some(transition), None);
                     }
                     Some(QuitChoice::Discard) => self.perform(transition, ctx),
                     Some(QuitChoice::Cancel) => {}
@@ -3518,7 +3529,7 @@ impl Desktop {
                 });
                 match result.inner {
                     Some(Decision::Save) => {
-                        self.save_as(ctx, false, Some(transition));
+                        self.save_as(ctx, false, Some(transition), None);
                     }
                     Some(Decision::Discard) => self.perform(transition, ctx),
                     Some(Decision::Cancel) => {}
@@ -3644,6 +3655,59 @@ impl Desktop {
                     Some(Decision::Later) => {}
                     None if result.should_close() => {}
                     None => self.modal = Some(Modal::Recovery),
+                }
+            }
+            Modal::VersionNote {
+                stamp,
+                mut value,
+                initial_focus,
+            } => {
+                let ime = self.ime_active || self.ime_input;
+                let result = egui::Modal::new("save-version-note".into()).show(ctx, |ui| {
+                    ui.set_width(355.0);
+                    ui.label(strong(tr("Save version"), 21.0));
+                    let prompt = ui.label(secondary(tr("What changed in this version?")));
+                    let edit = text_edit(
+                        ui,
+                        egui::TextEdit::singleline(&mut value).desired_width(f32::INFINITY),
+                    )
+                    .labelled_by(prompt.id);
+                    if initial_focus {
+                        edit.request_focus();
+                    }
+                    let enter =
+                        !ime && edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    ui.horizontal(|ui| {
+                        if ui.add(quiet_button(tr("Cancel"))).clicked() {
+                            Some(false)
+                        } else if ui.add(primary_button(tr("Save"))).clicked() || enter {
+                            Some(true)
+                        } else {
+                            None
+                        }
+                    })
+                    .inner
+                });
+                match result.inner {
+                    Some(true) if !value.trim().is_empty() => {
+                        if self
+                            .workspace
+                            .as_ref()
+                            .is_some_and(|w| w.session.stamp() == stamp)
+                        {
+                            self.save_project(ctx, None, Some(value.trim().to_owned()));
+                        } else {
+                            self.error("Project save cancelled", "The editing session changed.");
+                        }
+                    }
+                    None if ime || !result.should_close() => {
+                        self.modal = Some(Modal::VersionNote {
+                            stamp,
+                            value,
+                            initial_focus: false,
+                        });
+                    }
+                    _ => {}
                 }
             }
             Modal::Versions(browser) => self.show_version_history(ctx, actions, browser),
@@ -3936,6 +4000,7 @@ fn menu(
         action,
         Action::OpenPicker
             | Action::Save
+            | Action::SaveVersionWithNote
             | Action::SaveAs { .. }
             | Action::Transition(Transition::New)
     ) {

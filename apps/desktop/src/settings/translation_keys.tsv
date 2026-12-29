@@ -124,6 +124,9 @@ main.redo	Redo
 main.remote	Remote
 main.save	Save
 main.save_as	Save as…
+main.save_version_with_note	Save version with note…
+main.history.save_version	Save version
+main.history.what_changed_in_this_version	What changed in this version?
 main.session	Session
 main.settings	Settings…
 main.show_menu_bar	Show menu bar

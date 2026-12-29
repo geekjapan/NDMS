@@ -1551,3 +1551,37 @@ fn f1880_palette_pages_through_results_and_stops_at_the_list_ends() {
     assert_eq!(step(Key::Home), 0);
     assert_eq!(step(Key::PageUp), 0);
 }
+
+#[test]
+fn f0100_palette_finds_the_save_version_command_and_checks_history_settings() {
+    let ctx = Context::default();
+    let mut app = desktop(&ctx);
+    let label = format!(
+        "Save version with note…   ·   File {}",
+        app.settings
+            .current
+            .label(&ctx, Shortcut::SaveVersionWithNote)
+    );
+    for enabled in [false, true] {
+        app.settings.current.record_version_history = enabled;
+        open(&mut app, &ctx);
+        let (nodes, _) = frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Text(">file.saveVersion".into())],
+        );
+        assert_eq!(node(&nodes, &label).is_disabled(), !enabled);
+        let (_, actions) = frame(&mut app, &ctx, vec![key(Key::Enter, Modifiers::NONE)]);
+        if enabled {
+            assert_eq!(actions.len(), 1);
+            for action in actions {
+                app.dispatch(action, &ctx);
+            }
+            assert!(matches!(app.modal, Some(crate::Modal::VersionNote { .. })));
+        } else {
+            assert!(actions.is_empty());
+            frame(&mut app, &ctx, vec![key(Key::Escape, Modifiers::NONE)]);
+            assert!(app.modal.is_none());
+        }
+    }
+}

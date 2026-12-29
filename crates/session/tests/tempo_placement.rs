@@ -419,3 +419,155 @@ fn a_recorded_tempo_ramp_preserves_the_unwarped_onset_in_playback_and_export() {
     assert!((clips(&session)[0]["startBeat"].as_f64().unwrap() - 8.).abs() < 1e-12);
     assert_eq!(onset(&samples(session.document(), 0, false)), START + 1);
 }
+
+fn repeated_sample() -> (tempfile::TempDir, ProjectSession) {
+    let (dir, session) = project();
+    let root = session.document().root();
+    let mut m = session.document().manifest().clone();
+    m["tracks"][0]["audioClips"] = json!([
+        {"sample":"samples/test.wav","clipSourceId":5,"startBeat":8,"lengthFrames":12000,
+         "future":{"label":"first"}},
+        {"sample":"samples/test.wav","clipSourceId":5,"startBeat":16,"lengthFrames":12000,
+         "future":{"label":"second"}}
+    ]);
+    std::fs::write(root.join("project.json"), m.to_string()).unwrap();
+    (
+        dir,
+        ProjectSession::new(ProjectDocument::open(root).unwrap()),
+    )
+}
+
+#[test]
+fn repeated_sample_keeps_opaque_clip_fields_across_saves_undo_and_reopen() {
+    let (dir, mut session) = repeated_sample();
+    let original = session.document().root().to_owned();
+    let save = |session: &mut ProjectSession, name: &str, beats: [f64; 2]| {
+        let path = dir.path().join(name);
+        let saved = ndms_storage::save_as(session.document(), &path).unwrap();
+        session.mark_saved_as(saved).unwrap();
+        let reopened = ProjectDocument::open(&path).unwrap();
+        let rows = &reopened.manifest()["tracks"][0]["audioClips"];
+        assert_eq!(rows[0]["sample"], rows[1]["sample"]);
+        for (i, label) in ["first", "second"].iter().enumerate() {
+            assert_eq!(rows[i]["future"], json!({"label":label}));
+            assert_eq!(rows[i]["startBeat"].as_f64(), Some(beats[i]));
+            assert_eq!(rows[i]["clipSourceId"], 5);
+        }
+        reopened
+    };
+    // The second clip now starts on the first clip's former beat.
+    session
+        .apply_manual(session.stamp(), &[Command::SetTempo { bpm: 60. }])
+        .unwrap();
+    save(&mut session, "Slow.nota", [4., 8.]);
+    session.undo(session.stamp()).unwrap();
+    save(&mut session, "Undone.nota", [8., 16.]);
+    session.redo(session.stamp()).unwrap();
+    let doc = save(&mut session, "Redone.nota", [4., 8.]);
+    let mut session = ProjectSession::new(doc);
+    session
+        .apply(
+            session.stamp(),
+            &[Command::SetAutomationPoint {
+                target: AutomationTarget::Tempo,
+                beat: 0.,
+                point: Some(AutomationPoint {
+                    value: 90.,
+                    curve: 0.,
+                }),
+            }],
+        )
+        .unwrap();
+    save(&mut session, "Lane.nota", [6., 12.]);
+    assert_eq!(
+        ProjectDocument::open(&original).unwrap().manifest()["transport"]["bpm"],
+        120
+    );
+}
+
+#[test]
+fn repeated_sample_without_proven_identity_cannot_transfer_metadata() {
+    let (dir, mut session) = repeated_sample();
+    let root = session.document().root().to_owned();
+    let mut raw = session.document().manifest().clone();
+    for i in 0..2 {
+        raw["tracks"][0]["audioClips"][i]["startBeat"] = json!(i * 3 + 3);
+    }
+    let reject = |doc: &ProjectDocument| {
+        let destination = dir.path().join("Rejected.nota");
+        assert!(matches!(
+            ndms_storage::save_as(doc, &destination),
+            Err(ndms_storage::SaveError::Metadata(_))
+        ));
+        assert!(!destination.exists());
+    };
+    reject(&session.document().with_manifest(raw).unwrap());
+    session
+        .apply_manual(session.stamp(), &[Command::SetTempo { bpm: 90. }])
+        .unwrap();
+    let mut swapped = session.document().manifest().clone();
+    swapped["tracks"][0]["audioClips"][0]["future"]["label"] = json!("second");
+    swapped["tracks"][0]["audioClips"][1]["future"]["label"] = json!("first");
+    reject(&session.document().with_manifest(swapped).unwrap());
+    let mut outside = ProjectDocument::open(&root).unwrap().manifest().clone();
+    outside["tracks"][0]["audioClips"][0]["gain"] = json!(0.25);
+    std::fs::write(root.join("project.json"), outside.to_string()).unwrap();
+    reject(session.document());
+    assert_eq!(ProjectDocument::open(&root).unwrap().manifest(), &outside);
+}
+
+#[test]
+fn distinct_sample_paths_that_merge_on_save_still_identify_each_placement() {
+    let (dir, session) = project();
+    let root = session.document().root();
+    std::fs::copy(root.join("samples/test.wav"), root.join("samples/loop.wav")).unwrap();
+    let mut session = ProjectSession::new(ProjectDocument::open(root).unwrap());
+    let saved = ndms_storage::save_as(session.document(), &dir.path().join("Merged.nota")).unwrap();
+    session.mark_saved_as(saved).unwrap();
+    assert_eq!(clips(&session)[0]["sample"], clips(&session)[1]["sample"]);
+    session
+        .apply_manual(session.stamp(), &[Command::SetTempo { bpm: 60. }])
+        .unwrap();
+    let saved = ndms_storage::save_as(session.document(), &dir.path().join("Moved.nota")).unwrap();
+    let rows = &saved.manifest()["tracks"][0]["audioClips"];
+    assert!(rows[0].get("unknown").is_none());
+    assert_eq!(rows[1]["unknown"], 42);
+    assert_eq!(rows[1]["startBeat"], 5.);
+    assert_eq!(rows[1]["loop"]["duration"], 0.75);
+}
+
+#[test]
+fn repeated_sample_on_identically_named_tracks_uses_track_and_clip_ids_together() {
+    let (dir, session) = repeated_sample();
+    let root = session.document().root();
+    let mut m = session.document().manifest().clone();
+    m["tracks"][1] = m["tracks"][0].clone();
+    m["tracks"][1]["audioClips"][0]["future"]["label"] = json!("other");
+    std::fs::write(root.join("project.json"), m.to_string()).unwrap();
+    let view = br#"{"trackHeights":[{"index":0,"height":47}]}"#;
+    std::fs::write(root.join("track-view.json"), view).unwrap();
+    let mut session = ProjectSession::new(ProjectDocument::open(root).unwrap());
+    session
+        .apply_manual(session.stamp(), &[Command::SetTempo { bpm: 60. }])
+        .unwrap();
+    let target = dir.path().join("Identical.nota");
+    let saved = ndms_storage::save_as(session.document(), &target).unwrap();
+    for (i, label) in ["first", "other"].iter().enumerate() {
+        let rows = &saved.manifest()["tracks"][i]["audioClips"];
+        assert_eq!(rows[0]["future"]["label"], *label);
+        assert_eq!(rows[0]["startBeat"], 4.);
+        assert_eq!(rows[1]["future"]["label"], "second");
+        assert_eq!(rows[1]["startBeat"], 8.);
+    }
+    assert_eq!(std::fs::read(target.join("track-view.json")).unwrap(), view);
+
+    // Even a session with stable identities must keep the original opaque values.
+    let mut changed = session.document().manifest().clone();
+    changed["tracks"][0]["audioClips"][0]["future"]["label"] = json!("other");
+    let changed = session.document().with_same_audio_order(changed).unwrap();
+    let target = dir.path().join("Invalid.nota");
+    assert!(matches!(ndms_storage::save_as(&changed, &target),
+        Err(ndms_storage::SaveError::Metadata(path)) if path == "/tracks/0/audioClips/0/future"
+    ));
+    assert!(!target.exists());
+}

@@ -66,12 +66,13 @@ impl FrozenState {
         Ok(Self(Arc::new(frozen.encoded().ok_or_else(invalid)?)))
     }
 
-    /// Pin an unwarped print to its pre-edit playback clock on the first flat BPM change.
-    pub fn retain_bpm(
+    /// Keep the first playback clock across subsequent tempo edits.
+    pub fn retain_clock(
         doc: &ProjectDocument,
         index: usize,
         reference: &str,
         bpm: f64,
+        source: Option<&Mapping>,
     ) -> Result<Option<Self>, RenderError> {
         Frozen::read_state(doc, index, reference, |bytes| {
             // Older prints without a rate stored only samples per beat.
@@ -87,7 +88,7 @@ impl FrozenState {
             if !(1.0..=999.0).contains(&bpm) {
                 return None;
             }
-            frozen.mapping = Some(frozen.retained_mapping(bpm, None));
+            frozen.mapping = Some(frozen.retained_mapping(bpm, source));
             Some(Some(Self(Arc::new(frozen.encoded()?))))
         })
     }

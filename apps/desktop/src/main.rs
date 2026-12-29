@@ -336,6 +336,7 @@ struct PendingProjectSave {
     source: PathBuf,
     cancelled: bool,
     destination: SaveDestination,
+    note: Option<String>,
     transition: Option<Transition>,
 }
 
@@ -361,6 +362,11 @@ enum Modal {
         value: String,
         initial_focus: bool,
     },
+    VersionNote {
+        stamp: ndms_session::Stamp,
+        value: String,
+        initial_focus: bool,
+    },
     Versions(Box<workspace_ui::history::HistoryBrowser>),
 }
 
@@ -380,6 +386,7 @@ enum Action {
     TrashBrowserProject(browser::ProjectTarget),
     LocateClip(ndms_session::Stamp, file_reveal::ClipLocation),
     Save,
+    SaveVersionWithNote,
     SaveAs {
         version: bool,
     },
@@ -977,6 +984,7 @@ impl Desktop {
             self.modal,
             Some(
                 Modal::Changes(_)
+                    | Modal::VersionNote { .. }
                     | Modal::TrashBrowserProject(_)
                     | Modal::FlattenTrack(..)
                     | Modal::LegacyFreeze(_)
@@ -1284,29 +1292,39 @@ impl Desktop {
     }
 
     fn save_current(&mut self, ctx: &Context) -> bool {
-        self.save_project(ctx, None)
+        self.save_project(ctx, None, None)
     }
 
-    fn save_project(&mut self, ctx: &Context, transition: Option<Transition>) -> bool {
+    fn save_project(
+        &mut self,
+        ctx: &Context,
+        transition: Option<Transition>,
+        note: Option<String>,
+    ) -> bool {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if self
             .workspace
             .as_ref()
             .is_some_and(|workspace| workspace.working_copy.is_some())
         {
-            return self.begin_project_save(ctx, SaveDestination::WorkingCopy, transition);
+            return self.begin_project_save(ctx, SaveDestination::WorkingCopy, transition, note);
         }
-        self.save_as(ctx, false, transition)
+        self.save_as(ctx, false, transition, note)
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[cfg(test)]
     fn save_working_copy(&mut self, ctx: &Context) -> bool {
-        self.write_working_copy(ctx, None)
+        self.write_working_copy(ctx, None, None)
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    fn write_working_copy(&mut self, ctx: &Context, next: Option<&Transition>) -> bool {
+    fn write_working_copy(
+        &mut self,
+        ctx: &Context,
+        next: Option<&Transition>,
+        note: Option<&str>,
+    ) -> bool {
         let Some(workspace) = &mut self.workspace else {
             return false;
         };
@@ -1314,7 +1332,8 @@ impl Desktop {
             self.error("Could not save working copy", "The destination changed.");
             return false;
         };
-        if !workspace.session.is_dirty()
+        if note.is_none()
+            && !workspace.session.is_dirty()
             && !self.studio.routing_layout_changed()
             && !workspace.arrangement.layout_changed()
         {
@@ -1325,10 +1344,14 @@ impl Desktop {
             self.status("No unsaved changes");
             return true;
         }
-        let (saved, backup) = match target.save_with_recording(
-            workspace.session.document(),
-            self.settings.current.record_version_history,
-        ) {
+        let document = workspace.session.document();
+        let result = match note {
+            Some(note) => target.save_with_note(document, note),
+            None => {
+                target.save_with_recording(document, self.settings.current.record_version_history)
+            }
+        };
+        let (saved, backup) = match result {
             Ok(saved) => saved,
             Err(error) => {
                 self.error("Could not save working copy", error);
@@ -1343,6 +1366,7 @@ impl Desktop {
         ctx: &Context,
         destination: SaveDestination,
         transition: Option<Transition>,
+        note: Option<String>,
     ) -> bool {
         if self.pending_project_save.is_some() || self.after_export.is_some() {
             return false;
@@ -1386,6 +1410,7 @@ impl Desktop {
             source: workspace.session.document().root().to_owned(),
             cancelled: false,
             destination,
+            note,
             transition,
         };
         match self
@@ -1459,15 +1484,29 @@ impl Desktop {
                 if save.cancelled {
                     self.status("Project save cancelled");
                     false
+                } else if save.note.is_some() && !self.settings.current.record_version_history {
+                    self.status(
+                        self.settings
+                            .current
+                            .ui_language()
+                            .text("Version recording is off."),
+                    );
+                    false
                 } else {
                     match save.destination {
                         #[cfg(any(target_os = "macos", target_os = "linux"))]
-                        SaveDestination::WorkingCopy => {
-                            self.write_working_copy(ctx, save.transition.as_ref())
-                        }
-                        SaveDestination::Copy { path, version } => {
-                            self.write_copy(ctx, &path, version, save.transition.as_ref())
-                        }
+                        SaveDestination::WorkingCopy => self.write_working_copy(
+                            ctx,
+                            save.transition.as_ref(),
+                            save.note.as_deref(),
+                        ),
+                        SaveDestination::Copy { path, version } => self.write_copy(
+                            ctx,
+                            &path,
+                            version,
+                            save.transition.as_ref(),
+                            save.note.as_deref(),
+                        ),
                     }
                 }
             }
@@ -1516,7 +1555,13 @@ impl Desktop {
         }
     }
 
-    fn save_as(&mut self, ctx: &Context, version: bool, transition: Option<Transition>) -> bool {
+    fn save_as(
+        &mut self,
+        ctx: &Context,
+        version: bool,
+        transition: Option<Transition>,
+        note: Option<String>,
+    ) -> bool {
         if version && !self.settings.current.record_version_history {
             self.status(
                 self.settings
@@ -1549,9 +1594,10 @@ impl Desktop {
             .or_else(|| self.parent());
         let destination =
             files::choose_destination(language.text(dialog), &suggestion, "nota", parent);
-        self.save_as_destination(ctx, destination, version, transition)
+        self.save_selected_copy(ctx, destination, version, transition, note)
     }
 
+    #[cfg(test)]
     fn save_as_destination(
         &mut self,
         ctx: &Context,
@@ -1559,18 +1605,34 @@ impl Desktop {
         version: bool,
         transition: Option<Transition>,
     ) -> bool {
+        self.save_selected_copy(ctx, destination, version, transition, None)
+    }
+
+    fn save_selected_copy(
+        &mut self,
+        ctx: &Context,
+        destination: Option<PathBuf>,
+        version: bool,
+        transition: Option<Transition>,
+        note: Option<String>,
+    ) -> bool {
         let Some(path) = destination else {
             if let Some(transition) = transition {
                 self.finish_save_transition(transition, false, ctx);
             }
             return false;
         };
-        self.begin_project_save(ctx, SaveDestination::Copy { path, version }, transition)
+        self.begin_project_save(
+            ctx,
+            SaveDestination::Copy { path, version },
+            transition,
+            note,
+        )
     }
 
     #[cfg(test)]
     fn save_to(&mut self, ctx: &Context, destination: &Path, version: bool) -> bool {
-        self.write_copy(ctx, destination, version, None)
+        self.write_copy(ctx, destination, version, None, None)
     }
 
     fn write_copy(
@@ -1579,6 +1641,7 @@ impl Desktop {
         destination: &Path,
         version: bool,
         next: Option<&Transition>,
+        note: Option<&str>,
     ) -> bool {
         let Some(workspace) = &self.workspace else {
             return false;
@@ -1593,11 +1656,15 @@ impl Desktop {
             );
             return false;
         }
-        let saved = files::save_copy(
-            document,
-            destination,
-            self.settings.current.record_version_history,
-        );
+        let saved = match note {
+            Some(note) => ndms_history::save_version(document, destination, Some(note))
+                .map_err(|error| error.to_string()),
+            None => files::save_copy(
+                document,
+                destination,
+                self.settings.current.record_version_history,
+            ),
+        };
         let document = match saved {
             Ok(document) => document,
             Err(error) => {
@@ -3037,6 +3104,7 @@ impl Desktop {
                     | Action::ConsolidateClips
                     | Action::AnalyzeAudioClip(..)
                     | Action::Save
+                    | Action::SaveVersionWithNote
                     | Action::SaveAs { .. }
                     | Action::PlayStop
                     | Action::PlayPause
@@ -3182,8 +3250,24 @@ impl Desktop {
             Action::Save => {
                 self.save_current(ctx);
             }
+            Action::SaveVersionWithNote => {
+                if !self.settings.current.record_version_history {
+                    self.status(
+                        self.settings
+                            .current
+                            .ui_language()
+                            .text("Version recording is off."),
+                    );
+                } else if let Some(workspace) = &self.workspace {
+                    self.modal = Some(Modal::VersionNote {
+                        stamp: workspace.session.stamp(),
+                        value: String::new(),
+                        initial_focus: true,
+                    });
+                }
+            }
             Action::SaveAs { version } => {
-                self.save_as(ctx, version, None);
+                self.save_as(ctx, version, None, None);
             }
             Action::Export => {
                 if self.export_ready()
@@ -5388,6 +5472,7 @@ impl Desktop {
                 (New, Action::Transition(Transition::New)),
                 (Open, Action::OpenPicker),
                 (Save, Action::Save),
+                (SaveVersionWithNote, Action::SaveVersionWithNote),
                 (SaveAs, Action::SaveAs { version: false }),
                 (Export, Action::Export),
                 (Quit, Action::Transition(Transition::Quit)),
