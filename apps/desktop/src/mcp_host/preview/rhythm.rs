@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::sync::{Arc, mpsc};
 
 use eframe::egui::{self, Context};
@@ -39,18 +40,18 @@ impl Reviews {
         };
         let track = &session.document().manifest()["tracks"][index];
         let response = egui::Modal::new("mcp-rhythm-audition".into()).show(ctx, |ui| {
-            ui.heading("Audition a Rhythm voice for the local MCP client?");
+            ui.heading(loc("Audition a Rhythm voice for the local MCP client?"));
             ui.label(format!(
                 "{} · {} · {:.0}% velocity",
                 track["name"].as_str().unwrap_or("Rhythm"),
                 action.voice_name(),
                 action.velocity * 100.0,
             ));
-            ui.label("The voice will play through the active audio output.");
+            ui.label(loc("The voice will play through the active audio output."));
             ui.horizontal(|ui| {
-                if ui.button("Audition").clicked() {
+                if ui.button(loc("Audition")).clicked() {
                     Some(true)
-                } else if ui.button("Decline").clicked() {
+                } else if ui.button(loc("Decline")).clicked() {
                     Some(false)
                 } else {
                     None

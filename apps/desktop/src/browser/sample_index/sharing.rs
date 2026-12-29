@@ -4,6 +4,7 @@ use super::{
     super::{BrowserState, folders, supported},
     *,
 };
+use crate::settings::loc;
 use ndms_import::SampleFactSource;
 use ndms_mcp::{ApprovedSample, McpServer, SampleFolderIndex, TempoSource};
 use ndms_scripts::LibraryDirectory;
@@ -125,12 +126,12 @@ impl Index {
 impl BrowserState {
     pub(crate) fn show_mcp_sample_folders(&mut self, ui: &mut Ui, server: &mut McpServer) -> bool {
         let share = &mut self.index.sharing;
-        ui.strong("Sample folders");
+        ui.strong(loc("Sample folders"));
         if self.preferences.roots.is_empty() && self.pack_roots.is_empty() {
-            ui.label("Add a sample folder in Files to share its index.");
+            ui.label(loc("Add a sample folder in Files to share its index."));
             return false;
         }
-        ui.label("Share file names, tempo, key, type, duration and similar sounds for this connection. Search includes subfolder names. Audio and full paths stay private.");
+        ui.label(loc("Share file names, tempo, key, type, duration and similar sounds for this connection. Search includes subfolder names. Audio and full paths stay private."));
         // A pack shared before registering its parent must still be revocable.
         let mut seen = BTreeSet::new();
         for root in self.preferences.roots.iter().chain(&self.pack_roots) {
@@ -167,7 +168,9 @@ impl BrowserState {
             }
         }
         if !share.roots.is_empty() {
-            ui.small("Clear all folder checkboxes to share comparison candidates instead.");
+            ui.small(loc(
+                "Clear all folder checkboxes to share comparison candidates instead.",
+            ));
         }
         if let Some(error) = share.error {
             ui.colored_label(theme::DANGER, error);

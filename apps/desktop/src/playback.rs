@@ -49,6 +49,7 @@ pub(crate) use typing::TypingInput;
 #[cfg(any(all(windows, target_pointer_width = "64"), test))]
 mod wasapi;
 
+use crate::settings::loc;
 use std::collections::{BTreeMap, HashMap};
 #[cfg(any(
     unix,
@@ -4459,15 +4460,15 @@ impl Playback {
             return;
         }
         let Some(output) = &self.output else {
-            ui.label(secondary(
+            ui.label(secondary(loc(
                 "Connect an output to see the negotiated stream settings.",
-            ));
+            )));
             return;
         };
         let cfg = output.config();
         let status = output.status();
         if status.needs_reconnect {
-            ui.label(secondary("Audio output needs reconnect."));
+            ui.label(secondary(loc("Audio output needs reconnect.")));
             return;
         }
         #[cfg(all(windows, target_pointer_width = "64"))]
@@ -4517,9 +4518,9 @@ impl Playback {
                     stats.invalidations, stats.drop_ticks
                 ));
             } else {
-                ui.label(secondary(
+                ui.label(secondary(loc(
                     "Lookahead set to Auto · no buffered tracks in the current mix.",
-                ));
+                )));
             }
         }
         egui::Grid::new("output-settings-live")
@@ -4550,7 +4551,7 @@ impl Playback {
                     && let Some(total) =
                         round_trip_frames(input.config.latency_frames, latency, buffer)
                 {
-                    ui.label(secondary("ASIO round trip"));
+                    ui.label(secondary(loc("ASIO round trip")));
                     ui.label(digits(frame_duration(Some(total), cfg.sample_rate), 11.0));
                     ui.end_row();
                 }
@@ -5013,7 +5014,7 @@ impl Devices {
         let has_project = session.is_some();
         let mut visible = self.visible;
         let mut action = None;
-        egui::Window::new("Audio and MIDI devices")
+        egui::Window::new(loc("Audio and MIDI devices"))
             .open(&mut visible)
             .default_width(500.0)
             .resizable(true)
@@ -5032,12 +5033,12 @@ impl Devices {
                     .as_ref()
                     .and_then(|value| value.as_ref().ok());
                 ui.separator();
-                ui.label(strong("MIDI ports", 16.0));
+                ui.label(strong(loc("MIDI ports"), 16.0));
                 if let Some(inventory) = inventory {
                     if inventory.midi.backend.is_none() {
-                        ui.label(secondary(
+                        ui.label(secondary(loc(
                             "MIDI enumeration is unavailable on this platform.",
-                        ));
+                        )));
                     } else {
                         #[cfg(any(
                             target_os = "macos",

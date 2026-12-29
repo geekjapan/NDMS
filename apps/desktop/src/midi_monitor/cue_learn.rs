@@ -6,6 +6,8 @@ use eframe::egui::{Context, Id, Popup, Response, SetOpenCommand, Ui};
 use ndms_session::{Stamp, TrackId};
 use serde::{Deserialize, Serialize};
 
+use crate::settings::{Translation, loc};
+
 const AVAILABLE: &str = "cue-midi-learn-available";
 const PICK: &str = "cue-midi-learn-pick";
 
@@ -70,7 +72,8 @@ pub(crate) fn transport_menu(response: &Response, button: Transport) {
             .open_memory(clicked.then_some(SetOpenCommand::Bool(true)))
             .at_pointer_fixed()
             .show(|ui| {
-                let label = format!("MIDI Learn {}", button.label());
+                let label =
+                    Translation::shared(ui.ctx()).format("MIDI Learn {0}", &[loc(button.label())]);
                 learn_item(ui, &label, Target::Transport(button), stamp);
             });
     }
@@ -79,11 +82,11 @@ pub(crate) fn transport_menu(response: &Response, button: Transport) {
 pub(crate) fn level_menu(response: &Response, field: Id) -> bool {
     let mut reset = false;
     response.context_menu(|ui| {
-        if ui.button("Type value…").clicked() {
+        if ui.button(loc("Type value…")).clicked() {
             ui.memory_mut(|memory| memory.request_focus(field));
             ui.close();
         }
-        if ui.button("Reset to default").clicked() {
+        if ui.button(loc("Reset to default")).clicked() {
             reset = true;
             ui.close();
         }

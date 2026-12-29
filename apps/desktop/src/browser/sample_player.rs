@@ -174,14 +174,35 @@ impl Preferences {
 
     fn volume_slider(&mut self, ui: &mut Ui, voice: Option<&SamplePreview>, width: f32) -> bool {
         let tr = &Translation::shared(ui.ctx());
-        let mut volume = self.volume();
-        ui.spacing_mut().slider_width = width;
-        let slider = ui.add(
-            egui::Slider::new(&mut volume, 0.0..=1.0)
-                .text(tr.text("Volume"))
-                .show_value(false),
-        );
-        let changed = slider.on_hover_text(volume_hint(tr, volume)).changed();
+        let entry = ui.id().with("preview-level");
+        let before = self.volume();
+        let mut volume = before;
+        let changed = if let Some(text) = ui.data(|data| data.get_temp::<String>(entry)) {
+            match type_level(ui, entry, text, width) {
+                Some(typed) => volume = typed,
+                None => return false,
+            }
+            volume != before
+        } else {
+            ui.spacing_mut().slider_width = width;
+            let slider = ui.add(
+                egui::Slider::new(&mut volume, 0.0..=1.0)
+                    .text(tr.text("Volume"))
+                    .show_value(false),
+            );
+            // The slider reports drags only.
+            let click = ui.interact(slider.rect, entry.with("click"), egui::Sense::click());
+            if ui.input(|input| input.modifiers.alt) {
+                volume = before;
+                if click.clicked() {
+                    ui.data_mut(|data| data.insert_temp(entry, level_text(before)));
+                }
+            } else if crate::workspace_ui::pointer_double_click(&click) {
+                volume = 1.0;
+            }
+            slider.on_hover_text(volume_hint(tr, volume));
+            volume != before
+        };
         if changed {
             self.volume = volume;
             if let Some(voice) = voice {
@@ -190,6 +211,48 @@ impl Preferences {
         }
         changed
     }
+}
+
+/// The fader position in dB, as Nota PreviewPlayer.cs 1191 writes it into its entry.
+fn level_text(volume: f32) -> String {
+    let level = f64::from(volume);
+    if level <= 0.001 {
+        "−∞ dB".into()
+    } else {
+        format!("{:.1} dB", 20. * level.log10()).replace('-', "−")
+    }
+}
+
+/// Draws the entry of the preview level. Enter or a click elsewhere sets it, Esc keeps it.
+fn type_level(ui: &mut Ui, entry: egui::Id, mut text: String, width: f32) -> Option<f32> {
+    let started = entry.with("started");
+    let field = ui.add(
+        egui::TextEdit::singleline(&mut text)
+            .id(entry.with("field"))
+            .desired_width(width),
+    );
+    let tr = &Translation::shared(ui.ctx());
+    let label = tr.text("Preview volume");
+    ui.ctx()
+        .accesskit_node_builder(field.id, |node| node.set_label(label));
+    if ui.data(|data| data.get_temp::<bool>(started)).is_none() {
+        field.request_focus();
+        crate::mixer::select_all(ui, field.id, &text);
+        ui.data_mut(|data| data.insert_temp(started, true));
+        return None;
+    }
+    if field.has_focus() {
+        ui.data_mut(|data| data.insert_temp(entry, text));
+        return None;
+    }
+    ui.data_mut(|data| {
+        data.remove::<String>(entry);
+        data.remove::<bool>(started);
+    });
+    if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+        return None;
+    }
+    crate::mixer::parse_gain(&text, 1.0, -60.0).map(|level| level as f32)
 }
 
 fn volume_hint(tr: &Translation, volume: f32) -> String {
@@ -1656,5 +1719,96 @@ mod tests {
         assert!(!prefs.auto);
         assert!(prefs.repeat);
         assert_eq!(prefs.gain(), 0.0625);
+    }
+
+    /// PreviewVolume and its ValueEntry, Nota PreviewPlayer.cs 1174-1224 at ea4778c2.
+    #[test]
+    fn f2154_alt_click_types_the_preview_level_and_double_click_resets_it() {
+        let ctx = Context::default();
+        theme::install_offscreen(&ctx, false);
+        ctx.enable_accesskit();
+        let mut preferences = Preferences {
+            volume: 0.7,
+            ..Preferences::default()
+        };
+        let mut time = 0.0;
+        let mut draw = |preferences: &mut Preferences, events: Vec<Event>, alt| {
+            time += 0.05;
+            let mut changed = false;
+            let output = ctx.run(
+                RawInput {
+                    events,
+                    time: Some(time),
+                    modifiers: if alt { Modifiers::ALT } else { Modifiers::NONE },
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        ui.horizontal(|ui| changed = preferences.volume_slider(ui, None, 64.));
+                    });
+                },
+            );
+            let nodes = output.platform_output.accesskit_update.unwrap().nodes;
+            (changed, nodes)
+        };
+        let rail = {
+            let (_, nodes) = draw(&mut preferences, vec![], false);
+            let node = nodes
+                .iter()
+                .find(|(_, node)| node.role() == egui::accesskit::Role::Slider);
+            let bounds = node.expect("volume fader").1.bounds().unwrap();
+            pos2(
+                (bounds.x0 + 10.0) as f32,
+                ((bounds.y0 + bounds.y1) * 0.5) as f32,
+            )
+        };
+        let click = |pressed, alt| Event::PointerButton {
+            pos: rail,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: if alt { Modifiers::ALT } else { Modifiers::NONE },
+        };
+        let key = |key| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+
+        draw(
+            &mut preferences,
+            vec![Event::PointerMoved(rail), click(true, true)],
+            true,
+        );
+        draw(&mut preferences, vec![click(false, true)], true);
+        assert_eq!(preferences.volume, 0.7);
+        let (_, nodes) = draw(&mut preferences, vec![], false);
+        assert!(
+            nodes
+                .iter()
+                .any(|(_, node)| node.value() == Some("−3.1 dB")),
+            "the entry starts at the current level"
+        );
+        draw(&mut preferences, vec![Event::Text("-6".into())], false);
+        draw(&mut preferences, vec![key(egui::Key::Enter)], false);
+        draw(&mut preferences, vec![], false);
+        assert!((preferences.volume - 0.501_187).abs() < 1e-4);
+
+        draw(&mut preferences, vec![click(true, true)], true);
+        draw(&mut preferences, vec![click(false, true)], true);
+        draw(&mut preferences, vec![], false);
+        draw(&mut preferences, vec![Event::Text("0".into())], false);
+        draw(&mut preferences, vec![key(egui::Key::Escape)], false);
+        draw(&mut preferences, vec![], false);
+        assert!((preferences.volume - 0.501_187).abs() < 1e-4);
+
+        for _ in 0..12 {
+            draw(&mut preferences, vec![], false);
+        }
+        for pressed in [true, false, true, false] {
+            draw(&mut preferences, vec![click(pressed, false)], false);
+        }
+        assert_eq!(preferences.volume, 1.0);
     }
 }

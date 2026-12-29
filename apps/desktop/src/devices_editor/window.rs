@@ -150,10 +150,9 @@ impl DeviceEditor {
     ) {
         let (restore, restore_mode) = match self.location {
             EditorLocation::Opening(_) | EditorLocation::Detached { .. } => {
-                ui.label(theme::secondary(match language {
-                    Language::English => "Device editor is open in a separate window.",
-                    Language::Japanese => "デバイスエディターを別ウィンドウで表示中です。",
-                }));
+                ui.label(theme::secondary(
+                    language.text("Device editor is open in a separate window."),
+                ));
                 return;
             }
             EditorLocation::Returning(target, mode) => {
@@ -480,19 +479,11 @@ impl DeviceEditor {
                     self.racks.has_confirmation() || self.instrument_transfer.is_some();
                 let mut content = |ui: &mut Ui| {
                     if blocked {
-                        ui.label(match language {
-                            Language::English => "Finish the active operation to edit devices.",
-                            Language::Japanese => {
-                                "デバイスを編集するには、進行中の操作を完了してください。"
-                            }
-                        });
+                        ui.label(language.text("Finish the active operation to edit devices."));
                         return;
                     }
                     ui.horizontal_wrapped(|ui| {
-                        let button = ui.button(match language {
-                            Language::English => "Dock device editor",
-                            Language::Japanese => "デバイスエディターをドックに戻す",
-                        });
+                        let button = ui.button(language.text("Dock device editor"));
                         if focus_dock {
                             button.request_focus();
                         }

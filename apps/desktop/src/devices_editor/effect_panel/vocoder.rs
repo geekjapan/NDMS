@@ -2,6 +2,7 @@
 // The envelope graph follows Nota VocoderGraph at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::settings::loc;
 use eframe::egui::{self, Align2, FontId, Rect, Shape, Stroke, Ui};
 
 use super::{
@@ -110,7 +111,7 @@ fn carrier(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
                     .show_index(ui, &mut pitch, 85, |i| {
                         crate::editor::note_name(i as u8 + 12)
                     });
-                let label = ui.label("Pitch");
+                let label = ui.label(loc("Pitch"));
                 let response = response.labelled_by(label.id);
                 controls.automation(ui, panel, 10, &response, None);
                 if response.changed() {
@@ -300,9 +301,9 @@ fn graph(ui: &mut Ui, panel: &mut Panel<'_>) {
     });
     if status.is_empty() {
         ui.horizontal_wrapped(|ui| {
-            ui.colored_label(if on { SOLO } else { SUBTLE }, "Modulator");
+            ui.colored_label(if on { SOLO } else { SUBTLE }, loc("Modulator"));
             if on {
-                ui.colored_label(MUTED, "Carrier");
+                ui.colored_label(MUTED, loc("Carrier"));
             }
         });
     } else {

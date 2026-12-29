@@ -177,10 +177,7 @@ pub fn choose_stems_destination(
         return Some(path);
     }
     let title = if name.is_empty() {
-        match language {
-            Language::English => "Choose a folder for the stems",
-            Language::Japanese => "ステムの保存先フォルダーを選択",
-        }
+        language.text("Choose a folder for the stems")
     } else {
         language.text("Choose a parent folder for the stems")
     };
