@@ -94,6 +94,114 @@ fn native_editor_routes_keys_and_restores_parent_focus() {
 }
 
 #[test]
+#[ignore = "requires private Xvfb, Openbox, xdotool, sibling workers and the self-built VST3 editor"]
+fn f1669_approved_insert_renders_native_changes_across_undo_and_redo() {
+    use crate::devices_editor::tests::{frame, test_context, text_position};
+    use std::sync::atomic::AtomicBool;
+
+    let binary = fixture_binary();
+    let scanner = super::worker("ndms-plugin-scan").unwrap();
+    let descriptor = ndms_plugins::scan_binary(&scanner, &binary, WAIT)
+        .unwrap()
+        .remove(0);
+    assert_eq!(descriptor.id, PLUGIN);
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("Gain.nota");
+    std::fs::create_dir_all(project.join("samples")).unwrap();
+    ndms_media::Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.5, -0.25]; 4096],
+    }
+    .write_wav(&project.join("samples/input.wav"))
+    .unwrap();
+    std::fs::write(
+        project.join("project.json"),
+        serde_json::json!({
+            "formatVersion": 39,
+            "tracks": [{"type":0, "audioClips":[{"sample":"samples/input.wav","startBeat":0}]}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let ctx = test_context();
+    let mut app = Desktop::empty(None, Vec::new());
+    app.replace(ProjectDocument::open(&project).unwrap(), &ctx);
+    let session = &app.workspace.as_ref().unwrap().session;
+    let track = session.track_id(0).unwrap();
+    app.device_editor.plugins.binaries = BinaryInspector {
+        generation: Some(session.stamp().generation),
+        approved: HashMap::from([(PLUGIN, (descriptor, binary))]),
+        ..Default::default()
+    };
+    app.settings.current.open_plugin_editor_on_insert = true;
+    app.settings.current.save_plugin_card_pictures = true;
+    app.dispatch(
+        Action::Commands(vec![Command::InsertNamedHostedPlugin {
+            track,
+            index: Some(0),
+            plugin_id: PLUGIN,
+            name: "Gain".into(),
+        }]),
+        &ctx,
+    );
+    app.poll_plugin_editor(&ctx, &mut vec![]);
+    let pid = click_fixture(&mut app, &ctx);
+    let press = |app: &mut Desktop, label| {
+        let session = &app.workspace.as_ref().unwrap().session;
+        let (shapes, _) = frame(&ctx, &mut app.device_editor, session, track, None);
+        let point = text_position(&shapes, label);
+        frame(&ctx, &mut app.device_editor, session, track, Some(point));
+        let mut actions = Vec::new();
+        app.poll_plugin_editor(&ctx, &mut actions);
+        app.dispatch_frame_actions(&ctx, actions);
+    };
+    let sample = |app: &Desktop| {
+        let session = &app.workspace.as_ref().unwrap().session;
+        let plan = app.playback.hosted_plan(session).unwrap();
+        assert!(plan.is_active());
+        let mut render = plan
+            .prepare_offline(session.document(), 48_000, &AtomicBool::new(false))
+            .unwrap();
+        let mut tap = [[0.; 2]; 512];
+        render
+            .process_track_tap(&mut [[0.; 2]; 512], 0, &mut tap)
+            .unwrap();
+        tap[384]
+    };
+    press(&mut app, "Gain");
+    press(&mut app, "Allow and enable this plug-in");
+    let before = sample(&app);
+    assert!(before[0] > 0. && before[1] < 0.);
+    app.settings.current.save_plugin_card_pictures = false;
+    app.poll_plugin_editor(&ctx, &mut vec![]);
+    press(&mut app, "Save plug-in settings");
+    wait_for("desktop to apply the edited gain", || {
+        app.poll_plugin_editor(&ctx, &mut vec![]);
+        (!app.device_editor.has_plugin_editor() && !pid.exists()).then_some(())
+    });
+    let edited = before.map(|value| value * 0.5);
+    assert_eq!(sample(&app), edited);
+    let document = app.workspace.as_ref().unwrap().session.document();
+    assert!(document.manifest()["tracks"][0]["devices"][0]["preview"].is_null());
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(sample(&app), before);
+    app.dispatch(Action::Redo, &ctx);
+    assert_eq!(sample(&app), edited);
+    let copy = dir.path().join("Edited.nota");
+    crate::files::TEST_DESTINATION.with_borrow_mut(|path| *path = Some(copy.clone()));
+    app.dispatch(Action::SaveAs { version: false }, &ctx);
+    assert_eq!(app.path(), Some(copy.as_path()));
+    let restored = ProjectDocument::open(&copy).unwrap();
+    let reference = restored.manifest()["tracks"][0]["devices"][0]["state"]
+        .as_str()
+        .unwrap();
+    assert!(read_hosted_state(&restored, PLUGIN, reference).is_ok());
+    app.replace(restored, &ctx);
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert!(!app.playback.hosted_plan(session).unwrap().is_active());
+}
+
+#[test]
 #[ignore = "requires private Xvfb with Openbox, xdotool, and the self-built VST3 editor"]
 fn f1715_insert_opens_only_when_selected_and_removal_closes_the_worker() {
     let binary = fixture_binary();
