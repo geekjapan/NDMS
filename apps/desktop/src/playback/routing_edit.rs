@@ -10,6 +10,7 @@ pub(crate) struct RoutingEdit {
     document: ProjectDocument,
     tracks: Vec<TrackId>,
     devices: Vec<DeviceId>,
+    master: Vec<DeviceId>,
 }
 
 impl RoutingEdit {
@@ -19,6 +20,9 @@ impl RoutingEdit {
             .map(|index| session.track_id(index).expect("project track identity"))
             .collect();
         Self {
+            master: (0..rows(&document.manifest()["master"]["devices"]).len())
+                .filter_map(|index| session.master_audio_device_id(index))
+                .collect(),
             generation: session.stamp().generation,
             overrides: session.automation_override_count(),
             document,
@@ -30,6 +34,12 @@ impl RoutingEdit {
     fn same_tracks(&self, session: &ProjectSession) -> bool {
         self.generation == session.stamp().generation
             && session.device_order().eq(self.devices.iter().copied())
+            && self.master.len() == rows(&session.document().manifest()["master"]["devices"]).len()
+            && self
+                .master
+                .iter()
+                .enumerate()
+                .all(|(i, &id)| session.master_audio_device_id(i) == Some(id))
             && self.tracks.len() == rows(&session.document().manifest()["tracks"]).len()
             && self
                 .tracks
@@ -63,6 +73,28 @@ impl RoutingEdit {
                     && same_rows(&old["devices"], &next["devices"], fold)
                     && same_rows(&old["midiEffects"], &next["midiEffects"], midi_presentation)
             })
+    }
+
+    pub(crate) fn morphing_inserts_only(&self, session: &ProjectSession) -> bool {
+        let before = self.document.manifest();
+        let after = session.document().manifest();
+        let strip = |old: &Value, next: &Value| {
+            same_except(old, next, &["devices"])
+                && same_rows(&old["devices"], &next["devices"], |a, b| {
+                    a == b
+                        || a["pluginId"].as_str().is_none_or(str::is_empty)
+                            && match a["builtinKind"].as_u64() {
+                                Some(20) => same_except(a, b, &["params", "state"]),
+                                Some(29) => same_except(a, b, &["params"]),
+                                _ => false,
+                            }
+                })
+        };
+        before != after
+            && self.same_tracks(session)
+            && same_except(before, after, &["tracks", "master"])
+            && strip(&before["master"], &after["master"])
+            && same_rows(&before["tracks"], &after["tracks"], strip)
     }
 
     pub(crate) fn matches(&self, session: &ProjectSession) -> bool {
@@ -262,6 +294,38 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(before.presentation_only(&session), index == 11);
+        }
+    }
+
+    #[test]
+    fn chamber_and_fusion_only_keep_the_original_device_order() {
+        for kind in [20, 29] {
+            let document = ProjectDocument::new()
+                .with_manifest(serde_json::json!({
+                    "formatVersion": 39,
+                    "tracks": [{"type":0, "devices":[{"builtinKind":kind},{"builtinKind":kind}]}]
+                }))
+                .unwrap();
+            let mut session = ProjectSession::new(document);
+            let track = session.track_id(0).unwrap();
+            let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+            let before = RoutingEdit::before(&session);
+            session
+                .apply(
+                    session.stamp(),
+                    &[Command::SetDeviceParameter {
+                        device,
+                        index: if kind == 20 { 6 } else { 4 },
+                        value: 0.5,
+                    }],
+                )
+                .unwrap();
+            assert!(before.morphing_inserts_only(&session));
+            session
+                .apply(session.stamp(), &[Command::MoveDevice { device, index: 1 }])
+                .unwrap();
+            assert!(!before.morphing_inserts_only(&session));
+            assert!(!before.matches(&session));
         }
     }
 

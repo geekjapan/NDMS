@@ -506,6 +506,8 @@ impl Desktop {
                     (false, None) => crate::GraphChange::Replace,
                 };
                 let previous = rack_sampler.map(|_| workspace.session.document_identity());
+                let routing = (change == crate::GraphChange::Replace && self.playback.has_graph())
+                    .then(|| crate::RoutingEdit::before(&workspace.session));
                 match workspace.session.commit_preview(*edit) {
                     Ok(after) => {
                         if let Some(previous) = previous {
@@ -513,6 +515,13 @@ impl Desktop {
                                 .finish_rack_sampler_assignment(&workspace.session, &previous);
                         }
                         if after != expected {
+                            let change = if routing.is_some_and(|before| {
+                                before.morphing_inserts_only(&workspace.session)
+                            }) {
+                                crate::GraphChange::Routing
+                            } else {
+                                change
+                            };
                             self.revision_changed_for_graph(ctx, change);
                         }
                         self.status(format!("Updated the {label}."));

@@ -1893,6 +1893,7 @@ impl Desktop {
     ) -> GraphChange {
         match routing {
             Some(before) if before.presentation_only(session) => GraphChange::Presentation,
+            Some(before) if before.morphing_inserts_only(session) => GraphChange::Routing,
             Some(before) if (playing || route_while_stopped) && before.matches(session) => {
                 GraphChange::Routing
             }
