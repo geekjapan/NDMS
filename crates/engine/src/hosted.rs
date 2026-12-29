@@ -26,6 +26,9 @@ use crate::{RenderError, Renderer, StreamingPolicy, custom::CustomPrograms};
 
 pub(crate) mod diagnostics;
 
+#[cfg(test)]
+mod cv_tests;
+
 const MAX_HOSTED_LATENCY: usize = 1_048_576;
 
 pub type HostedNode = NodeId;
@@ -889,6 +892,8 @@ struct MappedParameter {
     max: f32,
     value: Option<f32>,
     dirty: bool,
+    /// Where the control was before a cable moved it, in the plug-in's own units.
+    base: Option<f32>,
 }
 
 pub(crate) struct HostedProcessor {
@@ -906,6 +911,7 @@ pub(crate) struct HostedProcessor {
     parameters: [ParameterEvent; MAX_EVENTS],
     parameter_count: usize,
     mapped_parameters: Vec<MappedParameter>,
+    mapped_room: usize,
     midi: Option<Box<midi::MidiBlock>>,
     invalid_tile: bool,
     dropped_events: bool,
@@ -936,7 +942,9 @@ impl HostedProcessor {
             automation,
             parameters: [ParameterEvent::default(); MAX_EVENTS],
             parameter_count: 0,
-            mapped_parameters: Vec::new(),
+            // Room for the controls of the previous graph that this one may have to restore.
+            mapped_parameters: Vec::with_capacity(MAX_EVENTS),
+            mapped_room: 0,
             midi: instrument.then(|| Box::new(midi::MidiBlock::new())),
             invalid_tile: false,
             dropped_events: false,
@@ -976,6 +984,111 @@ impl HostedProcessor {
         std::mem::swap(&mut next.mix, &mut old.mix);
         std::mem::swap(&mut next.automation, &mut old.automation);
         std::mem::swap(&mut next.mapped_parameters, &mut old.mapped_parameters);
+        next.restore_released(&old.mapped_parameters);
+    }
+
+    /// EngineModulation.cpp:608-617 returns a control to its base when its cable goes away.
+    fn restore_released(&mut self, previous: &[MappedParameter]) {
+        for parameter in previous {
+            let Some(base) = parameter.base else {
+                continue;
+            };
+            let kept = self
+                .mapped_parameters
+                .iter()
+                .any(|next| next.id == parameter.id);
+            if kept
+                || self.automation.controls(parameter.id)
+                || (parameter.value == Some(base) && !parameter.dirty)
+                || parameter.value.is_none()
+                // The audio thread runs this, so it must not allocate.
+                || self.mapped_parameters.len() == self.mapped_parameters.capacity()
+            {
+                continue;
+            }
+            self.mapped_parameters.push(MappedParameter {
+                value: Some(base),
+                dirty: true,
+                ..*parameter
+            });
+        }
+    }
+
+    /// The saved position of a control, with the range the plug-in itself uses.
+    fn ranged_parameter(&self, index: u32) -> Option<(u32, f32, f32, f32)> {
+        let parameter = self.host.info()?.parameters.get(index as usize)?;
+        (parameter.min.is_finite() && parameter.max.is_finite() && parameter.min <= parameter.max)
+            .then_some((
+                parameter.id,
+                parameter.min,
+                parameter.max,
+                parameter.default,
+            ))
+    }
+
+    fn map_parameter(&mut self, (id, min, max): (u32, f32, f32)) -> &mut MappedParameter {
+        let mapped = &mut self.mapped_parameters;
+        let index = mapped
+            .iter()
+            .position(|mapped| mapped.id == id)
+            .unwrap_or_else(|| {
+                mapped.push(MappedParameter {
+                    id,
+                    min,
+                    max,
+                    value: None,
+                    dirty: false,
+                    base: None,
+                });
+                mapped.len() - 1
+            });
+        &mut mapped[index]
+    }
+
+    fn set_mapped_parameter(&mut self, index: u32, value: f32) {
+        if value.is_finite()
+            && let Some((id, ..)) = self.ranged_parameter(index)
+            && let Some(parameter) = self
+                .mapped_parameters
+                .iter_mut()
+                .find(|parameter| parameter.id == id)
+        {
+            let value = value.clamp(parameter.min, parameter.max);
+            if parameter.value != Some(value) {
+                parameter.value = Some(value);
+                parameter.dirty = true;
+            }
+        }
+    }
+
+    /// The normalized value a control has in a fresh instance. `None` means it has no such control.
+    pub(crate) fn cv_default(&self, index: u32) -> Option<f32> {
+        let (_, min, max, default) = self.ranged_parameter(index)?;
+        let value = (default - min) / (max - min);
+        Some(if value.is_finite() {
+            value.clamp(0.0, 1.0)
+        } else {
+            0.0
+        })
+    }
+
+    /// Reserves a control for a cable. Its normalized base is restored with the cable's removal.
+    pub(crate) fn bind_cv(&mut self, index: u32, base: f32) {
+        let Some((id, min, max, _)) = self.ranged_parameter(index) else {
+            return;
+        };
+        self.automation.release(id);
+        let parameter = self.map_parameter((id, min, max));
+        parameter
+            .base
+            .get_or_insert(min + base.clamp(0.0, 1.0) * (max - min));
+        self.mapped_parameters.reserve(MAX_EVENTS);
+    }
+
+    pub(crate) fn set_cv(&mut self, index: u32, value: f32) {
+        if let Some((_, min, max, _)) = self.ranged_parameter(index) {
+            self.set_mapped_parameter(index, min + value * (max - min));
+        }
     }
 
     pub(crate) fn reset(&mut self) {
@@ -1039,10 +1152,14 @@ impl HostedProcessor {
         let key = sidechain.filter(|_| self.accepts_sidechain());
         let gain = key.map_or(1., |key| 10_f32.powf(key.gain_db.clamp(-24., 24.) * 0.05));
         let mix = key.map_or(self.mix, |key| key.mix);
+        if self.tile_offset != 0 && self.automation.takes_offsets() {
+            self.append_mapped_parameters();
+        }
         for (index, frame) in frames.iter_mut().enumerate() {
             let absolute = start.saturating_add(index as u64);
             if self.tile_offset == 0 {
                 self.transport = Some(self.clock.snapshot(absolute));
+                self.mapped_room = self.automation.room(self.clock.phase(), absolute);
                 self.append_mapped_parameters();
                 self.wet = match &mut self.host {
                     Host::Realtime(host) => self.clock.take_wet(&mut host.endpoint),
@@ -1110,18 +1227,28 @@ impl HostedProcessor {
     }
 
     fn append_mapped_parameters(&mut self) {
-        for parameter in &mut self.mapped_parameters {
+        let mut waiting = None;
+        for (index, parameter) in self.mapped_parameters.iter_mut().enumerate() {
             if parameter.dirty
                 && let Some(value) = parameter.value
             {
+                if self.mapped_room == 0 {
+                    waiting = Some(index);
+                    break;
+                }
+                self.mapped_room -= 1;
                 self.parameters[self.parameter_count] = ParameterEvent {
                     id: parameter.id,
-                    frame_offset: 0,
+                    frame_offset: self.tile_offset as u32,
                     value,
                 };
                 self.parameter_count += 1;
                 parameter.dirty = false;
             }
+        }
+        // A tile holds a limited number of events. The next one starts with those left over.
+        if let Some(index) = waiting {
+            self.mapped_parameters.rotate_left(index);
         }
     }
 

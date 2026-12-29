@@ -7,8 +7,9 @@ use ndms_project::ProjectDocument;
 use ndms_session::{Command, DeviceKind, ProjectSession, TrackId};
 use serde_json::json;
 
+use super::{chain_cards, group_selection};
 use crate::devices_editor::{
-    DeviceEditor,
+    Chain, DeviceEditor,
     tests::{find_text_position, test_context, text_position},
 };
 
@@ -432,6 +433,8 @@ fn dragging_selected_effects_keeps_their_order_and_groups_the_same_devices() {
         Modifiers::NONE,
     );
     session.apply_manual(session.stamp(), &commands).unwrap();
+    let (shapes, _) = ui.frame(&session, track, None);
+    text_position(&shapes, "Put 2 devices in an Audio Effect Rack.");
     let chain = &session.document().manifest()["tracks"][0]["devices"];
     assert_eq!(chain.as_array().unwrap().len(), 3);
     assert_eq!(chain[1]["builtinKind"], 5);
@@ -596,13 +599,15 @@ fn folding_a_default_instrument_preserves_its_replaceability() {
     );
 }
 
+// Nota clears a key that would listen to its own track and says so (EngineDeviceTransfer.cpp
+// 126-137, MainWindow.DeviceMoves.cs 134). It does not refuse the move.
 #[test]
-fn a_move_cannot_silently_disconnect_a_direct_or_nested_sidechain() {
-    let session = ProjectSession::new(
+fn a_move_onto_the_key_source_reports_a_direct_or_nested_sidechain() {
+    let mut session = ProjectSession::new(
         ProjectDocument::new()
             .with_manifest(json!({
                 "formatVersion":39, "tracks":[
-                    {"type":0, "devices":[{"builtinKind":1,"sidechainSource":1}]},
+                    {"type":0, "devices":[{"builtinKind":1,"sidechainSource":1,"folded":true}]},
                     {"type":0, "name":"Detector"}, {"type":0,"name":"Safe"}]
             }))
             .unwrap(),
@@ -612,21 +617,60 @@ fn a_move_cannot_silently_disconnect_a_direct_or_nested_sidechain() {
     for (name, button) in [
         ("Compressor", PointerButton::Secondary),
         ("Move to track", PointerButton::Primary),
-        ("Detector (sidechain source)", PointerButton::Primary),
     ] {
         assert!(
             ui.click(&session, track, name, button, Modifiers::NONE)
                 .is_empty()
         );
     }
-    let nested = json!({"nestedSidechains":[
+    let commands = ui.click(
+        &session,
+        track,
+        "Detector",
+        PointerButton::Primary,
+        Modifiers::NONE,
+    );
+    session.apply(session.stamp(), &commands).unwrap();
+    let sidechains = |session: &ProjectSession| {
+        let result = session.last_device_transfer().unwrap();
+        result.device.sidechains
+    };
+    assert_eq!(sidechains(&session), 1);
+
+    let nested = json!([
         {"host":1,"source":2},{"host":-1000,"source":1},{"host":0,"source":-1}
-    ]});
-    use ndms_session::effect_uses_sidechain;
-    assert!(effect_uses_sidechain(&nested, DeviceKind::Audio, 1, 2));
-    assert!(effect_uses_sidechain(&nested, DeviceKind::Midi, 0, 1));
-    assert!(!effect_uses_sidechain(&nested, DeviceKind::Audio, 0, 1));
-    assert!(!effect_uses_sidechain(&nested, DeviceKind::Midi, 0, 2));
+    ]);
+    let mut session = ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39, "tracks":[
+                    {"type":1, "devices":[{"builtinKind":5},{"builtinKind":5}],
+                     "midiEffects":[{"kind":6}], "nestedSidechains":nested},
+                    {"type":1}, {"type":1}]
+            }))
+            .unwrap(),
+    );
+    let track = session.track_id(0).unwrap();
+    for (kind, slot, target, expected) in [
+        (DeviceKind::Audio, 1, 2, 1),
+        (DeviceKind::Midi, 0, 1, 1),
+        (DeviceKind::Audio, 0, 1, 0),
+        (DeviceKind::Midi, 0, 2, 0),
+    ] {
+        let command = Command::TransferDeviceCard {
+            device: session.device_id(track, kind, slot).unwrap(),
+            track: session.track_id(target).unwrap(),
+            index: 0,
+            copy: false,
+        };
+        session.apply(session.stamp(), &[command]).unwrap();
+        assert_eq!(
+            sidechains(&session),
+            expected,
+            "{kind:?} {slot} to {target}"
+        );
+        session.undo(session.stamp()).unwrap();
+    }
 }
 
 #[test]
@@ -985,7 +1029,7 @@ fn f0463_mixed_track_move_confirms_and_preserves_order_state_automation_and_side
 }
 
 #[test]
-fn f0463_mixed_track_move_blocks_unsupported_conflicting_and_stale_destinations() {
+fn f0463_mixed_track_move_blocks_hosted_and_stale_destinations() {
     let mut session = ProjectSession::new(mixed_transfer_fixture());
     let source = session.track_id(0).unwrap();
     let destination = session.track_id(1).unwrap();
@@ -994,19 +1038,17 @@ fn f0463_mixed_track_move_blocks_unsupported_conflicting_and_stale_destinations(
     let mut ui = Inspector::new();
     open_mixed_transfer(&mut ui, &session, source);
 
-    for label in ["3 · Key", "5 · Hosted", "6 · Conflict", "7 · Part source"] {
-        for label in [label, "Confirm move"] {
-            assert!(
-                ui.click(
-                    &session,
-                    source,
-                    label,
-                    PointerButton::Primary,
-                    Modifiers::NONE
-                )
-                .is_empty()
-            );
-        }
+    for label in ["5 · Hosted", "Confirm move"] {
+        assert!(
+            ui.click(
+                &session,
+                source,
+                label,
+                PointerButton::Primary,
+                Modifiers::NONE
+            )
+            .is_empty()
+        );
     }
     assert_eq!(session.stamp(), stamp);
     assert_eq!(session.document().manifest(), &before);
@@ -1039,38 +1081,267 @@ fn f0463_mixed_track_move_blocks_unsupported_conflicting_and_stale_destinations(
     assert!(!session.can_undo());
 }
 
+/// Move the mixed selection through the menu, as the desktop does.
+fn move_mixed_transfer(
+    ui: &mut Inspector,
+    app: &mut crate::Desktop,
+    source: TrackId,
+    destination: &str,
+) {
+    let session = &app.workspace.as_ref().unwrap().session;
+    let stamp = session.stamp();
+    open_mixed_transfer(ui, session, source);
+    let mut commands = Vec::new();
+    for label in [destination, "Confirm move"] {
+        assert!(commands.is_empty());
+        commands = ui.click(
+            session,
+            source,
+            label,
+            PointerButton::Primary,
+            Modifiers::NONE,
+        );
+    }
+    assert_eq!(commands.len(), 4);
+    std::mem::swap(&mut ui.editor, &mut app.device_editor);
+    app.dispatch(crate::Action::PanelCommands(stamp, commands), &ui.ctx);
+}
+
+// Nota moves the devices, reports the cut links in the status line and takes all of it back in
+// one undo (EngineDeviceTransfer.cpp 100-137 and 228-247, MainWindow.DeviceMoves.cs 65-102,
+// 134-136).
 #[test]
-fn f0463_mixed_track_move_rejects_disconnects_of_surviving_listeners() {
+fn f0463_mixed_track_move_reports_every_disconnected_listener_and_undoes_once() {
     let base = mixed_transfer_fixture();
-    for (track, field, listener) in [
-        (1, "devices", json!([{"builtinKind":1,"sidechainSource":0}])),
-        (5, "instrument", json!({"kind":11,"sidechainSource":0})),
-        (3, "recordInput", json!(2)),
-        (2, "midiFrom", json!(0)),
-        (2, "midiFromTracks", json!([0])),
-        (3, "mainOutput", json!(0)),
+    let devices = json!([{"builtinKind":1,"sidechainSource":0}]);
+    for (track, field, listener, target, cut) in [
+        (1, "devices", devices, "2 · Destination", "1 sidechain"),
+        (
+            5,
+            "instrument",
+            json!({"kind":11,"sidechainSource":0}),
+            "2 · Destination",
+            "1 sidechain",
+        ),
+        (
+            3,
+            "recordInput",
+            json!(2),
+            "2 · Destination",
+            "1 track route",
+        ),
+        (2, "midiFrom", json!(0), "2 · Destination", "1 track route"),
+        (
+            2,
+            "midiFromTracks",
+            json!([0]),
+            "2 · Destination",
+            "1 track route",
+        ),
+        (
+            3,
+            "mainOutput",
+            json!(0),
+            "2 · Destination",
+            "1 track route",
+        ),
+        // Destination stays in these moves, and its Flux loses the source as well. The
+        // moved Compressor listens to Key, and an insert on Audio only to a part of the last.
+        (2, "name", json!("Key"), "3 · Key", "2 sidechains"),
+        (
+            6,
+            "name",
+            json!("Part source"),
+            "7 · Part source",
+            "2 sidechains",
+        ),
+        (5, "name", json!("Conflict"), "6 · Conflict", "1 sidechain"),
     ] {
         let mut manifest = base.manifest().clone();
         manifest["tracks"][track][field] = listener;
-        let session = ProjectSession::new(base.with_manifest(manifest.clone()).unwrap());
-        let source = session.track_id(0).unwrap();
         let mut ui = Inspector::new();
-        open_mixed_transfer(&mut ui, &session, source);
-        for label in ["2 · Destination", "Confirm move"] {
-            assert!(
-                ui.click(
-                    &session,
-                    source,
-                    label,
-                    PointerButton::Primary,
-                    Modifiers::NONE
-                )
-                .is_empty(),
-                "the surviving {field} on track {track} still routes through the source",
-            );
-        }
+        let mut app = crate::Desktop::empty(None, vec![]);
+        let document = base.with_manifest(manifest.clone()).unwrap();
+        app.workspace = Some(crate::Workspace::new(document, &ui.ctx, false));
+        let source = app.workspace.as_ref().unwrap().session.track_id(0).unwrap();
+        move_mixed_transfer(&mut ui, &mut app, source, target);
+
+        let (_, name) = target.split_once(" · ").unwrap();
+        let notice = app.notice.as_ref().unwrap();
+        assert!(!notice.error);
+        assert_eq!(
+            notice.message,
+            format!("Moved 4 devices to {name}. Disconnected: {cut}. Deleted track Source."),
+            "{field} on track {track}"
+        );
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(session.track_index(source), None);
+        let after = session.document().manifest().clone();
+
+        app.dispatch(crate::Action::Undo, &ui.ctx);
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(session.document().manifest(), &manifest);
         assert!(!session.can_undo());
+        app.dispatch(crate::Action::Redo, &ui.ctx);
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(session.document().manifest(), &after);
     }
+}
+
+#[test]
+fn f0463_undo_and_redo_of_a_move_select_the_devices_on_the_track_that_has_them() {
+    use crate::Action;
+
+    let mut ui = Inspector::new();
+    let mut app = crate::Desktop::empty(None, vec![]);
+    app.workspace = Some(crate::Workspace::new(
+        mixed_transfer_fixture(),
+        &ui.ctx,
+        false,
+    ));
+    let selection = |app: &crate::Desktop| {
+        let workspace = app.workspace.as_ref().unwrap();
+        let session = &workspace.session;
+        let selected: Vec<_> = session
+            .device_order()
+            .filter(|&id| app.device_editor.is_selected(id))
+            .collect();
+        (
+            workspace.selected_track(),
+            app.device_editor.selected,
+            selected,
+        )
+    };
+    let session = &app.workspace.as_ref().unwrap().session;
+    let source = session.track_id(0).unwrap();
+    let destination = session.track_id(1).unwrap();
+    let elsewhere = session.track_id(3).unwrap();
+    let moved = [
+        (DeviceKind::Midi, 0),
+        (DeviceKind::Instrument, 0),
+        (DeviceKind::Audio, 0),
+        (DeviceKind::Audio, 1),
+    ]
+    .map(|(kind, slot)| session.device_id(source, kind, slot).unwrap());
+    let sorted = |app: &crate::Desktop, ids: &[ndms_session::DeviceId]| {
+        let session = &app.workspace.as_ref().unwrap().session;
+        let order = session.device_order();
+        order.filter(|id| ids.contains(id)).collect::<Vec<_>>()
+    };
+    app.dispatch(Action::SelectTrack(source), &ui.ctx);
+
+    move_mixed_transfer(&mut ui, &mut app, source, "2 · Destination");
+    let landed = selection(&app);
+    assert_eq!(landed.0, Some(destination));
+    assert_eq!(landed.2, sorted(&app, &moved));
+
+    // An edit in between must not pull the selection back to the moved devices.
+    app.dispatch(
+        Action::Commands(vec![Command::SetTempo { bpm: 97.0 }]),
+        &ui.ctx,
+    );
+    app.dispatch(Action::SelectTrack(elsewhere), &ui.ctx);
+    app.dispatch(Action::Undo, &ui.ctx);
+    assert_eq!(selection(&app).0, Some(elsewhere));
+
+    for _ in 0..2 {
+        app.dispatch(Action::Undo, &ui.ctx);
+        let (track, main, devices) = selection(&app);
+        assert_eq!(track, Some(source));
+        assert_eq!(
+            main,
+            Some(moved[3]),
+            "the Shift-click made Utility the main one"
+        );
+        assert_eq!(devices, sorted(&app, &moved));
+
+        app.dispatch(Action::Redo, &ui.ctx);
+        assert_eq!(selection(&app), landed);
+    }
+
+    // The card view must accept the selection that history restored.
+    app.dispatch(Action::Undo, &ui.ctx);
+    let workspace = app.workspace.as_ref().unwrap();
+    std::mem::swap(&mut ui.editor, &mut app.device_editor);
+    ui.frame(&workspace.session, source, None);
+    assert!(moved.iter().all(|&id| ui.editor.is_selected(id)));
+}
+
+#[test]
+fn f0463_a_copy_keeps_the_original_links_and_a_failed_move_keeps_the_selection() {
+    use crate::Action;
+
+    let ctx = test_context();
+    let mut app = crate::Desktop::empty(None, vec![]);
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39,
+            "tracks":[
+                {"name":"Lead","type":1,"devices":[{"builtinKind":4}],
+                 "midiEffects":[{"kind":0,"ccDestDevice":0,"ccDestParam":0}]},
+                {"name":"Bass","type":1},
+                {"name":"Vocal","type":0}
+            ]
+        }))
+        .unwrap();
+    app.workspace = Some(crate::Workspace::new(document, &ctx, false));
+    let session = &app.workspace.as_ref().unwrap().session;
+    let [lead, bass, vocal] = [0, 1, 2].map(|index| session.track_id(index).unwrap());
+    let arp = session.device_id(lead, DeviceKind::Midi, 0).unwrap();
+    let utility = session.device_id(lead, DeviceKind::Audio, 0).unwrap();
+    let before = session.document().manifest().clone();
+    let stamp = session.stamp();
+    let transfer = |device, track, copy| Command::TransferDeviceCard {
+        device,
+        track,
+        index: 0,
+        copy,
+    };
+    app.dispatch(Action::SelectTrack(lead), &ctx);
+    app.device_editor
+        .track_selection(Some((stamp.generation, lead)));
+    app.device_editor.select_one(Some(utility));
+
+    // The insert could move to an audio track, but the Arp cannot follow it.
+    app.dispatch(
+        Action::PanelCommands(
+            stamp,
+            vec![transfer(utility, vocal, false), transfer(arp, vocal, false)],
+        ),
+        &ctx,
+    );
+    assert!(app.notice.as_ref().unwrap().error);
+    let workspace = app.workspace.as_ref().unwrap();
+    assert_eq!(workspace.session.document().manifest(), &before);
+    assert!(!workspace.session.can_undo());
+    assert_eq!(workspace.selected_track(), Some(lead));
+    assert_eq!(app.device_editor.selected, Some(utility));
+
+    app.dispatch(
+        Action::PanelCommands(stamp, vec![transfer(arp, bass, true)]),
+        &ctx,
+    );
+    assert_eq!(
+        app.notice.as_ref().unwrap().message,
+        "Copied Arpeggiator to Bass. Not copied: 1 Arp CC assignment."
+    );
+    let workspace = app.workspace.as_ref().unwrap();
+    assert_eq!(
+        workspace.session.document().manifest()["tracks"][0],
+        before["tracks"][0]
+    );
+    let copied = workspace.session.device_id(bass, DeviceKind::Midi, 0);
+    assert_eq!(workspace.selected_track(), Some(bass));
+    assert_eq!(app.device_editor.selected, copied);
+
+    app.dispatch(Action::Undo, &ctx);
+    let workspace = app.workspace.as_ref().unwrap();
+    assert_eq!(workspace.session.document().manifest(), &before);
+    assert_eq!(workspace.selected_track(), Some(lead));
+    assert_eq!(app.device_editor.selected, Some(utility));
+    app.dispatch(Action::Redo, &ctx);
+    assert_eq!(app.workspace.as_ref().unwrap().selected_track(), Some(bass));
+    assert_eq!(app.device_editor.selected, copied);
 }
 
 #[test]
@@ -1598,4 +1869,115 @@ fn f1647_ungroup_reports_only_discarded_settings_and_restores_the_rack_on_undo()
             after["tracks"][1]["devices"]
         );
     }
+}
+
+#[test]
+fn a_selection_that_cannot_be_grouped_says_why() {
+    let session = ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion": 39,
+                "tracks": [
+                    {
+                        "type": 1,
+                        "midiEffects": [{"kind": 0}, {"kind": 1}, {"kind": 7}],
+                        "instrument": {"kind": 6},
+                        "devices": [{"builtinKind": 4}, {"builtinKind": 3}, {"builtinKind": 5}]
+                    },
+                    {"type": 1, "instrument": {"kind": 3}, "devices": [{"builtinKind": 4}]}
+                ]
+            }))
+            .unwrap(),
+    );
+    use DeviceKind::{Audio, Instrument, Midi};
+    const APART: &str = "Select devices next to each other.";
+    for (index, members, expected) in [
+        (0, vec![], Err("Select devices to put them in a rack.")),
+        (0, vec![(Audio, 0), (Audio, 2)], Err(APART)),
+        (0, vec![(Midi, 0), (Instrument, 0)], Err(APART)),
+        (0, vec![(Instrument, 0), (Audio, 1)], Err(APART)),
+        (
+            0,
+            vec![(Midi, 0), (Audio, 0)],
+            Err("Select the instrument too. MIDI and audio effects share only its rack."),
+        ),
+        (
+            0,
+            vec![(Audio, 1), (Audio, 2)],
+            Err("A rack cannot go inside another rack."),
+        ),
+        (
+            0,
+            vec![(Midi, 1), (Midi, 2)],
+            Err("A MIDI Effect Rack holds built-in MIDI effects only."),
+        ),
+        (
+            1,
+            vec![(Instrument, 0), (Audio, 0)],
+            Err("This instrument cannot go in a rack."),
+        ),
+        (0, vec![(Audio, 0), (Audio, 1)], Ok((0, 2))),
+    ] {
+        let tracks = session.document().manifest()["tracks"].as_array().unwrap();
+        let track = session.track_id(index).unwrap();
+        let chain = Chain {
+            session: &session,
+            track,
+            tracks,
+            node: &tracks[index],
+            len: 0,
+            language: crate::settings::Language::English,
+        };
+        let selected: Vec<_> = chain_cards(chain)
+            .into_iter()
+            .filter(|card| members.contains(&(card.stage, card.slot)))
+            .collect();
+        assert_eq!(selected.len(), members.len());
+        let group = group_selection(&selected, chain).map(|command| match command {
+            Command::GroupDeviceCards { effects, .. } => effects,
+            other => panic!("{other:?}"),
+        });
+        assert_eq!(group, expected, "{members:?}");
+    }
+}
+
+// Nota DeviceChainView.Clipboard.cs, UngroupSelectedDevice.
+#[test]
+fn ungrouping_a_device_that_is_not_a_rack_says_what_to_select() {
+    let session = fixture();
+    let track = session.track_id(0).unwrap();
+    let mut ui = Inspector::new();
+    ui.click(
+        &session,
+        track,
+        "Utility",
+        PointerButton::Primary,
+        Modifiers::NONE,
+    );
+    let modifiers = Modifiers::COMMAND | Modifiers::SHIFT;
+    let input = RawInput {
+        modifiers,
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(960.0, 1200.0))),
+        events: vec![Event::Key {
+            key: egui::Key::G,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }],
+        ..Default::default()
+    };
+    let mut commands = Vec::new();
+    ui.editor.refresh(&session, Some(track));
+    let _ = ui.ctx.run(input, |ctx| {
+        ui.editor.capture_group_shortcut(ctx, &Default::default());
+        egui::SidePanel::right("device-selection-test")
+            .exact_width(248.0)
+            .show(ctx, |panel| {
+                ui.editor.show(panel, &session, Some(track), &mut commands);
+            });
+    });
+    assert!(commands.is_empty());
+    let (shapes, _) = ui.frame(&session, track, None);
+    text_position(&shapes, "Select a rack to take its devices out.");
 }

@@ -545,7 +545,6 @@ pub(super) fn renderer(
         }
         let timeline_end = timeline.duration_frames();
         let max_note_beats = tempo.frame_to_beat(timeline_end, sample_rate);
-        let mut tail = 0;
         let input_tail = ndms_midi_effects::MidiTail::new(max_note_beats);
         let note_tails = prepared
             .iter()
@@ -553,51 +552,38 @@ pub(super) fn renderer(
                 TrackSource::Instrument(source) => source
                     .chain
                     .tail(max_note_beats)
-                    .or_else(|| bounded_audition.then_some(input_tail))
-                    .ok_or_else(|| unsupported("Instrument", "unbounded MIDI effect tail")),
-                _ => Ok(input_tail),
+                    .or_else(|| bounded_audition.then_some(input_tail)),
+                _ => Some(input_tail),
             })
-            .collect::<Result<Vec<_>, _>>()?;
-        for (track, source) in prepared.iter().enumerate() {
-            if let TrackSource::Instrument(source) = source {
-                let midi_tail =
-                    midi_sources[track]
-                        .iter()
-                        .fold(note_tails[track], |tail, &source| {
-                            ndms_midi_effects::MidiTail {
-                                frames: tail.frames.max(note_tails[source].frames),
-                                note_beats: tail.note_beats.max(note_tails[source].note_beats),
-                            }
-                        });
-                tail = tail.max(
-                    midi_tail
-                        .frames
-                        .checked_add(
-                            source
-                                .automation
-                                .tail_frames(
-                                    &source.instrument,
-                                    midi_tail.note_beats,
-                                    timeline_end.saturating_add(midi_tail.frames),
-                                    &tempo,
-                                    sample_rate,
-                                )
-                                .ok_or_else(|| {
-                                    unsupported("Instrument", "unbounded rack MIDI effect tail")
-                                })?,
-                        )
-                        .ok_or_else(|| {
-                            RenderError::InvalidSetting(
-                                "instrument tail exceeds the timeline".into(),
-                            )
-                        })?,
-                );
-            }
-        }
+            .collect::<Vec<_>>();
+        let end = |track: usize, source: &PlayedInstrument| {
+            let midi =
+                midi_sources[track]
+                    .iter()
+                    .try_fold(note_tails[track]?, |tail, &source| {
+                        let routed = note_tails[source]?;
+                        Some(ndms_midi_effects::MidiTail {
+                            frames: tail.frames.max(routed.frames),
+                            note_beats: tail.note_beats.max(routed.note_beats),
+                        })
+                    })?;
+            let last_note = timeline_end.checked_add(midi.frames)?;
+            last_note.checked_add(source.automation.tail_frames(
+                &source.instrument,
+                midi.note_beats,
+                last_note,
+                &tempo,
+                sample_rate,
+            )?)
+        };
         if timeline_end > 0 {
-            duration = duration.max(timeline_end.checked_add(tail).ok_or_else(|| {
-                RenderError::InvalidSetting("instrument duration exceeds the timeline".into())
-            })?);
+            for (track, source) in prepared.iter().enumerate() {
+                if let TrackSource::Instrument(source) = source {
+                    // A held arpeggio never ends. Nota plays it until the transport stops.
+                    duration = duration.max(end(track, source).unwrap_or(u64::MAX));
+                }
+            }
+            duration = duration.max(timeline_end);
         }
         let loop_releases = loop_window.as_ref().map(|window| {
             timeline.arrangement_loop_releases_at_sample(
@@ -635,7 +621,7 @@ pub(super) fn renderer(
     let timeline_overflow =
         || RenderError::InvalidSetting("insert tail exceeds the timeline".into());
     let output_latency = mixer.output_latency();
-    if duration > 0 {
+    if duration > 0 && duration != u64::MAX {
         duration = duration
             .checked_add(output_latency as u64)
             .ok_or_else(timeline_overflow)?;
@@ -653,8 +639,8 @@ pub(super) fn renderer(
     }
     if duration > 0 {
         let tail = effects.tail_frames();
-        duration = if tail == u64::MAX {
-            // Frozen effects remain renderable in bounded blocks. Default-range export
+        duration = if tail == u64::MAX || duration == u64::MAX {
+            // Frozen effects and held arpeggios remain renderable in bounded blocks. Default-range export
             // still rejects an unbounded timeline.
             u64::MAX
         } else {

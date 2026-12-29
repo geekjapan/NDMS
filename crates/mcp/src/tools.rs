@@ -537,7 +537,7 @@ static TOOLS: &[Tool] = &[
         "Stop playback. During a take the owner must approve, then the recording is finished and added to the project before this returns."
     ),
     tool!("seek", ["core"], Transport, "Move the playhead to the given song beat.", "beat":"number"),
-    tool!("load_device_file", ["devices"], HostChange, "Request owner approval to load an approved mono, stereo or four-channel true-stereo audio reference as the Chamber impulse response.", "trackId":"integer", "deviceIndex":"integer", "path":"string"),
+    tool!("load_device_file", ["devices"], HostChange, "Request owner approval to load an approved audio reference as the Chamber impulse response. Four or more channels load the first four as true stereo, and three channels load the first two.", "trackId":"integer", "deviceIndex":"integer", "path":"string"),
     tool!("group_devices", ["devices"], Change, "Group a contiguous run of built-in devices into a single rack in one undo step.", "trackId":"integer", "midiFirst":"integer?" = -1, "midiCount":"integer?" = 0, "withInstrument":"boolean?" = false, "fxFirst":"integer?" = -1, "fxCount":"integer?" = 0),
     tool!("ungroup_rack", ["devices"], Change, "Restore devices from a one-chain rack in order, dropping its macros and chain mix.", "trackId":"integer", "chain":"string", "index":"integer?" = 0),
     tool!("set_effect_rack_mode", ["devices"], Change, "Select audio rack mode: parallel, series, or select.", "trackId":"integer", "deviceIndex":"integer", "mode":"integer"),
@@ -774,7 +774,7 @@ static TOOLS: &[Tool] = &[
     tool!("add_plugin_effect", ["plugins"], PluginChange, "Append a bypassed catalog effect to the track. Returns its audio insert index, or -1 when unavailable.", "trackId":"integer","catalogIndex":"integer"),
     tool!("get_plugin_state", ["plugins"], PluginRead, "Read the project-saved opaque plug-in state as base64 for an approved device (-1 selects the instrument).", "trackId":"integer","deviceIndex":"integer"),
     tool!("set_plugin_state", ["plugins"], PluginChange, "Restore a recently shared base64 state to the same approved device (-1 selects the instrument).", "trackId":"integer","deviceIndex":"integer","base64State":"string"),
-    tool!("open_plugin_editor", ["plugins"], HostChange, "Ask the owner to open the approved device's native editor (-1 selects the instrument).", "trackId":"integer","deviceIndex":"integer"),
+    tool!("open_plugin_editor", ["plugins"], HostChange, "Ask the owner to open the approved device's native editor, or its parameters when it has none (-1 selects the instrument).", "trackId":"integer","deviceIndex":"integer"),
     tool!("close_plugin_editor", ["plugins"], HostChange, "Ask the owner to close the approved device's native editor (-1 selects the instrument).", "trackId":"integer","deviceIndex":"integer"),
     tool!("run_device_action", ["devices", "instruments", "plugins"], HostChange, "Run a built-in device command. Supply action from describe_device actions or id from numberedActions, with its optional arguments. Returns the action result or device state after the graph acknowledges the command.", "device":"device", "action":"string?", "id":"integer?", "intArg":"integer?" = 0, "floatArg":"number?" = 0),
     tool!("describe_device", ["devices", "instruments", "plugins"], Read, "Describe a device or rack child. Shared plug-ins expose stable IDs and values. Use offset and limit (1 to 256, default 64) to page.", "device":"device", "group":"string?", "offset":"integer?" = 0, "limit":"integer?"),

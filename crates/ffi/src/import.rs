@@ -16,7 +16,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-use ndms_import::{AudioMetadata, InputFormat, Preview, detect_tempo};
+use ndms_import::{AudioMetadata, ImportReader, detect_tempo};
 use ndms_media::{Audio, WavReader};
 use ndms_project::{PreparedAudio, StreamedAudio};
 
@@ -86,7 +86,7 @@ const _: () = {
 };
 
 struct Job {
-    source: Option<Preview>,
+    source: Option<ImportReader>,
     disk: Option<DiskJob>,
     metadata: AudioMetadata,
     frames: Vec<[f32; 2]>,
@@ -217,20 +217,17 @@ impl Job {
                 failed: false,
             });
         }
-        let preview = Preview::open(path).ok()?;
-        let metadata = preview.metadata();
+        let reader = ImportReader::open(path).ok()?;
+        let metadata = reader.metadata();
         let (source, metadata, frames, total) = if let Some(total) = metadata.frames {
             let total = usize::try_from(total).ok()?;
             if total == 0 || total > MAX_FRAMES {
                 return None;
             }
-            (Some(preview), metadata, Vec::new(), total)
+            (Some(reader), metadata, Vec::new(), total)
         } else {
-            let decoded = ndms_import::decode_with_metadata(path).ok()?;
+            let decoded = ndms_import::decode_preview(path, MAX_FRAMES, || false).ok()?;
             let total = decoded.audio.frames.len();
-            if total > MAX_FRAMES {
-                return None;
-            }
             (None, decoded.metadata, decoded.audio.frames, total)
         };
         let mut job = Self {
@@ -341,7 +338,7 @@ impl Job {
         let Some(source) = self.source.as_mut() else {
             return -1;
         };
-        let Ok(decoded) = source.read_import_frames(start as u64, count) else {
+        let Ok(decoded) = source.read(count) else {
             self.failed = true;
             return -1;
         };
@@ -652,17 +649,18 @@ fn frame_limit(sample_rate: u32, seconds: f64) -> usize {
     }
 }
 
+/// The first `seconds` of a file, with the length that its header declares.
 fn head(path: &Path, seconds: f64) -> Option<(Audio, AudioMetadata, usize)> {
-    let mut preview = Preview::open(path).ok()?;
-    let metadata = preview.metadata();
+    let mut reader = ImportReader::open(path).ok()?;
+    let metadata = reader.metadata();
     let limit = frame_limit(metadata.sample_rate, seconds);
     if let Some(total) = metadata.frames {
         let total = usize::try_from(total).ok()?;
         let count = total.min(limit);
-        if count == 0 || count > MAX_FRAMES {
+        if count > MAX_FRAMES {
             return None;
         }
-        let frames = preview.read_frames(0, count).ok()?;
+        let frames = reader.read(count).ok().filter(|pcm| !pcm.is_empty())?;
         Some((
             Audio {
                 sample_rate: metadata.sample_rate,
@@ -672,7 +670,7 @@ fn head(path: &Path, seconds: f64) -> Option<(Audio, AudioMetadata, usize)> {
             total,
         ))
     } else {
-        let mut decoded = ndms_import::decode_with_metadata(path).ok()?;
+        let mut decoded = ndms_import::decode_preview(path, usize::MAX, || false).ok()?;
         let total = decoded.audio.frames.len();
         let count = total.min(limit);
         if count > MAX_FRAMES {
@@ -681,39 +679,6 @@ fn head(path: &Path, seconds: f64) -> Option<(Audio, AudioMetadata, usize)> {
         decoded.audio.frames.truncate(count);
         Some((decoded.audio, decoded.metadata, total))
     }
-}
-
-fn wav_prefix_head(path: &Path, seconds: f64) -> Option<(Audio, AudioMetadata, usize)> {
-    if !path.metadata().ok()?.is_file() {
-        return None;
-    }
-    let mut wav = WavReader::open_with_riff_suffix(File::open(path).ok()?).ok()?;
-    let total = wav.len();
-    let sample_rate = wav.sample_rate();
-    let count = total.min(frame_limit(sample_rate, seconds));
-    if count == 0 || count > MAX_FRAMES {
-        return None;
-    }
-    let mut frames = Vec::new();
-    frames.try_reserve_exact(count).ok()?;
-    frames.resize(count, [0.0; 2]);
-    wav.read_frames(0, &mut frames).ok()?;
-    let metadata = AudioMetadata {
-        format: InputFormat::Wav,
-        sample_rate,
-        channels: wav.channels(),
-        frames: Some(total as u64),
-        delay_frames: None,
-        padding_frames: None,
-    };
-    Some((
-        Audio {
-            sample_rate,
-            frames,
-        },
-        metadata,
-        total,
-    ))
 }
 
 /// # Safety
@@ -732,9 +697,7 @@ pub unsafe extern "C" fn nota_sample_analyze_file(
             return NotaResult::InvalidArg;
         };
         let path = Path::new(path);
-        let Some((audio, metadata, total)) =
-            head(path, max_seconds).or_else(|| wav_prefix_head(path, max_seconds))
-        else {
+        let Some((audio, metadata, total)) = head(path, max_seconds) else {
             return NotaResult::Unknown;
         };
         let Some(result) = analyze(&audio.frames, metadata, total) else {
@@ -814,7 +777,7 @@ mod tests {
         fs::write(&path, &bytes[..bytes.len() * 6 / 10]).unwrap();
         assert!(ndms_import::decode(&path).is_err());
         assert!(
-            Preview::open(&path)
+            ndms_import::Preview::open(&path)
                 .unwrap()
                 .read_frames(0, 48_000)
                 .is_err()
@@ -881,6 +844,77 @@ mod tests {
         }
     }
 
+    // Nota finishes at the last frame its decoder returns and joins the frames on both sides of a
+    // damaged FLAC frame (AudioImport.cpp 147-192, FlacCodec.cpp).
+    #[test]
+    fn damaged_flac_and_cut_wav_keep_their_readable_frames_in_the_job_and_the_staged_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("take.bin");
+        let pcm = (0..48_000)
+            .map(|i| [(i as f32 * 0.05).sin() * 0.5, (i as f32 * 0.01).cos() * 0.5])
+            .collect::<Vec<_>>();
+        let mut encoder =
+            ndms_export::StreamingEncoder::open_flac(&path, 48_000, 16, false).unwrap();
+        encoder.write(&pcm).unwrap();
+        encoder.finish().unwrap();
+        let flac = fs::read(&path).unwrap();
+        let whole = ndms_import::decode(&path).unwrap().0.frames;
+        let block = 4_096;
+        let mut damaged = flac.clone();
+        // One flipped byte in the middle spoils one frame.
+        damaged[flac.len() / 2] ^= 0x55;
+        fs::write(&path, &damaged).unwrap();
+        let stage = dir.path().join("stage");
+        fs::create_dir(&stage).unwrap();
+        let staged = |path| {
+            let staged = ndms_import::stage_import(path, &stage).unwrap();
+            ndms_import::decode(&staged.wav_path).unwrap().0.frames
+        };
+        let imported = staged(&path);
+        assert_eq!(imported.len(), 48_000 - block);
+        let gap = whole
+            .chunks(block)
+            .zip(imported.chunks(block))
+            .take_while(|(a, b)| a == b)
+            .count()
+            * block;
+        assert!((block..48_000 - block).contains(&gap));
+        assert_eq!(imported[..gap], whole[..gap]);
+        assert_eq!(imported[gap..], whole[gap + block..]);
+        let import = |step| {
+            let name = CString::new(path.to_str().unwrap()).unwrap();
+            let job = unsafe { nota_audio_import_open(name.as_ptr()) };
+            assert!(!job.is_null());
+            while nota_audio_import_step(job, step) == 1 {}
+            let mut info = MaybeUninit::uninit();
+            let status = unsafe { nota_audio_import_info(job, info.as_mut_ptr()) };
+            assert_eq!(status, NotaResult::Ok);
+            let info = unsafe { info.assume_init() };
+            let Some(ImportedAudio::Memory(audio)) = completed_import(job) else {
+                panic!("the readable frames must be placeable");
+            };
+            nota_audio_import_close(job);
+            assert_eq!(info.decoded_frames as usize, audio.audio().frames.len());
+            (info.total_frames, audio.audio().frames.clone())
+        };
+        for step in [48_000, 5_000, 257] {
+            assert_eq!(import(step), (48_000, imported.clone()), "step size {step}");
+        }
+
+        Audio {
+            sample_rate: 48_000,
+            frames: pcm.clone(),
+        }
+        .write_wav(&dir.path().join("whole.wav"))
+        .unwrap();
+        let wav = fs::read(dir.path().join("whole.wav")).unwrap();
+        fs::write(&path, &wav[..wav.len() - 4_001]).unwrap();
+        assert_eq!(staged(&path), pcm[..47_499]);
+        for step in [48_000, 5_000] {
+            assert_eq!(import(step), (48_000, pcm[..47_499].to_vec()));
+        }
+    }
+
     #[test]
     fn sample_analysis_reopens_wav_with_appended_byte() {
         let dir = tempfile::tempdir().unwrap();
@@ -926,14 +960,20 @@ mod tests {
         assert!(ndms_import::decode(&path).is_err());
         assert!(WavReader::open(File::open(&path).unwrap()).is_err());
 
+        // Nota analyses what its importer reads: the frames before the cut, with the duration
+        // from the header (nota_engine_import.cpp 141-149, AudioImport.cpp 147-192).
         fs::write(&path, &wav[..wav.len() - 1]).unwrap();
-        assert!(analyze().is_none(), "truncated RIFF payload");
+        let cut = analyze().expect("truncated RIFF payload");
+        assert_eq!(cut.duration_sec, before.duration_sec);
 
-        let mut bad_chunk = wav;
+        let mut bad_chunk = wav.clone();
         let data_size = u32::from_le_bytes(bad_chunk[40..44].try_into().unwrap());
         bad_chunk[40..44].copy_from_slice(&(data_size + 4).to_le_bytes());
         bad_chunk.extend_from_slice(b"xxxx");
         fs::write(&path, bad_chunk).unwrap();
-        assert!(analyze().is_none(), "data chunk extends outside RIFF");
+        let long = analyze().expect("data chunk extends outside RIFF");
+        assert_eq!(long.duration_sec, 180_001.0 / f64::from(sample_rate));
+        fs::write(&path, &wav[..40]).unwrap();
+        assert!(analyze().is_none(), "no data chunk");
     }
 }

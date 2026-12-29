@@ -906,7 +906,7 @@ fn stage_project_edit(
         state.edits.push(edit);
         return Ok(Some(result));
     }
-    if let Some((_, reply)) = edit.stage_device_move(project, arrangement, true)? {
+    if let Some((_, reply)) = edit.stage_device_move(project, arrangement)? {
         state.edits.push(edit);
         return Ok(Some(reply));
     }
