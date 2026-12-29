@@ -396,7 +396,7 @@ impl MidiBlock {
             {
                 return false;
             }
-            voice.route = route;
+            voice.route = voice.route.with_bend_target(route);
             let event = match dimension {
                 ExpressionDimension::Pitch => bend(channel, route, value, offset),
                 ExpressionDimension::Pressure => {

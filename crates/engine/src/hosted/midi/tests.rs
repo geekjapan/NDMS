@@ -511,3 +511,67 @@ fn midi_from_track_keeps_the_source_note_route() {
     assert_eq!(direct.len(), 8);
     assert_eq!(received(&from_track), direct);
 }
+
+#[test]
+fn edit_a_held_bend_destination_and_undo_without_retriggering() {
+    let score = |code| {
+        document(json!([{
+            "pitch":60,"start":0,"length":180.0/SPB,
+            "mpe":{"bendRoute":[0,code],"bend":[0,1]}
+        }]))
+    };
+    let (mut live, sink) = render(&score(65));
+    let mut preview =
+        crate::MidiPreview::prepare(&score(1 | (4 << 5) | (12 << 12)), f64::from(RATE)).unwrap();
+    live.process(&mut [[0.0; 2]; 64]);
+    for _ in 0..2 {
+        assert!(live.swap_midi_preview(&mut preview));
+        live.process(&mut [[0.0; 2]; 64]);
+    }
+    assert_eq!(
+        wire(&sink),
+        [
+            (0, [0x90, 60, 127], Some(0)),
+            (0, [0xe0, 127, 95], None),
+            (64, [0xe0, 0, 64], None),
+            (64, [0xb0, 11, 79], None),
+            (128, [0xb0, 11, 64], None),
+            (128, [0xe0, 127, 95], None),
+            (180, [0x80, 60, 0], Some(0)),
+            (180, [0xe0, 0, 64], None),
+        ]
+    );
+}
+
+#[test]
+fn moving_a_held_bend_off_cc74_restores_slide_and_keeps_the_note_after_reindexing() {
+    let note = |route| {
+        json!({
+            "pitch":60,"length":180.0/SPB,
+            "mpe":{"bendRoute":[0,route],"bend":[0,12],"slide":[0,0.25]}
+        })
+    };
+    let cc74 = 1536 | (75 << 12);
+    let (mut live, sink) = render(&document(json!([note(cc74)])));
+    live.process(&mut [[0.0; 2]; 64]);
+    for route in [1536, 24 << 5] {
+        let doc = document(json!([{"pitch":50,"length":1,"muted":true},note(route)]));
+        let mut preview = crate::MidiPreview::prepare(&doc, f64::from(RATE)).unwrap();
+        assert!(live.swap_midi_preview(&mut preview));
+        live.process(&mut [[0.0; 2]; 64]);
+    }
+    assert_eq!(
+        wire(&sink),
+        [
+            (0, [0x91, 60, 127], Some(0)),
+            (0, [0xb1, 74, 79], None),
+            (64, [0xb1, 74, 64], None),
+            (64, [0xe1, 127, 79], None),
+            (64, [0xb1, 74, 32], None),
+            (128, [0xe1, 127, 95], None),
+            (180, [0x81, 60, 0], Some(0)),
+            (180, [0xe1, 0, 64], None),
+            (180, [0xb1, 74, 64], None),
+        ]
+    );
+}

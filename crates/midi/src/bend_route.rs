@@ -30,6 +30,11 @@ impl BendRoute {
         )
     }
 
+    /// Change range and controller without moving an already sounding key.
+    pub fn with_bend_target(self, target: Self) -> Self {
+        Self::new(self.channel(), target.range(), target.controller()).unwrap()
+    }
+
     pub fn packed(self) -> u32 {
         self.0.get()
     }
