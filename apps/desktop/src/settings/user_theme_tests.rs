@@ -434,6 +434,76 @@ fn focus(frame: &FullOutput, label: &str) -> egui::Event {
 }
 
 #[test]
+fn f2090_accent_escape_reverts_only_the_picker_and_enter_saves_a_valid_preview() {
+    use egui::{Event, Key, Modifiers};
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut settings = Settings::default();
+    settings.current.language = super::Language::English;
+    settings.apply_stored_appearance(&ctx);
+    settings.open();
+    let draw = |settings: &mut Settings, events| appearance_frame(&ctx, settings, events);
+    let click = |settings: &mut Settings, name| {
+        let page = draw(settings, vec![]);
+        draw(settings, vec![appearance_click(&page, name)]);
+    };
+    let type_hex = |settings: &mut Settings, hex: &str| {
+        draw(
+            settings,
+            vec![key(Key::A, Modifiers::COMMAND), Event::Text(hex.into())],
+        );
+        draw(settings, vec![])
+    };
+    click(&mut settings, "Classic");
+    click(&mut settings, "Aqua");
+    let before = settings.preview().appearance;
+    let saved = ctx.style().visuals.selection.stroke.color;
+    click(&mut settings, "Custom colour");
+    draw(&mut settings, vec![]);
+    assert_eq!(ctx.style().visuals.selection.stroke.color, saved);
+    type_hex(&mut settings, "#a3f");
+    assert_eq!(settings.preview().appearance.custom_accent, [170, 51, 255]);
+    let live = ctx.style().visuals.selection.stroke.color;
+    assert_ne!(live, saved);
+    let page = type_hex(&mut settings, "#777777");
+    assert!(
+        page.platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|(_, node)| { node.value() == Some("Choose a colour with more saturation.") })
+    );
+    assert_eq!(ctx.style().visuals.selection.stroke.color, live);
+    let page = draw(&mut settings, vec![key(Key::Escape, Modifiers::NONE)]);
+    assert!(settings.is_open());
+    assert!(settings.preview().classic);
+    assert_eq!(settings.preview().appearance, before);
+    assert_eq!(ctx.style().visuals.selection.stroke.color, saved);
+    assert_eq!(
+        page.platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .focus,
+        appearance_node(&page, "Custom colour").0
+    );
+    click(&mut settings, "Custom colour");
+    draw(&mut settings, vec![]);
+    type_hex(&mut settings, "#AA33FF");
+    draw(&mut settings, vec![key(Key::Enter, Modifiers::NONE)]);
+    assert!(!egui::Popup::is_any_open(&ctx));
+    assert_eq!(ctx.style().visuals.selection.stroke.color, live);
+    click(&mut settings, "Apply");
+    let mut storage = Store::default();
+    eframe::set_value(&mut storage, "preferences", &settings.current);
+    let saved = Preferences::load(Some(&storage));
+    assert!(saved.classic);
+    assert_eq!(saved.appearance.accent, theme::Accent::Custom);
+    assert_eq!(saved.appearance.custom_accent, [170, 51, 255]);
+}
+
+#[test]
 fn f2090_theme_arrows_pick_local_and_builtin_cards_and_preserve_a_missing_skin() {
     use egui::{Key, Modifiers};
     let folder = tempfile::tempdir().unwrap();
