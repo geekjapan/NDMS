@@ -183,7 +183,7 @@ impl Lanes {
                 time: [0.0, span],
                 range,
                 height,
-                tone: SOLO,
+                tone: role("VizInk"), // PianoRollView.Expression.cs:48
                 cursor: None,
             };
             if let Some(edit) = self.graph(
@@ -569,7 +569,7 @@ impl Lanes {
                     painter.rect_filled(
                         band(from, to).shrink2(vec2(0.0, 4.0)),
                         2.0,
-                        color.gamma_multiply(0.26),
+                        color.gamma_multiply_u8(0x40), // PianoRollView.Controllers.cs:154
                     );
                 }
                 return;

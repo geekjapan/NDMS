@@ -1489,7 +1489,8 @@ impl Row {
             _ => self.edit.automation_range,
         };
         if let Some(span) = selection {
-            painter.rect_filled(band(span), 0., AMBER_WELL);
+            // ArrangementView.AutoRangeMove.cs:30
+            painter.rect_filled(band(span), 0., ink(0x4CC2B0).gamma_multiply_u8(0x30));
         }
         let mut view = std::borrow::Cow::Borrowed(points);
         let mut label = None;

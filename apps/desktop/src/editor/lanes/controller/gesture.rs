@@ -260,7 +260,8 @@ impl Lanes {
                 painter.circle_stroke(
                     pos2(coord.x(point.time), coord.y(point.value)),
                     5.0,
-                    eframe::egui::Stroke::new(1.0, crate::theme::INK),
+                    // PianoRollView.Expression.cs:360
+                    eframe::egui::Stroke::new(1.0, crate::theme::role("Accent")),
                 );
             }
             if crate::arrangement::delete_pressed(ui) {

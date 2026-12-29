@@ -14,7 +14,7 @@ use gesture::{Controls, LineShape};
 use serde::{Deserialize, Serialize};
 
 use super::super::{SelectedClip, source_cursor, source_length};
-use super::{GREEN, Graph, Lanes, MUTED, Plot, Point, SUBTLE, array, numeric, point};
+use super::{Graph, Lanes, Plot, Point, array, numeric, point, role};
 
 const MIN_HEIGHT: f32 = 48.0;
 const DEFAULT_HEIGHT: f32 = 112.0;
@@ -220,7 +220,7 @@ impl Lanes {
                                     align,
                                     name,
                                     numeric(9.0),
-                                    MUTED,
+                                    role("TextTertiary"),
                                 );
                             }
                             let width = ui.available_width().max(1.0);
@@ -233,7 +233,7 @@ impl Lanes {
                                 time,
                                 range,
                                 height,
-                                tone: GREEN,
+                                tone: role("VizInk"), // PianoRollView.Expression.cs:48
                                 cursor: (target.clip.start..=target.clip.end)
                                     .contains(&position)
                                     .then(|| source_cursor(target, position)),
@@ -292,8 +292,12 @@ fn resize_height(
     let grip = grip
         .on_hover_and_drag_cursor(CursorIcon::ResizeVertical)
         .on_hover_text("Drag to resize. Up and Down resize the focused divider.");
-    ui.painter()
-        .hline(area.x_range(), area.center().y, Stroke::new(1.0, SUBTLE));
+    // LaneGrip.cs:40
+    ui.painter().hline(
+        area.x_range(),
+        area.center().y,
+        Stroke::new(1.0, role("BorderDefault")),
+    );
     if grip.clicked() || grip.drag_started_by(PointerButton::Primary) {
         grip.request_focus();
     }
