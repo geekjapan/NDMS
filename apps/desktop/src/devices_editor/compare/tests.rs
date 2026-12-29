@@ -273,3 +273,45 @@ fn compare_lifetime_tracks_identity_and_forgets_deleted_banks() {
     let (_replacement_temp, replacement) = fixture();
     inspector.open_compare(&replacement, replacement.track_id(0).unwrap(), "Compare: A");
 }
+
+#[test]
+fn group_keeps_the_inactive_bank_for_ungroup_and_undo() {
+    let (_temp, mut session) = fixture();
+    let track = session.track_id(0).unwrap();
+    let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    let mut ui = Inspector::new();
+    ui.switch(&mut session, track, "Compare: A", "B");
+    apply(&mut session, &[param(device, 0, -12.0)]);
+    let menu = |ui: &mut Inspector, session: &mut ProjectSession, header: &str, action: &str| {
+        ui.close_menu(session, track);
+        let shapes = ui.draw(session, track, vec![]);
+        ui.draw(
+            session,
+            track,
+            click(text_position(&shapes, header), PointerButton::Secondary),
+        );
+        let shapes = ui.draw(session, track, vec![]);
+        let (_, commands) = frame_with_events(
+            &ui.ctx,
+            &mut ui.editor,
+            session,
+            track,
+            click(text_position(&shapes, action), PointerButton::Primary),
+        );
+        assert_eq!(commands.len(), 1);
+        apply(session, &commands);
+        ui.editor.prune_compare(session);
+    };
+    menu(&mut ui, &mut session, "Utility", "Group into rack");
+    menu(&mut ui, &mut session, "Audio Effect Rack", "Ungroup rack");
+    ui.switch(&mut session, track, "Compare: B", "A");
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["devices"][0]["params"][0],
+        0.0
+    );
+    for _ in 0..3 {
+        session.undo(session.stamp()).unwrap();
+        ui.editor.prune_compare(&session);
+    }
+    ui.open_compare(&session, track, "Compare: B");
+}

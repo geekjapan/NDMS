@@ -411,6 +411,7 @@ impl DeviceEditor {
     }
 
     pub(crate) fn prune_compare(&mut self, session: &ProjectSession) {
+        self.resolve_selection(session);
         self.compare.prune(session);
     }
 
@@ -689,6 +690,7 @@ impl DeviceEditor {
     }
 
     pub(crate) fn refresh(&mut self, session: &ProjectSession, track: Option<TrackId>) {
+        self.resolve_selection(session);
         self.refresh_device(session, track, self.selected);
     }
 

@@ -1072,3 +1072,158 @@ fn f0463_mixed_track_move_rejects_disconnects_of_surviving_listeners() {
         assert!(!session.can_undo());
     }
 }
+
+#[test]
+fn f0463_plugin_and_custom_group_from_the_menu_then_ungroup_with_their_cards() {
+    let (doc, state) = ProjectDocument::new()
+        .with_plugin_state(&[7, 0, 255])
+        .unwrap();
+    let mut session = ProjectSession::new(doc.with_manifest(json!({
+        "formatVersion":39,"tracks":[{"type":0,"devices":[
+            {"builtinKind":4,"preset":{"id":"flat","name":"Flat","loaded":[0.0]}},
+            {"builtinKind":-1,"pluginId":"missing","pluginName":"Absent","state":state,"bypassed":true},
+            {"builtinKind":28,"state":state,"params":[0.25]},
+            {"builtinKind":3}
+        ],"automation":[{"target":3,"deviceIndex":1,"pluginParamId":"filter","points":[{"beat":0,"value":0.7}]}]}]
+    })).unwrap());
+    let track = session.track_id(0).unwrap();
+    let before = session.document().manifest().clone();
+    let survivor = session.device_id(track, DeviceKind::Audio, 3).unwrap();
+    let mut ui = Inspector::new();
+    let primary = PointerButton::Primary;
+    ui.click(&session, track, "Utility", primary, Modifiers::NONE);
+    ui.click(
+        &session,
+        track,
+        "Custom Audio Effect",
+        primary,
+        Modifiers::SHIFT,
+    );
+    ui.click(
+        &session,
+        track,
+        "Absent",
+        PointerButton::Secondary,
+        Modifiers::NONE,
+    );
+    let commands = ui.click(&session, track, "Group into rack", primary, Modifiers::NONE);
+    assert_eq!(commands.len(), 1);
+    session.apply_manual(session.stamp(), &commands).unwrap();
+    ui.editor.prune_compare(&session);
+    ui.frame(&session, track, None);
+    let rack = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+    assert!(ui.editor.is_selected(rack));
+    let grouped = session.rack_state(rack).unwrap();
+    let effects = &grouped.chains[0].effects;
+    assert_eq!(effects[1].plugin_id, "missing");
+    assert_eq!(effects[1].payload.bytes(), Some(&[7, 0, 255][..]));
+    assert_eq!(effects[2].kind, 28);
+    assert!(effects[2].bypassed);
+    assert_eq!(
+        session.device_id(track, DeviceKind::Audio, 1),
+        Some(survivor)
+    );
+    let lane = &session.document().manifest()["tracks"][0]["automation"][0];
+    assert_eq!(lane["chain"], 0);
+    assert_eq!(lane["slot"], 1);
+    assert_eq!(lane["pluginParamId"], "filter");
+    ui.click(
+        &session,
+        track,
+        "Audio Effect Rack",
+        PointerButton::Secondary,
+        Modifiers::NONE,
+    );
+    let commands = ui.click(&session, track, "Ungroup rack", primary, Modifiers::NONE);
+    session.apply_manual(session.stamp(), &commands).unwrap();
+    ui.editor.prune_compare(&session);
+    ui.frame(&session, track, None);
+    for slot in 0..3 {
+        assert!(
+            ui.editor
+                .is_selected(session.device_id(track, DeviceKind::Audio, slot).unwrap())
+        );
+    }
+    assert!(!ui.editor.is_selected(survivor));
+    let restored = &session.document().manifest()["tracks"][0];
+    assert_eq!(
+        restored["devices"][0]["preset"],
+        before["tracks"][0]["devices"][0]["preset"]
+    );
+    assert_eq!(restored["devices"][1]["pluginName"], "Absent");
+    assert_eq!(restored["devices"][1]["state"], state);
+    assert_eq!(restored["devices"][2]["state"], state);
+    assert_eq!(restored["devices"][2]["params"], json!([0.25]));
+    assert_ne!(restored["devices"][2]["bypassed"], true);
+    assert_eq!(restored["automation"][0]["deviceIndex"], 1);
+    assert_eq!(
+        session.device_id(track, DeviceKind::Audio, 3),
+        Some(survivor)
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap(), grouped);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+}
+
+#[test]
+fn duplicate_places_each_run_next_to_its_original_and_restores_selection_on_undo() {
+    let mut session = ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39,"tracks":[{"type":0,"devices":[
+                    {"builtinKind":-1,"pluginId":"missing","pluginName":"Absent","bypassed":true},
+                    {"builtinKind":4},{"builtinKind":5},{"builtinKind":3}
+                ]}]
+            }))
+            .unwrap(),
+    );
+    let track = session.track_id(0).unwrap();
+    let id =
+        |session: &ProjectSession, slot| session.device_id(track, DeviceKind::Audio, slot).unwrap();
+    let old = [0, 1, 2, 3].map(|slot| id(&session, slot));
+    let mut ui = Inspector::new();
+    ui.click(
+        &session,
+        track,
+        "Absent",
+        PointerButton::Primary,
+        Modifiers::NONE,
+    );
+    ui.click(
+        &session,
+        track,
+        "Audio Effect Rack",
+        PointerButton::Primary,
+        Modifiers::COMMAND,
+    );
+    ui.click(
+        &session,
+        track,
+        "Absent",
+        PointerButton::Secondary,
+        Modifiers::NONE,
+    );
+    let commands = ui.click(
+        &session,
+        track,
+        "Duplicate",
+        PointerButton::Primary,
+        Modifiers::NONE,
+    );
+    session.apply_manual(session.stamp(), &commands).unwrap();
+    ui.frame(&session, track, None);
+    assert_eq!([0, 2, 3, 5].map(|slot| id(&session, slot)), old);
+    let copies = [1, 4].map(|slot| id(&session, slot));
+    assert!(copies.iter().all(|id| ui.editor.is_selected(*id)));
+    assert!(old.iter().all(|id| !ui.editor.is_selected(*id)));
+    let devices = &session.document().manifest()["tracks"][0]["devices"];
+    assert_eq!(devices[1], devices[0]);
+    assert_eq!(devices[4], devices[3]);
+    session.undo(session.stamp()).unwrap();
+    ui.frame(&session, track, None);
+    assert!(ui.editor.is_selected(old[0]) && ui.editor.is_selected(old[2]));
+    session.redo(session.stamp()).unwrap();
+    ui.frame(&session, track, None);
+    assert!(copies.iter().all(|id| ui.editor.is_selected(*id)));
+}
