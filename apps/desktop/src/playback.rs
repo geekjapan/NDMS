@@ -423,6 +423,37 @@ impl DeviceMeters {
         Arc::ptr_eq(&self.effects, &other.effects)
     }
 
+    /// Choose each rack's readback after an edit that moves live processors between graphs.
+    fn follow_racks(
+        &mut self,
+        previous: &Self,
+        choose: impl Fn(
+            &ndms_engine::RackObserver,
+            &ndms_racks::RackReadback,
+        ) -> ndms_racks::RackReadback,
+    ) {
+        let readback = |rack: &ndms_engine::RackObserver| {
+            let prior = previous
+                .racks
+                .iter()
+                .find(|prior| (prior.node, prior.address) == (rack.node, rack.address));
+            prior.map_or_else(
+                || rack.readback.clone(),
+                |prior| choose(rack, &prior.readback),
+            )
+        };
+        self.racks = Arc::new(
+            self.racks
+                .iter()
+                .map(|rack| ndms_engine::RackObserver {
+                    node: rack.node,
+                    address: rack.address,
+                    readback: readback(rack),
+                })
+                .collect(),
+        );
+    }
+
     pub(super) fn observe(
         renderer: &mut Renderer,
         graph: GraphStamp,
@@ -3255,6 +3286,19 @@ impl Playback {
                         && next.rate == old.rate
                     {
                         next.effects = Arc::clone(&old.effects);
+                        let attached = hosted_attach.is_some();
+                        next.follow_racks(old, |live, prior| match live.address {
+                            ndms_engine::RackAddress::Audio(index)
+                                if attached
+                                    || renderer.continues_audio_rack(ndms_engine::EffectId {
+                                        node: live.node,
+                                        slot: Some(index),
+                                    }) =>
+                            {
+                                prior.clone()
+                            }
+                            _ => live.readback.clone(),
+                        });
                     }
                     if let GraphChange::StrataTempo { source, .. } = change
                         && let (Some(next), Some(old)) = (&mut device_meters, &self.device_meters)
@@ -3268,6 +3312,12 @@ impl Playback {
                                 *observer = previous.clone();
                             }
                         }
+                        next.follow_racks(old, |live, prior| match live.address {
+                            ndms_engine::RackAddress::Audio(_) => {
+                                live.readback.with_strata_from(prior)
+                            }
+                            _ => live.readback.clone(),
+                        });
                     }
                     let bindings = GraphBindings {
                         target,

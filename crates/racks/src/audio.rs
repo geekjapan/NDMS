@@ -126,6 +126,10 @@ impl Compensation {
     }
 }
 
+pub(crate) fn has_strata(devices: &[AudioChild]) -> bool {
+    devices.iter().any(AudioChild::is_strata)
+}
+
 /// Move a live built-in effect into an already prepared slot of the same processor.
 pub fn continue_builtin_effect(current: &mut Effect, previous: &mut Effect) {
     if current.id() == previous.id() && current.latency_frames() == previous.latency_frames() {
@@ -176,6 +180,33 @@ impl AudioRack {
                         std::mem::swap(next, old);
                     }
                     _ => {}
+                }
+            }
+        }
+    }
+
+    pub fn has_strata(&self) -> bool {
+        self.chains.iter().any(|chain| has_strata(&chain.devices))
+    }
+
+    /// See [`Effect::finish_capture`].
+    pub fn finish_captures(&mut self) {
+        for chain in &mut self.chains {
+            for child in &mut chain.devices {
+                if let AudioChild::Effect(effect) = child {
+                    effect.finish_capture();
+                }
+            }
+        }
+    }
+
+    /// Keep every running Strata loop when only the tempo changed. The loops move with their
+    /// readback and queued actions.
+    pub fn continue_strata_from(&mut self, previous: &mut Self) {
+        for (next, old) in self.chains.iter_mut().zip(&mut previous.chains) {
+            for (next, old) in next.devices.iter_mut().zip(&mut old.devices) {
+                if next.is_strata() && old.is_strata() {
+                    std::mem::swap(next, old);
                 }
             }
         }
@@ -712,6 +743,10 @@ impl AudioChild {
         )
         .map_err(RackError::Effect)?;
         Ok(Self::Effect(effect))
+    }
+
+    fn is_strata(&self) -> bool {
+        matches!(self, Self::Effect(effect) if effect.id() == Some("strata"))
     }
 
     pub(crate) fn set_ramp_frames(&mut self, frames: usize) {

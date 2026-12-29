@@ -450,6 +450,23 @@ impl Processor for Strata {
         }
     }
 
+    /// The stored loop is in both graphs, so only a playing processor has to move.
+    fn swap_prepared_observation(&mut self, previous: &mut dyn Processor) -> bool {
+        let Some(previous) = (previous as &mut dyn std::any::Any).downcast_mut::<Self>() else {
+            return false;
+        };
+        let playing = previous.mode == Mode::Playing || previous.command.is_some();
+        if !playing
+            || self.rate != previous.rate
+            || (self.length, self.layer_count) != (previous.length, previous.layer_count)
+        {
+            return false;
+        }
+        std::mem::swap(&mut self.shared, &mut previous.shared);
+        previous.shared.publish(previous, false);
+        true
+    }
+
     fn capture_active(&self) -> bool {
         self.recording() || matches!(self.command, Some(Command::Record | Command::Overdub))
     }

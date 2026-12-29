@@ -841,11 +841,6 @@ impl Effect {
         if self.id != previous.id
             || self.latency_frames() != previous.latency_frames()
             || self.observation.is_some() && previous.observation.is_none()
-            || self
-                .observation
-                .iter()
-                .chain(&previous.observation)
-                .any(observation::Observation::tracks_processor)
         {
             return;
         }
@@ -853,6 +848,23 @@ impl Effect {
             actions.drain(|action| {
                 processor.device_action(action.id, action.index, action.value);
             });
+        }
+        if self
+            .observation
+            .iter()
+            .chain(&previous.observation)
+            .any(observation::Observation::tracks_processor)
+        {
+            let (Some(next), Some(old), Some(_)) = (
+                &mut self.processor,
+                &mut previous.processor,
+                &self.observation,
+            ) else {
+                return;
+            };
+            if !next.swap_prepared_observation(old.as_mut()) {
+                return;
+            }
         }
         std::mem::swap(&mut self.processor, &mut previous.processor);
     }

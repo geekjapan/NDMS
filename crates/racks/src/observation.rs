@@ -20,13 +20,12 @@ type EffectObservers = Vec<AudioObservation>;
 
 /// Meters and editor controls for a prepared rack. Create before moving it to audio.
 #[derive(Clone)]
-pub struct RackReadback(Arc<State>);
+pub struct RackReadback(Arc<State>, Arc<[EffectObservers]>);
 
 struct State {
     selector: AtomicU32,
     chains: Box<[AtomicU32]>,
     midi: Vec<MidiObservers>,
-    effects: Vec<EffectObservers>,
     voices: Box<[VoiceReadback]>,
 }
 
@@ -37,13 +36,33 @@ impl RackReadback {
         midi: Vec<MidiObservers>,
         effects: Vec<EffectObservers>,
     ) -> Self {
-        Self(Arc::new(State {
-            selector: AtomicU32::new(0.5_f32.to_bits()),
-            chains: (0..chains).map(|_| AtomicU32::new(0)).collect(),
-            midi,
-            effects,
-            voices: instruments.into_iter().map(VoiceReadback::new).collect(),
-        }))
+        Self(
+            Arc::new(State {
+                selector: AtomicU32::new(0.5_f32.to_bits()),
+                chains: (0..chains).map(|_| AtomicU32::new(0)).collect(),
+                midi,
+                voices: instruments.into_iter().map(VoiceReadback::new).collect(),
+            }),
+            effects.into(),
+        )
+    }
+
+    /// Follow each Strata that a tempo change moves here from the rack behind `previous`.
+    pub fn with_strata_from(&self, previous: &Self) -> Self {
+        let mut effects = self.1.to_vec();
+        for (next, old) in effects
+            .iter_mut()
+            .zip(previous.1.iter())
+            .flat_map(|(next, old)| next.iter_mut().zip(old))
+        {
+            let strata = |effect: &AudioObservation| {
+                effect.0.as_ref().is_some_and(EffectObserver::is_strata)
+            };
+            if strata(next) && strata(old) {
+                *next = old.clone();
+            }
+        }
+        Self(Arc::clone(&self.0), effects.into())
     }
 
     /// Peak level, or post-effect note activity for a MIDI rack chain.
@@ -79,7 +98,7 @@ impl RackReadback {
         for voice in &self.0.voices {
             voice.bind_device_telemetry(policy);
         }
-        for (observer, _) in self.0.effects.iter().flatten() {
+        for (observer, _) in self.1.iter().flatten() {
             if let Some(observer) = observer {
                 observer.bind_device_telemetry(policy);
             }
@@ -87,11 +106,11 @@ impl RackReadback {
     }
 
     pub fn effect(&self, chain: usize, index: usize) -> Option<&EffectObserver> {
-        self.0.effects.get(chain)?.get(index)?.0.as_ref()
+        self.1.get(chain)?.get(index)?.0.as_ref()
     }
 
     pub fn effect_actions(&self, chain: usize, index: usize) -> Option<&ActionSender> {
-        self.0.effects.get(chain)?.get(index)?.1.as_ref()
+        self.1.get(chain)?.get(index)?.1.as_ref()
     }
 
     pub fn voice_count(&self, chain: usize) -> Option<i32> {
