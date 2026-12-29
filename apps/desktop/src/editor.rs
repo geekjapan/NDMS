@@ -108,6 +108,7 @@ pub(crate) struct Editor {
     scrub: Option<(Stamp, playhead::Scrub)>,
     seek: Option<f64>,
     velocity_wheel: Option<velocity_wheel::VelocityWheel>,
+    velocity_wheel_reversed: bool,
     zoom: f64,
     follow_end: f64,
     follow_origin: Option<f64>,

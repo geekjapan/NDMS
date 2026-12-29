@@ -13,6 +13,13 @@ pub(super) struct VelocityWheel {
 }
 
 impl Editor {
+    pub(crate) fn set_velocity_wheel_reversed(&mut self, reversed: bool) {
+        if self.velocity_wheel_reversed != reversed {
+            self.velocity_wheel = None;
+            self.velocity_wheel_reversed = reversed;
+        }
+    }
+
     pub(super) fn reset_velocity_wheel(&mut self, ui: &Ui, stamp: Stamp) {
         if let Some(wheel) = &self.velocity_wheel
             && (wheel.expected != stamp
@@ -113,7 +120,11 @@ impl Editor {
             &mut wheel.readout_carry
         };
         for (notches, shift) in ticks {
-            *carry += notches;
+            *carry += if grid.is_some() && self.velocity_wheel_reversed {
+                -notches
+            } else {
+                notches
+            };
             let mut steps = (*carry + carry.signum() * 1e-9).trunc();
             *carry -= steps;
             if grid.is_none() {

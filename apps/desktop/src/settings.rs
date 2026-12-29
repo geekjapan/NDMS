@@ -680,6 +680,11 @@ impl Language {
             "Browser: Up" => "ブラウザーで上へ",
             "Browser: Edit path" => "ブラウザーでパスを編集",
             "Your tools" => "自分のツール",
+            "Velocity wheel" => "ベロシティのホイール操作",
+            "Wheel up lowers velocity" => "上に回すとベロシティを下げる",
+            "Hold Shift and scroll over a piano roll note." => {
+                "ピアノロールのノート上で Shift キーを押しながらホイールを回します。"
+            }
             "Keyboard shortcuts" => "キーボードショートカット",
             "Restore defaults" => "初期設定に戻す",
             "Apply" => "適用",
@@ -1520,6 +1525,7 @@ pub struct Preferences {
     pub lookahead: bool,
     pub piano_roll_single_click_adds_note: bool,
     pub piano_roll_label_all_notes: bool,
+    pub(crate) piano_roll_velocity_wheel_reversed: bool,
     pub(crate) detached_clip_show_devices: bool,
     pub fade_audio_on_split: bool,
     pub open_detail_on_select: bool,
@@ -1586,6 +1592,7 @@ impl Default for Preferences {
             lookahead: false,
             piano_roll_single_click_adds_note: false,
             piano_roll_label_all_notes: false,
+            piano_roll_velocity_wheel_reversed: false,
             detached_clip_show_devices: true,
             fade_audio_on_split: true,
             open_detail_on_select: false,
@@ -2186,7 +2193,17 @@ impl Page {
                 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
                 ui.small(tr("Turning this off keeps existing versions."));
             }
-            Page::Shortcuts => shortcut_editor.show(ui, draft, tools),
+            Page::Shortcuts => {
+                ui.strong(tr("Velocity wheel"));
+                settings_switch(
+                    ui,
+                    &mut draft.piano_roll_velocity_wheel_reversed,
+                    tr("Wheel up lowers velocity"),
+                );
+                ui.small(tr("Hold Shift and scroll over a piano roll note."));
+                ui.separator();
+                shortcut_editor.show(ui, draft, tools);
+            }
             Page::Plugins => unreachable!("Plug-ins use the live catalog"),
             Page::Graphics => unreachable!("Graphics uses the active renderer"),
         }
@@ -3407,6 +3424,60 @@ mod tests {
         };
         frame(vec![Event::PointerMoved(pos), click(true)]);
         assert_eq!(state(&frame(vec![click(false)])), Some(Toggled::False));
+    }
+
+    #[test]
+    fn f1984_velocity_wheel_direction_applies_from_shortcuts_and_survives_restart() {
+        use egui::{Event, RawInput, accesskit};
+        let mut storage = Store("(classic:true)".into());
+        let mut settings = Settings {
+            current: Preferences::load(Some(&storage)),
+            ..Settings::default()
+        };
+        assert!(!settings.current.piano_roll_velocity_wheel_reversed);
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        theme::install_offscreen(&ctx, true);
+        let frame = |settings: &mut Settings, events| {
+            ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    settings.show(ctx, true, &[], &[], None, |_, _, _| ());
+                },
+            )
+            .platform_output
+            .accesskit_update
+            .unwrap()
+        };
+        settings.open_shortcuts();
+        let mut tree = frame(&mut settings, vec![]);
+        for label in ["Wheel up lowers velocity", "Apply"] {
+            let target = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(label) || node.value() == Some(label))
+                .unwrap_or_else(|| panic!("missing {label}"))
+                .0;
+            tree = frame(
+                &mut settings,
+                vec![Event::AccessKitActionRequest(accesskit::ActionRequest {
+                    action: accesskit::Action::Click,
+                    target,
+                    data: None,
+                })],
+            );
+            if label != "Apply" {
+                assert!(settings.preview().piano_roll_velocity_wheel_reversed);
+                assert!(!settings.current.piano_roll_velocity_wheel_reversed);
+            }
+        }
+        assert!(settings.current.piano_roll_velocity_wheel_reversed);
+        eframe::set_value(&mut storage, "preferences", &settings.current);
+        let saved = Preferences::load(Some(&storage));
+        assert!(saved.piano_roll_velocity_wheel_reversed && saved.classic);
     }
 
     #[test]

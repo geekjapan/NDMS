@@ -714,6 +714,30 @@ fn wheel_ignores_empty_space_and_zoom_chords_and_resets_fraction_on_press() {
 }
 
 #[test]
+fn f1984_velocity_wheel_direction_reverses_grid_ticks_and_resets_the_fraction() {
+    let mut roll = Roll::new();
+    roll.editor.clip_panel.midi.shown = false;
+    let [first, second, _] = roll.notes().map(|r| r.center());
+    roll.click(first, Modifiers::NONE);
+    roll.click(second, Modifiers::SHIFT);
+    let original = roll.velocities();
+    roll.wheel(first, vec2(0., 25.), Modifiers::SHIFT);
+    roll.editor.set_velocity_wheel_reversed(true);
+    roll.wheel(first, vec2(0., 25.), Modifiers::SHIFT);
+    assert_eq!(roll.velocities(), original);
+    roll.wheel(second, vec2(25., 0.), Modifiers::SHIFT);
+    assert_eq!(roll.velocities(), [101. / 127., 75. / 127., 0.7]);
+    roll.wheel(second, vec2(0., -50.), Modifiers::SHIFT);
+    assert_eq!(roll.velocities(), [102. / 127., 76. / 127., 0.7]);
+    roll.session.undo(roll.session.stamp()).unwrap();
+    assert_eq!(roll.velocities(), original);
+    assert!(!roll.session.can_undo());
+    roll.editor.set_velocity_wheel_reversed(false);
+    roll.wheel(first, vec2(0., 50.), Modifiers::SHIFT);
+    assert_eq!(roll.velocities(), [103. / 127., 77. / 127., 0.7]);
+}
+
+#[test]
 fn velocity_readout_moves_the_group_by_ten_and_stops_at_the_first_limit() {
     let mut roll = Roll::new();
     roll.editor.clip_panel.midi.shown = false;
@@ -733,6 +757,7 @@ fn velocity_readout_moves_the_group_by_ten_and_stops_at_the_first_limit() {
             _ => None,
         })
         .expect("focused note's velocity");
+    roll.editor.set_velocity_wheel_reversed(true);
     roll.wheel(readout, vec2(0., 50.), Modifiers::SHIFT);
     assert_eq!(roll.velocities(), [112. / 127., 86. / 127., 0.7]);
     for _ in 0..2 {
@@ -742,7 +767,7 @@ fn velocity_readout_moves_the_group_by_ten_and_stops_at_the_first_limit() {
     let at_limit = roll.session.stamp();
     roll.wheel(readout, vec2(0., 50.), Modifiers::NONE);
     assert_eq!(roll.session.stamp(), at_limit);
-    roll.wheel(second, vec2(0., 50.), Modifiers::SHIFT);
+    roll.wheel(second, vec2(0., -50.), Modifiers::SHIFT);
     assert_eq!(roll.velocities(), [1., 102. / 127., 0.7]);
     roll.session.undo(roll.session.stamp()).unwrap();
     assert_eq!(roll.velocities(), original);
