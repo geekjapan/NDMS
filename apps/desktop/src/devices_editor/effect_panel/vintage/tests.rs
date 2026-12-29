@@ -113,3 +113,34 @@ fn vintage_uses_real_curve_hiss_and_wear_history_and_handles_partial_scopes() {
         editor::text_position(&narrow(8, &scope[..len], tab, show).shapes, label);
     }
 }
+
+#[test]
+fn vintage_output_compares_even_and_odd_power_and_names_the_loudest_harmonic() {
+    let mut scope = live_scope(8, &[]);
+    for (levels, balance, strongest) in [
+        (
+            [-24.0, -22.0, -24.0, -120.0, -24.0, -120.0],
+            "even dominant",
+            "3rd harmonic",
+        ),
+        (
+            [-60.0, -50.0, -55.0, -48.0, -60.0, -18.0],
+            "odd dominant",
+            "7th harmonic",
+        ),
+        (
+            [-40.0, -40.0, -22.0, -22.0, -40.0, -40.0],
+            "even + odd",
+            "4th harmonic",
+        ),
+        ([-120.0; 6], "clean", "No harmonics"),
+    ] {
+        scope[14..20].copy_from_slice(&levels);
+        let output = narrow(8, &scope, 2, show);
+        editor::text_position(&output.shapes, balance);
+        editor::text_position(&output.shapes, strongest);
+    }
+    scope[16] = f32::NAN;
+    let unavailable = narrow(8, &scope, 2, show);
+    assert!(editor::find_text_position(&unavailable.shapes, "clean").is_none());
+}
