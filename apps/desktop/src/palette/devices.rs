@@ -505,8 +505,16 @@ impl Destination {
     pub(super) fn label(self, entry: &Entry, workspace: &Workspace) -> String {
         let (track, detail) = match self {
             Self::New => return "→ New instrument track".into(),
-            Self::Apply { track } => (track, "apply to instrument".into()),
-            Self::ReplaceInstrument { track } => (track, "replace instrument".into()),
+            Self::Apply { track } | Self::ReplaceInstrument { track } => {
+                let name = card_label(workspace, track, DeviceKind::Instrument, 0)
+                    .unwrap_or_else(|| "instrument".into());
+                let verb = if matches!(self, Self::Apply { .. }) {
+                    "apply to"
+                } else {
+                    "replace"
+                };
+                (track, format!("{verb} {name}"))
+            }
             Self::Rack { track, drum, .. } => (
                 track,
                 if drum {

@@ -16,6 +16,7 @@ use crate::settings::Shortcut;
 use crate::{Action, Desktop, View, Workspace, theme};
 
 mod devices;
+mod search;
 mod semantic;
 pub(crate) use devices::{Insert, UndoNotice};
 
@@ -1321,17 +1322,9 @@ impl Palette {
         ));
         let commands = contents.commands.iter().cloned();
         let tools = &contents.tools;
-        let (up, down, enter, enter_press, apply_mode, mode, tab) = ui.input_mut(|input| {
+        let (movement, enter, enter_press, apply_mode, mode, tab) = ui.input_mut(|input| {
             if ime {
-                return (
-                    false,
-                    false,
-                    false,
-                    false,
-                    None,
-                    devices::Mode::default(),
-                    None,
-                );
+                return (0, false, false, None, devices::Mode::default(), None);
             }
             let enter_modifiers = input.events.iter().find_map(|event| match event {
                 egui::Event::Key {
@@ -1347,8 +1340,7 @@ impl Palette {
                 input.consume_key(modifiers, Key::Enter);
             }
             (
-                input.consume_key(Modifiers::NONE, Key::ArrowUp),
-                input.consume_key(Modifiers::NONE, Key::ArrowDown),
+                search::movement(input),
                 input.consume_key(Modifiers::NONE, Key::Enter),
                 enter_modifiers == Some(Modifiers::NONE),
                 enter_modifiers.map(devices::Mode::from),
@@ -1362,41 +1354,7 @@ impl Palette {
                 },
             )
         });
-        if let Some(step) = tab {
-            let filters = [None, Some('>'), Some('@'), Some('+'), Some('#'), Some('~')];
-            let filters = if self.settings_only {
-                &filters[..2]
-            } else if self.modular.is_some() {
-                &filters[..]
-            } else {
-                &filters[..5]
-            };
-            let (prefix, query) = split_prefix(&self.query);
-            let index = filters.iter().position(|item| *item == prefix).unwrap_or(0);
-            let index = (index as isize + step).rem_euclid(filters.len() as isize) as usize;
-            self.query = filters[index].into_iter().chain(query.chars()).collect();
-            self.focus_search = true;
-        }
-        let search = theme::palette::field(
-            ui,
-            egui::TextEdit::singleline(&mut self.query)
-                .hint_text("Search commands, tracks, devices and presets")
-                .desired_width(f32::INFINITY)
-                .char_limit(256),
-        );
-        if std::mem::take(&mut self.focus_search) {
-            search.request_focus();
-        }
-        if tab.is_some()
-            && let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), search.id)
-        {
-            let end = egui::text::CCursor::new(self.query.chars().count());
-            state
-                .cursor
-                .set_char_range(Some(egui::text::CCursorRange::one(end)));
-            state.store(ui.ctx(), search.id);
-        }
-        let query_changed = search.changed() || tab.is_some();
+        let query_changed = self.search_field(ui, tab, ime);
         if query_changed {
             self.index = 0;
             self.selected_tool = None;
@@ -1410,15 +1368,6 @@ impl Palette {
         let query = self.query.to_lowercase();
         let (prefix, query) = split_prefix(&query);
         let empty = query.is_empty() && prefix.is_none();
-        if empty {
-            ui.label(if self.settings_only {
-                "> Settings"
-            } else if self.modular.is_some() {
-                "> Commands · @ Tracks · + Devices · # Presets · ~ Modular"
-            } else {
-                "> Commands · @ Tracks · + Devices · # Presets"
-            });
-        }
         let corrected = semantic::alternate_terms(query).unwrap_or_else(|| alternate_layout(query));
         let meaning = semantic::Query::new(query);
         let alternate_meaning = (corrected != query).then(|| semantic::Query::new(&corrected));
@@ -1565,8 +1514,7 @@ impl Palette {
         }
         self.index = self
             .index
-            .saturating_sub(usize::from(up))
-            .saturating_add(usize::from(down))
+            .saturating_add_signed(movement)
             .min(hits.len() - 1);
         let selected = &hits[self.index].4;
         let selected_tool = match *selected {
@@ -1586,11 +1534,11 @@ impl Palette {
             _ => None,
         };
         let mut picked = if self.selected_device.is_some() || self.selected_navigation.is_some() {
-            (apply_mode.is_some() && (!device_disappeared || up || down)).then_some(self.index)
+            (apply_mode.is_some() && (!device_disappeared || movement != 0)).then_some(self.index)
         } else {
             (enter
-                && (!device_disappeared || up || down)
-                && (!changed || search.changed() || up || down)
+                && (!device_disappeared || movement != 0)
+                && (!changed || query_changed || movement != 0)
                 && (enter_press || !matches!(selected, ResultItem::Command { .. })))
             .then_some(self.index)
         };
@@ -1705,7 +1653,7 @@ impl Palette {
                         .on_hover_text(description)
                         .on_disabled_hover_text("Select a MIDI clip");
                 }
-                if (query_changed || up || down) && index == self.index {
+                if (query_changed || movement != 0) && index == self.index {
                     row.scroll_to_me(None);
                 }
                 if row.clicked() {

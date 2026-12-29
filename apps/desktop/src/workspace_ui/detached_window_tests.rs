@@ -2175,3 +2175,45 @@ fn f1916_palette_paints_the_skin_in_the_device_window_and_reverts_live() {
         assert!(!painted(&ui, color), "retained {color:?}");
     }
 }
+
+#[test]
+fn f1880_device_search_filters_retain_text_and_cancel_on_the_backdrop() {
+    let mut ui = DesktopWindows::new();
+    ui.idle(ROOT);
+    ui.click(ROOT, "Devices");
+    ui.click(ROOT, "Synth: Open this device in a separate window");
+    let device = *ui.children.borrow().output.keys().next().unwrap();
+    let snapshot = ui.app.workspace.as_ref().unwrap().session.stamp();
+    ui.frame(raw(device, true, palette_chord()));
+    ui.frame(raw(device, true, vec![Event::Text("Vo".into())]));
+    ui.idle(device);
+    ui.click(device, "+ Devices");
+    ui.frame(raw(device, true, vec![Event::Text("lt".into())]));
+    let sees =
+        |ui: &DesktopWindows, label| ui.inspect(device, |output| text_is_painted(output, label));
+    assert!(sees(&ui, "+Volt"));
+    assert!(sees(&ui, "→ Keys · replace Synth"));
+    ui.shortcut(device, Key::Tab, Modifiers::SHIFT);
+    assert!(sees(&ui, "@Volt"));
+    ui.click(device, "All");
+    assert!(sees(&ui, "Volt"));
+    let pos = egui::pos2(4.0, 4.0);
+    for pressed in [true, false] {
+        ui.frame(raw(
+            device,
+            true,
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        ));
+    }
+    ui.idle(device);
+    assert!(!palette_drawn(&ui, device));
+    assert_eq!(ui.app.workspace.as_ref().unwrap().session.stamp(), snapshot);
+}
