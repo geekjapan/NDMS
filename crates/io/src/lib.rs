@@ -42,6 +42,8 @@ pub use input::{
 };
 pub use monitor::OutputMonitor;
 use monitor::{MonitorControl, MonitorEndpoint};
+#[cfg(target_os = "macos")]
+pub use workgroup::AudioWorkgroupObserver;
 
 #[cfg(all(windows, target_pointer_width = "64"))]
 use asio as audio;
@@ -408,6 +410,8 @@ impl Counters {
 }
 
 pub struct Output {
+    #[cfg(target_os = "macos")]
+    workgroup_host: workgroup::HostLink,
     // The native stream owns the callback and must dispose it before Control.
     stream: Option<audio::Stream>,
     control: Control,
@@ -476,6 +480,8 @@ impl OutputNegotiation {
             self.device
                 .start(self.config, endpoint, &mut counters, monitor_endpoint)?;
         Ok(Output {
+            #[cfg(target_os = "macos")]
+            workgroup_host: Default::default(),
             stream: Some(stream),
             control,
             monitor,
@@ -486,7 +492,25 @@ impl OutputNegotiation {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn workgroup_uid<'a>(stream: Option<&audio::Stream>, config: &'a OutputConfig) -> Option<&'a str> {
+    match stream {
+        Some(audio::Stream::Native(stream)) if stream.supports_au_workgroup() => {
+            config.device_id.strip_prefix("coreaudio:")
+        }
+        _ => None,
+    }
+}
+
 impl Output {
+    /// Notify the AU host on registration and across reconnects. A live binding
+    /// receives None before the output stops or the observer is replaced.
+    #[cfg(target_os = "macos")]
+    pub fn set_audio_workgroup_observer(&mut self, observer: Option<AudioWorkgroupObserver>) {
+        self.workgroup_host
+            .set(observer, workgroup_uid(self.stream.as_ref(), &self.config));
+    }
+
     /// Inspect the chosen output's settings without opening a stream or changing the device.
     pub fn negotiate(settings: &OutputSettings) -> Result<OutputNegotiation, IoError> {
         settings.validate()?;
@@ -570,10 +594,20 @@ impl Output {
     ) -> Result<OutputConfig, IoError> {
         negotiation.validate_prepared(&renderer)?;
         self.control.stop();
+        #[cfg(target_os = "macos")]
+        self.workgroup_host.detach();
         drop(self.stream.take());
         self.control.reclaim();
         match negotiation.start(renderer, stamp, None, stereo) {
             Ok(replacement) => {
+                #[cfg(target_os = "macos")]
+                let replacement = {
+                    let mut next = replacement;
+                    next.workgroup_host = std::mem::take(&mut self.workgroup_host);
+                    next.workgroup_host
+                        .reconnect(workgroup_uid(next.stream.as_ref(), &next.config));
+                    next
+                };
                 *self = replacement;
                 Ok(self.config.clone())
             }
@@ -1341,6 +1375,8 @@ mod tests {
         let (control, mut endpoint) = ndms_realtime::connect(renderer, stamp);
         let (monitor, audition, mut monitor_endpoint) = monitor::connect();
         let mut out = Output {
+            #[cfg(target_os = "macos")]
+            workgroup_host: Default::default(),
             stream: None,
             control,
             monitor,

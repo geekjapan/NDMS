@@ -50,6 +50,50 @@ pub(crate) fn period_ticks(frames: u32, rate: u32, numer: u32, denom: u32) -> Op
     u32::try_from(ticks).ok().filter(|ticks| *ticks >= 2)
 }
 
+/// Control-thread notification for an isolated Audio Unit host. The host resolves
+/// the Core Audio UID in its own process. None clears a previous association.
+pub type AudioWorkgroupObserver = Box<dyn FnMut(Option<&str>) + Send>;
+
+#[derive(Default)]
+pub(crate) struct HostLink {
+    observer: Option<AudioWorkgroupObserver>,
+    attached: bool,
+}
+
+impl HostLink {
+    pub(crate) fn set(&mut self, observer: Option<AudioWorkgroupObserver>, uid: Option<&str>) {
+        self.detach();
+        self.observer = observer;
+        if let Some(notify) = &mut self.observer {
+            notify(uid);
+            self.attached = uid.is_some();
+        }
+    }
+
+    pub(crate) fn detach(&mut self) {
+        if std::mem::take(&mut self.attached)
+            && let Some(notify) = &mut self.observer
+        {
+            notify(None);
+        }
+    }
+
+    pub(crate) fn reconnect(&mut self, uid: Option<&str>) {
+        if let Some(uid) = uid
+            && let Some(notify) = &mut self.observer
+        {
+            notify(Some(uid));
+            self.attached = true;
+        }
+    }
+}
+
+impl Drop for HostLink {
+    fn drop(&mut self) {
+        self.detach();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -57,6 +101,42 @@ mod tests {
     use ndms_project::ProjectDocument;
     use ndms_realtime::{GraphStamp, connect};
     use std::{path::Path, sync::mpsc, time::Duration};
+
+    #[test]
+    fn isolated_host_clears_the_previous_device_before_reconnecting_or_unsubscribing() {
+        let (send, events) = mpsc::channel();
+        let observer = || {
+            let send = send.clone();
+            Box::new(move |uid: Option<&str>| send.send(uid.map(str::to_owned)).unwrap())
+                as AudioWorkgroupObserver
+        };
+        let mut link = HostLink::default();
+        link.set(Some(observer()), Some("device-a"));
+        link.detach();
+        link.detach();
+        link.reconnect(None);
+        link.reconnect(Some("device-b"));
+        link.set(Some(observer()), Some("device-b"));
+        link.set(None, None);
+        link.set(Some(observer()), None);
+        link.reconnect(Some("device-c"));
+        drop(link);
+        assert_eq!(
+            events.try_iter().collect::<Vec<_>>(),
+            [
+                Some("device-a"),
+                None,
+                Some("device-b"),
+                None,
+                Some("device-b"),
+                None,
+                None,
+                Some("device-c"),
+                None,
+            ]
+            .map(|uid| uid.map(str::to_owned))
+        );
+    }
 
     #[test]
     fn period_uses_actual_device_frames_and_mach_timebase() {
