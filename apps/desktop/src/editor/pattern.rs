@@ -332,7 +332,7 @@ impl Pattern {
         let previous_page = self.page_beat;
         let mut scroll_to_pitch = None;
         let width = (ui.available_width() - ROW_HEADER - 18.0).max(MIN_STEP_WIDTH);
-        let meter = target.song.meter.at_beat(target.clip.start).marker;
+        let meter = target.song.bars.at_beat(target.clip.start).marker;
         let beats_per_bar = meter.beats_per_bar();
         let mut first = 0.0;
         let mut end = length;

@@ -540,3 +540,159 @@ fn f0061_unreadable_markers_warn_and_leave_the_base_signature_editable() {
     assert!(!paints_text(&shown, "3/4", lane));
     assert_eq!(transport(&ui)["meterMarkers"], saved);
 }
+
+/// Beats from the left edge of the time ruler to a bar number on it.
+fn ruler_beat(output: &FullOutput, bar: &str) -> f32 {
+    let ruler = bounds(control(output, "Seek using time ruler").1);
+    let x = std::cell::Cell::new(f32::NAN);
+    paints(output, |shape, clip| {
+        let hit = matches!(shape, Shape::Text(text) if text.galley.text() == bar
+            && ruler.intersect(clip).contains(text.pos));
+        if hit && let Shape::Text(text) = shape {
+            x.set((text.pos.x - 5. - ruler.left()) / 48.);
+        }
+        hit
+    });
+    x.get()
+}
+
+/// Nota counts an unmarked bar on screen as the numerator in quarter beats (Meter.cs
+/// 1-20, TransportViewModel.cs 407-410), and its click every 4n/d (Transport.h 146-158).
+/// Both are the same bar in x/4.
+#[test]
+fn f0061_unmarked_songs_count_screen_bars_by_the_numerator() {
+    for (numerator, denominator) in [(3, 4), (4, 4), (5, 4), (6, 8), (7, 8)] {
+        let name = format!("{numerator}/{denominator}");
+        let bar = f64::from(numerator);
+        let mut ui = unmarked(numerator, denominator);
+        ui.app.dispatch(Action::Seek(bar + 1.5), &ui.ctx);
+        let shown = ui.frame(vec![]);
+        assert!(paints_text(&shown, "2.2.50 bars", SCREEN), "{name}");
+        assert!(
+            (ruler_beat(&shown, "2") - numerator as f32).abs() < 0.01,
+            "{name}"
+        );
+        assert_eq!(signature(&shown), (bar, f64::from(denominator), true));
+        let ruler = bounds(control(&shown, "Seek using time ruler").1);
+        let x = |beat: f32| ruler.left() + beat * 48.;
+        assert_grid_line(&shown, x(numerator as f32), GRID);
+        assert_grid_line(&shown, x(numerator as f32 - 1.), mix(CANVAS, GRID, 0.80));
+        assert_grid_line(&shown, x(0.5), mix(CANVAS, GRID, 0.55));
+
+        let workspace = ui.workspace();
+        assert_eq!(
+            workspace
+                .arrangement
+                .keyboard_loop(&workspace.session, &workspace.song),
+            Command::SetLoop {
+                enabled: true,
+                start_beat: 0.,
+                end_beat: 4. * bar
+            },
+            "{name}"
+        );
+        let click_bar = 4. * bar / f64::from(denominator);
+        assert_eq!(workspace.song.meter.beat_at_bar(1), click_bar, "{name}");
+
+        // A drag in the section lane covers whole bars, and a double-click adds one bar.
+        let sections = bounds(control(&shown, "Arrangement sections").1);
+        let from = pos2(x(0.5), sections.center().y);
+        let to = pos2(x(numerator as f32 + 0.3), from.y);
+        ui.frame(vec![Event::PointerMoved(from), pointer(from, true)]);
+        ui.frame(vec![Event::PointerMoved(to)]);
+        ui.frame(vec![pointer(to, false)]);
+        let section = &ui.workspace().session.document().manifest()["sections"][0];
+        assert_eq!(
+            (&section["start"], &section["length"]),
+            (&json!(0.), &json!(bar)),
+            "{name}"
+        );
+        let empty = pos2(x(numerator as f32 * 2. + 0.05), at(&shown, "Alternate").y);
+        for _ in 0..2 {
+            click(&mut ui, empty, PointerButton::Primary);
+        }
+        let clip = &ui.workspace().session.document().manifest()["tracks"][2]["midiClips"][1];
+        assert_eq!(
+            (&clip["startBeat"], &clip["lengthBeats"]),
+            (&json!(2. * bar), &json!(bar)),
+            "{name}"
+        );
+    }
+}
+
+/// With automated tempo and no markers, Nota's grid and ruler use 4n/d bars
+/// (ArrangementView.cs 3859, ArrangementView.Controls.cs 187). The position does not.
+#[test]
+fn f0061_automated_tempo_rules_unmarked_bars_at_their_written_length() {
+    let mut ui = unmarked(7, 8);
+    let doc = ui.workspace().session.document();
+    let mut manifest = doc.manifest().clone();
+    manifest["master"]["automation"] = json!([{"target": 6, "points": [
+        {"beat": 0, "value": 120}, {"beat": 32, "value": 120}
+    ]}]);
+    let doc = doc.with_manifest(manifest).unwrap();
+    open(&mut ui, doc);
+    ui.app.dispatch(Action::Seek(8.5), &ui.ctx);
+    let shown = ui.frame(vec![]);
+    assert!((ruler_beat(&shown, "2") - 3.5).abs() < 0.01);
+    assert!(paints_text(&shown, "2.2.50 bars", SCREEN));
+    let ruler = bounds(control(&shown, "Seek using time ruler").1);
+    assert_grid_line(&shown, ruler.left() + 3.5 * 48., GRID);
+    assert_grid_line(&shown, ruler.left() + 3. * 48., mix(CANVAS, GRID, 0.80));
+    assert_grid_line(&shown, ruler.left() + 2.5 * 48., mix(CANVAS, GRID, 0.55));
+}
+
+/// Only the numerator reaches Nota's arrangement and clip editors (Meter.cs 21-29,
+/// MainWindow.Detail.cs 714 and 1136-1144), so everything below the transport bar of a
+/// 7/8 song is drawn as in 7/4.
+#[test]
+fn f0061_arrangement_and_clip_editors_draw_unmarked_x8_songs_like_x4() {
+    let draw = |denominator, clip: &str, pattern: bool| {
+        let mut ui = unmarked(7, denominator);
+        let doc = ui.workspace().session.document();
+        let mut manifest = doc.manifest().clone();
+        let phrase = &mut manifest["tracks"][0]["midiClips"][0];
+        (phrase["startBeat"], phrase["lengthBeats"]) = (json!(8), json!(17));
+        manifest["tracks"][2] = json!({"type": 0, "name": "Tape", "audioClips": [
+            {"name": "Take", "startBeat": 8, "lengthBeats": 17, "lengthFrames": 408_000}
+        ]});
+        let doc = doc.with_manifest(manifest).unwrap();
+        open(&mut ui, doc);
+        let shown = ui.frame(vec![]);
+        click(&mut ui, at(&shown, clip), PointerButton::Primary);
+        ui.app.editor_visible = true;
+        let shown = ui.frame(vec![]);
+        assert!(ui.workspace().arrangement.selection.unwrap().clip.is_some());
+        if pattern {
+            click(&mut ui, at(&shown, "Pattern"), PointerButton::Primary);
+        }
+        ui.frame(vec![Event::PointerGone]);
+        ui.frame(vec![])
+            .shapes
+            .into_iter()
+            .filter(|shape| shape.shape.visual_bounding_rect().top() > 200.)
+            .map(|shape| match shape.shape {
+                // A galley also holds its place in the font atlas, which depends on the
+                // digits drawn earlier.
+                Shape::Text(text) => format!(
+                    "{:?} {:?} {:?}",
+                    text.pos,
+                    text.galley.text(),
+                    text.galley.job.sections[0].format.color
+                ),
+                shape => format!("{shape:?}"),
+            })
+            .collect::<Vec<_>>()
+    };
+    for (clip, pattern) in [("Phrase", false), ("Phrase", true), ("Take", false)] {
+        let quarter = draw(4, clip, pattern);
+        let eighth = draw(8, clip, pattern);
+        assert!(quarter.len() > 100, "{clip}: {} shapes", quarter.len());
+        let changed = quarter.iter().zip(&eighth).filter(|(a, b)| a != b).count();
+        assert_eq!(
+            (eighth.len(), changed),
+            (quarter.len(), 0),
+            "{clip}, pattern {pattern}"
+        );
+    }
+}

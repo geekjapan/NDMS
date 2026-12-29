@@ -87,7 +87,7 @@ pub fn one_bar_tail_end(tempo: &TempoMap, meter: &MeterMap, end: u64, sample_rat
     let end_beat = tempo.frame_to_beat(end, sample_rate);
     // A bar line can round down by half a frame at the export rate.
     let marker_beat = tempo.beat_at_seconds((end as f64 + 0.5) / f64::from(sample_rate));
-    let marker = meter.at_beat(marker_beat).marker;
+    let marker = meter.screen_bars().at_beat(marker_beat).marker;
     tempo.beat_to_frame(end_beat + marker.beats_per_bar(), sample_rate)
 }
 

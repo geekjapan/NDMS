@@ -1277,7 +1277,7 @@ impl Editor {
                 },
                 target
                     .song
-                    .meter
+                    .bars
                     .at_beat(clips.origin + editor.first)
                     .marker
                     .beats_per_bar(),
@@ -2652,7 +2652,7 @@ impl Editor {
 
     fn edit_grid<'a>(&self, target: SelectedClip<'a>) -> EditGrid<'a> {
         EditGrid {
-            meter: &target.song.meter,
+            meter: &target.song.bars,
             settings: self.grid_settings,
             zoom: self.zoom.max(4.0),
         }
@@ -3555,12 +3555,12 @@ fn paint_audio_ruler(
         );
         return;
     }
-    let from = song.meter.bar_at_beat(start);
-    let to = song.meter.bar_at_beat(end);
+    let from = song.bars.bar_at_beat(start);
+    let to = song.bars.bar_at_beat(end);
     let labels = (ruler.width() / 38.0).max(1.0) as u32;
     let every = to.saturating_sub(from).div_ceil(labels).max(1);
     for bar in (from..=to).step_by(every as usize) {
-        let x = x_at_beat(song.meter.beat_at_bar(bar));
+        let x = x_at_beat(song.bars.beat_at_bar(bar));
         if !ruler.x_range().contains(x) {
             continue;
         }
@@ -4013,7 +4013,7 @@ fn draw_time_grid(
     let target = clips.active.target;
     let origin = clips.origin;
     let lines = EditGrid {
-        meter: &target.song.meter,
+        meter: &target.song.bars,
         settings,
         zoom: grid.zoom,
     }

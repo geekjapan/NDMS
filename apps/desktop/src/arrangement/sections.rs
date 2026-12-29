@@ -342,13 +342,13 @@ impl Arrangement {
                 result.notice = Some(overlap_note(&sections[index], index));
             }
             if drag.moved {
-                preview = drag.advance(&mut sections, &song.meter, scale.beat(p.x));
+                preview = drag.advance(&mut sections, &song.bars, scale.beat(p.x));
             }
             if !released {
                 self.sections.drag = Some(drag);
             } else if !drag.moved {
                 result.seek = Some(match drag.mode {
-                    Mode::Draft => song.meter.snap_beat_to_bar(drag.press),
+                    Mode::Draft => song.bars.snap_beat_to_bar(drag.press),
                     Mode::Marker { index, .. } | Mode::Reorder { index, .. } => {
                         sections[index].start_beat
                     }

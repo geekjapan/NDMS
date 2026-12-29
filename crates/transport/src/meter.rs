@@ -89,7 +89,7 @@ pub enum ClickAccent {
     Strong,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MeterRegion {
     pub marker: MeterMarker,
     pub start_beat: f64,
@@ -208,6 +208,21 @@ impl MeterMap {
             })
             .collect::<Result<Vec<_>, TimeError>>()?;
         Self::new(&markers).map(Some)
+    }
+
+    /// The bars that screens, export ranges and Session lengths count. Markers keep their
+    /// own bars. Without them Nota counts the base numerator in quarter beats, whatever
+    /// the denominator (Nota.App/Meter.cs), while the click and synced devices keep the
+    /// written 4n/d bar of this map (Transport.h 146-158).
+    pub fn screen_bars(&self) -> Self {
+        if self.has_markers {
+            return self.clone();
+        }
+        let numerator = self.regions[0].marker.numerator;
+        Self {
+            has_markers: false,
+            ..Self::new(&[MeterMarker::new(0, numerator, 4)]).expect("validated numerator")
+        }
     }
 
     /// False when the only region is the base signature.

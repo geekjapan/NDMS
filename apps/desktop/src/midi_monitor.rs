@@ -893,7 +893,7 @@ impl crate::Desktop {
                 .as_ref()
                 .filter(|_| controller.surface_feedback_enabled() && !self.exit_approved)
                 .map(|workspace| {
-                    let meter = &workspace.song.meter;
+                    let meter = &workspace.song.bars;
                     let beat = self.playback.beat.max(0.0);
                     let bar = meter.bar_at_beat(beat);
                     surface::Readback {
@@ -1072,7 +1072,7 @@ impl crate::Desktop {
                 ],
             ),
             Bar(direction) => {
-                let meter = &workspace.song.meter;
+                let meter = &workspace.song.bars;
                 let bar = meter.bar_at_beat(position);
                 let target = if direction > 0 {
                     bar.saturating_add(1)
@@ -1487,6 +1487,27 @@ fn f1055_bundled_transport_and_jog_respect_edges_and_simulator_scope() {
         &ctx,
         false,
     ));
+    // ControlApplier.cs 278-289 winds by the numerator in quarter beats without markers.
+    for (numerator, denominator) in [(3, 4), (4, 4), (6, 8), (7, 8)] {
+        let workspace = app.workspace.as_mut().unwrap();
+        workspace
+            .session
+            .apply(
+                workspace.session.stamp(),
+                &[Command::SetTimeSignature {
+                    numerator,
+                    denominator,
+                }],
+            )
+            .unwrap();
+        workspace.refresh();
+        let bar = f64::from(numerator);
+        app.dispatch(crate::Action::Seek(bar + 1.0), &ctx);
+        for (direction, expected) in [(1, 2.0 * bar), (-1, bar), (-1, 0.0)] {
+            app.dispatch_profile_action(&ctx, ProfileAction::Bar(direction));
+            assert_eq!(app.playback.beat, expected, "{numerator}/{denominator}");
+        }
+    }
     app.dispatch_profile_action(&ctx, ProfileAction::Track(1));
     let workspace = app.workspace.as_ref().unwrap();
     assert_eq!(workspace.selected_track(), workspace.session.track_id(1));

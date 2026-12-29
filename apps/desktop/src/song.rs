@@ -27,7 +27,10 @@ pub const EXPORT_RATE: u32 = 48_000;
 pub struct Song {
     pub tracks: Vec<Track>,
     pub tempo: TempoMap,
+    /// The written signatures, which the click, tempo mapping and meter lane follow.
     pub meter: MeterMap,
+    /// The bars every screen counts. See [`MeterMap::screen_bars`].
+    pub bars: MeterMap,
     pub base_bpm: f64,
     pub automated_tempo: bool,
     pub end_beat: f64,
@@ -276,11 +279,22 @@ impl Song {
         Self {
             tracks,
             tempo,
+            bars: meter.screen_bars(),
             meter,
             base_bpm: number(&data["transport"]["bpm"], 120.0),
             automated_tempo,
             end_beat,
             warnings,
+        }
+    }
+
+    /// The arrangement grid and ruler. With automated tempo and no markers Nota draws them
+    /// at the written 4n/d bar (ArrangementView.TimeAxis.cs 64-65).
+    pub(crate) fn grid_meter(&self) -> &MeterMap {
+        if self.tempo.has_tempo_lane() {
+            &self.meter
+        } else {
+            &self.bars
         }
     }
 

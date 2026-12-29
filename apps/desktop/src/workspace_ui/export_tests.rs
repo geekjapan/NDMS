@@ -371,3 +371,28 @@ fn export_positions_preserve_fractional_beats_across_meter_changes() {
         );
     }
 }
+
+/// ExportWindow.cs 217 and 294-311: a bar and the tail are the numerator in quarter beats.
+#[test]
+fn export_ranges_of_unmarked_songs_count_bars_by_the_numerator() {
+    for (numerator, denominator) in [(3, 4), (4, 4), (6, 8), (7, 8)] {
+        let ctx = Context::default();
+        crate::theme::install_offscreen(&ctx, false);
+        ctx.enable_accesskit();
+        let doc = ProjectDocument::new();
+        let mut manifest = doc.manifest().clone();
+        manifest["transport"]["timeSigNumerator"] = json!(numerator);
+        manifest["transport"]["timeSigDenominator"] = json!(denominator);
+        let workspace = Workspace::new(doc.with_manifest(manifest).unwrap(), &ctx, false);
+        let mut form = ExportForm::new(&workspace);
+        let bar = f64::from(numerator);
+        let tree = frame(&ctx, &mut form, vec![]).0;
+        control(&tree, &format!("1.1.1 → 5.1.1 · {:.1} s", bar * 2.0));
+        assert_eq!(parse_position(&form.meter, "3.2.3"), Some(2.0 * bar + 1.5));
+        assert_eq!(position_text(&form.meter, 2.0 * bar + 1.5), "3.2.3");
+        assert_eq!(
+            one_bar_tail_end(&form.tempo, &form.meter, 0, RATE),
+            u64::from(RATE / 2) * numerator as u64
+        );
+    }
+}

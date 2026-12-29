@@ -256,7 +256,7 @@ impl Arrangement {
         let saved = LoopRegion::read(session);
         self.selection_loop(session, song)
             .filter(|&selected| selected != saved)
-            .unwrap_or_else(|| saved.toggled(&song.meter))
+            .unwrap_or_else(|| saved.toggled(&song.bars))
             .command()
     }
 
@@ -275,7 +275,7 @@ impl Arrangement {
         enabled: bool,
     ) -> Option<Command> {
         let saved = LoopRegion::read(session);
-        let range = saved.with_default_span(&song.meter).range_text(&song.meter);
+        let range = saved.with_default_span(&song.bars).range_text(&song.bars);
         let label = preferences.ui_language().text("Loop");
         let response = ui
             .add_enabled(
@@ -296,10 +296,10 @@ impl Arrangement {
         });
         response.clicked().then(|| {
             let region = if saved.enabled {
-                saved.toggled(&song.meter)
+                saved.toggled(&song.bars)
             } else {
                 self.selection_loop(session, song)
-                    .unwrap_or_else(|| saved.toggled(&song.meter))
+                    .unwrap_or_else(|| saved.toggled(&song.bars))
             };
             region.command()
         })
@@ -369,7 +369,7 @@ impl Arrangement {
         {
             let beat = scale.beat(point.x).max(0.0);
             if crate::workspace_ui::pointer_double_click(&response) && saved.contains(beat) {
-                displayed = saved.toggled(&song.meter);
+                displayed = saved.toggled(&song.bars);
                 output.commands.push(displayed.command());
             } else {
                 response.request_focus();
@@ -395,7 +395,7 @@ impl Arrangement {
             };
             let selection = self.selection_loop(session, song);
             let region = if ui.button(toggle).clicked() {
-                Some(saved.toggled(&song.meter))
+                Some(saved.toggled(&song.bars))
             } else if ui
                 .add_enabled(selection.is_some(), Button::new("Loop selection"))
                 .clicked()

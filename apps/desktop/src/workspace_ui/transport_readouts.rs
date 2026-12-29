@@ -65,15 +65,17 @@ pub(super) fn position(
     let (text, unit) = if *show_time {
         (super::time_ruler::time_text(clock.seconds, 3), "time")
     } else {
-        let (bar, bar_start) = if let Some(meter) = clock.scene_meter {
-            let length = meter.beats_per_bar();
+        let (bar, bar_start, denominator) = if let Some(meter) = clock.scene_meter {
+            // A scene signature reaches the screens as its numerator, like the base one.
+            let length = f64::from(meter.numerator);
             let bar = (clock.beat / length).floor() as u32;
-            (bar, f64::from(bar) * length)
+            (bar, f64::from(bar) * length, 4)
         } else {
-            let bar = song.meter.bar_at_beat(clock.beat);
-            (bar, song.meter.beat_at_bar(bar))
+            let bar = song.bars.bar_at_beat(clock.beat);
+            let marker = song.bars.at_bar(bar).marker;
+            (bar, song.bars.beat_at_bar(bar), marker.denominator)
         };
-        let pulses = (clock.beat - bar_start).max(0.0) * f64::from(clock.meter.denominator) / 4.0;
+        let pulses = (clock.beat - bar_start).max(0.0) * f64::from(denominator) / 4.0;
         let pulse = (pulses.floor() as u32).saturating_add(1);
         let ticks = (pulses.fract() * 100.0) as u32;
         (
@@ -252,6 +254,44 @@ impl Field {
                 .into_iter()
                 .min_by(|a, b| (a - value).abs().total_cmp(&(b - value).abs()))
                 .unwrap_or(4.0),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A launched scene sets the numerator every screen counts with (MainWindow.axaml.cs
+    /// 330-343 and 1022, TransportViewModel.cs 407-410).
+    #[test]
+    fn a_scene_signature_counts_bars_by_its_numerator() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let document = ndms_project::ProjectDocument::new();
+        let workspace = Workspace::new(document, &ctx, false);
+        for (numerator, denominator) in [(3, 4), (6, 8), (7, 8)] {
+            let meter = MeterMarker::new(0, numerator, denominator);
+            let clock = Clock {
+                beat: f64::from(numerator) + 1.5,
+                bpm: 120.0,
+                meter,
+                meter_locked: false,
+                scene_meter: Some(meter),
+                seconds: 0.0,
+            };
+            let output = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    position(ui, &workspace.song, &clock, &mut false, Language::English);
+                });
+            });
+            let tree = output.platform_output.accesskit_update.unwrap();
+            assert!(
+                tree.nodes
+                    .iter()
+                    .any(|(_, node)| node.value() == Some("2.2.50 bars")),
+                "{numerator}/{denominator}"
+            );
         }
     }
 }

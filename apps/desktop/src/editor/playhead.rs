@@ -232,7 +232,7 @@ impl Trim {
         let target = clips.active.target;
         if let Some(scene) = target.session_slot {
             // A Session clip has a loop length, no movable origin or arrangement seek.
-            let bar = target.song.meter.at_beat(0.).marker.beats_per_bar().max(1.);
+            let bar = target.song.bars.at_beat(0.).marker.beats_per_bar().max(1.);
             let length = if x == self.anchor_x {
                 length
             } else {
@@ -302,7 +302,7 @@ impl Editor {
                 Edge::End => end = trim.beat,
             }
             let ticks = ((end - start) * 4.).round_ties_even() as u64;
-            let bar = (target.song.meter.at_beat(start).marker.beats_per_bar() * 4.)
+            let bar = (target.song.bars.at_beat(start).marker.beats_per_bar() * 4.)
                 .round()
                 .max(1.) as u64;
             painter.rect_filled(ruler, 0., WELL);

@@ -453,6 +453,53 @@ fn unreadable_meter_markers_fall_back_to_the_base_signature() {
     }
 }
 
+/// Nota.App/Meter.cs counts the numerator in quarter beats when a song has no markers.
+#[test]
+fn screens_change_only_unmarked_bars_with_other_denominators() {
+    let map = |transport| MeterMap::from_manifest(&json!({"transport": transport})).unwrap();
+    for (numerator, denominator) in [(3, 4), (4, 4), (5, 4), (6, 8), (7, 8), (3, 2)] {
+        let map = map(json!({"timeSigNumerator":numerator,"timeSigDenominator":denominator}));
+        let bars = map.screen_bars();
+        assert!(!bars.has_markers());
+        assert_eq!(bars.beat_at_bar(3), 3.0 * f64::from(numerator));
+        assert_eq!(bars.regions() == map.regions(), denominator == 4);
+    }
+    let marked = map(
+        json!({"timeSigNumerator":6,"timeSigDenominator":8,"meterMarkers":[
+            {"bar":0,"numerator":7,"denominator":8,"gridCount":2,"gridAccents":2},
+            {"bar":2,"numerator":3,"denominator":4}
+        ]}),
+    );
+    assert!(marked.screen_bars().has_markers());
+    assert_eq!(marked.screen_bars().regions(), marked.regions());
+}
+
+/// Transport.h 146-158: an unmarked song accents every 4n/d quarter beats, although Nota's
+/// screens count n (Meter.cs). The two agree only in x/4.
+#[test]
+fn unmarked_clicks_accent_the_written_bar() {
+    for (numerator, denominator, strong) in [
+        (6, 8, [0, 72_000, 144_000]),
+        (7, 8, [0, 84_000, 168_000]),
+        (3, 4, [0, 72_000, 144_000]),
+        (4, 4, [0, 96_000, 192_000]),
+    ] {
+        let manifest = json!({"transport": {"bpm": 120, "metronomeOn": true,
+            "timeSigNumerator": numerator, "timeSigDenominator": denominator}});
+        let mut transport = Transport::from_manifest(&manifest, 48_000).unwrap();
+        transport.play(false);
+        transport.process_block(192_001, |segment| {
+            let accents = segment
+                .clicks()
+                .filter(|(_, accent)| *accent == ClickAccent::Strong)
+                .map(|(frame, _)| frame)
+                .take(3)
+                .collect::<Vec<_>>();
+            assert_eq!(accents, strong, "{numerator}/{denominator}");
+        });
+    }
+}
+
 #[test]
 fn tap_tempo_ignores_bounce_and_recovers_after_tempo_change() {
     let mut tap = TapTempo::default();
