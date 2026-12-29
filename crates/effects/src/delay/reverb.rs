@@ -386,6 +386,13 @@ impl Processor for Reverb {
         }
     }
 
+    fn advance_offline_history(&mut self, frames: usize) {
+        if let Some(meter) = &mut self.meter {
+            meter.prepare_offline_span();
+            meter.push_silence(frames, self.rate);
+        }
+    }
+
     fn process(&mut self, frames: &mut [Frame], _context: ProcessContext<'_>) {
         if frames.is_empty() {
             return;
