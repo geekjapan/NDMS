@@ -441,3 +441,49 @@ fn grain_browser_drop_commits_real_pcm_and_paints_the_live_cloud_on_it() {
             .is_none()
     );
 }
+
+#[test]
+fn grain_legacy_edits_keep_held_notes_but_a_root_change_requires_repreparation() {
+    use crate::playback::RoutingEdit;
+
+    let mut manifest = document().manifest().clone();
+    manifest["tracks"][0]["instrument"]["sampler"] = json!({"params":[0.125,0.5],"rootNote":60});
+    let mut session = ProjectSession::new(document().with_manifest(manifest).unwrap());
+    let track = session.track_id(0).unwrap();
+    let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let mut playing = Renderer::prepare(session.document(), 48_000).unwrap();
+    let mut out = [[0.; 2]; 2048];
+    playing.process(&mut out);
+    for (index, value) in [(0, 0.55), (19, 0.), (19, 0.8)] {
+        let before = RoutingEdit::before(&session);
+        session
+            .apply_manual(
+                session.stamp(),
+                &[Command::SetDeviceParameter {
+                    device,
+                    index,
+                    value,
+                }],
+            )
+            .unwrap();
+        assert!(before.instrument_controls(&session));
+        let mut next = Renderer::prepare(session.document(), 48_000).unwrap();
+        assert!(next.continue_routing_from(&mut playing));
+        next.continue_session_wires(&mut playing, true);
+        next.process(&mut out);
+        assert_eq!(out.iter().flatten().any(|s| s.abs() > 0.001), value != 0.);
+        playing = next;
+    }
+    let before = RoutingEdit::before(&session);
+    session
+        .apply_manual(
+            session.stamp(),
+            &[Command::SetSampleRoot {
+                track,
+                kind: SampleInstrumentKind::Grain,
+                root: 62,
+            }],
+        )
+        .unwrap();
+    assert!(!before.instrument_controls(&session));
+}

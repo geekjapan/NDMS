@@ -1085,6 +1085,11 @@ pub fn sampler_parameter_values(sampler: &Value) -> Result<Vec<f32>, InstrumentE
     sampler::read_parameter_values(sampler, None)
 }
 
+/// Resolve legacy inline Grain controls over the binary state, as in playback.
+pub fn grain_controls(sampler: &Value, state: Option<&[u8]>) -> Result<Vec<f32>, InstrumentError> {
+    Ok(grain::Grain::parameters(sampler, state)?.to_vec())
+}
+
 pub fn grain_parameter_state(sampler: &Value, state: &[u8]) -> Result<Vec<u8>, InstrumentError> {
     let values = grain::Grain::parameters(sampler, Some(state))?;
     Ok(values.into_iter().flat_map(f32::to_le_bytes).collect())
@@ -1224,6 +1229,11 @@ pub fn compatible_control_edit(
             return Ok(false);
         }
         (values.to_vec(), new_values.to_vec())
+    } else if kind == grain::REGISTRATION.kind {
+        (
+            grain_controls(&before.1["sampler"], old.as_deref())?,
+            grain_controls(&after.1["sampler"], next.as_deref())?,
+        )
     } else {
         if parameter_state(kind, old.as_deref())?.1 != parameter_state(kind, next.as_deref())?.1 {
             return Ok(false);
@@ -1251,6 +1261,9 @@ pub fn read_parameter_values(
     let state = load_state(doc, instrument)?;
     if kind == sampler::REGISTRATION.kind {
         return sampler::read_parameter_values(&instrument["sampler"], state.as_deref());
+    }
+    if kind == grain::REGISTRATION.kind {
+        return grain_controls(&instrument["sampler"], state.as_deref());
     }
     parameter_values(kind, state.as_deref())
 }
