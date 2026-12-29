@@ -247,7 +247,13 @@ impl Roll {
         let target = tree
             .nodes
             .iter()
-            .find(|(_, node)| node.label() == Some(label) || node.value() == Some(label))
+            .filter(|(_, node)| node.label() == Some(label) || node.value() == Some(label))
+            .min_by_key(|(_, node)| {
+                (
+                    node.label() != Some(label),
+                    !node.supports_action(Action::Click),
+                )
+            })
             .unwrap_or_else(|| {
                 panic!(
                     "missing {label}: {:?}",

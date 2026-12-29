@@ -184,3 +184,96 @@ fn simultaneous_hits_match_nota_after_blending_and_keep_original_metadata() {
         assert_eq!(roll.notes(0), original);
     }
 }
+
+fn preview(roll: &Roll) -> Value {
+    let stamp = roll.session.stamp();
+    let (_, commands) = roll
+        .editor
+        .piano_preview(stamp)
+        .expect("pending MIDI preview");
+    roll.session
+        .preview(stamp, commands)
+        .unwrap()
+        .document()
+        .manifest()["tracks"][0]["midiClips"][0]["notes"]
+        .clone()
+}
+
+#[test]
+fn seed_and_warp_use_the_saved_quantize_step_independently_of_zoom() {
+    for (prefs, step) in [
+        (json!({}), 0.25),
+        (json!({"quantize_step":2}), 0.5),
+        (
+            json!({"quantize_step":2,"quantize_triplet":true}),
+            1.0 / 3.0,
+        ),
+    ] {
+        let prefs: crate::editor::ClipPanelPreferences = serde_json::from_value(prefs).unwrap();
+        let saved = serde_json::to_string(&prefs).unwrap();
+        for warp in [false, true] {
+            let mut roll = Roll::with_note_fixture(false, |notes| {
+                if warp {
+                    notes[1]["start"] = json!(1.14);
+                } else {
+                    notes[1]["start"] = json!(0.5);
+                    notes.as_array_mut().unwrap().truncate(2);
+                }
+            });
+            roll.editor.clip_panel = serde_json::from_str(&saved).unwrap();
+            roll.editor.zoom = 40.0;
+            if warp {
+                roll.generate("Time Warp", true);
+                for label in ["More…", "Curve", "Snap to Grid", "More…"] {
+                    assert!(roll.control(label).1.is_empty());
+                }
+            } else {
+                roll.generate("Seed", false);
+            }
+            let notes = preview(&roll);
+            let expected = if warp {
+                (0.64_f64 / step).round() * step
+            } else {
+                step
+            };
+            close(&notes[1]["start"], 0.5 + expected);
+            roll.editor.zoom = 800.0;
+            assert!(roll.frame(Vec::new()).1.is_empty());
+            assert_eq!(preview(&roll), notes);
+            let (_, commands) = roll.control("Apply");
+            roll.apply(&commands);
+            assert_eq!(roll.notes(0), array(&notes));
+            assert!(roll.editor.piano_preview(roll.session.stamp()).is_none());
+            roll.undo();
+        }
+    }
+}
+
+#[test]
+fn hiding_generate_stops_audition_and_reopens_the_tool_on_current_notes() {
+    let mut roll = Roll::new();
+    roll.generate("Span", true);
+    let initial = preview(&roll);
+    assert!(roll.control("Display").1.is_empty());
+    assert!(roll.editor.piano_preview(roll.session.stamp()).is_none());
+    assert!(!roll.session.can_undo());
+    roll.apply(&[Command::SetNoteVelocity {
+        note: roll.ids(0)[0],
+        velocity: 0.42,
+    }]);
+    assert!(roll.control("Generate").1.is_empty());
+    let refreshed = preview(&roll);
+    assert_ne!(refreshed, initial);
+    close(&refreshed[0]["velocity"], 0.42);
+    close(&refreshed[0]["length"], 0.25);
+    assert!(roll.control("Cancel").1.is_empty());
+    assert!(roll.control("Generate").1.is_empty());
+    assert!(roll.editor.piano_preview(roll.session.stamp()).is_none());
+    assert!(roll.control("Choose tool").1.is_empty());
+    assert!(roll.control("Span").1.is_empty());
+    assert_eq!(preview(&roll), refreshed);
+    roll.selection.clip = Some(1);
+    assert!(roll.frame(Vec::new()).1.is_empty());
+    assert!(roll.editor.piano_preview(roll.session.stamp()).is_none());
+    roll.undo();
+}

@@ -215,12 +215,17 @@ impl Generate {
         self.preview = None;
     }
 
-    pub(in crate::editor) fn close(&mut self) {
+    pub(in crate::editor) fn hide(&mut self) {
         self.open = false;
+        self.scope = None;
+        self.cancel();
+    }
+
+    pub(in crate::editor) fn close(&mut self) {
+        self.hide();
         self.tool = None;
         self.note_scope_clip = None;
         self.whole_selection = false;
-        self.cancel();
     }
 
     pub(in crate::editor) fn open(&mut self) {
@@ -977,6 +982,13 @@ impl Editor {
         out: &mut Vec<Command>,
     ) -> bool {
         let target = clips.active.target;
+        let prefs = self.clip_panel;
+        let grid = STEPS[prefs.quantize_step.min(STEPS.len() - 1)].0
+            * if prefs.quantize_triplet {
+                2.0 / 3.0
+            } else {
+                1.0
+            };
         let targets: Vec<_> = std::iter::once(clips.active)
             .chain(
                 clips
@@ -992,7 +1004,7 @@ impl Editor {
                 clip: open.target,
                 context: ToolContext {
                     len: source_length(open.target),
-                    grid: self.edit_grid(open.target).step(open.target.clip.start),
+                    grid,
                     scale: self.scale,
                     bpm: open.target.song.tempo.bpm_at(open.target.clip.start),
                     seed: 1,
