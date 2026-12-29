@@ -1290,7 +1290,11 @@ impl Effects {
                 .iter()
                 .filter_map(|route| Some((route, route.insert_child(slot)?)))
             {
-                match (route.value.get(), child, &mut *effect) {
+                let NodeId::Track(track) = id.node else {
+                    continue;
+                };
+                let value = route.insert_value(&tracks[track], frame, &mut span);
+                match (value, child, &mut *effect) {
                     (Some(value), None, effect) if !touched(route.parameter) => {
                         effect.set_parameter(route.parameter, value);
                     }

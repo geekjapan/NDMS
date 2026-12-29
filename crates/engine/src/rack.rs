@@ -667,16 +667,21 @@ impl TrackMidi {
         })
     }
 
-    pub(crate) fn child_cc_value(&self, rack: usize, chain: usize, slot: usize) -> Option<f32> {
+    pub(crate) fn child_step_cc(
+        &self,
+        rack: usize,
+        chain: usize,
+        slot: usize,
+    ) -> Option<&ndms_midi_effects::StepCc> {
         self.stages.iter().find_map(|stage| match stage {
-            MidiStage::Rack(index, stage) if *index == rack => stage.child_cc_value(chain, slot),
+            MidiStage::Rack(index, stage) if *index == rack => stage.child_step_cc(chain, slot),
             _ => None,
         })
     }
 
-    pub(crate) fn cc_value(&self, source: usize) -> Option<f32> {
+    pub(crate) fn step_cc(&self, source: usize) -> Option<&ndms_midi_effects::StepCc> {
         self.stages.iter().find_map(|stage| match stage {
-            MidiStage::Leaf(first, chain) => chain.cc_value(source.checked_sub(*first)?),
+            MidiStage::Leaf(first, chain) => chain.step_cc(source.checked_sub(*first)?),
             _ => None,
         })
     }

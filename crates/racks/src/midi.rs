@@ -190,6 +190,10 @@ impl MidiRack {
         Some(&mut branch.effects)
     }
 
+    pub fn child_step_cc(&self, chain: usize, slot: usize) -> Option<&ndms_midi_effects::StepCc> {
+        self.branches.get(chain)?.effects.step_cc(slot)
+    }
+
     pub fn child_cc_value(&self, chain: usize, slot: usize) -> Option<f32> {
         self.branches.get(chain)?.effects.cc_value(slot)
     }

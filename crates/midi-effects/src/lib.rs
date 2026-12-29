@@ -11,6 +11,7 @@ mod scale;
 mod settings;
 mod velocity;
 
+pub use arp::StepCc;
 pub use observation::MidiEffectObserver;
 pub use scale::SCALE_MASKS;
 pub use settings::{MidiEffectKind, Parameter};
@@ -661,8 +662,12 @@ impl MidiChain {
 
     /// Latest Arp CC lane output. The host resolves the destination and applies the depth.
     pub fn cc_value(&self, device: usize) -> Option<f32> {
+        self.step_cc(device).map(StepCc::latest)
+    }
+
+    pub fn step_cc(&self, device: usize) -> Option<&StepCc> {
         match &self.devices.get(device)?.effect {
-            Effect::Arp(arp) => Some(arp.cc_value()),
+            Effect::Arp(arp) => Some(&arp.cc),
             _ => None,
         }
     }

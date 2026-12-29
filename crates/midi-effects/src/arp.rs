@@ -25,13 +25,52 @@ struct Release {
     beat: f64,
 }
 
+/// A MIDI pass can finish several steps before the matching audio pass begins.
+/// Save the previous value at each step to reconstruct the last block in order.
+pub struct StepCc {
+    value: f32,
+    changes: VecDeque<(u64, f32)>,
+}
+
+impl StepCc {
+    pub const HISTORY_FRAMES: usize = 256;
+
+    fn set(&mut self, frame: u64, value: f32) {
+        if value == self.value {
+            return;
+        }
+        if self.changes.back().is_none_or(|&(last, _)| last != frame) {
+            if self.changes.len() == Self::HISTORY_FRAMES {
+                self.changes.pop_front();
+            }
+            self.changes.push_back((frame, self.value));
+        }
+        self.value = value;
+    }
+
+    pub fn latest(&self) -> f32 {
+        self.value
+    }
+
+    /// Return the value at this frame and stop the audio span at the next step.
+    pub fn at(&self, frame: u64, span: &mut usize) -> f32 {
+        let next = self.changes.partition_point(|&(at, _)| at <= frame);
+        if let Some(&(at, previous)) = self.changes.get(next) {
+            *span = (*span).min((at - frame) as usize);
+            previous
+        } else {
+            self.value
+        }
+    }
+}
+
 pub(crate) struct Arp {
     held: Vec<Note>,
     physical: u8,
     repeats: VecDeque<Pulse>,
     releases: Vec<Release>,
     phase: f64,
-    cc_value: f32,
+    pub(crate) cc: StepCc,
     step: i32,
     pattern: i32,
     chord: [u8; MAX_HELD],
@@ -46,7 +85,10 @@ impl Default for Arp {
             repeats: VecDeque::with_capacity(MAX_REPEATS),
             releases: Vec::with_capacity(MAX_RELEASES),
             phase: 0.0,
-            cc_value: 0.0,
+            cc: StepCc {
+                value: 0.,
+                changes: VecDeque::with_capacity(StepCc::HISTORY_FRAMES),
+            },
             step: -1,
             pattern: -1,
             chord: [0; MAX_HELD],
@@ -56,10 +98,6 @@ impl Default for Arp {
 }
 
 impl Arp {
-    pub(crate) fn cc_value(&self) -> f32 {
-        self.cc_value
-    }
-
     pub(crate) fn restart(&mut self, beat: f64) {
         self.phase = beat;
         self.repeats.clear();
@@ -80,6 +118,7 @@ impl Arp {
     }
 
     pub(crate) fn reset(&mut self) {
+        self.cc.changes.clear();
         self.held.clear();
         self.physical = 0;
         self.repeats.clear();
@@ -90,6 +129,7 @@ impl Arp {
     }
 
     pub(crate) fn time_jump(&mut self, delta: f64) {
+        self.cc.changes.clear();
         self.phase += delta;
         for pulse in &mut self.repeats {
             pulse.on_beat += delta;
@@ -312,7 +352,8 @@ impl Arp {
         self.step = lane as i32;
         self.pattern = pattern.min(1 << 30) as i32;
         let value = |number: usize| p[13 + number * 16 + lane];
-        self.cc_value = value(6) / 127.0;
+        self.cc
+            .set(block.sample(song(position)).max(0) as u64, value(6) / 127.0);
         if value(5) < 0.5 || rnd(absolute, 11) >= f64::from(value(2).clamp(0.0, 1.0)) {
             return;
         }
