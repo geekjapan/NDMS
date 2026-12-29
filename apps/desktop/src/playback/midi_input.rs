@@ -563,7 +563,6 @@ mod tests {
         assert!(labels.contains("Keyboard 1 · Not connected (16 MIDI input limit)"));
 
         app.settings.current.set_performance_midi_input(2, false);
-        app.playback.midi_input.retry_at = Some(Instant::now());
         opened.clear();
         let keyboard = Subscription::synthetic_for_test();
         app.poll_performance_midi(&ctx, |id| {
@@ -779,6 +778,43 @@ mod tests {
         poll(&mut input, &mut control, &mut audio);
         assert_eq!(control.pressed_pitches(graph, 0), (1 << 60) | (1 << 61));
         assert_eq!(control.pressed_pitches(graph, 1), 0);
+    }
+
+    #[test]
+    fn a_missing_input_does_not_delay_a_new_keyboard_or_a_changed_route() {
+        let (session, mut control, mut audio) = setup();
+        let graph = stamp(&session);
+        let ctx = Context::default();
+        let mut input = Inputs::default();
+        let mut settings = Preferences::default();
+        settings.set_performance_midi_input(-35, true);
+        let mut poll = |settings: &Preferences, keyboard: &Subscription| {
+            let result = input.poll(&ctx, Some(&mut control), Some(&session), settings, |id| {
+                if id == 71 {
+                    Ok(keyboard.musical_peer_for_test())
+                } else {
+                    Err(ndms_io::IoError::MidiPortUnavailable(id))
+                }
+            });
+            audio.process(&mut [[0.; 2]; 128]);
+            (control.pressed_pitches(graph, 0), result.is_some())
+        };
+        let old = Subscription::synthetic_for_test();
+        assert_eq!(poll(&settings, &old), (0, false));
+        settings.set_performance_midi_input(71, true);
+        old.queue_packet_for_test(packet(0x91, 60, 96));
+        assert_eq!(poll(&settings, &old), (1 << 60, false));
+
+        settings.midi_mpe.enabled = false;
+        old.queue_packet_for_test(packet(0x91, 61, 96));
+        let current = Subscription::synthetic_for_test();
+        current.queue_packet_for_test(packet(0x91, 62, 96));
+        assert_eq!(poll(&settings, &current), (1 << 62, false));
+        current.queue_poll_for_test(MidiInputPoll::Disconnected);
+        assert_eq!(poll(&settings, &current), (0, true));
+        let returned = Subscription::synthetic_for_test();
+        returned.queue_packet_for_test(packet(0x91, 63, 96));
+        assert_eq!(poll(&settings, &returned), (1 << 63, false));
     }
 
     #[test]
