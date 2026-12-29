@@ -32,6 +32,7 @@ pub(super) struct Context<'a> {
 pub(super) struct Access<'a> {
     pub session: Option<&'a ProjectSession>,
     pub scripts: Option<&'a crate::scripting::ScriptPanel>,
+    pub device: Option<super::device::Device>,
     pub script_context: Option<&'a str>,
     pub previous: Option<&'a str>,
     pub chat_full: bool,
@@ -169,9 +170,12 @@ impl LocalPanel {
             .and_then(|p| p.run.as_ref())
             .or(self.continuation.as_ref());
         if let Some(run) = active
-            && let Err(reason) =
-                run.offer
-                    .current(access.session, target.map(|t| t.track), access.scripts)
+            && let Err(reason) = run.offer.current(
+                access.session,
+                target.map(|t| t.track),
+                access.device,
+                access.scripts,
+            )
         {
             self.cancel();
             self.status = Some(reason);
@@ -530,6 +534,7 @@ impl LocalPanel {
                     session,
                     access.scripts,
                     target.map(|t| t.track),
+                    access.device,
                     request,
                     access.previous,
                     &self.pinned,
@@ -538,13 +543,23 @@ impl LocalPanel {
         });
         let submission = match (mode, context) {
             (Mode::Ask, _) => Some((None, ask_prompt(request, access.script_context))),
-            (Mode::Act, Some(context)) if offer.is_some() => Some((
-                Some(context.target),
-                format!(
-                    "Propose one tool call at a time. After reviewing the results, answer in text when done. Use trackId {} for the selected track. Request: {request}",
-                    serde_json::json!(context.target.track)
-                ),
-            )),
+            (Mode::Act, Some(context)) if offer.is_some() => {
+                let track = context.target.track;
+                let device = access
+                    .device
+                    .map(|device| {
+                        format!(
+                            " Use device {} for the selected device.",
+                            device.address(track)
+                        )
+                    })
+                    .unwrap_or_default();
+                let prompt = format!(
+                    "Propose one tool call at a time. Use apply_edits for related mix changes. Answer in text when done. Use trackId {} for the selected track.{device} Request: {request}",
+                    serde_json::json!(track)
+                );
+                Some((Some(context.target), prompt))
+            }
             (Mode::Act, Some(context)) => {
                 act_prompt(request, context.session, context.target.track)
                     .map(|prompt| (Some(context.target), prompt))

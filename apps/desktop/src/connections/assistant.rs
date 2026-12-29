@@ -10,6 +10,7 @@ use serde_json::Value;
 
 use crate::{scripting::ScriptPanel, theme};
 
+mod device;
 mod history;
 mod local;
 pub(crate) mod manual;
@@ -53,6 +54,7 @@ struct Proposal {
 struct Draft {
     tempo: Option<f64>,
     track: Option<TrackId>,
+    device: Option<device::Device>,
     volume: Option<f64>,
     name: Option<String>,
 }
@@ -228,6 +230,7 @@ impl AssistantPanel {
             recording,
             local::Access {
                 session,
+                device: self.draft.device.filter(|_| mode == Mode::Act),
                 scripts: scripts.map(|(panel, _)| panel),
                 previous: self.history.previous_question(),
                 chat_full: self.history.full(),
@@ -525,8 +528,10 @@ impl Draft {
         if self.track != previous {
             self.volume = None;
             self.name = None;
+            self.device = None;
         }
-        if let Some((_, track)) = self.selected(session) {
+        if let Some((id, track)) = self.selected(session) {
+            device::choose(ui, session, id, track, &mut self.device);
             ui.horizontal(|ui| {
                 let volume = track["volume"].as_f64().unwrap_or(1.0);
                 if toggle(ui, &mut self.volume, "Volume", volume)
@@ -695,7 +700,7 @@ mod tests {
                 tempo: Some(148.0),
                 track: session.track_id(0),
                 volume: Some(0.35),
-                name: None,
+                ..Default::default()
             },
             ..Default::default()
         };

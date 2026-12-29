@@ -15,7 +15,9 @@ use ndms_session::{ProjectSession, Stamp, TrackId};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{AssistantAction, AssistantPanel, Status, history::Turn, model_summary};
+use super::{
+    AssistantAction, AssistantPanel, Status, device::Device, history::Turn, model_summary,
+};
 use crate::{
     mcp_scripts::public_script_error,
     scripting::{ScriptPanel, ScriptPublication},
@@ -25,12 +27,13 @@ use crate::{
 static SELECTOR: LazyLock<ToolSelector> =
     LazyLock::new(|| ToolSelector::new(Toolsets::default().assistant_tools()));
 
-fn in_scope(tool: &ToolDescriptor, track: Option<TrackId>) -> bool {
+fn in_scope(tool: &ToolDescriptor, track: Option<TrackId>, device: Option<Device>) -> bool {
     if tool.group == "User" {
         return true;
     }
     let fields = &tool.schema["properties"];
-    (track.is_some() || fields.get("trackId").is_none()) && fields.get("device").is_none()
+    (track.is_some() || fields.get("trackId").is_none())
+        && (device.is_some() || fields.get("device").is_none())
 }
 
 struct Grant {
@@ -112,6 +115,7 @@ pub(super) struct Offer {
     grants: HashMap<String, Grant>,
     stamp: Stamp,
     track: Option<TrackId>,
+    device: Option<Device>,
     pub question: String,
     pub expires: Instant,
 }
@@ -126,6 +130,7 @@ impl Offer {
         session: &ProjectSession,
         scripts: Option<&ScriptPanel>,
         track: Option<TrackId>,
+        device: Option<Device>,
         question: &str,
         previous: Option<&str>,
         pinned: &[String],
@@ -139,12 +144,20 @@ impl Offer {
         let pinned = pinned
             .iter()
             .map(String::as_str)
-            .chain(["get_transport", "apply_edits"])
+            .chain([
+                "get_transport",
+                "apply_edits",
+                "list_devices",
+                "list_midi_fx",
+                "describe_device",
+                "get_device_state",
+                "set_device_params",
+            ])
             .collect::<Vec<_>>();
         let mut tools = SELECTOR
             .pick(question, previous, mode, &pinned, &published.tools)
             .into_iter()
-            .filter(|tool| in_scope(tool, track))
+            .filter(|tool| in_scope(tool, track, device))
             .cloned()
             .collect::<Vec<_>>();
         tools.push(ToolDescriptor {
@@ -170,6 +183,7 @@ impl Offer {
             grants: published.grants,
             stamp: session.stamp(),
             track,
+            device,
             question: question.into(),
             expires: Instant::now() + Duration::from_secs(300),
         }
@@ -179,13 +193,16 @@ impl Offer {
         &self,
         session: Option<&ProjectSession>,
         track: Option<TrackId>,
+        device: Option<Device>,
         scripts: Option<&ScriptPanel>,
     ) -> Result<(), &'static str> {
         if Instant::now() >= self.expires {
             return Err("Tool request expired. Send a fresh request.");
         }
         let session = session
-            .filter(|session| session.stamp() == self.stamp && track == self.track)
+            .filter(|session| {
+                session.stamp() == self.stamp && track == self.track && device == self.device
+            })
             .ok_or("The project or target changed. Send a fresh request.")?;
         if self
             .grants
@@ -260,15 +277,20 @@ impl Drop for Worker {
     }
 }
 
+enum Edit {
+    Mix(ActProposal),
+    Device(ndms_mcp::DeviceParameterEdit, Value),
+}
+
 enum Phase {
     Review,
     Running {
         started: Instant,
         worker: Option<Worker>,
-        approved: Option<ActProposal>,
+        approved: Option<Edit>,
     },
     Preview {
-        edit: ActProposal,
+        edit: Edit,
         summary: Vec<String>,
     },
 }
@@ -319,14 +341,19 @@ impl Call {
             return Err("Review the tool call first.".into());
         };
         if let Some(edit) = approved.take() {
-            if edit.stamp() != self.run.offer.stamp {
-                return Err("The preview expired.".into());
-            }
-            edit.resolve(session, Decision::Confirm, &Cancellation::default())
-                .map_err(|e| e.to_string())?;
-            return Ok(Some(
-                json!({"changed":session.stamp()!=self.run.offer.stamp}),
-            ));
+            return match edit {
+                Edit::Mix(edit) => {
+                    edit.resolve(session, Decision::Confirm, &Cancellation::default())
+                        .map_err(|e| e.to_string())?;
+                    Ok(Some(
+                        json!({"changed":session.stamp()!=self.run.offer.stamp}),
+                    ))
+                }
+                Edit::Device(edit, state) => {
+                    edit.commit(session, None, |_| false)?;
+                    Ok(Some(state))
+                }
+            };
         }
         if let Some(grant) = self.run.offer.grants.get(&self.tool.name) {
             let p = grant.current(scripts, session)?;
@@ -368,6 +395,35 @@ impl Call {
         let tools = Toolsets::default();
         let args = self.arguments.clone();
         let name = self.tool.name.as_str();
+        let view = TransportView {
+            playing: transport.playing,
+            position_beats: transport.position_beats,
+        };
+        let selection = self
+            .run
+            .offer
+            .track
+            .map(|track| (track, self.run.offer.device.map(|d| d.id)));
+        if name == "set_device_params" {
+            let Some((track, Some(device))) = selection else {
+                return Err("Choose a device first.".into());
+            };
+            let (edit, state) =
+                tools.assistant_device_preview(args, session, view, track, device)?;
+            let before = tools.assistant_read(
+                "get_device_state",
+                json!({"device":self.arguments["device"],"raw":state["parameters"].is_array()}),
+                session,
+                view,
+                transport.loop_record_replace,
+                selection,
+            )?;
+            self.phase = Phase::Preview {
+                summary: super::device::summary(&before, &state),
+                edit: Edit::Device(edit, state),
+            };
+            return Ok(None);
+        }
         if !self.tool.read_only {
             let track = self.run.offer.track.ok_or("Select a track first.")?;
             let commands = tools.assistant_edits(name, args, track)?;
@@ -384,7 +440,10 @@ impl Call {
                 edit.preview_manifest(),
                 session.track_index(track),
             );
-            self.phase = Phase::Preview { edit, summary };
+            self.phase = Phase::Preview {
+                edit: Edit::Mix(edit),
+                summary,
+            };
             return Ok(None);
         }
         let value = match name {
@@ -406,7 +465,7 @@ impl Call {
                 }
                 let published = Published::collect(Some(scripts), session);
                 let mut hits = SELECTOR.rank(&find.query, self.mode(), limit, &published.tools);
-                hits.retain(|tool| in_scope(tool, self.run.offer.track));
+                hits.retain(|tool| in_scope(tool, self.run.offer.track, self.run.offer.device));
                 *pinned = hits.iter().map(|tool| tool.name.clone()).collect();
                 for hit in &hits {
                     if hit.group != "User"
@@ -430,12 +489,9 @@ impl Call {
                 name,
                 args,
                 session,
-                TransportView {
-                    playing: transport.playing,
-                    position_beats: transport.position_beats,
-                },
+                view,
                 transport.loop_record_replace,
-                self.run.offer.track.map(|track| (track, None)),
+                selection,
             )?,
         };
         Ok(Some(value))
@@ -451,7 +507,12 @@ impl AssistantPanel {
     ) -> Option<AssistantAction> {
         let call = self.tool.as_mut()?;
         let track = self.draft.track.filter(|_| self.mode == Mode::Act);
-        if let Err(reason) = call.run.offer.current(session, track, scripts) {
+        if let Err(reason) = call.run.offer.current(
+            session,
+            track,
+            self.draft.device.filter(|_| track.is_some()),
+            scripts,
+        ) {
             self.finish_tool(Err(reason.into()));
             return None;
         }
@@ -481,9 +542,14 @@ impl AssistantPanel {
             });
         let label = match &call.phase {
             Phase::Preview { summary, .. } => {
-                for change in summary {
-                    ui.label(change);
-                }
+                egui::ScrollArea::vertical()
+                    .max_height(150.)
+                    .id_salt("edit-preview")
+                    .show(ui, |ui| {
+                        for change in summary {
+                            ui.label(change);
+                        }
+                    });
                 "Apply as one edit"
             }
             _ if call.tool.read_only => "Run tool",
@@ -558,7 +624,12 @@ impl AssistantPanel {
             return false;
         }
         let track = self.draft.track.filter(|_| self.mode == Mode::Act);
-        if let Err(reason) = call.run.offer.current(Some(session), track, Some(scripts)) {
+        if let Err(reason) = call.run.offer.current(
+            Some(session),
+            track,
+            self.draft.device.filter(|_| track.is_some()),
+            Some(scripts),
+        ) {
             self.finish_tool(Err(reason.into()));
             return false;
         }

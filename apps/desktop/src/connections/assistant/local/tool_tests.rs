@@ -43,6 +43,7 @@ impl Fixture {
             &self.session,
             Some(&self.scripts),
             track,
+            self.panel.draft.device,
             query,
             None,
             &self.panel.local.pinned,
@@ -567,4 +568,88 @@ fn mixed_batch_and_send_use_the_track_preview_and_separate_undo_steps() {
     assert_eq!(f.session.document().manifest(), &original);
     f.session.redo(f.session.stamp()).unwrap();
     assert_eq!(f.session.document().manifest(), &mixed);
+}
+
+#[test]
+fn chosen_insert_is_previewed_and_read_back_after_approval_without_changing_its_neighbor() {
+    let doc = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39,"tracks":[{"type":0,"devices":[
+                {"builtinKind":4,"params":[-6.]},{"builtinKind":4,"params":[-2.]}
+            ]}]
+        }))
+        .unwrap();
+    let mut f = Fixture::new(doc);
+    let track = f.session.track_id(0).unwrap();
+    let original = f.session.document().manifest().clone();
+    assert!(
+        !f.offer("set device params")
+            .tools
+            .iter()
+            .any(|t| t.name == "set_device_params")
+    );
+    f.click("Target device");
+    f.click("Audio 1 · Utility");
+    let (listener, stream, request) = f.start("Read device and set gain");
+    let device = json!({"track":track,"chain":"audio","index":0});
+    let prompt = request["messages"][0]["content"].as_str().unwrap();
+    assert!(prompt.contains(&device.to_string()));
+    for name in ["get_device_state", "describe_device", "set_device_params"] {
+        assert!(
+            request["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["function"]["name"] == name)
+        );
+    }
+    suggest(
+        stream,
+        "read",
+        "get_device_state",
+        json!({"device":device,"raw":true}),
+    );
+    f.wait_for("Run tool");
+    f.click("Run tool");
+    f.settle();
+    assert_no_request(&listener);
+    f.click("Continue with result");
+    let (stream, next) = read_model_request(&listener);
+    let before: Value =
+        serde_json::from_str(next["messages"][2]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(before["parameters"][0]["value"], -6.);
+    suggest(
+        stream,
+        "edit",
+        "set_device_params",
+        json!({"device":device,"raw":[{"index":0,"value":3}]}),
+    );
+    f.wait_for("Preview tool edit");
+    f.click("Preview tool edit");
+    f.wait_for("Apply as one edit");
+    let preview = f.frame(vec![]);
+    assert!(preview.shapes.iter().any(
+        |s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains("-6.0 → 3.0"))
+    ));
+    assert_eq!(f.session.document().manifest(), &original);
+    assert_no_request(&listener);
+    f.click("Apply as one edit");
+    f.settle();
+    let changed = f.session.document().manifest().clone();
+    assert_eq!(changed["tracks"][0]["devices"][0]["params"][0], 3.);
+    assert_eq!(
+        changed["tracks"][0]["devices"][1],
+        original["tracks"][0]["devices"][1]
+    );
+    f.click("Continue with result");
+    let (stream, last) = read_model_request(&listener);
+    let after: Value =
+        serde_json::from_str(last["messages"][4]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(after["parameters"][0]["value"], 3.);
+    reply(stream, json!({"content":"Updated the first insert"}));
+    f.wait_for("Updated the first insert");
+    f.session.undo(f.session.stamp()).unwrap();
+    assert_eq!(f.session.document().manifest(), &original);
+    f.session.redo(f.session.stamp()).unwrap();
+    assert_eq!(f.session.document().manifest(), &changed);
 }
