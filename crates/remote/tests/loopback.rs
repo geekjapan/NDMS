@@ -1283,7 +1283,7 @@ fn group_slot_wire_and_commands_target_only_current_playable_lanes() {
 
     let project = client.until(|p| p["t"] == "proj");
     assert_eq!(project["tracks"][1]["grp"], json!(group));
-    assert_eq!(project["tracks"][4]["grp"], json!(nested));
+    assert_eq!(project["tracks"][3]["grp"], json!(nested));
     let fallback = client.until(|p| p["t"] == "ses");
     assert!(fallback.get("ax").is_none());
     let rows = &fallback["tr"];

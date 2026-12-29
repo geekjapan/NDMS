@@ -98,7 +98,10 @@ impl ControllerFocus {
                 let Some(index) = track.and_then(|track| session.track_index(track)) else {
                     return packet;
                 };
-                let Some(row) = tracks.get(index) else {
+                let Some(row) = tracks
+                    .iter()
+                    .find(|row| row["id"].as_u64() == track.map(u64::from))
+                else {
                     return packet;
                 };
                 packet["id"] = row["id"].clone();

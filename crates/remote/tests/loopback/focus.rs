@@ -196,3 +196,80 @@ fn macros_follow_new_focus_only_and_reconnect_respects_the_phone_choice() {
     hub.tick(&mut session, &mut transport, |_| {});
     assert_eq!(resumed.until(|p| p["t"] == "mac")["pg"], 0);
 }
+
+#[test]
+fn display_order_preserves_meter_fader_and_focus_ownership_through_nested_and_cyclic_groups() {
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39, "sceneCount":1, "tracks":[
+                {"type":0,"groupId":4,"name":"Child"},
+                {"type":2,"name":"Return A"},
+                {"type":3,"name":"Root"},
+                {"type":0,"name":"Outside"},
+                {"type":3,"groupId":2,"name":"Nested"},
+                {"type":1,"groupId":2,"name":"Sibling"},
+                {"type":3,"groupId":7,"name":"Ring A"},
+                {"type":3,"groupId":6,"name":"Ring B"},
+                {"type":2,"name":"Return B"}
+            ]
+        }))
+        .unwrap();
+    let mut transport = Transport::from_manifest(document.manifest(), 48_000).unwrap();
+    let mut session = ProjectSession::new(document);
+    let child = session.track_id(0).unwrap();
+    let order = [2, 4, 0, 5, 3, 6, 7, 1, 8].map(|i| json!(session.track_id(i).unwrap()));
+    let mut hub = RemoteHub::new();
+    let mut phone = Socket::open(start(&mut hub, &mut session, &mut transport));
+    let welcome = phone.pair(&hub);
+    assert!(hub.set_access(welcome["id"].as_str().unwrap(), Access::Control));
+    phone.send(json!({"t":"vol","id":child,"ph":1,"v":0.37}));
+    phone.received();
+    hub.set_meters(session.stamp(), vec![[0.1, 0.0]], [0.0; 2]);
+    hub.set_controller_focus(
+        session.stamp(),
+        focus(KnobTarget::Device {
+            track: Some(child),
+            device: None,
+            page: 0,
+        }),
+    );
+    hub.tick(&mut session, &mut transport, |_| {});
+    let ids = |rows: &Value| {
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&phone.until(|p| p["t"] == "proj")["tracks"]), order);
+    let focus = phone.until(|p| p["t"] == "foc");
+    assert_eq!(focus["tn"], "Child");
+    assert_eq!(focus["id"], json!(child));
+    let mix = phone.until(|p| p["t"] == "mix");
+    assert_eq!(
+        mix["ch"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row[0].clone())
+            .collect::<Vec<_>>(),
+        order
+    );
+    assert_eq!(mix["ch"][2][1], 0.37);
+    assert_eq!(mix["ch"][2][6], 0.606);
+    assert_eq!(mix["ch"][0][6], 0.0);
+    assert_eq!(ids(&phone.until(|p| p["t"] == "ses")["tr"]), &order[..7]);
+    let rows = (0..8)
+        .filter(|&i| i != 1)
+        .map(|i| json!({"id":session.track_id(i), "c":[]}))
+        .collect::<Vec<_>>();
+    hub.set_presentation(
+        session.stamp().generation,
+        &[json!({"t":"ses","tr":rows,"ax":"across"})],
+    );
+    hub.tick(&mut session, &mut transport, |_| {});
+    assert_eq!(
+        ids(&phone.until(|p| p["t"] == "ses" && p["ax"] == "across")["tr"]),
+        &order[..7]
+    );
+}
