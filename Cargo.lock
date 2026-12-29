@@ -3329,6 +3329,7 @@ dependencies = [
  "ndms-media",
  "ndms-midi",
  "ndms-project",
+ "ndms-transport",
  "rayon-core",
  "serde_json",
  "tempfile",

@@ -413,18 +413,8 @@ impl Resolved<'_> {
                     }
                     Profile::Pendulum => {
                         let scope = self.read_instrument_scope::<PENDULUM_SCOPE_VALUES>();
-                        let meter = ndms_transport::MeterMap::from_manifest(document.manifest())
-                            .map_err(|_| "Song meter could not be read")?;
                         let snapshot = scope.and_then(|values| PendulumSnapshot::read(&values));
-                        pendulum::readouts(
-                            parameters,
-                            snapshot.as_ref().map(|snapshot| pendulum::Live {
-                                snapshot,
-                                meter: &meter,
-                                voices: snapshot.levels.iter().filter(|&&level| level > 0.).count(),
-                                playing: transport.playing,
-                            }),
-                        )
+                        pendulum::readouts(parameters, snapshot.as_ref())
                     }
                     // A raw edit previews the staged lower part, including any changed routes.
                     Profile::Twin => {

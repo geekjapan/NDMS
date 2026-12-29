@@ -49,7 +49,8 @@ pub use mosaic::{
     read_mosaic_zone_sample, with_mosaic_program,
 };
 pub use pendulum::{
-    PENDULUM_RESET_PHASE, PENDULUM_SCOPE_VALUES, PendulumBall, PendulumSnapshot, PendulumWall,
+    PENDULUM_RESET_PHASE, PENDULUM_SCOPE_VALUES, PendulumBall, PendulumBar, PendulumSnapshot,
+    PendulumWall,
 };
 
 use std::fs::File;
