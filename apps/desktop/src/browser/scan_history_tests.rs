@@ -24,6 +24,12 @@ struct Studio {
 
 impl Studio {
     fn open(root: &Path) -> Self {
+        let mut studio = Self::open_without_a_track(root);
+        studio.add_track();
+        studio
+    }
+
+    fn open_without_a_track(root: &Path) -> Self {
         let ctx = context();
         ctx.style_mut(|style| style.animation_time = 0.0);
         let mut app = Desktop::empty(Some(root), Vec::new());
@@ -35,14 +41,18 @@ impl Studio {
         app.browser_visible = true;
         app.browser.tab = Tab::AudioEffects;
         app.show_mixer = false;
+        Self { app, ctx }
+    }
+
+    fn add_track(&mut self) {
         let create = Command::CreateTrack {
             kind: TrackKind::Audio,
             name: "Fixture".into(),
         };
-        app.edit(&ctx, |session| session.apply(session.stamp(), &[create]));
-        let mut studio = Self { app, ctx };
-        studio.select_track();
-        studio
+        self.app.edit(&self.ctx, |session| {
+            session.apply(session.stamp(), &[create])
+        });
+        self.select_track();
     }
 
     fn frame(&mut self, events: Vec<Event>) -> egui::FullOutput {
@@ -230,6 +240,84 @@ fn f1748_earlier_scans_fill_the_categories_but_a_review_comes_before_use() {
     studio.double_click("Suite Hall");
     assert!(studio.app.settings.is_open());
     assert_eq!(studio.session().document().manifest(), &reopened);
+}
+
+/// Nota scans without a project (PluginAvailability.cs:18-45), so a review needs no track.
+#[test]
+fn f1748_a_project_without_a_track_can_review_a_plugin_and_insert_it_later() {
+    let root = tempfile::tempdir().unwrap();
+    let mut studio = Studio::open_without_a_track(root.path());
+    let bundle = staged(BinaryFormat::Vst3, &vst3(&root.path().join("vst3")));
+    studio.record(&bundle, true, &suite());
+    let kept = records(root.path());
+    let before = studio.session().document().manifest().clone();
+    assert!(studio.session().track_id(0).is_none());
+
+    studio.press(REVERB);
+    studio.double_click("Suite Hall");
+    studio.wait("the review", |studio| {
+        labels(&studio.frame(Vec::new())).contains("Approve and scan")
+    });
+    assert!(studio.approved().is_empty());
+    assert!(studio.app.device_editor.poll_runtime_approval().is_none());
+    assert_eq!(records(root.path()), kept);
+
+    studio.approve(suite());
+    assert_eq!(studio.approved().len(), 3);
+    assert_eq!(studio.session().document().manifest(), &before);
+    studio.add_track();
+    assert_eq!(studio.approved().len(), 3);
+    let empty = studio.session().document().manifest().clone();
+    studio.double_click("Suite Hall");
+    assert!(!studio.app.settings.is_open());
+    let after = studio.session().document().manifest().clone();
+    let device = &after["tracks"][0]["devices"][0];
+    assert_eq!(device["pluginId"], HALL.to_string());
+    studio.app.dispatch(crate::Action::Undo, &studio.ctx);
+    assert_eq!(studio.session().document().manifest(), &empty);
+    studio.app.dispatch(crate::Action::Redo, &studio.ctx);
+    assert_eq!(studio.session().document().manifest(), &after);
+}
+
+#[test]
+fn f1748_leaving_the_project_ends_a_review_that_has_no_track() {
+    let root = tempfile::tempdir().unwrap();
+    let bundle = staged(BinaryFormat::Vst3, &vst3(&root.path().join("vst3")));
+    for close in [true, false] {
+        // The file is still being read, or the review already waits for the answer.
+        for shown in [false, true] {
+            let mut studio = Studio::open_without_a_track(root.path());
+            studio.record(&bundle, true, &suite());
+            studio.press(REVERB);
+            studio.double_click("Suite Hall");
+            if shown {
+                studio.wait("the review", |studio| {
+                    labels(&studio.frame(Vec::new())).contains("Approve and scan")
+                });
+            } else {
+                assert!(studio.app.pending_binary.is_some());
+            }
+            if close {
+                studio.app.workspace = None;
+                studio.frame(Vec::new());
+            }
+            studio.app.replace(ProjectDocument::new(), &studio.ctx);
+            studio.wait("the end of the preparation", |studio| {
+                studio.frame(Vec::new());
+                studio.app.pending_binary.is_none()
+            });
+            assert!(studio.app.settings.is_open());
+            assert!(!labels(&studio.frame(Vec::new())).contains("Approve and scan"));
+            assert!(studio.approved().is_empty());
+            // The next review starts from the beginning.
+            studio.press("Cancel");
+            studio.double_click("Suite Hall");
+            studio.wait("a new review", |studio| {
+                labels(&studio.frame(Vec::new())).contains("Approve and scan")
+            });
+            assert!(studio.approved().is_empty());
+        }
+    }
 }
 
 #[test]

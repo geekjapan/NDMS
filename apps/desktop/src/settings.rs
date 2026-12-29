@@ -4373,7 +4373,7 @@ impl Settings {
                                     ui,
                                     lang,
                                     &mut draft.plugin_scan_paths,
-                                    plugin_target.as_ref().is_some_and(|(editor, session)| editor.can_review_discovered_plugins(session)),
+                                    plugin_target.as_ref().is_some_and(|(editor, _)| editor.can_review_discovered_plugins()),
                                     self.plugin_scan_root.as_deref(),
                                 );
                                 if let Some((editor, session)) = plugin_target.as_mut() {
@@ -4383,7 +4383,6 @@ impl Settings {
                                     }
                                     if let Some(roots) = editor.review_discovered_plugins(
                                         ui,
-                                        session,
                                         lang,
                                         || self.current.plugin_scan_paths.roots(self.plugin_scan_root.as_deref()),
                                         self.plugin_scan_root.as_ref().map(|root| root.join(storage::LOGS)),
