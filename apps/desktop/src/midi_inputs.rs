@@ -8,6 +8,9 @@ use std::rc::{Rc, Weak};
 use ndms_io::MidiEvent;
 use ndms_io::{IoError, MidiInput, MidiInputPoll};
 
+mod held;
+pub(crate) use held::{Held, Input};
+
 const CAPACITY: usize = 4096;
 
 thread_local! {

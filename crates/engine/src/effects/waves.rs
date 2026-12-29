@@ -573,10 +573,9 @@ impl Waves {
                     && params.addressed_lanes().next().is_none()
                     && routes[track].is_empty()
                     && !effects.cv_writes.iter().any(|write| write.effect == id)
-                    && !effects
-                        .active_parameter_previews
-                        .iter()
-                        .any(|&index| effects.parameter_previews[index].effect == id)
+                    && !effects.active_parameter_previews.iter().any(|&index| {
+                        effects.parameter_previews[index].effect == crate::EffectTarget::Insert(id)
+                    })
                     && effects.clock.limit_span(start, frames.len()) == frames.len()
                     && effects.clock.session_meters.is_empty()
                     && let Some(Insert::Leaf(leaf)) = &effects.tracks[track][slot]
@@ -633,7 +632,7 @@ impl Lane {
         let slot = id.slot.unwrap();
         let clock = &effects.clock;
         let call = clock.call(effects.segment(id.node), start, frames.len());
-        let context = clock.context((call, call.start), start, true, None, None);
+        let clock = clock.at(call, call.start, start, None);
         let ramp = call.left(start);
         let latency = effects.latency(id);
         let State::Idle(mut job) =
@@ -654,6 +653,7 @@ impl Lane {
             *tail = Tail::Fed;
         }
         effect.set_ramp_frames(ramp);
+        effect.set_bar_numerator(clock.bar_numerator);
         job.effect = Some(effect);
         job.frames = frames.len();
         job.audio[..frames.len()].copy_from_slice(frames);
@@ -661,7 +661,7 @@ impl Lane {
         if key.connected {
             job.key[..frames.len()].copy_from_slice(key.frames);
         }
-        job.clock = context;
+        job.clock = super::device_context(&clock, start, true, None);
         self.mail.slots[offset].request.put(job);
         if offset == 0
             && let Some(worker) = self.mail.worker.get()
@@ -673,16 +673,21 @@ impl Lane {
 
 impl State {
     fn restore(&mut self, effects: &mut Effects, id: EffectId, mut job: Box<Job>) {
-        let insert = effects.insert_mut(id).expect("prepared insert");
-        let Insert::OnWorker { reset, .. } = insert else {
+        let Some(&mut Insert::OnWorker { reset, .. }) = effects.insert_mut(id) else {
             unreachable!("exclusive processor")
         };
         let mut effect = job.effect.take().unwrap();
-        if *reset || job.failed {
+        if reset || job.failed {
             effect.reset();
             job.failed = false;
         }
-        *insert = Insert::Leaf(effect);
+        for &index in &effects.active_parameter_previews {
+            let preview = &effects.parameter_previews[index];
+            if preview.effect == crate::EffectTarget::Insert(id) {
+                effect.preview_parameter(preview.parameter, preview.value);
+            }
+        }
+        *effects.insert_mut(id).expect("prepared insert") = Insert::Leaf(effect);
         *self = State::Idle(job);
     }
 }
