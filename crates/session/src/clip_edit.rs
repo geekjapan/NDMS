@@ -424,7 +424,12 @@ fn trim_audio(
     ensure_simple(clip, &["takeId"])?;
     // A kept clip is seen where its timing puts it, so refuse one that cannot be read.
     shape_beats(clip, length)?;
-    let previous_start = beat(clip, "startBeat", 0.)?;
+    let clock = edit.audio_clock()?;
+    // Such a clip stays at its own seconds, so a held tempo moves it from the saved beat.
+    let previous_start = match clip["retainedTiming"]["startSeconds"].as_f64() {
+        Some(seconds) => beat_at_seconds(&clock, seconds),
+        None => beat(clip, "startBeat", 0.)?,
+    };
     let delta = start - previous_start;
 
     if !clip["loop"].is_null() {
@@ -481,7 +486,6 @@ fn trim_audio(
             set_number(clip, "warpPlayEnd", end, 0.)?;
         } else {
             ensure_simple(clip, &["warpSourceWindow"])?;
-            let clock = edit.audio_clock()?;
             let source = AudioSource {
                 frames: geometry.frames,
                 rate: f64::from(geometry.sample_rate)
@@ -510,8 +514,12 @@ fn trim_audio(
         }
     }
     let clip = edit.clip_mut(pos)?;
-    set_number(clip, "startBeat", start, 0.)?;
     end_moved_timing(&original, clip);
+    // A clip that is still on its own timing did not move, so it keeps its saved beat too.
+    if delta.abs() >= 1e-9 || clip["retainedTiming"].is_null() {
+        set_number(clip, "startBeat", start, 0.)?;
+        end_moved_timing(&original, clip);
+    }
     Ok(())
 }
 

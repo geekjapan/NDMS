@@ -467,6 +467,50 @@ fn an_edge_is_measured_on_the_clock_that_plays() {
     }
 }
 
+// Nota keeps a mapped clip at its own seconds, so a held 77 BPM moves it to beat 0.21388…
+#[test]
+fn a_held_tempo_moves_the_edges_of_a_kept_clip() {
+    let held = |extra: Value, seconds: [f64; 2]| {
+        let clip = with(
+            with(json!({"startBeat":0.25}), extra),
+            retained(0.25, seconds),
+        );
+        let (root, mut session) = project(clip, &remapped());
+        session
+            .apply_with_manual_tempo(session.stamp(), &[Command::SetTempo { bpm: 77. }])
+            .unwrap();
+        (root, session)
+    };
+    let natural = [1. / 6., 13. / 6.];
+    let shown = 77. / 360.;
+    for (start, offset) in [(0.9, 25_662.337_662_338), (shown, 0.)] {
+        let (root, mut session) = held(json!({}), natural);
+        let before = session.document().manifest().clone();
+        let uncut = render(session.document());
+        let clip = trim(&mut session, start, 1.);
+        region(&clip, start, offset, 37_403);
+        assert!(clip["retainedTiming"].is_null());
+        assert_reproducible(&mut session, root.path(), &before, &uncut);
+    }
+    for (start, low) in [(0.9, 0.9 - shown), (shown, 0.)] {
+        let (_root, mut session) = held(warped(), [1. / 6., 3.376_031_700_982_149_4]);
+        let clip = trim(&mut session, start, 1.);
+        near(&clip["startBeat"], start);
+        near(&clip["warpPlayStart"], low);
+        near(&clip["warpPlayEnd"], low + 1.);
+    }
+    // Shortening a loop leaves it on its own timing, saved where it was.
+    let looped = json!({"loop":{"begin":0.25,"end":1.75,"offset":0.5,"duration":5.}});
+    for (start, saved, stays) in [(shown, 0.25, true), (0.9, 0.9, false)] {
+        let (_root, mut session) = held(looped.clone(), natural);
+        let clip = trim(&mut session, start, 2.2);
+        near(&clip["startBeat"], saved);
+        near(&clip["loop"]["offset"], 0.5 + start - shown);
+        near(&clip["loop"]["duration"], 2.2);
+        assert_eq!(clip["retainedTiming"].is_object(), stays);
+    }
+}
+
 #[test]
 fn an_edge_edit_ends_the_kept_timing_as_nota_does() {
     let kept = |extra: Value, seconds| with(with(json!({}), extra), retained(0.25, seconds));
