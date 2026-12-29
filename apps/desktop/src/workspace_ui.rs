@@ -397,11 +397,7 @@ impl Desktop {
         if self.modal.is_none() && !self.operation_modal_active() {
             self.downloads
                 .set_sample_folder(self.browser.sample_pack_folder().map(PathBuf::as_path));
-            if self.downloads.show(
-                ctx,
-                &mut self.downloads_visible,
-                self.settings.preview().ui_language(),
-            ) {
+            if self.show_downloads(ctx) {
                 self.downloads_visible = false;
                 self.analysis_visible = true;
                 self.analysis.show_model_manager();

@@ -2760,6 +2760,10 @@ impl Settings {
         self.open_page(Page::AudioEngine);
     }
 
+    pub(crate) fn open_plugins(&mut self) {
+        self.open_page(Page::Plugins);
+    }
+
     pub(crate) fn open_shortcuts(&mut self) {
         self.open_page(Page::Shortcuts);
     }

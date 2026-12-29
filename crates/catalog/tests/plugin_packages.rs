@@ -238,6 +238,58 @@ fn explicit_desktop_staging_updates_rolls_back_and_removes() {
 }
 
 #[test]
+fn installed_providers_survive_reopening_and_modified_contents_fail_review() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::new(root.path().join("store"));
+    let archive = zip(
+        &[
+            (&format!("{BUNDLE}/{}", module()), b"fixture"),
+            (&format!("{BUNDLE}/Contents/data.txt"), b"verified"),
+        ],
+        false,
+    );
+    let mut manifest = index("1.0", &archive);
+    manifest["plugins"][0]["provides"] = json!([
+        {"format":"VST3", "name":"Synth, Mono"},
+        {"format":"VST3", "name":"Delay-1"},
+        {"format":"AU", "name":"Unsupported"}
+    ]);
+    let catalog = catalog(root.path(), &archive, &manifest);
+    let package = &catalog.packages()[0];
+    assert_eq!(package.vst3_names, ["Synth, Mono", "Delay-1"]);
+    let plan = store
+        .plan_desktop_install(&catalog, std::slice::from_ref(&package.key))
+        .unwrap();
+    store
+        .apply(plan, "INSTALL", &Cancellation::default(), |_| {})
+        .unwrap();
+    let reopened = Store::new(root.path().join("store"));
+    assert_eq!(
+        reopened.installed().unwrap()[0].vst3_names,
+        package.vst3_names
+    );
+    let bundle = reopened
+        .installed_plugin_path(&package.key)
+        .unwrap()
+        .unwrap();
+    let resource = bundle.join("Contents/data.txt");
+    fs::write(&resource, b"tampered").unwrap();
+    assert!(reopened.installed_plugin_path(&package.key).is_err());
+    fs::write(resource, b"verified").unwrap();
+    assert!(
+        reopened
+            .installed_plugin_path(&package.key)
+            .unwrap()
+            .is_some()
+    );
+    fs::write(bundle.join("Contents/injected"), b"extra").unwrap();
+    assert!(reopened.installed_plugin_path(&package.key).is_err());
+    fs::remove_file(bundle.join("Contents/injected")).unwrap();
+    fs::write(bundle.join(module()), b"changed").unwrap();
+    assert!(reopened.installed_plugin_path(&package.key).is_err());
+}
+
+#[test]
 fn unsafe_or_inconsistent_archives_leave_no_installed_bundle() {
     let root = tempfile::tempdir().unwrap();
     let store_dir = root.path().join("store");

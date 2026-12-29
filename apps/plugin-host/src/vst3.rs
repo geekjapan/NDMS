@@ -31,6 +31,8 @@ use plughost_formats::EditorView;
 
 use crate::backend::PluginBackend;
 
+mod restore;
+
 fn host_identity() -> HostIdentity {
     HostIdentity::new("NDMS", "NDMS", env!("CARGO_PKG_VERSION"))
 }
@@ -447,8 +449,7 @@ impl PluginBackend for Vst3Unit {
 
     fn restore(&mut self, state: &PluginState) -> Result<(), PluginError> {
         state.validate_for(self.info.descriptor.id)?;
-        let state = plughost_core::PluginState::from_bytes(state.as_bytes())
-            .map_err(|_| PluginError::InvalidState)?;
+        let state = restore::decode(self.plugin.info(), state.as_bytes())?;
         self.plugin
             .restore_state(&state, StatePurpose::Project)
             .map_err(native_error)?;

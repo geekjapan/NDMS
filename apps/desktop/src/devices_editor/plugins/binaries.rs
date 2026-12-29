@@ -599,6 +599,31 @@ fn scan(
     Ok(receiver)
 }
 
+#[cfg(test)]
+impl crate::devices_editor::DeviceEditor {
+    pub(crate) fn complete_test_vst3_scan(
+        &mut self,
+        ctx: &Context,
+        session: &ProjectSession,
+        descriptors: Vec<PluginDescriptor>,
+    ) {
+        let inspector = &mut self.plugins.binaries;
+        assert!(std::mem::take(&mut inspector.confirmed));
+        let (request, candidate) = inspector.candidate.take().unwrap();
+        assert!(request.from_settings && request.format == BinaryFormat::Vst3);
+        assert!(inspector.scanner.is_none());
+        let (tx, rx) = mpsc::channel();
+        let binary = candidate.approve();
+        let result = binary
+            .validate_for_launch()
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+        tx.send(result.map(|()| (binary, descriptors))).unwrap();
+        inspector.scanner = Some((request, "Fixture".into(), rx));
+        inspector.poll_with_worker(ctx, Some(session), || panic!("unexpected scan"));
+    }
+}
+
 #[cfg(all(test, target_os = "macos"))]
 impl super::PluginInspector {
     pub(in crate::devices_editor) fn seed_reviewed_test_instrument(
