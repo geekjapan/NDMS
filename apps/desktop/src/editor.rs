@@ -1025,12 +1025,12 @@ impl Editor {
         }
         if self.page == Page::Clip && midi && previous_track_mode == self.clip_panel.track_mode {
             let accept = commands.is_empty() && self.drag.is_none() && !self.tools.active();
-            if let Some(command) =
+            if let Some(edits) =
                 self.pitch_expression
                     .lilt
                     .poll(target, &self.selected_notes, accept)
             {
-                commands.push(command);
+                commands.extend(edits);
             }
         } else {
             self.pitch_expression.lilt.cancel();
@@ -1254,7 +1254,7 @@ impl Editor {
                     ui.horizontal_wrapped(|ui| toolbar(ui, self, out));
                     palette(ui, self);
                 });
-                if self.note.is_some() {
+                if !self.selected_notes.is_empty() {
                     ui.menu_button("Note properties", |ui| self.note_properties(ui, clips, out));
                 }
             });
@@ -1327,7 +1327,7 @@ impl Editor {
             }
         }
         let show_note_row = !compact_tools && !previewing && !self.clip_panel.midi.shown;
-        if show_note_row && self.note.is_some() {
+        if show_note_row && !self.selected_notes.is_empty() {
             self.note_properties(ui, clips, out);
         } else if show_note_row {
             // Reserve the same row as the note controls so selecting a note does not shift the grid.
@@ -2571,7 +2571,13 @@ impl Editor {
 
     fn note_properties(&mut self, ui: &mut Ui, clips: &ClipSet<'_>, out: &mut Vec<Command>) {
         let target = clips.active.target;
-        let Some(note) = self.note else { return };
+        let Some(note) = self.note else {
+            ui.add_enabled_ui(!self.dragging_notes() && !self.tools.active(), |ui| {
+                self.pitch_expression
+                    .show(ui, clips, &self.selected_notes, out);
+            });
+            return;
+        };
         let data = &target.data["notes"][self.note_index];
         ui.push_id(note, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -2638,7 +2644,7 @@ impl Editor {
                 }
                 ui.add_enabled_ui(self.drag.is_none() && !self.tools.active(), |ui| {
                     self.pitch_expression
-                        .show(ui, target, &self.selected_notes, out);
+                        .show(ui, clips, &self.selected_notes, out);
                 });
             })
         });
@@ -2715,7 +2721,7 @@ impl Editor {
             |ui, section, _| match section {
                 Section::Clip => self.midi_properties(ui, target, out, true),
                 Section::Notes => {
-                    if self.note.is_some() {
+                    if !self.selected_notes.is_empty() {
                         side_panel::more(ui, 6.0, |ui| self.note_properties(ui, clips, out));
                     } else {
                         ui.label(secondary("Select a note to edit its properties."));

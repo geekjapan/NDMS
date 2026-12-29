@@ -1813,3 +1813,128 @@ fn mpe_double_click_adds_and_deletes_one_point_then_clear_acts_on_the_selection(
         assert_eq!(roll.session.document().manifest(), &before);
     }
 }
+
+#[test]
+fn mpe_ignores_locked_notes_and_deduplicates_linked_sources_at_release() {
+    let mut roll = roll_with_clips(false, true, |manifest| {
+        manifest["tracks"][0]["midiClips"][1]["startBeat"] = json!(2.);
+        let other = &mut manifest["tracks"][1]["midiClips"][0];
+        other["startBeat"] = json!(2.);
+        other["lengthBeats"] = json!(9.);
+        other["notes"][0]["start"] = json!(0.5);
+        other["notes"][0]["mpe"] = json!({"pressure":[0.,0.2]});
+        [(0, 1), (1, 0)]
+    });
+    let (canvas, _) = grid(&mut roll);
+    let before = roll.session.document().manifest().clone();
+    let locked = roll
+        .session
+        .clip_id(roll.session.track_id(1).unwrap(), ClipKind::Midi, 0)
+        .unwrap();
+    roll.editor.multi_clip.locked.insert(locked);
+    roll.click(at(canvas, 2.75, 60), Modifiers::NONE);
+    key(&mut roll, Key::A, Modifiers::COMMAND);
+    assert_eq!(roll.editor.selected_notes.len(), 4);
+    roll.choose(Key::Num2);
+    let lane = expression_lane(&mut roll, "Pressure");
+    let edits = roll.stroke(&[lane_at(lane, 2.625, 0.25), lane_at(lane, 2.875, 0.75)]);
+    assert_eq!(edits.len(), 1);
+    roll.apply(&edits);
+    assert!(roll.notes(0)[0]["mpe"]["pressure"].is_array());
+    assert_eq!(roll.notes(0)[0]["mpe"], roll.notes(1)[0]["mpe"]);
+    assert_eq!(
+        roll.session.document().manifest()["tracks"][1],
+        before["tracks"][1]
+    );
+    roll.undo();
+    assert_eq!(roll.session.document().manifest(), &before);
+}
+
+fn sustained_notes() -> Roll {
+    roll_with_clips(false, false, |manifest| {
+        for track in [0, 1] {
+            manifest["tracks"][track]["midiClips"][0]["notes"][0]["length"] = json!(1.0);
+        }
+        [(0, 1), (1, 0)]
+    })
+}
+
+#[test]
+fn pitch_expression_tracks_the_selection_across_clips_even_without_an_active_note() {
+    let mut roll = sustained_notes();
+    let (canvas, _) = grid(&mut roll);
+    let first = at(canvas, 2.75, 60);
+    let second = at(canvas, 8.5, 63);
+    let before = roll.session.document().manifest().clone();
+    roll.click(second, Modifiers::NONE);
+    for with_first in [false, true] {
+        if with_first {
+            roll.click(first, Modifiers::SHIFT);
+        }
+        assert!(roll.control("Pitch expression").1.is_empty());
+        let commands = roll.control("Generate vibrato").1;
+        assert_eq!(commands.len(), if with_first { 2 } else { 1 });
+        roll.apply(&commands);
+        let tracks = &roll.session.document().manifest()["tracks"];
+        assert_eq!(
+            tracks[0]["midiClips"][0]["notes"][0]["mpe"]["bend"].is_array(),
+            with_first
+        );
+        assert!(tracks[1]["midiClips"][0]["notes"][0]["mpe"]["bend"].is_array());
+        assert_eq!(
+            tracks[0]["midiClips"][1],
+            before["tracks"][0]["midiClips"][1]
+        );
+        roll.undo();
+        assert_eq!(roll.session.document().manifest(), &before);
+    }
+}
+
+#[test]
+fn lilt_generation_and_bypass_are_atomic_for_the_selected_notes_in_multiple_clips() {
+    let mut roll = sustained_notes();
+    roll.editor.pitch_expression.lilt.decoder = Some(super::pitch_expression::fixture_decoders);
+    let (canvas, _) = grid(&mut roll);
+    let before = roll.session.document().manifest().clone();
+    roll.click(at(canvas, 2.75, 60), Modifiers::NONE);
+    roll.click(at(canvas, 8.5, 63), Modifiers::SHIFT);
+    for label in ["Pitch expression", "LILT ⏵"] {
+        assert!(roll.control(label).1.is_empty());
+    }
+    let mut commands = roll.control("Generate LILT").1;
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while commands.is_empty() && std::time::Instant::now() < end {
+        std::thread::yield_now();
+        commands = roll.frame(vec![]).1;
+    }
+    assert_eq!(commands.len(), 2);
+    roll.apply(&commands);
+    let generated = roll.session.document().manifest().clone();
+    for track in [0, 1] {
+        let notes = &generated["tracks"][track]["midiClips"][0]["notes"];
+        assert!(notes[0]["mpe"]["liltVibrato"].is_array());
+        assert_eq!(
+            notes[1],
+            before["tracks"][track]["midiClips"][0]["notes"][1]
+        );
+    }
+    for label in ["Bypass LILT", "Remove LILT"] {
+        roll.control("Pitch expression");
+        let commands = roll.control(label).1;
+        assert_eq!(commands.len(), 2);
+        roll.apply(&commands);
+        for track in [0, 1] {
+            let settings = &roll.session.document().manifest()["tracks"][track]["midiClips"][0]["notes"]
+                [0]["mpe"]["liltSettings"];
+            if label == "Bypass LILT" {
+                assert_eq!(settings[33], 1.);
+            } else {
+                assert!(settings.is_null());
+            }
+        }
+        roll.session.undo(roll.session.stamp()).unwrap();
+        assert_eq!(roll.session.document().manifest(), &generated);
+    }
+    roll.undo();
+    assert_eq!(roll.session.document().manifest(), &before);
+}

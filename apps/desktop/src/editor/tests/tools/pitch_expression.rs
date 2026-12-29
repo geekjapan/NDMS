@@ -261,7 +261,7 @@ struct LiltDecoder {
     vibrato: bool,
 }
 
-fn fixture_decoders() -> Decoders {
+pub(super) fn fixture_decoders() -> Decoders {
     Decoders {
         vibrato: Box::new(LiltDecoder { vibrato: true }),
         expression: Box::new(LiltDecoder { vibrato: false }),
