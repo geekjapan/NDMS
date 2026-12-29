@@ -4,6 +4,7 @@
 
 use std::f64::consts::PI;
 
+use crate::idle::QuietFrames;
 use crate::{DeviceState, EffectError, Frame, MidiKey, ProcessContext, Processor};
 
 use super::{exp_map, parameter_index, parameters, steps};
@@ -122,7 +123,9 @@ pub(super) fn prepare(
         accumulation: vec![[0.0; 2]; SIZE],
         detector: Detector::new(hop, base_window, rate),
         sample: 0,
-        quiet: 0,
+        zero_input: 0,
+        quiet: QuietFrames::default(),
+        feed_peak: 0.0,
         synthesis: Synthesis::new(rate),
         level: LevelMatch::new(rate),
     }))
@@ -255,7 +258,9 @@ struct AutoShift {
     accumulation: Vec<Frame>,
     detector: Detector,
     sample: i64,
-    quiet: usize,
+    zero_input: usize,
+    quiet: QuietFrames,
+    feed_peak: f32,
     synthesis: Synthesis,
     level: LevelMatch,
 }
@@ -699,6 +704,10 @@ impl AutoShift {
 }
 
 impl Processor for AutoShift {
+    fn is_idle(&self) -> bool {
+        self.quiet.elapsed(self.tail_frames() as usize)
+    }
+
     fn device_text(&self, id: i32) -> Option<String> {
         use std::fmt::Write;
         if id != 0 {
@@ -831,12 +840,14 @@ impl Processor for AutoShift {
         let preserve = f64::from(self.params[7]);
         let formant_shift = 2.0_f64.powf((f64::from(self.params[12]) - 0.5) * 2.0);
 
-        for frame in frames {
+        let silent = crate::quiet_audio(frames);
+        let mut wet_peak = 0.0_f32;
+        for frame in frames.iter_mut() {
             let write = ring_index(self.sample);
             self.ring[write] = *frame;
             self.detector.mono[write] = 0.5 * (frame[0] + frame[1]);
-            self.quiet = if *frame == [0.0; 2] {
-                (self.quiet + 1).min(SIZE)
+            self.zero_input = if *frame == [0.0; 2] {
+                (self.zero_input + 1).min(SIZE)
             } else {
                 0
             };
@@ -876,7 +887,7 @@ impl Processor for AutoShift {
                     break;
                 }
                 let mark = self.synthesis.mark(self.sample, ratio, decision.sibilant);
-                if self.quiet < SIZE {
+                if self.zero_input < SIZE {
                     self.grain(to, mark, half, formant);
                 }
                 self.synthesis.next += self.synthesis.period / ratio;
@@ -887,9 +898,20 @@ impl Processor for AutoShift {
             let dry = if to >= 0 { self.ring[output] } else { [0.0; 2] };
             let gain = self.level.push(dry, wet);
             for channel in 0..2 {
-                frame[channel] = dry[channel] * (1.0 - mix) + (wet[channel] * gain) * mix;
+                let shifted = wet[channel] * gain;
+                wet_peak = wet_peak.max(shifted.abs());
+                frame[channel] = dry[channel] * (1.0 - mix) + shifted * mix;
             }
         }
+        self.feed_peak = if wet_peak > self.feed_peak {
+            wet_peak
+        } else {
+            self.feed_peak * 0.90
+        };
+        self.quiet.observe(
+            frames.len(),
+            silent && self.feed_peak <= 1.0e-5 && crate::quiet_audio(frames),
+        );
     }
 
     fn scope_layout(&self) -> Option<crate::ScopeLayout> {
@@ -1025,7 +1047,9 @@ impl Processor for AutoShift {
             **meter = PitchMeter::default();
         }
         self.sample = 0;
-        self.quiet = 0;
+        self.zero_input = 0;
+        self.quiet = QuietFrames::default();
+        self.feed_peak = 0.0;
         self.synthesis = Synthesis::new(self.rate);
         self.level = LevelMatch::new(self.rate);
     }
@@ -1052,6 +1076,7 @@ impl Processor for AutoShift {
 
     fn set_parameter(&mut self, index: u32, value: f32) {
         self.params[index as usize] = value.clamp(0.0, 1.0);
+        self.quiet = QuietFrames::default();
     }
 
     fn device_action(&mut self, id: u32, index: i32, _value: f32) -> bool {
@@ -1084,6 +1109,7 @@ impl Processor for AutoShift {
             }
             _ => return false,
         }
+        self.quiet = QuietFrames::default();
         true
     }
 }

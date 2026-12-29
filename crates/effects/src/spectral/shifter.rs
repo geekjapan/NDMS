@@ -490,6 +490,7 @@ struct Shifter {
     next_beat: Option<f64>,
     window: f32,
     delay_samples: f32,
+    silent: u32,
     compensation: f32,
     feedback: f32,
     mix: f32,
@@ -538,6 +539,7 @@ pub(super) fn prepare(
         next_beat: None,
         window: 0.0,
         delay_samples: 0.0,
+        silent: 0,
         compensation: 0.0,
         feedback: 0.0,
         mix: 0.0,
@@ -557,6 +559,11 @@ pub(super) fn prepare(
 }
 
 impl Processor for Shifter {
+    fn is_idle(&self) -> bool {
+        let delay = if self.delay { self.delay_samples } else { 0.0 };
+        self.silent as f32 > delay + self.pitch.max_latency(self.window) + 0.1 * self.rate as f32
+    }
+
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
         if frames.is_empty() {
             return;
@@ -874,6 +881,16 @@ impl Processor for Shifter {
                     *sample = dc_block(*sample, x, y, drive_dc);
                 }
             }
+            let activity = input[0]
+                .abs()
+                .max(input[1].abs())
+                .max(wet[0].abs())
+                .max(wet[1].abs());
+            self.silent = if activity > 1.0e-7 {
+                0
+            } else {
+                (self.silent + 1).min((14.0 * rate) as u32)
+            };
             for (ch, c) in self.channels.iter_mut().enumerate() {
                 c.previous_shift = shifts[ch];
                 c.previous_wet = lerp(c.transition_from, wet[ch], self.transition);
@@ -891,6 +908,7 @@ impl Processor for Shifter {
         self.drive_oversample.set(2);
         self.echo.write = 0;
         self.echo.valid = 0;
+        self.silent = 0;
         self.channels = Default::default();
         self.envelope = 0.0;
         self.key = MidiNoteKey::default();
@@ -952,6 +970,7 @@ impl Processor for Shifter {
     fn set_parameter(&mut self, index: u32, value: f32) {
         if self.supports_parameter(index) {
             self.p[index as usize] = value.clamp(0.0, 1.0);
+            self.silent = 0;
         }
     }
 

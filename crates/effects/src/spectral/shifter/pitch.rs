@@ -320,6 +320,10 @@ impl Pitch {
         4.0 + self.history.radius(window) + 0.5 * window
     }
 
+    pub(super) fn max_latency(&self, window: f32) -> f32 {
+        MARGIN as f32 + 2.0 * self.history.radius(window) + window
+    }
+
     pub(super) fn push_dry(&mut self, input: Frame) {
         self.history.record(input, input);
     }
