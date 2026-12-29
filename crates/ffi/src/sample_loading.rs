@@ -60,7 +60,7 @@ impl SampleLoading {
             && (matches!(self.policy, Policy::Disk)
                 || matches!(self.policy, Policy::Auto) && self.threshold > 0)
             && let Ok(reader) =
-                WavReader::open(file.try_clone().map_err(|_| NotaResult::InvalidArg)?)
+                WavReader::open_import(file.try_clone().map_err(|_| NotaResult::InvalidArg)?, false)
         {
             let frames = reader.len();
             let channels = reader.channels();
@@ -72,7 +72,7 @@ impl SampleLoading {
             }
         }
         let (audio, channels) =
-            ndms_import::decode_file(file).map_err(|_| NotaResult::InvalidArg)?;
+            ndms_import::decode_import(file, usize::MAX).map_err(|_| NotaResult::InvalidArg)?;
         Ok((SampleStorage::Memory(Arc::new(audio)), channels))
     }
 
@@ -264,6 +264,52 @@ mod tests {
         assert_eq!(channels, 2);
         assert_eq!(audio.sample_rate, 48_000);
         assert_eq!(audio.frames.as_slice(), &frames);
+    }
+
+    // decodeAudioFile keeps what its decoder reads from a file that is cut short (AudioFile.cpp 56-78).
+    #[test]
+    fn a_cut_wav_or_flac_loads_its_readable_frames() {
+        let folder = tempfile::tempdir().unwrap();
+        let frames: Vec<_> = (0..20_000)
+            .map(|i| [(i as f32 * 0.05).sin() * 0.5; 2])
+            .collect();
+        let wav = folder.path().join("cut.wav");
+        let audio = Audio {
+            sample_rate: 48_000,
+            frames,
+        };
+        audio.write_wav(&wav).unwrap();
+        let bytes = std::fs::read(&wav).unwrap();
+        std::fs::write(&wav, &bytes[..44 + 9_000 * 8 + 3]).unwrap();
+        let flac = folder.path().join("cut.flac");
+        let mut encoder =
+            ndms_export::StreamingEncoder::open_flac(&flac, 48_000, 16, false).unwrap();
+        encoder.write(&audio.frames).unwrap();
+        encoder.finish().unwrap();
+        let bytes = std::fs::read(&flac).unwrap();
+        std::fs::write(&flac, &bytes[..bytes.len() * 3 / 4]).unwrap();
+
+        for policy in [1, 2] {
+            let mut engine = Engine::new();
+            engine.sample_loading.set_policy(policy).unwrap();
+            let track = engine.add_track().unwrap();
+            for (clip, path) in [&wav, &flac].into_iter().enumerate() {
+                assert_eq!(engine.add_audio(track, path, 0.0), Some(clip as i32));
+            }
+            let read = |path: &Path| {
+                let asset = engine
+                    .sample_by_path(&path.canonicalize().unwrap())
+                    .unwrap();
+                let count = asset.frame_count();
+                (count, asset.pcm(0..count).unwrap().to_vec())
+            };
+            let (count, pcm) = read(&wav);
+            assert_eq!(count, 9_000);
+            assert_eq!(pcm, audio.frames[..9_000]);
+            let (count, pcm) = read(&flac);
+            assert!((8_192..20_000).contains(&count), "{count}");
+            assert!((pcm[5_000][0] - audio.frames[5_000][0]).abs() < 0.001);
+        }
     }
 
     #[test]

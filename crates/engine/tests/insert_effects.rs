@@ -551,10 +551,11 @@ fn unidentified_plugins_leave_audio_and_later_automation_in_place() {
     let expected = compare_paths(&doc.with_manifest(clean).unwrap(), input.len());
     assert!(expected[64][0] < 0.0);
     assert_eq!(output, expected);
+    // Nota names the track, not a manifest path (ProjectService.cs 258, 489 and 695).
     for location in [
-        "master.devices[0]",
-        "tracks[0].devices[0]",
-        "tracks[1].instrument",
+        "Master: plug-in effect 1",
+        "Track 1: plug-in effect 1",
+        "Track 2: plug-in instrument",
     ] {
         assert!(
             doc.warnings().iter().any(|message| {

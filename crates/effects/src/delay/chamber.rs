@@ -4,7 +4,9 @@
 
 mod algo;
 mod ir;
-pub use ir::{ChamberIrPreview, encode_user as encode_chamber_ir};
+pub use ir::{
+    ChamberIrPreview, encode_cut as encode_cut_chamber_ir, encode_user as encode_chamber_ir,
+};
 mod kernel;
 mod rebuild;
 
@@ -766,56 +768,60 @@ impl ChamberWaves {
             let Some(wave) = &self.result_wave else {
                 return 0;
             };
-            envelope(output, wave.len(), |frame| wave[frame], 1.0);
+            envelope(output, wave.len(), |frame| wave[frame]);
         } else {
             let Some(source) = self.source() else {
                 return 0;
             };
-            let count = source.channels.len();
-            let channel = if layer <= 0 {
-                0
-            } else if count >= 4 {
-                3
-            } else if count >= 2 {
-                1
-            } else {
-                0
-            };
-            let samples = &source.channels[channel];
-            let peak = samples.iter().map(|s| s.abs()).fold(1e-9, f32::max);
-            envelope(
+            source_envelope(
                 output,
-                samples.len(),
-                |frame| samples[frame].abs(),
-                peak.recip(),
+                layer,
+                [source.channels.len(), source.channels[0].len()],
+                |channel, frame| source.channels[channel][frame].abs(),
             );
         }
         output.len()
     }
 }
 
-fn envelope(output: &mut [f32], frames: usize, sample: impl Fn(usize) -> f32, scale: f32) {
+/// The source waves of Chamber::layerWave: the first channel on the left, the second of a pair or
+/// the last of four on the right, each against its own peak.
+fn source_envelope(
+    output: &mut [f32],
+    layer: i32,
+    [channels, frames]: [usize; 2],
+    level: impl Fn(usize, usize) -> f32,
+) {
+    let channel = match channels {
+        _ if layer <= 0 => 0,
+        4.. => 3,
+        2..=3 => 1,
+        _ => 0,
+    };
+    let peak = (0..frames)
+        .map(|frame| level(channel, frame))
+        .fold(1e-9, f32::max);
+    envelope(output, frames, |frame| level(channel, frame));
+    output.iter_mut().for_each(|column| *column /= peak);
+}
+
+fn envelope(output: &mut [f32], frames: usize, sample: impl Fn(usize) -> f32) {
     let count = output.len();
     for (index, sample_out) in output.iter_mut().enumerate() {
         let a = (frames as u64 * index as u64 / count as u64) as usize;
         let z = (frames as u64 * (index + 1) as u64 / count as u64) as usize;
-        *sample_out = (a..z.max(a + 1)).map(&sample).fold(0.0, f32::max) * scale;
+        *sample_out = (a..z.max(a + 1)).map(&sample).fold(0.0, f32::max);
     }
 }
 
 fn channel_envelope(channels: &[&[f32]]) -> [f32; 512] {
     let mut output = [0.0; 512];
-    envelope(
-        &mut output,
-        channels[0].len(),
-        |frame| {
-            channels
-                .iter()
-                .map(|channel| channel[frame].abs())
-                .fold(0.0, f32::max)
-        },
-        1.0,
-    );
+    envelope(&mut output, channels[0].len(), |frame| {
+        channels
+            .iter()
+            .map(|channel| channel[frame].abs())
+            .fold(0.0, f32::max)
+    });
     let peak = output.iter().copied().fold(1e-12, f32::max);
     output.map(|value| value / peak)
 }
@@ -955,14 +961,11 @@ impl Processor for Chamber {
                     preview.end_chunk();
                 }
                 let mut wave = [0.0; 512];
-                envelope(
-                    &mut wave,
-                    frames,
-                    |index| pcm[index][0].abs().max(pcm[index][1].abs()),
-                    1.0,
-                );
+                envelope(&mut wave, frames, |index| {
+                    pcm[index][0].abs().max(pcm[index][1].abs())
+                });
                 let peak = wave.iter().copied().fold(1e-12, f32::max);
-                envelope(output, wave.len(), |frame| wave[frame], peak.recip());
+                envelope(output, wave.len(), |frame| wave[frame] * peak.recip());
             }
             _ => return self.convolution.selected().waves.read(layer, output),
         }

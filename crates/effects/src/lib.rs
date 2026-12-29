@@ -15,7 +15,7 @@ mod color;
 #[path = "dynamics/compressor/observer.rs"]
 mod compressor_observer;
 mod delay;
-pub use delay::{ChamberIrPreview, encode_chamber_ir};
+pub use delay::{ChamberIrPreview, encode_chamber_ir, encode_cut_chamber_ir};
 mod device_text;
 mod dynamics;
 mod eq;
@@ -445,12 +445,6 @@ pub fn builtin_parameter_mappable(device: &Value, parameter: usize) -> bool {
             params.get(index).and_then(finite_parameter)
         })
     })
-}
-
-/// Whether a saved built-in address can be mapped in its default mode.
-pub fn builtin_parameter_mappable_in_default_mode(device: &Value, parameter: usize) -> bool {
-    authored_builtin_parameters(device)
-        .is_some_and(|(kind, _)| builtin_parameter_mappable_with(kind, parameter, |_| None))
 }
 
 fn authored_builtin_parameters(device: &Value) -> Option<(u32, &[Value])> {

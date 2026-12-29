@@ -34,6 +34,8 @@ struct Lane {
     can_restart_release: bool,
     twin_pattern: bool,
     rhythm_bank: bool,
+    /// The control acts once and clears itself, so a short pulse must not fall between frames.
+    momentary: bool,
 }
 
 /// An instrument control driven by CV and the range its cables can reach.
@@ -268,6 +270,7 @@ impl InstrumentAutomation {
                 can_restart_release: false,
                 twin_pattern: target_kind == 18 && id == "seq.pattern",
                 rhythm_bank: target_kind == 12 && id == "bank",
+                momentary: target_kind == 8 && id == "reset",
             });
         }
         if !prepared.lanes.is_empty() {
@@ -314,6 +317,7 @@ impl InstrumentAutomation {
                     can_restart_release: false,
                     twin_pattern: false,
                     rhythm_bank: false,
+                    momentary: false,
                 })
             })
             .collect::<Result<Vec<_>, RenderError>>()?;
@@ -556,6 +560,21 @@ impl InstrumentAutomation {
                 } else {
                     value
                 }
+            } else {
+                value
+            };
+            // A Reset recorded at another rate or tempo can begin and end between two frames.
+            // Play its highest point on the first frame that is not before it.
+            let value = if lane.momentary {
+                let points = lane.curve.points();
+                let passed = points.partition_point(|point| point.beat <= beat + 1e-10);
+                points[..passed]
+                    .iter()
+                    .rev()
+                    .take_while(|point| {
+                        frame as f64 - clock.playback_sample(point.beat) < 1. - 1e-7
+                    })
+                    .fold(value, |value, point| value.max(point.value))
             } else {
                 value
             };
