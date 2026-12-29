@@ -113,8 +113,13 @@ fn master_inserts_keep_their_detector_in_a_saved_effect_rack_and_in_playback() {
     route(&mut app, true);
     let pre = render(&app);
     assert_eq!(pre[..777], post[..777]);
-    assert!(pre[1024][0] < post[1024][0] / 10.);
-    assert!(post[1024][0] > 0.02);
+    // ea4778c2 track center pan, Compressor and Utility at 128 frames per block.
+    for (actual, expected) in [(pre[1024][0], 0.001711), (post[1024][0], 0.0353553)] {
+        assert!(
+            (actual - expected).abs() < 1e-6,
+            "expected {expected}, got {actual}"
+        );
+    }
     tool(&mut app, "add_device", json!({"trackId":0,"kind":4}));
     tool(
         &mut app,

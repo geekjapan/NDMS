@@ -112,11 +112,12 @@ fn f2211_master_parameters_read_the_staged_values_and_preserve_eq_text_atomicall
         let edit = call(
             "set_device_params",
             json!({"device":eq,"part":"band","partIndex":2,
-            "values":{"label":"Master","gainDb":3,"freqHz":512}}),
+            "values":{"label":"Master","gainDb":3,"freqHz":512,"channel":" sIde "}}),
         );
         let band = &edit["readouts"]["bands"][1];
         assert_eq!(band["label"], "Master");
         assert_eq!(band["gainDb"], 3.);
+        assert_eq!(band["channel"], "Side");
         let read = || call("get_device_state", json!({"device":eq}));
         assert_eq!(read()["readouts"], edit["readouts"]);
         call("undo", json!({}));
