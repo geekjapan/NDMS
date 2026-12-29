@@ -332,3 +332,126 @@ fn f0317_global_cables_follow_actual_midi_audio_send_and_detector_activity() {
     ui.idle(id);
     assert_eq!(cables(&ui), silent);
 }
+
+fn track_diagram() -> DesktopWindows {
+    let mut ui = DesktopWindows::new();
+    let doc = ndms_project::ProjectDocument::new()
+        .with_manifest(serde_json::json!({
+            "formatVersion":39,"bpm":120,"tracks":[
+                {"type":0,"name":"Voltage","modulators":[{"id":3,"kind":4}]},
+                {"type":3,"name":"Bus","devices":[{"name":"Group Gain","builtinKind":4}]},
+                {"type":0,"name":"Target","groupId":1,"devices":[
+                    {"name":"First Gain","builtinKind":4,"params":[-7.0,0.0]},
+                    {"name":"Second Gain","builtinKind":4,"params":[-12.0,0.0]}
+                ]}
+            ]
+        }))
+        .unwrap();
+    ui.app.replace(doc, &ui.ctx);
+    let workspace = ui.app.workspace.as_mut().unwrap();
+    workspace
+        .arrangement
+        .select(workspace.session.track_id(0).unwrap());
+    ui.app.view = View::Modular;
+    ui.idle(ROOT);
+    ui.click(ROOT, "Track diagram");
+    ui
+}
+
+fn center(out: &FullOutput, label: &str) -> egui::Pos2 {
+    let b = control(out, label).1.bounds().unwrap();
+    pos2(((b.x0 + b.x1) / 2.) as f32, ((b.y0 + b.y1) / 2.) as f32)
+}
+
+fn drag(ui: &mut DesktopWindows, from: egui::Pos2, to: egui::Pos2) {
+    let pointer = |pos, pressed| Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    for events in [
+        vec![Event::PointerMoved(from)],
+        vec![pointer(from, true)],
+        vec![Event::PointerMoved(from.lerp(to, 0.5))],
+        vec![Event::PointerMoved(to)],
+        vec![pointer(to, false)],
+    ] {
+        ui.frame(raw(ROOT, true, events));
+    }
+    ui.idle(ROOT);
+}
+
+#[test]
+fn f0317_headers_follow_side_and_open_group_chain_in_docked_track_view_only() {
+    let mut ui = track_diagram();
+    assert!(center(&ui.root, "Bus").x < center(&ui.root, "Macro 3 · CV out").x);
+    ui.app.settings.current.dock_placement.track_headers = dock::TrackHeadersSide::Right;
+    ui.idle(ROOT);
+    ui.idle(ROOT);
+    assert!(center(&ui.root, "Bus").x > center(&ui.root, "Macro 3 · CV out").x);
+    ui.click(ROOT, "Bus");
+    control(&ui.root, "Bypass Group Gain");
+    let has_target = |out: &FullOutput| {
+        out.platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|(_, n)| {
+                n.label() == Some("Target") && n.role() == egui::accesskit::Role::ListBoxOption
+            })
+    };
+    assert!(has_target(&ui.root));
+    ui.click(ROOT, "Routing graph");
+    assert!(!has_target(&ui.root));
+    ui.click(ROOT, "Track diagram");
+    ui.click(ROOT, "Open Modular window");
+    let id = *ui.children.borrow().output.keys().next().unwrap();
+    assert!(!ui.inspect(id, has_target));
+    ui.click(id, "Dock Modular");
+    ui.idle(ROOT);
+    assert!(has_target(&ui.root));
+}
+
+#[test]
+fn f0317_headers_accept_cv_and_group_parameter_results_by_device() {
+    let mut ui = track_diagram();
+    let manifest = |ui: &DesktopWindows| {
+        ui.app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest()
+            .clone()
+    };
+    let before = manifest(&ui);
+    let from = center(&ui.root, "Macro 3 · CV out");
+    let to = center(&ui.root, "Target");
+    drag(&mut ui, from, to);
+    control(&ui.root, "First Gain");
+    control(&ui.root, "Second Gain");
+    ui.frame(raw(ROOT, true, vec![Event::Text("Gain".into())]));
+    ui.shortcut(ROOT, Key::ArrowDown, Modifiers::NONE);
+    ui.shortcut(ROOT, Key::Enter, Modifiers::NONE);
+    let after = manifest(&ui);
+    assert_eq!(
+        after["tracks"][0]["cvLinks"],
+        serde_json::json!([
+            {"source":3,"targetTrack":2,"device":1,"param":0,"base":-12.0}
+        ])
+    );
+    ui.shortcut(ROOT, Key::Z, Modifiers::COMMAND);
+    assert_eq!(manifest(&ui), before);
+    ui.shortcut(ROOT, Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
+    assert_eq!(manifest(&ui), after);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Patched.nota");
+    ndms_storage::save_as(ui.app.workspace.as_ref().unwrap().session.document(), &path).unwrap();
+    let reopened = ndms_project::ProjectDocument::open(&path).unwrap();
+    assert_eq!(reopened.manifest()["tracks"], after["tracks"]);
+    ndms_engine::Renderer::prepare(&reopened, 48_000).unwrap();
+}
