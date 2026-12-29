@@ -239,8 +239,16 @@ fn verify(root: &Path, version: &str, expected: &str) -> io::Result<()> {
     require(dirs.is_empty() && doc.files.is_empty())
 }
 
-fn run(mut command: Command, timeout_ms: u32) -> io::Result<Vec<u8>> {
+fn run(mut command: Command, scratch: &Path, timeout_ms: u32) -> io::Result<Vec<u8>> {
+    let system = std::env::var_os("SystemRoot").ok_or(io::ErrorKind::NotFound)?;
     let mut child = command
+        .current_dir(scratch)
+        .env_clear()
+        .env("SystemRoot", &system)
+        .env("WINDIR", system)
+        .env("TEMP", scratch)
+        .env("TMP", scratch)
+        .env("NDMS_DESKTOP_STATE_DIR", scratch)
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -291,8 +299,8 @@ impl Installation {
         let setup = locked(installer)?;
         require(digest(&setup)? == pin)?;
         let mut command = Command::new(installer);
-        command.current_dir(scratch).args(["/S", "/NDMS-STAGE"]);
-        run(command, 120_000)?;
+        command.args(["/S", "/NDMS-STAGE"]);
+        run(command, scratch, 120_000)?;
         let candidate = scratch.join("NDMS");
         let (_, hash) = manifest(&candidate, version)?;
         verify(&candidate, version, &hash)?;
@@ -431,13 +439,11 @@ fn move_new(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn probe(candidate: &Path, version: &str) -> io::Result<()> {
+fn probe(scratch: &Path, version: &str) -> io::Result<()> {
     for (exe, label) in [(DESKTOP, "ndms-desktop"), ("ndms.exe", "ndms-cli")] {
-        let mut command = Command::new(candidate.join(exe));
-        command
-            .arg("--version")
-            .env("NDMS_DESKTOP_STATE_DIR", std::env::current_dir()?);
-        let stdout = run(command, 10_000)?;
+        let mut command = Command::new(scratch.join("NDMS").join(exe));
+        command.arg("--version");
+        let stdout = run(command, scratch, 10_000)?;
         require(String::from_utf8_lossy(&stdout).trim() == format!("{label} {version}"))?;
     }
     Ok(())
@@ -467,7 +473,7 @@ pub(crate) fn apply_pending(
     verify(&root, CURRENT, &job.active)?;
     require(digest(&locked(&helper)?)? == digest(&locked(&root.join(DESKTOP))?)?)?;
     verify(&candidate, &job.version, &job.manifest)?;
-    probe(&candidate, &job.version)?;
+    probe(scratch, &job.version)?;
     verify(&candidate, &job.version, &job.manifest)?;
     move_new(&root, &previous)?;
     if let Err(error) = move_new(&candidate, &root) {

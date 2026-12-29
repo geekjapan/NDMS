@@ -50,6 +50,7 @@ class Update(test_setup.WineTest):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
+        cls.env["NDMS_TEST_AMBIENT"] = "fixture"
         cls.fixture = cls.base / "fixture.exe"
         compile_fixture(cls.fixture)
         cls.probe = cls.base / "probe.exe"

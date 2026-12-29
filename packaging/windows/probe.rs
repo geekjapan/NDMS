@@ -6,6 +6,11 @@ fn main() {
     let exe = env::current_exe().unwrap();
     let args = env::args().skip(1).collect::<Vec<_>>();
     if args == ["--version"] {
+        assert!(env::var_os("NDMS_TEST_AMBIENT").is_none());
+        assert_eq!(
+            env::current_dir().unwrap(),
+            std::path::PathBuf::from(env::var_os("NDMS_DESKTOP_STATE_DIR").unwrap())
+        );
         let name = if exe.ends_with("ndms.exe") {
             "ndms-cli"
         } else {
@@ -13,6 +18,9 @@ fn main() {
         };
         println!("{name} 2.0.0");
     } else {
+        if args != ["/S", "/NDMS-STAGE"] {
+            assert_eq!(env::var("NDMS_TEST_AMBIENT").unwrap(), "fixture");
+        }
         fs::write(
             exe.parent().unwrap().parent().unwrap().join("restarted"),
             args.join("\n"),
