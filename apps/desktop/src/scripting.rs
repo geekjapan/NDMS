@@ -128,7 +128,11 @@ impl PaletteTool {
         ScriptAction {
             stamp: self.stamp,
             intent: match self.kept {
-                Some(tool) => Intent::RunKeptPalette { tool, arguments },
+                Some(tool) => Intent::RunKeptPalette {
+                    tool,
+                    arguments,
+                    midi: None,
+                },
                 None => Intent::RunPalette {
                     tool: self,
                     arguments,
@@ -204,6 +208,7 @@ enum Intent {
     },
     RunKeptPalette {
         tool: KeptPaletteTool,
+        midi: Option<midi_runs::Active>,
         arguments: serde_json::Map<String, Value>,
     },
     Cancel,
@@ -303,7 +308,7 @@ enum Purpose {
     ClosedRun,
     Recorder,
     Annotation(Arc<()>),
-    KeptPalette(KeptPaletteTool),
+    KeptPalette(KeptPaletteTool, Option<midi_runs::Active>),
     Midi(midi_runs::Active),
     Event,
 }
@@ -357,6 +362,13 @@ struct Pending {
 }
 
 impl Pending {
+    fn midi(&self) -> Option<&midi_runs::Active> {
+        match &self.purpose {
+            Purpose::Midi(active) | Purpose::KeptPalette(_, Some(active)) => Some(active),
+            _ => None,
+        }
+    }
+
     fn can_stop_script(&self) -> bool {
         !matches!(
             self.purpose,
@@ -2818,7 +2830,17 @@ impl ScriptPanel {
                 self.pending_approval.as_mut().unwrap().remember =
                     matches!(intent, Intent::ApproveAndRemember);
             }
-            Intent::RunKeptPalette { tool, arguments } => {
+            Intent::RunKeptPalette {
+                tool,
+                arguments,
+                midi,
+            } => {
+                if midi
+                    .as_ref()
+                    .is_some_and(|active| !active.approval.is_current())
+                {
+                    return Err("The MIDI tool approval ended.".into());
+                }
                 if self.busy() || self.has_manual_editor() {
                     return Err("Finish the current script operation first.".into());
                 }
@@ -2849,7 +2871,7 @@ impl ScriptPanel {
                     host,
                     run,
                     Cancellation::default(),
-                    Purpose::KeptPalette(tool),
+                    Purpose::KeptPalette(tool, midi),
                     RunInputs::default(),
                 )?);
             }
@@ -3472,10 +3494,7 @@ impl ScriptPanel {
             ctx.request_repaint();
             return edited;
         }
-        let midi = match &pending.purpose {
-            Purpose::Midi(active) => Some(active.clone()),
-            _ => None,
-        };
+        let midi = pending.midi().cloned();
         let outcome = result
             .map_err(|error| {
                 let ScriptError::Source(diagnostic) = error else {
@@ -3499,13 +3518,22 @@ impl ScriptPanel {
                 if pending.cancel.is_cancelled() {
                     return Err("Script run cancelled.".into());
                 }
-                if let Purpose::KeptPalette(tool) = &pending.purpose {
-                    let publication = self.retained_tool(tool, session)?;
-                    return publication
-                        .host
-                        .commit(session, staged, &pending.cancel)
-                        .map(Some)
-                        .map_err(|error| error.to_string());
+                if let Purpose::KeptPalette(tool, _) = &pending.purpose {
+                    let host = self.retained_tool(tool, session)?.host;
+                    let result = if let Some(movement) =
+                        midi.as_ref().and_then(|active| active.movement.as_ref())
+                    {
+                        host.commit_controller_with_transport(
+                            session,
+                            staged,
+                            &pending.cancel,
+                            transport,
+                            movement.previous,
+                        )
+                    } else {
+                        host.commit(session, staged, &pending.cancel)
+                    };
+                    return result.map(Some).map_err(|error| error.to_string());
                 }
                 let review = self.verified_review(session)?;
                 let host = review

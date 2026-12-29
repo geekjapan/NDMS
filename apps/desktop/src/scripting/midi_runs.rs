@@ -41,6 +41,7 @@ pub(super) struct Active {
 
 #[derive(Clone)]
 pub(super) struct Movement {
+    id: String,
     source: LaunchSource,
     at: Instant,
     approval: ApprovalLease,
@@ -84,13 +85,15 @@ impl Runs {
             at,
         } = self.queue.pop_front()?;
         let previous = self.movement.take().and_then(|movement| {
-            (movement.source == input.source
+            (movement.id == input.id
+                && movement.source == input.source
                 && at.duration_since(movement.at) < MOVEMENT_PAUSE
                 && movement.previous == Some(stamp)
                 && movement.approval.is_current())
             .then_some(stamp)
         });
         let movement = input.value.map(|_| Movement {
+            id: input.id.clone(),
             source: input.source,
             at,
             approval: approval.clone(),
@@ -160,6 +163,30 @@ impl ScriptPanel {
         Some((id, approval))
     }
 
+    fn retained_midi(
+        &self,
+        session: &ProjectSession,
+        id: &str,
+    ) -> Option<(KeptPaletteTool, &ToolDeclaration, ApprovalLease)> {
+        if self.draft.is_some() || !valid_script_id(id) {
+            return None;
+        }
+        item(session, id)?;
+        self.retained_tools(session).find_map(|(key, tool)| {
+            let index = tool.bundle.project_index()?;
+            if entries(session.document())[index]["id"] != id
+                || tool.bundle.unambiguous_id(session).is_none()
+            {
+                return None;
+            }
+            Some((
+                key,
+                tool.declaration,
+                tool.host.approval_lease(tool.bundle.fingerprint())?,
+            ))
+        })
+    }
+
     pub(crate) fn midi_learn_target(&self, session: &ProjectSession) -> Option<Pick> {
         if self.busy() {
             return None;
@@ -182,25 +209,34 @@ impl ScriptPanel {
                 && !self
                     .pending
                     .as_ref()
-                    .is_some_and(|run| matches!(run.purpose, Purpose::Midi(_)))
+                    .is_some_and(|run| run.midi().is_some())
         {
             return;
         }
-        if let Some((id, approval)) = self.midi_review(session) {
-            for trigger in triggers {
-                if trigger.stamp == session.stamp() && trigger.id == id {
-                    self.midi_runs
-                        .push(trigger, approval.clone(), Instant::now());
-                }
+        let reviewed = self.midi_review(session);
+        for trigger in triggers {
+            if trigger.stamp != session.stamp() {
+                continue;
             }
-            ctx.request_repaint();
+            let approval = reviewed
+                .as_ref()
+                .filter(|(id, _)| *id == trigger.id)
+                .map(|(_, approval)| approval.clone())
+                .or_else(|| {
+                    self.retained_midi(session, &trigger.id)
+                        .map(|(_, _, lease)| lease)
+                });
+            if let Some(approval) = approval {
+                self.midi_runs.push(trigger, approval, Instant::now());
+                ctx.request_repaint();
+            }
         }
     }
 
     pub(crate) fn cancel_midi_tools(&mut self) {
         self.midi_runs = Runs::default();
         if let Some(run) = &self.pending
-            && matches!(run.purpose, Purpose::Midi(_))
+            && run.midi().is_some()
         {
             run.cancel.cancel();
         }
@@ -219,25 +255,34 @@ impl ScriptPanel {
         let Some((trigger, active)) = self.midi_runs.take(session.stamp()) else {
             return;
         };
-        if self
+        let intent = if self
             .midi_review(session)
             .is_some_and(|(id, _)| id == trigger.id)
             && let Some(tool) = self.palette_tool(session)
         {
-            let arguments = arguments(&tool.declaration, trigger.value);
-            let action = ScriptAction {
-                stamp: session.stamp(),
-                intent: Intent::RunMidi {
-                    tool,
-                    arguments,
-                    active,
-                },
-            };
-            self.dispatch_with_capture(action, session, ctx, transport, |session| RunInputs {
-                live: server.and_then(|server| server.script_live_publication(session)),
-                ..RunInputs::default()
-            });
-        }
+            Intent::RunMidi {
+                arguments: arguments(&tool.declaration, trigger.value),
+                tool,
+                active,
+            }
+        } else if let Some((tool, declaration, _)) = self.retained_midi(session, &trigger.id) {
+            Intent::RunKeptPalette {
+                tool,
+                arguments: arguments(declaration, trigger.value),
+                midi: Some(active),
+            }
+        } else {
+            self.midi_runs = Runs::default();
+            return;
+        };
+        let action = ScriptAction {
+            stamp: session.stamp(),
+            intent,
+        };
+        self.dispatch_with_capture(action, session, ctx, transport, |session| RunInputs {
+            live: server.and_then(|server| server.script_live_publication(session)),
+            ..RunInputs::default()
+        });
         if self.pending.is_none() {
             self.midi_runs = Runs::default();
         }
