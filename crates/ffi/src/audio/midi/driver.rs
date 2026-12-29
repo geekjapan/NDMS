@@ -370,3 +370,22 @@ fn invalid_midi_preferences_are_not_overwritten() {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), damaged);
     }
 }
+
+#[test]
+fn generation_notices_an_input_returning_when_no_port_is_open() {
+    let session = Session::new();
+    attach(11);
+    assert_eq!(nota_midi_apply(session.0), NotaResult::Ok);
+    unplug(11);
+    assert_eq!(nota_engine_poll(session.0), NotaResult::Ok);
+    assert_eq!(nota_midi_apply(session.0), NotaResult::Ok);
+    assert_eq!(nota_midi_port_count(session.0), 0);
+    let missing = nota_midi_ports_generation();
+    attach(11);
+    std::thread::sleep(Duration::from_millis(1050));
+    assert_ne!(nota_midi_ports_generation(), missing);
+    assert_eq!(nota_midi_input_device_count(), 0);
+    assert_eq!(nota_midi_apply(session.0), NotaResult::Ok);
+    send(11, 0x2090_3c7f);
+    assert_eq!(session.controls(), [[1, 0, 60, 127]]);
+}
