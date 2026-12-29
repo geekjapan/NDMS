@@ -1068,6 +1068,9 @@ impl PluginInspector {
                     self.playback_load_action = Some((session.stamp(), track, card.id, action));
                     ui.ctx().request_repaint();
                 }
+                if matches!(status, hosted_loading::Status::Failed(_)) {
+                    self.binaries.choose_for_device(ui, session, track, plugin);
+                }
                 // Keep an already-open editor's controls accessible while playback prepares.
                 if current.is_none() && !matches!(status, hosted_loading::Status::Ready) {
                     return;

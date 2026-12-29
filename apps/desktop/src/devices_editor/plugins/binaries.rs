@@ -912,6 +912,14 @@ mod tests {
             app.playback.hosted_plan(session).unwrap().is_active()
         };
         assert!(press(&mut app, "Allow this plug-in to process audio"));
+        let session = &app.workspace.as_ref().unwrap().session;
+        app.device_editor.plugins.playback_loads.insert(
+            (track, device),
+            crate::playback::hosted_loading::Status::Failed("Selected plug-in changed.".into()),
+        );
+        let (shapes, _) = frame(&ctx, &mut app.device_editor, session, track, None);
+        text_position(&shapes, "Choose VST2 plug-in…");
+        text_position(&shapes, "Try again");
         let replacement = StagedBinary::stage(BinaryFormat::Vst2, &path)
             .unwrap()
             .approve();

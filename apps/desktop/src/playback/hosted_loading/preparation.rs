@@ -467,3 +467,77 @@ fn f1669_offline_restore_survives_timeout_cancellation_and_retry_before_first_au
         }
     });
 }
+
+#[test]
+fn f1669_changed_file_requires_fresh_approval_and_output_rebuilds_at_the_negotiated_rate() {
+    with_host(|ctx, binary| {
+        use crate::devices_editor::HostedProcessing;
+        let mut app = Desktop::empty(None, Vec::new());
+        let project = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39, "tracks":[{"type":0,"devices":[
+                    {"builtinKind":-1,"pluginId":PluginId::Vst2(42),"bypassed":false}
+                ]}]
+            }))
+            .unwrap();
+        app.workspace = Some(Workspace::new(project, ctx, false));
+        app.playback.route.settings.sample_rate = Some(44_100);
+        let session = &app.workspace.as_ref().unwrap().session;
+        let old = approval(session, binary, DeviceKind::Audio, 0);
+        fs::write(binary.source_path(), b"replacement identity").unwrap();
+        app.dispatch(
+            DesktopAction::HostedApproval {
+                approval: old.clone(),
+                processing: HostedProcessing::Allow,
+            },
+            ctx,
+        );
+        wait_for(&mut app, ctx, |app| {
+            let session = &app.workspace.as_ref().unwrap().session;
+            matches!(
+                app.playback.hosted_load_status(session).get(&(old.track,old.device)),
+                Some(Status::Failed(reason)) if reason.contains("changed")
+            )
+        });
+        assert!(events().is_empty());
+        let approved = StagedBinary::stage(BinaryFormat::Vst2, binary.source_path())
+            .unwrap()
+            .approve();
+        let session = &app.workspace.as_ref().unwrap().session;
+        let new = approval(session, &approved, DeviceKind::Audio, 0);
+        app.dispatch(
+            DesktopAction::HostedApproval {
+                approval: new.clone(),
+                processing: HostedProcessing::Allow,
+            },
+            ctx,
+        );
+        wait_ready(&mut app, ctx, 1);
+        assert!(events().contains("44100"));
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert!(!app.playback.revoke_track_hosted(session, &old));
+        assert!(app.playback.hosted_plan(session).unwrap().is_active());
+        app.playback
+            .prepare_test_output(ctx, session, None)
+            .unwrap();
+        wait_for(&mut app, ctx, |app| {
+            let session = &app.workspace.as_ref().unwrap().session;
+            app.playback.hosted_graph_ready(session)
+        });
+        assert!(events().contains("48000"));
+        assert_eq!(events().matches("open ").count(), 2);
+        assert!(!app.playback.playing);
+        app.dispatch(
+            DesktopAction::HostedApproval {
+                approval: new,
+                processing: HostedProcessing::Revoke,
+            },
+            ctx,
+        );
+        wait_for(&mut app, ctx, |_| events().matches("close").count() == 2);
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(session.stamp(), old.stamp);
+        assert!(!app.playback.hosted_plan(session).unwrap().is_active());
+        assert!(app.playback.hosted_loads.is_empty() && app.playback.output.is_none());
+    });
+}
