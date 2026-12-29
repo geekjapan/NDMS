@@ -962,10 +962,99 @@ fn f0463_browser_master_drop_still_selects_master_and_reopens_its_headers_in_ins
     let audio = bounds(&frame, "Audio arrangement lane").center();
     desktop_draw(&ctx, &mut app, pointer(audio, PRIMARY, true));
     let frame = desktop_draw(&ctx, &mut app, pointer(audio, PRIMARY, false));
+    assert_eq!(
+        app.workspace.as_ref().unwrap().selected_track(),
+        Some(track)
+    );
     let master = text_position(&frame, "Master").unwrap();
     desktop_draw(&ctx, &mut app, pointer(master, PRIMARY, true));
     desktop_draw(&ctx, &mut app, pointer(master, PRIMARY, false));
     let frame = desktop_draw(&ctx, &mut app, vec![]);
     assert!(app.workspace.as_ref().unwrap().arrangement.master_selected);
     assert!(text_position(&frame, "EQ").is_some());
+}
+
+#[test]
+fn f0463_arp_header_transfer_preserves_steps_and_detaches_only_the_old_local_target() {
+    use egui::Modifiers;
+    let mut params = vec![0.; 127];
+    params[111] = 45.;
+    params[126] = 1.;
+    let lane = json!({"target":4,"deviceIndex":0,"paramIndex":111,"points":[{"beat":0,"value":64,"curve":0.25}]});
+    let arp = json!({"kind":0,"folded":true,"params":params,"ccDestDevice":0,"ccDestParam":0,"ccDepth":0.375});
+    let neighbor = json!({"kind":0,"folded":true,"ccDestDevice":0,"ccDestParam":0,"ccDepth":0.625});
+    for (copy, view) in [(false, View::Arrangement), (true, View::Session)] {
+        let ctx = context();
+        let mut app = desktop(
+            &ctx,
+            json!({"formatVersion":39,"tracks":[
+            {"type":1,"name":"Source","instrument":{"kind":0},"midiEffects":[arp,neighbor],
+             "devices":[{"builtinKind":4}],"automation":[lane,{"target":4,"deviceIndex":1,"paramIndex":0,"points":[]}]},
+            {"type":1,"name":"Destination","instrument":{"kind":0},"midiEffects":[{"kind":1}],
+             "devices":[{"builtinKind":4}]}]}),
+            Tab::AudioEffects,
+        );
+        app.view = view;
+        app.browser_visible = false;
+        app.show_inspector = true;
+        app.inspector = crate::Inspector::Devices;
+        let source = session(&app).track_id(0).unwrap();
+        let target = session(&app).track_id(1).unwrap();
+        app.dispatch(Action::SelectTrack(source), &ctx);
+        app.devices_detail_visible = false;
+        let id = session(&app)
+            .device_id(source, DeviceKind::Midi, 0)
+            .unwrap();
+        let before = session(&app).document().manifest().clone();
+        let frame = transfer_frame(&ctx, &mut app, vec![], Modifiers::NONE);
+        let to = if copy {
+            "Edit slot on Destination in scene 2"
+        } else {
+            "Destination arrangement lane"
+        };
+        transfer_drag(
+            &ctx,
+            &mut app,
+            text_position(&frame, "Arpeggiator").unwrap(),
+            bounds(&frame, to).center(),
+            copy,
+        );
+        let after = session(&app).document().manifest().clone();
+        let dst = &after["tracks"][1];
+        let mut detached = arp.clone();
+        detached["ccDestDevice"] = json!(-1);
+        detached["ccDestParam"] = json!(-1);
+        assert_eq!(dst["midiEffects"][1], detached);
+        assert_eq!(
+            session(&app)
+                .device_id(target, DeviceKind::Midi, 1)
+                .unwrap()
+                == id,
+            !copy
+        );
+        if copy {
+            assert_eq!(after["tracks"][0], before["tracks"][0]);
+            assert!(dst["automation"].is_null());
+        } else {
+            let mut moved = lane.clone();
+            moved["deviceIndex"] = json!(1);
+            assert_eq!(dst["automation"], json!([moved]));
+            assert_eq!(after["tracks"][0]["midiEffects"], json!([neighbor]));
+            assert_eq!(
+                after["tracks"][0]["automation"],
+                json!([{"target":4,"deviceIndex":0,"paramIndex":0,"points":[]}])
+            );
+        }
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(session(&app).document().manifest(), &before);
+        app.dispatch(Action::Redo, &ctx);
+        assert_eq!(session(&app).document().manifest(), &after);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Arp.nota");
+        ndms_storage::save_as(session(&app).document(), &path).unwrap();
+        assert_eq!(
+            ProjectDocument::open(&path).unwrap().manifest()["tracks"],
+            after["tracks"]
+        );
+    }
 }
