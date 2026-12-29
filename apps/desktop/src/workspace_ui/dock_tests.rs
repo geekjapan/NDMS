@@ -62,6 +62,29 @@ impl Harness {
         )
     }
 
+    fn manifest(&self) -> &serde_json::Value {
+        self.app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest()
+    }
+
+    fn click_at(&mut self, pos: Pos2) {
+        for pressed in [true, false] {
+            let mut actions = vec![];
+            self.frame_with_actions(
+                vec![Event::PointerMoved(pos), pointer(pos, pressed)],
+                &mut actions,
+            );
+            for action in actions {
+                self.app.dispatch(action, &self.context);
+            }
+        }
+    }
+
     fn edge(&mut self, edge: &str) -> Rect {
         rect(&self.frame(Vec::new()), edge).unwrap_or_else(|| panic!("missing {edge}"))
     }
@@ -1343,16 +1366,11 @@ fn short_dock_leaves_the_eighth_scene_editable_without_scrolling() {
         }
         let edit = rect(&frame, "Edit slot on Keys in scene 8").unwrap();
         assert!(edit.bottom() <= edge.top(), "{size:?} {edit:?} {edge:?}");
-        let pos = edit.center();
-        let mut actions = Vec::new();
-        view.frame_with_actions(
-            vec![Event::PointerMoved(pos), pointer(pos, true)],
-            &mut actions,
-        );
-        view.frame_with_actions(vec![pointer(pos, false)], &mut actions);
-        for action in actions {
-            view.app.dispatch(action, &view.context);
+        if size.y == 1000. {
+            let footer = painted_text(&frame, "MIDI routes");
+            assert!(footer.top() > edge.bottom() && footer.bottom() < size.y - 31.);
         }
+        view.click_at(edit.center());
         let session = &view.app.workspace.as_ref().unwrap().session;
         assert!(matches!(
             view.app.studio.session_selection(session),
@@ -1384,4 +1402,44 @@ fn short_dock_drag_follows_the_pointer_and_reset_restores_automatic_sizing() {
     reopened.reset(MIXER, Vec2::ZERO);
     assert_eq!(reopened.edge(MIXER), automatic);
     assert!(reopened.app.settings.current.dock_sizes.mixer.is_none());
+}
+
+#[test]
+fn short_dock_scroll_reaches_the_pan_law_and_resizing_preserves_undo_and_redo() {
+    use eframe::egui::MouseWheelUnit;
+
+    let mut view = Harness::new(Preferences::default());
+    view.size = vec2(940., 640.);
+    let original = view.manifest().clone();
+    let frame = view.frame(vec![]);
+    let edge = rect(&frame, MIXER).unwrap();
+    let header = rect(&frame, "Hide mixer").unwrap();
+    let at = pos2(edge.center().x, header.bottom() + 24.);
+    view.frame(vec![
+        Event::PointerMoved(at),
+        Event::MouseWheel {
+            unit: MouseWheelUnit::Point,
+            delta: vec2(0., -600.),
+            modifiers: Modifiers::NONE,
+        },
+    ]);
+    for _ in 0..10 {
+        view.frame(vec![]);
+    }
+    let frame = view.frame(vec![]);
+    assert_eq!(rect(&frame, "Hide mixer"), Some(header));
+    let stereo = painted_text(&frame, "Stereo");
+    assert!(stereo.top() > header.bottom() && stereo.bottom() < view.size.y - 31.);
+    view.click_at(stereo.center());
+    let edited = view.manifest().clone();
+    assert_eq!(edited["mixer"]["panLaw"], "stereo");
+    view.activate("Hide mixer");
+    view.app.dispatch(Action::Undo, &view.context);
+    assert_eq!(view.manifest(), &original);
+    view.activate("Mixer");
+    assert_eq!(view.edge(MIXER), edge);
+    view.drag(MIXER, vec2(0., -36.), vec2(0., -3.));
+    assert!(view.edge(MIXER).bottom() < edge.top());
+    view.app.dispatch(Action::Redo, &view.context);
+    assert_eq!(view.manifest(), &edited);
 }
