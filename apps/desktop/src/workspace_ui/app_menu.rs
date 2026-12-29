@@ -571,32 +571,39 @@ impl Desktop {
                     Action::Redo,
                     actions,
                 );
-                self.command_menu(ui, EditDuplicate, None, actions);
-                self.command_menu(ui, InsertScene, None, actions);
-                self.command_menu(ui, EditCopyAcross, None, actions);
-                if self.view == View::Arrangement && !self.clip_maximized {
-                    ui.separator();
-                    for id in [EditSplit, Consolidate, EditDuplicateTime, EditInsertSilence] {
-                        self.command_menu(ui, id, None, actions);
-                    }
-                    self.command_menu(ui, PasteBounced, None, actions);
-                    self.command_menu(
-                        ui,
-                        Shortcut::LockEnvelopes,
-                        Some(workspace.session.automation_locked()),
-                        actions,
-                    );
-                    for id in [
-                        EditCut,
-                        EditCopy,
-                        EditPaste,
-                        EditPasteLinked,
-                        EditDelete,
-                        EditSelectAll,
-                        EditToggleActive,
-                    ] {
-                        self.command_menu(ui, id, None, actions);
-                    }
+                ui.separator();
+                // Every view shows the whole menu and greys what it cannot do
+                // (MainWindow.axaml:43 to 76).
+                for id in [
+                    EditDuplicate,
+                    InsertScene,
+                    EditSplit,
+                    Consolidate,
+                    EditDuplicateTime,
+                    EditInsertSilence,
+                ] {
+                    self.command_menu(ui, id, None, actions);
+                }
+                ui.separator();
+                self.command_menu(
+                    ui,
+                    LockEnvelopes,
+                    Some(workspace.session.automation_locked()),
+                    actions,
+                );
+                ui.separator();
+                for id in [
+                    EditCut,
+                    EditCopy,
+                    EditPaste,
+                    PasteBounced,
+                    EditPasteLinked,
+                    EditCopyAcross,
+                    EditDelete,
+                    EditSelectAll,
+                    EditToggleActive,
+                ] {
+                    self.command_menu(ui, id, None, actions);
                 }
                 ui.separator();
                 if let Some((target, grid)) = &mut grid {
