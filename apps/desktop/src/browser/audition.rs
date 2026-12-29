@@ -1578,3 +1578,6 @@ impl Panel {
         }
     }
 }
+
+#[cfg(test)]
+mod routing_tests;
