@@ -846,26 +846,13 @@ fn sampler_grid_drag_commits_only_on_release_and_can_regenerate() {
     program.source_bpm = 120.;
     program.set_cuts(vec![1200]);
     h.set_program(program);
-    for (method, field) in [("Beat cuts", " BPM"), ("Equal regions", "8")] {
+    for (method, field) in [("Beat cuts", "120.0 BPM"), ("Equal regions", "8")] {
         let (_, shapes) = h.waveform();
         let edits = h.click(card_test::text_position(&shapes, method));
         h.apply(&edits);
         let previous = h.program();
         let (_, shapes) = h.waveform();
-        let start = shapes
-            .iter()
-            .find_map(|clipped| match &clipped.shape {
-                Shape::Text(text)
-                    if (field == "8" && text.galley.text() == "8")
-                        || (field == " BPM"
-                            && text.galley.text().starts_with("120")
-                            && text.galley.text().ends_with(field)) =>
-                {
-                    Some(text.pos + text.galley.size() * 0.5)
-                }
-                _ => None,
-            })
-            .expect("editable grid setting");
+        let start = card_test::text_position(&shapes, field);
         let end = start + egui::vec2(80., 0.);
         for events in [
             vec![Event::PointerMoved(start), button(start, true)],

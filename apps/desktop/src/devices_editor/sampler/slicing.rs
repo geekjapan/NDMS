@@ -4,12 +4,10 @@
 
 use std::sync::{Arc, mpsc};
 
-use eframe::egui::{self, ComboBox, Ui};
+use eframe::egui::{self, ComboBox, DragValue, Ui};
 use ndms_session::Stamp;
 
-use super::{
-    Bounds, Sample, SamplerPlayback, SamplerProgram, choose, generate_cuts, integer, number, source,
-};
+use super::{Bounds, Sample, SamplerPlayback, SamplerProgram, choose, generate_cuts, source};
 
 enum Request {
     Cuts(u8),
@@ -81,8 +79,22 @@ struct Settings {
     regions: usize,
     division: usize,
     sensitivity: u8,
+    bpm_drag: Option<(Stamp, f64)>,
     reslice_on_enable: bool,
     message: &'static str,
+}
+
+fn adjust(ui: &mut Ui, label: &str, field: DragValue<'_>) -> egui::Response {
+    ui.horizontal_wrapped(|ui| {
+        let label = ui.label(label);
+        ui.add(field.update_while_editing(false))
+            .labelled_by(label.id)
+    })
+    .inner
+}
+
+fn committed(response: &egui::Response) -> bool {
+    response.drag_stopped() || response.changed() && !response.dragged()
 }
 
 impl Settings {
@@ -99,6 +111,7 @@ impl Settings {
             regions: 8,
             division: 16,
             sensitivity: 55,
+            bpm_drag: None,
             reslice_on_enable: false,
             message: "",
         }
@@ -158,20 +171,22 @@ impl Settings {
         });
         match self.method {
             Method::Transients => {
-                ui.horizontal_wrapped(|ui| {
-                    let label = ui.label("Sensitivity");
-                    let value = ui
-                        .add(
-                            egui::DragValue::new(&mut self.sensitivity)
-                                .speed(0.5)
-                                .range(1..=100)
-                                .suffix("%"),
-                        )
-                        .labelled_by(label.id);
-                    regenerate |= value.drag_stopped() || value.changed() && !value.dragged();
-                });
+                regenerate |= committed(&adjust(
+                    ui,
+                    "Sensitivity",
+                    DragValue::new(&mut self.sensitivity)
+                        .speed(0.5)
+                        .range(1..=100)
+                        .suffix("%"),
+                ));
             }
-            Method::Regions => regenerate |= integer(ui, "Regions", &mut self.regions, 2..=64),
+            Method::Regions => {
+                regenerate |= committed(&adjust(
+                    ui,
+                    "Regions",
+                    DragValue::new(&mut self.regions).range(2..=64),
+                ));
+            }
             Method::Beats => {
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Beat division");
@@ -193,10 +208,16 @@ impl Settings {
             }
             _ => {}
         }
-        if ui.button("Clear cuts").clicked() {
-            program.set_cuts(Vec::new());
-            self.message = "";
-        }
+        ui.horizontal_wrapped(|ui| {
+            regenerate |= ui
+                .add_enabled(self.method != Method::Manual, egui::Button::new("Generate"))
+                .on_hover_text("Rebuild generated cuts and keep manual cuts.")
+                .clicked();
+            if ui.button("Clear cuts").clicked() {
+                program.set_cuts(Vec::new());
+                self.message = "";
+            }
+        });
         regenerate
     }
 }
@@ -259,13 +280,25 @@ pub(super) fn show(
             program.source_bpm = 120.;
         }
     } else {
-        number(
+        let mut bpm = settings
+            .bpm_drag
+            .take()
+            .filter(|(at, _)| *at == stamp)
+            .map_or(program.source_bpm, |(_, bpm)| bpm);
+        let edit = adjust(
             ui,
             "Source BPM",
-            &mut program.source_bpm,
-            20.0..=400.0,
-            " BPM",
+            DragValue::new(&mut bpm)
+                .range(20.0..=400.0)
+                .speed(0.5)
+                .fixed_decimals(1)
+                .suffix(" BPM"),
         );
+        if edit.dragged() {
+            settings.bpm_drag = Some((stamp, bpm));
+        } else if committed(&edit) {
+            program.source_bpm = bpm;
+        }
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(old_bpm >= 40., egui::Button::new("÷2"))
