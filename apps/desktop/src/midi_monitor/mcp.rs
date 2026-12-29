@@ -59,7 +59,7 @@ fn controller_info(
             (true, true) => "Matched",
             (false, _) => "Unmatched",
         },
-        "enabled": !controller.listening_paused, "pickup": runtime.pickup_enabled(),
+        "enabled": !controller.listening_paused, "pickup": runtime.pickup_choice.unwrap_or_else(|| runtime.pickup_enabled()),
         "bankOrigin": runtime.bank_origin(session), "knobMode": runtime.mode_label(auto),
         "page": if controller.needs_device_knobs() { runtime.surface_page } else { 0 },
     })
@@ -300,6 +300,7 @@ impl Monitor {
             name: format!("Synthetic input {id}"),
         });
         self.controller.queue_timed_for_test(session, [], true);
+        self.controller.verified_profile_port = self.controller.preferences.source.clone();
     }
 
     #[cfg(test)]
@@ -489,29 +490,27 @@ impl Monitor {
             }
             SetController { uid, profile, enabled, pickup } => {
                 let (uid, name, controller) = ports.iter_mut().find(|port| port.0 == *uid).ok_or(Unavailable)?;
+                if controller.test.is_none()
+                    && (controller.verified_profile_port != controller.preferences.source
+                        || controller.profile_learning())
+                {
+                    return Err(Unavailable);
+                }
                 if let Some(profile) = profile
                     && !matches!(profile.as_str(), "auto" | "none" | MIXER_ID)
                     && profiles.explicit(profile).is_none_or(|profile| {
-                        profile.protocol.is_some() || !profile.available_on(controller.verified_profile_port.as_ref())
+                        !profile.available_on(controller.verified_profile_port.as_ref())
                     })
                 {
                     return Err(Unavailable);
                 }
-                let activates_hardware = profile.as_deref() == Some("auto")
-                    && controller.preferences.source.as_ref()
-                        .and_then(|source| profiles.matched(&source.name))
-                        .is_some_and(|profile| profile.protocol.is_some());
-                if activates_hardware
-                    || controller.profile.protocol().is_some() && (profile.is_some() || pickup.is_some())
+                if let Some(pickup) = pickup
+                    && controller.profile.pickup_choice != Some(*pickup)
                 {
-                    return Err(Unavailable);
-                }
-                if let Some(pickup) = pickup {
-                    if controller.profile.pickup_choice != Some(*pickup) {
-                        controller.profile_configuration_changed();
-                    }
+                    controller.profile_configuration_changed();
                     controller.profile.pickup_choice = Some(*pickup);
                     controller.profile.reset_pickup();
+                    controller.surface.reset_pickup();
                 }
                 if let Some(profile) = profile {
                     let before = controller.profile.auto_mixer(controller.preferences.auto_mixer);
@@ -520,11 +519,6 @@ impl Monitor {
                         controller.profile_configuration_changed();
                     }
                     controller.profile.choice = choice;
-                    match profile.as_str() {
-                        "auto" | MIXER_ID => controller.preferences.auto_mixer = true,
-                        "none" => controller.preferences.auto_mixer = false,
-                        _ => {}
-                    }
                     controller.rematch_profile(profiles);
                     let after = controller.profile.auto_mixer(controller.preferences.auto_mixer);
                     if before != after {

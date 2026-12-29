@@ -413,7 +413,7 @@ static TOOLS: &[Tool] = &[
         HostChange,
         "Re-read the owner-selected controller profile JSON files and re-match shared controllers."
     ),
-    tool!("set_controller", ["controllers"], HostChange, "Choose auto, none or a loaded profile ID for an owner-shared port. Omitted settings stay as they are.", "portUid":"string","profileId":"string?","enabled":"boolean?","pickup":"boolean?"),
+    tool!("set_controller", ["controllers"], HostChange, "Choose auto, none, mcu, hui or a loaded profile ID for an owner-shared port. Omitted settings stay as they are.", "portUid":"string","profileId":"string?","enabled":"boolean?","pickup":"boolean?"),
     tool!("get_controller_focus", ["controllers"], ControllerView, "Read the selected device or the selected track's default device and up to eight available parameter values.", "portUid":"string?"),
     tool!("step_controller_device", ["controllers"], HostChange, "Select the next (+1) or previous (-1) top-level device on the focused track and report its focus.", "direction":"integer","portUid":"string?"),
     tool!(

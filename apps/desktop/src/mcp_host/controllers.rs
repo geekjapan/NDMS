@@ -359,6 +359,8 @@ fn test_mode(_grants: &Grants) -> bool {
 }
 
 #[cfg(test)]
+mod profiles;
+#[cfg(test)]
 mod tests;
 
 impl Desktop {

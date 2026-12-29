@@ -280,7 +280,7 @@ impl Controller {
             && self.profile.rematch_input(
                 catalog,
                 &source.name,
-                self.test.is_none(),
+                true,
                 self.verified_profile_port
                     .as_ref()
                     .filter(|verified| *verified == source),
@@ -559,12 +559,7 @@ impl Controller {
 
     pub(super) fn show_profile(&mut self, ui: &mut Ui, catalog: &Catalog) {
         let previous = (self.profile.choice.clone(), self.profile.pickup_choice);
-        catalog.show_assignment(
-            ui,
-            &mut self.profile,
-            true,
-            self.verified_profile_port.as_ref(),
-        );
+        catalog.show_assignment(ui, &mut self.profile, self.verified_profile_port.as_ref());
         if previous != (self.profile.choice.clone(), self.profile.pickup_choice) {
             self.profile_configuration_changed();
             self.owner_profile = OwnerProfile {
@@ -1562,7 +1557,7 @@ impl Controller {
         self.sync_surface_claim();
         self.sync_launchkey_mode();
         let capturing_profile = self.profile_learning();
-        let protocol = self.profile.protocol().filter(|_| self.test.is_none());
+        let protocol = self.profile.protocol();
         let minilab_display = self.minilab_feedback_enabled();
         let enabled = enabled && !self.listening_paused;
         let mapping = enabled || (writing_parameters && !self.listening_paused);
@@ -1770,7 +1765,7 @@ impl Controller {
                             if !learning
                                 && let (Some(session), Some(port), Some(decoded)) =
                                     (session, &source, decoded)
-                                && self.input.is_some()
+                                && input_available
                                 && packet.host_time >= self.cutoff
                                 && let Some(action) = self.surface.apply(
                                     decoded,
@@ -2083,7 +2078,12 @@ impl Controller {
         let hosted: Vec<_> = std::mem::take(&mut edits.hosted).into_values().collect();
         let launches = std::mem::take(&mut edits.launches);
         let tools = std::mem::take(&mut edits.tools);
-        let commands = edits.control_edits(session, self.companion_input);
+        let mut commands = edits.control_edits(session, self.companion_input);
+        if self.test.is_some() {
+            for edit in &mut commands {
+                edit.gesture = None;
+            }
+        }
         let idle = !disconnected
             && self.profile_action.is_none()
             && commands.is_empty()
