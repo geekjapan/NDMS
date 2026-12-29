@@ -129,6 +129,8 @@ pub(super) fn renderer(
         all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
     ))]
     let hosted_clock = hosted.clock.take();
+    #[cfg(unix)]
+    let audio_units = std::mem::take(&mut hosted.audio_units);
     #[cfg(any(
         unix,
         all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
@@ -573,6 +575,8 @@ pub(super) fn renderer(
             all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
         ))]
         hosted_clock,
+        #[cfg(unix)]
+        audio_units,
         bypass_fade_track: None,
         duration,
         tracks: prepared,

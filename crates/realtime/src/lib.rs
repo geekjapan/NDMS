@@ -23,6 +23,8 @@ use std::sync::atomic::Ordering::{AcqRel, Acquire, Release, SeqCst};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64};
 
 pub use ndms_engine::SessionMeter;
+#[cfg(unix)]
+use ndms_engine::workgroup::{AudioUnitTarget, AudioUnitWorkgroups};
 use ndms_engine::{HardwareMonitorRoute, MonitorSource, NodeId, Renderer, SceneError};
 use rtrb::{Consumer, Producer, RingBuffer};
 use session::{Command as SessionCommand, SessionAudio, SessionControl};
@@ -203,6 +205,8 @@ impl HostedAttachReceipt {
 }
 
 struct PendingHostedAttach {
+    #[cfg(unix)]
+    audio_units: Vec<AudioUnitTarget>,
     receipt: HostedAttachReceipt,
     controllers: Option<Arc<ndms_engine::ControllerReceipts>>,
 }
@@ -600,6 +604,14 @@ struct Shared {
 /// Keep the control handle alive until the audio stream has been dropped, then reclaim on
 /// the control thread. The audio endpoint and both queues are prepared by this call.
 pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint) {
+    #[cfg(unix)]
+    let mut renderer = renderer;
+    #[cfg(unix)]
+    let audio_units = {
+        let mut hosts = AudioUnitWorkgroups::default();
+        hosts.replace(renderer.take_audio_units());
+        hosts
+    };
     let (pending_out, pending_in) = RingBuffer::new(GRAPH_QUEUE_CAPACITY);
     // One extra slot for a panic payload and one for the active graph at shutdown.
     let (retired_out, retired_in) = RingBuffer::new(GRAPH_QUEUE_CAPACITY + 2);
@@ -644,6 +656,8 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
     graph.renderer.bind_device_workgroup(&shared.workgroup);
     (
         Control {
+            #[cfg(unix)]
+            audio_units,
             pending: pending_out,
             retired: retired_in,
             session: session_control,
@@ -693,6 +707,8 @@ pub struct RollingCapture {
 
 /// The single producer. Prepare renderers, publish edits and reclaim graphs on this thread.
 pub struct Control {
+    #[cfg(unix)]
+    audio_units: AudioUnitWorkgroups,
     pending: Producer<Box<Graph>>,
     retired: Consumer<Retired>,
     session: SessionControl,
@@ -715,6 +731,12 @@ pub struct Control {
 }
 
 impl Control {
+    /// Register this stream's observer on the control thread after native startup.
+    #[cfg(unix)]
+    pub fn audio_workgroup_observer(&self) -> impl FnMut(Option<&str>) + Send + 'static {
+        self.audio_units.observer()
+    }
+
     /// Bind one recording bus to the latest published graph. The buffer is allocated here.
     pub fn start_bus_capture(
         &mut self,
@@ -1044,6 +1066,8 @@ impl Control {
                 .take()
                 .expect("hosted attach receipt");
             if outcome == HostedAttachOutcome::Applied {
+                #[cfg(unix)]
+                self.audio_units.extend(pending.audio_units);
                 self.live.receipts = pending.controllers;
             } else if outcome == HostedAttachOutcome::Rejected {
                 self.rejected = self.rejected.saturating_add(1);
@@ -1106,6 +1130,10 @@ impl Control {
         } else if renderer.sample_rate() != self.sample_rate {
             Err(PublishError::SampleRateMismatch)
         } else if let Ok(slot) = self.pending.write_chunk_uninit(1) {
+            #[cfg(unix)]
+            let mut renderer = renderer;
+            #[cfg(unix)]
+            let audio_units = renderer.take_audio_units();
             renderer.bind_device_workgroup(&self.shared.workgroup);
             let controllers = renderer.controller_receipts();
             let (previews, effect_previews) = if hosted_attach.is_some() {
@@ -1136,11 +1164,15 @@ impl Control {
             })]);
             if let Some(receipt) = hosted_attach {
                 self.pending_hosted_attach = Some(PendingHostedAttach {
+                    #[cfg(unix)]
+                    audio_units,
                     receipt,
                     controllers,
                 });
                 return Ok(());
             }
+            #[cfg(unix)]
+            self.audio_units.replace(audio_units);
             self.pending_hosted_attach = None;
             self.live.receipts = controllers;
             Ok(())
@@ -1847,6 +1879,8 @@ impl Control {
                     mut pending,
                     midi_batch,
                 } => {
+                    #[cfg(unix)]
+                    self.audio_units.replace(Vec::new());
                     // A publication racing with close can still be in the queue.
                     // Its workers must also be joined here on the control thread.
                     while let Ok(queued) = pending.pop() {

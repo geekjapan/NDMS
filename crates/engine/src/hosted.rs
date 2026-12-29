@@ -596,6 +596,8 @@ impl HostedClock {
 
 #[derive(Default)]
 pub(crate) struct HostedInserts {
+    #[cfg(unix)]
+    pub(crate) audio_units: Vec<ndms_plugins::AudioUnitTarget>,
     processors: HashMap<EffectId, HostedProcessor>,
     racks: HashMap<EffectId, ndms_racks::RackHosts>,
     pub(crate) clock: Option<Arc<HostedClock>>,
@@ -647,8 +649,16 @@ impl HostedInserts {
             identity,
         } in inserts
         {
+            #[cfg(unix)]
+            let mut host = host;
             if matches!(&host, Host::Realtime(host) if !host.endpoint.is_ready()) {
                 return Err(HostedInsertError::NotReady.into());
+            }
+            #[cfg(unix)]
+            if let Host::Realtime(live) = &mut host
+                && let Some(unit) = live.endpoint.take_audio_unit()
+            {
+                bindings.audio_units.push(unit);
             }
             if let Some(target) = rack {
                 rack::bind_realtime(
