@@ -53,6 +53,8 @@ mod live_tempo_tests;
 #[cfg(test)]
 mod loop_mode_tests;
 #[cfg(test)]
+mod loop_tempo_tests;
+#[cfg(test)]
 mod retry_shortcut_tests;
 #[cfg(test)]
 mod slot_tempo_tests;

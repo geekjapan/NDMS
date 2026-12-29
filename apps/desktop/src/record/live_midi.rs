@@ -3,8 +3,9 @@
 // The live note overlay follows Nota RecordPreview.cs at ea4778c2.
 
 use eframe::egui::{self, Color32, Painter, Rect, Sense, Stroke, Ui, pos2, vec2};
-use ndms_recording::{MidiReplay, RecordingSpan, TakePreview};
+use ndms_recording::{MidiReplay, TakeFrame, TakePreview};
 use ndms_session::{ProjectSession, SessionTakeKind, TrackId};
+use ndms_transport::TempoMap;
 
 use super::{Phase, RecordingState};
 use crate::arrangement::Selection;
@@ -70,13 +71,13 @@ impl crate::Desktop {
         let Phase::Capturing(capture) = &self.recording.phase else {
             return;
         };
-        let Some((replay, rate)) = capture.loop_midi_replay() else {
+        let Some(replay) = capture.loop_midi_replay() else {
             return;
         };
         if let Err(error) = self
             .recording
             .loop_preview
-            .update(ctx, control, session, replay, rate)
+            .update(ctx, control, session, replay)
         {
             self.recording.message = Some(format!("Could not preview recorded MIDI. {error}"));
         }
@@ -89,8 +90,7 @@ impl LoopPreview {
         ctx: &egui::Context,
         control: &mut ndms_realtime::Control,
         session: &ProjectSession,
-        replay: MidiReplay,
-        input_rate: u32,
+        (replay, input_rate, opening): (MidiReplay, u32, Option<TempoMap>),
     ) -> Result<(), String> {
         let snapshot = control.snapshot();
         if self
@@ -141,7 +141,7 @@ impl LoopPreview {
             .name("recording-preview".into())
             .spawn(move || {
                 let result = replay
-                    .prepare(&document, &tempo, input_rate)
+                    .prepare(&document, opening.as_ref().unwrap_or(&tempo), input_rate)
                     .map_err(|e| e.to_string())
                     .and_then(|candidate| {
                         ndms_engine::MidiPreview::prepare_at_tempo(&candidate, rate, &tempo)
@@ -215,21 +215,20 @@ impl MidiTake {
     pub(super) fn arrangement(
         (session, index): (&ProjectSession, usize),
         preview: &TakePreview,
-        span: RecordingSpan,
+        (begin, take_frame): (u64, impl Fn(u64) -> Option<TakeFrame>),
         now: i128,
         rate: u32,
         beat: impl Fn(i128) -> f64,
         replace: Option<u64>,
     ) -> Option<Self> {
         let track = session.track_id(index)?;
-        let begin = span.punch_in.unwrap_or(span.start);
         let row = &session.document().manifest()["tracks"][index];
         let target_clip = ndms_recording::midi_recording_target(
             crate::song::array(&row["midiClips"]),
             beat(begin.into()),
         )
         .map(|i| i + crate::song::array(&row["audioClips"]).len());
-        let position = span.take_frame(now.max(0) as u64, false);
+        let position = take_frame(now.max(0) as u64);
         let cursor = position
             .as_ref()
             .map_or_else(|| beat(now), |p| beat(p.frame.into()));
@@ -248,7 +247,7 @@ impl MidiTake {
             // A held key closes at the loop end and continues at the next loop start.
             loop {
                 let frame = sample.max(begin.into()) as u64;
-                let Some(part) = span.take_frame(frame, false) else {
+                let Some(part) = take_frame(frame) else {
                     break;
                 };
                 let boundary = i128::from(frame) + i128::from(part.remaining);
@@ -574,7 +573,7 @@ pub(super) mod tests {
         let (mut capture, mut input) = Capture::synthetic_midi_preview(
             tmp.path(),
             session,
-            RecordingSpan {
+            ndms_recording::RecordingSpan {
                 start: 0,
                 punch_in: None,
                 punch_out: None,
@@ -608,7 +607,7 @@ pub(super) mod tests {
             panic!()
         };
         let session = &app.workspace.as_ref().unwrap().session;
-        let (replay, rate) = capture.loop_midi_replay().unwrap();
+        let (replay, rate, _) = capture.loop_midi_replay().unwrap();
         let candidate = replay
             .prepare(session.document(), &session.playback_tempo().unwrap(), rate)
             .unwrap();
@@ -659,7 +658,7 @@ pub(super) mod tests {
         let (mut capture, mut input) = Capture::synthetic_midi_preview(
             tmp.path(),
             session,
-            RecordingSpan {
+            ndms_recording::RecordingSpan {
                 start: 0,
                 punch_in: None,
                 punch_out: None,
@@ -765,7 +764,7 @@ pub(super) mod tests {
         let track = workspace.session.track_id(0).unwrap();
         let other = workspace.session.track_id(1).unwrap();
         let color = theme::track_color(workspace.song.track(track).unwrap().color);
-        let span = RecordingSpan {
+        let span = ndms_recording::RecordingSpan {
             start: 0,
             punch_in: None,
             punch_out: None,

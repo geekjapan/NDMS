@@ -13,13 +13,13 @@ use serde_json::{Value, json};
 use std::time::Instant;
 
 /// Two taps, `bpm` apart.
-fn tap(app: &mut Desktop, ctx: &Context, bpm: f64) {
+pub(super) fn tap(app: &mut Desktop, ctx: &Context, bpm: f64) {
     let start = ctx.input(|input| input.time) + 100.0 + app.tap_tempo_until;
     app.dispatch(Action::TapTempo(start), ctx);
     app.dispatch(Action::TapTempo(start + 60.0 / bpm), ctx);
 }
 
-fn tick(app: &mut Desktop, ctx: &Context) {
+pub(super) fn tick(app: &mut Desktop, ctx: &Context) {
     let transport = app.recording.holds_transport();
     let workspace = app.workspace.as_mut().unwrap();
     app.playback.tick(
@@ -36,7 +36,7 @@ fn tick(app: &mut Desktop, ctx: &Context) {
     app.recording_tick(ctx);
 }
 
-fn capture(app: &Desktop) -> &Capture {
+pub(super) fn capture(app: &Desktop) -> &Capture {
     let Phase::Capturing(capture) = &app.recording.phase else {
         panic!("the take ended: {:?}", app.recording.message);
     };
@@ -93,7 +93,7 @@ fn start_rolling(app: &mut Desktop, ctx: &Context, beat: f64) {
 }
 
 /// The tempo edits in the journal: take frame, beat, and BPM.
-fn journal(directory: &Path) -> Vec<(u64, f64, f64)> {
+pub(super) fn journal(directory: &Path) -> Vec<(u64, f64, f64)> {
     std::fs::read_to_string(directory.join("events.jsonl"))
         .unwrap()
         .lines()
@@ -109,18 +109,18 @@ fn journal(directory: &Path) -> Vec<(u64, f64, f64)> {
         .collect()
 }
 
-fn review(app: &Desktop) -> &Review {
+pub(super) fn review(app: &Desktop) -> &Review {
     let Phase::Review(review) = &app.recording.phase else {
         panic!("no take: {:?}", app.recording.message);
     };
     review
 }
 
-fn close(actual: f64, expected: f64) {
+pub(super) fn close(actual: f64, expected: f64) {
     assert!((actual - expected).abs() < 1e-6, "{actual} != {expected}");
 }
 
-fn noise(root: &Path) -> Vec<[f32; 2]> {
+pub(super) fn noise(root: &Path) -> Vec<[f32; 2]> {
     let frames: Vec<[f32; 2]> = (0..RATE as usize * 12)
         .map(|i| {
             let value = ((i * 7919) % 4001) as f32 / 8002.0 - 0.25;
@@ -137,7 +137,12 @@ fn noise(root: &Path) -> Vec<[f32; 2]> {
 }
 
 /// Track 1 records track 0, which plays noise that identifies every source frame.
-fn bus_project(root: &Path, frames: usize, bpm: f64, automation: Value) -> ProjectDocument {
+pub(super) fn bus_project(
+    root: &Path,
+    frames: usize,
+    bpm: f64,
+    automation: Value,
+) -> ProjectDocument {
     ProjectDocument::new()
         .with_asset_roots(&[root.to_owned()])
         .unwrap()

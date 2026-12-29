@@ -1095,30 +1095,10 @@ impl Timeline {
         launch: u64,
         capture: Option<ndms_midi::SlotCapture>,
     ) -> Result<Vec<(SessionSpan, Range<u64>)>, RecordingError> {
-        let Some(Laps { clock, .. }) = &self.laps else {
-            return Ok(Vec::new());
-        };
-        let spans = (clock.laps(frames.end)?.into_iter().zip(0..)).filter_map(|(lap, index)| {
-            let played = lap.start.max(frames.start)..lap.end;
-            if played.is_empty() {
-                return None;
-            }
-            let start_beat = self.beat(played.start + index);
-            let end_beat = self.beat(played.end + index);
-            let beats = |frames| clock.played_beats(&self.map, frames);
-            let span = SessionSpan {
-                start_beat,
-                end_beat: if end_beat > start_beat {
-                    end_beat
-                } else {
-                    start_beat + beats(played.clone())
-                },
-                phase: capture.map_or(0.0, |capture| capture.phase()) + beats(launch..played.start),
-                gain: capture.map_or(1.0, |capture| capture.gain()),
-            };
-            Some((span, played))
-        });
-        Ok(spans.collect())
+        match &self.laps {
+            Some(laps) => laps.clock.slot_spans(&self.map, launch, frames, capture),
+            None => Ok(Vec::new()),
+        }
     }
 
     /// A note's length. The playhead can land before the note's start while it is held.
