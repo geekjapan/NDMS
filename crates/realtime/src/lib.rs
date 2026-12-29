@@ -13,7 +13,7 @@ mod session;
 
 pub use bus_capture::{BusCapture, BusCaptureFault, BusCaptureStartError};
 pub use click::ClickPreview;
-pub use count_in::{CountInError, CountInMixer};
+pub use count_in::{CountInClock, CountInError, CountInMixer, CountInTempo};
 pub use live_midi::{LiveMidiStats, LiveMidiSubmitError};
 
 use std::any::Any;
@@ -1087,13 +1087,14 @@ impl Control {
     }
 
     /// Install a tempo-only edit under the running take. Its bus and Session pass continue on the
-    /// next graph from the same rendered sample. The count-in must have finished.
+    /// next graph from the same rendered sample. A count-in that the callback has started keeps
+    /// the beats that are left and changes its speed.
     pub fn publish_take_tempo(
         &mut self,
         stamp: GraphStamp,
         renderer: Renderer,
     ) -> Result<(), PublishError> {
-        if self.count_in_pending() {
+        if self.count_in_pending() && !self.count_in.admit_tempo() {
             return Err(PublishError::Recording);
         }
         self.publish_graph(stamp, renderer, GraphPosition::TakeTempo)
@@ -1517,7 +1518,7 @@ impl Control {
             self.play();
             return Ok(());
         }
-        self.schedule_count_in(frames, mixer, None)
+        self.schedule_count_in(frames.into(), mixer, None)
     }
 
     /// Seek and count in on the matching Arrangement graph before the first recording sample.
@@ -1525,10 +1526,10 @@ impl Control {
         &mut self,
         stamp: GraphStamp,
         frame: u64,
-        frames: u64,
+        clock: impl Into<CountInClock>,
         mixer: Box<CountInMixer>,
     ) -> Result<(), CountInError> {
-        self.arm_arrangement_take(stamp, frame, frames, mixer, false)
+        self.arm_arrangement_take(stamp, frame, clock, mixer, false)
             .map(|_| ())
     }
 
@@ -1537,7 +1538,7 @@ impl Control {
         &mut self,
         stamp: GraphStamp,
         frame: u64,
-        frames: u64,
+        clock: impl Into<CountInClock>,
         mixer: Box<CountInMixer>,
         follow_session: bool,
     ) -> Result<Option<SessionPass>, CountInError> {
@@ -1549,7 +1550,7 @@ impl Control {
             .transpose()
             .map_err(|_| CountInError::IdExhausted)?;
         self.schedule_count_in(
-            frames,
+            clock.into(),
             mixer,
             Some(count_in::Boundary {
                 stamp: self.intent.render_stamp(),
@@ -1568,14 +1569,14 @@ impl Control {
         stamp: GraphStamp,
         frame: u64,
         slot: (usize, usize),
-        frames: u64,
+        clock: impl Into<CountInClock>,
         mixer: Box<CountInMixer>,
     ) -> Result<(), CountInError> {
         if stamp != self.intent.stamp {
             return Err(CountInError::Stale);
         }
         self.schedule_count_in(
-            frames,
+            clock.into(),
             mixer,
             Some(count_in::Boundary {
                 stamp: self.intent.render_stamp(),
@@ -1587,7 +1588,7 @@ impl Control {
 
     fn schedule_count_in(
         &mut self,
-        frames: u64,
+        clock: CountInClock,
         mixer: Box<CountInMixer>,
         boundary: Option<count_in::Boundary>,
     ) -> Result<(), CountInError> {
@@ -1595,7 +1596,8 @@ impl Control {
             return Err(CountInError::Closed);
         }
         let version = self.intent.count_in_version.wrapping_add(1);
-        self.count_in.request(version, mixer, boundary)?;
+        let frames = clock.frames();
+        self.count_in.request(version, clock, mixer, boundary)?;
         if let Some(boundary) =
             boundary.filter(|b| matches!(b.start, count_in::Start::Arrangement(_)))
         {
@@ -2737,6 +2739,11 @@ impl AudioEndpoint {
                     &graph.renderer,
                 );
                 self.bus.carry(current.render_stamp, graph.render_stamp);
+                self.count_in.carry_tempo(
+                    graph.renderer.session_bpm() / current.renderer.session_bpm(),
+                    graph.render_stamp,
+                    graph.renderer.position(),
+                );
             }
             graph
                 .renderer
@@ -2777,11 +2784,8 @@ impl AudioEndpoint {
         let render_stamp = graph.render_stamp;
         let arrangement_running = self.playing && self.stop_version == intent.stop_version;
         if intent.stamp.generation == active.generation {
-            self.count_in.sync(
-                intent.count_in_version,
-                intent.count_in_frames,
-                intent.count_in_enabled,
-            );
+            self.count_in
+                .sync(intent.count_in_version, intent.count_in_enabled);
             let playing = intent.playing && !self.count_in.is_active() && !self.count_in.rejected;
             if self.seek_version != intent.seek_version {
                 if !self.run_renderer(|renderer, session, stamp, _| {

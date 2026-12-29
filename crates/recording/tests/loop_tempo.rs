@@ -103,6 +103,7 @@ fn edit(frame: u64, position: u64, bpm: f64, previous: f64) -> ProjectTempo {
         previous: Some(previous),
         held: false,
         region: Some(region),
+        count_in: None,
     }
 }
 
@@ -316,6 +317,7 @@ fn a_tempo_held_over_the_lane_keeps_the_beat_and_the_laps_layout() {
             beat,
             beat,
         )),
+        count_in: None,
     };
     // Held at 150 BPM, the playhead wraps after the beats that are left, and every 76,800 frames
     // after that. The second edit comes one beat into the next lap.
@@ -546,6 +548,7 @@ fn the_laps_match_a_playhead_that_steps_every_frame() {
                     previous: None,
                     held,
                     region: Some(region),
+                    count_in: None,
                 };
                 clock.edit(&change).unwrap();
             }

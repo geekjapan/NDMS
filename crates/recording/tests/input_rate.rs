@@ -282,6 +282,7 @@ fn a_tempo_edit_keeps_every_lap_of_an_input_at_another_rate() {
             previous: Some(BPM),
             held: false,
             region: Some(landing),
+            count_in: None,
         };
         let stop = region + 2 * step + step / 3;
         let (mut stream, mut recorder) = open_with_manual_tempo(folder.path(), plan, None).unwrap();
@@ -326,6 +327,57 @@ fn a_tempo_edit_keeps_every_lap_of_an_input_at_another_rate() {
                 "{clock} {rate}: {start} {expected}"
             );
         }
+    }
+}
+
+/// A tempo edited in the count-in moves the beat of the take's first sample, not its time
+/// (Transport.h 47-59, EngineRecordingAudio.cpp 285-335).
+#[test]
+fn a_tempo_edit_in_the_count_in_keeps_the_time_of_an_input_at_another_rate() {
+    for (clock, rate) in rate_pairs() {
+        let time = InputTime::new(clock, rate);
+        let folder = tempfile::tempdir().unwrap();
+        let begin = 2 * u64::from(clock);
+        let end = begin + u64::from(clock) / 2 + 1;
+        let plan = RecordingConfig {
+            start_frame: begin,
+            session_slots: true,
+            ..config(clock, device(rate))
+        };
+        let (mut stream, mut recorder) = open_with_manual_tempo(folder.path(), plan, None).unwrap();
+        let bpm = 130.0;
+        let beat = 2.0 * bpm / 60.0;
+        assert!(stream.session.project_tempo(
+            GENERATION,
+            ProjectTempo {
+                frame: begin,
+                beat,
+                bpm,
+                previous: Some(BPM),
+                held: false,
+                region: None,
+                count_in: Some(u64::from(clock) / 4),
+            }
+        ));
+        recorder.complete_count_in().unwrap();
+        push(&mut stream.audio[0], time, begin..end + 2_000, rate);
+        assert!(recorder.audio_frames_ready(end));
+        let recording = recorder.finish(end).unwrap();
+
+        let mut session = song();
+        session
+            .apply_manual(session.stamp(), &[Command::SetTempo { bpm }])
+            .unwrap();
+        let (saved, _) = recording
+            .prepare_for_adoption(&session, session.stamp())
+            .unwrap();
+        let clip = &saved.manifest()["tracks"][0]["audioClips"][0];
+        let start = clip["startBeat"].as_f64().unwrap();
+        assert!((start - beat).abs() < 1e-9, "{clock} {rate}: {start}");
+        let expected = signals(time.input_frame(begin)..time.input_frame(end), rate);
+        assert_eq!(clip["lengthFrames"], expected.len());
+        let audio = file(&saved, &clip["sample"]);
+        assert_eq!((audio.sample_rate, audio.frames), (rate, expected));
     }
 }
 
