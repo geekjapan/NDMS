@@ -692,3 +692,42 @@ fn chosen_insert_is_previewed_and_read_back_after_approval_without_changing_its_
     f.session.redo(f.session.stamp()).unwrap();
     assert_eq!(f.session.document().manifest(), &changed);
 }
+
+#[test]
+fn rejected_arguments_can_be_reviewed_but_three_failures_stop_the_request() {
+    let doc = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39,"tracks":[{"type":0}]
+        }))
+        .unwrap();
+    let mut f = Fixture::new(doc);
+    let (listener, stream, _) = f.start("Set tempo");
+    let mut pending = Some(stream);
+    for step in 1..=3 {
+        let id = format!("call_{step}");
+        suggest(
+            pending.take().unwrap(),
+            &id,
+            "set_tempo",
+            json!({"bpm":"invalid"}),
+        );
+        f.wait_for("Preview tool edit");
+        f.click("Preview tool edit");
+        f.settle();
+        assert!(!f.session.can_undo());
+        assert_no_request(&listener);
+        if step < 3 {
+            f.click("Continue with result");
+            let (stream, request) = read_model_request(&listener);
+            let output = request["messages"].as_array().unwrap().last().unwrap();
+            assert_eq!(output["tool_call_id"], id);
+            let error: Value = serde_json::from_str(output["content"].as_str().unwrap()).unwrap();
+            assert!(error["error"].is_string());
+            pending = Some(stream);
+        }
+    }
+    let view = f.frame(vec![]);
+    assert!(control(&view, "Continue with result").is_none());
+    assert!(control(&view, "Stopped after three consecutive tool errors.").is_some());
+    assert_no_request(&listener);
+}

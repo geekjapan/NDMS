@@ -177,6 +177,7 @@ pub(super) struct Offer {
     pub question: String,
     pub script_context: Option<String>,
     pub expires: Instant,
+    failures: u8,
 }
 
 pub(super) struct Run {
@@ -246,6 +247,7 @@ impl Offer {
             question: question.into(),
             script_context: None,
             expires: Instant::now() + Duration::from_secs(300),
+            failures: 0,
         }
     }
 
@@ -575,9 +577,7 @@ impl AssistantPanel {
     ) -> Option<AssistantAction> {
         let call = self.tool.as_mut()?;
         if call.run.offer.script_context.as_deref() != script_context {
-            self.finish_tool(Err(
-                "The focused script changed. Send a fresh request.".into()
-            ));
+            self.stop_tool("The focused script changed. Send a fresh request.");
             return None;
         }
         let track = self.draft.track.filter(|_| self.mode == Mode::Act);
@@ -587,14 +587,14 @@ impl AssistantPanel {
             self.draft.device.filter(|_| track.is_some()),
             scripts,
         ) {
-            self.finish_tool(Err(reason.into()));
+            self.stop_tool(reason);
             return None;
         }
         call.run.progress(ui);
         if call.running().is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(40));
             if ui.add(theme::quiet_button("Stop tool")).clicked() {
-                self.finish_tool(Err("Stopped".into()));
+                self.stop_tool("Stopped");
                 return None;
             }
             return Some(AssistantAction::PollTool);
@@ -642,45 +642,75 @@ impl AssistantPanel {
             };
             ui.ctx().request_repaint();
         } else if ui.add(theme::quiet_button("Decline tool")).clicked() {
-            self.finish_tool(Err("Declined".into()));
+            self.stop_tool("Declined");
         }
         None
     }
 
-    pub(super) fn finish_tool(&mut self, result: Result<Value, String>) {
-        let Some(mut call) = self.tool.take() else {
-            return;
-        };
-        let resume = result.as_ref().ok().map(|value| {
-            call.run
-                .chat
-                .push_result(call.id.take(), &call.tool.name, &call.arguments, value)
-        });
+    pub(super) fn stop_tool(&mut self, reason: &str) {
+        if self.tool.is_some() {
+            self.record_step(Err(reason.into()));
+        }
+    }
+
+    fn record_step(&mut self, result: Result<Value, String>) -> Option<Run> {
+        let mut call = self.tool.take()?;
         call.turn.finish_tool(result, call.elapsed());
         if self.history.record(call.turn).is_err() {
             self.status = Some(Status {
                 text: "The tool step could not be added to this chat.".into(),
                 error: true,
             });
-        } else if let Some(resume) = resume {
-            let stop = if resume.is_err() {
-                Some("Result too large to send. Start a new request.")
-            } else if self.history.full() {
-                Some("Chat full. Start a new chat to continue.")
-            } else if call.run.chat.steps() >= LocalConversation::MAX_STEPS {
-                Some("Tool step limit reached. Start a new request.")
-            } else {
-                None
-            };
-            if let Some(reason) = stop {
-                self.status = Some(Status {
-                    text: reason.into(),
-                    error: false,
-                });
-            } else {
-                self.local.continuation = Some(call.run);
-            }
+            return None;
         }
+        Some(call.run)
+    }
+
+    fn finish_tool(&mut self, result: Result<Value, String>) {
+        let Some(call) = self.tool.as_mut() else {
+            return;
+        };
+        let rejected;
+        let value = match &result {
+            Ok(value) => {
+                call.run.offer.failures = 0;
+                value
+            }
+            Err(reason) if call.tool.group == "User" => {
+                self.stop_tool(reason);
+                return;
+            }
+            Err(_) => {
+                call.run.offer.failures += 1;
+                // Keep local diagnostics out of the model request.
+                rejected =
+                    json!({"error":"Tool call failed. Check the arguments and selected target."});
+                &rejected
+            }
+        };
+        let resume =
+            call.run
+                .chat
+                .push_result(call.id.take(), &call.tool.name, &call.arguments, value);
+        let Some(run) = self.record_step(result) else {
+            return;
+        };
+        let reason = if run.offer.failures >= 3 {
+            "Stopped after three consecutive tool errors."
+        } else if resume.is_err() {
+            "Result too large to send. Start a new request."
+        } else if self.history.full() {
+            "Chat full. Start a new chat to continue."
+        } else if run.chat.steps() >= LocalConversation::MAX_STEPS {
+            "Tool step limit reached. Start a new request."
+        } else {
+            self.local.continuation = Some(run);
+            return;
+        };
+        self.status = Some(Status {
+            text: reason.into(),
+            error: run.offer.failures > 0 || resume.is_err(),
+        });
     }
 
     pub(crate) fn poll_tool(
@@ -694,7 +724,7 @@ impl AssistantPanel {
             return false;
         };
         if recording || call.mode() != self.mode || !self.local.enabled() {
-            self.finish_tool(Err("Stopped".into()));
+            self.stop_tool("Stopped");
             return false;
         }
         let track = self.draft.track.filter(|_| self.mode == Mode::Act);
@@ -704,7 +734,7 @@ impl AssistantPanel {
             self.draft.device.filter(|_| track.is_some()),
             Some(scripts),
         ) {
-            self.finish_tool(Err(reason.into()));
+            self.stop_tool(reason);
             return false;
         }
         if call.running().is_none() {

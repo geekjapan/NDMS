@@ -117,7 +117,7 @@ impl AssistantPanel {
 
     pub(crate) fn cancel_turn(&mut self) {
         self.local.cancel_request();
-        self.finish_tool(Err("Stopped".into()));
+        self.stop_tool("Stopped");
         self.proposal = None;
     }
 
@@ -125,7 +125,7 @@ impl AssistantPanel {
         self.end_manual_walk();
         self.semantic = None;
         self.local.cancel();
-        self.finish_tool(Err("Stopped".into()));
+        self.stop_tool("Stopped");
         if self
             .proposal
             .as_ref()
@@ -182,7 +182,7 @@ impl AssistantPanel {
             self.end_manual_walk();
             self.proposal = None;
             self.local.cancel();
-            self.finish_tool(Err("Stopped".into()));
+            self.stop_tool("Stopped");
             self.status = None;
         }
         ui.separator();
