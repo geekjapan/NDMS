@@ -3,6 +3,7 @@
 // Adapted from MosaicProgram.cpp and MosaicProgram.h at ea4778c2d0b1048340542d955fdaec28642636e7.
 
 mod cache;
+mod load;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -16,7 +17,7 @@ use serde_json::Value;
 
 use crate::InstrumentError;
 
-use super::soundfont::SoundFont;
+use super::{MosaicAddress, MosaicLoader, MosaicProgress, soundfont::SoundFont};
 
 // Match the authoring limits when opening a saved program, too.
 const MAX_FILES: usize = 4096;
@@ -346,6 +347,9 @@ fn program_number(text: &str, default: f64) -> Result<f64, InstrumentError> {
 
 impl Program {
     fn parse(text: &str) -> Result<(Self, Vec<Reference>), InstrumentError> {
+        if text.len() > 8 * 1024 * 1024 {
+            return Err(InstrumentError::Invalid("Mosaic program is too large"));
+        }
         let mut program = Self::default();
         let mut references = Vec::new();
         for line in text.lines() {
@@ -538,9 +542,10 @@ impl Program {
         doc: &ProjectDocument,
         text: &str,
         sample_references: &Value,
+        loading: Option<(&MosaicLoader, MosaicAddress)>,
     ) -> Result<Self, InstrumentError> {
         let (program, references) = Self::parse(text)?;
-        program.load(doc, references, sample_references)
+        program.load(doc, references, sample_references, loading)
     }
 
     pub(super) fn zone_sample(
@@ -572,7 +577,7 @@ impl Program {
                 zones: vec![Zone { file: 0, ..zone }],
                 ..Self::default()
             };
-            let selected = selected.load(doc, vec![reference], sample_references)?;
+            let selected = selected.load(doc, vec![reference], sample_references, None)?;
             selected
                 .readback
                 .zone(0)
@@ -590,120 +595,10 @@ impl Program {
         doc: &ProjectDocument,
         references: Vec<Reference>,
         sample_references: &Value,
+        loading: Option<(&MosaicLoader, MosaicAddress)>,
     ) -> Result<Self, InstrumentError> {
-        let mut sources = BTreeMap::<MosaicSourceKey, (Arc<Audio>, u16)>::new();
-        let mut granted = BTreeMap::new();
-        let mut fonts = BTreeMap::new();
-        let mut files = Vec::with_capacity(references.len());
-        let mut shares = BTreeMap::new();
-        for source in references {
-            let Reference {
-                index, pre, post, ..
-            } = source;
-            let reference = source.name(sample_references)?;
-            if reference.starts_with("data:") {
-                files.push(None);
-                continue;
-            }
-            let staged = (index < 0)
-                .then(|| doc.prepared_audio(Path::new(reference)))
-                .flatten();
-            let (path, disk_bytes, modified, identity) = if let Some(asset) = staged {
-                let info = asset.info();
-                (
-                    asset.path().to_path_buf(),
-                    44 + info.frames as u64 * u64::from(info.channels) * 4,
-                    None,
-                    cache::Identity::Staged(info.digest),
-                )
-            } else {
-                let Some(path) = source.resolve_path(doc, reference, &mut granted)? else {
-                    files.push(None);
-                    continue;
-                };
-                let metadata = if index >= 0
-                    && let Some(font) = granted.get(&path)
-                {
-                    font.metadata()?
-                } else {
-                    std::fs::metadata(&path)?
-                };
-                (
-                    path,
-                    metadata.len(),
-                    metadata.modified().ok(),
-                    cache::Identity::disk(&metadata),
-                )
-            };
-            let key = MosaicSourceKey {
-                canonical_path: path.clone(),
-                font_sample: index,
-                pre_frames: pre,
-                post_frames: post,
-                disk_bytes,
-                modified,
-                identity,
-            };
-            if index >= 0 {
-                *shares.entry(path.clone()).or_insert(0_u64) += 1;
-            }
-            let (audio, channels) = match sources.entry(key.clone()) {
-                std::collections::btree_map::Entry::Occupied(existing) => existing.get().clone(),
-                std::collections::btree_map::Entry::Vacant(empty) => {
-                    let sample = if let Some(asset) = staged {
-                        (Arc::clone(asset.audio()), asset.channels())
-                    } else if let Some(live) = key.cached() {
-                        live
-                    } else if index < 0 {
-                        let file = File::open(&path)?;
-                        key.verify(file.metadata()?)?;
-                        let (sample, channels) = Audio::read_wav_file(&file)?;
-                        key.verify(file.metadata()?)?;
-                        key.remember((Arc::new(sample), channels))
-                    } else {
-                        if !fonts.contains_key(&path) {
-                            let file = match granted.get(&path) {
-                                Some(file) => file.try_clone()?,
-                                None => File::open(&path)?,
-                            };
-                            key.verify(file.metadata()?)?;
-                            fonts.insert(path.clone(), SoundFont::read(file)?);
-                        }
-                        let font = fonts.get_mut(&path).unwrap();
-                        let audio = font.sample(index as u64, pre, post)?;
-                        key.verify(font.metadata()?)?;
-                        key.remember((Arc::new(audio), 1))
-                    };
-                    if sample.0.frames.is_empty() {
-                        return Err(InstrumentError::Invalid("Mosaic sample is empty"));
-                    }
-                    empty.insert(sample).clone()
-                }
-            };
-            files.push(Some(MosaicZoneAsset {
-                key,
-                audio,
-                channels,
-            }));
-        }
-        let disk_bytes = files.iter().flatten().fold(0_u64, |total, file| {
-            let file_bytes = if file.key.font_sample < 0 {
-                file.key.disk_bytes
-            } else {
-                file.key.disk_bytes / shares[&file.key.canonical_path]
-            };
-            total.saturating_add(file_bytes)
-        });
-        let pcm_bytes = files.iter().flatten().fold(0_u64, |total, file| {
-            total.saturating_add(file.audio.frames.len() as u64 * u64::from(file.channels) * 4)
-        });
-        self.readback = MosaicReadback {
-            missing: files.iter().filter(|file| file.is_none()).count(),
-            files: files.into(),
-            zones: self.zones.iter().map(|zone| zone.file).collect(),
-            disk_bytes,
-            pcm_bytes,
-        };
+        self.readback = load::read(doc, references, sample_references, loading)?;
+        self.readback.zones = self.zones.iter().map(|zone| zone.file).collect();
         Ok(self)
     }
 }

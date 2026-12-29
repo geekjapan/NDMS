@@ -12,6 +12,128 @@ use super::fixtures::{RATE, open, sample, track};
 use crate::{SOUNDFONT, state};
 
 #[test]
+fn cached_references_finish_first_and_cancelling_skips_the_unread_file() {
+    use ndms_instruments::{MosaicAddress, MosaicLoader};
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let bundle = tempfile::tempdir().unwrap();
+    let instrument = json!({"kind":17,"state":"plugin-states/device.bin"});
+    let text = "file a.wav\nfile z.wav\nfile z.wav\nzone f=0\nzone f=1\nzone f=2\n";
+    let doc = open(bundle.path(), &instrument, &state(&[], text));
+    let track = track(instrument);
+    sample(&bundle.path().join("z.wav"));
+    let live = read_mosaic_program(&doc, "file z.wav\nzone f=0\n").unwrap();
+    let path = bundle.path().join("a.wav");
+    fs::write(&path, b"not a WAV").unwrap();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let stop = cancelled.clone();
+    let loader = MosaicLoader::new(cancelled, move |address, progress| {
+        assert_eq!(address, MosaicAddress::Track(2));
+        if progress.files_done == 2 {
+            assert_eq!(progress.files_total, 3);
+            assert_eq!(progress.pcm_bytes, 2 * 2048 * 8);
+            stop.store(true, Ordering::Release);
+        }
+    });
+    assert!(matches!(
+        loader.prepare_track(&doc, &track, 2, RATE.into()),
+        Err(InstrumentError::StateIo(error)) if error.kind() == std::io::ErrorKind::Interrupted
+    ));
+    fs::remove_file(&path).unwrap();
+    sample(&path);
+    let snapshots = Arc::new(Mutex::new(Vec::new()));
+    let output = snapshots.clone();
+    let caller = std::thread::current().id();
+    let loader = MosaicLoader::new(Arc::default(), move |_, progress| {
+        if progress.files_done == 3 {
+            assert_ne!(std::thread::current().id(), caller);
+        }
+        output.lock().unwrap().push(progress);
+    });
+    let device = loader.prepare_track(&doc, &track, 2, RATE.into()).unwrap();
+    let samples = device.mosaic_readback().unwrap();
+    assert!(Arc::ptr_eq(
+        &samples.zone(1).unwrap().audio,
+        &live.zone(0).unwrap().audio
+    ));
+    let snapshots = snapshots.lock().unwrap();
+    let cached = snapshots.iter().find(|s| s.files_done == 2).unwrap();
+    assert_eq!(cached.disk_done, live.disk_bytes * 2);
+    assert_eq!(cached.disk_total, samples.disk_bytes);
+    assert_eq!(cached.fraction(), 2.0 / 3.0);
+    assert_eq!(cached.estimated_pcm_bytes(), samples.pcm_bytes);
+    let complete = snapshots.last().unwrap();
+    assert_eq!(complete.files_done, 3);
+    assert_eq!(complete.disk_done, samples.disk_bytes);
+    assert_eq!(complete.pcm_bytes, samples.pcm_bytes);
+}
+
+#[test]
+fn concurrent_programs_publish_the_same_samples_in_reference_order() {
+    let bundle = tempfile::tempdir().unwrap();
+    let doc = open(bundle.path(), &json!({"kind":17}), &[]);
+    let mut text = String::new();
+    for i in (0..6).rev() {
+        let name = format!("sample{i}.wav");
+        Audio {
+            sample_rate: 44100,
+            frames: vec![[0.125; 2]; 20000 + i],
+        }
+        .write_wav(&bundle.path().join(&name))
+        .unwrap();
+        text.push_str(&format!("file {name}\nzone f={}\n", 5 - i));
+    }
+    let start = std::sync::Barrier::new(3);
+    let read = || {
+        start.wait();
+        read_mosaic_program(&doc, &text).unwrap()
+    };
+    std::thread::scope(|scope| {
+        let first = scope.spawn(read);
+        let second = scope.spawn(read);
+        let current = read();
+        for other in [first.join().unwrap(), second.join().unwrap()] {
+            for slot in 0..6 {
+                let pcm = &current.zone(slot).unwrap().audio;
+                assert_eq!(pcm.frames.len(), 20005 - slot);
+                assert!(Arc::ptr_eq(pcm, &other.zone(slot).unwrap().audio));
+            }
+        }
+    });
+}
+
+#[test]
+fn saved_program_limits_references_and_rejects_oversized_pcm_before_decoding() {
+    let bundle = tempfile::tempdir().unwrap();
+    let doc = open(bundle.path(), &json!({"kind":17}), &[]);
+    let files = "file data:unavailable\n".repeat(4096);
+    assert_eq!(read_mosaic_program(&doc, &files).unwrap().missing, 4096);
+    assert!(read_mosaic_program(&doc, &(files + "file data:overflow\n")).is_err());
+
+    let path = bundle.path().join("large.wav");
+    sample(&path);
+    let mut header = fs::read(&path).unwrap();
+    header.truncate(44);
+    let size = (32 * 1024 * 1024 + 1_u32) * 4;
+    header[4..8].copy_from_slice(&(size + 36).to_le_bytes());
+    header[40..44].copy_from_slice(&size.to_le_bytes());
+    fs::write(&path, header).unwrap();
+    File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(u64::from(size) + 44)
+        .unwrap();
+    assert!(matches!(
+        read_mosaic_program(&doc, "file large.wav\nzone f=0\n"),
+        Err(InstrumentError::Invalid(_))
+    ));
+}
+
+#[test]
 fn shared_pcm_expires_and_an_overwrite_with_the_same_length_is_a_new_source() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("tone.wav");
