@@ -650,3 +650,47 @@ fn f1741_inspector_opens_the_track_midi_port_and_channel_editor() {
     ui.click("Ports and channels…");
     assert!(crate::midi_monitor::ports::editing(&ui.ctx));
 }
+
+#[test]
+fn f1741_live_inspector_can_add_an_arm_but_cannot_edit_inputs_or_rename() {
+    let mut ui = Inspector::open(document(json!([
+        {"type":1,"name":"Playing","armed":true},
+        {"type":1,"name":"Extra"}
+    ])));
+    ui.click("Extra");
+    let original = ui.manifest().clone();
+    let root = tempfile::tempdir().unwrap();
+    ui.app.recording = crate::record::RecordingState::with_recovery_root(Some(root.path()));
+    ui.app.dispatch(
+        crate::Action::Recording(crate::record::RecordingAction::Start),
+        &ui.ctx,
+    );
+    assert!(ui.app.recording.accepts_live_input());
+    ui.click("Arm");
+    let added = ui.frame();
+    let checked =
+        |label| control(&added, label).unwrap().toggled() == Some(egui::accesskit::Toggled::True);
+    assert!(checked("Arm"));
+    assert!(checked("Arrangement arm Playing"));
+    assert!(checked("Arrangement arm Extra"));
+    assert!(
+        control(&added, "Ports and channels…")
+            .unwrap()
+            .is_disabled()
+    );
+    assert!(control(&added, "Rename").unwrap().is_disabled());
+    assert_eq!(ui.manifest(), &original);
+    ui.click("Arm");
+    ui.app.dispatch(
+        crate::Action::Recording(crate::record::RecordingAction::Stop),
+        &ui.ctx,
+    );
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while ui.app.recording.capturing() {
+        ui.app.recording_tick(&ui.ctx);
+        assert!(std::time::Instant::now() < until);
+        std::thread::yield_now();
+    }
+    assert_eq!(ui.manifest(), &original);
+    assert!(!ui.app.workspace.as_ref().unwrap().session.can_undo());
+}
