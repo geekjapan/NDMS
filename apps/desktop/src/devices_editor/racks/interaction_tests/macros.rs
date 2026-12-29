@@ -400,3 +400,72 @@ fn mapping_instrument_and_midi_controls_uses_their_raw_slots_and_survives_foldin
     session.redo(session.stamp()).unwrap();
     assert_eq!(session.rack_state(rack).unwrap(), replaced);
 }
+
+#[test]
+fn mixed_curves_add_linear_targets_and_change_as_one_edit() {
+    use ndms_session::RackMixParameter;
+    let (mut session, track, rack) = graph_rack(DeviceKind::Audio, 5);
+    let edit = |edit| Command::EditRack { rack, edit };
+    let add = |target| {
+        edit(RackEdit::AddMapping {
+            macro_index: 0,
+            target,
+            min: 0.,
+            max: 1.,
+        })
+    };
+    apply(
+        &mut session,
+        &[
+            add(RackMappingTarget::Selector),
+            add(RackMappingTarget::ChainMix {
+                chain: 0,
+                parameter: RackMixParameter::Pan,
+            }),
+            edit(RackEdit::SetMapping {
+                index: 0,
+                curve: Some(RackMappingCurve::Exponential),
+                min: None,
+                max: None,
+            }),
+            edit(RackEdit::SetMapping {
+                index: 1,
+                curve: Some(RackMappingCurve::Smooth),
+                min: None,
+                max: None,
+            }),
+        ],
+    );
+    let ctx = test_context();
+    let mut editor = DeviceEditor {
+        selected: Some(rack),
+        ..DeviceEditor::default()
+    };
+    load(&mut editor, &session, track);
+    for label in ["Macros", "Macro 1", "Map", "Chain 1"] {
+        assert!(click(&ctx, &mut editor, &session, track, label).is_empty());
+    }
+    let gain = click(&ctx, &mut editor, &session, track, "Chain gain");
+    apply(&mut session, &gain);
+    let before = session.rack_state(rack).unwrap();
+    assert_eq!(
+        before.mappings.iter().map(|m| m.curve).collect::<Vec<_>>(),
+        [1, 3, 0]
+    );
+    load(&mut editor, &session, track);
+    for label in ["Done", "Mixed"] {
+        assert!(click(&ctx, &mut editor, &session, track, label).is_empty());
+    }
+    let change = click(&ctx, &mut editor, &session, track, "Logarithmic");
+    apply(&mut session, &change);
+    let after = session.rack_state(rack).unwrap();
+    assert_eq!(
+        after.mappings.iter().map(|m| m.curve).collect::<Vec<_>>(),
+        [2, 2, 2]
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap(), before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap(), after);
+    assert_saved_rack(&session, track, DeviceKind::Audio, rack);
+}
