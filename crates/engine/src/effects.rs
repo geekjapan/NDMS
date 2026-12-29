@@ -502,6 +502,10 @@ impl Effects {
         effect.level_measurement()
     }
 
+    pub(crate) fn utility_gain_match(&self, id: EffectId) -> Option<ndms_effects::UtilityGain> {
+        self.leaf_effect(id)?.utility_gain_match()
+    }
+
     pub(crate) fn run_builtin_action(
         &mut self,
         id: EffectId,

@@ -441,10 +441,12 @@ pub(super) fn parameters(
                 low: f64::from(p.minimum),
                 high: f64::from(p.maximum),
                 unit: match (kind, index) {
-                    (4, 0) => "dB",
-                    (4, 2) => "%",
-                    (4, 4) => "Hz",
+                    (4, 0) | (14, 0 | 1) => "dB",
+                    (4, 2) | (14, 6) => "%",
+                    (4, 4) | (14, 9) => "Hz",
                     (4, 16) => "dBTP",
+                    (14, 2 | 5) => "ms",
+                    (14, 10) => "LUFS",
                     _ => "",
                 },
                 control: match (kind, index) {
@@ -453,13 +455,15 @@ pub(super) fn parameters(
                         f64::from(p.default),
                     ),
                     (4, 3) => Control::Choice(&["Stereo", "Left", "Right", "Swap"]),
-                    (4, 5..=8 | 11 | 15) | (10, 7 | 9 | 16..=29 | 31 | 32 | 35) | (15, 5) => {
-                        Control::Toggle
-                    }
+                    (4, 5..=8 | 11 | 15)
+                    | (10, 7 | 9 | 16..=29 | 31 | 32 | 35)
+                    | (14, 3 | 7 | 8)
+                    | (15, 5) => Control::Toggle,
                     (4, 9) => Control::Choice(&["L/R", "M/S"]),
                     (4, 10) => Control::Choice(&["6 dB/oct", "12 dB/oct", "24 dB/oct"]),
                     (4, 12) => Control::Choice(&["Input", "Target"]),
                     (4, 14) => Control::Choice(&["LUFS-S", "Peak", "RMS"]),
+                    (14, 4) => Control::Choice(&["Clean", "Punch", "Glue"]),
                     (12, 8 | 11 | 12) | (18, 2 | 7) | (30, 5 | 7 | 8 | 14 | 20 | 25 | 30 | 33) => {
                         Control::Toggle
                     }

@@ -106,6 +106,8 @@ impl Quantity {
             (12, 9) | (18, 3) => Linear(-12., 12., "dB", 1),
             (12, 10) => Linear(-12., 24., "dB", 1),
             (18, 0) => Linear(-36., 0., "LUFS", 1),
+            (18, 1) => Choices(&["Momentary", "Short-term", "Integrated"]),
+            (18, 4) => Choices(&["Fast", "Slow"]),
             (18, 5) => Log(0.4, 10., "s", 1),
             (18, 6) => Linear(0., 24., "dB", 1),
             (18, 8) => Linear(-6., 0., "dBTP", 1),
@@ -323,6 +325,10 @@ mod tests {
             (30, 28, "-6 st", 0.375),
             (30, 34, "0.5 s", 0.5),
             (10, 11, "50 ¢", 0.75),
+            (18, 1, "Short-term", 0.5),
+            (18, 1, "Integrated", 1.0),
+            (18, 4, "Fast", 0.0),
+            (18, 4, "Slow", 1.0),
             (18, 5, "2 s", 0.5),
         ] {
             let unit = Quantity::effect(kind, index, 44_100.).unwrap();

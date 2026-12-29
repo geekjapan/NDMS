@@ -50,6 +50,10 @@ pub enum DeviceActionReadback {
     State {
         live: bool,
     },
+    UtilityGain {
+        live: bool,
+        gain: Option<ndms_effects::UtilityGain>,
+    },
     Level {
         live: bool,
         measurement: LevelMeasurement,
@@ -131,7 +135,8 @@ impl DeviceActionRequest {
                 DeviceKind::Audio,
                 None,
                 18,
-            ) => {
+            )
+            | (Command::Numbered(DeviceAction { id: 0, .. }), DeviceKind::Audio, None, 4) => {
                 return Err("Matching a master insert is unavailable".into());
             }
             (Command::Numbered(action), DeviceKind::Audio, _, _)
@@ -167,6 +172,45 @@ impl DeviceActionRequest {
         let mut description = identity(family, kind, node["name"].as_str());
         let _ = profile(&mut description, family, kind);
         match (target, readback) {
+            (
+                DeviceActionTarget::Audio {
+                    track: Some(track),
+                    slot,
+                    kind: 4,
+                    action: DeviceAction { id: 0, .. },
+                },
+                DeviceActionReadback::UtilityGain { live, gain },
+            ) => {
+                let gain = gain
+                    .ok_or("Nota Utility has no measurement above −70 dB to match")?
+                    .db();
+                let id = session
+                    .device_id_at_track_index(track, DeviceKind::Audio, slot)
+                    .ok_or("The measured Nota Utility is no longer present")?;
+                if node["params"][0].as_f64().unwrap_or_default() as f32 != gain {
+                    session
+                        .apply(
+                            session.stamp(),
+                            &[Edit::SetDeviceParameter {
+                                device: id,
+                                index: 0,
+                                value: f64::from(gain),
+                            }],
+                        )
+                        .map_err(super::session_error)?;
+                }
+                let resolved = super::resolve(self.device, session)?;
+                let mut device = state(description, None, live);
+                super::text::read(
+                    &mut device,
+                    &resolved,
+                    session.document(),
+                    session,
+                    &[],
+                    None,
+                );
+                Ok(device)
+            }
             (
                 DeviceActionTarget::MatchLevel { track, slot },
                 DeviceActionReadback::Level { live, measurement },
@@ -222,7 +266,16 @@ impl DeviceActionRequest {
                     Ok(device)
                 }
             }
-            (DeviceActionTarget::MatchLevel { .. }, _)
+            (
+                DeviceActionTarget::Audio {
+                    kind: 4,
+                    action: DeviceAction { id: 0, .. },
+                    ..
+                },
+                _,
+            )
+            | (_, DeviceActionReadback::UtilityGain { .. })
+            | (DeviceActionTarget::MatchLevel { .. }, _)
             | (_, DeviceActionReadback::Level { .. }) => {
                 Err("The owner did not return the requested device action receipt".into())
             }

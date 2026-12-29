@@ -4,13 +4,16 @@
 
 use crate::DeviceAction;
 
-/// Implemented numbered commands whose changes are confined to the processor.
+/// Numbered built-in commands advertised by describe_device.
 pub fn builtin_actions(kind: u32) -> &'static [&'static str] {
     match kind {
         0 | 12 | 16 => &["Reset meters"],
         2 => &["Kill the reverb tail", "Reset the reverb"],
         3 => &["Clear the delay loop", "Reset the delay"],
-        4 => &["", "Reset meters"],
+        4 => &[
+            "Match Gain once to the reference over the last 3 seconds",
+            "Reset meters",
+        ],
         7 => &["Restart the LFO", "Reset the envelope"],
         9 => &["Restart the LFO"],
         10 => &["Reset analysis", "Start or cancel learning (intArg 1 or 2)"],
@@ -44,7 +47,8 @@ pub fn accepts_live_action(kind: u32, action: DeviceAction) -> bool {
             7 => (0..8).contains(&action.index) && STRATA_LAYER_GAIN_DB.contains(&action.value),
             _ => false,
         },
-        18 if action.id == 1 => false, // Matching requires a measurement and a session edit.
+        4 if action.id == 0 => false,
+        18 if action.id == 1 => false,
         19 => matches!((action.id, action.index), (0, 0) | (1, 0..=2)) && action.value == 0.0,
         22 => action.id <= 2 && action.index == 0 && action.value == 0.0,
         _ => accepts_builtin_action(kind, action),

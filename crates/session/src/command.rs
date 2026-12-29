@@ -239,12 +239,9 @@ impl DeviceKind {
     }
 
     pub fn accepts_processor_command(kind: u32, id: u32, index: i32, value: f32) -> bool {
-        // Level match needs a measurement and a separate persistent edit.
-        (kind, id) != (18, 1)
-            && ndms_effects::accepts_builtin_action(
-                kind,
-                ndms_effects::DeviceAction { id, index, value },
-            )
+        let action = ndms_effects::DeviceAction { id, index, value };
+        ndms_effects::accepts_builtin_action(kind, action)
+            && ndms_effects::accepts_live_action(kind, action)
     }
 
     pub fn builtin_sidechain(kind: i32) -> bool {

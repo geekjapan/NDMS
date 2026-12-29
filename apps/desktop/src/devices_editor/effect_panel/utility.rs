@@ -472,6 +472,54 @@ fn levels(ui: &mut Ui, panel: &mut Panel<'_>) {
             ui.label(format!("True peak {db:.1} dBTP"));
         }
     });
+    let live = panel.observer.is_some() && panel.card.value["bypassed"] != true;
+    let gain = panel
+        .scope
+        .get(..36)
+        .filter(|s| live && s[24] == mode as f32)
+        .and_then(|s| {
+            let reference = if target_mode {
+                panel.value(13) as f32
+            } else {
+                s[18]
+            };
+            ndms_effects::UtilityGain::measured(reference, s[35])
+        });
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(gain.is_some(), egui::Button::new("Gain match"))
+            .on_hover_text("Set Gain once using the last 3 s before Gain and Level match")
+            .clicked()
+            && let Some(gain) = gain
+        {
+            panel.set(0, f64::from(gain.db()));
+        }
+        if ui
+            .button("Reset")
+            .on_hover_text("Return Gain to 0 dB and reset meters")
+            .clicked()
+        {
+            if live {
+                panel.device_action(1, 0, 0.0);
+            } else {
+                panel.set(0, 0.0);
+            }
+        }
+        ui.label(format!("Gain {:+.1} dB", panel.value(0)));
+    });
+    if live && let Some(s) = panel.scope.get(..18) {
+        ui.horizontal_wrapped(|ui| {
+            if s[16] > -119.0 && s[17] > -119.0 {
+                ui.label(format!("Δ {:+.1} dB", s[17] - s[16]));
+            }
+            if panel.value(11) >= 0.5 {
+                ui.label(format!("Level match {:+.1} dB", s[14]));
+            }
+            if panel.value(15) >= 0.5 {
+                ui.label(format!("TP reduction {:.1} dB", s[15]));
+            }
+        });
+    }
 }
 
 fn history_segment(p: &Painter, points: Vec<Pos2>, color: egui::Color32) {
@@ -696,6 +744,103 @@ mod tests {
                 "{slope} {measured} {}",
                 curve.at(hz)
             );
+        }
+    }
+
+    #[test]
+    fn gain_match_reads_three_seconds_before_gain_and_is_one_saved_edit() {
+        for (mode, to_target, amplitude, expected) in [
+            (0, false, 0.25, 6.0206),
+            (1, true, 0.5, 0.0),
+            (2, true, 0.25, 6.0206),
+            (2, true, 0.001, 24.0),
+        ] {
+            let ctx = editor::test_context();
+            let mut song = session(4);
+            let device = song
+                .device_id(song.track_id(0).unwrap(), DeviceKind::Audio, 0)
+                .unwrap();
+            let settings = [
+                (0, 3.0),
+                (2, if to_target { 100.0 } else { 50.0 }),
+                (12, f64::from(to_target)),
+                (13, -6.0206),
+                (14, f64::from(mode)),
+            ];
+            song.apply(
+                song.stamp(),
+                &settings.map(|(index, value)| Command::SetDeviceParameter {
+                    device,
+                    index,
+                    value,
+                }),
+            )
+            .unwrap();
+            let original = song.document().manifest().clone();
+            let mut effect =
+                Effect::prepare(&original["tracks"][0]["devices"][0], 48_000, 256).unwrap();
+            let observer = effect.enable_observation().unwrap();
+            let press = |song: &ProjectSession, label| {
+                let draw = |events| {
+                    panel::tests::frame_with_request(
+                        &ctx,
+                        song,
+                        events,
+                        248.0,
+                        Some((48_000.0, &observer)),
+                    )
+                };
+                let at = editor::text_position(&draw(vec![]).0.shapes, label);
+                draw(click(at))
+            };
+            press(&song, "Levels");
+            assert!(press(&song, "Gain match").1.is_empty());
+            process(&mut effect, |_| [0.0001; 2], 600);
+            assert!(press(&song, "Gain match").1.is_empty());
+            process(
+                &mut effect,
+                |t| {
+                    let value = if mode == 0 {
+                        amplitude * (2.0 * PI * 1000.0 * t).sin() as f32
+                    } else if mode == 1 && t > 1.0 {
+                        0.125
+                    } else {
+                        amplitude
+                    };
+                    [value, -value]
+                },
+                600,
+            );
+            let (_, edits, request) = press(&song, "Gain match");
+            assert!(request.is_none());
+            let (_, reset_edits, reset) = press(&song, "Reset");
+            assert!(reset_edits.is_empty());
+            assert!(matches!(reset, Some(panel::Request::DeviceAction(action)) if action.id == 1));
+            assert!(
+                matches!(edits.as_slice(), [Command::SetDeviceParameter { index: 0, value, .. }]
+                if (*value - expected).abs() < 0.001),
+                "{mode}: {edits:?}"
+            );
+            song.apply(song.stamp(), &edits).unwrap();
+            let matched = song.document().manifest().clone();
+            song.undo(song.stamp()).unwrap();
+            assert_eq!(song.document().manifest(), &original);
+            song.redo(song.stamp()).unwrap();
+            assert_eq!(song.document().manifest(), &matched);
+            let reopened = panel::tests::reopen(&song);
+            let saved = &reopened.document().manifest()["tracks"][0]["devices"][0];
+            assert_eq!(
+                saved["params"],
+                matched["tracks"][0]["devices"][0]["params"]
+            );
+            let mut restored = Effect::prepare(saved, 48_000, 256).unwrap();
+            let frames = process(&mut restored, |_| [0.25, -0.25], 1);
+            let out = if to_target {
+                0.25 * 10_f32.powf(expected as f32 / 20.0)
+            } else {
+                0.25
+            };
+            assert!((frames[0][0] - out).abs() < 1e-4);
         }
     }
 
