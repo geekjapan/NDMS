@@ -895,3 +895,48 @@ fn only_local_track_free_edits_set_defaults_and_the_first_strip_edit_takes_a_son
         [Command::SetMasterVolume { .. }]
     ));
 }
+
+#[test]
+fn a_song_rebind_takes_over_one_fixed_target_until_removed_or_undone() {
+    let mut project = song();
+    let track = project.track_id(0).unwrap();
+    let mut c = controller();
+    c.sync_project(Some(&project));
+    let port = c.preferences.source.clone().unwrap();
+    let cc = |number| Control {
+        kind: Kind::Cc,
+        channel: 0,
+        number,
+    };
+    for p in [Parameter::Gain, Parameter::Pan] {
+        c.preferences
+            .bind(
+                port.clone(),
+                cc(30),
+                LearnTarget::Fixed(track, p),
+                &project,
+                None,
+            )
+            .unwrap();
+    }
+    let move_pan =
+        super::super::song::bind(&project, cc(31), LearnTarget::Fixed(track, Parameter::Pan))
+            .unwrap();
+    project.apply_manual(project.stamp(), &[move_pan]).unwrap();
+    let old = |c: &mut Controller, p: &ProjectSession| poll(c, p, &[[0xb0, 30, 127]]);
+    assert_eq!(
+        old(&mut c, &project),
+        [Command::SetVolume { track, value: 1.5 }]
+    );
+    assert_eq!(
+        poll(&mut c, &project, &[[0xb0, 31, 127]]),
+        [Command::SetPan { track, value: 1.0 }]
+    );
+    project.undo(project.stamp()).unwrap();
+    assert_eq!(old(&mut c, &project).len(), 2);
+    project.redo(project.stamp()).unwrap();
+    let remove = frame(&mut c, &project, &context(), Some("Remove"));
+    project.apply_manual(project.stamp(), &remove).unwrap();
+    assert_eq!(old(&mut c, &project).len(), 2);
+    assert_eq!(c.preferences.bindings.len(), 2);
+}
