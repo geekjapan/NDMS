@@ -17,8 +17,9 @@ fn step(settings: GridSettings) -> f64 {
         meter: &ndms_transport::MeterMap::default(),
         settings,
         zoom: 32.,
+        bar: 4.,
     }
-    .step(0.)
+    .step()
 }
 
 #[test]
@@ -106,6 +107,152 @@ fn f0268_rebound_grid_keys_replace_the_defaults_in_both_windows() {
         press(&mut ui, host, Key::F7, Modifiers::NONE);
         assert_eq!(snap(&ui), (true, true));
     }
+}
+
+/// Presses a key, repeats it while held, then releases it. Returns the snap state per frame.
+fn hold(ui: &mut DesktopWindows, host: ViewportId, button: Key, modifiers: Modifiers) -> [bool; 3] {
+    let snap = |ui: &DesktopWindows| {
+        let prefs = &ui.app.settings.current;
+        if host == ROOT {
+            prefs.arrangement_grid.snap
+        } else {
+            prefs.clip_grid.snap
+        }
+    };
+    let states = [false, true, true].map(|again| {
+        let mut down = key(button, modifiers);
+        if let Event::Key { repeat, .. } = &mut down {
+            *repeat = again;
+        }
+        ui.frame(raw(host, true, vec![down]));
+        snap(ui)
+    });
+    let mut up = key(button, modifiers);
+    if let Event::Key { pressed, .. } = &mut up {
+        *pressed = false;
+    }
+    ui.frame(raw(host, true, vec![up]));
+    states
+}
+
+#[test]
+fn f0268_held_grid_keys_repeat_like_the_menu_and_bare_keys_run_once_in_the_main_window() {
+    let mut ui = DesktopWindows::new();
+    ui.open_clip_and_mixer();
+    let toggles = [false, true, false];
+    let once = [false; 3];
+    for host in [ROOT, clip_id()] {
+        assert_eq!(hold(&mut ui, host, Key::Num4, Modifiers::COMMAND), toggles);
+        press(&mut ui, host, Key::Num4, Modifiers::COMMAND);
+    }
+    for (primary, alternative, held, repeats_in_main) in [
+        (
+            (Modifiers::NONE, Key::F6),
+            None,
+            (Modifiers::NONE, Key::F6),
+            true,
+        ),
+        (
+            (Modifiers::NONE, Key::B),
+            None,
+            (Modifiers::NONE, Key::B),
+            false,
+        ),
+        (
+            (Modifiers::COMMAND, Key::Num4),
+            Some((Modifiers::ALT, Key::F7)),
+            (Modifiers::ALT, Key::F7),
+            false,
+        ),
+    ] {
+        let binding = |(modifiers, key)| egui::KeyboardShortcut::new(modifiers, key);
+        let mut prefs = serde_json::json!({"shortcuts": {"grid.snap": binding(primary)}});
+        if let Some(alternative) = alternative {
+            prefs["alternate_shortcuts"] = serde_json::json!({"grid.snap": binding(alternative)});
+        }
+        ui.app.settings.current = serde_json::from_value(prefs).unwrap();
+        ui.idle(ROOT);
+        for host in [ROOT, clip_id()] {
+            assert_eq!(
+                hold(&mut ui, host, held.1, held.0),
+                if host != ROOT || repeats_in_main {
+                    toggles
+                } else {
+                    once
+                },
+                "{held:?} {host:?}"
+            );
+        }
+    }
+    // The same rule for the two density commands: bare B moves one step or two.
+    ui.app.settings.current = serde_json::from_value(serde_json::json!({
+        "shortcuts": {"grid.wider": egui::KeyboardShortcut::new(Modifiers::NONE, Key::B)}
+    }))
+    .unwrap();
+    ui.idle(ROOT);
+    for (host, label) in [(ROOT, "Arrangement"), (clip_id(), "Clip")] {
+        press(&mut ui, host, Key::Num1, Modifiers::COMMAND);
+        let narrow = ui.app.notice.as_ref().unwrap().message.clone();
+        press(&mut ui, host, Key::B, Modifiers::NONE);
+        let one = ui.app.notice.as_ref().unwrap().message.clone();
+        press(&mut ui, host, Key::Num1, Modifiers::COMMAND);
+        assert_eq!(ui.app.notice.as_ref().unwrap().message, narrow);
+        hold(&mut ui, host, Key::B, Modifiers::NONE);
+        let held = &ui.app.notice.as_ref().unwrap().message;
+        assert!(held.starts_with(label) && *held != narrow, "{held}");
+        assert_eq!(*held == one, host == ROOT, "{held} {one}");
+    }
+    assert!(!ui.app.workspace.as_ref().unwrap().session.can_undo());
+}
+
+#[test]
+fn f0268_the_arrangement_grid_label_follows_the_meter_at_the_playhead() {
+    let mut ui = DesktopWindows::new();
+    let ctx = ui.ctx.clone();
+    ui.app.edit(&ctx, |session| {
+        session.apply(
+            session.stamp(),
+            &[
+                Command::SetMeterMarker {
+                    from_bar: None,
+                    bar: 0,
+                    numerator: 2,
+                    denominator: 4,
+                },
+                Command::SetMeterMarker {
+                    from_bar: None,
+                    bar: 4,
+                    numerator: 1,
+                    denominator: 4,
+                },
+            ],
+        )
+    });
+    ui.app
+        .workspace
+        .as_mut()
+        .unwrap()
+        .arrangement
+        .pixels_per_beat = 8.;
+    let stamp = ui.app.workspace.as_ref().unwrap().session.stamp();
+    // A 2/4 bar is 16 px, a 1/4 bar 8 px. The view itself stays at the start.
+    for (beat, medium, wide) in [(0., "1 bar", "2 bars"), (8., "2 bars", "4 bars")] {
+        ui.app.playback.beat = beat;
+        ui.idle(ROOT);
+        ui.idle(ROOT);
+        let medium = format!("Auto · {medium}");
+        assert!(
+            ui.inspect(ROOT, |out| text_is_painted(out, &medium)),
+            "{beat}"
+        );
+        press(&mut ui, ROOT, Key::Num2, Modifiers::COMMAND);
+        assert_eq!(
+            ui.app.notice.as_ref().unwrap().message,
+            format!("Arrangement grid · Auto · {wide}")
+        );
+        press(&mut ui, ROOT, Key::Num1, Modifiers::COMMAND);
+    }
+    assert_eq!(ui.app.workspace.as_ref().unwrap().session.stamp(), stamp);
 }
 
 fn click_text(ui: &mut DesktopWindows, host: ViewportId, label: &str) {
@@ -201,4 +348,143 @@ fn f0268_audio_keys_and_palette_target_envelopes_or_warp_but_skip_adsr() {
             );
         }
     }
+}
+
+#[test]
+fn f0268_grid_texts_follow_the_interface_language() {
+    let texts = |ui: &DesktopWindows, host| {
+        ui.inspect(host, |out| {
+            out.shapes
+                .iter()
+                .filter_map(|entry| match &entry.shape {
+                    Shape::Text(text) => Some(text.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    for host in [ROOT, clip_id()] {
+        let mut ui = audio_window(false);
+        if host != ROOT {
+            ui.click(ROOT, "Float");
+            ui.idle(host);
+        }
+        click_text(&mut ui, host, "Sample");
+        ui.app.settings.current.language = crate::settings::Language::Japanese;
+        ui.idle(ROOT);
+        ui.idle(host);
+        let shown = texts(&ui, host);
+        assert!(
+            shown.contains(&"サンプルをスナップするには、ワープを有効にしてください。".to_owned()),
+            "{host:?} {shown:?}"
+        );
+        let grid = shown
+            .iter()
+            .find(|text| text.starts_with("自動 · "))
+            .unwrap_or_else(|| panic!("{host:?} {shown:?}"))
+            .clone();
+        // The docked clip editor paints before the arrangement.
+        click_text(&mut ui, host, &grid);
+        ui.idle(host);
+        let menu = texts(&ui, host);
+        // Nota keeps the density and bar names in English.
+        for label in [
+            "自動 · Narrow",
+            "4 bars",
+            "三連符",
+            "付点",
+            "グリッドにスナップ",
+        ] {
+            assert!(
+                menu.contains(&label.to_owned()),
+                "{label} {host:?} {menu:?}"
+            );
+        }
+        press(&mut ui, host, Key::Escape, Modifiers::NONE);
+        press(&mut ui, ROOT, Key::Num1, Modifiers::COMMAND);
+        let notice = &ui.app.notice.as_ref().unwrap().message;
+        assert!(
+            notice.starts_with("アレンジのグリッド · 自動 · "),
+            "{notice}"
+        );
+    }
+}
+
+#[test]
+fn f0268_grid_keys_work_in_both_windows_during_a_take() {
+    let mut ui = DesktopWindows::new();
+    ui.open_clip_and_mixer();
+    let session = &ui.app.workspace.as_ref().unwrap().session;
+    let (stamp, track) = (session.stamp(), session.track_id(0).unwrap());
+    let pending = ui.app.recording.test_pending_slot(stamp, track, 0);
+    assert!(ui.app.recording.capturing());
+    for host in [ROOT, clip_id()] {
+        let snap = |ui: &DesktopWindows| {
+            let prefs = &ui.app.settings.current;
+            [prefs.arrangement_grid.snap, prefs.clip_grid.snap]
+        };
+        let [arrangement, clip] = snap(&ui);
+        press(&mut ui, host, Key::Num4, Modifiers::COMMAND);
+        assert_eq!(
+            snap(&ui),
+            [arrangement ^ (host == ROOT), clip ^ (host != ROOT)],
+            "{host:?}"
+        );
+        press(&mut ui, host, Key::Num1, Modifiers::COMMAND);
+        let area = if host == ROOT {
+            "Arrangement grid"
+        } else {
+            "Clip editor grid"
+        };
+        let notice = &ui.app.notice.as_ref().unwrap().message;
+        assert!(notice.starts_with(area), "{notice}");
+        // Project edits still wait for the take in the clip window.
+        press(&mut ui, host, Key::Z, Modifiers::COMMAND);
+        assert_eq!(ui.app.workspace.as_ref().unwrap().session.stamp(), stamp);
+    }
+    assert!(ui.app.recording.capturing());
+    drop(pending);
+}
+
+#[test]
+fn f1880_the_command_list_opens_from_each_window_during_a_take() {
+    let mut ui = DesktopWindows::new();
+    ui.open_clip_and_mixer();
+    toggle_snap_from_the_list_during_a_take(&mut ui, &[ROOT, clip_id()]);
+
+    let mut ui = DesktopWindows::new();
+    ui.idle(ROOT);
+    ui.click(ROOT, "Devices");
+    ui.click(ROOT, "Synth: Open this device in a separate window");
+    let device = *ui.children.borrow().output.keys().next().unwrap();
+    toggle_snap_from_the_list_during_a_take(&mut ui, &[device]);
+}
+
+fn toggle_snap_from_the_list_during_a_take(ui: &mut DesktopWindows, hosts: &[ViewportId]) {
+    let session = &ui.app.workspace.as_ref().unwrap().session;
+    let (stamp, track) = (session.stamp(), session.track_id(0).unwrap());
+    let pending = ui.app.recording.test_pending_slot(stamp, track, 0);
+    for &host in hosts {
+        let snap = |ui: &DesktopWindows| {
+            let prefs = &ui.app.settings.current;
+            [prefs.arrangement_grid.snap, prefs.clip_grid.snap]
+        };
+        let [arrangement, clip] = snap(ui);
+        ui.frame(raw(host, true, palette_chord()));
+        ui.idle(host);
+        ui.idle(host);
+        assert!(palette_drawn(ui, host), "{host:?}");
+        ui.frame(raw(host, true, vec![Event::Text(">grid.snap".into())]));
+        press(ui, host, Key::Enter, Modifiers::NONE);
+        assert!(!palette_drawn(ui, host), "{host:?}");
+        let from_clip = host == clip_id();
+        assert_eq!(
+            snap(ui),
+            [arrangement ^ !from_clip, clip ^ from_clip],
+            "{host:?}"
+        );
+    }
+    assert_eq!(ui.app.workspace.as_ref().unwrap().session.stamp(), stamp);
+    assert!(ui.app.recording.capturing());
+    drop(pending);
 }

@@ -119,23 +119,31 @@ impl Source {
             Location::File { path, .. } => Ok(Box::new(regular_file(path)?)),
             Location::Nota(kind) => read_public(index_url(*kind), false, cancel),
             Location::Archive(url) => read_public(url.as_str(), true, cancel),
-            Location::Http(url) => {
-                let agent: ureq::Agent = ureq::Agent::config_builder()
-                    .proxy(None)
-                    .max_redirects(0)
-                    .timeout_connect(Some(Duration::from_secs(1)))
-                    .timeout_recv_body(Some(Duration::from_secs(12)))
-                    .timeout_global(Some(Duration::from_secs(15)))
-                    .build()
-                    .into();
-                let response = agent.get(url.as_str()).call().map_err(Error::Source)?;
-                if response.status() != 200 {
-                    return Err(Error::Invalid("Catalog source must return HTTP 200"));
-                }
-                Ok(Box::new(response.into_body().into_reader()))
-            }
+            Location::Http(url) => read_loopback(url, Duration::from_secs(12)),
         }
     }
+}
+
+fn read_loopback(url: &Url, idle: Duration) -> Result<Box<dyn Read>, Error> {
+    let config = ureq::Agent::config_builder()
+        .proxy(None)
+        .max_redirects(0)
+        .timeout_connect(Some(Duration::from_secs(1)));
+    let agent = until_idle(config, idle).build().new_agent();
+    let response = agent.get(url.as_str()).call().map_err(Error::Source)?;
+    if response.status() != 200 {
+        return Err(Error::Invalid("Catalog source must return HTTP 200"));
+    }
+    Ok(Box::new(response.into_body().into_reader()))
+}
+
+/// Archives can be large and connections slow, so only a silent connection is given up.
+/// The catalog size limits the transfer, and the user can cancel it.
+fn until_idle(
+    config: ureq::config::ConfigBuilder<ureq::typestate::AgentScope>,
+    idle: Duration,
+) -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
+    config.timeout_per_read(Some(idle))
 }
 
 pub(crate) fn index_url(kind: Kind) -> &'static str {
@@ -227,16 +235,20 @@ fn read_public(
     if plugin_tests::RESPONSES.with_borrow(Option::is_some) {
         return public_response(address, archive, cancel, plugin_tests::respond);
     }
-    let agent = ureq::Agent::config_builder()
+    let config = ureq::Agent::config_builder()
         .https_only(true)
         .proxy(None)
         .max_redirects(0)
         .http_status_as_error(false)
-        .timeout_connect(Some(Duration::from_secs(5)))
-        .timeout_recv_body(Some(Duration::from_secs(15)))
-        .timeout_global(Some(Duration::from_secs(if archive { 90 } else { 20 })))
-        .build()
-        .new_agent();
+        .timeout_resolve(Some(Duration::from_secs(5)))
+        .timeout_connect(Some(Duration::from_secs(5)));
+    let agent = if archive {
+        until_idle(config, Duration::from_secs(15))
+    } else {
+        config.timeout_global(Some(Duration::from_secs(20)))
+    }
+    .build()
+    .new_agent();
     public_response(address, archive, cancel, |address| {
         agent
             .get(address)
@@ -431,6 +443,37 @@ mod public_tests {
                 assert_eq!(io::read_to_string(result.unwrap()).unwrap(), "synthetic");
             }
         }
+    }
+
+    /// Nota's `RegistryClient` downloads without a time limit.
+    #[test]
+    fn f1687_a_slow_download_ends_only_when_the_connection_goes_silent() {
+        use std::{net::TcpListener, sync::mpsc, thread, time::Instant};
+        const IDLE: Duration = Duration::from_millis(1500);
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!("http://{}/a.zip", server.local_addr().unwrap())).unwrap();
+        let (done, finished) = mpsc::channel::<()>();
+        let sender = thread::spawn(move || {
+            let (mut socket, _) = server.accept().unwrap();
+            let _ = socket.read(&mut [0; 1024]).unwrap();
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\n")
+                .unwrap();
+            for _ in 0..12 {
+                thread::sleep(IDLE / 8);
+                socket.write_all(b"data").unwrap();
+            }
+            // Keep the connection open without sending the rest.
+            let _ = finished.recv();
+        });
+        let mut reader = read_loopback(&url, IDLE).unwrap();
+        let started = Instant::now();
+        let mut received = [0; 48];
+        reader.read_exact(&mut received).unwrap();
+        assert!(started.elapsed() > IDLE);
+        assert!(reader.read(&mut [0; 16]).is_err());
+        drop(done);
+        sender.join().unwrap();
     }
 
     #[test]

@@ -651,6 +651,7 @@ impl Desktop {
                 .host
                 .javascript_checks
                 .sync(drafts, &mut self.scripts, session);
+            self.mcp.scripts.sync_drafts(server, &self.scripts)?;
         }
         self.mcp.host.plugins.sync(
             server,

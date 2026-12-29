@@ -119,7 +119,7 @@ impl Handle {
         let free = ui.input(|input| input.modifiers.alt);
         let delta = clip_set::snap_delta(editor, clips, time, movement, free);
         let selected = editor.selected_roll_notes(clips, Some(self.note));
-        let min_length = editor.min_note_length(clips, time, free);
+        let min_length = editor.min_note_length(clips, free);
         let painter = ui.painter().with_clip_rect(grid.canvas);
         clips.resize_notes(&selected, left, delta, min_length, |member, start, next| {
             clip_set::paint_pitch(
@@ -229,10 +229,8 @@ impl ClipSet<'_> {
     }
 }
 impl Editor {
-    pub(super) fn min_note_length(&self, clips: &ClipSet<'_>, time: f64, free: bool) -> f64 {
-        let step = self
-            .edit_grid(clips.active.target)
-            .step(clips.origin + time);
+    pub(super) fn min_note_length(&self, clips: &ClipSet<'_>, free: bool) -> f64 {
+        let step = self.edit_grid(clips.active.target).step();
         if self.grid_settings.snap && !free {
             step
         } else {

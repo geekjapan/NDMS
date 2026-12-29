@@ -7,7 +7,10 @@ use ndms_midi_effects::{MAX_BLOCK_NOTES, MidiChain, MidiEffectKind, MidiTail};
 use ndms_transport::TempoMap;
 use serde_json::json;
 
-use crate::{Chain, MacroMapping, RackError, RackKind, RackReadback, RackState};
+use crate::{
+    Chain, MacroMapping, RackControl, RackError, RackKind, RackReadback, RackState,
+    preview::{Level, Write},
+};
 
 const MAX_CHAINS: usize = 16;
 const MAX_PITCH: usize = 128;
@@ -74,6 +77,25 @@ pub(crate) fn prepare_chain(
         .map_err(RackError::Midi)
 }
 
+/// List the parameters of a chain's MIDI devices with their live ranges.
+pub(crate) fn visit_devices(
+    effects: &MidiChain,
+    chain: usize,
+    visit: &mut impl FnMut(RackControl, u32, std::ops::RangeInclusive<f32>),
+) {
+    let mut slot = 0;
+    while let Some(kind) = effects.kind(slot) {
+        for (index, info) in (0..kind.param_count()).filter_map(|i| Some((i, kind.param(i)?))) {
+            visit(
+                RackControl::Midi { chain, slot },
+                index as u32,
+                info.min..=info.max,
+            );
+        }
+        slot += 1;
+    }
+}
+
 struct Branch {
     effects: MidiChain,
     key: [i32; 2],
@@ -81,8 +103,8 @@ struct Branch {
     select: [i32; 2],
     muted: bool,
     solo: bool,
-    transpose: i32,
-    velocity_scale: f32,
+    transpose: Level,
+    velocity_scale: Level,
     output: [Option<MidiEvent>; MAX_PITCH],
 }
 
@@ -136,7 +158,7 @@ pub struct MidiRack {
     branches: Vec<Branch>,
     macros: Vec<MacroBinding>,
     mode: i32,
-    selector: f32,
+    selector: Level,
     readback: Option<RackReadback>,
     thru: bool,
     merge: bool,
@@ -172,7 +194,7 @@ impl MidiRack {
 
     /// Keep sounding branches without replacing their prepared rack and MIDI observers.
     pub fn continue_midi_routing_from(&mut self, previous: &mut Self) {
-        self.selector = previous.selector;
+        self.selector = Level::new(previous.selector.playing());
         self.rendered_bypass = previous.rendered_bypass;
         self.routing = previous.routing;
         self.dry = previous.dry;
@@ -261,8 +283,8 @@ impl MidiRack {
                 select: chain.select,
                 muted: chain.mute,
                 solo: chain.solo,
-                transpose: chain.transpose.clamp(-48, 48),
-                velocity_scale: chain.velocity_scale.clamp(0.0, 2.0),
+                transpose: Level::new(chain.transpose.clamp(-48, 48) as f32),
+                velocity_scale: Level::new(chain.velocity_scale.clamp(0.0, 2.0)),
                 output: [None; MAX_PITCH],
             });
         }
@@ -293,7 +315,7 @@ impl MidiRack {
             macros,
             mode: state.mode,
             readback: None,
-            selector: state.selector.clamp(0.0, 1.0),
+            selector: Level::new(state.selector.clamp(0.0, 1.0)),
             thru: state.thru,
             merge: state.merge,
             bypassed: false,
@@ -384,7 +406,8 @@ impl MidiRack {
         if !selector.is_finite() {
             return false;
         }
-        self.selector = selector.clamp(0.0, 1.0);
+        self.selector
+            .write(Write::Playback(selector.clamp(0.0, 1.0)));
         true
     }
 
@@ -395,33 +418,82 @@ impl MidiRack {
     }
 
     pub fn set_macro(&mut self, index: usize, value: f32) -> bool {
-        if index >= 8 || !value.is_finite() {
-            return false;
-        }
+        index < 8 && value.is_finite() && self.write_macro(index, Write::Playback(value))
+    }
+
+    fn write_macro(&mut self, index: usize, write: Write) -> bool {
         let mut applied = true;
         for binding in &self.macros {
             if binding.mapping.macro_index != index as i32 {
                 continue;
             }
-            let target = binding.mapping.value(value);
+            let write = write.map(|value| binding.mapping.value(value));
             match binding.target {
-                MacroTarget::Selector => self.selector = target.clamp(0.0, 1.0),
+                MacroTarget::Selector => self.selector.write(write.map(|v| v.clamp(0.0, 1.0))),
                 MacroTarget::Device {
                     chain,
                     slot,
                     parameter,
                     min,
                     max,
-                } => {
-                    applied &= self.branches[chain].effects.set_parameter(
-                        slot,
-                        parameter,
-                        target.clamp(min, max),
-                    );
-                }
+                } => write.map(|value| value.clamp(min, max)).send(
+                    &mut self.branches[chain].effects,
+                    |effects, value| applied &= effects.set_parameter(slot, parameter, value),
+                    |effects, value| effects.preview_parameter(slot, parameter, value),
+                ),
             }
         }
         applied
+    }
+
+    /// Enumerate the continuous controls an editor can hold on this rack.
+    pub fn visit_controls(
+        &self,
+        mut visit: impl FnMut(RackControl, u32, std::ops::RangeInclusive<f32>),
+    ) {
+        for index in 0..8 {
+            if self
+                .macros
+                .iter()
+                .any(|binding| binding.mapping.macro_index == index)
+            {
+                visit(RackControl::Macro, index as u32, 0.0..=1.0);
+            }
+        }
+        visit(RackControl::Selector, 0, 0.0..=1.0);
+        for (chain, branch) in self.branches.iter().enumerate() {
+            visit(RackControl::Transpose(chain), 0, -48.0..=48.0);
+            visit(RackControl::VelocityScale(chain), 0, 0.0..=2.0);
+            visit_devices(&branch.effects, chain, &mut visit);
+        }
+    }
+
+    /// Hold a control over playback, or return it to the latest played value.
+    pub fn preview_control(&mut self, control: RackControl, parameter: u32, value: Option<f32>) {
+        let write = Write::touch(value);
+        let parameter = parameter as usize;
+        match control {
+            RackControl::Macro => {
+                self.write_macro(parameter, write);
+            }
+            RackControl::Selector => self.selector.write(write),
+            RackControl::Transpose(chain) => {
+                if let Some(branch) = self.branches.get_mut(chain) {
+                    branch.transpose.write(write);
+                }
+            }
+            RackControl::VelocityScale(chain) => {
+                if let Some(branch) = self.branches.get_mut(chain) {
+                    branch.velocity_scale.write(write);
+                }
+            }
+            RackControl::Midi { chain, slot } => {
+                if let Some(branch) = self.branches.get_mut(chain) {
+                    branch.effects.preview_parameter(slot, parameter, value);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Returns the latest normalized Arp CC lane value for a resolved rack source.
@@ -581,7 +653,7 @@ impl MidiRack {
         self.pool.clear();
         self.routed.clear();
         let any_solo = self.branches.iter().any(|branch| branch.solo);
-        let select = (self.mode == 2).then(|| (self.selector * 127.0).round() as i32);
+        let select = (self.mode == 2).then(|| (self.selector.get() * 127.0).round() as i32);
         let notes = input
             .clone()
             .filter_map(|event| note_parts(event).map(|parts| (event, parts)));
@@ -633,8 +705,8 @@ impl MidiRack {
             );
             let pool = &mut self.pool;
             let last = &mut branch.output;
-            let transpose = branch.transpose;
-            let velocity_scale = branch.velocity_scale;
+            let transpose = branch.transpose.get() as i32;
+            let velocity_scale = branch.velocity_scale.get();
             let mut active = false;
             let fits = branch.effects.process_limited_observed(
                 start_frame.saturating_add(u64::from(window.start)),

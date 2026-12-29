@@ -283,6 +283,8 @@ impl Effect {
 
 struct Device {
     settings: Settings,
+    /// Controls an editor holds and the values playback last gave them.
+    held: Vec<(usize, f32)>,
     effect: Effect,
     observer: Option<MidiEffectObserver>,
     restart_pending: bool,
@@ -292,9 +294,41 @@ impl Device {
     fn new(settings: Settings) -> Self {
         Self {
             effect: Effect::new(settings.kind),
+            held: Vec::with_capacity(settings.params.len()),
             settings,
             observer: None,
             restart_pending: false,
+        }
+    }
+
+    fn play_parameter(&mut self, index: usize, value: f32) -> bool {
+        let Some(held) = self.held.iter_mut().find(|held| held.0 == index) else {
+            return self.settings.set_parameter(index, value);
+        };
+        // Check the value against the setting's own limits, then put the held one back.
+        let heard = self.settings.params[index];
+        let accepted = self.settings.set_parameter(index, value);
+        if accepted {
+            held.1 = std::mem::replace(&mut self.settings.params[index], heard);
+        }
+        accepted
+    }
+
+    fn touch_parameter(&mut self, index: usize, value: Option<f32>) {
+        let held = self.held.iter().position(|held| held.0 == index);
+        match (value, held) {
+            (Some(value), held) => {
+                let Some(&playing) = self.settings.params.get(index) else {
+                    return;
+                };
+                if self.settings.set_parameter(index, value) && held.is_none() {
+                    self.held.push((index, playing));
+                }
+            }
+            (None, Some(held)) => {
+                self.settings.params[index] = self.held.swap_remove(held).1;
+            }
+            (None, None) => {}
         }
     }
 
@@ -687,7 +721,14 @@ impl MidiChain {
     pub fn set_parameter(&mut self, device: usize, param: usize, value: f32) -> bool {
         self.devices
             .get_mut(device)
-            .is_some_and(|device| device.settings.set_parameter(param, value))
+            .is_some_and(|device| device.play_parameter(param, value))
+    }
+
+    /// Hold a parameter over playback, or return it to the latest played value.
+    pub fn preview_parameter(&mut self, device: usize, param: usize, value: Option<f32>) {
+        if let Some(device) = self.devices.get_mut(device) {
+            device.touch_parameter(param, value);
+        }
     }
 
     /// Latest Arp CC lane output. The host resolves the destination and applies the depth.

@@ -141,10 +141,8 @@ impl Playback {
             None
         };
         let mut active_slots = Vec::new();
-        if let Some(snapshot) = snapshot.filter(|s| s.playing) {
-            if !snapshot.session_available {
-                return None;
-            }
+        // A song that has nothing to launch prepares no Session clock, so no slot can play.
+        if snapshot.is_some_and(|s| s.playing && s.session_available) {
             active_slots = slot_views(session, &self.slots)?;
         }
         Some(SessionRuntimeView {
@@ -531,6 +529,8 @@ mod tests {
         let doc=ProjectDocument::new().with_manifest(serde_json::json!({
             "formatVersion":39,"sceneCount":1,
             "transport":{"bpm":120,"loopOn":true,"loopStart":1,"loopEnd":2},
+            // Only a scene that sets a tempo is refused while the song loops.
+            "session":{"scenes":[{"index":0,"tempo":90}]},
             "tracks":[{"type":1,"instrument":{"kind":0},"sessionSlots":[{"scene":0,"lengthBeats":1,"notes":[]}]}]
         })).unwrap();
         let mut session = ProjectSession::new(doc);

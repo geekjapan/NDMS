@@ -454,12 +454,16 @@ fn opened_patch_proposal_cannot_remove_or_save_after_session_changes() {
     let mut session = ProjectSession::new(ProjectDocument::new());
     let mut panel = ScriptPanel::default();
     let id = panel.stage_mcp_patch(&session, None, PATCH, "").unwrap();
-    panel.author(Intent::ReviewMcpDraft, &mut session).unwrap();
+    panel
+        .author(Intent::ReviewMcpDraft(panel.first_draft()), &mut session)
+        .unwrap();
     panel.author(Intent::SaveDraft, &mut session).unwrap();
     panel
         .stage_mcp_patch(&session, Some(&id), &PATCH.replace("Original", "New"), "")
         .unwrap();
-    panel.author(Intent::ReviewMcpDraft, &mut session).unwrap();
+    panel
+        .author(Intent::ReviewMcpDraft(panel.first_draft()), &mut session)
+        .unwrap();
     assert!(panel.has_mcp_draft(&id));
     assert!(panel.author(Intent::RemoveDraft, &mut session).is_err());
     let mut asset = Draft::open(&session, 0).unwrap().asset;

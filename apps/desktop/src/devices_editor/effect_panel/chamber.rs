@@ -43,10 +43,8 @@ impl IrSlot<'_> {
         let device = panel.card.id;
         Self {
             target: panel
-                .session
-                .device_order()
-                .any(|id| id == device)
-                .then_some(PreparedSampleTarget::Chamber { device }),
+                .owner()
+                .map(|_| PreparedSampleTarget::Chamber { device }),
             stored: None,
         }
     }
