@@ -307,6 +307,12 @@ impl DeviceEditor {
 
     pub(crate) fn undo_live_moves(&mut self) {}
 
+    pub(crate) fn follow_automation_recording(&mut self, _writing: bool) {}
+
+    pub(crate) fn take_recorded_moves(&mut self) -> Vec<Command> {
+        Vec::new()
+    }
+
     pub(crate) fn begin_project_snapshot(
         &mut self,
         _session: &ProjectSession,

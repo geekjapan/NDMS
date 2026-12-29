@@ -77,6 +77,26 @@ pub(crate) fn effect_at<'a>(
         .then_some((track, index, node))
 }
 
+/// Locate an effect whose lanes can play.
+pub(crate) fn automated_effect(
+    manifest: &Value,
+    ids: &Identities,
+    effect: HostedEffect,
+    plugin: PluginId,
+) -> Result<(Option<usize>, usize), SessionError> {
+    let (track, index, node) = effect_at(manifest, ids, effect, plugin)
+        .ok_or(SessionError::InvalidEdit("hosted effect identity changed"))?;
+    if node["sidechainSource"]
+        .as_i64()
+        .is_some_and(|source| source >= 0)
+    {
+        return Err(SessionError::InvalidEdit(
+            "hosted effect sidechain is unsupported",
+        ));
+    }
+    Ok((track, index))
+}
+
 impl crate::ProjectSession {
     pub fn hosted_effect(
         &self,

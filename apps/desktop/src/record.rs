@@ -183,6 +183,14 @@ impl RecordingState {
         }
     }
 
+    /// An armed gamepad input starts a MIDI take without a hardware port.
+    #[cfg(test)]
+    pub(crate) fn with_test_gamepad(root: &Path) -> Self {
+        let mut state = Self::with_recovery_root(Some(root));
+        state.settings.gamepad = true;
+        state
+    }
+
     pub(crate) fn reveal(&mut self) {
         self.open = true;
     }
@@ -1120,6 +1128,16 @@ impl Desktop {
         });
         self.recording.phase = Phase::Saving(receive, journal);
         self.recording.message = None;
+    }
+
+    /// Save the reviewed take without the file dialog.
+    #[cfg(test)]
+    pub(crate) fn save_test_take(&mut self, ctx: &Context, destination: &Path) {
+        let Phase::Review(review) = std::mem::take(&mut self.recording.phase) else {
+            panic!("expected take review: {:?}", self.recording.message);
+        };
+        let document = review.save_to(destination, false);
+        self.finish_recording_save(ctx, Saved { review, document });
     }
 
     fn finish_recording_save(&mut self, ctx: &Context, saved: Saved) {

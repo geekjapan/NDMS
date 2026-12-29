@@ -320,6 +320,8 @@ impl super::Playback {
 
 impl Desktop {
     pub(crate) fn typing_input(&mut self, ctx: &Context) {
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        self.follow_hosted_recording();
         let previous = self.playback.keyboard_pitches();
         let keys = self.settings.current.piano_keys();
         let detached = TypingInput::take_detached(ctx);
@@ -522,6 +524,8 @@ impl Desktop {
             self.playback.error =
                 Some("Gamepad input overflowed. Held notes were released.".into());
         }
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        self.record_hosted_moves();
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         for launch in launches {
             self.controller_launch(ctx, launch);

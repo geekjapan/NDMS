@@ -486,7 +486,7 @@ impl Monitor {
             )
         ))]
         let surfaces = session
-            .filter(|_| editing)
+            .filter(|_| editing || writing_parameters)
             .and_then(|session| editor.hosted_midi_surfaces(session));
         #[cfg(not(any(
             target_os = "macos",
@@ -516,7 +516,7 @@ impl Monitor {
                 any(target_arch = "x86_64", target_arch = "aarch64")
             )
         ))]
-        if editing
+        if (editing || writing_parameters)
             && !edits.hosted.is_empty()
             && let Some(session) = session
         {
@@ -587,15 +587,14 @@ impl Monitor {
                 any(target_arch = "x86_64", target_arch = "aarch64")
             )
         ))]
-        let (editor_surface, surfaces) =
-            session
-                .filter(|_| enabled)
-                .map_or_else(Default::default, |session| {
-                    (
-                        _editor.hosted_midi_surface(session),
-                        _editor.hosted_midi_surfaces(session),
-                    )
-                });
+        let (editor_surface, surfaces) = session
+            .filter(|_| enabled || writing_parameters)
+            .map_or_else(Default::default, |session| {
+                (
+                    _editor.hosted_midi_surface(session),
+                    _editor.hosted_midi_surfaces(session),
+                )
+            });
         #[cfg(not(any(
             target_os = "macos",
             all(
@@ -663,7 +662,7 @@ impl Monitor {
             )
         ))]
         {
-            if let Some(session) = session.filter(|_| enabled) {
+            if let Some(session) = session.filter(|_| enabled || writing_parameters) {
                 _editor.stage_hosted_midi(ctx, session, edits);
             }
             if (!self.pending_other_port || *budget == 0)

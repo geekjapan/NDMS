@@ -5,7 +5,7 @@ use ndms_io::gamepad::{AXES, Gamepad, STICK_AXES, Sample};
 
 use super::*;
 
-fn pad(token: usize, pressed: &[usize], axes: [f32; AXES]) -> Sample<'static> {
+pub(super) fn pad(token: usize, pressed: &[usize], axes: [f32; AXES]) -> Sample<'static> {
     let mut buttons = [false; 12];
     for &button in pressed {
         buttons[button] = true;
@@ -18,14 +18,14 @@ fn pad(token: usize, pressed: &[usize], axes: [f32; AXES]) -> Sample<'static> {
     }
 }
 
-struct Input {
-    source: Gamepad,
+pub(super) struct Input {
+    pub(super) source: Gamepad,
     ticks_per_ms: u64,
     now: u64,
 }
 
 impl Input {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let ns_per_thousand_ticks = midi_host_delta_frames(0, 1_000, 1_000_000_000).unwrap() as u64;
         Self {
             source: Gamepad::default(),
@@ -34,7 +34,7 @@ impl Input {
         }
     }
 
-    fn sample(&mut self, elapsed_ms: u64, samples: &[Sample<'_>]) {
+    pub(super) fn sample(&mut self, elapsed_ms: u64, samples: &[Sample<'_>]) {
         self.now += elapsed_ms * self.ticks_per_ms;
         self.source.sample(samples, self.now);
     }

@@ -5,7 +5,8 @@
 //! MIDI Learn moves for approved plug-ins that play while their editor is closed.
 //!
 //! A move reaches the playing plug-in at once. After a pause, an isolated host applies the moved
-//! values to the saved settings, because the playing one also carries automation.
+//! values to the saved settings, because the playing one also carries automation. While automation
+//! records, the move goes to the parameter's lane instead.
 
 use ndms_plugins::ParameterTouches;
 
@@ -21,6 +22,9 @@ pub(super) struct Live {
     moves: Vec<Moves>,
     /// Undo was chosen before the last movement became an edit.
     undo: bool,
+    /// Automation records now.
+    writing: bool,
+    recorded: Vec<Command>,
 }
 
 struct Playing {
@@ -29,7 +33,21 @@ struct Playing {
     touches: ParameterTouches,
     /// Moves that keep automation away until the graph follows their edit.
     held: BTreeMap<u32, f32>,
+    /// Moves that automation recording owns until the graph plays their lane.
+    recording: BTreeMap<u32, Recorded>,
+    /// Values from before a recorded lane existed. They return when Undo removes the lane.
+    unautomated: BTreeMap<u32, Unautomated>,
     readings: HashMap<u32, Option<ParameterReading>>,
+}
+
+struct Recorded {
+    value: f32,
+    new_lane: bool,
+}
+
+struct Unautomated {
+    value: f32,
+    automated: bool,
 }
 
 /// Values that play already and still have to reach the project.
@@ -69,10 +87,30 @@ impl Playing {
     }
 
     fn hold(&mut self, parameter: u32, value: f32) {
-        self.touches.hold(parameter, value);
+        self.touch(parameter, value);
         self.held.insert(parameter, value);
+    }
+
+    fn touch(&mut self, parameter: u32, value: f32) {
+        self.touches.hold(parameter, value);
         self.readings
             .insert(parameter, Some(ParameterReading { value, text: None }));
+    }
+
+    fn put_back(&mut self, parameter: u32) {
+        self.touches.restore(parameter);
+        self.readings.remove(&parameter);
+    }
+
+    /// The normalized value that the current move replaced, once the plug-in has reported it.
+    fn before(&self, parameter: u32) -> Option<f64> {
+        hosted::normalized(
+            self.touches.original(parameter)?,
+            self.info
+                .parameters
+                .iter()
+                .find(|row| row.id == parameter)?,
+        )
     }
 }
 
@@ -85,9 +123,8 @@ impl Live {
     fn put_back(&mut self, moves: &Moves) {
         if let Some(playing) = self.playing_mut(moves.target.device) {
             for parameter in moves.values.keys() {
-                playing.touches.restore(*parameter);
+                playing.put_back(*parameter);
                 playing.held.remove(parameter);
-                playing.readings.remove(parameter);
             }
         }
     }
@@ -159,6 +196,8 @@ impl crate::devices_editor::DeviceEditor {
                 info,
                 touches,
                 held: BTreeMap::new(),
+                recording: BTreeMap::new(),
+                unautomated: BTreeMap::new(),
                 readings: HashMap::new(),
             };
             // This worker started from the saved settings, which do not have these moves yet.
@@ -218,6 +257,109 @@ impl crate::devices_editor::DeviceEditor {
                 last: now,
                 job: None,
             }),
+        }
+    }
+
+    pub(crate) fn follow_automation_recording(&mut self, writing: bool) {
+        self.plugins.live.writing = writing;
+    }
+
+    pub(crate) fn take_recorded_moves(&mut self) -> Vec<Command> {
+        std::mem::take(&mut self.plugins.live.recorded)
+    }
+
+    /// Give a move to automation recording. Returns false when it stays an ordinary move.
+    pub(super) fn record_playing(&mut self, session: &ProjectSession, edit: &hosted::Edit) -> bool {
+        let live = &mut self.plugins.live;
+        let device = edit.address.device;
+        if !live.writing {
+            return false;
+        }
+        let Some(playing) = live.playing_mut(device.id) else {
+            return false;
+        };
+        let Some((parameter, value)) = playing.surface().value(edit) else {
+            return false;
+        };
+        let command = Command::RecordHostedParameter {
+            device: device.id,
+            plugin: device.plugin,
+            parameter,
+            value: edit.normalized,
+            before: playing.before(parameter),
+        };
+        if session.recordable_parameter(&command).is_none() {
+            return false;
+        }
+        playing.touch(parameter, value);
+        playing.held.remove(&parameter);
+        playing
+            .recording
+            .entry(parameter)
+            .or_insert(Recorded {
+                value,
+                new_lane: !session.hosted_parameter_automated(device.id, device.plugin, parameter),
+            })
+            .value = value;
+        // The lane records this movement from here, so its unsaved start is not an edit of its own.
+        if let Some(index) = live
+            .moves
+            .iter()
+            .position(|moves| moves.target.device == device.id)
+            && live.moves[index].values.remove(&parameter).is_some()
+        {
+            live.moves[index].job = None;
+            if live.moves[index].values.is_empty() {
+                live.moves.swap_remove(index);
+            }
+        }
+        live.recorded.push(command);
+        true
+    }
+
+    /// Report values that the plug-ins read after a recorded move started.
+    pub(crate) fn recorded_move_origin(&self, device: DeviceId, parameter: u32) -> Option<f64> {
+        self.plugins
+            .live
+            .playing
+            .iter()
+            .find(|playing| playing.target.device == device)?
+            .before(parameter)
+    }
+
+    /// The graph follows the project. Hand finished recordings to their lanes.
+    fn release_recorded_moves(
+        &mut self,
+        session: &ProjectSession,
+        writing: impl Fn(DeviceId, PluginId, u32) -> bool,
+    ) {
+        for playing in &mut self.plugins.live.playing {
+            let (device, plugin) = (playing.target.device, playing.target.plugin);
+            let finished: Vec<_> = playing
+                .recording
+                .extract_if(.., |&parameter, _| !writing(device, plugin, parameter))
+                .collect();
+            for (parameter, Recorded { value, new_lane }) in finished {
+                if !session.hosted_parameter_automated(device, plugin, parameter) {
+                    playing.put_back(parameter);
+                    continue;
+                }
+                if new_lane && let Some(original) = playing.touches.original(parameter) {
+                    playing.unautomated.entry(parameter).or_insert(Unautomated {
+                        value: original,
+                        automated: true,
+                    });
+                }
+                playing.touches.keep(parameter, value);
+            }
+            for (&parameter, before) in &mut playing.unautomated {
+                let automated = session.hosted_parameter_automated(device, plugin, parameter);
+                if before.automated && !automated {
+                    playing.touches.keep(parameter, before.value);
+                    playing.readings.remove(&parameter);
+                }
+                before.automated = automated;
+            }
         }
     }
 
@@ -338,6 +480,9 @@ impl crate::devices_editor::DeviceEditor {
                 let waiting = pending.is_some_and(|moves| moves.values.contains_key(parameter));
                 if !waiting {
                     playing.touches.keep(*parameter, *value);
+                    if let Some(before) = playing.unautomated.get_mut(parameter) {
+                        before.value = *value;
+                    }
                 }
                 waiting
             });
@@ -350,16 +495,34 @@ impl crate::Desktop {
         let session = self.workspace.as_ref().map(|workspace| &workspace.session);
         self.device_editor
             .sync_playing_plugins(session, &self.playback);
-        if session.is_some_and(|session| self.playback.studio_ready(session)) {
+        self.parameter_recording
+            .fill_hosted_origins(|device, parameter| {
+                self.device_editor.recorded_move_origin(device, parameter)
+            });
+        if let Some(session) = session.filter(|session| self.playback.studio_ready(session)) {
             self.device_editor.release_saved_moves();
+            if !self.recording.busy() {
+                let stamp = session.stamp();
+                self.device_editor
+                    .release_recorded_moves(session, |device, plugin, parameter| {
+                        let effect = ndms_session::HostedEffect::Track(device);
+                        self.parameter_recording.owns(
+                            stamp,
+                            ndms_session::AutomationTarget::HostedEffect {
+                                effect,
+                                plugin,
+                                parameter,
+                            },
+                        )
+                    });
+            }
         }
         if !self.device_editor.has_live_moves() {
             self.device_editor.plugins.live.undo = false;
             return;
         }
         let flush = self.pending_project_save.is_some() || self.device_editor.plugins.live.undo;
-        if self.recording.capturing()
-            || (self.recording.busy() && !flush)
+        if self.recording.busy()
             || self.parameter_recording_pending()
             || self.strata_busy()
             || self.freeze.is_some()

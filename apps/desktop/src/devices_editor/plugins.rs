@@ -311,8 +311,9 @@ impl super::DeviceEditor {
         &mut self,
         ctx: &Context,
         session: &ProjectSession,
-        edits: Vec<hosted::Edit>,
+        mut edits: Vec<hosted::Edit>,
     ) {
+        edits.retain(|edit| !self.record_playing(session, edit));
         let now = Instant::now();
         for edit in &edits {
             self.move_playing(edit, now);

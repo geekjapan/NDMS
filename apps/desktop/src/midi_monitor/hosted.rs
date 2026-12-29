@@ -69,12 +69,15 @@ impl<'a> Surface<'a> {
     }
 
     pub fn normalized(&self, parameter: &ParameterInfo) -> Option<f64> {
-        let reading = self.readings.get(&parameter.id)?.as_ref()?.value;
-        reading.is_finite().then(|| {
-            let min = f64::from(parameter.min);
-            ((f64::from(reading) - min) / (f64::from(parameter.max) - min)).clamp(0.0, 1.0)
-        })
+        normalized(self.readings.get(&parameter.id)?.as_ref()?.value, parameter)
     }
+}
+
+pub(crate) fn normalized(value: f32, parameter: &ParameterInfo) -> Option<f64> {
+    value.is_finite().then(|| {
+        let min = f64::from(parameter.min);
+        ((f64::from(value) - min) / (f64::from(parameter.max) - min)).clamp(0.0, 1.0)
+    })
 }
 
 /// Every plug-in that controls can reach, with an open editor before the playing devices.

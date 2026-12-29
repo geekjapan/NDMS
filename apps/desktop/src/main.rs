@@ -1312,7 +1312,8 @@ impl Desktop {
             destination,
             transition,
         };
-        if self.device_editor.has_live_moves() {
+        // A finished take still needs the current revision, so moves made during it stay pending.
+        if self.device_editor.has_live_moves() && !self.recording.busy() {
             self.pending_project_save = Some(save);
             self.status("Waiting for plug-in settings before saving…");
             ctx.request_repaint();
@@ -4894,6 +4895,7 @@ impl Desktop {
         loop {
             self.prepare_script_midi_learn(ctx);
             self.publish_parameter_latches(ctx);
+            self.follow_hosted_recording();
             self.sync_hardware_surface_tracks();
             let workspace = self.workspace.as_ref();
             let stamp = workspace.map(|ws| ws.session.stamp());
@@ -4922,6 +4924,7 @@ impl Desktop {
                         .midi_event(ctx, selected, note, channel, number, value)
                 },
             );
+            self.record_hosted_moves();
             let profile_action = self.midi_monitor.take_profile_action();
             for launch in launches {
                 self.controller_launch(ctx, launch);

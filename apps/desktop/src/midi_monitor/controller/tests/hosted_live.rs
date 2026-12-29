@@ -72,7 +72,7 @@ impl Rig {
                 "uid": "56f38767-5208-40da-b711-9864a2e70483",
                 "transport": {"bpm": 120},
                 "tracks": [{
-                    "type": 1, "name": "Source", "volume": 1.0,
+                    "type": 1, "name": "Source", "volume": 1.0, "armed": true,
                     "instrument": {"kind": -1, "pluginId": instrument, "bypassed": false},
                     "devices": [{"pluginId": effect, "builtinKind": -1, "params": []}],
                     "automation": lanes,
@@ -190,6 +190,16 @@ impl Rig {
     fn state(&self, index: usize) -> Option<&str> {
         let track = &self.session().document().manifest()["tracks"][0];
         [&track["instrument"], &track["devices"][0]][index]["state"].as_str()
+    }
+
+    /// Values of the lane on the effect's first parameter.
+    fn lane(&self) -> Vec<f64> {
+        self.session().document().manifest()["tracks"][0]["automation"][0]["points"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|point| point["value"].as_f64().unwrap())
+            .collect()
     }
 
     #[track_caller]
@@ -550,4 +560,202 @@ fn moves_take_over_a_lane_until_it_is_enabled_again(format: BinaryFormat) {
 
     rig.act(Action::ReenableAutomation);
     rig.settle(automated);
+
+    // Undo of a pass over the lane returns to the lane and not to the saved value.
+    rig.act(Action::ToggleTempoRecording);
+    rig.turn(EFFECT_CC, 127);
+    rig.settle(automated * 4.0);
+    rig.act(Action::ToggleTempoRecording);
+    rig.settle(automated * 4.0);
+    rig.act(Action::Undo);
+    rig.settle(automated);
+    assert_eq!(rig.lane(), [0.25]);
+}
+
+#[test]
+#[ignore = "requires self-built VST2 and VST3 fixtures and sibling workers"]
+fn f1728_vst2_gamepad_moves_play_and_record() {
+    gamepad_moves_play_and_record(BinaryFormat::Vst2);
+}
+
+#[test]
+#[ignore = "requires self-built VST2 and VST3 fixtures and sibling workers"]
+fn f1728_vst3_gamepad_moves_play_and_record() {
+    gamepad_moves_play_and_record(BinaryFormat::Vst3);
+}
+
+fn gamepad_moves_play_and_record(format: BinaryFormat) {
+    use super::gamepad_learn::{Input, pad};
+    use ndms_io::gamepad::{AXES, STICK_AXES};
+
+    let mut rig = Rig::new(format);
+    rig.learn();
+    let full = rig.full();
+    let address = rig.address(1);
+    let app = &mut rig.app;
+    let session = &app.workspace.as_ref().unwrap().session;
+    let name = app
+        .playback
+        .playing_devices(session)
+        .find(|playing| playing.device == address.device)
+        .unwrap()
+        .info
+        .parameters[0]
+        .name
+        .clone();
+    let surfaces = app.device_editor.hosted_midi_surfaces(session);
+    app.midi_monitor
+        .controller
+        .preferences
+        .bind_gamepad(
+            gamepad::PadControl::Axis(STICK_AXES as u8),
+            LearnTarget::Hosted(device::Target::for_hosted(session, address).unwrap(), name),
+            session,
+            surfaces.as_ref(),
+        )
+        .unwrap();
+
+    let mut input = Input::new();
+    // A gamepad axis has the 128 steps of a MIDI control.
+    let mut pull = |rig: &mut Rig, value: f32| {
+        let mut axes = [0.0; AXES];
+        axes[STICK_AXES] = value;
+        input.sample(16, &[pad(1, &[], axes)]);
+        let app = &mut rig.app;
+        app.follow_hosted_recording();
+        let session = app.workspace.as_ref().map(|workspace| &workspace.session);
+        let _ = app.midi_monitor.map_gamepads(
+            &rig.ctx,
+            &input.source.poll(),
+            session,
+            None,
+            (true, false, true, &[]),
+            &mut app.device_editor,
+        );
+        app.record_hosted_moves();
+    };
+    pull(&mut rig, 1.0);
+    pull(&mut rig, 0.5);
+    rig.settle(full * norm(64));
+    rig.commit();
+    rig.settle(full * norm(64));
+
+    rig.act(Action::ToggleTempoRecording);
+    // The app polled no pad since the last move, so the first sample only reports its position.
+    pull(&mut rig, 0.5);
+    pull(&mut rig, 0.25);
+    rig.settle(full * norm(32));
+    rig.act(Action::ToggleTempoRecording);
+    rig.settle(full * norm(32));
+    assert_eq!(rig.lane().last(), Some(&(32.0 / 127.0)));
+}
+
+#[test]
+#[ignore = "requires self-built VST2 and VST3 fixtures and sibling workers"]
+fn f1728_vst2_moves_record_into_a_lane() {
+    moves_record_into_a_lane(BinaryFormat::Vst2);
+}
+
+#[test]
+#[ignore = "requires self-built VST2 and VST3 fixtures and sibling workers"]
+fn f1728_vst3_moves_record_into_a_lane() {
+    moves_record_into_a_lane(BinaryFormat::Vst3);
+}
+
+fn moves_record_into_a_lane(format: BinaryFormat) {
+    let mut rig = Rig::new(format);
+    rig.learn();
+    let full = rig.full();
+    let state = rig.state(1).unwrap().to_owned();
+    let stamp = rig.session().stamp();
+
+    // The recorded move plays at once and leaves the saved settings alone.
+    rig.act(Action::ToggleTempoRecording);
+    rig.turn(EFFECT_CC, 64);
+    rig.settle(full * norm(64));
+    rig.turn(EFFECT_CC, 32);
+    rig.settle(full * norm(32));
+    assert!(!rig.app.device_editor.has_live_moves());
+    assert!(rig.app.parameter_recording_pending());
+    assert_eq!(rig.session().stamp(), stamp);
+    rig.act(Action::ToggleTempoRecording);
+    rig.settle(full * norm(32));
+    let values = rig.lane();
+    assert_eq!(values.first(), Some(&1.0));
+    assert!(values.contains(&(64.0 / 127.0)));
+    assert_eq!(values.last(), Some(&(32.0 / 127.0)));
+    assert_eq!(rig.state(1), Some(state.as_str()));
+
+    rig.act(Action::Undo);
+    rig.settle(full);
+    assert!(rig.lane().is_empty());
+    rig.act(Action::Redo);
+    rig.settle(full * norm(32));
+
+    // The instrument has no recorded lane, so its move becomes ordinary settings.
+    let instrument = rig.state(0).unwrap().to_owned();
+    rig.act(Action::ToggleTempoRecording);
+    rig.turn(INSTRUMENT_CC, 64);
+    rig.settle(full * norm(32) * norm(64));
+    rig.act(Action::ToggleTempoRecording);
+    rig.commit();
+    assert_ne!(rig.state(0), Some(instrument.as_str()));
+
+    rig.act(Action::Save);
+    rig.until("the project save", |rig| !rig.app.dirty());
+    let path = rig.app.path().unwrap().to_owned();
+    rig.app
+        .replace(ProjectDocument::open(&path).unwrap(), &rig.ctx);
+    rig.play();
+    rig.settle(full * norm(64));
+    rig.settle(full * norm(32) * norm(64));
+}
+
+#[test]
+#[ignore = "requires self-built VST2 and VST3 fixtures and sibling workers"]
+fn f1728_vst2_moves_record_into_a_take() {
+    moves_record_into_a_take(BinaryFormat::Vst2);
+}
+
+#[test]
+#[ignore = "requires self-built VST2 and VST3 fixtures and sibling workers"]
+fn f1728_vst3_moves_record_into_a_take() {
+    moves_record_into_a_take(BinaryFormat::Vst3);
+}
+
+fn moves_record_into_a_take(format: BinaryFormat) {
+    use crate::record::RecordingAction;
+
+    let mut rig = Rig::new(format);
+    let journals = tempfile::tempdir().unwrap();
+    rig.app.recording = crate::record::RecordingState::with_test_gamepad(journals.path());
+    rig.learn();
+    let full = rig.full();
+    let states = [0, 1].map(|index| rig.state(index).unwrap().to_owned());
+    let stamp = rig.session().stamp();
+    rig.act(Action::Recording(RecordingAction::Start));
+    rig.until("the take", |rig| {
+        rig.app.recording.arrangement_parameter_position().is_some()
+    });
+    rig.turn(EFFECT_CC, 64);
+    rig.settle(full * norm(64));
+    rig.turn(INSTRUMENT_CC, 32);
+    rig.settle(full * norm(64) * norm(32));
+    rig.act(Action::Recording(RecordingAction::Stop));
+    rig.until("the finished take", |rig| !rig.app.recording.capturing());
+    rig.settle(full * norm(64) * norm(32));
+    assert_eq!(rig.session().stamp(), stamp);
+
+    // The take adds the lane. The instrument move waits for it and becomes an edit of its own.
+    let destination = journals.path().join("Take.nota");
+    rig.app.save_test_take(&rig.ctx, &destination);
+    assert_eq!(rig.lane().last(), Some(&(64.0 / 127.0)));
+    assert_eq!(rig.state(1), Some(states[1].as_str()));
+    rig.commit();
+    assert_ne!(rig.state(0), Some(states[0].as_str()));
+    rig.settle(full * norm(64) * norm(32));
+    rig.act(Action::Undo);
+    rig.settle(full * norm(64));
+    rig.act(Action::Undo);
+    rig.settle(full);
 }
