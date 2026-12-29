@@ -396,16 +396,17 @@ fn conflicting_instrument_lane_metadata_aborts_without_removing_either_track() {
 }
 
 #[test]
-fn moving_instrument_keeps_native_and_plugin_parameter_addresses_distinct() {
+fn f0463_moving_instrument_replaces_only_the_destination_plugin_lane() {
     let native = json!({"target":2,"deviceIndex":-1,"paramIndex":0,
                         "points":[{"beat":2,"value":0.5}]});
     let named = json!({"target":3,"deviceIndex":-1,"paramIndex":0,
                        "points":[{"beat":1,"value":0.25}]});
     let mut session = fixture(
         json!([
-            {"type":1,"instrument":{"kind":1},"automation":[native]},
-            {"type":1,"instrument":{"kind":0},"automation":[named,
-                {"target":2,"deviceIndex":-1,"paramIndex":0,"points":[]}]}
+            {"type":1,"instrument":{"kind":1},"automation":[
+                {"target":2,"deviceIndex":-1,"paramIndex":0,"points":[]},named]},
+            {"type":1,"instrument":{"kind":0},"automation":[
+                {"target":3,"deviceIndex":-1,"paramIndex":0,"points":[]},native]}
         ]),
         json!({}),
     );
@@ -418,7 +419,7 @@ fn moving_instrument_keeps_native_and_plugin_parameter_addresses_distinct() {
     session
         .apply(
             stamp,
-            &[Command::MoveDeviceToTrack {
+            &[Command::TransferDeviceCard {
                 device,
                 track: session.track_id(1).unwrap(),
                 index: 0,
@@ -432,6 +433,50 @@ fn moving_instrument_keeps_native_and_plugin_parameter_addresses_distinct() {
     );
     session.undo(session.stamp()).unwrap();
     assert_eq!(session.document().manifest(), &old);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["automation"],
+        json!([named, native])
+    );
+}
+
+#[test]
+fn f0463_clear_and_replace_keep_unrelated_lanes_with_negative_device_indices() {
+    let local = json!({"target":2,"deviceIndex":-1,"paramIndex":1,"points":[]});
+    let plugin = json!({"target":3,"deviceIndex":-1,"paramIndex":1,"points":[]});
+    let nested = json!({"target":2,"deviceIndex":-1,"chain":0,"slot":0,"paramIndex":1});
+    let other = json!({"target":3,"deviceIndex":0,"paramIndex":1,"points":[]});
+    let mut session = fixture(
+        json!([{"type":1,"instrument":{"kind":0},"devices":[{"builtinKind":4}],
+                "automation":[local,plugin,nested,other]}]),
+        json!({}),
+    );
+    let before = session.document().manifest().clone();
+    let mut row_edit = before.clone();
+    ndms_session::replace_instrument_row(&mut row_edit, 0, json!({"kind":1})).unwrap();
+    assert_eq!(
+        row_edit["tracks"][0]["automation"],
+        before["tracks"][0]["automation"]
+    );
+    ndms_session::replace_instrument_row(&mut row_edit, 0, json!({"kind":-2})).unwrap();
+    assert_eq!(row_edit["tracks"][0]["automation"], json!([local, other]));
+
+    let track = session.track_id(0).unwrap();
+    let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    session
+        .apply(session.stamp(), &[Command::RemoveDevice { device }])
+        .unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["automation"],
+        json!([local, other])
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["automation"],
+        json!([local, other])
+    );
 }
 
 #[test]

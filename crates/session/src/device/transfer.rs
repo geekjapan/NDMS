@@ -294,7 +294,7 @@ fn transfer_instrument(
 }
 
 fn direct_instrument_lane(lane: &Value) -> bool {
-    matches!(lane["target"].as_i64(), Some(2 | 3))
+    lane["target"] == 3
         && (lane["deviceIndex"] == -1 || lane["deviceIndex"].is_null())
         && lane["chain"].as_u64().is_none()
 }
@@ -307,7 +307,6 @@ fn merge_instrument_lane(target: &mut Vec<Value>, mut lane: Value) -> Result<(),
     if direct_instrument_lane(&lane)
         && let Some(existing) = target.iter_mut().find(|existing| {
             direct_instrument_lane(existing)
-                && existing["target"] == lane["target"]
                 && parameter_id(existing) == parameter_id(&lane)
                 && (parameter_id(&lane).is_some() || existing["paramIndex"] == lane["paramIndex"])
         })

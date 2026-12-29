@@ -140,11 +140,7 @@ fn uses_instrument_rack_routes(manifest: &Value, source: usize) -> bool {
 fn clear_instrument_controls(manifest: &mut Value, source: usize) {
     let track = &mut manifest["tracks"][source];
     if let Some(lanes) = track.get_mut("automation").and_then(Value::as_array_mut) {
-        lanes.retain(|lane| {
-            !(instrument_rack_host(&lane["deviceIndex"])
-                && (lane["chain"].as_u64().is_some()
-                    || matches!(lane["target"].as_i64(), Some(2 | 3))))
-        });
+        lanes.retain(|lane| !super::automation_targets_instrument_slot(lane));
     }
     if let Some(routes) = track
         .get_mut("nestedSidechains")
