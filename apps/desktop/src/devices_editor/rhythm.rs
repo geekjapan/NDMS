@@ -275,8 +275,30 @@ fn scope_index(index: f32, count: usize) -> Option<usize> {
     ((0.0..count as f32).contains(&index) && index.fract() == 0.0).then_some(index as usize)
 }
 
-fn normalized_number(ui: &mut Ui, stamp: Stamp, label: &str, value: f64) -> Option<f64> {
-    normalized_number_with_touch(ui, stamp, label, value).0
+fn record_drag(ui: &Ui, chain: Chain<'_>, edit: RhythmEdit, released: bool) {
+    crate::record::parameters::touch(
+        ui.ctx(),
+        chain.session.stamp(),
+        Command::EditRhythm {
+            track: chain.track,
+            edit,
+        },
+        released,
+    );
+}
+
+fn normalized_number(
+    ui: &mut Ui,
+    chain: Chain<'_>,
+    label: &str,
+    value: f64,
+    change: impl Fn(f32) -> RhythmEdit,
+) -> Option<RhythmEdit> {
+    let (changed, _, touch) = normalized_number_with_touch(ui, chain.session.stamp(), label, value);
+    if let Some((value, released)) = touch {
+        record_drag(ui, chain, change(value as f32), released);
+    }
+    changed.map(|value| change(value as f32))
 }
 
 fn normalized_number_with_touch(
@@ -382,7 +404,7 @@ fn sound(
                 sample,
                 waveform.as_deref(),
                 live.scope.get(13 + usize::from(voice)).copied(),
-                stamp,
+                chain,
                 lookup,
                 edit,
             );
@@ -401,11 +423,12 @@ fn sound(
                 continue;
             }
             if let Some((index, value)) = lookup(id)
-                && let Some(value) = normalized_number(ui, stamp, label, value)
+                && let Some(change) =
+                    normalized_number(ui, chain, label, value, |value| RhythmEdit::SetParameters {
+                        values: vec![(index, value)],
+                    })
             {
-                edit(RhythmEdit::SetParameters {
-                    values: vec![(index, value as f32)],
-                });
+                edit(change);
             }
         }
         if sample && let Some((index, _)) = lookup("reverse") {
@@ -426,6 +449,7 @@ struct GraphGesture {
     stamp: Stamp,
     frame: u64,
     first: bool,
+    moved: [bool; 2],
 }
 
 fn sound_graph(
@@ -433,10 +457,11 @@ fn sound_graph(
     sample: bool,
     waveform: Option<&source::Sample>,
     position: Option<f32>,
-    stamp: Stamp,
+    chain: Chain<'_>,
     parameter: impl Fn(&str) -> Option<(usize, f64)>,
     edit: &mut impl FnMut(RhythmEdit),
 ) {
+    let stamp = chain.session.stamp();
     let ids = if sample {
         ["start", "length"]
     } else {
@@ -475,6 +500,7 @@ fn sound_graph(
             stamp,
             frame,
             first: (x - values[0]).abs() <= (x - end(values)).abs(),
+            moved: [false; 2],
         });
     }
     if let Some(mut gesture) = gesture {
@@ -502,11 +528,31 @@ fn sound_graph(
                 ];
             }
         }
-        if input.released && values != [x as f32, y as f32] {
+        if crate::record::parameters::graph_recording(ui.ctx(), stamp) {
+            // Each axis has its own lane. Keep the release in the same pointer take.
+            for (i, index) in [a, b].into_iter().enumerate() {
+                gesture.moved[i] |= values[i] != gesture.values[i];
+                if gesture.moved[i] {
+                    let change = || RhythmEdit::SetParameters {
+                        values: vec![(index, values[i])],
+                    };
+                    record_drag(ui, chain, change(), input.released);
+                    if input.released {
+                        edit(change());
+                    }
+                }
+            }
+        } else if input.released && values != [x as f32, y as f32] {
             edit(RhythmEdit::SetParameters {
-                values: vec![(a, values[0]), (b, values[1])],
+                values: [(a, values[0], x), (b, values[1], y)]
+                    .into_iter()
+                    .filter_map(|(index, value, old)| {
+                        (value != old as f32).then_some((index, value))
+                    })
+                    .collect(),
             });
-        } else if input.down {
+        }
+        if input.down {
             gesture.frame = frame;
             ui.data_mut(|data| data.insert_temp(key, gesture));
         }

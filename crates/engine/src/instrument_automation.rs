@@ -28,11 +28,13 @@ struct Lane {
     applied: Option<f32>,
     can_restart_release: bool,
     twin_pattern: bool,
+    rhythm_bank: bool,
 }
 
 pub(crate) struct InstrumentAutomation {
     owns_lanes: bool,
     audio_tail: Option<u64>,
+    rhythm_hold_end: f64,
     lanes: Vec<Lane>,
     aurora_bends: Vec<Lane>,
 }
@@ -59,6 +61,7 @@ impl InstrumentAutomation {
         let mut prepared = Self {
             owns_lanes: false,
             audio_tail: None,
+            rhythm_hold_end: 0.,
             lanes: Vec::new(),
             aurora_bends: Vec::new(),
         };
@@ -191,6 +194,7 @@ impl InstrumentAutomation {
                 applied: None,
                 can_restart_release: false,
                 twin_pattern: target_kind == 18 && id == "seq.pattern",
+                rhythm_bank: target_kind == 12 && id == "bank",
             });
         }
         if !prepared.lanes.is_empty() {
@@ -209,6 +213,7 @@ impl InstrumentAutomation {
                         &bounds,
                         sample_rate,
                         &mut restarts,
+                        &mut prepared.rhythm_hold_end,
                     ))
                 }
                 (TrackInstrument::Rack(rack, _), Some(state)) => Some(rack_tail(
@@ -217,6 +222,7 @@ impl InstrumentAutomation {
                     &prepared.lanes,
                     sample_rate,
                     &mut restarts,
+                    &mut prepared.rhythm_hold_end,
                 )),
                 _ => None,
             };
@@ -244,6 +250,12 @@ impl InstrumentAutomation {
         };
         let release = last_note.checked_add(midi)?;
         let mut end = release.checked_add(audio)?;
+        if self.rhythm_hold_end > 0. {
+            let thaw = tempo
+                .playback_sample_at(self.rhythm_hold_end, sample_rate)
+                .ceil() as u64;
+            end = end.max(thaw.checked_add(audio)?);
+        }
         let mut changes = Vec::new();
         for lane in self.lanes.iter().filter(|lane| lane.can_restart_release) {
             for pair in lane.curve.points().windows(2) {
@@ -401,6 +413,17 @@ impl InstrumentAutomation {
             } else {
                 value.clamp(0.0, 1.0)
             };
+            lane.applied = Some(value);
+            // RhythmMachine samples a bank lane at the unswung grid beat.
+            // A seek can start inside the delay before an odd step fires.
+            let value = if lane.rhythm_bank {
+                let step = (beat * 4. + 1e-9).floor() * 0.25;
+                let next = clock.instrument_sample(step + 0.25) - frame as f64;
+                *span = (*span).min((next - 1e-7).ceil().max(1.) as usize);
+                lane.curve.value_at(step + 1e-7).clamp(0., 1.)
+            } else {
+                value
+            };
             match (lane.address, &mut *instrument) {
                 (Address::Instrument(index), TrackInstrument::Leaf(leaf)) => {
                     leaf.set_automated_parameter(index, value);
@@ -416,7 +439,6 @@ impl InstrumentAutomation {
                 }
                 _ => {}
             }
-            lane.applied = Some(value);
         }
     }
 }
@@ -514,6 +536,7 @@ fn leaf_tail(
     lanes: &TailLanes<'_>,
     sample_rate: f64,
     restarts: &mut Vec<usize>,
+    rhythm_hold_end: &mut f64,
 ) -> u64 {
     let mut bounds: AutomationBounds = lanes.iter().map(|(&i, lane)| (i, lane.range)).collect();
     if kind == 15 {
@@ -525,6 +548,21 @@ fn leaf_tail(
         }
     }
     let base = leaf.tail_frames_with_automation(&bounds);
+    if kind == 12 && base == u64::MAX {
+        // A Rhythm macro can hold delay/reverb past the last note. Only a
+        // hold still active after the final macro move has no finite tail.
+        for (&index, &lane) in lanes.range(85..=92) {
+            let last = &lane.points[lane.points.len() - 1..];
+            *rhythm_hold_end = rhythm_hold_end.max(last[0].beat);
+            let terminal = TailLane {
+                points: last,
+                ..lane
+            }
+            .first();
+            bounds.insert(index, [terminal; 2]);
+        }
+        return leaf.tail_frames_with_automation(&bounds);
+    }
     for (&index, lane) in lanes {
         if leaf.can_restart_release(index, &bounds) {
             restarts.push(lane.origin);
@@ -554,6 +592,7 @@ fn rack_tail<'a>(
     lanes: &'a [Lane],
     sample_rate: f64,
     restarts: &mut Vec<usize>,
+    rhythm_hold_end: &mut f64,
 ) -> u64 {
     let mut bounds = BTreeMap::<(Option<usize>, usize), TailLanes<'a>>::new();
     // Resolve the same mappings, in the same write order, as set_macro and apply.
@@ -597,6 +636,7 @@ fn rack_tail<'a>(
             values,
             sample_rate,
             restarts,
+            rhythm_hold_end,
         )
     })
 }

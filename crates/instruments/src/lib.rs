@@ -117,7 +117,6 @@ impl Default for LfoPlayback {
 pub fn supports_live_parameter(kind: i32, index: usize) -> bool {
     match kind {
         1 => index < sampler::PARAMETERS.len(),
-        12 => rhythm::supports_live_parameter(index),
         _ => named_automation_parameter(kind, index).is_some(),
     }
 }
@@ -132,10 +131,9 @@ pub fn named_automation_parameter(kind: i32, index: usize) -> Option<&'static st
         .id;
     match (kind, id) {
         (0 | 16 | 17, _) if id != "view" => Some(id),
-        (1 | 2 | 5 | 8 | 9 | 10 | 11 | 13 | 14 | 15, _) => Some(id),
+        (1 | 2 | 5 | 8..=15, _) => Some(id),
         (6, _) if volt::automatable(index) => Some(id),
         (7, _) if bass::automatable(index) => Some(id),
-        (12, "bank" | "bank_switch" | "volume") => Some(id),
         (18, _) if twin_authoring::twin_automation_parameter_supported(index) => Some(id),
         _ => None,
     }
@@ -205,7 +203,8 @@ pub fn cv_parameter_id(kind: i32, index: usize) -> Option<&'static str> {
             (kind, *id),
             (5, "bend" | "cutoff")
                 | (6, "fil1freq")
-                | (12 | 18, _)
+                | (12, "bank" | "bank_switch" | "volume")
+                | (18, _)
                 | (16, "sym" | "dist" | "tremdepth")
         )
     })
@@ -598,6 +597,7 @@ impl Instrument {
                 Box::new(grain::Grain::parameters(&node["sampler"], state)?);
         } else if matches!(state_source, StateSource::Bundle)
             && supports_control_edits(registration.kind)
+            && registration.kind != rhythm::REGISTRATION.kind
         {
             instrument.control_values = if registration.kind == sampler::REGISTRATION.kind {
                 sampler::read_parameter_values(&node["sampler"], state)?
@@ -767,7 +767,15 @@ impl Instrument {
         }
         // Repeated gestures may supersede a prepared graph before audio receives it.
         // Compare against the graph actually playing and leave MIDI-driven values alone.
-        if let Some(device) = &mut previous.device {
+        if let (Some(next), Some(old)) = (
+            self.device.as_deref_mut().and_then(VoiceEngine::rhythm_mut),
+            previous
+                .device
+                .as_deref_mut()
+                .and_then(VoiceEngine::rhythm_mut),
+        ) {
+            old.restore_controls(next);
+        } else if let Some(device) = &mut previous.device {
             for (index, (&next, &old)) in self
                 .control_values
                 .iter()
@@ -1199,7 +1207,7 @@ pub fn instrument_mod_fx_preview(
 
 /// True if prepared graphs can transfer held voices for compatible control edits.
 pub fn supports_control_edits(kind: i32) -> bool {
-    matches!(kind, 0..=2 | 5..=11 | 13..=18)
+    matches!(kind, 0..=2 | 5..=18)
 }
 
 /// Validate the state portion of an otherwise identical track instrument on the control thread.
@@ -1215,6 +1223,12 @@ pub fn compatible_control_edit(
     let next = load_state(after.0, after.1)?;
     if kind == twin::REGISTRATION.kind {
         return twin_authoring::same_patterns(old.as_deref(), next.as_deref());
+    }
+    if kind == rhythm::REGISTRATION.kind {
+        if before.1["voiceSamples"] != after.1["voiceSamples"] {
+            return Ok(false);
+        }
+        return rhythm::compatible_control_edit(old.as_deref(), next.as_deref());
     }
     let (old, next) = if kind == sampler::REGISTRATION.kind {
         let sampler = |node: &Value, bytes: Option<&[u8]>| {
