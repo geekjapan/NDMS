@@ -2876,14 +2876,18 @@ impl AudioEndpoint {
         snapshot.session_recording_position = self.session.recording_position(snapshot.position);
         self.shared.snapshot.write(snapshot.words());
         self.count_in.report();
+        if let Some(began) = hybrid_began {
+            // A stop, count-in or render fault can finish the callback without
+            // more playback. Retire the request without granting lookahead.
+            let frames = if self.playing && !self.faulted {
+                callback_frames
+            } else {
+                0
+            };
+            graph.renderer.finish_device_hybrid_callback(frames, began);
+        }
         if self.faulted {
             self.close_session();
-        } else if self.playing
-            && let Some(began) = hybrid_began
-        {
-            graph
-                .renderer
-                .finish_device_hybrid_callback(callback_frames, began);
         }
     }
 

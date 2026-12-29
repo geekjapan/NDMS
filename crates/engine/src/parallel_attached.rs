@@ -144,6 +144,7 @@ pub(crate) struct HybridLease {
     control: AnticipativeControl,
     counters: HybridCounters,
     sources: Vec<Option<CachedSource>>,
+    recording: Option<usize>,
 }
 
 struct CachedSource {
@@ -187,6 +188,7 @@ impl HybridLease {
         for track in &self.control.tracks {
             let index = track.index;
             let bypass = live
+                || self.recording == Some(index)
                 || match &renderer.tracks[index] {
                     TrackSource::Clips(_) => {
                         self.sources[index].as_ref().is_some_and(|s| s.preview)
@@ -446,6 +448,7 @@ impl Renderer {
             control,
             counters,
             sources,
+            recording: None,
         });
         Ok(Some(observer))
     }
@@ -454,6 +457,18 @@ impl Renderer {
 impl Renderer {
     pub fn has_device_hybrid(&self) -> bool {
         self.hybrid.is_some()
+    }
+
+    /// A bus take can start on an ordinary unarmed track during playback.
+    /// Keep its source current without suspending unrelated cache lanes.
+    #[doc(hidden)]
+    pub fn set_device_recording_source(&mut self, source: Option<crate::NodeId>) {
+        if let Some(hybrid) = &mut self.hybrid {
+            hybrid.recording = match source {
+                Some(crate::NodeId::Track(track)) => Some(track),
+                _ => None,
+            };
+        }
     }
 
     /// Bind the prepared graph before handing it to the audio callback.
@@ -696,7 +711,7 @@ mod tests {
             .enable_device_hybrid(&doc, 0, Default::default())
             .unwrap()
             .unwrap();
-        let _began = renderer.begin_device_hybrid_callback().unwrap();
+        let began = renderer.begin_device_hybrid_callback().unwrap();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             renderer.process_device_with_track_monitor(
                 &mut [[0.0; 2]; 128],
@@ -712,6 +727,9 @@ mod tests {
             shared.callback.0.load(Ordering::Acquire),
             super::super::CallbackPages::EMPTY
         );
+        renderer.finish_device_hybrid_callback(0, began);
+        assert!(!renderer.hybrid.as_ref().unwrap().running());
+        assert_eq!(shared.device_grant.load(Ordering::Acquire) as u32, 0);
     }
 
     #[test]

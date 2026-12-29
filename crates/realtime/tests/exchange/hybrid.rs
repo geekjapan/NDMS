@@ -756,3 +756,39 @@ fn measured_overruns_activate_insert_workers_during_monitored_recording() {
     assert_eq!(observer.failed_workers(), 0);
     assert_eq!(observer.late_inserts(), 0);
 }
+
+#[test]
+fn only_the_recorded_source_leaves_lookahead_until_the_bus_is_sealed() {
+    let doc = monitored_project(2, 1);
+    let (mut reference, mut serial, _) = device(&doc, false);
+    let (mut control, mut audio, observer) = device(&doc, true);
+    let observer = observer.unwrap();
+    let node = NodeId::Track(1);
+    let mut capture = control.start_bus_capture(FIRST, node, 512).unwrap();
+    let mut reference_capture = reference.start_bus_capture(FIRST, node, 512).unwrap();
+    let mut actual = [0.0; 4 * 512];
+    let mut expected = actual;
+    for tracks in [1, 2] {
+        let before = observer.stats(true);
+        callback(&mut serial, &mut expected, 0.9);
+        assert_eq!(
+            memory_operations(|| callback(&mut audio, &mut actual, 0.9)),
+            (0, 0)
+        );
+        assert_eq!(actual, expected);
+        assert_eq!(control.snapshot(), reference.snapshot());
+        let stats = observer.stats(true);
+        assert_eq!(stats.anticipative_tracks, tracks);
+        assert!(stats.cache_hits > before.cache_hits);
+        if tracks == 1 {
+            let mut recorded = [[0.0; 2]; 512];
+            let mut reference_bus = recorded;
+            assert_eq!(capture.read(&mut recorded), 512);
+            assert_eq!(reference_capture.read(&mut reference_bus), 512);
+            assert_eq!(recorded, reference_bus);
+            assert_ne!(recorded[257][0], 0.0);
+            capture.seal();
+            reference_capture.seal();
+        }
+    }
+}
