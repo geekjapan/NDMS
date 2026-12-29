@@ -180,6 +180,26 @@ fn event_program() -> Vec<u8> {
     program(Kind::Midi, 0, 3, 6, &[7.0, 140.0], &code)
 }
 
+/// Five notes in one block of this program use up the block's instruction budget.
+fn overrunning_midi() -> Vec<u8> {
+    compile(
+        r#"
+        export default device({
+            kind: "midi",
+            onNote(n) {
+                let x = 0;
+                for (let i = 0; i < 40; i++) {
+                    for (let j = 0; j < 200; j++) x = Math.sin(x + j);
+                }
+                send({ ...n, pitch: n.pitch + 7, velocity: n.velocity + x * 0 });
+                send({ ...n, pitch: n.pitch + 12, at: n.at + 515 });
+            }
+        });
+        "#,
+    )
+    .unwrap()
+}
+
 fn midi(on: bool, offset: u32, pitch: u8, velocity: u8, note_id: u64) -> MidiEvent {
     let kind = if on {
         MidiEventKind::NoteOn {
@@ -948,7 +968,7 @@ fn rejects_corrupt_bytecode_and_excessive_entry_cost_without_panicking() {
     assert!(dsp.is_faulted());
 
     let mut excessive_midi = load(&event_program()).prepare(RATE, BLOCK).unwrap();
-    let excessive = vec![midi(true, 0, 60, 96, 1); 513];
+    let excessive = vec![midi(true, 0, 60, 96, 1); 2049];
     assert_eq!(
         realtime(|| excessive_midi
             .process_midi(BLOCK, &excessive, context(0), |_| panic!("unexpected MIDI"))),
@@ -1022,25 +1042,110 @@ fn newly_approved_audio_fault_preserves_the_entire_dry_block() {
     assert_eq!(frames, [[0.25, -0.25]; BLOCK]);
 }
 
+/// The notes that a device started in one block and the ones that it ended.
+fn notes_of(
+    dsp: &mut ndms_custom::Instance,
+    frame: usize,
+    input: &[MidiEvent],
+    emitted: &mut Vec<MidiEvent>,
+) -> [usize; 2] {
+    emitted.clear();
+    realtime(|| dsp.process_midi(BLOCK, input, context(frame), |event| emitted.push(event)))
+        .unwrap();
+    assert!(!dsp.is_faulted());
+    assert!(emitted.is_sorted_by_key(|event| event.frame_offset));
+    let on = |event: &&MidiEvent| matches!(event.kind, MidiEventKind::NoteOn { .. });
+    let started = emitted.iter().filter(on).count();
+    [started, emitted.len() - started]
+}
+
+/// Only the notes that do not fit are dropped, and every note that plays is released
+/// (CustomMidiEffectDsp.cpp:47-72, 193-225).
 #[test]
-fn f2372_midi_fault_recovery_keeps_sample_offsets_and_needs_no_heap() {
+fn f2372_notes_over_a_limit_are_dropped_and_the_device_keeps_playing() {
+    let program = |body: &str| {
+        let source =
+            format!("export default device({{ kind: \"midi\", onNote(n) {{ {body} }} }});");
+        load(&compile(&source).unwrap())
+            .prepare(RATE, BLOCK)
+            .unwrap()
+    };
+    let mut emitted = Vec::with_capacity(1024);
+    let chord = |on, keys: u8| (0..keys).map(move |key| midi(on, 3, key, 96, u64::from(key)));
+
+    let mut dsp = program("for (let i = 0; i < 17; i++) send(n);");
+    let press = [midi(true, 5, 61, 96, 1)];
+    assert_eq!(notes_of(&mut dsp, 0, &press, &mut emitted), [16, 0]);
+    let release = [midi(false, 9, 61, 0, 1)];
+    assert_eq!(notes_of(&mut dsp, 128, &release, &mut emitted), [0, 16]);
+    assert_eq!(notes_of(&mut dsp, 256, &press, &mut emitted), [16, 0]);
+
+    let mut dsp = program(
+        "const large = Math.exp(n.pitch * 10);
+         const bad = large * large;
+         send({ ...n, pitch: bad });
+         send({ ...n, velocity: bad });
+         send({ ...n, at: bad });
+         send({ ...n, pitch: n.pitch + 1 });",
+    );
+    assert_eq!(notes_of(&mut dsp, 0, &press, &mut emitted), [1, 0]);
+    assert_eq!(emitted, [midi(true, 5, 62, 96, 1)]);
+    assert_eq!(notes_of(&mut dsp, 128, &release, &mut emitted), [0, 1]);
+
+    // 512 notes can sound at once.
+    let mut dsp = program("for (let i = 0; i < 16; i++) send(n);");
+    let press: Vec<_> = chord(true, 40).collect();
+    let release: Vec<_> = chord(false, 40).collect();
+    assert_eq!(notes_of(&mut dsp, 0, &press, &mut emitted), [512, 0]);
+    assert_eq!(notes_of(&mut dsp, 128, &release, &mut emitted), [0, 512]);
+    assert_eq!(notes_of(&mut dsp, 256, &press[..1], &mut emitted), [16, 0]);
+
+    // 512 notes can wait for a later block. A release without room there takes back the
+    // waiting note instead, so that none hangs.
+    let mut dsp = program("for (let i = 0; i < 16; i++) send({ ...n, at: n.at + 1000 });");
+    assert_eq!(notes_of(&mut dsp, 0, &press, &mut emitted), [0, 0]);
+    assert_eq!(notes_of(&mut dsp, 128, &release, &mut emitted), [0, 0]);
+    let mut played = [0, 0];
+    for block in 2..16 {
+        let [started, ended] = notes_of(&mut dsp, block * BLOCK, &[], &mut emitted);
+        played = [played[0] + started, played[1] + ended];
+    }
+    assert_eq!(played, [256, 256]);
+    realtime(|| dsp.stop_midi(|_| panic!("a note was left sounding"))).unwrap();
+}
+
+/// A waiting queue that is full ends a sounding note now instead of later.
+#[test]
+fn f2372_a_full_queue_still_ends_a_sounding_note() {
     let bytes = compile(
         r#"
         export default device({
             kind: "midi",
             onNote(n) {
-                if (n.pitch == 61) {
-                    for (let i = 0; i < 17; i++) send(n);
+                if (n.pitch == 60) {
+                    send(n);
                 } else {
-                    send({ ...n, pitch: n.pitch + 7 });
-                    send({ ...n, pitch: n.pitch + 12, at: n.at + 515 });
+                    for (let i = 0; i < 16; i++) send({ ...n, at: n.at + 1000 });
                 }
-            }
+            },
+            onNoteOff(n) { send({ ...n, at: n.at + 1000 }); }
         });
         "#,
     )
     .unwrap();
     let mut dsp = load(&bytes).prepare(RATE, BLOCK).unwrap();
+    let mut emitted = Vec::with_capacity(1024);
+    let mut press = vec![midi(true, 0, 60, 96, 100)];
+    press.extend((0..40).map(|key| midi(true, 3, key, 96, u64::from(key))));
+    assert_eq!(notes_of(&mut dsp, 0, &press, &mut emitted), [1, 0]);
+    let release = [midi(false, 9, 60, 0, 100)];
+    assert_eq!(notes_of(&mut dsp, 128, &release, &mut emitted), [0, 1]);
+    assert_eq!(emitted, [midi(false, 127, 60, 0, 100)]);
+}
+
+#[test]
+fn f2372_midi_fault_recovery_keeps_sample_offsets_and_needs_no_heap() {
+    let mut dsp = load(&overrunning_midi()).prepare(RATE, BLOCK).unwrap();
     let mut emitted = Vec::with_capacity(2);
     let mut process = |dsp: &mut ndms_custom::Instance, frame, input: &[MidiEvent]| {
         emitted.clear();
@@ -1055,9 +1160,9 @@ fn f2372_midi_fault_recovery_keeps_sample_offsets_and_needs_no_heap() {
         (Ok(()), [Some(midi(true, 11, 67, 96, 1)), None])
     );
     assert_eq!(
-        process(&mut dsp, 128, &[midi(true, 7, 61, 96, 99)]),
+        process(&mut dsp, 128, &[midi(true, 7, 61, 96, 99); 5]),
         (
-            Err(Error::Limit("automatic MIDI note releases")),
+            Err(Error::Limit("runtime instruction budget")),
             [Some(midi(false, 0, 67, 0, 1)), None]
         )
     );
@@ -1091,7 +1196,7 @@ fn f2372_midi_fault_recovery_keeps_sample_offsets_and_needs_no_heap() {
 
 #[test]
 fn f2372_all_notes_off_preserves_other_channels_while_faulted() {
-    let mut dsp = load(&event_program()).prepare(RATE, BLOCK).unwrap();
+    let mut dsp = load(&overrunning_midi()).prepare(RATE, BLOCK).unwrap();
     let targeted = midi(true, 11, 60, 96, 1);
     let untouched = MidiEvent {
         frame_offset: 17,
@@ -1110,12 +1215,10 @@ fn f2372_all_notes_off_preserves_other_channels_while_faulted() {
     };
 
     assert_eq!(
-        realtime(
-            || dsp.process_midi(BLOCK, &[targeted; 17], context(0), |_| {
-                panic!("faulting block emitted MIDI")
-            })
-        ),
-        Err(Error::Limit("automatic MIDI note releases"))
+        realtime(|| dsp.process_midi(BLOCK, &[targeted; 5], context(0), |_| {
+            panic!("faulting block emitted MIDI")
+        })),
+        Err(Error::Limit("runtime instruction budget"))
     );
 
     let mut emitted = Vec::with_capacity(3);
@@ -1197,22 +1300,9 @@ fn f2372_all_notes_off_preserves_other_channels_and_their_delayed_notes() {
 
 #[test]
 fn f2372_track_panic_passes_one_event_at_capacity_without_heap() {
-    let bytes = compile(
-        r#"
-        export default device({
-            kind: "midi",
-            onNote(n) {
-                if (n.pitch == 61) {
-                    for (let i = 0; i < 17; i++) send(n);
-                } else {
-                    send(n);
-                }
-            }
-        });
-        "#,
-    )
-    .unwrap();
-    let program = load(&bytes);
+    let bytes = compile("export default device({ kind: \"midi\", onNote(n) { send(n); } });");
+    let program = load(&bytes.unwrap());
+    let overrunning = load(&overrunning_midi());
     let input = std::array::from_fn::<_, 512, _>(|index| midi(true, 11, 60, 96, index as u64));
     let panic = MidiEvent {
         channel: 9,
@@ -1222,17 +1312,18 @@ fn f2372_track_panic_passes_one_event_at_capacity_without_heap() {
     };
     let mut emitted = Vec::with_capacity(input.len() + 1);
     for faulted in [false, true] {
-        let mut upstream = program.prepare(RATE, BLOCK).unwrap();
+        let upstream = if faulted { &overrunning } else { &program };
+        let mut upstream = upstream.prepare(RATE, BLOCK).unwrap();
         let mut downstream = program.prepare(RATE, BLOCK).unwrap();
         let expected = if faulted {
             assert_eq!(
                 realtime(|| upstream.process_midi(
                     BLOCK,
-                    &[midi(true, 11, 61, 96, 0)],
+                    &[midi(true, 11, 61, 96, 0); 5],
                     context(0),
                     |_| panic!("faulting block emitted MIDI"),
                 )),
-                Err(Error::Limit("automatic MIDI note releases"))
+                Err(Error::Limit("runtime instruction budget"))
             );
             Err(Error::Fault("instance stopped after a fault"))
         } else {

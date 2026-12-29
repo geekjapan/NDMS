@@ -557,11 +557,12 @@ fn f2372_midi_fault_releases_notes_and_recovers_to_dry_input() {
             onNote(n) {
                 send({ ...n, pitch: n.pitch + 7 });
                 send({ ...n, pitch: n.pitch + 12, at: n.at + 515 });
-                if (n.pitch == 61) {
-                    for (let i = 0; i < 16; i++) {
-                        send({ ...n, at: n.at + 42 });
-                    }
+                // Five notes in one block use up its instruction budget.
+                let x = 0;
+                for (let i = 0; i < 40; i++) {
+                    for (let j = 0; j < 200; j++) x = Math.sin(x + j);
                 }
+                send({ ...n, pitch: n.pitch + 128 + x });
             }
         });
         "#,
@@ -570,7 +571,9 @@ fn f2372_midi_fault_releases_notes_and_recovers_to_dry_input() {
     live_note(&mut graph, true, 1, 60);
     assert_eq!(lifecycle_block(&mut graph, false), [gated_pitch(67); 128]);
 
-    live_note(&mut graph, true, 99, 61);
+    for id in 99..104 {
+        live_note(&mut graph, true, id, 61);
+    }
     assert_eq!(lifecycle_block(&mut graph, true), [[0.0; 2]; 128]);
     assert_ne!(telemetry.fault().0, 0);
     assert!(!graph.faulted());

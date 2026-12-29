@@ -11,7 +11,9 @@ use crate::{Error, Frame, MAX_SAMPLE_PCM_BYTES, MAX_SAMPLE_SECONDS, Program, Sav
 use ndms_midi::{ExpressionDimension, MidiEvent, MidiEventKind};
 use std::sync::Arc;
 
-pub(crate) const MAX_EVENTS_PER_BLOCK: usize = 512;
+pub(crate) const MAX_EVENTS_PER_BLOCK: usize = 2048;
+/// Notes that one block of a MIDI effect may send (CustomMidiEffect.h:107).
+pub const MAX_MIDI_NOTES_PER_BLOCK: usize = 1024;
 const MAX_BORROWED_SAMPLE_BYTES: usize = 16 << 20;
 const MAX_BPM: f64 = 1000.0;
 const CALL_BUDGET: usize = 2 * MAX_COST_PER_ENTRY;
@@ -917,6 +919,19 @@ impl Instance {
         input: &[MidiEvent],
         context: ProcessContext,
         track_panic: bool,
+        emit: impl FnMut(MidiEvent),
+    ) -> Result<(), Error> {
+        let limits = (MAX_MIDI_NOTES_PER_BLOCK, track_panic);
+        self.process_midi_limited(frames, input, context, limits, emit)
+    }
+
+    /// Send at most `note_limit` notes. A note over it is dropped alone.
+    pub fn process_midi_limited(
+        &mut self,
+        frames: usize,
+        input: &[MidiEvent],
+        context: ProcessContext,
+        (note_limit, track_panic): (usize, bool),
         mut emit: impl FnMut(MidiEvent),
     ) -> Result<(), Error> {
         if let Err(error) = self.check(Kind::Midi, frames, context) {
@@ -947,6 +962,7 @@ impl Instance {
                 globals: context.globals(self.rate, frames),
                 step: context.beat_step(self.rate),
                 start: context.start_frame,
+                note_limit,
                 track_panic,
             },
             input,

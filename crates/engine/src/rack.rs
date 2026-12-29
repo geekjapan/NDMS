@@ -1161,7 +1161,7 @@ impl MidiStage {
                 },
             ),
             Self::Custom(_, custom) => {
-                let _ = custom.process_midi_with_track_panic(
+                let _ = custom.process_midi_limited(
                     frames as usize,
                     input,
                     ndms_custom::ProcessContext {
@@ -1170,7 +1170,7 @@ impl MidiStage {
                         bpm,
                         playing: true,
                     },
-                    track_panic,
+                    (note_limit, track_panic),
                     emit,
                 );
                 true
