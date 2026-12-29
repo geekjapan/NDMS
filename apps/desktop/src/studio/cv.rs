@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use crate::mixer::number;
 use crate::song::array;
-use crate::theme::{self, PANEL, WARNING};
+use crate::theme::{self, PANEL};
 
 use super::{StudioInput, index, label, project_tracks, track_name};
 
@@ -119,7 +119,10 @@ fn show_links(
                     }
                 });
             } else {
-                ui.label(theme::secondary("Routing unavailable for this endpoint.").color(WARNING));
+                ui.label(
+                    theme::secondary("Routing unavailable for this endpoint.")
+                        .color(theme::role("Warning")),
+                );
             }
         });
     }

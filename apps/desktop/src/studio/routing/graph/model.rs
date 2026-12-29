@@ -64,14 +64,17 @@ impl Jack {
         }
     }
 
+    // ModularView.cs:1719
     pub(super) fn color(self) -> Color32 {
         match self {
-            Self::Audio | Self::Dry | Self::BypassAudio => theme::MUTED,
-            Self::Main => theme::GREEN,
-            Self::Send => theme::AMBER,
-            Self::Midi | Self::Thru | Self::BypassMidi => theme::SOLO,
-            Self::Sidechain => theme::DANGER,
-            Self::Cv | Self::CvA | Self::CvB => Color32::from_rgb(201, 168, 255),
+            Self::Audio
+            | Self::Main
+            | Self::Send
+            | Self::Sidechain
+            | Self::Dry
+            | Self::BypassAudio => theme::role("Sage"),
+            Self::Midi | Self::Thru | Self::BypassMidi => theme::ink(0x6D8FB5),
+            Self::Cv | Self::CvA | Self::CvB => theme::role("Accent"),
         }
     }
 }

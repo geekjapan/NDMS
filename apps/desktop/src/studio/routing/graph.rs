@@ -453,7 +453,7 @@ impl Editor {
                 let (_, canvas) = ui.allocate_space(size);
                 let origin = canvas.min - min;
                 let painter = ui.painter();
-                painter.rect_filled(canvas, 0.0, theme::WELL);
+                painter.rect_filled(canvas, 0.0, theme::role("CanvasBg"));
 
                 let positioned: BTreeMap<_, _> = nodes
                     .iter()
@@ -504,11 +504,11 @@ impl Editor {
                 for cable in &drawn {
                     let wire = cable.wire;
                     let color = if matches!(wire.from.0, NodeId::MissingMidi(..)) {
-                        theme::DANGER
+                        theme::role("Danger")
                     } else if wire.editable || matches!(wire.from.1, Jack::Cv | Jack::Sidechain) {
                         wire.from.1.color()
                     } else {
-                        theme::LINE
+                        theme::role("Rule")
                     };
                     let color = if scope.is_none()
                         && wire.from.1 != Jack::Cv
@@ -537,7 +537,14 @@ impl Editor {
                         ui.ctx().request_repaint_after(Duration::from_millis(33));
                     }
                     let stroke = if cables.hot(wire) {
-                        Stroke::new(width + 1.0, theme::color(theme::INK))
+                        Stroke::new(
+                            width + 1.0,
+                            theme::role(if wire.from.1 == Jack::Cv {
+                                "AccentBright"
+                            } else {
+                                "TextPrimary"
+                            }),
+                        )
                     } else {
                         Stroke::new(width, color)
                     };
@@ -624,20 +631,21 @@ impl Editor {
                         || selected.is_some() && node.owner == selected,
                         |id| id == node.id,
                     );
-                    painter.rect_filled(rect, 6.0, theme::PANEL);
+                    // ModularView.cs:1456, 1588, 1621
+                    painter.rect_filled(rect, 6.0, theme::role("SurfaceRaised"));
                     painter.rect_filled(
                         header,
                         6.0,
                         if active {
-                            theme::SELECTED
+                            theme::role("SurfaceHover")
                         } else {
-                            theme::CONTROL
+                            theme::role("TextTertiary").gamma_multiply_u8(0x1A)
                         },
                     );
                     painter.rect_stroke(
                         rect,
                         6.0,
-                        Stroke::new(1.0, if active { theme::SOLO } else { theme::LINE }),
+                        Stroke::new(1.0, theme::role(if active { "Accent" } else { "Seam" })),
                         egui::StrokeKind::Inside,
                     );
                     let mut title = header.shrink2(egui::vec2(8.0, 0.0));
@@ -650,7 +658,7 @@ impl Editor {
                         Align2::LEFT_CENTER,
                         title_text.as_ref(),
                         theme::readable(13.0),
-                        theme::INK,
+                        theme::role("TextPrimary"),
                     );
                     if let Some(detail) = graph.rack_details.get(&node.id) {
                         header_response
@@ -661,7 +669,7 @@ impl Editor {
                             Align2::LEFT_CENTER,
                             detail,
                             theme::readable(11.0),
-                            theme::MUTED,
+                            theme::role("TextTertiary"),
                         );
                     }
                     for step in [5.0, 9.0, 13.0] {
@@ -670,7 +678,7 @@ impl Editor {
                                 rect.right_bottom() - egui::vec2(step, 2.0),
                                 rect.right_bottom() - egui::vec2(2.0, step),
                             ],
-                            Stroke::new(1.0, theme::SUBTLE),
+                            Stroke::new(1.0, theme::role("TextTertiary")),
                         );
                     }
 
@@ -851,7 +859,7 @@ impl Editor {
                                 },
                                 jack.name(),
                                 theme::readable(11.0),
-                                theme::MUTED,
+                                theme::role("TextTertiary"),
                             );
 
                             let cv_source = jack == Jack::Cv
@@ -1170,7 +1178,7 @@ impl Editor {
             ui.painter().rect_stroke(
                 viewport.inner_rect,
                 3.,
-                Stroke::new(2., theme::SOLO),
+                Stroke::new(2., theme::role("Accent")),
                 egui::StrokeKind::Inside,
             );
             if ui.input(|i| i.focused && i.pointer.primary_released()) {

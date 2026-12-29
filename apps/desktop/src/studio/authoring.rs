@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::settings::Language;
 use crate::song::array;
-use crate::theme::{self, WARNING};
+use crate::theme;
 
 use super::{MAX_SCENES, index, project_tracks, scene_count, track_name};
 
@@ -166,12 +166,12 @@ impl Editor {
                         theme::secondary(tr(
                             "The project changed. Close this editor and reopen the current item.",
                         ))
-                        .color(WARNING),
+                        .color(theme::role("Warning")),
                     );
                 } else if recording {
                     ui.label(
                         theme::secondary(tr("Stop Session recording before editing."))
-                            .color(WARNING),
+                            .color(theme::role("Warning")),
                     );
                 }
                 ui.add_enabled_ui(current && !recording, |ui| {
@@ -182,7 +182,7 @@ impl Editor {
                     );
                 });
                 if let Some(error) = &draft.error {
-                    ui.label(theme::secondary(error).color(WARNING));
+                    ui.label(theme::secondary(error).color(theme::role("Warning")));
                 }
                 cancel = ui.button(tr("Close editor")).clicked();
             });
@@ -268,7 +268,7 @@ impl Editor {
                 }
             }
             if let Some(error) = &draft.error {
-                ui.label(theme::secondary(error).color(WARNING));
+                ui.label(theme::secondary(error).color(theme::role("Warning")));
             }
         });
         commands
