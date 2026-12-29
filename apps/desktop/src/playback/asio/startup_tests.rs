@@ -533,7 +533,8 @@ fn f0035_saved_choice_follows_explicit_connections_only() {
     playback.save_output_pairs(&mut launches.storage);
     assert_eq!(saved(&launches.storage), None);
 
-    let wide = r#"(asio:Some((id:"x",input_pair:65535,output_pair:65535)))"#;
+    // Other builds save more fields under this key, and no registration name.
+    let wide = r#"(device_id:None,sample_rate:Some(48000),buffer_frames:None,exclusive:false,asio:Some((id:"x",input_pair:65535,output_pair:65535)))"#;
     launches
         .storage
         .0
