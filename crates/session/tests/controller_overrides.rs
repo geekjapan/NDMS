@@ -210,3 +210,37 @@ fn arm_select_and_send_pins_keep_distinct_track_and_bus_addresses_through_save()
     project.redo(project.stamp()).unwrap();
     assert_eq!(project.document().controller_overrides(), Some(rows));
 }
+
+#[test]
+fn clearing_the_last_inherited_pin_survives_unrelated_track_moves() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = seed(&dir.path().join("input.nota"), br#"{"format":1}"#);
+    s.apply_manual(
+        s.stamp(),
+        &[
+            change(Target::Master, pin()),
+            change(Target::Master, Edit::Reset),
+        ],
+    )
+    .unwrap();
+    let cleared = s.document().controller_overrides().unwrap().clone();
+    assert_eq!(cleared["global"], true);
+    s.apply_manual(
+        s.stamp(),
+        &[Command::MoveTrack {
+            track: s.track_id(0).unwrap(),
+            index: 1,
+        }],
+    )
+    .unwrap();
+    assert_eq!(s.document().controller_overrides(), Some(&cleared));
+    s.undo(s.stamp()).unwrap();
+    s.undo(s.stamp()).unwrap();
+    assert!(
+        s.document()
+            .controller_overrides()
+            .unwrap()
+            .get("global")
+            .is_none()
+    );
+}
