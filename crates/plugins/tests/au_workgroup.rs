@@ -9,11 +9,15 @@ use ndms_plugins::{
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
+    sync::Mutex,
     thread,
     time::{Duration, Instant},
 };
 
 const WAIT: Duration = Duration::from_secs(5);
+
+// A concurrent fork can inherit the writer until exec, causing ETXTBSY.
+static INSTALL_OR_SPAWN: Mutex<()> = Mutex::new(());
 
 struct Fixture(tempfile::TempDir);
 
@@ -21,6 +25,7 @@ impl Fixture {
     fn new() -> Self {
         let temp = tempfile::tempdir().unwrap();
         let worker = temp.path().join("worker");
+        let _guard = INSTALL_OR_SPAWN.lock().unwrap();
         fs::write(&worker, include_bytes!("fixtures/au_workgroup.py")).unwrap();
         fs::set_permissions(worker, fs::Permissions::from_mode(0o700)).unwrap();
         Self(temp)
@@ -37,12 +42,17 @@ impl Fixture {
     }
 
     fn ready(&self) -> (PluginControl, PluginEffect) {
+        let _guard = INSTALL_OR_SPAWN.lock().unwrap();
         let (mut control, effect) = start_playback_for_callback(self.config(), 128).unwrap();
         let until = Instant::now() + WAIT;
-        while control.poll_event().is_none() {
+        let event = loop {
+            if let Some(event) = control.poll_event() {
+                break event;
+            }
             assert!(Instant::now() < until);
             thread::sleep(Duration::from_millis(1));
-        }
+        };
+        assert!(matches!(event, PluginEvent::Ready(_)), "{event:?}");
         assert!(effect.is_ready());
         (control, effect)
     }
@@ -78,7 +88,8 @@ fn output_scopes_uid_to_its_own_live_workers_and_waits_for_removal() {
     separate.replace(three.take_audio_unit().into_iter().collect());
     separate.observer()(Some("device-b"));
     other.wait("device-b\n");
-    hosts.extend(two.take_audio_unit().into_iter().collect());
+    hosts.stage(two.take_audio_unit().into_iter().collect());
+    hosts.finish_attach(true);
     next.wait("device-a\n");
     observe(None);
     assert_eq!(first.events(), "device-a\ndetach\n");
@@ -90,6 +101,21 @@ fn output_scopes_uid_to_its_own_live_workers_and_waits_for_removal() {
     assert_eq!(first.events(), "device-a\ndetach\nclose\n");
     assert_eq!(next.events(), "device-a\ndetach\nclose\n");
     assert_eq!(other.events(), "device-b\ndetach\nclose\n");
+}
+
+#[test]
+fn closing_before_the_install_receipt_is_polled_detaches_the_rendering_au() {
+    let fixture = Fixture::new();
+    let (_control, mut effect) = fixture.ready();
+    let mut hosts = AudioUnitWorkgroups::default();
+    hosts.observer()(Some("live"));
+    hosts.stage(effect.take_audio_unit().into_iter().collect());
+    for _ in 0..2 {
+        effect.submit_block(&[[0.0; 2]; BLOCK_FRAMES]);
+    }
+    effect.wait_for_pending_wet(Instant::now() + WAIT).unwrap();
+    drop(hosts);
+    assert_eq!(fixture.events(), "live\ndetach\n");
 }
 
 #[test]
@@ -139,6 +165,7 @@ fn unapproved_instruments_and_separate_editor_or_offline_hosts_never_subscribe()
     hosts.observer()(Some("only-live"));
     live.wait("only-live\n");
     let open = || {
+        let _guard = INSTALL_OR_SPAWN.lock().unwrap();
         PluginHost::open(
             &fixture.config().worker,
             PluginId::AppleLowPass,
@@ -149,7 +176,7 @@ fn unapproved_instruments_and_separate_editor_or_offline_hosts_never_subscribe()
     };
     let mut editor = open();
     let mut export = open();
-    assert!(editor.open_editor().is_err());
+    assert_eq!(editor.open_editor().unwrap().window_number, 42);
     export.set_offline(true).unwrap();
     export.process(&[[0.0; 2]; BLOCK_FRAMES], &[]).unwrap();
     drop(hosts);

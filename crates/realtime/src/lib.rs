@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64};
 
 pub use ndms_engine::SessionMeter;
 #[cfg(unix)]
-use ndms_engine::workgroup::{AudioUnitTarget, AudioUnitWorkgroups};
+use ndms_engine::workgroup::AudioUnitWorkgroups;
 use ndms_engine::{HardwareMonitorRoute, MonitorSource, NodeId, Renderer, SceneError};
 use rtrb::{Consumer, Producer, RingBuffer};
 use session::{Command as SessionCommand, SessionAudio, SessionControl};
@@ -205,8 +205,6 @@ impl HostedAttachReceipt {
 }
 
 struct PendingHostedAttach {
-    #[cfg(unix)]
-    audio_units: Vec<AudioUnitTarget>,
     receipt: HostedAttachReceipt,
     controllers: Option<Arc<ndms_engine::ControllerReceipts>>,
 }
@@ -1065,9 +1063,10 @@ impl Control {
                 .pending_hosted_attach
                 .take()
                 .expect("hosted attach receipt");
+            #[cfg(unix)]
+            self.audio_units
+                .finish_attach(outcome == HostedAttachOutcome::Applied);
             if outcome == HostedAttachOutcome::Applied {
-                #[cfg(unix)]
-                self.audio_units.extend(pending.audio_units);
                 self.live.receipts = pending.controllers;
             } else if outcome == HostedAttachOutcome::Rejected {
                 self.rejected = self.rejected.saturating_add(1);
@@ -1132,8 +1131,6 @@ impl Control {
         } else if let Ok(slot) = self.pending.write_chunk_uninit(1) {
             #[cfg(unix)]
             let mut renderer = renderer;
-            #[cfg(unix)]
-            let audio_units = renderer.take_audio_units();
             renderer.bind_device_workgroup(&self.shared.workgroup);
             let controllers = renderer.controller_receipts();
             let (previews, effect_previews) = if hosted_attach.is_some() {
@@ -1150,6 +1147,12 @@ impl Control {
             } else {
                 stamp
             };
+            #[cfg(unix)]
+            if hosted_attach.is_some() {
+                self.audio_units.stage(renderer.take_audio_units());
+            } else {
+                self.audio_units.replace(renderer.take_audio_units());
+            }
             slot.fill_from_iter([Box::new(Graph {
                 stamp,
                 render_stamp,
@@ -1164,15 +1167,11 @@ impl Control {
             })]);
             if let Some(receipt) = hosted_attach {
                 self.pending_hosted_attach = Some(PendingHostedAttach {
-                    #[cfg(unix)]
-                    audio_units,
                     receipt,
                     controllers,
                 });
                 return Ok(());
             }
-            #[cfg(unix)]
-            self.audio_units.replace(audio_units);
             self.pending_hosted_attach = None;
             self.live.receipts = controllers;
             Ok(())

@@ -107,16 +107,22 @@ fn only_approved_installed_aus_receive_the_output_uid_across_edits_and_close() {
     assert_eq!(events(&skipped), "");
 
     let live = tempfile::tempdir().unwrap();
+    fs::write(live.path().join("trace"), []).unwrap();
     let prepared = graph(&plan, &session, live.path());
     let request = control.request_hosted_attach(target).unwrap();
     let receipt = control
         .publish_hosted_attach(request, prepared.renderer)
         .unwrap();
     assert_eq!(events(&live), "");
+    control.play();
     audio.process(&mut frames);
     assert_eq!(receipt.outcome(), Some(HostedAttachOutcome::Applied));
+    audio
+        .wait_for_pending_hosted_insert_wet(Instant::now() + HOST_WAIT)
+        .unwrap();
+    assert_eq!(events(&live), "synthetic-output\nrender\nrender\n");
+    fs::remove_file(live.path().join("trace")).unwrap();
     control.reclaim();
-    wait_for_uid(&live, "synthetic-output");
     assert_eq!(control.snapshot().hosted_pipeline_frames, 128);
     control.stop();
     audio.process(&mut frames);
@@ -146,7 +152,7 @@ fn only_approved_installed_aus_receive_the_output_uid_across_edits_and_close() {
     control.publish(stamp(&session), render()).unwrap();
     audio.process(&mut frames);
     control.reclaim();
-    assert_eq!(events(&live), "synthetic-output\ndetach\n");
+    assert_eq!(events(&live), "synthetic-output\nrender\nrender\ndetach\n");
     session.undo(session.stamp()).unwrap();
     let restored = tempfile::tempdir().unwrap();
     let next = graph(

@@ -554,19 +554,9 @@ impl PlaybackWorker {
         self.status.revision.store(revision, Ordering::Release);
         let _ = self.events.push(PluginEvent::Ready(host.info().clone()));
         let mut previous: Option<(u64, u64)> = None;
+        #[cfg(unix)]
+        let mut binding = workgroup::Binding::default();
         while !self.stop.load(Ordering::Acquire) {
-            #[cfg(unix)]
-            if let Some(updates) = &self.workgroup {
-                while let Ok(update) = updates.try_recv() {
-                    match update {
-                        workgroup::Update::Attach(uid) => host.set_audio_workgroup(Some(uid))?,
-                        workgroup::Update::Detach(done) => {
-                            host.set_audio_workgroup(None)?;
-                            let _ = done.send(());
-                        }
-                    }
-                }
-            }
             // Reserve one slot for a terminal error if the control consumer is stalled.
             if self.events.slots() > 1
                 && let Ok(command) = self.commands.try_recv()
@@ -586,7 +576,12 @@ impl PlaybackWorker {
                 }
                 let _ = self.events.push(event);
             }
-            if let Ok(packet) = self.render_input.pop() {
+            let packet = self.render_input.pop();
+            #[cfg(unix)]
+            if let Some(updates) = &self.workgroup {
+                binding.poll(updates, &mut host, packet.is_ok())?;
+            }
+            if let Ok(packet) = packet {
                 let mut block = packet.block;
                 if block.revision != revision
                     || block.continuity != self.status.continuity.load(Ordering::Acquire)

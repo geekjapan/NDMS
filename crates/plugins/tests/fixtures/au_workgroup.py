@@ -34,11 +34,13 @@ with (root / "events").open("a", encoding="utf-8") as events:
             while (root / ("hold" if uid else "stall")).exists():
                 time.sleep(0.001)
         elif op == "process":
+            if (root / "trace").exists():
+                print("render", file=events, flush=True)
             reply = {"result": "audio", "data": args["input"]}
         elif op in ("close", "set_offline", "open_editor"):
             print(op, file=events, flush=True)
             if op == "open_editor":
-                reply = {"result": "rejected", "data": "no synthetic window"}
+                reply = {"result": "editor", "data": {"worker_pid": os.getpid(), "window_number": 42}}
         else:
             assert op == "reset"
             print(op, file=events, flush=True)
