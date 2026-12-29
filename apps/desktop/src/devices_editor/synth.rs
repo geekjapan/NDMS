@@ -165,7 +165,7 @@ pub(super) fn show(
             filter_graph::show(
                 ui,
                 card,
-                stamp,
+                chain,
                 params,
                 commands,
                 live.map(|(_, rate, audio)| (rate, audio)),

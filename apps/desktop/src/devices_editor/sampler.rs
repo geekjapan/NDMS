@@ -239,7 +239,7 @@ impl Editor {
                     filter_graph::show(
                         ui,
                         card,
-                        stamp,
+                        chain,
                         params,
                         commands,
                         target.live().map(|(_, rate, audio)| (rate, audio)),

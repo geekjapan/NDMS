@@ -392,7 +392,7 @@ impl Page {
                         .map(volt::wheel::Route::Rack);
                     bass::show(ui, card, chain, params, &mut edits, &scope[..n], wheel);
                     envelope::show(ui, card, stamp, params, &mut edits, &scope[..n]);
-                    filter_graph::show(ui, card, stamp, params, &mut edits, None);
+                    filter_graph::show(ui, card, chain, params, &mut edits, None);
                 }
                 8 => pendulum::show(ui, card, chain, params, &mut edits, None, None),
                 9 => operator::show(ui, card, chain, params, &mut edits, None),

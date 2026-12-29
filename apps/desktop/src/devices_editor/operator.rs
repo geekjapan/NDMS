@@ -77,7 +77,7 @@ pub(super) fn show(
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(32));
             }
-            filter_graph::show(ui, card, stamp, params, commands, spectrum);
+            filter_graph::show(ui, card, chain, params, commands, spectrum);
             return;
         }
 
@@ -93,7 +93,17 @@ pub(super) fn show(
         if let Some((feedback_index, feedback)) = parameter("feedback") {
             ui.horizontal_wrapped(|ui| {
                 ui.label("Feedback");
-                if let Some(value) = mixer::number(ui, feedback, 0.0..=1.0, 0.004, 3, "Feedback") {
+                let (value, response, touch) = mixer::number_response_with_touch(
+                    ui,
+                    feedback,
+                    0.0..=1.0,
+                    0.004,
+                    3,
+                    "Feedback",
+                );
+                super::parameters::record_touch(ui, card, chain, feedback_index, touch);
+                super::parameters::instrument_control(ui, &response, card, chain, feedback_index);
+                if let Some(value) = value {
                     commands.push(edit(feedback_index, value));
                 }
             });

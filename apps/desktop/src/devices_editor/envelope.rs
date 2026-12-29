@@ -441,12 +441,20 @@ pub(super) fn show(
             .fold(MIN_SPAN, f64::max);
         let mut panel = |ui: &mut Ui, envelope: Envelope| {
             ui.push_id((selection, envelope.spec.title), |ui| {
-                draw(ui, envelope, span, stamp, scope, |index, value| {
-                    commands.push(Command::SetDeviceParameter {
+                let ctx = ui.ctx().clone();
+                draw(ui, envelope, span, stamp, scope, |slot, value, released| {
+                    let index = envelope.indices[slot];
+                    let edit = Command::SetDeviceParameter {
                         device: card.id,
                         index,
                         value,
-                    });
+                    };
+                    if ndms_instruments::named_automation_parameter(kind, index).is_some() {
+                        crate::record::parameters::touch(&ctx, stamp, edit.clone(), released);
+                    }
+                    if released && envelope.values[slot] != value {
+                        commands.push(edit);
+                    }
                 });
             });
         };
@@ -470,7 +478,7 @@ fn draw(
     span: f64,
     stamp: Stamp,
     scope: &[f32],
-    mut edit: impl FnMut(usize, f64),
+    mut edit: impl FnMut(usize, f64, bool),
 ) {
     ui.label(envelope.spec.title);
     let (rect, response) = ui.allocate_exact_size(
@@ -497,7 +505,7 @@ fn draw(
             for &slot in handle.slots() {
                 preview.values[slot] = envelope.defaults[slot];
                 if preview.values[slot] != envelope.values[slot] {
-                    edit(envelope.indices[slot], preview.values[slot]);
+                    edit(slot, preview.values[slot], true);
                 }
             }
         }
@@ -517,12 +525,9 @@ fn draw(
         if let Some(active) = drag {
             if let Some(pos) = pointer {
                 preview = active.values(envelope, pos - active.origin);
-                if response.drag_stopped_by(egui::PointerButton::Primary) {
-                    for &slot in active.handle.slots() {
-                        if preview.values[slot] != envelope.values[slot] {
-                            edit(envelope.indices[slot], preview.values[slot]);
-                        }
-                    }
+                let released = response.drag_stopped_by(egui::PointerButton::Primary);
+                for &slot in active.handle.slots() {
+                    edit(slot, preview.values[slot], released);
                 }
             }
             if !response.dragged_by(egui::PointerButton::Primary) {
