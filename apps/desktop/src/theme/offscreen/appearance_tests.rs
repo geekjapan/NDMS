@@ -707,3 +707,33 @@ fn f1916_offscreen_preview_rasterizes_both_font_roles_and_scaled_and_explicit_ra
         "clearing the changes restores the preview"
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires system DejaVu Serif and DejaVu Sans Mono"]
+fn f1916_installed_fonts_change_the_offscreen_png_independently() {
+    let render = |font| {
+        let mut draft = theme::templates().studio.data().clone();
+        draft["id"] = json!("installed-fonts");
+        draft["formatVersion"] = json!(3);
+        draft["font"] = font;
+        let file = ThemeDraft::parse(&draft.to_string()).unwrap();
+        let ctx = Context::default();
+        theme::use_installed_fonts(&ctx);
+        render_surface(
+            &ctx,
+            ThemePreviewSurface::TopBar,
+            AppearanceLook::New,
+            &file,
+            None,
+            &|| false,
+        )
+        .and_then(Canvas::png)
+        .unwrap()
+    };
+    let both = render(json!({"family":"DejaVu Serif", "values":"DejaVu Sans Mono"}));
+    let body = render(json!({"family":"DejaVu Serif"}));
+    let values = render(json!({"values":"DejaVu Sans Mono"}));
+    assert!(both != body, "numeric readouts kept the default face");
+    assert!(both != values, "body labels kept the default face");
+}

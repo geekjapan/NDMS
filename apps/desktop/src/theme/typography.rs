@@ -15,6 +15,12 @@ mod tests;
 #[cfg(test)]
 pub(crate) use tests::mock_fonts;
 
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn use_installed_fonts(ctx: &egui::Context) {
+    let lookup: tests::Lookup = installed::lookup;
+    ctx.data_mut(|data| data.insert_temp(Id::NULL, lookup));
+}
+
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(super) struct Typography {
     classic: bool,

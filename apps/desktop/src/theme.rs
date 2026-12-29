@@ -15,6 +15,8 @@ pub(crate) mod track_palette;
 mod typography;
 #[cfg(test)]
 pub(crate) use typography::mock_fonts;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use typography::use_installed_fonts;
 pub(crate) mod user;
 pub(crate) use builtin::{
     Accent, Appearance, ClipStyle, ColorMode, Palette, SCALES, TEXT_STEPS, WaveformStyle,

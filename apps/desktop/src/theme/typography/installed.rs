@@ -24,7 +24,7 @@ struct Face {
 
 type Catalog = BTreeMap<String, Vec<Face>>;
 
-#[cfg(not(test))]
+#[cfg(any(not(test), target_os = "linux"))]
 pub(super) fn lookup(name: &str) -> Option<Arc<FontData>> {
     static FACES: std::sync::OnceLock<Catalog> = std::sync::OnceLock::new();
     FACES
@@ -34,7 +34,7 @@ pub(super) fn lookup(name: &str) -> Option<Arc<FontData>> {
         .find_map(load)
 }
 
-#[cfg(not(test))]
+#[cfg(any(not(test), target_os = "linux"))]
 fn system_roots() -> Vec<PathBuf> {
     #[cfg(target_os = "macos")]
     return vec![
