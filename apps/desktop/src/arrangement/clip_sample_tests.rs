@@ -150,7 +150,10 @@ fn new_track_drop_scrolls_past_the_source_and_leaves_implicit_partners_alone() {
             {"type":2,"returnIndex":0}
         ]);
     });
-    let start = pos2(8. + HEADER + 2. * 28., 8. + OVERVIEW + RULER + ROW + 20.);
+    let start = pos2(
+        8. + HEADER + 2. * 28.,
+        8. + OVERVIEW + sections::HEIGHT + RULER + ROW + 20.,
+    );
     let end = pos2(start.x, 500. - 8. - ROW - 6.);
     press(&mut app, &ctx, 0., start);
     for i in 1..=90 {
@@ -182,7 +185,10 @@ fn audio_drop_below_tracks_keeps_the_trim_and_does_not_load_the_sampler() {
     let ctx = Context::default();
     let (_temp, mut app) = project(&ctx);
     let before = session(&app).document().manifest().clone();
-    let clip = pos2(8. + HEADER + 1.5 * 28., 8. + OVERVIEW + RULER + 15.);
+    let clip = pos2(
+        8. + HEADER + 1.5 * 28.,
+        8. + OVERVIEW + sections::HEIGHT + RULER + 15.,
+    );
     let end = clip + vec2(56., 4. * ROW);
     press(&mut app, &ctx, 0., clip);
     frame(&mut app, &ctx, 0.05, vec![Event::PointerMoved(end)]);
@@ -209,7 +215,10 @@ fn f0897_arrangement_drag_peeks_and_assigns_the_reversed_trim_in_one_undo() {
     let (temp, mut app) = project(&ctx);
     let before = session(&app).document().manifest().clone();
     let track = session(&app).track_id(1).unwrap();
-    let clip = pos2(8. + HEADER + 1.5 * 28., 8. + OVERVIEW + RULER + 15.);
+    let clip = pos2(
+        8. + HEADER + 1.5 * 28.,
+        8. + OVERVIEW + sections::HEIGHT + RULER + 15.,
+    );
     let sampler = clip + vec2(18., ROW);
 
     press(&mut app, &ctx, 0., clip);
@@ -285,7 +294,10 @@ fn render_sampler_drop(document: &ProjectDocument, bpm: u32) -> Vec<[f32; 2]> {
 }
 
 fn drop_on_sampler(app: &mut Desktop, ctx: &Context) {
-    let clip = pos2(8. + HEADER + 1.5 * 28., 8. + OVERVIEW + RULER + 15.);
+    let clip = pos2(
+        8. + HEADER + 1.5 * 28.,
+        8. + OVERVIEW + sections::HEIGHT + RULER + 15.,
+    );
     let sampler = clip + vec2(18., ROW);
     let start = ctx.input(|input| input.time) + 1.;
     press(app, ctx, start, clip);
@@ -391,7 +403,7 @@ fn f2129_narrow_unfaded_mid_edge_still_trims_instead_of_writing_a_release() {
         frame(&mut app, &ctx, 0., vec![]);
         let start = pos2(
             8. + HEADER + 1.5 * 28. - 1.,
-            8. + OVERVIEW + RULER + height / 2.,
+            8. + OVERVIEW + sections::HEIGHT + RULER + height / 2.,
         );
         let end = start - vec2(8., 0.);
         frame(
@@ -444,7 +456,7 @@ fn f2129_split_fade_corners_preview_cancel_and_commit_one_undo_per_drag() {
         );
         let before = session(&app).document().manifest().clone();
         let cut_x = 8. + HEADER + 1.5 * zoom as f32;
-        let content_y = 8. + OVERVIEW + RULER + 33.;
+        let content_y = 8. + OVERVIEW + sections::HEIGHT + RULER + 33.;
         let mut time = 0.0;
         let mut draw = |app: &mut Desktop, events| {
             time += 0.25;
@@ -1209,7 +1221,10 @@ fn f0897_drum_rack_assigns_the_first_free_pad_and_preserves_the_clip() {
     let ctx = Context::default();
     let (_temp, mut app) = project(&ctx);
     let before = session(&app).document().manifest().clone();
-    let clip = pos2(8. + HEADER + 1.5 * 28., 8. + OVERVIEW + RULER + 15.);
+    let clip = pos2(
+        8. + HEADER + 1.5 * 28.,
+        8. + OVERVIEW + sections::HEIGHT + RULER + 15.,
+    );
     let drum = clip + vec2(18., ROW * 2.);
     let track = session(&app).track_id(2).unwrap();
     let rack = session(&app)
@@ -1239,7 +1254,10 @@ fn f0897_drum_rack_assigns_the_first_free_pad_and_preserves_the_clip() {
 fn f0897_cancelled_and_stale_drags_leave_no_sample_or_clip_move() {
     let ctx = Context::default();
     let (_temp, mut app) = project(&ctx);
-    let clip = pos2(8. + HEADER + 1.5 * 28., 8. + OVERVIEW + RULER + 15.);
+    let clip = pos2(
+        8. + HEADER + 1.5 * 28.,
+        8. + OVERVIEW + sections::HEIGHT + RULER + 15.,
+    );
     let sampler = clip + vec2(18., ROW);
     press(&mut app, &ctx, 0., clip);
     frame(&mut app, &ctx, 0.05, vec![Event::PointerMoved(sampler)]);
@@ -1369,7 +1387,10 @@ fn f0897_held_clip_switches_to_session_and_drops_into_its_audio_slot() {
 fn audio_copy_drag_never_hands_a_sample_to_a_device_and_preserves_the_trim() {
     let ctx = Context::default();
     let (_temp, mut app) = project(&ctx);
-    let start = pos2(8. + HEADER + 1.5 * 28., 8. + OVERVIEW + RULER + 15.);
+    let start = pos2(
+        8. + HEADER + 1.5 * 28.,
+        8. + OVERVIEW + sections::HEIGHT + RULER + 15.,
+    );
     let sampler = start + vec2(18., ROW);
     let other = start + vec2(0., ROW * 3.);
     frame(&mut app, &ctx, 0., Vec::new());

@@ -35,6 +35,7 @@ mod move_drag;
 use copy_drag::{ClipPress, PendingCopy, Placement};
 mod loop_brace;
 mod meter_track;
+mod sections;
 mod sizing;
 mod takes;
 mod tempo_lane;
@@ -145,6 +146,7 @@ pub struct Arrangement {
     takes: takes::Lanes,
     brace_drag: Option<loop_brace::BraceDrag>,
     meter_track: meter_track::MeterTrack,
+    sections: sections::Lane,
     pub(crate) grid_settings: GridSettings,
     pub(crate) phrase_bars: PhraseBars,
     pub(crate) show_time: bool,
@@ -200,6 +202,7 @@ impl Default for Arrangement {
             takes: takes::Lanes::default(),
             brace_drag: None,
             meter_track: meter_track::MeterTrack::default(),
+            sections: sections::Lane::default(),
             grid_settings: GridSettings::default(),
             phrase_bars: PhraseBars::Off,
             show_time: false,
@@ -832,6 +835,13 @@ impl Arrangement {
             self.range_drag = None;
         }
 
+        if let Some(previous) = self.sections.pending.take()
+            && previous.generation == session.stamp().generation
+            && previous.revision + 1 == session.stamp().revision
+            && let Some(selection) = self.selection
+        {
+            self.select(selection.track);
+        }
         if let Some((previous, id)) = self.reveal_moved_clip.take()
             && previous.generation == session.stamp().generation
             && previous.revision + 1 == session.stamp().revision
@@ -936,12 +946,12 @@ impl Arrangement {
     }
 
     pub(crate) fn follow_timeline_end(&self, song: &Song) -> f64 {
-        Self::content_end(song).max(self.follow_end)
+        self.content_end(song).max(self.follow_end)
     }
 
-    fn content_end(song: &Song) -> f64 {
+    fn content_end(&self, song: &Song) -> f64 {
         let bar = song.meter.at_beat(0.0).marker.beats_per_bar().max(1.0);
-        ((song.end_beat / bar).ceil() * bar + 16.0).max(64.0)
+        ((song.end_beat.max(self.sections.end) / bar).ceil() * bar + 16.0).max(64.0)
     }
 
     fn scale<'a>(&self, origin: f32, song: &'a Song) -> Scale<'a> {
@@ -970,7 +980,7 @@ impl Arrangement {
         };
         let at_playhead = Scale::new(0.0, position, self.pixels_per_beat, &song.tempo);
         let right = at_playhead.beat(width);
-        if right > Self::content_end(song) {
+        if right > self.content_end(song) {
             let bar = song.meter.at_beat(0.0).marker.beats_per_bar().max(1.0);
             self.follow_end = self.follow_end.max(((right + 16.0) / bar).ceil() * bar);
         }
@@ -1029,6 +1039,12 @@ impl Arrangement {
         let mut tempo_mapping = std::mem::take(&mut self.tempo_mapping);
         tempo_mapping.restore_viewport(self, &song.tempo, session.stamp());
 
+        let section_list = session.arrangement_sections().ok();
+        self.sections.end = section_list
+            .iter()
+            .flatten()
+            .map(ndms_session::Section::end_beat)
+            .fold(0., f64::max);
         self.playhead = position;
         self.observe_playback(playing);
         self.sync_selection(session, song);
@@ -1038,6 +1054,7 @@ impl Arrangement {
                 .is_some_and(|press| press.stamp != session.stamp())
             || ui.input(|input| {
                 !input.focused
+                    || input.events.contains(&egui::Event::WindowFocused(false))
                     || !input.pointer.has_pointer()
                     || input.key_pressed(egui::Key::Escape)
                     || !input.pointer.primary_down()
@@ -1080,7 +1097,8 @@ impl Arrangement {
                         self.first_beat = axis.clock.beat_at_seconds(seconds);
                     }
                 } else {
-                    let over_strip = pointer.y < bounds.top() + OVERVIEW + RULER;
+                    let over_strip =
+                        pointer.y < bounds.top() + OVERVIEW + self.sections.height() + RULER;
                     let distance = if scroll.x.abs() > scroll.y.abs() {
                         scroll.x
                     } else if shifted || over_strip {
@@ -1112,7 +1130,12 @@ impl Arrangement {
                         .is_some_and(|point| timeline.contains(point))
             });
         self.track_playhead(song, timeline.width(), position, gesturing);
-        let content_end = Self::content_end(song);
+        let scroll_delta = self.sections.scroll_delta(ui, timeline, session.stamp());
+        if scroll_delta != 0. {
+            self.first_beat += scroll_delta;
+            self.suspend_follow();
+        }
+        let content_end = self.content_end(song);
         if self.follow_end <= content_end
             || (!playing
                 && position <= content_end
@@ -1125,7 +1148,8 @@ impl Arrangement {
             .beat(-timeline_width)
             .max(0.0);
         self.first_beat = self.first_beat.clamp(0.0, max_start);
-        let body_height = bounds.height() - OVERVIEW - RULER - self.meter_track.height();
+        let body_height =
+            bounds.height() - OVERVIEW - self.sections.height() - RULER - self.meter_track.height();
         let master_height = self.sizing.master_height(body_height);
         let footer = Rect::from_min_max(
             pos2(bounds.left(), bounds.bottom() - master_height),
@@ -1152,6 +1176,27 @@ impl Arrangement {
         let preview = tempo_mapping.scale(initial);
         let right = preview.beat(timeline.right());
         self.overview(ui, overview, columns, song, right, position);
+        if self.sections.height() > 0. {
+            let (row, _) = ui.allocate_exact_size(vec2(width, sections::HEIGHT), Sense::hover());
+            let (header, lane) = columns.split(row);
+            ui.painter().rect_filled(header, 0., themed(PANEL));
+            ui.painter().text(
+                header.left_center() + vec2(12., 0.),
+                Align2::LEFT_CENTER,
+                "Sections",
+                readable(11.),
+                themed(MUTED),
+            );
+            self.show_sections(
+                ui,
+                (session.stamp(), section_list),
+                song,
+                preview,
+                lane,
+                &mut result,
+            );
+        }
+        self.sections.toggle(ui, columns.split(overview).0);
         let (ruler, _) = ui.allocate_exact_size(vec2(width, RULER), Sense::hover());
         let (ruler_header, ruler_canvas) = columns.split(ruler);
         let initial = Scale::new(origin, self.first_beat, self.pixels_per_beat, &song.tempo);
@@ -2015,7 +2060,8 @@ impl Arrangement {
             .interact_pointer_pos()
             .filter(|_| response.clicked() || response.dragged())
         {
-            let length = Self::content_end(song)
+            let length = self
+                .content_end(song)
                 .max(self.follow_end)
                 .max(self.scale(0.0, song).beat(width));
             let fraction = f64::from((pointer.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
@@ -2044,7 +2090,7 @@ impl Arrangement {
         if !rect.is_positive() {
             return;
         }
-        let length = Self::content_end(song).max(self.follow_end).max(right);
+        let length = self.content_end(song).max(self.follow_end).max(right);
         let per_beat = f64::from(rect.width()) / length;
         let x_at = |beat: f64| rect.left() + (beat * per_beat) as f32;
         let painter = ui.painter().with_clip_rect(rect);
@@ -2141,7 +2187,7 @@ impl Arrangement {
         let frozen = live_freeze.is_none()
             && crate::freeze::Edit::of(route) == Some(crate::freeze::Edit::Unfreeze);
         let response = ui.interact(
-            target,
+            target.intersect(ui.clip_rect()),
             ui.id().with(("track-header", track.id)),
             if track.kind == "Return" {
                 Sense::click()
@@ -2824,13 +2870,12 @@ impl Arrangement {
             response.on_hover_cursor(cursor)
         } else if response.hover_pos().is_some_and(|p| edge_at(p.x).is_some()) {
             response.on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
-        } else {
-            response.on_hover_cursor(egui::CursorIcon::Grab)
-        };
-        let response = if shaping {
+        } else if shaping || ui.input(|i| i.pointer.any_down() || i.pointer.any_released()) {
             response
         } else {
-            response.on_hover_text(&clip.title)
+            response
+                .on_hover_cursor(egui::CursorIcon::Grab)
+                .on_hover_text_at_pointer(&clip.title)
         };
         if response.has_focus() {
             if let Some(action) = ui.input_mut(clipboard_shortcut) {
