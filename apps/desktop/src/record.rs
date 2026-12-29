@@ -2356,10 +2356,10 @@ fn f2269_recording_refresh_updates_selected_sources_without_forgetting_choices()
         error: None,
     };
     app.settings.set_midi_inventory(Ok(inventory(&[2, 17])));
-    let expected: Vec<_> = (2..=17).collect();
+    let selected: Vec<_> = (2..=17).chain([1]).collect();
     assert_eq!(
         app.settings.selected_midi_sources(),
-        expected
+        selected
             .iter()
             .map(|&id| (id, id == 2 || id == 17))
             .collect::<Vec<_>>()
@@ -2371,13 +2371,13 @@ fn f2269_recording_refresh_updates_selected_sources_without_forgetting_choices()
     );
     assert_eq!(
         app.settings.selected_midi_sources(),
-        expected
+        selected
             .iter()
-            .map(|&id| (id, id == 17))
+            .map(|&id| (id, id == 17 || id == 1))
             .collect::<Vec<_>>()
     );
     let take = app.recording.input_settings(&app.settings.current);
-    assert_eq!(take.midi_ports, expected);
+    assert_eq!(take.midi_ports, [17, 1]);
     assert_eq!(
         app.settings
             .current
@@ -2394,7 +2394,7 @@ fn f2269_recording_refresh_updates_selected_sources_without_forgetting_choices()
     app.settings.set_midi_inventory(Ok(inventory(&[1, 2, 3])));
     assert_eq!(
         app.settings.selected_midi_sources(),
-        expected.iter().map(|&id| (id, id <= 3)).collect::<Vec<_>>()
+        selected.iter().map(|&id| (id, id <= 3)).collect::<Vec<_>>()
     );
 }
 
