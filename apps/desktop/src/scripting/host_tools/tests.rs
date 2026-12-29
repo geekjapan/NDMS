@@ -75,8 +75,11 @@ fn result(app: &Desktop) -> &Value {
 fn f2315_virtual_ports_require_permission_review_and_drain_only_on_confirmation() {
     let (_root, _, project) = super::super::tests::fixture(
         br#"tool({can:'change', params:{send:yesNo(false)}, run({send}){
-        if (send) return nota.controller_inject({portName:'Synthetic',bytes:'B0 07 7F'});
-        return nota.controller_sent({portName:'Synthetic'});
+        if (send) {
+            const uid=nota.controller_inject({portName:'Synthetic',bytes:'B0 07 7F'});
+            return uid.split(':')[1];
+        }
+        return nota.controller_sent({portName:'Synthetic'}).includes('B0 07 7F');
     }});"#,
     );
     let ctx = Context::default();
@@ -118,10 +121,11 @@ fn f2315_virtual_ports_require_permission_review_and_drain_only_on_confirmation(
     grant(&mut app, "controller_inject");
     let id = run(&mut app, &ctx, send).unwrap();
     dispatch(&mut app, &ctx, Intent::ResolveEdits { id, confirm: true });
-    assert_eq!(result(&app), "test:Synthetic");
     assert!(has_port(&app));
     app.poll_midi_controller(&ctx);
     app.poll_midi_controller(&ctx);
+    finish_review(&mut app, &ctx);
+    assert_eq!(result(&app), "Synthetic");
     let session = &mut app.workspace.as_mut().unwrap().session;
     let volume =
         |session: &ProjectSession| session.document().manifest()["tracks"][0]["volume"].clone();
@@ -137,14 +141,12 @@ fn f2315_virtual_ports_require_permission_review_and_drain_only_on_confirmation(
         let id = run(&mut app, &ctx, receive.clone()).unwrap();
         dispatch(&mut app, &ctx, Intent::ResolveEdits { id, confirm });
     }
-    assert!(
-        result(&app).as_str().unwrap().contains("B0 07 7F"),
-        "{}",
-        result(&app)
-    );
+    finish_review(&mut app, &ctx);
+    assert_eq!(result(&app), true);
     let id = run(&mut app, &ctx, receive).unwrap();
     dispatch(&mut app, &ctx, Intent::ResolveEdits { id, confirm: true });
-    assert_eq!(result(&app), "");
+    finish_review(&mut app, &ctx);
+    assert_eq!(result(&app), false);
 }
 
 fn audio_project(source: &[u8]) -> (tempfile::TempDir, Context, Desktop) {
@@ -250,16 +252,14 @@ fn finish_export(app: &mut Desktop, ctx: &Context) {
         app.tick_export(ctx);
         std::thread::sleep(Duration::from_millis(1));
     }
-    app.scripts
-        .poll_host(&app.workspace.as_ref().unwrap().session, ctx);
-    assert!(app.scripts.host_job.is_none());
+    finish_review(app, ctx);
 }
 
 const EXPORT: &[u8] =
     br#"tool({can:'destroy',params:{stems:yesNo(false),long:yesNo(false)},run({stems,long}){
     const totalBeats=long ? 2048 : 0.25;
-    if(stems) return nota.export_stems({folder:'Hint',totalBeats,startBeat:0.25});
-    return nota.export_master({path:'Hint.wav',totalBeats,startBeat:0.25});
+    if(stems) return nota.export_stems({folder:'Hint',totalBeats,startBeat:0.25}) + 10;
+    return nota.export_master({path:'Hint.wav',totalBeats,startBeat:0.25}).toUpperCase();
 }});"#;
 
 #[test]
@@ -290,9 +290,9 @@ fn f2315_export_uses_owner_destinations_and_only_reports_written_audio() {
         assert!(app.scripts.feedback.is_none());
         finish_export(&mut app, &ctx);
         if is_stems {
-            assert_eq!(result(&app), 2);
+            assert_eq!(result(&app), 12);
         } else {
-            assert_eq!(result(&app), "export-1");
+            assert_eq!(result(&app), "EXPORT-1");
         }
     }
     let audio = ndms_media::Audio::read(&mix).unwrap();
@@ -354,8 +354,10 @@ fn f2315_export_protects_existing_data_and_cancels_active_writes() {
 
 const ANALYZE: &[u8] = br#"tool({can:'change',params:{operation:{type:'text'}},run({operation}){
     const trackId=nota.get_overview().tracks[0].id, clipIndex=0;
-    if(operation==='stems') return nota.separate_stems({trackId,clipIndex});
-    return nota.convert_audio_to_midi({trackId,clipIndex,mode:operation});
+    const result=operation==='stems' ? nota.separate_stems({trackId,clipIndex})
+        : nota.convert_audio_to_midi({trackId,clipIndex,mode:operation});
+    log(operation, result.stemTrackIds?.length ?? result.notes);
+    return result;
 }});"#;
 
 fn share_models(app: &mut Desktop, ctx: &Context) {
@@ -412,6 +414,14 @@ fn f2315_analyze_local_clip_reviews_receipts_undo_redo_and_reopen() {
         assert!(app.scripts.feedback.is_none());
         finish_analysis(&mut app, &ctx);
         let receipt = result(&app).clone();
+        let count = match operation {
+            "stems" => 4,
+            "melody" => 1,
+            _ => 2,
+        };
+        let completion = app.scripts.feedback.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(completion.outcome.log, [format!("{operation} {count}")]);
+        assert!(matches!(completion.effect, CompletionEffect::ProjectEdit));
         let session = &mut app.workspace.as_mut().unwrap().session;
         let changed = session.document().manifest().clone();
         let tracks = &changed["tracks"];

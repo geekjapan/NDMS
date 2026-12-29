@@ -393,6 +393,7 @@ fn f2315_script_panel_grants_one_virtual_operation_and_shows_the_owner_receipt()
     assert!(!app.midi_monitor.has_test_port("test:Demo"));
     press(&mut app, &ctx, "Send to test port");
     assert!(app.midi_monitor.has_test_port("test:Demo"));
+    finish(&mut app, &ctx);
     assert_eq!(outcome(&app).result, "test:Demo");
     assert!(
         frame(&mut app, &ctx, None)

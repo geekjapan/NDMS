@@ -58,7 +58,7 @@ impl Access {
         if !names.is_empty() {
             ui.collapsing("Local host permissions", |ui| {
                 ui.label("Review one request per Run. Closing Scripts ends access.");
-                ui.label("For presets, pack scans and downloads, the script runs again on the original snapshot with the confirmed result. It can print or return values only. A script error cannot undo a completed request.");
+                ui.label("After confirmation, scripts can use the result on the original snapshot. They can print or return values only. A script error cannot undo a completed request.");
                 for name in names {
                     let label = match name {
                         "controller_inject" => "Send MIDI to a virtual test port",
@@ -158,7 +158,7 @@ pub(super) fn prompt(ui: &mut Ui, name: &str, args: &Value) -> [&'static str; 2]
         } else {
             "Review a stem export?"
         });
-        ui.label("Choose a new destination in the next dialog. Export stops playback. The script console receives only a receipt or file count.");
+        ui.label("Choose a new destination in the next dialog. Export stops playback. The script receives only a receipt or file count.");
         ui.monospace(args.to_string());
         return ["Review export", "Cancel"];
     }
@@ -168,7 +168,7 @@ pub(super) fn prompt(ui: &mut Ui, name: &str, args: &Value) -> [&'static str; 2]
         } else {
             "Review audio to MIDI conversion?"
         });
-        ui.label("Confirm the source clip in the next dialog. Only track IDs, clip index or note count appear in the console.");
+        ui.label("Confirm the source clip in the next dialog. The script receives only track IDs, clip index or note count.");
         ui.monospace(args.to_string());
         return ["Review analysis", "Cancel"];
     }
@@ -195,6 +195,7 @@ enum Phase {
 
 pub(super) struct Running {
     outcome: RunResult,
+    expected: Stamp,
     phase: Phase,
     cancel: Cancellation,
     export: bool,
@@ -232,6 +233,7 @@ impl Running {
                 if !current || stamp != completed {
                     return Some(Err(after_commit("Permission or project changed.")));
                 }
+                self.expected = completed;
                 self.outcome.result = value;
                 let Some(next) = next.take() else {
                     return Some(Ok(completed));
@@ -252,7 +254,7 @@ impl Running {
                 None
             }
             Phase::Result(rx) => {
-                if !current || stamp != self.outcome.stamp {
+                if !current || stamp != self.expected {
                     return Some(Err(after_commit("Permission or project changed.")));
                 }
                 match rx.try_recv() {
@@ -312,7 +314,7 @@ impl ScriptPanel {
                 job.outcome.stamp = completed;
                 Ok(Completion::run(job.outcome, edited))
             }
-            None if current && stamp == job.outcome.stamp => {
+            None if current && stamp == job.expected => {
                 self.host_job = Some(job);
                 ctx.request_repaint_after(std::time::Duration::from_millis(50));
                 return;
@@ -409,6 +411,7 @@ impl Desktop {
             let lease = Arc::downgrade(&review.host_tools.lease);
             self.scripts.host_job = Some(Running {
                 outcome,
+                expected: action.stamp,
                 export: matches!(request.action(), ndms_mcp::HostAction::Export(_)),
                 phase: Phase::Owner(reply, next.map(Box::new)),
                 cancel,
@@ -419,9 +422,32 @@ impl Desktop {
         match result {
             Ok(None) => {}
             Ok(Some(request)) => {
+                #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+                let injected = matches!(
+                    request.action(),
+                    ndms_mcp::HostAction::Controller(ndms_mcp::ControllerAction::Inject { .. })
+                );
                 self.route_mcp_request(ctx, request);
                 if let Some(workspace) = &self.workspace {
                     self.scripts.poll_host(&workspace.session, ctx);
+                }
+                // The virtual port acknowledges enqueueing before its mappings edit the project.
+                // Apply them in this dispatch, before accepting any later revision.
+                #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+                if injected
+                    && self
+                        .scripts
+                        .host_job
+                        .as_ref()
+                        .is_some_and(Running::reading_result)
+                {
+                    self.poll_midi_controller(ctx);
+                    if let (Some(job), Some(workspace)) =
+                        (&mut self.scripts.host_job, &self.workspace)
+                        && workspace.session.stamp().generation == action.stamp.generation
+                    {
+                        job.expected = workspace.session.stamp();
+                    }
                 }
             }
             Err(error) => self.scripts.feedback = Some(Err(error)),

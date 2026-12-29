@@ -78,7 +78,16 @@ impl Request {
     pub(crate) fn needs_result(&self) -> bool {
         matches!(
             self.name.as_str(),
-            "install_downloads" | "remove_downloads" | "save_preset" | "scan_sample_packs"
+            "controller_inject"
+                | "controller_sent"
+                | "export_master"
+                | "export_stems"
+                | "convert_audio_to_midi"
+                | "separate_stems"
+                | "install_downloads"
+                | "remove_downloads"
+                | "save_preset"
+                | "scan_sample_packs"
         )
     }
 
@@ -359,12 +368,19 @@ mod tests {
         let inject = "nota.controller_inject({portName:'Local',bytes:'90 3C 7F'});";
         let sent = "nota.controller_sent({portName:'Local'});";
         assert!(run(&names, "read", inject).is_err());
-        assert!(run(&names, "change", &format!("{inject}{sent}")).is_err());
         assert!(
             run(
                 &names,
                 "change",
-                &format!("{inject}nota.set_tempo({{bpm:90}});")
+                &format!("try {{ {inject} }} catch (_) {{ {sent} }}")
+            )
+            .is_err()
+        );
+        assert!(
+            run(
+                &names,
+                "change",
+                &format!("nota.set_tempo({{bpm:90}});{inject}")
             )
             .is_err()
         );
