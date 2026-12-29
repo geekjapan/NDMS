@@ -2170,11 +2170,14 @@ impl Desktop {
                     );
                 };
                 if class == ViewportClass::Embedded {
+                    // Embedded windows are measured on the parent viewport.
+                    let heights = mixer::heights(ctx, ctx.viewport_id());
+                    let chrome = dock::WINDOW_HEADER + ctx.style().spacing.item_spacing.y;
                     let mut open = true;
                     egui::Window::new(tr("Mixer"))
                         .id(egui::Id::new("Mixer"))
-                        .min_height(heights.minimum + dock::WINDOW_HEADER)
-                        .default_height(heights.natural + dock::WINDOW_HEADER)
+                        .min_height(heights.minimum + chrome)
+                        .default_height(heights.natural + chrome)
                         .open(&mut open)
                         .show(ctx, &mut content);
                     return (!open, false);

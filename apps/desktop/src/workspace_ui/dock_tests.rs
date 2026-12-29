@@ -1233,3 +1233,43 @@ fn a_short_window_can_shrink_the_mixer_scroll_to_the_last_track_and_close_the_do
         assert!(rect(&view.frame(vec![]), MIXER).is_none());
     }
 }
+
+#[test]
+fn embedded_mixer_keeps_its_footer_inside_the_resized_window() {
+    let mut view = Harness::new(Preferences::default());
+    assert!(view.context.embed_viewports());
+    view.activate("Pop out");
+    let window = |view: &Harness| {
+        view.context
+            .memory(|memory| memory.area_rect(eframe::egui::Id::new("Mixer")).unwrap())
+    };
+    for _ in 0..4 {
+        view.frame(vec![]);
+    }
+    let resize = |view: &mut Harness, dy| {
+        let start = window(view).center_bottom() - vec2(0., 1.);
+        view.frame(vec![Event::PointerMoved(start), pointer(start, true)]);
+        let end = start + vec2(0., dy);
+        view.frame(vec![Event::PointerMoved(end)]);
+        view.frame(vec![pointer(end, false)]);
+    };
+    resize(&mut view, 120.);
+    let expanded = window(&view);
+    resize(&mut view, -240.);
+    assert!(window(&view).height() < expanded.height());
+    for mode in ["Stereo Map", "Strips"] {
+        view.activate(mode);
+        view.frame(vec![]);
+        let output = view.frame(vec![]);
+        let bounds = window(&view);
+        for label in ["Dock mixer", "Compact", "MIDI routes"] {
+            let control = rect(&output, label).unwrap();
+            assert!(
+                bounds.contains_rect(control),
+                "{label} {control:?} in {bounds:?}"
+            );
+        }
+    }
+    view.activate("Dock mixer");
+    assert!(rect(&view.frame(vec![]), MIXER).is_some());
+}
