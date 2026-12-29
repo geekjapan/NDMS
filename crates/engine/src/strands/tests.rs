@@ -409,6 +409,41 @@ fn instruments_racks_routes_and_live_input_match_the_serial_render_bit_for_bit()
 }
 
 #[test]
+fn tracks_that_key_each_other_match_the_serial_render_bit_for_bit() {
+    // Two kits duck each other's snare. One of the keys reads the previous block.
+    let song = |keyed: bool| {
+        let kit = |source: usize, part: i32| {
+            let source = if keyed { json!(source) } else { json!(-1) };
+            json!({"type":1, "instrument":{"kind":12}, "midiClips":notes(36), "volume":0.4,
+                   "devices":[{"builtinKind":1, "params":[-45,12,0.1,40,0,0,100,1],
+                               "sidechainSource":source, "sidechainPart":part}]})
+        };
+        let tracks = json!([
+            kit(1, 1), kit(0, 1), kit(3, -1), kit(2, -1),
+            {"type":1, "instrument":{"kind":6}, "midiClips":notes(48), "volume":0.3}
+        ]);
+        ProjectDocument::new()
+            .with_manifest(json!({"formatVersion":39, "transport":{"bpm":120}, "tracks":tracks}))
+            .unwrap()
+    };
+    let threads = RenderThreads::new(Some(3));
+    let (doc, plain) = (song(true), song(false));
+    for block in [64, 333, 512] {
+        let mut serial = Renderer::prepare(&doc, RATE).unwrap();
+        let mut parallel = parallel_song(&doc, &threads);
+        let blocks = 16_384 / block;
+        let expected = render(&mut serial, blocks, block);
+        render(&mut parallel, blocks, block).check(&expected, &format!("block {block}"));
+        assert!(parallel.waves.as_ref().unwrap().stats.completed.load(Relaxed) > 0);
+        let plain = render(&mut Renderer::prepare(&plain, RATE).unwrap(), blocks, block);
+        for strip in 2..6 {
+            assert_ne!(expected.0[&strip], plain.0[&strip], "strip {strip}");
+        }
+    }
+    assert_eq!(threads.pool().unwrap().health().failed_workers(), 0);
+}
+
+#[test]
 fn a_track_that_renders_alone_shares_its_chains_and_voices_bit_for_bit() {
     // RenderGraphWaves.cpp:126 and 668. The reference waits for load as well.
     let threads = RenderThreads::new(Some(3));
