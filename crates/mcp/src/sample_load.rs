@@ -555,6 +555,8 @@ pub(crate) fn info(
 pub(crate) struct SharedSample<'a> {
     pub(crate) asset: &'a PreparedAudio,
     pub(crate) detected_root: Option<u8>,
+    /// The catalog name that the owner shared. Empty for a sample shared without one.
+    pub(crate) name: &'a str,
 }
 
 struct SampleTarget<'a, 'host> {
@@ -660,7 +662,7 @@ impl crate::host_request::HostPublications {
 
 pub(crate) fn approved_sample<'a>(
     session: &'a ProjectSession,
-    published: &crate::host_request::HostPublications,
+    published: &'a crate::host_request::HostPublications,
     track: TrackId,
     kind: SampleInstrumentKind,
 ) -> Option<(SharedSample<'a>, PreparedSampleInfo)> {
@@ -668,17 +670,21 @@ pub(crate) fn approved_sample<'a>(
     let grant = target.grant.filter(|grant| grant.kind == kind)?;
     target.asset.check_backing().ok()?;
     let mut sample = session.sample_instrument_info(track, kind).ok()??;
-    if let Some(reference) = &grant.catalog_reference {
-        if published.sample_loads.get(reference)? != &sample.name {
+    let name = if let Some(reference) = &grant.catalog_reference {
+        let name = published.sample_loads.get(reference)?;
+        if name != &sample.name {
             return None;
         }
+        name
     } else {
         sample.name.clear();
-    }
+        ""
+    };
     Some((
         SharedSample {
             asset: target.asset,
             detected_root: grant.backing.detected_root,
+            name,
         },
         sample,
     ))

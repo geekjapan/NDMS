@@ -265,10 +265,12 @@ fn approved_custom_instrument_leaf_exposes_normalized_cv_input() {
 
     manifest["tracks"][0]["cvLinks"][0]["param"] = json!(9);
     let invalid = doc.with_manifest(manifest).unwrap();
-    assert!(matches!(
-        Renderer::prepare_with_custom(&invalid, RATE, &programs),
-        Err(ndms_engine::RenderError::InvalidSetting(reason)) if reason.contains("Custom instrument CV")
-    ));
+    // RenderRoutingPlan.cpp 187-192: a parameter past the instrument's count is inert.
+    let mut renderer = Renderer::prepare_with_custom(&invalid, RATE, &programs).unwrap();
+    renderer
+        .process_track_tap(&mut [[0.0; 2]; 8], 0, &mut tap)
+        .unwrap();
+    assert_eq!(tap, [[0.5, -0.5]; 8]);
 }
 
 #[test]
