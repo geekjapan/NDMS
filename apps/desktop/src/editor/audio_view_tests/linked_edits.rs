@@ -123,7 +123,7 @@ fn f0909_pitch_steps_change_the_speed_of_plain_clips_and_only_the_pitch_of_warpe
         let original = session.document().manifest().clone();
         let (screen, _) = view.draw(&session, 0, 0., vec![]);
         // The step starts at the rounded value.
-        let (_, edits) = view.click(&session, 0, 0., &screen, "Raise pitch");
+        let (_, edits) = view.click(&session, 0, 0., &screen, "+");
         assert!(matches!(
             edits[..],
             [Command::SetClipPitch { semitones: 12., .. }]
@@ -142,7 +142,13 @@ fn f0909_pitch_steps_change_the_speed_of_plain_clips_and_only_the_pitch_of_warpe
         session.undo(session.stamp()).unwrap();
         assert_eq!(session.document().manifest(), &original);
 
-        let clip = view.selection.clip.unwrap();
+        let clip = session
+            .clip_id(
+                session.track_id(0).unwrap(),
+                ndms_session::ClipKind::Audio,
+                0,
+            )
+            .unwrap();
         for bad in [-48.5, 49., f64::NAN] {
             let edit = [Command::SetClipPitch {
                 clip,
@@ -156,9 +162,9 @@ fn f0909_pitch_steps_change_the_speed_of_plain_clips_and_only_the_pitch_of_warpe
         }];
         session.apply(session.stamp(), &edit).unwrap();
         let (screen, _) = view.draw(&session, 0, 0., vec![]);
-        let (screen, edits) = view.click(&session, 0, 0., &screen, "Raise pitch");
+        let (screen, edits) = view.click(&session, 0, 0., &screen, "+");
         assert!(edits.is_empty());
-        let (_, edits) = view.click(&session, 0, 0., &screen, "Lower pitch");
+        let (_, edits) = view.click(&session, 0, 0., &screen, "−");
         assert!(matches!(
             edits[..],
             [Command::SetClipPitch { semitones: 47., .. }]
