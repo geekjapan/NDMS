@@ -44,6 +44,8 @@ pub use input::{
 pub use input::{InputPort, InputWriter, input_port};
 pub use monitor::OutputMonitor;
 use monitor::{MonitorControl, MonitorEndpoint};
+#[doc(hidden)]
+pub use silent::StepClock;
 #[cfg(target_os = "macos")]
 pub use workgroup::AudioWorkgroupObserver;
 

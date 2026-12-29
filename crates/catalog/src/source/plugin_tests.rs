@@ -133,6 +133,47 @@ fn approved_public_vst3_verifies_release_and_keeps_previous_build_on_failed_upda
 }
 
 #[test]
+fn f1687_public_tar_release_follows_one_redirect_and_installs() {
+    const RELEASE: &str =
+        "https://github.com/example/fixture/releases/download/v2.0/plugin-linux.tar.gz";
+    let Some(module) = crate::payload::plugin_module("Synth.vst3") else {
+        return;
+    };
+    let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+        Vec::new(),
+        flate2::Compression::fast(),
+    ));
+    let mut header = tar::Header::new_gnu();
+    header.set_size(9);
+    tar.append_data(
+        &mut header,
+        Path::new("Synth.vst3").join(&module),
+        &b"synthetic"[..],
+    )
+    .unwrap();
+    let bytes = tar.into_inner().unwrap().finish().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::new(root.path().to_owned());
+    let catalog = load(index("2.0", &bytes, RELEASE));
+    let key = catalog.packages()[0].key.clone();
+    let redirect = ureq::http::Response::builder()
+        .status(302)
+        .header("Location", REDIRECT)
+        .body(ureq::Body::builder().data(Vec::<u8>::new()));
+    serve(RELEASE, redirect.unwrap());
+    serve(REDIRECT, data(bytes));
+    let plan = store
+        .plan_desktop_install(&catalog, std::slice::from_ref(&key))
+        .unwrap();
+    store
+        .apply(plan, "INSTALL", &Cancellation::default(), |_| {})
+        .unwrap();
+    let bundle = store.installed_plugin_path(&key).unwrap().unwrap();
+    assert_eq!(fs::read(bundle.join(module)).unwrap(), b"synthetic");
+    RESPONSES.with_borrow_mut(|q| assert!(q.take().unwrap().is_empty()));
+}
+
+#[test]
 fn public_vst3_requires_the_publishers_release_and_a_supported_build() {
     if crate::payload::plugin_module("Synth.vst3").is_none() {
         return;
@@ -142,6 +183,8 @@ fn public_vst3_requires_the_publishers_release_and_a_supported_build() {
     for url in [
         "https://github.com/other/fixture/releases/download/v2/plugin.zip",
         "https://github.com/example/fixture/archive/v2.zip",
+        "https://github.com/example/fixture/archive/v2.tar.gz",
+        "https://github.com/example/fixture/releases/download/v2/plugin.exe",
         "https://github.com/example/fixture/releases/download/v2/plugin.zip?key=1",
         "https://github.com/example/fixture/releases/download/v2/../plugin.zip",
         "https://github.com.invalid/example/fixture/releases/download/v2/plugin.zip",

@@ -30,6 +30,63 @@ impl Output {
     }
 }
 
+/// Renders a silent output one block at a time on the caller's thread.
+#[doc(hidden)]
+pub struct StepClock {
+    endpoint: AudioEndpoint,
+    monitor: MonitorEndpoint,
+    config: OutputConfig,
+    counters: Arc<Counters>,
+    buffer: Vec<f32>,
+}
+
+impl StepClock {
+    pub fn step(&mut self) {
+        write_output(
+            &mut self.endpoint,
+            &mut self.buffer,
+            &self.config,
+            &self.counters,
+            &mut self.monitor,
+            std::convert::identity,
+        );
+    }
+}
+
+impl Output {
+    /// A silent output whose transport moves only on [`StepClock::step`], so that a test can
+    /// place an action between two blocks however slowly the machine runs.
+    #[doc(hidden)]
+    pub fn open_stepped(renderer: Renderer, stamp: GraphStamp) -> (Self, StepClock) {
+        let config = Self::negotiate_silent().config;
+        let (control, endpoint) = ndms_realtime::connect(renderer, stamp);
+        let counters = Arc::new(Counters::default());
+        let (monitor, audition, monitor_endpoint) = monitor::connect();
+        let frames = config.buffer_frames.expect("fixed silent clock");
+        let clock = StepClock {
+            endpoint,
+            monitor: monitor_endpoint,
+            buffer: vec![0.0; frames as usize * usize::from(config.channels)],
+            config: config.clone(),
+            counters: counters.clone(),
+        };
+        let output = Self {
+            #[cfg(target_os = "macos")]
+            workgroup_host: Default::default(),
+            stream: Some(audio::Stream::Silent(Clock {
+                closing: Arc::default(),
+                thread: None,
+            })),
+            control,
+            monitor,
+            audition,
+            config,
+            counters,
+        };
+        (output, clock)
+    }
+}
+
 impl Clock {
     pub(super) fn start(
         config: OutputConfig,
@@ -86,6 +143,26 @@ impl Drop for Clock {
             let _ = thread.join();
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn stepped_output_moves_only_when_stepped() {
+    let stamp = GraphStamp {
+        generation: 1,
+        revision: 1,
+    };
+    let renderer = Renderer::prepare(&ProjectDocument::new(), 48_000).unwrap();
+    let (mut output, mut clock) = Output::open_stepped(renderer, stamp);
+    assert!(output.config().is_silent() && output.is_available());
+    output.control().play();
+    assert_eq!(output.status().callback_count, 0);
+    for block in 1..=3 {
+        clock.step();
+        assert_eq!(output.snapshot().position, block * 512);
+        assert_eq!(output.status().callback_count, block);
+    }
+    assert!(output.status().problem.is_none());
 }
 
 #[cfg(test)]

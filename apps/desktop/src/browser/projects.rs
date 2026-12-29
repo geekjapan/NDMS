@@ -93,6 +93,8 @@ pub(super) struct Projects {
     refresh_at: Option<Instant>,
     worker: Option<Job>,
     rows: Arc<Cache>,
+    /// The folder in Documents, once made, for as long as the user has chosen none.
+    default_folder: Option<PathBuf>,
 }
 
 type Cache = BTreeMap<PathBuf, Entry>;
@@ -107,6 +109,16 @@ impl Drop for Job {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Relaxed);
     }
+}
+
+fn open_projects_folder(path: &Path) -> Result<PathBuf, String> {
+    let folder = path
+        .canonicalize()
+        .map_err(|error| format!("Could not open projects folder: {error}"))?;
+    if folder.parent().is_none() || !folder.is_dir() || folder.to_str().is_none() {
+        return Err("Choose a projects directory with a Unicode path.".into());
+    }
+    Ok(folder)
 }
 
 impl BrowserState {
@@ -143,30 +155,37 @@ impl BrowserState {
         bundle_name(path)
             && (known
                 || self
-                    .preferences
-                    .projects_folder
-                    .as_deref()
+                    .projects_folder()
                     .is_some_and(|folder| path.parent() == Some(folder)))
             && manifest_file(path).is_ok()
     }
 
-    pub(super) fn projects_location(&self) -> Option<&Path> {
+    pub(super) fn projects_folder(&self) -> Option<&Path> {
         self.preferences
             .projects_folder
             .as_deref()
+            .or(self.projects.default_folder.as_deref())
+    }
+
+    pub(super) fn projects_location(&self) -> Option<&Path> {
+        self.projects_folder()
             .or_else(|| self.library_locations().projects.as_deref())
     }
 
     pub(super) fn set_projects_folder(&mut self, path: &Path) -> Result<(), String> {
-        let folder = path
-            .canonicalize()
-            .map_err(|error| format!("Could not open projects folder: {error}"))?;
-        if folder.parent().is_none() || !folder.is_dir() || folder.to_str().is_none() {
-            return Err("Choose a projects directory with a Unicode path.".into());
-        }
-        self.preferences.projects_folder = Some(folder);
+        self.preferences.projects_folder = Some(open_projects_folder(path)?);
         self.projects.refresh();
         self.dirty = true;
+        Ok(())
+    }
+
+    pub(super) fn use_default_projects_folder(&mut self) -> Result<(), String> {
+        let Some(folder) = self.library_locations().projects.clone() else {
+            return Ok(());
+        };
+        super::user_dirs::create_default_folder(&folder)?;
+        self.projects.default_folder = Some(open_projects_folder(&folder)?);
+        self.projects.refresh();
         Ok(())
     }
 
@@ -191,7 +210,7 @@ impl BrowserState {
                     if ui.small_button("Projects folder…").clicked() {
                         self.requests.push(Request::ChooseProjectsFolder);
                     }
-                    if self.preferences.projects_folder.is_none()
+                    if self.projects_folder().is_none()
                         && let Some(path) = self.projects_location()
                         && ui
                             .small_button("Use default folder")
@@ -208,6 +227,7 @@ impl BrowserState {
                     {
                         self.preferences.projects_folder = None;
                         self.dirty = true;
+                        self.requests.push(Request::UseDefaultProjectsFolder);
                     }
                 });
             });
@@ -231,16 +251,14 @@ impl BrowserState {
         });
         self.dirty |= sort != self.preferences.projects_sort;
 
+        let folder = self.projects_folder().map(Path::to_path_buf);
         let state = &mut self.projects;
         let known = &mut state.sources.known;
         if !current.as_os_str().is_empty() && !known.iter().any(|path| path == current) {
             known.push(current.to_path_buf());
         }
-        if state.sources.folder != self.preferences.projects_folder {
-            state
-                .sources
-                .folder
-                .clone_from(&self.preferences.projects_folder);
+        if state.sources.folder != folder {
+            state.sources.folder = folder;
             state.refresh();
         }
         state.poll(ui.ctx(), self.state_root.as_deref());
@@ -484,6 +502,7 @@ impl Projects {
             sources: self.sources.clone(),
             show_trash: self.show_trash,
             rows: self.rows.clone(),
+            default_folder: self.default_folder.clone(),
             ..Default::default()
         }
     }
@@ -620,7 +639,10 @@ impl Entry {
             if let Some(key) = summary.key {
                 parts.push(key.short().into());
             }
-            parts.push(time_text(summary.seconds, 0));
+            if summary.length_beats > 0.0 {
+                let seconds = summary.length_beats * 60.0 / summary.bpm;
+                parts.push(time_text(seconds.round_ties_even(), 0));
+            }
             parts.push(if summary.tracks == 1 {
                 "1 track".into()
             } else {
@@ -637,7 +659,8 @@ impl Entry {
 struct Summary {
     bpm: f64,
     key: Option<ProjectKey>,
-    seconds: f64,
+    // End of the last arrangement clip at the project's own tempo, as Nota counts it.
+    length_beats: f64,
     tracks: usize,
 }
 
@@ -726,7 +749,7 @@ fn read_summary(
         return None;
     }
     let key = transport["key"].as_str().and_then(ProjectKey::parse);
-    let tempo = TempoMap::from_manifest(&manifest).ok()?;
+    let tempo = TempoMap::constant(bpm).ok()?;
     let mut geometry = BTreeMap::new();
     let mut end = 0.0_f64;
     let mut tracks = 0;
@@ -774,11 +797,10 @@ fn read_summary(
             }
         }
     }
-    let seconds = tempo.seconds_at(end);
-    seconds.is_finite().then_some(Summary {
+    end.is_finite().then_some(Summary {
         bpm,
         key,
-        seconds,
+        length_beats: end,
         tracks,
     })
 }
