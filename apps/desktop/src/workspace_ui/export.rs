@@ -28,6 +28,7 @@ pub(crate) struct ExportForm {
     custom_end: String,
     loop_beats: (f64, f64),
     full_end: f64,
+    tail_beats: f64,
     meter: MeterMap,
     tempo: TempoMap,
 }
@@ -54,7 +55,8 @@ impl ExportForm {
             .filter(|&(start, end)| {
                 start.is_finite() && end.is_finite() && start >= 0.0 && end > start
             })
-            .unwrap_or_else(|| (0.0, meter.beat_at_bar(4)));
+            // MainWindow.Files.cs uses the first 16 beats for an unset loop.
+            .unwrap_or((0.0, 16.0));
         Self {
             draft: ExportDraft {
                 mode: files::ExportMode::Mix,
@@ -77,6 +79,11 @@ impl ExportForm {
             loop_beats,
             // Playback duration also includes the renderer's estimated effect tails.
             full_end: workspace.song.end_beat,
+            // ExportWindow snapshots the transport numerator when the dialog opens.
+            tail_beats: transport["timeSigNumerator"]
+                .as_i64()
+                .unwrap_or(4)
+                .clamp(1, 32) as f64,
             meter,
             tempo: workspace.song.tempo.clone(),
         }
@@ -285,7 +292,7 @@ impl ExportForm {
                 position_text(&self.meter, end),
             )));
             let end = if options.one_bar_tail {
-                end + self.meter.at_beat(end).marker.beats_per_bar()
+                end + self.tail_beats
             } else {
                 end
             };
