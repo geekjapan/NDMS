@@ -8,6 +8,7 @@ use super::{DeviceKind, Resolved, Value, json, keys, physical};
 pub(super) enum Profile {
     Physical,
     Keys,
+    Twin,
 }
 
 impl Resolved<'_> {
@@ -18,6 +19,7 @@ impl Resolved<'_> {
         match self.kind {
             2 => Some(Profile::Physical),
             16 => Some(Profile::Keys),
+            18 => Some(Profile::Twin),
             _ => None,
         }
     }
@@ -28,6 +30,7 @@ impl Profile {
         match self {
             Self::Physical => "nota-physical",
             Self::Keys => "nota-keys",
+            Self::Twin => "nota-twin",
         }
     }
 
@@ -35,6 +38,23 @@ impl Profile {
         match self {
             Self::Physical => physical::profile(),
             Self::Keys => keys::profile(),
+            Self::Twin => self.info(
+                super::twin::READ_GUIDE,
+                None,
+                json!([]),
+                &[
+                    ("summary", "string"),
+                    ("morphPercent", "number"),
+                    ("voiceMode", "string"),
+                    ("voices", "integer"),
+                    ("activeVoices", "integer"),
+                    ("parts", "object"),
+                    ("sound", "object[]"),
+                    ("routes", "object[]"),
+                    ("guide", "string"),
+                ],
+                json!([{"name":"part","type":"string","description":null,"required":false}]),
+            ),
         }
     }
 

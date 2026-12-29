@@ -80,3 +80,37 @@ fn f2204_physical_reports_the_patch_without_inventing_measured_partials() {
         assert_eq!(result(&read())["readouts"], edited["readouts"]);
     });
 }
+
+#[test]
+fn f2204_twin_counts_sounding_voices_independently_of_the_limit_and_part() {
+    with_instrument(18, |client, device| {
+        for part in ["lo", "up"] {
+            let state = result(&client.tool(
+                "get_device_state",
+                json!({"device":device,"options":{"part":part}}),
+                None,
+            ));
+            assert_eq!(state["readouts"]["activeVoices"], 0);
+            assert_eq!(state["readouts"]["voices"], 12);
+        }
+        let state = result(&client.tool(
+            "set_device_params",
+            json!({"device":device,"raw":[{"id":"voices","value":0.25}]}),
+            None,
+        ));
+        assert_eq!(state["readouts"]["voices"], 6);
+        assert_eq!(state["readouts"]["activeVoices"], 0);
+        let check = result(&client.tool(
+            "get_device_state",
+            json!({"device":device,"raw":true}),
+            None,
+        ));
+        assert_eq!(check, state);
+        let profile = describe(client, &device, "nota-twin");
+        assert_eq!(profile["readOptions"][0]["name"], "part");
+        assert_eq!(
+            profile["readouts"][4],
+            json!({"name":"activeVoices","type":"integer"})
+        );
+    });
+}

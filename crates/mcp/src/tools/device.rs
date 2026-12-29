@@ -311,6 +311,19 @@ impl Resolved<'_> {
                 view["readouts"] = match profile {
                     Profile::Keys => keys::readouts(parameters, None),
                     Profile::Physical => physical::readouts(parameters, &[], 0.),
+                    // A raw edit previews the staged lower part, including any changed routes.
+                    Profile::Twin => {
+                        use ndms_instruments::twin_authoring::{TwinPart, TwinProgram};
+                        let program = TwinProgram::from_instrument(document, self.node)
+                            .map_err(|_| "Twin program could not be read")?;
+                        let routes = program
+                            .routes(TwinPart::Lower)
+                            .map_err(|_| "Twin routes could not be read")?;
+                        let values = program
+                            .parameters()
+                            .map_err(|_| "Twin parameters could not be read")?;
+                        twin::readouts(ndms_session::twin::TwinPart::Lower, &values, &routes, None)?
+                    }
                 };
             }
         }
@@ -875,7 +888,7 @@ pub(super) fn query(
                         .then(|| instrument_raw(resolved.kind, &values))
                         .transpose()?;
                     let mut view = state(resolved.identity(), parameters, transport.playing);
-                    view["readouts"] = twin::readouts(part, &values, &routes)?;
+                    view["readouts"] = twin::readouts(part, &values, &routes, None)?;
                     return Ok(view);
                 }
                 if resolved.kind == 12

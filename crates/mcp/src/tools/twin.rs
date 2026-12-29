@@ -182,6 +182,24 @@ fn twin_motion_summary(reading: &TwinPattern) -> Vec<String> {
         .collect()
 }
 
+pub(super) const READ_GUIDE: &str = concat!(
+    "Read a Nota Twin track (built-in instrument kind 18 — a 12-voice analog poly whose every sound control has a side A and ",
+    "a side B, and Morph sweeps between them; two parts, Lower and Upper, layered or split). part 'lo' or 'up' picks the ",
+    "part to read. Returns a summary, the parts' layout (Single / Layer / Split, split key, voice share, the part the ",
+    "sequencer plays), the morph position, voice mode and voice count, the main ",
+    "sound controls with both sides' values (Differs = the morph moves it), every matrix route (slot, source, destination, ",
+    "depth on A and on B in %), and an id guide for set_device_params raw id. Null if the track isn't a Twin.",
+);
+
+const GUIDE: &str = concat!(
+    "Ids: '<part>.<side>.<name>' for the sound (part lo = Lower, side a / b; e.g. lo.b.ldcut), '<part>.<name>' for ",
+    "side-less part params (lo.morph, lo.voicemode, lo.glide, lo.vol, lo.octave), bare names for the patch (voices, padx, ",
+    "bendrange; mode 0 Single / 0.5 Layer / 1 Split, splitkey = first Upper key / 127, share 0 / .25 / .5 / .75 / 1 = Lower ",
+    "2 / 4 / 6 / 8 / 10 voices). ",
+    "Morph 0 = side A, 1 = side B. Matrix: up to 64 routes per part, each a source, a destination and a depth per side ",
+    "(−100..100 %); use set_twin_route.",
+);
+
 pub(super) fn profile_part(options: &Value) -> Result<TwinPart, String> {
     if options.as_object().is_some_and(|options| {
         options.keys().any(|key| key != "part")
@@ -196,6 +214,7 @@ pub(super) fn readouts(
     part: TwinPart,
     values: &[f32],
     routes: &[TwinRoute],
+    active_voices: Option<usize>,
 ) -> Result<Value, String> {
     const CONTROLS: [(&str, &str); 22] = [
         ("o1wave", "Osc1 Wave"),
@@ -288,10 +307,10 @@ pub(super) fn readouts(
     );
     Ok(
         json!({"summary":summary,"morphPercent":(morph * 10.).round_ties_even() / 10.,
-        "voiceMode":voice_mode,"voices":voices,"activeVoices":null,
+        "voiceMode":voice_mode,"voices":voices,"activeVoices":active_voices.unwrap_or_default(),
         "parts":{"layout":layout_name,"splitKey":split_key,"lowerVoices":lower,"upperVoices":voices-lower,"sequencerPlays":sequencer_plays},
         "sound":sound,"routes":routes,
-        "guide":"Saved sound controls: A and B are normalized 0–1. Morph blends the two sides. Route depths are in percent."}),
+        "guide":GUIDE}),
     )
 }
 
@@ -600,4 +619,17 @@ pub(super) fn edit(
     };
     session.commit_preview(preview).map_err(session_error)?;
     Ok(result)
+}
+
+#[test]
+fn f2204_twin_uses_the_instrument_voice_count_for_either_part() {
+    let values = ndms_instruments::parameter_values(18, None).unwrap();
+    for part in [TwinPart::Lower, TwinPart::Upper] {
+        let idle = readouts(part, &values, &[], None).unwrap();
+        let sounding = readouts(part, &values, &[], Some(5)).unwrap();
+        assert_eq!(idle["activeVoices"], 0);
+        assert_eq!(sounding["activeVoices"], 5);
+        assert_eq!(sounding["voices"], 12);
+        assert_eq!(sounding["parts"], idle["parts"]);
+    }
 }
