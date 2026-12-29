@@ -19,12 +19,23 @@ pub(super) fn fixture(source: &[u8]) -> (tempfile::TempDir, PathBuf, ProjectSess
     let file = format!("scripting/{id}.js");
     let path = bundle.join(&file);
     fs::write(&path, source).unwrap();
+    // History hashes normalized text, while review needs the original bytes.
+    let fingerprint = if let Ok(text) = std::str::from_utf8(source) {
+        let normalized = text
+            .strip_prefix('\u{feff}')
+            .unwrap_or(text)
+            .replace("\r\n", "\n")
+            .replace('\r', "\n");
+        ndms_catalog::sha256(normalized.as_bytes())
+    } else {
+        ndms_catalog::sha256(source)
+    };
     fs::write(
         bundle.join("project.json"),
         json!({
             "formatVersion": 38,
             "scripting": { "items": [{ "id": id, "file": file, "kind": "script", "name": "Synthetic",
-                "fingerprint": ndms_catalog::sha256(source) }] }
+                "fingerprint": fingerprint }] }
         })
         .to_string(),
     )
