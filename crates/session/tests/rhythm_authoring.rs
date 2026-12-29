@@ -280,6 +280,57 @@ fn root_edit_keeps_sample_settings_and_checks_instrument_family() {
 }
 
 #[test]
+fn replacing_a_missing_rhythm_sample_keeps_voice_metadata_and_undo_restores_the_reference() {
+    let document = ProjectDocument::new()
+        .with_manifest(json!({"formatVersion":39,"tracks":[{"type":1,"instrument":{
+            "kind":12,"voiceSamples":[
+                {"voice":2,"sample":"samples/missing.wav","synth":true,"name":"Old",
+                 "source":"obsolete.wav","extra":{"color":17}},
+                {"voice":2,"sample":"","future":42}
+            ]
+        }}]}))
+        .unwrap();
+    let before = document.manifest().clone();
+    let mut session = ProjectSession::new(document);
+    let track = session.track_id(0).unwrap();
+    let asset = ndms_project::PreparedAudio::stage(
+        std::sync::Arc::new(ndms_media::Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.25; 2]; 128],
+        }),
+        1,
+    )
+    .unwrap();
+    session
+        .assign_prepared_sample(
+            session.stamp(),
+            ndms_session::PreparedSampleTarget::RhythmVoice { track, voice: 2 },
+            asset,
+            60,
+            "Sample 3",
+        )
+        .unwrap();
+    let check = |document: &ProjectDocument| {
+        assert!(document.warnings().is_empty(), "{:?}", document.warnings());
+        let rows = &document.manifest()["tracks"][0]["instrument"]["voiceSamples"];
+        assert_eq!(rows[0]["extra"], json!({"color":17}));
+        assert_eq!(rows[0]["name"], "Sample 3");
+        assert_eq!(rows[0]["synth"], false);
+        assert!(rows[0].get("source").is_none());
+        assert_eq!(rows[1], json!({"voice":2,"sample":"","future":42}));
+    };
+    check(session.document());
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    assert!(!session.document().warnings().is_empty());
+    session.redo(session.stamp()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = dir.path().join("restored.nota");
+    ndms_storage::save_as(session.document(), &bundle).unwrap();
+    check(&ProjectDocument::open(&bundle).unwrap());
+}
+
+#[test]
 fn rhythm_save_keeps_blank_voice_rows_and_refuses_a_missing_asset() {
     for (sample, can_save) in [
         (json!(""), true),
