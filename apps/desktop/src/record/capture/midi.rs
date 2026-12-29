@@ -279,6 +279,34 @@ impl Source {
         })
     }
 
+    pub(super) fn tracks(&self) -> impl Iterator<Item = usize> + '_ {
+        self.virtual_routes.keys().copied().chain(
+            self.hardware
+                .iter()
+                .flat_map(|(_, routes)| routes.tracks.iter().map(|&(track, _)| track)),
+        )
+    }
+
+    pub(super) fn close_track(&mut self, track: usize, generation: u64, frame: u64) {
+        self.virtual_routes.remove(&track);
+        self.gamepad.tracks.retain(|&(id, _)| id != track);
+        self.hardware.retain_mut(|(_, routes)| {
+            routes.tracks.retain(|&(id, _)| id != track);
+            !routes.tracks.is_empty()
+        });
+        for channel in 0..16 {
+            route_midi(
+                &mut self.sink,
+                &[(track, u16::MAX)],
+                generation,
+                frame,
+                None,
+                (channel, MidiEventKind::AllNotesOff),
+                None,
+            );
+        }
+    }
+
     pub(super) fn virtual_midi(&mut self, host_time: u64, event: MidiEvent) -> Result<(), String> {
         let Some(routes) = self.virtual_routes.get(&event.track) else {
             return Ok(());

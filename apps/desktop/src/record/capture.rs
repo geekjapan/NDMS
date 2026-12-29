@@ -1709,6 +1709,36 @@ impl Capture {
         None
     }
 
+    pub(super) fn disarm_midi(&mut self, _track: usize) -> bool {
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        if (self.arrangement_beat.is_some() || self.rolling())
+            && let Some(midi) = &self.midi
+            && midi.tracks().any(|id| id == _track)
+        {
+            if self.bus.is_none()
+                && self.input.is_none()
+                && self
+                    .rolling
+                    .as_ref()
+                    .is_none_or(|r| r.bus_routes.is_empty())
+                && !midi.tracks().any(|id| id != _track)
+            {
+                return true;
+            }
+            let status = self.input.as_ref().map(Input::status);
+            let generation = self.origin.stamp.generation;
+            let frame = self.current_frame();
+            let midi = self.midi.as_mut().unwrap();
+            if let Err(problem) =
+                midi.poll(status, self.rate, generation, None, self.span.punch_out)
+            {
+                self.report.problem.get_or_insert(problem);
+            }
+            midi.close_track(_track, generation, frame);
+        }
+        false
+    }
+
     pub(super) fn virtual_midi(&mut self, _host_time: u64, _event: ndms_midi::MidiEvent) {
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         if let Some(midi) = &mut self.midi

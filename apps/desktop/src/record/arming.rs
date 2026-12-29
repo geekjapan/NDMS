@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use eframe::egui::Context;
 use ndms_session::{Command, ProjectSession, Stamp, TrackId};
 
-use super::{Origin, Phase, RecordingState};
+use super::{Origin, Phase, RecordingAction, RecordingState};
 use crate::Desktop;
 use crate::mixer::group_link::GroupLinks;
 
@@ -73,6 +73,10 @@ impl Desktop {
             if !matches!(rows[index]["type"].as_u64().unwrap_or(0), 0 | 1) {
                 return false;
             }
+            if !value && rows[index]["armed"] == true && rows[index]["type"] != 1 {
+                self.status("Stop the audio recording before disarming its input.");
+                return true;
+            }
             updates.push((track, index, value));
         }
         let pending = self
@@ -82,12 +86,19 @@ impl Desktop {
                 generation: stamp.generation,
                 tracks: BTreeMap::new(),
             });
+        let mut stop = false;
         for (track, index, value) in updates {
+            if !value && let Phase::Capturing(capture) = &mut self.recording.phase {
+                stop |= capture.disarm_midi(index);
+            }
             if value == (rows[index]["armed"] == true) {
                 pending.tracks.remove(&track);
             } else {
                 pending.tracks.insert(track, value);
             }
+        }
+        if stop {
+            self.recording_action(RecordingAction::Stop, ctx);
         }
         ctx.request_repaint();
         true

@@ -135,6 +135,31 @@ impl Typing {
         }
     }
 
+    fn change_arms(&mut self, control: Option<&mut Control>, next: Vec<usize>) {
+        if next == self.armed {
+            return;
+        }
+        if let (Some(control), Some(graph)) = (control, self.stamp) {
+            let removed = self
+                .armed
+                .iter()
+                .copied()
+                .filter(|i| !next.contains(i))
+                .collect::<Vec<_>>();
+            if !removed.is_empty() {
+                for &pitch in self.presses.keys() {
+                    let _ = Self::send_note(
+                        control,
+                        graph,
+                        &removed,
+                        self.note_kind(None, pitch, false),
+                    );
+                }
+            }
+        }
+        self.armed = next;
+    }
+
     fn send(
         &self,
         control: Option<&mut Control>,
@@ -459,6 +484,19 @@ impl Desktop {
             ready.map(|w| &w.session),
             keys,
         );
+        if let Some(workspace) = ready
+            && let Some(pending) = self.recording.pending_arms(&workspace.session)
+        {
+            let tracks = keyboard_tracks(&workspace.session, |index, armed| {
+                workspace
+                    .session
+                    .track_id(index)
+                    .and_then(|track| pending.get(&track))
+                    .copied()
+                    .unwrap_or(armed)
+            });
+            typing.change_arms(output.control.as_deref_mut(), tracks.collect());
+        }
         if let Err(error) = typing.audition(
             output.control.as_deref_mut(),
             ready.filter(|_| editing).and(audition),
@@ -601,12 +639,19 @@ impl Desktop {
 }
 
 fn armed_tracks(session: &ndms_session::ProjectSession) -> impl Iterator<Item = usize> + '_ {
+    keyboard_tracks(session, |_, armed| armed)
+}
+
+fn keyboard_tracks<'a>(
+    session: &'a ndms_session::ProjectSession,
+    enabled: impl Fn(usize, bool) -> bool + 'a,
+) -> impl Iterator<Item = usize> + 'a {
     array(&session.document().manifest()["tracks"])
         .iter()
         .enumerate()
-        .filter_map(|(index, track)| {
+        .filter_map(move |(index, track)| {
             (track["type"] == 1
-                && track["armed"] == true
+                && enabled(index, track["armed"] == true)
                 && ndms_session::MidiInputRouting::from_track(track).channels_for(None) & 1 != 0)
                 .then_some(index)
         })
