@@ -299,7 +299,8 @@ pub(in crate::devices_editor::racks) fn show(
             let chain = &rack.chains[index];
             ui.push_id(("pad-detail", key), |ui| {
                 if selection.rename {
-                    if let Some(name) = edit_name(ui, "Pad name", &chain.controls.name, edit.stamp)
+                    if let Some(name) =
+                        edit_name(ui, "Pad name", &chain.controls.name, edit.stamp, false)
                     {
                         edit.apply(RackEdit::SetChainName { chain: index, name });
                         selection.rename = false;

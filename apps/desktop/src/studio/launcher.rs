@@ -2491,6 +2491,12 @@ fn show_track(
     if header.clicked() {
         input.select_track = Some(track.id);
     }
+    if crate::workspace_ui::pointer_double_click(&header) && track.kind != TrackKind::Return {
+        input.track_navigation = Some((
+            track.id,
+            crate::arrangement::add_track::TrackNavigation::Rename,
+        ));
+    }
     TrackMenu::context(&header, |ui| {
         let kind = language.text(match track.kind {
             TrackKind::Audio => "Audio",

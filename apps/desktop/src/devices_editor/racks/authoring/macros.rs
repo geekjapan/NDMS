@@ -9,7 +9,9 @@ use ndms_session::{DeviceKind, RackEdit, RackMappingCurve, RackMappingTarget, Ra
 
 use super::super::{ChainDetails, ChildAddress, ChildDetails, collapse_title, parameter_groups};
 use super::zones::{Bar, bar};
-use super::{ChainControls, RackControls, RackEditor, edit_name, scalar};
+use super::{
+    ChainControls, RackControls, RackEditor, ask_rename, edit_name, keep_open, scalar, takes_rename,
+};
 use crate::{mixer, theme};
 
 const MAPPING_LIMIT: usize = 8192;
@@ -370,7 +372,8 @@ impl Macros {
     pub(super) fn show_slots(&self, ui: &mut Ui, edit: &mut RackEditor<'_>, graphs: bool) {
         for (index, name) in self.names.iter().enumerate() {
             let title = self.title(index);
-            egui::CollapsingHeader::new(collapse_title(ui, &title))
+            let row = ui.id().with(("macro-name", index));
+            let header = egui::CollapsingHeader::new(collapse_title(ui, &title))
                 .id_salt(index)
                 .show(ui, |ui| {
                     let position = if graphs {
@@ -396,7 +399,9 @@ impl Macros {
                     } else {
                         None
                     };
-                    if let Some(name) = edit_name(ui, "Macro name", name, edit.stamp) {
+                    if let Some(name) =
+                        edit_name(ui, "Macro name", name, edit.stamp, takes_rename(ui, row))
+                    {
                         edit.apply(RackEdit::SetMacro {
                             index,
                             value: None,
@@ -429,7 +434,23 @@ impl Macros {
                     {
                         self.mapping(ui, id, mapping, edit, position);
                     }
-                });
+                })
+                .header_response;
+            let mut rename = crate::workspace_ui::pointer_double_click(&header);
+            header.context_menu(|ui| {
+                if graphs && ui.button("Map").clicked() {
+                    edit.mapping = Some(index);
+                    ui.close();
+                }
+                if ui.button("Rename").clicked() {
+                    rename = true;
+                    ui.close();
+                }
+            });
+            if rename {
+                keep_open(ui, header.id);
+                ask_rename(ui.ctx(), row);
+            }
         }
     }
 

@@ -5687,6 +5687,66 @@ mod tests {
         assert_eq!(session.document().manifest(), &imported);
     }
 
+    /// The wheel steps the demo input of an effect preset. BrowserView.PresetPreview.cs.
+    #[test]
+    fn f2154_wheel_over_the_demo_input_steps_through_the_demos() {
+        let ctx = Context::default();
+        theme::install_offscreen(&ctx, false);
+        let mut desktop = crate::Desktop::empty(None, Vec::new());
+        desktop.workspace = Some(crate::Workspace::new(ProjectDocument::new(), &ctx, false));
+        desktop.browser_visible = true;
+        desktop.show_mixer = false;
+        desktop.show_inspector = false;
+        let effect: Vec<_> = ndms_effects::builtin_parameters(4)
+            .unwrap()
+            .iter()
+            .map(|parameter| parameter.default)
+            .collect();
+        desktop.browser.preferences.presets = serde_json::from_value(serde_json::json!([
+            {"name": "Preview utility", "family": "Audio", "kind": 4, "params": effect},
+        ]))
+        .unwrap();
+        assert!(desktop.browser.reveal_manual_tab("ui:browser.tab.presets"));
+        let _ = desktop_frame(&ctx, &mut desktop, vec![]);
+        click_label(&ctx, &mut desktop, "Preview utility");
+        let choices: Vec<_> = audition::Demo::CHOICES
+            .into_iter()
+            .filter(|choice| *choice != audition::Demo::Sample)
+            .collect();
+        let start = desktop.browser.preferences.preset_preview.demo;
+        let first = choices.iter().position(|choice| *choice == start).unwrap();
+        for (notches, step) in [(-1.0, 1), (-1.0, 2), (1.0, 1)] {
+            // Wait until the row with the demo input is drawn.
+            let at = (0..200).find_map(|_| {
+                let frame = desktop_frame(&ctx, &mut desktop, vec![]);
+                let at = frame.shapes.iter().find_map(|paint| match &paint.shape {
+                    egui::Shape::Text(text) if text.galley.text().starts_with("Demo input · ") => {
+                        Some(text.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                });
+                if at.is_none() {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                at
+            });
+            let at = at.expect("demo input");
+            desktop_frame(&ctx, &mut desktop, vec![egui::Event::PointerMoved(at)]);
+            desktop_frame(
+                &ctx,
+                &mut desktop,
+                vec![egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: vec2(0.0, notches),
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            let demo = desktop.browser.preferences.preset_preview.demo;
+            assert_eq!(demo, choices[(first + step) % choices.len()]);
+        }
+        assert!(!desktop.workspace.as_ref().unwrap().session.can_undo());
+    }
+
     #[test]
     fn preset_audition_leaves_the_open_song_and_its_undo_and_redo_unchanged() {
         let ctx = Context::default();

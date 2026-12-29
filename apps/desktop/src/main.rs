@@ -805,6 +805,7 @@ impl Desktop {
         );
         app.playback.load_audio_settings(storage, &mut app.devices);
         app.recording.load_input_device(storage);
+        app.recording.restore_count_in(&app.settings.current);
         app
     }
 

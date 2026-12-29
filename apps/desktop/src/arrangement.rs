@@ -48,6 +48,7 @@ mod loop_outline;
 mod meter_track;
 mod modular;
 pub(crate) use modular::ModularHeaders;
+mod overview;
 mod sections;
 mod selection;
 pub(crate) use sections::ArrangementCommand;
@@ -1228,7 +1229,10 @@ impl Arrangement {
                 self.fit(1.0_f64.max(song.end_beat), timeline_width);
             }
         }
-        if !tempo_mapping.active() && self.clip_press.is_none() && ui.rect_contains_pointer(bounds)
+        if !tempo_mapping.active()
+            && self.clip_press.is_none()
+            && ui.rect_contains_pointer(bounds)
+            && !ui.input(|input| self.sizing.takes_wheel(input))
         {
             let (pointer, scroll, zoom, shifted) = ui.input(|input| {
                 (
@@ -1547,7 +1551,7 @@ impl Arrangement {
         } else {
             0.
         };
-        let scroll = rows.show(
+        let mut scroll = rows.show(
             egui::ScrollArea::vertical()
                 .id_salt("arrangement-tracks")
                 .max_height((body.height() - master_height).max(0.0))
@@ -2139,6 +2143,10 @@ impl Arrangement {
         );
         self.sizing.column_handle(ui, body, columns);
         self.sizing.advance(ui, scroll.inner);
+        if ui.rect_contains_pointer(bounds) {
+            let header = columns.split(body).0;
+            self.wheel_rows(ui, session, song, (&outline, &rows), header, &mut scroll);
+        }
         // The desktop dispatches the edit first. A failed batch keeps its error notice.
         let mut scenes = result.commands.iter().filter_map(|edit| match edit {
             Command::ArrangementClipToSession { scene, .. } => Some(*scene + 1),
@@ -2254,37 +2262,6 @@ impl Arrangement {
             })
             .min_by(|a, b| (*a - beat).abs().total_cmp(&(*b - beat).abs()))
             .unwrap_or(snapped)
-    }
-
-    fn navigate_overview(&mut self, ui: &Ui, rect: Rect, song: &Song, width: f32) {
-        if !rect.is_positive() {
-            return;
-        }
-        let response = ui.interact(
-            rect,
-            ui.id().with("overview-scroll"),
-            Sense::click_and_drag(),
-        );
-        response.widget_info(|| {
-            WidgetInfo::labeled(WidgetType::Button, true, "Scroll arrangement overview")
-        });
-        let response = response.on_hover_text("Drag to scroll the arrangement");
-        if let Some(pointer) = response
-            .interact_pointer_pos()
-            .filter(|_| response.clicked() || response.dragged())
-        {
-            let length = self
-                .content_end(song)
-                .max(self.follow_end)
-                .max(self.scale(0.0, song).beat(width));
-            let fraction = f64::from((pointer.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
-            let at_pointer = Scale::new(0.0, fraction * length, self.pixels_per_beat, &song.tempo);
-            let next = at_pointer.beat(-width * 0.5).max(0.0);
-            if (next - self.first_beat).abs() > 1e-9 {
-                self.suspend_follow();
-                self.first_beat = next;
-            }
-        }
     }
 
     fn overview(

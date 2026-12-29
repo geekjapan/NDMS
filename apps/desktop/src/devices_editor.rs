@@ -3498,4 +3498,52 @@ mod tests {
         ));
         assert!(editor.poll_plugin(&ctx, Some(&session)).is_none());
     }
+
+    /// The chain is a vertical list here, so the wheel moves it up and down.
+    #[test]
+    fn f2154_the_wheel_scrolls_the_device_chain() {
+        let ctx = test_context();
+        let mut editor = DeviceEditor::default();
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        let create = Command::CreateTrack {
+            kind: TrackKind::Audio,
+            name: "Long chain".into(),
+        };
+        session.apply(session.stamp(), &[create]).unwrap();
+        let track = session.track_id(0).unwrap();
+        for index in 0..12 {
+            let insert = Command::InsertDevice {
+                track,
+                kind: DeviceKind::Audio,
+                builtin_kind: 4,
+                index,
+            };
+            session.apply(session.stamp(), &[insert]).unwrap();
+        }
+        let titles = |shapes: &[egui::epaint::ClippedShape]| {
+            shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) if text.galley.text() == "Utility" => Some(text.pos.y),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+        let before = titles(&shapes);
+        let over = text_position(&shapes, "Utility");
+        let wheel = Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -40.0),
+            modifiers: Modifiers::NONE,
+        };
+        let events = vec![Event::PointerMoved(over), wheel];
+        let (_, edits) = frame_with_events(&ctx, &mut editor, &session, track, events);
+        assert!(edits.is_empty());
+        for _ in 0..12 {
+            frame(&ctx, &mut editor, &session, track, None);
+        }
+        let after = titles(&frame(&ctx, &mut editor, &session, track, None).0);
+        assert!(after[0] < before[0] - 20.0, "{before:?} {after:?}");
+    }
 }

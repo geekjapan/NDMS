@@ -58,6 +58,7 @@ pub(in crate::studio) struct Editor {
     signals: Signals,
     selected_paths: bool,
     fit: bool,
+    panning: bool,
     canvas_transform: egui::emath::TSTransform,
     summaries: bool,
     viewport: Option<(Stamp, View, Option<TrackId>, Rect, Pos2)>,
@@ -413,6 +414,7 @@ impl Editor {
             r.union(Rect::from_min_size(p.position, p.size))
         });
         let fitted = self.fit && !self.detached && bounds.is_positive();
+        let panned = shortcuts::pan(ui, ui.available_rect_before_wrap(), &mut self.panning);
         let mut canvas;
         let mut transform = egui::emath::TSTransform::IDENTITY;
         let mut min = min;
@@ -428,6 +430,7 @@ impl Editor {
             scroll_offset = (half - available * 0.5).max(Vec2::ZERO);
             &mut canvas
         } else {
+            scroll_offset = (scroll_offset - panned).max(Vec2::ZERO);
             ui
         };
         self.canvas_transform = transform;
@@ -435,6 +438,10 @@ impl Editor {
         let viewport = egui::ScrollArea::both()
             .id_salt("routing-graph-scroll")
             .auto_shrink([false, false])
+            .scroll_source(egui::scroll_area::ScrollSource {
+                drag: !self.panning,
+                ..egui::scroll_area::ScrollSource::ALL
+            })
             .scroll_offset(scroll_offset)
             .show(ui, |ui| {
                 let size = (max - min + Vec2::splat(16.0)).max(available);
@@ -669,12 +676,17 @@ impl Editor {
                         );
                     }
 
-                    if header_response.clicked() {
+                    if header_response.clicked() && !self.panning {
                         self.focused = Some(node.id);
                         input.select_track = node.owner;
                     }
-                    let moved = header_response.drag_delta();
-                    let resized = grip_response.drag_delta();
+                    let [moved, resized] = [&header_response, &grip_response].map(|response| {
+                        if self.panning {
+                            Vec2::ZERO
+                        } else {
+                            response.drag_delta()
+                        }
+                    });
                     if moved != Vec2::ZERO || resized != Vec2::ZERO {
                         let positions = if scope.is_some() {
                             &mut layout.track_positions
@@ -874,7 +886,7 @@ impl Editor {
                                     } else {
                                         response.drag_started_by(egui::PointerButton::Primary)
                                     };
-                                if starts_patch {
+                                if starts_patch && !self.panning {
                                     self.cv = cv::Editor::default();
                                     self.patch = Some((stamp, port));
                                 }
@@ -888,7 +900,7 @@ impl Editor {
                                     }
                                 }
                                 if cv_source {
-                                    if response.clicked() {
+                                    if response.clicked() && !self.panning {
                                         self.patch = None;
                                         self.cv.start(graph, node, port);
                                     }

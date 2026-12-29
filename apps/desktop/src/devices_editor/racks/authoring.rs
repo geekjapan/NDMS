@@ -672,13 +672,18 @@ impl ChainControls {
         edit: &mut RackEditor<'_>,
     ) {
         self.insertion(ui, kind, display, chain, edit);
-        ui.collapsing("Chain settings", |ui| {
-            self.mix(ui, kind, chain, edit);
-            if let Some(name) = edit_name(ui, "Chain name", &self.name, edit.stamp) {
-                edit.apply(RackEdit::SetChainName { chain, name });
-            }
-            self.zones(ui, kind, chain, edit);
-        });
+        let row = chain_row_id(edit.device(), chain);
+        let asked = ui.data(|data| data.get_temp(rename_key())) == Some(row);
+        egui::CollapsingHeader::new("Chain settings")
+            .open(asked.then_some(true))
+            .show(ui, |ui| {
+                self.mix(ui, kind, chain, edit);
+                let rename = takes_rename(ui, row);
+                if let Some(name) = edit_name(ui, "Chain name", &self.name, edit.stamp, rename) {
+                    edit.apply(RackEdit::SetChainName { chain, name });
+                }
+                self.zones(ui, kind, chain, edit);
+            });
         self.actions(ui, kind, display, chain, chains, edit);
     }
 
@@ -1068,7 +1073,46 @@ fn device_menu(
     .inner
 }
 
-fn edit_name(ui: &mut Ui, label: &str, original: &str, stamp: Stamp) -> Option<String> {
+fn rename_key() -> egui::Id {
+    egui::Id::new("rack-rename")
+}
+
+pub(super) fn chain_row_id(rack: DeviceId, chain: usize) -> egui::Id {
+    egui::Id::new(("rack-chain-name", rack, chain))
+}
+
+/// Asks for the name of the row in place. The next `takes_rename` of that row answers.
+pub(super) fn ask_rename(ctx: &egui::Context, row: egui::Id) {
+    ctx.data_mut(|data| data.insert_temp(rename_key(), row));
+    ctx.request_repaint();
+}
+
+/// The second click of a double click closes the row that the first one opened.
+pub(super) fn keep_open(ui: &Ui, header: egui::Id) {
+    use egui::collapsing_header::CollapsingState;
+    let mut state = CollapsingState::load_with_default_open(ui.ctx(), header, false);
+    state.set_open(true);
+    state.store(ui.ctx());
+}
+
+fn takes_rename(ui: &Ui, row: egui::Id) -> bool {
+    let key = rename_key();
+    ui.data_mut(|data| {
+        let asked = data.get_temp::<egui::Id>(key) == Some(row);
+        if asked {
+            data.remove::<egui::Id>(key);
+        }
+        asked
+    })
+}
+
+fn edit_name(
+    ui: &mut Ui,
+    label: &str,
+    original: &str,
+    stamp: Stamp,
+    rename: bool,
+) -> Option<String> {
     ui.push_id(label, |ui| {
         let key = ui.id().with("name-draft");
         let base = (stamp.generation, stamp.revision);
@@ -1086,11 +1130,19 @@ fn edit_name(ui: &mut Ui, label: &str, original: &str, stamp: Stamp) -> Option<S
                         .char_limit(1024),
                 )
                 .labelled_by(heading.id);
+            if rename {
+                entry.request_focus();
+                mixer::select_all(ui, entry.id, &value);
+            }
             commit = (entry.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)))
                 || ui
                     .add_enabled(value != original, egui::Button::new("Apply name"))
                     .clicked();
         });
+        eprintln!(
+            "DEBUG {label} {original:?} {value:?} commit {commit} rename {rename} focus {:?}",
+            ui.memory(|m| m.focused())
+        );
         if commit && value != original {
             ui.data_mut(|data| data.remove::<((u64, u64), String)>(key));
             return Some(value);

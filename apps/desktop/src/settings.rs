@@ -1511,6 +1511,9 @@ impl Language {
 
             "General" => "一般",
             "Phrase lines" => "フレーズ区切り線",
+            "Count-in" => "カウントイン",
+            "1 bar" => "1 小節",
+            "2 bars" => "2 小節",
             "4 bars" => "4 小節",
             "8 bars" => "8 小節",
             "16 bars" => "16 小節",
@@ -2553,6 +2556,7 @@ pub struct Preferences {
     pub(crate) synthetic_gamepads: bool,
     pub(crate) gamepad_enabled: bool,
     pub(crate) gamepad_octave: i8,
+    pub(crate) count_in_bars: u8,
     pub(crate) session_grid: SessionGridOrientation,
     pub(crate) session_inspector: bool,
     pub(crate) dock_placement: crate::workspace_ui::dock::Placement,
@@ -2622,6 +2626,7 @@ impl Default for Preferences {
             synthetic_gamepads: false,
             gamepad_enabled: false,
             gamepad_octave: 0,
+            count_in_bars: 0,
             session_grid: SessionGridOrientation::default(),
             session_inspector: false,
             dock_placement: Default::default(),
@@ -2771,6 +2776,7 @@ impl Preferences {
         prefs.render_workers = prefs.render_workers.map(|count| count.min(64));
         prefs.normalize_midi_input_priority();
         prefs.gamepad_octave = prefs.gamepad_octave.clamp(-4, 4);
+        prefs.count_in_bars = prefs.count_in_bars.min(4);
         prefs.controller_lanes.normalize();
         prefs.appearance.normalize();
         // Profiles from before Fullscreen was registered may have used F11 elsewhere.

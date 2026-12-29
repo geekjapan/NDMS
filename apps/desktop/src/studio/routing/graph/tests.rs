@@ -722,3 +722,79 @@ fn missing_midi_sources_stay_visible_with_their_wires_and_cannot_start_patches()
     session.redo(session.stamp()).unwrap();
     assert_eq!(count(&session), 0);
 }
+
+/// ModularView.cs 2077-2099 and 2194 at ea4778c2.
+#[test]
+fn f2154_space_drag_and_middle_drag_pan_over_a_node_without_moving_it() {
+    let session = ProjectSession::new(project(json!([
+        {"name":"Guitar", "type":0}, {"name":"Keys", "type":0}, {"name":"Drums", "type":0},
+        {"name":"Bass", "type":0}, {"name":"Pad", "type":0}, {"name":"Choir", "type":0}
+    ])));
+    let mut graph = Surface::new(&session);
+    let space = |pressed| egui::Event::Key {
+        key: egui::Key::Space,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let middle = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Middle,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let names = ["Guitar · Output", "Keys · Output"];
+    let delta = egui::vec2(0.0, -40.0);
+    for held in [true, false] {
+        let button = |pos, pressed| {
+            if held {
+                pointer(pos, pressed)
+            } else {
+                middle(pos, pressed)
+            }
+        };
+        let before = names.map(|name| graph.bounds(name).min);
+        let from = graph.bounds(names[1]).center();
+        graph.frame(&session, vec![egui::Event::PointerMoved(from)]);
+        if held {
+            graph.frame(&session, vec![space(true)]);
+        }
+        graph.frame(&session, vec![button(from, true)]);
+        for step in [0.5, 1.0] {
+            let to = from + delta * step;
+            graph.frame(&session, vec![egui::Event::PointerMoved(to)]);
+        }
+        let input = graph.frame(&session, vec![button(from + delta, false)]);
+        assert!(input.commands.is_empty() && input.select_track.is_none());
+        graph.frame(&session, vec![space(false)]);
+        graph.frame(&session, vec![]);
+        for (name, before) in names.into_iter().zip(before) {
+            let moved = graph.bounds(name).min - before;
+            assert!((moved - delta).length() < 0.6, "{name}: {moved:?}");
+        }
+        assert!(
+            !graph
+                .studio
+                .routing
+                .layout
+                .as_ref()
+                .unwrap()
+                .positions
+                .contains_key(
+                    &graph
+                        .studio
+                        .routing
+                        .projection
+                        .as_ref()
+                        .unwrap()
+                        .1
+                        .nodes
+                        .iter()
+                        .find(|node| node.title == names[1])
+                        .unwrap()
+                        .id
+                )
+        );
+    }
+}

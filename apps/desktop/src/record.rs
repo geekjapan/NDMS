@@ -321,6 +321,14 @@ impl RecordingState {
         Some((selected, channels))
     }
 
+    pub(crate) fn count_in_bars(&self) -> u8 {
+        self.settings.count_in_bars
+    }
+
+    pub(crate) fn restore_count_in(&mut self, preferences: &Preferences) {
+        self.settings.count_in_bars = preferences.count_in_bars;
+    }
+
     #[cfg(test)]
     pub(crate) fn set_test_count_in(&mut self, bars: u8) {
         self.settings.count_in_bars = bars;

@@ -423,3 +423,40 @@ fn f0068_click_count_boundaries_pad_padding_and_playback_highlight() {
     assert!(selected(&next_bar, "Click 1: Strong"));
     assert!(!selected(&next_bar, "Click 32: Strong"));
 }
+
+/// MetronomeOptions.Build, Nota MetronomeOptions.cs 56-80 at ea4778c2.
+#[test]
+fn f2154_metronome_options_set_the_count_in_and_remember_it() {
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    crate::theme::install_offscreen(&ctx, false);
+    let mut app = Desktop::empty(None, Vec::new());
+    app.settings.current.language = Language::English;
+    app.replace(ProjectDocument::new(), &ctx);
+    let first = transport_frame(&ctx, &mut app, vec![]);
+    let (_, click) = button(&first, "Click");
+    for pressed in [true, false] {
+        let press = Event::PointerButton {
+            pos: click,
+            button: PointerButton::Secondary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        transport_frame(&ctx, &mut app, vec![Event::PointerMoved(click), press]);
+    }
+    let opened = transport_frame(&ctx, &mut app, vec![]);
+    transport_frame(&ctx, &mut app, vec![activate(&opened, "Options")]);
+    for (label, bars) in [("2 bars", 2), ("4 bars", 4), ("1 bar", 1), ("Off", 0)] {
+        let options = transport_frame(&ctx, &mut app, vec![]);
+        transport_frame(&ctx, &mut app, vec![activate(&options, label)]);
+        assert_eq!(app.recording.count_in_bars(), bars);
+        assert_eq!(app.settings.current.count_in_bars, bars);
+    }
+    let options = transport_frame(&ctx, &mut app, vec![]);
+    transport_frame(&ctx, &mut app, vec![activate(&options, "2 bars")]);
+    assert!(!app.workspace.as_ref().unwrap().session.can_undo());
+
+    let mut later = Desktop::empty(None, Vec::new());
+    later.recording.restore_count_in(&app.settings.current);
+    assert_eq!(later.recording.count_in_bars(), 2);
+}

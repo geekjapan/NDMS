@@ -890,6 +890,8 @@ impl Desktop {
     fn transport(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         self.metronome
             .poll_sounds(ctx, &mut self.settings.current, &mut self.playback);
+        // The recording setup changes the count-in as well.
+        self.settings.current.count_in_bars = self.recording.count_in_bars();
         let Some(workspace) = &self.workspace else {
             return;
         };

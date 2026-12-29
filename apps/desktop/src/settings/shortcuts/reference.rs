@@ -3,6 +3,9 @@
 
 use super::*;
 
+#[cfg(test)]
+mod proofs;
+
 pub(super) type Group = (&'static str, &'static [(&'static str, &'static str)]);
 
 #[rustfmt::skip]
@@ -199,6 +202,8 @@ pub(super) const GROUPS: &[Group] = &[
     ]),
 ];
 
+const ALT_ROW: (&str, &str) = ("Press and release Alt", "Open the menu");
+
 pub(super) fn show(ui: &mut egui::Ui, translation: &Translation, filter: &str) -> bool {
     let mut shown = false;
     for &(group, rows) in GROUPS {
@@ -207,8 +212,7 @@ pub(super) fn show(ui: &mut egui::Ui, translation: &Translation, filter: &str) -
             continue;
         }
         let mut heading = false;
-        let menu = (group == "View" && cfg!(not(target_os = "macos")))
-            .then_some(("Press and release Alt", "Open the menu"));
+        let menu = (group == "View" && cfg!(not(target_os = "macos"))).then_some(ALT_ROW);
         for &(keys, action) in menu.iter().chain(rows) {
             let gesture = if cfg!(target_os = "macos") {
                 keys.replace("Ctrl+", "Cmd+").replace("Alt+", "Option+")

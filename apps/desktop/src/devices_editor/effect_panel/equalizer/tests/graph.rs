@@ -395,3 +395,43 @@ fn f1330_f1433_wide_inspector_reads_meter_levels_and_auto_gain_or_lookahead() {
         assert!(editor::text_position(&out.shapes, &text).x > plot(&out).right());
     }
 }
+
+/// EqGraph.cs: Shift slows a node drag, and Shift+click joins bands that then move together.
+#[test]
+fn f2154_shift_click_selects_eq_bands_and_shift_drag_moves_them_finely() {
+    let ctx = editor::test_context();
+    let song = session(0);
+    let run = |events, modifiers| {
+        custom_frame(&ctx, &song, 620.0, events, modifiers, Scope::Partial(&[]))
+    };
+    let (initial, _) = run(vec![], Modifiers::NONE);
+    let (first, second) = (node(&initial, 100.0), node(&initial, 300.0));
+    let drag = |from: Pos2, by: egui::Vec2, modifiers| {
+        for events in [
+            vec![
+                Event::PointerMoved(from),
+                modified_button(from, true, modifiers),
+            ],
+            vec![Event::PointerMoved(from + by)],
+        ] {
+            assert!(run(events, modifiers).1.is_empty());
+        }
+        let edits = run(
+            vec![modified_button(from + by, false, modifiers)],
+            modifiers,
+        )
+        .1;
+        run(vec![], Modifiers::NONE);
+        edits
+    };
+    let up = egui::vec2(0.0, -20.0);
+    let whole = changed(&drag(second, up, Modifiers::NONE), 13);
+    let fine = changed(&drag(second, up, Modifiers::SHIFT), 13);
+    assert!((fine - whole * 0.15).abs() < 0.02, "{fine} {whole}");
+
+    assert!(drag(first, egui::Vec2::ZERO, Modifiers::NONE).is_empty());
+    assert!(drag(second, egui::Vec2::ZERO, Modifiers::SHIFT).is_empty());
+    let both = drag(second, up, Modifiers::NONE);
+    assert!((changed(&both, 13) - whole).abs() < 1e-6);
+    assert!((changed(&both, 8) - whole).abs() < 1e-6);
+}
