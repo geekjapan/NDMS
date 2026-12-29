@@ -3,7 +3,7 @@
 
 use eframe::egui::{self, FontId, Stroke, TextFormat, Ui};
 
-use super::{link, reference_url};
+use super::{followable, link};
 
 fn code_span(text: &str) -> Option<(&str, &str)> {
     let body = text.trim_start_matches('`');
@@ -170,7 +170,7 @@ pub(super) fn inline(ui: &mut Ui, line: &str, mut bold: bool) -> Option<String> 
             } else if let Some((label, url, rest)) =
                 hyperlink(text, &line[..line.len() - text.len()], strike)
             {
-                if text.starts_with('!') || reference_url(url).is_none() {
+                if text.starts_with('!') || !followable(url) {
                     job.append(label, 0.0, format);
                 } else {
                     if !job.text.is_empty() {

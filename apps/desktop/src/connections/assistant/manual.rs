@@ -14,11 +14,95 @@ pub(super) fn turn(question: &str, hits: &[ManualHit]) -> super::history::Turn {
     } else {
         hits.iter()
             .take(3)
-            .map(|hit| format!("**{}**\n\n{}", hit.title, hit.excerpt))
+            .map(citation)
             .collect::<Vec<_>>()
             .join("\n\n")
     };
     super::history::Turn::message(question.to_owned(), answer)
+}
+
+/// The link that starts a section's walkthrough. The manual's own section name follows it.
+pub(super) const SHOW_ME: &str = "nota:showme/";
+const QUOTE_LENGTH: usize = 600;
+
+/// NDMS's own questions. The bundled English manual answers each with a walkthrough.
+const EXAMPLES: [&str; 3] = [
+    "How do I write a few notes?",
+    "How do I record a guitar?",
+    "How do I export a song?",
+];
+
+/// One section of an answer, as AssistantReply.From in Nota ea4778c2 writes it.
+fn citation(hit: &ManualHit) -> String {
+    let title = hit.title.replace('[', "\\[").replace(']', "\\]");
+    let Some(topic) = manual_topic(hit.source) else {
+        return format!(
+            "### {title}\n\n{}\n\n[Nota reference]({})",
+            quote(hit.excerpt),
+            hit.source
+        );
+    };
+    let section = topic.reference;
+    let mut answer = format!(
+        "### {title}\n\n{}\n\n[Open in manual](nota-manual:{section})",
+        quote(topic.markdown)
+    );
+    if !topic.steps.is_empty() {
+        answer.push_str(&format!(" · [Show me]({SHOW_ME}{section})"));
+    }
+    answer
+}
+
+/// Whole blocks while they fit, else the first one up to the end of a sentence.
+fn quote(markdown: &str) -> String {
+    let mut blocks = Vec::<String>::new();
+    let (mut open, mut fence) = (false, false);
+    for line in markdown.lines() {
+        fence ^= line.trim_start().starts_with("```");
+        if !fence && line.trim().is_empty() {
+            open = false;
+        } else if open {
+            let block = blocks.last_mut().expect("an open block");
+            block.push('\n');
+            block.push_str(line);
+        } else {
+            blocks.push(line.to_owned());
+            open = true;
+        }
+    }
+    let length = |text: &str| text.chars().count();
+    let mut quoted = String::new();
+    for block in &blocks {
+        let block = block.trim_end();
+        if quoted.is_empty() {
+            let prose = !["```", "|", ">"].iter().any(|mark| block.starts_with(mark));
+            if prose && length(block) > QUOTE_LENGTH {
+                return cut_at_sentence(block);
+            }
+        } else if length(&quoted) + length(block) > QUOTE_LENGTH {
+            quoted.push_str("\n\n…");
+            break;
+        } else {
+            quoted.push_str("\n\n");
+        }
+        quoted.push_str(block);
+    }
+    quoted
+}
+
+fn cut_at_sentence(text: &str) -> String {
+    let limit = text
+        .char_indices()
+        .nth(QUOTE_LENGTH)
+        .map_or(text.len(), |(index, _)| index);
+    let head = &text[..limit];
+    let sentence = [". ", ".\n", "! ", "!\n", "? ", "?\n"]
+        .iter()
+        .filter_map(|end| head.rfind(end))
+        .max()
+        .map(|end| end + 1)
+        .filter(|&end| head[..end].chars().count() >= QUOTE_LENGTH / 3);
+    format!("{} …", text[..sentence.unwrap_or(limit)].trim_end())
 }
 
 #[derive(Default)]
@@ -45,6 +129,13 @@ impl Reader {
         self.walk = Some((topic, 0));
         self.entered = true;
         AssistantAction::Guide(self.anchor().unwrap())
+    }
+
+    /// Starts the walkthrough that a link in an answer names.
+    pub(super) fn show_me(&mut self, target: &str) -> Option<AssistantAction> {
+        let section = target.strip_prefix(SHOW_ME)?;
+        let topic = manual_topic(&format!("nota-manual:{section}"))?;
+        (!topic.steps.is_empty()).then(|| self.begin(topic))
     }
 
     fn follow(&mut self, ui: &Ui, target: &str) {
@@ -218,7 +309,7 @@ impl AssistantPanel {
                     ui,
                     egui::TextEdit::singleline(&mut self.search)
                         .hint_text("Search manual")
-                        .char_limit(256)
+                        .char_limit(2000)
                         .desired_width((ui.available_width() - 66.0).max(12.0)),
                 );
                 if input.changed() {
@@ -256,6 +347,20 @@ impl AssistantPanel {
                     .inner;
             }
         }
+        // The questions are English, so they are offered where English answers come first.
+        if self.search_results.is_none()
+            && self.search.is_empty()
+            && self.history.is_empty()
+            && matches!(self.manual_language, "" | "en")
+        {
+            for question in EXAMPLES {
+                if ui.add(theme::quiet_button(question).wrap()).clicked() {
+                    self.search = question.into();
+                    return Some(AssistantAction::Search);
+                }
+            }
+        }
+        let reader = &mut self.manual_reader;
         let results = self.search_results.as_deref()?;
         if results.is_empty() {
             ui.label(theme::secondary("No manual topics matched."));
@@ -501,5 +606,171 @@ mod tests {
                         .is_some_and(|label| label.contains("A new project"))
                 })
         );
+    }
+
+    fn view(
+        ctx: &egui::Context,
+        panel: &mut AssistantPanel,
+        events: Vec<egui::Event>,
+    ) -> (egui::FullOutput, Option<AssistantAction>) {
+        let mut action = None;
+        let output = ctx.run(
+            egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(360.0, 900.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    action = panel.show(ui, None, false, None);
+                });
+            },
+        );
+        (output, action)
+    }
+
+    fn press(target: NodeId) -> Vec<egui::Event> {
+        vec![egui::Event::AccessKitActionRequest(ActionRequest {
+            action: Action::Click,
+            target,
+            data: None,
+        })]
+    }
+
+    /// AssistantReply.From and Quote, and OnAssistantLink in MainWindow.Assistant.cs 412-440.
+    #[test]
+    fn f2024_every_answer_in_the_chat_quotes_links_and_starts_its_walkthrough() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        theme::install_offscreen(&ctx, false);
+        let mut panel = AssistantPanel::default();
+        for question in ["write a few notes", "tempo metronome"] {
+            panel.search = question.into();
+            panel.dispatch(AssistantAction::Search, None, false);
+        }
+        let hits = ndms_assistant::search_manual("write a few notes", 3, &Default::default());
+        let hits = hits.unwrap();
+        let turn = turn("write a few notes", &hits);
+        let topic = manual_topic(hits[0].source).unwrap();
+        assert!(!topic.steps.is_empty());
+        let blocks: Vec<_> = turn.answer.split("\n\n").collect();
+        assert!(blocks[0].starts_with("### ") && blocks[0].contains(" › "));
+        assert_eq!(turn.answer.matches("### ").count(), 3);
+        assert_eq!(
+            turn.answer
+                .matches("[Open in manual](nota-manual:en/")
+                .count(),
+            3
+        );
+        assert!(turn.answer.contains(" · [Show me](nota:showme/en/"));
+
+        // Only the chat is left of the first question.
+        panel.search_results = None;
+        let (frame, action) = view(&ctx, &mut panel, vec![]);
+        assert!(action.is_none());
+        let nodes = frame.platform_output.accesskit_update.unwrap().nodes;
+        let target = nodes
+            .iter()
+            .filter(|(_, node)| node.role() == Role::Link && node.label() == Some("Show me"))
+            .min_by(|(_, a), (_, b)| a.bounds().unwrap().y0.total_cmp(&b.bounds().unwrap().y0))
+            .expect("the first answer keeps its walkthrough")
+            .0;
+        let (frame, action) = view(&ctx, &mut panel, press(target));
+        let Some(AssistantAction::Guide(anchor)) = action else {
+            panic!("the link starts no walkthrough");
+        };
+        assert_eq!(anchor, topic.steps[0].anchor);
+        assert!(frame.platform_output.commands.is_empty());
+        assert_eq!(panel.manual_anchor(), Some(topic.steps[0].anchor.as_str()));
+    }
+
+    #[test]
+    fn f2024_quotes_end_at_a_block_or_a_sentence() {
+        let table = format!("| Key |\n| --- |\n{}", "| `A` |\n".repeat(90));
+        let table = table.trim_end();
+        assert_eq!(
+            quote(&format!("{table}\n\nAfter.")),
+            format!("{table}\n\n…")
+        );
+        let sentence = "Drag the edge of the clip to make it longer. ";
+        let long = sentence.repeat(20);
+        let cut = quote(&long);
+        assert!(cut.len() <= 602 && cut.ends_with("longer. …"), "{cut}");
+        assert_eq!(quote("One.\n\n\nTwo."), "One.\n\nTwo.");
+        let code = "```\na\n\nb\n```";
+        assert_eq!(quote(code), code);
+        assert_eq!(quote(""), "");
+        let wide = "録音".repeat(400);
+        assert_eq!(quote(&wide).chars().count(), 602);
+    }
+
+    /// AssistantView.EmptyState: a question that is asked with one click, in an empty chat only.
+    #[test]
+    fn f2024_an_empty_chat_offers_three_questions_the_manual_answers() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        theme::install_offscreen(&ctx, false);
+        for (index, question) in EXAMPLES.into_iter().enumerate() {
+            let mut panel = AssistantPanel::default();
+            let (frame, _) = view(&ctx, &mut panel, vec![]);
+            let nodes = frame.platform_output.accesskit_update.unwrap().nodes;
+            let shown: Vec<_> = nodes
+                .iter()
+                .filter(|(_, node)| node.label().is_some_and(|label| EXAMPLES.contains(&label)))
+                .collect();
+            assert_eq!(shown.len(), 3);
+            let (_, action) = view(&ctx, &mut panel, press(shown[index].0));
+            assert!(matches!(action, Some(AssistantAction::Search)));
+            panel.dispatch(action.unwrap(), None, false);
+            let hits = panel.search_results.as_ref().unwrap();
+            assert!(
+                hits.iter()
+                    .take(3)
+                    .any(|hit| manual_topic(hit.source).is_some_and(|t| !t.steps.is_empty())),
+                "{question} has a walkthrough"
+            );
+            assert_eq!(panel.history.previous_question(), Some(question));
+            let (frame, _) = view(&ctx, &mut panel, vec![]);
+            let nodes = frame.platform_output.accesskit_update.unwrap().nodes;
+            assert!(
+                !nodes
+                    .iter()
+                    .any(|(_, node)| node.role() == Role::Button && node.label() == Some(question))
+            );
+        }
+    }
+
+    /// AssistantView.Send searches on the first 2,000 characters of a pasted question.
+    #[test]
+    fn f2024_the_question_field_takes_two_thousand_characters() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        theme::install_offscreen(&ctx, false);
+        let mut panel = AssistantPanel::default();
+        let (frame, _) = view(&ctx, &mut panel, vec![]);
+        let nodes = frame.platform_output.accesskit_update.unwrap().nodes;
+        let target = nodes
+            .iter()
+            .find(|(_, node)| node.placeholder() == Some("Search manual"))
+            .unwrap()
+            .0;
+        view(
+            &ctx,
+            &mut panel,
+            vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                action: Action::Focus,
+                target,
+                data: None,
+            })],
+        );
+        let pasted = "how do I record a guitar? ".repeat(100);
+        view(&ctx, &mut panel, vec![egui::Event::Paste(pasted.clone())]);
+        assert_eq!(panel.search, pasted[..2000]);
+        panel.dispatch(AssistantAction::Search, None, false);
+        assert!(!panel.search_results.as_ref().unwrap().is_empty());
+        assert!(panel.history.previous_question().is_some());
     }
 }

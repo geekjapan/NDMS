@@ -8,11 +8,13 @@ use crate::{theme, workspace_ui::documentation::reference_url};
 mod inline;
 use inline::{cells, inline};
 
-pub(super) fn reply(ui: &mut Ui, answer: &str) {
-    if let Some(target) = show(ui, answer)
-        && let Some(url) = reference_url(&target)
-    {
+/// Draws an answer with its copy button. Pages open in the browser; the link to a walkthrough
+/// is returned.
+pub(super) fn reply(ui: &mut Ui, answer: &str) -> Option<String> {
+    let mut target = show(ui, answer);
+    if let Some(url) = target.as_deref().and_then(reference_url) {
         ui.ctx().open_url(OpenUrl::same_tab(url));
+        target = None;
     }
     if ui
         .add(theme::quiet_button("Copy reply"))
@@ -21,6 +23,11 @@ pub(super) fn reply(ui: &mut Ui, answer: &str) {
     {
         ui.ctx().copy_text(answer.to_owned());
     }
+    target
+}
+
+fn followable(target: &str) -> bool {
+    target.starts_with(super::manual::SHOW_ME) || reference_url(target).is_some()
 }
 
 pub(super) fn show(ui: &mut Ui, markdown: &str) -> Option<String> {

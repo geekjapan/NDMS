@@ -233,7 +233,7 @@ impl LocalPanel {
                         .id_salt("local-answer")
                         .max_height(160.0)
                         .show(ui, |ui| {
-                            super::markdown::reply(ui, answer);
+                            let _ = super::markdown::reply(ui, answer);
                         });
                 }
             });

@@ -47,6 +47,8 @@ pub struct ManualStep {
 #[derive(Clone, Copy)]
 pub struct ManualTopic {
     pub hit: ManualHit,
+    /// The section's own name: `language/page#slug`.
+    pub reference: &'static str,
     pub markdown: &'static str,
     pub steps: &'static [ManualStep],
 }
@@ -123,6 +125,7 @@ pub fn manual_topic(reference: &str) -> Option<ManualTopic> {
             source,
             excerpt: excerpt(&section.markdown),
         },
+        reference: &section.id,
         markdown: &section.markdown,
         steps: &section.steps,
     })
@@ -525,7 +528,7 @@ fn build_index(sections: &[Section]) -> SearchIndex {
         let title = if s.heading.is_empty() {
             s.page_title.clone()
         } else {
-            format!("{} · {}", s.page_title, s.heading)
+            format!("{} › {}", s.page_title, s.heading)
         };
         hits.push((title, section_url(s)));
     }

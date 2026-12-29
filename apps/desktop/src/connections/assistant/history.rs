@@ -239,6 +239,10 @@ impl History {
         self.draft.turns.last().map(|turn| turn.question.as_str())
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.draft.turns.is_empty()
+    }
+
     pub(super) fn full(&self) -> bool {
         self.draft.turns.len() >= MAX_TURNS
     }
@@ -504,10 +508,12 @@ impl History {
         select.is_some()
     }
 
-    pub(super) fn show_transcript(&self, ui: &mut Ui, running: Option<&Turn>) {
+    /// Draws the chat and returns the walkthrough that was asked for in it.
+    pub(super) fn show_transcript(&self, ui: &mut Ui, running: Option<&Turn>) -> Option<String> {
         if self.draft.turns.len() <= self.first_visible && running.is_none() {
-            return;
+            return None;
         }
+        let mut target = None;
         egui::ScrollArea::vertical()
             .id_salt(("assistant-chat-transcript", self.current))
             .max_height(170.0)
@@ -528,11 +534,12 @@ impl History {
                         if let Some(step) = &turn.step {
                             step.show(ui);
                         } else {
-                            super::markdown::reply(ui, &turn.answer);
+                            target = super::markdown::reply(ui, &turn.answer).or(target.take());
                         }
                     });
                 }
             });
+        target
     }
 }
 

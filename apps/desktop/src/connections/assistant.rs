@@ -172,7 +172,13 @@ impl AssistantPanel {
             self.status = None;
         }
         let running = self.tool.as_ref().and_then(|call| call.running());
-        self.history.show_transcript(ui, running);
+        let guide = self
+            .history
+            .show_transcript(ui, running)
+            .and_then(|link| self.manual_reader.show_me(&link));
+        if guide.is_some() {
+            return guide;
+        }
         ui.add_enabled_ui(!recording, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut mode, Mode::Ask, "Ask");
