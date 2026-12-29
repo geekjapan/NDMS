@@ -9,8 +9,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ndms_assistant::{
-    ApiKey, AssistantError, Cancellation, ChatModel, Conversation, ModelAddress, ModelProtocol,
-    ModelReply, ModelServer, Patience, ToolDescriptor, ToolSupport,
+    ApiKey, AssistantError, Cancellation, ChatModel, Compaction, Conversation, ModelAddress,
+    ModelProtocol, ModelReply, ModelServer, Patience, ToolCall, ToolDescriptor, ToolSupport,
 };
 use serde_json::{Value, json};
 
@@ -108,6 +108,14 @@ fn tool() -> ToolDescriptor {
         description: "Read the tempo".into(),
         schema: json!({"type":"object"}),
         read_only: true,
+    }
+}
+
+fn call(id: Option<&str>, name: &str, arguments: Value) -> ToolCall {
+    ToolCall {
+        id: id.map(str::to_owned),
+        name: name.into(),
+        arguments: Some(arguments),
     }
 }
 
@@ -318,7 +326,7 @@ fn text_arrives_before_the_server_finishes_in_both_protocols() {
 }
 
 #[test]
-fn a_tool_call_is_assembled_from_its_pieces() {
+fn tool_calls_are_assembled_from_their_pieces() {
     let (listener, model) = listen(ModelProtocol::OpenAi);
     let fixture = thread::spawn(move || {
         let (mut stream, _) = accept(&listener);
@@ -350,20 +358,23 @@ fn a_tool_call_is_assembled_from_its_pieces() {
         chat.reply(&[tool()], &Cancellation::default(), &mut |_| ())
             .unwrap()
     };
-    let ModelReply::ToolCall {
-        id,
-        name,
-        arguments,
-    } = send()
-    else {
+    // Nota runs the calls of one reply in order and keeps the words beside them
+    // (ModelResponder.cs:189-206).
+    let ModelReply::Tools { text, calls } = send() else {
+        panic!("expected tool calls");
+    };
+    assert_eq!(text, "Checking.");
+    assert_eq!(
+        calls,
+        [
+            call(Some("a1"), "get_transport", json!({"now":true})),
+            call(Some("a2"), "undo", json!({})),
+        ]
+    );
+    let ModelReply::Tools { calls, .. } = send() else {
         panic!("expected a tool call");
     };
-    assert_eq!(id.as_deref(), Some("a1"));
-    assert_eq!(
-        (name.as_str(), arguments),
-        ("get_transport", json!({"now":true}))
-    );
-    assert!(matches!(send(), ModelReply::ToolCall { arguments, .. } if arguments == json!({})));
+    assert_eq!(calls, [call(None, "get_transport", json!({}))]);
     fixture.join().unwrap();
 }
 
@@ -442,12 +453,14 @@ fn a_silent_server_times_out_and_a_dropped_reply_is_not_an_answer() {
     model.set_patience(Patience {
         first: short,
         silence: DEADLINE,
+        ..Patience::COLD
     });
     assert!(matches!(send(&model), (AssistantError::ModelTimeout, partial) if partial.is_empty()));
     settle(&model);
     model.set_patience(Patience {
         first: DEADLINE,
         silence: short,
+        ..Patience::COLD
     });
     assert!(matches!(send(&model), (AssistantError::ModelTimeout, partial) if partial == "Half"));
     settle(&model);
@@ -550,7 +563,8 @@ fn a_long_chat_is_trimmed_before_the_preview() {
     assert_eq!(kept[4]["content"], "Question");
 
     for _ in 0..3 {
-        chat.push_result(None, "get_transport", &json!({}), &json!("y".repeat(4000)))
+        let read = call(None, "get_transport", json!({}));
+        chat.push_results("", &[(read, json!("y".repeat(4000)))])
             .unwrap();
         chat.fit(&[tool()]);
     }
@@ -571,4 +585,278 @@ fn a_long_chat_is_trimmed_before_the_preview() {
         .unwrap();
     tight.fit(&[]);
     assert_eq!(tight.messages().len(), 2);
+}
+
+#[test]
+fn f2032_the_results_of_one_reply_go_back_as_one_exchange() {
+    for protocol in [ModelProtocol::OpenAi, ModelProtocol::Ollama] {
+        let (_listener, model) = listen(protocol);
+        let mut chat = ask(&model);
+        chat.push_results(
+            "Reading first.",
+            &[
+                (
+                    call(Some("a"), "get_transport", json!({"now":true})),
+                    json!(1),
+                ),
+                (
+                    call(None, "undo", json!({})),
+                    json!({"error":"Not offered"}),
+                ),
+            ],
+        )
+        .unwrap();
+        assert_eq!(chat.steps(), 2);
+        let expected = match protocol {
+            ModelProtocol::OpenAi => json!([
+                {"role":"assistant","content":"Reading first.","tool_calls":[
+                    {"id":"a","type":"function","function":{"name":"get_transport","arguments":"{\"now\":true}"}},
+                    {"id":"call_2","type":"function","function":{"name":"undo","arguments":"{}"}}
+                ]},
+                {"role":"tool","tool_call_id":"a","content":"1"},
+                {"role":"tool","tool_call_id":"call_2","content":"{\"error\":\"Not offered\"}"}
+            ]),
+            ModelProtocol::Ollama => json!([
+                {"role":"assistant","content":"Reading first.","tool_calls":[
+                    {"function":{"name":"get_transport","arguments":{"now":true}}},
+                    {"function":{"name":"undo","arguments":{}}}
+                ]},
+                {"role":"tool","tool_name":"get_transport","content":"1"},
+                {"role":"tool","tool_name":"undo","content":"{\"error\":\"Not offered\"}"}
+            ]),
+        };
+        assert_eq!(json!(chat.messages()[2..]), expected);
+    }
+}
+
+#[test]
+fn f2032_a_wide_reply_stays_whole_and_loses_its_oldest_results_first() {
+    let (_listener, model) = listen(ModelProtocol::OpenAi);
+    let mut chat = ask(&model);
+    let reads = |count: usize| {
+        (0..count)
+            .map(|_| {
+                (
+                    call(None, "get_transport", json!({})),
+                    json!("合".repeat(8000)),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    chat.push_results("", &reads(2)).unwrap();
+    chat.push_results("", &reads(8)).unwrap();
+    let sent = chat.messages();
+    assert!(serde_json::to_vec(sent).unwrap().len() <= 64 * 1024);
+    // The older exchange went as a whole, and every call of the new one still has its result.
+    assert_eq!(sent.len(), 2 + 1 + 8);
+    assert_eq!(sent[2]["tool_calls"].as_array().unwrap().len(), 8);
+    for (call, result) in sent[2]["tool_calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(&sent[3..])
+    {
+        assert_eq!(call["id"], result["tool_call_id"]);
+    }
+    let left_out = |message: &Value| message["content"] == "(result left out to fit the context)";
+    let first_kept = sent[3..].iter().position(|m| !left_out(m)).unwrap();
+    assert!(first_kept > 0 && !sent[3 + first_kept..].iter().any(left_out));
+    // A reply with more calls than the request has left adds nothing.
+    assert!(matches!(
+        chat.push_results("", &reads(16)),
+        Err(AssistantError::Limit(_))
+    ));
+    assert_eq!(chat.steps(), 10);
+}
+
+#[test]
+fn f2032_calls_count_only_when_tools_were_offered_and_stop_one_past_the_limit() {
+    let (listener, model) = listen(ModelProtocol::OpenAi);
+    let fixture = thread::spawn(move || {
+        let calls = |count: usize| {
+            let call = json!({"function":{"name":"get_transport","arguments":"{}"}});
+            json!({"choices":[{"message":{"content":"Words","tool_calls":vec![call; count]}}]})
+        };
+        for count in [1, 40] {
+            let (mut stream, _) = accept(&listener);
+            answer(&mut stream, "200 OK", &calls(count).to_string());
+        }
+    });
+    let chat = ask(&model);
+    let send = |tools: &[ToolDescriptor]| {
+        chat.reply(tools, &Cancellation::default(), &mut |_| ())
+            .unwrap()
+    };
+    assert_eq!(send(&[]), ModelReply::Text("Words".into()));
+    let ModelReply::Tools { calls, .. } = send(&[tool()]) else {
+        panic!("expected tool calls");
+    };
+    assert_eq!(calls.len(), Conversation::MAX_STEPS + 1);
+    fixture.join().unwrap();
+}
+
+/// Requests with short questions and answers of about 430 tokens.
+fn earlier(requests: usize) -> Vec<Value> {
+    (0..requests)
+        .flat_map(|n| {
+            [
+                json!({"role":"user","content":format!("Question {n}")}),
+                json!({"role":"assistant","content":format!("Answer {n} {}", "x".repeat(1500))}),
+            ]
+        })
+        .collect()
+}
+
+fn long_chat(model: &ChatModel, earlier: Vec<Value>) -> Conversation {
+    model
+        .conversation("Rules", earlier, "Question", Some(4096))
+        .unwrap()
+}
+
+fn plan(model: &ChatModel, earlier: Vec<Value>) -> Compaction {
+    long_chat(model, earlier).compaction(&[]).unwrap()
+}
+
+#[test]
+fn f2032_the_oldest_whole_requests_are_summarised_and_the_newest_stay() {
+    let (_listener, model) = listen(ModelProtocol::Ollama);
+    // 4096 tokens less the reserve hold six of these requests and not eight.
+    assert!(long_chat(&model, earlier(6)).compaction(&[]).is_none());
+    let all = earlier(8);
+    let plan = plan(&model, all.clone());
+    // Half of the room keeps three requests (ContextBudget.cs:69-88).
+    assert_eq!(plan.covers(), 10);
+    assert_eq!(plan.kept(), &all[10..]);
+    let sent = plan.messages();
+    assert_eq!(sent[..10], all[..10]);
+    assert_eq!(sent.len(), 11);
+    assert_eq!(sent[10]["role"], "user");
+    let wish = sent[10]["content"].as_str().unwrap();
+    assert!(wish.starts_with("Summarise this conversation so far for yourself"));
+    assert!(wish.ends_with("Plain text, at most 200 words."));
+    let chat = plan.with_summary("They want techno.", &[]);
+    let messages = chat.messages();
+    assert_eq!(messages.len(), 1 + 1 + 6 + 1);
+    assert_eq!(messages[0]["content"], "Rules");
+    assert_eq!(
+        messages[1],
+        json!({"role":"system","content":"Summary of the earlier conversation:\nThey want techno."})
+    );
+    assert_eq!(messages[2..8], all[10..]);
+    assert_eq!(messages[8]["content"], "Question");
+}
+
+#[test]
+fn f2032_a_later_summary_takes_in_the_one_before_it() {
+    let (_listener, model) = listen(ModelProtocol::Ollama);
+    let mut all = vec![ndms_assistant::summary_message("They want techno.")];
+    all.extend(earlier(8));
+    let plan = plan(&model, all.clone());
+    assert_eq!(plan.covers(), 11);
+    assert_eq!(plan.messages()[0], all[0]);
+    // A long summary alone never leaves only itself to summarise.
+    let mut long = vec![ndms_assistant::summary_message(&"y".repeat(9000))];
+    long.extend(earlier(2));
+    let plan = self::plan(&model, long);
+    assert_eq!(plan.covers(), 3);
+    assert_eq!(plan.kept().len(), 2);
+}
+
+#[test]
+fn f2032_a_summary_that_could_not_be_used_is_not_asked_for() {
+    let (_listener, model) = listen(ModelProtocol::Ollama);
+    let chat = |instructions: &str, earlier| {
+        model
+            .conversation(instructions, earlier, "Question", Some(4096))
+            .unwrap()
+    };
+    // The instructions leave less than a summary needs, so the old messages stay out unread.
+    assert!(
+        chat(&"r".repeat(9800), earlier(8))
+            .compaction(&[])
+            .is_none()
+    );
+    // One message larger than the whole context cannot be read either.
+    let huge = vec![
+        json!({"role":"user","content":"Question"}),
+        json!({"role":"assistant","content":"x".repeat(16_000)}),
+    ];
+    assert!(chat("Rules", huge).compaction(&[]).is_none());
+}
+
+#[test]
+fn f2032_a_summary_is_asked_for_without_tools_and_any_failure_leaves_the_model_free() {
+    for protocol in [ModelProtocol::OpenAi, ModelProtocol::Ollama] {
+        let (listener, mut model) = listen(protocol);
+        model.set_patience(Patience {
+            summary: Duration::from_millis(300),
+            ..Patience::COLD
+        });
+        let plan = plan(&model, earlier(8));
+        let expected = json!(plan.messages());
+        let whole = move |content: &str| match protocol {
+            ModelProtocol::OpenAi => json!({"choices":[{"message":{"content":content}}]}),
+            ModelProtocol::Ollama => json!({"message":{"content":content},"done":true}),
+        };
+        let fixture = thread::spawn(move || {
+            for (status, body) in [
+                ("200 OK", whole(" They want\u{7} techno. \n").to_string()),
+                ("200 OK", whole("  ").to_string()),
+                ("500 Error", "{}".into()),
+                ("200 OK", "not a reply".into()),
+            ] {
+                let (mut stream, request) = accept(&listener);
+                assert_eq!(request.body["messages"], expected);
+                assert!(request.body.get("tools").is_none());
+                answer(&mut stream, status, &body);
+            }
+            // The client gives up on a server that says nothing, and closes the connection.
+            let (mut silent, _) = accept(&listener);
+            assert_eq!(silent.read(&mut [0]).unwrap(), 0);
+            // Stop reaches a summary like any other request.
+            let (stopped, _) = accept(&listener);
+            stopped
+        });
+        let summarise = || plan.summarise(&Cancellation::default()).unwrap();
+        assert_eq!(summarise().as_deref(), Some("They want techno."));
+        for _ in 0..4 {
+            assert_eq!(summarise(), None);
+            assert!(!model.is_busy());
+        }
+        model.set_patience(Patience::COLD);
+        let plan = self::plan(&model, earlier(8));
+        let cancel = Cancellation::default();
+        let stop = cancel.clone();
+        let summary = thread::spawn(move || plan.summarise(&cancel));
+        let _held = fixture.join().unwrap();
+        stop.cancel();
+        assert!(matches!(
+            summary.join().unwrap(),
+            Err(AssistantError::Cancelled)
+        ));
+    }
+}
+
+#[test]
+fn f2032_a_full_context_takes_longer_results_and_skills() {
+    let (_listener, model) = listen(ModelProtocol::Ollama);
+    let read = || call(None, "get_transport", json!({}));
+    for (context, chars) in [(None, 6_000), (Some(16_383), 6_000), (Some(32_768), 10_000)] {
+        let mut chat = model
+            .conversation("Rules", vec![], "Question", context)
+            .unwrap();
+        chat.push_results("", &[(read(), json!("y".repeat(12_000)))])
+            .unwrap();
+        let sent = chat.messages()[3]["content"].as_str().unwrap();
+        assert_eq!(sent.trim_end_matches("… (cut)").len(), chars, "{context:?}");
+        let room = ChatModel::skill_chars("Rules", "Question", &[tool()], context);
+        assert_eq!(room, chars, "{context:?}");
+    }
+    // Skills take at most half of what the rest leaves (ModelResponder.cs:124).
+    let room = ChatModel::skill_chars(&"r".repeat(14_000), "Question", &[], None);
+    assert!((5_400..=5_600).contains(&room), "{room}");
+    assert_eq!(
+        ChatModel::skill_chars(&"r".repeat(40_000), "Question", &[], None),
+        0
+    );
 }

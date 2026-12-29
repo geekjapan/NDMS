@@ -12,15 +12,15 @@ use std::sync::{
 };
 
 pub use act::{ActProposal, Decision, Mode, propose_act};
-pub use grounded::Grounding;
+pub use grounded::{Grounding, SkillNote, skill_text};
 pub use manual::{
     ManualHit, ManualStep, ManualTopic, ToolDescriptor, ToolSelector, manual_home, manual_passages,
     manual_query_prefix, manual_topic, search_manual, search_manual_in_language,
     search_manual_with_vectors, search_manual_with_vectors_in_language,
 };
 pub use model::{
-    ApiKey, ChatModel, Conversation, ModelAddress, ModelInfo, ModelProtocol, ModelReply,
-    ModelServer, Patience, ToolSupport,
+    ApiKey, ChatModel, Compaction, Conversation, ModelAddress, ModelInfo, ModelProtocol,
+    ModelReply, ModelServer, Network, Patience, Proxy, ToolCall, ToolSupport, summary_message,
 };
 pub use model_act::{act_prompt, preview_model_act};
 
