@@ -352,6 +352,7 @@ pub struct Unit {
     workgroup: Option<workgroup::Workgroup>,
     gestures: Option<Gestures>,
     instance: Instance,
+    approved_bundle: Option<std::path::PathBuf>,
     context: Rc<RenderContext>,
     transport: Option<PluginTransport>,
     last_transport: Option<PluginTransport>,
@@ -379,7 +380,9 @@ impl Unit {
 
     pub fn open_bundle(path: &Path, id: PluginId, sample_rate: f64) -> Result<Self, PluginError> {
         let (component, descriptor) = bundle::open(path, id)?;
-        Self::open_component(component, descriptor, sample_rate)
+        let mut unit = Self::open_component(component, descriptor, sample_rate)?;
+        unit.approved_bundle = Some(path.to_owned());
+        Ok(unit)
     }
 
     fn open_component(
@@ -561,6 +564,7 @@ impl Unit {
             workgroup: None,
             gestures,
             instance,
+            approved_bundle: None,
             context,
             transport: None,
             last_transport: None,
@@ -1020,8 +1024,12 @@ impl crate::backend::PluginBackend for Unit {
     fn close(self: Box<Self>) -> Result<(), PluginError> {
         Unit::close(*self)
     }
-    fn editor_target(&self) -> Option<AudioUnit> {
-        Some(self.native_handle())
+    fn editor_target(&self) -> Option<(AudioUnit, &Path)> {
+        let root = match self.info.descriptor.id {
+            PluginId::AppleLowPass => Path::new("/System/Library"),
+            _ => self.approved_bundle.as_deref()?,
+        };
+        Some((self.native_handle(), root))
     }
     fn notify_editor(&self, id: Option<u32>) -> Result<(), PluginError> {
         Unit::notify_editor(self, id)

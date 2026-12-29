@@ -66,7 +66,7 @@ pub trait PluginBackend {
     fn detach_editor(&mut self) {}
     fn idle_editor(&mut self) {}
     #[cfg(target_os = "macos")]
-    fn editor_target(&self) -> Option<objc2_audio_toolbox::AudioUnit> {
+    fn editor_target(&self) -> Option<(objc2_audio_toolbox::AudioUnit, &std::path::Path)> {
         None
     }
     fn notify_editor(&self, _id: Option<u32>) -> Result<(), PluginError> {

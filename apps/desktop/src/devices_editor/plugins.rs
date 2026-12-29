@@ -126,7 +126,8 @@ enum Phase {
     Opening,
     EditorOpen,
     EditorClosed,
-    EditorUnavailable,
+    ParametersOpen,
+    ParametersClosed,
     Saving,
     Closing,
     ClosingWindow,
@@ -179,13 +180,99 @@ impl ActiveEditor {
             && self.mcp.is_none()
             && matches!(
                 self.phase,
-                Phase::EditorOpen | Phase::EditorClosed | Phase::EditorUnavailable
+                Phase::EditorOpen
+                    | Phase::EditorClosed
+                    | Phase::ParametersOpen
+                    | Phase::ParametersClosed
             )
     }
 
     fn midi_surface(&self) -> Option<hosted::Surface<'_>> {
         self.midi_enabled().then_some(())?;
         self.parameters.midi_surface(self.target.midi_device())
+    }
+
+    fn show_settings(
+        &mut self,
+        ui: &mut Ui,
+        session: Option<&ProjectSession>,
+        mut view: ViewState,
+    ) -> Option<super::HostedFocus> {
+        if ui
+            .add_enabled(
+                !self.parameters.has_held_midi(),
+                egui::Button::new("Save plug-in settings"),
+            )
+            .on_disabled_hover_text("Waiting for the plug-in to receive the MIDI changes.")
+            .clicked()
+            && self
+                .request
+                .try_send(HostCommand::Save(
+                    self.snapshot
+                        .as_ref()
+                        .map(|snapshot| snapshot.values.clone()),
+                ))
+                .is_ok()
+        {
+            self.phase = Phase::Saving;
+            return None;
+        }
+        if ui.button("Close without saving").clicked()
+            && self.request.try_send(HostCommand::Close).is_ok()
+        {
+            self.phase = Phase::Closing;
+            return None;
+        }
+        if !view.full {
+            return None;
+        }
+        let target = self.target.midi_device();
+        let learn = self.midi_enabled() && session.is_some();
+        let focus = self.parameters.show(
+            ui,
+            &mut view,
+            &self.request,
+            learn.then_some(target),
+            session.map(|session| (session, target)),
+        );
+        view.store(ui);
+        focus
+    }
+
+    fn parameter_window(
+        &mut self,
+        ctx: &Context,
+        session: &ProjectSession,
+    ) -> Option<super::HostedFocus> {
+        let name = &self.parameters.info.as_ref()?.descriptor.name;
+        let mut open = true;
+        let mut focus = None;
+        egui::Window::new(format!("{name} · Parameters"))
+            .id(egui::Id::new((
+                "plugin-parameters",
+                self.target.generation,
+                self.target.device,
+            )))
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(460.0)
+            .vscroll(true)
+            .show(ctx, |ui| {
+                if self.capture.is_some() {
+                    ui.spinner();
+                    ui.label("Reading plug-in settings for project save…");
+                    return;
+                }
+                ui.label(theme::secondary("Project Save includes these settings."));
+                let mut view = ViewState::load(ui);
+                view.full = true;
+                focus = self.show_settings(ui, Some(session), view);
+            });
+        if !open && self.phase == Phase::ParametersOpen {
+            self.phase = Phase::ParametersClosed;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        focus
     }
 }
 
@@ -643,7 +730,14 @@ impl PluginInspector {
             return None;
         }
         let device = editor.target.device;
-        let stamp = session.expect("editor target requires a session").stamp();
+        let session = session.expect("editor target requires a session");
+        let stamp = session.stamp();
+        if editor.phase == Phase::ParametersOpen
+            && let Some(focus) = editor.parameter_window(ctx, session)
+        {
+            self.focus = Some(focus);
+        }
+        let native_required = editor.mcp.is_some();
         let event = editor.events.try_recv();
         if let Ok(event) = &event {
             editor.finish_mcp_event(event, stamp);
@@ -657,6 +751,11 @@ impl PluginInspector {
                 None
             }
             Ok(HostEvent::Window { open }) => {
+                ctx.request_repaint();
+                // A project snapshot can queue Reopen before we see the previous window close.
+                if !open && editor.phase == Phase::Opening {
+                    return None;
+                }
                 if !open {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
@@ -667,7 +766,6 @@ impl PluginInspector {
                         Phase::EditorClosed
                     };
                 }
-                ctx.request_repaint();
                 None
             }
             Ok(HostEvent::Info {
@@ -681,7 +779,7 @@ impl PluginInspector {
                 if parameter_only && editor.phase == Phase::Opening {
                     editor.phase = if cfg!(target_os = "linux") {
                         // Parameter-only workers never receive access to the X display.
-                        Phase::EditorUnavailable
+                        Phase::ParametersClosed
                     } else {
                         Phase::EditorClosed
                     };
@@ -695,9 +793,15 @@ impl PluginInspector {
                 None
             }
             Ok(HostEvent::EditorUnavailable(error)) => {
-                self.notice = Some((device, error));
-                if editor.phase != Phase::Closing {
-                    editor.phase = Phase::EditorUnavailable;
+                if editor.phase == Phase::Opening {
+                    // Keep the approved instance and any unsaved edits when attachment fails.
+                    if native_required {
+                        self.notice = Some((device, error));
+                        editor.phase = Phase::ParametersClosed;
+                    } else {
+                        editor.phase = Phase::ParametersOpen;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
                 }
                 ctx.request_repaint();
                 None
@@ -1041,7 +1145,7 @@ impl PluginInspector {
         session: &ProjectSession,
         device: DeviceId,
         plugin: PluginId,
-        mut view: ViewState,
+        view: ViewState,
     ) {
         if let Some(editor) = self.editor.as_mut() {
             if editor.target.device != device {
@@ -1105,7 +1209,13 @@ impl PluginInspector {
                         "Closing editor…"
                     }));
                 }
-                Phase::EditorOpen | Phase::EditorClosed | Phase::EditorUnavailable => {
+                Phase::ParametersOpen => {
+                    if ui.button("Close editor").clicked() {
+                        editor.phase = Phase::ParametersClosed;
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
+                }
+                Phase::EditorOpen | Phase::EditorClosed | Phase::ParametersClosed => {
                     ui.label(theme::secondary("Project Save includes these settings."));
                     let consent = &editor.parameters.picture_consent;
                     let mut keep = consent.load(Ordering::Acquire) % 2 != 0;
@@ -1116,6 +1226,7 @@ impl PluginInspector {
                         cfg!(any(target_os = "macos", windows)) && editor.phase == Phase::EditorOpen
                     };
                     if matches!(editor.target.saved, SavedState::Insert(_))
+                        && editor.phase != Phase::ParametersClosed
                         && (can_arm || keep)
                         && ui.add_enabled(editor.capture.is_none(),
                             egui::Checkbox::new(&mut keep, "Save a card picture on close"))
@@ -1153,51 +1264,19 @@ impl PluginInspector {
                         editor.phase = pending;
                         return;
                     }
-                    if ui
-                        .add_enabled(
-                            !editor.parameters.has_held_midi(),
-                            egui::Button::new("Save plug-in settings"),
-                        )
-                        .on_disabled_hover_text(
-                            "Waiting for the plug-in to receive the MIDI changes.",
-                        )
-                        .clicked()
-                        && editor
-                            .request
-                            .try_send(HostCommand::Save(
-                                editor
-                                    .snapshot
-                                    .as_ref()
-                                    .map(|snapshot| snapshot.values.clone()),
-                            ))
-                            .is_ok()
+                    if editor.phase == Phase::ParametersClosed && ui.button("Open editor").clicked()
                     {
-                        editor.phase = Phase::Saving;
+                        editor.phase = Phase::ParametersOpen;
+                        ui.ctx().request_repaint();
                         return;
                     }
-                    if ui.button("Close without saving").clicked()
-                        && editor.request.try_send(HostCommand::Close).is_ok()
+                    let current =
+                        editor
+                            .target
+                            .matches(session, &self.binaries, &self.rack_approved);
+                    if let Some(focus) = editor.show_settings(ui, current.then_some(session), view)
                     {
-                        editor.phase = Phase::Closing;
-                        return;
-                    }
-                    if view.full {
-                        let target = editor.target.midi_device();
-                        let current =
-                            editor
-                                .target
-                                .matches(session, &self.binaries, &self.rack_approved);
-                        let learn = editor.midi_enabled() && current;
-                        if let Some(focus) = editor.parameters.show(
-                            ui,
-                            &mut view,
-                            &editor.request,
-                            learn.then_some(target),
-                            current.then_some((session, target)),
-                        ) {
-                            self.focus = Some(focus);
-                        }
-                        view.store(ui);
+                        self.focus = Some(focus);
                     }
                 }
             }

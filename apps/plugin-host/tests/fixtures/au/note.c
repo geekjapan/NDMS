@@ -42,6 +42,13 @@ static CFDictionaryRef state(const Note *note) {
 static OSStatus property_info(void *self, AudioUnitPropertyID property,
                              AudioUnitScope scope, AudioUnitElement element,
                              UInt32 *size, Boolean *writable) {
+#ifdef NDMS_COCOA_FIXTURE
+    if (property == kAudioUnitProperty_CocoaUI) {
+        if (size) *size = sizeof(AudioUnitCocoaViewInfo) + sizeof(CFStringRef);
+        if (writable) *writable = false;
+        return noErr;
+    }
+#endif
     if (property != kAudioUnitProperty_ParameterList) return kAudioUnitErr_InvalidProperty;
     if (size) *size = 2 * sizeof(AudioUnitParameterID);
     if (writable) *writable = false;
@@ -51,6 +58,16 @@ static OSStatus property_info(void *self, AudioUnitPropertyID property,
 static OSStatus get_property(void *self, AudioUnitPropertyID property, AudioUnitScope scope,
                              AudioUnitElement element, void *data, UInt32 *size) {
     switch (property) {
+#ifdef NDMS_COCOA_FIXTURE
+    case kAudioUnitProperty_CocoaUI: {
+        extern void ndms_editor_info(AudioUnitCocoaViewInfo *info);
+        if (*size < sizeof(AudioUnitCocoaViewInfo) + sizeof(CFStringRef))
+            return kAudioUnitErr_InvalidPropertyValue;
+        ndms_editor_info(data);
+        *size = sizeof(AudioUnitCocoaViewInfo) + sizeof(CFStringRef);
+        return noErr;
+    }
+#endif
     case kAudioUnitProperty_ParameterList:
         ((AudioUnitParameterID *)data)[0] = 0;
         ((AudioUnitParameterID *)data)[1] = 7;

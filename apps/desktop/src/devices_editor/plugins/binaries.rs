@@ -23,6 +23,9 @@ use inventory::{Counts, Event, Job, Outcome, Scan};
 #[path = "native_focus_test.rs"]
 mod native_focus_test;
 
+#[cfg(all(test, target_os = "linux"))]
+mod parameter_editor;
+
 type ScanResult = Result<(ApprovedBinary, Vec<PluginDescriptor>), String>;
 
 #[derive(Default)]

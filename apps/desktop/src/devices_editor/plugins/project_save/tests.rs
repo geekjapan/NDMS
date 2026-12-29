@@ -565,12 +565,8 @@ fn quit_dialog_waits_for_plugin_state_and_ignores_a_replaced_session() {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-#[test]
-fn hosted_midi_held_values_reach_the_editor_before_a_project_snapshot() {
-    let mut fixture = Fixture::new();
-    let editor = fixture.app.device_editor.plugins.editor.as_mut().unwrap();
-    editor.parameters.info = Some(PluginInfo {
+fn synthetic_editor_info() -> PluginInfo {
+    PluginInfo {
         descriptor: PluginDescriptor {
             id: APPROVED,
             name: "Synthetic editor".into(),
@@ -591,7 +587,83 @@ fn hosted_midi_held_values_reach_the_editor_before_a_project_snapshot() {
             max: 20.0,
             default: -20.0,
         }],
-    });
+    }
+}
+
+#[test]
+fn project_save_reopens_parameters_if_the_previous_native_view_is_unavailable() {
+    let mut fixture = Fixture::new();
+    fixture.ctx.enable_accesskit();
+    let editor = fixture.app.device_editor.plugins.editor.as_mut().unwrap();
+    editor.parameters.info = Some(synthetic_editor_info());
+    let copy = fixture.root.path().join("Fallback.nota");
+    crate::files::TEST_DESTINATION.with_borrow_mut(|path| *path = Some(copy.clone()));
+    fixture
+        .app
+        .dispatch(Action::SaveAs { version: false }, &fixture.ctx);
+    let (_, reply) = fixture.reply_channel();
+    fixture.finish_native_capture(reply, Ok(snapshot(3).changed_since(None, &[])));
+    assert!(matches!(
+        fixture.requests.try_recv(),
+        Ok(HostCommand::Reopen)
+    ));
+    fixture
+        .events
+        .send(HostEvent::EditorUnavailable("missing view".into()))
+        .unwrap();
+
+    // The worker queued its close before the save completed. Neither response needs a visible card.
+    let mut frame = || {
+        fixture.ctx.run(Default::default(), |ctx| {
+            fixture.app.poll_plugin_editor(ctx, &mut vec![]);
+        })
+    };
+    let _ = frame();
+    let fallback = frame();
+    assert!(
+        fallback.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .contains(&egui::ViewportCommand::Focus)
+    );
+    let _ = frame();
+    assert!(
+        matches!(fixture.requests.try_recv(), Ok(HostCommand::ReadParameters(ids)) if ids == [98])
+    );
+    fixture
+        .events
+        .send(HostEvent::Parameters(vec![(
+            98,
+            Some(ParameterReading {
+                value: -20.,
+                text: Some("Restored gain".into()),
+            }),
+        )]))
+        .unwrap();
+    let _ = frame();
+    let tree = frame().platform_output.accesskit_update.unwrap();
+    assert!(
+        tree.nodes
+            .iter()
+            .any(|(_, node)| node.label().or(node.value()) == Some("Restored gain")),
+        "visible text {:?}",
+        tree.nodes
+            .iter()
+            .filter_map(|(_, node)| node.label().or(node.value()))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        saved_state(&copy).as_deref(),
+        Some(snapshot(3).state.as_bytes())
+    );
+    assert!(!fixture.session().is_dirty());
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn hosted_midi_held_values_reach_the_editor_before_a_project_snapshot() {
+    let mut fixture = Fixture::new();
+    let editor = fixture.app.device_editor.plugins.editor.as_mut().unwrap();
+    editor.parameters.info = Some(synthetic_editor_info());
     let device = editor.target.midi_device();
     let address = hosted::Address {
         device,
