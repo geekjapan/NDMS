@@ -33,16 +33,32 @@ struct State {
     error: Option<InstrumentError>,
 }
 
+const TOO_LARGE: InstrumentError = InstrumentError::Invalid("Mosaic program exceeds PCM limit");
+
 impl State {
     fn reserve(&mut self, count: usize) -> Result<(), InstrumentError> {
         if count == 0 {
             return Err(InstrumentError::Invalid("Mosaic sample is empty"));
         }
-        self.remaining = self
-            .remaining
-            .checked_sub(count)
-            .ok_or(InstrumentError::Invalid("Mosaic program exceeds PCM limit"))?;
+        let Some(remaining) = self.remaining.checked_sub(count) else {
+            // Which files fit would depend on the workers, so the whole load ends.
+            self.error.get_or_insert(TOO_LARGE);
+            return Err(TOO_LARGE);
+        };
+        self.remaining = remaining;
         Ok(())
+    }
+
+    /// Leave a file that cannot be read without audio, and count it as missing.
+    fn skip(&mut self, request: Request) {
+        for _ in request.slots {
+            self.finish_file(request.disk_bytes);
+        }
+    }
+
+    fn finish_file(&mut self, disk_bytes: u64) {
+        self.progress.files_done += 1;
+        self.progress.disk_done = self.progress.disk_done.saturating_add(disk_bytes);
     }
 
     fn install(&mut self, request: Request, (audio, channels): Pcm) {
@@ -52,8 +68,7 @@ impl State {
                 audio: audio.clone(),
                 channels,
             });
-            self.progress.files_done += 1;
-            self.progress.disk_done = self.progress.disk_done.saturating_add(request.disk_bytes);
+            self.finish_file(request.disk_bytes);
             self.progress.pcm_bytes += audio.frames.len() as u64 * u64::from(channels) * 4;
         }
     }
@@ -82,53 +97,81 @@ impl Batch<'_> {
         }
     }
 
+    /// Like Nota's loader, go on past a file that does not decode (MosaicProgram.cpp 193-199).
+    /// Stop when the load is cancelled, runs out of memory or reads a file that changes.
     fn decode(&self, job: Job) -> Result<(), InstrumentError> {
         let mut granted = job.granted;
         let mut font = None;
         for request in job.requests {
             self.check()?;
-            let key = &request.key;
-            let path = &key.canonical_path;
-            let sample = if let Some(sample) = key.cached() {
-                self.state.lock().unwrap().reserve(sample.0.frames.len())?;
-                sample
-            } else {
-                let sample = if key.font_sample < 0 {
-                    self.wav(key)?
-                } else {
-                    if font.is_none() {
-                        let file = match granted.take() {
-                            Some(file) => file,
-                            None => File::open(path)?,
-                        };
-                        key.verify(file.metadata()?)?;
-                        font = Some(SoundFont::read(file)?);
-                    }
-                    let font = font.as_mut().unwrap();
-                    let audio = font.sample(
-                        key.font_sample as u64,
-                        key.pre_frames,
-                        key.post_frames,
-                        |count| self.state.lock().unwrap().reserve(count),
-                        || self.check(),
-                    )?;
-                    key.verify(font.metadata()?)?;
-                    (Arc::new(audio), 1)
-                };
-                self.check()?;
-                key.verify(std::fs::metadata(path)?)?;
-                key.remember(sample)
-            };
+            let sample = self.sample(&request.key, &mut granted, &mut font);
+            self.check()?;
             let mut state = self.state.lock().unwrap();
-            state.install(request, sample);
+            match sample {
+                Ok(sample) => state.install(request, sample),
+                Err(_) => state.skip(request),
+            }
             self.report(state.progress);
         }
         Ok(())
     }
 
+    /// The path still names the file whose size and version were read before the load.
+    fn unchanged(
+        &self,
+        key: &MosaicSourceKey,
+        metadata: std::io::Result<std::fs::Metadata>,
+    ) -> Result<(), InstrumentError> {
+        if metadata.is_ok_and(|metadata| key.verify(metadata).is_ok()) {
+            return Ok(());
+        }
+        const CHANGED: InstrumentError =
+            InstrumentError::Invalid("Mosaic source changed during loading");
+        self.state.lock().unwrap().error.get_or_insert(CHANGED);
+        Err(CHANGED)
+    }
+
+    fn sample(
+        &self,
+        key: &MosaicSourceKey,
+        granted: &mut Option<File>,
+        font: &mut Option<SoundFont>,
+    ) -> Result<Pcm, InstrumentError> {
+        if let Some(sample) = key.cached() {
+            self.state.lock().unwrap().reserve(sample.0.frames.len())?;
+            return Ok(sample);
+        }
+        let path = &key.canonical_path;
+        let sample = if key.font_sample < 0 {
+            self.wav(key)?
+        } else {
+            if font.is_none() {
+                let file = match granted.take() {
+                    Some(file) => file,
+                    None => File::open(path)?,
+                };
+                self.unchanged(key, file.metadata())?;
+                *font = Some(SoundFont::read(file)?);
+            }
+            let font = font.as_mut().unwrap();
+            let audio = font.sample(
+                key.font_sample as u64,
+                key.pre_frames,
+                key.post_frames,
+                |count| self.state.lock().unwrap().reserve(count),
+                || self.check(),
+            )?;
+            self.unchanged(key, font.metadata())?;
+            (Arc::new(audio), 1)
+        };
+        self.check()?;
+        self.unchanged(key, std::fs::metadata(path))?;
+        Ok(key.remember(sample))
+    }
+
     fn wav(&self, key: &MosaicSourceKey) -> Result<Pcm, InstrumentError> {
         let file = File::open(&key.canonical_path)?;
-        key.verify(file.metadata()?)?;
+        self.unchanged(key, file.metadata())?;
         let mut reader = WavReader::open(file)?;
         self.state.lock().unwrap().reserve(reader.len())?;
         let mut frames = Vec::new();
@@ -175,7 +218,7 @@ pub(super) fn read(
             ..Default::default()
         },
         files: vec![None; references.len()],
-        remaining: MAX_PCM_FRAMES,
+        remaining: MAX_MOSAIC_PCM_FRAMES,
         error: None,
     };
     let mut granted = BTreeMap::new();
@@ -206,7 +249,11 @@ pub(super) fn read(
                 identity: cache::Identity::Staged(info.digest),
             }
         } else {
-            let Some(path) = source.resolve_path(doc, name, &mut granted)? else {
+            let path = match source.resolve_path(doc, name, &mut granted) {
+                Err(InstrumentError::Asset(ProjectError::MissingSample(_))) => None,
+                path => path?,
+            };
+            let Some(path) = path else {
                 state.progress.files_done += 1;
                 continue;
             };
