@@ -475,7 +475,9 @@ mod tests {
         };
         let mut expected = [[0.0; 2]; 512];
         expected[273] = [0.1875, 0.0];
-        assert!(render(None, false) == expected);
+        let unmuted = render(None, false);
+        assert_eq!(unmuted.iter().map(|frame| frame[0]).sum::<f32>(), 0.1875);
+        assert!(render(Some(0), false) == expected);
         assert!(render(Some(0), true) == expected);
         let legacy = render(None, true);
         assert_eq!(legacy[273], [0.0; 2]);

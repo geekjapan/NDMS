@@ -1643,9 +1643,29 @@ fn with_print(
     doc.with_manifest(manifest).unwrap()
 }
 
+fn assert_print_output(doc: &ProjectDocument, rate: u32, delay: usize, expected: &[[f32; 2]]) {
+    let root = TempDir::new().unwrap();
+    let cancel = AtomicBool::new(false);
+    let options = ExportOptions {
+        sample_rate: rate,
+        range: Some(0..expected.len() as u64),
+        ..Default::default()
+    };
+    let mut renderer = Renderer::prepare(doc, rate).unwrap();
+    assert_eq!(renderer.main_latency(), delay);
+    let playback = renderer.render(expected.len(), 53).unwrap();
+    let mix = root.path().join("mix.wav");
+    export_mix(doc, &mix, &options, &cancel).unwrap();
+    let stems = export_stems(doc, &root.path().join("stems"), &options, &cancel).unwrap();
+    let master = Audio::read(&mix).unwrap();
+    let stem = Audio::read(&stems.files[0]).unwrap();
+    for (label, audio) in [("playback", playback), ("master", master), ("stem", stem)] {
+        assert_pcm(&audio.frames, expected, ExportFormat::WavF32, label);
+    }
+}
+
 #[test]
 fn return_solo_uses_the_printed_delay_once_and_distinguishes_legacy_audio() {
-    let cancel = AtomicBool::new(false);
     let delayed = json!({"builtinKind":4,"params":[0,0,100,0,120,0,0,0,0,0,0,0,0,-14,0,1,-1]});
     for (latency, live_fx, audible) in [
         (None, true, false),
@@ -1656,7 +1676,6 @@ fn return_solo_uses_the_printed_delay_once_and_distinguishes_legacy_audio() {
         (Some(65_535), true, false),
         (Some(65_536), true, true),
     ] {
-        let root = TempDir::new().unwrap();
         let doc = ProjectDocument::new();
         let mut manifest = doc.manifest().clone();
         manifest["tracks"] = json!([
@@ -1672,28 +1691,41 @@ fn return_solo_uses_the_printed_delay_once_and_distinguishes_legacy_audio() {
         let doc = with_print(&doc, 0, 257 + printed, latency);
         let arrival = printed.max(if live_fx { 16 } else { 0 });
         let length = arrival + 512;
-        let options = ExportOptions {
-            range: Some(0..length as u64),
-            ..Default::default()
-        };
-        let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
-        assert_eq!(renderer.main_latency(), arrival);
-        let playback = renderer.render(length, 53).unwrap().frames;
-        let path = root.path().join("mix.wav");
-        export_mix(&doc, &path, &options, &cancel).unwrap();
-        let stems = export_stems(&doc, &root.path().join("stems"), &options, &cancel).unwrap();
-        let master = Audio::read(&path).unwrap().frames;
-        let stem = Audio::read(&stems.files[0]).unwrap().frames;
         let mut expected = vec![[0.0; 2]; length];
         if audible {
             expected[257 + arrival] = [0.1875, 0.0];
         }
-        assert_eq!(
-            playback[257 + arrival],
-            expected[257 + arrival],
-            "{latency:?} live_fx={live_fx}"
-        );
-        assert!(playback == expected && master == expected && stem == expected);
+        assert_print_output(&doc, RATE, arrival, &expected);
+    }
+}
+
+#[test]
+fn return_solo_uses_the_export_rate_for_the_printed_latency_limit() {
+    let doc = ProjectDocument::new();
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"] = json!([
+        {"type":0,"pan":-1,"sends":[0.5]},
+        {"type":2,"returnIndex":0,"solo":true,"pan":-1}
+    ]);
+    let delay = 32_768;
+    let doc = with_print(
+        &doc.with_manifest(manifest).unwrap(),
+        0,
+        257 + delay,
+        Some(delay),
+    );
+    for scale in [1, 2] {
+        let rate = RATE * scale as u32;
+        let peak = (257 + delay) * scale;
+        let mut expected = vec![[0.0; 2]; peak + 256];
+        if scale == 2 {
+            expected[peak - 1..=peak + 1].copy_from_slice(&[
+                [0.09375, 0.0],
+                [0.1875, 0.0],
+                [0.09375, 0.0],
+            ]);
+        }
+        assert_print_output(&doc, rate, delay * scale, &expected);
     }
 }
 
