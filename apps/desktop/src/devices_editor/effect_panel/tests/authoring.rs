@@ -103,9 +103,15 @@ impl Editor {
     }
 
     fn type_value(&mut self, displayed: &str, text: &str, index: usize, raw: f64) {
+        // egui 0.33 counts clicks on different widgets within 300 ms as a double-click.
+        self.frame(vec![]);
+        self.frame(vec![]);
         self.tab(displayed);
         self.frame(vec![]);
-        assert!(self.ctx.wants_keyboard_input());
+        assert!(
+            self.ctx.wants_keyboard_input(),
+            "cannot focus {displayed} to set {index}"
+        );
         self.frame(vec![Event::Text(text.into())]);
         let edits = self.frame(key(egui::Key::Enter, Modifiers::NONE)).1;
         self.apply(edits, index, raw);
@@ -218,6 +224,7 @@ fn forge_stage_controls_bind_to_each_algorithm_drive_feedback_and_shape() {
         ui.verify_audio_edit(|ui| ui.click(&format!("S{} on", stage + 1), base + 4, 0.));
     }
 }
+
 #[test]
 fn forge_route_and_lfo_keep_the_selected_stage_across_edits() {
     let mut ui = Editor::new(17);
@@ -346,4 +353,57 @@ fn prism_meters_show_all_live_reductions_and_boosts_and_pick_the_detail_band() {
     assert!(edits.is_empty());
     ui.tab("Band detail");
     editor::text_position(&ui.frame(vec![]).0.shapes, "High · Above");
+}
+
+#[test]
+fn prism_ratios_thresholds_and_time_controls_follow_the_selected_band() {
+    let mut ui = Editor::new(21);
+    ui.tab("Band detail");
+    for (i, name) in ["Low", "Mid", "High"].into_iter().enumerate() {
+        ui.tab(name);
+        let base = 13 + i * 13;
+        ui.type_value("2.00:1", "∞:1", base + 1, 1.);
+        ui.type_value("∞:1", "4:1", base + 1, 0.75);
+        ui.click("Below", base + 5, 1.);
+        ui.type_value("1.40:1", "↑ 2:1", base + 7, 0.25);
+        ui.type_value("-40.0 dB", "-20 dB", base + 6, 0.75);
+        ui.type_value("6.0 dB", "3 dB", base + 11, 0.125);
+    }
+    ui.tab("Time");
+    ui.click("RMS", 5, 1.);
+    ui.click("Low auto release", 25, 1.);
+    ui.click("Mid auto release", 38, 1.);
+    ui.click("High auto release", 51, 1.);
+    ui.verify_audio_edit(|ui| ui.apply(ui.set_value("Lookahead ms", 5.), 6, 0.5));
+    ui.verify_audio_edit(|ui| ui.click("Listen", 9, 1.));
+    ui.click("Peak", 5, 0.);
+    ui.click("Listen", 9, 0.);
+    ui.tab("Band detail");
+    ui.verify_audio_edit(|ui| ui.click("Auto makeup", 7, 1.));
+    ui.apply(ui.set_value("Output dB", 18.), 1, 0.875);
+    ui.verify_audio_edit(|ui| ui.click("Soft clip", 8, 1.));
+}
+
+#[test]
+fn prism_types_crossovers_in_hz_and_the_lower_handle_in_db_without_resetting() {
+    let mut ui = Editor::new(21);
+    let type_at = |ui: &mut Editor, at: Pos2, text: &str, index, raw| {
+        let (_, edits) = ui.frame(click(at, PointerButton::Primary, Modifiers::ALT));
+        assert!(edits.is_empty());
+        ui.frame(vec![]);
+        assert!(ui.ctx.wants_keyboard_input());
+        ui.frame(vec![Event::Text(text.into())]);
+        let (_, edits) = ui.frame(key(egui::Key::Enter, Modifiers::NONE));
+        ui.apply(edits, index, raw);
+    };
+    let rect = plot(&ui.frame(vec![]).0);
+    let cross = egui::pos2(rect.left() + rect.width() * 0.693, rect.center().y);
+    type_at(&mut ui, cross, "2 kHz", 4, 2. / 3.);
+    ui.tab("Band detail");
+    let rect = plot(&ui.frame(vec![]).0).shrink(4.);
+    let below = egui::pos2(
+        rect.left() + rect.width() * 32. / 72.,
+        rect.top() + rect.height() * 40. / 72.,
+    );
+    type_at(&mut ui, below, "-32 dB", 32, 0.6);
 }

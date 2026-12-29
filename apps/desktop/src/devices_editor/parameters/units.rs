@@ -15,6 +15,8 @@ pub(in crate::devices_editor) enum Quantity {
     Square(f64, &'static str),
     FilterHold,
     FilterSmooth,
+    AboveRatio,
+    BelowRatio,
     SignedHz,
     Division,
 }
@@ -52,6 +54,19 @@ impl Quantity {
             (18, 6) => Linear(0., 24., "dB", 1),
             (18, 8) => Linear(-6., 0., "dBTP", 1),
             (18, 9) => Linear(-24., 24., "dB", 1),
+            (21, 3 | 4) => Log(20., 20_000., "Hz", 0),
+            (21, 13..52) => match (index - 13) % 13 {
+                0 => Linear(-60., 0., "dB", 1),
+                1 => AboveRatio,
+                2 | 8 => Log(0.1, 300., "ms", 2),
+                3 | 9 => Log(5., 3000., "ms", 1),
+                4 => Linear(-24., 24., "dB", 1),
+                6 => Linear(-80., 0., "dB", 1),
+                7 => BelowRatio,
+                10 => Linear(0., 48., "dB", 1),
+                11 => Linear(0., 24., "dB", 1),
+                _ => return None,
+            },
             (30, 1) => Linear(-24., 24., "st", 0),
             (30, 3 | 29) => SignedHz,
             (30, 4) => Linear(-10., 10., "Hz", 2),
@@ -85,6 +100,25 @@ impl Quantity {
             Self::FilterHold => (400. * raw * raw, "ms", 2),
             Self::FilterSmooth if raw <= 0.001 => return "off".into(),
             Self::FilterSmooth => (120. * raw * raw, "ms", 2),
+            Self::AboveRatio if raw >= 0.999 => return "∞:1".into(),
+            Self::AboveRatio => {
+                let ratio = 1. / (1. - raw);
+                return if ratio < 10. {
+                    format!("{ratio:.2}:1")
+                } else {
+                    format!("{ratio:.0}:1")
+                };
+            }
+            Self::BelowRatio => {
+                let ratio = 4f64.powf(2. * raw - 1.);
+                return if (ratio - 1.).abs() < 0.01 {
+                    "1:1".into()
+                } else if ratio < 1. {
+                    format!("↑ {:.2}:1", ratio.recip())
+                } else {
+                    format!("{ratio:.2}:1")
+                };
+            }
             Self::SignedHz => {
                 let signed = raw * 2. - 1.;
                 (10_000. * signed * signed.abs(), "Hz", 2)
@@ -106,6 +140,7 @@ impl Quantity {
             Self::FilterHold if matches!(text.trim(), "∞" | "inf") => return Some(1.),
             Self::FilterSmooth if text.trim().eq_ignore_ascii_case("off") => return Some(0.),
             Self::FilterHold | Self::FilterSmooth => "ms",
+            Self::AboveRatio | Self::BelowRatio => return self.parse_ratio(text),
             Self::SignedHz => "Hz",
             Self::Division => {
                 return BEATS
@@ -129,7 +164,34 @@ impl Quantity {
             Self::FilterHold => (value.max(0.) / 400.).sqrt(),
             Self::FilterSmooth => (value.max(0.) / 120.).sqrt(),
             Self::SignedHz => 0.5 + 0.5 * value.signum() * (value.abs() / 10_000.).sqrt(),
-            Self::Division => unreachable!(),
+            Self::Division | Self::AboveRatio | Self::BelowRatio => unreachable!(),
+        };
+        raw.is_finite().then(|| raw.clamp(0., 1.))
+    }
+
+    fn parse_ratio(self, text: &str) -> Option<f64> {
+        let text = text.trim();
+        let up = text.strip_prefix('↑');
+        let ratio = up.unwrap_or(text);
+        let (n, d) = ratio.split_once(':').unwrap_or((ratio, "1"));
+        let positive = |s: &str| {
+            s.trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v > 0.)
+        };
+        let denominator = positive(d)?;
+        if matches!(self, Self::AboveRatio) && up.is_none() && n.trim() == "∞" {
+            return Some(1.);
+        }
+        let ratio = positive(n)? / denominator;
+        let raw = match self {
+            Self::AboveRatio if up.is_none() && ratio >= 1. => 1. - ratio.recip(),
+            Self::BelowRatio => {
+                let ratio = if up.is_some() { ratio.recip() } else { ratio };
+                0.5 + 0.25 * ratio.log2()
+            }
+            _ => return None,
         };
         raw.is_finite().then(|| raw.clamp(0., 1.))
     }
@@ -146,6 +208,26 @@ impl Quantity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prism_ratio_fields_accept_upward_compression_and_limiting() {
+        for (index, input, expected) in [
+            (14, "∞ : 1", 1.),
+            (27, "4:1", 0.75),
+            (40, "2", 0.5),
+            (20, "↑ 2:1", 0.25),
+            (33, "1:4", 0.),
+            (46, "1:1", 0.5),
+            (46, "4:1", 1.),
+        ] {
+            let q = Quantity::effect(21, index, 48_000.).unwrap();
+            assert_eq!(q.parse(input), Some(expected));
+            assert_eq!(q.parse(&q.format(expected)), Some(expected));
+            for bad in ["NaN", "∞:0", "4:0", "0:1", "-2", "4:1:1", "2 dB", "inf"] {
+                assert_eq!(q.parse(bad), None);
+            }
+        }
+    }
 
     #[test]
     fn scaled_effect_inputs_accept_only_their_own_units_and_round_trip() {

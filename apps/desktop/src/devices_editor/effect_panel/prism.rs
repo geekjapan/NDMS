@@ -5,8 +5,9 @@
 use eframe::egui::{self, Color32, Pos2, Rect, Shape, Stroke, Ui, epaint::Mesh};
 
 use super::compact::{Controls, PERCENT, Scale};
-use super::{Panel, fraction, frequency, tabs};
+use super::{Panel, fraction, frequency, physical::Dial, tabs};
 use crate::devices_editor::filter_graph::{SPECTRUM_SAMPLES, spectrum_bands};
+use crate::devices_editor::parameters::graph_entry::option_clicked;
 use crate::theme::{AMBER, GRID, INK, LINE, MUTED, SOLO, SUBTLE};
 
 const NAMES: [&str; 3] = ["Low", "Mid", "High"];
@@ -79,18 +80,18 @@ fn card(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, small: bool) {
         let tab = tabs(ui, &["Bands", "Band detail", "Time"]);
         if ui.available_width() >= 600. {
             ui.columns(2, |columns| {
-                center(&mut columns[0], panel, &mut bands, tab);
+                center(&mut columns[0], panel, controls, &mut bands, tab);
                 settings(&mut columns[1], panel, controls, &mut bands, tab);
             });
         } else {
-            center(ui, panel, &mut bands, tab);
+            center(ui, panel, controls, &mut bands, tab);
             settings(ui, panel, controls, &mut bands, tab);
         }
     }
     ui.data_mut(|d| d.insert_temp(band_id, bands.selected));
 }
 
-fn center(ui: &mut Ui, panel: &mut Panel<'_>, bands: &mut Bands, tab: usize) {
+fn center(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, bands: &mut Bands, tab: usize) {
     if tab == 0 {
         spectrum(ui, panel, bands.count, &mut bands.selected);
     }
@@ -102,11 +103,55 @@ fn center(ui: &mut Ui, panel: &mut Panel<'_>, bands: &mut Bands, tab: usize) {
     match tab {
         1 => {
             transfer(ui, panel, bands.selected);
-            ui.label(format!("{} · Above", NAMES[bands.selected]));
+            detail(ui, panel, controls, bands.selected);
         }
-        2 => time(ui, panel, bands.selected),
+        2 => {
+            time(ui, panel, bands.selected);
+            for band in bands.active() {
+                let name = NAMES[band];
+                let base = base(band);
+                ui.separator();
+                controls.toggle(ui, panel, base + 12, &format!("{name} auto release"));
+                panel.dials(
+                    ui,
+                    &[
+                        Dial::new(base + 2, "Attack"),
+                        Dial::new(base + 3, "Release"),
+                    ],
+                );
+            }
+        }
         _ => {}
     }
+}
+
+fn detail(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, band: usize) {
+    let base = base(band);
+    ui.label(format!("{} · Above", NAMES[band]));
+    panel.dials(
+        ui,
+        &[
+            Dial::new(base, "Threshold"),
+            Dial::new(base + 1, "Ratio"),
+            Dial::new(base + 2, "Attack"),
+            Dial::new(base + 3, "Release"),
+            Dial::new(base + 4, "Gain"),
+            Dial::new(base + 11, "Knee"),
+        ],
+    );
+    ui.separator();
+    controls.toggle(ui, panel, base + 5, "Below");
+    let up = panel.value(base + 7) < 0.5;
+    panel.dials(
+        ui,
+        &[
+            Dial::new(base + 6, "Threshold"),
+            Dial::new(base + 7, "Ratio"),
+            Dial::new(base + 8, "Attack"),
+            Dial::new(base + 9, "Release"),
+            Dial::new(base + 10, if up { "Floor (+dB)" } else { "Floor (−dB)" }),
+        ],
+    );
 }
 
 fn settings(
@@ -151,13 +196,52 @@ fn settings(
                 controls.toggle(ui, panel, base + 5, &format!("{name} below"));
             });
         }
-    } else {
+    } else if tab == 1 {
         let band = bands.selected;
+        controls.toggle(ui, panel, 7, "Auto makeup");
         if let Some((&reduction, &boost)) = panel.scope.get(band).zip(panel.scope.get(3 + band)) {
             ui.label(format!(
                 "{} · −{reduction:.1} / +{boost:.1} dB",
                 NAMES[band]
             ));
+        }
+        if let Some(&level) = panel.scope.get(6 + band) {
+            if level <= -119. {
+                ui.label("Level −∞ dB");
+            } else {
+                ui.label(format!("Level {level:.1} dB"));
+            }
+        }
+        controls.toggle(ui, panel, 8, "Soft clip");
+        if let Some(&clip) = panel
+            .scope
+            .get(16)
+            .filter(|&&v| v > 0.05 && panel.value(8) >= 0.5)
+        {
+            ui.colored_label(AMBER, format!("−0.3 dBFS · {clip:.1} dB"));
+        } else {
+            ui.label("−0.3 dBFS");
+        }
+    } else {
+        controls.segments(ui, panel, 5, "Detector", &["Peak", "RMS"]);
+        ui.horizontal_wrapped(|ui| {
+            controls.number(
+                ui,
+                panel,
+                6,
+                ("Lookahead ms", "ms"),
+                Scale::Linear(10., 0.),
+                1,
+            );
+            controls.toggle(ui, panel, 9, "Listen");
+        });
+        if let Some(scope) = panel.scope.get(..16) {
+            let source = if scope[15] >= 0.5 {
+                "External key"
+            } else {
+                "Input"
+            };
+            ui.label(format!("{source} · {:.0} samples", scope[14]));
         }
     }
     ui.separator();
@@ -229,7 +313,7 @@ fn spectrum(ui: &mut Ui, panel: &mut Panel<'_>, count: usize, band: &mut usize) 
     let mut hot = ui
         .input(|input| input.pointer.hover_pos())
         .and_then(|pos| rect.contains(pos).then(|| hit(pos.x, cross)).flatten());
-    if let Some(g) = plot.gesture {
+    if let Some(g) = plot.gesture.filter(|_| !option_clicked(ui, &plot.response)) {
         if let Some(index) = hit(g.start.x, cross) {
             hot = Some(index);
             if g.reset || g.at != g.start {
@@ -312,6 +396,12 @@ fn spectrum(ui: &mut Ui, panel: &mut Panel<'_>, count: usize, band: &mut usize) 
             Stroke::new(if active { 2.0 } else { 1.0 }, tint),
         );
         p.circle_filled(egui::pos2(x(value), rect.top() + 6.0), 3.0, tint);
+    }
+    let anchor = |i: usize| (3 + i, egui::pos2(x(cross[i]), rect.center().y));
+    match count {
+        3 => panel.graph_fields(ui, &plot, [anchor(0), anchor(1)], hot),
+        2 => panel.graph_fields(ui, &plot, [anchor(0)], hot),
+        _ => {}
     }
     ui.horizontal_wrapped(|ui| {
         for (i, &value) in cross[..count - 1].iter().enumerate() {
@@ -410,7 +500,7 @@ fn transfer(ui: &mut Ui, panel: &mut Panel<'_>, band: usize) {
     let mut hot = ui
         .input(|input| input.pointer.hover_pos())
         .and_then(|pos| plot.rect.contains(pos).then(|| hit(pos, &curve)).flatten());
-    if let Some(g) = plot.gesture
+    if let Some(g) = plot.gesture.filter(|_| !option_clicked(ui, &plot.response))
         && let Some(index) = hit(g.start, &curve)
     {
         hot = Some(index);
@@ -471,6 +561,19 @@ fn transfer(ui: &mut Ui, panel: &mut Panel<'_>, band: usize) {
             p.circle_stroke(pos, 3.6, Stroke::new(1.0, SUBTLE));
         }
     }
+    let above = curve.handle(rect, 0);
+    let below = curve.handle(rect, 1);
+    panel.graph_fields(
+        ui,
+        &plot,
+        [
+            (base, above),
+            (base + 1, above),
+            (base + 6, below),
+            (base + 7, below),
+        ],
+        hot.map(|index| index * 2),
+    );
     ui.horizontal_wrapped(|ui| {
         ui.label(format!("Above {:.1} dB", curve.threshold[0]));
         if curve.below {

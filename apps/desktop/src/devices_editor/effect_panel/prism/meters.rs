@@ -5,7 +5,7 @@
 use eframe::egui::{self, Align2, Rect, Sense, Stroke, StrokeKind, Ui};
 
 use super::{Bands, COLORS, Controls, NAMES, Panel};
-use crate::theme::{AMBER, GRID, INK, MUTED, numeric};
+use crate::theme::{AMBER, INK, MUTED, WELL, numeric};
 
 pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, bands: &mut Bands) {
     let active = bands.active();
@@ -22,11 +22,11 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, band
     let p = ui.painter_at(rect);
     let step = (rect.width() - 20.).max(0.) / 3.;
     let y = |db: f32| rect.top() + 60. * (db / 12.).clamp(0., 1.);
-    for db in [0., 6., 12.] {
+    for (db, label) in [(0., "0"), (6., "−6"), (12., "−12")] {
         p.text(
             egui::pos2(rect.right(), y(db).clamp(rect.top() + 5., rect.top() + 55.)),
             Align2::RIGHT_CENTER,
-            format!("{:.0}", -db),
+            label,
             numeric(9.),
             MUTED,
         );
@@ -48,7 +48,7 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, band
         let color = COLORS[i];
         let x = col.center().x;
         let bar = Rect::from_center_size(egui::pos2(x, y(6.)), egui::vec2(14., 60.));
-        p.rect_filled(bar, 2, GRID);
+        p.rect_filled(bar, 2, WELL);
         if on && solo == i + 1 {
             p.rect_stroke(
                 bar.expand(1.),
