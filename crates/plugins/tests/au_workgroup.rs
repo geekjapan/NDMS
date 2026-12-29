@@ -140,6 +140,25 @@ fn closing_before_the_install_receipt_is_polled_detaches_the_rendering_au() {
 }
 
 #[test]
+fn changing_device_before_the_install_receipt_still_detaches_the_active_worker() {
+    let fixture = Fixture::new();
+    let (_control, mut effect) = fixture.ready();
+    let mut hosts = AudioUnitWorkgroups::default();
+    let mut observe = hosts.observer();
+    observe(Some("device-a"));
+    hosts.stage(effect.take_audio_unit().into_iter().collect());
+    effect.submit_block(&[[0.125; 2]; BLOCK_FRAMES]);
+    effect.wait_for_pending_wet(Instant::now() + WAIT).unwrap();
+    assert_eq!(fixture.events(), "device-a\n");
+    observe(Some("device-b"));
+    observe(Some("device-b"));
+    observe(None);
+    observe(None);
+    assert_eq!(fixture.events(), "device-a\ndevice-b\ndetach\n");
+    assert!(effect.is_ready());
+}
+
+#[test]
 fn a_delayed_observer_preserves_pipeline_and_detaches_with_full_events() {
     let fixture = Fixture::new();
     let hold = fixture.0.path().join("hold");
