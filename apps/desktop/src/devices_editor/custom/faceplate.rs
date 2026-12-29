@@ -163,7 +163,7 @@ impl Editor {
             }
             true
         } else if snapshot.placed {
-            live(ui, &snapshot.controls, snapshot, telemetry, commands);
+            live(ui, snapshot, telemetry, commands);
             true
         } else {
             false
@@ -280,9 +280,9 @@ fn board<R>(ui: &mut Ui, draws: impl FnOnce(&mut Ui, Rect) -> R) -> R {
         .inner
 }
 
-fn control_rect(canvas: Rect, control: &Control, [x, y]: [f32; 2]) -> Rect {
+fn control_rect(canvas: Rect, control: &Control) -> Rect {
     let [w, h] = control.extent();
-    Rect::from_min_size(canvas.min + vec2(x, y), vec2(w, h))
+    Rect::from_min_size(canvas.min + vec2(control.x, control.y), vec2(w, h))
 }
 
 fn control_order(controls: &[Control]) -> impl Iterator<Item = (usize, &Control)> {
@@ -401,8 +401,7 @@ fn design(
         let mut preview = None;
         let mut commit = false;
         for (i, control) in control_order(controls) {
-            let original = [control.x, control.y];
-            let rect = control_rect(canvas, control, original);
+            let rect = control_rect(canvas, control);
             let id = ui.make_persistent_id(("faceplate-control", revision, i));
             let response = project_focus(ui, ui.interact(rect, id, Sense::click_and_drag()));
             response.widget_info(|| {
@@ -428,7 +427,7 @@ fn design(
         let grip = |rect: Rect| rect.right_bottom() + vec2(3.0, 3.0);
         if let Some(i) = *selected {
             let control = &controls[i];
-            let rect = control_rect(canvas, control, [control.x, control.y]);
+            let rect = control_rect(canvas, control);
             let response = ui
                 .interact(
                     Rect::from_center_size(grip(rect), vec2(16.0, 16.0)),
@@ -448,7 +447,7 @@ fn design(
                 .as_ref()
                 .filter(|(j, _)| *j == i)
                 .map_or(control, |(_, c)| c);
-            let rect = control_rect(canvas, control, [control.x, control.y]);
+            let rect = control_rect(canvas, control);
             if *selected == Some(i) {
                 selection = Some(rect);
             }
@@ -540,14 +539,13 @@ fn drag_displacement(response: &egui::Response) -> Option<egui::Vec2> {
 
 fn live(
     ui: &mut Ui,
-    controls: &[Control],
     snapshot: &Snapshot,
     telemetry: Option<&CustomTelemetry>,
     commands: &mut Vec<Command>,
 ) {
     board(ui, |ui, canvas| {
-        for (i, control) in control_order(controls) {
-            let rect = control_rect(canvas, control, [control.x, control.y]);
+        for (i, control) in control_order(&snapshot.controls) {
+            let rect = control_rect(canvas, control);
             if let Some(command) =
                 draw_control(ui, rect, i, control, snapshot, Display::Live(telemetry))
             {
@@ -579,6 +577,7 @@ fn draw_control(
     child.set_clip_rect(rect.intersect(ui.clip_rect()));
     child.spacing_mut().item_spacing.y = 0.0;
     child.spacing_mut().interact_size.y = 16.0;
+    child.spacing_mut().button_padding.y = 1.0;
     if preview {
         child.disable();
         child.set_opacity(ui.opacity());

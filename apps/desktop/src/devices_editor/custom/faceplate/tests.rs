@@ -549,3 +549,32 @@ fn custom_faceplate_preview_shows_widgets_without_changing_their_values() {
     let review = Review::read(&card.session, card.target).unwrap();
     assert_eq!(review.normalized(&params[3]), 1.0);
 }
+
+#[test]
+fn custom_faceplate_segments_fit_their_height_in_the_desktop_theme() {
+    let mut card = Card::new(json!([
+        {"type":"segments","param":"mode","x":8,"y":8,"w":184}
+    ]));
+    crate::theme::install_offscreen(&card.ctx, false);
+    card.frame(vec![]);
+    let output = card.frame(vec![]);
+    let first = text_position(&output.shapes, "Off");
+    for name in ["Off", "Low", "High"] {
+        let pos = text_position(&output.shapes, name);
+        assert!(
+            (pos.y - first.y).abs() <= 1.0,
+            "{name} is at {pos:?}, first is at {first:?}"
+        );
+        let edge = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == name => {
+                    Some((t.pos.y + t.galley.size().y, s.clip_rect.bottom()))
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!(edge.0 <= edge.1 + 1.0, "{name} clipped at {edge:?}");
+    }
+}
