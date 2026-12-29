@@ -745,8 +745,16 @@ pub(crate) fn replace_controller(
         return Ok(());
     }
     let index = index.unwrap_or_else(|| {
-        curves.push(json!({"ctl": number}));
-        curves.len() - 1
+        let at = curves
+            .iter()
+            .position(|row| {
+                row["ctl"]
+                    .as_u64()
+                    .is_some_and(|ctl| ctl > u64::from(number))
+            })
+            .unwrap_or(curves.len());
+        curves.insert(at, json!({"ctl": number}));
+        at
     });
     let curve = &mut curves[index];
     curve["beats"] = json!(points.iter().map(|(beat, _)| beat).collect::<Vec<_>>());

@@ -52,6 +52,7 @@ const GROUPS: &[&str] = &[
 ];
 const MAX_EDITS: usize = 256;
 const MAX_NOTES: usize = 4096;
+const MAX_CURVE_POINTS: usize = 8192;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Toolsets(u16);
@@ -249,7 +250,7 @@ fn field_schema(kind: &str, toolsets: &Toolsets) -> Value {
         },"required":["startBeat","lengthBeats","name"],"additionalProperties":false}})
         }
         "controller_points" => {
-            json!({"type":"array","maxItems":MAX_EDITS,"items":{"type":"object","properties":{
+            json!({"type":"array","maxItems":MAX_CURVE_POINTS,"items":{"type":"object","properties":{
             "beat":{"type":"number"},"value":{"type":"number"}
         },"required":["beat","value"],"additionalProperties":false}})
         }
@@ -333,8 +334,11 @@ impl Tool {
                 "notes" => value
                     .as_array()
                     .is_some_and(|notes| notes.len() <= MAX_NOTES),
-                "array" | "raw" | "points" | "controller_points" | "sections" | "edits"
-                | "track_ids" | "group_track_ids" | "download_ids" => value
+                "controller_points" => value
+                    .as_array()
+                    .is_some_and(|points| points.len() <= MAX_CURVE_POINTS),
+                "array" | "raw" | "points" | "sections" | "edits" | "track_ids"
+                | "group_track_ids" | "download_ids" => value
                     .as_array()
                     .is_some_and(|items| items.len() <= MAX_EDITS),
                 "preview_surfaces" => value.as_array().is_some_and(|names| {
@@ -633,7 +637,7 @@ static TOOLS: &[Tool] = &[
     tool!("group_tracks", ["arrangement"], Change, "Group the selected tracks under a new group and return its id.", "trackIds":"group_track_ids"),
     tool!("ungroup", ["arrangement"], Change, "Dissolve a group and reparent its children to the group's parent.", "groupId":"integer"),
     tool!("get_clip_controllers", ["arrangement"], Read, "Read channel-one controller curves in a MIDI clip.", "trackId":"integer","clipIndex":"integer"),
-    tool!("set_clip_controller", ["arrangement"], Change, "Replace a channel-one controller curve in a MIDI clip atomically.", "trackId":"integer","clipIndex":"integer","ctl":"string","points":"controller_points"),
+    tool!("set_clip_controller", ["arrangement"], Change, "Replace one channel-one MIDI clip curve. Points are clip-relative. At equal beats the last value wins. An empty list removes the curve.", "trackId":"integer","clipIndex":"integer","ctl":"string","points":"controller_points"),
     tool!(
         "list_sections",
         ["project"],
