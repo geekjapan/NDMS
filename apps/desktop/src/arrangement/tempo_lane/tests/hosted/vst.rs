@@ -126,3 +126,105 @@ fn f0988_vst3_instrument_picker_saves_and_plays_the_selected_lane() {
     approve(&mut reopened);
     assert_eq!(render(&reopened), [0.25; 2]);
 }
+
+/// The window that the fixture's own editor put on this private display.
+fn editor_button() -> Option<String> {
+    let tree = std::process::Command::new("xwininfo")
+        .args(["-root", "-tree"])
+        .output()
+        .unwrap();
+    let lines = String::from_utf8_lossy(&tree.stdout).into_owned();
+    let line = lines
+        .lines()
+        .find(|line| line.contains("NDMS editor fixture - Toggle gain"))?;
+    line.split_whitespace().next().map(str::to_owned)
+}
+
+#[test]
+#[ignore = "requires private Xvfb, xdotool, xwininfo, sibling workers and the self-built VST3 editor"]
+fn learn_points_the_lane_at_the_control_touched_in_the_plug_ins_own_window() {
+    assert_eq!(std::env::var("NDMS_TEST_XVFB").as_deref(), Ok("1"));
+    let plugin_id = PluginId::Vst3(*b"NDMSTESTGAINV3T1");
+    let doc = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39, "transport":{"bpm":120},
+            "tracks":[{"name":"Channel", "type":0,
+                "devices":[{"builtinKind":-1,"pluginId":plugin_id,"bypassed":false}]}]
+        }))
+        .unwrap();
+    let mut ui = Harness::new(doc);
+    let session = &ui.app.workspace.as_ref().unwrap().session;
+    let binary =
+        ui.app
+            .device_editor
+            .scan_test_effect(session, BinaryFormat::Vst3, "NDMS_TEST_VST3_EDITOR");
+    let track = session.track_id(0).unwrap();
+    let approval = crate::devices_editor::HostedApproval {
+        stamp: session.stamp(),
+        track,
+        device: session.device_id(track, DeviceKind::Audio, 0).unwrap(),
+        plugin_id,
+        binary: Some(binary),
+    };
+    ui.app.playback.approve_hosted(session, approval).unwrap();
+    ui.app
+        .playback
+        .prepare_test_output(&ui.ctx, session, None)
+        .unwrap();
+    wait_for_worker(&mut ui);
+    let before = ui.session().document().manifest().clone();
+    ui.app.dispatch(Action::ToggleAutomationMode, &ui.ctx);
+    let wait = |ui: &mut Harness, done: &dyn Fn(&FullOutput) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let mut actions = vec![];
+            ui.app.poll_plugin_editor(&ui.ctx.clone(), &mut actions);
+            assert!(actions.is_empty());
+            let output = ui.frame(vec![], Modifiers::NONE);
+            if done(&output) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "Learn did not get there");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    assert!(editor_button().is_none());
+    click(&mut ui, "Channel automation destination");
+    let menu = rect(
+        &ui.frame(vec![], Modifiers::NONE),
+        "Audio FX 1 · NDMS VST3 Gain",
+    );
+    ui.frame(vec![Event::PointerMoved(menu.center())], Modifiers::NONE);
+    ui.frame(vec![], Modifiers::NONE);
+    click(&mut ui, "Learn (touch a control in the plug-in)");
+    wait(&mut ui, &|_| editor_button().is_some());
+    // Give the worker time to start listening. A touch before that does not count.
+    let settle = Instant::now() + Duration::from_millis(500);
+    wait(&mut ui, &|output| {
+        assert!(visible(output, "Channel automation · Volume"));
+        Instant::now() > settle
+    });
+    let status = std::process::Command::new("xdotool")
+        .args([
+            "mousemove",
+            "--window",
+            &editor_button().unwrap(),
+            "70",
+            "45",
+        ])
+        .args(["click", "1"])
+        .status();
+    assert!(status.unwrap().success());
+    wait(&mut ui, &|output| {
+        visible(output, "Channel automation · Linear gain")
+    });
+    assert_eq!(ui.session().document().manifest(), &before);
+    let canvas = rect(
+        &ui.frame(vec![], Modifiers::NONE),
+        "Channel automation · Linear gain",
+    );
+    ui.double_click(canvas.center());
+    let lane = ui.session().document().manifest()["tracks"][0]["automation"][0].clone();
+    assert_eq!(lane["deviceIndex"], 0);
+    assert_eq!(lane["pluginParamId"], "0");
+}

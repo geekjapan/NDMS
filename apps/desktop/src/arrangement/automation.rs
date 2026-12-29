@@ -273,6 +273,32 @@ impl Arrangement {
         true
     }
 
+    /// Hands Learn from a lane's menu to the plug-in's editor, and a touched control back to the
+    /// lane. Returns why Learn cannot start.
+    pub(crate) fn follow_learn(
+        &mut self,
+        ctx: &egui::Context,
+        session: &ProjectSession,
+        editor: &mut crate::devices_editor::DeviceEditor,
+    ) -> Option<&'static str> {
+        if let Some((target, parameter)) = editor.poll_lane_learn(ctx) {
+            self.lanes.touched(target, parameter);
+            ctx.request_repaint();
+        }
+        let target = self.lanes.take_learn()?;
+        ctx.request_repaint();
+        editor.learn_lane(session, target).err()
+    }
+
+    /// Runs before the lanes are drawn. The touched control becomes the target of its lane.
+    pub(super) fn apply_touch(&mut self, session: &ProjectSession, song: &Song) {
+        if let Some(target) = self.lanes.apply_touch(session, song)
+            && target.track == TrackId::MASTER
+        {
+            self.show_master_parameter();
+        }
+    }
+
     fn hosted_lane_visible(&self, session: &ProjectSession, track: TrackId) -> bool {
         if track == TrackId::MASTER {
             self.master_lane_visible(session)

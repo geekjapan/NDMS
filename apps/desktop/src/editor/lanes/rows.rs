@@ -8,6 +8,7 @@ mod hosted;
 mod rack;
 mod rack_midi;
 
+pub(crate) use hosted::LearnTarget;
 use rack_midi::{LaneKey, LaneKey::Flat as Address};
 
 use super::*;
@@ -44,6 +45,7 @@ pub(crate) struct ArrangementLanes {
     clipboard: RangeClipboard,
     pub(crate) approved: Vec<crate::playback::HostedAutomation>,
     card: Option<hosted::Card>,
+    touched: Option<(LearnTarget, u32)>,
 }
 
 enum Destination {
@@ -64,6 +66,7 @@ struct Row {
     selection_target: Option<AutomationTarget>,
     paste_beat: Option<f64>,
     devices: Vec<DeviceControls>,
+    learn: Option<LearnTarget>,
 }
 
 struct DeviceControls {
@@ -529,6 +532,7 @@ impl<'a> Owner<'a> {
     ) -> Option<LaneKind> {
         let mut picked = None;
         let mut picked_rack = None;
+        let mut learn = None;
         let mut option = |ui: &mut Ui, id: LaneKey, label: String, quick_access: bool| {
             let Some(points) = self.points(id) else {
                 return;
@@ -663,9 +667,11 @@ impl<'a> Owner<'a> {
                         .parameters()
                         .iter()
                         .map(|(id, name)| (*id, name.as_str()));
-                    hosted::menu(ui, title, parameters, |ui, id, label| {
+                    if hosted::menu(ui, title, parameters, |ui, id, label| {
                         option(ui, Address(3, slot, i64::from(id)), label, false)
-                    });
+                    }) {
+                        learn = self.learn_target(slot);
+                    }
                     continue;
                 }
                 if kind != DeviceKind::Midi
@@ -677,9 +683,11 @@ impl<'a> Owner<'a> {
                         .iter()
                         .map(|focus| (focus.parameter, focus.name.as_str()));
                     ui.push_id(("card", card.device), |ui| {
-                        hosted::menu(ui, title, parameters, |ui, id, label| {
+                        if hosted::menu(ui, title, parameters, |ui, id, label| {
                             option(ui, Address(3, slot, i64::from(id)), label, false)
-                        });
+                        }) {
+                            learn = self.learn_target(slot);
+                        }
                     });
                     continue;
                 }
@@ -697,6 +705,9 @@ impl<'a> Owner<'a> {
                         });
                 });
             }
+        }
+        if learn.is_some() {
+            row.learn = learn;
         }
         if let Some(key) = picked_rack {
             row.clear_drag();
@@ -923,6 +934,7 @@ impl ArrangementLanes {
             .is_some_and(|prior| prior.generation != stamp.generation)
         {
             self.rows.clear();
+            self.touched = None;
             self.clipboard = RangeClipboard::default();
         }
         if self.stamp != Some(stamp) {

@@ -1315,6 +1315,7 @@ impl Arrangement {
         );
         let (footer_header, footer_canvas) = columns.split(footer);
         self.lanes.begin(session);
+        self.apply_touch(session, song);
         self.lanes.set_paste_ruler(ui.id().with("time-ruler"));
         let tempo_response = (self.master_lane_visible(session) && self.tempo_lane.showing_tempo(session)).then(|| {
             let response = ui.interact(footer_canvas, ui.id().with("master-tempo-lane"), Sense::click_and_drag())

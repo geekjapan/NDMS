@@ -606,6 +606,14 @@ impl Desktop {
         {
             ctx.request_repaint();
         }
+        if let Some(workspace) = &mut self.workspace
+            && let Some(problem) =
+                workspace
+                    .arrangement
+                    .follow_learn(ctx, &workspace.session, &mut self.device_editor)
+        {
+            self.error("Learn could not start", problem);
+        }
     }
 
     fn file_menu(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {

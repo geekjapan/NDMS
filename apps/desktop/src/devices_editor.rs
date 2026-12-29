@@ -227,6 +227,30 @@ pub(crate) struct DeviceEditor {
     plugins: plugins::PluginInspector,
 }
 
+#[cfg(not(any(
+    target_os = "macos",
+    all(
+        any(windows, target_os = "linux"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+)))]
+impl DeviceEditor {
+    pub(crate) fn poll_lane_learn(
+        &mut self,
+        _ctx: &egui::Context,
+    ) -> Option<(crate::editor::LearnTarget, u32)> {
+        None
+    }
+
+    pub(crate) fn learn_lane(
+        &mut self,
+        _session: &ProjectSession,
+        _target: crate::editor::LearnTarget,
+    ) -> Result<(), &'static str> {
+        Err("This system has no plug-in editors.")
+    }
+}
+
 impl DeviceEditor {
     pub(crate) fn take_hosted_focus(&mut self) -> Option<HostedFocus> {
         #[cfg(any(
