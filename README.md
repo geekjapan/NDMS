@@ -9,8 +9,11 @@
 ## デスクトップ版を試す
 
 ```sh
+cargo build --locked --release -p ndms-plugin-host -p ndms-script-host
 cargo run --locked --release -p ndms-desktop -- tests/reference/source.nota
 ```
+
+1 行目は、外部プラグインの走査と再生、スクリプトの実行に使うプログラムをビルドします。`cargo run` だけではデスクトップ版しかビルドされず、これらの機能は使えません。デスクトップ版は、自分と同じフォルダーにあるプログラムだけを起動します。
 
 引数を省くと新規作成や最近使った曲を選べます。トラック名やミキサーの Gain、Pan、Mute、Solo、テンポを変更し、Undo と Redo で編集を確認できます。「Play」で再生し、「Export audio…」でミックスやステムを書き出せます。
 

@@ -1370,13 +1370,33 @@ pub(crate) fn installed_worker(name: &str) -> Result<std::path::PathBuf, String>
     let executable = std::env::current_exe()
         .and_then(|path| path.canonicalize())
         .map_err(|error| error.to_string())?;
-    let path = executable
+    let folder = executable
         .parent()
-        .ok_or("NDMS installation directory is unavailable.")?
-        .join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
-    let metadata = path
-        .symlink_metadata()
-        .map_err(|error| format!("Missing installed worker {name}: {error}"))?;
+        .ok_or("NDMS installation directory is unavailable.")?;
+    worker_beside(folder, name)
+}
+
+#[cfg(any(
+    unix,
+    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
+fn worker_beside(folder: &std::path::Path, name: &str) -> Result<std::path::PathBuf, String> {
+    let path = folder.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    let metadata = path.symlink_metadata().map_err(|error| {
+        // `cargo run -p ndms-desktop` builds no other program. Cargo locks its output folder.
+        if folder.join(".cargo-lock").exists() {
+            let release = if folder.ends_with("release") {
+                " --release"
+            } else {
+                ""
+            };
+            format!(
+                "{name} has not been built. Run `cargo build --locked{release} -p ndms-plugin-host -p ndms-script-host`, then try again."
+            )
+        } else {
+            format!("Missing installed worker {name}: {error}")
+        }
+    })?;
     if !metadata.file_type().is_file() {
         return Err(format!(
             "The installed worker {name} is not a regular file."
@@ -5130,6 +5150,30 @@ fn render_workers_follow_graph_edits_with_lookahead_disabled()
 mod hosted_tests {
     use super::*;
     use ndms_session::{Command, DeviceKind};
+
+    #[test]
+    fn f2422_workers_are_found_only_beside_the_program_and_development_builds_name_the_command() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("release");
+        std::fs::create_dir(&folder).unwrap();
+        let find = |name: &str| worker_beside(&folder, name);
+        let packaged = find("ndms-plugin-host").unwrap_err();
+        assert!(packaged.starts_with("Missing installed worker ndms-plugin-host"));
+        std::fs::write(folder.join(".cargo-lock"), b"").unwrap();
+        for name in ["ndms-plugin-host", "ndms-plugin-scan", "ndms-script-host"] {
+            let path = folder.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+            let missing = find(name).unwrap_err();
+            assert!(missing.contains(
+                "`cargo build --locked --release -p ndms-plugin-host -p ndms-script-host`"
+            ));
+            std::fs::create_dir(&path).unwrap();
+            assert!(find(name).unwrap_err().contains("not a regular file"));
+            std::fs::remove_dir(&path).unwrap();
+            std::fs::write(&path, b"worker").unwrap();
+            assert_eq!(find(name).unwrap(), path);
+            assert!(worker_beside(root.path(), name).is_err());
+        }
+    }
 
     #[cfg(target_os = "macos")]
     mod stock_au;
