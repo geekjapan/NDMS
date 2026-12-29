@@ -172,3 +172,49 @@ fn vintage_wear_reset_only_targets_the_live_processor() {
     assert!(ndms_effects::accepts_live_action(8, action));
     assert!(effect.device_action(action.id, action.index, action.value));
 }
+
+#[test]
+fn vintage_large_card_routes_character_wear_and_switchable_output_stage() {
+    use super::super::tests::{check_sound_edit, expect_parameter, press, type_value};
+    let ctx = editor::test_context();
+    let mut song = session(8);
+    let click = |song: &ndms_session::ProjectSession, label: &str| press(&ctx, song, label);
+    expect_parameter(&click(&song, "Character"), 14, 0.);
+    assert!(click(&song, "Vinyl").is_empty());
+    let mode = click(&song, "Cassette");
+    expect_parameter(&mode, 0, 0.2);
+    check_sound_edit(&mut song, &mode);
+    expect_parameter(&click(&song, "Flat"), 13, 0.5);
+    let dark = click(&song, "Dark");
+    expect_parameter(&dark, 13, 1.);
+    check_sound_edit(&mut song, &dark);
+    let low = type_value(&ctx, &song, "Tone Low", "−6 dB");
+    expect_parameter(&low, 11, 0.25);
+    check_sound_edit(&mut song, &low);
+    assert!(click(&song, "Wear").is_empty());
+    for (name, index) in [("Wear follows input", 20), ("Stereo drift", 21)] {
+        expect_parameter(&click(&song, name), index, 1.);
+    }
+    let sync = click(&song, "Wow sync");
+    expect_parameter(&sync, 18, 1.);
+    check_sound_edit(&mut song, &sync);
+    for (i, label) in ["4 bars", "2 bars", "1 bar", "1/2", "1/4", "1/8"]
+        .iter()
+        .enumerate()
+    {
+        expect_parameter(&click(&song, label), 16, i as f64 / 5.);
+    }
+    let speed = click(&song, "1/8");
+    check_sound_edit(&mut song, &speed);
+    assert!(click(&song, "Output").is_empty());
+    expect_parameter(&click(&song, "Even only"), 23, 1.);
+    expect_parameter(&click(&song, "Auto-compensation"), 15, 1.);
+    let hp = type_value(&ctx, &song, "Hiss HP", "200 Hz");
+    expect_parameter(&hp, 19, 0.5);
+    check_sound_edit(&mut song, &hp);
+    for (name, value) in [("Tube", 0.5), ("Tube", 0.), ("Analog", 1.), ("Analog", 0.)] {
+        let stage = click(&song, name);
+        expect_parameter(&stage, 22, value);
+        check_sound_edit(&mut song, &stage);
+    }
+}

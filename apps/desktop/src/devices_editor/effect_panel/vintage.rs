@@ -6,11 +6,18 @@ use eframe::egui::{self, Align2, FontId, Shape, Stroke, Ui};
 
 use super::compact::{Controls, PERCENT, Scale};
 use super::{
-    Panel, oversampling, tabs,
-    valve::{drag_delta, grid, harmonics, interpolate, preview_scope, scope_thd, signal_level},
+    Panel, oversampling,
+    physical::Dial,
+    tabs,
+    valve::{
+        drag_delta, grid, harmonics, interpolate, output_levels, preview_scope, scope_thd,
+        signal_level,
+    },
 };
 use crate::theme::{AMBER, MUTED, SOLO};
 
+const MODES: [&str; 6] = ["Vinyl", "Cassette", "Reel", "VHS", "Tube", "Analog"];
+const DIVISIONS: [&str; 6] = ["4 bars", "2 bars", "1 bar", "1/2", "1/4", "1/8"];
 const DRIVE: usize = 1;
 const WOW: usize = 3;
 const FLUTTER: usize = 4;
@@ -28,13 +35,7 @@ const HEIGHT: f32 = 124.0;
 
 pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
     curve(ui, panel);
-    controls.choice(
-        ui,
-        panel,
-        0,
-        "Character",
-        &["Vinyl", "Cassette", "Reel", "VHS", "Tube", "Analog"],
-    );
+    controls.choice(ui, panel, 0, "Character", &MODES);
     ui.horizontal_wrapped(|ui| {
         controls.number(ui, panel, DRIVE, ("Drive %", "%"), PERCENT, 0);
         controls.number(ui, panel, 2, ("Tone", ""), Scale::Linear(10.0, -5.0), 1);
@@ -44,14 +45,88 @@ pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
 }
 
 pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
-    match tabs(ui, &["Curve", "Wear", "Output"]) {
-        1 => wear(ui, panel),
-        2 => output(ui, panel),
-        _ => {
-            curve(ui, panel);
-            oversampling(ui, panel, OVERSAMPLE, "OS");
-        }
-    }
+    let tab = tabs(ui, &["Curve", "Wear", "Output"]);
+    let controls = Controls::new(panel);
+    panel.sections(
+        ui,
+        |ui, panel| match tab {
+            1 => {
+                wear(ui, panel);
+                panel.dials(
+                    ui,
+                    &[
+                        Dial::new(WOW, "Wow"),
+                        Dial::new(FLUTTER, "Flutter"),
+                        Dial::new(6, "Crackle"),
+                    ],
+                );
+            }
+            2 => {
+                output(ui, panel);
+                controls.toggle(ui, panel, 23, "Even only");
+            }
+            _ => {
+                curve(ui, panel);
+                oversampling(ui, panel, OVERSAMPLE, "OS");
+                controls.choice(ui, panel, 0, "Mode", &MODES);
+                panel.dials(ui, &[Dial::new(DRIVE, "Drive")]);
+                controls.number(ui, panel, 2, ("Tone", ""), Scale::Linear(10.0, -5.0), 1);
+            }
+        },
+        |ui, panel| {
+            match tab {
+                1 => {
+                    controls.toggle(ui, panel, WOW_SYNC, "Wow sync");
+                    let synced = panel.value(WOW_SYNC) >= 0.5;
+                    if synced {
+                        controls.segments(ui, panel, WOW_RATE, "Wow rate", &DIVISIONS);
+                    }
+                    let rates = [
+                        Dial::new(WOW_RATE, "Wow rate"),
+                        Dial::new(FLUTTER_RATE, "Flutter rate"),
+                        Dial::new(7, "Wear"),
+                    ];
+                    panel.dials(ui, &rates[usize::from(synced)..]);
+                    ui.horizontal_wrapped(|ui| {
+                        controls.toggle(ui, panel, 20, "Wear follows input");
+                        controls.toggle(ui, panel, 21, "Stereo drift");
+                    });
+                }
+                2 => {
+                    output_levels(ui, panel, &controls, 15, 22);
+                    panel.dials(ui, &[Dial::new(5, "Noise"), Dial::new(19, "Hiss HP")]);
+                    let stage = (panel.value(22) * 2.).round() as usize;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Output stage");
+                        for (choice, label) in [(1, "Tube"), (2, "Analog")] {
+                            let response = ui.selectable_label(stage == choice, label);
+                            controls.automation(ui, panel, 22, &response, None);
+                            if response.clicked() {
+                                panel.set(
+                                    22,
+                                    if stage == choice {
+                                        0.
+                                    } else {
+                                        choice as f64 * 0.5
+                                    },
+                                );
+                            }
+                        }
+                    });
+                }
+                _ => {
+                    controls.toggle(ui, panel, 14, "Character");
+                    controls.segments(ui, panel, 13, "Tone model", &["Warm", "Flat", "Dark"]);
+                    panel.dials(ui, &[Dial::new(11, "Tone low"), Dial::new(12, "Tone high")]);
+                }
+            }
+            ui.separator();
+            panel.dials(
+                ui,
+                &[Dial::new(MIX, "Dry/wet"), Dial::new(OUTPUT, "Output")],
+            );
+        },
+    );
 }
 
 fn heard(input: f32, saturated: f32, mix: f32, gain: f32) -> f32 {
@@ -324,8 +399,7 @@ fn wear_rate(scope: &[f32], sync: bool, view: WearView, normalized: f64, preview
     {
         format!("{hz:.2} Hz")
     } else if !flutter && sync {
-        ["4 bars", "2 bars", "1 bar", "1/2", "1/4", "1/8"][(normalized * 5.0).round() as usize]
-            .to_string()
+        DIVISIONS[(normalized * 5.0).round() as usize].to_string()
     } else {
         let (lo, ratio) = if flutter {
             (2.0, 10.0_f64)

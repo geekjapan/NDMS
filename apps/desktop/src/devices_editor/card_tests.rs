@@ -115,6 +115,7 @@ fn check_card(stage: DeviceKind, kind: i32, title: &str) {
     };
     let audio_scaled = match (stage, kind) {
         (DeviceKind::Audio, 6) => Some(("Output dB", 6, -12.0, 12.0, 10.0)),
+        (DeviceKind::Audio, 8) => Some(("Tone", 2, -5.0, 5.0, 1.0)),
         (DeviceKind::Audio, 19) => Some(("Floor dB", 5, -120.0, 0.0, 1.0)),
         (DeviceKind::Audio, 20) => Some(("Output dB", 39, -24.0, 12.0, 1.0)),
         _ => None,
