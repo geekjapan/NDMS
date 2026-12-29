@@ -41,6 +41,7 @@ pub(super) struct Crush {
     power: [f64; 2],
     compensation: f32,
     output: Ramp,
+    ramp_frames: usize,
     seed: u32,
     quiet_frames: usize,
     feed_peak: f32,
@@ -68,6 +69,7 @@ impl Crush {
             power: [0.0; 2],
             compensation: 1.0,
             output: Default::default(),
+            ramp_frames: 0,
             seed: 0xDEAD_BEEF,
             quiet_frames: 0,
             feed_peak: 0.0,
@@ -230,7 +232,12 @@ impl Processor for Crush {
         self.feed_peak = 0.0;
     }
 
+    fn set_ramp_frames(&mut self, frames: usize) {
+        self.ramp_frames = frames;
+    }
+
     fn process(&mut self, frames: &mut [Frame], _: ProcessContext<'_>) {
+        let ramp = crate::take_ramp_frames(&mut self.ramp_frames, frames.len());
         let [
             bit_knob,
             rate_knob,
@@ -268,7 +275,7 @@ impl Processor for Crush {
         let mode = (mode * 2.0).round() as u8;
         let aa_coefficients = [0.541_196_10, 1.306_562_96]
             .map(|q| Coeff::pass(self.rate, (target * 0.45).min(self.rate * 0.45), q, false));
-        self.output.begin(output_gain, frames.len());
+        self.output.begin(output_gain, ramp);
         let mut peak = 0.0_f32;
         let mut feed = 0.0_f32;
         if let Some(meter) = &mut self.meter {

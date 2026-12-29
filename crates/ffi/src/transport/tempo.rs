@@ -5,6 +5,7 @@
 use ndms_transport::TempoMap;
 use serde_json::{Value, json};
 
+use super::clock;
 use crate::NotaResult;
 
 pub(crate) const TARGET: i32 = 6;
@@ -52,7 +53,7 @@ fn beat_of(point: &Value) -> f64 {
     point["beat"].as_f64().unwrap_or_default()
 }
 
-pub(crate) fn reproject_clip_starts(
+pub(crate) fn reproject_audio(
     manifest: &mut Value,
     from: &TempoMap,
     to: &TempoMap,
@@ -63,7 +64,21 @@ pub(crate) fn reproject_clip_starts(
     let Some(tracks) = manifest.get_mut("tracks").and_then(Value::as_array_mut) else {
         return Ok(());
     };
+    let moved = |beat: f64| {
+        let beat = clock::beat_at_seconds(to, clock::seconds_at(from, beat));
+        beat.is_finite()
+            .then(|| json!(beat))
+            .ok_or(NotaResult::InvalidArg)
+    };
     for track in tracks {
+        for take in track
+            .get_mut("takes")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            take["originBeat"] = moved(take["originBeat"].as_f64().unwrap_or_default())?;
+        }
         let Some(clips) = track.get_mut("audioClips").and_then(Value::as_array_mut) else {
             continue;
         };
@@ -72,10 +87,12 @@ pub(crate) fn reproject_clip_starts(
                 .as_bool()
                 .unwrap_or_else(|| clip["warpEnabled"].as_i64().unwrap_or_default() != 0);
             let time = clip["retainedTiming"]["startSeconds"].as_f64().or_else(|| {
-                (!warped).then(|| from.seconds_at(clip["startBeat"].as_f64().unwrap_or_default()))
+                (!warped).then(|| {
+                    clock::seconds_at(from, clip["startBeat"].as_f64().unwrap_or_default())
+                })
             });
             if let Some(time) = time {
-                let beat = to.beat_at_seconds(time);
+                let beat = clock::beat_at_seconds(to, time);
                 if !beat.is_finite() {
                     return Err(NotaResult::InvalidArg);
                 }
@@ -92,7 +109,7 @@ fn tempo_change_does_not_add_empty_fields_to_midi_tracks() {
         json!({"tracks":[{"type":1,"midiClips":[]},{"audioClips":[{"startBeat":2.0}]}]});
     let from = TempoMap::constant(120.0).unwrap();
     let to = TempoMap::constant(60.0).unwrap();
-    reproject_clip_starts(&mut manifest, &from, &to).unwrap();
+    reproject_audio(&mut manifest, &from, &to).unwrap();
     assert_eq!(manifest["tracks"][0], json!({"type":1,"midiClips":[]}));
     assert_eq!(manifest["tracks"][1]["audioClips"][0]["startBeat"], 1.0);
 }

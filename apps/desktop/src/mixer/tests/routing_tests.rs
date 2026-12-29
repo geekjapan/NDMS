@@ -284,6 +284,43 @@ fn return_solo_follows_the_saved_main_output_through_export_undo_and_redo() {
     check_return_export(true);
 }
 
+/// Nota keeps a fader step as one value (EngineHistory.cpp:464) and undoes only that value
+/// (applyMix, 283-343). MixKind has no Mute or Solo, so a later Solo stays as it is.
+#[test]
+fn f2418_undo_of_a_return_fader_leaves_a_later_solo_alone() {
+    let document = ProjectDocument::new()
+        .with_manifest(json!({"formatVersion":39, "tracks":[
+            {"type":0,"name":"Input"},
+            {"type":2,"name":"Room","returnIndex":0,"mute":true,"volume":1.0}
+        ]}))
+        .unwrap();
+    let mut dock = Dock::new(document, vec2(1400., 850.));
+    let room = |dock: &Dock| {
+        let row = &dock.session().document().manifest()["tracks"][1];
+        let on = |key: &str| row[key] == true;
+        (
+            row["volume"].as_f64().unwrap(),
+            on("solo"),
+            on("mute"),
+            on("muteBeforeSolo"),
+        )
+    };
+    let frame = dock.frame(vec![]);
+    dock.frame(vec![numeric_edit(
+        &frame,
+        "Room gain, linear multiplier value",
+        0.5,
+    )]);
+    let frame = dock.frame(vec![]);
+    dock.frame(vec![click(&frame, "Solo Room")]);
+    assert_eq!(room(&dock), (0.5, true, false, true));
+    dock.app.dispatch(crate::Action::Undo, &dock.ctx);
+    assert_eq!(room(&dock), (1.0, true, false, true));
+    assert!(!dock.session().can_undo());
+    dock.app.dispatch(crate::Action::Redo, &dock.ctx);
+    assert_eq!(room(&dock), (0.5, true, false, true));
+}
+
 #[test]
 fn return_gain_preserves_ordinary_and_main_delays_through_export_undo_and_redo() {
     check_return_export(false);
@@ -349,7 +386,9 @@ fn check_return_export(solo: bool) {
             numeric_edit(&frame, "Room gain, linear multiplier value", 0.5)
         };
         dock.frame(vec![edit]);
-        assert!(dock.session().can_undo());
+        // Solo is live in Nota, like Mute. MixerView.cs:1188-1189 calls SetMute and SetSolo, and
+        // TrackLifecycle.cpp:48-53 writes the value without a history step.
+        assert_eq!(dock.session().can_undo(), !solo);
         let stamp = dock.session().stamp();
         let edited = dock.session().document().manifest().clone();
         if solo {
@@ -400,10 +439,21 @@ fn check_return_export(solo: bool) {
         }
         assert_eq!(dock.session().stamp(), stamp);
         assert_eq!(dock.session().document().manifest(), &edited);
-        dock.app.dispatch(crate::Action::Undo, &dock.ctx);
-        assert_eq!(render(dock.session().document()), before);
-        dock.app.dispatch(crate::Action::Redo, &dock.ctx);
-        assert_eq!(dock.session().document().manifest(), &edited);
+        // Only a second press takes Solo back.
+        let mut toggle = |history| {
+            if solo {
+                let frame = dock.frame(vec![]);
+                dock.frame(vec![click(&frame, "Solo Room")]);
+            } else {
+                dock.app.dispatch(history, &dock.ctx);
+            }
+            dock.session().document().clone()
+        };
+        let restored = toggle(crate::Action::Undo);
+        assert_eq!(render(&restored), before);
+        assert_eq!(restored.manifest()["tracks"][1]["mute"] == true, solo);
+        let repeated = toggle(crate::Action::Redo);
+        assert_eq!(repeated.manifest(), &edited);
         let copy = dir.path().join("Solo.nota");
         files::save_copy(dock.session().document(), &copy, false).unwrap();
         let reopened = ProjectDocument::open(&copy).unwrap();

@@ -114,6 +114,35 @@ pub struct Link {
     pub mode: Mode,
 }
 
+impl Link {
+    fn output(&self, input: f32, parameter: Parameter) -> f32 {
+        let span = parameter.max - parameter.min;
+        let value = match self.mode {
+            Mode::Add => self.base + self.depth * input * span,
+            Mode::Multiply => self.base * (1.0 + self.depth * input),
+            Mode::Override => {
+                let target = parameter.min + (input * 0.5 + 0.5) * span;
+                self.base + self.depth * (target - self.base)
+            }
+        };
+        value.clamp(parameter.min, parameter.max)
+    }
+
+    /// The inclusive extremes this cable can write to its target.
+    pub fn reach(&self, modulators: &[Modulator], parameter: Parameter) -> [f32; 2] {
+        let input = match self.source {
+            Source::Parameter(_) => [0.0, 1.0],
+            Source::Modulator(index) => match modulators.get(index) {
+                Some(source) if source.kind == Kind::Lfo => [-source.depth, source.depth],
+                Some(source) if source.kind == Kind::Macro => [source.depth; 2],
+                _ => return [parameter.min, parameter.max],
+            },
+        };
+        let [a, b] = input.map(|input| self.output(input, parameter));
+        [a.min(b), a.max(b)]
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Segment {
     pub frames: usize,
@@ -643,17 +672,7 @@ impl Program {
                     }
                 }
             };
-            let parameter = self.parameters[link.target];
-            let span = parameter.max - parameter.min;
-            let value = match link.mode {
-                Mode::Add => link.base + link.depth * input * span,
-                Mode::Multiply => link.base * (1.0 + link.depth * input),
-                Mode::Override => {
-                    let target = parameter.min + (input * 0.5 + 0.5) * span;
-                    link.base + link.depth * (target - link.base)
-                }
-            };
-            let value = value.clamp(parameter.min, parameter.max);
+            let value = link.output(input, self.parameters[link.target]);
             values[link.target] = value;
             write(link.target, value, values);
         }
