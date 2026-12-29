@@ -13,7 +13,11 @@ mod backend;
 mod blocks;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
 mod capture;
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
+mod shared;
 pub use blocks::InputBlocks;
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
+pub use shared::{InputPort, InputWriter, input_port};
 
 #[cfg(any(target_os = "windows", test))]
 pub(crate) mod asio;
@@ -183,8 +187,8 @@ pub struct InputDevice {
 enum Device {
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     Native(backend::Device),
-    #[cfg(any(target_os = "windows", test))]
-    Asio(std::sync::Arc<asio::Active>),
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
+    Shared(std::sync::Arc<shared::Active>),
 }
 
 impl InputDevice {
@@ -275,8 +279,7 @@ impl InputDevice {
     ) -> Result<Input, IoError> {
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
         {
-            #[cfg(any(target_os = "windows", test))]
-            if let Device::Asio(active) = &self.device
+            if let Device::Shared(active) = &self.device
                 && (routes.iter().any(|r| !active.accepts(r.channels))
                     || monitor
                         .as_ref()
@@ -339,8 +342,8 @@ impl InputDevice {
         let stream = match self.device {
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             Device::Native(device) => Stream::Native(backend::start(device, self.config, capture)?),
-            #[cfg(any(target_os = "windows", test))]
-            Device::Asio(device) => Stream::Asio(device.start(capture, _share_session)?),
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
+            Device::Shared(device) => Stream::Shared(device.start(capture, _share_session)?),
         };
         Ok(Input { stream })
     }
@@ -353,8 +356,8 @@ pub struct Input {
 enum Stream {
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     Native(backend::Stream),
-    #[cfg(any(target_os = "windows", test))]
-    Asio(asio::Stream),
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
+    Shared(shared::Stream),
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux", test)))]
     Unavailable(std::convert::Infallible),
 }
@@ -364,8 +367,8 @@ impl Input {
         match &self.stream {
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             Stream::Native(stream) => stream.status(),
-            #[cfg(any(target_os = "windows", test))]
-            Stream::Asio(stream) => stream.status(),
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
+            Stream::Shared(stream) => stream.status(),
             #[cfg(not(any(
                 target_os = "macos",
                 target_os = "windows",
@@ -381,8 +384,8 @@ impl Input {
         match self.stream {
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             Stream::Native(stream) => stream.stop(),
-            #[cfg(any(target_os = "windows", test))]
-            Stream::Asio(stream) => Ok(stream.stop()),
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
+            Stream::Shared(stream) => Ok(stream.stop()),
             #[cfg(not(any(
                 target_os = "macos",
                 target_os = "windows",

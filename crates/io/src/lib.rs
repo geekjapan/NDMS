@@ -40,6 +40,8 @@ pub use input::{
     Input, InputBlocks, InputChannels, InputClock, InputConfig, InputDevice, InputMonitor,
     InputProblem, InputRoute, InputStatus, RecordingClock,
 };
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
+pub use input::{InputPort, InputWriter, input_port};
 pub use monitor::OutputMonitor;
 use monitor::{MonitorControl, MonitorEndpoint};
 #[cfg(target_os = "macos")]
