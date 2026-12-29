@@ -176,22 +176,35 @@ fn install(session: &mut ProjectSession, target: PresetTarget, patch: &PresetPat
         .unwrap();
 }
 
+fn install_master(session: &mut ProjectSession, patch: &PresetPatch) {
+    session
+        .apply(
+            session.stamp(),
+            &[Command::AppendMasterBuiltinEffect {
+                kind: patch.builtin_kind,
+                preset: Some((patch.clone(), ("synthetic".into(), "Synthetic".into()))),
+            }],
+        )
+        .unwrap();
+}
+
 #[test]
 fn effect_state_round_trips_onto_new_and_existing_devices() {
     let text = annotations(&[(1, "Mud", "Cut here\n二行目"), (7, "", "Only a note")]);
     let other = annotations(&[(4, "Gone", "Replaced")]);
-    for (kind, saved, old) in [
-        (0, text.as_slice(), other.as_slice()),
-        (13, &text, &other),
-        (29, b"fusion state", b"older"),
+    for (kind, saved, old, restored) in [
+        (0, text.as_slice(), other.as_slice(), Some(text.as_slice())),
+        (13, &text, &other, Some(&text)),
+        // Nota's Fusion takes a restored state without keeping it (Device.h:92-93).
+        (29, b"fusion state", b"older", None),
     ] {
         let (source, track) = effect(kind, Some(saved));
         let (builtin, values) = preset::capture(&source, track, DeviceKind::Audio, 0).unwrap();
-        let state = preset::capture_effect_state(&source, track, 0).unwrap();
-        assert_eq!(&state[..], saved);
+        let captured = preset::capture_effect_state(&source, track, 0).unwrap();
+        assert_eq!(&captured[..], saved);
         let patch = PresetPatch::from_values(DeviceKind::Audio, builtin, &raw(&values))
             .unwrap()
-            .with_effect_state(state)
+            .with_effect_state(captured)
             .unwrap();
         // Labels are user text, so the JSON form of a patch leaves them out.
         assert!(!serde_json::to_string(&patch).unwrap().contains("Mud"));
@@ -202,13 +215,17 @@ fn effect_state_round_trips_onto_new_and_existing_devices() {
             PresetTarget::InPlace { track, index: 0 },
             &patch,
         );
-        assert_eq!(state_of(&session, 0).as_deref(), Some(saved));
+        assert_eq!(state_of(&session, 0).as_deref(), restored);
         session.undo(session.stamp()).unwrap();
         assert_eq!(state_of(&session, 0).as_deref(), Some(old));
         session.redo(session.stamp()).unwrap();
-        assert_eq!(state_of(&session, 0).as_deref(), Some(saved));
+        assert_eq!(state_of(&session, 0).as_deref(), restored);
         install(&mut session, PresetTarget::Append(track), &patch);
-        assert_eq!(state_of(&session, 1).as_deref(), Some(saved));
+        assert_eq!(state_of(&session, 1).as_deref(), restored);
+        install_master(&mut session, &patch);
+        let master = &session.document().manifest()["master"]["devices"][0];
+        assert_eq!(state(&session, master).as_deref(), restored);
+        ndms_engine::Renderer::prepare(session.document(), 48_000).unwrap();
     }
     let blank = annotations(&[]);
     let (session, track) = effect(0, Some(&blank));

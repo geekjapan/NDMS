@@ -66,7 +66,7 @@ pub struct PresetPatch {
     aurora_tables: Option<PresetTables>,
     #[serde(skip)]
     twin_patterns: Option<PresetPatterns>,
-    /// EQ band text or Fusion state. Empty clears it on the device.
+    /// EQ band text or Fusion state. Empty EQ text clears the labels on the device.
     #[serde(skip)]
     effect_state: Arc<[u8]>,
     #[serde(skip)]
@@ -606,9 +606,8 @@ impl PresetPatch {
             && self.grain_input().is_none()
             && self.sampler.is_none()
             && self.twin_patterns.is_none()
-            && self.mosaic.is_none()
-            // Nota leaves the band text of an EQ in a rack alone.
-            && (self.effect_state.is_empty() || matches!(self.builtin_kind, 0 | 13)))
+            // Nota leaves the band text of an EQ in a rack alone. A Fusion ignores its state.
+            && self.mosaic.is_none())
         .then(|| {
             self.values
                 .iter()
@@ -637,8 +636,9 @@ pub(super) fn apply_master(
         }
     }
     row["params"] = json!(values);
-    if !patch.effect_state.is_empty() {
-        row["state"] = json!(edit.stage_tracked_state(&patch.effect_state)?);
+    let state = effect::stored(builtin, &patch.effect_state);
+    if !state.is_empty() {
+        row["state"] = json!(edit.stage_tracked_state(state)?);
     }
     row[TAG] = json!(PresetTag::new(tag.0.clone(), tag.1.clone(), values));
     Ok(())

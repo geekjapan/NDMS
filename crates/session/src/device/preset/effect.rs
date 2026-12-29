@@ -25,6 +25,12 @@ pub(super) fn has_state(kind: DeviceKind, builtin: i32) -> bool {
     kind == DeviceKind::Audio && matches!(builtin, 0 | 13 | FUSION)
 }
 
+/// The bytes that the device itself keeps. Nota's Fusion ignores a restored state
+/// (Device.h:92-93), and the NDMS Fusion refuses to play with one.
+pub(super) fn stored(builtin: i32, state: &[u8]) -> &[u8] {
+    if builtin == FUSION { &[] } else { state }
+}
+
 pub(super) fn validate(kind: DeviceKind, builtin: i32, state: &[u8]) -> Result<(), SessionError> {
     if state.is_empty() {
         return Ok(());
@@ -79,6 +85,7 @@ pub(super) fn apply(
 ) -> Result<(), SessionError> {
     let node = get(edit, pos);
     let builtin = code(node, pos.kind)?;
+    let state = stored(builtin, state);
     let previous = node["state"].as_str().unwrap_or_default().to_owned();
     // Unreadable text is replaced as a whole. Undo still holds it.
     if !previous.is_empty()
@@ -107,7 +114,7 @@ pub(super) fn apply(
 }
 
 impl PresetPatch {
-    /// Attach the band text of an EQ or the state of a Fusion.
+    /// Attach the band text of an EQ or the state from a Fusion preset file.
     pub fn with_effect_state(mut self, state: Arc<[u8]>) -> Option<Self> {
         validate(self.kind, self.builtin_kind, &state).ok()?;
         self.effect_state = state;
