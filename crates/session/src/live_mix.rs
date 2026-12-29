@@ -2,7 +2,7 @@
 // Live mixer controls follow Nota's TrackLifecycle.cpp and EngineHistory.cpp.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 use serde_json::{Value, json};
 
@@ -207,14 +207,15 @@ impl Snapshot {
         if mix.is_empty() {
             return Ok(self.clone());
         }
-        let mut manifest = self.document.manifest().clone();
+        let mut document = Cow::Borrowed(self.document.as_ref());
+        let mut manifest = document.manifest().clone();
         let mut connections = Vec::new();
         for &control in mix {
             let row = control.row(live)?;
             let index = control.owner(self)?;
             if control == LiveMix::Tempo {
                 let bpm = row["bpm"].as_f64().unwrap_or(120.);
-                crate::curves::mapping::place_for_bpm(&mut manifest, bpm)?;
+                crate::curves::mapping::place_for_bpm(&mut document, &mut manifest, bpm)?;
             }
             let target = match index {
                 Some(i) => &mut manifest["tracks"][i],
@@ -258,7 +259,7 @@ impl Snapshot {
             }
         }
         Ok(Self {
-            document: Arc::new(self.document.with_session_manifest(manifest)?),
+            document: Arc::new(document.with_session_manifest(manifest)?),
             ids: self.ids.clone(),
         })
     }

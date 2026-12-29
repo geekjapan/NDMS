@@ -311,7 +311,9 @@ fn a_frozen_print_with_only_natural_audio_keeps_its_original_playback_clock() {
         .unwrap();
     let changed = session.document().manifest().clone();
     assert_eq!(onset(&samples(session.document(), 0, false)), START + 1);
-    assert_eq!(onset(&samples(session.document(), 1, false)), 2 * START);
+    let warped = samples(session.document(), 1, false);
+    assert_eq!(onset(&warped), 2 * START - 1);
+    assert_eq!(warped[2 * START - 1][0], warped[2 * START][0] / 2.);
     assert_eq!(
         changed["tracks"][1]["frozenState"],
         original["tracks"][1]["frozenState"]

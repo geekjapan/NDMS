@@ -297,7 +297,11 @@ impl<'a> Candidate<'a> {
             SetSolo { track, value } => set_solo(self.track_mut(*track)?, *value)?,
             SetTempo { bpm } => {
                 validate_number(*bpm, 20., 300., "tempo must be between 20 and 300 BPM")?;
-                crate::curves::mapping::place_for_bpm(&mut self.manifest, *bpm)?;
+                crate::curves::mapping::place_for_bpm(
+                    &mut self.document,
+                    &mut self.manifest,
+                    *bpm,
+                )?;
                 set_number(&mut self.manifest["transport"], "bpm", *bpm, 120.)?;
                 self.automation_resumes.remove(&ManualTarget::Tempo);
             }

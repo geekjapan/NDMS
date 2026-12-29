@@ -2,6 +2,10 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // Source-clock retention follows Nota's boundary tempo mapping at ea4778c2.
 
+use std::{borrow::Cow, collections::BTreeSet};
+
+use ndms_engine::freeze_blob::FrozenState;
+use ndms_project::ProjectDocument;
 use ndms_transport::{MeterMap, TempoMap, TempoMapping, TempoPoint, TimeError};
 use serde_json::{Value, json};
 
@@ -121,16 +125,39 @@ pub(crate) fn validate_audio(manifest: &Value) -> Result<(), SessionError> {
     Ok(())
 }
 
-pub(crate) fn place_for_bpm(manifest: &mut Value, bpm: f64) -> Result<(), SessionError> {
+pub(crate) fn place_for_bpm(
+    document: &mut Cow<'_, ProjectDocument>,
+    manifest: &mut Value,
+    bpm: f64,
+) -> Result<(), SessionError> {
     let clock = TempoMap::from_manifest(manifest)?;
     let from = clock.bpm_at(0.);
     if clock.has_tempo_lane() || from == bpm {
         return Ok(());
     }
+    let mut replaced = BTreeSet::new();
     if let Some(tracks) = manifest.get_mut("tracks").and_then(Value::as_array_mut) {
-        for track in tracks {
+        for (index, track) in tracks.iter_mut().enumerate() {
             place_audio_clips(track, from, bpm)?;
+            if let Some(reference) = track["frozenState"].as_str().filter(|s| !s.is_empty())
+                && track["type"].as_i64().unwrap_or(0) == 0
+                && track["audioClips"].as_array().is_some_and(|clips| {
+                    !clips.is_empty() && clips.iter().all(|clip| !warped(clip))
+                })
+                && let Some(state) = FrozenState::retain_bpm(document, index, reference, from)
+                    .map_err(|_| SessionError::InvalidEdit("cannot preserve frozen audio timing"))?
+            {
+                let (next, name, _) = document.with_retained_plugin_state(state.bytes())?;
+                replaced.insert(reference.to_owned());
+                *document = Cow::Owned(next);
+                track["frozenState"] = Value::String(name);
+            }
         }
+    }
+    if !replaced.is_empty() {
+        document
+            .to_mut()
+            .prune_staged_plugin_states(manifest, replaced);
     }
     Ok(())
 }
@@ -193,11 +220,14 @@ pub(crate) fn scale_beats(
     Ok(())
 }
 
-fn keeps_time(clip: &Value) -> bool {
-    let warped = clip["warpEnabled"]
+fn warped(clip: &Value) -> bool {
+    clip["warpEnabled"]
         .as_bool()
-        .unwrap_or_else(|| clip["warpEnabled"].as_i64().unwrap_or_default() != 0);
-    !warped && clip["retainedTiming"].is_null()
+        .unwrap_or_else(|| clip["warpEnabled"].as_i64().unwrap_or_default() != 0)
+}
+
+fn keeps_time(clip: &Value) -> bool {
+    !warped(clip) && clip["retainedTiming"].is_null()
 }
 
 pub(super) fn edit_lane(
