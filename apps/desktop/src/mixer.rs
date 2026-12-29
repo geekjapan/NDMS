@@ -245,6 +245,15 @@ pub(crate) fn show_with_stereo(
     let empty = HashSet::new();
     let folded = readback.map_or(&empty, |readback| readback.folded_groups);
     let mut outline = crate::arrangement::Outline::new(session, song);
+    let (groups, bands_height) = folds::groups(
+        ui,
+        &outline,
+        song,
+        folded,
+        routing,
+        meters.0,
+        stamp.generation,
+    );
     outline.apply_folds(song, folded);
     let selected_strip = match selected {
         Some(MixerSelection::Track(id)) => song
@@ -327,14 +336,16 @@ pub(crate) fn show_with_stereo(
                     scroll = scroll.horizontal_scroll_offset(offset);
                 }
                 let result = scroll.show(ui, |ui| {
+                    let top = ui.cursor().top();
+                    let mut strips = Vec::with_capacity(outline.rows.len());
+                    let tint = ui.painter().add(egui::Shape::Noop);
+                    ui.add_space(bands_height);
                     ui.horizontal_top(|ui| {
                         for &index in &outline.rows {
                             let track = &song.tracks[index];
-                            let Some(route) = routing.get(index) else {
-                                continue;
-                            };
+                            let route = &routing[index];
                             let id = ("mixer-strip", ui.layer_id(), track.id);
-                            ui.scope_builder(egui::UiBuilder::new().id(id), |ui| {
+                            let card = ui.scope_builder(egui::UiBuilder::new().id(id), |ui| {
                                 strip(
                                     ui,
                                     layout,
@@ -347,7 +358,7 @@ pub(crate) fn show_with_stereo(
                                     stamp,
                                     track_values(track, index),
                                     &group_links,
-                                    folded.contains(&track.id),
+                                    groups[index],
                                     playing,
                                     selected_strip == Some(track.id),
                                     stereo_pan,
@@ -355,8 +366,12 @@ pub(crate) fn show_with_stereo(
                                     input,
                                 );
                             });
+                            strips.push(card.response.rect);
                         }
                     });
+                    folds::bands(ui, &outline, song, &groups, &strips, top, tint);
+                    input.strips.core += bands_height;
+                    input.strips.full += bands_height;
                 });
                 ui.data_mut(|data| {
                     data.insert_temp(
@@ -541,7 +556,7 @@ fn strip(
     stamp: Stamp,
     values: track_faders::Values,
     group_links: &group_link::GroupLinks,
-    folded: bool,
+    group: folds::Group,
     playing: bool,
     selected: bool,
     stereo_pan: bool,
@@ -599,11 +614,7 @@ fn strip(
                 );
                 let mut title_width = if compact { 53.0 } else { 80.0 };
                 if track.kind == "Group" {
-                    if fold_button(ui, track, folded, "") {
-                        input.toggle_group = Some(track.id);
-                        ui.ctx().request_repaint();
-                    }
-                    title_width -= 19.0;
+                    title_width -= group.button(ui, track, input);
                 }
                 if group_links.linked(track.id) {
                     group_link::linked_mark(ui, &track.title);

@@ -105,7 +105,7 @@ impl Outline {
         self.positions[track.number - 1]
     }
 
-    pub(super) fn depth(&self, track: &Track) -> usize {
+    pub(crate) fn depth(&self, track: &Track) -> usize {
         self.depths[track.number - 1]
     }
 

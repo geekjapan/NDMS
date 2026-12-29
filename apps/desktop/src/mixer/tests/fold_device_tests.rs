@@ -4,6 +4,10 @@ use super::parity_tests::{point, pointer_click};
 use super::*;
 
 fn named(output: &egui::FullOutput, name: &str) -> bool {
+    named_node(output, name).is_some()
+}
+
+fn named_node<'a>(output: &'a egui::FullOutput, name: &str) -> Option<&'a accesskit::Node> {
     output
         .platform_output
         .accesskit_update
@@ -11,7 +15,8 @@ fn named(output: &egui::FullOutput, name: &str) -> bool {
         .unwrap()
         .nodes
         .iter()
-        .any(|(_, node)| node.label() == Some(name))
+        .map(|(_, node)| node)
+        .find(|node| node.label() == Some(name) || node.value() == Some(name))
 }
 
 #[test]
@@ -362,4 +367,121 @@ fn f0383_imports_only_valid_group_indices_and_remembers_explicit_expansion() {
         std::fs::read(saved.join("track-view.json")).unwrap(),
         legacy
     );
+}
+
+#[test]
+fn f0383_nested_bands_span_visible_strips_and_report_hidden_tracks() {
+    let mut dock = Dock::new(scattered(), vec2(1760., 1000.));
+    for compact in [false, true] {
+        let frame = dock.frame(vec![]);
+        if compact {
+            dock.frame(vec![click(&frame, "Compact")]);
+        }
+        let frame = dock.frame(vec![]);
+        let outer = named_node(&frame, "Group · Outer")
+            .unwrap()
+            .bounds()
+            .unwrap();
+        let inner = named_node(&frame, "Group · Inner")
+            .unwrap()
+            .bounds()
+            .unwrap();
+        assert!(outer.y1 <= inner.y0);
+        assert!(inner.y1 < point(&frame, "Mixer · Lead").y as f64);
+        assert!(inner.x1 > point(&frame, "Mixer · Lead").x as f64);
+        assert!(inner.x1 < point(&frame, "Mixer · Perc").x as f64);
+        assert!(outer.x1 > point(&frame, "Mixer · Perc").x as f64);
+        assert!(outer.x1 < point(&frame, "Mixer · Dry").x as f64);
+        dock.frame(vec![click(&frame, "Collapse Inner")]);
+        let frame = dock.frame(vec![]);
+        assert!(named(&frame, "Group · Inner +1"));
+        dock.frame(vec![click(&frame, "Collapse Outer")]);
+        let frame = dock.frame(vec![]);
+        assert!(named(&frame, "Group · Outer +3"));
+        assert!(!named(&frame, "Group · Inner +1"));
+        assert!(track_card(&frame).contains(point(&frame, "Mixer · Outer")));
+        dock.frame(vec![click(&frame, "Expand Outer")]);
+        let frame = dock.frame(vec![]);
+        dock.frame(vec![click(&frame, "Expand Inner")]);
+    }
+}
+
+#[test]
+fn f0383_hidden_peaks_latch_per_group_and_clear_on_click_or_expansion() {
+    let document = scattered();
+    let mut data = document.manifest().clone();
+    data["tracks"][0]["solo"] = json!(true);
+    data["tracks"][6]["armed"] = json!(true);
+    let session = ProjectSession::new(document.with_manifest(data).unwrap());
+    let song = Song::read(&session, &crate::song::Assets::empty(false));
+    let ctx = egui::Context::default();
+    install_offscreen(&ctx, false);
+    ctx.enable_accesskit();
+    let inner = song.tracks[4].id;
+    let outer = song.tracks[2].id;
+    let frame = |folded_groups: &HashSet<TrackId>, peak, events| {
+        let mut meters = vec![None; song.tracks.len()];
+        meters[0] = Some(MixerLevel {
+            peak: [0.25, peak],
+            ..Default::default()
+        });
+        meters[1] = Some(MixerLevel {
+            peak: [1.1, 0.],
+            ..Default::default()
+        });
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1700., 480.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let input = show_with_stereo(
+                        ui,
+                        &song,
+                        &session,
+                        None,
+                        (&meters, None),
+                        true,
+                        None,
+                        Some(Readback {
+                            folded_groups,
+                            beat: 0.,
+                            master: None,
+                        }),
+                        CueOutput::Disabled,
+                    );
+                    assert!(input.commands.is_empty());
+                });
+            },
+        )
+    };
+    let both = HashSet::from([outer, inner]);
+    let only_inner = HashSet::from([inner]);
+    let clip = "Reset hidden clipping in Outer";
+    let quiet = frame(&both, 0.99, vec![]);
+    assert!(named(&quiet, "Hidden solo in Outer"));
+    assert!(named(&quiet, "Hidden arm in Outer"));
+    assert!(!named(&quiet, clip));
+    assert!(named(&frame(&both, 1., vec![]), clip));
+    let latched = frame(&both, 0., vec![]);
+    frame(&both, 0., vec![click(&latched, clip)]);
+    assert!(!named(&frame(&both, 0., vec![]), clip));
+    let inner_only = frame(&only_inner, 0., vec![]);
+    assert!(named(&inner_only, "Reset hidden clipping in Inner"));
+    assert!(named(&inner_only, "Hidden solo in Inner"));
+    assert!(!named(&inner_only, "Hidden arm in Inner"));
+    let expanded = frame(&HashSet::new(), 0.5, vec![]);
+    assert!(
+        control(&expanded, "Reset Lead meter peak hold")
+            .1
+            .value()
+            .unwrap()
+            .starts_with("Peak L -12.0 / R -6.0 dBFS")
+    );
+    assert!(!named(
+        &frame(&only_inner, 0., vec![]),
+        "Reset hidden clipping in Inner"
+    ));
 }
