@@ -116,6 +116,37 @@ fn monitored_sidechain_and_cue_use_the_current_input_with_cached_siblings() {
 }
 
 #[test]
+fn seeks_to_the_same_ring_slots_never_replay_old_audio_or_allocate_in_the_callback() {
+    let doc = monitored_project(8, 3);
+    let (mut reference, mut serial, _) = device(&doc, false);
+    let (mut control, mut audio, observer) = device(&doc, true);
+    let observer = observer.unwrap();
+    let mut expected = [0.0; 4 * 128];
+    let mut actual = expected;
+    let compressor_latency = RATE as usize / 1000;
+    let delayed = 257 - 230 + compressor_latency;
+    for i in 0..128 {
+        let frame = 230 + 8192 * (i % 2);
+        reference.seek(frame);
+        control.seek(frame);
+        callback(&mut serial, &mut expected, 0.0);
+        assert_eq!(
+            memory_operations(|| callback(&mut audio, &mut actual, 0.0)),
+            (0, 0)
+        );
+        assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits));
+        assert_eq!(actual[4 * delayed] != 0.0, i % 2 == 0);
+        if i % 2 == 1 {
+            assert!(actual.iter().all(|&v| v == 0.0));
+        }
+        assert_eq!(control.snapshot(), reference.snapshot());
+        assert!(!control.snapshot().render_faulted);
+    }
+    assert_eq!(observer.failed_workers(), 0);
+    assert_eq!(observer.stats(true).drop_ticks, 0);
+}
+
+#[test]
 #[ignore = "release-mode device callback timing with a synthetic monitor and a keyed insert"]
 fn monitored_callback_timing() {
     let doc = monitored_project(8, 24);
