@@ -119,6 +119,18 @@ impl RackLayout {
     }
 }
 
+/// The same for a rack that leaves the song, as a preset does.
+pub(crate) fn share_names(rack: &mut RackState, manifest: &serde_json::Value) {
+    for chain in &mut rack.chains {
+        if let Some(label) = shared_label(manifest, &chain.name, chain.trigger) {
+            chain.name = label;
+        }
+        if let Payload::Rack(nested) = &mut chain.instrument.payload {
+            share_names(nested, manifest);
+        }
+    }
+}
+
 /// The label that stands in for a chain name taken from a file on this device.
 pub fn shared_label(manifest: &serde_json::Value, name: &str, trigger: i32) -> Option<String> {
     ndms_project::is_local_name(manifest, name).then(|| sample_label(trigger))

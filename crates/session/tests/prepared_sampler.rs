@@ -1019,6 +1019,24 @@ fn f1621_several_samples_fill_the_following_pads_in_one_edit() {
         let shared: Vec<_> = shared.iter().map(|pad| pad.name.as_str()).collect();
         assert_eq!(shared, ["Sample 2", "01 Kick", "Sample 4"]);
 
+        // A preset leaves the song and has no marks, so it takes the numbered names.
+        let track = reopened.track_id(0).unwrap();
+        let preset =
+            ndms_session::preset::capture_rack(&reopened, track, DeviceKind::Instrument, 0)
+                .unwrap();
+        let rack_kind = if nested {
+            RackKind::Instrument
+        } else {
+            RackKind::Drum
+        };
+        let saved = RackState::decode(rack_kind, &preset.state).unwrap();
+        let saved = match &saved.chains[0].instrument.payload {
+            Payload::Rack(drum) => &drum.chains,
+            _ => &saved.chains,
+        };
+        let saved: Vec<_> = saved.iter().map(|pad| pad.name.as_str()).collect();
+        assert_eq!(saved, shared);
+
         session.undo(session.stamp()).unwrap();
         assert_eq!(pads(&session), before);
         session.redo(session.stamp()).unwrap();
