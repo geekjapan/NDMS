@@ -324,7 +324,8 @@ fn f1946_keyboard_focus_alt_chords_and_ime_keep_text_editing() {
     assert!(labeled(&ui.idle(), "File").is_none());
     ui.frame(Modifiers::NONE, vec![Event::Ime(ImeEvent::Disabled)]);
 
-    let before = ui.frame(Modifiers::ALT, vec![]);
+    // X11 can report the end of text input together with the key.
+    let before = ui.frame(Modifiers::ALT, vec![Event::Ime(ImeEvent::Disabled)]);
     assert!(labeled(&before, "File").is_none());
     ui.idle();
     let opened = ui.idle();

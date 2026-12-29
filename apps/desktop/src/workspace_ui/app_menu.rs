@@ -40,8 +40,7 @@ impl AltTap {
                         | Event::MouseWheel { .. }
                         | Event::Touch { .. }
                         | Event::Text(_)
-                        | Event::Ime(_)
-                )
+                ) || crate::holds_ime_input(event)
             });
         match (self, input.modifiers, interrupted) {
             (Self::Chord, modifiers, _) if modifiers.alt => Self::Chord,
@@ -108,6 +107,7 @@ impl Desktop {
         }
         let mut state = MenuKey::load(ctx);
         if !self.menu_key_available(ctx)
+            || self.ime_active
             || !input.focused
             || input.events.contains(&Event::WindowFocused(false))
         {

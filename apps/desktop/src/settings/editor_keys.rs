@@ -136,5 +136,5 @@ pub(crate) fn accept_input(input: &InputState) -> bool {
         && !input
             .events
             .iter()
-            .any(|event| matches!(event, Event::Ime(_) | Event::WindowFocused(false)))
+            .any(|event| *event == Event::WindowFocused(false) || crate::holds_ime_input(event))
 }

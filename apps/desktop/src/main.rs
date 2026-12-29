@@ -6264,8 +6264,13 @@ const WINDOW_SHORTCUTS: [(settings::Shortcut, Action); 3] = [
     (settings::Shortcut::Home, Action::Seek(0.0)),
 ];
 
+/// Text input that ends without a composition is not input. X11 reports it with the next key.
+fn holds_ime_input(event: &Event) -> bool {
+    matches!(event, Event::Ime(input) if *input != ImeEvent::Disabled)
+}
+
 fn filter_ime_events(events: &mut Vec<Event>, focused: bool, composing: &mut bool) -> bool {
-    let blocked = *composing || events.iter().any(|event| matches!(event, Event::Ime(_)));
+    let blocked = *composing || events.iter().any(holds_ime_input);
     if !blocked {
         return false;
     }
