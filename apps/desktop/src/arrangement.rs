@@ -140,6 +140,7 @@ pub struct Arrangement {
     drag: Option<ClipDrag>,
     sample_hover: Option<(TrackId, Option<f64>)>,
     adsr_drag: Option<audio_view::AdsrDrag>,
+    waveform_details: std::collections::HashMap<(ClipId, bool), (u64, audio_tools::Detail)>,
     drag_edges: Vec<f64>,
     picked_alone: bool,
     additional: Vec<(ClipId, bool)>,
@@ -198,6 +199,7 @@ impl Default for Arrangement {
             drag: None,
             sample_hover: None,
             adsr_drag: None,
+            waveform_details: Default::default(),
             drag_edges: Vec::new(),
             picked_alone: false,
             additional: Vec::new(),
@@ -2024,7 +2026,18 @@ impl Arrangement {
                 }
                 if area.is_positive() {
                     painter.rect_filled(area, 0.0, mix(themed(CANVAS), border, 0.22));
-                    audio.paint(&painter, area, border, scale, &song.tempo);
+                    audio.paint(
+                        &painter,
+                        area,
+                        border,
+                        ClipScene {
+                            session,
+                            song,
+                            assets,
+                            scale,
+                        },
+                        self.waveform_detail(ui, audio.id, true),
+                    );
                 }
             }
             painter.rect_stroke(
@@ -2063,6 +2076,8 @@ impl Arrangement {
         tempo_mapping.finish_frame();
         self.tempo_mapping = tempo_mapping;
         self.lanes.end();
+        let frame = ui.ctx().cumulative_frame_nr();
+        self.waveform_details.retain(|_, (seen, _)| *seen == frame);
         ui.painter().vline(
             columns.seam,
             egui::Rangef::new(overview.top(), body.bottom()),
@@ -2824,7 +2839,7 @@ impl Arrangement {
         index: usize,
         track: &Track,
         clip: &Clip,
-        song: &Song,
+        song: &'a Song,
         outline: &Outline,
         rows: &Rows,
         assets: &'a Assets,
@@ -3363,8 +3378,19 @@ impl Arrangement {
         );
     }
 
+    fn waveform_detail(
+        &mut self,
+        ui: &Ui,
+        clip: ClipId,
+        preview: bool,
+    ) -> &mut audio_tools::Detail {
+        let (seen, detail) = self.waveform_details.entry((clip, preview)).or_default();
+        *seen = ui.ctx().cumulative_frame_nr();
+        detail
+    }
+
     fn paint_clip(
-        &self,
+        &mut self,
         ui: &Ui,
         painter: &Painter,
         lane: Rect,
@@ -3521,12 +3547,7 @@ impl Arrangement {
                     }
                 }
             }
-            ClipContent::Audio {
-                reference,
-                gain,
-                reverse,
-                source_start,
-            } => {
+            ClipContent::Audio { reference, .. } => {
                 let Some(waveform) = assets.waveforms.get(reference) else {
                     if length <= 0. {
                         painter.text(
@@ -3552,15 +3573,7 @@ impl Arrangement {
                 if length <= 0. {
                     return;
                 }
-                let mut audio = AudioWaveform::read(
-                    waveform,
-                    authored,
-                    start_beat,
-                    length,
-                    *gain,
-                    *reverse,
-                    *source_start,
-                );
+                let mut audio = AudioWaveform::read(item, waveform, authored, start_beat, length);
                 let mut edit = adsr_edit.unwrap_or_else(|| {
                     audio_view::AdsrInteraction::idle(audio_view::read_adsr(authored))
                 });
@@ -3575,8 +3588,8 @@ impl Arrangement {
                     &painter.with_clip_rect(inner),
                     waveform_area,
                     detail,
-                    scale,
-                    &song.tempo,
+                    scene,
+                    self.waveform_detail(ui, id, response.is_none()),
                 );
                 adsr_frame.paint(
                     &painter,
@@ -4127,7 +4140,7 @@ struct TrimEdit<'a> {
 }
 
 fn trim_clip<'a>(
-    item: ClipTarget<'_>,
+    item: ClipTarget<'a>,
     target: f64,
     edge: TrimEdge,
     song: &Song,
@@ -4179,22 +4192,12 @@ fn trim_clip<'a>(
             })
         }
         ClipContent::Audio {
-            reference,
-            reverse,
-            gain,
-            source_start,
+            reference, reverse, ..
         } => {
             let wave = assets.waveforms.get(reference)?.as_ref().ok()?;
             if !audio_trim_supported(authored) {
-                let audio = AudioWaveform::read(
-                    wave,
-                    authored,
-                    clip.start,
-                    clip.end - clip.start,
-                    *gain,
-                    *reverse,
-                    *source_start,
-                );
+                let audio =
+                    AudioWaveform::read(item, wave, authored, clip.start, clip.end - clip.start);
                 return audio.trim_playback(item, edge, target, authored);
             }
             let offset = authored["sourceOffsetFrames"].as_f64().unwrap_or(0.0);
@@ -4256,15 +4259,7 @@ fn trim_clip<'a>(
                 start = clip.start;
                 end = song.tempo.beat_at_seconds(anchor + length / rate);
             }
-            let mut audio = AudioWaveform::read(
-                wave,
-                authored,
-                start,
-                end - start,
-                *gain,
-                *reverse,
-                *source_start,
-            );
+            let mut audio = AudioWaveform::read(item, wave, authored, start, end - start);
             audio.set_linear(new_offset, length, rate);
             Some(TrimEdit {
                 start,

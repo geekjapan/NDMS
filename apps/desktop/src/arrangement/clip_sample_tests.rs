@@ -384,6 +384,122 @@ fn load_trim_waveform(workspace: &mut Workspace) {
     workspace.refresh();
 }
 
+fn has_separate_peaks(output: &egui::FullOutput, ink: Color32, x: f32, step: f32) -> bool {
+    let peak = |frame: f32| {
+        let center = x + (frame + 0.5) * step;
+        output.shapes.iter().any(|shape| {
+            let mid = shape.clip_rect.center().y;
+            matches!(&shape.shape, Shape::Mesh(mesh) if mesh.vertices.iter().any(|v|
+                v.color == ink && (v.pos.x - center).abs() <= 1.0 && v.pos.y < mid - 8.))
+        })
+    };
+    peak(1.) && !peak(5.) && peak(9.)
+}
+
+fn wait_for_peaks(
+    app: &mut Desktop,
+    ctx: &Context,
+    time: f64,
+    check: impl Fn(&egui::FullOutput) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let output = frame(app, ctx, time, vec![]);
+        if check(&output) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "two transients still merge at {time}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn f0904_zoomed_lanes_resolve_different_windows_of_one_wav_and_follow_scroll() {
+    let ctx = Context::default();
+    let mut frames = vec![[0.; 2]; 1_572_864];
+    for base in [768000, 960000, 768300, 959700] {
+        frames[base + 1] = [1., -1.];
+        frames[base + 9] = [0.9, -0.9];
+    }
+    let (_temp, mut app) = project_with_audio(&ctx, frames, |m| {
+        m["tracks"] = json!([
+            {"type":0,"audioClips":[{"sample":"samples/input.wav","startBeat":1,"sourceOffsetFrames":756000,"lengthFrames":24000}]},
+            {"type":0,"audioClips":[{"sample":"samples/input.wav","startBeat":1,"sourceOffsetFrames":936000,"lengthFrames":48000,
+                "warpEnabled":1,"warpMode":5,"warpBeats":4,"warpPlayStart":1,"warpPlayEnd":3,"reversed":true,
+                "warpMarkers":[{"src":936000,"beat":0},{"src":960000,"beat":2},{"src":984000,"beat":4}]}]}
+        ]);
+    });
+    let w = app.workspace.as_mut().unwrap();
+    load_trim_waveform(w);
+    let ink = |row: usize| track_color(w.song.tracks[row].color).gamma_multiply(140. / 255.);
+    let (forward, reverse) = (ink(0), ink(1));
+    w.arrangement.pixels_per_beat = 96000.;
+    let x = 8. + HEADER + 360.;
+    for shift in [0., 300., 0.] {
+        app.workspace.as_mut().unwrap().arrangement.first_beat =
+            2. + shift / 12000. - 360. / 96000.;
+        wait_for_peaks(&mut app, &ctx, 1., |o| {
+            has_separate_peaks(o, forward, x, 8.) && has_separate_peaks(o, reverse, x, -8.)
+        });
+    }
+    assert!(!session(&app).can_undo());
+}
+
+#[test]
+fn f0904_reverse_trim_reveals_the_original_samples_in_preview_and_after_undo_redo() {
+    let ctx = Context::default();
+    let mut frames = vec![[0.; 2]; 196_608];
+    frames[95998] = [1., -1.];
+    frames[95990] = [0.9, -0.9];
+    let (temp, mut app) = project_with_audio(&ctx, frames, |m| {
+        m["tracks"] = json!([{"type":0,"audioClips":[{"sample":"samples/input.wav","startBeat":1,
+            "sourceOffsetFrames":96000,"lengthFrames":24000,"reversed":true}]}]);
+    });
+    let workspace = app.workspace.as_mut().unwrap();
+    load_trim_waveform(workspace);
+    let ink = track_color(workspace.song.tracks[0].color).gamma_multiply(140. / 255.);
+    workspace.arrangement.pixels_per_beat = 96000.;
+    workspace.arrangement.first_beat = 3. - 320. / 96000.;
+    workspace.arrangement.grid_settings.snap = false;
+    let before = session(&app).document().manifest().clone();
+    let x = 8. + HEADER + 320.;
+    let edge = pos2(x - 1., 8. + OVERVIEW + sections::HEIGHT + RULER + ROW / 2.);
+    let end = edge + vec2(160., 0.);
+    press(&mut app, &ctx, 0., edge);
+    frame(&mut app, &ctx, 0.1, vec![Event::PointerMoved(end)]);
+    wait_for_peaks(&mut app, &ctx, 0.15, |o| {
+        has_separate_peaks(o, themed(AMBER).gamma_multiply(140. / 255.), x, 8.)
+    });
+    assert_eq!(session(&app).document().manifest(), &before);
+    frame(&mut app, &ctx, 0.2, vec![pointer(end, false)]);
+    let after = session(&app).document().manifest().clone();
+    let clip = &after["tracks"][0]["audioClips"][0];
+    assert_eq!(clip["lengthFrames"], 24020);
+    assert_eq!(clip["sourceOffsetFrames"], 95980.);
+    wait_for_peaks(&mut app, &ctx, 0.25, |o| has_separate_peaks(o, ink, x, 8.));
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(session(&app).document().manifest(), &before);
+    assert!(!has_separate_peaks(
+        &frame(&mut app, &ctx, 0.3, vec![]),
+        ink,
+        x,
+        8.
+    ));
+    app.dispatch(Action::Redo, &ctx);
+    assert_eq!(session(&app).document().manifest(), &after);
+    wait_for_peaks(&mut app, &ctx, 0.4, |o| has_separate_peaks(o, ink, x, 8.));
+    let path = temp.path().join("Trim.nota");
+    ndms_storage::save_as(session(&app).document(), &path).unwrap();
+    let restored = ProjectDocument::open(&path).unwrap();
+    let saved = &restored.manifest()["tracks"][0]["audioClips"][0];
+    assert_eq!(saved["sourceOffsetFrames"], 95980.);
+    assert_eq!(saved["lengthFrames"], 24020);
+    assert_eq!(saved["reversed"], true);
+}
+
 #[test]
 fn audio_edge_drag_trims_warp_and_loop_without_moving_the_source_or_its_markers() {
     for (reversed, looped, left, delta) in [

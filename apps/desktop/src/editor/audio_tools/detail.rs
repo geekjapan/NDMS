@@ -10,7 +10,7 @@ use std::{
 };
 
 #[derive(Default)]
-pub(in crate::editor) struct Detail {
+pub(crate) struct Detail {
     source: Weak<Waveform>,
     slice: Option<Slice>,
     pending: Option<mpsc::Receiver<Option<Slice>>>,
@@ -31,6 +31,25 @@ impl Detail {
         area: Rect,
         source: impl Fn(f32) -> f64,
     ) -> (&'a Waveform, f64) {
+        let ClipContent::Audio { reference, .. } = &target.clip.content else {
+            return (overview, 0.);
+        };
+        self.visible_source(target.session, reference, overview, painter, area, source)
+    }
+
+    pub(crate) fn visible_source<'a>(
+        &'a mut self,
+        session: &ProjectSession,
+        reference: &str,
+        overview: &'a Arc<Waveform>,
+        painter: &egui::Painter,
+        area: Rect,
+        source: impl Fn(f32) -> f64,
+    ) -> (&'a Waveform, f64) {
+        let area = area.intersect(painter.clip_rect());
+        if !area.is_positive() {
+            return (overview, 0.);
+        }
         if !std::ptr::eq(self.source.as_ptr(), Arc::as_ptr(overview)) {
             *self = Self {
                 source: Arc::downgrade(overview),
@@ -78,10 +97,7 @@ impl Detail {
         {
             return (&slice.wave, slice.start as f64);
         }
-        let ClipContent::Audio { reference, .. } = &target.clip.content else {
-            return fallback;
-        };
-        let Some(document) = target.session.document_identity().upgrade() else {
+        let Some(document) = session.document_identity().upgrade() else {
             return fallback;
         };
         let padding = if span <= MAX_FRAMES / 3 && (resolution(span * 3) <= 1.5 || span <= 8192 / 3)
@@ -91,7 +107,7 @@ impl Detail {
             0
         };
         let range = from.saturating_sub(padding)..to.saturating_add(padding).min(overview.frames);
-        let reference = reference.clone();
+        let reference = reference.to_owned();
         let (frames, rate) = (overview.frames, overview.sample_rate);
         let (tx, rx) = mpsc::channel();
         let ctx = painter.ctx().clone();
