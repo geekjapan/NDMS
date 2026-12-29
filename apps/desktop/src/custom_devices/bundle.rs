@@ -103,7 +103,7 @@ fn asset(document: &ProjectDocument, reference: &str, limit: usize) -> Result<Ve
     read_bounded(file, reference, limit)
 }
 
-pub(super) fn read_bounded(file: File, reference: &str, limit: usize) -> Result<Vec<u8>, String> {
+pub(crate) fn read_bounded(file: File, reference: &str, limit: usize) -> Result<Vec<u8>, String> {
     let metadata = file
         .metadata()
         .map_err(|error| format!("{reference}: {error}"))?;
@@ -271,7 +271,7 @@ pub(super) fn valid_package_sample(bytes: &[u8]) -> bool {
 }
 
 #[cfg(unix)]
-pub(super) fn open_regular(path: &Path) -> std::io::Result<File> {
+pub(crate) fn open_regular(path: &Path) -> std::io::Result<File> {
     use rustix::fs::{Mode, OFlags};
     rustix::fs::open(
         path,
@@ -283,7 +283,7 @@ pub(super) fn open_regular(path: &Path) -> std::io::Result<File> {
 }
 
 #[cfg(windows)]
-pub(super) fn open_regular(path: &Path) -> std::io::Result<File> {
+pub(crate) fn open_regular(path: &Path) -> std::io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     if !std::fs::symlink_metadata(path)?.is_file() {

@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use serde_json::{Value, json};
 
 use super::{Media, Remap, array, number};
+use crate::audio_clock::{beat_at_seconds, seconds_at};
 use crate::{SessionError, edit::set_number, identity::items};
 
 pub(super) struct Identities {
@@ -108,9 +109,10 @@ pub(super) fn apply(
         let start = if offset_seconds == 0. {
             origin
         } else {
-            media
-                .tempo
-                .beat_at_seconds(media.tempo.seconds_at(origin) + offset_seconds)
+            beat_at_seconds(
+                &media.tempo,
+                seconds_at(&media.tempo, origin) + offset_seconds,
+            )
         };
         if !start.is_finite() {
             return Err(SessionError::InvalidEdit("take start is not representable"));
@@ -122,9 +124,10 @@ pub(super) fn apply(
             let position = if offset_seconds == 0. {
                 destination
             } else {
-                media
-                    .tempo
-                    .beat_at_seconds(media.tempo.seconds_at(destination) - offset_seconds)
+                beat_at_seconds(
+                    &media.tempo,
+                    seconds_at(&media.tempo, destination) - offset_seconds,
+                )
             };
             if !position.is_finite() {
                 return Err(SessionError::InvalidEdit(

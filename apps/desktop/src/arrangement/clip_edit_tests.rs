@@ -472,13 +472,20 @@ fn f0170_delete_a_time_range_through_two_clips_preserves_their_outside_material(
 fn audio_project(configure: impl FnOnce(&mut Value)) -> (tempfile::TempDir, Harness) {
     let ctx = Context::default();
     ctx.enable_accesskit();
-    let (dir, mut app) = clip_sample_tests::project_with(&ctx, |data| {
+    let project = clip_sample_tests::project_with(&ctx, |data| {
         data["tracks"][0]["audioClips"]
             .as_array_mut()
             .unwrap()
             .truncate(1);
         configure(data);
     });
+    audio_harness(ctx, project)
+}
+
+fn audio_harness(
+    ctx: Context,
+    (dir, mut app): (tempfile::TempDir, Desktop),
+) -> (tempfile::TempDir, Harness) {
     let workspace = app.workspace.as_mut().unwrap();
     clip_sample_tests::load_trim_waveform(workspace);
     workspace.arrangement.pixels_per_beat = 96.;
@@ -490,6 +497,179 @@ fn audio_project(configure: impl FnOnce(&mut Value)) -> (tempfile::TempDir, Harn
             screen: SCREEN,
         },
     )
+}
+
+/// Two seconds of audio at beat 0.25, on a tempo that rises in a curve from beat 1.
+fn rising_project(clip: Value, lane: Option<Value>) -> (tempfile::TempDir, Harness) {
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let frames = (0..96_000).map(|frame| [(frame as f32 * 0.01).sin() * 0.25; 2]);
+    let audio = ndms_media::Audio {
+        sample_rate: 48_000,
+        frames: frames.collect(),
+    };
+    let project = clip_sample_tests::project_with_file(&ctx, &audio, |data| {
+        let points = lane.unwrap_or_else(rising_lane);
+        data["master"] = json!({"automation":[{"target":6,"points":points}]});
+        let mut source = json!({"name":"Long","sample":"samples/input.wav","startBeat":0.25});
+        let extra = clip.as_object().unwrap().clone();
+        source.as_object_mut().unwrap().extend(extra);
+        data["tracks"][0]["audioClips"] = json!([source]);
+        data["tracks"][0]["groupId"] = json!(3);
+        data["tracks"][1]["groupId"] = json!(3);
+        data["tracks"][1]["midiClips"] =
+            json!([{"name":"Partner","startBeat":0.,"lengthBeats":8.}]);
+        data["tracks"][3] = json!({"type":3,"editLink":true,"name":"Linked"});
+    });
+    audio_harness(ctx, project)
+}
+
+/// Song beats on the drawn clip.
+fn beat_on(ui: &Harness, drawn: Rect) -> impl Fn(f64) -> Pos2 + use<> {
+    let clip = &ui.workspace().song.tracks[0].clips[0];
+    let (start, scale) = (
+        clip.start,
+        f64::from(drawn.width()) / (clip.end - clip.start),
+    );
+    move |beat| {
+        pos2(
+            drawn.left() + ((beat - start) * scale) as f32,
+            drawn.center().y,
+        )
+    }
+}
+
+fn rising_lane() -> Value {
+    json!([{"beat":0.,"value":90.}, {"beat":1.,"value":90.,"curve":-0.4_f32},
+        {"beat":5.,"value":163.}])
+}
+
+/// The rising clip after its tempo was mapped at beat 3 to 90 % of its time.
+fn kept_after_mapping() -> (Value, Value) {
+    let (first, second) = (111.425_796_508_789_06, 102.363_540_649_414_06);
+    let lane = json!([{"beat":0.,"value":90.}, {"beat":1.,"value":90.},
+        {"beat":1.,"value":first}, {"beat":3.,"value":first}, {"beat":3.,"value":second},
+        {"beat":5.,"value":second}, {"beat":5.,"value":163.}]);
+    let kept = json!({"retainedTiming":{"originalStartBeat":0.25, "flatBpm":120.,
+        "startSeconds":1./6., "endSeconds":13./6., "tempoPoints":rising_lane()}});
+    (kept, lane)
+}
+
+// Expected pieces come from nota_clips_split_range in Nota's engine at ea4778c2
+// (ClipRangeOps.cpp:88-190) for the same clip, tempo and range.
+#[test]
+fn f0357_a_time_selection_cuts_audio_on_the_playing_tempo_with_the_split_fades() {
+    let plain = [[0., 24_000.], [24_000., 31_428.], [55_428., 40_572.]];
+    let reversed = [[72_000., 24_000.], [40_572., 31_428.], [0., 40_572.]];
+    // Nota's middle piece is 37402 here: no piece plays source frame 65453.
+    let held = [[0., 28_051.], [28_051., 37_403.], [65_454., 30_546.]];
+    let mapped = [[0., 24_000.], [24_000., 25_846.], [49_846., 46_154.]];
+    let (kept, remapped) = kept_after_mapping();
+    for (extra, lane, manual, pieces, fade) in [
+        (json!({}), None, None, plain, 0.008),
+        (json!({"reversed":true}), None, None, reversed, 0.008),
+        (json!({}), None, Some(77.), held, 0.004 * 77. / 60.),
+        (kept, Some(remapped), None, mapped, 0.008),
+    ] {
+        for fades in [true, false] {
+            let (_dir, mut ui) = rising_project(extra.clone(), lane.clone());
+            ui.app.settings.current.fade_audio_on_split = fades;
+            if let Some(bpm) = manual {
+                let workspace = ui.app.workspace.as_mut().unwrap();
+                let stamp = workspace.session.stamp();
+                workspace
+                    .session
+                    .apply_with_manual_tempo(stamp, &[Command::SetTempo { bpm }])
+                    .unwrap();
+                workspace.refresh();
+            }
+            let clip = bounds(control(&ui.frame(vec![]), "Long").1);
+            let x = beat_on(&ui, clip);
+            let before = ui.manifest().clone();
+            ui.drag_selection(x(2.01), x(0.99), Modifiers::SHIFT);
+            let range = ui.workspace().arrangement.time_range.as_ref().unwrap();
+            assert_eq!(range.beats, [1., 2.], "{clip:?}");
+            ui.chord(Modifiers::COMMAND, Key::E);
+            ui.frame(vec![]);
+            let mut clips = crate::song::array(&ui.manifest()["tracks"][0]["audioClips"]).to_vec();
+            clips.sort_by(|a, b| {
+                a["startBeat"]
+                    .as_f64()
+                    .unwrap()
+                    .total_cmp(&b["startBeat"].as_f64().unwrap())
+            });
+            assert_eq!(clips.len(), 3);
+            for (index, (clip, [offset, length])) in clips.iter().zip(pieces).enumerate() {
+                // Nota puts a piece at the range's beat and plays part of a frame there. This
+                // one starts where its first whole frame does.
+                let start = clip["startBeat"].as_f64().unwrap();
+                assert!((start - [0.25, 1., 2.][index]).abs() < 4e-5, "{start}");
+                assert_eq!(clip["sourceOffsetFrames"].as_f64().unwrap_or(0.), offset);
+                assert_eq!(clip["lengthFrames"].as_f64().unwrap(), length);
+                for (side, faded) in [("attack", index > 0), ("release", index < 2)] {
+                    let want = if fades && faded { fade } else { 0. };
+                    let got = clip["adsr"][side].as_f64().unwrap_or(0.);
+                    assert!((got - want).abs() < 1e-9, "piece {index} {side}: {got}");
+                }
+            }
+            assert_eq!(spans(&ui, 1), [(0., 1.), (1., 2.), (2., 8.)]);
+            let shown = &ui.workspace().song.tracks[0].clips;
+            assert!(shown.iter().all(|clip| clip.end <= 6.5));
+            ui.history_and_save(&before);
+        }
+    }
+}
+
+#[test]
+fn f0357_an_audio_editor_split_on_a_curved_tempo_cuts_its_partner_at_the_same_beat() {
+    let (_dir, mut ui) = rising_project(json!({}), None);
+    ui.app.editor_visible = true;
+    let workspace = ui.app.workspace.as_mut().unwrap();
+    workspace.arrangement.selection.as_mut().unwrap().clip = Some(0);
+    ui.app.playback.beat = 2.3;
+    let before = ui.manifest().clone();
+    let tree = ui.frame(vec![]);
+    click_control(&mut ui, &tree, "Split");
+    let audio = &ui.manifest()["tracks"][0]["audioClips"];
+    let beat = audio[1]["startBeat"].as_f64().unwrap();
+    assert!((beat - 2.3).abs() < 1e-4, "{beat}");
+    let partner = spans(&ui, 1);
+    assert_eq!(partner.len(), 2);
+    assert!(
+        (partner[1].0 - beat).abs() < 1e-12,
+        "{partner:?} is not cut at {beat}"
+    );
+    ui.history_and_save(&before);
+}
+
+// The clip keeps its own timing after a tempo mapping until an edge moves it
+// (Track.h:142). The frames are Nota's for the same drag.
+#[test]
+fn an_edge_drag_trims_a_clip_that_a_tempo_mapping_kept() {
+    let (kept, lane) = kept_after_mapping();
+    for (left, target, start, offset, frames) in [
+        (true, 1., 1., 24_000., 72_000),
+        (false, 1.5, 0.25, 0., 36_923),
+    ] {
+        let (_dir, mut ui) = rising_project(kept.clone(), Some(lane.clone()));
+        let clip = bounds(control(&ui.frame(vec![]), "Long").1);
+        let x = beat_on(&ui, clip);
+        let from = if left {
+            clip.left_center() + vec2(2., 0.)
+        } else {
+            clip.right_center() - vec2(2., 0.)
+        };
+        let before = ui.manifest().clone();
+        ui.drag_selection(from, x(target), Modifiers::NONE);
+        ui.frame(vec![]);
+        let clip = &ui.manifest()["tracks"][0]["audioClips"][0];
+        assert_eq!(clip["startBeat"], start);
+        assert_eq!(clip["sourceOffsetFrames"].as_f64().unwrap_or(0.), offset);
+        assert_eq!(clip["lengthFrames"], frames);
+        assert!(clip["retainedTiming"].is_null());
+        assert_eq!(spans(&ui, 1), [(0., 8.)]);
+        ui.history_and_save(&before);
+    }
 }
 
 #[test]

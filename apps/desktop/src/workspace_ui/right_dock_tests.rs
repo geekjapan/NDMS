@@ -794,11 +794,12 @@ fn f2024_manual_search_walkthrough_reveals_view_without_an_edit() {
             .any(|(_, node)| node.value() == Some("Step 1 of 3"))
     );
     let arrangement = bounds(&nodes, "Arrangement");
-    assert!(frame.shapes.iter().any(|shape| matches!(
-        &shape.shape,
-        egui::Shape::Rect(rect) if rect.stroke.color == crate::theme::AMBER
-            && rect.stroke.width == 2.0 && rect.rect.contains(arrangement.center())
-    )));
+    // The outline goes around the timeline, not its button (MainWindow.ShowMe.cs 35-38).
+    assert!(
+        crate::connections::assistant_manual::outlines(&frame.shapes)
+            .iter()
+            .any(|rect| rect.top() >= arrangement.bottom() && rect.height() > 300.0)
+    );
     view.activate("Next");
     let nodes = view.frame(vec![]);
     assert!(
@@ -826,4 +827,249 @@ fn f2024_manual_search_walkthrough_reveals_view_without_an_edit() {
     assert_eq!(session.stamp(), before);
     assert!(!session.can_undo());
     assert_eq!(view.app.playback.beat, playhead);
+}
+
+impl Offscreen {
+    fn guide(&mut self, reference: &str) {
+        self.app.dispatch(Action::OpenAssistant, &self.ctx);
+        self.frame(vec![]);
+        let action = self.app.assistant.start_manual_topic(reference);
+        self.app.dispatch(Action::Assistant(action), &self.ctx);
+        self.frame(vec![]);
+    }
+    fn highlighted(&mut self, label: &str) {
+        let frame = self.frame_output(vec![]);
+        let nodes = frame.platform_output.accesskit_update.unwrap().nodes;
+        let label = if label == "Loop" {
+            nodes
+                .iter()
+                .filter_map(|(_, n)| n.label())
+                .find(|l| l.starts_with("Loop "))
+                .unwrap()
+        } else {
+            label
+        };
+        let targets = nodes
+            .iter()
+            .filter(|(_, n)| n.label() == Some(label))
+            .filter_map(|(_, n)| n.bounds())
+            .map(|b| pos2((b.x0 + b.x1) as f32 / 2., (b.y0 + b.y1) as f32 / 2.))
+            .collect::<Vec<_>>();
+        let outlines = crate::connections::assistant_manual::outlines(&frame.shapes);
+        assert!(
+            targets
+                .iter()
+                .any(|p| outlines.iter().any(|rect| rect.contains(*p))),
+            "missing outline for {label} at {targets:?}, got {outlines:?}, anchor {:?}",
+            self.app.assistant.manual_highlight()
+        );
+    }
+}
+
+#[test]
+fn f2024_record_click_loop_and_shed_remote_are_highlighted_without_starting_transport() {
+    for (width, topic, control) in [
+        (
+            1600.,
+            "nota-manual:en/editing/automation#recording-automation",
+            "Record",
+        ),
+        (
+            1600.,
+            "nota-manual:en/basics/transport#metronome-and-count-in",
+            "Click",
+        ),
+        (1900., "nota-manual:en/basics/transport#loop", "Loop"),
+        (
+            620.,
+            "nota-manual:en/control/nota-remote#connecting",
+            "More transport controls",
+        ),
+    ] {
+        let mut v = Offscreen::new(vec2(width, 860.));
+        let before = v.app.workspace.as_ref().unwrap().session.stamp();
+        v.guide(topic);
+        v.highlighted(control);
+        assert!(!v.app.recording.busy() && !v.app.playback.playing);
+        assert_eq!(v.app.workspace.as_ref().unwrap().session.stamp(), before);
+    }
+}
+
+#[test]
+fn f2024_open_the_named_preferences_page_but_only_hint_at_file_commands() {
+    for topic in [
+        "nota-manual:en/preferences/shortcuts#change-a-key",
+        "nota-manual:en/preferences/connections",
+        "nota-manual:en/start-here/first-launch#the-start-window",
+    ] {
+        let mut v = Offscreen::new(vec2(1400., 900.));
+        let before = v.app.workspace.as_ref().unwrap().session.stamp();
+        v.guide(topic);
+        if topic.ends_with("change-a-key") {
+            assert!(v.app.settings.showing_shortcuts());
+        } else if topic.ends_with("connections") {
+            assert!(v.app.settings.is_open());
+            assert!(
+                v.frame(vec![])
+                    .iter()
+                    .any(|(_, n)| n.label() == Some("Connect to GitHub") && n.is_disabled())
+            );
+        } else {
+            assert!(v.app.modal.is_none() && !v.app.show_welcome);
+            v.activate("Next");
+            assert!(v.app.modal.is_none());
+        }
+        assert_eq!(v.app.workspace.as_ref().unwrap().session.stamp(), before);
+    }
+}
+
+#[test]
+fn f2024_device_clip_and_freeze_guides_share_the_selection_and_never_edit() {
+    let mut v = Offscreen::new(vec2(1850., 1000.));
+    let doc=ndms_project::ProjectDocument::new().with_manifest(serde_json::json!({
+        "formatVersion":39,"tracks":[{"type":1,"name":"Test","instrument":{"kind":5},
+        "devices":[{"builtinKind":1}],"midiClips":[{"name":"Clip A","lengthBeats":2,"startBeat":0,
+        "notes":[{"pitch":60,"start":0,"length":1}]}]}]
+    })).unwrap();
+    v.app.workspace = Some(Workspace::new(doc, &v.ctx, false));
+    let ws = v.app.workspace.as_mut().unwrap();
+    let track = ws.session.track_id(0).unwrap();
+    ws.arrangement.selection = Some(crate::arrangement::Selection {
+        track,
+        clip: Some(0),
+    });
+    let before = ws.session.stamp();
+    v.guide("nota-manual:en/editing/piano-roll#notes");
+    assert!(v.app.editor_visible);
+    v.highlighted("Open clips");
+    v.activate("Done");
+    v.guide("nota-manual:en/devices/audio-effects/compressor#curve");
+    assert!(v.app.devices_detail_visible);
+    // Allow the chain to finish its animated scroll to the card.
+    for _ in 0..8 {
+        v.frame(vec![]);
+    }
+    v.highlighted("Compressor");
+    v.activate("Done");
+    v.guide("nota-manual:en/basics/tracks#freezing-a-track");
+    v.highlighted("Freeze track");
+    v.activate("Next");
+    v.highlighted("Live freeze");
+    assert!(v.app.freeze.is_none());
+    v.activate("Done");
+    v.app.browser_visible = false;
+    v.guide("nota-manual:en/devices/audio-effects/eq-8");
+    assert!(v.app.browser_visible);
+    assert_eq!(
+        v.app.assistant.manual_highlight(),
+        Some("ui:browser.tab.audio-effects")
+    );
+    let ws = v.app.workspace.as_ref().unwrap();
+    assert_eq!(ws.arrangement.selection.unwrap().clip, Some(0));
+    assert_eq!(ws.session.stamp(), before);
+    assert!(
+        v.app
+            .device_editor
+            .palette_anchor(&ws.session, track)
+            .is_none()
+    );
+    assert!(!ws.session.can_undo());
+}
+
+impl Offscreen {
+    fn outlines(&mut self) -> Vec<Rect> {
+        crate::connections::assistant_manual::outlines(&self.frame_output(vec![]).shapes)
+    }
+}
+
+#[test]
+fn f2024_command_steps_show_the_current_key_while_it_is_being_changed() {
+    let mut v = Offscreen::new(vec2(1280., 900.));
+    let bind = |v: &mut Offscreen, key: Option<Key>| {
+        let mut prefs = serde_json::to_value(&v.app.settings.current).unwrap();
+        prefs["shortcuts"]["Save"] =
+            serde_json::json!(key.map(|k| egui::KeyboardShortcut::new(Modifiers::COMMAND, k)));
+        v.app.settings.current = serde_json::from_value(prefs).unwrap();
+        v.ctx
+            .format_shortcut(&egui::KeyboardShortcut::new(Modifiers::COMMAND, Key::F8))
+    };
+    let label = bind(&mut v, Some(Key::F8));
+    v.guide("nota-manual:en/start-here/first-track#6-save");
+    let shown = |v: &mut Offscreen, text: &str| {
+        v.frame(vec![])
+            .iter()
+            .any(|(_, n)| n.value().is_some_and(|s| s.contains(text)))
+    };
+    assert!(shown(&mut v, &label));
+    assert!(shown(&mut v, "Choose File › Save."));
+    bind(&mut v, Some(Key::F9));
+    assert!(!shown(&mut v, &label));
+    assert!(shown(&mut v, &label.replace("F8", "F9")));
+    assert!(!v.app.workspace.as_ref().unwrap().session.can_undo());
+}
+
+#[test]
+fn f2024_view_and_mixer_steps_outline_the_whole_panel() {
+    let mut v = Offscreen::new(vec2(1500., 1000.));
+    v.app.show_mixer = false;
+    v.guide("nota-manual:en/views/mixer#compact-strips");
+    let nodes = v.frame(vec![]);
+    let hide = bounds(&nodes, "Hide mixer");
+    let outlines = v.outlines();
+    assert!(
+        outlines
+            .iter()
+            .any(|r| r.contains_rect(hide) && r.width() > 600. && r.height() > 80.),
+        "{outlines:?}"
+    );
+    v.activate("Done");
+    v.app.show_mixer = false;
+    v.guide("nota-manual:en/editing/recording#recording-into-session");
+    assert_eq!(v.app.view, View::Session);
+    let tab = bounds(&v.frame(vec![]), "Session");
+    let outlines = v.outlines();
+    assert!(
+        outlines
+            .iter()
+            .any(|r| r.top() >= tab.bottom() && r.width() > 400. && r.height() > 300.),
+        "{outlines:?}"
+    );
+}
+
+#[test]
+fn f2024_step_buttons_take_the_keyboard_so_enter_walks_to_the_end() {
+    let mut v = Offscreen::new(vec2(1280., 900.));
+    let playhead = v.app.playback.beat;
+    v.guide("nota-manual:en/start-here/first-track#3-write-a-few-notes");
+    let step = |v: &mut Offscreen, n: usize, button: &str| {
+        let update = v
+            .frame_output(vec![])
+            .platform_output
+            .accesskit_update
+            .unwrap();
+        let value = format!("Step {n} of 3");
+        assert!(
+            update
+                .nodes
+                .iter()
+                .any(|(_, node)| node.value() == Some(value.as_str())),
+            "missing {value}"
+        );
+        let focus = update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == update.focus)
+            .unwrap();
+        assert_eq!(focus.1.label(), Some(button));
+    };
+    step(&mut v, 1, "Next");
+    v.frame(vec![key(Key::Enter)]);
+    step(&mut v, 2, "Next");
+    v.frame(vec![key(Key::Enter)]);
+    step(&mut v, 3, "Done");
+    v.frame(vec![key(Key::Enter)]);
+    v.frame(vec![]);
+    assert!(v.app.assistant.manual_anchor().is_none());
+    assert!(!v.app.playback.playing && v.app.playback.beat == playhead);
+    assert!(!v.app.workspace.as_ref().unwrap().session.can_undo());
 }

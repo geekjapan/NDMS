@@ -73,6 +73,10 @@ fn sanitize(value: f64) -> f64 {
     }
 }
 
+fn meter_fall(frames: usize, rate: f64) -> f32 {
+    10.0_f32.powf(-(frames as f32) / (0.3 * rate as f32))
+}
+
 fn peak(frame: Frame) -> f32 {
     frame[0].abs().max(frame[1].abs())
 }
@@ -81,7 +85,7 @@ fn silent(frames: &[Frame]) -> bool {
     frames.iter().all(|&frame| peak(frame) <= 1e-5)
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Clock {
     next_beat: Option<f64>,
     phase: f64,
@@ -100,6 +104,7 @@ impl Clock {
     }
 }
 
+#[derive(Clone, Copy)]
 struct LfoBlock {
     beat: f64,
     spb: f64,
@@ -159,6 +164,14 @@ impl LfoBlock {
         }
     }
 
+    /// The same LFO for a span that begins `frames` earlier.
+    fn earlier(self, frames: usize) -> Self {
+        Self {
+            beat: self.beat - frames as f64 / self.spb,
+            ..self
+        }
+    }
+
     fn phase(&self, clock: &mut Clock, frame: usize) -> f64 {
         if self.locked {
             let beat = self.beat + frame as f64 / self.spb;
@@ -169,29 +182,6 @@ impl LfoBlock {
             clock.phase = fraction(phase + self.increment);
             phase
         }
-    }
-}
-
-#[derive(Default)]
-struct Sleep {
-    quiet: u64,
-    feed: f32,
-    idle: bool,
-}
-
-impl Sleep {
-    fn update(&mut self, in_silent: bool, out_peak: f32, feed: f32, count: usize, flight: u64) {
-        self.feed = if feed > self.feed {
-            feed
-        } else {
-            self.feed * 0.90
-        };
-        self.quiet = if in_silent && out_peak <= 1e-5 && self.feed <= 1e-5 {
-            self.quiet.saturating_add(count as u64)
-        } else {
-            0
-        };
-        self.idle = self.quiet > 16_384 + flight;
     }
 }
 
