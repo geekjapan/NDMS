@@ -6,7 +6,7 @@ use std::ops::RangeInclusive;
 use eframe::egui::{Event, Id, Key, PointerButton, Pos2, Response, Ui};
 use ndms_session::{AutomationTarget, Command, Stamp};
 
-use super::super::AutomationPreview;
+use super::super::{AutomationChange, AutomationPreview};
 use super::{Lanes, Point, append_changes, lane_value};
 
 const JUNCTION: f64 = 1.0 / 1024.0;
@@ -16,6 +16,7 @@ const FINE: f64 = 0.25;
 #[derive(Clone, Copy)]
 pub(super) struct AutomationLane {
     pub(super) target: AutomationTarget,
+    pub(super) device_lane: Option<(ndms_engine::NodeId, usize)>,
     pub(super) range: [f64; 2],
     pub(super) current: f64,
     pub(super) levels: u16,
@@ -203,7 +204,7 @@ impl Lanes {
                     } else if drag
                         .preview
                         .as_ref()
-                        .is_none_or(|preview| preview.shift != shift)
+                        .is_none_or(|preview| preview.change != AutomationChange::Range(shift))
                     {
                         let mut commands = Vec::new();
                         if !append_changes(lane.target, points, &shifted, &mut commands) {
@@ -212,8 +213,9 @@ impl Lanes {
                         }
                         drag.preview = Some(AutomationPreview {
                             gesture: (gesture.widget, gesture.started),
-                            shift,
+                            change: AutomationChange::Range(shift),
                             target: lane.target,
+                            device_lane: lane.device_lane,
                             commands,
                         });
                     }
@@ -411,6 +413,7 @@ mod tests {
         ];
         let space = AutomationLane {
             target: AutomationTarget::MasterPan,
+            device_lane: None,
             range: [0.0, 1.0],
             current: 0.0,
             levels: 4,
@@ -434,6 +437,7 @@ mod tests {
     fn an_empty_range_uses_the_tracks_current_value() {
         let space = AutomationLane {
             target: AutomationTarget::MasterPan,
+            device_lane: None,
             range: [-1.0, 1.0],
             current: 0.25,
             levels: 0,

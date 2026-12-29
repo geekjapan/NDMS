@@ -449,6 +449,7 @@ fn f0383_hidden_peaks_latch_per_group_and_clear_on_click_or_expansion() {
                             folded_groups,
                             beat: 0.,
                             master: None,
+                            cue: Default::default(),
                         }),
                         CueOutput::Disabled,
                     );

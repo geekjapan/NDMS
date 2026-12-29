@@ -36,7 +36,7 @@ fn offered(server: &McpServer, name: &str) -> bool {
         .any(|tool| tool["name"] == name)
 }
 
-fn wait_for_call<T: Send>(
+pub(super) fn wait_for_call<T: Send>(
     server: &mut McpServer,
     session: &mut ProjectSession,
     call: impl FnOnce(Client) -> T + Send,

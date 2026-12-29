@@ -64,6 +64,21 @@ fn observe(ui: &mut DesktopWindows, input: RawInput) -> Vec<&'static str> {
 }
 
 #[test]
+fn f0268_grid_keys_reach_modular_and_only_main_owned_scopes() {
+    for detached in [false, true] {
+        let mut ui = DesktopWindows::new();
+        let (modular, scope) = open(&mut ui, detached);
+        let before = ui.app.workspace.as_ref().unwrap().session.stamp();
+        ui.shortcut(modular, Key::Num4, Modifiers::COMMAND);
+        assert!(!ui.app.settings.current.arrangement_grid.snap);
+        ui.shortcut(scope, Key::Num4, Modifiers::COMMAND);
+        assert_eq!(ui.app.settings.current.arrangement_grid.snap, !detached);
+        assert!(ui.app.settings.current.clip_grid.snap);
+        assert_eq!(ui.app.workspace.as_ref().unwrap().session.stamp(), before);
+    }
+}
+
+#[test]
 fn f0157_modular_and_main_owned_scope_dispatch_each_transport_key_once() {
     let mut ui = DesktopWindows::new();
     let (modular, scope) = open(&mut ui, false);
