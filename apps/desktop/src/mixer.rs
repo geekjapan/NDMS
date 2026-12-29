@@ -324,13 +324,13 @@ pub(crate) fn show_with_stereo(
         .data(|data| data.get_temp::<StripHeights>(height_id))
         .unwrap_or_default();
     let footer = previous.footer_space(ui.spacing());
+    let margin = if map { 2. * MAP_MARGIN } else { 0. };
     let strip_height = ui
         .available_height()
         .min(ui.clip_rect().bottom() - ui.cursor().top())
-        - if map { 2. * MAP_MARGIN } else { 0. };
-    // A scrollable host gives the row more room than its visible portion.
-    let track_height =
-        (ui.available_height() - footer - if map { 2. * MAP_MARGIN } else { 0. }).max(STRIP_MIN);
+        - margin;
+    let room = ui.available_height() - footer;
+    let track_height = (room - margin).max(previous.core.max(STRIP_MIN));
     let shown = sections.fit(layout, strip_height - bands_height);
     let curves = track_faders::curves(ui, session);
     let track_values = |track: &Track, index: usize| {
@@ -517,35 +517,50 @@ pub(crate) fn show_with_stereo(
     let routes_id = routes_id();
     let mut show_routes =
         ui.data_mut(|data| data.get_persisted::<bool>(routes_id).unwrap_or_default());
-    if show_routes && ui.available_width() >= if map || show_cue { 920.0 } else { 620.0 } {
-        let routes_width = ROUTES_WIDTH;
-        let strips_width = ui.available_width() - routes_width - ui.spacing().item_spacing.x;
-        let height = track_height + if map { 2. * MAP_MARGIN } else { 0. };
-        ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(
-                vec2(strips_width, height),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    ui.set_max_width(strips_width);
-                    show_content(ui, &mut input);
-                },
-            );
-            ui.allocate_ui_with_layout(
-                vec2(routes_width, height),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    ui.set_max_width(routes_width);
-                    midi_routes::show(ui, song, session, selected, &mut input);
-                },
-            );
-        });
-    } else if show_routes {
-        stereo_map::cancel_gesture(ui.ctx());
-        ui.allocate_ui(vec2(ui.available_width(), track_height), |ui| {
-            midi_routes::show(ui, song, session, selected, &mut input);
-        });
+    let content = |ui: &mut Ui, input: &mut MixerInput| {
+        if show_routes && ui.available_width() >= if map || show_cue { 920.0 } else { 620.0 } {
+            let routes_width = ROUTES_WIDTH;
+            let strips_width = ui.available_width() - routes_width - ui.spacing().item_spacing.x;
+            let height = track_height + margin;
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(
+                    vec2(strips_width, height),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_max_width(strips_width);
+                        show_content(ui, input);
+                    },
+                );
+                ui.allocate_ui_with_layout(
+                    vec2(routes_width, height),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_max_width(routes_width);
+                        midi_routes::show(ui, song, session, selected, input);
+                    },
+                );
+            });
+        } else if show_routes {
+            stereo_map::cancel_gesture(ui.ctx());
+            ui.allocate_ui(vec2(ui.available_width(), track_height), |ui| {
+                midi_routes::show(ui, song, session, selected, input);
+            });
+        } else {
+            show_content(ui, input);
+        }
+    };
+    if room < track_height + margin {
+        // Nota scrolls short strips and keeps the footer in place (MixerView.cs:81-82).
+        egui::ScrollArea::vertical()
+            .id_salt("mixer-short")
+            .max_height(room)
+            .min_scrolled_height(0.)
+            .show(ui, |ui| {
+                ui.set_max_height(track_height + margin);
+                content(ui, &mut input);
+            });
     } else {
-        show_content(ui, &mut input);
+        content(ui, &mut input);
     }
     let footer = ui.horizontal_wrapped(|ui| {
         let mut compact = layout == StripLayout::Compact;

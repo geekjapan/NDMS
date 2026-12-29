@@ -176,11 +176,15 @@ fn mcp_mixer_preview_fits_every_strip_and_label_and_wears_the_theme() {
 
         let mut labels = Vec::new();
         for shape in &output.shapes {
-            if let Shape::Text(text) = &shape.shape {
+            if let Shape::Text(text) = &shape.shape
+                && !text.galley.text().is_empty()
+            {
                 // A strip scrolls its own short device list.
                 let scrolls = shape.clip_rect.height() < 100.;
                 let visible = shape.clip_rect.intersect(screen).expand(1.);
-                let rect = text.galley.rect.translate(text.pos.to_vec2());
+                let mut rect = text.galley.rect.translate(text.pos.to_vec2());
+                // In a wrapped row the galley starts at the row's left edge, not at its text.
+                rect.min.x = text.visual_bounding_rect().min.x;
                 let label = text.galley.text();
                 assert!(
                     scrolls || visible.contains_rect(rect),
