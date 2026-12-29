@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use super::*;
+use std::fs;
+
+fn session(tracks: Value) -> ProjectSession {
+    ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(json!({"formatVersion":39, "tracks":tracks}))
+            .unwrap(),
+    )
+}
+
+#[test]
+fn named_lane_reuses_its_index_by_id_and_number_after_reopening() {
+    let mut session = session(json!([{
+        "type":1, "instrument":{"kind":7}, "automation":[{"target":1,"points":[]}]
+    }]));
+    let mut server = McpServer::start(0).unwrap();
+    let track = session.track_id(0).unwrap();
+    let add = |client: Client, track| {
+        client.tool(
+            "add_instrument_param_automation",
+            json!({"trackId":track,"paramId":"subwave"}),
+            None,
+        )
+    };
+    owner(&mut server, &mut session, |client| {
+        let added = add(client, track);
+        assert_eq!(result(&added), 1);
+        let again = add(client, track);
+        assert_eq!(result(&again), 1);
+        assert_eq!(recent(&again), recent(&added));
+        result(&client.tool(
+            "set_automation_points",
+            json!({
+                "trackId":track, "laneIndex":1, "points":[{"beat":0,"value":0.5,"curve":0}]
+            }),
+            None,
+        ));
+    });
+    let saved = session.document().manifest();
+    assert_eq!(
+        saved["tracks"][0]["automation"][1],
+        json!({
+            "target":3,"deviceIndex":-1,"paramIndex":-1,"pluginParamId":"subwave",
+            "points":[{"beat":0.0,"value":0.5,"curve":0.0}]
+        })
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = dir.path().join("Bass.nota");
+    fs::create_dir(&bundle).unwrap();
+    fs::write(bundle.join("project.json"), saved.to_string()).unwrap();
+    session.replace(ProjectDocument::open(&bundle).unwrap());
+    let track = session.track_id(0).unwrap();
+    let stamp = session.stamp();
+    owner(&mut server, &mut session, |client| {
+        let call = |name, args| result(&client.tool(name, args, None));
+        let list = || call("list_automation", json!({"trackId":track}));
+        let lanes = list();
+        assert_eq!(
+            lanes[1],
+            json!({"index":1,"target":"plugin_param","deviceIndex":-1,
+            "paramIndex":5,"pointCount":1,"controller":null,"overridden":false})
+        );
+        assert_eq!(result(&add(client, track)), 1);
+        let by_index = client.tool(
+            "add_automation_lane",
+            json!({
+                "trackId":track,"target":"device_param","deviceIndex":-1,"paramIndex":5
+            }),
+            None,
+        );
+        assert_eq!(result(&by_index), 1);
+        assert_eq!(recent(&by_index), &json!(stamp));
+        let address = json!({"trackId":track,"laneIndex":1});
+        assert_eq!(call("remove_automation_lane", address.clone()), Value::Null);
+        assert_eq!(list(), json!([lanes[0]]));
+        assert_eq!(call("undo", json!({})), true);
+        assert_eq!(list(), lanes);
+        assert_eq!(
+            call("get_automation_points", address),
+            json!([{"beat":0.0,"value":0.5,"curve":0.0}])
+        );
+        assert_eq!(call("redo", json!({})), true);
+        assert_eq!(list(), json!([lanes[0]]));
+    });
+}
+
+#[test]
+fn replacing_named_points_follows_the_id_and_undo_restores_the_curve() {
+    let mut session = session(json!([{
+        "type":1, "instrument":{"kind":6},
+        "midiClips":[{"startBeat":0,"lengthBeats":1,
+            "notes":[{"pitch":69,"start":0,"length":1,"velocity":0.8}]}],
+        "automation":[
+            {"target":3,"deviceIndex":-1,"paramIndex":42,"pluginParamId":"osc1wave",
+             "slot":-1,"extension":17,"points":[{"beat":0.0,"value":0.0,"curve":0.0}]},
+            {"target":3,"deviceIndex":-1,"paramIndex":-1,"pluginParamId":"volume","points":[]}
+        ]
+    }]));
+    let mut server = McpServer::start(0).unwrap();
+    let track = session.track_id(0).unwrap();
+    let before = session.document().clone();
+    let lanes = &before.manifest()["tracks"][0]["automation"];
+    let points =
+        json!([{"beat":0.0,"value":0.75,"curve":0.25},{"beat":1.0,"value":0.5,"curve":0.0}]);
+    owner(&mut server, &mut session, |client| {
+        let call = |name, args| result(&client.tool(name, args, None));
+        let read = || {
+            call(
+                "get_automation_points",
+                json!({"trackId":track,"laneIndex":0}),
+            )
+        };
+        call(
+            "set_automation_points",
+            json!({
+                "trackId":track,"laneIndex":0,"points":[points[1],points[0]]
+            }),
+        );
+        assert_eq!(read(), points);
+        let listed = call("list_automation", json!({"trackId":track}));
+        assert_eq!(listed[0]["paramIndex"], 0);
+        assert_eq!(listed[1]["paramIndex"], 42);
+        assert_eq!(call("undo", json!({})), true);
+        assert_eq!(read(), lanes[0]["points"]);
+        assert_eq!(call("redo", json!({})), true);
+        assert_eq!(read(), points);
+    });
+    let mut expected = lanes.clone();
+    expected[0]["points"] = points;
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["automation"],
+        expected
+    );
+    let render = |document| {
+        let mut samples = vec![[0.; 2]; 4096];
+        assert!(
+            ndms_engine::Renderer::render_audition(document, 48_000, &mut samples, || false)
+                .unwrap()
+        );
+        samples
+    };
+    assert!(render(&before) != render(session.document()));
+}
+
+#[test]
+fn a_numeric_placeholder_cannot_overwrite_the_named_lane_at_the_same_index() {
+    let mut session = session(json!([{
+        "type":1,"instrument":{"kind":6},"automation":[
+            {"target":2,"deviceIndex":-1,"paramIndex":0,"points":[]},
+            {"target":3,"deviceIndex":-1,"pluginParamId":"osc1wave","points":[{"beat":1,"value":0.6}]}
+        ]
+    }]));
+    let track = session.track_id(0).unwrap();
+    let mut server = McpServer::start(0).unwrap();
+    let before = session.document().manifest().clone();
+    let stamp = session.stamp();
+    owner(&mut server, &mut session, |client| {
+        let edit = client.tool(
+            "set_automation_points",
+            json!({"trackId":track,"laneIndex":0,"points":[{"beat":0,"value":0.7,"curve":0}]}),
+            None,
+        );
+        assert_eq!(edit["result"]["isError"], true);
+        assert_eq!(recent(&edit), &json!(stamp));
+        let add = client.tool(
+            "add_instrument_param_automation",
+            json!({"trackId":track,"paramId":"osc1wave"}),
+            None,
+        );
+        assert_eq!(result(&add), 1);
+        assert_eq!(recent(&add), &json!(stamp));
+    });
+    assert_eq!(session.document().manifest(), &before);
+}
+
+#[test]
+fn switching_instruments_rebinds_shared_ids_and_leaves_missing_ids_inactive() {
+    let mut session = session(json!([{
+        "type":1,"instrument":{"kind":6},"automation":[
+            {"target":3,"deviceIndex":-1,"paramIndex":0,"pluginParamId":"osc1wave","points":[{"beat":0,"value":0.3}]},
+            {"target":3,"deviceIndex":-1,"paramIndex":42,"pluginParamId":"volume","points":[]}
+        ]
+    }]));
+    let mut server = McpServer::start(0).unwrap();
+    let track = session.track_id(0).unwrap();
+    let before = session.document().manifest().clone();
+    owner(&mut server, &mut session, |client| {
+        let call = |name, args| result(&client.tool(name, args, None));
+        let list = || call("list_automation", json!({"trackId":track}));
+        let original = list();
+        let changed = client.tool(
+            "set_track_instrument",
+            json!({"trackId":track,"kind":7}),
+            None,
+        );
+        assert_eq!(result(&changed), true);
+        let lanes = list();
+        assert_eq!(lanes[0]["paramIndex"], -1);
+        assert_eq!(lanes[1]["paramIndex"], 30);
+        for (name, args) in [
+            (
+                "add_instrument_param_automation",
+                json!({"trackId":track,"paramId":"osc1wave"}),
+            ),
+            (
+                "set_automation_points",
+                json!({"trackId":track,"laneIndex":0,"points":[]}),
+            ),
+        ] {
+            let denied = client.tool(name, args, None);
+            assert_eq!(denied["result"]["isError"], true);
+            assert_eq!(recent(&denied), recent(&changed));
+        }
+        assert_eq!(call("undo", json!({})), true);
+        assert_eq!(list(), original);
+    });
+    assert_eq!(session.document().manifest(), &before);
+}
