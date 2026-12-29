@@ -4,11 +4,11 @@
 
 use std::f64::consts::TAU;
 
-use eframe::egui::{self, Painter, Rect, RichText, Shape, Stroke, StrokeKind, Ui};
+use eframe::egui::{self, Color32, Painter, Rect, RichText, Shape, Stroke, StrokeKind, Ui};
 
 use super::{Panel, compact::Controls, fraction, frequency, physical::Dial, tabs};
 use crate::devices_editor::parameters::graph_entry::option_clicked;
-use crate::theme::{AMBER, GRID, LINE, MUTED, SOLO, color as themed, role};
+use crate::theme::role;
 
 const BITS: usize = 0;
 const RATE: usize = 1;
@@ -209,7 +209,22 @@ fn quantiser(ui: &mut Ui, panel: &mut Panel<'_>, mut settings: Settings) {
     } else {
         settings.bits.exp2()
     } as f32;
-    wave(ui, plot.rect.shrink(4.0), &settings, 100.0, 0.8, levels);
+    // CrushViews.cs:139,177
+    let held = role(if plot.gesture.is_some() {
+        "Accent"
+    } else {
+        "VizInk"
+    });
+    let inks = [role("BorderDefault"), held];
+    wave(
+        ui,
+        plot.rect.shrink(4.0),
+        &settings,
+        100.0,
+        0.8,
+        levels,
+        inks,
+    );
     let center = plot.rect.center();
     panel.handle_fields(ui, &plot, [(BITS, center), (RATE, center)], Some(0), 2);
     ui.label(format!(
@@ -225,13 +240,22 @@ fn quantiser(ui: &mut Ui, panel: &mut Panel<'_>, mut settings: Settings) {
     });
 }
 
-fn wave(ui: &Ui, rect: Rect, settings: &Settings, hz: f64, amplitude: f32, levels: f32) {
+fn wave(
+    ui: &Ui,
+    rect: Rect,
+    settings: &Settings,
+    hz: f64,
+    amplitude: f32,
+    levels: f32,
+    [zero, held]: [Color32; 2],
+) {
     let p = ui.painter().with_clip_rect(rect);
     let y = |v| amplitude_y(rect, v, 1.2);
     let gain = settings.gain() * amplitude;
     let input = |t: f64| (t * (TAU * hz / 100.0)).sin() as f32 * gain;
     for level in [-1.0, -0.5, 0.0, 0.5, 1.0] {
-        p.hline(rect.x_range(), y(level), Stroke::new(1.0, themed(GRID)));
+        let ink = if level == 0.0 { zero } else { role("VizGrid") };
+        p.hline(rect.x_range(), y(level), Stroke::new(1.0, ink));
     }
     p.add(Shape::line(
         (0..=128)
@@ -240,7 +264,7 @@ fn wave(ui: &Ui, rect: Rect, settings: &Settings, hz: f64, amplitude: f32, level
                 egui::pos2(egui::lerp(rect.x_range(), t as f32), y(input(t)))
             })
             .collect(),
-        Stroke::new(1.0, themed(MUTED)),
+        Stroke::new(1.0, role("TextTertiary")), // CrushViews.cs:176,390
     ));
     // Collapse sub-pixel periods into one display sample at high project rates.
     let period = (100.0 / settings.rate).max(1.0 / f64::from((2.0 * rect.width()).min(512.0)));
@@ -254,7 +278,7 @@ fn wave(ui: &Ui, rect: Rect, settings: &Settings, hz: f64, amplitude: f32, level
         steps.push(egui::pos2(egui::lerp(rect.x_range(), next as f32), level));
         t = next;
     }
-    p.add(Shape::line(steps, Stroke::new(1.7, themed(SOLO))));
+    p.add(Shape::line(steps, Stroke::new(1.7, held)));
 }
 
 fn spectrum(ui: &mut Ui, panel: &mut Panel<'_>, settings: Settings) {
@@ -296,13 +320,13 @@ fn spectrum(ui: &mut Ui, panel: &mut Panel<'_>, settings: Settings) {
     }
     let p = ui.painter().with_clip_rect(plot.rect);
     for hz in [100.0, 1000.0, 10_000.0] {
-        p.vline(x(hz), rect.y_range(), Stroke::new(1.0, themed(GRID)));
+        p.vline(x(hz), rect.y_range(), Stroke::new(1.0, role("VizGrid")));
     }
     for t in [1.0 / 3.0, 2.0 / 3.0] {
         p.hline(
             rect.x_range(),
             egui::lerp(rect.y_range(), t),
-            Stroke::new(1.0, themed(GRID)),
+            Stroke::new(1.0, role("VizGrid")),
         );
     }
     // Bands belong to the published Nyquist, even during a pending parameter gesture.
@@ -319,16 +343,27 @@ fn spectrum(ui: &mut Ui, panel: &mut Panel<'_>, settings: Settings) {
     } else {
         ui.add(egui::Label::new("No live spectrum").truncate());
     }
+    // CrushViews.cs:264-269
+    let dragged = plot.gesture.and_then(|g| hit(g.start));
+    let ink = |slot, lit| {
+        role(if dragged == Some(slot) {
+            lit
+        } else {
+            "TextSecondary"
+        })
+    };
     for (hz, y, color) in [
-        (nyquist, rect.top() + 5.0, themed(AMBER)),
-        (filter, rect.bottom() - 5.0, themed(SOLO)),
+        (nyquist, rect.top() + 5.0, ink(0, "Accent")),
+        (filter, rect.bottom() - 5.0, ink(1, "Accent")),
     ] {
         p.vline(x(hz), rect.y_range(), Stroke::new(1.0, color));
         p.circle_filled(egui::pos2(x(hz), y), 3.0, color);
     }
     ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(format!("Nyquist {nyquist:.0} Hz")).color(themed(AMBER)));
-        ui.label(RichText::new(format!("Post filter {filter:.0} Hz")).color(themed(SOLO)));
+        ui.label(RichText::new(format!("Nyquist {nyquist:.0} Hz")).color(ink(0, "AccentBright")));
+        ui.label(
+            RichText::new(format!("Post filter {filter:.0} Hz")).color(ink(1, "AccentBright")),
+        );
     });
     panel.graph_fields(
         ui,
@@ -351,8 +386,8 @@ fn draw_bands(p: &Painter, rect: Rect, bands: &[f32], nyquist: f64) {
     let y = |db: f32| egui::lerp(rect.y_range(), (-db / 84.0).clamp(0.0, 1.0));
     let width = rect.width() / BANDS as f32;
     let (input, output) = bands.split_at(BANDS);
-    // CrushViews.cs:241-251
-    let signal = role("VizInk").gamma_multiply(0.7);
+    // CrushViews.cs:240-251
+    let signal = role("VizInk");
     let images = role("TextTertiary");
     for (i, (&input, &output)) in input.iter().zip(output).enumerate() {
         let shared = y(input.min(output));
@@ -376,7 +411,7 @@ fn draw_bands(p: &Painter, rect: Rect, bands: &[f32], nyquist: f64) {
             p.rect_stroke(
                 band(y(input), shared),
                 0,
-                Stroke::new(1.0, themed(MUTED)),
+                Stroke::new(1.0, role("TextDisabled")),
                 StrokeKind::Inside,
             );
         }
@@ -406,32 +441,43 @@ fn transfer(ui: &mut Ui, panel: &mut Panel<'_>, mut settings: Settings) {
     p.vline(
         rect.center().x,
         rect.y_range(),
-        Stroke::new(1.0, themed(GRID)),
+        Stroke::new(1.0, role("VizGrid")),
     );
     p.hline(
         rect.x_range(),
         rect.center().y,
-        Stroke::new(1.0, themed(GRID)),
+        Stroke::new(1.0, role("VizGrid")),
     );
     p.line_segment(
         [point(-1.0, -1.0), point(1.0, 1.0)],
-        Stroke::new(1.0, themed(LINE)),
+        Stroke::new(1.0, role("TextTertiary")), // CrushViews.cs:317
     );
     let levels = (settings.bits as f32).exp2();
     let gain = settings.gain();
     let response = |input| point(input, settings.quantise(input * gain, levels));
+    // CrushViews.cs:332
+    let ink = role(if plot.gesture.is_some() {
+        "Accent"
+    } else {
+        "VizInk"
+    });
     p.add(Shape::line(
         (0..=240)
             .map(|i| response(i as f32 / 120.0 - 1.0))
             .collect(),
-        Stroke::new(1.8, themed(SOLO)),
+        Stroke::new(1.8, ink),
     ));
     if let Some(&peak) = panel
         .scope
         .get(16)
         .filter(|&&peak| peak.is_finite() && peak > 1e-4)
     {
-        p.circle_filled(response((peak / gain).clamp(0.0, 1.0)), 3.0, themed(AMBER));
+        // CrushViews.cs:338
+        p.circle_filled(
+            response((peak / gain).clamp(0.0, 1.0)),
+            3.0,
+            role("TextSecondary"),
+        );
     }
     // CrushDeviceBody.cs:337-342 counts the folds while there is a signal.
     let folds = match panel.scope.get(..HEADER) {
@@ -449,7 +495,17 @@ fn transfer(ui: &mut Ui, panel: &mut Panel<'_>, mut settings: Settings) {
     panel.graph_fields(ui, &plot, [(DRIVE, rect.center())], Some(0));
     let (_, wave_rect) = ui.allocate_space(egui::vec2(ui.available_width(), 58.0));
     if ui.is_rect_visible(wave_rect) && wave_rect.width() >= 16.0 {
-        wave(ui, wave_rect.shrink(4.0), &settings, 200.0, 1.0, levels);
+        // CrushViews.cs:366,391
+        let inks = [role("VizGrid"), role("VizInk")];
+        wave(
+            ui,
+            wave_rect.shrink(4.0),
+            &settings,
+            200.0,
+            1.0,
+            levels,
+            inks,
+        );
         ui.label("200 Hz test sine");
     }
 }
