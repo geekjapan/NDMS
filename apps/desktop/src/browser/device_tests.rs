@@ -153,18 +153,24 @@ fn device_rail_inserts_in_order_without_replacing_existing_and_preserves_search(
     frame(vec![click(&output, "Dynamics")]);
     let output = frame(Vec::new());
     let compressor = text_position(&output, "Compressor").unwrap();
-    frame(pointer(compressor, egui::PointerButton::Primary, true));
-    frame(pointer(compressor, egui::PointerButton::Primary, false));
+    for _ in 0..2 {
+        frame(pointer(compressor, egui::PointerButton::Primary, true));
+        frame(pointer(compressor, egui::PointerButton::Primary, false));
+    }
     let output = frame(Vec::new());
     let prism = text_position(&output, "Prism").unwrap();
-    frame(pointer(prism, egui::PointerButton::Primary, true));
-    frame(pointer(prism, egui::PointerButton::Primary, false));
+    for _ in 0..2 {
+        frame(pointer(prism, egui::PointerButton::Primary, true));
+        frame(pointer(prism, egui::PointerButton::Primary, false));
+    }
     let output = frame(Vec::new());
     frame(vec![click(&output, "MIDI Effects")]);
     let output = frame(Vec::new());
     let arp = text_position(&output, "Arp").unwrap();
-    frame(pointer(arp, egui::PointerButton::Primary, true));
-    frame(pointer(arp, egui::PointerButton::Primary, false));
+    for _ in 0..2 {
+        frame(pointer(arp, egui::PointerButton::Primary, true));
+        frame(pointer(arp, egui::PointerButton::Primary, false));
+    }
     let output = frame(Vec::new());
     frame(vec![click(&output, "Instruments")]);
     let output = frame(Vec::new());

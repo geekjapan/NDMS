@@ -1500,6 +1500,7 @@ pub(super) struct Preferences {
 #[derive(Default)]
 pub(super) struct Panel {
     pub(super) selected: Option<egui::Id>,
+    pub(super) last_click: Option<(egui::Id, f64)>,
     pub(super) scroll: Option<egui::Id>,
     pub(super) generation: Option<u64>,
     pub(super) current: Option<Result<Plan, &'static str>>,
@@ -1528,6 +1529,7 @@ impl Panel {
 
     pub(super) fn reset_selection(&mut self) {
         self.selected = None;
+        self.last_click = None;
         self.scroll = None;
         self.current = None;
         self.next = None;

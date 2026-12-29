@@ -954,7 +954,16 @@ impl BrowserState {
         }
     }
 
+    fn preview_row_focused(&self, ctx: &Context) -> bool {
+        self.preset_preview
+            .selected
+            .is_some_and(|row| ctx.memory(|memory| memory.has_focus(row)))
+    }
+
     pub(crate) fn tool_has_focus(&self, ctx: &Context) -> bool {
+        if self.preview_row_focused(ctx) {
+            return true;
+        }
         self.tool_bounds
             .zip(
                 ctx.memory(|memory| memory.focused())
@@ -1086,7 +1095,7 @@ impl BrowserState {
                         Tab::Instruments | Tab::AudioEffects | Tab::MidiEffects | Tab::Presets
                     );
                     let mut preview_rows =
-                        audition::rows::Rows::new(self.preset_preview.scroll.take());
+                        audition::rows::Rows::begin(ui, &mut self.preset_preview);
                     let (source_changed, playing) = if preview_tab
                         && (self.preset_preview.current.is_some() || self.audition.is_some())
                     {
@@ -1195,7 +1204,11 @@ impl BrowserState {
                     if self.tab != Tab::TrackInspector {
                         commands.extend(self.track_inspector.finish_name(&target));
                     }
-                    if preview_tab && !target.blocked && commands.is_empty() {
+                    if preview_tab
+                        && !target.blocked
+                        && commands.is_empty()
+                        && !preview_rows.activated
+                    {
                         self.select_preview_row(
                             ui,
                             preview_rows,
@@ -2489,11 +2502,7 @@ impl BrowserState {
     }
 
     fn show_preset_preview(&mut self, ui: &mut Ui, generation: u64, blocked: bool) -> (bool, bool) {
-        let row_focused = self
-            .preset_preview
-            .selected
-            .is_some_and(|row| ui.memory(|memory| memory.has_focus(row)));
-        let space = row_focused
+        let space = self.preview_row_focused(ui.ctx())
             && !blocked
             && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Space));
         let current = self
@@ -2609,6 +2618,7 @@ impl BrowserState {
         generation: u64,
         restart: bool,
     ) {
+        self.preset_preview.last_click = rows.click;
         let movement = rows.movement(ui);
         let selected = rows
             .manual

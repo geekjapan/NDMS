@@ -116,7 +116,6 @@ pub(super) struct State {
     pages: [Page; 3],
     notice: Option<String>,
     tag_editor: tags::Editor,
-    last_row_click: Option<(egui::Id, f64)>,
     confirm_trash: Option<SavedEntry>,
     trash_page: Option<TrashPage>,
 }
@@ -613,18 +612,6 @@ impl State {
         preview_rows: &mut Rows,
     ) -> (bool, Vec<Command>, Option<SavedAction>) {
         let mut saved_action = None;
-        let release = ui.input(|input| {
-            input.events.iter().rev().find_map(|event| match event {
-                egui::Event::PointerButton {
-                    button: egui::PointerButton::Primary,
-                    pressed: false,
-                    modifiers,
-                    ..
-                } => Some((input.time, modifiers.alt)),
-                _ => None,
-            })
-        });
-        let previous_click = release.and_then(|_| self.last_row_click.take());
         let (page, categories, title) = match stage {
             DeviceKind::Instrument => (&mut self.pages[0], INSTRUMENTS, "Instruments"),
             DeviceKind::Audio => (&mut self.pages[1], AUDIO, "Audio Effects"),
@@ -906,50 +893,19 @@ impl State {
                                 row.drag_source(stage)
                                     .start(&response, target.session.stamp());
                             }
-                            let activation = if stage != DeviceKind::Instrument {
-                                response.clicked().then_some(false)
-                            } else if response.clicked_by(egui::PointerButton::Primary)
-                                && let Some((now, alt)) = release
-                            {
-                                repeated_click(
-                                    &response,
-                                    now,
-                                    previous_click,
-                                    &mut self.last_row_click,
-                                )
-                                .then_some(alt)
-                            } else if response.clicked() {
-                                ui.input(|input| {
-                                    if input.has_accesskit_action_request(
-                                        response.id,
-                                        egui::accesskit::Action::Click,
-                                    ) {
-                                        return Some(false);
-                                    }
-                                    input.events.iter().find_map(|event| match event {
-                                        egui::Event::Key {
-                                            key: egui::Key::Enter | egui::Key::Space,
-                                            pressed: true,
-                                            repeat: false,
-                                            modifiers,
-                                            ..
-                                        } => Some(modifiers.alt),
-                                        _ => None,
-                                    })
-                                })
-                            } else {
-                                None
-                            };
-                            if let Some(alt) =
-                                activation.filter(|_| row.enabled(target.plugin_visibility))
+                            if let Some(modifiers) = preview_rows
+                                .activation(&response)
+                                .filter(|_| row.enabled(target.plugin_visibility))
                             {
                                 self.notice = None;
-                                self.last_row_click = None;
                                 if stage == DeviceKind::Instrument && !target.blocked {
                                     row.drag_source(stage).queue(
                                         ui.ctx(),
                                         target.session.stamp(),
-                                        device_drop::Target::instrument_activation(target, alt),
+                                        device_drop::Target::instrument_activation(
+                                            target,
+                                            modifiers.alt,
+                                        ),
                                     );
                                 } else if !target.blocked
                                     && target.master_selected
@@ -1086,36 +1042,14 @@ impl State {
                                     )
                                     .on_hover_text(format!("Double-click to add · {}", entry.name));
                                 let row = project_focus(ui, row);
-                                let keyboard = row.has_focus()
-                                    && ui.input(|input| {
-                                        input.key_pressed(egui::Key::Enter)
-                                            || input.key_pressed(egui::Key::Space)
-                                    });
-                                let accesskit = ui.input(|input| {
-                                    input.has_accesskit_action_request(
-                                        row.id,
-                                        egui::accesskit::Action::Click,
-                                    )
-                                });
                                 if !target.blocked
                                     && row.drag_started()
                                     && let Some(drag) = saved.drag(entry, target.session.stamp())
                                 {
                                     row.dnd_set_drag_payload(drag);
                                 }
-                                let double_click = (row.clicked_by(egui::PointerButton::Primary))
-                                    .then_some(release)
-                                    .flatten()
-                                    .and_then(|(now, alt)| {
-                                        repeated_click(
-                                            &row,
-                                            now,
-                                            previous_click,
-                                            &mut self.last_row_click,
-                                        )
-                                        .then_some(alt)
-                                    });
-                                let mut add = double_click.is_some() || keyboard || accesskit;
+                                let activation = preview_rows.activation(&row);
+                                let mut add = activation.is_some();
                                 row.context_menu(|ui| {
                                     changed |= row_menu(ui, &key, options, &mut self.tag_editor);
                                     ui.separator();
@@ -1158,7 +1092,7 @@ impl State {
                                             target.session.stamp(),
                                             device_drop::Target::instrument_activation(
                                                 target,
-                                                double_click == Some(true),
+                                                activation.is_some_and(|modifiers| modifiers.alt),
                                             ),
                                         );
                                         self.notice = None;
@@ -1320,24 +1254,9 @@ impl State {
 
     pub(super) fn clear_notice(&mut self) {
         self.notice = None;
-        self.last_row_click = None;
         self.confirm_trash = None;
         self.trash_page = None;
     }
-}
-
-fn repeated_click(
-    response: &egui::Response,
-    now: f64,
-    previous: Option<(egui::Id, f64)>,
-    pending: &mut Option<(egui::Id, f64)>,
-) -> bool {
-    let delay = response
-        .ctx
-        .options(|options| options.input_options.max_double_click_delay);
-    let same_row = previous.is_some_and(|(id, then)| id == response.id && now - then < delay);
-    *pending = (!same_row).then_some((response.id, now));
-    same_row
 }
 
 fn device_row(
@@ -1406,13 +1325,8 @@ fn device_row(
     if !marks.text.is_empty() {
         button = button.right_text(marks);
     }
-    let action = if stage == DeviceKind::Instrument {
-        "Double-click to add"
-    } else {
-        "Add"
-    };
     let response = ui.add_sized([width, 20.0], button).on_hover_text(format!(
-        "{action} {} · {detail}\nDrag to a track or device chain",
+        "Double-click to add {} · {detail}\nDrag to a track or device chain",
         row.name
     ));
     if stage == DeviceKind::Instrument {

@@ -163,13 +163,12 @@ impl DevicePresets {
                     ui.ctx().accesskit_node_builder(response.id, |node| {
                         node.set_description(instrument);
                     });
-                    if response.clicked() {
-                        let track = track.filter(|_| !ui.input(|input| input.modifiers.alt));
-                        payload.enqueue(ui.ctx(), session, track);
-                    }
                     let name = format!("{} · {instrument}", kit.name);
                     let play = DevicePreview::button(ui, &name, enabled);
                     preview_rows.record(&response, Item::Kit(kit, rhythm), play);
+                    if let Some(modifiers) = preview_rows.activation(&response) {
+                        payload.enqueue(ui.ctx(), session, track.filter(|_| !modifiers.alt));
+                    }
                 });
                 rows += 1;
             }
@@ -206,7 +205,7 @@ impl DevicePresets {
                     })
                     .inner
                     .on_hover_text(if enabled {
-                        "Click to apply or drag to a track or device chain."
+                        "Double-click to apply or drag to a track or device chain."
                     } else {
                         "Drag to a compatible track or device chain."
                     });
@@ -216,9 +215,6 @@ impl DevicePresets {
                     super::device_drop::Source::Factory(preset).start(&response, stamp);
                 }
                 let response = project_focus(ui, response);
-                if response.clicked() && enabled {
-                    select(ui, preset);
-                }
                 let mut play = false;
                 let item = if can_preview {
                     play = DevicePreview::button(ui, preset.name(), stamp.is_some());
@@ -227,6 +223,9 @@ impl DevicePresets {
                     Item::Unavailable("This factory preset has no self-contained preview.")
                 };
                 preview_rows.record(&response, item, play);
+                if enabled && preview_rows.activation(&response).is_some() {
+                    select(ui, preset);
+                }
             });
         };
         ui.indent("factory presets", |ui| {
