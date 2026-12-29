@@ -233,6 +233,12 @@ pub enum SessionEventKind {
         frame: u64,
         clock: SessionTempo,
     },
+    /// The take continues on an edited graph from this position.
+    /// Transitions after this event use the track order of `next`.
+    TakeCarried {
+        next: GraphStamp,
+        frame: u64,
+    },
     RenderFault {
         frame: u64,
     },
@@ -599,22 +605,32 @@ impl SessionAudio {
         self.capture_wrap_offset = self.capture_wrap_offset.wrapping_add(from).wrapping_sub(to);
     }
 
-    /// Keep the pass open across a tempo change. Slots the next graph could not continue stop.
-    pub fn carry_tempo(
+    /// Keep the pass open on the next graph. Slots that graph could not continue stop.
+    /// `tracks` holds the new index of every outgoing track, or nothing for the same order.
+    #[allow(clippy::too_many_arguments)]
+    pub fn carry_take(
         &mut self,
         stamp: GraphStamp,
         previous: &Renderer,
         frame: u64,
         next: GraphStamp,
         renderer: &Renderer,
+        tempo: bool,
+        tracks: Option<&[Option<usize>]>,
     ) {
         let landing = renderer.position();
         self.shift_capture_clock(frame, landing);
-        let clock = SessionTempo::new(landing, renderer.session_beat(), renderer.session_bpm());
-        self.event(stamp, SessionEventKind::TakeTempo { next, frame, clock });
+        if tempo {
+            let clock = SessionTempo::new(landing, renderer.session_beat(), renderer.session_bpm());
+            self.event(stamp, SessionEventKind::TakeTempo { next, frame, clock });
+        }
         for track in 0..previous.session_track_count() {
+            let continued = match tracks {
+                Some(tracks) => tracks.get(track).copied().flatten(),
+                None => Some(track),
+            };
             if let Some(scene) = previous.active_slot(track)
-                && renderer.active_slot(track).is_none()
+                && continued.is_none_or(|track| renderer.active_slot(track).is_none())
             {
                 self.transition(
                     stamp,
@@ -627,6 +643,15 @@ impl SessionAudio {
                     },
                 );
             }
+        }
+        if tracks.is_some() {
+            self.event(
+                stamp,
+                SessionEventKind::TakeCarried {
+                    next,
+                    frame: landing,
+                },
+            );
         }
     }
 
@@ -686,6 +711,7 @@ impl SessionAudio {
             }
             SessionEventKind::Transition(_)
             | SessionEventKind::TakeTempo { .. }
+            | SessionEventKind::TakeCarried { .. }
             | SessionEventKind::RenderFault { .. } => self.recording_stamp().unwrap_or(stamp),
             _ => stamp,
         };

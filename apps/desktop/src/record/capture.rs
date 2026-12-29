@@ -1650,6 +1650,7 @@ impl Capture {
             }
             SessionEventKind::SceneClip { .. }
             | SessionEventKind::QueuedClip { .. }
+            | SessionEventKind::TakeCarried { .. }
             | SessionEventKind::ActiveSlotSnapshot { .. } => {}
             SessionEventKind::PassStarted { clock, .. } => {
                 let frame = clock.frame;
