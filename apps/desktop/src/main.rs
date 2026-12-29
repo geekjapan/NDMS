@@ -4995,8 +4995,12 @@ impl Desktop {
                     selection,
                     orientation: self.settings.current.session_grid,
                     take: self.recording.remote_slot_take(before.generation),
+                    plugin: self.device_editor.remote_plugin(&workspace.session),
                 },
             );
+            let watched = self.remote.watched_plugin_parameters(&workspace.session);
+            self.device_editor
+                .watch_remote_plugin(&workspace.session, &watched);
         }
         let notes = if !recording
             && has_clients
@@ -5043,6 +5047,10 @@ impl Desktop {
                     if writing == self.parameter_write_available()
                         && let Some(workspace) = &self.workspace
                     {
+                        if !writing && !learning {
+                            self.device_editor
+                                .turn_remote_plugin(ctx, &workspace.session, &moves);
+                        }
                         let commands = self.midi_monitor.phone_commands(
                             &workspace.session,
                             moves,
