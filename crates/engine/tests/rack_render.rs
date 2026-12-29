@@ -271,6 +271,79 @@ fn intrinsic_instrument_rack_delay_compensates_parallel_and_routed_sources() {
 }
 
 #[test]
+fn offline_chamber_ramp_matches_the_direct_insert_even_when_rendering_pauses() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path();
+    ndms_media::Audio {
+        sample_rate: RATE,
+        frames: (0..12_288)
+            .map(|i| [0.2 * ((i % 17) as f32 / 17.0 - 0.5); 2])
+            .collect(),
+    }
+    .write_wav(&root.join("input.wav"))
+    .unwrap();
+    let mut params: Vec<_> = ndms_effects::builtin_parameters(20)
+        .unwrap()
+        .iter()
+        .map(|p| p.default)
+        .collect();
+    for (index, value) in [(0, 0.0), (1, 1.0), (3, 0.0), (6, 1.0), (11, 0.0)] {
+        params[index] = value;
+    }
+    let mut response = vec![[0.0; 4]; 8192];
+    response[0][0] = 1.0;
+    response[3500][0] = 0.5;
+    let ir = ndms_effects::encode_chamber_ir("test", &response, RATE, 1).unwrap();
+    let mut track = json!({
+        "audioClips":[{"sample":"input.wav"}],
+        "devices":[{"builtinKind":20, "params":params, "state":"plugin-states/ir.bin"}]
+    });
+    let render = |doc: ProjectDocument, pause: bool| {
+        let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+        let mut pcm = vec![[0.0; 2]; 12_288];
+        for (index, block) in pcm.chunks_mut(512).enumerate() {
+            if pause && index % 4 == 1 {
+                std::thread::sleep(std::time::Duration::from_millis(45));
+            }
+            renderer.process_offline(block).unwrap();
+        }
+        pcm
+    };
+    let fixed = render(project(root, json!([track]), &[("ir.bin", &ir)]), false);
+    track["automation"] = json!([{
+        "target":2,"deviceIndex":0,"paramIndex":8,
+        "points":[{"beat":0,"value":1},{"beat":0.5,"value":0.25}]
+    }]);
+    let direct = render(project(root, json!([track]), &[("ir.bin", &ir)]), false);
+    assert!(
+        direct[..6000] != fixed[..6000],
+        "the ramp had no audible effect"
+    );
+    let mut rack = RackState::empty(RackKind::Audio);
+    rack.chains.push(Chain {
+        effects: vec![Child {
+            kind: 20,
+            params,
+            payload: Payload::Bytes(ir),
+            ..Child::default()
+        }],
+        ..Chain::default()
+    });
+    track["devices"] = json!([{"builtinKind":5,"state":"plugin-states/rack.bin"}]);
+    track["automation"][0]["chain"] = json!(0);
+    track["automation"][0]["slot"] = json!(0);
+    let doc = project(
+        root,
+        json!([track]),
+        &[("rack.bin", &rack.encode().unwrap())],
+    );
+    for pause in [false, true] {
+        let actual = render(doc.clone(), pause);
+        assert_eq!(actual.iter().zip(&direct).position(|(a, b)| a != b), None);
+    }
+}
+
+#[test]
 fn cv_drives_audio_rack_children_and_observes_their_live_parameter() {
     let folder = tempfile::tempdir().unwrap();
     let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/reference/impulse.wav");

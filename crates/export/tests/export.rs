@@ -110,6 +110,55 @@ fn float_export_matches_playback_and_frame_range() {
 }
 
 #[test]
+fn chamber_switches_at_the_same_sample_in_serial_and_parallel_exports() {
+    let root = TempDir::new().unwrap();
+    let doc = tones(root.path(), 2, 12_000);
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"][0]["devices"] = json!([{"builtinKind":20,"params":[0,1,1,0]}]);
+    let fixed = doc.with_manifest(manifest.clone()).unwrap();
+    manifest["tracks"][0]["automation"] = json!([{
+        "target":2, "deviceIndex":0, "paramIndex":6,
+        "points":[{"beat":0,"value":0},{"beat":0.125,"value":0},{"beat":0.125,"value":0.375}]
+    }]);
+    let switched = doc.with_manifest(manifest).unwrap();
+    let cancel = AtomicBool::new(false);
+    let options = ExportOptions {
+        range: Some(0..12_000),
+        block_size: 512,
+        ..Default::default()
+    };
+    let serial = root.path().join("serial.wav");
+    export_mix(&switched, &serial, &options, &cancel).unwrap();
+    let samples = Audio::read(&serial).unwrap().frames;
+    let reference = Renderer::prepare(&fixed, RATE)
+        .unwrap()
+        .render(12_000, 512)
+        .unwrap();
+    // At 120 BPM beat 0.125 is frame 3000. The compatible IR needs two
+    // 1024-frame hops to warm up, then the crossfade starts at zero gain.
+    assert_eq!(
+        samples
+            .iter()
+            .zip(&reference.frames)
+            .position(|(a, b)| a != b),
+        Some(3000 + 2048 + 1)
+    );
+    let parallel = root.path().join("parallel.wav");
+    export_mix_with_renderer(
+        &switched,
+        &parallel,
+        &ExportOptions {
+            block_size: 127,
+            ..options
+        },
+        &cancel,
+        |doc, rate| Ok(ndms_engine::ParallelOfflineRenderer::prepare(doc, rate, 2)?),
+    )
+    .unwrap();
+    assert_eq!(fs::read(serial).unwrap(), fs::read(parallel).unwrap());
+}
+
+#[test]
 fn adjacent_ranges_rejoin_full_stateful_render_across_block_sizes() {
     let root = TempDir::new().unwrap();
     let doc = tones(root.path(), 1, FRAMES);
