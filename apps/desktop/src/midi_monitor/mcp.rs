@@ -37,6 +37,48 @@ fn kind_name(kind: Kind, uppercase_cc: bool) -> &'static str {
     }
 }
 
+// The MCP input grant alone does not authorize a hardware protocol. Only
+// an explicit local choice for this exact port may be selected or changed.
+fn can_set_profile(
+    controller: &Controller,
+    profiles: &super::profiles::Catalog,
+    choice: Option<&str>,
+    changes_pickup: bool,
+) -> bool {
+    let current = controller.profile.active.as_ref();
+    let next = match choice {
+        None => current,
+        Some("none" | MIXER_ID) => None,
+        Some("auto") => {
+            let matched = controller
+                .preferences
+                .source
+                .as_ref()
+                .and_then(|source| profiles.matched(&source.name));
+            if matched.is_some_and(|p| p.protocol.is_some()) {
+                return false;
+            }
+            matched
+        }
+        Some(id) => {
+            let Some(profile) = profiles.explicit(id) else {
+                return false;
+            };
+            if !profile.available_on(controller.verified_profile_port.as_ref()) {
+                return false;
+            }
+            Some(profile)
+        }
+    };
+    if choice.is_none() && !changes_pickup {
+        return true;
+    }
+    let switching = current.map(|p| &p.id) != next.map(|p| &p.id);
+    [current, next].into_iter().flatten().all(|profile| {
+        profile.protocol.is_none() || controller.approved_surface(&profile.id, switching)
+    })
+}
+
 fn controller_info(
     uid: &str,
     name: &str,
@@ -257,6 +299,16 @@ impl Monitor {
                 pickup,
             } => {
                 if port_uid != &expected.scope.uid {
+                    return Err(HostRequestError::Unavailable);
+                }
+                // Script approval covers generic profile changes only.
+                if controller.profile.protocol().is_some()
+                    && (profile_id.is_some() || pickup.is_some())
+                    || profile_id
+                        .as_deref()
+                        .and_then(|id| self.profiles.explicit(id))
+                        .is_some_and(|p| p.protocol.is_some())
+                {
                     return Err(HostRequestError::Unavailable);
                 }
                 self.mcp(
@@ -489,21 +541,7 @@ impl Monitor {
             }
             SetController { uid, profile, enabled, pickup } => {
                 let (uid, name, controller) = ports.iter_mut().find(|port| port.0 == *uid).ok_or(Unavailable)?;
-                if let Some(profile) = profile
-                    && !matches!(profile.as_str(), "auto" | "none" | MIXER_ID)
-                    && profiles.explicit(profile).is_none_or(|profile| {
-                        profile.protocol.is_some() || !profile.available_on(controller.verified_profile_port.as_ref())
-                    })
-                {
-                    return Err(Unavailable);
-                }
-                let activates_hardware = profile.as_deref() == Some("auto")
-                    && controller.preferences.source.as_ref()
-                        .and_then(|source| profiles.matched(&source.name))
-                        .is_some_and(|profile| profile.protocol.is_some());
-                if activates_hardware
-                    || controller.profile.protocol().is_some() && (profile.is_some() || pickup.is_some())
-                {
+                if !can_set_profile(controller, profiles, profile.as_deref(), pickup.is_some()) {
                     return Err(Unavailable);
                 }
                 if let Some(pickup) = pickup {

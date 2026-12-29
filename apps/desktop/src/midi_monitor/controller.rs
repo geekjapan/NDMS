@@ -554,6 +554,16 @@ impl Controller {
         eframe::set_value(storage, profile, &self.owner_profile);
     }
 
+    pub(super) fn approved_surface(&self, id: &str, switching: bool) -> bool {
+        self.test.is_none()
+            && self.input.is_some()
+            && self.verified_profile_port.is_some()
+            && self.verified_profile_port == self.preferences.source
+            && self.owner_profile.source == self.preferences.source
+            && self.owner_profile.choice.as_deref() == Some(id)
+            && (!switching || self.feedback.is_none())
+    }
+
     fn restore_owner_profile(&mut self) {
         if self.owner_profile.source == self.preferences.source {
             self.profile.choice.clone_from(&self.owner_profile.choice);

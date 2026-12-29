@@ -424,3 +424,86 @@ fn custom_midi_and_instrument_controls_remain_distinct_from_builtin_midi_after_s
         matches!(result.as_slice(),[Command::SetDeviceParameter{device,..}] if *device==expected)
     );
 }
+
+#[test]
+fn mcp_surface_selection_requires_the_exact_saved_profile_and_shared_physical_input() {
+    use crate::midi_monitor::Monitor;
+    use ndms_mcp::ControllerAction;
+
+    let session = song();
+    let mut monitor = Monitor::default();
+    monitor.select_script_controller_fixture(&session, 7);
+    let uid = monitor.mcp_input(&session).unwrap();
+    let set = |id: &str| ControllerAction::SetController {
+        uid: uid.clone(),
+        profile: Some(id.into()),
+        enabled: Some(true),
+        pickup: Some(true),
+    };
+    let inventory = MidiPortInfo {
+        id: 7,
+        name: "Synthetic input 7".into(),
+    };
+    monitor
+        .controller
+        .verify_profile_port(std::slice::from_ref(&inventory));
+    assert!(monitor.mcp(&set("mcu"), &session, Some(&uid)).is_err());
+    let mut storage = Storage::default();
+    monitor.controller.owner_profile = OwnerProfile {
+        source: monitor.controller.preferences.source.clone(),
+        choice: Some("generic.mackie-control".into()),
+        pickup: Some(false),
+    };
+    monitor.controller.save(&mut storage);
+    monitor.controller = Controller::load(Some(&storage));
+    monitor.select_script_controller_fixture(&session, 7);
+    monitor.controller.profile.choice = Some("none".into());
+    monitor.controller.rematch_profile(&monitor.profiles);
+    assert!(monitor.mcp(&set("mcu"), &session, Some(&uid)).is_err());
+    monitor
+        .controller
+        .verify_profile_port(std::slice::from_ref(&inventory));
+    for denied in [
+        ("mcu", None),
+        ("hui", Some(uid.as_str())),
+        ("arturia.minilab-3-mcu", Some(uid.as_str())),
+    ] {
+        assert!(monitor.mcp(&set(denied.0), &session, denied.1).is_err());
+    }
+    assert_eq!(monitor.controller.profile.protocol(), None);
+    let report = monitor.mcp(&set("mcu"), &session, Some(&uid)).unwrap();
+    assert_eq!(report["protocol"], "mcu");
+    assert_eq!(report["pickup"], true);
+    assert!(monitor.controller.feedback.is_none());
+    monitor.controller.feedback = Some(Feedback::new(FeedbackOutput::Synthetic(TestOutput {
+        present: true,
+        fail_at: None,
+        packets: Vec::new(),
+    })));
+    assert!(monitor.mcp(&set("none"), &session, Some(&uid)).is_err());
+    let FeedbackOutput::Synthetic(ref output) = monitor.controller.feedback.take().unwrap().output
+    else {
+        panic!("expected synthetic output");
+    };
+    assert!(output.packets.is_empty());
+    let plain = monitor.mcp(&set("none"), &session, Some(&uid)).unwrap();
+    assert_eq!(plain["protocol"], "none");
+    monitor
+        .mcp(&set("generic.mackie-control"), &session, Some(&uid))
+        .unwrap();
+    assert!(monitor.mcp(&set("hui"), &session, Some(&uid)).is_err());
+    assert_eq!(
+        monitor.controller.profile.protocol(),
+        Some(surface::Protocol::Mcu)
+    );
+    monitor
+        .controller
+        .verify_profile_port(&[inventory.clone(), inventory]);
+    assert!(monitor.mcp(&set("mcu"), &session, Some(&uid)).is_err());
+    monitor.controller.save(&mut storage);
+    let mut local = Controller::load(Some(&storage));
+    local.rematch_profile(&Catalog::default());
+    assert_eq!(local.profile.protocol(), Some(surface::Protocol::Mcu));
+    assert!(!local.profile.pickup_enabled());
+    assert!(!local.input_connected());
+}
