@@ -6,6 +6,34 @@ use super::*;
 use crate::editor::{RollGeometry, clip_set::VisibleNote};
 use eframe::egui::{Mesh, Painter, Shape};
 
+impl Lanes {
+    // Nota BendLaneRange uses the chosen range as a floor and allows for rounding
+    // of recorded semitone values at the boundary.
+    pub(super) fn bend_scale(&mut self, ui: &mut Ui, peak: f64) -> f64 {
+        const RANGES: [f64; 7] = [0.5, 1., 2., 12., 24., 48., 96.];
+        let minimum = self.bend_range.unwrap_or(2.).max(peak);
+        let shown = RANGES
+            .into_iter()
+            .find(|r| r + 0.001 >= minimum)
+            .unwrap_or(96.);
+        ui.menu_button(format!("±{shown} st"), |ui| {
+            for range in RANGES {
+                if ui
+                    .add_enabled(
+                        range + 0.001 >= peak,
+                        eframe::egui::Button::selectable(shown == range, format!("±{range} st")),
+                    )
+                    .clicked()
+                {
+                    self.bend_range = Some(range);
+                    ui.close();
+                }
+            }
+        });
+        shown
+    }
+}
+
 impl VisibleNote<'_> {
     pub(in crate::editor) fn paint_expression(
         self,

@@ -667,3 +667,34 @@ fn mpe_lane_drag_previews_on_the_focused_note_and_commits_once_on_release() {
         .expect("saved pressure after reopening without a selection");
     assert!((restored.height() - 0.9 * (note.height() - 1.)).abs() < 0.01);
 }
+
+#[test]
+fn bend_lane_fits_the_focused_curve_and_offers_a_wider_drawing_range() {
+    let mut roll =
+        Roll::with_note_fixture(false, |notes| notes[2]["mpe"] = json!({"bend":[0.,-15.]}));
+    roll.click(roll.at(1., 60), Modifiers::NONE);
+    for label in ["Lanes", "MPE", "±2 st", "±12 st"] {
+        assert!(roll.control(label).1.is_empty());
+    }
+    let text = |frame: &egui::FullOutput, label: &str| {
+        frame
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == label))
+    };
+    let frame = roll.frame(vec![]).0;
+    assert!(text(&frame, "±12 st"));
+    let tone =
+        track_color(Song::read(&roll.session, &roll.assets).tracks[0].color).gamma_multiply(0.8);
+    let note = frame
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Rect(r) if r.fill == tone => Some(r.rect.center()),
+            _ => None,
+        })
+        .unwrap();
+    roll.click(note, Modifiers::NONE);
+    assert!(text(&roll.frame(vec![]).0, "±24 st"));
+    assert!(!roll.session.can_undo());
+}

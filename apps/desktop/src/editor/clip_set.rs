@@ -884,14 +884,35 @@ impl Editor {
     pub(super) fn clip_picker(&mut self, ui: &mut Ui, clips: &ClipSet<'_>) {
         let target = clips.active.target;
         let title = format!("{} / {}", target.track.title, target.clip.title);
-        let swatch = egui::Atom::custom(ui.id().with("clip-color"), [4., 18.]);
-        let picker = egui::Button::new((swatch, secondary(&title), "▾"))
-            .frame(false)
-            .truncate()
-            .atom_ui(ui);
-        if let Some((_, rect)) = picker.custom_rects().next() {
+        let swatch = ui.id().with("clip-color");
+        let arrow = ui.id().with("clip-arrow");
+        let picker = ui
+            .scope(|ui| {
+                ui.set_max_width(if ui.available_width() < 640. {
+                    114.
+                } else {
+                    178.
+                });
+                egui::Button::new((
+                    egui::Atom::custom(swatch, [4., 18.]),
+                    secondary(&title),
+                    egui::Atom::custom(arrow, [8., 5.]),
+                ))
+                .frame(false)
+                .truncate()
+                .atom_ui(ui)
+            })
+            .inner;
+        if let Some(rect) = picker.rect(swatch) {
             ui.painter()
                 .rect_filled(rect, 1., track_color(target.track.color));
+        }
+        if let Some(rect) = picker.rect(arrow) {
+            ui.painter().add(egui::Shape::convex_polygon(
+                vec![rect.left_top(), rect.center_bottom(), rect.right_top()],
+                MUTED,
+                Stroke::NONE,
+            ));
         }
         let button = picker.response.on_hover_text(&title);
         button.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Open clips"));

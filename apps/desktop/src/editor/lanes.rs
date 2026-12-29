@@ -31,6 +31,7 @@ enum AutomationControl {
 #[derive(Default)]
 pub(super) struct Lanes {
     expression: usize,
+    bend_range: Option<f64>,
     pub(super) roll_expression: bool,
     controller_resize: Option<controller::Resize>,
     cc_gesture: Option<controller::gesture::State>,
@@ -93,19 +94,26 @@ impl Lanes {
         inline: bool,
         out: &mut Vec<Command>,
     ) -> Option<ExpressionPreview> {
-        const DIMENSIONS: [(ExpressionDimension, &str, &str, [f64; 2]); 3] = [
-            (ExpressionDimension::Bend, "Bend", "bend", [-96.0, 96.0]),
-            (
-                ExpressionDimension::Pressure,
-                "Pressure",
-                "pressure",
-                [0.0, 1.0],
-            ),
-            (ExpressionDimension::Slide, "Slide", "slide", [0.0, 1.0]),
+        const DIMENSIONS: [(ExpressionDimension, &str, &str); 3] = [
+            (ExpressionDimension::Bend, "Bend", "bend"),
+            (ExpressionDimension::Pressure, "Pressure", "pressure"),
+            (ExpressionDimension::Slide, "Slide", "slide"),
         ];
+        let mut range = [0., 1.];
         ui.horizontal_wrapped(|ui| {
-            for (index, (_, label, _, _)) in DIMENSIONS.iter().enumerate() {
+            for (index, (_, label, _)) in DIMENSIONS.iter().enumerate() {
                 ui.selectable_value(&mut self.expression, index, *label);
+            }
+            if self.expression == 0 {
+                let peak = note.map_or(0., |(_, data)| {
+                    array(&data["mpe"]["bend"])
+                        .chunks_exact(2)
+                        .filter_map(|p| p[1].as_f64())
+                        .map(f64::abs)
+                        .fold(0., f64::max)
+                });
+                let limit = self.bend_scale(ui, peak);
+                range = [-limit, limit];
             }
             if let Some((_, data)) = note {
                 ui.label(secondary(format!(
@@ -119,7 +127,7 @@ impl Lanes {
         } else {
             (ui.available_height() / 2.0 - 15.0).clamp(42.0, 150.0)
         };
-        let (dimension, label, field, range) = DIMENSIONS[self.expression];
+        let (dimension, label, field) = DIMENSIONS[self.expression];
         if let Some((note, data)) = note {
             let mut points: Vec<_> = array(&data["mpe"][field])
                 .chunks_exact(2)
