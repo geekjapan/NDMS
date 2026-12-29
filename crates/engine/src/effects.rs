@@ -38,7 +38,13 @@ use crate::{HostedTelemetry, hosted::HostedProcessor};
 const SAMPLE_TOLERANCE: f64 = 1e-7;
 const MAX_STATE_BYTES: u64 = 128 * 1024 * 1024;
 
+pub(crate) mod waves;
+
 enum Insert {
+    OnWorker {
+        latency: usize,
+        reset: bool,
+    },
     Leaf(Effect),
     Rack(Box<AudioRack>),
     Custom(Box<CustomDevice>),
@@ -52,6 +58,7 @@ enum Insert {
 impl Insert {
     fn latency_frames(&self) -> usize {
         match self {
+            Self::OnWorker { latency, .. } => *latency,
             Self::Leaf(leaf) => leaf.latency_frames(),
             Self::Custom(custom) => custom.latency_frames(),
             Self::Rack(rack) => rack.latency_frames(),
@@ -65,6 +72,7 @@ impl Insert {
 
     fn tail_frames(&self) -> u64 {
         match self {
+            Self::OnWorker { .. } => unreachable!("tail prepared before dispatch"),
             Self::Leaf(leaf) => leaf.tail_frames(),
             Self::Custom(custom) => {
                 tail_without_latency(custom.tail_frames(), custom.latency_frames())
@@ -80,6 +88,7 @@ impl Insert {
 
     fn supports_parameter(&self, index: u32) -> bool {
         match self {
+            Self::OnWorker { .. } => false,
             Self::Leaf(leaf) => leaf.supports_parameter(index),
             Self::Custom(custom) => custom.supports_parameter(index),
             Self::Rack(rack) => rack.supports_parameter(index),
@@ -93,6 +102,7 @@ impl Insert {
 
     fn set_parameter(&mut self, index: u32, value: f32) {
         match self {
+            Self::OnWorker { .. } => unreachable!("controls run on the caller"),
             Self::Leaf(leaf) => leaf.set_parameter(index, value),
             Self::Custom(custom) => custom.set_parameter(index, value),
             Self::Rack(rack) => rack.set_parameter(index, value),
@@ -106,6 +116,7 @@ impl Insert {
 
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
         match self {
+            Self::OnWorker { .. } => unreachable!("busy insert uses delayed dry"),
             Self::Leaf(leaf) => leaf.process(frames, context),
             Self::Custom(custom) => custom.process(frames, context),
             Self::Rack(rack) => rack.process(frames, context),
@@ -119,6 +130,7 @@ impl Insert {
 
     fn reset(&mut self) {
         match self {
+            Self::OnWorker { reset, .. } => *reset = true,
             Self::Leaf(leaf) => leaf.reset(),
             Self::Custom(custom) => custom.reset(),
             Self::Rack(rack) => rack.reset(),
@@ -911,6 +923,9 @@ impl Effects {
                                 !next.replacing()
                                     && next.is_approved()
                                     && next.latency_frames() == 0
+                            }
+                            (Some(Insert::Leaf(next)), Some(Insert::OnWorker { latency, .. })) => {
+                                next.latency_frames() == *latency
                             }
                             (Some(next), Some(old)) => {
                                 std::mem::discriminant(next) == std::mem::discriminant(old)

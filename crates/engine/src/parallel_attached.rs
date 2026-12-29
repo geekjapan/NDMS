@@ -80,9 +80,36 @@ pub struct HybridObserver {
     counters: HybridCounters,
     tracks: usize,
     total: usize,
+    inserts: Option<Arc<crate::effects::waves::Statistics>>,
+    insert_capacity: usize,
 }
 
 impl HybridObserver {
+    /// Built-in insert results consumed in their originating device span.
+    pub fn callback_worker_inserts(&self) -> u64 {
+        self.inserts
+            .as_ref()
+            .map_or(0, |s| s.completed.load(Ordering::Relaxed))
+    }
+
+    /// Helpers prepared for independent inserts, excluding the caller.
+    pub fn insert_capacity(&self) -> usize {
+        self.insert_capacity
+    }
+
+    /// Most helpers selected for any wave of the last completed callback.
+    pub fn insert_helpers(&self) -> usize {
+        self.inserts
+            .as_ref()
+            .map_or(0, |s| s.helpers.load(Ordering::Relaxed) as usize)
+    }
+
+    pub fn late_inserts(&self) -> u64 {
+        self.inserts
+            .as_ref()
+            .map_or(0, |s| s.late.load(Ordering::Relaxed))
+    }
+
     /// Pages published by workers for current device spans, excluding background lookahead.
     pub fn callback_worker_pages(&self) -> u64 {
         self.shared.callback_worker_pages.load(Ordering::Relaxed)
@@ -117,6 +144,7 @@ pub(crate) struct HybridLease {
     control: AnticipativeControl,
     counters: HybridCounters,
     sources: Vec<Option<CachedSource>>,
+    recording: Option<usize>,
 }
 
 struct CachedSource {
@@ -125,6 +153,12 @@ struct CachedSource {
 }
 
 impl HybridLease {
+    pub(crate) fn running(&self) -> bool {
+        let shared = &self.control.shared;
+        !shared.stopped.load(Ordering::Acquire)
+            && shared.callback.0.load(Ordering::Relaxed) != super::CallbackPages::INACTIVE
+    }
+
     pub(crate) fn seek(&self, frame: u64) {
         if self.control.shared.request.swap(frame, Ordering::AcqRel) != frame {
             self.counters.invalidate();
@@ -154,6 +188,7 @@ impl HybridLease {
         for track in &self.control.tracks {
             let index = track.index;
             let bypass = live
+                || self.recording == Some(index)
                 || match &renderer.tracks[index] {
                     TrackSource::Clips(_) => {
                         self.sources[index].as_ref().is_some_and(|s| s.preview)
@@ -254,7 +289,7 @@ impl Renderer {
         frame: u64,
         counters: HybridCounters,
     ) -> Result<Option<HybridObserver>, RenderError> {
-        self.attach_device_hybrid(project, frame, counters, true)
+        self.enable_device_workers(project, frame, Some(counters), None)
     }
 
     /// Start device workers without waiting for the first cache page. The
@@ -265,14 +300,27 @@ impl Renderer {
         frame: u64,
         counters: HybridCounters,
     ) -> Result<Option<HybridObserver>, RenderError> {
-        self.attach_device_hybrid(project, frame, counters, false)
+        self.attach_device_hybrid(project, frame, Some(counters), None, false)
+    }
+
+    /// Prepare the device pool independently of clip buffering. None selects
+    /// the machine default. A zero limit disables both uses of the pool.
+    pub fn enable_device_workers(
+        &mut self,
+        project: &ProjectDocument,
+        frame: u64,
+        lookahead: Option<HybridCounters>,
+        limit: Option<usize>,
+    ) -> Result<Option<HybridObserver>, RenderError> {
+        self.attach_device_hybrid(project, frame, lookahead, limit, true)
     }
 
     fn attach_device_hybrid(
         &mut self,
         project: &ProjectDocument,
         frame: u64,
-        counters: HybridCounters,
+        lookahead: Option<HybridCounters>,
+        limit: Option<usize>,
         preload: bool,
     ) -> Result<Option<HybridObserver>, RenderError> {
         if self.hybrid.is_some() {
@@ -283,7 +331,17 @@ impl Renderer {
         let tracks = project.manifest()["tracks"]
             .as_array()
             .map_or(&[][..], Vec::as_slice);
-        if tracks.len() != self.tracks.len() {
+        if limit == Some(0) || tracks.len() != self.tracks.len() {
+            return Ok(None);
+        }
+        let limit = limit.map(|count| count.min(64));
+        let waves = crate::effects::waves::Waves::prepare(
+            &mut self.mixer,
+            &self.effects,
+            &self.tracks,
+            limit.unwrap_or_else(crate::thread_clock::default_workers),
+        );
+        if waves.is_none() && lookahead.is_none() {
             return Ok(None);
         }
         let fixed_instrument_clock = self.loop_window.is_none()
@@ -312,7 +370,8 @@ impl Renderer {
             .zip(tracks)
             .enumerate()
             .filter(|&(index, (source, track))| {
-                !receives[index]
+                lookahead.is_some()
+                    && !receives[index]
                     && track["armed"].as_bool() != Some(true)
                     && track["monitor"].as_bool() != Some(true)
                     && self.silent_monitor_inputs.binary_search(&index).is_err()
@@ -327,13 +386,16 @@ impl Renderer {
             })
             .map(|(index, _)| index)
             .collect::<Vec<_>>();
-        if eligible.is_empty() {
+        let counters = lookahead.unwrap_or_default();
+        let inserts = waves.as_ref().map(|w| w.mailboxes()).unwrap_or_default();
+        if eligible.is_empty() && inserts.is_empty() {
             return Ok(None);
         }
 
         let preferred = std::thread::available_parallelism()
             .map_or(1, |count| count.get())
-            .min(4);
+            .min(4)
+            .min(limit.unwrap_or(4));
         let workers = preferred.min(eligible.len());
         let mut lanes = (0..workers).map(|_| Vec::new()).collect::<Vec<_>>();
         for (selected, &index) in eligible.iter().enumerate() {
@@ -350,10 +412,11 @@ impl Renderer {
             lanes[selected % workers].push(source);
         }
         lanes.retain(|lane| !lane.is_empty());
+        lanes.resize_with(lanes.len().max(inserts.len()), Vec::new);
         if lanes.is_empty() {
             return Ok(None);
         }
-        let control = start_cache_lanes(lanes, frame)?;
+        let control = start_cache_lanes(lanes, frame, &inserts)?;
         if preload {
             let ready_frames = LOOKAHEAD - (frame % MIX_FRAMES as u64) as usize;
             control.wait_until_ready(frame, ready_frames, Duration::from_secs(5))?;
@@ -370,11 +433,22 @@ impl Renderer {
             counters: counters.clone(),
             tracks: control.tracks.len(),
             total: self.tracks.len(),
+            inserts: waves.as_ref().map(|w| w.statistics()),
+            insert_capacity: inserts.len(),
         };
+        self.insert_waves = waves;
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
+        if let Some(waves) = &mut self.insert_waves {
+            waves.hosted = self.hosted_clock.clone();
+        }
         self.hybrid = Some(HybridLease {
             control,
             counters,
             sources,
+            recording: None,
         });
         Ok(Some(observer))
     }
@@ -383,6 +457,18 @@ impl Renderer {
 impl Renderer {
     pub fn has_device_hybrid(&self) -> bool {
         self.hybrid.is_some()
+    }
+
+    /// A bus take can start on an ordinary unarmed track during playback.
+    /// Keep its source current without suspending unrelated cache lanes.
+    #[doc(hidden)]
+    pub fn set_device_recording_source(&mut self, source: Option<crate::NodeId>) {
+        if let Some(hybrid) = &mut self.hybrid {
+            hybrid.recording = match source {
+                Some(crate::NodeId::Track(track)) => Some(track),
+                _ => None,
+            };
+        }
     }
 
     /// Bind the prepared graph before handing it to the audio callback.
@@ -454,6 +540,10 @@ impl Renderer {
 
     pub fn disable_device_hybrid(&mut self) {
         self.hybrid = None;
+        if let Some(mut waves) = self.insert_waves.take() {
+            waves.reclaim(&mut self.effects);
+            self.mixer.prepare_insert_waves(|_| false);
+        }
     }
 
     pub(super) fn render_hybrid_instrument(
@@ -621,7 +711,7 @@ mod tests {
             .enable_device_hybrid(&doc, 0, Default::default())
             .unwrap()
             .unwrap();
-        let _began = renderer.begin_device_hybrid_callback().unwrap();
+        let began = renderer.begin_device_hybrid_callback().unwrap();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             renderer.process_device_with_track_monitor(
                 &mut [[0.0; 2]; 128],
@@ -637,6 +727,9 @@ mod tests {
             shared.callback.0.load(Ordering::Acquire),
             super::super::CallbackPages::EMPTY
         );
+        renderer.finish_device_hybrid_callback(0, began);
+        assert!(!renderer.hybrid.as_ref().unwrap().running());
+        assert_eq!(shared.device_grant.load(Ordering::Acquire) as u32, 0);
     }
 
     #[test]

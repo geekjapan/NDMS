@@ -441,6 +441,7 @@ impl Writer {
         let start = self.publication.load() & FRAMES_MASK;
         let mut received = 0;
         let mut written = 0;
+        renderer.set_device_recording_source(Some(source));
         let result = renderer.process_device_with_track_monitor(
             frames,
             cue,
@@ -455,6 +456,7 @@ impl Writer {
             emit,
             monitor,
         );
+        renderer.set_device_recording_source(None);
         if result.is_err() {
             self.publication.fail(BusCaptureFault::RenderFailed);
             return false;

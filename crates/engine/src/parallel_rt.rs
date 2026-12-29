@@ -11,6 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::effects::waves::Mailbox;
 use ndms_clip::Clip;
 use ndms_project::ProjectDocument;
 
@@ -136,12 +137,13 @@ impl AnticipativeControl {
             if self.shared.stopped.load(Ordering::Acquire) {
                 return Err(ParallelRenderError::Cancelled.into());
             }
-            if frames == 0
-                || self.tracks.iter().all(|track| {
-                    let start_page = page_at(start);
-                    let end_page = page_at(start.saturating_add((frames - 1) as u64));
-                    (start_page..=end_page).all(|page| track.slot(page).ready(page))
-                })
+            if self.shared.active_workers.load(Ordering::Acquire) == self.workers.len() as u64
+                && (frames == 0
+                    || self.tracks.iter().all(|track| {
+                        let start_page = page_at(start);
+                        let end_page = page_at(start.saturating_add((frames - 1) as u64));
+                        (start_page..=end_page).all(|page| track.slot(page).ready(page))
+                    }))
             {
                 return Ok(());
             }
@@ -190,6 +192,7 @@ fn start_lanes(
             })
             .collect(),
         frame,
+        &[],
     )?;
     control.wait_until_ready(frame, LOOKAHEAD, Duration::from_secs(5))?;
     Ok(control)
@@ -198,6 +201,7 @@ fn start_lanes(
 fn start_cache_lanes(
     lanes: Vec<Vec<CacheSource>>,
     frame: u64,
+    inserts: &[Arc<Mailbox>],
 ) -> Result<AnticipativeControl, RenderError> {
     let shared = Arc::new(Shared::default());
     shared.request.store(frame, Ordering::Relaxed);
@@ -221,9 +225,12 @@ fn start_cache_lanes(
             .collect::<Vec<_>>();
         control.tracks.extend(tracks.iter().cloned());
         let state = Arc::clone(&shared);
+        let mailbox = inserts.get(index).cloned();
         let worker = thread::Builder::new()
             .name(format!("ndms-anticipative-{index}"))
-            .spawn(move || run_worker_with_instruments(&state, &tracks, &mut instruments))
+            .spawn(move || {
+                run_worker_with_instruments(&state, &tracks, &mut instruments, mailbox.as_deref())
+            })
             .map_err(ParallelRenderError::Spawn)?;
         control.workers.push(worker);
     }
@@ -645,11 +652,13 @@ fn run_worker_with_instruments(
     shared: &Shared,
     tracks: &[Arc<PreparedTrack>],
     instruments: &mut [Option<Box<Renderer>>],
+    mailbox: Option<&Mailbox>,
 ) {
     shared.active_workers.fetch_add(1, Ordering::Release);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut scratch = Vec::new();
         let mut budget = LaneBudget::default();
+        let mut last_insert = None;
         let reads_disk = tracks.iter().any(|track| track.disk);
         let mut worker = crate::workgroup::Worker::default();
         'running: while !shared.stopped.load(Ordering::Acquire) {
@@ -658,6 +667,9 @@ fn run_worker_with_instruments(
                 && let Some(device) = shared.workgroup.get()
             {
                 worker.follow(device);
+            }
+            if mailbox.is_some_and(|mail| mail.assist(&mut last_insert)) {
+                continue;
             }
             let mut worked = shared.callback.assist(shared, tracks);
             let first = page_at(shared.request.load(Ordering::Acquire));
@@ -708,7 +720,13 @@ fn run_worker_with_instruments(
                 }
             }
             if !worked {
-                thread::sleep(IDLE);
+                if mailbox.is_some_and(Mailbox::listening)
+                    && shared.callback.0.load(Ordering::Relaxed) != CallbackPages::INACTIVE
+                {
+                    thread::sleep(Duration::from_micros(40));
+                } else {
+                    thread::sleep(IDLE);
+                }
             }
         }
     }));

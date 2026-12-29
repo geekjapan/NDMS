@@ -693,7 +693,10 @@ impl Desktop {
         app.settings.current = preferences;
         app.settings.remember_startup_translation();
         app.playback.set_streaming(app.settings.current.stream_wav);
-        app.playback.set_lookahead(app.settings.current.lookahead);
+        app.playback.set_render_workers(
+            app.settings.current.render_workers,
+            app.settings.current.lookahead,
+        );
         app
     }
 

@@ -597,6 +597,7 @@ pub(super) fn renderer(
         silent_monitor_inputs: Vec::new(),
         hardware_monitor_routes: Vec::new(),
         hybrid: None,
+        insert_waves: None,
         mixer,
         effects,
         midi_cc,

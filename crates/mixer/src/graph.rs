@@ -16,9 +16,17 @@ use crate::{
     zeroed,
 };
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Step {
+    pub index: usize,
+    // Number of ready inserts to run at this step, zero within a batch.
+    pub count: usize,
+}
+
 #[derive(Debug)]
 pub(crate) struct Graph {
     pub stages: Vec<Stage>,
+    pub waves: Vec<Step>,
     pub monitors: Option<Box<monitor::TrackMonitor>>,
     pub automated: bool,
     pub law: PanLaw,
@@ -794,6 +802,64 @@ impl Graph {
         Ok(graph)
     }
 
+    /// Assign an insert only after the current block's audio and detector
+    /// inputs are complete. A feedback tap reads the previous block.
+    pub fn prepare_waves(&mut self, mut eligible: impl FnMut(EffectId) -> bool) -> usize {
+        let mut depth = vec![0; self.stages.len()];
+        let mut order = Vec::with_capacity(self.stages.len());
+        // Preserve invocation order within each externally observed stream.
+        let mut previous = [0; 3];
+        for (index, stage) in self.stages.iter().enumerate() {
+            let mut level = stage
+                .inputs
+                .iter()
+                .map(|input| input.from)
+                .chain(
+                    stage
+                        .keys()
+                        .filter(|key| key.previous.is_none())
+                        .filter_map(|key| key.from),
+                )
+                .map(|from| depth[from])
+                .max()
+                .unwrap_or(0);
+            let batch = matches!(stage.operation, Operation::Effect { id, .. } if eligible(id));
+            if !batch {
+                let stream = match stage.operation {
+                    Operation::Source(..) => 0,
+                    Operation::Fader(..) => 1,
+                    Operation::Effect { .. } => 2,
+                };
+                level = level.max(previous[stream]);
+                previous[stream] = level;
+            }
+            depth[index] = level + usize::from(batch);
+            order.push((level, batch, index));
+        }
+        order.sort_unstable();
+        self.waves.clear();
+        let mut width = 0;
+        for group in order.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+            let batch = group[0].1;
+            if batch {
+                width = width.max(group.len());
+            }
+            for &(.., index) in group {
+                self.waves.push(Step {
+                    index,
+                    count: usize::from(!batch),
+                });
+            }
+            if batch {
+                self.waves.last_mut().unwrap().count = group.len();
+            }
+        }
+        if width < 2 {
+            self.waves.clear();
+        }
+        width
+    }
+
     pub(crate) fn prepare_capture(&mut self, track: usize) -> Result<(), MixerError> {
         let Some(&target) = self
             .tracks
@@ -1025,6 +1091,7 @@ impl Builder {
         }
         let mut graph = Graph {
             stages: self.stages,
+            waves: Vec::new(),
             main: positions[main],
             main_input: positions[main_input],
             cue: positions[cue],
