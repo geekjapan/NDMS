@@ -370,3 +370,69 @@ fn portable_preset_reinstalls_tables_into_a_different_project() {
     s.redo(s.stamp()).unwrap();
     assert_eq!(render(s.document()), pcm);
 }
+
+#[test]
+fn legacy_stereo_reference_keeps_its_mono_mix_when_the_other_oscillator_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("stereo.nota");
+    fs::create_dir_all(source.join("samples")).unwrap();
+    let path = source.join("samples/legacy.wav");
+    ndms_media::Audio {
+        sample_rate: 48000,
+        frames: square(0.5)
+            .into_iter()
+            .map(|level| [1.5 * level, 0.5 * level])
+            .collect(),
+    }
+    .write_wav(&path)
+    .unwrap();
+    let before = fs::read(&path).unwrap();
+    let mut manifest = session().document().manifest().clone();
+    manifest["tracks"][0]["instrument"]["wavetables"] = json!([
+        {"sample":"samples/legacy.wav","frames":1,"name":"old"}
+    ]);
+    fs::write(source.join("project.json"), manifest.to_string()).unwrap();
+    let mut s = ProjectSession::new(ProjectDocument::open(&source).unwrap());
+    let original = render(s.document());
+    change(&mut s, 0, 1, install("second", 0.5, 1));
+    change(&mut s, 0, 1, TableEdit::UseCustom(false));
+    assert_eq!(render(s.document()), original);
+    save(&mut s, &dir.path().join("mono.nota"));
+    let entries = &instrument(s.document())["wavetables"];
+    assert_eq!(entries[0]["sample"], SAMPLE);
+    assert_eq!(entries[1]["sample"], SAMPLE);
+    assert_eq!(entries[0]["name"], "old");
+    assert_eq!(render(s.document()), original);
+    assert_eq!(fs::read(&path).unwrap(), before);
+    s.undo(s.stamp()).unwrap();
+    s.undo(s.stamp()).unwrap();
+    assert_eq!(render(s.document()), original);
+}
+
+#[test]
+fn conflicting_content_name_aborts_save_without_publishing_or_overwriting() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("conflict.nota");
+    let mut s = session();
+    save(&mut s, &source);
+    fs::create_dir_all(source.join("samples")).unwrap();
+    let path = source.join(SAMPLE);
+    ndms_media::Audio {
+        sample_rate: 44100,
+        frames: vec![[0.25; 2]; 2048],
+    }
+    .write_wav_with_channels(&path, 1)
+    .unwrap();
+    let original = fs::read(&path).unwrap();
+    change(&mut s, 0, 0, install("new", 0.5, 0));
+    let expected = render(s.document());
+    let destination = dir.path().join("failed.nota");
+    assert!(matches!(
+        ndms_storage::save_as(s.document(), &destination),
+        Err(ndms_storage::SaveError::AssetCollision(_))
+    ));
+    assert!(!destination.exists());
+    assert_eq!(fs::read(path).unwrap(), original);
+    assert_eq!(render(s.document()), expected);
+    assert!(s.is_dirty());
+}

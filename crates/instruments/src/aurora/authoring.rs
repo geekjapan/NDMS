@@ -170,20 +170,12 @@ pub fn store_track_state(
     for (osc, slot) in slots.iter_mut().enumerate() {
         let mut entry = existing[osc].cloned().unwrap_or_else(|| json!({}));
         if let Some(original) = retained[osc] {
-            *slot = StoredSlot::default();
-            if original["missing"].as_bool().unwrap_or(false) {
-                slot.missing = original["name"].as_str().unwrap_or_default();
-                if slot.missing.len() > u16::MAX as usize {
-                    return Err(InstrumentError::Invalid("Aurora table name"));
-                }
-            } else {
-                if let Some((index, TableEdit::UseCustom(active))) = change
-                    && index == osc
-                {
-                    entry["useCustom"] = json!(active);
-                }
-                slot.active = entry["useCustom"].as_bool().unwrap_or(true);
+            if let Some((index, TableEdit::UseCustom(active))) = change
+                && index == osc
+            {
+                entry["useCustom"] = json!(active);
             }
+            *slot = retain_external(document, original, &mut entry)?;
         } else if let Some(table) = slot.table.take() {
             entry["osc"] = json!(osc);
             entry["sample"] = json!(document.stage_wavetable(table.bytes)?);
@@ -334,7 +326,7 @@ pub fn read_previews(
             };
             continue;
         }
-        let samples = read_external(doc, entry)?;
+        let samples = read_mono(open_external(doc, entry)?)?;
         let frames = samples.len() / SIZE;
         *preview = WavetablePreview {
             name,
@@ -387,7 +379,38 @@ fn previews(frames: usize, sample: impl Fn(usize) -> f32) -> Vec<[f32; POINTS]> 
         .collect()
 }
 
-fn read_external(doc: &ProjectDocument, entry: &Value) -> Result<Vec<f32>, InstrumentError> {
+fn retain_external<'a>(
+    doc: &mut ProjectDocument,
+    original: &'a Value,
+    entry: &mut Value,
+) -> Result<StoredSlot<'a>, InstrumentError> {
+    if original["missing"].as_bool().unwrap_or(false) {
+        let missing = original["name"].as_str().unwrap_or_default();
+        if missing.len() > u16::MAX as usize {
+            return Err(InstrumentError::Invalid("Aurora table name"));
+        }
+        return Ok(StoredSlot {
+            missing,
+            ..Default::default()
+        });
+    }
+
+    // Older projects can refer to stereo WAVs. On edit, store the exact mix Aurora plays.
+    let reader = open_external(doc, original)?;
+    if reader.channels() == 2 {
+        let pcm: Vec<_> = read_mono(reader)?
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        entry["sample"] = json!(doc.stage_wavetable(&pcm)?);
+    }
+    Ok(StoredSlot {
+        active: entry["useCustom"].as_bool().unwrap_or(true),
+        ..Default::default()
+    })
+}
+
+fn open_external(doc: &ProjectDocument, entry: &Value) -> Result<WavReader, InstrumentError> {
     let frames = usize::try_from(entry["frames"].as_u64().unwrap_or(0)).unwrap_or(0);
     if !(1..=MAX_FRAMES).contains(&frames) {
         return Err(InstrumentError::Invalid("Aurora table frame count"));
@@ -395,11 +418,15 @@ fn read_external(doc: &ProjectDocument, entry: &Value) -> Result<Vec<f32>, Instr
     let reference = entry["sample"]
         .as_str()
         .ok_or(InstrumentError::Invalid("Aurora table sample path"))?;
-    let mut reader = WavReader::open(File::open(doc.resolve_sample(reference)?)?)?;
+    let reader = WavReader::open(File::open(doc.resolve_sample(reference)?)?)?;
     if !matches!(reader.channels(), 1 | 2) || reader.len() != frames * SIZE {
         return Err(InstrumentError::Invalid("Aurora table frame layout"));
     }
-    let mut samples = vec![[0.0, 0.0]; frames * SIZE];
+    Ok(reader)
+}
+
+fn read_mono(mut reader: WavReader) -> Result<Vec<f32>, InstrumentError> {
+    let mut samples = vec![[0.0, 0.0]; reader.len()];
     if reader.read_frames(0, &mut samples)? != samples.len() {
         return Err(InstrumentError::Invalid("truncated Aurora wavetable"));
     }
@@ -477,7 +504,7 @@ pub fn portable_state(
         } else {
             external[index] = Some(ImportedTable::new(
                 name.to_owned(),
-                read_external(doc, entry)?,
+                read_mono(open_external(doc, entry)?)?,
                 entry["origin"].as_u64().unwrap_or(0).min(2) as u8,
                 entry["truncatedLength"].as_bool().unwrap_or(false),
                 entry["truncatedFrames"].as_bool().unwrap_or(false),
