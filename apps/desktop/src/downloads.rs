@@ -675,7 +675,7 @@ impl Downloads {
                                             ui.label(loc("Stored in the NDMS catalog."));
                                         }
                                     } else if item.key.kind == Kind::Plugin {
-                                        ui.label("Choose this bundle from the VST3 picker to review its contents before scanning.");
+                                        ui.label(loc("Choose this bundle from the VST3 picker to review its contents before scanning."));
                                         if let Some(text) = skipped_items(item, language) {
                                             ui.label(text);
                                         }
@@ -826,7 +826,7 @@ impl Downloads {
                         }
                         show_reviewed_package(ui, item, language);
                         if let Some(path) = plan.sample_path(&item.key) {
-                            ui.label("Install in");
+                            ui.label(loc("Install in"));
                             ui.label(path.display().to_string());
                         } else if item.key.kind == Kind::SamplePack {
                             ui.label(loc("Install in the NDMS catalog."));

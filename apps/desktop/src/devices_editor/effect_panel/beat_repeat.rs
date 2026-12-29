@@ -79,7 +79,7 @@ pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
                     panel.observer.is_some() && panel.card.value["bypassed"] != true,
                     egui::Button::new(loc("Trigger")),
                 )
-                .on_hover_text("Trigger one repeat burst")
+                .on_hover_text(loc("Trigger one repeat burst"))
                 .clicked()
         {
             panel.device_action(1, 0, 0.0);

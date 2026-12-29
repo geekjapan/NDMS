@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
+use crate::settings::loc;
 use eframe::egui::{self, Align2, PointerButton, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui};
 use ndms_session::Stamp;
 
@@ -38,11 +39,15 @@ pub(super) fn show(
         egui::vec2(ui.available_width(), HEIGHT),
         Sense::click_and_drag(),
     );
-    let response = response.on_hover_text(
+    let response = response.on_hover_text(loc(
         "Drag to blend the four timbres. Option-click to type X and Y. Double-click to reset.",
-    );
+    ));
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Other, response.enabled(), "Vector pad")
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Other,
+            response.enabled(),
+            loc("Vector pad"),
+        )
     });
     let plot = bounds.shrink(INSET);
     let key = response.id.with("gesture");
@@ -121,7 +126,7 @@ pub(super) fn show(
                 next[axis] = Some(value);
             }
         }
-        if ui.button("Reset vector").clicked() {
+        if ui.button(loc("Reset vector")).clicked() {
             next = std::array::from_fn(|i| {
                 (defaults[i] as f32 != origin[i] as f32).then_some(defaults[i])
             });

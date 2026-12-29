@@ -2,6 +2,7 @@
 // Device graph interactions follow Nota at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::settings::loc;
 use std::sync::Arc;
 
 use eframe::egui::{self, Pos2, Rect, Sense, Stroke, StrokeKind, Ui};
@@ -555,7 +556,7 @@ fn oversampling(ui: &mut Ui, panel: &mut Panel<'_>, index: usize, title: &str) -
         for (step, label) in labels.into_iter().enumerate() {
             if ui
                 .selectable_value(&mut selected, step, label)
-                .on_hover_text("Oversampling reduces aliasing during saturation")
+                .on_hover_text(loc("Oversampling reduces aliasing during saturation"))
                 .changed()
             {
                 panel.set(index, step as f64 / last as f64);

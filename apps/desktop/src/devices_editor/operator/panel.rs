@@ -335,7 +335,7 @@ impl Panel<'_> {
         });
         self.fields(ui, &[(1, "Feedback")]);
         ui.label("Routing")
-            .on_hover_text("Drag an operator onto another operator or out");
+            .on_hover_text(loc("Drag an operator onto another operator or out"));
         let rerouted = routing(ui, self.algorithm, self.chain.session.stamp(), gesture);
         if let Some(next) = picked.or(rerouted).filter(|&next| next != self.algorithm) {
             self.set(0, next as f64 / (ALGORITHMS.len() - 1) as f64);

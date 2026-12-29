@@ -28,7 +28,7 @@ pub(super) fn show(ui: &mut Ui, document: &Value) -> Option<ParameterEdit> {
     ui.horizontal_wrapped(|ui| {
         if document["kind"] == "instrument" {
             ui.label(loc("Voices"))
-                .on_hover_text("1 to 64. Leave blank for 8.");
+                .on_hover_text(loc("1 to 64. Leave blank for 8."));
             let voices = document["voices"]
                 .as_i64()
                 .map(|n| n.to_string())
@@ -39,7 +39,7 @@ pub(super) fn show(ui: &mut Ui, document: &Value) -> Option<ParameterEdit> {
             ui.separator();
         }
         ui.strong(loc("Parameters"));
-        let add = ui.button("Add parameter");
+        let add = ui.button(loc("Add parameter"));
         if project_focus(ui, add).clicked() {
             edit = Some(ParameterEdit::Add);
         }
@@ -81,7 +81,7 @@ pub(super) fn show(ui: &mut Ui, document: &Value) -> Option<ParameterEdit> {
                 }
                 let remove = ui
                     .small_button("×")
-                    .on_hover_text("Remove this parameter, its wires and its controls");
+                    .on_hover_text(loc("Remove this parameter, its wires and its controls"));
                 remove.widget_info(|| {
                     egui::WidgetInfo::labeled(
                         egui::WidgetType::Button,

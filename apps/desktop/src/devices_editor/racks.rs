@@ -192,7 +192,9 @@ impl RackInspector {
                     .filter(|dock| dock.restoring_child())
                     .map(|dock| (key, dock));
                 ui.spinner();
-                ui.label(theme::secondary("Reading saved rack…"));
+                ui.label(theme::secondary(crate::settings::loc(
+                    "Reading saved rack…",
+                )));
                 ui.ctx().request_repaint_after(Duration::from_millis(30));
             }
         }
@@ -422,7 +424,7 @@ impl RackDetails {
         let readback = edit.readback(ui);
         self.controls.show(ui, &self.chains, edit);
         if self.chains.is_empty() {
-            ui.label(theme::secondary("No chains."));
+            ui.label(theme::secondary(crate::settings::loc("No chains.")));
         }
         for (index, chain) in self.chains.iter().enumerate() {
             let level = readback
@@ -593,7 +595,7 @@ impl RackDetails {
             });
         }
         if chain.devices.is_empty() {
-            ui.label(theme::secondary("No devices."));
+            ui.label(theme::secondary(crate::settings::loc("No devices.")));
         }
     }
 }
@@ -627,7 +629,9 @@ fn child_actions(
                 !bypassed || child.may_activate,
                 egui::Checkbox::new(&mut bypassed, "Bypass device"),
             )
-            .on_disabled_hover_text("This device cannot be activated from the rack inspector.")
+            .on_disabled_hover_text(crate::settings::loc(
+                "This device cannot be activated from the rack inspector.",
+            ))
             .changed()
         {
             edit.apply(RackEdit::SetChildBypass {
@@ -657,7 +661,7 @@ fn child_actions(
         if ui
             .add_enabled(
                 count < authoring::CHILD_LIMIT,
-                egui::Button::new("Duplicate device"),
+                egui::Button::new(crate::settings::loc("Duplicate device")),
             )
             .clicked()
         {

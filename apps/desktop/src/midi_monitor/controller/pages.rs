@@ -448,7 +448,10 @@ impl Parameter {
         let mut bound = false;
         for (index, name) in params.iter().enumerate() {
             if self.focused && available[index] && self.holds(name) {
-                ui.label(format!("Knob {}", index + 1));
+                ui.label(crate::settings::loc_format(
+                    "Knob {0}",
+                    &[&(index + 1).to_string()],
+                ));
                 bound = true;
             }
         }
@@ -457,9 +460,10 @@ impl Parameter {
         } else if ui.button(crate::settings::loc("Unbind")).clicked() {
             edit = Some(self.place(None));
         }
-        ui.menu_button("Bind to", |ui| {
+        ui.menu_button(crate::settings::loc("Bind to"), |ui| {
             for (index, enabled) in available.into_iter().enumerate() {
-                let mut label = format!("Knob {}", index + 1);
+                let mut label =
+                    crate::settings::loc_format("Knob {0}", &[&(index + 1).to_string()]);
                 if let Some((_, name)) = params.get(index).and_then(|slot| self.on(slot)) {
                     label.push_str(" — ");
                     label.push_str(name);

@@ -360,9 +360,9 @@ impl Generate {
             }
         });
         let choose_tool = |ui: &mut Ui, this: &mut Self, compact: bool| {
-            let name = this
-                .tool
-                .map_or("Choose tool", |index| catalog::TOOLS[index].name);
+            let name = this.tool.map_or(loc("Choose tool"), |index| {
+                catalog::word(catalog::TOOLS[index].name)
+            });
             let mut chooser = egui::ComboBox::from_id_salt("generate-tool").selected_text(name);
             if compact {
                 chooser = chooser
@@ -375,8 +375,11 @@ impl Generate {
                     for (index, tool) in catalog::TOOLS.iter().enumerate() {
                         if tool.generator == this.generator
                             && ui
-                                .selectable_label(this.tool == Some(index), tool.name)
-                                .on_hover_text(tool.tooltip)
+                                .selectable_label(
+                                    this.tool == Some(index),
+                                    catalog::word(tool.name),
+                                )
+                                .on_hover_text(loc(tool.tooltip))
                                 .clicked()
                         {
                             this.select_tool(index);

@@ -99,7 +99,9 @@ pub(super) fn show(
                 brush,
                 RichText::new(name).color(theme::color(color)),
             )
-            .on_hover_text("Drag across steps to paint · Alt erases");
+            .on_hover_text(crate::settings::loc(
+                "Drag across steps to paint · Alt erases",
+            ));
         }
     });
     let columns = if ui.available_width() >= 368.0 {

@@ -126,7 +126,7 @@ pub(super) fn voices(
         if current == 0 {
             ui.menu_button(label, |ui| {
                 ui.set_width(184.0);
-                ui.label("Polyphony");
+                ui.label(loc("Polyphony"));
                 ui.horizontal_wrapped(|ui| {
                     for (i, count) in counts.into_iter().enumerate() {
                         if ui.selectable_label(limit == i, count.to_string()).clicked() {
@@ -141,7 +141,7 @@ pub(super) fn voices(
                         "Held {held:.0} · Pedal {sustained:.0} · Release {release:.0}"
                     ));
                 }
-                ui.small("Steal released, quietest, then oldest");
+                ui.small(loc("Steal released, quietest, then oldest"));
                 if let Some(value) = groups::knob(
                     ui,
                     "Per key",
@@ -183,7 +183,10 @@ pub(super) fn voices(
             if enabled && *down > 0.5 {
                 ui.colored_label(theme::color(theme::GREEN), loc("Down"));
             }
-            ui.small(format!("{active:.0} / {limit:.0} voices"));
+            ui.small(crate::settings::loc_format(
+                "{0} / {1} voices",
+                &[&format!("{active:.0}"), &format!("{limit:.0}")],
+            ));
         }
     });
     for (p, label, min) in [

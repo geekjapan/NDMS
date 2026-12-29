@@ -27,6 +27,7 @@ mod velocity;
 mod velocity_wheel;
 pub(crate) mod warp;
 
+use crate::settings::loc;
 use crate::settings::{
     Translation,
     editor_keys::{self, Scope},
@@ -1372,7 +1373,7 @@ impl Editor {
             if ui.button(crate::settings::loc("Octave −")).clicked() {
                 editor.high = editor.high.saturating_sub(12);
             }
-            if ui.button("Octave +").clicked() {
+            if ui.button(loc("Octave +")).clicked() {
                 editor.high = editor.high.saturating_add(12).min(127);
             }
             let zoom = if editor.zoom > 0.0 {

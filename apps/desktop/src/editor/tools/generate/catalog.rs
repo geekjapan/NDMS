@@ -3,6 +3,7 @@
 
 use super::{Note, Settings, ToolContext, generators, transforms};
 use crate::editor::note_name;
+use crate::settings::loc;
 use eframe::egui::{CollapsingHeader, ComboBox, DragValue, Ui, containers::menu};
 
 pub(super) const RATES: [f64; 11] = [
@@ -45,22 +46,34 @@ enum Kind {
     Note,
 }
 
+/// `loc`, except for a word that names something else on another screen. A label has one wording.
+pub(super) fn word(label: &'static str) -> &'static str {
+    match label {
+        "Accent" | "Close" | "Flatten" | "Gate" | "Open" | "Shape" => label,
+        _ => loc(label),
+    }
+}
+
 impl Parameter {
     pub(super) fn show(&self, ui: &mut Ui, value: &mut f64) -> bool {
+        let caption = word(self.label);
         match self.kind {
             Kind::Toggle => {
                 let mut on = *value >= 0.5;
-                let changed = ui.checkbox(&mut on, self.label).changed();
+                let changed = ui.checkbox(&mut on, caption).changed();
                 *value = f64::from(on);
                 changed
             }
             Kind::Choice(choices) => {
                 let previous = *value;
-                let current = choices[*value as usize];
+                let current = word(choices[*value as usize]);
                 let overflow = menu::is_in_menu(ui);
                 let select = |ui: &mut Ui| {
                     for (index, choice) in choices.iter().enumerate() {
-                        if ui.selectable_value(value, index as f64, *choice).clicked() && !overflow
+                        if ui
+                            .selectable_value(value, index as f64, word(choice))
+                            .clicked()
+                            && !overflow
                         {
                             ui.close();
                         }
@@ -78,8 +91,8 @@ impl Parameter {
                         .response
                 };
                 response
-                    .labelled_by(ui.label(self.label).id)
-                    .on_hover_text(self.label);
+                    .labelled_by(ui.label(caption).id)
+                    .on_hover_text(caption);
                 previous != *value
             }
             Kind::Float(min, max, unit) => {
@@ -94,13 +107,13 @@ impl Parameter {
                 if response.changed() {
                     *value = displayed / scale;
                 }
-                response.labelled_by(ui.label(self.label).id).changed()
+                response.labelled_by(ui.label(caption).id).changed()
             }
             Kind::Int(min, max, unit) => {
                 let mut displayed = *value as i32;
                 let response = ui.add(DragValue::new(&mut displayed).range(min..=max).suffix(unit));
                 *value = f64::from(displayed);
-                response.labelled_by(ui.label(self.label).id).changed()
+                response.labelled_by(ui.label(caption).id).changed()
             }
             Kind::Note => {
                 let mut pitch = *value as u8;
@@ -108,7 +121,7 @@ impl Parameter {
                     |pitch, _| format!("{} ({})", note_name(pitch as u8), pitch as u8),
                 ));
                 *value = f64::from(pitch);
-                response.labelled_by(ui.label(self.label).id).changed()
+                response.labelled_by(ui.label(caption).id).changed()
             }
         }
     }

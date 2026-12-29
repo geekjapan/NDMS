@@ -237,7 +237,10 @@ fn readings(
         }
         let hz = panel.scope[9];
         if hz > 0.0 {
-            ui.small(format!("Period {:.3} ms · {hz:.1} Hz", 1000.0 / hz));
+            ui.small(crate::settings::loc_format(
+                "Period {0} ms · {1} Hz",
+                &[&format!("{:.3}", 1000.0 / hz), &format!("{hz:.1}")],
+            ));
         }
     }
     if cursors.is_none() {

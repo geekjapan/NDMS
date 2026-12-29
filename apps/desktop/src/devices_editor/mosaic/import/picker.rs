@@ -2,6 +2,7 @@
 // Adapted from Sf2PresetPicker.cs and MosaicInstrumentCard.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
+use crate::settings::loc;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write;
 use std::hash::{BuildHasher, RandomState};
@@ -98,7 +99,7 @@ impl Picker {
 
     pub fn add_dependencies(&self, ui: &mut Ui) -> Option<Vec<PathBuf>> {
         let source = self.paths.iter().find(|p| extension(p, "sfz"))?;
-        if !ui.button("Add samples or includes…").clicked() {
+        if !ui.button(loc("Add samples or includes…")).clicked() {
             return None;
         }
         let mut paths = self.paths.clone();
@@ -195,7 +196,7 @@ impl Picker {
                                 found = true;
                             }
                             if !found && !enter {
-                                ui.label("No matching presets");
+                                ui.label(loc("No matching presets"));
                             }
                         });
                     if popup.inner.is_none() {

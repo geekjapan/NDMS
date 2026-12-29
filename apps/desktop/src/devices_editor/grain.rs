@@ -262,7 +262,7 @@ impl Editor {
                         .on_hover_text(*error);
                     }
                     None => {
-                        ui.small("Loading waveform…");
+                        ui.small(loc("Loading waveform…"));
                     }
                 }
                 let voices = live.first().copied().unwrap_or_default() as usize;

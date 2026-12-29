@@ -177,7 +177,7 @@ pub(super) fn show(
                     if let Some(actions) = audition
                         && !actions.enqueue(8, index as i32, 0.8)
                     {
-                        ui.label("Rhythm preview queue is busy");
+                        ui.label(loc("Rhythm preview queue is busy"));
                     }
                     if voice != pad {
                         edit(RhythmEdit::SelectVoice { voice: pad });
@@ -596,7 +596,7 @@ fn sound(
         }
     });
     if region && !sample {
-        ui.label(theme::secondary("Missing sample · Playing synth"));
+        ui.label(theme::secondary(loc("Missing sample · Playing synth")));
     }
     let graph = ui.collapsing(
         if region {
@@ -616,7 +616,7 @@ fn sound(
             let wave = match waveform {
                 Some(Ok(wave)) => Some(wave),
                 Some(Err(error)) => {
-                    ui.label(theme::secondary("Waveform unavailable"))
+                    ui.label(theme::secondary(loc("Waveform unavailable")))
                         .on_hover_text(error);
                     None
                 }
@@ -931,7 +931,7 @@ fn voice_fx(
     let mut open = None;
     ui.add_enabled_ui(effects.len() < 8, |ui| {
         egui::ComboBox::from_id_salt("add-fx")
-            .selected_text("Add voice effect")
+            .selected_text(loc("Add voice effect"))
             .width(ui.available_width().min(156.0))
             .truncate()
             .show_ui(ui, |ui| {
@@ -972,7 +972,7 @@ fn voice_fx(
                             bypassed: Some(bypassed),
                         });
                     }
-                    if ui.button("Remove effect").clicked() {
+                    if ui.button(loc("Remove effect")).clicked() {
                         edit(RhythmEdit::RemoveVoiceFx { voice, index });
                     }
                 });

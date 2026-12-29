@@ -202,9 +202,11 @@ impl AudioTools {
             if section == side_panel::Section::EnvelopePoints {
                 let count = items.iter().filter(|i| i.selected).count();
                 let detail = match (count, items.len()) {
-                    (0, 1) => "1 point".into(),
-                    (0, all) => format!("{all} points"),
-                    (_, all) => format!("{count} of {all} selected"),
+                    (0, all) => crate::settings::loc_count("{0} points", "{0} point", all),
+                    (_, all) => crate::settings::loc_format(
+                        "{0} of {1} selected",
+                        &[&count.to_string(), &all.to_string()],
+                    ),
                 };
                 section.heading(ui, &detail);
                 let change = ui

@@ -346,7 +346,7 @@ fn convolution(ui: &mut Ui, panel: &mut Panel<'_>, slot: &IrSlot<'_>, c: &Contro
             });
         c.automation(ui, panel, IR, &picker.response, None);
         step(ui, panel, "›", "Next IR", ir + 1);
-        if target.is_some() && ui.button("Load IR…").clicked() {
+        if target.is_some() && ui.button(loc("Load IR…")).clicked() {
             panel.load_ir(None);
         }
     });
@@ -552,7 +552,7 @@ fn convolution(ui: &mut Ui, panel: &mut Panel<'_>, slot: &IrSlot<'_>, c: &Contro
             ui.small(loc("Reversed"));
         }
         if scope(panel, 8).is_some_and(|v| v >= 0.5) {
-            ui.small("Building IR…");
+            ui.small(loc("Building IR…"));
         }
     });
     let edge = |v| egui::pos2(x_at(source_rect, v), source_rect.center().y);

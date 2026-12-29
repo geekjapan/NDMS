@@ -78,12 +78,8 @@ impl Edit {
         match (self, count) {
             (Self::Freeze, 1) => language.text("Freeze track").into(),
             (Self::Unfreeze, 1) => language.text("Unfreeze track").into(),
-            (Self::Freeze, _) => language
-                .text("Freeze {count} tracks")
-                .replace("{count}", &count.to_string()),
-            (Self::Unfreeze, _) => language
-                .text("Unfreeze {count} tracks")
-                .replace("{count}", &count.to_string()),
+            (Self::Freeze, _) => language.format("Freeze {0} tracks", &[&count.to_string()]),
+            (Self::Unfreeze, _) => language.format("Unfreeze {0} tracks", &[&count.to_string()]),
             (Self::LiveFreeze | Self::Unlink, _) => language.text("Live freeze").into(),
             (Self::BeginSource, _) => language.text("Edit source").into(),
             (Self::Done, _) => language.text("Done (re-freeze)").into(),

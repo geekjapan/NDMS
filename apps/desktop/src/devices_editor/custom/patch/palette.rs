@@ -2,6 +2,7 @@
 // Adapted from Nota DevicePatchView.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::settings::loc;
 use eframe::egui::{self, Key, Modifiers, Pos2, Sense, Ui};
 use ndms_session::device_patch::{Definition, DevicePatch};
 
@@ -30,7 +31,7 @@ impl Palette {
     ) -> Option<Placement<'a>> {
         let search = ui.make_persistent_id("patch-palette-search");
         ui.horizontal_wrapped(|ui| {
-            let toggle = ui.selectable_label(self.open, "Add box");
+            let toggle = ui.selectable_label(self.open, loc("Add box"));
             if project_focus(ui, toggle).clicked() {
                 self.open = !self.open;
                 if self.open {
@@ -54,11 +55,11 @@ impl Palette {
             egui::TextEdit::singleline(&mut self.query)
                 .id(search)
                 .return_key(None)
-                .hint_text("Find a box to add")
+                .hint_text(loc("Find a box to add"))
                 .desired_width(f32::INFINITY),
         );
         field.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, "Find a box to add")
+            egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, loc("Find a box to add"))
         });
         let mut groups = vec![""];
         for def in definitions {
@@ -98,7 +99,7 @@ impl Palette {
             })
             .collect();
         if matches.is_empty() {
-            ui.label("No matching boxes.");
+            ui.label(loc("No matching boxes."));
             return None;
         }
         self.index = if reset {
@@ -127,7 +128,7 @@ impl Palette {
                         let button = ui.add_enabled(enabled, button);
                         let button = project_focus(ui, button)
                             .on_hover_text(format!("{} · {}", def.key, def.description))
-                            .on_disabled_hover_text("This box is already on the board.");
+                            .on_disabled_hover_text(loc("This box is already on the board."));
                         if self.index == index && (reset || step != 0) {
                             button.scroll_to_me(None);
                         }

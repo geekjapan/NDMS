@@ -280,9 +280,9 @@ pub(super) fn show(
                 }
                 if ui
                     .button("Reimport…")
-                    .on_hover_text(
+                    .on_hover_text(loc(
                         "Choose the source files again to restore the preset or articulation list.",
-                    )
+                    ))
                     .clicked()
                 {
                     *active = Some(Import {
@@ -301,7 +301,7 @@ pub(super) fn show(
                 }
             }
             if !info.ignored.is_empty() {
-                ui.collapsing("Ignored on import", |ui| {
+                ui.collapsing(loc("Ignored on import"), |ui| {
                     ui.label(picker::ignored(&info.ignored));
                 });
             }
@@ -311,7 +311,7 @@ pub(super) fn show(
                 theme::color(theme::WARNING),
                 format!("Missing on import · {}", layout.missing_on_import),
             )
-            .on_hover_text("Zones left out because their sample could not be read");
+            .on_hover_text(loc("Zones left out because their sample could not be read"));
         }
         if let Some(name) = layout.soundfont_name() {
             let source = if layout.soundfont_copied() {
@@ -323,9 +323,9 @@ pub(super) fn show(
                 .on_hover_text(name);
             if ui
                 .button("Locate SF2…")
-                .on_hover_text(
+                .on_hover_text(loc(
                     "Keep the zone map. Choose one SF2 or select several to match by name.",
-                )
+                ))
                 .clicked()
             {
                 *active = Some(Import {
@@ -337,7 +337,9 @@ pub(super) fn show(
         }
         if ui
             .button("Load files…")
-            .on_hover_text("Choose samples, an SF2, or an SFZ together with its samples.")
+            .on_hover_text(loc(
+                "Choose samples, an SF2, or an SFZ together with its samples.",
+            ))
             .clicked()
         {
             *active = Some(Import::choosing(key, choose()));
@@ -380,7 +382,7 @@ impl<T> Import<T> {
             Phase::Choosing(_) => {
                 ui.horizontal_wrapped(|ui| {
                     ui.spinner();
-                    ui.label("Choosing files…");
+                    ui.label(loc("Choosing files…"));
                     ui.button(loc("Cancel")).clicked()
                 })
                 .inner

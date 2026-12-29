@@ -63,7 +63,9 @@ impl ConfirmRackEdit {
         let dialog = egui::Modal::new(egui::Id::new("confirm-rack-edit")).show(context, |ui| {
             ui.set_max_width(360.0);
             ui.heading(format!("{} {}?", self.verb, self.subject));
-            ui.label("Linked settings may be removed. You can undo this edit.");
+            ui.label(loc(
+                "Linked settings may be removed. You can undo this edit.",
+            ));
             ui.horizontal(|ui| {
                 let cancel = ui.button(loc("Cancel")).clicked();
                 let confirm = ui
@@ -500,9 +502,9 @@ impl RackControls {
                 let add = ui
                     .add_enabled(
                         chains.len() < chain_limit(self.kind),
-                        egui::Button::new("Add chain"),
+                        egui::Button::new(loc("Add chain")),
                     )
-                    .on_disabled_hover_text("Rack chain capacity reached.");
+                    .on_disabled_hover_text(loc("Rack chain capacity reached."));
                 if add.enabled() {
                     edit.browser_drop(
                         ui,
@@ -537,7 +539,7 @@ impl RackControls {
     }
 
     fn settings(&self, ui: &mut Ui, edit: &mut RackEditor<'_>) {
-        ui.collapsing("Rack settings", |ui| {
+        ui.collapsing(loc("Rack settings"), |ui| {
             if matches!(self.kind, RackKind::Audio | RackKind::Midi) {
                 let modes = [(0, "Parallel"), (1, "Series"), (2, "Select")];
                 let modes = modes
@@ -708,7 +710,7 @@ impl ChainControls {
         self.insertion(ui, kind, display, chain, edit);
         let row = chain_row_id(edit.device(), chain);
         let asked = ui.data(|data| data.get_temp(rename_key())) == Some(row);
-        egui::CollapsingHeader::new("Chain settings")
+        egui::CollapsingHeader::new(loc("Chain settings"))
             .open(asked.then_some(true))
             .show(ui, |ui| {
                 self.mix(ui, kind, chain, edit);
@@ -768,7 +770,7 @@ impl ChainControls {
                     edit.apply(set);
                 }
             }
-            if self.has_instrument && ui.button("Remove chain instrument").clicked() {
+            if self.has_instrument && ui.button(loc("Remove chain instrument")).clicked() {
                 edit.remove(
                     format!("{display} instrument"),
                     RackEdit::SetChainInstrument {
@@ -853,7 +855,7 @@ impl ChainControls {
                     kind != RackKind::Midi || count > 1,
                     egui::Button::new(label),
                 )
-                .on_disabled_hover_text("A MIDI Effect Rack needs at least one chain.")
+                .on_disabled_hover_text(loc("A MIDI Effect Rack needs at least one chain."))
                 .clicked()
             {
                 edit.remove(display.into(), RackEdit::RemoveChain { chain });
@@ -1051,10 +1053,10 @@ fn rack_plugin_menu(ui: &mut Ui, edit: &RackEditor<'_>, chain: usize) {
             .collect();
         plugins.sort_by(|left, right| left.name.cmp(&right.name));
         if plugins.is_empty() {
-            ui.label("No approved effect plug-ins available.");
+            ui.label(loc("No approved effect plug-ins available."));
             return;
         }
-        ui.label("Rack plug-ins are added bypassed.");
+        ui.label(loc("Rack plug-ins are added bypassed."));
         egui::ScrollArea::vertical()
             .max_height(240.0)
             .show(ui, |ui| {

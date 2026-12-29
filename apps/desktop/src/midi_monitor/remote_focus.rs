@@ -90,7 +90,7 @@ impl Monitor {
         let runtime = &self.active().find(|c| c.profile.has_knobs())?.profile;
         let controller = match self.active().count() {
             1 => runtime.active.as_ref()?.name.clone(),
-            count => format!("{count} controllers"),
+            count => crate::settings::loc_count("{0} controllers", "{0} controller", count),
         };
         let origin = runtime.bank_origin(session);
         let target = match runtime.knob_mode() {

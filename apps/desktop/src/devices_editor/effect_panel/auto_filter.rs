@@ -144,7 +144,7 @@ fn key_gain(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
     let current = row["sidechainGain"].as_f64().unwrap_or(0.);
     ui.push_id(("key-gain", panel.stamp.revision), |ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.label("Key gain dB");
+            ui.label(loc("Key gain dB"));
             let (gain, response, _) = crate::mixer::number_response_with_unit(
                 ui,
                 current,
@@ -154,7 +154,7 @@ fn key_gain(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
                 "Key gain dB",
                 Some("db"),
             );
-            let reset = ui.small_button("Reset gain").clicked() || response.double_clicked();
+            let reset = ui.small_button(loc("Reset gain")).clicked() || response.double_clicked();
             let next = if reset { Some(0.) } else { gain };
             if let Some(gain) = next.filter(|&gain| gain != current) {
                 panel
@@ -224,7 +224,7 @@ fn lfo_controls(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
         };
         let stereo = ui
             .selectable_label(enabled, label)
-            .on_hover_text("Toggle 90° stereo phase · Right-click to advance 45°");
+            .on_hover_text(loc("Toggle 90° stereo phase · Right-click to advance 45°"));
         if stereo.clicked() {
             panel.set(20, if enabled { 0. } else { 0.5 });
         } else if enabled && stereo.secondary_clicked() {
@@ -263,7 +263,7 @@ fn target_title(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, source:
         .horizontal(|ui| ui.add(title))
         .inner
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text("Pick the modulation target");
+        .on_hover_text(loc("Pick the modulation target"));
     controls.automation(ui, panel, TARGET, &title, None);
     egui::Popup::menu(&title)
         .id(title.id.with("target"))
@@ -622,7 +622,7 @@ fn envelope(ui: &mut Ui, panel: &mut Panel<'_>, height: f32) {
             ));
         }
     } else {
-        ui.label("No live envelope");
+        ui.label(loc("No live envelope"));
     }
     if panel.value(TARGET) >= 0.25 {
         ui.label(format!(
@@ -782,7 +782,7 @@ fn lfo(ui: &mut Ui, panel: &mut Panel<'_>, height: f32) {
         }
         .draw(&p, rect, amount);
     } else {
-        ui.label("LFO off");
+        ui.label(loc("LFO off"));
     }
     panel.pad_fields(ui, &plot, [LFO_AMOUNT, LFO_OFFSET]);
     if synced {

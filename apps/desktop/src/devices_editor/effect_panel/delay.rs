@@ -76,7 +76,7 @@ fn linked_time(ui: &mut Ui, panel: &Panel<'_>) {
         format!("{:.1} ms", panel.value(TIME_L) * 2000.0)
     };
     cell(ui, |ui| {
-        ui.weak("R time · linked");
+        ui.weak(loc("R time · linked"));
         ui.weak(time);
     });
 }
@@ -174,7 +174,7 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
                 2 => {
                     controls.toggle(ui, panel, FREEZE, "Freeze");
                     if panel.value(FREEZE) >= 0.5 {
-                        ui.label("Input muted");
+                        ui.label(loc("Input muted"));
                     }
                     ui.label(format!("Loop · {}", duration(left)));
                     let low = panel.quantity(16).format(panel.value(16));
@@ -238,7 +238,7 @@ impl TapSeries {
 fn tap_tempo(ui: &mut Ui, panel: &mut Panel<'_>) {
     let button = ui
         .button("Tap tempo")
-        .on_hover_text("Average taps 80–2000 ms apart");
+        .on_hover_text(loc("Average taps 80–2000 ms apart"));
     let id = ui
         .id()
         .with(("delay-taps", panel.stamp.generation, panel.card.id));
@@ -548,7 +548,7 @@ fn repeats(ui: &mut Ui, panel: &mut Panel<'_>) {
             ui.label(format!("Feedback {:.0}%", repeats.feedback * 100.0));
         }
         if measured.is_some_and(|(trace, _)| trace.iter().any(|&(_, db)| db as f64 >= FLOOR_DB)) {
-            ui.weak("Your echoes");
+            ui.weak(loc("Your echoes"));
         }
     });
 }
@@ -638,7 +638,7 @@ fn filter(ui: &mut Ui, panel: &mut Panel<'_>) {
         };
         ui.label(format!("Low cut {low_label} · High cut {high_label}"));
         if has_spectrum {
-            ui.weak("Echo spectrum");
+            ui.weak(loc("Echo spectrum"));
         }
     });
     let fields = [(16, point(low.1)), (17, point(high.1))];

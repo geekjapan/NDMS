@@ -397,7 +397,7 @@ pub(super) fn show(
                 }
             }
             response.context_menu(|ui| {
-                if ui.button("Type value…").clicked() {
+                if ui.button(loc("Type value…")).clicked() {
                     type_value = true;
                     ui.close();
                 }

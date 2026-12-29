@@ -206,8 +206,12 @@ fn needs_confirmation(address: Address) -> bool {
 impl Role {
     pub(super) fn label(self) -> String {
         match self {
-            Self::Fader(index) => format!("Fader {}", index + 1),
-            Self::Knob(index) => format!("Knob {}", index + 1),
+            Self::Fader(index) => {
+                crate::settings::loc_format("Fader {0}", &[&(index + 1).to_string()])
+            }
+            Self::Knob(index) => {
+                crate::settings::loc_format("Knob {0}", &[&(index + 1).to_string()])
+            }
             Self::MasterFader => "Master fader".into(),
             Self::Bank(direction) if direction < 0 => "Previous bank".into(),
             Self::Bank(_) => "Next bank".into(),

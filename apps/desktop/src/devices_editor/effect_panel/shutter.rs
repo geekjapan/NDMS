@@ -295,7 +295,7 @@ impl Controls {
             let label = ui.add(egui::Label::new(title).truncate());
             let response = response.labelled_by(label.id);
             let response = if index == FLOOR {
-                response.on_hover_text("−120 dB represents silence")
+                response.on_hover_text(crate::settings::loc("−120 dB represents silence"))
             } else {
                 response
             };
@@ -534,7 +534,7 @@ fn pattern_controls(
     let clipboard_id = egui::Id::new(("shutter-pattern-clipboard", panel.stamp.generation));
     controls_row(ui, |ui| {
         let mut selected = None;
-        let shape_label = ui.label("Pattern shape");
+        let shape_label = ui.label(crate::settings::loc("Pattern shape"));
         egui::ComboBox::from_id_salt("pattern-shapes")
             .width(ui.available_width().min(86.0))
             .truncate()
@@ -561,7 +561,7 @@ fn pattern_controls(
         }
         if ui
             .button("Dice")
-            .on_hover_text("Randomize using Complexity")
+            .on_hover_text(crate::settings::loc("Randomize using Complexity"))
             .clicked()
         {
             use std::hash::{BuildHasher, RandomState};

@@ -295,7 +295,7 @@ impl Page {
                         }
                     });
                     if params.is_empty() {
-                        ui.label(theme::secondary("No editable parameters."));
+                        ui.label(theme::secondary(loc("No editable parameters.")));
                     }
                 });
             }

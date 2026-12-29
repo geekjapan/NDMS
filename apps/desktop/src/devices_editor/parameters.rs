@@ -959,7 +959,7 @@ impl AutomationEditor {
                                     let value = point["value"].as_f64().unwrap_or(parameter.value);
                                     if ui
                                         .button(format!("Beat {beat:.3} · {value:.3}"))
-                                        .on_hover_text("Edit point")
+                                        .on_hover_text(loc("Edit point"))
                                         .clicked()
                                     {
                                         self.beat = beat;
@@ -1010,7 +1010,7 @@ impl AutomationEditor {
                         .speed(0.02),
                 )
                 .labelled_by(label.id)
-                .on_hover_text("Segment shape toward the next point. Zero is linear.");
+                .on_hover_text(loc("Segment shape toward the next point. Zero is linear."));
             });
 
             let valid = self.beat.is_finite()
@@ -1018,7 +1018,7 @@ impl AutomationEditor {
                 && (parameter.low..=parameter.high).contains(&self.value)
                 && (-1.0..=1.0).contains(&self.curve);
             if ui
-                .add_enabled(valid, egui::Button::new("Set point"))
+                .add_enabled(valid, egui::Button::new(loc("Set point")))
                 .clicked()
             {
                 commands.push(Command::SetAutomationPoint {

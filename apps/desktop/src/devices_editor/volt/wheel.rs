@@ -102,8 +102,8 @@ pub(in crate::devices_editor) fn show(
                 .vertical()
                 .show_value(false),
         )
-        .on_hover_text("Pitch bend · Returns to center")
-        .on_disabled_hover_text("Pitch follows rack MIDI");
+        .on_hover_text(loc("Pitch bend · Returns to center"))
+        .on_disabled_hover_text(loc("Pitch follows rack MIDI"));
     // This spring-loaded wheel follows a held pointer or key, not a stored slider value.
     ui.ctx().accesskit_node_builder(response.id, |node| {
         use egui::accesskit::Action;

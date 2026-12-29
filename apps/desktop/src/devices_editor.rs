@@ -1945,7 +1945,7 @@ impl DeviceEditor {
             }
         }
         if card.stage == DeviceKind::Instrument && kind(card) == Some(11) {
-            let label = ui.label(theme::secondary("React source"));
+            let label = ui.label(theme::secondary(loc("React source")));
             commands.extend(sidechain::instrument(
                 ui,
                 chain.session,
@@ -2846,14 +2846,14 @@ fn sample_selector(ui: &mut Ui, card: Card<'_>, tracks: &[Value], commands: &mut
         });
     if choices.is_empty() {
         if current.is_empty() {
-            ui.label(theme::secondary(
+            ui.label(theme::secondary(loc(
                 "Drop audio here from the browser or a file manager.",
-            ));
+            )));
         }
         return;
     }
     ComboBox::from_id_salt("sampler-source")
-        .selected_text("Choose project sample")
+        .selected_text(loc("Choose project sample"))
         .width(ui.available_width().min(185.0))
         .height(220.0)
         .show_ui(ui, |ui| {

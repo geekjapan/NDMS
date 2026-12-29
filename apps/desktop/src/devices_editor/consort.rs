@@ -536,7 +536,7 @@ pub(super) fn show(
             ui.selectable_value(&mut state.panel, Panel::Envelopes, loc("Env"));
             ui.selectable_value(&mut state.panel, Panel::LfoDelay, "LFO · Delay");
             ui.selectable_value(&mut state.panel, Panel::Sequencer, "Sequencer");
-            ui.toggle_value(&mut state.voicing, "Voice / Output");
+            ui.toggle_value(&mut state.voicing, loc("Voice / Output"));
         });
         let mut controls = Controls {
             card,
@@ -628,7 +628,7 @@ pub(super) fn show(
             View::Overlay => {
                 let mut open = true;
                 let enabled = ui.is_enabled();
-                egui::Window::new("Consort patch bay")
+                egui::Window::new(loc("Consort patch bay"))
                     .id(id.with("overlay"))
                     .default_size([700.0, 510.0])
                     .min_width(150.0)
@@ -944,7 +944,7 @@ fn entry(ui: &mut Ui, interaction: &mut Interaction, edit: &mut Option<Edit>) {
                 .suffix("%")
                 .fixed_decimals(0),
         );
-        if ui.button("Apply depth").clicked() {
+        if ui.button(loc("Apply depth")).clicked() {
             *edit = Some(entry.target.edit(entry.value));
             close = true;
         }

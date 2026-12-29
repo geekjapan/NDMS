@@ -755,7 +755,7 @@ fn level_card(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, small: bo
         }
         controls.segments(ui, panel, 1, "Scale", &["Mom", "Short", "Integ"]);
         if bypassed {
-            ui.label("Bypass");
+            ui.label(loc("Bypass"));
         } else if !read || scope[18] < 0.5 {
             ui.label(loc("Waiting for signal"));
         } else {

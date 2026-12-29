@@ -199,13 +199,13 @@ impl ParameterCard {
             let pages = matches.len().div_ceil(per_page).max(1);
             view.page = view.page.min(pages - 1);
             if ui
-                .add_enabled(view.page > 0, egui::Button::new("Previous page"))
+                .add_enabled(view.page > 0, egui::Button::new(loc("Previous page")))
                 .clicked()
             {
                 view.page -= 1;
             }
             if ui
-                .add_enabled(view.page + 1 < pages, egui::Button::new("Next page"))
+                .add_enabled(view.page + 1 < pages, egui::Button::new(loc("Next page")))
                 .clicked()
             {
                 view.page += 1;
@@ -316,7 +316,7 @@ fn parameter_cell(
         let reading = match reading {
             Some(Some(reading)) => reading,
             None => {
-                ui.label(theme::secondary("Reading…"));
+                ui.label(theme::secondary(loc("Reading…")));
                 return (None, None);
             }
             Some(None) => {

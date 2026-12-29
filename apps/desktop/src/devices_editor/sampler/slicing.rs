@@ -67,7 +67,7 @@ impl Window {
         frames: usize,
     ) -> Bounds {
         let drag = self.draft.take();
-        ui.collapsing("Range (frames)", |ui| {
+        ui.collapsing(loc("Range (frames)"), |ui| {
             for (marker, &(label, _)) in super::MARKERS.iter().enumerate() {
                 let mut frame = drag.unwrap_or(bounds).0[marker];
                 let edit = adjust(
@@ -297,7 +297,7 @@ impl Settings {
             }
             Method::Beats => {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("Beat division");
+                    ui.label(loc("Beat division"));
                     let old = self.division;
                     ComboBox::from_id_salt("beat-division")
                         .width(66.)
@@ -322,9 +322,9 @@ impl Settings {
                     self.method != Method::Manual,
                     egui::Button::new(loc("Generate")),
                 )
-                .on_hover_text("Rebuild generated cuts and keep manual cuts.")
+                .on_hover_text(loc("Rebuild generated cuts and keep manual cuts."))
                 .clicked();
-            if ui.button("Clear cuts").clicked() {
+            if ui.button(loc("Clear cuts")).clicked() {
                 program.set_cuts(Vec::new());
                 self.message = "";
             }
@@ -439,7 +439,7 @@ pub(super) fn show(
     if old_bpm == 0. {
         if ui
             .button("Set 120 BPM")
-            .on_hover_text("Source BPM is unknown. Set a starting tempo to edit.")
+            .on_hover_text(loc("Source BPM is unknown. Set a starting tempo to edit."))
             .clicked()
         {
             program.source_bpm = 120.;

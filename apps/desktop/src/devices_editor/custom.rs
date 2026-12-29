@@ -491,9 +491,9 @@ impl Inspector {
             }
         });
         if !saved {
-            ui.label(theme::secondary(
+            ui.label(theme::secondary(loc(
                 "No program is loaded. Choose Write source to create one.",
-            ));
+            )));
         } else if let Some(telemetry) = &selection.telemetry {
             if let Some(status) =
                 crate::custom_devices::fault_status(telemetry).filter(|status| !status.waiting)
@@ -524,7 +524,7 @@ impl Inspector {
             }
             if ui
                 .add_enabled(saved, egui::Button::new(loc("Export device…")))
-                .on_hover_text("Export the saved source and its sample slots.")
+                .on_hover_text(loc("Export the saved source and its sample slots."))
                 .clicked()
             {
                 self.file_request = Some((stamp, device, Asset::Export));
@@ -543,7 +543,7 @@ impl Inspector {
                 && selection.draft.is_none()
                 && (ui
                     .add_enabled(editable, egui::Button::new(button))
-                    .on_disabled_hover_text("Inspect the saved source first.")
+                    .on_disabled_hover_text(loc("Inspect the saved source first."))
                     .clicked() || edit && (!saved || review.is_some()))
             {
                 selection.draft = Some(Draft {
@@ -558,14 +558,14 @@ impl Inspector {
             }
             if ui
                 .button("Revoke approval")
-                .on_hover_text("Deactivate this version. If remembered, also forget it on this computer and deactivate all matching devices.")
+                .on_hover_text(loc("Deactivate this version. If remembered, also forget it on this computer and deactivate all matching devices."))
                 .clicked()
             {
                 self.request = Some(Action::Revoke { stamp, device: device.into() });
             }
         });
         if pending_replacement {
-            ui.label("Preparing the reviewed replacement for playback…");
+            ui.label(loc("Preparing the reviewed replacement for playback…"));
             if let Some(draft) = &selection.draft {
                 readonly_source(ui, "custom-pending-source", &draft.source);
             }
@@ -578,7 +578,7 @@ impl Inspector {
             let library = &mut selection.library;
             ui.label(theme::strong(&library.name, 13.0));
             if library.copies.len() > 1 {
-                ui.menu_button("Choose saved copy…", |ui| {
+                ui.menu_button(loc("Choose saved copy…"), |ui| {
                     egui::ScrollArea::vertical()
                         .max_height(240.0)
                         .show(ui, |ui| {
@@ -607,8 +607,10 @@ impl Inspector {
                         library.copies.is_empty() || library.matching().is_some(),
                         egui::Button::new(loc("Save")),
                     )
-                    .on_hover_text("Save this project version in the device library.")
-                    .on_disabled_hover_text("Choose which saved copy to replace, or use Save as.")
+                    .on_hover_text(loc("Save this project version in the device library."))
+                    .on_disabled_hover_text(loc(
+                        "Choose which saved copy to replace, or use Save as.",
+                    ))
                     .clicked()
                 {
                     intent = Some(Card::Save);
@@ -618,7 +620,7 @@ impl Inspector {
                     focus_name = true;
                 }
                 if library.matching().is_some_and(|copy| copy.differs)
-                    && ui.button("Use the saved version").clicked()
+                    && ui.button(loc("Use the saved version")).clicked()
                 {
                     intent = Some(Card::UseSaved);
                 }
@@ -626,7 +628,7 @@ impl Inspector {
             if let Some(name) = &mut selection.save_name {
                 let cancel = ui
                     .horizontal_wrapped(|ui| {
-                        let label = ui.label("New device name");
+                        let label = ui.label(loc("New device name"));
                         let field = ui
                             .add(
                                 egui::TextEdit::singleline(name)
@@ -640,7 +642,7 @@ impl Inspector {
                         let enter = field.lost_focus()
                             && ui.input(|input| input.key_pressed(egui::Key::Enter));
                         let valid = !name.trim().is_empty();
-                        let save = ui.add_enabled(valid, egui::Button::new("Save copy"));
+                        let save = ui.add_enabled(valid, egui::Button::new(loc("Save copy")));
                         if valid && (enter || save.clicked()) {
                             intent = Some(Card::SaveAs(name.clone()));
                         }
@@ -700,7 +702,7 @@ impl Inspector {
                             "Approve and apply"
                         })
                         .clicked(),
-                        ui.button("Back to draft").clicked(),
+                        ui.button(loc("Back to draft")).clicked(),
                     )
                 })
                 .inner;
@@ -713,7 +715,7 @@ impl Inspector {
             return;
         }
         if selection.draft.is_some() {
-            if ui.button("Load DSP file into draft…").clicked() {
+            if ui.button(loc("Load DSP file into draft…")).clicked() {
                 self.file_request = Some((stamp, device, Asset::Source(kind)));
             }
             if edit_source(ui, selection, kind, commands) {
@@ -746,10 +748,10 @@ impl Inspector {
                     program.parameters.len()
                 ));
                 ui.label(theme::secondary(format!("Program digest {}", program.digest))).on_hover_text(
-                    "Approval applies to this exact compiled program for this device in the open project.",
+                    loc("Approval applies to this exact compiled program for this device in the open project."),
                 );
                 if !has_faceplate && !program.parameters.is_empty() {
-                    ui.collapsing("Program parameters", |ui| {
+                    ui.collapsing(loc("Program parameters"), |ui| {
                         for parameter in &program.parameters {
                             let current = device
                                 .live_parameter(ui.ctx(), session, parameter.slot)
@@ -784,7 +786,7 @@ impl Inspector {
             && review.validation.is_ok()
             && (!review.sample_labels.is_empty() || review.samples.iter().any(|d| *d != [0; 32]))
         {
-            ui.collapsing("Sample slots", |ui| {
+            ui.collapsing(loc("Sample slots"), |ui| {
                 if let Some(bytes) = review.sample_pcm_bytes {
                     const MIB: usize = 1024 * 1024;
                     let limit = ndms_custom::MAX_SAMPLE_PCM_BYTES;
@@ -815,7 +817,7 @@ impl Inspector {
                             });
                             let slot = slot as u8;
                             if declared.is_some() && ui.button(loc("Load sample…"))
-                                .on_hover_text("Choose or drop audio here. Uses the first 10 minutes as mono, up to 128 MiB per instrument.").clicked() {
+                                .on_hover_text(loc("Choose or drop audio here. Uses the first 10 minutes as mono, up to 128 MiB per instrument.")).clicked() {
                                 self.file_request = Some((stamp, device, Asset::Sample(slot)));
                             }
                             if !empty && ui.button(loc("Remove")).clicked() {
@@ -850,7 +852,7 @@ impl Inspector {
         if ui
             .add_enabled(
                 review.validation.is_ok() && selection.telemetry.is_none(),
-                egui::Button::new("Approve this version"),
+                egui::Button::new(loc("Approve this version")),
             )
             .clicked()
         {
@@ -862,9 +864,9 @@ impl Inspector {
         if ui
             .add_enabled(
                 review.validation.is_ok() && !selection.remembered,
-                egui::Button::new("Approve and remember on this computer"),
+                egui::Button::new(loc("Approve and remember on this computer")),
             )
-            .on_hover_text("Allow these exact Custom DSP and sample contents when adding a saved device or opening a project on this computer.")
+            .on_hover_text(loc("Allow these exact Custom DSP and sample contents when adding a saved device or opening a project on this computer."))
             .clicked()
         {
             self.request = Some(Action::Remember {
@@ -873,7 +875,9 @@ impl Inspector {
             });
         }
         if selection.remembered {
-            ui.label(theme::secondary("Approval remembered on this computer"));
+            ui.label(theme::secondary(loc(
+                "Approval remembered on this computer",
+            )));
         }
         if let Some(telemetry) = &selection.telemetry {
             ui.label(theme::secondary(format!(
@@ -916,7 +920,7 @@ fn show_replacement_review(ui: &mut Ui, review: &ReplacementReview) {
         } else {
             "Approval saves this draft and switches during playback with a 10 ms crossfade."
         });
-        ui.label("This approval applies only to the open project.");
+        ui.label(loc("This approval applies only to the open project."));
     }
     readonly_source(ui, "custom-replacement-source", &successor.source);
 }
@@ -974,12 +978,12 @@ fn edit_source(
     }
     let (close, review) = ui
         .horizontal_wrapped(|ui| {
-            if ui.button("Validate draft").clicked() {
+            if ui.button(loc("Validate draft")).clicked() {
                 draft.validation = Some(validate(&draft.source, kind));
             }
             let valid = !reverted && draft.validation.as_ref().is_some_and(Result::is_ok);
             if ui
-                .add_enabled(valid, egui::Button::new("Save source"))
+                .add_enabled(valid, egui::Button::new(loc("Save source")))
                 .clicked()
             {
                 commands.extend(source_edit(
@@ -994,12 +998,12 @@ fn edit_source(
             // parameter slots and samples before offering approval.
             let review = matches!(kind, Kind::Audio | Kind::Instrument)
                 && ui
-                    .add_enabled(!reverted, egui::Button::new("Review and apply…"))
+                    .add_enabled(!reverted, egui::Button::new(loc("Review and apply…")))
                     .on_hover_text(
-                        "Validate the draft, then review its source and samples before approving them for this project. During playback, the current device must already be approved.",
+                        loc("Validate the draft, then review its source and samples before approving them for this project. During playback, the current device must already be approved."),
                     )
                     .clicked();
-            (ui.button("Discard draft").clicked(), review)
+            (ui.button(loc("Discard draft")).clicked(), review)
         })
         .inner;
     if close {

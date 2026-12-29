@@ -88,11 +88,13 @@ pub(super) fn show(ui: &mut Ui, controls: &mut Controls<'_>, live: super::Live<'
             let start_beat = (beat.max(0.) / 4.).floor() * 4.;
             let on_track = matches!(controls.source, TwinSource::Track(_));
             if ui
-                .add_enabled(on_track, egui::Button::new("To clip"))
+                .add_enabled(on_track, egui::Button::new(loc("To clip")))
                 .on_hover_text(format!(
                     "Write notes and motion at beat {start_beat} and turn off the sequencer"
                 ))
-                .on_disabled_hover_text("A clip on this track would play every chain of the rack")
+                .on_disabled_hover_text(loc(
+                    "A clip on this track would play every chain of the rack",
+                ))
                 .clicked()
             {
                 controls.edit(TwinEdit::PatternToClip {
@@ -244,7 +246,7 @@ fn grid(
         egui::vec2(ui.available_width().clamp(1., 640.), 92.),
         Sense::click_and_drag(),
     );
-    response.clone().on_hover_text("Select a step. Drag vertically for velocity or drag the bottom bar for gate. Drag past the right edge to tie.");
+    response.clone().on_hover_text(loc("Select a step. Drag vertically for velocity or drag the bottom bar for gate. Drag past the right edge to tie."));
     let w = rect.width() / 16.;
     let cell = |step: u8| {
         egui::Rect::from_min_size(

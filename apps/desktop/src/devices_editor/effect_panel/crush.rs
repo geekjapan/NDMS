@@ -96,7 +96,7 @@ fn output(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
         controls.toggle(ui, panel, 12, "DC filter");
     });
     let Some(header) = panel.scope.get(..HEADER) else {
-        ui.label("No live signal");
+        ui.label(loc("No live signal"));
         return;
     };
     let level = |db: f32| {
@@ -450,7 +450,7 @@ fn transfer(ui: &mut Ui, panel: &mut Panel<'_>, mut settings: Settings) {
     let (_, wave_rect) = ui.allocate_space(egui::vec2(ui.available_width(), 58.0));
     if ui.is_rect_visible(wave_rect) && wave_rect.width() >= 16.0 {
         wave(ui, wave_rect.shrink(4.0), &settings, 200.0, 1.0, levels);
-        ui.label("200 Hz test sine");
+        ui.label(loc("200 Hz test sine"));
     }
 }
 

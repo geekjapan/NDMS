@@ -164,40 +164,45 @@ impl Compare {
             .banks
             .entry(card.id)
             .or_insert_with(|| Banks::new(&current));
-        ui.menu_button(format!("Compare: {}", banks.active.label()), |ui| {
-            let destination = banks.active.other();
-            for side in [Side::A, Side::B] {
-                if ui.radio(banks.active == side, side.label()).clicked() && side != banks.active {
-                    self.pending = Some(CompareEdit {
-                        stamp,
-                        device: card.id,
-                        side,
-                        outgoing: current.clone(),
-                        commands: banks.values[side as usize]
-                            .iter()
-                            .map(|&(index, value)| Command::SetDeviceParameter {
-                                device: card.id,
-                                index,
-                                value,
-                            })
-                            .collect(),
-                    });
+        ui.menu_button(
+            crate::settings::loc_format("Compare: {0}", &[banks.active.label()]),
+            |ui| {
+                let destination = banks.active.other();
+                for side in [Side::A, Side::B] {
+                    if ui.radio(banks.active == side, side.label()).clicked()
+                        && side != banks.active
+                    {
+                        self.pending = Some(CompareEdit {
+                            stamp,
+                            device: card.id,
+                            side,
+                            outgoing: current.clone(),
+                            commands: banks.values[side as usize]
+                                .iter()
+                                .map(|&(index, value)| Command::SetDeviceParameter {
+                                    device: card.id,
+                                    index,
+                                    value,
+                                })
+                                .collect(),
+                        });
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                if ui
+                    .button(format!(
+                        "Copy {} to {}",
+                        banks.active.label(),
+                        destination.label()
+                    ))
+                    .clicked()
+                {
+                    banks.values[destination as usize] = current;
                     ui.close();
                 }
-            }
-            ui.separator();
-            if ui
-                .button(format!(
-                    "Copy {} to {}",
-                    banks.active.label(),
-                    destination.label()
-                ))
-                .clicked()
-            {
-                banks.values[destination as usize] = current;
-                ui.close();
-            }
-        });
+            },
+        );
     }
 }
 

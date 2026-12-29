@@ -2,6 +2,7 @@
 // Rack curve and mapping gestures follow Nota RackCard.MacroTab.cs and RackCard.Chains.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
+use crate::settings::loc;
 use eframe::egui::{self, Stroke, Ui};
 use ndms_engine::RackControl;
 use ndms_plugins::PluginId;
@@ -163,7 +164,7 @@ impl RackControls {
             }
         }
         if !available {
-            ui.label(theme::secondary("No available controls."));
+            ui.label(theme::secondary(loc("No available controls.")));
         }
     }
 }
@@ -425,7 +426,7 @@ impl Macros {
                         if graphs
                             && ui
                                 .button("Map")
-                                .on_hover_text("Pick controls on the rack's devices")
+                                .on_hover_text(loc("Pick controls on the rack's devices"))
                                 .clicked()
                         {
                             edit.mapping = Some(index);
@@ -591,9 +592,9 @@ impl Macros {
                 ui.add(egui::Label::new(&self.names[index]).truncate());
             }
         });
-        ui.label(theme::secondary(
+        ui.label(theme::secondary(loc(
             "Click a control to map or unmap it. Esc finishes mapping.",
-        ));
+        )));
         if done || (edit.confirmation.is_none() && ui.input(|i| i.key_pressed(egui::Key::Escape))) {
             edit.mapping = None;
         } else {
@@ -748,7 +749,7 @@ impl Macros {
             let mut search = ui
                 .data(|data| data.get_temp::<String>(key))
                 .unwrap_or_default();
-            let heading = ui.label("Filter targets");
+            let heading = ui.label(loc("Filter targets"));
             ui.text_edit_singleline(&mut search).labelled_by(heading.id);
             let filter = search.to_lowercase();
             ui.data_mut(|data| data.insert_temp(key, search));
@@ -882,7 +883,7 @@ impl Macros {
                 } else {
                     ui.label(theme::secondary("Saved target is read-only."));
                 }
-                if ui.button("Remove mapping").clicked() {
+                if ui.button(loc("Remove mapping")).clicked() {
                     edit.remove(title, RackEdit::RemoveMapping { index });
                 }
             });

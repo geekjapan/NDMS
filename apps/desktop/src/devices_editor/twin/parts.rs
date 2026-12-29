@@ -104,7 +104,7 @@ pub(super) fn voice(
                     });
                     if let Some(saved) = saved {
                         if !saved.is_empty() {
-                            ui.weak("User presets");
+                            ui.weak(loc("User presets"));
                             for (name, patch) in saved.iter() {
                                 if ui.selectable_label(false, name).clicked() {
                                     ui.close();
@@ -187,7 +187,7 @@ pub(super) fn morph_strip(ui: &mut Ui, controls: &Controls<'_>, part: TwinPart, 
     ui.weak("A");
     let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
     ui.weak("B");
-    response.on_hover_text("The morph as it sounds now");
+    response.on_hover_text(loc("The morph as it sounds now"));
     let painter = ui.painter();
     let groove = rect.shrink2(vec2(3.0, 0.0));
     painter.hline(

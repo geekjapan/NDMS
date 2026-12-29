@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Time scale, curve shape and gestures follow Nota's VoltEnv.cs.
 
+use crate::settings::loc;
 use eframe::egui::{self, Align2, ComboBox, FontId, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2};
 use ndms_session::{Command, DeviceKind, Stamp};
 
@@ -676,9 +677,9 @@ fn draw(
             false
         },
     );
-    response.on_hover_text(
+    response.on_hover_text(loc(
         "Option-click a stage to type · Tab to move · Double-click a handle to reset",
-    );
+    ));
     ui.label(theme::secondary(format!(
         "A {}  ·  D {}  ·  S {}  ·  R {}",
         time_text(preview.seconds(0)),

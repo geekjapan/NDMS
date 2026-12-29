@@ -455,7 +455,7 @@ impl DeviceEditor {
     ) {
         let devices = match selected {
             [card] => card_name(*card),
-            _ => format!("{} devices", selected.len()),
+            _ => crate::settings::loc_count("{0} devices", "{0} device", selected.len()),
         };
         let has = |stage| selected.iter().any(|member| member.stage == stage);
         let rack = if has(DeviceKind::Instrument) {
@@ -725,7 +725,7 @@ impl DeviceEditor {
                 egui::Checkbox::new(&mut bypassed, "Bypass"),
             )
             .on_hover_text(format!("Bypass {name}"))
-            .on_disabled_hover_text("Plug-in playback requires explicit activation.");
+            .on_disabled_hover_text(loc("Plug-in playback requires explicit activation."));
         response.widget_info(|| {
             egui::WidgetInfo::selected(
                 egui::WidgetType::Checkbox,
@@ -880,7 +880,7 @@ impl DeviceEditor {
 
         let group = group_selection(&selected, chain);
         if let Ok(group) = group {
-            if ui.button("Group into rack").clicked() {
+            if ui.button(loc("Group into rack")).clicked() {
                 self.group_cards(ui, chain, &selected, commands, group);
                 ui.close();
             }
@@ -899,7 +899,7 @@ impl DeviceEditor {
                 ui.close();
             }
         } else if multiple && let Err(reason) = group {
-            ui.add_enabled(false, Button::new("Group into rack"))
+            ui.add_enabled(false, Button::new(loc("Group into rack")))
                 .on_disabled_hover_text(reason);
         }
 
@@ -1020,7 +1020,7 @@ fn move_to_track_menu(
             }
         }
         if !has_destination {
-            ui.label("No compatible destination tracks.");
+            ui.label(loc("No compatible destination tracks."));
         }
     });
 }

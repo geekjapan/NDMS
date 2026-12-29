@@ -136,7 +136,7 @@ fn output(ui: &mut Ui, fields: &mut Fields<'_>, scope: &[f32]) {
         fields.chips(ui, "mono", "", &["Poly", "Mono"]);
         if let Some(voices) = scope.first().filter(|_| !fields.on("mono")) {
             ui.label(theme::digits(format!("{voices:.0}/8"), 11.0))
-                .on_hover_text("Sounding voices");
+                .on_hover_text(loc("Sounding voices"));
         }
     });
     row(ui, |ui| {

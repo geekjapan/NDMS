@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use super::*;
+use crate::settings::loc;
 
 const SYNC: [&str; 13] = [
     "1/64", "1/32T", "1/32", "1/16T", "1/16", "1/8T", "1/16.", "1/8", "1/4T", "1/8.", "1/4",
@@ -210,7 +211,7 @@ pub(super) fn large(ui: &mut Ui, panel: &mut Panel<'_>, slot: IrSlot<'_>) {
                             ui.set_opacity(0.6);
                         }
                         c.number(ui, panel, 29, ("Shimmer %", "%"), PERCENT, 0);
-                        ui.small("Interval · st");
+                        ui.small(loc("Interval · st"));
                         c.segments(ui, panel, 30, "Shimmer pitch", &["−12", "+7", "+12"]);
                         c.switches(ui, panel, &[(31, "Feed shimmer back")]);
                     });

@@ -1237,7 +1237,10 @@ impl Desktop {
                 self.replace(document, ctx);
                 self.restore_custom_approvals();
                 match history {
-                    Ok(()) => self.status(format!("Opened {}", files::title(&project.path))),
+                    Ok(()) => self.status(settings::loc_format(
+                        "Opened {0}",
+                        &[&files::title(&project.path)],
+                    )),
                     Err(error) => {
                         self.error("Opened project, but could not read version history", error)
                     }
@@ -1786,7 +1789,7 @@ impl Desktop {
                         .project_saved(before, workspace.session.document());
                 }
                 let title = files::title(&path);
-                let mut message = format!("Saved {title}");
+                let mut message = settings::loc_format("Saved {0}", &[&title]);
                 for warning in workspace.session.document().warnings() {
                     if warning.contains(": missing plug-in ID.") {
                         message.push_str(" · ");

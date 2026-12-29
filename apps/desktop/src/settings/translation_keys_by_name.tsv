@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-# Keys of Nota ea4778c2, Copyright (c) 2026 Nota DAW Team and contributors, whose name spells
-# an NDMS label, or that Nota gives to the same action or place. The first key of a label wins.
-common.1_bar	1 Bar
+# Keys of Nota ea4778c2, Copyright (c) 2026 Nota DAW Team and contributors, whose English text and
+# place agree with an NDMS label, or that Nota gives to the same action. The first key of a label wins.
+common.1_bar	1 bar
 common.audio	Audio
 common.clear_all	Clear all
 common.compact	Compact
@@ -15,24 +15,23 @@ common.group	Group
 common.input	Input
 common.insert_silence	Insert silence
 common.metronome	Metronome
+common.min	Min
 common.off	Off
 common.output	Output
 common.paste	Paste
 common.paste_bounced_audio	Paste bounced audio
 common.pattern	Pattern
-common.pitch	Pitch
 common.play_stop	Play / Stop
 common.quantize	Quantize
 common.range	Range
 common.recent	Recent
 common.return	Return
 common.reverse	Reverse
+common.select_a_track_first	Select a track first.
 common.show_in_modular	Show in Modular
 common.start	Start
-common.try_again	Try again
 common.type_value	Type value…
 common.velocity	Velocity
-about.remote	Remote
 accent.aqua	Aqua
 accent.lime	Lime
 accent.magenta	Magenta
@@ -40,138 +39,98 @@ accent.orange	Orange
 accent.pink	Pink
 accent.sky	Sky
 accent.violet	Violet
-ai.clip_ai.preparing_audio	Preparing audio
 arrangement.add_track	Add track
 arrangement.auto_editor.delete_automation	Delete automation
 arrangement.automation.filter_parameters	Filter parameters
 arrangement.automation.midi_controllers	MIDI controllers
+arrangement.consolidate_loops	Consolidate loops
 arrangement.controls.clear_loop_region	Clear loop region
-arrangement.controls.master_volume	Master volume
 arrangement.ext	Ext
 arrangement.group_tracks	Group tracks
 arrangement.lane_control.activate	Activate
 arrangement.lane_control.audio_clip	Audio clip
+arrangement.lane_control.clips	{0} clips	plural
+arrangement.lane_control.consolidate_selection	Consolidate selection
 arrangement.lane_control.copy_to_scene	Copy to scene
 arrangement.lane_control.deactivate	Deactivate
 arrangement.lane_control.make_unique	Make unique
 arrangement.lane_control.midi_clip	MIDI clip
 arrangement.link_tracks	Link tracks
 arrangement.loop_selection	Loop selection
-arrangement.meter.add	Add
+arrangement.meter.add_button	+ Add
 arrangement.meter.bar	Bar
 arrangement.meter.denominator	Denominator
 arrangement.meter.numerator	Numerator
-arrangement.midi_from	MIDI from
 arrangement.overview.overview	Overview
 arrangement.processing	Processing…
 arrangement.remove_from_group	Remove from group
+arrangement.sections.already_has_its_automatic_name	{0} already has its automatic name.
 arrangement.sections.move_earlier	Move earlier
 arrangement.sections.move_later	Move later
-arrangement.sections.reset_to_default	Reset to default
 arrangement.sections.sections	Sections
 arrangement.ungroup	Ungroup
-articulations.action.none	None
 articulations.inspector.all_files	All files
 articulations.inspector.edit_maps	Edit maps…
-articulations.inspector.file_type	File type
-articulations.inspector.import	Import…
-articulations.inspector.remove	Remove
-articulations.manager.actions	Actions
-articulations.manager.channel	Channel
+articulations.inspector.file_type	Articulation maps
+articulations.manager.actions	MIDI actions
+articulations.manager.assign	Assign to track
 articulations.manager.colour	Colour
-articulations.manager.delete	Delete
-articulations.manager.discard	Discard
-articulations.manager.duplicate	Duplicate
-articulations.manager.empty	Empty
 articulations.manager.enabled	Enabled
-articulations.manager.export	Export…
-articulations.manager.file_type	File type
-articulations.manager.group	Group
-articulations.manager.import	Import…
-articulations.manager.instrument	Instrument
-articulations.manager.library	Library
-articulations.manager.name	Name
+articulations.manager.library	Map library
+articulations.manager.map_name	Map name
 articulations.manager.new_map	New map
-articulations.manager.new_name	New name
 articulations.manager.no_group	No group
-articulations.manager.order	Order
-articulations.manager.trigger	Trigger
-articulations.manager.untitled	Untitled
+articulations.manager.short_name	Short name
 articulations.menu.articulation	Articulation
-articulations.menu.clear	Clear
-articulations.menu.default	Default
-articulations.preview.warnings	warnings
+articulations.menu.default_named	Default · {0}
+articulations.preview.title	Import articulation map
 assistant.back	Back
-assistant.chats.delete	Delete
-assistant.chats.empty	Empty
-assistant.chats.new	New
-assistant.chats.untitled	Untitled
-assistant.close	Close
-assistant.copy	Copy
+assistant.chats.days_ago	{0} days ago
+assistant.chats.new	New chat
 assistant.done	Done
-assistant.model.recording	Recording
-assistant.model.settings	Settings
-assistant.next	Next
 assistant.show_me	Show me
+assistant.step_of	Step {0} of {1}
 assistant.tools.allow	Allow
 assistant.tools.arguments	Arguments
-assistant.tools.ask	Ask
 assistant.tools.deny	Deny
 assistant.tools.running	Running
-audio_clip_editor.beats	beats
-audio_clip_editor.off	Off
-audio_clip_editor.reset	Reset
-audio_clip_editor.stereo	Stereo
-automation.lane.hide	Hide
-automation.menu.delete	Delete
-browser.delete	Delete
-browser.right_click_a_device_header	Right-click a device header
-browser.unavailable	Unavailable
-clip_adsr.curve	Curve
-clip_editor.env	Env
-clip_editor.fold	Fold
+automation.menu.show	Show automation
+clip.locate_in_browser	In browser
 clip_editor.hear	Hear
-clip_editor.key	Key
-clip_editor.mode	Mode
-clip_editor.more	More…
-clip_editor.options	Options
 clip_editor.remove_out_of_scale	Remove out of scale
-clip_editor.scale	Scale
+clip_envelope.centre	Centre
+clip_envelope.count	{0} points	plural
 clip_envelope.curve	Curve
 clip_envelope.flip_values	Flip values
-clip_envelope.high	High
 clip_envelope.insert_shape	Insert shape
-clip_envelope.low	Low
 clip_envelope.middle	Middle
-clip_envelope.off	Off
+clip_envelope.of_selected	{0} of {1} selected
 clip_envelope.repeats	Repeats
 clip_envelope.reset_adsr	Reset ADSR
-clip_envelope.reset_velocity	Reset velocity
+clip_envelope.reset_all	Reset all envelopes
 clip_envelope.reverse_time	Reverse time
 clip_envelope.simplify	Simplify
-clip_envelope.smooth	Smooth
+clip_envelope.square	Square
 clip_envelope.step	Step
 clip_envelope.straight	Straight
-clip_envelope.time	time
-clip_envelope.value	Value
 clip_panel.colour_by_articulation	Colour by articulation
 clip_panel.display	Display
+clip_props.auto_expand_midi	Auto expand
+clip_props.lilt_bypass	Bypass
 clip_props.strength	Strength %
-clip_tools.chord	Chord
+clip_props.vibrato_fade	Fade (ms)
+clip_props.vibrato_phase	Phase (rad)
+clip_props.vibrato_rate	Rate (Hz)
 clip_tools.down	Down
+clip_tools.erase_both	Both
+clip_tools.every_note_under_cut	Every note under the cut
+clip_tools.keep_in_scale	Keep drawn notes in the scale
 clip_tools.lasso	Lasso
+clip_tools.line_steps	Steps
 clip_tools.marquee	Marquee
-clip_tools.mute	Mute
-clip_tools.repeat	Repeat
 clip_tools.split	Split
-clip_tools.step	Step
-clip_tools.velocity	Velocity
-command_palette.all	all
-command_palette.filter	Filter
-command_palette.replace	Replace
+clip_tools.up	Up
 commands.activate_deactivate_clip	Activate or deactivate clips
-commands.articulation_maps	Articulation maps
-commands.connect_phone	Connect phone…
 commands.copy_clips_to_session_arrangement	Copy clips to Session or Arrangement
 commands.cycle_clip_names	Cycle clip names
 commands.delete_section_with_content	Delete section with content
@@ -192,13 +151,10 @@ commands.envelope_reverse_time	Reverse envelope time
 commands.envelope_select_all	Select all envelope points
 commands.fit_to_notes	Fit to notes
 commands.fold_the_piano_roll	Fold the piano roll
-commands.freeze_track	Freeze track
-commands.group_tracks	Group tracks
 commands.insert_scene	Insert scene
 commands.launch_scene	Launch scene
 commands.lock_envelopes	Lock envelopes
 commands.loop_record_overdub_replace	Switch MIDI loop recording mode
-commands.midi_learn	MIDI Learn
 commands.midi_routes	MIDI routes
 commands.mixer_in_its_own_window	Mixer in its own window
 commands.move_section_earlier	Move section earlier
@@ -213,7 +169,6 @@ commands.quantize_notes	Quantize notes
 commands.remove_out_of_scale_notes	Remove out-of-scale notes
 commands.reset_section_name	Reset section name
 commands.save_project_as	Save project as
-commands.save_version_with_note	Save version with note…
 commands.select_all_clips	Select all clips
 commands.session_stop_track	Stop selected track
 commands.session_toggle_slot	Toggle selected slot
@@ -221,7 +176,6 @@ commands.settings_appearance	Settings: Appearance
 commands.settings_assistant	Settings: Assistant
 commands.settings_audio	Settings: Audio
 commands.settings_connections	Settings: Connections
-commands.settings_downloads	Downloads…
 commands.settings_editing	Settings: Editing
 commands.settings_gamepads	Settings: Gamepads
 commands.settings_graphics	Settings: Graphics
@@ -236,7 +190,6 @@ commands.settings_plug_ins	Settings: Plug-ins
 commands.settings_remote	Settings: Remote
 commands.settings_shortcuts	Settings: Shortcuts
 commands.show_arrangement	Show Arrangement
-commands.show_mixer	Show mixer
 commands.show_modular	Show Modular
 commands.show_session	Show Session
 commands.show_version_history	Version history…
@@ -251,76 +204,55 @@ commands.transpose_notes_down_an_octave	Transpose notes down an octave
 commands.transpose_notes_up_an_octave	Transpose notes up an octave
 commands.ungroup_tracks	Ungroup tracks
 commands.widen_grid	Widen grid
-control.space_graphs.tail_spectrum	Tail spectrum
 control.value_entry.parameter	Parameter
 control.value_entry.reset_to_default	Reset to default
 control.value_entry.value	Value
-controllers.control.loop	Loop
-controllers.control.record	Record
-controllers.edit.discard	Discard
+controllers.control.fader	Fader {0}
+controllers.control.forward	Forward
+controllers.control.knob	Knob {0}
+controllers.control.page_next	Next page
+controllers.control.page_prev	Previous page
+controllers.count	{0} controllers	plural
+controllers.edit.all_assigned	Every function has a control.
 controllers.edit.keep_editing	Keep editing
+controllers.edit.learn_again	Learn everything again…
 controllers.edit.move_here	Move here
-controllers.edit.none	None
 controllers.edit.search_commands	Search commands
 controllers.menu.bind_to	Bind to
 controllers.menu.not_bound	Not bound
-controllers.menu.reset	Reset
-controllers.menu.reset_pages	Reset pages
+controllers.menu.reset	Back to default
+controllers.menu.title	Controller
 controllers.mode.device	Device
-controllers.mode.volume	Volume
-controllers.pages.add	Add
+controllers.pages.add	Add page
 controllers.pages.empty	Empty
+controllers.pages.knob	Knob {0}
 controllers.pages.page_name	Page name
-controllers.pages.remove	Remove
-controllers.pages.reset	Reset
-controllers.setup.back	Back
-controllers.setup.keep	Keep
-controllers.setup.loop	Loop
-controllers.setup.master	Master
-controllers.setup.metronome	Metronome
-controllers.setup.next	Next
-controllers.setup.play	Play
-controllers.setup.record	Record
-controllers.setup.redo	Redo
-controllers.setup.save	Save
-controllers.setup.stop	Stop
-controllers.setup.stop_all	Stop All
-controllers.setup.tap	Tap
-controllers.setup.undo	Undo
+controllers.pages.reset	Reset pages
+controllers.setup.title	Set up {0}
 controllers.show_device	Show device
-device_chain.clipboard.device	Device
+device_chain.clipboard.devices	{0} devices	plural
 device_chain.clipboard.edit_controller_pages	Edit controller pages…
+device_chain.clipboard.group_into_rack	Group into rack
 device_chain.clipboard.ungroup_rack	Ungroup rack
 device_chain.move.move_to_track	Move to track
-device_chain.move.replace	Replace
-device_chain.remove_device	Remove device
+device_chain.shell.compare	Compare: {0}
 device_chain.shell.fold	Fold
-device_chain.shell.init	Init
-device_chain.shell.next_preset	Next preset
-device_chain.shell.previous_preset	Previous preset
+device_chain.use_saved_device	Use the saved version
 download_jobs.cancelling	Cancelling…
-editing.snap_grid.2_bars	2 Bars
-editing.snap_grid.4_bars	4 Bars
-export.custom	Custom
+dropout_counter.dropouts	{0} dropouts	plural
 export.end	End
 export.export_audio	Export audio
 export.format	Format
 export.full_song	Full song
-graphics.fallback.open	Open…
-history.add_note	Add note
 history.current	Current
 history.current_version	Current version
-history.name	Name
 history.open_copy	Open copy…
 history.remove_note	Remove note
 history.switch_to_this_version	Switch to this version…
 history.version	Version
 history.version_name	Version name
 history.version_note	Version note
-history.what_changed_in_this_version	What changed in this version?
 install_approval.approve	Approve
-install_approval.deny	Deny
-install_approval.remove	Remove
 keys.arr_move_to_track_down	Move clips to track below
 keys.arr_move_to_track_up	Move clips to track above
 keys.arr_nudge_fine_left	Nudge clips left finely
@@ -345,11 +277,11 @@ keys.envelope_move_up	Move envelope points up
 keys.envelope_move_up_fine	Move envelope points up finely
 keys.fixed.pan_the_canvas	Pan the canvas
 keys.fixed.space_drag	Space+drag
-keys.group.browser	Browser
 keys.group.clip_tools	Clip tools
-keys.group.pattern	Pattern
 keys.modular_bypass	Bypass selected Modular device
 keys.modular_fit	Fit Modular nodes to view
+keys.notes_octave_down	Octave down
+keys.notes_octave_up	Octave up
 keys.notes_velocity_down	Velocity down
 keys.notes_velocity_up	Velocity up
 keys.roll_lengthen	Lengthen notes
@@ -362,228 +294,291 @@ keys.roll_velocity_down	Lower note velocity
 keys.roll_velocity_down_fine	Lower note velocity finely
 keys.roll_velocity_up	Raise note velocity
 keys.roll_velocity_up_fine	Raise note velocity finely
-keys.scope.browser	Browser
-keys.scope.devices	Devices
-keys.scope.global	Global
-keys.scope.modular	Modular
-keys.scope.piano_roll	Piano roll
 keys.session_launch_selection	Launch selected slot or scene
 keys.session_rename	Rename selected slot or scene
 keys.ui.confirm	Confirm
-keys.ui.default	Default
 keys.ui.edited_only	Edited only
-keys.ui.reset_to_default	Reset to default
+keys.ui.reset_all_title	Reset all shortcuts?
 keys.view_cycle_detail_tab	Cycle detail tabs
-keys.view_open_menu	Open menu
+keys.view_open_menu	Open the menu
 main.adaptive_grid	Adaptive grid
 main.audio_dropouts_since_the_device	Audio dropouts since the device started. Click to reset.
 main.audio_format.audio_settings	Audio settings…
-main.audio_format.buffer_size	Buffer size
 main.audio_format.device_default	Device default
 main.audio_format.driver_settings	Driver settings…
 main.audio_format.exclusive_mode_uses_the_devices	Exclusive mode uses the device's own buffer.
-main.browser.preset_name	Preset name
 main.commands.nothing_to_undo	Nothing to undo
 main.commands.open_the_session_view_first	Open the Session view first.
 main.commands.snap_off	Snap off
 main.connect_phone	Connect phone…
-main.detail.audio	Audio
-main.detail.midi_from	MIDI from
 main.detail_window.select_a_clip_in_the	Select a clip in the arrangement.
-main.done	Done
 main.downloads.dismiss	Dismiss
-main.files.export	Export…
 main.files.exporting_stems	Exporting stems…
-main.files.import_audio	Import audio…
-main.files.new_project	New project
-main.files.open_project	Open project…
+main.files.import_audio	Import audio
+main.files.opened	Opened {0}
+main.files.saved	Saved {0}
 main.flatten	Flatten
 main.freeze.discard_edits	Discard edits
 main.freeze.done_re_freeze	Done (re-freeze)
 main.freeze.edit_source	Edit source
 main.freeze.freeze_track	Freeze track
+main.freeze.freeze_tracks	Freeze {0} tracks
 main.freeze.freezing_tracks	Freezing tracks…
 main.freeze.frozen	Frozen
 main.freeze.track_flattened_to_audio	Track flattened to audio
 main.freeze.track_unfrozen	Track unfrozen
 main.freeze.unfreeze_track	Unfreeze track
-main.gamepad.octave	Octave
-main.gamepad.velocity	Velocity
+main.freeze.unfreeze_tracks	Unfreeze {0} tracks
+main.gamepad.octave	Octave +
+main.gamepad.octave_2	Octave −
 main.history.switch_version	Switch version
-main.insert_scene	Insert scene
 main.live_freeze	Live freeze
-main.lock_envelopes	Lock envelopes
-main.measuring	Measuring
 main.menu.clip_names_every_clip	Clip names: Every clip
 main.menu.cut_clip	Cut clip
 main.menu.nothing_to_redo	Nothing to redo
-main.menu.nothing_to_undo	Nothing to undo
-main.missing_plugins.install	Install
-main.mixer_in_its_own_window	Mixer in its own window
-main.narrow_grid	Narrow grid
-main.pad	Pad
+main.menu.select_a_time_range_first	Select a time range first.
 main.paste_bounced.pasted_bounced_audio	Pasted bounced audio
-main.play_pause	Play / Pause
 main.recovery.discard	Discard
-main.rendering	Rendering
+main.remote.phones_connected	{0} phones connected	plural
 main.sample_rate_and_buffer_size	Sample rate and buffer size
-main.saved_devices.delete	Delete
-main.saved_devices.export	Export…
-main.saved_devices.import	Import…
 main.snap_to_grid	Snap to grid
-main.split_at_playhead	Split at playhead
 main.stems.preparing_audio	Preparing audio
 main.switch_between_bars_and_time	Switch between bars and time
-main.toggle_browser	Toggle browser
 main.toggle_meter_track	Time signature track
-main.toggle_sections	Toggle sections
-main.updates.check_for_updates	Check for updates…
 main.updates.update_available	Update available
-main.widen_grid	Widen grid
+metronome.built_in_sound	Built-in click
 metronome.choose	Choose…
+metronome.choose_sound	Choose audio file
+metronome.clicks	Clicks per bar
 metronome.count_in	Count-in
+metronome.fewer	Remove a click
 metronome.grid_accents	Grid accents
 metronome.grid_subdivisions	Grid subdivisions
-metronome.more	More…
+metronome.more	Add a click
 metronome.muted	Muted
 metronome.normal	Normal
 metronome.options	Options
-metronome.pattern	Pattern
+metronome.pattern	Click pattern
+metronome.preset_common_time	4/4 · Common time
 metronome.preset_name	Preset name
+metronome.preset_waltz	3/4 · Waltz
 metronome.preview	Preview
+metronome.region_changed	The meter region changed. Reopen the editor.
 metronome.reset	Reset
 metronome.sounds	Sounds
+metronome.sounds_hint	A short audio file, up to 2 seconds.
 metronome.strong	Strong
-midi.accent	Accent
-midi.down	Down
-midi.generators.voices	Voices
+metronome.tempo	{0} BPM
+metronome.use_built_in	Use the built-in click
+midi.cycles	Cycles
+midi.generators.accent_vel	Accent Vel
+midi.generators.accents	Accents
+midi.generators.arch	Arch
+midi.generators.cluster	Cluster
+midi.generators.contour	Contour
+midi.generators.density	Density
+midi.generators.drop_2	Drop 2
+midi.generators.euclidean	Euclidean
+midi.generators.exponential	Exponential
+midi.generators.grows_every_note_into_a	Grows every note into a chord, voiced the way you would play it.
+midi.generators.lays_down_a_pattern_that	Lays down a pattern that leans on the strong beats, as densely as you ask.
+midi.generators.learns_the_clips_intervals_and	Learns the clip's intervals and rhythm, then writes a new take in the same voice.
+midi.generators.logarithmic	Logarithmic
+midi.generators.melodic_steps	Melodic Steps
+midi.generators.pitch_var	Pitch Var
+midi.generators.power	Power
+midi.generators.pulses	Pulses
+midi.generators.random_walk	Random Walk
+midi.generators.rhythm	Rhythm
+midi.generators.rhythm_var	Rhythm Var
+midi.generators.seed	Seed
+midi.generators.spreads_a_number_of_hits	Spreads a number of hits as evenly as a number of steps allows.
+midi.generators.stacks	Stacks
+midi.generators.traces_a_curve_across_the	Traces a curve across the clip and drops a note wherever it passes a step.
+midi.generators.valley	Valley
+midi.generators.variation	Variation
+midi.generators.vel_falloff	Vel Falloff
+midi.generators.vel_follows	Vel Follows
+midi.generators.vel_var	Vel Var
+midi.generators.voicing	Voicing
+midi.generators.zigzag	Zigzag
+midi.in_scale	In Scale
 midi.interval	Interval
 midi.octaves	Octaves
-midi.randomize.bar	Bar
-midi.randomize.name	Name
-midi.randomize.octave	Octave
-midi.randomize.rate	Rate
-midi.randomize.scale	Scale
-midi.randomize.timing	Timing
-midi.randomize.velocity	Velocity
-midi.rate	Rate
-midi.steps	Steps
+midi.ramp_down	Ramp Down
+midi.ramp_up	Ramp Up
+midi.randomize.bar	Lock bar
+midi.randomize.description	Vary existing notes with Nota Random. Timing can move earlier or later. Match the locked bar and seed to repeat a roll.
+midi.randomize.even	Even
+midi.randomize.gauss	Gauss
+midi.randomize.name	Randomize
+midi.randomize.note	Note ±
+midi.randomize.octave	Octave ±
+midi.randomize.per_bar	Per bar
+midi.randomize.per_note	Per note
+midi.randomize.scale	Stay in scale
+midi.randomize.timing	Timing ±
+midi.randomize.velocity	Velocity ±
+midi.randomize.walk	Walk
+midi.rotate	Rotate
+midi.s_curve	S-Curve
+midi.transforms.alternate	Alternate
+midi.transforms.arpeggiate	Arpeggiate
+midi.transforms.bends_the_time_axis_so	Bends the time axis so a phrase accelerates, drags or breathes.
+midi.transforms.blend	Blend
+midi.transforms.breaks_chords_into_a_running	Breaks chords into a running sequence.
+midi.transforms.centre_out	Centre Out
+midi.transforms.chance	Chance
 midi.transforms.chord	Chord
-midi.transforms.curve	Curve
-midi.transforms.flatten	Flatten
+midi.transforms.chromatic	Chromatic
+midi.transforms.chunk	Chunk
+midi.transforms.connect	Connect
+midi.transforms.converge	Converge
+midi.transforms.decorates_notes_with_grace_notes	Decorates notes with grace notes, trills and rolls.
+midi.transforms.direction	Direction
+midi.transforms.distance	Distance
+midi.transforms.diverge	Diverge
+midi.transforms.down_up	Down-Up
+midi.transforms.draws_a_curve_through_the	Draws a curve through the velocities instead of editing them one by one.
+midi.transforms.fill	Fill
+midi.transforms.fills_the_gaps_between_notes	Fills the gaps between notes with runs that walk to the next pitch.
+midi.transforms.fixed	Fixed
+midi.transforms.flam	Flam
+midi.transforms.grace	Grace
 midi.transforms.humanize	Humanize
+midi.transforms.in_scale	In scale
+midi.transforms.keep_ends	Keep Ends
+midi.transforms.max_steps	Max Steps
+midi.transforms.mirror_pitch	Mirror Pitch
 midi.transforms.mode	Mode
-midi.transforms.reverse_time	Reverse time
-midi.transforms.snap_to_grid	Snap to grid
+midi.transforms.mordent	Mordent
+midi.transforms.ornament	Ornament
+midi.transforms.per_pitch	Per Pitch
+midi.transforms.period	Period
+midi.transforms.pulls_notes_onto_the_grid	Pulls notes onto the grid, with swing and a strength short of rigid.
+midi.transforms.pulls_pitch_and_rhythm_apart	Pulls pitch and rhythm apart and puts them back together differently.
+midi.transforms.quantize_ends	Quantize Ends
+midi.transforms.recombine	Recombine
+midi.transforms.reverse_pitch	Reverse Pitch
+midi.transforms.reverse_time	Reverse Time
+midi.transforms.rewrites_note_lengths_from_staccato	Rewrites note lengths — from staccato through legato to overlapping.
+midi.transforms.roll	Roll
+midi.transforms.rolls_the_notes_of_a	Rolls the notes of a chord out in time instead of hitting them together.
+midi.transforms.rotate_pitch	Rotate Pitch
+midi.transforms.scale_length	Scale Length
+midi.transforms.shuffle_both	Shuffle Both
+midi.transforms.shuffle_pitch	Shuffle Pitch
+midi.transforms.shuffle_rhythm	Shuffle Rhythm
+midi.transforms.snap_to_grid	Snap to Grid
+midi.transforms.span	Span
+midi.transforms.strum	Strum
+midi.transforms.style	Style
+midi.transforms.swing	Swing
+midi.transforms.tension	Tension
+midi.transforms.time_warp	Time Warp
+midi.transforms.to_next_note	To Next Note
+midi.transforms.trill	Trill
+midi.transforms.turn	Turn
+midi.transforms.type	Type
+midi.transforms.up_down	Up-Down
+midi.transforms.vel_decay	Vel Decay
+midi.transforms.vel_slope	Vel Slope
+midi.transforms.velocity_shaper	Velocity Shaper
+midi.transforms.warp_lengths	Warp Lengths
+midi_input.all_channels	All channels
 midi_input.channel	Channel
-midi_input.menu	Menu
-midi_input.ports.menu	Menu
-midi_input.ports.none	None
+midi_input.channel_n	Channel {0}
+midi_input.no_input	No input
+midi_input.ports.menu	Ports and channels…
 midi_map.invert	Invert
-midi_map.master_volume	Master volume
-midi_roles.add	Add
-midi_roles.none	None
+midi_map.launch_clip	Launch · {0} · {1}
+midi_map.launch_scene	Launch · {0}
+midi_roles.add	Add role
 midi_roles.rebind	Rebind
-midi_roles.unused	Unused
-midi_routes.empty	Empty
-midi_tools.add	Add
-midi_tools.generate	Generate
-midi_tools.parameters	Parameters
+midi_roles.title	MIDI output roles
 midi_tools.reroll	Reroll
+mixer.add_device	Add device
 mixer.cue	Cue
-mixer.master	Master
+mixer.cue_no_output	No cue output
 mixer.older_project	Older project
-mixer.output	Output
 mixer.pan_law	Pan law
-mixer.stereo	Stereo
+modular.add_2	Add
 modular.audio_in	Audio in
-modular.delete	Delete
-modular.env	Env
+modular.depth	Depth
 modular.global	Global
-modular.global_dry	Dry
-modular.global_main_port	Main
+modular.global_cv_target	CV target parameter
+modular.global_disconnect_key	Disconnect sidechain
 modular.global_midi_key	MIDI key
 modular.global_missing_source	Missing source
-modular.global_pass_through	Thru
-modular.global_send_port	Send
+modular.global_rack_gain	Gain {0}%
+modular.global_rack_mix	Wet {0}% · Gain {1}%
+modular.global_select_range	Select {0}–{1}
+modular.global_selected_paths	Selected paths
 modular.global_sidechain	Sidechain
-modular.invert	Invert
-modular.mode	Mode
-modular.parameter	Parameter
-modular.rate	Rate
+modular.picker_no_matches	No matching parameters
 modular.remove_connection	Remove connection
-modular.scale	Scale
-modular.smooth	Smooth
-modular.sync	Sync
 monitor.average	Average
 monitor.core	Core
 monitor.dropouts	Dropouts
-monitor.interval	Interval
 monitor.live	Live
-monitor.overview	Overview
+monitor.load	DSP load
+monitor.now	Now
 monitor.paused	Paused
-monitor.peak	Peak
-monitor.reset	Reset
+monitor.reset	Reset history
 monitor.resume	Resume
-monitor.settings	Settings
+monitor.title	DSP monitor
 monitor.unavailable	Unavailable
 mosaic_create.octave	Octave
 palette.search.actions	Actions
-palette.targets.instrument	Instrument
 pattern.all_rows	All rows
 pattern.detect_from_notes	Detect from notes
 pattern.more	More…
-pattern.octave_down	Octave down
-pattern.octave_up	Octave up
-pattern.pitch	Pitch
+pattern.page_bars	Bars
 piano_roll.controllers.other_cc	Other CC
 piano_roll.expression.bend	Bend
 piano_roll.join_notes	Join notes
-piano_roll.lanes.add	Add
-piano_roll.lanes.lane	Lane
+piano_roll.lanes.add	Add controller lane
 piano_roll.reset_velocity	Reset velocity
-piano_roll.split_at_playhead	Split at playhead
 piano_roll.split_note	Split note
 preferences.accent	Accent
-preferences.add_folder	Add folder…
-preferences.all	all
 preferences.alt_click_a_queued_launch	Alt+click a queued launch
 preferences.alt_while_dragging	Alt while dragging
 preferences.any_button	Any button
 preferences.apply_and_keep_the_palette	Apply and keep the palette open
-preferences.assistant.filter	Filter
-preferences.assistant.key	Key
+preferences.arrangement_clip_loop_drag	Drag bottom-right clip corner
+preferences.asio_caps	ASIO
+preferences.assistant.filter	Filter models
 preferences.assistant.model_name	Model name
 preferences.assistant.on_this_computer	On this computer
-preferences.assistant.refresh	Refresh
-preferences.assistant.source	Source
+preferences.assistant.title	Assistant model
 preferences.audio_clip_editor	Audio clip editor
-preferences.bars	Bars
 preferences.buffer_size	Buffer size
-preferences.choose	Choose…
 preferences.click_a_device	Click a device
 preferences.click_a_rhythm_voice	Click a Rhythm voice
 preferences.click_empty_grid	Click empty grid
 preferences.click_wave_spec	Click Wave / Spec
 preferences.clips	Clips
+preferences.clips_tinted	Tinted
 preferences.colour_theme	Colour theme
 preferences.connections.disconnect	Disconnect
-preferences.connections.failed	Failed
 preferences.connections.open_github	Open GitHub
-preferences.connections.unavailable	Unavailable
-preferences.controllers.automatic	Automatic
+preferences.connections.title	Connections
 preferences.controllers.plain_midi	Plain MIDI
+preferences.controllers.reload	Reload profiles
 preferences.cpu_check	CPU check
 preferences.custom	Custom
 preferences.dark	Dark
 preferences.default	Default
-preferences.device_default	Device default
+preferences.detail_icons	Icons
+preferences.detail_tabs	Detail panel tabs
+preferences.detail_text	Text
 preferences.double_click_a_panel_edge	Double-click a panel edge
 preferences.double_click_a_track_header	Double-click a track header
 preferences.double_click_loop_brace	Double-click loop brace
 preferences.double_click_overview	Double-click overview
-preferences.downloads	Downloads
+preferences.downloads	Downloads…
 preferences.downloads.ai_models	AI models…
+preferences.downloads.themes	Themes
 preferences.drag_a_device_header	Drag a device header
 preferences.drag_a_device_onto_a	Drag a device onto a track
 preferences.drag_an_audio_clip_onto	Drag an audio clip onto Sampler
@@ -594,110 +589,98 @@ preferences.drag_note_edge	Drag note edge
 preferences.drag_section_edge	Drag section edge
 preferences.drag_the_track_list_edge	Drag the track list edge
 preferences.drag_velocity_stem	Drag velocity stem
-preferences.driver_settings	Driver settings…
+preferences.eq_double_click	Double-click EQ graph
 preferences.face_buttons	Face buttons
 preferences.follow_system	Follow system
 preferences.graphics.automatic	Automatic
+preferences.graphics.card	Graphics card
+preferences.graphics.card_high_performance	High performance
+preferences.graphics.card_power_saving	Power saving
 preferences.graphics.in_use	In use
+preferences.graphics.presentation	Frame presentation
+preferences.graphics.presentation_compatibility	Compatibility
+preferences.graphics.presentation_low_latency	Low latency
 preferences.graphics.rendering	Rendering
-preferences.install	Install
+preferences.inputs_pairs	Stereo pairs
 preferences.layout.bottom	Bottom
 preferences.layout.browser	Browser
 preferences.layout.center	Center
-preferences.layout.preview	Preview
-preferences.left	Left
+preferences.layout.clip_panel	Clip editor panel
 preferences.light	Light
 preferences.look	Look
-preferences.measuring	Measuring
+preferences.look_classic	Classic
+preferences.measuring	Measuring…
 preferences.menu_bar	Menu bar
+preferences.menu_bar_hidden	Hidden
+preferences.menu_bar_shown	Shown
 preferences.move_only_the_section_marker	Move only the section marker
 preferences.no_inputs_on_this_driver	No inputs on this driver.
 preferences.outputs	Outputs
+preferences.outputs_click	Click
+preferences.outputs_click_level	Click level
+preferences.outputs_main	Main
 preferences.phrase_lines	Phrase lines
 preferences.play_test_tone	Play test tone
 preferences.plenty_of_headroom	Plenty of headroom.
-preferences.plugins.deactivate	Deactivate
+preferences.plugins.detected_plugins	Detected plug-ins
 preferences.plugins.effect	Effect
-preferences.plugins.enabled	Enabled
-preferences.plugins.format	Format
 preferences.plugins.format_priority	Format priority
-preferences.plugins.keep	Keep
 preferences.plugins.move_down	Move down
+preferences.plugins.move_format_up	Move {0} up
 preferences.plugins.move_up	Move up
-preferences.plugins.name	Name
+preferences.plugins.no_plugins	No plug-ins detected.
+preferences.plugins.review_changed	The plug-in list changed. Review the updated list.
 preferences.plugins.review_duplicates	Review duplicates
+preferences.plugins.vendor	Vendor
 preferences.port	Port
-preferences.racks	Racks
 preferences.refresh	Refresh
+preferences.remote.days_ago	{0} days ago
 preferences.remove	Remove
 preferences.rename_it	Rename it
 preferences.rename_the_track	Rename the track
-preferences.right	Right
 preferences.right_click_a_device_header	Right-click a device header
 preferences.right_click_header_or_grid	Right-click header or grid
 preferences.right_click_ruler	Right-click ruler
+preferences.roll_middle_drag	Middle-button drag
 preferences.sample_folders	Sample folders
-preferences.skins.duplicate	Duplicate
+preferences.skins.open_folder	Open themes folder
+preferences.skins.problems_heading	Some theme files could not be loaded
+preferences.skins.user_tag	User theme
 preferences.smooth	Smooth
 preferences.solid	Solid
 preferences.source	Source
-preferences.step	Step
 preferences.step_through_the_demo_tracks	Step through the demo tracks
 preferences.sticks_triggers	Sticks / triggers
 preferences.stop_tone	Stop tone
-preferences.store.effect	Effect
 preferences.system_default	System default
 preferences.text_size	Text size
-preferences.theme_registry.empty	Empty
-preferences.theme_registry.install	Install
-preferences.theme_registry.installed	Installed
-preferences.theme_registry.refresh	Refresh
+preferences.text_size_larger	Larger
+preferences.text_size_largest	Largest
+preferences.text_size_smaller	Smaller
+preferences.theme_registry.view_pr	View pull request
 preferences.track_headers	Track headers
-preferences.velocity	Velocity
 preferences.velocity_wheel	Velocity wheel
 preferences.version_history	Version history
 preferences.waveform	Waveform
 preferences.wheel_over_a_note	Wheel over a note
-preview_player.rendering	Rendering
-progress.cancelling	Cancelling…
-record_input_pick.stereo_pairs	Stereo pairs
+preview_player.previewing	Previewing {0}
 record_mode.overdub	Overdub
-remote.connect.allow	Allow
-remote.connect.automatic	Automatic
-remote.connect.connect_phone	Connect phone…
 remote.connect.connected	Connected
-scripts.can.read	Read
-scripts.close	Close
-scripts.confirm.allow	Allow
+remote.connect.ms	{0} ms · {1}
+remote.connect.ms_weak_network	{0} ms · weak network
+remote.connect.usb_ms	USB · {0} ms · {1}
+scripts.close	Close Scripts
 scripts.console	Console
-scripts.console.clear	Clear
-scripts.draft.allow	Allow
-scripts.draft.discard	Discard
-scripts.empty	Empty
+scripts.find	Find scripts
 scripts.form.selected_track	Selected track
-scripts.import	Import…
 scripts.inspector.listens_to	Listens to
-scripts.inspector.name	Name
-scripts.inspector.parameters	Parameters
-scripts.menu.delete	Delete
-scripts.menu.export	Export…
 scripts.menu.update_library	Update library
+scripts.new_patch	New tool patch
 scripts.palette.your_tools	Your tools
-scripts.param.device	Device
-scripts.param.text	Text
-scripts.patch.bar	Bar
-scripts.patch.open	Open…
-scripts.review.new	New
-scripts.review.off	Off
-scripts.tag.off	Off
-scripts.trust.allow	Allow
 scripts.trust.keep_off	Keep off
-scripts.untitled	Untitled
 scripts.yes	Yes
 session.captured	Captured
 session.grid.add_stop_button	Add stop button
-session.grid.add_track	Add track
-session.grid.all	all
 session.grid.bypass_follow_actions	Bypass follow actions
 session.grid.cancel_launch	Cancel launch
 session.grid.capture_playing_clips_below	Capture playing clips below
@@ -708,29 +691,21 @@ session.grid.delete_scene	Delete scene
 session.grid.double_length	Double length
 session.grid.halve_length	Halve length
 session.grid.insert_scene_below	Insert scene below
-session.grid.launch_scene	Launch scene
 session.grid.remove_stop_button	Remove stop button
 session.grid.restore_follow_actions	Restore follow actions
-session.grid.scene	Scene
-session.grid.stop_all_clips	Stop all clips
 session.grid.stop_scene	Stop scene
 session.inspector.16_bars	16 bars
-session.inspector.2_bars	2 Bars
-session.inspector.4_bars	4 Bars
-session.inspector.8_bars	8 Bars
-session.inspector.bypassed	Bypassed
-session.inspector.global	Global
+session.inspector.2_bars	2 bars
+session.inspector.4_bars	4 bars
+session.inspector.8_bars	8 bars
 session.inspector.next	Next
 session.inspector.previous	Previous
 session.inspector.removed	Removed
 session.inspector.repeat	Repeat
-session.inspector.trigger	Trigger
-session.inspector.velocity	Velocity
-session.landing.off	Off
 session.launch	Launch
+session.mixer.send	Send
 session.record_here	Record here
 session.recording	Recording
-session.take_length.open	Open…
 session.the_slot_below_is_taken	The slot below is taken.
 session.toolbar.1_bar	1 Bar
 session.toolbar.2_bars	2 Bars
@@ -742,181 +717,123 @@ session.toolbar.more_session_controls	More Session controls
 session.toolbar.show_mixer	Show mixer
 session.toolbar.stop_all	Stop All
 snap_chip.dotted	Dotted
-snap_chip.snap_to_grid	Snap to grid
 snap_chip.triplets	Triplets
 soundfont.search_presets	Search presets
-stereo_map.muted	Muted
-transport.bars	Bars
-transport.count_in	Count-in
-transport.recording	Recording
+tag_editor.add_tag	Add tag
+transport.bars	bars
 transport.time	time
-welcome.dismiss	Dismiss
 whats_new.all_changes	All changes
-custom.card.allow	Allow
 custom.editor.applied	Applied —
 device.aurora.import	Import…
+device.aurora.loading	Loading…
 device.aurora.oct	Oct
 device.aurora.remove_imported_table	Remove imported table
-device.auto_filter.hold	HOLD
-device.auto_filter.modulation	Modulation
+device.auto_filter.hold	Hold
 device.auto_filter.stereo	Stereo
 device.auto_gain.waiting_for_signal	Waiting for signal
-device.auto_shift.key	Key
 device.auto_shift.listening	Listening…
 device.auto_shift.no_note_held	No note held
 device.bypassed	Bypassed
-device.card.bypassed	Bypassed
 device.card.init	Init
 device.card.next_preset	Next preset
 device.card.previous_preset	Previous preset
-device.card.value	Value
-device.ceiling.measuring	Measuring
 device.chamber.algorithm	Algorithm
 device.chamber.dry	Dry
-device.chamber.frozen	Frozen
 device.chamber.high	High
 device.chamber.load_impulse_response	Load impulse response…
-device.chamber.low	Low
 device.chamber.mix	Mix %
-device.chamber.mod	Mod
-device.chamber.off	Off
 device.chamber.reversed	Reversed
-device.chorus.voice	Voice
-device.color.custom	Custom
-device.color.dry	Dry
-device.color.major	Major
-device.color.manual_notes	Manual notes
-device.color.minor	Minor
+device.color.fft_value	FFT {0}
 device.color.tuned	Tuned
-device.compressor.dynamics	Dynamics
+device.consort.env_tab	Env
+device.consort.filters_tab	Filters
 device.crush.grit	Grit
 device.delay.loop_held_no_decay	Loop held · no decay
-device.delay.repeats	Repeats
-device.delay.stereo	Stereo
-device.dynamic_eq.auto	Auto
-device.dynamic_eq.key	Key
-device.dynamic_eq.menu.dynamics	Dynamics
 device.dynamic_eq.timing	Timing
-device.env.curve	Curve
+device.env.stage_letters	ADSR
 device.eq.ch.left	Left
 device.eq.ch.right	Right
-device.eq.ch.stereo	Stereo
 device.eq.listen	Listen
-device.eq.match.none	None
 device.eq.match.pink_target	Pink target
-device.eq.match.preview	Preview
-device.eq.match.ready	Ready
-device.eq.match.reset	Reset
-device.eq.menu.channel	Channel
-device.eq.menu.delete_band	Delete band
+device.eq.match.title	EQ Match
 device.eq.menu.reset_band	Reset band
 device.eq.menu.slope	Slope
 device.eq.menu.solo_band	Solo band
-device.eq.phase.zero	Zero
-device.eq.qual.high	High
+device.eq.phase_label	Phase
 device.eq.qual.low	Low
 device.eq.scale	Scale
-device.external_midi.channel	Channel
+device.external_midi.channel_n	Channel {0}
 device.external_midi.manage_roles	Manage roles…
 device.external_midi.no_outputs_connected	No outputs connected
-device.external_midi.none	None
 device.external_midi.not_connected	Not connected
-device.external_midi.output	Output
-device.fusion.clear	Clear
-device.fusion.filters	Filters
 device.fusion.keep	Keep
-device.fusion.mute	Mute
-device.fusion.off	Off
-device.fusion.pitch	Pitch
-device.fusion.processing	Processing…
 device.fusion.punch	Punch
-device.fusion.smooth	Smooth
-device.fusion.solo	Solo
 device.fusion.voice	Voice
-device.lens.no_key	No key
-device.mosaic.detect_from_file_name	Detect from file name
-device.mosaic.empty	Empty
+device.keys.ringing_out	{0} ringing out
+device.keys.voices	{0} / {1} voices
+device.lens.period_ms_hz	Period {0} ms · {1} Hz
+device.mosaic.import_groups	Groups
 device.mosaic.open_in_sample	Open in Sample
-device.mosaic.snap_to_zero	Snap to zero
-device.mosaic.trim_silence	Trim silence
+device.mosaic.voices_tab	Voices
 device.pentad.re_roll_the_vintage_seed	Re-roll the vintage seed
 device.plugin.close_editor	Close editor
-device.plugin.load.failed	Failed
 device.plugin.load.give_up	Give up
 device.plugin.load.keep_waiting	Keep waiting
-device.plugin.load.reason.failed	Failed
-device.plugin.load.reason.removed	Removed
 device.plugin.load.try_again	Try again
 device.plugin.open_editor	Open editor
 device.prism.detector	Detector
 device.prism.gain_reduction	Gain reduction
+device.rack.chains.sel	Sel {0}–{1}
 device.rack.drum.choke_group	Choke group
-device.rack.drum.off	Off
 device.rack.drum.open_chain	Open chain
 device.rack.drum.pad	Pad
 device.rack.drum.remove_pad	Remove pad
 device.rack.macros.all	all
 device.rack.remove_device	Remove device
-device.random.preview	Preview
-device.reverb.mod	Mod
-device.rhythm.load_sample	Load sample
+device.random.drop	Drop
+device.rhythm.load_sample	Load sample…
 device.sampler.analyzing	Analyzing…
 device.sampler.beats	beats
-device.sampler.bpm	BPM
 device.sampler.detect_bpm	Detect BPM
 device.sampler.detect_from_file_name	Detect from file name
-device.sampler.gate	Gate %
+device.sampler.lfo_sine	Sine
+device.sampler.lfo_sync	Sync
 device.sampler.manual	Manual
-device.sampler.mod_wheel	Mod wheel
-device.sampler.remove	Remove
+device.sampler.mod_wheel_entry	Mod wheel
 device.sampler.slice	Slice
 device.sampler.snap_to_zero	Snap to zero
-device.sampler.sync	Sync
+device.sampler.spread	Spread
+device.sampler.tab_mod	Mod
+device.sampler.thru	Thru
 device.sampler.trigger	Trigger
 device.sampler.trim_silence	Trim silence
 device.sampler.wheels	Wheels
-device.shifter.bend	Bend
-device.shifter.down	Down
-device.shifter.hold	HOLD
+device.shifter.amount	Amount
 device.shifter.lfo	LFO
 device.shifter.ms	ms
-device.shifter.none	None
 device.shifter.pitch	Pitch
+device.shifter.random	Random
 device.shifter.rate	Rate
-device.shifter.source	Source
 device.shifter.spin	Spin
-device.shifter.sync	Sync
-device.strata.count_in	Count-in
+device.shifter.triangle	Triangle
+device.strata.count_in	count-in
 device.strata.feedback	Feedback
-device.strata.recording	Recording
+device.strata.layer_n	Layer {0}
 device.twin.learn	Learn
 device.twin.no_target	No target
 device.twin.rec_motion	Rec motion
 device.twin.rest	Rest
+device.twin.to_clip	To clip
 device.valve.tone	Tone
 device.vocoder.carrier	Carrier
-patch.box.audio_in	Audio in
-patch.card.off	Off
-patch.card.parameter	Parameter
-patch.card.remove	Remove
+patch.card.params	Parameters
 patch.card.show_value	Show value
 patch.card.size	Size
 patch.card.tap	Tap
-patch.card.text	Text
-patch.chip.all	all
-patch.device.audio	Audio
-patch.device.back	Back
-patch.device.start	Start
-patch.device.trigger	Trigger
-patch.fit	Fit
-patch.formula.outputs	Outputs
-patch.inspect.device	Device
+patch.card.type_knob	Knob
+patch.device.back	Back to the patch
+patch.device.control	control
+patch.device.convert	Convert to code
+patch.device.start	Start a patch
 patch.inspect.not_wired	Not wired
-patch.inspect.outputs	Outputs
-patch.inspect.remove	Remove
-patch.kind.value	Value
-patch.listening	Listening…
-patch.new_name	New name
-patch.type.text	Text
-patch.zoom_in	Zoom in
-patch.zoom_out	Zoom out
+patch.show_script	Show as script

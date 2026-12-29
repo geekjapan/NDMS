@@ -64,7 +64,7 @@ impl RackEditor<'_> {
             } else {
                 "Approved for this project session"
             }));
-            if ui.button("Revoke approval").clicked() {
+            if ui.button(loc("Revoke approval")).clicked() {
                 *self.custom_action = Some(Action::Revoke { stamp, device });
             }
             if let Some(status) = custom_devices::fault_status(telemetry) {
@@ -74,16 +74,18 @@ impl RackEditor<'_> {
                 }
             }
         } else {
-            ui.label(theme::secondary("Inactive until approved"));
+            ui.label(theme::secondary(loc("Inactive until approved")));
         }
-        ui.collapsing("Review saved source", |ui| {
+        ui.collapsing(loc("Review saved source"), |ui| {
             let mut text = review.source.as_str();
             ui.add(
                 egui::TextEdit::multiline(&mut text)
                     .code_editor()
                     .desired_width((ui.available_width() - 12.).max(32.)),
             );
-            if !approved && review.validation.is_ok() && ui.button("Approve this version").clicked()
+            if !approved
+                && review.validation.is_ok()
+                && ui.button(loc("Approve this version")).clicked()
             {
                 *self.custom_action = Some(Action::Approve {
                     stamp,
@@ -114,13 +116,13 @@ impl RackEditor<'_> {
                     .char_limit(custom_devices::SOURCE_LIMIT)
                     .desired_width((ui.available_width() - 12.).max(32.)),
             );
-            ui.label(theme::secondary(
+            ui.label(theme::secondary(loc(
                 "After saving, review and approve the new version.",
-            ));
+            )));
             if ui
                 .add_enabled(
                     draft != review.source,
-                    egui::Button::new("Save rack source"),
+                    egui::Button::new(loc("Save rack source")),
                 )
                 .clicked()
             {

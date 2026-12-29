@@ -160,7 +160,7 @@ fn levels(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
         };
         let (rect, response) = ui.allocate_exact_size(egui::vec2(9., 9.), egui::Sense::hover());
         ui.painter().circle_filled(rect.center(), 3., color);
-        response.on_hover_text("Limiter gain reduction");
+        response.on_hover_text(loc("Limiter gain reduction"));
         if active {
             ui.small(format!("{reduction:.1} dB GR"));
         }

@@ -2,6 +2,7 @@
 // The spectrum, transfer and detector controls follow Nota PrismViews at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::settings::loc;
 use eframe::egui::{self, Color32, Pos2, Rect, Shape, Stroke, Ui, epaint::Mesh};
 
 use super::compact::{Controls, PERCENT, Scale, WIDE, card_columns, number_row};
@@ -203,7 +204,7 @@ fn overview(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, bands: &mut
                     band == bands.selected,
                     format!("{name} · {above} / {below}"),
                 )
-                .on_hover_text("Above / below threshold ratios")
+                .on_hover_text(loc("Above / below threshold ratios"))
                 .clicked()
             {
                 bands.selected = band;

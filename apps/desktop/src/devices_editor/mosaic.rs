@@ -173,7 +173,7 @@ fn show_loading(ui: &mut Ui, progress: MosaicProgress) {
         progress.pcm_bytes as f64 / divisor,
         estimated as f64 / divisor
     )))
-    .on_hover_text("Decoded audio / estimated total in memory");
+    .on_hover_text(loc("Decoded audio / estimated total in memory"));
 }
 
 #[derive(Clone, Default)]
@@ -237,7 +237,9 @@ impl Editor {
                         loaded.file_count()
                     ),
                 )
-                .on_hover_text("These samples could not be read, so their zones are silent.");
+                .on_hover_text(loc(
+                    "These samples could not be read, so their zones are silent.",
+                ));
             }
             // A trigger edit or history step can move the selected zone to the other view.
             if let Some(zone) = selection.zone.and_then(|index| zones.get(index)) {
@@ -249,7 +251,7 @@ impl Editor {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     ui.selectable_value(&mut selection.groups, false, loc("Zones"));
-                    ui.selectable_value(&mut selection.groups, true, "Groups");
+                    ui.selectable_value(&mut selection.groups, true, loc("Groups"));
                     if !selection.groups {
                         for (release, label) in [(false, "Attack"), (true, "Release")] {
                             ui.add_enabled_ui(zones.iter().any(|z| z.release == release), |ui| {

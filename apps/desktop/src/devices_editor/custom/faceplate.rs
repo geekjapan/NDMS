@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::sync::Arc;
 
 use eframe::egui::{self, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
@@ -147,8 +148,8 @@ impl Editor {
             let add = palette::show(ui, &mut self.query, controls, parameters, &board);
             let arrange = self.selected.is_none()
                 && !parameters.is_empty()
-                && ui.button("Arrange parameters")
-                    .on_hover_text("Replace the layout with parameter columns. Undo restores the original layout.")
+                && ui.button(loc("Arrange parameters"))
+                    .on_hover_text(loc("Replace the layout with parameter columns. Undo restores the original layout."))
                     .clicked();
             let inspection = inspected.and_then(|i| {
                 ui.push_id((device.id, session.stamp().revision, i), |ui| {
@@ -518,7 +519,7 @@ fn design(
                     return Some(Change::Update(i, next));
                 }
             }
-            let response = ui.button("Remove control");
+            let response = ui.button(loc("Remove control"));
             if project_focus(ui, response).clicked() {
                 *selected = None;
                 Some(Change::Remove(i))

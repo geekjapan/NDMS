@@ -118,7 +118,7 @@ pub(super) fn velocity(ui: &mut Ui, panel: &Panel<'_>) {
     } else {
         Vec::new()
     };
-    ui.label("Transfer · input → output velocity");
+    ui.label(crate::settings::loc("Transfer · input → output velocity"));
     let (well, painter) = plot(ui, if panel.mini { 78.0 } else { 128.0 }, Sense::hover());
     let r = well.rect.shrink(4.0);
     grid(&painter, r, 4, 4, line);
@@ -177,7 +177,7 @@ pub(super) fn length(ui: &mut Ui, panel: &Panel<'_>, bpm: f32) {
     let line = ui.visuals().widgets.noninteractive.bg_stroke.color;
     let idle = ui.visuals().widgets.noninteractive.fg_stroke.color;
     let bypassed = panel.card.value["bypassed"].as_bool().unwrap_or(false);
-    ui.label("Gate · input / output");
+    ui.label(crate::settings::loc("Gate · input / output"));
     let (well, painter) = plot(ui, if panel.mini { 70.0 } else { 115.0 }, Sense::hover());
     let r = well
         .rect
@@ -274,7 +274,7 @@ pub(super) fn length(ui: &mut Ui, panel: &Panel<'_>, bpm: f32) {
             panel.scope[5]
         ));
     } else {
-        ui.label("Gate preview");
+        ui.label(crate::settings::loc("Gate preview"));
     }
 }
 
@@ -291,7 +291,9 @@ pub(super) fn random(ui: &mut Ui, panel: &Panel<'_>, bpm: f32) {
             panel.scope[12]
         ));
     } else {
-        ui.label("Random output preview · waiting for MIDI");
+        ui.label(crate::settings::loc(
+            "Random output preview · waiting for MIDI",
+        ));
     }
     let notes = if live {
         panel.scope[13..]

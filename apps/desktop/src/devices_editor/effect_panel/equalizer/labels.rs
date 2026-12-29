@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::settings::loc;
 use eframe::egui::{Button, Key, TextEdit};
 use ndms_effects::EqAnnotations;
 use ndms_session::Command;
@@ -27,7 +28,7 @@ pub(super) fn read(ui: &Ui, panel: &Panel<'_>) -> Labels {
 pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, band: usize, labels: &Labels, rename: bool) {
     let Ok(labels) = labels else {
         if let Err(error) = labels {
-            ui.label("Band label unavailable").on_hover_text(error);
+            ui.label(loc("Band label unavailable")).on_hover_text(error);
         }
         return;
     };
@@ -43,7 +44,7 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, band: usize, labels: &Lab
             let mut field = TextEdit::singleline(&mut draft)
                 .char_limit(EqAnnotations::LABEL_LIMIT)
                 .desired_width(width)
-                .hint_text("Band label")
+                .hint_text(loc("Band label"))
                 .show(ui);
             let label = field.response;
             if rename {
@@ -60,7 +61,12 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, band: usize, labels: &Lab
             }
             let enter = label.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             let changed = draft != *original;
-            if (ui.add_enabled(changed, Button::new("Save label")).clicked() || enter) && changed {
+            if (ui
+                .add_enabled(changed, Button::new(loc("Save label")))
+                .clicked()
+                || enter)
+                && changed
+            {
                 panel.commands.push(Command::SetEqBandLabel {
                     device: panel.card.id,
                     band,

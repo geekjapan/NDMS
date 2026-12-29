@@ -130,7 +130,7 @@ impl Editor {
             edit = Some(Edit::Parameter(parameter));
         }
         if !patch.wires.is_empty() {
-            egui::CollapsingHeader::new("Patch wires").show(ui, |ui| {
+            egui::CollapsingHeader::new(loc("Patch wires")).show(ui, |ui| {
                 for (index, wire) in patch.wires.iter().enumerate() {
                     ui.push_id(index, |ui| {
                         let remove = ui.button(format!("Remove {} → {}", wire.from, wire.to));
@@ -222,7 +222,7 @@ impl Editor {
             ui,
             egui::TextEdit::singleline(&mut self.query)
                 .id(search_id)
-                .hint_text("Find patch nodes")
+                .hint_text(loc("Find patch nodes"))
                 .desired_width(f32::INFINITY)
                 .return_key(None),
         );
@@ -255,7 +255,7 @@ impl Editor {
             .collect();
         if matches.is_empty() {
             self.search_index = 0;
-            ui.label("No matching patch nodes.");
+            ui.label(loc("No matching patch nodes."));
             return None;
         }
         let query_changed = response.changed();
@@ -303,11 +303,11 @@ impl Editor {
             patch.blocks.iter().position(|b| b.id == id)
         });
         if document.is_none() {
-            ui.label("Edit this Script box in the code field below.");
+            ui.label(loc("Edit this Script box in the code field below."));
         } else if self.pending.is_some() {
             ui.horizontal_wrapped(|ui| {
-                ui.label("Choose a destination input.");
-                if ui.button("Cancel wiring").clicked()
+                ui.label(loc("Choose a destination input."));
+                if ui.button(loc("Cancel wiring")).clicked()
                     || ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
                 {
                     self.pending = None;
@@ -315,7 +315,9 @@ impl Editor {
                 }
             });
         } else {
-            ui.label("Connect an output to an input. Pick up a connected input to move its wire.");
+            ui.label(loc(
+                "Connect an output to an input. Pick up a connected input to move its wire.",
+            ));
         }
         let columns = (ui.available_width() / 166.0).floor().max(1.0) as usize;
         let heights: Vec<_> = ports
@@ -381,7 +383,7 @@ impl Editor {
             if project_focus(ui, in_).clicked() {
                 zoom = ZOOM_STEP;
             }
-            let fit = ui.button("Fit patch");
+            let fit = ui.button(loc("Fit patch"));
             if project_focus(ui, fit).clicked() {
                 self.view = None;
             }
@@ -403,10 +405,10 @@ impl Editor {
             Sense::click_and_drag(),
         );
         board.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Panel, true, "Patch board")
+            egui::WidgetInfo::labeled(egui::WidgetType::Panel, true, loc("Patch board"))
         });
         let board = project_focus(ui, board)
-            .on_hover_text("Drag or scroll to pan · Ctrl/Command + scroll to zoom");
+            .on_hover_text(loc("Drag or scroll to pan · Ctrl/Command + scroll to zoom"));
         let mut view = self.view.unwrap_or(fit);
         if let Some(node) = reveal {
             view.center = rects[node].center();
@@ -486,9 +488,9 @@ impl Editor {
         }
         let overview = project_focus(ui, overview);
         overview.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Patch overview")
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, loc("Patch overview"))
         });
-        overview.on_hover_text("Patch overview · click or drag to pan");
+        overview.on_hover_text(loc("Patch overview · click or drag to pan"));
         let painter = ui.painter().with_clip_rect(map);
         painter.rect_filled(map, 4.0, ui.visuals().extreme_bg_color);
         for (index, rect) in rects.iter().enumerate() {
@@ -824,7 +826,7 @@ impl Editor {
                     block.block_type.as_str(),
                     "audio.in" | "audio.out" | "midi.in" | "midi.out" | "voice.note" | "script"
                 );
-                let copy = ui.add_enabled(can_copy, egui::Button::new("Duplicate box"));
+                let copy = ui.add_enabled(can_copy, egui::Button::new(loc("Duplicate box")));
                 if project_focus(ui, copy).clicked()
                     || (can_copy && self.shortcut == Some(Shortcut::Duplicate))
                 {
@@ -833,7 +835,7 @@ impl Editor {
                         at: rects[index].min + Vec2::splat(24.0),
                     });
                 }
-                let remove = ui.button("Remove box");
+                let remove = ui.button(loc("Remove box"));
                 if project_focus(ui, remove).clicked() || self.shortcut == Some(Shortcut::Delete) {
                     edit = Some(Edit::Remove(index));
                 }

@@ -165,7 +165,13 @@ impl Reader {
         let count = topic.steps.len();
         let mut action = None;
         theme::panel(theme::WELL, 10, 8).show(ui, |ui| {
-            ui.label(theme::strong(format!("Step {} of {count}", step + 1), 14.0));
+            ui.label(theme::strong(
+                crate::settings::loc_format(
+                    "Step {0} of {1}",
+                    &[&(step + 1).to_string(), &count.to_string()],
+                ),
+                14.0,
+            ));
             if let Some(link) = markdown::show(ui, &topic.steps[step].text) {
                 self.follow(ui, &link);
                 return;

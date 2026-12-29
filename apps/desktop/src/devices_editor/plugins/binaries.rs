@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -533,7 +534,7 @@ impl BinaryInspector {
         visibility: &crate::settings::plugin_visibility::Visibility,
         commands: &mut Vec<Command>,
     ) {
-        ui.collapsing("Native plug-ins", |ui| {
+        ui.collapsing(loc("Native plug-ins"), |ui| {
             for format in [
                 BinaryFormat::Vst3,
                 BinaryFormat::Vst2,
@@ -564,7 +565,7 @@ impl BinaryInspector {
                             available,
                             egui::Button::new(format!("Use {} as instrument", plugin.name)),
                         )
-                        .on_disabled_hover_text("Choose an empty instrument track first.")
+                        .on_disabled_hover_text(loc("Choose an empty instrument track first."))
                         .clicked()
                     {
                         commands.push(Command::InsertNamedHostedPlugin {
@@ -650,12 +651,12 @@ impl BinaryInspector {
             .filter(|(request, _)| matches(request))
         {
             let path = candidate.source_path().display().to_string();
-            ui.label(theme::secondary(
+            ui.label(theme::secondary(loc(
                 "Approve this exact binary before loading its code.",
-            ));
+            )));
             ui.add(egui::Label::new(theme::secondary(&path)).truncate())
                 .on_hover_text(path);
-            ui.label(theme::secondary("SHA-256"));
+            ui.label(theme::secondary(loc("SHA-256")));
             let digest = candidate.digest();
             for bytes in digest.chunks(8) {
                 ui.label(theme::digits(
@@ -666,18 +667,18 @@ impl BinaryInspector {
                     11.0,
                 ));
             }
-            if ui.button("Approve and scan").clicked() {
+            if ui.button(loc("Approve and scan")).clicked() {
                 self.confirmed = true;
                 ui.ctx().request_repaint();
             }
-            if ui.button("Discard selection").clicked() {
+            if ui.button(loc("Discard selection")).clicked() {
                 self.candidate = None;
                 self.confirmed = false;
             }
         }
         if self.awaiting.as_ref().is_some_and(matches) {
             ui.spinner();
-            ui.label(theme::secondary("Waiting for the selected binary…"));
+            ui.label(theme::secondary(loc("Waiting for the selected binary…")));
         }
         if self
             .scanner

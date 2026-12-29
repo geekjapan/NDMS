@@ -98,7 +98,9 @@ pub(super) fn show(
     panel.toggle(ui, 8, "Hold");
     if ui
         .add_enabled(live.is_some(), egui::Button::new(loc("Restart")))
-        .on_disabled_hover_text("Available when the device has a current playback graph")
+        .on_disabled_hover_text(loc(
+            "Available when the device has a current playback graph",
+        ))
         .clicked()
         && let Some(observer) = live
     {

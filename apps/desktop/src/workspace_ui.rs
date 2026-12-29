@@ -3358,7 +3358,7 @@ impl Desktop {
             .show_page_editor(ctx, session, &self.settings.preview().translation());
         let saved = self.settings.current.remote_listener;
         if self.remote_visible {
-            egui::Window::new("Remote Control")
+            egui::Window::new(loc("Remote Control"))
                 .open(&mut self.remote_visible)
                 .default_size([530.0, 360.0])
                 .vscroll(true)
@@ -4536,9 +4536,9 @@ impl crate::McpSettings {
             },
             19.0,
         ));
-        ui.label(secondary(
+        ui.label(secondary(loc(
             "Local clients can read and edit the open project while the server is on.",
-        ));
+        )));
         ui.add_space(8.0);
         let endpoint = if let Some(server) = &mut self.server {
             let endpoint = format!("http://{}/mcp", server.local_addr());
@@ -4563,10 +4563,10 @@ impl crate::McpSettings {
                 .labelled_by(label.id);
                 let moves = can_start && self.port != 0 && self.port != server.local_addr().port();
                 if ui
-                    .add_enabled(moves, quiet_button("Change port"))
-                    .on_hover_text(
+                    .add_enabled(moves, quiet_button(loc("Change port")))
+                    .on_hover_text(loc(
                         "Clients need the new address. Optional access is granted again.",
-                    )
+                    ))
                     .clicked()
                 {
                     actions.push(Action::StartMcp);
@@ -4603,7 +4603,7 @@ impl crate::McpSettings {
                         )
                         .labelled_by(label.id)
                         .on_hover_text(loc("Enter a comma-separated list of toolsets."));
-                        if ui.small_button("core").clicked() {
+                        if ui.small_button(loc("core")).clicked() {
                             self.toolsets = "core".into();
                         }
                         if ui.small_button(crate::settings::loc("all")).clicked() {
@@ -4646,8 +4646,8 @@ impl crate::McpSettings {
 }
 
 fn allow_transport(ui: &mut Ui, allowed: &mut bool) -> bool {
-    ui.checkbox(allowed, "Allow playback commands")
-        .on_hover_text("Allow local clients to play, stop, and seek.")
+    ui.checkbox(allowed, loc("Allow playback commands"))
+        .on_hover_text(loc("Allow local clients to play, stop, and seek."))
         .changed()
 }
 

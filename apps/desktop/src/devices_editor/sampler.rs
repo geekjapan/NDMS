@@ -502,7 +502,7 @@ fn project_clip_selector(
         .peekable();
     ui.add_enabled_ui(clips.peek().is_some(), |ui| {
         ComboBox::from_id_salt("rack-sampler-source")
-            .selected_text("Choose project clip")
+            .selected_text(loc("Choose project clip"))
             .width(ui.available_width().min(185.0))
             .height(220.0)
             .show_ui(ui, |ui| {
@@ -721,7 +721,7 @@ fn sample_page(
                         .find(|(_, region)| region.contains(&frame))
                     && !actions.enqueue(1, i32::from(note), 1.)
                 {
-                    ui.label("Sampler preview queue is busy");
+                    ui.label(loc("Sampler preview queue is busy"));
                 }
             }
         }
@@ -812,16 +812,16 @@ fn slice_editor(ui: &mut Ui, program: &mut SamplerProgram, bounds: Bounds) {
         program.first_note = note as u8;
     }
     ui.small(
-        "Click to audition on a Sampler track. Double-click to add or remove a cut. Drag a cut to move it.",
+        loc("Click to audition on a Sampler track. Double-click to add or remove a cut. Drag a cut to move it."),
     );
-    ui.collapsing("Slice frames", |ui| {
+    ui.collapsing(loc("Slice frames"), |ui| {
         let id = ui.id().with("new-slice-frame");
         let mut frame = ui
             .data(|data| data.get_temp::<usize>(id))
             .unwrap_or(a.midpoint(b))
             .clamp(a, b);
         integer(ui, "New cut", &mut frame, a..=b);
-        if ui.button("Add cut").clicked() {
+        if ui.button(loc("Add cut")).clicked() {
             add_cut(program, bounds, frame);
         }
         ui.data_mut(|data| data.insert_temp(id, frame));
@@ -868,8 +868,8 @@ fn slice_export(
     let (midi, rack) = ui
         .horizontal_wrapped(|ui| {
             (
-                ui.button("Create MIDI clip").clicked(),
-                ui.button("Slice to Drum Rack").clicked(),
+                ui.button(loc("Create MIDI clip")).clicked(),
+                ui.button(loc("Slice to Drum Rack")).clicked(),
             )
         })
         .inner;
@@ -1009,7 +1009,7 @@ fn warp_editor(ui: &mut Ui, program: &mut SamplerProgram, frames: usize, rate: f
     } else {
         tempo.clamp(20.0, 400.0)
     };
-    ui.collapsing("Warp markers", |ui| {
+    ui.collapsing(loc("Warp markers"), |ui| {
         let markers = program.warp_markers().to_vec();
         let id = ui.id().with("new-warp-marker");
         let (mut position, mut beat) = ui

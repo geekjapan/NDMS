@@ -366,7 +366,7 @@ impl Panel<'_> {
             {
                 self.write_mask(mask);
             }
-            if ui.button("Clear scale").clicked() {
+            if ui.button(loc("Clear scale")).clicked() {
                 self.write_mask(1);
             }
         }

@@ -254,7 +254,7 @@ impl Key {
         if let Some(gain) = to.gain
             && to.route.source.is_some()
         {
-            ui.label("Key gain dB");
+            ui.label(loc("Key gain dB"));
             let next = crate::mixer::number(ui, gain, -120.0..=120.0, 1.0, 1, "Key gain dB");
             to.gain = next.map(|next| next.clamp(-120.0, 120.0)).or(to.gain);
         }
@@ -306,7 +306,7 @@ pub(super) fn hosted(
                 "Saved sidechain (unavailable)"
             };
             ui.label(crate::theme::secondary(format!("{label} · {caption}")));
-            if !supported && ui.small_button("Disconnect sidechain").clicked() {
+            if !supported && ui.small_button(loc("Disconnect sidechain")).clicked() {
                 commands.push(Command::SetDeviceSidechain {
                     device: card.id,
                     source: None,
@@ -315,7 +315,7 @@ pub(super) fn hosted(
         }
         return;
     }
-    let label = ui.label("Sidechain");
+    let label = ui.label(loc("Sidechain"));
     ui.horizontal_wrapped(|ui| {
         commands.extend(effect(
             ui,
@@ -331,7 +331,7 @@ pub(super) fn hosted(
         use crate::mixer::number;
         let gain = row["sidechainGain"].as_f64().unwrap_or(0.);
         let mix = row["sidechainMix"].as_f64().unwrap_or(1.);
-        ui.label("Key dB");
+        ui.label(loc("Key dB"));
         let next_gain = number(ui, gain, -24.0..=24.0, 0.1, 1, "Sidechain gain");
         ui.label(loc("Mix %"));
         let next_mix = number(ui, mix * 100., 0.0..=100.0, 1., 1, "Sidechain mix");
@@ -467,7 +467,7 @@ pub(super) fn picker(
         let tap = if current.pre { "Pre FX" } else { "Post FX" };
         if ui
             .add_enabled(usable, eframe::egui::Button::new(tap))
-            .on_hover_text("Switch the sidechain tap between Pre FX and Post FX.")
+            .on_hover_text(loc("Switch the sidechain tap between Pre FX and Post FX."))
             .clicked()
         {
             change = Some(Change {

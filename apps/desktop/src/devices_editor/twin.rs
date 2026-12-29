@@ -248,7 +248,7 @@ pub(super) fn show(
                 ui.selectable_value(&mut part, TwinPart::Upper, "Upper");
             }
             ui.selectable_value(&mut side, TwinSide::A, "A")
-                .on_hover_text("Edit side A");
+                .on_hover_text(loc("Edit side A"));
             ui.selectable_value(&mut side, TwinSide::B, "B")
                 .on_hover_text("Edit side B");
         });
@@ -383,7 +383,8 @@ fn pad(
     let width = ui.available_width().clamp(1.0, 260.0);
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(width, 124.0), Sense::click_and_drag());
-    let response = response.on_hover_text("Drag X/Y, hold for Z. Double-click or Home to center.");
+    let response =
+        response.on_hover_text(loc("Drag X/Y, hold for Z. Double-click or Home to center."));
     let id = ui.id().with("pad-drag");
     let mut drag = Gesture::<PadDrag>::take(ui, id, stamp);
     let (now, pressed, released, pointer, fine) = ui.input(|input| {

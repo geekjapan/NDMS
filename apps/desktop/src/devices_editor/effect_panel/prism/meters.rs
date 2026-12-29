@@ -16,7 +16,7 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, band
     let mut peaks = ui
         .data(|d| d.get_temp::<[(f32, f64); 3]>(id))
         .unwrap_or_default();
-    ui.label("Gain reduction · dB");
+    ui.label(crate::settings::loc("Gain reduction · dB"));
     let width = ui.available_width().min(240.);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 94.), Sense::hover());
     let p = ui.painter_at(rect);

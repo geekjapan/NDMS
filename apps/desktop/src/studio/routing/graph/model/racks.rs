@@ -182,12 +182,14 @@ impl<'a> Reader<'a> {
                 "Repeat notes".into()
             }
         } else if instrument {
-            format!("Gain {:.0}%", rack.volume * 100.)
+            crate::settings::loc_format("Gain {0}%", &[&format!("{:.0}", rack.volume * 100.)])
         } else {
-            format!(
-                "Wet {:.0}% · Gain {:.0}%",
-                rack.dry_wet * 100.,
-                rack.volume * 100.
+            crate::settings::loc_format(
+                "Wet {0}% · Gain {1}%",
+                &[
+                    &format!("{:.0}", rack.dry_wet * 100.),
+                    &format!("{:.0}", rack.volume * 100.),
+                ],
             )
         };
         graph.rack_details.insert(output.id, detail);
@@ -235,7 +237,10 @@ impl<'a> Reader<'a> {
                 previous,
             );
             let mut detail = if rack.kind == RackKind::Audio {
-                format!("Select {}–{}", chain.select[0], chain.select[1])
+                crate::settings::loc_format(
+                    "Select {0}–{1}",
+                    &[&chain.select[0].to_string(), &chain.select[1].to_string()],
+                )
             } else {
                 format!(
                     "Key {}–{} · Vel {}–{}",

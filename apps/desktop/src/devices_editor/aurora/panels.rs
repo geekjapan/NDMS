@@ -292,7 +292,7 @@ pub(super) fn global(
                     controls.number(ui, &format!("{prefix}amt"), "Amount", BIPOLAR);
                     let button = ui
                         .button(text)
-                        .on_hover_text("Click for next target, right-click for previous");
+                        .on_hover_text(loc("Click for next target, right-click for previous"));
                     let mut next = cycle(&button, current, MACRO_TARGETS.len());
                     let menu = ui.menu_button(loc("Target"), |ui| {
                         for (i, (name, _)) in MACRO_TARGETS.iter().enumerate() {
@@ -314,7 +314,7 @@ pub(super) fn global(
             };
             let pager = ui
                 .button(format!("M{} · {usage}", pages[next]))
-                .on_hover_text("Click for next page, right-click for previous");
+                .on_hover_text(loc("Click for next page, right-click for previous"));
             page = cycle(&pager, page, pages.len());
             ui.data_mut(|data| data.insert_temp(page_id, page));
         });

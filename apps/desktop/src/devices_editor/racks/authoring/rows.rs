@@ -16,7 +16,9 @@ fn count(n: usize, noun: &str) -> String {
 pub(super) fn summary(rack: &RackState, chain: &Chain) -> String {
     let [lo, hi] = chain.velocity;
     match rack.kind {
-        RackKind::Audio if rack.mode == 2 => format!("Sel {lo}–{hi}"),
+        RackKind::Audio if rack.mode == 2 => {
+            crate::settings::loc_format("Sel {0}–{1}", &[&lo.to_string(), &hi.to_string()])
+        }
         RackKind::Audio => count(chain.effects.len(), "device"),
         RackKind::Drum => String::new(),
         _ => {

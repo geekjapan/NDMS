@@ -2,6 +2,7 @@
 // Adapted from Nota DevicePatchView.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use crate::settings::loc;
 use eframe::egui::{self, Id, Ui};
 use ndms_custom::Kind;
 use ndms_session::device_patch::DevicePatch;
@@ -90,7 +91,7 @@ impl Editor {
                         .max_height((remaining - 6.0 * ui.spacing().interact_size.y).max(236.0))
                         .show(ui, |ui| {
                             let mut changed = false;
-                            ui.collapsing("Patch JSON", |ui| {
+                            ui.collapsing(loc("Patch JSON"), |ui| {
                                 changed |= super::super::source_text(ui, self, source);
                             });
                             changed | self.edit(ui, source, kind)
@@ -98,7 +99,9 @@ impl Editor {
                         .inner;
                 } else {
                     egui::Frame::group(ui.style()).show(ui, |ui| {
-                        ui.collapsing("Show script box", |ui| self.script_box(ui, source, kind));
+                        ui.collapsing(loc("Show script box"), |ui| {
+                            self.script_box(ui, source, kind)
+                        });
                         changed |= super::super::source_text(ui, self, source);
                     });
                 }
@@ -129,11 +132,11 @@ impl Editor {
         ui.horizontal_wrapped(|ui| {
             let undo = ui.add_enabled(
                 !self.history.undo.is_empty(),
-                egui::Button::new("Undo patch edit"),
+                egui::Button::new(loc("Undo patch edit")),
             );
             let redo = ui.add_enabled(
                 !self.history.redo.is_empty(),
-                egui::Button::new("Redo patch edit"),
+                egui::Button::new(loc("Redo patch edit")),
             );
             let history = &mut self.history;
             let step = if project_focus(ui, undo).clicked() || self.shortcut == Some(Shortcut::Undo) {
@@ -153,8 +156,8 @@ impl Editor {
                 return true;
             }
             let next = if DevicePatch::looks_like(source) {
-                let convert = ui.button("Convert to code").on_hover_text(
-                    "Replace the graph with its DSP script. Use Back to the patch to restore the graph before saving."
+                let convert = ui.button(loc("Convert to code")).on_hover_text(
+                    loc("Replace the graph with its DSP script. Use Back to the patch to restore the graph before saving.")
                 );
                 if !project_focus(ui, convert).clicked() {
                     return false;
@@ -170,14 +173,14 @@ impl Editor {
                     }
                 }
             } else if let Some((patch, code)) = &history.converted && code == source {
-                let back = ui.button("Back to the patch");
+                let back = ui.button(loc("Back to the patch"));
                 if !project_focus(ui, back).clicked() {
                     return false;
                 }
                 patch.clone()
             } else {
-                let start = ui.button("Start a patch").on_hover_text(
-                    "Replace this draft with a starter graph. Undo restores the script."
+                let start = ui.button(loc("Start a patch")).on_hover_text(
+                    loc("Replace this draft with a starter graph. Undo restores the script.")
                 );
                 if !project_focus(ui, start).clicked() {
                     return false;

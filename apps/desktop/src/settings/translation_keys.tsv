@@ -339,7 +339,7 @@ palette.devices.auto_pan	Auto pan
 palette.devices.flanger	Flanger
 palette.devices.phaser	Phaser
 palette.devices.chorus	Chorus
-palette.devices.color	Color
+session.inspector.color	Color
 palette.devices.custom	Custom effect
 palette.devices.vocoder	Vocoder
 palette.devices.shifter	Shifter

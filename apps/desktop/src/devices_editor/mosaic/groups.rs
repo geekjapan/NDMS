@@ -38,7 +38,7 @@ pub(super) fn layer(
             changes.group = Some(group);
         }
         let mut release = zone.release;
-        if ui.checkbox(&mut release, "Release trigger").changed() {
+        if ui.checkbox(&mut release, loc("Release trigger")).changed() {
             changes.release = Some(release);
         }
     });
@@ -153,12 +153,12 @@ pub(super) fn show(
             }));
         }
         let Some(first) = members.next() else {
-            ui.label("Select a zone and change its layer to add it here.");
+            ui.label(loc("Select a zone and change its layer to add it here."));
             return;
         };
-        ui.label(theme::secondary(
+        ui.label(theme::secondary(loc(
             "Applies to all zones in this group · 0 clears",
-        ));
+        )));
         let mut exclusive = number(
             ui,
             "Exclusive group",
@@ -171,12 +171,14 @@ pub(super) fn show(
         let mixed =
             members.any(|z| z.exclusive_group != first.exclusive_group || z.off_by != first.off_by);
         if mixed {
-            ui.label(theme::secondary("Mixed values · showing the first zone"));
+            ui.label(theme::secondary(loc(
+                "Mixed values · showing the first zone",
+            )));
         }
         if ui
             .add_enabled(
                 mixed || first.exclusive_group != 0 || first.off_by != 0,
-                egui::Button::new("Clear exclusions"),
+                egui::Button::new(loc("Clear exclusions")),
             )
             .clicked()
         {
@@ -221,7 +223,7 @@ pub(super) fn performance(
     ui.separator();
     ui.label(theme::secondary("All layers"));
     let mut enabled = on.value() >= 0.5;
-    if ui.checkbox(&mut enabled, "Release samples").changed() {
+    if ui.checkbox(&mut enabled, loc("Release samples")).changed() {
         set(on, f64::from(enabled));
     }
     if let Some(value) = knob(

@@ -2496,9 +2496,7 @@ impl Arrangement {
                 (caption, Some(track_color(track.color)))
             } else {
                 (
-                    language
-                        .text("{count} tracks")
-                        .replace("{count}", &targets.len().to_string()),
+                    language.format("{0} tracks", &[&targets.len().to_string()]),
                     None,
                 )
             };
@@ -2964,7 +2962,9 @@ impl Arrangement {
                     |ui| ui.place(last, state_button("🔗", linked, SOLO).corner_radius(cell)),
                 )
                 .inner
-                .on_hover_text("Edit matching clips together. Hold Alt to pick one clip.");
+                .on_hover_text(loc(
+                    "Edit matching clips together. Hold Alt to pick one clip.",
+                ));
             response.widget_info(|| {
                 WidgetInfo::selected(
                     WidgetType::Checkbox,
@@ -3231,9 +3231,7 @@ impl Arrangement {
         response.context_menu(|ui| {
             let picked = self.selected_scope(session, song);
             if picked.len() > 1 && picked.iter().any(|target| target.id == id) {
-                let count = language
-                    .text("{count} clips")
-                    .replace("{count}", &picked.len().to_string());
+                let count = language.count("{0} clips", "{0} clip", picked.len());
                 menu::header(ui, &count, None, "");
             } else {
                 let name = if clip.title.is_empty() {

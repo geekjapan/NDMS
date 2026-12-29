@@ -81,7 +81,10 @@ fn display(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, compact: boo
         let sizes = [512, 1024, 2048];
         egui::ComboBox::from_id_salt("color-fft-size")
             .width(76.0)
-            .selected_text(format!("FFT {}", sizes[fft]))
+            .selected_text(crate::settings::loc_format(
+                "FFT {0}",
+                &[&sizes[fft].to_string()],
+            ))
             .show_ui(ui, |ui| {
                 for (index, size) in sizes.into_iter().enumerate() {
                     if ui
@@ -173,12 +176,14 @@ fn note_source(ui: &mut Ui, panel: &mut Panel<'_>, owner: TrackId, current: Opti
                     || routes.contains(&(index, -1));
                 ui.add_enabled_ui(available, |ui| {
                     ui.selectable_value(&mut selected, Some(index), track_name(track, index))
-                        .on_disabled_hover_text("All sidechain routes are in use.");
+                        .on_disabled_hover_text(loc("All sidechain routes are in use."));
                 });
             }
         })
         .response
-        .on_hover_text("Note source · manual notes or MIDI from another instrument track");
+        .on_hover_text(loc(
+            "Note source · manual notes or MIDI from another instrument track",
+        ));
     if selected != current {
         panel.commands.push(Command::SetDeviceSidechain {
             device: panel.card.id,

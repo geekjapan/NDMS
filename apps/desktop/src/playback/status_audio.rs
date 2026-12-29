@@ -250,8 +250,11 @@ impl AudioStatus {
         if self.dropouts > 0 {
             let label = match language {
                 Language::Japanese => format!("音切れ {} 件", self.dropouts),
-                Language::English if self.dropouts == 1 => "1 dropout".into(),
-                Language::English => format!("{} dropouts", self.dropouts),
+                Language::English => language.count(
+                    "{0} dropouts",
+                    "{0} dropout",
+                    usize::try_from(self.dropouts).unwrap_or(usize::MAX),
+                ),
             };
             if ui
                 .add(Button::new(digits(label, 11.0).color(DANGER)).frame(false))

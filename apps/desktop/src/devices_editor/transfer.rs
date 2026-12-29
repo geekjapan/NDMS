@@ -363,7 +363,7 @@ impl InstrumentTransfer {
             subject: if count == 1 {
                 card_name(card)
             } else {
-                format!("{count} devices")
+                crate::settings::loc_count("{0} devices", "{0} device", count)
             },
             count,
             copy,
@@ -383,7 +383,7 @@ impl InstrumentTransfer {
                 .iter()
                 .all(|destination| destination.unavailable.is_some())
             {
-                ui.label("No compatible destination tracks.");
+                ui.label(loc("No compatible destination tracks."));
             }
             ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
                 for (index, destination) in self.destinations.iter().enumerate() {
@@ -403,19 +403,25 @@ impl InstrumentTransfer {
                 if let Some(instrument) = &destination.replacement {
                     ui.label(format!("Replaces {instrument} on the destination track."));
                 } else {
-                    ui.label("Installs the instrument in the empty destination slot.");
+                    ui.label(loc(
+                        "Installs the instrument in the empty destination slot.",
+                    ));
                 }
                 if !self.copy {
                     ui.label(format!("Deletes the source track “{}”.", self.source_name));
                     if self.count == 1 {
-                        ui.label("Its Arrangement clips, Session slots, and effects are removed.");
-                        ui.label("Instrument automation moves with the instrument.");
+                        ui.label(loc(
+                            "Its Arrangement clips, Session slots, and effects are removed.",
+                        ));
+                        ui.label(loc("Instrument automation moves with the instrument."));
                     } else {
-                        ui.label("Its clips, Session slots, and unselected effects are removed.");
-                        ui.label("Automation for the selected devices moves with them.");
+                        ui.label(loc(
+                            "Its clips, Session slots, and unselected effects are removed.",
+                        ));
+                        ui.label(loc("Automation for the selected devices moves with them."));
                     }
                 }
-                ui.label("Related routing can change. You can undo this edit.");
+                ui.label(loc("Related routing can change. You can undo this edit."));
             }
             ui.horizontal(|ui| {
                 let cancel = ui.button(loc("Cancel")).clicked();

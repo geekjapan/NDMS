@@ -2008,7 +2008,7 @@ impl RecordingState {
                             ui.selectable_value(
                                 &mut self.settings.midi_channel,
                                 channel,
-                                format!("Channel {channel}"),
+                                crate::settings::loc_format("Channel {0}", &[&channel.to_string()]),
                             );
                         }
                     });

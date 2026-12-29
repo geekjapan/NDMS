@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use eframe::egui::{self, Button, Id, Ui};
 use ndms_engine::RackControl;
 use ndms_racks::{RackKind, RackReadback};
@@ -216,7 +217,7 @@ pub(in crate::devices_editor::racks) fn show(
                 if ui
                     .add_enabled(
                         free.is_some() && rack.chains.len() < chain_limit(rack.controls.kind),
-                        Button::new("Add pad"),
+                        Button::new(loc("Add pad")),
                     )
                     .clicked()
                     && let Some(note) = free
@@ -237,9 +238,9 @@ pub(in crate::devices_editor::racks) fn show(
                 if let Some(bank) = selection.bank {
                     pad_grid(ui, rack, &entries, bank, &mut selection, edit, readback);
                     if entries.iter().any(|(key, _)| key.1 > 0) {
-                        ui.label(theme::secondary(
+                        ui.label(theme::secondary(loc(
                             "Use Mixer or Chain to select layered pads.",
-                        ));
+                        )));
                     }
                 } else {
                     pad_picker(ui, rack, &entries, &mut selection, edit);
@@ -247,7 +248,7 @@ pub(in crate::devices_editor::racks) fn show(
             }
             View::Mixer => {
                 if entries.is_empty() {
-                    ui.label(theme::secondary("No pads in this bank."));
+                    ui.label(theme::secondary(loc("No pads in this bank.")));
                 }
                 for &(key, index) in &entries {
                     let chain = &rack.chains[index];
