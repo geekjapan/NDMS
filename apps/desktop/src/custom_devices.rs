@@ -391,21 +391,12 @@ impl Approvals {
                 return false;
             }
             if grant.source_stamp != session.stamp() {
-                // Repairing a missing WAV can leave the saved fingerprint unchanged.
-                // The old grant still has an empty slot, so rebuild it on approval.
-                if grant
-                    .review
-                    .missing_samples
-                    .iter()
-                    .enumerate()
-                    .any(|(i, missing)| {
-                        *missing
-                            && !matches!(
-                                bundle::sample_info(session.document(), grant.review.samples[i]),
-                                bundle::SampleInfo::Missing
-                            )
-                    })
-                {
+                if grant.review.needs_sample_reload(|i| {
+                    matches!(
+                        bundle::sample_info(session.document(), grant.review.samples[i]),
+                        bundle::SampleInfo::Missing
+                    )
+                }) {
                     return false;
                 }
                 grant.revoke_tail();
@@ -644,15 +635,10 @@ impl Approvals {
             && grant.review.generation == review.generation
             && grant.review.master_chain == review.master_chain
             && grant.review.identity == review.identity
-            // A grant retains its verified PCM if a file disappears, but cannot
-            // supply a newly restored slot until we verify and load that WAV.
             && !grant
                 .review
-                .missing_samples
-                .iter()
-                .zip(review.missing_samples)
-                .any(|(&was_missing, missing)| was_missing && !missing))
-            .then_some(&grant.telemetry)
+                .needs_sample_reload(|i| review.missing_samples[i]))
+        .then_some(&grant.telemetry)
     }
 
     pub(crate) fn defer_live_audio(&mut self, target: Target) -> bool {
@@ -862,6 +848,15 @@ impl Plan {
 }
 
 impl Review {
+    // A grant retains its verified PCM if a file disappears. A restored slot
+    // needs verification and loading even when its fingerprint hasn't changed.
+    fn needs_sample_reload(&self, still_missing: impl Fn(usize) -> bool) -> bool {
+        self.missing_samples
+            .iter()
+            .enumerate()
+            .any(|(i, &missing)| missing && !still_missing(i))
+    }
+
     pub(crate) fn read(
         session: &ProjectSession,
         target: impl Into<Target>,
