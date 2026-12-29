@@ -78,6 +78,10 @@ pub(super) struct DockControls {
 }
 
 impl DockControls {
+    pub(super) fn restoring_child(self) -> bool {
+        self.restore.is_some_and(|target| target.child.is_some())
+    }
+
     pub(super) fn for_card(mut self, card: Card<'_>, chain: Chain<'_>) -> Self {
         self.restore = self.restore.filter(|target| {
             target.generation == chain.session.stamp().generation

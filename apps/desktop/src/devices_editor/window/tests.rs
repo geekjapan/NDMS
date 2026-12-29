@@ -552,6 +552,7 @@ fn aurora_rack_child_opens_gui_and_params_and_edits_the_same_instrument() {
     let after = test.session().rack_state(rack).unwrap();
     assert_eq!(&after.chains[..2], &before.chains[..2]);
     assert_eq!(read_position(&after), 0.65);
+    let edited = test.session().stamp();
     test.dispatch(vec![Action::Undo]);
     assert_eq!(
         read_position(&test.session().rack_state(rack).unwrap()),
@@ -560,6 +561,17 @@ fn aurora_rack_child_opens_gui_and_params_and_edits_the_same_instrument() {
     test.dispatch(vec![Action::Undo]);
     assert_eq!(test.session().rack_state(rack).unwrap(), before);
     test.open_control("Dock device editor");
+    let release = test
+        .app
+        .device_editor
+        .racks
+        .hold_previous_read(edited, rack);
+    for _ in 0..2 {
+        let (tree, actions) = test.frame(vec![]);
+        assert!(actions.is_empty());
+        assert!(control(&tree, "Aurora: Device parameters").is_none());
+    }
+    release();
     let (tree, restored) = test.until_visible("Aurora: Device parameters");
     assert_eq!(restored, params);
     assert_eq!(tree.focus, params);

@@ -28,6 +28,7 @@ type LoadResult = Result<RackDetails, String>;
 pub(super) struct RackInspector {
     pending: Option<(CacheKey, Receiver<LoadResult>)>,
     loaded: Option<(CacheKey, LoadResult)>,
+    pending_focus: Option<(CacheKey, DockControls)>,
     confirmation: Option<ConfirmRackEdit>,
 }
 
@@ -54,7 +55,22 @@ struct CacheKey {
 }
 
 impl RackInspector {
+    #[cfg(test)]
+    pub(super) fn hold_previous_read(
+        &mut self,
+        stamp: Stamp,
+        device: DeviceId,
+    ) -> impl FnOnce() + use<> {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        self.pending = Some((CacheKey { stamp, device }, receiver));
+        self.loaded = None;
+        move || drop(sender)
+    }
+
     pub(super) fn refresh(&mut self, doc: &ProjectDocument, stamp: Stamp, card: Option<Card<'_>>) {
+        self.pending_focus = self.pending_focus.filter(|(key, _)| {
+            key.stamp == stamp && card.is_some_and(|selected| selected.id == key.device)
+        });
         if let Some((key, receiver)) = &self.pending {
             let result = match receiver.try_recv() {
                 Ok(result) => result,
@@ -115,6 +131,14 @@ impl RackInspector {
             stamp: chain.session.stamp(),
             device: card.id,
         };
+        if let Some((saved, mut focus)) = self.pending_focus.take()
+            && saved == key
+            && let Some(dock) = surface.dock
+            && !dock.restoring_child()
+        {
+            focus.language = dock.language;
+            surface.dock = Some(focus.for_card(card, chain));
+        }
         match self.loaded.as_ref().filter(|(cached, _)| *cached == key) {
             Some((_, Ok(details))) => {
                 #[cfg(any(
@@ -152,6 +176,10 @@ impl RackInspector {
                 ui.label(egui::RichText::new(error).color(theme::WARNING));
             }
             None => {
+                self.pending_focus = surface
+                    .dock
+                    .filter(|dock| dock.restoring_child())
+                    .map(|dock| (key, dock));
                 ui.spinner();
                 ui.label(theme::secondary("Reading saved rack…"));
                 ui.ctx().request_repaint_after(Duration::from_millis(30));
