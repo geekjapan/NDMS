@@ -146,6 +146,13 @@ pub(crate) fn take_audio_drop(ui: &Ui, rect: egui::Rect) -> Option<(AudioDrop, e
     take_audio_drop_at(ui, rect, None)
 }
 
+/// Like [`take_audio_drop`], but a clip dragged out of the song counts as a sample as well.
+pub(crate) fn take_sample_drop(ui: &Ui, rect: egui::Rect) -> Option<AudioDrop> {
+    ClipSample::take(ui, rect)
+        .map(AudioDrop::Clip)
+        .or_else(|| take_audio_drop(ui, rect).map(|(drop, _)| drop))
+}
+
 pub(crate) fn take_arrangement_audio_drop(
     ui: &Ui,
     lane: egui::Rect,
@@ -5498,12 +5505,50 @@ mod tests {
 
     #[test]
     fn a_local_drop_uses_the_arrangement_lane_and_beat_under_the_pointer() {
-        check_local_drop(|audio, path| audio.write_wav(path).unwrap());
+        check_local_drop("wav", |path| {
+            let audio = drop_audio();
+            audio.write_wav(path).unwrap();
+            audio
+        });
+    }
+
+    // AudioFile.cpp:28 and AudioImport.cpp:53
+    #[test]
+    fn f0903_aiff_flac_and_mp3_files_drop_on_the_lane_and_beat_like_wav() {
+        check_local_drop("aiff", |path| {
+            let mut aiff = b"FORM\0\0\0\x3aAIFFCOMM\0\0\0\x12\0\x02\0\0\0\x03\0\x10".to_vec();
+            aiff.extend([0x40, 0x0e, 0xbb, 0x80, 0, 0, 0, 0, 0, 0]);
+            aiff.extend(b"SSND\0\0\0\x14\0\0\0\0\0\0\0\0");
+            let audio = drop_audio();
+            for sample in audio.frames.iter().flatten() {
+                aiff.extend(((sample * 32_768.) as i16).to_be_bytes());
+            }
+            fs::write(path, aiff).unwrap();
+            audio
+        });
+        for (kind, bytes) in [
+            (
+                "flac",
+                &include_bytes!("../../../crates/import/tests/fixtures/impulses.flac")[..],
+            ),
+            (
+                "mp3",
+                include_bytes!("../../../crates/import/tests/fixtures/impulses.mp3"),
+            ),
+        ] {
+            check_local_drop(kind, |path| {
+                fs::write(path, bytes).unwrap();
+                let (audio, channels) = ndms_import::decode(path).unwrap();
+                assert_eq!((audio.frames.len(), channels), (5_000, 1));
+                audio
+            });
+        }
     }
 
     #[test]
     fn a_local_drop_keeps_pcm8_and_float64_samples_through_history_and_save() {
-        check_local_drop(|audio, path| {
+        check_local_drop("wav", |path| {
+            let audio = drop_audio();
             write_test_wav(
                 path,
                 audio.sample_rate,
@@ -5512,8 +5557,10 @@ mod tests {
                 8,
                 &[160, 96, 112, 144, 136, 120],
             );
+            audio
         });
-        check_local_drop(|audio, path| {
+        check_local_drop("wav", |path| {
+            let audio = drop_audio();
             let bytes: Vec<_> = audio
                 .frames
                 .iter()
@@ -5521,20 +5568,25 @@ mod tests {
                 .flat_map(|&sample| f64::from(sample).to_le_bytes())
                 .collect();
             write_test_wav(path, audio.sample_rate, 2, 3, 64, &bytes);
+            audio
         });
     }
 
-    fn check_local_drop(write: impl FnOnce(&Audio, &Path)) {
+    fn drop_audio() -> Audio {
+        Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.25, -0.25], [-0.125, 0.125], [0.0625, -0.0625]],
+        }
+    }
+
+    fn check_local_drop(kind: &str, write: impl FnOnce(&Path) -> Audio) {
         let temp = tempfile::tempdir().unwrap();
         let library = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
         let root = library.path().canonicalize().unwrap();
         fs::write(root.join("Other.wav"), []).unwrap();
-        let source = root.join("パルス.wav");
-        let audio = Audio {
-            sample_rate: 48_000,
-            frames: vec![[0.25, -0.25], [-0.125, 0.125], [0.0625, -0.0625]],
-        };
-        write(&audio, &source);
+        let file = format!("パルス.{kind}");
+        let source = root.join(&file);
+        let audio = write(&source);
         let original = fs::read(&source).unwrap();
         let ctx = Context::default();
         theme::install_offscreen(&ctx, false);
@@ -5579,7 +5631,7 @@ mod tests {
         click_label(&ctx, &mut desktop, "Search files and tags");
         let output = desktop_frame(&ctx, &mut desktop, vec![egui::Event::Text("ﾊﾟﾙｽ".into())]);
         assert!(label_position(&output, "Other.wav").is_none());
-        let row = label_position(&output, "パルス.wav").expect("Unicode search result");
+        let row = label_position(&output, &file).expect("Unicode search result");
         let lane = label_position(&output, "Drop lane").expect("destination lane");
         // The playhead is at beat zero and the default zoom is 28 points per beat.
         let origin = output
@@ -5677,7 +5729,7 @@ mod tests {
         assert_eq!(restarted.preferences.recent.len(), 1);
         assert_eq!(
             restarted.preferences.recent[0].file_name().unwrap(),
-            "パルス.wav"
+            file.as_str()
         );
         let imported = session.document().manifest().clone();
         session.undo(current).unwrap();

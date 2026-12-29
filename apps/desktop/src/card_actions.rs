@@ -17,6 +17,7 @@ use ndms_session::{
 
 use crate::{
     Desktop,
+    browser::AudioDrop,
     devices_editor::{self, EffectRequest, EffectTarget},
     files,
 };
@@ -222,7 +223,7 @@ impl Desktop {
         stamp: Stamp,
         device: ndms_session::DeviceId,
         slot: u8,
-        source: crate::browser::AudioDrop,
+        source: AudioDrop,
     ) -> Result<(), String> {
         self.check_card_file_edit()?;
         if self.card_job.is_some()
@@ -241,10 +242,22 @@ impl Desktop {
                 "The project changed. Open the current instrument before loading a sample.".into(),
             );
         }
+        let clip = match &source {
+            AudioDrop::Clip(drop) => Some(
+                session
+                    .prepare_clip_audio(drop.stamp, drop.clip)
+                    .map_err(|error| error.to_string())?,
+            ),
+            _ => None,
+        };
         let snapshot = session.command_snapshot();
         self.start_card_job(ctx, false, move || {
-            use crate::browser::AudioDrop;
             let wav = match source {
+                AudioDrop::Clip(_) => {
+                    let audio =
+                        clip.expect("captured above")().map_err(|error| error.to_string())?;
+                    crate::custom_devices::import::sample(audio.path())?
+                }
                 AudioDrop::File(path) | AudioDrop::Library(path) => {
                     crate::custom_devices::import::sample(&path)?
                 }

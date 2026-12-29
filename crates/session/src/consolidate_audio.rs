@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 use crate::clip_edit::{AudioGeometry, source_region};
 use crate::edit::{Candidate, validate_span};
-use crate::identity::ClipIdentity;
+use crate::identity::{ClipIdentity, ClipPosition};
 use crate::section_edit::{AudioPlacement, audio_placement};
 use crate::{
     ClipId, ClipKind, DeviceKind, PreparedSampleTarget, ProjectSession, SampleInstrumentKind,
@@ -314,31 +314,7 @@ impl ProjectSession {
     {
         self.check_stamp(stamp)?;
         let project_only = matches!(target, PreparedSampleTarget::RackSamplerPopup { .. });
-        let position = self
-            .current
-            .ids
-            .clip_position(clip)
-            .or_else(|| {
-                if !project_only {
-                    return None;
-                }
-                let manifest = self.document().manifest();
-                self.current
-                    .ids
-                    .0
-                    .iter()
-                    .enumerate()
-                    .find_map(|(track, ids)| {
-                        let index = ids.slots.iter().position(|row| row.id == clip)?;
-                        let row = &manifest["tracks"][track]["sessionSlots"][index];
-                        let scene = usize::try_from(row["scene"].as_u64().unwrap_or(0)).ok()?;
-                        let (position, identity) =
-                            self.current.ids.session_clip(manifest, ids.id, scene)?;
-                        (identity.id == clip).then_some(position)
-                    })
-            })
-            .filter(|position| position.kind == ClipKind::Audio)
-            .ok_or(SessionError::UnknownClip(clip))?;
+        let position = self.audio_clip_position(clip, project_only)?;
         let document = Arc::clone(&self.current.document);
         let sampler = match &target {
             PreparedSampleTarget::Instrument {
@@ -351,45 +327,15 @@ impl ProjectSession {
         };
         let mut assignment = self.prepare_sample_assignment(stamp, target, 60, "Sample 1")?;
         Ok(move || {
-            let track = &document.manifest()["tracks"][position.track];
-            let mut row = if position.session {
-                track["sessionSlots"][position.index]["audio"].clone()
-            } else {
-                track["audioClips"][position.index].clone()
-            };
-            validate_source(&row)?;
-            // ClipAudioExport takes the source material without clip-level mix shaping.
-            if let Some(fields) = row.as_object_mut() {
-                for field in [
-                    "gain",
-                    "adsr",
-                    "volumeEnvelope",
-                    "panEnvelope",
-                    "joinedEdges",
-                ] {
-                    fields.remove(field);
-                }
-            }
-            row["active"] = json!(true);
-            let sample = reference(&row)?;
-            let input = if project_only {
-                if let Some(asset) = document.prepared_audio(Path::new(sample)) {
-                    Input::Resident(Arc::clone(asset.audio()), asset.channels())
-                } else {
-                    let file = File::open(document.resolve_bundle_file(sample)?)?;
-                    Input::Disk(Arc::new(DiskAudio::new(WavReader::open(file)?)))
-                }
-            } else {
-                Input::open(&document, sample)?
-            };
-            let geometry = input.geometry();
+            let ClipMaterial {
+                row,
+                input,
+                geometry,
+                placement,
+                warp,
+                reversed,
+            } = ClipMaterial::read(&document, position, project_only)?;
             let manifest = document.manifest();
-            let tempo = TempoMap::from_manifest(manifest)?;
-            let start = number(&row, "startBeat", 0.)?;
-            let placement = audio_placement(&row, &geometry, &tempo, start, true)?;
-            let clock = ClipTempo::prepare(&tempo).map_err(playback_error)?;
-            let warp = input.validate_sample_timing(&row, &clock)?;
-            let reversed = row["reversed"] == true;
             let Some((device, index)) = sampler else {
                 let region = sampler_source_region(
                     &row,
@@ -444,6 +390,120 @@ impl ProjectSession {
             assignment
                 .prepare_with_sampler_program(asset, Some((device, program)))
                 .map(|(preview, _)| preview)
+        })
+    }
+
+    /// The raw audio of a clip in the song, for anything that takes a dropped sample file
+    /// (ClipAudioExport.cs:27).
+    pub fn prepare_clip_audio(
+        &self,
+        stamp: Stamp,
+        clip: ClipId,
+    ) -> Result<impl FnOnce() -> Result<PreparedAudio, SessionError> + use<>, SessionError> {
+        self.check_stamp(stamp)?;
+        let position = self.audio_clip_position(clip, false)?;
+        let document = Arc::clone(&self.current.document);
+        Ok(move || {
+            let clip = ClipMaterial::read(&document, position, false)?;
+            let beats = clip.warp.as_ref().map(WarpRequest::total_beats);
+            let region = sampler_source_region(&clip.row, clip.geometry, beats)?;
+            (clip.input).clip_sample(&[SampleRegion::Pcm(region)], clip.reversed)
+        })
+    }
+
+    fn audio_clip_position(
+        &self,
+        clip: ClipId,
+        or_slot: bool,
+    ) -> Result<ClipPosition, SessionError> {
+        self.current
+            .ids
+            .clip_position(clip)
+            .or_else(|| {
+                if !or_slot {
+                    return None;
+                }
+                let manifest = self.document().manifest();
+                self.current
+                    .ids
+                    .0
+                    .iter()
+                    .enumerate()
+                    .find_map(|(track, ids)| {
+                        let index = ids.slots.iter().position(|row| row.id == clip)?;
+                        let row = &manifest["tracks"][track]["sessionSlots"][index];
+                        let scene = usize::try_from(row["scene"].as_u64().unwrap_or(0)).ok()?;
+                        let (position, identity) =
+                            self.current.ids.session_clip(manifest, ids.id, scene)?;
+                        (identity.id == clip).then_some(position)
+                    })
+            })
+            .filter(|position| position.kind == ClipKind::Audio)
+            .ok_or(SessionError::UnknownClip(clip))
+    }
+}
+
+/// One audio clip without its mix shaping, read for use as a sample.
+struct ClipMaterial {
+    row: Value,
+    input: Input,
+    geometry: AudioGeometry,
+    placement: AudioPlacement,
+    warp: Option<WarpRequest>,
+    reversed: bool,
+}
+
+impl ClipMaterial {
+    fn read(
+        document: &ProjectDocument,
+        position: ClipPosition,
+        project_only: bool,
+    ) -> Result<Self, SessionError> {
+        let track = &document.manifest()["tracks"][position.track];
+        let mut row = if position.session {
+            track["sessionSlots"][position.index]["audio"].clone()
+        } else {
+            track["audioClips"][position.index].clone()
+        };
+        validate_source(&row)?;
+        // ClipAudioExport takes the source material without clip-level mix shaping.
+        if let Some(fields) = row.as_object_mut() {
+            for field in [
+                "gain",
+                "adsr",
+                "volumeEnvelope",
+                "panEnvelope",
+                "joinedEdges",
+            ] {
+                fields.remove(field);
+            }
+        }
+        row["active"] = json!(true);
+        let sample = reference(&row)?;
+        let input = if project_only {
+            if let Some(asset) = document.prepared_audio(Path::new(sample)) {
+                Input::Resident(Arc::clone(asset.audio()), asset.channels())
+            } else {
+                let file = File::open(document.resolve_bundle_file(sample)?)?;
+                Input::Disk(Arc::new(DiskAudio::new(WavReader::open(file)?)))
+            }
+        } else {
+            Input::open(document, sample)?
+        };
+        let geometry = input.geometry();
+        let tempo = TempoMap::from_manifest(document.manifest())?;
+        let start = number(&row, "startBeat", 0.)?;
+        let placement = audio_placement(&row, &geometry, &tempo, start, true)?;
+        let clock = ClipTempo::prepare(&tempo).map_err(playback_error)?;
+        let warp = input.validate_sample_timing(&row, &clock)?;
+        let reversed = row["reversed"] == true;
+        Ok(Self {
+            row,
+            input,
+            geometry,
+            placement,
+            warp,
+            reversed,
         })
     }
 }
