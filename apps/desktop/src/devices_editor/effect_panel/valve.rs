@@ -347,15 +347,30 @@ fn response(ui: &mut Ui, panel: &mut Panel<'_>, view: &ResponseView) {
             ((top - db) / (top - bottom)).clamp(0.0, 1.0),
         )
     };
+    let marker = match scope.get(20) {
+        _ if horizontal == AXIS && panel.value(CAB_ON) < 0.5 => f32::NAN,
+        _ if horizontal == AXIS => 4000.0,
+        Some(&hz) if hz.is_finite() && hz > 0.0 => hz,
+        _ => 200.0 * 10.0_f32.powf(x_value as f32),
+    };
     for (hz, text) in view.ticks {
         painter.vline(x(hz), area.y_range(), Stroke::new(1.0, role("VizGrid")));
         if rect.width() >= 150.0 {
+            // ValveViews.cs:91-92
+            let near = (hz / marker).ln().abs() < 0.25;
+            let ink = role(if !near {
+                "TextAxis"
+            } else if plot.gesture.is_some() {
+                "AccentBright"
+            } else {
+                "TextSecondary"
+            });
             painter.text(
                 egui::pos2(x(hz), area.bottom() + 2.0),
                 Align2::CENTER_TOP,
                 text,
                 FontId::monospace(10.0),
-                role("TextAxis"),
+                ink,
             );
         }
     }
@@ -371,11 +386,6 @@ fn response(ui: &mut Ui, panel: &mut Panel<'_>, view: &ResponseView) {
     }
 
     let cab_off = horizontal == AXIS && panel.value(CAB_ON) < 0.5;
-    let mid_hz = scope
-        .get(20)
-        .copied()
-        .filter(|value| value.is_finite() && *value > 0.0)
-        .unwrap_or_else(|| 200.0 * 10.0_f32.powf(x_value as f32));
     if let Some((grid, now, reference)) = response_samples(scope, view.offset) {
         let point =
             |hz, values| egui::pos2(x(hz), y(interpolate(values, octave_fraction(hz, grid))));
@@ -395,11 +405,6 @@ fn response(ui: &mut Ui, panel: &mut Panel<'_>, view: &ResponseView) {
                 painter.add(Shape::line(points, stroke));
             }
         }
-        let marker = if horizontal == MID_FREQ {
-            mid_hz
-        } else {
-            4000.0
-        };
         if !cab_off {
             let ink = role(if plot.gesture.is_some() {
                 "Accent"
@@ -424,7 +429,7 @@ fn response(ui: &mut Ui, panel: &mut Panel<'_>, view: &ResponseView) {
         }
     } else {
         ui.label(view.title);
-        ui.label(format!("Middle {y_value:.1} · {mid_hz:.0} Hz"));
+        ui.label(format!("Middle {y_value:.1} · {marker:.0} Hz"));
     }
 }
 
