@@ -704,6 +704,8 @@ struct Desktop {
     palette_undo: Option<palette::UndoNotice>,
     palette_kit: Option<palette::PendingKit>,
     palette_sound: Option<palette::PendingSound>,
+    /// What's New or About in a window of its own.
+    help_window: Option<workspace_ui::help::Dialog>,
     detached: bool,
     show_mixer: bool,
     show_inspector: bool,
@@ -943,6 +945,7 @@ impl Desktop {
             palette_undo: None,
             palette_kit: None,
             palette_sound: None,
+            help_window: None,
             detached: false,
             show_mixer: true,
             show_inspector: true,
@@ -3375,7 +3378,13 @@ impl Desktop {
                     && !self.settings.is_open()
                     && !self.operation_modal_active()
                 {
-                    self.modal = Some(Modal::Help(dialog));
+                    // The start screen keeps the notes over it (MainWindow.Welcome.cs 43).
+                    if self.show_welcome || ctx.embed_viewports() {
+                        self.modal = Some(Modal::Help(dialog));
+                    } else {
+                        dialog.acknowledge(&mut self.settings.current.last_seen_version);
+                        workspace_ui::help::Dialog::replace(&mut self.help_window, dialog);
+                    }
                     ctx.request_repaint();
                 }
             }

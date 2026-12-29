@@ -35,6 +35,8 @@ pub(crate) struct Dialog {
     source: Option<Id>,
     releases: release_notes::Range,
     initial_focus: bool,
+    /// The window was open already and comes to the front.
+    focus_window: bool,
     notices: notices::View,
 }
 
@@ -45,6 +47,7 @@ impl Dialog {
             source: None,
             releases: release_notes::Range::Current,
             initial_focus: true,
+            focus_window: false,
             notices: Default::default(),
         }
     }
@@ -55,6 +58,7 @@ impl Dialog {
             source: None,
             releases,
             initial_focus: true,
+            focus_window: false,
             notices: Default::default(),
         })
     }
@@ -65,71 +69,134 @@ impl Dialog {
         }
     }
 
+    /// Over the main window: on the start screen and at the first start of a new version.
     pub(super) fn show(&mut self, ctx: &Context, language: &Translation, ime: bool) -> bool {
-        let tr = |text: &'static str| language.text(text);
         let width = (ctx.content_rect().width() - 40.0).clamp(120.0, 504.0);
         let height = (ctx.content_rect().height() - 130.0).clamp(36.0, 360.0);
-        let notices = &mut self.notices;
         let result = egui::Modal::new(Id::new("help-dialog")).show(ctx, |ui| {
             ui.set_width(width);
-            let mut page = self.page;
-            ui.heading(tr(if page == Page::WhatsNew {
-                page.title()
-            } else {
-                Page::About.title()
-            }));
-            if page != Page::WhatsNew {
-                ui.horizontal_wrapped(|ui| {
-                    for tab in [Page::About, Page::Authors, Page::Notices] {
-                        let response = ui.selectable_label(page == tab, tr(tab.title()));
-                        if response.clicked() {
-                            page = tab;
-                            response.request_focus();
-                        }
-                        project_focus(ui, response);
-                    }
-                });
-            }
-            ui.separator();
-            egui::ScrollArea::vertical()
-                .id_salt((page, notices.open))
-                .animated(false)
-                .auto_shrink([false, true])
-                .max_height(height)
-                .show(ui, |ui| {
-                    if !ime {
-                        let delta = ui.input_mut(|input| {
-                            if input.consume_key(Modifiers::NONE, Key::PageDown) {
-                                -height
-                            } else if input.consume_key(Modifiers::NONE, Key::PageUp) {
-                                height
-                            } else {
-                                0.0
-                            }
-                        });
-                        if delta != 0.0 {
-                            ui.scroll_with_delta(vec2(0.0, delta));
-                        }
-                    }
-                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-                    content(ui, page, language, self.releases, notices);
-                });
-            self.page = page;
-            ui.separator();
-            let close = ui.add(quiet_button(tr("Close")));
-            if std::mem::take(&mut self.initial_focus) {
-                close.request_focus();
-            }
-            project_focus(ui, close).clicked()
+            self.contents(ui, language, ime, Some(height))
         });
         let closed = result.is_top_modal && (result.inner || (!ime && result.should_close()));
         if closed {
-            if let Some(source) = self.source {
-                ctx.data_mut(|data| data.insert_temp(Id::new(RETURN_FOCUS), source));
-            }
-            ctx.request_repaint();
+            self.return_focus(ctx);
         }
         closed
+    }
+
+    /// In a window of its own, which leaves the song usable (MainWindow.Recovery.cs 212-216,
+    /// MainWindow.Menu.cs 27). Returns whether it stays open.
+    pub(super) fn show_window(
+        &mut self,
+        ctx: &Context,
+        language: &Translation,
+        interface: crate::settings::Language,
+    ) -> bool {
+        let id = egui::ViewportId::from_hash_of("help-window");
+        // WhatsNewWindow.cs 30-32 and AboutWindow.cs 26-28.
+        let (title, size) = if self.page == Page::WhatsNew {
+            (Page::WhatsNew.title(), [460.0, 556.0])
+        } else {
+            (Page::About.title(), [508.0, 460.0])
+        };
+        let builder = egui::ViewportBuilder::default()
+            .with_title(language.text(title))
+            .with_inner_size(size)
+            .with_resizable(false);
+        let focus = std::mem::take(&mut self.focus_window);
+        let closed =
+            crate::window_chrome::MAIN_CHROME.secondary(ctx, id, builder, interface, |ctx, _| {
+                if focus {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                let ime = super::detached_keys::ime_for_frame(ctx);
+                let close = egui::CentralPanel::default()
+                    .show(ctx, |ui| self.contents(ui, language, ime, None))
+                    .inner;
+                let escape =
+                    !ime && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
+                close || escape || ctx.input(|input| input.viewport().close_requested())
+            });
+        if closed {
+            self.return_focus(ctx);
+        }
+        !closed
+    }
+
+    /// Another request while the window is open turns it to the new page and brings it forward.
+    pub(crate) fn replace(open: &mut Option<Self>, mut dialog: Self) {
+        dialog.focus_window = open.is_some();
+        *open = Some(dialog);
+    }
+
+    fn return_focus(&self, ctx: &Context) {
+        if let Some(source) = self.source {
+            ctx.data_mut(|data| data.insert_temp(Id::new(RETURN_FOCUS), source));
+        }
+        ctx.request_repaint();
+    }
+
+    /// Draws the page and returns whether Close was pressed. Without a height, the page fills
+    /// what is left above the button.
+    fn contents(
+        &mut self,
+        ui: &mut Ui,
+        language: &Translation,
+        ime: bool,
+        height: Option<f32>,
+    ) -> bool {
+        let tr = |text: &'static str| language.text(text);
+        let notices = &mut self.notices;
+        let mut page = self.page;
+        ui.heading(tr(if page == Page::WhatsNew {
+            page.title()
+        } else {
+            Page::About.title()
+        }));
+        if page != Page::WhatsNew {
+            ui.horizontal_wrapped(|ui| {
+                for tab in [Page::About, Page::Authors, Page::Notices] {
+                    let response = ui.selectable_label(page == tab, tr(tab.title()));
+                    if response.clicked() {
+                        page = tab;
+                        response.request_focus();
+                    }
+                    project_focus(ui, response);
+                }
+            });
+        }
+        ui.separator();
+        let height = height.unwrap_or_else(|| (ui.available_height() - 44.0).max(36.0));
+        egui::ScrollArea::vertical()
+            .id_salt((page, notices.open))
+            .animated(false)
+            .auto_shrink([false, true])
+            .max_height(height)
+            .show(ui, |ui| {
+                if !ime {
+                    let delta = ui.input_mut(|input| {
+                        if input.consume_key(Modifiers::NONE, Key::PageDown) {
+                            -height
+                        } else if input.consume_key(Modifiers::NONE, Key::PageUp) {
+                            height
+                        } else {
+                            0.0
+                        }
+                    });
+                    if delta != 0.0 {
+                        ui.scroll_with_delta(vec2(0.0, delta));
+                    }
+                }
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                content(ui, page, language, self.releases, notices);
+            });
+        self.page = page;
+        ui.separator();
+        let close = ui.add(quiet_button(tr("Close")));
+        if std::mem::take(&mut self.initial_focus) {
+            close.request_focus();
+        }
+        project_focus(ui, close).clicked()
     }
 }
 
@@ -181,6 +248,7 @@ pub(super) fn menu(
             source: Some(return_focus.unwrap_or(menu.response.id)),
             releases: release_notes::Range::Current,
             initial_focus: true,
+            focus_window: false,
             notices: Default::default(),
         }));
     } else if opened_docs
@@ -232,6 +300,7 @@ fn open_notes(ui: &Ui, response: egui::Response, actions: &mut Vec<Action>) {
             source: Some(response.id),
             releases: release_notes::Range::Current,
             initial_focus: true,
+            focus_window: false,
             notices: Default::default(),
         }));
     }

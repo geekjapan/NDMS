@@ -612,6 +612,7 @@ impl Desktop {
             actions.push(Action::ControlAutomation(stamp, request));
         }
         self.dialog(ctx, actions);
+        self.show_help_window(ctx);
         if let Some(focus) = self.device_editor.take_hosted_focus()
             && let Some(workspace) = &mut self.workspace
             && workspace
@@ -619,6 +620,17 @@ impl Desktop {
                 .follow_hosted_control(&workspace.session, focus)
         {
             ctx.request_repaint();
+        }
+    }
+
+    fn show_help_window(&mut self, ctx: &Context) {
+        let Some(mut dialog) = self.help_window.take() else {
+            return;
+        };
+        let translation = self.settings.preview().translation();
+        let language = self.settings.preview().ui_language();
+        if !self.exit_approved && dialog.show_window(ctx, &translation, language) {
+            self.help_window = Some(dialog);
         }
     }
 

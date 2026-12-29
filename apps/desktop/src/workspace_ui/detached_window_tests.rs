@@ -2481,6 +2481,64 @@ fn f2003_child_window_rejoins_from_its_own_key_after_composition_ends() {
     assert_eq!(ws.session.stamp(), before);
 }
 
+/// MainWindow.Recovery.cs 212-216, MainWindow.Menu.cs 27, WhatsNewWindow.cs 30-32 and 79.
+#[test]
+fn f1958_help_opens_in_a_window_and_leaves_the_song_usable() {
+    let mut ui = DesktopWindows::new();
+    let help = ViewportId::from_hash_of("help-window");
+    ui.idle(ROOT);
+    assert!(ui.app.settings.current.last_seen_version.is_none());
+    let open = |ui: &mut DesktopWindows, about| {
+        let dialog = crate::workspace_ui::help::Dialog::from_command(about);
+        ui.app.dispatch(Action::OpenHelp(dialog), &ui.ctx.clone());
+        ui.idle(ROOT);
+        ui.idle(ROOT);
+    };
+    open(&mut ui, false);
+    assert!(ui.app.modal.is_none());
+    let window = &ui.root.viewport_output[&help];
+    assert_eq!(window.builder.inner_size, Some(vec2(460.0, 556.0)));
+    assert_eq!(window.builder.resizable, Some(false));
+    ui.inspect(help, |output| {
+        control(output, "Close");
+    });
+    assert_eq!(
+        ui.app.settings.current.last_seen_version.as_deref(),
+        Some(crate::workspace_ui::help::VERSION),
+        "the notes count as read at once"
+    );
+
+    // The song can be edited and its shortcuts work while the notes stay open.
+    let session = &mut ui.app.workspace.as_mut().unwrap().session;
+    let track = session.track_id(0).unwrap();
+    let before = session.stamp();
+    session
+        .apply_manual(before, &[Command::SetVolume { track, value: 0.25 }])
+        .unwrap();
+    ui.shortcut(ROOT, Key::Z, Modifiers::COMMAND);
+    let session = &ui.app.workspace.as_ref().unwrap().session;
+    assert!(session.can_redo(), "Undo reached the song");
+    assert!(ui.root.viewport_output.contains_key(&help));
+
+    // About takes the same window, and Escape there closes only it.
+    open(&mut ui, true);
+    let window = &ui.root.viewport_output[&help];
+    assert_eq!(window.builder.inner_size.unwrap().x, 508.0);
+    ui.inspect(help, |output| {
+        control(output, "Copy versions");
+    });
+    ui.frame(raw(help, true, vec![key(Key::Escape, Modifiers::NONE)]));
+    ui.idle(ROOT);
+    assert!(!ui.root.viewport_output.contains_key(&help));
+    assert!(ui.app.workspace.is_some());
+
+    // The start screen keeps the notes over it.
+    ui.app.show_welcome = true;
+    open(&mut ui, false);
+    assert!(matches!(ui.app.modal, Some(crate::Modal::Help(_))));
+    assert!(!ui.root.viewport_output.contains_key(&help));
+}
+
 #[test]
 fn f2024_guide_outlines_detached_windows_and_escape_there_ends_only_the_guide() {
     let mut ui = DesktopWindows::new();
