@@ -67,6 +67,8 @@ struct View {
     builder: ViewportBuilder,
     window: Window,
     first_frame: bool,
+    #[cfg(target_os = "linux")]
+    ime_active: bool,
 }
 
 impl View {
@@ -95,6 +97,8 @@ impl View {
             builder,
             window,
             first_frame: true,
+            #[cfg(target_os = "linux")]
+            ime_active: false,
         })
     }
 
@@ -122,6 +126,54 @@ impl View {
             self.state.egui_input_mut().events.push(event);
         }
     }
+}
+
+// X11 may deliver a late Disabled together with the first shortcut after a
+// text field closes. Only pass that boundary to the app if an IME session
+// actually started, or the window still accepts text. Keep real preedit,
+// commit and cancellation sequences intact across frames.
+#[cfg(target_os = "linux")]
+fn x11_ime(events: &mut Vec<egui::Event>, active: &mut bool, allowed: bool) {
+    events.retain(|event| match event {
+        egui::Event::Ime(egui::ImeEvent::Disabled) => std::mem::take(active) || allowed,
+        egui::Event::Ime(_) => {
+            *active = true;
+            true
+        }
+        _ => true,
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn f2119_x11_ime_shutdown_keeps_the_next_shortcut_and_respects_real_composition() {
+    use egui::{Event, ImeEvent, Key, Modifiers};
+    let escape = Event::Key {
+        key: Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    let disabled = Event::Ime(ImeEvent::Disabled);
+    let mut active = false;
+    let mut composing = false;
+    let mut input = vec![disabled.clone(), escape.clone()];
+    x11_ime(&mut input, &mut active, false);
+    assert!(!crate::filter_ime_events(&mut input, true, &mut composing));
+    assert_eq!(input.as_slice(), std::slice::from_ref(&escape));
+    let mut preedit = vec![
+        Event::Ime(ImeEvent::Enabled),
+        Event::Ime(ImeEvent::Preedit("あ".into())),
+    ];
+    x11_ime(&mut preedit, &mut active, true);
+    assert!(crate::filter_ime_events(&mut preedit, true, &mut composing));
+    let mut cancel = vec![disabled.clone(), escape.clone()];
+    x11_ime(&mut cancel, &mut active, false);
+    assert!(crate::filter_ime_events(&mut cancel, true, &mut composing));
+    assert!(!cancel.contains(&escape));
+    assert!(cancel.contains(&disabled));
+    assert!(!composing && !active);
 }
 
 #[derive(Default)]
@@ -405,6 +457,12 @@ impl<A: WindowApp> Runner<'_, A> {
         let mut inputs = BTreeMap::new();
         for (&id, view) in &mut self.views {
             let mut input = view.state.take_egui_input(&view.window);
+            #[cfg(target_os = "linux")]
+            x11_ime(
+                &mut input.events,
+                &mut view.ime_active,
+                view.state.allow_ime(),
+            );
             input.viewports = infos.clone();
             input.time = Some(self.start.elapsed().as_secs_f64());
             inputs.insert(id, input);
