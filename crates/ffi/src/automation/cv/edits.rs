@@ -52,6 +52,13 @@ impl Address {
             let row = owner.view(engine.document().manifest());
             return match self.kind {
                 0 => crate::devices::audio_parameter(engine, self.track, self.device, self.param),
+                1 if matches!(row["instrument"]["kind"].as_i64(), Some(3 | 4)) => {
+                    crate::rack::read_rack(engine, self.track, -1)
+                        .ok()?
+                        .macro_values
+                        .get(self.param as usize)
+                        .copied()
+                }
                 1 => row["instrument"]["params"][self.param as usize]
                     .as_f64()
                     .map(|v| v as f32),
@@ -333,10 +340,14 @@ fn remove(engine: &mut Engine, track: i32, index: i32) -> Result<(), NotaResult>
         list_mut(&mut owner.edit(manifest)["cvLinks"])?.remove(index as usize);
         Ok(())
     };
+    let rack_host = match target.kind {
+        1 => Some(-1),
+        2 => crate::midi_rack::midi_host(target.device),
+        _ => None,
+    };
     if target.chain < 0
-        && target.kind == 2
-        && let Some(host) = crate::midi_rack::midi_host(target.device)
-        && let Some(state) = midi_rack(engine, target.track, target.device)
+        && let Some(host) = rack_host
+        && let Ok(state) = crate::rack::read_rack(engine, target.track, host)
         && state.macro_values.get(target.param as usize).is_some()
     {
         return crate::rack::edit_rack_with_manifest(
@@ -345,9 +356,15 @@ fn remove(engine: &mut Engine, track: i32, index: i32) -> Result<(), NotaResult>
             host,
             true,
             |rack, manifest, _| {
-                rack.macro_values[target.param as usize] = base.clamp(0.0, 1.0);
-                rack.apply_initial_macros()
-                    .map_err(|_| NotaResult::InvalidArg)?;
+                let param = target.param as usize;
+                if target.kind == 2 {
+                    rack.macro_values[param] = base.clamp(0.0, 1.0);
+                    rack.apply_initial_macros()
+                        .map_err(|_| NotaResult::InvalidArg)?;
+                } else {
+                    rack.apply_macro(param, base.clamp(0.0, 1.0))
+                        .map_err(|_| NotaResult::InvalidArg)?;
+                }
                 remove_row(manifest)
             },
         );
@@ -460,9 +477,6 @@ pub(super) fn set_route(
     }
     let (owner, route, destination) = resolve_route(engine, track, requested)?;
     let target = route.target_address(track);
-    if route.source_kind == 1 && route.source_address(track) == target {
-        return Err(RouteEdit::Invalid);
-    }
     let index = if identity == 0 {
         None
     } else {

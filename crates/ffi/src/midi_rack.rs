@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::rack::{edit_rack, edit_rack_with_manifest, read_rack};
 use crate::state::Engine;
-use crate::tracks::identity::{Edit, List, RoutingIdentities, with_edit};
+use crate::tracks::identity::{Edit, List, RoutingIdentities};
 use crate::{NotaEngine, NotaResult, access, guarded};
 
 const MIDI_BASE: i32 = -1000;
@@ -143,13 +143,11 @@ fn edit_links_then<T: Copy>(
         return default;
     };
     access(engine, default, default, |engine| {
-        let result = with_edit(
+        let result = crate::rack::edit_rack_with_routing(
             engine,
-            |engine| {
-                edit_rack_with_manifest(engine, track, host, true, |rack, manifest, owner| {
-                    change(rack, manifest, owner, host)
-                })
-            },
+            track,
+            host,
+            |rack, manifest, owner| change(rack, manifest, owner, host),
             |ids, result| adjust(ids, host, result),
         )
         .inspect(|_| after(engine, host));

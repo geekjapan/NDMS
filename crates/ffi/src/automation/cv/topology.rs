@@ -549,6 +549,10 @@ fn parameter_ports(engine: &Engine, address: NotaCvPortAddress) -> Vec<u8> {
         return match address.kind {
             0 => {
                 let kind = signed(&row["instrument"]["kind"], -2);
+                if matches!(kind, 3 | 4) {
+                    return crate::rack::read_rack(engine, address.track, -1)
+                        .map_or_else(|_| Vec::new(), |rack| vec![1; rack.macro_values.len()]);
+                }
                 ndms_instruments::REGISTRATIONS
                     .iter()
                     .find(|entry| entry.kind == kind)
@@ -591,12 +595,7 @@ fn parameter_ports(engine: &Engine, address: NotaCvPortAddress) -> Vec<u8> {
         0 => {
             let child = &chain.instrument;
             (0..crate::rack::instrument_param_count(child))
-                .map(|index| {
-                    u8::from(
-                        crate::rack::instrument_param_id(child, index)
-                            .is_some_and(|id| id != "view"),
-                    )
-                })
+                .map(|index| u8::from(super::child_instrument_param(child, index as usize)))
                 .collect()
         }
         1 => chain

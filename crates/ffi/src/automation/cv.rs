@@ -86,14 +86,7 @@ impl Address {
                 .ok()
                 .and_then(|slot| chain.effects.get(slot))
                 .is_some_and(|child| audio_param(child.kind, param)),
-            1 => {
-                self.slot == -1
-                    && instrument_param(
-                        chain.instrument.kind,
-                        !chain.instrument.plugin_id.is_empty(),
-                        param,
-                    )
-            }
+            1 => self.slot == -1 && child_instrument_param(&chain.instrument, param),
             2 => usize::try_from(i64::from(MIDI_SLOT_BASE) - i64::from(self.slot))
                 .ok()
                 .and_then(|slot| chain.midi.get(slot))
@@ -126,6 +119,11 @@ impl Address {
             0 => row["devices"]
                 .get(self.device as usize)
                 .is_some_and(|device| audio_param(signed(&device["builtinKind"], 0), param)),
+            1 if matches!(row["instrument"]["kind"].as_i64(), Some(3 | 4)) => {
+                self.device == -1
+                    && crate::rack::read_rack(engine, self.track, -1)
+                        .is_ok_and(|rack| param < rack.macro_values.len())
+            }
             1 => instrument_param(
                 signed(&row["instrument"]["kind"], -2),
                 row["instrument"]["pluginId"]
@@ -163,6 +161,13 @@ fn midi_param(kind: i32, param: usize) -> bool {
     MidiEffectKind::ALL
         .get(kind as usize)
         .is_some_and(|kind| kind.cv_parameter(param).is_some())
+}
+
+fn child_instrument_param(child: &ndms_racks::Child, param: usize) -> bool {
+    if let Some(rack) = child.payload.rack() {
+        return rack.kind == ndms_racks::RackKind::Drum && param < rack.macro_values.len();
+    }
+    !child.plugin_id.is_empty() || ndms_instruments::cv_parameter_id(child.kind, param).is_some()
 }
 
 fn instrument_param(kind: i32, pending: bool, param: usize) -> bool {
@@ -311,6 +316,7 @@ fn resolve_route(
 ) -> Result<(Owner, NotaCvRoute, i32), NotaResult> {
     let owner = Owner::resolve(engine, track).ok_or(NotaResult::InvalidArg)?;
     if !route.depth.is_finite()
+        || !(0..=2).contains(&route.mode)
         || !(0..=1).contains(&route.source_kind)
         || route.source_chain < -1
         || route.target_chain < -1
@@ -351,6 +357,9 @@ fn resolve_route(
     }
     if route.target_chain < 0 {
         route.target_slot = -1;
+    }
+    if route.source_kind == 1 && route.source_address(track) == route.target_address(track) {
+        return Err(NotaResult::InvalidArg);
     }
     Ok((owner, route, destination))
 }
@@ -504,6 +513,9 @@ pub extern "C" fn nota_track_set_cv_link_mode(
     index: i32,
     mode: i32,
 ) -> NotaResult {
+    if !(0..=2).contains(&mode) {
+        return NotaResult::InvalidArg;
+    }
     set_live(handle, track, index, "mode", json!(mode))
 }
 
