@@ -260,6 +260,7 @@ pub(crate) enum SettingsPage {
 pub(crate) enum StandardCommand {
     Arrangement(crate::arrangement::ArrangementCommand),
     MoveSession(SessionStep),
+    SaveVersionWithNote,
     Undo,
     Redo,
     Metronome,
@@ -290,7 +291,14 @@ impl StandardCommand {
         )
     }
 
-    const ALL: [StandardItem; 11] = [
+    const ALL: [StandardItem; 12] = [
+        (
+            Self::SaveVersionWithNote,
+            "Save version with note…",
+            "File",
+            "file.saveVersion snapshot history commit",
+            Some(Shortcut::SaveVersionWithNote),
+        ),
         (
             Self::Undo,
             "Undo",
@@ -377,6 +385,10 @@ impl StandardCommand {
             return Err("Close the export result before running this command.");
         }
         Ok(match self {
+            Self::SaveVersionWithNote if desktop.settings.current.record_version_history => {
+                Action::SaveVersionWithNote
+            }
+            Self::SaveVersionWithNote => return Err("Version recording is off."),
             Self::Undo if workspace.session.can_undo() || desktop.parameter_recording_pending() => {
                 Action::Undo
             }

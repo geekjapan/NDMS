@@ -874,3 +874,73 @@ fn f0100_cancel_blank_and_disabled_notes_do_not_save() {
         145.
     );
 }
+
+#[test]
+fn f0100_noted_versions_keep_retimed_repeated_samples_through_undo_and_checkout() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("Source.nota");
+    let root = temp.path().join("Working.nota");
+    fs::create_dir_all(source.join("samples")).unwrap();
+    ndms_media::Audio {
+        sample_rate: 24_000,
+        frames: vec![[0.2, -0.2]; 12_000],
+    }
+    .write_wav(&source.join("samples/test.wav"))
+    .unwrap();
+    let manifest = serde_json::json!({
+        "formatVersion":39, "transport":{"bpm":120},
+        "tracks":[{"type":0,"audioClips":[
+            {"sample":"samples/test.wav","startBeat":4,"lengthFrames":12000},
+            {"sample":"samples/test.wav","startBeat":8,"lengthFrames":12000,"future":{"owner":2}}
+        ]}]
+    });
+    fs::write(source.join("project.json"), manifest.to_string()).unwrap();
+    let ctx = context();
+    let mut app = Desktop::empty(None, vec![]);
+    app.replace(ProjectDocument::open(&source).unwrap(), &ctx);
+    files::TEST_DESTINATION.with_borrow_mut(|dest| *dest = Some(root.clone()));
+    save_note(&mut app, &ctx, "Initial");
+    app.dispatch(
+        Action::Commands(vec![ndms_session::Command::SetTempo { bpm: 60. }]),
+        &ctx,
+    );
+    save_note(&mut app, &ctx, "Slower");
+    app.dispatch(Action::Undo, &ctx);
+    save_note(&mut app, &ctx, "Restore");
+    app.dispatch(Action::Redo, &ctx);
+    save_note(&mut app, &ctx, "Repeat");
+    let history = read_history(&root).unwrap();
+    assert_eq!(history.versions.len(), 4);
+    for (i, (note, start)) in [
+        ("Initial", 4.),
+        ("Slower", 2.),
+        ("Restore", 4.),
+        ("Repeat", 2.),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let version = &history.versions[i];
+        assert_eq!(version.note.as_deref(), Some(note));
+        let copy = checkout_version(
+            &root,
+            &version.id,
+            &temp.path().join(format!("Copy{i}.nota")),
+        )
+        .unwrap();
+        let clips = &copy.manifest()["tracks"][0]["audioClips"];
+        assert_eq!(clips[0]["startBeat"].as_f64(), Some(start));
+        assert_eq!(clips[1]["startBeat"].as_f64(), Some(start * 2.));
+        assert!(clips[0].get("future").is_none());
+        assert_eq!(clips[1]["future"]["owner"], 2);
+    }
+    assert_eq!(
+        fs::read_to_string(source.join("project.json")).unwrap(),
+        manifest.to_string()
+    );
+    assert!(read_history(&source).unwrap().versions.is_empty());
+    app.dispatch(Action::History, &ctx);
+    history_dialog(&mut app, &ctx, vec![]);
+    let output = history_dialog(&mut app, &ctx, vec![]);
+    assert!(has(&output, "Repeat  ·  Current version"));
+}
