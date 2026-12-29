@@ -90,7 +90,7 @@ pub(super) struct Capture {
     device_start: Option<i64>,
     output_clock: Option<(super::RecordingClock, u32)>,
     routes: Vec<InputRoute>,
-    monitors: Vec<super::monitor::Feed>,
+    pub(super) monitors: Vec<super::monitor::Feed>,
     blocks: Option<BlockProducer>,
     writer: Option<super::InputWriter>,
 }

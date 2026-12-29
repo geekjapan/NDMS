@@ -289,19 +289,14 @@ impl InputDevice {
             {
                 return Err(IoError::InvalidInputRoutes);
             }
-            let mut capture = capture::Capture::new(
+            let capture = capture::Capture::new(
                 self.config.channels,
                 generation,
                 start_frame,
                 routes,
                 monitor,
             )?;
-            if let Some(clock) = output_clock {
-                #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-                crate::midi_host_delta_frames(0, 0, self.config.sample_rate)?;
-                capture.sync_to_output(clock, self.config.sample_rate);
-            }
-            self.start_capture(capture, share_session)
+            self.start_timed_capture(capture, output_clock, share_session)
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux", test)))]
         {
@@ -315,6 +310,21 @@ impl InputDevice {
             );
             Err(IoError::InputUnsupported)
         }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
+    fn start_timed_capture(
+        self,
+        mut capture: capture::Capture,
+        output_clock: Option<RecordingClock>,
+        share_session: bool,
+    ) -> Result<Input, IoError> {
+        if let Some(clock) = output_clock {
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+            crate::midi_host_delta_frames(0, 0, self.config.sample_rate)?;
+            capture.sync_to_output(clock, self.config.sample_rate);
+        }
+        self.start_capture(capture, share_session)
     }
 
     /// Start recording all physical channels as interleaved frames.

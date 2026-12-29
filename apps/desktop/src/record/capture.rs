@@ -50,8 +50,7 @@ use std::time::{Duration, Instant};
 
 use ndms_engine::{HardwareMonitorRoute, NodeId};
 use ndms_io::{
-    ChannelPair, Input, InputChannels, InputDevice, InputMonitor, InputRoute, InputStatus,
-    OutputMonitor,
+    ChannelPair, Input, InputChannels, InputDevice, InputRoute, InputStatus, OutputMonitor,
 };
 use ndms_realtime::{BusCapture, GraphStamp, SessionEvent, SessionEventKind};
 use ndms_recording::SessionWrap;
@@ -71,6 +70,8 @@ use crate::settings::input_setup::channels_enabled;
 pub(super) struct Settings {
     pub(super) audio_device: Option<String>,
     pub(super) input_port: Option<ndms_io::InputPort>,
+    #[cfg(test)]
+    pub(super) test_device: Option<ndms_io::InputPort>,
     pub(super) disabled_inputs: std::collections::BTreeSet<u16>,
     pub(super) midi_ports: Vec<i32>,
     pub(super) midi_mpe: crate::settings::MpeInputPreferences,
@@ -94,6 +95,8 @@ impl Default for Settings {
         Self {
             audio_device: None,
             input_port: None,
+            #[cfg(test)]
+            test_device: None,
             disabled_inputs: Default::default(),
             midi_ports: Vec::new(),
             midi_mpe: Default::default(),
@@ -110,6 +113,27 @@ impl Default for Settings {
             session_slots: false,
             count_in_bars: 0,
             multi_audio_routes: false,
+        }
+    }
+}
+
+impl Settings {
+    pub(super) fn input_device(&self) -> Result<InputDevice, String> {
+        let id = self
+            .audio_device
+            .as_deref()
+            .ok_or("Select an audio input device.")?;
+        let port = self.input_port.as_ref();
+        #[cfg(test)]
+        let port = port.or(self.test_device.as_ref());
+        if let Some(port) = port {
+            let device = port.device();
+            if device.config().device_id != id {
+                return Err("The selected audio input changed.".into());
+            }
+            Ok(device)
+        } else {
+            InputDevice::select(id).map_err(|error| error.to_string())
         }
     }
 }
@@ -643,7 +667,7 @@ impl Capture {
         settings: &Settings,
         monitor_rate: Option<u32>,
         target: Target,
-    ) -> Result<(Self, Option<OutputMonitor>), String> {
+    ) -> Result<(Self, Option<Vec<OutputMonitor>>), String> {
         let performance = matches!(target, Target::Performance(_));
         let (beat, slot, bus, count_in, clock, rolling, rolling_bus) = match target {
             Target::Arrangement {
@@ -754,20 +778,7 @@ impl Capture {
         let device = if selected_audio.is_empty() {
             None
         } else {
-            let id = settings
-                .audio_device
-                .as_deref()
-                .ok_or("Select an audio input device.")?;
-            Some(match &settings.input_port {
-                Some(port) => {
-                    let device = port.device();
-                    if device.config().device_id != id {
-                        return Err("The selected audio input changed.".into());
-                    }
-                    device
-                }
-                None => InputDevice::select(id).map_err(|error| error.to_string())?,
-            })
+            Some(settings.input_device()?)
         };
         let mut mappings = Vec::with_capacity(selected_audio.len());
         let requested = selected_audio.len();
@@ -834,49 +845,17 @@ impl Capture {
         }
         let monitors: Vec<_> = selected_audio
             .iter()
-            .zip(&mappings)
-            .filter_map(|((index, (first, width)), channels)| {
-                let track = session.track_id(*index)?;
-                (tracks[*index]["monitor"].as_bool() == Some(true)).then_some((
-                    HardwareMonitorRoute {
-                        track_id: track.into(),
-                        first_channel: *first,
-                        width: *width,
-                    },
-                    *channels,
-                ))
+            .filter(|(index, _)| settings.input_port.is_none() && tracks[*index]["monitor"] == true)
+            .filter_map(|&(index, (first_channel, width))| {
+                Some(HardwareMonitorRoute {
+                    track_id: session.track_id(index)?.into(),
+                    first_channel,
+                    width,
+                })
             })
             .collect();
-        let (input_monitor, output_monitor, monitor_note) = match monitors.as_slice() {
-            [(route, channels)] if monitor_rate == Some(rate) => {
-                let (input, output) =
-                    ndms_recording::monitor_pair(4_096).map_err(|error| error.to_string())?;
-                (
-                    Some(InputMonitor {
-                        channels: *channels,
-                        sink: input,
-                    }),
-                    Some(OutputMonitor {
-                        generation: origin.stamp.generation,
-                        track: Some(*route),
-                        gain: 0.25,
-                        sink: output,
-                    }),
-                    None,
-                )
-            }
-            [] => (None, None, None),
-            [_] => (
-                None,
-                None,
-                Some("Monitoring needs a connected output at the input sample rate.".into()),
-            ),
-            _ => (
-                None,
-                None,
-                Some("Select a single armed track for input monitoring.".into()),
-            ),
-        };
+        let monitor_note = (!monitors.is_empty() && monitor_rate.is_none())
+            .then(|| "Monitoring needs a connected output.".into());
         let tempo = session
             .playback_tempo()
             .map_err(|error| error.to_string())?;
@@ -1036,24 +1015,30 @@ impl Capture {
             (Some(plan), Some(clock)) => Some(clock.after_count_in(plan.frames)),
             (_, clock) => clock,
         };
+        let mut output_monitor = None;
         let input = device
             .map(|device| {
-                if slot.is_some() {
+                if let Some(output_rate) = monitor_rate.filter(|_| !monitors.is_empty()) {
+                    let (input, outputs) = device.start_monitored_recording(
+                        generation,
+                        span.start,
+                        routes,
+                        audio_clock,
+                        (&monitors, output_rate),
+                        slot.is_some(),
+                    )?;
+                    output_monitor = Some(outputs);
+                    Ok(input)
+                } else if slot.is_some() {
                     device.start_session_recording(
                         generation,
                         span.start,
                         routes,
-                        input_monitor,
+                        None,
                         audio_clock,
                     )
                 } else {
-                    device.start_recording(
-                        generation,
-                        span.start,
-                        routes,
-                        input_monitor,
-                        audio_clock,
-                    )
+                    device.start_recording(generation, span.start, routes, None, audio_clock)
                 }
             })
             .transpose()
@@ -1250,7 +1235,7 @@ impl Capture {
         settings: &Settings,
         _: Option<u32>,
         target: Target,
-    ) -> Result<(Self, Option<OutputMonitor>), String> {
+    ) -> Result<(Self, Option<Vec<OutputMonitor>>), String> {
         let Target::Slot(plan, _) = target else {
             unreachable!("synthetic Session slot");
         };

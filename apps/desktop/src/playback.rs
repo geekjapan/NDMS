@@ -3823,12 +3823,12 @@ impl Playback {
 
     pub fn set_record_monitor(
         &mut self,
-        monitor: Option<ndms_io::OutputMonitor>,
+        monitor: Option<Vec<ndms_io::OutputMonitor>>,
     ) -> Result<(), String> {
         self.output
             .as_mut()
             .ok_or("Connect an audio output before enabling monitoring.")?
-            .set_monitor(monitor)
+            .set_monitors(monitor.unwrap_or_default())
             .map_err(|error| error.to_string())
     }
 

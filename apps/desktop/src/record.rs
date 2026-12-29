@@ -842,7 +842,7 @@ impl Desktop {
     fn start_monitored_arrangement(
         &mut self,
         capture: &mut Capture,
-        monitor: Option<ndms_io::OutputMonitor>,
+        monitor: Option<Vec<ndms_io::OutputMonitor>>,
         has_bus: bool,
         start: impl FnOnce(&mut Capture, &mut Playback) -> Result<(), String>,
     ) -> Result<(), String> {

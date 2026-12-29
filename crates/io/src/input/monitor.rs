@@ -15,6 +15,40 @@ impl InputDevice {
         routes: &[HardwareMonitorRoute],
         output_rate: u32,
     ) -> Result<(Input, Vec<OutputMonitor>), IoError> {
+        let (inputs, outputs) = self.monitor_feeds(generation, routes, output_rate)?;
+        let capture = Capture::with_monitors(self.config.channels, generation, inputs);
+        self.start_capture(capture, false)
+            .map(|input| (input, outputs))
+    }
+
+    /// Monitor the selected lanes of this take without opening another device stream.
+    pub fn start_monitored_recording(
+        self,
+        generation: u64,
+        start_frame: u64,
+        routes: Vec<super::InputRoute>,
+        output_clock: Option<super::RecordingClock>,
+        monitors: (&[HardwareMonitorRoute], u32),
+        session: bool,
+    ) -> Result<(Input, Vec<OutputMonitor>), IoError> {
+        if session && routes.len() != 1 || routes.iter().any(|route| !self.accepts(route.channels))
+        {
+            return Err(IoError::InvalidInputRoutes);
+        }
+        let (inputs, outputs) = self.monitor_feeds(generation, monitors.0, monitors.1)?;
+        let mut capture =
+            Capture::new(self.config.channels, generation, start_frame, routes, None)?;
+        capture.monitors = inputs;
+        self.start_timed_capture(capture, output_clock, session)
+            .map(|input| (input, outputs))
+    }
+
+    fn monitor_feeds(
+        &self,
+        generation: u64,
+        routes: &[HardwareMonitorRoute],
+        output_rate: u32,
+    ) -> Result<(Vec<Feed>, Vec<OutputMonitor>), IoError> {
         let rate = self.config.sample_rate;
         if !(1..=256).contains(&routes.len())
             || !(8_000..=384_000).contains(&rate)
@@ -57,9 +91,7 @@ impl InputDevice {
                 sink: output,
             });
         }
-        let capture = Capture::with_monitors(self.config.channels, generation, inputs);
-        self.start_capture(capture, false)
-            .map(|input| (input, outputs))
+        Ok((inputs, outputs))
     }
 }
 

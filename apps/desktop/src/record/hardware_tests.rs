@@ -45,7 +45,7 @@ fn f0872_device_changes_skip_only_missing_lanes_and_keep_one_undo() {
         app.recording
             .set_test_audio_inputs(Some(id), &[(id, active.len() as u16)]);
         let (mut writer, source) = port(id, active);
-        app.recording.settings.input_port = Some(source);
+        app.recording.settings.test_device = Some(source);
         let session = &app.workspace.as_ref().unwrap().session;
         let mut before = session.document().manifest().clone();
         app.start_recording(session.stamp(), 1.0, false).unwrap();
@@ -117,10 +117,87 @@ fn f0872_all_unavailable_pair_arms_leave_no_empty_take_or_history() {
     app.recording.recovery_root = Some(root.path().to_owned());
     let (_writer, source) = port("two", &[true, true]);
     app.recording.settings.audio_device = Some("two".into());
-    app.recording.settings.input_port = Some(source);
+    app.recording.settings.test_device = Some(source);
     let stamp = app.workspace.as_ref().unwrap().session.stamp();
     assert!(app.start_recording(stamp, 0.0, false).is_err());
     assert!(!app.recording.busy());
     assert!(root.path().read_dir().unwrap().next().is_none());
     assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+}
+
+#[test]
+fn f0859_armed_recording_monitors_all_available_lanes_but_keeps_raw_channels() {
+    let root = tempfile::tempdir().unwrap();
+    let session = ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39, "tracks":[
+                    {"type":0,"armed":true,"monitor":true,"inputFirst":3,"inputWidth":2},
+                    {"type":0,"armed":true,"monitor":true,"inputFirst":1,"inputWidth":1},
+                    {"type":0,"armed":true,"monitor":true,"inputFirst":2,"inputWidth":2},
+                    {"type":0,"monitor":true,"inputFirst":2,"inputWidth":1}
+                ]
+            }))
+            .unwrap(),
+    );
+    let (mut writer, source) = port("four", &[true, false, true, true]);
+    let settings = Settings {
+        audio_device: Some("four".into()),
+        test_device: Some(source),
+        ..Default::default()
+    };
+    let (mut capture, outputs) = Capture::start(
+        root.path(),
+        Origin::from_session(&session),
+        &session,
+        &settings,
+        Some(48_000),
+        capture::Target::Arrangement {
+            beat: 0.0,
+            bus: None,
+            count_in: None,
+        },
+    )
+    .unwrap();
+    let mut outputs = outputs.unwrap();
+    assert_eq!(outputs.len(), 2);
+    writer.push(0, 1, &[0.125, 0.25, 0.5, -0.75].repeat(512));
+    capture.tick();
+    for (index, output) in outputs.iter_mut().enumerate() {
+        assert_eq!(
+            output.track.unwrap().track_id,
+            u64::from(session.track_id(index).unwrap())
+        );
+        let mut pcm = [[0.0; 2]; 512];
+        assert!(
+            output
+                .sink
+                .mix_live(output.generation, &mut pcm, output.gain)
+        );
+        assert_eq!(
+            pcm,
+            [if index == 0 {
+                [0.125, -0.1875]
+            } else {
+                [0.03125; 2]
+            }; 512]
+        );
+    }
+    capture.request_stop();
+    let recording = capture.stop_streams().finish().recording.unwrap();
+    let lanes = &recording.takes()[0].audio;
+    assert_eq!(lanes.len(), 2);
+    assert_eq!(
+        Audio::read(&lanes[0].path).unwrap().frames,
+        vec![[0.5, -0.75]; 512]
+    );
+    assert_eq!(
+        Audio::read(&lanes[1].path).unwrap().frames,
+        vec![[0.125; 2]; 512]
+    );
+    assert!(
+        !outputs[0]
+            .sink
+            .mix_live(session.stamp().generation, &mut [[0.0; 2]], 1.0)
+    );
 }
