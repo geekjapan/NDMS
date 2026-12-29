@@ -837,6 +837,30 @@ impl InstrumentRack {
         }
     }
 
+    /// End the notes of every chain when playback jumps. The effects of the chains ring on
+    /// (racks/RackInstrument.cpp 377-392 and racks/DrumRack.cpp 60-66).
+    pub fn release_for_playback_seek(&mut self) {
+        if let Some(mono) = &mut self.mono {
+            mono.pressed.clear();
+            mono.remaining = 0;
+        }
+        for branch in &mut self.branches {
+            if let Some(loading) = &mut branch.loading {
+                loading.clear();
+            }
+            match &mut branch.source {
+                Some(Source::Instrument(leaf)) => leaf.release_for_playback_seek(),
+                Some(Source::Drum(nested)) => nested.release_for_playback_seek(),
+                Some(Source::Hosted(host)) => host.reset(),
+                None => {}
+            }
+            if let Some(midi) = &mut branch.midi {
+                branch.routed_pitches = 0;
+                midi.reset();
+            }
+        }
+    }
+
     pub fn has_chain_midi_effects(&self) -> bool {
         self.branches.iter().any(|branch| branch.midi.is_some())
     }

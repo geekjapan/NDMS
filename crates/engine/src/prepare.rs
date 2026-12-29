@@ -660,6 +660,7 @@ pub(super) fn renderer(
         sample_rate,
         position: 0,
         preview_frame: None,
+        routing_tail: 0,
         #[cfg(any(
             unix,
             all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))

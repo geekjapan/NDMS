@@ -114,6 +114,13 @@ impl TrackMonitor {
         self.elapsed = previous.elapsed;
     }
 
+    /// How many inputs hear another track, and how far each of them is behind it.
+    pub(crate) fn taps(&self) -> (usize, usize) {
+        let taps = self.inputs.iter();
+        let taps = taps.filter(|input| matches!(input, Input::Tap(_))).count();
+        (taps, self.lag)
+    }
+
     pub(crate) fn reset(&mut self) {
         for ring in &mut self.rings {
             ring.fill([0.0; 2]);

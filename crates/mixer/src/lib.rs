@@ -887,12 +887,17 @@ impl Mixer {
         self.has_processed = previous.has_processed;
     }
 
-    /// Clear routing delay history after a discontinuity. Reset the external
-    /// effect processors separately.
-    pub fn reset(&mut self) {
+    /// Move the playhead. The automated controls snap, and the delays ring on.
+    pub fn jump(&mut self) {
         self.master_law = self.graph.law;
         self.master_pan_callback = None;
         self.callback = None;
+    }
+
+    /// Clear routing delay history after a discontinuity. Reset the external
+    /// effect processors separately.
+    pub fn reset(&mut self) {
+        self.jump();
         self.graph.reset_capture();
         if let Some(monitors) = &mut self.graph.monitors {
             monitors.reset();
@@ -931,6 +936,15 @@ impl Mixer {
     /// The latest path can trail the direct signal through ordinary groups and returns.
     pub fn output_latency(&self) -> usize {
         self.graph.stages[self.graph.main].arrival
+    }
+
+    /// How long the routing can still sound after its sources and inserts are silent.
+    pub fn tail_frames(&self) -> u64 {
+        let stages = self.graph.stages.iter();
+        let latency = stages.map(|stage| stage.arrival).max().unwrap_or(0) as u64;
+        let monitors = self.graph.monitors.as_ref();
+        let (taps, lag) = monitors.map_or((0, 0), |monitors| monitors.taps());
+        latency + taps as u64 * (latency + lag as u64)
     }
 
     pub fn cue_latency(&self) -> usize {

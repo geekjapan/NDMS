@@ -2896,18 +2896,19 @@ impl AudioEndpoint {
             );
             let playing = intent.playing && !self.count_in.is_active() && !self.count_in.rejected;
             if self.seek_version != intent.seek_version {
+                let stops = self.playing || intent.seek_version == intent.stop_version;
                 if !self.run_renderer(|renderer, session, stamp, _| {
                     let frame = match intent.position {
                         SeekPosition::Frame(frame) => frame,
                         SeekPosition::Beat(beat) => renderer.arrangement_frame_at(beat),
                     };
                     let emit = |change| session.transition(stamp, change);
-                    if intent.seek_version == intent.stop_version {
-                        renderer.stop_with_session_changes(frame, emit);
-                    } else if arrangement_running && playing {
+                    if arrangement_running && playing {
                         renderer.seek_while_playing(frame, emit);
+                    } else if stops {
+                        renderer.stop_with_session_changes(frame, emit);
                     } else {
-                        renderer.seek_with_session_changes(frame, emit);
+                        renderer.seek_while_parked(frame, 0.0, emit);
                     }
                 }) {
                     return;

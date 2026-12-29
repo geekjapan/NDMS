@@ -494,6 +494,7 @@ impl VoiceEngine for Operator {
                     .for_each(|voice| voice.active = false);
                 self.global = [0.0; 3];
                 self.pedal = Sustain::default();
+                self.tap.stop();
             }
             MidiEventKind::Controller {
                 controller: 128,

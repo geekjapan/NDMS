@@ -256,8 +256,15 @@ pub(crate) trait VoiceEngine: Send {
         self.render_with_key(output, key);
     }
     fn reset(&mut self);
+    /// What Nota's `allNotesOff` ends. The device's own effects ring on.
     fn release_for_playback_seek(&mut self) {
-        self.reset();
+        self.event(&MidiEvent {
+            track: 0,
+            role: 0,
+            channel: 0,
+            frame_offset: 0,
+            kind: MidiEventKind::AllNotesOff,
+        });
     }
     fn tail_frames(&self) -> u64;
     fn tail_frames_with_automation(&self, _: &AutomationBounds) -> u64 {

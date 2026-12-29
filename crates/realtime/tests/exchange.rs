@@ -49,6 +49,9 @@ mod pan_law;
 #[path = "exchange/piano_midi_preview.rs"]
 mod piano_midi_preview;
 
+#[path = "exchange/seek_tails.rs"]
+mod seek_tails;
+
 #[path = "exchange/take_edit.rs"]
 mod take_edit;
 
@@ -2045,9 +2048,12 @@ fn republishing_modulators_keeps_scope_history_without_callback_allocations() {
     assert_eq!(scope.read(&mut samples), 4);
     assert!(samples[..4].iter().all(|sample| sample.value == 0.75));
 
+    // Nota has no code that clears a Scope, so a seek adds to its trace (Modulation.h 114-119 and
+    // EngineModulationApply.cpp 242-245).
     control.seek(0);
     audio.process(&mut block);
-    assert_eq!(scope.read(&mut samples), 1);
+    assert_eq!(scope.read(&mut samples), 5);
+    assert!(samples[..5].iter().all(|sample| sample.value == 0.75));
 
     let fresh = prepare(manifest);
     let fresh_scope = fresh.modulator_observers().remove(1).scope.unwrap();
@@ -2059,7 +2065,7 @@ fn republishing_modulators_keeps_scope_history_without_callback_allocations() {
     assert_eq!(fresh_scope.read(&mut samples), 0);
     audio.process(&mut block);
     assert_eq!(control.snapshot().stamp, generation);
-    assert_eq!(scope.read(&mut samples), 1);
+    assert_eq!(scope.read(&mut samples), 5);
     assert_eq!(fresh_scope.read(&mut samples), 1);
 }
 
@@ -2666,7 +2672,7 @@ fn scene_snapshot_tags_only_active_slots_at_one_boundary_without_allocating() {
 }
 
 #[test]
-fn stopped_audio_tail_survives_clip_edits_until_an_explicit_seek() {
+fn stopped_audio_tail_survives_clip_edits_and_a_seek() {
     let source = impulse();
     let mut manifest = source.manifest().clone();
     manifest["tracks"][0]["devices"] = json!([{"builtinKind": 2}]);
@@ -2701,9 +2707,14 @@ fn stopped_audio_tail_survives_clip_edits_until_an_explicit_seek() {
     assert_eq!(control.snapshot().position, RATE as u64 / 8);
     assert!(!control.snapshot().playing);
 
+    // A seek only moves the playhead. No effect is told of it, so the reverb rings on
+    // (Nota RenderLiveMidi.cpp 343-348 and RenderBlockLoop.cpp 443-447).
     control.seek(0);
     assert_eq!(memory_operations(|| audio.process(&mut output)), (0, 0));
-    assert_eq!(output, [[0.0; 2]; 512]);
+    reference.process(&mut expected);
+    assert_eq!(output, expected);
+    assert!(output.iter().flatten().any(|sample| *sample != 0.0));
+    assert_eq!(control.snapshot().position, 0);
 }
 
 #[test]

@@ -137,7 +137,13 @@ fn seeks_to_the_same_ring_slots_never_replay_old_audio_or_allocate_in_the_callba
         assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits));
         assert_eq!(actual[4 * delayed] != 0.0, i % 2 == 0);
         if i % 2 == 1 {
-            assert!(actual.iter().all(|&v| v == 0.0));
+            // Only the monitoring row still plays. It hears the first track one block late, as a
+            // stream that a seek does not cut (Nota RenderSessionAndMonitor.cpp 302-314).
+            let late = delayed + compressor_latency;
+            for (at, frame) in actual.chunks_exact(4).enumerate() {
+                assert_eq!(frame[0] != 0.0, at == late || at + 1 == late, "{at}");
+                assert_eq!(frame[1..], [0.0; 3], "{at}");
+            }
         }
         assert_eq!(control.snapshot(), reference.snapshot());
         assert!(!control.snapshot().render_faulted);

@@ -3028,7 +3028,12 @@ impl Engine {
     fn move_playhead(&mut self, position: ClockPosition) {
         self.continued_scope_history = None;
         if let Some(renderer) = self.renderer.as_mut() {
-            renderer.seek_with_phase(position.frame(), position.phase(), self.playing);
+            let (frame, phase) = (position.frame(), position.phase());
+            if self.playing {
+                renderer.seek_with_phase(frame, phase, true);
+            } else {
+                renderer.seek_while_parked(frame, phase, |_| {});
+            }
         }
         self.position = position;
         self.gate_renderer = None;

@@ -474,7 +474,7 @@ impl Renderer {
                     return false;
                 }
             } else {
-                next.seek(frame, phase, false, false);
+                next.seek(frame, phase, crate::Jump::INSTALL);
             }
         }
         self.continue_position_from(previous, frame);

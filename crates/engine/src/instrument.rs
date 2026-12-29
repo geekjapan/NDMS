@@ -14,7 +14,7 @@ use ndms_mixer::Automation;
 use ndms_transport::TempoMap;
 
 use crate::{
-    Frame, InstrumentKeys, LIVE_MIDI_CAPACITY, MIX_FRAMES, RenderError, TrackSource,
+    Frame, InstrumentKeys, Jump, LIVE_MIDI_CAPACITY, MIX_FRAMES, RenderError, TrackSource,
     instrument_automation::{AutomationClock, InstrumentAutomation},
     live_midi::LiveMidi,
     midi_automation::Sampling,
@@ -243,6 +243,7 @@ impl PlayedInstrument {
         }
         match &mut self.instrument {
             TrackInstrument::Leaf(device) => device.release_for_playback_seek(),
+            TrackInstrument::Rack(rack, _) => rack.release_for_playback_seek(),
             other => other.reset(),
         }
     }
@@ -815,13 +816,15 @@ impl MidiRender {
         self.routes.is_some()
     }
 
-    pub fn seek(&mut self, frame: u64, phase: f64, preserve_live: bool, release: bool) {
+    pub(crate) fn seek(&mut self, frame: u64, phase: f64, jump: Jump) {
         self.seam = Seam::None;
         self.preview_releases.clear();
         self.player.clear_note_edit();
-        self.live.reset(release);
+        if jump != Jump::Parked {
+            self.live.reset(jump == Jump::Stop);
+        }
         if let Some(routes) = &mut self.routes {
-            routes.reset(preserve_live);
+            routes.reset(matches!(jump, Jump::Rolling | Jump::Parked));
         }
         if frame == 0 && phase == 0.0 {
             self.player.sync_arrangement(frame);

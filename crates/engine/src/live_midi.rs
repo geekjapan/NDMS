@@ -1005,6 +1005,7 @@ impl Renderer {
 
     pub(crate) fn continue_live_preview(&mut self, previous: &mut Self) {
         self.preview_frame = previous.preview_frame;
+        self.routing_tail = previous.routing_tail;
         let _ = self.inherit_pending_live_midi(previous);
         if let (Some(next), Some(old)) = (&mut self.midi, &previous.midi) {
             next.live.engaged |= old.live.engaged;
@@ -1012,6 +1013,10 @@ impl Renderer {
     }
 
     fn has_audible_preview(&self) -> bool {
+        self.routing_tail != 0 || self.has_sounding_preview()
+    }
+
+    fn has_sounding_preview(&self) -> bool {
         self.effects.has_ringing_inserts()
             || self.bypass_fade_pending
             || self.modulation.is_some()
@@ -1064,7 +1069,8 @@ impl Renderer {
                 self.mixer.hold_automation_at(Some(self.position));
             }
         }
-        let audible = monitor.is_some() || self.has_audible_preview();
+        let sounding = monitor.is_some() || self.has_sounding_preview();
+        let audible = sounding || self.routing_tail != 0;
         if (!audible && !self.needs_stopped_idle_render())
             || cue.as_ref().is_some_and(|cue| cue.len() != main.len())
         {
@@ -1074,6 +1080,12 @@ impl Renderer {
             }
             return;
         }
+        // Nota renders its graph while it is stopped too, so the delay lines run empty.
+        self.routing_tail = if sounding {
+            self.mixer.tail_frames()
+        } else {
+            self.routing_tail.saturating_sub(main.len() as u64)
+        };
         let transport_frame = self.position;
         #[cfg(any(
             unix,

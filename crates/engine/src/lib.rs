@@ -279,6 +279,30 @@ enum TempoLead {
     Released,
 }
 
+/// What a jump of the playhead leaves alone. Nota moves the transport and shares the rest, so
+/// effects and compensation delays ring on (render/RenderLiveMidi.cpp 343-348 and
+/// render/RenderBlockLoop.cpp 443-499).
+#[derive(Clone, Copy, PartialEq)]
+enum Jump {
+    /// Everything starts from silence, for an offline pass or a new graph.
+    Fresh { clear_scope_history: bool },
+    /// The transport stops. Every note ends.
+    Stop,
+    /// The song goes on elsewhere. Its notes end, and those at the new place start.
+    Rolling,
+    /// The transport stands still, so no note belongs to the song. Keys that are held sound on.
+    Parked,
+}
+
+impl Jump {
+    const FRESH: Self = Self::Fresh {
+        clear_scope_history: true,
+    };
+    const INSTALL: Self = Self::Fresh {
+        clear_scope_history: false,
+    };
+}
+
 /// A prepared arrangement renderer. Build and drop it on the control thread.
 pub struct Renderer {
     sample_rate: f64,
@@ -286,6 +310,8 @@ pub struct Renderer {
     /// Frames of the host callback not yet rendered, when it arrives in shorter spans.
     callback_left: usize,
     preview_frame: Option<u64>,
+    /// What the routing still holds of the sound before a stop.
+    routing_tail: u64,
     #[cfg(any(
         unix,
         all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
@@ -1083,7 +1109,7 @@ impl Renderer {
                 }
             }
             if let Some(midi) = &mut self.midi {
-                midi.seek(start, phase, false, false);
+                midi.seek(start, phase, Jump::INSTALL);
             }
         }
         if let Some(modulation) = &mut self.modulation {
@@ -1701,8 +1727,11 @@ impl Renderer {
     }
 
     pub fn seek(&mut self, frame: u64) {
-        self.preview_frame = None;
-        self.seek_with_session_changes(frame, |_| {});
+        self.seek_with_phase(frame, 0.0, false);
+    }
+
+    pub fn seek_with_session_changes(&mut self, frame: u64, emit: impl FnMut(SessionTransition)) {
+        self.jump((frame, 0.0), Jump::FRESH, emit);
     }
 
     /// Position a newly installed graph without clearing Scope rings carried forward.
@@ -1711,16 +1740,23 @@ impl Renderer {
     }
 
     fn seek_for_graph_install_with_phase(&mut self, position: (u64, f64)) {
-        self.preview_frame = None;
-        self.seek_inner(position, false, false, false, |_| {});
+        self.jump(position, Jump::INSTALL, |_| {});
     }
 
-    pub fn seek_with_session_changes(&mut self, frame: u64, emit: impl FnMut(SessionTransition)) {
-        self.seek_inner((frame, 0.0), false, false, true, emit);
+    /// Move the playhead of a stopped transport.
+    pub fn seek_while_parked(
+        &mut self,
+        frame: u64,
+        phase: f64,
+        emit: impl FnMut(SessionTransition),
+    ) {
+        let tail_frame = self.preview_frame.unwrap_or(self.position);
+        self.jump((frame, phase), Jump::Parked, emit);
+        self.preview_frame = Some(tail_frame);
     }
 
     pub fn seek_while_playing(&mut self, frame: u64, emit: impl FnMut(SessionTransition)) {
-        self.seek_inner((frame, 0.0), true, false, true, emit);
+        self.jump((frame, 0.0), Jump::Rolling, emit);
     }
 
     /// Rewind the transport and release instruments while leaving audio inserts ringing.
@@ -1731,24 +1767,25 @@ impl Renderer {
     pub fn stop_with_phase(&mut self, frame: u64, phase: f64, emit: impl FnMut(SessionTransition)) {
         let tail_frame = self.preview_frame.unwrap_or(self.position);
         self.effects.finish_captures();
-        self.seek_inner((frame, phase), false, true, true, emit);
+        self.jump((frame, phase), Jump::Stop, emit);
         self.preview_frame = Some(tail_frame);
     }
 
     /// Seek to the nearest output frame and its signed distance from the song position.
     pub fn seek_with_phase(&mut self, frame: u64, phase: f64, rolling: bool) {
-        self.seek_inner((frame, phase), rolling, false, true, |_| {});
+        let jump = if rolling { Jump::Rolling } else { Jump::FRESH };
+        self.jump((frame, phase), jump, |_| {});
     }
 
-    fn seek_inner(
+    fn jump(
         &mut self,
         (frame, phase): (u64, f64),
-        rolling: bool,
-        keep_effects: bool,
-        clear_scope_history: bool,
+        jump: Jump,
         emit: impl FnMut(SessionTransition),
     ) {
         self.set_sample_phase(phase);
+        let rolling = jump == Jump::Rolling;
+        let parked = jump == Jump::Parked;
         let session_seek = rolling
             && self
                 .midi
@@ -1757,17 +1794,49 @@ impl Renderer {
         if !session_seek && let Some(midi) = &mut self.midi {
             midi.emit_stops(self.position, self.tracks.len(), emit);
         }
-        self.mixer.reset();
-        self.bypass_fade_pending = false;
-        if keep_effects {
-            self.effects.midi_keys.reset();
-        } else {
+        if let Jump::Fresh {
+            clear_scope_history,
+        } = jump
+        {
             self.preview_frame = None;
+            self.routing_tail = 0;
+            self.mixer.reset();
             self.effects.reset();
             if let Some(waves) = &mut self.insert_waves {
                 waves.reset();
             }
+            if let Some(modulation) = &mut self.modulation {
+                modulation.reset(clear_scope_history);
+            }
+        } else {
+            self.mixer.jump();
+            if jump == Jump::Stop {
+                self.routing_tail = self.mixer.tail_frames();
+            }
+            if let Some(modulation) = &mut self.modulation {
+                modulation.chase();
+            }
+            if !parked {
+                self.effects.midi_keys.reset();
+            }
         }
+        if !parked {
+            self.bypass_fade_pending = false;
+            self.release_song_voices(session_seek, rolling);
+        }
+        if !session_seek && let Some(midi) = &mut self.midi {
+            midi.seek(frame, phase, jump);
+        }
+        self.loop_fade.cancel();
+        self.faulted = false;
+        self.custom_fault = false;
+        self.arrangement_running |= !session_seek;
+        self.position = frame;
+        self.locate_playhead(frame);
+    }
+
+    /// End the voices of the song. A slot that goes on playing keeps its own.
+    fn release_song_voices(&mut self, session_seek: bool, rolling: bool) {
         for (index, track) in self.tracks.iter_mut().enumerate() {
             if session_seek
                 && self
@@ -1786,18 +1855,6 @@ impl Renderer {
                 }
             }
         }
-        if !session_seek && let Some(midi) = &mut self.midi {
-            midi.seek(frame, phase, rolling, keep_effects);
-        }
-        if let Some(modulation) = &mut self.modulation {
-            modulation.reset(clear_scope_history);
-        }
-        self.loop_fade.cancel();
-        self.faulted = false;
-        self.custom_fault = false;
-        self.arrangement_running |= !session_seek;
-        self.position = frame;
-        self.locate_playhead(frame);
     }
 
     /// Point the click, the loop and the disk readers at a frame.
@@ -1832,7 +1889,7 @@ impl Renderer {
     fn reset_instruments(&mut self, frame: u64) {
         self.reset_instrument_sources();
         if let Some(midi) = &mut self.midi {
-            midi.seek(frame, self.tempo.sample_phase(), false, false);
+            midi.seek(frame, self.tempo.sample_phase(), Jump::INSTALL);
         }
     }
 
