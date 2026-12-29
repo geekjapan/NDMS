@@ -2671,6 +2671,53 @@ fn export_progress_counts_rendered_and_encoded_frames_and_stops_on_cancel() {
     assert_eq!(progress.last(), Some(&Publishing));
     assert!(mix.is_file());
 
+    // One bar covers the whole export: the render of a normalized mix takes 70 % of it, and the
+    // peak of normalized stems 15 % (AudioExporter.cs 47-48, 97-114).
+    let bar = |progress: &[ndms_export::ExportProgress], normalize| {
+        let bar: Vec<_> = progress
+            .iter()
+            .filter_map(|update| update.overall(normalize))
+            .collect();
+        assert_eq!((bar[0], bar[bar.len() - 1]), (0.0, 1.0));
+        assert!(bar.is_sorted());
+        bar
+    };
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-12;
+    let half = |total: u64| (total / 2, total);
+    bar(&progress, true);
+    let (completed, total) = half(2_120);
+    assert!(near(
+        Rendering { completed, total }.overall(true).unwrap(),
+        0.35
+    ));
+    assert!(near(
+        Rendering { completed, total }.overall(false).unwrap(),
+        0.5
+    ));
+    assert!(near(
+        Encoding { completed, total }.overall(true).unwrap(),
+        0.85
+    ));
+    assert_eq!(Preparing.overall(true), None);
+    for normalize in [false, true] {
+        let folder = root.path().join(format!("stems-{normalize}"));
+        let mut progress = Vec::new();
+        let options = ExportOptions {
+            normalize,
+            ..options.clone()
+        };
+        export_stems_with_progress(&doc, &folder, &options, &cancel, prepare, |update| {
+            progress.push(update);
+        })
+        .unwrap();
+        let bar = bar(&progress, normalize);
+        let base = if normalize { 0.15 } else { 0.0 };
+        assert!(
+            bar.iter()
+                .any(|&value| near(value, base + (1.0 - base) / 2.0))
+        );
+    }
+
     let stems = root.path().join("observed-stems");
     let error = export_stems_with_progress(&doc, &stems, &options, &cancel, prepare, |update| {
         if let Stem {

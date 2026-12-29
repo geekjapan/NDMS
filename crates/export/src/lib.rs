@@ -140,6 +140,34 @@ pub enum ExportProgress {
     Publishing,
 }
 
+impl ExportProgress {
+    /// The share of the whole export that is done, or `None` while a renderer is prepared.
+    /// A normalized mix spends 70 % on its render, and normalized stems 15 % on the peak of the
+    /// mix (AudioExporter.cs 47-48, 97-114).
+    pub fn overall(self, normalize: bool) -> Option<f64> {
+        let part = |completed: u64, total: u64| completed as f64 / total.max(1) as f64;
+        Some(match self {
+            Self::Preparing => return None,
+            Self::Rendering { completed, total } => {
+                part(completed, total) * if normalize { 0.7 } else { 1.0 }
+            }
+            Self::Encoding { completed, total } => 0.7 + 0.3 * part(completed, total),
+            Self::MeasuringPeak { completed, total } => 0.15 * part(completed, total),
+            Self::Stem {
+                number,
+                count,
+                completed,
+                total,
+            } => {
+                let base = if normalize { 0.15 } else { 0.0 };
+                let stems = number.saturating_sub(1) as f64 + part(completed, total);
+                base + (1.0 - base) * stems / count.max(1) as f64
+            }
+            Self::Publishing => 1.0,
+        })
+    }
+}
+
 #[derive(Debug)]
 pub struct ExportReport {
     pub frames: u64,

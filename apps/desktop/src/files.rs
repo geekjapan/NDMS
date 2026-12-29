@@ -253,7 +253,8 @@ pub struct ExportJob {
     pub destination: PathBuf,
     pub mode: ExportMode,
     cancel: Arc<AtomicBool>,
-    progress: Arc<Mutex<ExportProgress>>,
+    /// The latest step and the share of the export done, which holds while the next stem loads.
+    progress: Arc<Mutex<(ExportProgress, Option<f32>)>>,
     incoming: mpsc::Receiver<Result<ExportReport, ExportError>>,
 }
 
@@ -272,7 +273,7 @@ impl ExportJob {
             destination,
             mode,
             cancel,
-            progress: Arc::new(Mutex::new(ExportProgress::Preparing)),
+            progress: Arc::new(Mutex::new((ExportProgress::Preparing, None))),
             incoming,
         };
         let worker_cancel = job.cancel.clone();
@@ -283,9 +284,10 @@ impl ExportJob {
         std::thread::Builder::new()
             .name("ndms-export".into())
             .spawn(move || {
-                let progress = |value| {
+                let progress = |value: ExportProgress| {
                     if let Ok(mut latest) = worker_progress.lock() {
-                        *latest = value;
+                        let overall = value.overall(options.normalize);
+                        *latest = (value, overall.map(|share| share as f32).or(latest.1));
                     }
                 };
                 let result = match hosted {
@@ -349,10 +351,10 @@ impl ExportJob {
         self.cancel.load(Ordering::Acquire)
     }
 
-    pub fn progress(&self) -> ExportProgress {
+    pub fn progress(&self) -> (ExportProgress, Option<f32>) {
         self.progress
             .lock()
-            .map_or(ExportProgress::Preparing, |latest| *latest)
+            .map_or((ExportProgress::Preparing, None), |latest| *latest)
     }
 
     pub fn poll(&self) -> Option<Result<ExportReport, ExportError>> {
