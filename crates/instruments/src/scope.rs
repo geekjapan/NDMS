@@ -24,6 +24,7 @@ const MOSAIC_PEAK: usize = 6;
 pub(crate) const IDLE_ENVELOPE_PAIR: [f32; 4] = [4.0, 0.0, 4.0, 0.0];
 
 pub(crate) enum SynthScope {
+    Physical([f32; 22]),
     Mosaic,
     Pendulum,
     Sampler([f32; 10]),
@@ -62,6 +63,12 @@ impl SynthScope {
                         *value
                     };
                     slot.store(v.to_bits(), Relaxed);
+                }
+                return;
+            }
+            Self::Physical(values) => {
+                if let Some(snapshot) = &state.snapshot {
+                    snapshot.publish(values, 0.);
                 }
                 return;
             }
@@ -115,7 +122,13 @@ impl SynthScope {
     }
 }
 
+enum SnapshotFormat {
+    Direct,
+    Physical,
+}
+
 struct SnapshotScope {
+    format: SnapshotFormat,
     revision: AtomicU32,
     peak: AtomicU32,
     values: Box<[AtomicU32]>,
@@ -125,6 +138,7 @@ struct SnapshotScope {
 impl SnapshotScope {
     fn new(length: usize, peak_index: Option<usize>) -> Self {
         Self {
+            format: SnapshotFormat::Direct,
             revision: AtomicU32::new(0),
             peak: AtomicU32::new(0),
             values: (0..length).map(|_| AtomicU32::new(0)).collect(),
@@ -144,6 +158,19 @@ impl SnapshotScope {
     }
 
     fn read(&self, output: &mut [f32]) -> usize {
+        match self.format {
+            SnapshotFormat::Direct => self.read_values(output),
+            SnapshotFormat::Physical => {
+                let mut values = [0.; 22];
+                if self.read_values(&mut values) != values.len() {
+                    return 0;
+                }
+                crate::physical::read_scope(values, output)
+            }
+        }
+    }
+
+    fn read_values(&self, output: &mut [f32]) -> usize {
         let count = output.len().min(self.values.len());
         for _ in 0..3 {
             let before = self.revision.load(SeqCst);
@@ -228,6 +255,7 @@ impl ScopeTiming {
     pub(crate) fn new(scope: SynthScope, device: &dyn VoiceEngine) -> Self {
         let (length, cpu) = match scope {
             SynthScope::Consort { rate, values } => (values.len(), Some((4, rate))),
+            SynthScope::Physical(values) => (values.len(), None),
             SynthScope::Pentad { rate, values } => (values.len(), Some((5, rate))),
             SynthScope::Keys(_) | SynthScope::Flux(_) => (SCALAR_SCOPE_VALUES, None),
             SynthScope::Rhythm(_) => (RHYTHM_SCOPE_VALUES, None),
@@ -244,6 +272,10 @@ impl ScopeTiming {
             length,
             values: std::array::from_fn(|_| AtomicU32::new(0)),
             snapshot: match scope {
+                SynthScope::Physical(_) => Some(SnapshotScope {
+                    format: SnapshotFormat::Physical,
+                    ..SnapshotScope::new(length, None)
+                }),
                 SynthScope::Mosaic => Some(SnapshotScope::new(length, Some(MOSAIC_PEAK))),
                 SynthScope::Pendulum => Some(SnapshotScope::new(length, None)),
                 _ => None,

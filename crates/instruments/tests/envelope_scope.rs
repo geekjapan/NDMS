@@ -316,3 +316,72 @@ fn f1121_pentad_follows_the_newest_active_voice_and_keeps_the_meter_prefix() {
     assert_eq!(values[8..24], [0.; 16]);
     assert_eq!(values[24..28], IDLE);
 }
+
+#[test]
+fn f1121_physical_tracks_the_noise_burst_and_the_last_struck_resonators() {
+    let mut synth = instrument(
+        2,
+        &[
+            ("noisevol", 0.75),
+            ("noisea", 0.),
+            ("noised", 0.),
+            ("noises", 0.5),
+            ("mono", 1.),
+        ],
+    );
+    let scope = synth.observe_synth_scope().unwrap();
+    let mut audio = [[0.; 2]; 4096];
+    let mut render = |n, events: &[MidiEvent]| {
+        allocation::assert_no_heap(|| synth.process(&mut audio[..n], events));
+        let mut data = [f32::NAN; 103];
+        allocation::assert_no_heap(|| assert_eq!(scope.read(&mut data), 102));
+        assert!(data[102].is_nan());
+        data
+    };
+    let idle = render(128, &[]);
+    assert_eq!(idle[..4], [0., 1., 0., 0.]);
+    assert_eq!(idle[100..102], [4., 0.]);
+    for base in [4, 52] {
+        assert!(
+            idle[base..base + 48]
+                .iter()
+                .all(|v| v.is_finite() && *v > 0.)
+        );
+    }
+    assert_eq!(&idle[4..7], &[1., 3.984, 9.531]);
+    assert!((idle[20] - 0.81027806).abs() < 1e-6);
+    assert!((idle[36] - 0.84852815).abs() < 1e-6);
+    let first = render(12, &[note(1, 69, true)]);
+    assert_eq!(first[..3], [1., 1., 440.]);
+    assert!(first[3] > 0.);
+    assert_eq!(first[100..102], [0., 0.]);
+    let second = render(12, &[]);
+    assert!((second[101] - 1. / 3.).abs() < 1e-5);
+    assert_eq!(render(64, &[])[100], 1.);
+    assert_eq!(render(4096, &[])[100], 2.);
+    let next = render(12, &[note(2, 57, true)]);
+    assert_eq!(next[..3], [1., 1., 220.]);
+    assert_eq!(next[100..102], [0., 0.]);
+    render(12, &[]);
+    // Releasing the key damps the body but doesn't release the independent noise burst.
+    let off = render(12, &[note(2, 57, false)]);
+    assert_eq!(off[100], 0.);
+    assert!((off[101] - 2. / 3.).abs() < 1e-5);
+    assert_eq!(render(512, &[])[100], 2.);
+    synth.reset();
+    let mut data = [0.; 102];
+    assert_eq!(scope.read(&mut data), 102);
+    assert_eq!(data[..4], [0., 1., 0., 0.]);
+    assert_eq!(data[100..], [4., 0.]);
+
+    let mut mallet = instrument(2, &[]);
+    let scope = mallet.observe_synth_scope().unwrap();
+    mallet.process(&mut audio, &[note(1, 69, true)]);
+    scope.read(&mut data);
+    assert_eq!(data[0], 1.);
+    assert_eq!(data[100..], [4., 0.]);
+    let mut partial = [f32::NAN; 6];
+    assert_eq!(scope.read(&mut partial[..5]), 5);
+    assert_eq!(partial[..5], data[..5]);
+    assert!(partial[5].is_nan());
+}
