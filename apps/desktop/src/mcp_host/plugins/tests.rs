@@ -2,7 +2,8 @@
 
 use ndms_plugins::{BinaryFormat, PluginId};
 use ndms_project::ProjectDocument;
-use ndms_session::DeviceKind;
+use ndms_racks::{Chain, Child, RackKind, RackState};
+use ndms_session::{Command, DeviceKind, RackEdit, RackHostedAddress};
 use serde_json::{Value, json};
 
 use super::*;
@@ -191,11 +192,18 @@ fn f2252_plugin_read_write_consent_history_and_reopen() {
 #[test]
 #[ignore = "requires self-built Linux VST3 instrument, VST2 effect, scanner and host"]
 fn f2237_rack_child_state_macros_replace_and_revoke() {
-    use crate::devices_editor::RackHostedRequest;
-    use ndms_racks::{Chain, Child, RackKind, RackState};
-    use ndms_session::{Command, RackEdit, RackHostedAddress};
+    check_rack_children(RackKind::Instrument, 3);
+}
 
-    let mut rack_state = RackState::empty(RackKind::Instrument);
+#[test]
+#[ignore = "requires self-built Linux VST3 instrument, VST2 effect, scanner and host"]
+fn f2237_drum_pad_child_state_macros_replace_and_revoke() {
+    check_rack_children(RackKind::Drum, 4);
+}
+
+fn check_rack_children(kind: RackKind, code: i32) {
+    use crate::devices_editor::RackHostedRequest;
+    let mut rack_state = RackState::empty(kind);
     rack_state.chains.push(Chain {
         instrument: Child {
             plugin_id: NOTE.to_string(),
@@ -212,7 +220,7 @@ fn f2237_rack_child_state_macros_replace_and_revoke() {
         .unwrap();
     let doc = doc
         .with_manifest(
-            json!({"formatVersion":39,"tracks":[{"type":1,"instrument":{"kind":3,"state":r}}]}),
+            json!({"formatVersion":39,"tracks":[{"type":1,"instrument":{"kind":code,"state":r}}]}),
         )
         .unwrap();
     let temp = tempfile::tempdir().unwrap();
@@ -494,4 +502,104 @@ fn f2204_scanned_vst2_instrument_replacement_and_history_keep_consent_local() {
         session(&app).document().manifest()["tracks"][0]["instrument"]["kind"],
         4
     );
+}
+
+#[test]
+#[ignore = "requires self-built Linux VST3 effect, scanner and host"]
+fn f2252_audio_rack_uses_the_approved_insert_for_values_and_macro_ranges() {
+    use crate::devices_editor::RackHostedRequest;
+    let plugin = PluginId::Vst3(*b"NDMSTESTGAINV3T1");
+    let mut state = RackState::empty(RackKind::Audio);
+    state.chains.push(Chain {
+        effects: vec![Child {
+            plugin_id: plugin.to_string(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let (doc, r) = ProjectDocument::new()
+        .with_plugin_state(&state.encode().unwrap())
+        .unwrap();
+    let doc = doc
+        .with_manifest(json!({
+            "formatVersion":39,"tracks":[{"type":0,"devices":[{"builtinKind":5,"state":r}]}]
+        }))
+        .unwrap();
+    let ctx = Context::default();
+    let temp = tempfile::tempdir().unwrap();
+    let mut app = start(&ctx, temp.path(), "plugins,devices,instruments", doc);
+    app.mcp.host.plugins.share_catalog = true;
+    app.mcp.host.plugins.parameters = true;
+    app.mcp.host.plugins.permissions.edit_project = true;
+    let current = &mut app.workspace.as_mut().unwrap().session;
+    let track = current.track_id(0).unwrap();
+    let rack = current.device_id(track, DeviceKind::Audio, 0).unwrap();
+    let slot = Some(0);
+    current
+        .apply(
+            current.stamp(),
+            &[Command::EditRack {
+                rack,
+                edit: RackEdit::ActivateHostedChild {
+                    chain: 0,
+                    slot,
+                    plugin_id: plugin,
+                },
+            }],
+        )
+        .unwrap();
+    let binary =
+        app.device_editor
+            .scan_test_effect(current, BinaryFormat::Vst3, "NDMS_TEST_VST3_FIXTURE");
+    let request = RackHostedRequest {
+        stamp: current.stamp(),
+        track,
+        rack,
+        rack_slot: Some(0),
+        address: RackHostedAddress {
+            drum: None,
+            chain: 0,
+            slot,
+        },
+        plugin,
+        enabled: true,
+    };
+    app.playback
+        .set_rack_hosted(current, request, Some(binary))
+        .unwrap();
+    app.device_editor
+        .sync_hosted_loading(&ctx, Some(current), &mut app.playback);
+    let device =
+        json!({"track":track,"chain":"audio","index":0,"rack":{"chain":0,"kind":"audio","slot":0}});
+    assert_eq!(value(&set(&mut app, &ctx, &device, "0", 0.125)), 0.125);
+    let info = result(&rpc(
+        &mut app,
+        &ctx,
+        "describe_device",
+        json!({"device":device}),
+    ));
+    assert_eq!(info["identity"]["name"], "NDMS VST3 Gain");
+    assert_eq!(info["parameters"][0]["value"], 0.125);
+    let mut edit = |tool, mut args: Value| {
+        args["trackId"] = json!(track);
+        args["deviceIndex"] = json!(0);
+        result(&rpc(&mut app, &ctx, tool, args))
+    };
+    assert_eq!(
+        edit(
+            "add_effect_rack_mapping",
+            json!({"macro":7,"chain":0,"targetDevice":0,"paramIndex":0})
+        ),
+        0
+    );
+    edit("set_effect_rack_macro", json!({"macro":7,"value":0.25}));
+    edit(
+        "set_mapping_range",
+        json!({"index":0,"rangeMin":1.0,"rangeMax":0.0}),
+    );
+    assert_eq!(value(&read(&mut app, &ctx, &device)), 0.75);
+    app.dispatch(crate::Action::Undo, &ctx);
+    assert_eq!(value(&read(&mut app, &ctx, &device)), 0.25);
+    app.dispatch(crate::Action::Redo, &ctx);
+    assert_eq!(value(&read(&mut app, &ctx, &device)), 0.75);
 }
