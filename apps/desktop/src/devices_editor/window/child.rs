@@ -304,8 +304,8 @@ impl Page {
         sampler: &mut sampler::Editor,
     ) {
         use crate::devices_editor::{
-            consort, effect_panel, keys, midi_kind, midi_panel, operator, pendulum, physical,
-            synth, volt,
+            bass, consort, effect_panel, envelope, filter_graph, keys, midi_kind, midi_panel,
+            operator, pendulum, physical, synth, volt,
         };
 
         // Rack slots have no track device ID. Session identities start at one.
@@ -380,13 +380,21 @@ impl Page {
                     };
                     volt::show(ui, card, chain, params, &mut edits, live, self.view);
                 }
+                bass::KIND => {
+                    let mut scope = [0.0; 6];
+                    let n = rack.map_or(0, |(rack, i)| rack.instrument_scope(i, &mut scope));
+                    let stamp = chain.session.stamp();
+                    bass::show(ui, card, chain, params, &mut edits, &scope[..n]);
+                    envelope::show(ui, card, stamp, params, &mut edits, &scope[..n]);
+                    filter_graph::show(ui, card, stamp, params, &mut edits, None);
+                }
                 8 => pendulum::show(ui, card, chain, params, &mut edits, None, None),
                 9 => operator::show(ui, card, chain, params, &mut edits, None),
                 consort::KIND => {
                     let mut scope = [0.0; 29];
                     let n = rack.map_or(0, |(rack, i)| rack.instrument_scope(i, &mut scope));
                     consort::show(ui, card, chain, params, &mut edits, &scope[..n]);
-                    crate::devices_editor::envelope::show(
+                    envelope::show(
                         ui,
                         card,
                         chain.session.stamp(),
@@ -796,7 +804,11 @@ impl ChildAddress {
     }
 }
 
-fn rack_command(rack: DeviceId, outer_chain: Option<usize>, edit: RackEdit) -> Command {
+pub(in crate::devices_editor) fn rack_command(
+    rack: DeviceId,
+    outer_chain: Option<usize>,
+    edit: RackEdit,
+) -> Command {
     match outer_chain {
         Some(outer_chain) => Command::EditNestedDrumRack {
             rack,
@@ -811,7 +823,7 @@ fn has_dedicated_panel(stage: DeviceKind, builtin: i32) -> bool {
     match stage {
         DeviceKind::Audio => crate::devices_editor::effect_panel::has_panel(builtin),
         DeviceKind::Midi => crate::devices_editor::midi_kind(builtin).is_some(),
-        DeviceKind::Instrument => matches!(builtin, 0 | 2 | 6 | 8 | 9 | 15 | 16),
+        DeviceKind::Instrument => matches!(builtin, 0 | 2 | 6 | 7 | 8 | 9 | 15 | 16),
     }
 }
 

@@ -1131,3 +1131,96 @@ fn check_rack_import(kind: ndms_racks::RackKind, outer_chain: Option<usize>) {
         60
     );
 }
+
+#[test]
+fn mosaic_layer_curves_edit_the_shared_release_and_velocity_without_changing_zones() {
+    let mut h = Harness::new();
+    let original = h.zones();
+    let parameters = |doc: &ProjectDocument| {
+        let values = ndms_instruments::read_parameter_values(
+            doc,
+            &doc.manifest()["tracks"][0]["instrument"],
+        )
+        .unwrap();
+        let reg = ndms_instruments::REGISTRATIONS
+            .iter()
+            .find(|r| r.kind == KIND)
+            .unwrap();
+        ["relon", "relvol", "rellen", "velcurve"]
+            .map(|id| values[reg.parameters.iter().position(|p| p.id == id).unwrap()])
+    };
+    let dry = rendered_pcm(h.session.document());
+    let panel = h.render();
+    h.click(text_position(&panel.shapes, "Groups"));
+    h.click_edit("Release samples");
+    h.edit_number("Release volume (dB)", -15.);
+    h.edit_number("dB after 2 s", -12.);
+    let before = parameters(h.session.document());
+    assert_eq!(before, [0., 0.5, 0.5, 0.5]);
+    let velocity = h
+        .render()
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            Shape::Rect(r) if r.rect.height() == 34. && r.fill == theme::color(theme::WELL) => {
+                Some(r.rect.center())
+            }
+            _ => None,
+        })
+        .next_back()
+        .unwrap();
+    h.drag(velocity, vec2(0., 17.));
+    assert_eq!(parameters(h.session.document()), [0., 0.5, 0.5, 0.75]);
+    assert_eq!(h.zones(), original);
+    let hard = rendered_pcm(h.session.document());
+    assert_ne!(dry, hard);
+    h.session.undo(h.session.stamp()).unwrap();
+    assert_eq!(parameters(h.session.document()), before);
+    assert_eq!(rendered_pcm(h.session.document()), dry);
+    h.session.redo(h.session.stamp()).unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("curves.nota");
+    ndms_storage::save_as(h.session.document(), &file).unwrap();
+    let reopened = ProjectDocument::open(&file).unwrap();
+    assert_eq!(parameters(&reopened), [0., 0.5, 0.5, 0.75]);
+    assert_eq!(rendered_pcm(&reopened), hard);
+}
+
+#[test]
+fn mosaic_group_exclusion_stops_the_other_layer_on_the_next_note() {
+    let session = Harness::new().session;
+    let doc = session.document().clone();
+    let mut manifest = doc.manifest().clone();
+    // 60 only starts layer one, 67 only starts layer two.
+    manifest["tracks"][0]["midiClips"][0]["notes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "pitch":67,"start":0.03,"length":0.5,"velocity":0.60
+        }));
+    let mut h = Harness::with_session(ProjectSession::new(doc.with_manifest(manifest).unwrap()));
+    let panel = h.render();
+    h.click(text_position(&panel.shapes, "Groups"));
+    h.edit_number("Off by", 9.);
+    let panel = h.render();
+    h.click(text_position(&panel.shapes, "1 · Group 1"));
+    let panel = h.render();
+    h.click(text_position(&panel.shapes, "2 · Group 2"));
+    h.edit_number("Group gain (dB)", -24.);
+    let before = rendered_pcm(h.session.document());
+    h.edit_number("Exclusive group", 9.);
+    let after = rendered_pcm(h.session.document());
+    assert_eq!(before[..512], after[..512]);
+    let level = |pcm: &[[f32; 2]]| {
+        pcm[1600..]
+            .iter()
+            .flatten()
+            .map(|value| value.abs())
+            .sum::<f32>()
+    };
+    assert!(level(&before) > 0.1 && level(&after) < 0.2 * level(&before));
+    h.session.undo(h.session.stamp()).unwrap();
+    assert_eq!(rendered_pcm(h.session.document()), before);
+    h.session.redo(h.session.stamp()).unwrap();
+    assert_eq!(rendered_pcm(h.session.document()), after);
+}

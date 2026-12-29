@@ -164,19 +164,11 @@ fn replace(target: Target, preset: PreparedFactoryMosaicPreset) -> Command {
             rack,
             chain,
             outer_chain,
-            ..
-        } => {
-            let edit = RackEdit::LoadMosaicPreset { chain, preset };
-            if let Some(outer_chain) = outer_chain {
-                Command::EditNestedDrumRack {
-                    rack,
-                    outer_chain,
-                    edit,
-                }
-            } else {
-                Command::EditRack { rack, edit }
-            }
-        }
+        } => rack_command(
+            rack,
+            outer_chain,
+            RackEdit::LoadMosaicPreset { chain, preset },
+        ),
     }
 }
 

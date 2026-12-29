@@ -3,7 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
 use eframe::egui::{self, Ui};
-use ndms_session::{Command, Stamp};
+use ndms_session::{Command, DeviceKind, Stamp};
 
 use super::{
     Card, Chain,
@@ -48,14 +48,25 @@ pub(super) fn show(
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 ui.set_width(60.0);
-                let response = wheel::show(
-                    ui,
-                    chain.session,
-                    chain.track,
-                    card.id,
-                    f64::from(semitones),
-                    wheel::Pitch::Bass(pitch),
-                );
+                // Live pitch is a track MIDI event. A rack child may display
+                // the incoming bend, but sending one would bend its siblings.
+                let direct = chain
+                    .session
+                    .device_id(chain.track, DeviceKind::Instrument, 0)
+                    == Some(card.id);
+                let response = ui
+                    .add_enabled_ui(direct, |ui| {
+                        wheel::show(
+                            ui,
+                            chain.session,
+                            chain.track,
+                            card.id,
+                            f64::from(semitones),
+                            wheel::Pitch::Bass(pitch),
+                        )
+                    })
+                    .inner
+                    .on_disabled_hover_text("Pitch follows rack MIDI");
                 instrument_control(ui, &response, card, chain, bend.index);
             });
             ui.vertical(|ui| {
