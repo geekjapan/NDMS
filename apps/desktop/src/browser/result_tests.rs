@@ -222,6 +222,78 @@ fn pending_scan_cannot_be_mistaken_for_a_finished_empty_library() {
 }
 
 #[test]
+fn large_file_search_previews_only_the_current_visible_selection() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap().join("Probe");
+    fs::create_dir(&root).unwrap();
+    let mut ui = DesktopBrowser::new(ProjectDocument::new());
+    ui.app.settings.current.dock_sizes =
+        serde_json::from_value(json!({"browser":420., "mixer":120.})).unwrap();
+    ui.app.browser.preferences.roots.push(root.clone());
+    ui.app.browser.preferences.sample_player.auto = false;
+    for index in 0..10_000 {
+        let path = root.join(format!("Field{index:04}.wav"));
+        if index == 9990 || index == 9991 {
+            let mut frames = vec![[0.; 2]; if index == 9990 { 16_000 } else { 8_000 }];
+            frames[10] = [0.5, -0.25];
+            ndms_media::Audio {
+                sample_rate: 8000,
+                frames,
+            }
+            .write_wav(&path)
+            .unwrap();
+        }
+        ui.app
+            .browser
+            .library
+            .push(Entry::new(path, "Synthetic".into()));
+    }
+    ui.app.browser.rebuild_files();
+    let results = ui.query("Search files and tags", "ＦＩＥＬＤ９９９");
+    assert_count(
+        &results,
+        "ＦＩＥＬＤ９９９",
+        "11",
+        "Matching files and folders",
+        "10 files",
+    );
+    ui.app.show_mixer = false;
+    ui.click("Field9990.wav");
+    ui.app.browser.pump_previews(&ui.ctx, &mut ui.app.playback);
+    ui.frame(vec![key(Key::ArrowDown, Modifiers::NONE)]);
+    assert_eq!(
+        ui.app.browser.selected.as_ref(),
+        Some(&root.join("Field9991.wav"))
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        ui.app.browser.pump_previews(&ui.ctx, &mut ui.app.playback);
+        let frame = ui.frame(vec![]);
+        assert!(visible_text(&frame, "2.00 s · 8k · 32-bit float · S").is_none());
+        if visible_text(&frame, "1.00 s · 8k · 32-bit float · S").is_some() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "missing second preview");
+    }
+    ui.click("ＦＩＥＬＤ９９９");
+    let retained = ui.frame(vec![
+        key(Key::End, Modifiers::NONE),
+        Event::Text("1".into()),
+    ]);
+    assert!(visible_text(&retained, "1.00 s · 8k · 32-bit float · S").is_some());
+    ui.frame(vec![
+        key(Key::Backspace, Modifiers::NONE),
+        Event::Text("8".into()),
+    ]);
+    assert!(
+        ui.app.browser.selected.is_none(),
+        "filtered row kept its preview"
+    );
+    assert!(visible_text(&ui.frame(vec![]), "Field9998.wav").is_some());
+    assert!(!ui.app.workspace.as_ref().unwrap().session.can_undo());
+}
+
+#[test]
 fn files_count_visible_tree_rows_and_keep_keyboard_and_pointer_results_reachable() {
     let mut ui = DesktopBrowser::new(ProjectDocument::new());
     let output = ui.frame(vec![]);

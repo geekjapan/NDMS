@@ -1329,7 +1329,7 @@ impl BrowserState {
             "Search files and tags",
             0.0,
         );
-        self.files.scroll_to_top |= search.changed();
+        let mut filter_changed = search.changed();
         let mut mode = if self.files.key == Some(KeyAction::EditPath) {
             Mode::Browse
         } else {
@@ -1349,7 +1349,7 @@ impl BrowserState {
                     .changed()
             {
                 self.dirty = true;
-                self.files.scroll_to_top = true;
+                filter_changed = true;
             }
         });
         if mode != self.files.mode {
@@ -1383,10 +1383,11 @@ impl BrowserState {
             if (!self.library.is_empty() || self.index.filtered())
                 && self.index.controls(ui, session.document(), start_beat)
             {
-                self.files.scroll_to_top = true;
+                filter_changed = true;
             }
             self.index.status(ui);
         });
+        self.files.scroll_to_top |= filter_changed;
         let key = self.files.key.take();
         let mut focus_list = std::mem::take(&mut self.files.focus_list);
         let query = normalize(&self.query);
@@ -1499,6 +1500,10 @@ impl BrowserState {
                 .iter()
                 .position(|row| row.path == path && row.selectable())
         });
+        let filtered_out = filter_changed
+            && current.is_none()
+            && self.selected.is_some()
+            && self.selected == self.files.cursor;
         let project_file = self
             .files
             .project_source
@@ -1900,7 +1905,7 @@ impl BrowserState {
             self.files.scroll_to_top = true;
             self.query.clear();
         }
-        if clear_selection {
+        if clear_selection || (filtered_out && selection.is_none()) {
             self.files.cursor = None;
             self.select_sample(None);
         } else if let Some((path, file)) = selection {
