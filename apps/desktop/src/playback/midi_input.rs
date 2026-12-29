@@ -13,16 +13,18 @@ use ndms_realtime::{Control, GraphStamp, LiveMidiSubmitError};
 use ndms_session::{MidiInputRouting, ProjectSession};
 
 use crate::Desktop;
-use crate::midi_inputs::{Delivery, Subscription};
+use crate::midi_inputs::{Delivery, Held, Input, Subscription};
 use crate::settings::{MpeInputPreferences, PerformanceMidiConnection, Preferences};
 
 use super::{array, stamp};
 
-const PEDALS: [u8; 3] = [64, 66, 67];
+/// What the connected ports hold down on each track.
+type HeldTracks = BTreeMap<usize, Held>;
 
 #[derive(Default)]
 pub(super) struct Inputs {
     ports: BTreeMap<i32, (Subscription, Port)>,
+    held: HeldTracks,
     retry_at: BTreeMap<i32, Instant>,
 }
 
@@ -37,7 +39,6 @@ struct Port {
     id: i32,
     binding: Binding,
     mpe: Mpe,
-    pedals: [u16; PEDALS.len()],
 }
 
 impl Inputs {
@@ -59,6 +60,7 @@ impl Inputs {
     ) -> Option<String> {
         let Some(control) = control else {
             self.ports.clear();
+            self.held.clear();
             self.retry_at.clear();
             return None;
         };
@@ -66,16 +68,23 @@ impl Inputs {
             bindings(session, settings.approved_midi_ports(), settings.midi_mpe)
         });
         let mut error = None;
+        let held = &mut self.held;
         self.ports.retain(|id, (_, port)| {
-            if desired.get(id) == Some(&port.binding) {
-                desired.remove(id);
-                true
-            } else {
-                if let Err(cause) = port.release(control) {
-                    error = Some(cause.to_string());
-                }
-                false
+            let next = desired
+                .get(id)
+                .is_some_and(|next| port.binding.same_input(next))
+                .then(|| desired.remove(id))
+                .flatten();
+            let kept = next.is_some();
+            let released = match next {
+                Some(next) if next == port.binding => Ok(()),
+                Some(next) => port.route(control, held, next),
+                None => port.release(control, held),
+            };
+            if let Err(cause) = released {
+                error = Some(cause.to_string());
             }
+            kept
         });
 
         self.retry_at.retain(|id, _| desired.contains_key(id));
@@ -105,19 +114,19 @@ impl Inputs {
             for _ in 0..packets_per_port {
                 match source.poll_musical() {
                     Delivery::Midi(MidiInputPoll::Event(packet)) => {
-                        if let Err(cause) = port.packet(control, packet) {
+                        if let Err(cause) = port.packet(control, held, packet) {
                             error = Some(format!("MIDI input event was dropped. {cause}"));
                         }
                     }
                     Delivery::SurfaceClaimed(_) => {
-                        if let Err(cause) = port.release(control) {
+                        if let Err(cause) = port.release(control, held) {
                             error = Some(cause.to_string());
                         }
                     }
                     Delivery::Midi(MidiInputPoll::Empty) => break,
                     Delivery::SurfaceDisconnected => return false,
                     Delivery::Midi(MidiInputPoll::Overrun | MidiInputPoll::Disconnected) => {
-                        let _ = port.release(control);
+                        let _ = port.release(control, held);
                         error =
                             Some("MIDI input was interrupted. Held notes were released.".into());
                         return false;
@@ -175,39 +184,50 @@ impl Port {
             id,
             binding,
             mpe: Mpe::new(preferences.enabled, preferences.bend_range.semitones()),
-            pedals: [0; PEDALS.len()],
         }
     }
 
-    fn packet(&mut self, control: &mut Control, packet: Packet) -> Result<(), LiveMidiSubmitError> {
+    fn packet(
+        &mut self,
+        control: &mut Control,
+        held: &mut HeldTracks,
+        packet: Packet,
+    ) -> Result<(), LiveMidiSubmitError> {
         let [header, command, first, second] = packet.words()[0].to_be_bytes();
         if header >> 4 != 2 || first >= 128 || second >= 128 {
             return Ok(());
         }
         let status = command & 0xf0;
         let channel = command & 15;
-        let address = u64::from(self.id as u32);
+        let input = Input {
+            device: self.device(),
+            channel,
+        };
         let note_off = status == 0x80 || (status == 0x90 && second == 0);
-        let kind = |event| performance_kind(address, channel, (status, first, second), event);
-        if status == 0xb0 && matches!(first, 120 | 123) {
-            let notes = self.mpe.clear_notes(channel);
-            return Self::send(
-                control,
-                self.binding.graph,
-                note_releases(address, channel, notes)
-                    .flat_map(|kind| self.binding.events(channel, kind))
-                    .collect(),
-                true,
-            );
-        }
         let mut events = Vec::new();
+        if status == 0xb0 && matches!(first, 120 | 123) {
+            self.mpe.clear_notes(channel);
+            for (&track, held) in held.iter_mut() {
+                held.release_keys(
+                    |owner| owner == input,
+                    |channel, kind| events.push(live_event(track, channel, kind)),
+                );
+            }
+            return Self::send(control, self.binding.graph, events, true);
+        }
+        let binding = &self.binding;
+        let mut play = |kind| {
+            for track in binding.tracks(channel) {
+                held.entry(track)
+                    .or_default()
+                    .play(input, kind, |channel, kind| {
+                        events.push(live_event(track, channel, kind));
+                    });
+            }
+        };
         if status == 0xc0 {
-            events.extend(
-                self.binding
-                    .events(channel, MidiEventKind::ProgramChange { program: first }),
-            );
+            play(MidiEventKind::ProgramChange { program: first });
         } else if (!note_off && status != 0xa0) || self.mpe.holds_note(channel, first) {
-            let binding = &self.binding;
             self.mpe.message(
                 ChannelMessage {
                     status,
@@ -216,54 +236,61 @@ impl Port {
                     second,
                 },
                 |event| {
-                    if let Some(kind) = kind(event) {
-                        events.extend(binding.events(channel, kind));
+                    if let Some(kind) = performance_kind(input, (status, first, second), event) {
+                        play(kind);
                     }
                 },
             );
         }
-        if !events.is_empty() {
-            let pedal = (status == 0xb0)
-                .then(|| PEDALS.iter().position(|&pedal| pedal == first))
-                .flatten();
-            let release = note_off || (pedal.is_some() && second < 64);
-            Self::send(control, self.binding.graph, events, release)?;
-            if let Some(pedal) = pedal {
-                if second < 64 {
-                    self.pedals[pedal] &= !(1 << channel);
-                } else {
-                    self.pedals[pedal] |= 1 << channel;
-                }
-            }
-        }
-        Ok(())
+        let release = note_off || (status == 0xb0 && matches!(first, 64 | 66 | 67) && second < 64);
+        Self::send(control, self.binding.graph, events, release)
     }
 
-    fn release(&mut self, control: &mut Control) -> Result<(), LiveMidiSubmitError> {
+    /// Follow a changed track input. Only what the port no longer plays is let go.
+    fn route(
+        &mut self,
+        control: &mut Control,
+        held: &mut HeldTracks,
+        next: Binding,
+    ) -> Result<(), LiveMidiSubmitError> {
+        let device = self.device();
+        let result = self.let_go(control, held, |track, input| {
+            input.device == device && !next.tracks(input.channel).any(|kept| kept == track)
+        });
+        self.binding = next;
+        result
+    }
+
+    fn release(
+        &mut self,
+        control: &mut Control,
+        held: &mut HeldTracks,
+    ) -> Result<(), LiveMidiSubmitError> {
+        for channel in 0..16 {
+            self.mpe.clear_notes(channel);
+        }
+        let device = self.device();
+        self.let_go(control, held, |_, input| input.device == device)
+    }
+
+    fn let_go(
+        &self,
+        control: &mut Control,
+        held: &mut HeldTracks,
+        leaves: impl Fn(usize, Input) -> bool,
+    ) -> Result<(), LiveMidiSubmitError> {
         let mut notes = Vec::new();
         let mut pedals = Vec::new();
-        for channel in 0..16 {
-            notes.extend(
-                note_releases(
-                    u64::from(self.id as u32),
-                    channel,
-                    self.mpe.clear_notes(channel),
-                )
-                .flat_map(|kind| self.binding.events(channel, kind)),
+        for (&track, held) in held {
+            held.release_keys(
+                |input| leaves(track, input),
+                |channel, kind| notes.push(live_event(track, channel, kind)),
             );
-            for (held, controller) in self.pedals.iter().zip(PEDALS) {
-                if held & (1 << channel) != 0 {
-                    pedals.extend(self.binding.events(
-                        channel,
-                        MidiEventKind::ControlChange {
-                            controller,
-                            value: 0,
-                        },
-                    ));
-                }
-            }
+            held.release_pedals(
+                |input| leaves(track, input),
+                |channel, kind| pedals.push(live_event(track, channel, kind)),
+            );
         }
-        self.pedals = [0; PEDALS.len()];
         let graph = self.binding.graph;
         if graph.generation != control.requested_stamp().generation {
             return Ok(());
@@ -274,6 +301,10 @@ impl Port {
             control.seek(control.snapshot().position);
         }
         notes.and(pedals)
+    }
+
+    fn device(&self) -> u64 {
+        u64::from(self.id as u32)
     }
 
     fn send(
@@ -294,64 +325,51 @@ impl Port {
 }
 
 impl Binding {
-    fn events(&self, channel: u8, kind: MidiEventKind) -> impl Iterator<Item = LiveMidiEvent> + '_ {
-        self.tracks.iter().filter_map(move |&(track, channels)| {
-            if channels & (1 << channel) == 0 {
-                return None;
-            }
-            let event = MidiEvent {
-                frame_offset: 0,
-                track,
-                role: 0,
-                channel,
-                kind,
-            };
-            Some(if matches!(kind, MidiEventKind::ControlChange { .. }) {
-                LiveMidiEvent::addressed_controller(event)
-            } else {
-                LiveMidiEvent::new(event)
-            })
-        })
+    fn tracks(&self, channel: u8) -> impl Iterator<Item = usize> + '_ {
+        self.tracks
+            .iter()
+            .filter(move |&&(_, channels)| channels & (1 << channel) != 0)
+            .map(|&(track, _)| track)
+    }
+
+    /// Whether the running graph and the decoder stay, so held keys can stay too.
+    fn same_input(&self, next: &Self) -> bool {
+        self.graph == next.graph && self.preferences == next.preferences
     }
 }
 
-fn note_id(address: u64, channel: u8, pitch: u8) -> u64 {
-    0x8000_0000_0000_0000 | (address << 11) | (u64::from(channel) << 7) | u64::from(pitch)
+fn live_event(track: usize, channel: u8, kind: MidiEventKind) -> LiveMidiEvent {
+    let event = MidiEvent {
+        frame_offset: 0,
+        track,
+        role: 0,
+        channel,
+        kind,
+    };
+    if matches!(kind, MidiEventKind::ControlChange { .. }) {
+        LiveMidiEvent::addressed_controller(event)
+    } else {
+        LiveMidiEvent::new(event)
+    }
 }
 
-fn note_releases(
-    address: u64,
-    channel: u8,
-    mut pitches: u128,
-) -> impl Iterator<Item = MidiEventKind> {
-    std::iter::from_fn(move || {
-        if pitches == 0 {
-            return None;
-        }
-        let pitch = pitches.trailing_zeros() as u8;
-        pitches &= pitches - 1;
-        Some(MidiEventKind::NoteOff {
-            note_id: note_id(address, channel, pitch),
-            pitch,
-            velocity: 0,
-        })
-    })
+fn note_id(Input { device, channel }: Input, pitch: u8) -> u64 {
+    0x8000_0000_0000_0000 | (device << 11) | (u64::from(channel) << 7) | u64::from(pitch)
 }
 
 fn performance_kind(
-    address: u64,
-    channel: u8,
+    input: Input,
     (status, first, second): (u8, u8, u8),
     event: Performance,
 ) -> Option<MidiEventKind> {
     Some(match event {
         Performance::On { pitch, velocity } => MidiEventKind::NoteOn {
-            note_id: note_id(address, channel, pitch),
+            note_id: note_id(input, pitch),
             pitch,
             velocity: normalized_velocity(velocity),
         },
         Performance::Off { pitch, velocity } => MidiEventKind::NoteOff {
-            note_id: note_id(address, channel, pitch),
+            note_id: note_id(input, pitch),
             pitch,
             velocity,
         },
@@ -360,7 +378,7 @@ fn performance_kind(
             dimension,
             value,
         } => MidiEventKind::Expression {
-            note_id: note_id(address, channel, pitch),
+            note_id: note_id(input, pitch),
             pitch,
             dimension: match dimension {
                 0 => ExpressionDimension::Pitch,
@@ -478,13 +496,20 @@ mod tests {
             enabled.iter().copied(),
             MpeInputPreferences::default(),
         );
+        let mut held = HeldTracks::default();
         let mut first = Port::new(-35, config.remove(&-35).unwrap());
         let mut other = Port::new(71, config.remove(&71).unwrap());
         assert!(config.is_empty());
 
-        first.packet(&mut control, packet(0x91, 60, 96)).unwrap();
-        first.packet(&mut control, packet(0x92, 62, 96)).unwrap();
-        other.packet(&mut control, packet(0x91, 60, 80)).unwrap();
+        first
+            .packet(&mut control, &mut held, packet(0x91, 60, 96))
+            .unwrap();
+        first
+            .packet(&mut control, &mut held, packet(0x92, 62, 96))
+            .unwrap();
+        other
+            .packet(&mut control, &mut held, packet(0x91, 60, 80))
+            .unwrap();
 
         let mut samples = [[0.; 2]; 256];
         audio.process(&mut samples);
@@ -495,14 +520,18 @@ mod tests {
         assert_eq!(control.pressed_pitches(graph, 1), 1 << 60);
         assert_eq!(control.pressed_pitches(graph, 2), 0);
 
-        first.packet(&mut control, packet(0xb1, 123, 0)).unwrap();
+        first
+            .packet(&mut control, &mut held, packet(0xb1, 123, 0))
+            .unwrap();
         audio.process(&mut samples);
         assert_eq!(control.pressed_pitches(graph, 0), (1 << 60) | (1 << 62));
         assert_eq!(control.pressed_pitches(graph, 1), 0);
-        first.release(&mut control).unwrap();
+        first.release(&mut control, &mut held).unwrap();
         audio.process(&mut samples);
         assert_eq!(control.pressed_pitches(graph, 0), 1 << 60);
-        other.packet(&mut control, packet(0x91, 60, 0)).unwrap();
+        other
+            .packet(&mut control, &mut held, packet(0x91, 60, 0))
+            .unwrap();
         audio.process(&mut samples);
         assert_eq!(control.pressed_pitches(graph, 0), 0);
     }
@@ -717,21 +746,34 @@ mod tests {
                 settings.current.approved_midi_ports(),
                 MpeInputPreferences::default(),
             );
+            let mut held = HeldTracks::default();
             let mut first = Port::new(-35, config.remove(&-35).unwrap());
             let mut second = Port::new(71, config.remove(&71).unwrap());
             assert!(config.is_empty());
-            first.packet(&mut control, packet(0x94, 60, 96)).unwrap();
-            first.packet(&mut control, packet(0x9f, 61, 96)).unwrap();
-            first.packet(&mut control, packet(0x93, 62, 96)).unwrap();
-            second.packet(&mut control, packet(0x93, 63, 96)).unwrap();
-            second.packet(&mut control, packet(0x9e, 64, 96)).unwrap();
-            second.packet(&mut control, packet(0x94, 65, 96)).unwrap();
+            first
+                .packet(&mut control, &mut held, packet(0x94, 60, 96))
+                .unwrap();
+            first
+                .packet(&mut control, &mut held, packet(0x9f, 61, 96))
+                .unwrap();
+            first
+                .packet(&mut control, &mut held, packet(0x93, 62, 96))
+                .unwrap();
+            second
+                .packet(&mut control, &mut held, packet(0x93, 63, 96))
+                .unwrap();
+            second
+                .packet(&mut control, &mut held, packet(0x9e, 64, 96))
+                .unwrap();
+            second
+                .packet(&mut control, &mut held, packet(0x94, 65, 96))
+                .unwrap();
             audio.process(&mut [[0.; 2]; 256]);
             assert_eq!(
                 control.pressed_pitches(graph, 0),
                 (1 << 60) | (1 << 61) | (1 << 63) | (1 << 64)
             );
-            first.release(&mut control).unwrap();
+            first.release(&mut control, &mut held).unwrap();
             audio.process(&mut [[0.; 2]; 128]);
             assert_eq!(control.pressed_pitches(graph, 0), (1 << 63) | (1 << 64));
         };
@@ -812,6 +854,172 @@ mod tests {
         assert_eq!(control.pressed_pitches(graph, 1), 0);
     }
 
+    struct Keyboards {
+        session: ProjectSession,
+        control: Control,
+        audio: AudioEndpoint,
+        input: Inputs,
+        settings: Preferences,
+        ports: BTreeMap<i32, Subscription>,
+    }
+
+    impl Keyboards {
+        fn new(tracks: serde_json::Value) -> Self {
+            let session = ProjectSession::new(
+                ProjectDocument::new()
+                    .with_manifest(json!({"formatVersion":39, "tracks":tracks}))
+                    .unwrap(),
+            );
+            let (control, audio) = connect(
+                Renderer::prepare(session.document(), 48_000).unwrap(),
+                stamp(&session),
+            );
+            let mut settings = Preferences::default();
+            for id in [-35, 71] {
+                settings.set_performance_midi_input(id, true);
+            }
+            let ports = [-35, 71].map(|id| (id, Subscription::synthetic_for_test()));
+            Self {
+                session,
+                control,
+                audio,
+                input: Inputs::default(),
+                settings,
+                ports: BTreeMap::from(ports),
+            }
+        }
+
+        fn play(&mut self, packets: &[(i32, [u8; 3])]) -> Vec<[f32; 2]> {
+            for &(id, [command, first, second]) in packets {
+                self.ports[&id].queue_packet_for_test(packet(command, first, second));
+            }
+            let error = self.input.poll(
+                &Context::default(),
+                Some(&mut self.control),
+                Some(&self.session),
+                &self.settings,
+                |id| Ok(self.ports[&id].musical_peer_for_test()),
+            );
+            assert_eq!(error, None);
+            let mut samples = vec![[0.; 2]; 4096];
+            for block in samples.chunks_mut(256) {
+                self.audio.process(block);
+            }
+            samples
+        }
+
+        fn pressed(&self, track: usize) -> u128 {
+            self.control.pressed_pitches(stamp(&self.session), track)
+        }
+
+        /// Route one track as the panel does, on a graph that keeps rendering.
+        fn route(&mut self, track: usize, input: MidiInputRouting) {
+            let before = crate::playback::RoutingEdit::before(&self.session);
+            let old = stamp(&self.session);
+            let track = self.session.track_id(track).unwrap();
+            self.session
+                .apply(
+                    self.session.stamp(),
+                    &[ndms_session::Command::SetTrackMidiInput { track, input }],
+                )
+                .unwrap();
+            assert!(before.presentation_only(&self.session));
+            self.advance(old);
+        }
+
+        fn advance(&mut self, old: GraphStamp) {
+            let next = stamp(&self.session);
+            self.control.publish_applied_revision(next).unwrap();
+            self.input.advance_fold(old, next);
+        }
+    }
+
+    fn peak(samples: &[[f32; 2]]) -> f32 {
+        samples
+            .iter()
+            .flatten()
+            .fold(0., |peak, v| peak.max(v.abs()))
+    }
+
+    #[test]
+    fn f0863_taking_a_channel_off_ends_only_the_notes_it_held_on_that_track() {
+        let track = json!({"type":1,"armed":true,"instrument":{"kind":0}});
+        let mut keys = Keyboards::new(json!([track, track]));
+        keys.play(&[
+            (-35, [0x91, 60, 96]),
+            (-35, [0x92, 60, 96]),
+            (-35, [0x92, 64, 96]),
+            (71, [0x94, 67, 96]),
+        ]);
+        let all = (1 << 60) | (1 << 64) | (1 << 67);
+        assert_eq!((keys.pressed(0), keys.pressed(1)), (all, all));
+
+        keys.route(0, MidiInputRouting::All(!(1 << 2)));
+        keys.play(&[]);
+        assert_eq!(keys.pressed(0), (1 << 60) | (1 << 67));
+        assert_eq!(keys.pressed(1), all);
+
+        keys.play(&[(-35, [0x81, 60, 0]), (71, [0x84, 67, 0])]);
+        assert_eq!(keys.pressed(0), 0);
+        assert_eq!(keys.pressed(1), (1 << 60) | (1 << 64));
+        keys.play(&[(-35, [0x82, 60, 0]), (-35, [0x82, 64, 0])]);
+        assert_eq!(keys.pressed(1), 0);
+    }
+
+    #[test]
+    fn f0863_taking_a_channel_off_keeps_the_pedal_a_remaining_channel_holds() {
+        let track = json!([{"type":1,"armed":true,"instrument":{"kind":0}}]);
+        let mut routed = Keyboards::new(track.clone());
+        let mut played = Keyboards::new(track);
+        let note = [(-35, [0x91, 60, 96]), (-35, [0x81, 60, 0])];
+        for keys in [&mut routed, &mut played] {
+            keys.play(&[(-35, [0xb1, 64, 127]), (-35, [0xb2, 64, 127])]);
+            keys.play(&note[..1]);
+            keys.play(&note[1..]);
+        }
+        routed.route(0, MidiInputRouting::All(!(1 << 2)));
+        assert_eq!(routed.play(&[]), played.play(&[]));
+        routed.route(0, MidiInputRouting::All(!(1 << 2) & !(1 << 1)));
+        let up = [(-35, [0xb1, 64, 0]), (-35, [0xb2, 64, 0])];
+        let released = routed.play(&[]);
+        assert_eq!(released, played.play(&up));
+        assert!(peak(&released) > 1e-3);
+    }
+
+    #[test]
+    fn f0863_one_key_on_two_ports_sounds_once_until_the_last_release() {
+        let track = json!([{"type":1,"armed":true,"instrument":{"kind":0}}]);
+        let mut both = Keyboards::new(track.clone());
+        let mut one = Keyboards::new(track);
+        let press = (-35, [0x90, 60, 96]);
+        assert_eq!(both.play(&[press]), one.play(&[press]));
+        assert_eq!(both.play(&[(71, [0x93, 60, 20])]), one.play(&[]));
+        assert_eq!(both.play(&[(-35, [0x80, 60, 0])]), one.play(&[]));
+        assert_eq!(both.pressed(0), 1 << 60);
+        assert_eq!(
+            both.play(&[(71, [0x83, 60, 0])]),
+            one.play(&[(-35, [0x80, 60, 0])])
+        );
+        assert_eq!(both.pressed(0), 0);
+    }
+
+    #[test]
+    fn f0863_a_pedal_on_one_port_does_not_lift_the_pedal_on_another() {
+        let track = json!([{"type":1,"armed":true,"instrument":{"kind":0}}]);
+        let mut both = Keyboards::new(track.clone());
+        let mut one = Keyboards::new(track);
+        let start = [(-35, [0xb0, 64, 127]), (-35, [0x90, 60, 96])];
+        assert_eq!(both.play(&start), one.play(&start));
+        both.ports[&71].queue_packet_for_test(packet(0xb0, 64, 127));
+        let release = (-35, [0x80, 60, 0]);
+        assert_eq!(both.play(&[release]), one.play(&[release]));
+        assert_eq!(both.play(&[(-35, [0xb0, 64, 0])]), one.play(&[]));
+        assert_eq!(
+            both.play(&[(71, [0xb0, 64, 0])]),
+            one.play(&[(-35, [0xb0, 64, 0])])
+        );
+    }
+
     #[test]
     fn a_missing_input_does_not_delay_a_new_keyboard_or_a_changed_route() {
         let (session, mut control, mut audio) = setup();
@@ -858,17 +1066,20 @@ mod tests {
         let disabled = BTreeSet::new();
         let preferences = MpeInputPreferences::default();
         for (enabled, disconnected) in [(&configured, true), (&disabled, false)] {
+            let mut held = HeldTracks::default();
             let mut port = Port::new(
                 -35,
                 bindings(&session, configured.iter().copied(), preferences)
                     .remove(&-35)
                     .unwrap(),
             );
-            port.packet(&mut control, packet(0x91, 65, 96)).unwrap();
+            port.packet(&mut control, &mut held, packet(0x91, 65, 96))
+                .unwrap();
             audio.process(&mut [[0.; 2]; 128]);
             assert_eq!(control.pressed_pitches(graph, 1), 1 << 65);
             let mut input = Inputs {
                 ports: BTreeMap::from([(-35, (Subscription::disconnected_for_test(), port))]),
+                held,
                 ..Inputs::default()
             };
             let mut settings = Preferences::default();
@@ -899,17 +1110,19 @@ mod tests {
                     .unwrap(),
             )
         };
+        let (mut held, mut dry_held) = (HeldTracks::default(), HeldTracks::default());
         let mut bent = make_port(&session);
         let mut dry = make_port(&comparison);
         let note = packet(0x91, 60, 100);
-        bent.packet(&mut control, note).unwrap();
-        dry.packet(&mut dry_control, note).unwrap();
+        bent.packet(&mut control, &mut held, note).unwrap();
+        dry.packet(&mut dry_control, &mut dry_held, note).unwrap();
         let mut samples = [[0.; 2]; 512];
         let mut comparison_samples = [[0.; 2]; 512];
         audio.process(&mut samples);
         dry_audio.process(&mut comparison_samples);
         assert_eq!(samples, comparison_samples);
-        bent.packet(&mut control, packet(0xe1, 0, 80)).unwrap();
+        bent.packet(&mut control, &mut held, packet(0xe1, 0, 80))
+            .unwrap();
         audio.process(&mut samples);
         dry_audio.process(&mut comparison_samples);
         assert!(
