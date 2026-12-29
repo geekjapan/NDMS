@@ -5,6 +5,8 @@
 //! Nota ea4778c2 records through every edit (MainWindow.Commands.cs 52-74). A take here fixes its
 //! clock, loop region and inputs when it starts, so an edit of those has to be known beforehand.
 
+use std::collections::BTreeSet;
+
 use ndms_project::ProjectDocument;
 use ndms_transport::TempoMap;
 use serde_json::Value;
@@ -12,7 +14,7 @@ use serde_json::Value;
 use crate::identity::items;
 use crate::{Command, MidiInputRouting, ProjectSession, SessionError, Snapshot, TrackId};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TakeImpact {
     pub tempo: bool,
     /// The tempo comes from a lane, before or after the edit.
@@ -22,6 +24,8 @@ pub struct TakeImpact {
     pub scenes: bool,
     /// A track of both projects takes its recording from elsewhere.
     pub inputs: bool,
+    /// Session slots that were empty before the edit, where a take could still land.
+    pub filled_slots: Vec<(TrackId, usize)>,
 }
 
 impl TakeImpact {
@@ -39,8 +43,22 @@ impl TakeImpact {
             loop_region: ["loopOn", "loopStart", "loopEnd"].into_iter().any(changed),
             scenes: before["sceneCount"] != after["sceneCount"],
             inputs: inputs_changed(old, new),
+            filled_slots: filled_slots(old, new),
         }
     }
+}
+
+fn filled_slots(old: &Snapshot, new: &Snapshot) -> Vec<(TrackId, usize)> {
+    let slots = |snapshot: &Snapshot| -> BTreeSet<(TrackId, usize)> {
+        let rows = items(&snapshot.document.manifest()["tracks"]);
+        (snapshot.ids.0.iter().zip(rows))
+            .flat_map(|(ids, row)| {
+                let scene = |slot: &Value| slot["scene"].as_u64().unwrap_or(0) as usize;
+                (items(&row["sessionSlots"]).iter()).map(move |slot| (ids.id, scene(slot)))
+            })
+            .collect()
+    };
+    (slots(new).difference(&slots(old))).copied().collect()
 }
 
 fn inputs_changed(old: &Snapshot, new: &Snapshot) -> bool {

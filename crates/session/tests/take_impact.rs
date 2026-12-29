@@ -3,7 +3,9 @@
 //! What an edit changes under a running take. Nota ea4778c2 records through every edit.
 
 use ndms_project::ProjectDocument;
-use ndms_session::{ClipKind, Command, MidiInputRouting, ProjectSession, TakeImpact, TrackKind};
+use ndms_session::{
+    ClipKind, Command, MidiInputRouting, ProjectSession, TakeImpact, TrackId, TrackKind,
+};
 use serde_json::{Value, json};
 
 const NONE: TakeImpact = TakeImpact {
@@ -12,6 +14,7 @@ const NONE: TakeImpact = TakeImpact {
     loop_region: false,
     scenes: false,
     inputs: false,
+    filled_slots: Vec::new(),
 };
 
 fn song(edit: impl FnOnce(&mut Value)) -> ProjectSession {
@@ -32,10 +35,10 @@ fn song(edit: impl FnOnce(&mut Value)) -> ProjectSession {
 }
 
 /// The edit, its undo and its redo must all report `expected`, before anything changes.
-fn check(name: &str, song: &mut ProjectSession, commands: &[Command], expected: TakeImpact) {
+fn check(name: &str, song: &mut ProjectSession, commands: &[Command], expected: &TakeImpact) {
     let stamp = song.stamp();
     let before = song.document().manifest().clone();
-    assert_eq!(song.take_impact(commands).unwrap(), expected, "{name}");
+    assert_eq!(&song.take_impact(commands).unwrap(), expected, "{name}");
     assert_eq!(
         (song.stamp(), song.document().manifest()),
         (stamp, &before),
@@ -44,11 +47,11 @@ fn check(name: &str, song: &mut ProjectSession, commands: &[Command], expected: 
     song.apply(stamp, commands).unwrap();
     let edited = song.document().manifest().clone();
     let undo = song.history_take_impact(false).unwrap();
-    assert_eq!(undo, Some(expected), "undo {name}");
+    assert_eq!(undo.as_ref(), Some(expected), "undo {name}");
     assert_eq!(song.history_take_impact(true).unwrap(), None, "{name}");
     song.undo(song.stamp()).unwrap();
     let redo = song.history_take_impact(true).unwrap();
-    assert_eq!(redo, Some(expected), "redo {name}");
+    assert_eq!(redo.as_ref(), Some(expected), "redo {name}");
     assert_eq!(song.history_take_impact(false).unwrap(), None, "{name}");
     song.redo(song.stamp()).unwrap();
     assert_eq!(song.document().manifest(), &edited, "{name}");
@@ -117,7 +120,7 @@ fn f2418_edits_that_leave_a_take_alone_have_no_impact() {
         let mut song = song(|_| {});
         assert_eq!(song.history_take_impact(false).unwrap(), None);
         let commands = edit(&song);
-        check(name, &mut song, &commands, NONE);
+        check(name, &mut song, &commands, &NONE);
     }
 }
 
@@ -132,8 +135,8 @@ fn f2418_edits_of_the_clock_rows_or_inputs_show_their_impact() {
         inputs: true,
         ..NONE
     };
-    let edits: [(&str, Edit, TakeImpact); 9] = [
-        ("tempo", |_| vec![Command::SetTempo { bpm: 90. }], tempo),
+    let edits: [(&str, Edit, &TakeImpact); 9] = [
+        ("tempo", |_| vec![Command::SetTempo { bpm: 90. }], &tempo),
         (
             "fader and tempo",
             |song| {
@@ -143,7 +146,7 @@ fn f2418_edits_of_the_clock_rows_or_inputs_show_their_impact() {
                     Command::SetTempo { bpm: 90. },
                 ]
             },
-            tempo,
+            &tempo,
         ),
         (
             "loop",
@@ -154,7 +157,7 @@ fn f2418_edits_of_the_clock_rows_or_inputs_show_their_impact() {
                     end_beat: 4.,
                 }]
             },
-            TakeImpact {
+            &TakeImpact {
                 loop_region: true,
                 ..NONE
             },
@@ -162,7 +165,7 @@ fn f2418_edits_of_the_clock_rows_or_inputs_show_their_impact() {
         (
             "scene",
             |_| vec![Command::DeleteSessionScene { scene: 1 }],
-            TakeImpact {
+            &TakeImpact {
                 scenes: true,
                 ..NONE
             },
@@ -173,7 +176,7 @@ fn f2418_edits_of_the_clock_rows_or_inputs_show_their_impact() {
                 let track = song.track_id(1).unwrap();
                 vec![Command::SetArmed { track, value: true }]
             },
-            inputs,
+            &inputs,
         ),
         (
             "monitoring",
@@ -184,7 +187,7 @@ fn f2418_edits_of_the_clock_rows_or_inputs_show_their_impact() {
                     value: false,
                 }]
             },
-            inputs,
+            &inputs,
         ),
         (
             "audio input",
@@ -195,7 +198,7 @@ fn f2418_edits_of_the_clock_rows_or_inputs_show_their_impact() {
                     input: ndms_session::RecordInput::Hardware { first: 1, width: 2 },
                 }]
             },
-            inputs,
+            &inputs,
         ),
         (
             "MIDI input",
@@ -206,7 +209,7 @@ fn f2418_edits_of_the_clock_rows_or_inputs_show_their_impact() {
                     input: MidiInputRouting::Ports(Default::default()),
                 }]
             },
-            inputs,
+            &inputs,
         ),
         (
             "another source",
@@ -217,7 +220,7 @@ fn f2418_edits_of_the_clock_rows_or_inputs_show_their_impact() {
                     input: ndms_session::RecordInput::Master,
                 }]
             },
-            inputs,
+            &inputs,
         ),
     ];
     for (name, edit, expected) in edits {
@@ -239,4 +242,33 @@ fn f2418_edits_of_the_clock_rows_or_inputs_show_their_impact() {
             ..tempo
         }
     );
+}
+
+/// A take lands in an empty slot, so an edit may not fill it first.
+#[test]
+fn f2418_an_edit_names_the_empty_slots_that_it_fills() {
+    let mut song = song(|_| {});
+    let [first, second] = [0, 1].map(|track| song.track_id(track).unwrap());
+    let clip = |track, scene| Command::CreateSessionMidiClip {
+        track,
+        scene,
+        length_beats: 4.0,
+    };
+    let filled = |slots: &[(TrackId, usize)]| TakeImpact {
+        filled_slots: slots.to_vec(),
+        ..NONE
+    };
+    let edit = [clip(first, 1), clip(second, 0)];
+    let impact = song.take_impact(&edit).unwrap();
+    assert_eq!(impact, filled(&[(first, 1), (second, 0)]));
+    song.apply(song.stamp(), &edit).unwrap();
+    // Undo empties them again, and a move of the track keeps them.
+    assert_eq!(song.history_take_impact(false).unwrap(), Some(NONE));
+    let moved = [Command::MoveTrack {
+        track: second,
+        index: 0,
+    }];
+    assert_eq!(song.take_impact(&moved).unwrap(), NONE);
+    song.undo(song.stamp()).unwrap();
+    assert_eq!(song.history_take_impact(true).unwrap(), Some(impact));
 }

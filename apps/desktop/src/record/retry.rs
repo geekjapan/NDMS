@@ -298,7 +298,7 @@ impl Desktop {
             }
             Err(error) => {
                 self.recording.mcp_slots.clear();
-                self.recording.clear_finished_slot_take();
+                self.clear_finished_slot_take();
                 self.recording.message = Some(format!("Take could not restart. {error} {status}"));
                 let stamp = stamp.unwrap_or(retry.stamp);
                 retry.finish(TakeRetryResult::Failed, stamp);

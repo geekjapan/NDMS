@@ -15,16 +15,19 @@ use crate::{Action, Desktop, playback::GraphChange};
 mod history_tests;
 
 impl Desktop {
-    /// Whether an Arrangement take is running that edits may change the project under.
-    /// Takes into Session slots still keep the project they started from.
+    /// Whether a take is running that edits may change the project under. Takes into Session
+    /// slots do so once they all record.
     /// A new graph starts its hosted plug-ins again, which would cut a hole into a take of them.
     pub(crate) fn take_allows_edits(&self) -> bool {
         let restarts = self.playback.plays_hosted_plugins();
-        matches!(&self.recording.phase, Phase::Capturing(capture)
-            if !(capture.stopping() || restarts && capture.records_playback()))
-            && self.recording.active_slot.is_none()
+        let follows = if self.recording.slot_take_in_progress() {
+            self.recording.slots_take_edits()
+        } else {
+            matches!(&self.recording.phase, Phase::Capturing(capture)
+                if !(capture.stopping() || restarts && capture.records_playback()))
+        };
+        follows
             && self.recording.joining_slot.is_none()
-            && self.recording.joined_slots.is_empty()
             && self.recording.slot_landings.is_empty()
             && self.recording.retry.is_none()
             && !self.strata_busy()
@@ -80,13 +83,16 @@ impl Desktop {
             !impact.loop_region
                 && !impact.scenes
                 && !impact.inputs
+                && !self.recording.records_into(&impact.filled_slots)
                 && (!impact.tempo || !impact.tempo_lane && self.take_follows_tempo())
         })
     }
 
     fn take_keeps_automation(&self, history: (usize, usize), redo: bool) -> bool {
-        matches!(&self.recording.phase, Phase::Capturing(capture)
-            if capture.keeps_automation(history, redo))
+        // A slot take records no automation of the controls.
+        self.recording.slot_take_in_progress()
+            || matches!(&self.recording.phase, Phase::Capturing(capture)
+                if capture.keeps_automation(history, redo))
     }
 
     /// Continue the running take on the tempo that was just committed. `before` led until now.
@@ -108,12 +114,17 @@ impl Desktop {
     /// Keep the running take through the edit that was just committed. An edit that moves its
     /// clock without `Capture::follow_tempo` still ends it.
     pub(crate) fn carry_take_edit(&mut self) {
-        let (Phase::Capturing(capture), Some(workspace)) =
-            (&mut self.recording.phase, &self.workspace)
-        else {
+        let Some(workspace) = &self.workspace else {
             return;
         };
-        if self.recording.active_slot.is_none() && !capture.follow_project(&workspace.session) {
+        if self.recording.slot_take_in_progress() {
+            for track in self.recording.slots_follow_edit(&workspace.session) {
+                self.stop_slot_capture(Some(track));
+                self.recording.cancel_slot_materialization(track);
+            }
+        } else if let Phase::Capturing(capture) = &mut self.recording.phase
+            && !capture.follow_project(&workspace.session)
+        {
             self.playback.leave_take();
         }
     }

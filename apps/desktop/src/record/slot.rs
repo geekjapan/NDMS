@@ -223,14 +223,23 @@ impl RemoteSlotTake<'_> {
 }
 
 impl RecordingState {
-    /// Whether every slot of the take is recording and can continue through a tempo edit.
+    /// Whether every slot of the take is recording and can continue on an edited project.
+    pub(super) fn slots_take_edits(&self) -> bool {
+        self.every_slot(Capture::slot_takes_edits)
+    }
+
+    /// Whether they can continue through a tempo edit too.
     pub(super) fn slots_take_tempo(&self, project: &ndms_session::ProjectSession) -> bool {
+        self.every_slot(|capture| capture.slot_takes_tempo(project))
+    }
+
+    fn every_slot(&self, follows: impl Fn(&Capture) -> bool) -> bool {
         let takes = |active: &Active, capture: &Capture| {
             !active.cancelled
                 && active.retry_boundary.is_none()
                 && active.count_in_clock.is_none()
                 && !active.pending(capture)
-                && capture.slot_takes_tempo(project)
+                && follows(capture)
         };
         let primary = match (&self.active_slot, &self.phase) {
             (Some(active), Phase::Capturing(capture)) => takes(active, capture),
@@ -265,6 +274,31 @@ impl RecordingState {
         }
         // The tempo is an undo step of its own between two landings.
         self.previous_slot_landing = None;
+    }
+
+    /// Keep every slot take on the edited project. Returns the tracks that it no longer has.
+    pub(super) fn slots_follow_edit(
+        &mut self,
+        project: &ndms_session::ProjectSession,
+    ) -> Vec<TrackId> {
+        let mut deleted = Vec::new();
+        for (active, _) in self.slot_lanes_mut() {
+            if active.plan.stamp != project.stamp() && !active.plan.follow_edit(project) {
+                deleted.push(active.plan.track);
+            }
+        }
+        // An edit between two landings is an undo step of its own.
+        if (self.previous_slot_landing).is_some_and(|landing| landing != project.stamp()) {
+            self.previous_slot_landing = None;
+        }
+        deleted
+    }
+
+    /// Whether an edit put a clip where a take is about to land.
+    pub(super) fn records_into(&self, slots: &[(TrackId, usize)]) -> bool {
+        (self.active_slot.iter())
+            .chain(self.joined_slots.iter().map(|slot| &slot.active))
+            .any(|slot| slots.contains(&(slot.plan.track, slot.plan.scene)))
     }
 
     pub(super) fn awaiting_slot_retry(&self) -> bool {
@@ -447,7 +481,7 @@ impl RecordingState {
         }
     }
 
-    pub(super) fn clear_finished_slot_take(&mut self) {
+    fn clear_finished_slot_take(&mut self) {
         self.mcp_slots.retain(|track| {
             self.active_slot
                 .as_ref()
@@ -468,6 +502,14 @@ impl RecordingState {
 const RETAKE_ATTEMPTS: usize = 4;
 
 impl Desktop {
+    pub(super) fn clear_finished_slot_take(&mut self) {
+        let slots = self.recording.slot_take_start.is_some();
+        self.recording.clear_finished_slot_take();
+        if slots && self.recording.slot_take_start.is_none() {
+            self.playback.leave_take();
+        }
+    }
+
     pub(super) fn authorize_slot(
         &mut self,
         ctx: &Context,
@@ -535,7 +577,7 @@ impl Desktop {
                 .map_err(|_| ndms_mcp::HostRequestError::Unavailable),
         );
         self.recording.message = result.err();
-        self.recording.clear_finished_slot_take();
+        self.clear_finished_slot_take();
     }
 
     fn plan_slot_join(&mut self, track: TrackId, scene: usize) -> Result<SessionTakePlan, String> {
@@ -660,7 +702,7 @@ impl Desktop {
                             unreachable!()
                         };
                         self.finish_slot_recording(ctx, slot.active, finished, &journal);
-                        self.recording.clear_finished_slot_take();
+                        self.clear_finished_slot_take();
                         break;
                     }
                     Err(mpsc::TryRecvError::Disconnected) => {
@@ -672,8 +714,8 @@ impl Desktop {
                             "The recording worker stopped. Recovery journal: {}",
                             journal.display()
                         ));
-                        self.recording.clear_finished_slot_take();
-                        continue;
+                        self.clear_finished_slot_take();
+                        break;
                     }
                     Err(mpsc::TryRecvError::Empty) => {}
                 },
@@ -845,7 +887,7 @@ impl Desktop {
             }
             Err(error) => {
                 self.recording.mcp_slots.clear();
-                self.recording.clear_finished_slot_take();
+                self.clear_finished_slot_take();
                 self.recording.message = Some(format!("Take could not restart. {error}"));
                 missed.finish(plan.stamp, TakeRetryResult::Failed);
             }
@@ -977,6 +1019,9 @@ impl Desktop {
         self.recording.slot_take_start = Some(plan.stamp);
         self.recording.previous_slot_landing = None;
         self.recording.phase = Phase::Capturing(Box::new(capture));
+        if let Some(workspace) = &self.workspace {
+            self.playback.follow_take(&workspace.session, None);
+        }
         Ok(())
     }
 
@@ -1231,7 +1276,7 @@ impl Desktop {
                 Some("Session recording canceled. Its recovery journal was retained.".into());
             return;
         }
-        let recording = match finished.recording {
+        let mut recording = match finished.recording {
             Ok(recording) if finished.report.problem.is_none() => recording,
             Ok(recording) => {
                 self.recording.message = Some(format!(
@@ -1253,6 +1298,9 @@ impl Desktop {
             return;
         };
         let before = workspace.session.stamp();
+        let mut origin = finished.origin;
+        origin.follow(&workspace.session);
+        origin.place_tracks(&mut recording);
         match recording.commit_session_slot_lane(
             &mut workspace.session,
             &active.plan,

@@ -119,7 +119,7 @@ impl SessionTakePlan {
             .map_err(|_| SessionError::InvalidEdit("invalid recording tempo"))?;
         let beat = tempo.frame_to_beat(capture_frame, rate);
         let transport = &project["session"];
-        let quant = transport["launchQuant"].as_f64().unwrap_or(4.0);
+        let quant = launch_quant(project);
         let start_beat = if quant > 0.0
             && count_in_frames.is_none()
             && !(audio_at_once && kind == SessionTakeKind::Audio)
@@ -168,22 +168,6 @@ impl SessionTakePlan {
         {
             return Err(SessionError::InvalidEdit("recording clock overflow"));
         }
-        let rule = at_scene(&tracks[track_index]["sessionLandingRules"], scene);
-        let destination = match rule["action"].as_u64() {
-            Some(1) => Some((scene + 1) % scene_count(project)),
-            Some(2) => rule["targetScene"]
-                .as_u64()
-                .and_then(|v| usize::try_from(v).ok()),
-            _ => None,
-        };
-        let follow = destination
-            .filter(|&scene| scene < scene_count(project) && transport["follow"] != false)
-            .map(|scene| SessionTakeFollow {
-                scene,
-                quantum: rule["quantBeats"]
-                    .as_f64()
-                    .filter(|value| (0.0..=32.0).contains(value)),
-            });
         Ok(Self {
             stamp: session.stamp(),
             track,
@@ -199,10 +183,24 @@ impl SessionTakePlan {
             looped_frames: 0,
             fixed_length,
             own_length: mode == 2,
-            // EngineSessionSlots.cpp roundedTakeBeats.
-            rounding: if quant >= 1.0 { quant } else { 4.0 },
-            follow,
+            rounding: rounding(project),
+            follow: landing_rule(project, track_index, scene),
         })
+    }
+
+    /// Keep a take that is recording on the edited project. Returns false once its track is
+    /// gone. Its start and its length stay, but the launch quantum and the landing rule count
+    /// when it lands (Nota EngineSessionSlots.cpp 144-148 and 640-667).
+    pub fn follow_edit(&mut self, session: &ProjectSession) -> bool {
+        let Some(index) = session.track_index(self.track) else {
+            return false;
+        };
+        let project = session.document().manifest();
+        self.stamp = session.stamp();
+        self.track_index = index;
+        self.rounding = rounding(project);
+        self.follow = landing_rule(project, index, self.scene);
+        true
     }
 
     /// The length that ends this take by itself.
@@ -352,6 +350,37 @@ fn at_scene(rows: &Value, scene: usize) -> &Value {
                 .find(|row| row["scene"].as_u64() == Some(scene as u64))
         })
         .unwrap_or(&Value::Null)
+}
+
+fn launch_quant(project: &Value) -> f64 {
+    project["session"]["launchQuant"].as_f64().unwrap_or(4.0)
+}
+
+/// EngineSessionSlots.cpp roundedTakeBeats.
+fn rounding(project: &Value) -> f64 {
+    Some(launch_quant(project))
+        .filter(|quant| *quant >= 1.0)
+        .unwrap_or(4.0)
+}
+
+/// The scene that starts when a take lands in this slot.
+fn landing_rule(project: &Value, track: usize, scene: usize) -> Option<SessionTakeFollow> {
+    let rule = at_scene(&project["tracks"][track]["sessionLandingRules"], scene);
+    let destination = match rule["action"].as_u64() {
+        Some(1) => Some((scene + 1) % scene_count(project)),
+        Some(2) => rule["targetScene"]
+            .as_u64()
+            .and_then(|v| usize::try_from(v).ok()),
+        _ => None,
+    };
+    destination
+        .filter(|&scene| scene < scene_count(project) && project["session"]["follow"] != false)
+        .map(|scene| SessionTakeFollow {
+            scene,
+            quantum: rule["quantBeats"]
+                .as_f64()
+                .filter(|value| (0.0..=32.0).contains(value)),
+        })
 }
 
 fn empty_armed_slot(

@@ -36,9 +36,7 @@ impl Capture {
     pub(in crate::record) fn slot_takes_tempo(&self, project: &ProjectSession) -> bool {
         // The inputs drop what follows a fixed end, so an edit that close waits for the landing.
         let margin = u64::from(self.rate) / 10;
-        !self.stopping()
-            && self.report.problem.is_none()
-            && !self.before_start()
+        self.slot_takes_edits()
             && (self.span.punch_out).is_none_or(|end| self.now.saturating_add(margin) < end)
             && project.document().manifest()["transport"]["loopOn"] != true
     }
@@ -51,7 +49,7 @@ impl Capture {
         before: &TempoMap,
         loss: Option<u64>,
     ) {
-        plan.stamp = project.stamp();
+        plan.follow_edit(project);
         let slot = self.tempo.slot.get_or_insert_with(|| SlotClock {
             tempo: SlotTempo::new(before.clone(), plan.rate),
             lead: plan.count_in_frames,

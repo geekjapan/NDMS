@@ -464,7 +464,7 @@ impl Desktop {
         ) {
             self.recording.phase = Phase::Idle;
         }
-        self.recording.clear_finished_slot_take();
+        self.clear_finished_slot_take();
     }
 
     pub(crate) fn revoke_mcp_recording(&mut self) {

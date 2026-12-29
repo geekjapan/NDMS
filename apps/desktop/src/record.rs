@@ -1381,7 +1381,9 @@ impl Desktop {
                         }
                     }
                 }
-                self.playback.leave_take();
+                if self.recording.active_slot.is_none() {
+                    self.playback.leave_take();
+                }
                 let mut stopped = capture.stop_streams();
                 if self.recording.retry.is_none()
                     && let Some(origin) = stopped.arrangement_origin_mut()
@@ -1451,7 +1453,7 @@ impl Desktop {
                     if let Some(active) = self.recording.active_slot.take() {
                         self.recording.phase = Phase::Idle;
                         self.finish_slot_recording(ctx, active, finished, &journal);
-                        self.recording.clear_finished_slot_take();
+                        self.clear_finished_slot_take();
                         return;
                     }
                     let empty = finished.captured_nothing();
@@ -1521,7 +1523,7 @@ impl Desktop {
                         "The recording worker stopped. Recovery journal: {}",
                         journal.display()
                     ));
-                    self.recording.clear_finished_slot_take();
+                    self.clear_finished_slot_take();
                     self.recording.phase = Phase::Idle;
                 }
                 Err(mpsc::TryRecvError::Empty) => {}

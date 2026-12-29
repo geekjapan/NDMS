@@ -16,6 +16,11 @@ pub(super) struct LiveEdits {
 }
 
 impl Capture {
+    /// Whether this slot take has started and can continue on an edited project.
+    pub(in crate::record) fn slot_takes_edits(&self) -> bool {
+        !self.stopping() && self.report.problem.is_none() && !self.before_start()
+    }
+
     /// Continue on the committed project, or return false if this take cannot.
     pub(in crate::record) fn follow_project(&mut self, project: &ProjectSession) -> bool {
         if self.origin.stamp != project.stamp() {

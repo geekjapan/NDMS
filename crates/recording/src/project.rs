@@ -61,6 +61,9 @@ impl Recording {
         plan: &SessionTakePlan,
         previous_landing: Option<Stamp>,
     ) -> Result<(Stamp, Option<SessionTakeFollow>), RecordingError> {
+        if let Some(moved) = self.on_project_tracks() {
+            return moved.commit_session_slot_lane(session, plan, previous_landing);
+        }
         let selected = &self.takes[self.selected_take().ok_or(RecordingError::Empty)?];
         if self.config.generation != plan.stamp.generation
             || self.config.sample_rate != plan.rate
