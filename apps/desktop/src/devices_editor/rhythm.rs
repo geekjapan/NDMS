@@ -699,13 +699,9 @@ fn sound(
                         .on_hover_text(error);
                     None
                 }
-                None => {
-                    if region {
-                        ui.spinner();
-                    }
-                    None
-                }
+                None => None,
             };
+            let loading = region && wave.is_none() && !unavailable;
             if let Some(response) = sound_graph(
                 ui,
                 region,
@@ -715,6 +711,11 @@ fn sound(
                 lookup,
                 edit,
             ) {
+                if loading {
+                    let place =
+                        Rect::from_center_size(response.rect.center(), egui::Vec2::splat(18.0));
+                    egui::Spinner::new().paint_at(ui, place);
+                }
                 sample_drop(ui, &response, chain, voice);
                 if region && (response.double_clicked() || unavailable && response.clicked()) {
                     choose_sample(ui, chain, voice);
@@ -921,14 +922,18 @@ fn sound_graph(
                 Stroke::new(1.0, ink),
             );
         }
-        if let Some(wave) = waveform {
-            let duration = wave.frames() as f64 / wave.rate();
-            ui.label(theme::secondary(format!(
-                "{:.3} – {:.3} s",
-                f64::from(values[0]) * duration,
-                f64::from(end(values)) * duration
-            )));
-        }
+        // The line is there before the file is read, so that what follows stays in place.
+        ui.label(theme::secondary(waveform.map_or_else(
+            || "–".to_owned(),
+            |wave| {
+                let duration = wave.frames() as f64 / wave.rate();
+                format!(
+                    "{:.3} – {:.3} s",
+                    f64::from(values[0]) * duration,
+                    f64::from(end(values)) * duration
+                )
+            },
+        )));
     } else {
         let punch = parameter("punch").map_or(0.5, |(_, value)| value as f32);
         let lit = flash.is_some_and(|flash| flash > 0.3);
