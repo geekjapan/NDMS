@@ -19,11 +19,14 @@ use super::{index, items, rack::Target, session_error, track_at, twin};
 mod actions;
 mod eq3;
 mod eq8;
+mod instrument;
 mod keys;
+mod physical;
 mod raw;
 mod sampler;
 mod text;
 pub use actions::{DeviceActionReadback, DeviceActionRequest, DeviceActionTarget};
+use instrument::Profile;
 
 const AUDIO_NAMES: [&str; 31] = [
     "EQ-8",
@@ -228,9 +231,9 @@ impl Resolved<'_> {
             identity["profileVersion"] = json!(1);
         } else if sampler::supports(self) {
             sampler::identify(&mut identity);
-        } else if keys::supports(self) {
-            identity["name"] = json!(keys::SLUG);
-            identity["profile"] = json!(keys::SLUG);
+        } else if let Some(profile) = self.instrument_profile() {
+            identity["name"] = json!(profile.slug());
+            identity["profile"] = json!(profile.slug());
             identity["profileVersion"] = json!(1);
         }
         identity
@@ -289,7 +292,7 @@ impl Resolved<'_> {
         let profiled = self.has_eq3_profile()
             || eq8::supports(self)
             || sampler::supports(self)
-            || keys::supports(self);
+            || self.instrument_profile().is_some();
         let parameters = (raw || profiled)
             .then(|| self.parameters(document))
             .transpose()?;
@@ -304,8 +307,11 @@ impl Resolved<'_> {
                 eq8::state(&mut view, parameters, self.node, document, session)?;
             } else if sampler::supports(self) {
                 sampler::state(&mut view, self, parameters, sample);
-            } else if keys::supports(self) {
-                view["readouts"] = keys::readouts(parameters, None);
+            } else if let Some(profile) = self.instrument_profile() {
+                view["readouts"] = match profile {
+                    Profile::Keys => keys::readouts(parameters, None),
+                    Profile::Physical => physical::readouts(parameters, &[], 0.),
+                };
             }
         }
         if raw {
@@ -830,8 +836,8 @@ pub(super) fn query(
                     eq8::profile()
                 } else if sampler::supports(&resolved) {
                     sampler::profile()
-                } else if keys::supports(&resolved) {
-                    keys::profile()
+                } else if let Some(profile) = resolved.instrument_profile() {
+                    profile.describe()
                 } else {
                     actions::profile(&mut identity, resolved.address.chain, resolved.kind)
                 };
@@ -841,8 +847,8 @@ pub(super) fn query(
             }
             let mut result = json!({"identity":identity,"profile":profile,"parameterCount":count,
                 "parameters":parameters,"skill":null,"notes":notes});
-            if keys::supports(&resolved) {
-                result["skill"] = json!(keys::SLUG);
+            if let Some(profile) = resolved.instrument_profile() {
+                result["skill"] = json!(profile.slug());
                 result["notes"] = json!([]);
             }
             if !numbered.is_empty() {
@@ -1003,7 +1009,7 @@ pub(crate) fn edit_parameters(
     } else if sampler::supports(&target) {
         sampler::changes(&target, &parameters, &args["values"], &args["raw"], sample)?
     } else {
-        if keys::supports(&target) && !args["values"].is_null() {
+        if target.instrument_profile() == Some(Profile::Keys) && !args["values"].is_null() {
             keys::changes(&parameters, &args["values"], &args["raw"])?
         } else {
             parameter_changes(
@@ -1060,7 +1066,7 @@ pub(crate) fn edit_parameters(
     let raw = !staged.has_eq3_profile()
         && (!eq8::supports(&staged) || args["values"].is_null())
         && (!sampler::supports(&staged) || args["values"].is_null())
-        && (!keys::supports(&staged) || args["values"].is_null());
+        && (staged.instrument_profile() != Some(Profile::Keys) || args["values"].is_null());
     let state = staged.state(raw, transport.playing, &[], document, session, sample)?;
     if !commands.is_empty() {
         apply(session, DeviceParameterEdit { commands, preview })?;
