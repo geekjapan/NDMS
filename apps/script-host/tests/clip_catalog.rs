@@ -613,14 +613,14 @@ fn partial_script_consolidation_handles_empty_loops_and_omitted_midi_defaults() 
     assert_eq!(
         output.result,
         json!([
-            [2,[],[]], [2,[[0,1],[1,1]],[[64,[{"beat":0,"value":1}]]]]
+            [2,[],[]], [2,[[0,1],[1,1]],[[64,[{"beat":0,"value":1},{"beat":2,"value":0}]]]]
         ])
     );
     let after = session.document().manifest().clone();
     let clips = &after["tracks"][0]["midiClips"];
-    assert_eq!(clips[0]["lengthBeats"], 1);
-    assert_eq!(clips[1]["loop"]["offset"], 3);
-    assert_eq!(clips[2]["lengthBeats"], 2);
+    assert_eq!(clips[0]["lengthBeats"].as_f64(), Some(1.));
+    assert_eq!(clips[1]["loop"]["offset"].as_f64(), Some(3.));
+    assert_eq!(clips[2]["lengthBeats"].as_f64(), Some(2.));
     assert!(clips[2]["loop"].is_null());
     session.undo(output.stamp).unwrap();
     assert_eq!(session.document().manifest(), &before);

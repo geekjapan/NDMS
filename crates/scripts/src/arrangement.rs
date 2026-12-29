@@ -1151,9 +1151,9 @@ fn capture_notes(value: &Value, budget: &mut usize) -> Option<Vec<SessionNote>> 
         .map(|row| {
             Some(SessionNote {
                 pitch: u8::try_from(row["pitch"].as_u64()?).ok()?,
-                start: row["start"].as_f64()?,
+                start: row.get("start").map_or(Some(0.), Value::as_f64)?,
                 length: row["length"].as_f64()?,
-                velocity: row["velocity"].as_f64()?,
+                velocity: row.get("velocity").map_or(Some(1.), Value::as_f64)?,
                 articulation: row["articulation"]
                     .as_u64()
                     .and_then(|id| u32::try_from(id).ok())
@@ -1177,7 +1177,7 @@ fn capture_controllers(value: &Value, budget: &mut usize) -> Option<Controllers>
         if !curve["channel"].is_null() && !matches!(curve["channel"].as_u64(), Some(0 | 1)) {
             continue;
         }
-        let id = u16::try_from(curve["ctl"].as_u64()?)
+        let id = u16::try_from(curve.get("ctl").map_or(Some(64), Value::as_u64)?)
             .ok()
             .filter(|id| *id <= 129)?;
         let beats = curve["beats"].as_array()?;
