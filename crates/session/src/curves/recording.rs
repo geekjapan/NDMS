@@ -117,6 +117,10 @@ enum CheckpointTarget {
     },
     MasterVolume,
     MasterPan,
+    MasterDevice {
+        index: usize,
+        parameter: usize,
+    },
     Device {
         track: usize,
         kind: DeviceKind,
@@ -273,6 +277,10 @@ impl CheckpointTarget {
                         control,
                     }
                 }
+                AutomationTarget::MasterDevice { index, param } => Self::MasterDevice {
+                    index,
+                    parameter: param,
+                },
                 AutomationTarget::Device { device, param } => {
                     let position = snapshot.ids.device_position(device)?;
                     Self::Device {
@@ -299,6 +307,11 @@ impl CheckpointTarget {
             },
             Self::MasterVolume => Command::SetMasterVolume { volume: value },
             Self::MasterPan => Command::SetMasterPan { pan: value },
+            Self::MasterDevice { index, parameter } => Command::SetDeviceParameter {
+                device: session.master_audio_device_id(index)?,
+                index: parameter,
+                value,
+            },
             Self::Device {
                 track,
                 kind,
@@ -515,10 +528,10 @@ impl Snapshot {
             _ => change(command)?,
         };
         if let AutomationTarget::Device { device, param } = target {
-            let position = self.ids.device_position(device)?;
-            let node = device::node(self.document.manifest(), position);
-            let code = device::code(node, position.kind).ok()?;
-            match position.kind {
+            let location = device::Location::resolve(&self.ids, device).ok()?;
+            let node = location.node(self.document.manifest());
+            let code = device::code(node, location.kind()).ok()?;
+            match location.kind() {
                 DeviceKind::Audio => {
                     let parameter =
                         ndms_effects::builtin_parameters(u32::try_from(code).ok()?)?.get(param)?;
@@ -526,6 +539,9 @@ impl Snapshot {
                         || parameter.minimum >= parameter.maximum
                     {
                         return None;
+                    }
+                    if let device::Location::Master(index) = location {
+                        return Some((AutomationTarget::MasterDevice { index, param }, value));
                     }
                 }
                 DeviceKind::Instrument => {
@@ -635,7 +651,10 @@ fn record(
         }
         Device { device, param } => {
             let position = device::position(edit, device)?;
-            device::parameter_before_recording(edit, position, param)?
+            device::parameter_before_recording(edit, position.into(), param)?
+        }
+        MasterDevice { index, param } => {
+            device::parameter_before_recording(edit, device::Location::Master(index), param)?
         }
         _ => {
             return Err(SessionError::InvalidEdit(

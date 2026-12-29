@@ -19,6 +19,7 @@ pub struct ApprovedPlugin {
     name: String,
     instrument: bool,
     approval_revision: u64,
+    sidechain: bool,
 }
 
 impl ApprovedPlugin {
@@ -39,7 +40,15 @@ impl ApprovedPlugin {
             name,
             instrument,
             approval_revision,
+            sidechain: false,
         })
+    }
+
+    /// The scanner confirmed an auxiliary input on this approved effect.
+    pub fn with_sidechain(mut self, present: bool) -> Self {
+        self.sidechain =
+            present && !self.instrument && matches!(self.id, PluginId::Vst2(_) | PluginId::Vst3(_));
+        self
     }
 
     pub(crate) fn id(&self) -> PluginId {
@@ -221,6 +230,27 @@ impl PluginPublication {
             .any(|entry| entry.id == plugin && entry.instrument == address.audio_index.is_none())
             .then_some((device, plugin, node))
             .ok_or_else(|| "The hosted device has no published approval".into())
+    }
+
+    pub(crate) fn sidechain(
+        &self,
+        generation: u64,
+        node: &Value,
+        write: bool,
+    ) -> Result<bool, String> {
+        let id = node["pluginId"].as_str().and_then(|id| id.parse().ok());
+        let entry = self
+            .plugins
+            .iter()
+            .find(|entry| !entry.instrument && Some(entry.id) == id)
+            .filter(|_| self.generation == generation && node["builtinKind"] == -1)
+            .ok_or("No current approval for this plug-in effect")?;
+        if write && !(self.permissions.edit_project && entry.sidechain) {
+            return Err(
+                "A shared plug-in sidechain input and project edit permission are required".into(),
+            );
+        }
+        Ok(entry.sidechain)
     }
 
     pub(crate) fn listing(&self) -> Value {

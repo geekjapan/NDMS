@@ -1401,7 +1401,7 @@ impl McpServer {
                     continue;
                 }
                 match pending.call.target {
-                    Target::Builtin(_) | Target::Automation(_, _) => {
+                    Target::Builtin(_) | Target::Automation(_, _) | Target::Sidechain(_, _) => {
                         let mut published = self.catalogs.lock().expect("MCP catalog lock").clone();
                         published.automation_recording = recording == Recording::Automation;
                         let consolidation_sample_rate = self
@@ -1562,23 +1562,25 @@ impl McpServer {
 fn allowed_during_session_recording(target: &Target) -> bool {
     use crate::tools::Access;
     match target {
-        Target::Builtin(tool) | Target::Automation(tool, _) => matches!(
-            tool.access,
-            Access::Read
-                | Access::Reference
-                | Access::Samples
-                | Access::Models
-                | Access::SessionView
-                | Access::DspSource
-                | Access::ScriptView
-                | Access::Meters
-                | Access::AudioInputs
-                | Access::Diagnostics
-                | Access::CpuLoad
-                | Access::DownloadCatalog
-                | Access::PluginRead
-                | Access::SampleInstrumentInfo
-        ),
+        Target::Builtin(tool) | Target::Automation(tool, _) | Target::Sidechain(tool, _) => {
+            matches!(
+                tool.access,
+                Access::Read
+                    | Access::Reference
+                    | Access::Samples
+                    | Access::Models
+                    | Access::SessionView
+                    | Access::DspSource
+                    | Access::ScriptView
+                    | Access::Meters
+                    | Access::AudioInputs
+                    | Access::Diagnostics
+                    | Access::CpuLoad
+                    | Access::DownloadCatalog
+                    | Access::PluginRead
+                    | Access::SampleInstrumentInfo
+            )
+        }
         Target::Host {
             action:
                 HostAction::Recorder(

@@ -305,7 +305,7 @@ pub(crate) fn set_state(
 pub(crate) fn update(
     batch: &mut Candidate<'_>,
     rack: DeviceId,
-    position: DevicePosition,
+    position: device::Location,
     previous: Option<&str>,
     root: &RackState,
     change: Option<(Option<usize>, &RackEdit)>,
@@ -380,7 +380,7 @@ pub(crate) fn update(
     if !changed_layout && added.is_none() && !batch.ids.1.contains_key(&rack) {
         return;
     }
-    let reference = device::get(batch, position)["state"]
+    let reference = position.node(&batch.manifest)["state"]
         .as_str()
         .map(str::to_owned);
     let identities = batch.ids.1.entry(rack).or_default();

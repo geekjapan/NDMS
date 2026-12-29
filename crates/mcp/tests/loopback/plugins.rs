@@ -339,3 +339,95 @@ fn mcp_plugins_editor_calls_wait_for_the_owner_and_require_an_approved_target() 
     });
     assert_eq!(forwarded, [true, false]);
 }
+
+#[test]
+fn f2249_vst_sidechains_need_a_current_shared_bus_and_project_edit_grant() {
+    let vst3 = PluginId::Vst3([0x32; 16]);
+    let project = ProjectDocument::new().with_manifest(json!({
+        "formatVersion":39,
+        "tracks":[{"type":1,"name":"Kit","instrument":{"kind":12}},
+            {"type":0,"devices":[{"builtinKind":-1,"pluginId":EFFECT,"bypassed":true}]}],
+        "master":{"devices":[{"builtinKind":-1,"pluginId":vst3,"bypassed":true,"sidechainMix":0.75}]}
+    })).unwrap();
+    let mut session = ProjectSession::new(project);
+    let kit = session.track_id(0).unwrap();
+    let track = session.track_id(1).unwrap();
+    let mut server =
+        McpServer::start_with_toolsets(0, Toolsets::parse("devices,plugins").unwrap()).unwrap();
+    let stamp = session.stamp();
+    let publish = |server: &mut McpServer, generation, bus, edit| {
+        let plugins = [EFFECT, vst3].map(|id| {
+            ApprovedPlugin::new(id, "Synthetic".into(), false, 3)
+                .unwrap()
+                .with_sidechain(bus)
+        });
+        server.set_plugin_catalog(
+            generation,
+            Some(plugins.into()),
+            PluginPermissions {
+                edit_project: edit,
+                ..Default::default()
+            },
+        );
+    };
+    let get = |client: Client, id| {
+        client.tool(
+            "get_device_sidechain",
+            json!({"trackId":id,"deviceIndex":0}),
+            None,
+        )
+    };
+    let set = |client: Client, id| {
+        client.tool(
+            "set_device_sidechain",
+            json!({"trackId":id,"deviceIndex":0,
+        "sourceTrackId":kit,"sourcePart":1,"gainDb":31,"tapPre":true}),
+            None,
+        )
+    };
+    for (generation, bus, edit, readable) in [
+        (stamp.generation + 1, true, true, false),
+        (stamp.generation, false, true, true),
+        (stamp.generation, true, false, true),
+    ] {
+        publish(&mut server, generation, bus, edit);
+        owner(&mut server, &mut session, |client| {
+            for id in [track, ndms_session::TrackId::MASTER] {
+                let read = get(client, id);
+                if readable {
+                    assert_eq!(result(&read)["accepts"], bus);
+                } else {
+                    assert_eq!(read["result"]["isError"], true);
+                }
+                assert_eq!(set(client, id)["result"]["isError"], true);
+            }
+        });
+        assert_eq!(session.stamp(), stamp);
+    }
+    publish(&mut server, stamp.generation, true, true);
+    owner(&mut server, &mut session, |client| {
+        for id in [track, ndms_session::TrackId::MASTER] {
+            assert!(result(&set(client, id)).is_null());
+            let read = result(&get(client, id));
+            assert_eq!(read["sourceTrackId"], json!(kit));
+            assert_eq!(read["sourceName"], "Kit · 2 Snare");
+            assert_eq!(read["gainDb"], 24.);
+            assert_eq!(read["tapPre"], true);
+            assert_eq!(read["mix"], if id == track { 1. } else { 0.75 });
+            result(&client.tool("undo", json!({}), None));
+            assert_eq!(result(&get(client, id))["sourceTrackId"], -1);
+            result(&client.tool("redo", json!({}), None));
+            assert_eq!(result(&get(client, id))["sourcePart"], 1);
+        }
+    });
+    let after = session.stamp();
+    server.set_plugin_catalog(stamp.generation, None, Default::default());
+    owner(&mut server, &mut session, |client| {
+        assert_eq!(get(client, track)["result"]["isError"], true);
+        assert_eq!(set(client, track)["result"]["isError"], true);
+    });
+    assert_eq!(session.stamp(), after);
+    let manifest = session.document().manifest();
+    assert_eq!(manifest["master"]["devices"][0]["bypassed"], true);
+    assert_eq!(manifest["tracks"][1]["devices"][0]["bypassed"], true);
+}

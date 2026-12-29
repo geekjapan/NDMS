@@ -279,14 +279,20 @@ pub(crate) fn apply(
     outer_chain: Option<usize>,
     edit: &RackEdit,
 ) -> Result<(), SessionError> {
-    let position = device::position(batch, id)?;
-    let mut root = rack_edit::read_at(&batch.document, device::get(batch, position), position)?;
+    let position = device::Location::resolve(&batch.ids, id)?;
+    if matches!(
+        edit,
+        RackEdit::ActivateHostedEffect { .. } | RackEdit::ActivateHostedChild { .. }
+    ) {
+        position.track()?;
+    }
+    let mut root = rack_edit::read_at(&batch.document, position.node(&batch.manifest), position)?;
     let (rack, host) = if let Some(index) = outer_chain {
         (nested_drum(&mut root, index)?, DRUM_BASE - index as i32)
     } else {
         (&mut root, rack_edit::host(position)?)
     };
-    let owner = LinkOwner::Track(position.track);
+    let owner = position.owner();
     if let RackEdit::SetChainMidiMapping {
         chain,
         solo,
@@ -299,7 +305,7 @@ pub(crate) fn apply(
         batch.sync_track_sidecars()?;
         return midi_learn::edit(
             batch.document.to_mut(),
-            position.track,
+            position.track()?.track,
             host,
             chain,
             solo,
@@ -482,7 +488,7 @@ pub(crate) fn apply(
                 ));
             }
             let source = source.map(|id| batch.track_index(id)).transpose()?;
-            if source == Some(position.track) {
+            if source.map(LinkOwner::Track) == Some(owner) {
                 return Err(SessionError::InvalidEdit(
                     "sidechain needs a different track",
                 ));
@@ -490,7 +496,7 @@ pub(crate) fn apply(
             if let Some(part) = part {
                 device::validate_sidechain_part(batch, source, *part)?;
             }
-            let bus = &mut batch.manifest["tracks"][position.track];
+            let bus = device::bus_mut(&mut batch.manifest, owner);
             let rows = crate::edit::list(bus, "nestedSidechains")?;
             let mut existing = rows.iter_mut().filter(|row| {
                 row["host"].as_i64().unwrap_or(0) == i64::from(host)
@@ -619,7 +625,7 @@ pub(crate) fn apply(
         RackEdit::EditAuroraWavetable { chain, osc, edit } => {
             use ndms_instruments::aurora_authoring::{KIND, edit_embedded_wavetable};
 
-            let node = device::get(batch, position);
+            let node = position.node(&batch.manifest);
             let child = rack
                 .chains
                 .get_mut(*chain)
@@ -652,7 +658,7 @@ pub(crate) fn apply(
             program,
             values,
         } => {
-            let node = device::get(batch, position);
+            let node = position.node(&batch.manifest);
             if !node["pluginId"].is_null() && node["pluginId"] != "" {
                 return Err(SessionError::InvalidEdit(
                     "expected a native instrument rack",
@@ -661,6 +667,7 @@ pub(crate) fn apply(
             sampler::apply(rack, *chain, *root, program.as_ref(), values)?
         }
         RackEdit::LoadSamplerPreset { chain, preset } => {
+            let position = position.track()?;
             if position.kind != DeviceKind::Instrument
                 || !device::get(batch, position)["pluginId"].is_null()
             {
@@ -672,7 +679,7 @@ pub(crate) fn apply(
         }
         RackEdit::LoadGrainSource { chain, source } => {
             let input = crate::preset::GrainInput::Factory(*source);
-            return grain::load(batch, position, rack, outer_chain, *chain, input);
+            return grain::load(batch, position.track()?, rack, outer_chain, *chain, input);
         }
         RackEdit::LoadGrainSample {
             chain,
@@ -680,14 +687,14 @@ pub(crate) fn apply(
             source,
         } => {
             let input = crate::preset::GrainInput::Embedded(sample, *source);
-            return grain::load(batch, position, rack, outer_chain, *chain, input);
+            return grain::load(batch, position.track()?, rack, outer_chain, *chain, input);
         }
         RackEdit::LoadMosaicPreset { chain, preset } => {
-            reset_slots = preset.install_in_rack(batch, position, rack, *chain)?;
+            reset_slots = preset.install_in_rack(batch, position.track()?, rack, *chain)?;
             true
         }
         RackEdit::EditMosaic { chain, edit } => {
-            let node = device::get(batch, position);
+            let node = position.node(&batch.manifest);
             if !node["pluginId"].is_null() && node["pluginId"] != "" {
                 return Err(SessionError::InvalidEdit(
                     "expected a native instrument rack",
@@ -703,17 +710,20 @@ pub(crate) fn apply(
         | RackEdit::RemoveMapping { .. }
         | RackEdit::SetMapping { .. } => mapping::apply(rack, edit)?,
     };
-    grain::remap(batch, position, host, edit, chain_remap.as_deref())?;
+    if let device::Location::Track(pos) = position {
+        grain::remap(batch, pos, host, edit, chain_remap.as_deref())?;
+    }
     if changed {
         if let Some(slots) = reset_slots {
-            crate::mosaic_authoring::prune_reset_slots(batch, position, &mut root, slots)?;
+            crate::mosaic_authoring::prune_reset_slots(batch, position.track()?, &mut root, slots)?;
             batch.state_prune_candidates.extend(
-                device::get(batch, position)["state"]
+                position.node(&batch.manifest)["state"]
                     .as_str()
                     .map(str::to_owned),
             );
         }
         if outer_chain.is_none()
+            && let device::Location::Track(position) = position
             && let Some(remap) = chain_remap
         {
             batch.sync_track_sidecars()?;

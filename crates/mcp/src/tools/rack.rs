@@ -11,7 +11,7 @@ use ndms_session::{
 };
 use serde_json::{Value, json};
 
-use super::{index, integer, optional_integer, session_error, track_at};
+use super::{index, integer, optional_integer, session_error, track_id};
 
 #[derive(Clone, Copy)]
 pub(super) struct Target {
@@ -149,7 +149,7 @@ pub(super) fn edit(
     session: &mut ProjectSession,
     stamp: Stamp,
 ) -> Result<Value, String> {
-    let (track, _) = track_at(session, args)?;
+    let track = track_id(args)?;
     let kind = if name.contains("midi_rack") {
         DeviceKind::Midi
     } else if name.contains("effect_rack") {

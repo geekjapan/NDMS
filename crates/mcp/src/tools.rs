@@ -752,8 +752,8 @@ static TOOLS: &[Tool] = &[
         "List saved whole-track and instrument-part audio keys and the remaining sidechain routes."
     ),
     tool!("get_instrument_sidechain", ["devices"], Read, "Read a built-in instrument's saved audio sidechain route.", "trackId":"integer"),
-    tool!("get_device_sidechain", ["devices"], Read, "Read built-in device sidechain routing.", "trackId":"integer","deviceIndex":"integer"),
-    tool!("set_device_sidechain", ["devices"], Change, "Route another track or an instrument part to a built-in audio effect. Omit sourcePart or use -1 for the whole track. Use sourceTrackId -1 to clear. Omitted tapPre and gainDb keep their saved values. Gain is clamped to ±24 dB.", "trackId":"integer","deviceIndex":"integer","sourceTrackId":"integer","tapPre":"boolean?","gainDb":"number?","sourcePart":"integer?"),
+    tool!("get_device_sidechain", ["devices"], Read, "Read sidechain routing for a built-in effect or a shared plug-in.", "trackId":"integer","deviceIndex":"integer"),
+    tool!("set_device_sidechain", ["devices"], Change, "Route another track or an instrument part to a built-in audio effect or an approved VST effect with a shared sidechain input and project edit permission. Omit sourcePart or use -1 for the whole track. Use sourceTrackId -1 to clear. Omitted tapPre and gainDb keep their saved values. Gain is clamped to ±24 dB.", "trackId":"integer","deviceIndex":"integer","sourceTrackId":"integer","tapPre":"boolean?","gainDb":"number?","sourcePart":"integer?"),
     tool!("get_effect_rack", ["devices"], Read, "Read an audio effect rack and its chain layout.", "trackId":"integer", "deviceIndex":"integer"),
     tool!("get_midi_rack", ["devices"], Read, "Read a MIDI effect rack and its chain layout.", "trackId":"integer", "midiIndex":"integer"),
     tool!("get_rack", ["instruments"], Read, "Read an instrument rack or its nested Drum Rack layout.", "trackId":"integer", "nestedChain":"integer?" = -1),

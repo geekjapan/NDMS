@@ -31,6 +31,8 @@ mod device_reading_tests;
 mod export_tests;
 mod factory_kit;
 pub(crate) mod history;
+#[cfg(test)]
+mod master;
 mod midi;
 mod mixer;
 pub(crate) mod mosaic_import;

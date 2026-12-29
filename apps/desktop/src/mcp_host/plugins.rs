@@ -22,7 +22,7 @@ impl Grants {
         ui.add_enabled_ui(self.share_catalog, |ui| {
             ui.checkbox(
                 &mut self.permissions.edit_project,
-                "Let MCP clients insert and replace catalog plug-ins",
+                "Let MCP clients insert and replace catalog plug-ins and route their sidechains",
             );
             ui.checkbox(
                 &mut self.permissions.saved_state,

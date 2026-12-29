@@ -148,6 +148,19 @@ pub(crate) struct EffectReadings {
     pub effects: std::collections::HashMap<DeviceId, (f64, ndms_effects::EffectObserver)>,
 }
 
+fn device_owner<'a>(
+    session: &ProjectSession,
+    document: &'a ProjectDocument,
+    track: TrackId,
+) -> Result<&'a Value, String> {
+    if track == TrackId::MASTER {
+        Ok(&document.manifest()["master"])
+    } else {
+        let index = session.track_index(track).ok_or("Unknown track id")?;
+        Ok(&document.manifest()["tracks"][index])
+    }
+}
+
 fn chain(kind: DeviceKind) -> &'static str {
     match kind {
         DeviceKind::Audio => "devices",
@@ -185,11 +198,15 @@ fn builtin_kind(value: &Value, kind: DeviceKind) -> Option<i32> {
         .and_then(|value| i32::try_from(value).ok())
 }
 
-fn resolve<'a>(address: DeviceRef, session: &'a ProjectSession) -> Result<Resolved<'a>, String> {
-    let track = session
-        .track_index(address.track)
-        .ok_or("Unknown device.track")?;
-    let node = &session.document().manifest()["tracks"][track][chain(address.chain)];
+fn resolve_arg<'a>(args: &Value, session: &'a ProjectSession) -> Result<Resolved<'a>, String> {
+    let address: DeviceRef = serde_json::from_value(args["device"].clone())
+        .map_err(|_| "device requires track, chain and an optional index or rack")?;
+    resolve(address, session)
+}
+
+fn resolve(address: DeviceRef, session: &ProjectSession) -> Result<Resolved<'_>, String> {
+    let owner = device_owner(session, session.document(), address.track)?;
+    let node = &owner[chain(address.chain)];
     let index = if address.chain == DeviceKind::Instrument {
         0
     } else {
@@ -213,15 +230,6 @@ fn resolve<'a>(address: DeviceRef, session: &'a ProjectSession) -> Result<Resolv
         node,
         kind,
     })
-}
-
-fn from_args(args: &Value, session: &ProjectSession) -> Result<DeviceRef, String> {
-    let address: DeviceRef = serde_json::from_value(args["device"].clone())
-        .map_err(|_| "device requires track, chain and an optional index or rack")?;
-    if session.track_index(address.track).is_none() {
-        return Err("Unknown device.track".into());
-    }
-    Ok(address)
 }
 
 impl Resolved<'_> {
@@ -556,7 +564,7 @@ fn rack_parameters(child: &Child, address: RackRef) -> Result<Vec<Value>, String
 }
 
 fn rack_target(session: &ProjectSession, args: &Value) -> Result<Target, String> {
-    let (track, _) = track_at(session, args)?;
+    let track = super::track_id(args)?;
     let kind = if args.get("deviceIndex").is_some() {
         DeviceKind::Audio
     } else if args.get("midiIndex").is_some() {
@@ -789,7 +797,7 @@ pub(super) fn query(
                 "bypassed":child.bypassed
             })).collect::<Vec<_>>()))
         }
-        "get_device_sidechain" => sidechain_read(args, session),
+        "get_device_sidechain" => sidechain_read(args, session, None),
         "get_instrument_sidechain" => instrument_sidechain_read(args, session),
         "list_sidechain_sources" => list_sidechain_sources(session),
         "get_effect_rack" | "get_midi_rack" | "get_rack" => rack_queries(name, args, session),
@@ -800,22 +808,18 @@ pub(super) fn query(
             } else {
                 DeviceKind::Midi
             };
-            let devices = if args["trackId"].as_u64() == Some(0) {
-                if kind == DeviceKind::Midi {
-                    return Ok(json!([]));
-                }
-                &session.document().manifest()["master"]["devices"]
-            } else {
-                let (_, track) = track_at(session, args)?;
-                &track[chain(kind)]
-            };
-            Ok(json!(super::devices(devices, kind)))
+            let track = super::track_id(args)?;
+            if track == TrackId::MASTER && kind == DeviceKind::Midi {
+                return Ok(json!([]));
+            }
+            let owner = device_owner(session, session.document(), track)?;
+            Ok(json!(super::devices(&owner[chain(kind)], kind)))
         }
         "describe_device" => {
             if !args["group"].is_null() {
                 return Err("Parameter groups are unavailable for built-in devices".into());
             }
-            let resolved = resolve(from_args(args, session)?, session)?;
+            let resolved = resolve_arg(args, session)?;
             let (mut identity, parameters, notes) = if let Some(address) = resolved.address.rack {
                 let rack = session.rack_state(resolved.id).map_err(session_error)?;
                 let child = rack_child(&rack, address)?;
@@ -872,7 +876,7 @@ pub(super) fn query(
         }
         "get_device_state" => {
             let raw = args["raw"] == true;
-            let resolved = resolve(from_args(args, session)?, session)?;
+            let resolved = resolve_arg(args, session)?;
             let text_ids = text::parse(&args["text"])?;
             if !text_ids.is_empty()
                 && (resolved.address.chain != DeviceKind::Audio || resolved.address.rack.is_some())
@@ -994,7 +998,7 @@ pub(crate) fn edit_parameters(
     host: &HostPublications,
     apply: impl FnOnce(&mut ProjectSession, DeviceParameterEdit) -> Result<(), String>,
 ) -> Result<Value, String> {
-    let target = resolve(from_args(args, session)?, session)?;
+    let target = resolve_arg(args, session)?;
     if !eq8::supports(&target) && (!args["part"].is_null() || !args["partIndex"].is_null()) {
         return Err("This device interface requires raw parameter edits".into());
     }
@@ -1044,9 +1048,6 @@ pub(crate) fn edit_parameters(
         })
         .collect::<Vec<_>>()
     };
-    let track = session
-        .track_index(target.address.track)
-        .ok_or("Unknown device.track")?;
     let preview = session.preview(stamp, &commands).map_err(session_error)?;
     if let Some(address) = target.address.rack {
         let rack = preview.rack_state(target.id).map_err(session_error)?;
@@ -1063,7 +1064,8 @@ pub(crate) fn edit_parameters(
         return Ok(state);
     }
     let document = preview.document();
-    let chain = &document.manifest()["tracks"][track][chain(target.address.chain)];
+    let owner = device_owner(session, document, target.address.track)?;
+    let chain = &owner[chain(target.address.chain)];
     let node = if target.address.chain == DeviceKind::Instrument {
         chain
     } else {
@@ -1105,7 +1107,7 @@ pub(super) fn edit(
         return rack_edit(name, args, session, stamp);
     }
     if name == "set_device_sidechain" {
-        return sidechain_edit(args, session, stamp);
+        return sidechain_edit(args, session, stamp, None);
     }
     if name == "set_instrument_sidechain" {
         return instrument_sidechain_edit(args, session, stamp);
@@ -1113,11 +1115,31 @@ pub(super) fn edit(
     if name == "move_device_to_track" {
         return transfer_device(args, session, stamp);
     }
-    let (track, node) = track_at(session, args)?;
+    let track = super::track_id(args)?;
+    if track == TrackId::MASTER
+        && !matches!(
+            name,
+            "add_device" | "remove_device" | "move_device" | "set_device_bypass"
+        )
+    {
+        return Err("The master has only audio inserts".into());
+    }
+    let node = device_owner(session, session.document(), track)?;
     let device = |kind, index| {
-        session
+        let id = session
             .device_id(track, kind, index)
-            .ok_or("Unknown device index")
+            .ok_or("Unknown device index")?;
+        if track == TrackId::MASTER {
+            let insert = &node["devices"][index];
+            if !insert["pluginId"].is_null()
+                || !builtin_kind(insert, kind)
+                    .and_then(|kind| u32::try_from(kind).ok())
+                    .is_some_and(is_supported_audio_insert)
+            {
+                return Err("Use the desktop to edit hosted or custom Master inserts");
+            }
+        }
+        Ok(id)
     };
     let (commands, result) = match name {
         "add_device" | "add_midi_fx" | "set_track_instrument" => {
@@ -1144,7 +1166,15 @@ pub(super) fn edit(
                 }
                 _ => return Err("This built-in device kind is unavailable".into()),
             };
-            let (command, result) = if kind == DeviceKind::Instrument {
+            let (command, result) = if track == TrackId::MASTER {
+                (
+                    Command::AppendMasterBuiltinEffect {
+                        kind: builtin_kind,
+                        preset: None,
+                    },
+                    json!(items(&node["devices"]).len()),
+                )
+            } else if kind == DeviceKind::Instrument {
                 if !node["instrument"]["pluginId"].is_null() {
                     return Err("Use the desktop to replace a hosted instrument".into());
                 }
@@ -1182,13 +1212,16 @@ pub(super) fn edit(
                 Value::Null,
             )
         }
-        "move_device" => (
-            vec![Command::MoveDevice {
-                device: device(DeviceKind::Audio, index(args, "fromIndex")?)?,
-                index: index(args, "toIndex")?,
-            }],
-            Value::Null,
-        ),
+        "move_device" => {
+            let device = device(DeviceKind::Audio, index(args, "fromIndex")?)?;
+            let index = index(args, "toIndex")?;
+            let command = if track == TrackId::MASTER {
+                Command::MoveMasterDeviceCard { device, index }
+            } else {
+                Command::MoveDevice { device, index }
+            };
+            (vec![command], Value::Null)
+        }
         "set_device_bypass" | "set_midi_fx_bypass" => {
             let device = match name {
                 "set_midi_fx_bypass" => device(DeviceKind::Midi, index(args, "index")?),
@@ -1209,24 +1242,43 @@ pub(super) fn edit(
     Ok(result)
 }
 
-fn sidechain_read(args: &Value, session: &ProjectSession) -> Result<Value, String> {
-    let track = if args["trackId"].as_u64() == Some(0) {
-        &session.document().manifest()["master"]
-    } else {
-        track_at(session, args)?.1
-    };
-    let device = items(&track["devices"])
-        .get(index(args, "deviceIndex")?)
+fn sidechain_device<'a>(
+    session: &'a ProjectSession,
+    track: TrackId,
+    index: usize,
+    plugins: Option<&crate::plugin_tools::PluginPublication>,
+    write: bool,
+) -> Result<(&'a Value, bool), String> {
+    let owner = device_owner(session, session.document(), track)?;
+    let device = items(&owner["devices"])
+        .get(index)
         .ok_or("Unknown audio effect")?;
-    let kind = device["builtinKind"]
-        .as_u64()
-        .and_then(|kind| u32::try_from(kind).ok());
-    let accepts = kind
-        .and_then(ndms_effects::builtin_accepts_sidechain)
-        .unwrap_or(false);
-    if !device["pluginId"].is_null() {
-        return Err("Hosted plug-in sidechain capabilities require the host".into());
-    }
+    let accepts = if !device["pluginId"].is_null() {
+        plugins
+            .ok_or("Hosted plug-in sidechain capabilities require the host")?
+            .sidechain(session.stamp().generation, device, write)?
+    } else {
+        device["builtinKind"]
+            .as_u64()
+            .and_then(|kind| u32::try_from(kind).ok())
+            .and_then(ndms_effects::builtin_accepts_sidechain)
+            .unwrap_or(false)
+    };
+    Ok((device, accepts))
+}
+
+pub(crate) fn sidechain_read(
+    args: &Value,
+    session: &ProjectSession,
+    plugins: Option<&crate::plugin_tools::PluginPublication>,
+) -> Result<Value, String> {
+    let (device, accepts) = sidechain_device(
+        session,
+        super::track_id(args)?,
+        index(args, "deviceIndex")?,
+        plugins,
+        false,
+    )?;
     let (source, part, source_name) = sidechain_source(device, session);
     Ok(json!({"accepts":accepts,"sourceTrackId":source,
         "sourcePart":part,"sourceName":source_name,"tapPre":device["sidechainTapPre"] == true,
@@ -1465,13 +1517,15 @@ fn sidechain_part(args: &Value) -> Result<Option<u8>, String> {
     )
 }
 
-fn sidechain_edit(
+pub(crate) fn sidechain_edit(
     args: &Value,
     session: &mut ProjectSession,
     stamp: Stamp,
+    plugins: Option<&crate::plugin_tools::PluginPublication>,
 ) -> Result<Value, String> {
-    let (track, _) = track_at(session, args)?;
+    let track = super::track_id(args)?;
     let index = index(args, "deviceIndex")?;
+    sidechain_device(session, track, index, plugins, true)?;
     let source = if args["sourceTrackId"] == -1 {
         None
     } else {
@@ -1545,9 +1599,9 @@ fn device_sidechain_tool_updates_part_tap_and_gain_atomically() {
     let mut args = json!({"trackId":target,"deviceIndex":0,"sourceTrackId":source,
         "sourcePart":2,"tapPre":true,"gainDb":30.0});
     let stamp = session.stamp();
-    sidechain_edit(&args, &mut session, stamp).unwrap();
+    sidechain_edit(&args, &mut session, stamp, None).unwrap();
     assert_eq!(
-        sidechain_read(&args, &session).unwrap(),
+        sidechain_read(&args, &session, None).unwrap(),
         json!({
             "accepts":true,"sourceTrackId":source,"sourcePart":2,"sourceName":"Rhythm · 3 Clap",
             "tapPre":true,"gainDb":24.0,"mix":0.5
@@ -1561,16 +1615,16 @@ fn device_sidechain_tool_updates_part_tap_and_gain_atomically() {
         json!({"trackId":target,"deviceIndex":1,"sourceTrackId":source,"sourcePart":0}),
         json!({"trackId":target,"deviceIndex":0,"sourceTrackId":-1,"sourcePart":0}),
     ] {
-        assert!(sidechain_edit(&rejected, &mut session, stamp).is_err());
+        assert!(sidechain_edit(&rejected, &mut session, stamp, None).is_err());
         assert_eq!(session.stamp(), stamp);
         assert_eq!(session.document().manifest(), &before);
     }
     for optional in ["sourcePart", "tapPre", "gainDb"] {
         args.as_object_mut().unwrap().remove(optional);
     }
-    sidechain_edit(&args, &mut session, stamp).unwrap();
+    sidechain_edit(&args, &mut session, stamp, None).unwrap();
     assert_eq!(
-        sidechain_read(&args, &session).unwrap(),
+        sidechain_read(&args, &session, None).unwrap(),
         json!({
             "accepts":true,"sourceTrackId":source,"sourcePart":-1,"sourceName":"Rhythm",
             "tapPre":true,"gainDb":24.0,"mix":0.5

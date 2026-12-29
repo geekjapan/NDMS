@@ -148,6 +148,7 @@ impl BinaryInspector {
                     item.instrument,
                     self.approval_revision,
                 )
+                .map(|plugin| plugin.with_sidechain(item.sidechain.is_some()))
             })
             .collect()
     }
