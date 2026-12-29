@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use eframe::egui::{DragValue, RichText};
+use eframe::egui::DragValue;
 
 use super::*;
-use crate::{
-    devices_editor::parameters::cv_control,
-    theme::{MUTED, numeric},
-};
+use crate::devices_editor::parameters::cv_control;
 
 pub(super) const MODES: [&str; 3] = ["Static", "Duck", "Lift"];
 const PHASES: [&str; 3] = ["Zero latency", "Natural phase", "Linear phase"];
@@ -72,39 +69,33 @@ pub(super) fn header(ui: &mut Ui, panel: &mut Panel<'_>, layout: Layout, view: O
     });
 }
 
-pub(super) fn bands(
+pub(super) fn routing(
     ui: &mut Ui,
     panel: &mut Panel<'_>,
     layout: Layout,
-    bands: &[Band; 8],
-    selected: &mut Selection,
+    selected: usize,
+    labels: Option<&labels::Labels>,
+    rename: bool,
 ) {
+    let inline = ui.available_width() >= 388.;
     ui.horizontal_wrapped(|ui| {
-        for (b, band) in bands.iter().enumerate() {
-            let text = RichText::new((b + 1).to_string())
-                .font(numeric(12.0))
-                .color(if band.on {
-                    graph::channel_color(band.channel)
-                } else {
-                    MUTED
-                });
-            let response = ui
-                .selectable_label(selected.contains(b), text)
-                .on_hover_text(format!(
-                    "Band {} · {} · {} · {}",
-                    b + 1,
-                    SHAPES[band.shape],
-                    hz_text(band.hz),
-                    if band.on { "On" } else { "Off" }
-                ));
-            if response.double_clicked() {
-                panel.set(b * layout.stride, f64::from(!band.on));
-                selected.select(b);
-            } else if response.clicked() {
-                selected.press(b, ui.input(|i| i.modifiers.shift));
-            }
+        menu(ui, panel, layout.channel + selected, "Channel", &CHANNELS);
+        if inline && let Some(labels) = labels {
+            ui.scope(|ui| {
+                ui.set_width((ui.available_width() - 70.).max(140.));
+                labels::show(ui, panel, selected, labels, rename);
+            });
+        }
+        let solo = choice(panel, layout.solo) == selected + 1;
+        let response = ui.selectable_label(solo, "Listen");
+        cv_control(ui, &response, layout.solo);
+        if response.clicked() {
+            panel.set(layout.solo, if solo { 0. } else { (selected + 1) as f64 });
         }
     });
+    if !inline && let Some(labels) = labels {
+        labels::show(ui, panel, selected, labels, rename);
+    }
 }
 
 pub(super) fn band(
@@ -167,20 +158,6 @@ pub(super) fn band(
                 if slope != band.slope {
                     panel.set(layout.slope + selected, slope as f64);
                 }
-            }
-            menu(ui, panel, layout.channel + selected, "Channel", &CHANNELS);
-            if ui
-                .selectable_label(solo == selected + 1, "Listen")
-                .clicked()
-            {
-                panel.set(
-                    layout.solo,
-                    if solo == selected + 1 {
-                        0.0
-                    } else {
-                        (selected + 1) as f64
-                    },
-                );
             }
         });
         if dynamic && band.has_gain() {

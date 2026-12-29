@@ -9,6 +9,7 @@ use super::{Gesture, Panel, fraction, frequency, kind};
 
 mod actions;
 mod controls;
+mod dock;
 mod graph;
 mod labels;
 mod matching;
@@ -346,9 +347,11 @@ pub(super) fn show_as(ui: &mut Ui, panel: &mut Panel<'_>, placement: Option<&sup
                 reference.as_ref(),
                 height,
             );
-            controls::bands(ui, panel, layout, &bands, &mut selected);
-            if has_track_device {
-                let labels = labels::read(ui, panel);
+            dock::bands(ui, panel, layout, &bands, &mut selected);
+            let labels = has_track_device.then(|| labels::read(ui, panel));
+            if view != VIEW_SMALL {
+                controls::routing(ui, panel, layout, selected.band, labels.as_ref(), rename);
+            } else if let Some(labels) = labels {
                 labels::show(ui, panel, selected.band, &labels, rename);
             }
             (selected.band, bands[selected.band])

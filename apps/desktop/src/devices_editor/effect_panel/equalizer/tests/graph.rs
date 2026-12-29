@@ -287,3 +287,48 @@ fn f1330_f1433_split_labels_remain_separately_clickable() {
         assert_eq!(params(&song)[stride * 2 + 3], 0.);
     }
 }
+
+#[test]
+fn f1330_f1433_band_cards_show_frequency_route_and_listen_in_two_rows() {
+    for (kind, layout, hz) in [(0, EQ, 300.), (13, DYNAMIC, 800.)] {
+        let ctx = editor::test_context();
+        let mut song = session(kind);
+        set(&mut song, &[(layout.channel + 2, 4.)]);
+        let draw = |events| {
+            custom_frame(
+                &ctx,
+                &song,
+                716.,
+                events,
+                Modifiers::NONE,
+                Scope::Partial(&[]),
+            )
+        };
+        let (out, _) = draw(vec![]);
+        let slot = editor::text_position(&out.shapes, &format!("3  {hz}"));
+        let g = plot(&out);
+        let routes: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|shape| editor::find_text_position(std::slice::from_ref(shape), "Right"))
+            .collect();
+        let &[legend, route] = routes.as_slice() else {
+            panic!("missing legend or card {routes:?}")
+        };
+        assert!(g.contains(legend));
+        let listen = editor::text_position(&out.shapes, "Listen");
+        let label = editor::text_position(&out.shapes, "Band label");
+        assert!(slot.y > g.bottom() && slot.y < route.y && route.y < listen.y);
+        assert!(
+            (slot.x - route.x).abs() < 1. && (listen.y - label.y).abs() < 5.,
+            "{slot:?} {route:?} {listen:?} {label:?}"
+        );
+        assert!(listen.x < g.right() && label.x < listen.x);
+        assert!(draw(click(slot)).1.is_empty());
+        let edits = draw(click(listen)).1;
+        assert_eq!(changed(&edits, layout.solo), 3.);
+        song.apply(song.stamp(), &edits).unwrap();
+        assert_eq!(params(&song)[layout.solo], 3.);
+        song.undo(song.stamp()).unwrap();
+    }
+}
