@@ -53,6 +53,10 @@ fn available(folder: &Path) -> Option<u64> {
         }
         disk.assume_init()
     };
+    if disk.f_blocks == 0 {
+        // Some file systems answer without knowing.
+        return None;
+    }
     // The widths of these counts differ between Unix systems.
     #[allow(clippy::unnecessary_cast)]
     Some((disk.f_bavail as u64).saturating_mul(disk.f_frsize as u64))
@@ -131,7 +135,7 @@ mod tests {
         fs::create_dir(&samples).unwrap();
         let mut store = Store::new(folder.path().join("catalog"));
         store.set_sample_folder(Some(&samples));
-        let install = || {
+        let install = |store: &Store| {
             let key = Key {
                 kind: Kind::SamplePack,
                 id: "kit".into(),
@@ -144,7 +148,7 @@ mod tests {
         };
         let needed = archive.len() as u64 + UNPACKED + UNPACKED / 20;
         FREE.set(Some(needed - 1));
-        let (refused, started) = install();
+        let (refused, started) = install(&store);
         let Err(error @ Error::Space { .. }) = refused else {
             panic!("{refused:?}");
         };
@@ -158,8 +162,13 @@ mod tests {
         let left = left.flat_map(|entry| fs::read_dir(entry.path()).unwrap());
         assert_eq!(left.count(), 0);
 
+        // Without a Samples folder the pack goes to the catalog, on a disk like any other.
+        let plain = Store::new(folder.path().join("plain"));
+        assert!(matches!(install(&plain), (Err(Error::Space { .. }), false)));
+
         FREE.set(Some(needed));
-        assert_eq!(install().0.unwrap().len(), 1);
+        assert_eq!(install(&plain).0.unwrap().len(), 1);
+        assert_eq!(install(&store).0.unwrap().len(), 1);
         FREE.set(None);
         assert!(available(&samples).is_some_and(|free| free > 0));
         assert!(available(&samples.join("missing")).is_none());

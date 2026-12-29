@@ -2,6 +2,7 @@
 //! Unpacks VST3 releases. Archives are only read: installer scripts never run.
 
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet, VecDeque, btree_map},
     fs::{self, File},
     io::{self, BufRead as _, BufReader, Read, Seek, SeekFrom},
@@ -25,6 +26,8 @@ mod bzip2;
 mod macos;
 
 pub(super) const MAX_BUNDLES: usize = 64;
+/// The names and links before an entry. The tar crate keeps each of them in memory.
+const MAX_TAR_HEADERS: u64 = 1 << 20;
 const MAX_LINKS: usize = 1024;
 const MAX_LINKS_PER_PATH: usize = 32;
 const FORBIDDEN: Error = Error::Invalid("Links and special files are forbidden in packages");
@@ -237,36 +240,58 @@ pub(super) fn each_in_tar(
     } else {
         Box::new(file)
     };
+    let headers_end = Cell::new(MAX_TAR_HEADERS);
     let mut tar = tar::Archive::new(Bounded {
         data,
         left: MAX_PACK_EXPANDED_BYTES + MAX_PACK_BYTES,
+        at: 0,
+        headers_end: &headers_end,
+        cancel,
     });
     for item in tar.entries()? {
         cancel.check()?;
         let mut item = item?;
         let kind = item.header().entry_type();
-        if kind.is_pax_global_extensions() {
-            continue;
-        }
-        let name = String::from_utf8(item.path_bytes().into_owned())
-            .map_err(|_| Error::Invalid("Archive paths must use UTF-8"))?;
-        let name = name.strip_prefix("./").unwrap_or(&name);
-        if kind.is_dir() && matches!(name, "" | ".") {
-            continue;
-        }
-        let entry = if kind.is_dir() {
-            Entry::Directory
-        } else if kind.is_file() {
-            Entry::File(item.size())
-        } else if kind.is_symlink() {
-            item.link_name_bytes()
-                .map_or(Entry::Other, |target| Entry::link(&target))
+        let stored = if !kind.is_gnu_sparse() {
+            item.size()
+        } else if item.pax_extensions()?.is_none() {
+            item.header().entry_size()?
         } else {
-            Entry::Other
+            0
         };
-        add(name, entry, &mut item)?;
+        let next = item.raw_file_position().saturating_add(stored);
+        headers_end.set(u64::MAX);
+        add_tar_item(&mut item, kind, &mut add)?;
+        headers_end.set(next.saturating_add(MAX_TAR_HEADERS));
     }
     Ok(())
+}
+
+fn add_tar_item(
+    item: &mut tar::Entry<'_, impl Read>,
+    kind: tar::EntryType,
+    add: &mut impl FnMut(&str, Entry, &mut dyn Read) -> Result<(), Error>,
+) -> Result<(), Error> {
+    if kind.is_pax_global_extensions() {
+        return Ok(());
+    }
+    let name = String::from_utf8(item.path_bytes().into_owned())
+        .map_err(|_| Error::Invalid("Archive paths must use UTF-8"))?;
+    let name = name.strip_prefix("./").unwrap_or(&name);
+    if kind.is_dir() && matches!(name, "" | ".") {
+        return Ok(());
+    }
+    let entry = if kind.is_dir() {
+        Entry::Directory
+    } else if kind.is_file() {
+        Entry::File(item.size())
+    } else if kind.is_symlink() {
+        item.link_name_bytes()
+            .map_or(Entry::Other, |target| Entry::link(&target))
+    } else {
+        Entry::Other
+    };
+    add(name, entry, item)
 }
 
 /// Every path is checked, including those that are not installed.
@@ -624,14 +649,26 @@ fn link_parts(target: &str) -> Result<VecDeque<String>, Error> {
 }
 
 /// Limits headers and skipped files too, not only the files that are installed.
-struct Bounded<R> {
+struct Bounded<'a, R> {
     data: R,
     left: u64,
+    at: u64,
+    /// Where the headers of the next entry must have ended. No limit while an entry is read.
+    headers_end: &'a Cell<u64>,
+    cancel: &'a Cancellation,
 }
 
-impl<R: Read> Read for Bounded<R> {
+impl<R: Read> Read for Bounded<'_, R> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let between = self.headers_end.get() != u64::MAX;
+        if between && self.cancel.check().is_err() {
+            return Err(io::Error::other("Cancelled"));
+        }
         let count = self.data.read(buffer)?;
+        self.at += count as u64;
+        if between && self.at > self.headers_end.get() {
+            return Err(io::Error::other("An archive header exceeds its size limit"));
+        }
         self.left = self
             .left
             .checked_sub(count as u64)

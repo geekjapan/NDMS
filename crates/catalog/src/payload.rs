@@ -154,6 +154,8 @@ fn stage_files(
 }
 
 const TOO_MANY_ENTRIES: Error = Error::Invalid("Archive contains too many entries");
+const MISMATCH: Error =
+    Error::Invalid("Sample file count or expanded size does not match the catalog");
 
 /// The files of a sample pack or a skill. ZIP and tar archives follow the same rules.
 struct Files<'a> {
@@ -274,6 +276,12 @@ impl Files<'_> {
         } else if !is_document(path, extension) {
             return Ok(());
         }
+        self.installed_bytes += size;
+        // Checked before the file is written. The free space was compared with this size.
+        let declared = self.package.asset.as_ref().map(|asset| asset.unpacked_size);
+        if declared.is_none_or(|declared| self.installed_bytes > declared) {
+            return Err(MISMATCH);
+        }
         let mut output = create_file(self.dir, path)?;
         output.write_all(head)?;
         let rest = size - head.len() as u64;
@@ -281,7 +289,6 @@ impl Files<'_> {
             return Err(Error::Invalid("Extracted pack file has the wrong size"));
         }
         output.sync_all()?;
-        self.installed_bytes += size;
         Ok(())
     }
 
@@ -294,10 +301,8 @@ impl Files<'_> {
                     "Skill archive must contain SKILL.md at its root",
                 ));
         }
-        if self.audio_count != asset.files || self.installed_bytes > asset.unpacked_size {
-            return Err(Error::Invalid(
-                "Sample file count or expanded size does not match the catalog",
-            ));
+        if self.audio_count != asset.files {
+            return Err(MISMATCH);
         }
         Ok(None)
     }

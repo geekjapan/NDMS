@@ -549,12 +549,13 @@ impl Store {
                         .and_then(|packs| packs.paths.get(&package.key))
                         .cloned();
                     let stage_root = if sample_path.is_some() {
-                        let folder = &downloads.as_ref().ok_or(Error::Changed)?.anchor;
-                        space::check(&package, folder)?;
-                        folder
+                        &downloads.as_ref().ok_or(Error::Changed)?.anchor
                     } else {
                         &self.root
                     };
+                    if package.key.kind == Kind::SamplePack {
+                        space::check(&package, stage_root)?;
+                    }
                     let directory = builder.tempdir_in(stage_root)?;
                     let mut status = Progress {
                         package: package.name.clone(),

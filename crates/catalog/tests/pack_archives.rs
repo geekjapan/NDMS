@@ -193,3 +193,59 @@ fn f2080_zip_packs_with_backslashes_keep_their_folders() {
     let folder = install(&base, &catalog(&base, "kit.zip", &bytes, Some("zip"))).unwrap();
     assert_eq!(fs::read(folder.join("Kick/deep.wav")).unwrap(), wav(7));
 }
+
+fn refused(tar: Tar) -> String {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let catalog = catalog(&base, "kit.tar.gz", &gz(&tar.done()), Some("tar"));
+    install(&base, &catalog).unwrap_err().to_string()
+}
+
+/// The tar crate reads the long name of the next file into memory before NDMS sees it.
+#[test]
+fn f2080_the_names_in_a_tar_pack_cannot_fill_the_memory() {
+    let zeros = vec![0; 2 << 20];
+    let kinds = [
+        EntryType::GNULongName,
+        EntryType::GNULongLink,
+        EntryType::XHeader,
+    ];
+    for kind in kinds {
+        for tar in [
+            Tar(tar::Builder::new(Vec::new())),
+            pack(),
+            // What was skipped before does not count for the names after it.
+            pack().file("./skipped.bin", &zeros),
+            pack().put("./folder/", EntryType::Directory, &zeros),
+        ] {
+            let error = refused(tar.put("name", kind, &zeros).file("./kit-1.0/b", b""));
+            assert!(
+                error.contains("An archive header exceeds its size limit"),
+                "{error}"
+            );
+        }
+    }
+
+    let name = "long ".repeat(25) + "name.txt";
+    let long = format!("./kit-1.0/{name}");
+    let tar = pack()
+        .file("./skipped.bin", &zeros)
+        .put("name", EntryType::GNULongName, long.as_bytes())
+        .file("short", b"long name");
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let catalog = catalog(&base, "kit.tar.gz", &gz(&tar.done()), Some("tar"));
+    let folder = install(&base, &catalog).unwrap();
+    assert_eq!(fs::read(folder.join(name)).unwrap(), b"long name");
+}
+
+/// The free space was compared with the declared size, so no more than that is written.
+#[test]
+fn f2080_a_pack_stops_at_its_declared_size() {
+    let error = refused(pack().file("./kit-1.0/notes.txt", &[b' '; 64]).put(
+        "./kit-1.0/later",
+        EntryType::Symlink,
+        b"",
+    ));
+    assert!(error.contains("expanded size does not match"), "{error}");
+}
