@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
 use super::*;
+use crate::settings::loc;
 
 #[derive(Default)]
 pub(super) struct ProjectTrust {
@@ -187,14 +188,17 @@ impl ProjectTrust {
     ) -> Option<Intent> {
         let stamp = session.stamp();
         let mut intent = None;
-        ui.heading("Review project scripts");
+        ui.heading(loc("Review project scripts"));
         match self.view.as_mut()? {
             View::Checking { .. } => {
                 ui.spinner();
-                ui.label("Verifying the script sandbox…");
+                ui.label(loc("Verifying the script sandbox…"));
             }
             View::Reviewing(batch) if batch.stamp != stamp => {
-                ui.colored_label(theme::DANGER, "The project changed. Open a new review.");
+                ui.colored_label(
+                    theme::DANGER,
+                    loc("The project changed. Open a new review."),
+                );
             }
             View::Reviewing(batch) => {
                 let count = batch.items.len();
@@ -204,7 +208,10 @@ impl ProjectTrust {
                 ));
                 ui.horizontal_wrapped(|ui| {
                     if ui
-                        .add_enabled(batch.selected > 0, theme::quiet_button("Previous script"))
+                        .add_enabled(
+                            batch.selected > 0,
+                            theme::quiet_button(loc("Previous script")),
+                        )
                         .clicked()
                     {
                         batch.selected -= 1;
@@ -212,7 +219,7 @@ impl ProjectTrust {
                     if ui
                         .add_enabled(
                             batch.selected + 1 < count,
-                            theme::quiet_button("Next script"),
+                            theme::quiet_button(loc("Next script")),
                         )
                         .clicked()
                     {
@@ -257,8 +264,13 @@ impl ProjectTrust {
                         .filter(|item| item.selected)
                         .all(|item| remembered.available(session, &item.review.bundle))
                 {
-                    ui.checkbox(&mut batch.remember, "Remember selected sources on this PC")
-                        .on_hover_text("Save the selected text locally and recheck it when this project opens.");
+                    ui.checkbox(
+                        &mut batch.remember,
+                        loc("Remember selected sources on this PC"),
+                    )
+                    .on_hover_text(loc(
+                        "Save the selected text locally and recheck it when this project opens.",
+                    ));
                 } else {
                     batch.remember = false;
                 }
@@ -277,7 +289,7 @@ impl ProjectTrust {
                 }
             }
         }
-        if ui.add(theme::quiet_button("Keep off")).clicked() {
+        if ui.add(theme::quiet_button(loc("Keep off"))).clicked() {
             intent = Some(Intent::KeepProjectScriptsOff);
         }
         intent

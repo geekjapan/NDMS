@@ -2,6 +2,7 @@
 // Port selection and labels follow Nota MidiInputPortsWindow and MidiRoutesQuery.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
+use crate::settings::loc;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -239,19 +240,19 @@ pub(crate) fn prepare(
             draft.controls(ui, &ports, saved);
             let ready = draft.ready(&ports);
             if !ready {
-                ui.label("A new MIDI input is unavailable. Reconnect it or clear its channels.");
+                ui.label(loc("A new MIDI input is unavailable. Reconnect it or clear its channels."));
             }
             ready
         } else {
-            ui.label("The saved MIDI inputs changed or cannot be edited safely. Reopen the input settings.");
+            ui.label(loc("The saved MIDI inputs changed or cannot be edited safely. Reopen the input settings."));
             false
         };
         ui.separator();
         ui.horizontal(|ui| {
-            if ui.add_enabled(valid && draft.input != draft.original, egui::Button::new("Apply MIDI inputs")).clicked() {
+            if ui.add_enabled(valid && draft.input != draft.original, egui::Button::new(loc("Apply MIDI inputs"))).clicked() {
                 apply = true;
             }
-            if ui.button("Cancel").clicked() {
+            if ui.button(loc("Cancel")).clicked() {
                 ui.close();
             }
         });
@@ -342,7 +343,9 @@ impl Draft {
                 self.input = MidiInputRouting::Ports(vec![]);
             }
         });
-        ui.small("Select channels for each port. Enable performance inputs in Settings.");
+        ui.small(loc(
+            "Select channels for each port. Enable performance inputs in Settings.",
+        ));
         let mut uids: Vec<_> = ports
             .inputs
             .iter()

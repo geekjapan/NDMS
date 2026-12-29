@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::settings::loc;
 use std::io;
 
 use eframe::egui;
@@ -24,8 +25,10 @@ impl Grants {
         playback: &Playback,
         preferences: &Preferences,
     ) {
-        ui.checkbox(&mut self.meters, "Share live track and master levels");
-        ui.small("Approved local scripts can also read shared levels and channel names.");
+        ui.checkbox(&mut self.meters, loc("Share live track and master levels"));
+        ui.small(loc(
+            "Approved local scripts can also read shared levels and channel names.",
+        ));
         let input = recording.mcp_audio_inputs(playback, preferences);
         let mut share = self.input.as_deref().is_some_and(|approved| {
             input
@@ -37,7 +40,7 @@ impl Grants {
                 input.is_some(),
                 egui::Checkbox::new(&mut share, "Share selected audio input channels"),
             )
-            .on_disabled_hover_text("Select an available audio input in Recording.")
+            .on_disabled_hover_text(loc("Select an available audio input in Recording."))
             .changed()
         {
             self.input = input.filter(|_| share).map(|(id, _)| id.to_owned());
@@ -56,9 +59,9 @@ impl Grants {
                     "Allow MCP to switch input monitoring on shared channels",
                 ),
             )
-            .on_disabled_hover_text(
+            .on_disabled_hover_text(loc(
                 "Share the channels here and allow live input monitoring in Recording.",
-            )
+            ))
             .changed()
         {
             self.monitor = permission.filter(|_| control);

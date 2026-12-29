@@ -100,7 +100,7 @@ pub(crate) fn parse_parameter_quantity(text: &str, unit: &str) -> Option<f64> {
     value.is_finite().then_some(value)
 }
 
-pub(super) fn parse_gain(text: &str, max: f64, floor: f64) -> Option<f64> {
+pub(crate) fn parse_gain(text: &str, max: f64, floor: f64) -> Option<f64> {
     let text = clean(text);
     let text = ["gain ", "volume ", "out "]
         .into_iter()
@@ -183,7 +183,7 @@ pub(super) fn begin(ui: &Ui, stamp: Stamp) {
     }
 }
 
-pub(super) fn select_all(ui: &Ui, id: Id, initial: &str) -> bool {
+pub(crate) fn select_all(ui: &Ui, id: Id, initial: &str) -> bool {
     let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id) else {
         return false;
     };

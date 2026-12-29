@@ -1567,6 +1567,60 @@ fn f2154_device_key_is_independent_of_track_key() {
     group_keys(egui::Key::J)
 }
 
+/// The chain takes the edit keys as they are bound (Nota DeviceChainView.Clipboard.cs 533–547).
+#[test]
+fn f2154_a_focused_device_takes_rebound_edit_keys() {
+    let mut session = ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39,"tracks":[{"type":0,"devices":[
+                    {"builtinKind":-1,"pluginId":"missing","pluginName":"Absent","bypassed":true}]}]
+            }))
+            .unwrap(),
+    );
+    let track = session.track_id(0).unwrap();
+    let mut ui = Inspector::new();
+    let bound = |key| egui::KeyboardShortcut::new(Modifiers::NONE, key);
+    let prefs = serde_json::from_value(json!({"shortcuts":{
+        "edit.copy": bound(egui::Key::F5), "edit.paste": bound(egui::Key::F7),
+        "edit.duplicate": bound(egui::Key::F8), "edit.delete": bound(egui::Key::F9)
+    }}))
+    .unwrap();
+    crate::settings::editor_keys::install(&ui.ctx, &prefs);
+    let (primary, none) = (PointerButton::Primary, Modifiers::NONE);
+    let mut press = |session: &mut ProjectSession, key, modifiers| {
+        ui.click(session, track, "Absent", primary, none);
+        let input = RawInput {
+            modifiers,
+            events: vec![Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+            ..Default::default()
+        };
+        let (_, commands) = ui.raw(session, track, input);
+        if !commands.is_empty() {
+            session.apply_manual(session.stamp(), &commands).unwrap();
+        }
+        let devices = &session.document().manifest()["tracks"][0]["devices"];
+        devices.as_array().unwrap().len()
+    };
+    for (key, modifiers) in [
+        (egui::Key::D, Modifiers::COMMAND),
+        // The second key, Delete, stays as it was.
+        (egui::Key::Backspace, none),
+    ] {
+        assert_eq!(press(&mut session, key, modifiers), 1, "{key:?}");
+    }
+    assert_eq!(press(&mut session, egui::Key::F8, none), 2);
+    assert_eq!(press(&mut session, egui::Key::F9, none), 1);
+    assert_eq!(press(&mut session, egui::Key::F5, none), 1);
+    assert_eq!(press(&mut session, egui::Key::F7, none), 2);
+}
+
 fn group_keys(key: egui::Key) {
     use crate::{Desktop, View, Workspace};
     let mut ui = Inspector::new();

@@ -360,7 +360,7 @@ pub(in crate::devices_editor) fn localized(
     ja: &'static str,
 ) -> &'static str {
     match language {
-        Language::English => en,
+        Language::English => language.text(en),
         Language::Japanese => ja,
     }
 }

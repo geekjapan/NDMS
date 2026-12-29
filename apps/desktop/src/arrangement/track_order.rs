@@ -206,24 +206,15 @@ pub(crate) enum TrackEdit {
 }
 
 impl TrackEdit {
-    pub(crate) fn shortcut(input: &mut egui::InputState) -> Option<Self> {
-        if let Some(edit) = clipboard_shortcut(input) {
-            return match edit {
-                ClipClipboardAction::Copy => Some(Self::Copy),
-                ClipClipboardAction::Cut => Some(Self::Cut),
-                ClipClipboardAction::Paste => Some(Self::Paste),
-                ClipClipboardAction::PasteLinked => None,
-            };
-        }
-        if input.consume_key(egui::Modifiers::COMMAND, egui::Key::D) {
-            Some(Self::Duplicate)
-        } else if input.consume_key(egui::Modifiers::NONE, egui::Key::Delete)
-            || input.consume_key(egui::Modifiers::NONE, egui::Key::Backspace)
-        {
-            Some(Self::Delete)
-        } else {
-            None
-        }
+    pub(crate) fn of(key: Shortcut) -> Option<Self> {
+        Some(match key {
+            Shortcut::EditCopy => Self::Copy,
+            Shortcut::EditCut => Self::Cut,
+            Shortcut::EditPaste => Self::Paste,
+            Shortcut::EditDuplicate => Self::Duplicate,
+            Shortcut::EditDelete => Self::Delete,
+            _ => return None,
+        })
     }
 }
 
@@ -377,35 +368,33 @@ impl Arrangement {
         result: &mut ArrangementInput,
     ) {
         for (edit, label, key, enabled) in [
-            (TrackEdit::Copy, "Copy tracks", egui::Key::C, regular),
-            (TrackEdit::Cut, "Cut tracks", egui::Key::X, regular),
+            (TrackEdit::Copy, "Copy tracks", Shortcut::EditCopy, regular),
+            (TrackEdit::Cut, "Cut tracks", Shortcut::EditCut, regular),
             (
                 TrackEdit::Paste,
                 "Paste tracks",
-                egui::Key::V,
+                Shortcut::EditPaste,
                 self.track_clipboard().is_some(),
             ),
             (
                 TrackEdit::Duplicate,
                 "Duplicate tracks",
-                egui::Key::D,
+                Shortcut::EditDuplicate,
                 regular,
             ),
-            (TrackEdit::Delete, "Delete tracks", egui::Key::Delete, true),
+            (
+                TrackEdit::Delete,
+                "Delete tracks",
+                Shortcut::EditDelete,
+                true,
+            ),
         ] {
             let mut label = egui::RichText::new(language.text(label));
             if matches!(edit, TrackEdit::Delete) {
                 ui.separator();
                 label = label.color(themed(DANGER));
             }
-            let modifiers = if matches!(edit, TrackEdit::Delete) {
-                egui::Modifiers::NONE
-            } else {
-                egui::Modifiers::COMMAND
-            };
-            let shortcut = ui
-                .ctx()
-                .format_shortcut(&egui::KeyboardShortcut::new(modifiers, key));
+            let shortcut = crate::settings::shown_key(ui.ctx(), key);
             if TrackMenu::command(ui, label, &shortcut, enabled).clicked() {
                 let ids = if regular || !matches!(edit, TrackEdit::Paste) {
                     targets.to_vec()

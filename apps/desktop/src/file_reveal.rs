@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Locate behavior adapted from Nota, Copyright (c) 2026 Nota DAW Team and contributors.
 
+use crate::settings::loc;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -64,7 +65,7 @@ pub(crate) fn clip_menu(
             .then_some(reference)
         });
         if ui
-            .add_enabled(original.is_some(), Button::new("In browser"))
+            .add_enabled(original.is_some(), Button::new(loc("In browser")))
             .clicked()
             && let Some(reference) = original
         {
