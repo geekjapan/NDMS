@@ -500,3 +500,80 @@ fn new_layer_voice_fades_a_steal_in_the_previous_part_without_allocating() {
     assert!(stolen[..100].iter().all(|frame| frame[1].abs() < 1e-6));
     assert!(stolen[256..].iter().any(|frame| frame[1].abs() > 1e-3));
 }
+
+#[test]
+fn unknown_and_transient_twin_actions_do_not_publish_an_edit() {
+    use ndms_instruments::twin_authoring::TwinProgram;
+    let mut program = TwinProgram::read(None).unwrap();
+    let original = program.capture_state().unwrap();
+    for id in [-1, 0, 7, 14, 16, i32::MAX] {
+        program.edit_pattern_action(0, id, 1, 0.25).unwrap();
+        assert!(program.edited_state().is_none());
+    }
+    program.record_pattern_steps(0, Vec::new()).unwrap();
+    assert!(program.edited_state().is_none());
+    assert_eq!(program.capture_state().unwrap(), original);
+
+    program
+        .record_pattern_steps(0, vec![(0, vec![48], 92)])
+        .unwrap();
+    let recorded = program.edited_state().unwrap().to_vec();
+    program.edit_pattern_action(0, 16, 0, 0.0).unwrap();
+    program.edit_pattern_action(0, -1, 0, 0.0).unwrap();
+    assert_eq!(program.edited_state(), Some(recorded.as_slice()));
+    let mut reopened = TwinProgram::read(Some(&recorded)).unwrap();
+    reopened.edit_pattern_action(0, 3, 48, 0.0).unwrap();
+    assert!(reopened.edited_state().is_none());
+    assert_eq!(reopened.pattern(0).unwrap().steps[0].notes, [48]);
+}
+
+#[test]
+fn twin_action_and_record_poll_preserve_unknown_native_data_and_skip_identical_steps() {
+    use ndms_instruments::twin_authoring::TwinProgram;
+
+    let mut initial = TwinProgram::read(None).unwrap();
+    initial
+        .record_pattern_steps(0, vec![(0, vec![60], 90)])
+        .unwrap();
+    let mut source = initial.capture_state().unwrap();
+    let count = u32::from_le_bytes(source[4..8].try_into().unwrap()) as usize;
+    let size_at = 8 + 4 * count;
+    let length = u32::from_le_bytes(source[size_at..size_at + 4].try_into().unwrap());
+    source[size_at..size_at + 4].copy_from_slice(&(length + 3).to_le_bytes());
+    // Unused native note bytes in the next step need not be valid MIDI pitches.
+    let second_step = size_at + 4 + 4 + 1 + 9;
+    source[second_step + 1] = 0xfe;
+    source.extend([0x80, 0x81, 0x82]);
+    source.extend(b"extension");
+    let mut program = TwinProgram::read(Some(&source)).unwrap();
+    program
+        .record_pattern_steps(0, vec![(0, vec![60], 90)])
+        .unwrap();
+    assert!(
+        program.edited_state().is_none(),
+        "identical step was published"
+    );
+    program.edit_pattern_action(0, 5, 0, 0.5).unwrap();
+    let edited = program.edited_state().unwrap();
+    assert!(edited.ends_with(b"\x80\x81\x82extension"));
+    assert_eq!(program.pattern(0).unwrap().steps[0].velocity, 64);
+    let mut reopened = TwinProgram::read(Some(edited)).unwrap();
+    reopened
+        .record_pattern_steps(0, vec![(0, vec![60], 90)])
+        .unwrap();
+    assert!(reopened.edited_state() == Some(source.as_slice()));
+}
+
+#[test]
+fn twin_first_step_edit_keeps_the_empty_block_suffix_and_removes_all_matching_pitches() {
+    use ndms_instruments::twin_authoring::TwinProgram;
+    let mut program = TwinProgram::read(Some(b"TWN1\0\0\0\0\0\0\0\0suffix")).unwrap();
+    program
+        .record_pattern_steps(0, vec![(0, vec![57, 62, 57], 110)])
+        .unwrap();
+    assert!(program.edited_state().unwrap().ends_with(b"suffix"));
+    program.edit_pattern_action(0, 4, 57, 0.0).unwrap();
+    let restored = TwinProgram::read(program.edited_state()).unwrap();
+    assert_eq!(restored.pattern(0).unwrap().steps[0].notes, [62]);
+    assert!(program.edited_state().unwrap().ends_with(b"suffix"));
+}

@@ -223,7 +223,7 @@ impl TwinProgram {
         if !value.is_finite() {
             return Err(InstrumentError::Invalid("Twin pattern action value"));
         }
-        let (values, mut patterns) = read_state(Some(&self.bytes))?;
+        let (_, mut patterns) = read_state(Some(&self.bytes))?;
         let before = patterns.encode();
         let selected = patterns
             .0
@@ -245,20 +245,23 @@ impl TwinProgram {
                 let pitch = (arg & 0xff) as u8;
                 if let Some(index) = step(arg >> 8).filter(|_| pitch <= 127) {
                     let row = &mut selected.steps[index];
-                    let existing = row.notes[..row.count]
-                        .iter()
-                        .position(|&note| note == pitch);
                     if action == 3 {
-                        if existing.is_none() && row.count < NOTES {
+                        if row.count < NOTES && !row.notes[..row.count].contains(&pitch) {
                             row.notes[row.count] = pitch;
                             row.count += 1;
                         }
                         if value > 0.0 {
                             row.velocity = f32::from(velocity()) / 127.0;
                         }
-                    } else if let Some(existing) = existing {
-                        row.notes.copy_within(existing + 1..row.count, existing);
-                        row.count -= 1;
+                    } else {
+                        let mut kept = 0;
+                        for i in 0..row.count {
+                            if row.notes[i] != pitch {
+                                row.notes[kept] = row.notes[i];
+                                kept += 1;
+                            }
+                        }
+                        row.count = kept;
                     }
                 }
             }
@@ -314,11 +317,7 @@ impl TwinProgram {
             }
             _ => return Ok(()),
         }
-        if patterns.encode() != before {
-            self.bytes = Self::encode_state(&values, &patterns);
-            self.edited = true;
-        }
-        Ok(())
+        self.write_pattern_changes(&before, &patterns)
     }
 
     pub fn record_pattern_steps(
@@ -329,7 +328,8 @@ impl TwinProgram {
         if steps.is_empty() {
             return Ok(());
         }
-        let (values, mut patterns) = read_state(Some(&self.bytes))?;
+        let (_, mut patterns) = read_state(Some(&self.bytes))?;
+        let before = patterns.encode();
         let selected = patterns
             .0
             .get_mut(pattern)
@@ -349,12 +349,59 @@ impl TwinProgram {
             row.notes[..row.count].copy_from_slice(&notes);
             row.velocity = f32::from(velocity) / 127.0;
         }
-        let bytes = Self::encode_state(&values, &patterns);
-        if self.bytes != bytes {
-            self.bytes = bytes;
-            self.edited = true;
+        self.write_pattern_changes(&before, &patterns)
+    }
+
+    fn write_pattern_changes(
+        &mut self,
+        before: &[u8],
+        patterns: &Patterns,
+    ) -> Result<(), InstrumentError> {
+        let after = patterns.encode();
+        if before == after {
+            return Ok(());
+        }
+        self.expand_parameters()?;
+        let start = self.pattern_block()?.start;
+        // Keep native bytes outside the edited step or lane, including any extensions.
+        let mut offset = PATTERN_HEADER;
+        let mut write = |len| {
+            let end = offset + len;
+            if before[offset..end] != after[offset..end] {
+                self.replace_bytes(start + offset..start + end, &after[offset..end]);
+            }
+            offset = end;
+        };
+        for _ in 0..PATTERNS {
+            write(1);
+            for _ in 0..STEPS {
+                write(STEP_BYTES);
+            }
+            for _ in 0..LANES {
+                write(MOTION_BYTES);
+            }
         }
         Ok(())
+    }
+
+    fn pattern_block(&mut self) -> Result<Range<usize>, InstrumentError> {
+        let layout = layout(&self.bytes)?;
+        if let Some(range) = layout.patterns {
+            return Ok(range);
+        }
+        let block = Patterns::default().encode();
+        let at = layout.params.end;
+        let start = at + 4;
+        // Older states may omit the size field or contain an explicit zero.
+        self.bytes.splice(
+            at..start.min(self.bytes.len()),
+            (block.len() as u32)
+                .to_le_bytes()
+                .into_iter()
+                .chain(block.iter().copied()),
+        );
+        self.edited = true;
+        Ok(start..start + block.len())
     }
 
     pub fn parameters(&self) -> Result<Vec<f32>, InstrumentError> {
@@ -442,19 +489,7 @@ impl TwinProgram {
                 (Global::GSeqPattern as usize, f32::from(pattern) / 7.0),
             ])?;
         }
-        let layout = layout(&self.bytes)?;
-        let range = match layout.patterns {
-            Some(range) => range,
-            None => {
-                self.bytes.truncate(layout.params.end);
-                let block = Patterns::default().encode();
-                let start = self.bytes.len() + 4;
-                self.bytes.extend((block.len() as u32).to_le_bytes());
-                self.bytes.extend(&block);
-                self.edited = true;
-                start..start + block.len()
-            }
-        };
+        let range = self.pattern_block()?;
         let start = range.start + PATTERN_HEADER + index * PATTERN_BYTES;
         self.replace_bytes(start..start + 1, &[rows.len() as u8]);
         for (index, row) in rows.iter().enumerate() {
@@ -735,6 +770,14 @@ impl TwinProgram {
         if writes.peek().is_none() {
             return Ok(());
         }
+        self.expand_parameters()?;
+        for (index, value) in writes {
+            self.replace_bytes(8 + 4 * index..12 + 4 * index, &value.to_le_bytes());
+        }
+        Ok(())
+    }
+
+    fn expand_parameters(&mut self) -> Result<(), InstrumentError> {
         let layout = layout(&self.bytes)?;
         let count = layout.count();
         if count < COUNT {
@@ -765,9 +808,6 @@ impl TwinProgram {
                 }
             }
             self.bytes = out;
-        }
-        for (index, value) in writes {
-            self.replace_bytes(8 + 4 * index..12 + 4 * index, &value.to_le_bytes());
         }
         Ok(())
     }
