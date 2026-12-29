@@ -525,3 +525,75 @@ fn duplicating_a_selected_section_repeats_the_range_without_moving_markers_or_au
     ui.app.dispatch(Action::Undo, &ui.ctx);
     assert_eq!(ui.workspace().session.document().manifest(), &before);
 }
+
+#[test]
+fn envelope_lock_survives_save_and_undo_and_keeps_volume_fixed_during_a_clip_drag() {
+    let (mut ui, _) = project(spans());
+    let output = ui.frame(vec![]);
+    click_control(&mut ui, &output, "Lock");
+    assert!(ui.workspace().session.automation_locked());
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("locked.nota");
+    ndms_storage::save_as(ui.workspace().session.document(), &path).unwrap();
+    assert!(ProjectSession::new(ProjectDocument::open(&path).unwrap()).automation_locked());
+    let data = ui.workspace().session.document().manifest().clone();
+    let at = bounds(control(&ui.frame(vec![]), "Hit").1).center();
+    let to = at + vec2(48. * 6., 0.);
+    clip_press(&mut ui, at, Modifiers::NONE);
+    ui.frame(vec![Event::PointerMoved(to)]);
+    ui.frame(vec![pointer(to, false)]);
+    let after = &ui.workspace().session.document().manifest()["tracks"][0];
+    assert_eq!(after["midiClips"][0]["startBeat"], 7.);
+    assert_eq!(after["automation"], data["tracks"][0]["automation"]);
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert_eq!(ui.workspace().session.document().manifest(), &data);
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert!(!ui.workspace().session.automation_locked());
+    ui.app.dispatch(Action::Redo, &ui.ctx);
+    assert!(ui.workspace().session.automation_locked());
+}
+
+#[test]
+fn overlap_explains_marker_only_drag_but_intentional_alt_drag_does_not_warn() {
+    for alt in [false, true] {
+        let (mut ui, lane) =
+            project(json!([{"start":0,"length":4,"name":"A"},{"start":3,"length":5,"name":"B"}]));
+        let before = ui.workspace().session.document().manifest().clone();
+        clip_press(
+            &mut ui,
+            beat(lane, 1.),
+            if alt { Modifiers::ALT } else { Modifiers::NONE },
+        );
+        let to = beat(lane, 9.);
+        ui.frame(vec![Event::PointerMoved(to)]);
+        assert_eq!(
+            ui.app
+                .notice
+                .as_ref()
+                .is_some_and(|n| n.message.contains("A overlaps")),
+            !alt
+        );
+        ui.frame(vec![pointer(to, false)]);
+        let after = ui.workspace().session.document().manifest();
+        assert_eq!(after["sections"][1]["start"], 8.);
+        assert_eq!(after["tracks"], before["tracks"]);
+    }
+}
+
+#[test]
+fn section_visibility_is_an_app_preference_and_does_not_dirty_the_project() {
+    use crate::settings::Preferences;
+    let legacy: Preferences = serde_json::from_value(json!({})).unwrap();
+    assert!(legacy.arrangement_show_sections);
+    let (mut ui, lane) = project(spans());
+    let output = ui.frame(vec![]);
+    click_control(&mut ui, &output, "Sections");
+    let stored = serde_json::to_vec(&ui.app.settings.current).unwrap();
+    let (mut reopened, _) = project(spans());
+    reopened.app.settings.current = serde_json::from_slice(&stored).unwrap();
+    assert!(!reopened.app.settings.current.arrangement_show_sections);
+    let hidden = reopened.frame(vec![]);
+    assert!(!paints_text(&hidden, "A", span(lane, 0., 4.)));
+    assert!(!ui.workspace().session.is_dirty());
+    assert!(!reopened.workspace().session.can_undo());
+}

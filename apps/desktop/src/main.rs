@@ -398,6 +398,7 @@ enum Action {
     ToggleMetronome,
     ToggleFollowPlayhead,
     ShowPlayhead,
+    ArrangementNotice(String),
     ToggleAutomationMode,
     MetronomePreset {
         stamp: ndms_session::Stamp,
@@ -3688,6 +3689,14 @@ impl Desktop {
                             &commands,
                         );
                     }
+                    if accepted
+                        && let Some(workspace) = &self.workspace
+                        && workspace.session.stamp() != stamp
+                        && let Some(message) =
+                            arrangement::automation_notice(&workspace.session, &commands)
+                    {
+                        self.status(message);
+                    }
                     if !accepted {
                         self.reject_duplicate(&commands);
                     } else if let [Command::GroupReservedTracks { reservation, .. }] =
@@ -3741,6 +3750,11 @@ impl Desktop {
                 }
                 if let Some(error) = picture_error {
                     self.error("Plug-in settings applied without the card picture", error);
+                }
+            }
+            Action::ArrangementNotice(message) => {
+                if !self.notice.as_ref().is_some_and(|n| n.error) {
+                    self.status(message);
                 }
             }
             Action::ToggleAutomationMode => {

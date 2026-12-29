@@ -1178,6 +1178,9 @@ impl Desktop {
                 workspace
                     .arrangement
                     .show_meter_track(self.settings.current.arrangement_show_meter_track, language);
+                workspace
+                    .arrangement
+                    .set_sections_visible(self.settings.current.arrangement_show_sections);
                 workspace.arrangement.grid_settings = self.settings.current.arrangement_grid;
                 workspace.arrangement.phrase_bars = self.settings.preview().phrase_bars;
                 workspace.arrangement.track_headers =
@@ -1202,6 +1205,8 @@ impl Desktop {
                     track_menu,
                     &mixer::CueOutput::read(&self.playback),
                 );
+                self.settings.current.arrangement_show_sections =
+                    workspace.arrangement.sections_visible();
                 self.settings.current.arrangement_grid = workspace.arrangement.grid_settings;
                 if kit_drops_allowed && let Some(drop) = input.kit_drop {
                     drop.enqueue(ctx, &workspace.session);
@@ -1223,6 +1228,9 @@ impl Desktop {
                         workspace.session.stamp(),
                         input.commands,
                     ));
+                }
+                if let Some(message) = input.notice {
+                    actions.push(Action::ArrangementNotice(message));
                 }
                 if let Some((track, action)) = input.track_navigation {
                     track_header_navigation(

@@ -329,6 +329,15 @@ impl Desktop {
                 }
                 if ui
                     .checkbox(
+                        &mut self.settings.current.arrangement_show_sections,
+                        tr("Sections"),
+                    )
+                    .changed()
+                {
+                    ui.close();
+                }
+                if ui
+                    .checkbox(
                         &mut self.settings.current.arrangement_show_meter_track,
                         tr("Time signature track"),
                     )
@@ -518,6 +527,14 @@ impl Desktop {
                 );
                 if self.view == View::Arrangement && !self.clip_maximized {
                     ui.separator();
+                    let mut locked = workspace.session.automation_locked();
+                    if ui.checkbox(&mut locked, tr("Lock envelopes")).changed() {
+                        actions.push(Action::PanelCommands(
+                            workspace.session.stamp(),
+                            vec![Command::SetAutomationLock { enabled: locked }],
+                        ));
+                        ui.close();
+                    }
                     for (label, action) in [
                         ("Cut clip", Cut),
                         ("Copy clip", Copy),

@@ -639,6 +639,12 @@ fn move_drag_lifts_automation_and_carves_the_destination_in_one_edit() {
         json!([{"beat":5,"value":0.6}])
     );
     assert_eq!(src["automation"][1], before["tracks"][0]["automation"][1]);
+    assert!(
+        ui.app
+            .notice
+            .as_ref()
+            .is_some_and(|n| !n.error && n.message.contains("Device automation stayed"))
+    );
     assert_eq!(
         dst["automation"][0]["points"],
         json!([{"beat":1,"value":0.1},{"beat":4.5,"value":0.3,"curve":0.2}])

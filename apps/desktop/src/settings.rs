@@ -1504,6 +1504,7 @@ pub struct Preferences {
     // The graphics preferences are loaded separately before eframe initializes.
     #[serde(skip)]
     graphics_options: graphics::Options,
+    pub arrangement_show_sections: bool,
     pub arrangement_show_meter_track: bool,
     pub transport_show_time: bool,
     pub(crate) arm_on_select: bool,
@@ -1566,6 +1567,7 @@ impl Default for Preferences {
             show_menu_bar: false,
             show_graphics_fps: false,
             graphics_options: Default::default(),
+            arrangement_show_sections: true,
             arrangement_show_meter_track: false,
             transport_show_time: false,
             arm_on_select: false,

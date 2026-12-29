@@ -29,6 +29,7 @@ use serde_json::Value;
 
 pub(crate) mod add_track;
 mod automation;
+pub(crate) use automation::automation_notice;
 mod clip_fades;
 mod copy_drag;
 mod move_drag;
@@ -270,6 +271,7 @@ impl SelectionDetail {
 
 #[derive(Default)]
 pub struct ArrangementInput {
+    pub(crate) notice: Option<String>,
     pub seek: Option<f64>,
     pub commands: Vec<Command>,
     pub consolidate: bool,
@@ -1249,7 +1251,9 @@ impl Arrangement {
                 &mut result,
             );
         }
-        self.sections.toggle(ui, columns.split(overview).0);
+        let header = columns.split(overview).0;
+        self.sections.toggle(ui, header);
+        self.lock_envelopes(ui, header, session, &mut result.commands);
         let (ruler, _) = ui.allocate_exact_size(vec2(width, RULER), Sense::hover());
         let (ruler_header, ruler_canvas) = columns.split(ruler);
         let initial = Scale::new(origin, self.first_beat, self.pixels_per_beat, &song.tempo);

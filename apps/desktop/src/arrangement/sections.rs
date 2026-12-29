@@ -25,6 +25,7 @@ struct Drag {
     stamp: Stamp,
     press: f64,
     moved: bool,
+    warn_overlap: bool,
     mode: Mode,
 }
 
@@ -182,6 +183,15 @@ impl Lane {
         }
     }
 
+    fn set_visible(&mut self, visible: bool) {
+        self.hidden = !visible;
+        if self.hidden {
+            self.drag = None;
+            self.menu = None;
+            self.rename = None;
+        }
+    }
+
     pub(super) fn toggle(&mut self, ui: &mut Ui, header: Rect) {
         let button = Rect::from_center_size(header.right_center() - vec2(42., 0.), vec2(72., 20.));
         if ui
@@ -189,15 +199,20 @@ impl Lane {
             .on_hover_text("Toggle sections")
             .clicked()
         {
-            self.hidden = !self.hidden;
-            self.menu = None;
-            self.rename = None;
-            self.drag = None;
+            self.set_visible(self.hidden);
         }
     }
 }
 
 impl Arrangement {
+    pub(crate) fn set_sections_visible(&mut self, visible: bool) {
+        self.sections.set_visible(visible);
+    }
+
+    pub(crate) fn sections_visible(&self) -> bool {
+        !self.sections.hidden
+    }
+
     pub(super) fn show_sections(
         &mut self,
         ui: &mut Ui,
@@ -291,12 +306,25 @@ impl Arrangement {
                 stamp,
                 press: scale.beat(p.x),
                 moved: false,
+                warn_overlap: !alt
+                    && matches!(mode, Mode::Marker { index, edge: None } if overlaps(&sections, index)),
                 mode,
             });
         }
         let mut preview = Preview::default();
         if let (Some(mut drag), Some(p)) = (self.sections.drag.take(), pointer) {
-            drag.moved |= (p.x - scale.x(drag.press)).abs() > 3.;
+            let started = !drag.moved && (p.x - scale.x(drag.press)).abs() > 3.;
+            drag.moved |= started;
+            if drag.moved
+                && (started || released)
+                && drag.warn_overlap
+                && let Mode::Marker { index, .. } = drag.mode
+            {
+                result.notice = Some(format!(
+                    "{} overlaps another section. Separate them to move the content.",
+                    display_name(&sections[index], index)
+                ));
+            }
             if drag.moved {
                 preview = drag.advance(&mut sections, &song.meter, scale.beat(p.x));
             }
