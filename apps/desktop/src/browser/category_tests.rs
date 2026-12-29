@@ -233,6 +233,11 @@ fn f1748_a_format_that_needs_a_review_does_not_hide_the_approved_one() {
     rail.browser.devices.unreviewed = vec![preferred.clone()];
     rail.press("EQ & filter");
     assert!(rail.shows("VST2 · Studio Fixture"));
+    assert!(rail.shows("VST3 · Studio Fixture · Review required"));
+    rail.press("Plug-in view");
+    rail.press("Show alternate formats");
+    rail.press("Plug-in view");
+    assert!(rail.shows("VST2 · Studio Fixture"));
     assert!(!rail.shows("VST3 · Studio Fixture · Review required"));
 
     rail.browser.devices.unreviewed.clear();

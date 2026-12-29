@@ -157,7 +157,9 @@ impl Default for PluginView {
             format: None,
             vendor: None,
             group_by_vendor: false,
-            show_alternates: false,
+            // The same plug-in is often installed in two formats. Nota lists both, format
+            // first in the tag (BrowserViewModel.cs:499-503); its settings hide one of them.
+            show_alternates: true,
             priority: Format::DEFAULT_PRIORITY,
         }
     }
@@ -1580,6 +1582,9 @@ mod tests {
             |ids: &[PluginId]| ids.iter().map(ToString::to_string).collect::<BTreeSet<_>>();
 
         let mut page = Page::default();
+        let every_format = expected(&[apple, alternate, preferred, unrelated]);
+        assert_eq!(ids(&page, &["gain", "fixture"]), every_format);
+        page.plugins.show_alternates = false;
         assert_eq!(
             ids(&page, &["gain", "fixture"]),
             expected(&[preferred, unrelated])
