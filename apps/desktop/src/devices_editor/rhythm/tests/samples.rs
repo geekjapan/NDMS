@@ -242,6 +242,72 @@ fn sample_units_round_trip_through_the_card_and_region_handles_share_one_edit() 
     assert_eq!(project.rhythm_state(track).unwrap(), after);
 }
 
+/// RhythmInstrumentCard.cs:425-435 and 452-458: Alt-click types the nearer region line, or the
+/// decay of a synth hit. The press itself moves nothing.
+#[test]
+fn alt_click_types_the_nearer_region_line_and_the_hit_decay() {
+    let panel = Panel::new(340.);
+    let mut app = desktop(&panel);
+    let track = session(&app).track_id(0).unwrap();
+    let mut type_at = |app: &mut Desktop, across: f32, text: &str| {
+        let at = graph(&panel, app) + egui::vec2(across, 0.);
+        let press = |pressed| pointer(at, pressed, Modifiers::ALT);
+        let events = vec![Event::PointerMoved(at), press(true), press(false)];
+        let (_, commands) = panel.frame_for(session(app), events);
+        assert!(commands.is_empty(), "{commands:?}");
+        panel.frame_for(session(app), vec![]);
+        let enter = Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let (_, commands) = panel.frame_for(session(app), vec![Event::Text(text.into()), enter]);
+        assert_eq!(commands.len(), 1, "{text}: {commands:?}");
+        let project = &mut app.workspace.as_mut().unwrap().session;
+        let before = project.rhythm_state(track).unwrap();
+        project.apply_manual(project.stamp(), &commands).unwrap();
+        let after = project.rhythm_state(track).unwrap();
+        project.undo(project.stamp()).unwrap();
+        assert_eq!(project.rhythm_state(track).unwrap(), before, "{text}");
+        project.redo(project.stamp()).unwrap();
+        after.parameters
+    };
+    assert!(click(&panel, &app, "Hit contour").is_empty());
+    let tune = session(&app).rhythm_state(track).unwrap().parameters[0];
+    let hit = type_at(&mut app, 40., "35%");
+    assert!(hit[0] == tune && (hit[1] - 0.35).abs() < 1e-6, "{hit:?}");
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sample.wav");
+    signal(&path, 0.5);
+    drop_files(&panel, &app, "Kick", &[path]);
+    finish(&mut app, &panel.ctx, false);
+    assert!(click(&panel, &app, "Sample region").is_empty());
+    let until = Instant::now() + Duration::from_secs(5);
+    let shown = |app: &Desktop| panel.frame_for(session(app), vec![]).0;
+    while tests::find_text_position(&shown(&app), "0.000 – 0.100 s").is_none() {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    for (across, text, start, length) in [
+        (-120., "25%", 0.25, 0.75),
+        (120., "60", 0.25, 0.35),
+        // The lines keep 1 % between them.
+        (-120., "90 %", 0.59, 0.01),
+        (120., "10%", 0.59, 0.01),
+    ] {
+        let values = type_at(&mut app, across, text);
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-5;
+        assert!(
+            close(values[60], start) && close(values[61], length),
+            "{text}: {:?}",
+            &values[60..62]
+        );
+    }
+}
+
 #[test]
 fn pad_menu_opens_the_picker_for_the_clicked_voice_and_preserves_the_playing_kit() {
     let mut panel = Panel::new(248.);
@@ -280,7 +346,7 @@ fn pad_menu_opens_the_picker_for_the_clicked_voice_and_preserves_the_playing_kit
 }
 
 #[test]
-fn missing_waveform_can_be_repaired_and_double_click_does_not_edit_the_region() {
+fn missing_waveform_can_be_repaired_and_double_click_loads_after_one_region_edit() {
     let mut panel = Panel::new(325.);
     let synth = hit(&panel.session, 0);
     let document = panel.session.document();
@@ -325,10 +391,10 @@ fn missing_waveform_can_be_repaired_and_double_click_does_not_edit_the_region() 
                 ..Default::default()
             },
         );
-        assert!(commands.is_empty(), "{commands:?}");
+        commands
     };
     wait(&app, "Waveform unavailable");
-    graph_click(&app, 1.);
+    assert!(graph_click(&app, 1.).is_empty());
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("restored.wav");
     signal(&path, 0.5);
@@ -339,12 +405,27 @@ fn missing_waveform_can_be_repaired_and_double_click_does_not_edit_the_region() 
     assert!(tests::find_text_position(&shapes, "Missing sample · Playing synth").is_none());
     let loaded = hit(session(&app), 0);
     assert!(loaded != synth);
-    graph_click(&app, 2.);
+    // RhythmViews.cs OnPointerPressed: the first press moves the nearer line, the second one
+    // only loads. In the middle both lines are as near, and Start wins.
+    let commands = graph_click(&app, 2.);
+    assert_eq!(commands.len(), 1, "{commands:?}");
+    let project = &mut app.workspace.as_mut().unwrap().session;
+    let track = project.track_id(0).unwrap();
+    project.apply_manual(project.stamp(), &commands).unwrap();
+    let region = project.rhythm_state(track).unwrap().parameters[60..62].to_vec();
+    assert!((region[0] - 0.5).abs() < 0.01, "{region:?}");
+    assert!((region[0] + region[1] - 1.).abs() < 1e-6, "{region:?}");
     app.begin_rhythm_sample(&panel.ctx, |_| panic!("single click opened the picker"))
         .unwrap();
-    graph_click(&app, 2.1);
+    assert!(graph_click(&app, 2.1).is_empty());
     pick(&panel, &mut app, "Kick", None);
     let project = &mut app.workspace.as_mut().unwrap().session;
+    assert_eq!(
+        project.rhythm_state(track).unwrap().parameters[60..62],
+        region
+    );
+    project.undo(project.stamp()).unwrap();
+    assert!(hit(project, 0) == loaded);
     project.undo(project.stamp()).unwrap();
     assert!(hit(project, 0) == synth);
     assert!(!project.document().warnings().is_empty());
