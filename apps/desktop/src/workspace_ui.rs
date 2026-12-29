@@ -2024,16 +2024,17 @@ impl Desktop {
     fn mixer_dock(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         let translation = self.settings.preview().translation();
         let tr = |s: &'static str| translation.text(s);
+        let detail_docked = self.detail_docked();
         let workspace = self
             .workspace
-            .as_ref()
+            .as_mut()
             .expect("a dock requires a workspace");
         let area = ctx.available_rect();
         let grip = dock::mixer_grip(ctx);
         let available = area.height() - grip as f32;
         let heights = dock::mixer_heights(ctx);
         let mut fitted = heights;
-        let main_height = if self.detail_docked() {
+        let main_height = if detail_docked {
             dock::DETAIL_MAIN_HEIGHT
         } else {
             let spacing = &ctx.style().spacing;
@@ -2144,12 +2145,13 @@ impl Desktop {
                         self.playback.playing,
                         self.playback.mixer_stereo(&workspace.session),
                         Some(mixer::Readback {
+                            folded_groups: &workspace.arrangement.folded_groups,
                             beat: self.playback.beat,
                             master: self.playback.mixer_master_controls(&workspace.session),
                         }),
                         mixer::CueOutput::read(&self.playback),
                     );
-                    take_mixer(result, workspace.session.stamp(), actions);
+                    take_mixer(result, workspace, actions);
                 };
                 if height < heights.minimum {
                     egui::ScrollArea::vertical()
@@ -2197,7 +2199,7 @@ impl Desktop {
                 let editing = !self.recording.capturing();
                 let workspace = self
                     .workspace
-                    .as_ref()
+                    .as_mut()
                     .expect("a mixer requires a workspace");
                 let selected = mixer_selection(workspace);
                 let track = workspace.selected_track();
@@ -2244,12 +2246,13 @@ impl Desktop {
                             self.playback.playing,
                             self.playback.mixer_stereo(&workspace.session),
                             Some(mixer::Readback {
+                                folded_groups: &workspace.arrangement.folded_groups,
                                 beat: self.playback.beat,
                                 master: self.playback.mixer_master_controls(&workspace.session),
                             }),
                             mixer::CueOutput::read(&self.playback),
                         ),
-                        workspace.session.stamp(),
+                        workspace,
                         actions,
                     );
                 };
@@ -3732,7 +3735,11 @@ fn mixer_selection(workspace: &Workspace) -> Option<mixer::MixerSelection> {
             .then_some(mixer::MixerSelection::Master))
 }
 
-fn take_mixer(input: mixer::MixerInput, stamp: ndms_session::Stamp, actions: &mut Vec<Action>) {
+fn take_mixer(input: mixer::MixerInput, workspace: &mut Workspace, actions: &mut Vec<Action>) {
+    let stamp = workspace.session.stamp();
+    if let Some(group) = input.toggle_group {
+        workspace.arrangement.toggle_group(group);
+    }
     match input.selection {
         Some(mixer::MixerSelection::Track(track)) => actions.push(Action::SelectTrack(track)),
         Some(mixer::MixerSelection::Master) => {

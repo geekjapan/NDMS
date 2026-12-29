@@ -278,3 +278,88 @@ fn f0383_scattered_tracks_keep_hierarchy_and_bus_targets() {
         0.75
     );
 }
+
+#[test]
+fn f0383_folds_follow_the_project_in_both_views_without_editing_audio() {
+    let mut dock = Dock::new(scattered(), vec2(1760., 1150.));
+    let initial = dock.frame(vec![]);
+    let lead = dock.session().track_id(0).unwrap();
+    let stamp = dock.session().stamp();
+    dock.frame(vec![click(&initial, "Mixer · Lead")]);
+    let frame = dock.frame(vec![]);
+    assert!(named(&frame, "Lead arrangement lane"));
+    dock.frame(vec![click(&frame, "Collapse Inner")]);
+    let frame = dock.frame(vec![]);
+    assert!(!named(&frame, "Lead arrangement lane"));
+    assert!(named(&frame, "Perc arrangement lane"));
+    dock.frame(vec![click(&frame, "Collapse Outer in Arrangement")]);
+    let frame = dock.frame(vec![]);
+    for label in [
+        "Inner arrangement lane",
+        "Perc arrangement lane",
+        "Mixer · Inner",
+        "Mixer · Lead",
+    ] {
+        assert!(!named(&frame, label), "{label}");
+    }
+    assert!(named(&frame, "Expand Outer"));
+    assert!(named(&frame, "Mixer · Room"));
+    assert_eq!(
+        dock.app.workspace.as_ref().unwrap().selected_track(),
+        Some(lead)
+    );
+    assert_eq!(dock.session().stamp(), stamp);
+    assert!(!dock.session().can_undo());
+    let root = tempfile::tempdir().unwrap();
+    let saved = root.path().join("Folds.nota");
+    assert!(dock.app.save_to(&dock.ctx, &saved, false));
+    let mut reopened = Dock::new(ProjectDocument::open(&saved).unwrap(), dock.screen.size());
+    let frame = reopened.frame(vec![]);
+    assert!(!named(&frame, "Mixer · Inner"));
+    assert!(!named(&frame, "Perc arrangement lane"));
+    reopened.frame(vec![click(&frame, "Expand Outer in Arrangement")]);
+    let frame = reopened.frame(vec![]);
+    assert!(named(&frame, "Expand Inner"));
+    assert!(named(&frame, "Perc arrangement lane"));
+    assert!(!named(&frame, "Lead arrangement lane"));
+    reopened.frame(vec![click(&frame, "Expand Inner")]);
+    let frame = reopened.frame(vec![]);
+    assert!(named(&frame, "Lead arrangement lane"));
+    assert!(named(&frame, "Mixer · Lead"));
+    assert_eq!(
+        reopened.session().document().manifest()["tracks"],
+        scattered().manifest()["tracks"]
+    );
+    assert!(!reopened.session().can_undo());
+}
+
+#[test]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn f0383_imports_only_valid_group_indices_and_remembers_explicit_expansion() {
+    let root = tempfile::tempdir().unwrap();
+    let saved = root.path().join("Legacy.nota");
+    ndms_storage::save_as(&scattered(), &saved).unwrap();
+    let legacy = br#"{"collapsedGroups":[-1,0,1,4,99],"headerWidth":225}"#;
+    std::fs::write(saved.join("track-view.json"), legacy).unwrap();
+    let open = |path: &std::path::Path| {
+        Dock::new(ProjectDocument::open(path).unwrap(), vec2(1760., 1150.))
+    };
+    let mut dock = open(&saved);
+    let frame = dock.frame(vec![]);
+    assert!(named(&frame, "Expand Inner"));
+    assert!(!named(&frame, "Lead arrangement lane"));
+    assert!(named(&frame, "Mixer · Echo"));
+    let copy = root.path().join("Copy.nota");
+    assert!(dock.app.save_to(&dock.ctx, &copy, false));
+    let frame = dock.frame(vec![]);
+    dock.frame(vec![click(&frame, "Expand Inner")]);
+    assert!(!dock.session().is_dirty());
+    assert!(dock.app.save_working_copy(&dock.ctx));
+    let frame = open(&copy).frame(vec![]);
+    assert!(named(&frame, "Lead arrangement lane"));
+    assert!(named(&frame, "Mixer · Lead"));
+    assert_eq!(
+        std::fs::read(saved.join("track-view.json")).unwrap(),
+        legacy
+    );
+}

@@ -3,6 +3,7 @@
 // Compact strip dimensions and pan law footer adapted from Nota.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use std::collections::HashSet;
 use std::ops::RangeInclusive;
 
 use eframe::egui::{
@@ -21,6 +22,7 @@ use crate::workspace_ui::project_focus;
 mod cue;
 mod devices;
 mod folds;
+pub(crate) use folds::fold_button;
 pub(crate) mod group_link;
 mod levels;
 mod midi_input;
@@ -104,6 +106,7 @@ pub(crate) enum MixerSelection {
 
 #[derive(Default)]
 pub struct MixerInput {
+    pub(crate) toggle_group: Option<TrackId>,
     pub(crate) selection: Option<MixerSelection>,
     pub(crate) device: Option<(TrackId, Option<ndms_session::DeviceId>)>,
     pub commands: Vec<Command>,
@@ -187,7 +190,8 @@ pub fn show(
     )
 }
 
-pub(crate) struct Readback {
+pub(crate) struct Readback<'a> {
+    pub folded_groups: &'a HashSet<TrackId>,
     pub beat: f64,
     pub master: Option<[f32; 2]>,
 }
@@ -201,7 +205,7 @@ pub(crate) fn show_with_stereo(
     meters: (&[Option<MixerLevel>], Option<MixerLevel>),
     playing: bool,
     stereo: Option<&ndms_engine::StereoReadback>,
-    readback: Option<Readback>,
+    readback: Option<Readback<'_>>,
     cue_output: CueOutput,
 ) -> MixerInput {
     let mut input = MixerInput::default();
@@ -210,6 +214,7 @@ pub(crate) fn show_with_stereo(
     let stereo_pan = manifest["mixer"]["panLaw"].as_str() == Some("stereo");
     let beat = readback.as_ref().map_or(0.0, |readback| readback.beat);
     let master_position = readback
+        .as_ref()
         .and_then(|readback| readback.master)
         .map(|[pan, volume]| [f64::from(pan), f64::from(volume)])
         .unwrap_or_else(|| {
@@ -237,14 +242,14 @@ pub(crate) fn show_with_stereo(
     });
     let stamp = session.stamp();
     numeric::begin(ui, stamp);
-    let folds = folds::Folds::read(ui, stamp.generation);
+    let empty = HashSet::new();
+    let folded = readback.map_or(&empty, |readback| readback.folded_groups);
+    let mut outline = crate::arrangement::Outline::new(session, song);
+    outline.apply_folds(song, folded);
     let selected_strip = match selected {
-        Some(MixerSelection::Track(track)) => Some(
-            session
-                .track_index(track)
-                .and_then(|index| folds.hiding_group(session, routing, index))
-                .unwrap_or(track),
-        ),
+        Some(MixerSelection::Track(id)) => song
+            .track(id)
+            .map(|track| song.tracks[outline.rows[outline.position(track)]].id),
         _ => None,
     };
     let group_links = group_link::GroupLinks::read(session);
@@ -323,14 +328,11 @@ pub(crate) fn show_with_stereo(
                 }
                 let result = scroll.show(ui, |ui| {
                     ui.horizontal_top(|ui| {
-                        for index in crate::arrangement::Outline::new(session, song).rows {
+                        for &index in &outline.rows {
                             let track = &song.tracks[index];
                             let Some(route) = routing.get(index) else {
                                 continue;
                             };
-                            if folds.hiding_group(session, routing, index).is_some() {
-                                continue;
-                            }
                             let id = ("mixer-strip", ui.layer_id(), track.id);
                             ui.scope_builder(egui::UiBuilder::new().id(id), |ui| {
                                 strip(
@@ -345,7 +347,7 @@ pub(crate) fn show_with_stereo(
                                     stamp,
                                     track_values(track, index),
                                     &group_links,
-                                    &folds,
+                                    folded.contains(&track.id),
                                     playing,
                                     selected_strip == Some(track.id),
                                     stereo_pan,
@@ -539,7 +541,7 @@ fn strip(
     stamp: Stamp,
     values: track_faders::Values,
     group_links: &group_link::GroupLinks,
-    folds: &folds::Folds,
+    folded: bool,
     playing: bool,
     selected: bool,
     stereo_pan: bool,
@@ -597,7 +599,10 @@ fn strip(
                 );
                 let mut title_width = if compact { 53.0 } else { 80.0 };
                 if track.kind == "Group" {
-                    folds.button(ui, track);
+                    if fold_button(ui, track, folded, "") {
+                        input.toggle_group = Some(track.id);
+                        ui.ctx().request_repaint();
+                    }
                     title_width -= 19.0;
                 }
                 if group_links.linked(track.id) {

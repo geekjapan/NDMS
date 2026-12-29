@@ -154,6 +154,7 @@ pub struct Arrangement {
     time_range: Option<TimeRange>,
     pending_range_copy: Option<TimeRange>,
     range_drag: Option<selection::SelectionDrag>,
+    pub(crate) folded_groups: std::collections::HashSet<TrackId>,
     headers: track_order::Headers,
     pub(crate) track_menu_shortcuts: [String; 3],
     sizing: Sizing,
@@ -216,6 +217,7 @@ impl Default for Arrangement {
             time_range: None,
             pending_range_copy: None,
             range_drag: None,
+            folded_groups: Default::default(),
             headers: track_order::Headers::default(),
             track_menu_shortcuts: Default::default(),
             sizing: Sizing::default(),
@@ -1459,7 +1461,8 @@ impl Arrangement {
             .skip(1)
             .map(|candidate| candidate.id)
             .collect();
-        let outline = Outline::new(session, song);
+        let mut outline = Outline::new(session, song);
+        outline.apply_folds(song, &self.folded_groups);
         self.takes.sync(session, ui);
         let rows = Rows::new(&self.sizing, &outline, song, |track| {
             self.takes.height(session, track)
@@ -2538,7 +2541,29 @@ impl Arrangement {
         let link_on_title = group_link.is_some() && (compact || show_picker);
         let short_title =
             processing_audio || compact && frozen || link_on_title || target.width() < 66.0;
-        if !short_title {
+        if track.kind == "Group" {
+            let area = Rect::from_center_size(
+                pos2(rect.left() + 17., rect.top() + title_y),
+                vec2(18., 18.),
+            );
+            let mut button = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt(("arrangement-fold", track.id))
+                    .max_rect(area)
+                    .layout(egui::Layout::centered_and_justified(
+                        egui::Direction::LeftToRight,
+                    )),
+            );
+            if crate::mixer::fold_button(
+                &mut button,
+                track,
+                self.folded_groups.contains(&track.id),
+                " in Arrangement",
+            ) {
+                self.toggle_group(track.id);
+                ui.ctx().request_repaint();
+            }
+        } else if !short_title {
             painter.text(
                 rect.left_top() + vec2(12.0, title_y),
                 Align2::LEFT_CENTER,
@@ -2547,7 +2572,13 @@ impl Arrangement {
                 themed(SUBTLE),
             );
         }
-        let title_x = if short_title { 6.0 } else { 38.0 };
+        let title_x = if track.kind == "Group" {
+            29.0
+        } else if short_title {
+            6.0
+        } else {
+            38.0
+        };
         let link_size = if compact { 36.0 } else { 45.0 };
         let link_rightmost = target.right() - link_size - 3.0;
         let link_left = if show_picker {
@@ -3304,6 +3335,10 @@ impl Arrangement {
                         previews.clear();
                         break;
                     };
+                    edits.extend(trim.commands);
+                    if outline.hidden(item.track) {
+                        continue;
+                    }
                     let row = outline.position(item.track);
                     previews.push(DragPreview {
                         rect: preview(row, trim.start, trim.end),
@@ -3314,7 +3349,6 @@ impl Arrangement {
                             )
                         }),
                     });
-                    edits.extend(trim.commands);
                 }
             } else if let Placement::Copy { linked } = drag.placement {
                 if lane.x_range().contains(pointer.x)
@@ -3795,6 +3829,19 @@ fn linked_targets<'a>(
     targets
 }
 
+fn overlaps_hidden_clip(outline: &Outline, scope: &[ClipTarget<'_>], delta: f64) -> bool {
+    scope.iter().any(|item| {
+        outline.hidden(item.track)
+            && item.track.clips.iter().enumerate().any(|(index, other)| {
+                other.start < item.clip.end + delta - 1e-9
+                    && other.end > item.clip.start + delta + 1e-9
+                    && !scope
+                        .iter()
+                        .any(|moving| moving.track.id == item.track.id && moving.index == index)
+            })
+    })
+}
+
 fn move_targets(
     song: &Song,
     outline: &Outline,
@@ -3810,25 +3857,29 @@ fn move_targets(
     // Only explicitly selected clips change lanes. If one cannot, keep every lane.
     let shift = rows != 0
         && targets.iter().filter(|item| !item.partner).all(|item| {
-            outline
-                .position(item.track)
-                .checked_add_signed(rows)
-                .and_then(|row| outline.rows.get(row))
-                .is_some_and(|&index| song.tracks[index].kind == item.track.kind)
+            !outline.hidden(item.track)
+                && outline
+                    .position(item.track)
+                    .checked_add_signed(rows)
+                    .and_then(|row| outline.rows.get(row))
+                    .is_some_and(|&index| song.tracks[index].kind == item.track.kind)
         });
-    if !shift && delta.abs() <= 1e-9 {
+    if (!shift && delta.abs() <= 1e-9) || overlaps_hidden_clip(outline, targets, delta) {
         return Vec::new();
     }
     let clips = targets
         .iter()
         .map(|item| {
+            let start_beat = (item.clip.start + delta).max(0.0);
+            if outline.hidden(item.track) {
+                return (item.id, item.track.id, start_beat);
+            }
             let row = outline.position(item.track);
             let row = if shift && !item.partner {
                 row.saturating_add_signed(rows)
             } else {
                 row
             };
-            let start_beat = (item.clip.start + delta).max(0.0);
             preview(
                 row,
                 start_beat,
@@ -4828,6 +4879,45 @@ mod tests {
             ProjectSession::new(doc.with_manifest(manifest).unwrap()),
             egui::Context::default(),
         )
+    }
+
+    #[test]
+    fn f0383_hidden_linked_lane_keeps_its_clips_and_never_targets_a_group() {
+        let (original, ctx) = groups_fixture();
+        let mut manifest = original.document().manifest().clone();
+        manifest["tracks"][2]["midiClips"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"startBeat":6,"lengthBeats":2,"name":"Keep","notes":[]}));
+        let mut session = ProjectSession::new(original.document().with_manifest(manifest).unwrap());
+        let song = Song::read(&session, &Assets::load(session.document(), &ctx));
+        let mut outline = Outline::new(&session, &song);
+        outline.apply_folds(&song, &[song.tracks[1].id].into());
+        let scope = linked_targets(&session, &song, &song.tracks[3], 0, false);
+        assert_eq!(scope.len(), 2);
+        let before = session.document().manifest().clone();
+        assert!(copy_drag::targets(&song, &outline, &scope, 4., 0).is_none());
+        assert!(copy_drag::targets(&song, &outline, &scope, 2., 1).is_none());
+        assert!(move_targets(&song, &outline, &scope, 4., 0, &session, |_, _, _| {}).is_empty());
+        let copies = copy_drag::targets(&song, &outline, &scope, 2., 0).unwrap();
+        assert_eq!((copies[1].row, copies[1].track), (None, song.tracks[2].id));
+        let mut preview = Vec::new();
+        let moves = move_targets(&song, &outline, &scope, 2., 0, &session, |row, _, _| {
+            preview.push(row)
+        });
+        assert_eq!(preview, [2]);
+        session.apply(session.stamp(), &moves).unwrap();
+        assert!(array_of_clips(&session, 1).is_empty());
+        assert_eq!(array_of_clips(&session, 2).len(), 2);
+        assert!(
+            array_of_clips(&session, 2)
+                .iter()
+                .any(|c| c["startBeat"] == 4.)
+        );
+        assert!(array_of_clips(&session, 2).contains(&before["tracks"][2]["midiClips"][1]));
+        assert_eq!(array_of_clips(&session, 3)[0]["startBeat"], 4.);
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
     }
 
     #[test]

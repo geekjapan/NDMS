@@ -100,18 +100,20 @@ pub(super) fn targets(
     rows: isize,
 ) -> Option<Vec<CopyTarget>> {
     let delta = scope.iter().fold(delta, |d, item| d.max(-item.clip.start));
-    if scope.is_empty() || rows == 0 && delta.abs() <= 1e-9 {
+    if scope.is_empty()
+        || rows == 0 && delta.abs() <= 1e-9
+        || overlaps_hidden_clip(outline, scope, delta)
+    {
         return None;
     }
     scope
         .iter()
         .map(|item| {
             // Hidden partners can follow in time, but have no visible row to shift.
-            let source = outline.position(item.track);
-            let (row, track) = if source == usize::MAX && rows == 0 {
-                (None, item.track)
+            let (row, track) = if outline.hidden(item.track) {
+                (rows == 0).then_some((None, item.track))?
             } else {
-                let row = source.checked_add_signed(rows)?;
+                let row = outline.position(item.track).checked_add_signed(rows)?;
                 let track = &song.tracks[*outline.rows.get(row)?];
                 if track.kind != item.track.kind {
                     return None;

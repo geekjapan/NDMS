@@ -74,7 +74,34 @@ impl Outline {
         }
     }
 
-    pub(super) fn position(&self, track: &Track) -> usize {
+    pub(crate) fn apply_folds(&mut self, song: &Song, folded: &std::collections::HashSet<TrackId>) {
+        if folded.is_empty() {
+            return;
+        }
+        let mut collapsed_depth = None;
+        let mut visible = 0;
+        self.rows.retain(|&index| {
+            let depth = self.depths[index];
+            if collapsed_depth.is_some_and(|parent| depth > parent) {
+                // Selection and scrolling follow the outermost visible ancestor.
+                self.positions[index] = visible - 1;
+                self.regular_count -= 1;
+                return false;
+            }
+            let track = &song.tracks[index];
+            collapsed_depth =
+                (track.kind == "Group" && folded.contains(&track.id)).then_some(depth);
+            self.positions[index] = visible;
+            visible += 1;
+            true
+        });
+    }
+
+    pub(super) fn hidden(&self, track: &Track) -> bool {
+        self.rows[self.position(track)] != track.number - 1
+    }
+
+    pub(crate) fn position(&self, track: &Track) -> usize {
         self.positions[track.number - 1]
     }
 
@@ -226,6 +253,13 @@ impl Headers {
 }
 
 impl Arrangement {
+    pub(crate) fn toggle_group(&mut self, group: TrackId) {
+        if !self.folded_groups.remove(&group) {
+            self.folded_groups.insert(group);
+        }
+        self.sizing.changed = true;
+    }
+
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     pub(crate) fn controller_track_order(
         &self,
@@ -281,7 +315,8 @@ impl Arrangement {
     }
 
     pub(crate) fn select_all_headers(&mut self, session: &ProjectSession, song: &Song) {
-        let outline = Outline::new(session, song);
+        let mut outline = Outline::new(session, song);
+        outline.apply_folds(song, &self.folded_groups);
         let ids: Vec<_> = outline.rows[..outline.regular_count]
             .iter()
             .map(|&index| song.tracks[index].id)
