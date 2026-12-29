@@ -1066,8 +1066,10 @@ impl Editor {
                             && id != source
                             && let Some(strip) = strips.iter().find(|s| s.id == id)
                         {
-                            let overlay =
-                                ui.ctx().layer_painter(ui.layer_id()).with_clip_rect(rect);
+                            // The headers sit outside the fitted layer. Its own painter
+                            // clips at the layer origin, so pass the header as the clip.
+                            let rect = transform.inverse() * rect;
+                            let overlay = egui::Painter::new(ui.ctx().clone(), ui.layer_id(), rect);
                             if let Some(start) = anchor(from, true) {
                                 cable(&overlay, start, pointer, Stroke::new(2., Jack::Cv.color()));
                             }

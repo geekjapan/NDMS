@@ -551,6 +551,80 @@ fn f0317_headers_accept_cv_and_group_parameter_results_by_device() {
 }
 
 #[test]
+fn f0317_fitted_canvas_outlines_the_header_under_a_cv_cable_and_accepts_the_drop() {
+    let mut ui = track_diagram();
+    let hold = |ui: &mut DesktopWindows, from: egui::Pos2, to: egui::Pos2| {
+        let press = Event::PointerButton {
+            pos: from,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        };
+        for event in [
+            Event::PointerMoved(from),
+            press,
+            Event::PointerMoved(from.lerp(to, 0.5)),
+            Event::PointerMoved(to),
+        ] {
+            ui.frame(raw(ROOT, true, vec![event]));
+        }
+        let outline: Vec<_> = ui
+            .root
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Rect(r)
+                    if r.stroke.width > 0.
+                        && r.fill == egui::Color32::TRANSPARENT
+                        && r.rect.height() < 200.
+                        && shape.clip_rect.intersect(r.rect).contains(to) =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .collect();
+        ui.frame(raw(
+            ROOT,
+            true,
+            vec![Event::PointerButton {
+                pos: to,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+        ));
+        ui.idle(ROOT);
+        outline
+    };
+    let from = center(&ui.root, "Macro 3 · CV out");
+    let to = center(&ui.root, "Target");
+    let plain = hold(&mut ui, from, to);
+    control(&ui.root, "First Gain");
+    ui.shortcut(ROOT, Key::Escape, Modifiers::NONE);
+    ui.idle(ROOT);
+
+    ui.click(ROOT, "Fit");
+    ui.idle(ROOT);
+    let layers: Vec<_> = ui.ctx.memory(|m| m.layer_ids().collect());
+    let fitted = layers
+        .into_iter()
+        .filter_map(|id| ui.ctx.layer_transform_to_global(id))
+        .find(|t| t.scaling != 1.)
+        .expect("the fitted canvas scales its layer");
+    let from = fitted * center(&ui.root, "Macro 3 · CV out");
+    let outline = hold(&mut ui, from, to);
+    assert_eq!(plain.len(), 1, "{plain:?}");
+    assert_eq!(outline.len(), 1, "{outline:?}");
+    let (plain, outline) = (plain[0], outline[0]);
+    assert!(
+        plain.min.distance(outline.min) < 1. && plain.max.distance(outline.max) < 1.,
+        "{plain:?} {outline:?}"
+    );
+    control(&ui.root, "First Gain");
+}
+
+#[test]
 fn f0317_modular_browser_drop_places_one_node_at_the_pointer_and_undo_redo_keeps_position() {
     let mut ui = track_diagram();
     ui.app.browser_visible = true;
