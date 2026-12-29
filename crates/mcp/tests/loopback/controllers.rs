@@ -83,6 +83,8 @@ fn controller_tools_require_their_specific_owner_grants_and_validate_requests() 
 
     for arguments in [
         json!({"portName":"../../input","bytes":"90 01 7F"}),
+        json!({"portName":"dir/input","bytes":""}),
+        json!({"portName":"A".repeat(81),"bytes":""}),
         json!({"portName":"Test","bytes":"F0 00 01"}),
         json!({"portName":"Test","bytes":"90 01"}),
         json!({"portName":"Test","bytes":"E0 00 80"}),

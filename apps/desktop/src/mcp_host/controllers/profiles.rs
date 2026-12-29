@@ -9,7 +9,7 @@ use crate::{Action, Desktop, mcp_host::appearance::http_tests};
 fn start(ctx: &Context, root: &std::path::Path) -> Desktop {
     let document = ProjectDocument::new()
         .with_manifest(json!({
-            "formatVersion":39, "sceneCount":1,
+            "formatVersion":39, "sceneCount":1, "uid":"bae7b671-91e9-4275-bdb9-7cf8682eb0f6",
             "tracks":[{"type":0,"name":"A","volume":0.75},{"type":0,"name":"B","volume":0.5}]
         }))
         .unwrap();
@@ -139,6 +139,51 @@ fn mcp_switches_virtual_protocols_and_routes_each_fader_to_its_own_bank() {
     assert_eq!(list(&mut app)[0], explicit);
     app.mcp.host.controllers.simulate = false;
     assert_eq!(list(&mut app), json!([]));
+
+    let file = root.path().join("Faders.nota");
+    let document = app.workspace.as_ref().unwrap().session.document();
+    ndms_storage::save_as(document, &file).unwrap();
+    let saved = ProjectDocument::open(&file).unwrap();
+    assert_eq!(saved.manifest(), document.manifest());
+    assert_eq!(saved.manifest()["tracks"][1]["volume"], 1.5);
+}
+
+#[test]
+fn mcp_can_select_profiles_by_the_uid_of_each_recognized_test_port() {
+    let root = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let mut app = start(&ctx, root.path());
+    app.mcp
+        .host
+        .controllers
+        .allow_script_simulation_for_test(true);
+    let longest = format!("{} HUI", "A".repeat(76));
+    for (name, profile) in [
+        (longest.as_str(), "hui"),
+        ("MIDIIN3 (MiniLab3)", "arturia.minilab-3-mcu"),
+        (
+            "KeyLab Essential 61 mk3 MCU/HUI",
+            "arturia.keylab-essential-61-mk3",
+        ),
+    ] {
+        let uid = call(
+            &mut app,
+            &ctx,
+            "controller_inject",
+            json!({"portName":name, "bytes":""}),
+        );
+        assert_eq!(uid, format!("test:{name}"));
+        let set = |app: &mut Desktop, choice: &str| {
+            call(
+                app,
+                &ctx,
+                "set_controller",
+                json!({"portUid":uid, "profileId":choice}),
+            )
+        };
+        assert_eq!(set(&mut app, "none")["stage"], "Unmatched");
+        assert_eq!(set(&mut app, "auto")["profileId"], profile);
+    }
 }
 
 fn toggle(app: &mut Desktop, ctx: &Context, label: &str) {

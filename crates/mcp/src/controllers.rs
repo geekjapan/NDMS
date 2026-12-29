@@ -114,15 +114,7 @@ impl ControllerAction {
         let token = |key: &str| {
             args[key]
                 .as_str()
-                .filter(|value| {
-                    !value.is_empty()
-                        && value.len() <= 80
-                        && !value.starts_with('.')
-                        && value.bytes().all(|b| {
-                            b.is_ascii_alphanumeric()
-                                || matches!(b, b' ' | b'-' | b'_' | b':' | b'.')
-                        })
-                })
+                .filter(|value| valid_identifier(key, value))
                 .map(str::to_owned)
                 .ok_or("Invalid controller identifier")
         };
@@ -185,6 +177,26 @@ impl ControllerAction {
             _ => return Err("Unknown controller operation".into()),
         })
     }
+}
+
+fn valid_identifier(key: &str, value: &str) -> bool {
+    let test_port = match key {
+        "portName" => Some(value),
+        "uid" | "portUid" => value.strip_prefix("test:"),
+        _ => None,
+    };
+    let token = test_port.unwrap_or(value);
+    if token.is_empty() || token.len() > 80 || token.starts_with('.') {
+        return false;
+    }
+    let label = test_port
+        .and_then(|port| port.strip_suffix(" MCU/HUI"))
+        .unwrap_or(token);
+    label.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric()
+            || b" -_:.".contains(&byte)
+            || test_port.is_some() && b"()".contains(&byte)
+    })
 }
 
 fn parse_packets(bytes: &str) -> Result<Vec<[u8; 3]>, String> {
