@@ -1731,9 +1731,8 @@ impl Desktop {
             }
         };
         if let Some((track, scene)) = selected {
-            if request.places_instrument() {
-                self.browser.remember_instrument(&workspace.session, track);
-            }
+            self.browser
+                .remember_instrument(&workspace.session, track, &plan.commands);
             self.studio
                 .select_slot(workspace.session.stamp(), track, scene);
         }

@@ -1013,6 +1013,7 @@ fn activate_device(ctx: &Context, app: &mut Desktop, tab: Tab, label: &str) {
         "EQ-8" => "Master Til",
         "Aurora" => "Auror",
         "Arp" => "Ar",
+        "Fixture" => "Fixt",
         _ => unreachable!(),
     };
     search_devices(ctx, app, query);
@@ -1184,5 +1185,114 @@ fn f1706_browser_restores_a_bypassed_plugin_and_state_without_audition_or_approv
                 .as_bytes(),
             [0, 128, 254]
         );
+    }
+}
+
+#[test]
+fn fx_without_selection_skips_rack_chain_edits_and_inserts_plugins_dormant() {
+    use ndms_session::DeviceKind;
+    for instrument in [false, true] {
+        let ctx = context();
+        let mut app = editable_target(&ctx, Tab::Instruments);
+        let descriptor = hosted_descriptor(false);
+        let id = descriptor.id;
+        app.device_editor.palette_catalog_fixture = vec![descriptor];
+        if instrument {
+            activate_device(&ctx, &mut app, Tab::Instruments, "Aurora");
+        }
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        session
+            .apply(
+                session.stamp(),
+                &[Command::CreateInstrumentTrack { kind: 3 }],
+            )
+            .unwrap();
+        let rack = session.track_id(1).unwrap();
+        device_drop::Source::Builtin(DeviceKind::Instrument, 6).queue(
+            &ctx,
+            session.stamp(),
+            device_drop::Target::track(rack),
+        );
+        let drop = device_drop::Request::take(&ctx).unwrap();
+        app.browser_device_drop(&ctx, drop, true);
+        let ws = app.workspace.as_mut().unwrap();
+        assert_eq!(ws.selected_track(), Some(rack));
+        ws.arrangement.selection = None;
+        let before = ws.session.document().manifest().clone();
+        let stamp = ws.session.stamp();
+        activate_device(&ctx, &mut app, Tab::AudioEffects, "Fixture");
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        assert_eq!(session.stamp().revision, stamp.revision + 1);
+        let after = session.document().manifest().clone();
+        assert_eq!(before["tracks"][1], after["tracks"][1]);
+        let destination = if instrument { 0 } else { 2 };
+        let track = session.track_id(destination).unwrap();
+        let device = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+        let (_, node) = session.hosted_device(track, device, id).unwrap();
+        assert_eq!(node["bypassed"], true);
+        assert!(!app.playback.hosted_plan(session).unwrap().is_active());
+        assert!(!app.device_editor.has_plugin_editor());
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &after);
+    }
+}
+
+#[test]
+fn f1706_browser_requires_a_visible_approved_plugin_with_the_saved_role_at_commit() {
+    use ndms_session::DeviceKind;
+    for reason in ["unavailable", "wrong role", "hidden"] {
+        let ctx = context();
+        let mut app = editable_target(&ctx, Tab::Presets);
+        let descriptor = hosted_descriptor(false);
+        let id = descriptor.id;
+        app.device_editor.palette_catalog_fixture = vec![descriptor];
+        let library = tempfile::tempdir().unwrap();
+        app.browser.configure(Some(library.path().into()));
+        app.browser.tab = Tab::Presets;
+        let state = ndms_plugins::PluginState::from_bytes(id, vec![0, 1, 2]).unwrap();
+        app.browser
+            .save_plugin_preset(
+                "Saved fixture",
+                DeviceKind::Audio,
+                "Fixture".into(),
+                state.clone(),
+            )
+            .unwrap();
+        let ws = app.workspace.as_ref().unwrap();
+        let before = ws.session.stamp();
+        let track = ws.selected_track().unwrap();
+        device_drop::Source::PluginPreset {
+            stage: DeviceKind::Audio,
+            plugin_name: "Fixture".into(),
+            preset_name: "Saved fixture".into(),
+            state: std::sync::Arc::new(state),
+        }
+        .queue(&ctx, before, device_drop::Target::track(track));
+        let drop = device_drop::Request::take(&ctx).unwrap();
+        match reason {
+            "unavailable" => app.device_editor.palette_catalog_fixture.clear(),
+            "wrong role" => app.device_editor.palette_catalog_fixture[0].instrument = true,
+            "hidden" => {
+                app.settings.current = serde_json::from_value(json!({
+                    "plugin_visibility":{"disabled":[id.to_string()]}
+                }))
+                .unwrap()
+            }
+            _ => unreachable!(),
+        }
+        app.browser_device_drop(&ctx, drop, true);
+        let frame = desktop_draw(&ctx, &mut app, vec![]);
+        let row = text_position(&frame, "Saved fixture").unwrap();
+        row_click(&ctx, &mut app, row, false);
+        row_click(&ctx, &mut app, row, false);
+        assert_eq!(
+            app.workspace.as_ref().unwrap().session.stamp(),
+            before,
+            "{reason}"
+        );
+        assert_stopped(&ctx, &mut app);
+        assert!(!app.device_editor.has_plugin_editor());
     }
 }

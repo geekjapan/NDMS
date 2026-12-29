@@ -473,8 +473,36 @@ fn visible_rows(
 }
 
 impl super::BrowserState {
-    pub(crate) fn remember_instrument(&mut self, session: &ProjectSession, track: TrackId) {
-        self.devices.last_instrument = Some((session.stamp().generation, track));
+    pub(crate) fn remember_instrument(
+        &mut self,
+        session: &ProjectSession,
+        track: TrackId,
+        commands: &[Command],
+    ) {
+        // An instrument dropped into a rack can resolve to a chain edit on the same track.
+        if commands.iter().any(|command| {
+            matches!(
+                command,
+                Command::CreateReservedInstrumentTrack { .. }
+                    | Command::ReplaceBuiltinInstrument { .. }
+                    | Command::InsertDevice {
+                        kind: DeviceKind::Instrument,
+                        ..
+                    }
+                    | Command::InsertCustomDevice {
+                        kind: DeviceKind::Instrument,
+                        ..
+                    }
+                    | Command::InsertNamedHostedPlugin { index: None, .. }
+                    | Command::ApplyHostedPreset {
+                        index: None,
+                        existing: None,
+                        ..
+                    }
+            )
+        }) {
+            self.devices.last_instrument = Some((session.stamp().generation, track));
+        }
     }
 }
 

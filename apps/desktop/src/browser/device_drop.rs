@@ -329,11 +329,6 @@ impl Request {
             && crate::settings::plugin_visibility::plugin_stage(item) == Some(self.source.stage())
     }
 
-    pub(crate) fn places_instrument(&self) -> bool {
-        self.source.stage() == DeviceKind::Instrument
-            && matches!(self.target, Target::NewTrack { .. } | Target::Track { .. })
-    }
-
     pub(crate) fn plan(&self, session: &ProjectSession) -> Result<Plan, String> {
         if self.stamp != session.stamp() {
             return Err("The project changed before the device was dropped.".into());
