@@ -134,10 +134,10 @@ fn append_target(kind: DeviceKind, args: &Value) -> Option<PresetTarget> {
     if kind == DeviceKind::Instrument {
         Some(PresetTarget::NewTrack)
     } else {
-        // PresetStore.cs:19. Track 0 names no track here.
+        // The original finds the Master under the ID that it publishes (TrackCollection.cs:54-58).
+        // Here that ID is 0, `masterTrackId` in the overview. A missing ID names no track.
         serde_json::from_value(args["targetTrackId"].clone())
             .ok()
-            .filter(|track| *track != TrackId::MASTER)
             .map(PresetTarget::Append)
     }
 }
