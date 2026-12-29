@@ -599,6 +599,7 @@ fn persisted_parameter_prefixes_and_invalid_states() {
         let expected = passthrough.clone();
         render(&mut bypassed, &mut passthrough, rate, BLOCK);
         assert_eq!(passthrough, expected);
+        // These effects read no state. Nota drops it without a check (Device.h:92-93).
         assert!(
             Effect::prepare_with_state(
                 &json!({"builtinKind": kind, "state": "unknown.dat"}),
@@ -606,7 +607,7 @@ fn persisted_parameter_prefixes_and_invalid_states() {
                 rate,
                 BLOCK,
             )
-            .is_err()
+            .is_ok()
         );
         assert!(
             Effect::prepare(

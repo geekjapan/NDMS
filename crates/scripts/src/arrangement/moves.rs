@@ -47,9 +47,11 @@ impl Arrangement {
         start: f64,
     ) -> Result<ClipMove, &'static str> {
         let tempo = self.tempo_lanes.as_ref().and_then(|lanes| {
-            projection(json!({"transport":{"bpm":self.bpm?},"master":{"automation":lanes}}))?
-                .playback_tempo()
-                .ok()
+            projection(
+                json!({"transport":{"bpm":self.project_bpm?},"master":{"automation":lanes}}),
+            )?
+            .playback_tempo()
+            .ok()
         });
         let ends = |clip: &Clip, start: f64| {
             let length = if let Some(region) = clip.loop_region {

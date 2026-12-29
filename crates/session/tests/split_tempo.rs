@@ -6,7 +6,10 @@ use std::path::Path;
 use ndms_engine::Renderer;
 use ndms_media::Audio;
 use ndms_project::ProjectDocument;
-use ndms_session::{ClipKind, Command, ProjectSession};
+use ndms_session::{
+    ClipKind, ClipLoop, ClipWarp, ClipWarpMode, Command, ProjectSession, SessionMedia, WarpMarker,
+};
+use ndms_transport::TempoMap;
 use serde_json::{Value, json};
 
 const RATE: u32 = 48_000;
@@ -404,6 +407,308 @@ fn a_cut_ends_the_kept_timing_of_the_loop_half_that_moved() {
 }
 
 #[test]
+fn time_inserted_before_or_inside_a_kept_clip_puts_it_on_the_project_clock() {
+    // insertTimeInto cuts and moves a clip as any edit does, which ends its kept timing
+    // (ClipRangeOps.cpp:354, Track.h:142).
+    let insert = |session: &mut ProjectSession, at_beat, length_beats| {
+        let command = Command::InsertArrangementTime {
+            at_beat,
+            length_beats,
+            duplicate: false,
+        };
+        session.apply(session.stamp(), &[command]).unwrap();
+    };
+    let held = retained(0.25, [1. / 6., 1. / 6. + 2.]);
+    let clip = with(json!({"startBeat":0.25}), held);
+    let (root, mut session) = project(clip.clone(), &remapped());
+    let (before, sound) = (
+        session.document().manifest().clone(),
+        render(session.document()),
+    );
+    insert(&mut session, 1.7, 1.);
+    let [left, right] = &clips(&session)[..] else {
+        panic!("expected two clips");
+    };
+    near(&left["startBeat"], 0.25);
+    assert_eq!(left["lengthFrames"], 42_092);
+    near(&right["startBeat"], 2.7);
+    near(&right["sourceOffsetFrames"], 42_092.);
+    assert_eq!(right["lengthFrames"], 53_908);
+    assert!(left["retainedTiming"].is_null() && right["retainedTiming"].is_null());
+    assert_reproducible(&mut session, root.path(), &before, &sound);
+
+    let (_root, mut session) = project(clip, &remapped());
+    insert(&mut session, 0.1, 0.5);
+    let [moved] = &clips(&session)[..] else {
+        panic!("expected one clip");
+    };
+    near(&moved["startBeat"], 0.75);
+    assert!(moved["retainedTiming"].is_null());
+
+    // A cut moves only the edge it makes, so the last piece ends with the material and not where
+    // the kept seconds stopped it (audioCarveRightInto, ClipHelpers.h:210).
+    for reversed in [false, true] {
+        let held = with(retained(0.25, [1. / 6., 2.5]), json!({"reversed":reversed}));
+        let (_root, mut session) = project(with(warped(), held), &remapped());
+        insert(&mut session, 1.7, 1.);
+        let [left, right] = &clips(&session)[..] else {
+            panic!("expected two clips");
+        };
+        let window = |clip: &Value| ["warpPlayStart", "warpPlayEnd"].map(|key| clip[key].clone());
+        let total = warped()["warpBeats"].as_f64().unwrap();
+        let ([a, b], [c, d]) = (window(left), window(right));
+        let edges = if reversed {
+            [total - 1.45, total, 0., total - 1.45]
+        } else {
+            [0., 1.45, 1.45, total]
+        };
+        for (edge, expected) in [a, b, c, d].iter().zip(edges) {
+            near(edge, expected);
+        }
+        assert!(left["retainedTiming"].is_null() && right["retainedTiming"].is_null());
+    }
+
+    // The length of a loop is no part of what kept timing depends on (Track.h:142).
+    let looped = json!({"loop":{"begin":0.25, "end":1.75, "offset":0.5, "duration":5.}});
+    let held = with(retained(0.25, [1. / 6., 2.5]), looped);
+    let (_root, mut session) = project(with(json!({"startBeat":0.25}), held), &remapped());
+    insert(&mut session, 1.7, 1.);
+    let [left, right] = &clips(&session)[..] else {
+        panic!("expected two clips");
+    };
+    near(&left["loop"]["duration"], 1.45);
+    near(&right["loop"]["duration"], 3.55);
+    assert!(!left["retainedTiming"].is_null() && right["retainedTiming"].is_null());
+}
+
+#[test]
+fn moving_copying_or_pasting_a_whole_kept_clip_puts_it_on_the_project_clock() {
+    // placeAudioClip (ClipArrangementOps.cpp:32) ends the kept timing of a clip that starts on
+    // another beat. The engine built from Nota ea4778c2 printed these lengths.
+    let warp_end = 3.376_031_700_982_149_4;
+    let cases = [
+        (json!({"startBeat":0.25}), 1. / 6. + 2., 4.017_177_195_050_6),
+        (warped(), warp_end, 6.),
+    ];
+    for (clip, end, length) in cases {
+        let clip = with(clip, retained(0.25, [1. / 6., end]));
+        for edit in ["move", "duplicate", "paste", "block"] {
+            let (root, mut session) = project(clip.clone(), &remapped());
+            let track = session.track_id(0).unwrap();
+            let id = session.clip_id(track, ClipKind::Audio, 0).unwrap();
+            let (before, sound) = (
+                session.document().manifest().clone(),
+                render(session.document()),
+            );
+            // A copy may not replace the clip it was made from.
+            let start = if edit == "move" || edit == "block" {
+                2.5
+            } else {
+                8.5
+            };
+            let command = match edit {
+                "move" => Command::MoveClip {
+                    clip: id,
+                    track,
+                    start_beat: start,
+                },
+                "block" => Command::MoveClipBlock {
+                    clips: vec![(id, track, start)],
+                    manual_tempo: None,
+                },
+                "duplicate" => Command::DuplicateClipBlock {
+                    clips: vec![(id, track, start)],
+                    linked: false,
+                    manual_tempo: None,
+                },
+                _ => Command::PasteClip {
+                    track,
+                    start_beat: start,
+                    clip: session.copy_clip(id).unwrap(),
+                },
+            };
+            session.apply(session.stamp(), &[command]).unwrap();
+            let edited = clips(&session);
+            let placed = edited.last().unwrap();
+            near(&placed["startBeat"], start);
+            assert!(placed["retainedTiming"].is_null(), "{edit}");
+            let clock = TempoMap::from_manifest(session.document().manifest()).unwrap();
+            let source = Some((96_000, RATE));
+            let end = SessionMedia::arrangement_audio_extent(placed, &clock, source)
+                .unwrap()
+                .unwrap()
+                .end;
+            if start == 2.5 {
+                assert!((end - start - length).abs() < 1e-10, "{edit}: {end}");
+            } else {
+                assert!(!edited[0]["retainedTiming"].is_null());
+            }
+            assert_reproducible(&mut session, root.path(), &before, &sound);
+        }
+        // A clip that lands on its own beat did not move.
+        let (_root, mut session) = project(clip, &remapped());
+        let track = session.track_id(0).unwrap();
+        let id = session.clip_id(track, ClipKind::Audio, 0).unwrap();
+        let command = Command::MoveClip {
+            clip: id,
+            track,
+            start_beat: 0.25,
+        };
+        session.apply(session.stamp(), &[command]).unwrap();
+        assert!(!clips(&session)[0]["retainedTiming"].is_null());
+    }
+}
+
+#[test]
+fn consolidating_part_of_a_kept_clip_keeps_the_timing_of_the_rest() {
+    // The range is carved as an overwrite carves it (ClipRangeOps.cpp:836, ClipHelpers.h:311). The
+    // engine built from Nota ea4778c2 printed these numbers.
+    let warp_end = 3.376_031_700_982_149_4;
+    for (clip, end, reversed) in [
+        (json!({"startBeat":0.25}), 1. / 6. + 2., false),
+        (warped(), warp_end, false),
+        (warped(), warp_end, true),
+    ] {
+        let warps = !clip["warpEnabled"].is_null();
+        let clip = with(clip, retained(0.25, [1. / 6., end]));
+        let clip = with(clip, json!({"reversed":reversed}));
+        let (root, mut session) = project(clip, &remapped());
+        let (before, sound) = (
+            session.document().manifest().clone(),
+            render(session.document()),
+        );
+        let command = Command::ConsolidateClips {
+            tracks: vec![session.track_id(0).unwrap()],
+            start_beat: 1.1,
+            end_beat: 1.9,
+            sample_rate: RATE,
+        };
+        session.apply(session.stamp(), &[command]).unwrap();
+        let edited = clips(&session);
+        assert_eq!(edited.len(), 3);
+        let [left, right] = [0., 1.9].map(|from| {
+            let at = |clip: &&Value| clip["startBeat"].as_f64().unwrap() >= from;
+            edited.iter().find(at).unwrap()
+        });
+        near(&left["retainedTiming"]["endSeconds"], 0.720_514_161_483_8);
+        near(
+            &right["retainedTiming"]["startSeconds"],
+            1.151_294_120_020_7,
+        );
+        near(&right["retainedTiming"]["endSeconds"], end);
+        near(
+            &right["retainedTiming"]["originalStartBeat"],
+            1.735_960_584_376,
+        );
+        if warps {
+            let edges = if reversed {
+                [5.169_136_566_695_5, 6., 0., 4.514_039_415_624]
+            } else {
+                [0., 0.830_863_433_304_5, 1.485_960_584_376, 6.]
+            };
+            let window = [left, right]
+                .map(|clip| ["warpPlayStart", "warpPlayEnd"].map(|key| clip[key].clone()));
+            for (edge, expected) in window.iter().flatten().zip(edges) {
+                near(edge, expected);
+            }
+        } else {
+            assert_eq!(left["lengthFrames"], 26_584);
+            near(&right["sourceOffsetFrames"], 47_262.);
+            assert_eq!(right["lengthFrames"], 48_738);
+        }
+        assert_reproducible(&mut session, root.path(), &before, &sound);
+    }
+}
+
+#[test]
+fn only_an_edit_of_what_a_kept_clip_plays_ends_its_timing() {
+    // retainedGeometryChanged (Track.h:142) names the region and the warp, not its mode or a loop.
+    let clip = with(warped(), retained(0.25, [1. / 6., 3.376_031_700_982_149_4]));
+    let edit = |command: &dyn Fn(ndms_session::ClipId, &Value) -> Command| {
+        let (root, mut session) = project(clip.clone(), &remapped());
+        let id = session
+            .clip_id(session.track_id(0).unwrap(), ClipKind::Audio, 0)
+            .unwrap();
+        let before = session.document().manifest().clone();
+        let sound = render(session.document());
+        let command = command(id, &clips(&session)[0]);
+        session.apply(session.stamp(), &[command]).unwrap();
+        let kept = !clips(&session)[0]["retainedTiming"].is_null();
+        assert_reproducible(&mut session, root.path(), &before, &sound);
+        kept
+    };
+    assert!(edit(&|clip, _| Command::SetAudioClipWarpMode {
+        clip,
+        mode: ClipWarpMode::Tones,
+    }));
+    assert!(edit(&|clip, _| Command::SetClipLoop {
+        clip,
+        loop_region: Some(ClipLoop {
+            begin: 0.25,
+            end: 1.75,
+            offset: 0.5,
+            duration: Some(5.),
+        }),
+    }));
+    assert!(!edit(&|clip, _| Command::SetAudioClipWarp {
+        clip,
+        warp: None
+    }));
+    assert!(!edit(&|clip, saved| {
+        let mut markers: Vec<_> = saved["warpMarkers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|marker| WarpMarker {
+                beat: marker["beat"].as_f64().unwrap(),
+                source_frame: marker["src"].as_f64().unwrap(),
+            })
+            .collect();
+        markers[1].source_frame += 100.;
+        Command::SetAudioClipWarp {
+            clip,
+            warp: Some(ClipWarp {
+                beats: saved["warpBeats"].as_f64().unwrap(),
+                markers,
+            }),
+        }
+    }));
+    let plain = with(
+        json!({"startBeat":0.25}),
+        retained(0.25, [1. / 6., 1. / 6. + 2.]),
+    );
+    let (root, mut session) = project(plain, &remapped());
+    let track = session.track_id(0).unwrap();
+    let command = Command::SetAudioClipTrim {
+        clip: session.clip_id(track, ClipKind::Audio, 0).unwrap(),
+        source_offset_frames: 1_000.,
+        length_frames: 40_000,
+    };
+    let (before, sound) = (
+        session.document().manifest().clone(),
+        render(session.document()),
+    );
+    session.apply(session.stamp(), &[command]).unwrap();
+    assert!(clips(&session)[0]["retainedTiming"].is_null());
+    assert_reproducible(&mut session, root.path(), &before, &sound);
+}
+
+#[test]
+fn a_length_past_the_file_plays_and_cuts_to_the_end() {
+    // Nota stores the length a trim asked for and plays what the file has (Track.cpp:73).
+    let (_root, mut session) = project(
+        json!({"startBeat":0.25, "lengthFrames":500_000}),
+        &json!([]),
+    );
+    split(&mut session, &[1.25], false);
+    let [left, right] = &clips(&session)[..] else {
+        panic!("expected two clips");
+    };
+    assert_eq!(left["lengthFrames"], 24_000);
+    assert_eq!(right["lengthFrames"], 72_000);
+}
+
+#[test]
 fn unfaded_cuts_play_like_the_uncut_clip_and_survive_undo_and_saving() {
     let held = retained(0.25, [1. / 6., 3.376_031_700_982_149_4]);
     let cases = [
@@ -594,4 +899,113 @@ fn an_edge_edit_ends_the_kept_timing_as_nota_does() {
         near(&clip["loop"]["duration"], 2.2);
         assert_eq!(clip["retainedTiming"].is_object(), stays);
     }
+}
+
+fn hold(session: &mut ProjectSession, bpm: f64) {
+    session
+        .apply_with_manual_tempo(session.stamp(), &[Command::SetTempo { bpm }])
+        .unwrap();
+}
+
+// Nota measures a slot at the tempo that plays (EngineSession.cpp:84, EngineSessionSlots.cpp:384),
+// which on this curve is 92.3 BPM at beat 1.7.
+#[test]
+fn a_slot_lasts_as_long_as_its_clip_plays_at_the_playhead() {
+    use ndms_session::PreparedSampleTarget::SessionAudioSlot;
+    for (held, bpm, beats) in [
+        (None, 92.325_267_379_532_7, 3.077_508_912_651_1),
+        (Some(101.5), 101.5, 3.383_333_333_333_3),
+    ] {
+        let (_root, mut session) = project(json!({"startBeat":0.25}), &ramp());
+        if let Some(bpm) = held {
+            hold(&mut session, bpm);
+        }
+        let playing = session.playing_bpm(1.7).unwrap();
+        near(&json!(playing), bpm);
+        let track = session.track_id(0).unwrap();
+        let clip = session.clip_id(track, ClipKind::Audio, 0).unwrap();
+        let copy = Command::ArrangementClipToSession {
+            clip,
+            scene: 0,
+            bpm: playing,
+        };
+        session.apply(session.stamp(), &[copy]).unwrap();
+        let file = Audio {
+            sample_rate: RATE,
+            frames: vec![[0.25; 2]; 2 * RATE as usize],
+        };
+        let file = ndms_project::PreparedAudio::stage(file.into(), 2).unwrap();
+        let slot = SessionAudioSlot {
+            track,
+            scene: 1,
+            beat: 1.7,
+        };
+        session
+            .assign_prepared_sample(session.stamp(), slot, file, 60, "Sample 1")
+            .unwrap();
+        for slot in 0..2 {
+            let slots = &session.document().manifest()["tracks"][0]["sessionSlots"];
+            near(&slots[slot]["lengthBeats"], beats);
+        }
+    }
+}
+
+// Under a held 77 BPM Nota has no tempo map, so every edit below measures at 77 BPM.
+#[test]
+fn a_held_tempo_decides_what_a_consolidation_replaces() {
+    let (_root, mut session) = project(json!({"startBeat":0.25}), &ramp());
+    hold(&mut session, 77.);
+    let consolidate = Command::ConsolidateClips {
+        tracks: vec![session.track_id(0).unwrap()],
+        start_beat: 0.9,
+        end_beat: 2.3,
+        sample_rate: RATE,
+    };
+    session.apply(session.stamp(), &[consolidate]).unwrap();
+    let [left, bounce, right] = &clips(&session)[..] else {
+        panic!("expected three clips");
+    };
+    assert_eq!(left["lengthFrames"], 24_311);
+    near(&bounce["startBeat"], 0.9);
+    let sample = Path::new(bounce["sample"].as_str().unwrap());
+    let audio = session.document().prepared_audio(sample).unwrap();
+    assert_eq!(audio.info().frames, 52_364);
+    near(&right["startBeat"], 2.3);
+    near(&right["sourceOffsetFrames"], 76_675.);
+    assert_eq!(right["lengthFrames"], 19_325);
+}
+
+#[test]
+fn a_held_tempo_decides_which_part_of_a_take_plays() {
+    let (_root, session) = project(json!({"startBeat":0.25}), &ramp());
+    let mut manifest = session.document().manifest().clone();
+    let sample = manifest["tracks"][0]["audioClips"][0]["sample"].take();
+    manifest["tracks"][0]["audioClips"] = json!([]);
+    manifest["tracks"][0]["takes"] = json!([
+        {"id":1,"group":1,"sample":sample,"originBeat":0.25,"sourceOffsetFrames":1000,"lengthFrames":90000},
+        {"id":2,"group":1,"sample":sample,"originBeat":0.25,"sourceOffsetFrames":0,"lengthFrames":80000}
+    ]);
+    let mut session = ProjectSession::new(session.document().with_manifest(manifest).unwrap());
+    hold(&mut session, 77.);
+    let track = session.track_id(0).unwrap();
+    let comp = |take_id, start, end| Command::CompAudioTake {
+        track,
+        take_id,
+        beats: Some([start, end]),
+    };
+    session
+        .apply(session.stamp(), &[comp(1, 0.6, 2.4)])
+        .unwrap();
+    let whole = clips(&session);
+    near(&whole[0]["startBeat"], 0.600_002_430_555_6);
+    near(&whole[0]["sourceOffsetFrames"], 13_091.);
+    assert_eq!(whole[0]["lengthFrames"], 67_325);
+    session
+        .apply(session.stamp(), &[comp(2, 1.5, 2.7)])
+        .unwrap();
+    let parts = clips(&session);
+    assert_eq!(parts[0]["lengthFrames"], 33_662);
+    near(&parts[1]["startBeat"], 1.499_993_402_777_8);
+    near(&parts[1]["sourceOffsetFrames"], 46_753.);
+    assert_eq!(parts[1]["lengthFrames"], 33_247);
 }

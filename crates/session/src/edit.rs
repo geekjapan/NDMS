@@ -177,6 +177,18 @@ impl<'a> Candidate<'a> {
             ));
         }
         self.grouping_budget.get_or_insert_with(Default::default);
+        let moves_edges = commands.iter().any(|command| {
+            use Command::*;
+            matches!(
+                command,
+                MoveClip { .. }
+                    | MoveClipBlock { .. }
+                    | SetArrangementClipPlacement { .. }
+                    | SetAudioClipTrim { .. }
+                    | SetAudioClipWarp { .. }
+                    | SetAudioClipWarpWindow { .. }
+            )
+        });
         while let Some((command, remaining)) = commands.split_first() {
             if command.is_note_move() && remaining.first().is_some_and(Command::is_note_move) {
                 let count = commands
@@ -189,6 +201,9 @@ impl<'a> Candidate<'a> {
                 self.apply(command)?;
                 commands = remaining;
             }
+        }
+        if moves_edges {
+            takes::leave_joins(self);
         }
         Ok(())
     }
@@ -530,7 +545,7 @@ impl<'a> Candidate<'a> {
                         0 => {
                             if audio.is_none() {
                                 audio = Some(crate::consolidate_audio::AudioConsolidation::new(
-                                    &self.manifest,
+                                    self.audio_clock()?,
                                     start,
                                     *end_beat,
                                     *sample_rate,
@@ -1583,13 +1598,6 @@ impl<'a> Candidate<'a> {
                         "audio take clips cannot change tracks",
                     ));
                 }
-                if start != clip["startBeat"].as_f64().unwrap_or(0.)
-                    && !clip["retainedTiming"].is_null()
-                {
-                    return Err(SessionError::InvalidEdit(
-                        "audio clips with retained timing cannot change beat",
-                    ));
-                }
             }
         }
         Ok(())
@@ -1605,10 +1613,10 @@ impl<'a> Candidate<'a> {
         let destination = self.track_index(track)?;
         self.validate_placement(source, destination, start)?;
         if source.track == destination {
-            set_number(self.clip_mut(source)?, "startBeat", start, 0.)?;
+            place(self.clip_mut(source)?, start)?;
         } else {
             let (mut clip, identity) = self.remove_clip(source)?;
-            set_number(&mut clip, "startBeat", start, 0.)?;
+            place(&mut clip, start)?;
             list(&mut self.tracks_mut()?[destination], source.kind.field())?.push(clip);
             self.ids.0[destination]
                 .clips_mut(source.kind)
@@ -1636,7 +1644,7 @@ impl<'a> Candidate<'a> {
         } else {
             object(&mut clip, "clip")?.remove("clipSourceId");
         }
-        set_number(&mut clip, "startBeat", start, 0.)?;
+        place(&mut clip, start)?;
         self.insert_clip(destination, source.kind, clip)
     }
 
@@ -2485,6 +2493,15 @@ pub(crate) fn list<'a>(
         .or_insert_with(|| json!([]))
         .as_array_mut()
         .ok_or(SessionError::MalformedField(field))
+}
+
+/// Put a clip on a beat. An audio clip that keeps its own timing keeps it only on the beat that the
+/// timing belongs to (placeAudioClip, ClipArrangementOps.cpp:33).
+pub(crate) fn place(clip: &mut Value, start: f64) -> Result<(), SessionError> {
+    if clip["startBeat"].as_f64().unwrap_or(0.) != start {
+        object(clip, "clip")?.remove("retainedTiming");
+    }
+    set_number(clip, "startBeat", start, 0.)
 }
 
 pub(crate) fn set_number(

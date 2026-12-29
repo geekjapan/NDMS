@@ -915,14 +915,7 @@ fn stage_project_edit(
         lane_index,
     } = edit
     {
-        let mut automation = std::mem::take(&mut state.project.automation);
-        let resumed = automation.reenable(
-            &mut state.project,
-            track_id,
-            lane_index.and_then(|index| usize::try_from(index).ok()),
-        );
-        state.project.automation = automation;
-        let resumed = resumed?;
+        let resumed = state.project.reenable_automation(track_id, lane_index)?;
         if resumed != 0 {
             state.edits.push(edit);
         }
@@ -980,7 +973,8 @@ fn stage_project_edit(
             serde_json::Value::Null
         }));
     }
-    let result = state.arrangement.stage(&edit)?;
+    let bpm = state.project.transport.bpm;
+    let result = state.arrangement.stage(&edit, bpm)?;
     if let crate::arrangement::EditResult::ClipMoved(moved) = &result {
         state.project.automation.follow_clip(moved);
     }
