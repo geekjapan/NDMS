@@ -1224,3 +1224,34 @@ fn mosaic_group_exclusion_stops_the_other_layer_on_the_next_note() {
     h.session.redo(h.session.stamp()).unwrap();
     assert_eq!(rendered_pcm(h.session.document()), after);
 }
+
+// Reuse the generated SoundFont bytes without relying on the MCP host test module.
+include!("../../../../../crates/mcp/tests/support/synthetic_sf2.rs");
+
+#[test]
+fn mosaic_soundfont_failure_keeps_the_program_and_a_retry_embeds_the_samples() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("tone.sf2");
+    std::fs::write(&file, b"not an SF2").unwrap();
+    let mut h = Harness::new();
+    let before = h.zones();
+    let stamp = h.session.stamp();
+    h.import(vec![file.clone()]);
+    let failed = h.wait_for("Dismiss");
+    h.click(text_position(&failed.shapes, "Dismiss"));
+    assert_eq!(h.session.stamp(), stamp);
+    assert_eq!(h.zones(), before);
+
+    std::fs::write(&file, synthetic_sf2()).unwrap();
+    h.import(vec![file]);
+    h.wait_for("Replace program");
+    drop(dir);
+    h.click_edit("Replace program");
+    assert_eq!(h.zones().len(), 1);
+    let pcm = rendered_pcm(h.session.document());
+    assert!(pcm.iter().flatten().any(|v| v.abs() > 0.001));
+    h.session.undo(h.session.stamp()).unwrap();
+    assert_eq!(h.zones(), before);
+    h.session.redo(h.session.stamp()).unwrap();
+    assert_eq!(rendered_pcm(h.session.document()), pcm);
+}
