@@ -1448,6 +1448,9 @@ impl Language {
             "Installing accepts the disk image's license agreement and opens the image." => {
                 "導入すると、ディスクイメージの使用許諾に同意して展開します。"
             }
+            "Items outside the plug-in that were not installed ({count}): {names}" => {
+                "導入しなかったプラグイン以外の項目（{count} 件）: {names}"
+            }
             "Catalog" => "カタログ",
             "Installed" => "インストール済み",
             "Built-in skills" => "同梱スキル資料",

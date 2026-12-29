@@ -2,13 +2,18 @@
 //! Unpacks VST3 releases. Archives are only read: installer scripts never run.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, btree_map},
-    fs::File,
+    collections::{BTreeMap, BTreeSet, VecDeque, btree_map},
+    fs::{self, File},
     io::{self, BufRead as _, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
 
-use super::{MAX_FILES, create_file, folded_path, plugin_module, safe_path, valid_bundle_name};
+use super::{
+    MAX_BUNDLE_BYTES, MAX_FILES, Metered, create_file, folded_path, open_zip, plugin_module,
+    safe_path, valid_bundle_name,
+};
+use serde::{Deserialize, Serialize};
+
 use crate::{
     Cancellation, Error,
     catalog::{Asset, MAX_PACK_BYTES, MAX_PACK_EXPANDED_BYTES},
@@ -19,6 +24,35 @@ use crate::{
 mod macos;
 
 pub(super) const MAX_BUNDLES: usize = 64;
+const MAX_LINKS_PER_PATH: usize = 32;
+const FORBIDDEN: Error = Error::Invalid("Links and special files are forbidden in packages");
+const UNSAFE_LINK: Error = Error::Invalid("A link leaves its VST3 bundle or leads nowhere");
+const UNDECLARED: Error =
+    Error::Invalid("Archive must contain exactly the declared VST3 directory bundles");
+
+/// Links, special files and undeclared VST3 bundles that an archive has beside its declared
+/// bundles. They are never extracted.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Skipped {
+    pub count: usize,
+    /// The first few names, for the user.
+    pub names: Vec<String>,
+}
+
+impl Skipped {
+    pub(crate) const MAX_NAMES: usize = 5;
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    fn add(&mut self, path: &Path) {
+        self.count += 1;
+        if self.names.len() < Self::MAX_NAMES {
+            self.names.push(path.display().to_string());
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Format {
@@ -106,6 +140,7 @@ fn declared_bundles(asset: &Asset) -> Option<Vec<Bundle>> {
             module: path.join(plugin_module(&name)?),
             path,
             name,
+            bytes: 0,
             complete: false,
         });
     }
@@ -118,9 +153,10 @@ pub(super) fn stage(
     archive: File,
     dir: &Path,
     cancel: &Cancellation,
-) -> Result<Vec<String>, Error> {
+) -> Result<(Vec<String>, Skipped), Error> {
     let mut format = Format::outer(asset).ok_or(Error::Unavailable)?;
     let mut archive = archive;
+    let mut skipped = Skipped::default();
     if let Some(inner) = &asset.inner {
         let mut outer = Tree::new(dir, Wanted::Archive(safe_path(inner)?, None));
         outer.read(format, archive, cancel)?;
@@ -130,10 +166,13 @@ pub(super) fn stage(
         nested.rewind()?;
         archive = nested;
         format = Format::of(inner).ok_or(Error::Unavailable)?;
+        skipped = outer.skipped;
     }
     let bundles = declared_bundles(asset).ok_or(Error::Unavailable)?;
     let mut tree = Tree::new(dir, Wanted::Bundles(bundles));
+    tree.skipped = skipped;
     tree.read(format, archive, cancel)?;
+    tree.create_links()?;
     let Wanted::Bundles(bundles) = tree.wanted else {
         return Err(Error::Unavailable);
     };
@@ -142,13 +181,15 @@ pub(super) fn stage(
             "VST3 archive has no module for this platform",
         ));
     }
-    Ok(bundles.into_iter().map(|bundle| bundle.name).collect())
+    let names = bundles.into_iter().map(|bundle| bundle.name).collect();
+    Ok((names, tree.skipped))
 }
 
 struct Bundle {
     path: PathBuf,
     module: PathBuf,
     name: String,
+    bytes: u64,
     complete: bool,
 }
 
@@ -160,15 +201,28 @@ enum Wanted {
 enum Entry {
     Directory,
     File(u64),
+    Link(String),
     Other,
 }
 
-/// Every entry is checked, including those that are not installed.
+impl Entry {
+    fn link(target: &[u8]) -> Self {
+        std::str::from_utf8(target).map_or(Self::Other, |target| Self::Link(target.to_owned()))
+    }
+}
+
+/// Every path is checked, including those that are not installed.
 struct Tree<'a> {
     dir: &'a Path,
     wanted: Wanted,
     names: BTreeSet<String>,
     paths: BTreeMap<String, (PathBuf, bool)>,
+    /// Links by their place under `dir`. They are created after every file is written.
+    links: BTreeMap<PathBuf, String>,
+    skipped: Skipped,
+    undeclared: BTreeSet<PathBuf>,
+    /// Only Windows loads a VST3 that is one file, as JUCE's `getDLLFileFromBundle` does.
+    single_file: bool,
     bytes: u64,
 }
 
@@ -179,6 +233,10 @@ impl<'a> Tree<'a> {
             wanted,
             names: BTreeSet::new(),
             paths: BTreeMap::new(),
+            links: BTreeMap::new(),
+            skipped: Skipped::default(),
+            undeclared: BTreeSet::new(),
+            single_file: cfg!(windows),
             bytes: 0,
         }
     }
@@ -197,7 +255,7 @@ impl<'a> Tree<'a> {
 
     fn read_zip(&mut self, file: File, cancel: &Cancellation) -> Result<(), Error> {
         let raw = file.try_clone()?;
-        let mut zip = zip::ZipArchive::new(file)?;
+        let mut zip = open_zip(file)?;
         if zip.len() > MAX_FILES {
             return Err(Error::Invalid("Archive contains too many entries"));
         }
@@ -209,11 +267,14 @@ impl<'a> Tree<'a> {
             let name = std::str::from_utf8(item.name_raw())
                 .map_err(|_| Error::Invalid("ZIP paths must use UTF-8"))?
                 .replace('\\', "/");
-            let special = item.is_symlink()
-                || item
-                    .unix_mode()
-                    .is_some_and(|mode| !matches!(mode & 0o170000, 0 | 0o040000 | 0o100000));
-            let entry = if special {
+            let special = item
+                .unix_mode()
+                .is_some_and(|mode| !matches!(mode & 0o170000, 0 | 0o040000 | 0o100000));
+            let entry = if item.is_symlink() && item.size() <= 4096 {
+                let mut target = Vec::new();
+                item.read_to_end(&mut target)?;
+                Entry::link(&target)
+            } else if special {
                 Entry::Other
             } else if name.ends_with('/') {
                 if item.size() != 0 {
@@ -266,6 +327,9 @@ impl<'a> Tree<'a> {
                 Entry::Directory
             } else if kind.is_file() {
                 Entry::File(item.size())
+            } else if kind.is_symlink() {
+                item.link_name_bytes()
+                    .map_or(Entry::Other, |target| Entry::link(&target))
             } else {
                 Entry::Other
             };
@@ -290,39 +354,73 @@ impl<'a> Tree<'a> {
         if self.names.len() > MAX_FILES {
             return Err(Error::Invalid("Archive contains too many entries"));
         }
-        let size = match entry {
-            Entry::Other => {
-                return Err(Error::Invalid(
-                    "Links and special files are forbidden in packages",
-                ));
-            }
-            Entry::Directory => None,
-            Entry::File(size) => Some(size),
+        let place = match &self.wanted {
+            Wanted::Archive(wanted, _) => (path == *wanted).then_some(0),
+            Wanted::Bundles(bundles) => bundles
+                .iter()
+                .position(|bundle| path.starts_with(&bundle.path)),
         };
-        self.check_path(&path, size.is_none())?;
-        let Some(size) = size else { return Ok(()) };
-        self.bytes = size
-            .checked_add(self.bytes)
-            .filter(|bytes| *bytes <= MAX_PACK_EXPANDED_BYTES)
-            .ok_or(Error::Invalid("Expanded package exceeds its size limit"))?;
-        let mut output = match &mut self.wanted {
-            Wanted::Archive(wanted, found) => {
-                if path != *wanted {
-                    return Ok(());
+        let undeclared = self.check_path(&path, matches!(entry, Entry::Directory), place)?;
+        if let Entry::File(size) = entry {
+            self.bytes = size
+                .checked_add(self.bytes)
+                .filter(|bytes| *bytes <= MAX_PACK_EXPANDED_BYTES)
+                .ok_or(Error::Invalid("Expanded package exceeds its size limit"))?;
+        }
+        if let Some(bundle) = undeclared {
+            if self.undeclared.insert(bundle.clone()) {
+                self.skipped.add(&bundle);
+            }
+            return Ok(());
+        }
+        let Some(place) = place else {
+            if matches!(entry, Entry::Link(_) | Entry::Other) {
+                self.skipped.add(&path);
+            }
+            return Ok(());
+        };
+        let (target, size) = match (&mut self.wanted, entry) {
+            (Wanted::Archive(_, found), Entry::File(size)) => (
+                found.insert(tempfile::tempfile_in(self.dir)?).try_clone()?,
+                size,
+            ),
+            (Wanted::Archive(..), Entry::Directory) => return Ok(()),
+            (Wanted::Bundles(bundles), entry) => {
+                let bundle = &mut bundles[place];
+                let relative = path
+                    .strip_prefix(&bundle.path)
+                    .map_err(|_| Error::Unavailable)?;
+                let mut target = PathBuf::from(&bundle.name);
+                if !relative.as_os_str().is_empty() {
+                    target.push(relative);
                 }
-                found.insert(tempfile::tempfile_in(self.dir)?).try_clone()?
+                match entry {
+                    Entry::Directory => {
+                        fs::create_dir_all(self.dir.join(target))?;
+                        return Ok(());
+                    }
+                    Entry::File(size) => {
+                        bundle.bytes += size;
+                        if bundle.bytes > MAX_BUNDLE_BYTES {
+                            return Err(Error::Invalid(
+                                "A VST3 bundle is larger than NDMS can approve",
+                            ));
+                        }
+                        let module = path == bundle.module || relative.as_os_str().is_empty();
+                        bundle.complete |= module && size != 0;
+                        (create_file(self.dir, &target)?, size)
+                    }
+                    Entry::Link(link) if !relative.as_os_str().is_empty() => {
+                        link_parts(&link)?;
+                        self.links.insert(target, link);
+                        return Ok(());
+                    }
+                    Entry::Link(_) | Entry::Other => return Err(FORBIDDEN),
+                }
             }
-            Wanted::Bundles(bundles) => {
-                let Some((bundle, relative)) = bundles.iter_mut().find_map(|bundle| {
-                    let relative = path.strip_prefix(&bundle.path).ok()?.to_owned();
-                    Some((bundle, relative))
-                }) else {
-                    return Ok(());
-                };
-                bundle.complete |= path == bundle.module && size != 0;
-                create_file(self.dir, &Path::new(&bundle.name).join(relative))?
-            }
+            (Wanted::Archive(..), _) => return Err(FORBIDDEN),
         };
+        let mut output = target;
         if source::copy(data, &mut output, size, cancel, |_| {})? != size {
             return Err(Error::Invalid("Extracted plug-in file has the wrong size"));
         }
@@ -330,7 +428,14 @@ impl<'a> Tree<'a> {
         Ok(())
     }
 
-    fn check_path(&mut self, path: &Path, directory: bool) -> Result<(), Error> {
+    /// Returns the undeclared VST3 bundle that holds this path, if it is not in a declared one.
+    fn check_path(
+        &mut self,
+        path: &Path,
+        directory: bool,
+        place: Option<usize>,
+    ) -> Result<Option<PathBuf>, Error> {
+        let mut undeclared = None;
         for prefix in path
             .ancestors()
             .take_while(|prefix| !prefix.as_os_str().is_empty())
@@ -341,17 +446,14 @@ impl<'a> Tree<'a> {
             if let Wanted::Bundles(bundles) = &self.wanted
                 && normalized.ends_with(".vst3")
                 && !bundles.iter().any(|bundle| {
-                    prefix
-                        == if is_dir {
-                            &*bundle.path
-                        } else {
-                            &*bundle.module
-                        }
+                    prefix == bundle.path && (is_dir || self.single_file)
+                        || prefix == bundle.module && !is_dir
                 })
             {
-                return Err(Error::Invalid(
-                    "Archive must contain exactly the declared VST3 directory bundles",
-                ));
+                if place.is_some() {
+                    return Err(UNDECLARED);
+                }
+                undeclared = Some(prefix.to_owned());
             }
             match self.paths.entry(normalized) {
                 btree_map::Entry::Vacant(entry) => {
@@ -364,6 +466,71 @@ impl<'a> Tree<'a> {
                     }
                 }
             }
+        }
+        Ok(undeclared)
+    }
+
+    /// Follows every link through the files that were written, then creates the links.
+    fn create_links(&mut self) -> Result<(), Error> {
+        for link in self.links.keys() {
+            let folder = link.parent().ok_or(Error::Unavailable)?;
+            fs::create_dir_all(self.dir.join(folder))?;
+        }
+        for link in self.links.keys() {
+            self.resolve(link)?;
+        }
+        #[cfg(unix)]
+        for (link, target) in &self.links {
+            std::os::unix::fs::symlink(target, self.dir.join(link))?;
+        }
+        // Windows approval refuses reparse points, and creating links needs a privilege there.
+        #[cfg(not(unix))]
+        if !self.links.is_empty() {
+            return Err(Error::Invalid(
+                "This VST3 bundle contains links, which NDMS cannot install on Windows",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The approval snapshot follows the same rule. See `resolve_bundle_links`.
+    fn resolve(&self, link: &Path) -> Result<(), Error> {
+        let mut current = link.parent().ok_or(UNSAFE_LINK)?.to_owned();
+        let mut remaining = link_parts(&self.links[link])?;
+        let mut followed = 0;
+        while let Some(part) = remaining.pop_front() {
+            match &*part {
+                "." => {}
+                // The first component names the bundle, which a link must not leave.
+                ".." if current.components().count() > 1 => {
+                    current.pop();
+                }
+                ".." => return Err(UNSAFE_LINK),
+                _ => {
+                    current.push(&part);
+                    if let Some(target) = self.links.get(&current) {
+                        current.pop();
+                        followed += 1;
+                        if followed > MAX_LINKS_PER_PATH {
+                            return Err(UNSAFE_LINK);
+                        }
+                        let mut next = link_parts(target)?;
+                        next.append(&mut remaining);
+                        remaining = next;
+                        continue;
+                    }
+                    let kind = fs::symlink_metadata(self.dir.join(&current))
+                        .map_err(|_| UNSAFE_LINK)?
+                        .file_type();
+                    if !kind.is_dir() && !(kind.is_file() && remaining.is_empty()) {
+                        return Err(UNSAFE_LINK);
+                    }
+                }
+            }
+        }
+        // A folder that contains itself has no end for a program that follows links.
+        if link.starts_with(&current) {
+            return Err(UNSAFE_LINK);
         }
         Ok(())
     }
@@ -402,11 +569,27 @@ impl<'a> Tree<'a> {
                 let size = file.metadata()?.len();
                 self.add(&name, Entry::File(size), &mut file, cancel)?;
             } else {
-                self.add(&name, Entry::Other, &mut io::empty(), cancel)?;
+                let entry = if kind.is_symlink() {
+                    Entry::link(std::fs::read_link(&full)?.as_os_str().as_encoded_bytes())
+                } else {
+                    Entry::Other
+                };
+                self.add(&name, entry, &mut io::empty(), cancel)?;
             }
         }
         Ok(())
     }
+}
+
+/// Absolute targets have an empty first part, which is unsafe.
+fn link_parts(target: &str) -> Result<VecDeque<String>, Error> {
+    let target = target.strip_suffix('/').unwrap_or(target);
+    let parts: VecDeque<_> = target.split('/').map(str::to_owned).collect();
+    let safe = |part: &String| matches!(&**part, "." | "..") || safe_path(part).is_ok();
+    if parts.len() > MAX_LINKS_PER_PATH || !parts.iter().all(safe) {
+        return Err(UNSAFE_LINK);
+    }
+    Ok(parts)
 }
 
 /// Limits headers and skipped files too, not only the files that are installed.
@@ -451,7 +634,7 @@ fn deb_data(mut file: File) -> Result<impl Read, Error> {
 }
 
 fn check_zip(
-    zip: &mut zip::ZipArchive<File>,
+    zip: &mut zip::ZipArchive<Metered>,
     mut file: File,
     cancel: &Cancellation,
 ) -> Result<(), Error> {

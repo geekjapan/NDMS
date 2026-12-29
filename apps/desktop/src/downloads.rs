@@ -106,6 +106,7 @@ enum View {
 pub(crate) struct Downloads {
     project_plugins: project_plugins::Panel,
     store: Option<Store>,
+    logs: Option<PathBuf>,
     initializing: bool,
     view: View,
     catalog: Option<Catalog>,
@@ -151,7 +152,7 @@ struct Worker {
 enum Outcome {
     Plugin(project_plugins::Ready),
     Catalog(Catalog, BTreeSet<Key>),
-    Installed(Vec<Installed>, &'static str),
+    Installed(Vec<Installed>, String),
     Review(Plan),
     Preview(Preview),
 }
@@ -201,6 +202,7 @@ impl Downloads {
         Self {
             project_plugins: project_plugins::Panel::default(),
             store: state_root.map(|root| Store::new(root.join("catalog"))),
+            logs: state_root.map(|root| root.join(crate::settings::storage::LOGS)),
             initializing: true,
             view: if state_root.is_some() {
                 View::Catalog
@@ -667,6 +669,9 @@ impl Downloads {
                                         }
                                     } else if item.key.kind == Kind::Plugin {
                                         ui.label("Choose this bundle from the VST3 picker to review its contents before scanning.");
+                                        if let Some(text) = skipped_items(item, language) {
+                                            ui.label(text);
+                                        }
                                     }
                                 },
                             );
@@ -861,19 +866,31 @@ impl Downloads {
             && let (Some(store), Some(plan)) = (self.store.clone(), self.confirmation.take())
         {
             let typed = std::mem::take(&mut self.typed);
+            let logs = self.logs.clone();
             self.start_job(ctx, includes_sample_pack(&plan), move |cancel, progress| {
-                store
-                    .apply(plan, &typed, cancel, progress)
-                    .map(|installed| {
-                        Outcome::Installed(
-                            installed,
-                            if confirm == "INSTALL" {
-                                "Installation complete."
-                            } else {
-                                "Removal complete."
-                            },
-                        )
-                    })
+                let added: BTreeSet<_> = plan
+                    .packages()
+                    .iter()
+                    .map(|item| item.key.clone())
+                    .collect();
+                let installed = store.apply(plan, &typed, cancel, progress)?;
+                let mut message = String::from(if confirm == "INSTALL" {
+                    "Installation complete."
+                } else {
+                    "Removal complete."
+                });
+                for item in installed.iter().filter(|item| added.contains(&item.key)) {
+                    if let Some(text) = skipped_items(item, Language::English) {
+                        let text = format!("{} {}: {text}", item.name, item.version);
+                        message.push('\n');
+                        message.push_str(&text);
+                        // The receipt keeps the same facts, so a log that fails loses nothing.
+                        if let Some(logs) = &logs {
+                            let _ = append_log(logs, &text);
+                        }
+                    }
+                }
+                Ok(Outcome::Installed(installed, message))
             });
         } else if modal.inner.1 || modal.should_close() {
             self.confirmation = None;
@@ -932,7 +949,9 @@ impl Downloads {
         if let Some(store) = self.store.clone() {
             self.start(ctx, move |cancel, _| {
                 cancel.check()?;
-                store.installed().map(|items| Outcome::Installed(items, ""))
+                store
+                    .installed()
+                    .map(|items| Outcome::Installed(items, String::new()))
             });
         }
     }
@@ -1089,7 +1108,7 @@ impl Downloads {
                 }
                 self.set_installed(items);
                 if !message.is_empty() {
-                    self.notice = Some(Ok(message.into()));
+                    self.notice = Some(Ok(message));
                 }
             }
             Ok(Outcome::Review(plan)) => {
@@ -1109,6 +1128,34 @@ impl Drop for Downloads {
             worker.cancel.cancel();
         }
     }
+}
+
+/// Names what an archive had beside its plug-in, if anything was left out.
+fn skipped_items(item: &Installed, language: Language) -> Option<String> {
+    let skipped = &item.skipped;
+    if skipped.is_empty() {
+        return None;
+    }
+    let mut names = skipped.names.join(", ");
+    if skipped.count > skipped.names.len() {
+        names.push_str(", …");
+    }
+    let text =
+        language.text("Items outside the plug-in that were not installed ({count}): {names}");
+    Some(
+        text.replace("{count}", &skipped.count.to_string())
+            .replace("{names}", &names),
+    )
+}
+
+fn append_log(folder: &Path, line: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    std::fs::create_dir_all(folder)?;
+    let mut log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(folder.join("plugin-install.log"))?;
+    writeln!(log, "{line}")
 }
 
 fn included_skill(package: &Package) -> bool {
@@ -1394,7 +1441,7 @@ mod tests {
             downloads.start_job(&ctx, tracks_folder, move |cancel, _| {
                 paused.recv().unwrap();
                 cancel.check()?;
-                Ok(Outcome::Installed(vec![], "Complete"))
+                Ok(Outcome::Installed(vec![], "Complete".into()))
             });
             downloads.set_sample_folder(Some(temp.path()));
             assert!(downloads.active.as_ref().unwrap().cancel.check().is_ok());
@@ -1790,7 +1837,7 @@ mod tests {
         app.downloads = Downloads::new(Some(root.path()));
         app.downloads.initializing = false;
         app.settings.open();
-        let show = |app: &mut crate::Desktop, target: Option<NodeId>| -> Vec<(NodeId, Node)> {
+        let frame = |app: &mut crate::Desktop, target: Option<NodeId>| {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -1808,8 +1855,16 @@ mod tests {
                     .collect(),
                 ..Default::default()
             };
-            let output = ctx.run(input, |ctx| app.settings_window(ctx, true, &mut vec![]));
+            ctx.run(input, |ctx| app.settings_window(ctx, true, &mut vec![]))
+        };
+        let show = |app: &mut crate::Desktop, target: Option<NodeId>| -> Vec<(NodeId, Node)> {
+            let output = frame(app, target);
             output.platform_output.accesskit_update.unwrap().nodes
+        };
+        let drawn = |app: &mut crate::Desktop, text: &str| {
+            frame(app, None).shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(shape) if shape.galley.text() == text)
+            })
         };
         let find = |nodes: &[(NodeId, Node)], label: &str| {
             let mut found = nodes.iter().filter(|(_, node)| node.label() == Some(label));
@@ -1829,6 +1884,7 @@ mod tests {
         app.downloads.set_catalog(load_plugins(&path, &plugins));
         let count = |count| format!("{plain}\nPlug-ins you can install: {count}");
         assert_eq!(badge(&mut app), count(2));
+        assert!(drawn(&mut app, "2"));
         // Another registry does not list plug-ins, so the count stays.
         let theme = load_theme_fixture(&root.path().join("themes.json"), theme_fixture());
         app.downloads.set_catalog(theme);
@@ -1843,6 +1899,7 @@ mod tests {
         app.downloads
             .set_catalog(load_plugins(&path, &plugins[..2]));
         assert_eq!(badge(&mut app), plain);
+        assert!(!drawn(&mut app, "2") && !drawn(&mut app, "0"));
 
         let page = find(&show(&mut app, None), "Downloads").0;
         show(&mut app, Some(page));

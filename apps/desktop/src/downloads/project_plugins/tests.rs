@@ -69,6 +69,11 @@ fn catalog(root: &Path) -> Catalog {
 }
 
 fn catalog_with(root: &Path, bundles: &[&str]) -> Catalog {
+    catalog_beside(root, bundles, &[])
+}
+
+/// `others` are archive entries that the catalog does not declare.
+fn catalog_beside(root: &Path, bundles: &[&str], others: &[&str]) -> Catalog {
     let (platform, module) = match (std::env::consts::OS, std::env::consts::ARCH) {
         ("macos", _) => ("macos-universal", "MacOS/Test"),
         ("linux", "x86_64") => ("linux-x64", "x86_64-linux/Test.so"),
@@ -77,13 +82,14 @@ fn catalog_with(root: &Path, bundles: &[&str]) -> Catalog {
         ("windows", "aarch64") => ("windows-arm64", "arm64-win/Test.vst3"),
         _ => unreachable!(),
     };
-    let modules: Vec<_> = bundles
+    let mut modules: Vec<_> = bundles
         .iter()
         .map(|bundle| {
             let module = module.replace("Test", bundle.trim_end_matches(".vst3"));
             format!("{bundle}/Contents/{module}")
         })
         .collect();
+    modules.extend(others.iter().map(|name| name.to_string()));
     let bytes = archive(&modules.iter().map(String::as_str).collect::<Vec<_>>());
     let entry = |id: &str, name: &str| {
         json!({
@@ -299,6 +305,35 @@ fn dismissing_or_switching_projects_discards_the_review() {
     assert!(app.downloads.installed.is_empty());
     assert!(button(&mut app, &ctx, "Review in Downloads").is_none());
     assert!(!session(&app).can_undo());
+}
+
+/// Nota copies only the declared bundles. See `PluginStore.Place`.
+#[test]
+fn f1687_items_left_out_of_an_installation_are_named() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = fixture(tmp.path());
+    app.downloads_visible = true;
+    app.downloads.view = View::ProjectPlugins;
+    let others = ["Third.vst3/module", "Fourth.vst3/module", "README.txt"];
+    app.downloads.catalog = Some(catalog_beside(tmp.path(), &["Test.vst3"], &others));
+    click(&mut app, &ctx, PLAN);
+    settle(&mut app, &ctx);
+    app.downloads.typed = "INSTALL".into();
+    click(&mut app, &ctx, "Install");
+    settle(&mut app, &ctx);
+    let line = "Fixture 1.0: Items outside the plug-in that were not installed (2): \
+                Third.vst3, Fourth.vst3";
+    let shown = app.downloads.notice.as_ref().unwrap().as_ref().unwrap();
+    assert_eq!(shown, &format!("Installation complete.\n{line}"));
+    let log = fs::read_to_string(tmp.path().join("logs/plugin-install.log")).unwrap();
+    assert_eq!(log, format!("{line}\n"));
+    // The receipt keeps the names after a restart.
+    let store = app.downloads.store.as_ref().unwrap();
+    let kept = store.installed().unwrap();
+    assert_eq!(
+        crate::downloads::skipped_items(&kept[0], crate::settings::Language::Japanese).unwrap(),
+        "導入しなかったプラグイン以外の項目（2 件）: Third.vst3, Fourth.vst3"
+    );
 }
 
 #[test]
