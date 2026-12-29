@@ -249,6 +249,24 @@ impl McpServer {
         Ok(())
     }
 
+    /// Let clients read back the proposals that they sent and the owner has not decided on.
+    pub fn publish_script_drafts(&mut self, drafts: Vec<crate::PendingUserTool>) -> io::Result<()> {
+        if !drafts.is_empty()
+            && (!self.toolsets.includes("scripting")
+                || !drafts.iter().all(crate::PendingUserTool::valid))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid user tool draft publication",
+            ));
+        }
+        self.catalogs
+            .lock()
+            .expect("MCP catalog lock")
+            .script_drafts = drafts.into();
+        Ok(())
+    }
+
     /// Permit owner review for writes to the desktop Browser preset store.
     pub fn set_preset_save_enabled(&mut self, enabled: bool) {
         let enabled = enabled && self.toolsets.includes("library");
@@ -940,6 +958,16 @@ impl McpServer {
                 read: Arc::new(read),
             });
         }
+    }
+
+    /// Report the files loaded and in total for a track's Mosaic while its graph is prepared.
+    /// The counts apply to this revision only.
+    pub fn set_mosaic_loading(&mut self, loading: Option<(Stamp, TrackId, [usize; 2])>) {
+        self.catalogs
+            .lock()
+            .expect("MCP catalog lock")
+            .host
+            .mosaic_loading = loading;
     }
 
     /// Separately authorize control of monitoring previously approved record input.
@@ -1831,6 +1859,7 @@ impl Drop for McpServer {
             catalogs.diagnostics = None;
             catalogs.host.midi_effects = None;
             catalogs.host.instruments = None;
+            catalogs.host.mosaic_loading = None;
             catalogs.host.set_appearance_view(None);
         }
         *self.stamp.lock().expect("MCP stamp lock") = None;

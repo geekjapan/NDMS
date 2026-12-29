@@ -6,8 +6,8 @@ mod action;
 pub use action::{ActionQueue, ActionSender, DeviceAction};
 mod builtin_actions;
 pub use builtin_actions::{
-    LevelMeasurement, STRATA_LAYER_GAIN_DB, accepts_builtin_action, accepts_live_action,
-    builtin_actions,
+    LevelMeasurement, STRATA_LAYER_GAIN, STRATA_LAYER_GAIN_DB, accepts_builtin_action,
+    accepts_live_action, builtin_actions,
 };
 mod auto_pan;
 pub use auto_pan::orbit_lfo_preview;
@@ -15,7 +15,7 @@ mod color;
 #[path = "dynamics/compressor/observer.rs"]
 mod compressor_observer;
 mod delay;
-pub use delay::{ChamberIrPreview, encode_chamber_ir};
+pub use delay::{ChamberIrPreview, encode_chamber_ir, encode_cut_chamber_ir};
 mod device_text;
 mod dynamics;
 mod eq;
@@ -257,6 +257,11 @@ pub trait Processor: Send + std::any::Any {
         }
     }
 
+    /// The numerator of the signature at the next processing span. Nota's Strata and Auto
+    /// Shift count a bar as that many quarter beats, whatever the denominator, and every
+    /// other device by [`ProcessContext::beats_per_bar`]. Without it they use that too.
+    fn set_bar_numerator(&mut self, _numerator: u32) {}
+
     /// Read-only CV value from the last completed processing span.
     fn cv_output(&self, _index: u32) -> Option<f32> {
         None
@@ -273,6 +278,9 @@ pub trait Processor: Send + std::any::Any {
     fn device_action(&mut self, _id: u32, _index: i32, _value: f32) -> bool {
         false
     }
+
+    /// Play a recorded layer at another gain. None returns to the layer's own.
+    fn hold_layer_gain(&mut self, _layer: usize, _gain_db: Option<f32>) {}
 
     fn enable_compressor_observation(&mut self) -> Option<CompressorObserver> {
         None
@@ -438,12 +446,6 @@ pub fn builtin_parameter_mappable(device: &Value, parameter: usize) -> bool {
     })
 }
 
-/// Whether a saved built-in address can be mapped in its default mode.
-pub fn builtin_parameter_mappable_in_default_mode(device: &Value, parameter: usize) -> bool {
-    authored_builtin_parameters(device)
-        .is_some_and(|(kind, _)| builtin_parameter_mappable_with(kind, parameter, |_| None))
-}
-
 fn authored_builtin_parameters(device: &Value) -> Option<(u32, &[Value])> {
     if !device["pluginId"].is_null()
         || !device["state"].is_null()
@@ -522,7 +524,13 @@ fn factory(id: &str) -> Option<Factory> {
     })
 }
 
+struct ParameterState {
+    value: f32,
+    touched: bool,
+}
+
 pub struct Effect {
+    parameters: Box<[ParameterState]>,
     id: Option<&'static str>,
     processor: Option<Box<dyn Processor>>,
     sample_rate: f64,
@@ -579,6 +587,7 @@ impl Effect {
             return Ok(Self {
                 id,
                 processor: None,
+                parameters: Box::default(),
                 sample_rate,
                 observation: None,
                 actions: None,
@@ -602,7 +611,26 @@ impl Effect {
             // Control-thread snapshots also need the routing status before first render.
             processor.set_midi_key(MidiKey::TuningInput(MidiTuningInput::default()));
         }
+        let parameters = builtin_parameters(kind as u32)
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+            .map(|(index, info)| ParameterState {
+                value: device["params"][index].as_f64().map_or_else(
+                    || {
+                        if kind == 16 && index == 10 {
+                            0.0
+                        } else {
+                            info.default
+                        }
+                    },
+                    |value| value as f32,
+                ),
+                touched: false,
+            })
+            .collect();
         Ok(Self {
+            parameters,
             id: Some(id),
             processor: Some(processor),
             sample_rate,
@@ -721,7 +749,58 @@ impl Effect {
             && let Some(processor) = self.processor.as_deref_mut()
             && processor.supports_parameter(index)
         {
+            if let Some(state) = self.parameters.get_mut(index as usize) {
+                state.value = value;
+                if state.touched {
+                    return;
+                }
+            }
             processor.set_parameter(index, value);
+        }
+    }
+
+    /// Enumerate controls that can change without rebuilding the playing graph.
+    pub fn preview_controls(
+        &self,
+    ) -> impl Iterator<Item = (u32, std::ops::RangeInclusive<f32>)> + '_ {
+        self.id
+            .and_then(|id| DEVICE_IDS.iter().position(|&name| name == id))
+            .and_then(|kind| builtin_parameters(kind as u32))
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+            .filter(|(i, info)| {
+                info.flags
+                    & (ParameterInfo::CONFIG
+                        | ParameterInfo::EDITOR_VIEW
+                        | ParameterInfo::DISPLAY_STATE)
+                    == 0
+                    && info.minimum < info.maximum
+                    && self.supports_parameter(*i as u32)
+            })
+            .map(|(i, info)| (i as u32, info.minimum..=info.maximum))
+            .chain(
+                (0..builtin_actions::STRATA_LAYERS)
+                    .filter(|_| self.id == Some("strata"))
+                    .map(|layer| (STRATA_LAYER_GAIN + layer, STRATA_LAYER_GAIN_DB)),
+            )
+    }
+
+    /// Override a prepared control until release, then resume the latest underlying value.
+    pub fn preview_parameter(&mut self, index: u32, value: Option<f32>) {
+        if let Some(layer) = index.checked_sub(STRATA_LAYER_GAIN) {
+            if let Some(processor) = self.processor.as_deref_mut()
+                && value.is_none_or(f32::is_finite)
+            {
+                processor.hold_layer_gain(layer as usize, value);
+            }
+        } else if let Some(state) = self.parameters.get_mut(index as usize)
+            && let Some(processor) = self.processor.as_deref_mut()
+            && processor.supports_parameter(index)
+            && value.is_none_or(f32::is_finite)
+        {
+            state.touched = value.is_some();
+            processor.set_parameter(index, value.unwrap_or(state.value));
         }
     }
 
@@ -737,6 +816,13 @@ impl Effect {
     pub fn set_midi_key(&mut self, key: MidiKey) {
         if let Some(processor) = self.processor.as_deref_mut() {
             processor.set_midi_key(key);
+        }
+    }
+
+    /// Set the signature's numerator for the next processing span.
+    pub fn set_bar_numerator(&mut self, numerator: u32) {
+        if let Some(processor) = self.processor.as_deref_mut() {
+            processor.set_bar_numerator(numerator);
         }
     }
 

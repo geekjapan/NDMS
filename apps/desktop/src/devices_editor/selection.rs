@@ -14,7 +14,7 @@ use ndms_session::{
 };
 
 use super::{
-    Card, CardLayout, Chain, DeviceEditor, card_name,
+    Card, Chain, DeviceEditor, card_name,
     clipboard::{self, Action},
     is_plugin, kind, rack_kind, stage_values, track_name,
     transfer::{DeviceDrag, HeaderDrag, effect_transfer_commands},
@@ -132,7 +132,7 @@ impl DeviceEditor {
         }
     }
 
-    fn show_selection(&mut self, ids: Vec<DeviceId>) {
+    pub(super) fn show_selection(&mut self, ids: Vec<DeviceId>) {
         self.select_one(ids.first().copied());
         self.selection.members = ids;
         self.reveal = self.selected;
@@ -294,16 +294,6 @@ impl DeviceEditor {
                                 .collect();
                             move_to_track_menu(ui, chain, &selected, commands);
                         });
-                        #[cfg(any(
-                            target_os = "macos",
-                            all(
-                                any(windows, target_os = "linux"),
-                                any(target_arch = "x86_64", target_arch = "aarch64")
-                            )
-                        ))]
-                        if self.selected == Some(card.id) {
-                            self.plugins.show_master_parameters(ui, session, card);
-                        }
                         if self.is_selected(card.id) && kind(card) == Some(4) && !is_plugin(card) {
                             let observer = self
                                 .device_meters
@@ -322,9 +312,8 @@ impl DeviceEditor {
                                 });
                             }
                         }
-                        if self.selected == Some(card.id) && rack_kind(card).is_some() {
-                            let _text = crate::theme::device_card_text(ui);
-                            self.card_body(ui, card, chain, commands, CardLayout::default());
+                        if self.selected == Some(card.id) {
+                            self.master_card(ui, card, chain, commands);
                         }
                     });
                 }
@@ -985,12 +974,6 @@ fn move_to_track_menu(
             }
             has_destination = true;
             let name = track_name(destination, index);
-            if selected.iter().any(|member| {
-                ndms_session::effect_uses_sidechain(chain.node, member.stage, member.slot, index)
-            }) {
-                ui.add_enabled(false, Button::new(format!("{name} (sidechain source)")));
-                continue;
-            }
             if ui.button(name).clicked() {
                 commands.extend(effect_transfer_commands(
                     selected,
@@ -1029,7 +1012,7 @@ fn chain_cards(chain: Chain<'_>) -> Vec<Card<'_>> {
     track_cards(chain.session, chain.track, chain.node)
 }
 
-fn track_cards<'a>(
+pub(super) fn track_cards<'a>(
     session: &ProjectSession,
     track: TrackId,
     node: &'a serde_json::Value,

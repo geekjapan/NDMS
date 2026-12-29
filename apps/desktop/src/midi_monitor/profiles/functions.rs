@@ -111,52 +111,21 @@ pub(super) const FUNCTIONS: &[Function] = &[
     button("transport.metronome", "Metronome", "Transport", Metronome),
     button("file.save", "Save project", "File", Save),
     button("transport.tapTempo", "Tap tempo", "Transport", TapTempo),
-    button(
-        "view.arrangement",
-        "Show Arrangement",
-        "View",
-        ShowView(crate::View::Arrangement),
-    ),
-    button(
-        "view.session",
-        "Show Session",
-        "View",
-        ShowView(crate::View::Session),
-    ),
-    button(
-        "view.modular",
-        "Show Modular",
-        "View",
-        ShowView(crate::View::Modular),
-    ),
-    button("view.showPlayhead", "Show playhead", "View", ShowPlayhead),
-    button("prefs.audio", "Audio settings", "Settings", AudioSettings),
-    button(
-        "prefs.shortcuts",
-        "Shortcut settings",
-        "Settings",
-        ShortcutSettings,
-    ),
     button("jog", "Jog wheel", "Navigation", Jog(0)),
 ];
 
-impl Action {
-    pub(in crate::midi_monitor) fn palette_command(self) -> Option<crate::settings::Shortcut> {
-        use crate::{View, settings::Shortcut};
-        match self {
-            ShowView(View::Arrangement) => Some(Shortcut::ShowArrangement),
-            ShowView(View::Session) => Some(Shortcut::ShowSession),
-            ShowView(View::Modular) => Some(Shortcut::ShowModular),
-            ShowPlayhead => Some(Shortcut::ShowPlayhead),
-            AudioSettings => Some(Shortcut::AudioSettings),
-            ShortcutSettings => Some(Shortcut::KeySettings),
-            _ => None,
-        }
-    }
+/// Every command a button can run. The rest of the palette follows the controller's own table.
+pub(super) fn commands() -> impl Iterator<Item = Function> {
+    let own = || FUNCTIONS.iter().copied().filter(|f| f.is_command());
+    let palette = crate::palette::commands::CATALOG
+        .iter()
+        .map(|&(command, title, category, id, _)| button(id, title, category, Palette(command)));
+    own().chain(palette.filter(move |f| !own().any(|known| known.id == f.id)))
 }
 
 pub(super) fn function(role: Role) -> Option<Function> {
-    FUNCTIONS.iter().find(|f| f.role == role).copied()
+    let known = FUNCTIONS.iter().copied().find(|f| f.role == role);
+    known.or_else(|| commands().find(|f| f.role == role))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -215,10 +184,15 @@ pub(super) fn read(entry: &Value) -> Option<Role> {
         } else {
             role
         };
-        FUNCTIONS
-            .iter()
-            .find(|f| f.id == id && f.is_command() == (role == "command"))
-            .map(|f| f.role)
+        let found = if role == "command" {
+            commands().find(|f| f.id == id)
+        } else {
+            FUNCTIONS
+                .iter()
+                .copied()
+                .find(|f| f.id == id && !f.is_command())
+        };
+        found.map(|f| f.role)
     };
     let role = entry["role"].as_str()?;
     let right = lookup(role, "command")?;
@@ -245,6 +219,33 @@ mod tests {
     };
     use serde_json::json;
 
+    impl crate::Desktop {
+        /// Press a button that a controller profile puts a command on.
+        pub(crate) fn press_controller_command(&mut self, id: &str, ctx: &eframe::egui::Context) {
+            let entry = json!({"role":"command", "command":id});
+            let Some(Role::Action(action)) = read(&entry) else {
+                panic!("a profile cannot use {id}")
+            };
+            self.dispatch_profile_action(ctx, action, false);
+        }
+    }
+
+    #[test]
+    fn f1055_a_button_can_hold_every_palette_command() {
+        let mut ids = std::collections::BTreeSet::new();
+        for command in commands() {
+            assert!(ids.insert(command.id), "{} is listed twice", command.id);
+            let mut entry = json!({});
+            command.write(&mut entry, false);
+            assert!(read(&entry) == Some(command.role), "{}", command.id);
+            assert_eq!(function(command.role).unwrap().id, command.id);
+        }
+        for (_, _, _, id, _) in crate::palette::commands::CATALOG {
+            assert!(ids.contains(id), "{id} is missing");
+        }
+        assert!(read(&json!({"role":"command", "command":"roll.unknown"})).is_none());
+    }
+
     #[test]
     fn f1055_controller_palette_views_obey_desktop_focus_and_leave_history_untouched() {
         let (mut app, ctx) = keylab_for_test(json!({"formatVersion":39,"tracks":[{"type":0}]}));
@@ -265,7 +266,7 @@ mod tests {
                         ..Default::default()
                     },
                     |ctx| {
-                        app.dispatch_profile_action(ctx, action);
+                        app.dispatch_profile_action(ctx, action, false);
                     },
                 );
                 assert_eq!(app.view, if focused { expected } else { before });
@@ -326,17 +327,17 @@ mod tests {
         let (mut app, ctx) = keylab_for_test(
             json!({"formatVersion":39,"tracks":[{"type":0},{"type":0},{"type":0}]}),
         );
-        app.dispatch_profile_action(&ctx, turn(125).unwrap());
+        app.dispatch_profile_action(&ctx, turn(125).unwrap(), false);
         let workspace = app.workspace.as_ref().unwrap();
         assert_eq!(workspace.selected_track(), workspace.session.track_id(0));
-        app.dispatch_profile_action(&ctx, turn(127).unwrap());
+        app.dispatch_profile_action(&ctx, turn(127).unwrap(), false);
         let workspace = app.workspace.as_ref().unwrap();
         assert_eq!(workspace.selected_track(), workspace.session.track_id(2));
-        app.dispatch_profile_action(&ctx, Tempo(1));
+        app.dispatch_profile_action(&ctx, Tempo(1), false);
         assert_eq!(app.workspace.as_ref().unwrap().song.base_bpm, 121.0);
-        app.dispatch_profile_action(&ctx, Undo);
+        app.dispatch_profile_action(&ctx, Undo, false);
         assert_eq!(app.workspace.as_ref().unwrap().song.base_bpm, 120.0);
-        app.dispatch_profile_action(&ctx, Redo);
+        app.dispatch_profile_action(&ctx, Redo, false);
         assert_eq!(app.workspace.as_ref().unwrap().song.base_bpm, 121.0);
     }
 }

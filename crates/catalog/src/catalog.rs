@@ -18,8 +18,10 @@ const MAX_ENTRIES: usize = 4096;
 pub(crate) const MAX_THEME_BYTES: u64 = 256 * 1024;
 pub(crate) const MAX_SKILL_ZIP_BYTES: u64 = 2 * 1024 * 1024;
 pub(crate) const MAX_SKILL_BYTES: u64 = 1024 * 1024;
-pub(crate) const MAX_PACK_BYTES: u64 = 64 * 1024 * 1024;
-pub(crate) const MAX_PACK_EXPANDED_BYTES: u64 = 256 * 1024 * 1024;
+/// The largest file that a GitHub release can hold. Public packages come only from there.
+pub(crate) const MAX_PACK_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Counts every file of an archive, installed or not. This stops decompression bombs.
+pub(crate) const MAX_PACK_EXPANDED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -73,6 +75,15 @@ impl Package {
 
     pub fn sha256(&self) -> Option<&str> {
         self.asset.as_ref().map(|asset| asset.sha256.as_str())
+    }
+
+    /// Whether installing this plug-in opens a disk image and accepts its license agreement.
+    pub fn opens_disk_image(&self) -> bool {
+        self.key.kind == Kind::Plugin
+            && self
+                .asset
+                .as_ref()
+                .is_some_and(crate::payload::plugin::opens_disk_image)
     }
 
     pub fn asset_location(&self) -> Option<&str> {

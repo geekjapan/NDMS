@@ -60,7 +60,8 @@ def display(home):
         os.environ["DISPLAY"] = f":{number}"
         with process("openbox", stdout=subprocess.DEVNULL) as wm:
             deadline = time.monotonic() + 10
-            while subprocess.run(["wmctrl", "-m"], capture_output=True, timeout=2).returncode:
+            while b"window id" not in subprocess.run(["xprop", "-root", "_NET_SUPPORTING_WM_CHECK"],
+                                                     capture_output=True, timeout=2).stdout:
                 if wm.poll() is not None or time.monotonic() >= deadline:
                     raise RuntimeError("Openbox did not start")
                 time.sleep(0.05)

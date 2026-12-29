@@ -169,6 +169,67 @@ pub struct Snapshot {
     pub hosted_callback_exceeds_pipeline: bool,
 }
 
+/// The tempo and signature a launched scene gave the transport.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SceneClock {
+    pub bpm: Option<f64>,
+    pub meter: Option<SessionMeter>,
+}
+
+/// The last value of each kind with its count, so a late reader misses neither.
+#[derive(Clone, Copy, Default)]
+struct SceneClockReport {
+    generation: u64,
+    tempos: u64,
+    bpm: f64,
+    meters: u64,
+    meter: [u8; 2],
+}
+
+impl SceneClockReport {
+    fn add(&mut self, generation: u64, change: ndms_engine::SceneClockChange) {
+        self.generation = generation;
+        if let Some(bpm) = change.bpm {
+            self.tempos = self.tempos.wrapping_add(1);
+            self.bpm = bpm;
+        }
+        if let Some(meter) = change.meter {
+            self.meters = self.meters.wrapping_add(1);
+            self.meter = [meter.numerator, meter.denominator];
+        }
+    }
+
+    fn since(self, seen: Self) -> SceneClock {
+        SceneClock {
+            bpm: (self.tempos != seen.tempos).then_some(self.bpm),
+            meter: (self.meters != seen.meters).then_some(SessionMeter {
+                numerator: self.meter[0],
+                denominator: self.meter[1],
+            }),
+        }
+    }
+
+    fn words(self) -> [u64; 5] {
+        [
+            self.generation,
+            self.tempos,
+            self.bpm.to_bits(),
+            self.meters,
+            u16::from_le_bytes(self.meter).into(),
+        ]
+    }
+
+    fn from_words([generation, tempos, bpm, meters, meter]: [u64; 5]) -> Self {
+        Self {
+            generation,
+            tempos,
+            bpm: f64::from_bits(bpm),
+            meters,
+            meter: (meter as u16).to_le_bytes(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum PublishError {
     #[error("graph stamp must be newer than the last published stamp")]
@@ -652,6 +713,7 @@ struct Shared {
     workgroup: ndms_engine::workgroup::DeviceWorkgroup,
     intent: Mailbox<9>,
     snapshot: Mailbox<20>,
+    scene_clock: Mailbox<5>,
     control_alive: AtomicBool,
     accepting_graphs: AtomicBool,
     session_closed: AtomicBool,
@@ -707,6 +769,7 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
         workgroup: Default::default(),
         intent: Mailbox::new(intent.words()),
         snapshot: Mailbox::new(snapshot.words()),
+        scene_clock: Mailbox::new(SceneClockReport::default().words()),
         control_alive: AtomicBool::new(true),
         accepting_graphs: AtomicBool::new(true),
         session_closed: AtomicBool::new(false),
@@ -736,6 +799,7 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
             rejected: 0,
             sample_rate: snapshot.sample_rate,
             cached: Cell::new(snapshot),
+            scene_clock_seen: SceneClockReport::default(),
         },
         AudioEndpoint {
             pending: Some(pending_in),
@@ -754,6 +818,7 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
             stop_version: 0,
             playing: false,
             faulted: false,
+            scene_clock: SceneClockReport::default(),
         },
     )
 }
@@ -788,6 +853,7 @@ pub struct Control {
     rejected: u64,
     sample_rate: f64,
     cached: Cell<Snapshot>,
+    scene_clock_seen: SceneClockReport,
 }
 
 impl Control {
@@ -899,7 +965,7 @@ impl Control {
     pub fn preview_effect_parameters(
         &mut self,
         stamp: GraphStamp,
-        values: &[(ndms_engine::EffectId, u32, f32)],
+        values: &[ndms_engine::EffectTouch],
     ) -> bool {
         self.finish_hosted_attach();
         if stamp != self.intent.stamp
@@ -2001,6 +2067,15 @@ impl Control {
         snapshot
     }
 
+    /// Read what launched scenes set since the last read. A scene takes effect at its launch
+    /// boundary, or at once on a stopped transport. A cancelled launch reports nothing.
+    pub fn take_scene_clock(&mut self) -> Option<SceneClock> {
+        let report = SceneClockReport::from_words(self.shared.scene_clock.read()?);
+        let clock = report.since(std::mem::replace(&mut self.scene_clock_seen, report));
+        (clock != SceneClock::default() && report.generation == self.intent.stamp.generation)
+            .then_some(clock)
+    }
+
     /// Destroy returned graphs on the control thread and report how many were dropped.
     pub fn reclaim(&mut self) -> usize {
         self.finish_hosted_attach();
@@ -2063,6 +2138,7 @@ pub struct AudioEndpoint {
     stop_version: u64,
     playing: bool,
     faulted: bool,
+    scene_clock: SceneClockReport,
 }
 
 impl AudioEndpoint {
@@ -3072,6 +3148,10 @@ impl AudioEndpoint {
         snapshot.session_recording_position = self.session.recording_position(snapshot.position);
         snapshot.looped_frames = self.session.looped_frames;
         self.shared.snapshot.write(snapshot.words());
+        if let Some(change) = graph.renderer.take_scene_clock_change() {
+            self.scene_clock.add(graph.stamp.generation, change);
+            self.shared.scene_clock.write(self.scene_clock.words());
+        }
         if let Some(applied) = &graph.listener_applied
             && !applied.load(std::sync::atomic::Ordering::Relaxed)
         {

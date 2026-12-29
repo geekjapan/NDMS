@@ -516,3 +516,65 @@ fn streamed_wav_blocks_match_resident_samples_and_reject_truncation_or_replaceme
     assert!(Audio::write_wav_header(Vec::new(), 48000, usize::MAX, 2).is_err());
     assert!(Audio::write_wav_header(Vec::new(), 48000, 1, 3).is_err());
 }
+
+// Nota names the track and the effect when a hosted plug-in has no identity
+// (ProjectService.cs 258, 489 and 695).
+#[test]
+fn unidentified_plugin_warnings_name_the_track_and_the_device() {
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion": 39,
+            "master": {"devices": [{"builtinKind": -1, "pluginName": "Bus: Limiter"}]},
+            "tracks": [
+                {"name": "Drum bus", "devices": [
+                    {"builtinKind": 4},
+                    {"builtinKind": -1, "pluginId": "", "pluginName": "Warm Tape"},
+                    {"builtinKind": -1, "pluginName": 7}
+                ]},
+                {"type": 1, "instrument": {"kind": -1, "pluginName": "Old Synth"}}
+            ]
+        }))
+        .unwrap();
+    assert_eq!(
+        document.warnings(),
+        [
+            "Master: plug-in effect \"Bus: Limiter\": missing plug-in ID. Skipping this effect during playback.",
+            "Track 1 \"Drum bus\": plug-in effect \"Warm Tape\": missing plug-in ID. Skipping this effect during playback.",
+            "Track 1 \"Drum bus\": plug-in effect 3: missing plug-in ID. Skipping this effect during playback.",
+            "Track 2: plug-in instrument \"Old Synth\": missing plug-in ID. Using the default synth for playback.",
+        ]
+    );
+}
+
+// Nota warns about each Rhythm voice whose sample cannot be reloaded (ProjectService.cs 1031).
+#[test]
+fn a_damaged_rhythm_sample_is_reported_without_blocking_the_project() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = empty_bundle(directory.path(), "kit.nota");
+    fs::create_dir(root.join("samples")).unwrap();
+    ndms_media::Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.25; 2]; 32],
+    }
+    .write_wav(&root.join("samples/good.wav"))
+    .unwrap();
+    let wav = fs::read(root.join("samples/good.wav")).unwrap();
+    fs::write(root.join("samples/cut.wav"), &wav[..wav.len() - 9]).unwrap();
+    let open = |voices| {
+        let manifest = json!({"formatVersion": 39, "tracks": [
+            {"type": 1, "instrument": {"kind": 12, "voiceSamples": voices}}]});
+        fs::write(root.join("project.json"), manifest.to_string()).unwrap();
+        ProjectDocument::open(&root).unwrap().warnings().to_vec()
+    };
+    let good = json!({"voice": 0, "sample": "samples/good.wav"});
+    assert_eq!(open(json!([good])), Vec::<String>::new());
+    let warnings = open(json!([good, {"voice": 1, "sample": "samples/cut.wav"}]));
+    assert_eq!(warnings.len(), 1);
+    assert!(
+        warnings[0].starts_with(
+            "tracks[0].instrument.voiceSamples[1].sample \"samples/cut.wav\": \
+             couldn't reload this Rhythm voice sample"
+        ),
+        "{warnings:?}"
+    );
+}

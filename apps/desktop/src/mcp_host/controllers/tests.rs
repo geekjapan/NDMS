@@ -297,6 +297,11 @@ fn mcp_controller_uses_desktop_mapping_and_focus_without_hardware()
         json!({"portUid":"test:Synthetic"}),
     );
     assert_eq!(focus["section"], "instrument");
+    assert_eq!(focus["knobMode"], "Device");
+    assert_eq!(
+        (&focus["pageCount"], &focus["pageName"]),
+        (&json!(2), &json!("Main"))
+    );
     assert_eq!(focus["params"].as_array().unwrap().len(), 8);
     let previous = result(
         &mut app,
@@ -462,7 +467,8 @@ fn mcp_controller_profile_reload_remaps_virtual_inputs_and_reports_failed_files(
         json!({"id":"fixture.surface","name":"Fixture Surface","origin":"user","protocol":"generic","source":""}),
     );
     let warnings = listed["warnings"].as_array().unwrap();
-    assert_eq!(warnings.len(), 5);
+    // Nota reads init without a warning (ControllerProfile.cs:188,313-326).
+    assert_eq!(warnings.len(), 4);
     assert!(
         warnings
             .iter()
@@ -505,15 +511,18 @@ fn mcp_controller_profile_reload_remaps_virtual_inputs_and_reports_failed_files(
     );
     inject(&mut app, "Other", "B1 15 7F");
     assert_eq!(controller(&mut app, "Other")["profileId"], "midi-mixer");
-    assert_eq!(
-        result(
-            &mut app,
-            &ctx,
-            "controller_sent",
-            json!({"portName":"Fixture MIDI"})
-        ),
-        ""
-    );
+    // Nota sends init to a matched port, a virtual one included (ControllerService.cs:739).
+    for sent in ["F0 7E 7F 06 01 F7", ""] {
+        assert_eq!(
+            result(
+                &mut app,
+                &ctx,
+                "controller_sent",
+                json!({"portName":"Fixture MIDI"})
+            ),
+            sent
+        );
+    }
 
     inject(
         &mut app,

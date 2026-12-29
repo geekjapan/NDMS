@@ -551,10 +551,11 @@ fn unidentified_plugins_leave_audio_and_later_automation_in_place() {
     let expected = compare_paths(&doc.with_manifest(clean).unwrap(), input.len());
     assert!(expected[64][0] < 0.0);
     assert_eq!(output, expected);
+    // Nota names the track, not a manifest path (ProjectService.cs 258, 489 and 695).
     for location in [
-        "master.devices[0]",
-        "tracks[0].devices[0]",
-        "tracks[1].instrument",
+        "Master: plug-in effect 1",
+        "Track 1: plug-in effect 1",
+        "Track 2: plug-in instrument",
     ] {
         assert!(
             doc.warnings().iter().any(|message| {
@@ -1406,6 +1407,69 @@ fn auto_shift_in_a_master_rack_prefers_its_midi_track_scale_to_an_earlier_track(
     let followed = render(0.25, 1.);
     assert!(followed == render(1., 0.));
     assert!(followed != render(0.25, 0.));
+}
+
+#[test]
+fn rack_previews_override_only_the_addressed_child_and_restore_automation() {
+    let (dir, doc) = bundle(
+        json!({
+            "formatVersion":39,
+            "tracks":[{
+                "audioClips":[{"sample":"samples/level.wav"}],
+                "devices":[{"builtinKind":5,"state":"plugin-states/rack.bin"}],
+                "automation":[{"target":2,"deviceIndex":0,"chain":0,"slot":1,"paramIndex":8,
+                    "points":[{"beat":0,"value":1}]}]
+            }]
+        }),
+        &[("level.wav", &[[0.25, -0.125]; 4096])],
+    );
+    let utility = ndms_racks::Child {
+        kind: 4,
+        ..Default::default()
+    };
+    write_rack(
+        &dir,
+        vec![
+            utility.clone(),
+            utility.clone(),
+            ndms_racks::Child {
+                bypassed: true,
+                ..utility
+            },
+        ],
+    );
+    let mut engine = Renderer::prepare(&doc, RATE).unwrap();
+    let controls: Vec<_> = engine
+        .effect_parameter_previews()
+        .enumerate()
+        .filter(|(_, (_, param, _))| *param == 8)
+        .collect();
+    assert_eq!(controls.len(), 2);
+    assert_ne!(controls[0].1.0, controls[1].1.0);
+    let mut block = [[0.; 2]; 128];
+    for _ in 0..4 {
+        engine.process(&mut block);
+    }
+    let baseline = block[127];
+    assert!(baseline[0] > 0.1 && baseline[1] > 0.05);
+    HEAP_OPS.set(Some(0));
+    engine.set_effect_parameter_preview(controls[1].0, Some(0.));
+    engine.process(&mut block);
+    let active = block[127];
+    engine.set_effect_parameter_preview(controls[1].0, None);
+    engine.process(&mut block);
+    let restored = block[127];
+    engine.set_effect_parameter_preview(controls[0].0, Some(1.));
+    engine.set_effect_parameter_preview(controls[1].0, Some(0.));
+    engine.process(&mut block);
+    let both = block[127];
+    engine.clear_effect_parameter_previews();
+    engine.process(&mut block);
+    assert_eq!(HEAP_OPS.replace(None), Some(0));
+    assert_eq!(active, [baseline[0], -baseline[1]]);
+    assert_eq!(restored, baseline);
+    assert_eq!(both, baseline);
+    assert_eq!(block[127], baseline);
 }
 
 fn shutter_map() -> Value {

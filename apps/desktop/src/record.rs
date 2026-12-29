@@ -332,6 +332,21 @@ impl RecordingState {
         Some((selected, channels))
     }
 
+    /// End the open capture and leave its take waiting for review.
+    #[cfg(test)]
+    pub(crate) fn test_take_awaiting_review(&mut self) {
+        let Phase::Capturing(capture) = std::mem::take(&mut self.phase) else {
+            panic!("no open capture");
+        };
+        let finished = capture.stop_streams().finish();
+        self.phase = Phase::Review(Box::new(Review {
+            origin: finished.origin,
+            recording: finished.recording.unwrap(),
+            report: finished.report,
+            applied: None,
+        }));
+    }
+
     #[cfg(test)]
     pub(crate) fn set_test_count_in(&mut self, bars: u8) {
         self.settings.count_in_bars = bars;
@@ -380,6 +395,39 @@ impl RecordingState {
                 })
                 .collect(),
         );
+    }
+
+    /// Hold the transport with a take that has one finished note.
+    #[cfg(test)]
+    pub(crate) fn start_synthetic_take(
+        &mut self,
+        root: &std::path::Path,
+        session: &ProjectSession,
+    ) {
+        use crate::record::live_midi::tests::event;
+        let span = ndms_recording::RecordingSpan {
+            start: 0,
+            punch_in: None,
+            punch_out: None,
+            loop_frames: None,
+            project_loop: None,
+        };
+        let (mut capture, mut input) =
+            Capture::synthetic_midi_preview(root, session, span, &[0], true);
+        let generation = session.stamp().generation;
+        assert_eq!(input.push(generation, 1, &[event(0, false)]), 1);
+        assert_eq!(input.push(generation, 6_000, &[event(0, true)]), 1);
+        capture.preview_test_clock(24_000);
+        self.phase = Phase::Capturing(Box::new(capture));
+    }
+
+    /// Save the finished take and return the project that holds it.
+    #[cfg(test)]
+    pub(crate) fn save_synthetic_take(&self, path: &std::path::Path) -> ProjectDocument {
+        let Phase::Review(review) = &self.phase else {
+            panic!("missing take: {:?}", self.message);
+        };
+        review.save_to(path, false).unwrap().0
     }
 
     pub(crate) fn busy(&self) -> bool {
