@@ -94,11 +94,21 @@ impl Client {
     }
 
     fn tool(self, name: &str, arguments: Value, stamp: Option<&Value>) -> Value {
+        self.tool_within(TIMEOUT, name, arguments, stamp)
+    }
+
+    fn tool_within(
+        self,
+        reply: Duration,
+        name: &str,
+        arguments: Value,
+        stamp: Option<&Value>,
+    ) -> Value {
         let mut params = json!({"name": name, "arguments": arguments});
         if let Some(stamp) = stamp {
             params["_meta"] = json!({"ndms.dev/expectedStamp": stamp});
         }
-        self.request("tools/call", params)
+        self.request_within(reply, "tools/call", params)
     }
 }
 
@@ -125,10 +135,20 @@ fn owner_at<R: Send>(
     playing: bool,
     scenario: impl FnOnce(Client) -> R + Send,
 ) -> R {
+    owner_within(TIMEOUT, server, session, playing, scenario)
+}
+
+fn owner_within<R: Send>(
+    limit: Duration,
+    server: &mut McpServer,
+    session: &mut ProjectSession,
+    playing: bool,
+    scenario: impl FnOnce(Client) -> R + Send,
+) -> R {
     let client = Client(server.local_addr());
     thread::scope(|scope| {
         let handle = scope.spawn(move || scenario(client));
-        let deadline = Instant::now() + TIMEOUT;
+        let deadline = Instant::now() + limit;
         while !handle.is_finished() && Instant::now() < deadline {
             server.poll_with_transport(
                 session,

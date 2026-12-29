@@ -142,6 +142,14 @@ pub(crate) fn insert(
     plugin_id: PluginId,
     name: Option<&str>,
 ) -> Result<(), SessionError> {
+    if track == TrackId::MASTER {
+        if index != edit.ids.master_audio_devices_mut().len() {
+            return Err(SessionError::InvalidEdit(
+                "Master plug-ins are added at the end",
+            ));
+        }
+        return append_master(edit, plugin_id, name.unwrap_or_default());
+    }
     let effect = effect_row(plugin_id, name)?;
     let track = edit.track_index(track)?;
     let count = edit.ids.0[track].devices(DeviceKind::Audio).len();
@@ -294,19 +302,22 @@ pub(crate) fn apply_preset(
     } else {
         DeviceKind::Instrument
     };
-    let track = edit.track_index(track)?;
-    let device = *edit.ids.0[track]
-        .devices(kind)
-        .get(index.unwrap_or_default())
-        .ok_or(SessionError::InvalidEdit("missing plug-in preset target"))?;
-    let pos = device::position(edit, device)?;
+    let slot = index.unwrap_or_default();
+    let device = if track == TrackId::MASTER {
+        edit.ids.master_audio_devices_mut().get(slot).copied()
+    } else {
+        let track = edit.track_index(track)?;
+        edit.ids.0[track].devices(kind).get(slot).copied()
+    }
+    .ok_or(SessionError::InvalidEdit("missing plug-in preset target"))?;
+    let location = device::Location::resolve(&edit.ids, device)?;
     if existing.is_some_and(|expected| expected != device)
-        || id(device::get(edit, pos))? != Some(plugin)
+        || id(location.node(&edit.manifest))? != Some(plugin)
     {
         return Err(SessionError::InvalidEdit("plug-in preset target changed"));
     }
     set_state(edit, device, None, bytes)?;
-    device::get_mut(edit, pos)?["preset"] = json!(crate::preset::PresetTag::new(
+    location.get_mut(edit)?["preset"] = json!(crate::preset::PresetTag::new(
         String::new(),
         name.into(),
         Vec::new()

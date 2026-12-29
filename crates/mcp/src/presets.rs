@@ -5,10 +5,13 @@
 use std::sync::Arc;
 
 use ndms_session::preset::{
-    self, CustomPreset, PresetPatch, PresetTarget, RackPreset, factory_catalog, read_address,
-    valid_preset_name as valid_name,
+    self, CustomPreset, PresetPatch, PresetTarget, RackPreset, browser_factory_catalog,
+    read_address, valid_preset_name as valid_name,
 };
-use ndms_session::{Command, DeviceKind, PluginId, ProjectSession, Stamp, TrackId, TrackKind};
+use ndms_session::{
+    Command, DeviceKind, PluginId, PreparedFactoryMosaicPreset, ProjectSession, Stamp, TrackId,
+    TrackKind,
+};
 use serde_json::{Value, json};
 
 use crate::{plugin_tools::PluginPublication, tools};
@@ -21,8 +24,7 @@ pub const USER_PRESET_LIMIT: usize = 512;
 
 pub(crate) fn factory_listing() -> Value {
     json!(
-        factory_catalog()
-            .iter()
+        browser_factory_catalog()
             .map(|preset| json!({
                 "id": preset.id,
                 "displayName": preset.name(),
@@ -47,12 +49,13 @@ pub(crate) fn apply_factory(
     args: &Value,
     session: &mut ProjectSession,
     stamp: Stamp,
+    mosaic: Option<PreparedFactoryMosaicPreset>,
 ) -> Result<Value, String> {
     let id = args["id"]
         .as_str()
         .filter(|id| id.len() <= 128)
         .ok_or(UNKNOWN)?;
-    let Some(preset) = factory_catalog().iter().find(|preset| preset.id == id) else {
+    let Some(preset) = browser_factory_catalog().find(|preset| preset.id == id) else {
         return Ok(json!(UNKNOWN));
     };
     let in_place = name == "apply_factory_preset_in_place";
@@ -73,8 +76,47 @@ pub(crate) fn apply_factory(
         };
         (target, None)
     };
-    let command = Command::ApplyDevicePreset { target, patch, tag };
-    Ok(apply(session, stamp, command))
+    let Some(mosaic) = mosaic else {
+        let command = Command::ApplyDevicePreset { target, patch, tag };
+        return Ok(apply(session, stamp, command));
+    };
+    let mut commands = Vec::new();
+    let (track, index) = match target {
+        PresetTarget::InPlace { track, index } => {
+            if !preset::capture_target(session, track, patch.kind, index)
+                .is_ok_and(|(kind, _)| kind == patch.builtin_kind)
+            {
+                return Ok(json!("Preset needs a matching built-in device."));
+            }
+            (track, index)
+        }
+        _ => {
+            let reservation = session.reserve_track();
+            commands.push(Command::CreateReservedTrack {
+                reservation,
+                kind: TrackKind::Instrument,
+                name: patch.instrument_track_name().ok_or(UNKNOWN)?.into(),
+            });
+            commands.push(Command::InsertDevice {
+                track: reservation.id(),
+                kind: DeviceKind::Instrument,
+                builtin_kind: patch.builtin_kind,
+                index: 0,
+            });
+            (reservation.id(), 0)
+        }
+    };
+    commands.push(Command::LoadFactoryMosaicPreset {
+        track,
+        chain: None,
+        preset: mosaic,
+    });
+    commands.push(Command::ApplyDevicePreset {
+        target: PresetTarget::InPlace { track, index },
+        patch,
+        tag,
+    });
+    Ok(apply_all(session, stamp, &commands))
 }
 
 fn apply(session: &mut ProjectSession, stamp: Stamp, command: Command) -> Value {

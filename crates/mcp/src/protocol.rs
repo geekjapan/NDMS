@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use ndms_session::{ProjectSession, Stamp};
+use ndms_session::{FactoryMosaicPreset, PreparedFactoryMosaicPreset, ProjectSession, Stamp};
 use serde_json::{Value, json};
 
 use crate::host_request::{self, HostAction};
@@ -60,7 +60,27 @@ pub(crate) struct Call {
     pub arguments: Value,
     pub expected: Option<Stamp>,
     transfer_catalog: Option<std::sync::Arc<crate::plugin_tools::PluginPublication>>,
+    /// The samples of the factory Mosaic sound in `factory_mosaic`, rendered before queueing.
+    pub mosaic: Option<PreparedFactoryMosaicPreset>,
     toolsets: Toolsets,
+}
+
+impl Call {
+    /// The factory Mosaic sound that this call applies, if its samples have to be rendered.
+    pub fn factory_mosaic(&self) -> Option<&'static FactoryMosaicPreset> {
+        let Target::Builtin(tool) = &self.target else {
+            return None;
+        };
+        let name = matches!(
+            tool.name,
+            "apply_factory_preset" | "apply_factory_preset_in_place"
+        )
+        .then(|| self.arguments["id"].as_str()?.strip_prefix("mosaic/"))
+        .flatten()?;
+        ndms_session::factory_mosaic_presets()
+            .iter()
+            .find(|preset| preset.name == name && preset.program().is_some())
+    }
 }
 
 pub(crate) enum Target {
@@ -260,6 +280,7 @@ pub(crate) fn dispatch(
                     expected,
                     toolsets: *toolsets,
                     transfer_catalog: None,
+                    mosaic: None,
                 });
             } else {
                 return invalid("Unknown or disabled tool");
@@ -292,6 +313,7 @@ pub(crate) fn dispatch(
                         expected,
                         toolsets: *toolsets,
                         transfer_catalog: None,
+                        mosaic: None,
                     }),
                     Ok(Err(validation)) => Dispatch::Reply(tool_response(id, Ok(validation), None)),
                     Err(message) => Dispatch::Reply(tool_response(id, Err(message), None)),
@@ -363,6 +385,7 @@ pub(crate) fn dispatch(
                         expected,
                         toolsets: *toolsets,
                         transfer_catalog: None,
+                        mosaic: None,
                     }),
                     Ok(None) => Dispatch::Reply(tool_response(id, Ok(json!(-1)), None)),
                     Err(message) => Dispatch::Reply(tool_response(id, Err(message.into()), None)),
@@ -390,6 +413,7 @@ pub(crate) fn dispatch(
                         expected,
                         toolsets: *toolsets,
                         transfer_catalog: None,
+                        mosaic: None,
                     }),
                     Err(result) => Dispatch::Reply(tool_response(id, Ok(result), None)),
                 };
@@ -411,6 +435,7 @@ pub(crate) fn dispatch(
                         expected,
                         toolsets: *toolsets,
                         transfer_catalog: None,
+                        mosaic: None,
                     }),
                     Err(message) => Dispatch::Reply(tool_response(id, Err(message), None)),
                 };
@@ -452,6 +477,7 @@ pub(crate) fn dispatch(
                     .as_ref()
                     .filter(|_| tool.name == "move_device_to_track")
                     .cloned(),
+                mosaic: None,
             });
         }
         _ => return Dispatch::Reply(error(id, -32601, "Method not found")),
@@ -608,6 +634,21 @@ impl Call {
                                     ProjectOwnerCommand::DeviceParameters(edit),
                                 )
                             },
+                        )
+                    }
+                    Some(stamp)
+                        if stamp == session.stamp()
+                            && matches!(
+                                tool.name,
+                                "apply_factory_preset" | "apply_factory_preset_in_place"
+                            ) =>
+                    {
+                        crate::presets::apply_factory(
+                            tool.name,
+                            &self.arguments,
+                            session,
+                            stamp,
+                            self.mosaic,
                         )
                     }
                     Some(stamp) if stamp == session.stamp() => tools::edit(

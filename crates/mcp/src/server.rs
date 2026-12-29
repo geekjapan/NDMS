@@ -2063,7 +2063,13 @@ async fn handle_request(request: Request<Incoming>, state: HttpState) -> Reply {
                 None,
             )
         }
-        protocol::Dispatch::Project(call) => {
+        protocol::Dispatch::Project(mut call) => {
+            if let Some(preset) = call.factory_mosaic() {
+                call.mosaic = render_mosaic(preset).await;
+                if call.mosaic.is_none() {
+                    return empty(StatusCode::INTERNAL_SERVER_ERROR);
+                }
+            }
             queue_call(state, call, observed, catalogs.host.version).await
         }
     };
@@ -2084,6 +2090,22 @@ async fn handle_request(request: Request<Incoming>, state: HttpState) -> Reply {
         .header(header::CACHE_CONTROL, "no-store")
         .body(Full::new(Bytes::from(payload)))
         .expect("valid HTTP headers")
+}
+
+/// Render a factory sound away from the project owner, one at a time, until the client leaves.
+async fn render_mosaic(
+    preset: &'static ndms_session::FactoryMosaicPreset,
+) -> Option<ndms_session::PreparedFactoryMosaicPreset> {
+    static RENDERS: Semaphore = Semaphore::const_new(1);
+    let _permit = RENDERS.acquire().await.expect("open Mosaic renderer");
+    let client = Arc::new(());
+    let waiting = Arc::downgrade(&client);
+    let prepared = tokio::task::spawn_blocking(move || {
+        ndms_session::PreparedFactoryMosaicPreset::prepare(preset, || waiting.strong_count() == 0)
+    })
+    .await;
+    drop(client);
+    prepared.ok()?.ok()
 }
 
 async fn queue_call(

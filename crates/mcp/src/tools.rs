@@ -453,8 +453,8 @@ static TOOLS: &[Tool] = &[
         Read,
         "List shipped presets for supported built-in devices."
     ),
-    tool!("apply_factory_preset", ["library"], Change, "Apply a factory preset by id. Instruments create a new track. Effects append to targetTrackId. Returns an empty string on success or a warning.", "id":"string","targetTrackId":"integer?" = 0),
-    tool!("apply_factory_preset_in_place", ["library"], Change, "Apply a factory preset to a matching existing device. Use deviceIndex -1 for the track instrument.", "id":"string","trackId":"integer","deviceIndex":"integer"),
+    tool!("apply_factory_preset", ["library"], Change, "Apply a factory preset by id. Instruments create a new track. Effects append to targetTrackId, which can be the overview's masterTrackId for an audio effect. Returns an empty string on success or a warning.", "id":"string","targetTrackId":"integer?"),
+    tool!("apply_factory_preset_in_place", ["library"], Change, "Apply a factory preset to a matching existing device. Use deviceIndex -1 for the track instrument. The overview's masterTrackId addresses the Master's audio effects.", "id":"string","trackId":"integer","deviceIndex":"integer"),
     tool!("read_preset_state", ["library"], Read, "Read the preset id, name and whether sound parameters changed. Use deviceIndex -1 for the instrument and midiEffect true for a MIDI effect.", "trackId":"integer","deviceIndex":"integer","midiEffect":"boolean?" = false),
     tool!(
         "list_user_presets",
@@ -1228,9 +1228,6 @@ pub(crate) fn edit(
             };
             apply(session, &[Command::SetSampleRoot { track, kind, root }])?;
             Ok(json!(true))
-        }
-        "apply_factory_preset" | "apply_factory_preset_in_place" => {
-            crate::presets::apply_factory(name, args, session, expected)
         }
         "undo" | "redo" => {
             let result = if name == "undo" {
