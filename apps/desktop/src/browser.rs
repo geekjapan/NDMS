@@ -26,7 +26,7 @@ mod results;
 mod sample_index;
 mod sample_player;
 mod spectrum;
-mod system_trash;
+pub(crate) mod system_trash;
 mod tags;
 mod track;
 mod user_dirs;
