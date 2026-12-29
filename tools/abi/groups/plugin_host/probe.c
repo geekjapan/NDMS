@@ -339,11 +339,30 @@ int main(int argc, char **argv) {
     CALL(nota_plugin_param_get);
     test_controls(engine, builtin);
 
-    assert(nota_pluginhost_format_count() == 3);
+    const char *formats[] = {
+        "VST3",
+#ifdef __APPLE__
+        "AudioUnit",
+#endif
+        "VST2"
+    };
+    int format_count = (int)(sizeof formats / sizeof formats[0]);
+    assert(nota_pluginhost_format_count() == format_count);
     CALL(nota_pluginhost_format_count);
-    assert(nota_pluginhost_format_id(0) != NULL && nota_pluginhost_format_id(-1) == NULL);
+    for (int i = 0; i < format_count; i++) {
+        const char *id = nota_pluginhost_format_id(i);
+        assert(id && strcmp(id, formats[i]) == 0);
+    }
+    assert(!nota_pluginhost_format_id(-1) && !nota_pluginhost_format_id(format_count));
     CALL(nota_pluginhost_format_id);
+#ifdef __APPLE__
     assert(strcmp(nota_pluginhost_format_display_name("AudioUnit"), "Audio Unit") == 0);
+#else
+    assert(!nota_pluginhost_format_display_name("AudioUnit"));
+#endif
+    assert(strcmp(nota_pluginhost_format_display_name("VST3"), "VST3") == 0);
+    assert(strcmp(nota_pluginhost_format_display_name("VST2"), "VST2") == 0);
+    assert(!nota_pluginhost_format_display_name(NULL));
     CALL(nota_pluginhost_format_display_name);
     assert(nota_pluginhost_format_is_file_based("VST3") == 1);
     assert(nota_pluginhost_format_is_file_based("AudioUnit") == 0);

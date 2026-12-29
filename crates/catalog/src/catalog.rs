@@ -204,15 +204,21 @@ impl Catalog {
         if index.schema != 1 {
             return Err(Error::Invalid("Unsupported catalog schema"));
         }
-        let count =
-            index.plugins.len() + index.packs.len() + index.themes.len() + index.skills.len();
+        let themes = match index.themes {
+            Some(themes) => themes,
+            None if source.registry_kind() == Some(Kind::Theme) => {
+                return Err(Error::Invalid("Missing themes array in theme catalog"));
+            }
+            None => Vec::new(),
+        };
+        let count = index.plugins.len() + index.packs.len() + themes.len() + index.skills.len();
         if count > MAX_ENTRIES {
             return Err(Error::Invalid("Too many catalog entries"));
         }
         let packages = [
             (Kind::Plugin, index.plugins),
             (Kind::SamplePack, index.packs),
-            (Kind::Theme, index.themes),
+            (Kind::Theme, themes),
             (Kind::Skill, index.skills),
         ];
         let mut found = Vec::new();
@@ -407,10 +413,14 @@ struct Index {
     plugins: Vec<Value>,
     #[serde(default)]
     packs: Vec<Value>,
-    #[serde(default)]
-    themes: Vec<Value>,
+    #[serde(default, deserialize_with = "theme_array")]
+    themes: Option<Vec<Value>>,
     #[serde(default)]
     skills: Vec<Value>,
+}
+
+fn theme_array<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<Vec<Value>>, D::Error> {
+    Vec::deserialize(input).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -701,6 +711,29 @@ fn cleaned_location(location: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn official_theme_index_requires_an_explicit_array_even_when_empty() {
+        let parse =
+            |source, bytes: &[u8]| Catalog::from_bytes(source, bytes, &Cancellation::default());
+        let source = Source::nota(Kind::Theme);
+        for bytes in [
+            br#"{"schema":1}"#.as_slice(),
+            br#"{"schema":1,"themes":null}"#,
+            br#"{"schema":1,"themes":{}}"#,
+        ] {
+            assert!(parse(source.clone(), bytes).is_err());
+        }
+        assert!(
+            parse(source, br#"{"schema":1,"themes":[]}"#)
+                .unwrap()
+                .packages()
+                .is_empty()
+        );
+        assert!(parse(Source::nota(Kind::Plugin), br#"{"schema":1,"plugins":[]}"#).is_ok());
+        let local = Source::loopback("http://127.0.0.1/index.json").unwrap();
+        assert!(parse(local, br#"{"schema":1,"packs":[]}"#).is_ok());
+    }
 
     #[test]
     fn registry_terms_only_fill_missing_official_inline_theme_metadata() {

@@ -11,7 +11,12 @@ use std::sync::{LazyLock, Mutex};
 use super::{atomic_text, cached_string, data_directory, read_text};
 use crate::{NotaResult, guarded};
 
-const FORMATS: &[&CStr] = &[c"AudioUnit", c"VST3", c"VST2"];
+const FORMATS: &[&CStr] = &[
+    c"VST3",
+    #[cfg(target_os = "macos")]
+    c"AudioUnit",
+    c"VST2",
+];
 const XML: &str = "plugins.xml";
 const FAILED: &str = "scan-failed.txt";
 
@@ -643,6 +648,7 @@ pub unsafe extern "C" fn nota_pluginhost_format_display_name(
     format: *const c_char,
 ) -> *const c_char {
     match unsafe { utf8(format) } {
+        #[cfg(target_os = "macos")]
         Some("AudioUnit") => c"Audio Unit".as_ptr(),
         Some("VST2") => c"VST2".as_ptr(),
         Some("VST3") => c"VST3".as_ptr(),
