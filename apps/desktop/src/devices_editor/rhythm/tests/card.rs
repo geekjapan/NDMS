@@ -387,3 +387,45 @@ fn a_built_in_effect_drops_on_the_voice_that_the_fx_tab_shows() {
         assert!(drop(&panel, source).is_none());
     }
 }
+
+/// Nota binds each of these knobs to its parameter (RhythmInstrumentCard.cs 154 and 394,
+/// MacroPanel.cs 168), and a cable held over a bound control links that parameter
+/// (ModularView.Picker.cs 202-215).
+#[test]
+fn a_cable_reaches_every_voice_and_macro_control() {
+    let index = |id: &str| {
+        ndms_instruments::REGISTRATIONS
+            .iter()
+            .find(|entry| entry.kind == KIND)
+            .and_then(|entry| entry.parameters.iter().position(|p| p.id == id))
+            .unwrap()
+    };
+    let reached = |panel: &Panel, label: &str| {
+        let shapes = panel.frame(vec![]).0;
+        let label = tests::text_position(&shapes, label);
+        // The value stands left of its label.
+        (0..60).find_map(|step| {
+            let at = label - egui::vec2(4. * step as f32, 0.);
+            panel.frame(vec![Event::PointerMoved(at)]);
+            assert!(panel.frame(vec![]).1.is_empty());
+            panel.cable.get()
+        })
+    };
+    let mut panel = Panel::new(420.);
+    panel.edit(RhythmEdit::SelectVoice { voice: 2 });
+    assert!(panel.click("Voice controls", Modifiers::NONE).is_empty());
+    for (label, id) in [
+        ("Tune", "v2_tune"),
+        ("Decay", "v2_decay"),
+        ("Punch", "v2_punch"),
+        ("Tone", "v2_tone"),
+        ("Drive", "v2_drive"),
+        ("Level", "v2_level"),
+        ("Pan", "v2_pan"),
+    ] {
+        assert_eq!(reached(&panel, label), Some(index(id)), "{label}");
+    }
+    assert!(panel.click("Macros", Modifiers::NONE).is_empty());
+    panel.click("Macro 3 · 0", Modifiers::NONE);
+    assert_eq!(reached(&panel, "Macro 3"), Some(index("macro3")));
+}

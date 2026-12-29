@@ -62,15 +62,20 @@ pub(super) fn show(
     ui.data_mut(|data| data.insert_temp(id, selected));
     let slot = &editor.macros[selected];
     let stamp = chain.session.stamp();
+    let knob = format!("macro{}", selected + 1);
     ui.push_id(selected, |ui| {
-        if let Some(change) =
-            normalized_number(ui, chain, &slot.name, f64::from(slot.value), |value| {
-                RhythmEdit::SetMacro {
+        if let Some(index) = params.iter().position(|p| p.id == knob)
+            && let Some(change) = normalized_number(
+                ui,
+                chain,
+                (index, &slot.name),
+                f64::from(slot.value),
+                |value| RhythmEdit::SetMacro {
                     index: slot.index,
                     name: None,
                     value: Some(value),
-                }
-            })
+                },
+            )
         {
             edit(change);
         }

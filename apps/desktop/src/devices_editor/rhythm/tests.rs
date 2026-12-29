@@ -8,7 +8,7 @@ use ndms_project::ProjectDocument;
 use ndms_session::{Command, DeviceKind, ProjectSession, RhythmEdit};
 use serde_json::json;
 
-use super::super::{Chain, find_card, parameters, tests};
+use super::super::{Chain, find_card, parameters, parameters::capture_cv_control, tests};
 use super::{KIND, QUIET, Row, STEP_HEIGHT, VELOCITY_HEIGHT, show};
 
 mod card;
@@ -19,6 +19,8 @@ struct Panel {
     session: ProjectSession,
     width: f32,
     scope: Option<[f32; 21]>,
+    /// The parameter that a control-voltage cable held at the pointer would reach.
+    cable: std::cell::Cell<Option<usize>>,
     waveform: std::cell::RefCell<super::source::Source>,
 }
 
@@ -35,6 +37,7 @@ impl Panel {
             session: ProjectSession::new(document),
             width,
             scope: None,
+            cable: Default::default(),
             waveform: Default::default(),
         }
     }
@@ -82,26 +85,29 @@ impl Panel {
                 commands.clear();
                 CentralPanel::default().show(ctx, |ui| {
                     let right = ui.max_rect().right();
-                    show(
-                        ui,
-                        card,
-                        Chain {
-                            session,
-                            track,
-                            tracks,
-                            node,
-                            len: 1,
-                            language: Default::default(),
-                        },
-                        &params,
-                        &mut commands,
-                        super::Live {
-                            waveform: &mut self.waveform.borrow_mut(),
-                            scope: self.scope.as_ref().map_or(&[], |s| &s[..]),
-                            actions: None,
-                        },
-                        None,
-                    );
+                    let cable = capture_cv_control(ui, |ui| {
+                        show(
+                            ui,
+                            card,
+                            Chain {
+                                session,
+                                track,
+                                tracks,
+                                node,
+                                len: 1,
+                                language: Default::default(),
+                            },
+                            &params,
+                            &mut commands,
+                            super::Live {
+                                waveform: &mut self.waveform.borrow_mut(),
+                                scope: self.scope.as_ref().map_or(&[], |s| &s[..]),
+                                actions: None,
+                            },
+                            None,
+                        );
+                    });
+                    self.cable.set(cable.map(|(index, _)| index));
                     assert!(
                         ui.min_rect().right() <= right + 1.0,
                         "card expanded to {} past {right}",

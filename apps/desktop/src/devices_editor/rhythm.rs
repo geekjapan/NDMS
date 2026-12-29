@@ -390,11 +390,11 @@ fn record_drag(ui: &Ui, chain: Chain<'_>, edit: RhythmEdit, released: bool) {
 fn normalized_number(
     ui: &mut Ui,
     chain: Chain<'_>,
-    label: &str,
+    parameter: (usize, &str),
     value: f64,
     change: impl Fn(f32) -> RhythmEdit,
 ) -> Option<RhythmEdit> {
-    number(ui, chain, label, value, Scale::Normalized, change)
+    number(ui, chain, parameter, value, Scale::Normalized, change)
 }
 
 #[derive(Clone, Copy)]
@@ -407,12 +407,14 @@ enum Scale {
 fn number(
     ui: &mut Ui,
     chain: Chain<'_>,
-    label: &str,
+    (index, label): (usize, &str),
     value: f64,
     scale: Scale,
     change: impl Fn(f32) -> RhythmEdit,
 ) -> Option<RhythmEdit> {
-    let (changed, _, touch) = number_with_touch(ui, chain.session.stamp(), label, value, scale);
+    let (changed, response, touch) =
+        number_with_touch(ui, chain.session.stamp(), label, value, scale);
+    super::parameters::cv_control(ui, &response, index);
     if let Some((value, released)) = touch {
         record_drag(ui, chain, change(value as f32), released);
     }
@@ -660,7 +662,9 @@ fn sound(
         }
         if sample && let Some((index, value)) = lookup("reverse") {
             let mut reverse = value >= 0.5;
-            if ui.checkbox(&mut reverse, "Reverse").changed() {
+            let response = ui.checkbox(&mut reverse, "Reverse");
+            super::parameters::cv_control(ui, &response, index);
+            if response.changed() {
                 edit(RhythmEdit::SetParameters {
                     values: vec![(index, if reverse { 1.0 } else { 0.0 })],
                 });
@@ -735,7 +739,7 @@ fn sound(
                 (true, _) => Scale::Percent,
             };
             if let Some((index, value)) = lookup(id)
-                && let Some(change) = number(ui, chain, label, value, scale, |value| {
+                && let Some(change) = number(ui, chain, (index, label), value, scale, |value| {
                     RhythmEdit::SetParameters {
                         values: vec![(index, value)],
                     }
