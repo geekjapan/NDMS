@@ -804,6 +804,7 @@ impl Desktop {
 
     pub(crate) fn hold_parameter_latches(&mut self) {
         let take_beat = self.advance_parameter_lap();
+        let phone = self.held_phone_commands();
         if let Some(workspace) = &self.workspace {
             let stamp = workspace.session.stamp();
             let recording = &self.parameter_recording;
@@ -819,7 +820,7 @@ impl Desktop {
                 .filter(|(start, _)| *start == stamp && self.playback.playing)
                 .map(|(_, command)| command);
             self.playback
-                .preview_custom_parameters(stamp, active.chain(drag));
+                .preview_custom_parameters(stamp, active.chain(drag).chain(&phone));
         }
         let Some(beat) = take_beat.or_else(|| self.parameter_write_position()) else {
             return;

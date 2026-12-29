@@ -5137,6 +5137,20 @@ impl Desktop {
         }
     }
 
+    /// The project values of XY and Macros moves whose fingers are still down on a phone.
+    pub(crate) fn held_phone_commands(&mut self) -> Vec<Command> {
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        if self.remote.running()
+            && let Some(workspace) = &self.workspace
+        {
+            let moves = self.remote.held_moves(workspace.session.stamp());
+            return self
+                .midi_monitor
+                .phone_commands(&workspace.session, moves, false, None, false);
+        }
+        vec![]
+    }
+
     fn remote_select_track(&mut self, ctx: &Context, track: ndms_session::TrackId) {
         let Some(workspace) = &self.workspace else {
             return;
@@ -6414,6 +6428,7 @@ impl WindowApp for Desktop {
         if self.exit_approved {
             return;
         }
+        let phone = self.held_phone_commands();
         if let Some(workspace) = &self.workspace {
             if drawn != Some(workspace.session.stamp()) && ctx.current_pass_index() == 0 {
                 // Dispatch follows drawing. Rebuild the changed controls before presenting the frame.
@@ -6428,22 +6443,12 @@ impl WindowApp for Desktop {
             // A live gesture wins while the user is touching that fader.
             if self.remote.running() {
                 previews.extend(self.remote.mix_previews());
-                #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-                {
-                    let held = self.midi_monitor.phone_commands(
-                        &workspace.session,
-                        self.remote.held_moves(workspace.session.stamp()),
-                        false,
-                        None,
-                        false,
-                    );
-                    connections::preview_commands(
-                        &workspace.session,
-                        &held,
-                        &mut previews,
-                        &mut effects,
-                    );
-                }
+                connections::preview_commands(
+                    &workspace.session,
+                    &phone,
+                    &mut previews,
+                    &mut effects,
+                );
             }
             if !self.device_editing_blocked() {
                 previews.extend(mixer::map_mix_previews(ctx, workspace.session.stamp()));

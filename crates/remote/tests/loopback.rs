@@ -1772,6 +1772,27 @@ fn f0795_group_commands_and_live_selection_reach_all_tracks_and_scenes() {
 }
 
 #[test]
+fn f0795_every_song_section_reaches_the_phone() {
+    // Nota RemoteHub.State.cs 213-220 writes each section, its beat rounded to three places.
+    let sections: Vec<_> = (0..130)
+        .map(|i| json!({"name":format!("Part {i}"),"start":f64::from(i) * 4.0 + 0.0004}))
+        .collect();
+    let document = ProjectDocument::new()
+        .with_manifest(json!({"formatVersion":39,"tracks":[{"type":0}],"sections":sections}))
+        .unwrap();
+    let mut session = ProjectSession::new(document);
+    let mut transport = Transport::from_manifest(session.document().manifest(), 48_000).unwrap();
+    let mut hub = RemoteHub::new();
+    let mut client = Socket::open(start(&mut hub, &mut session, &mut transport));
+    client.pair(&hub);
+    hub.tick(&mut session, &mut transport, |_| {});
+    let project = client.until(|p| p["t"] == "proj");
+    let sent = project["sections"].as_array().unwrap();
+    assert_eq!(sent.len(), 130);
+    assert_eq!(sent[129], json!(["Part 129", 516.0]));
+}
+
+#[test]
 fn xy_state_follows_project_revision_and_same_track_follow_acknowledgement() {
     let (mut session, mut transport) = presentation_session();
     let track = session.track_id(0).unwrap();

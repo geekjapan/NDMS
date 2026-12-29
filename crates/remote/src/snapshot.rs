@@ -540,8 +540,13 @@ pub(crate) fn push(core: &mut Core, session: &ProjectSession, transport: &Transp
         .as_array()
         .into_iter()
         .flatten()
-        .take(128)
-        .filter_map(|section| Some((text(&section["name"], ""), section["start"].as_f64()?)))
+        .filter_map(|section| {
+            let start = section["start"].as_f64()?;
+            Some((
+                text(&section["name"], ""),
+                (start * 1000.0).round() / 1000.0,
+            ))
+        })
         .collect();
     let (loop_start, loop_end) = core
         .flags
