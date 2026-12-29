@@ -1436,6 +1436,8 @@ fn f1659_browser_confirms_rack_replacement_and_restores_exact_bytes() {
     assert!(output[0][0] > 0.);
     assert_eq!(output, render(&dry));
 
+    check_copied_custom_approval(reopened, restored, SOURCE, &program.parameters[0]);
+
     session.undo(session.stamp()).unwrap();
     assert_eq!(session.document().manifest(), &old_manifest);
     assert_eq!(
@@ -1461,6 +1463,87 @@ fn f1659_browser_confirms_rack_replacement_and_restores_exact_bytes() {
     assert!(browser.pump(&mut session, &mut prefs.presets).is_err());
     assert_eq!(session.document().manifest(), &old_manifest);
     assert!(session.can_redo());
+}
+
+fn check_copied_custom_approval(
+    mut flat: ProjectSession,
+    restored: ndms_session::DeviceId,
+    source: &str,
+    parameter: &ndms_custom::Parameter,
+) {
+    use crate::custom_devices::{Action, Approvals, Device, Review};
+    use ndms_session::{DeviceClipboardDestination, DeviceClipboardSource};
+    let mut approvals = Approvals::default();
+    // Keep the rack's macros and chain mix. Only the copy on the track can be approved.
+    let flat_track = flat.track_id(0).unwrap();
+    let snapshot = flat
+        .snapshot_device(DeviceClipboardSource::Rack {
+            rack: restored,
+            outer_chain: None,
+            chain: 0,
+            kind: DeviceKind::Audio,
+            slot: 2,
+        })
+        .unwrap();
+    flat.apply(
+        flat.stamp(),
+        &[Command::PasteDeviceClipboard {
+            snapshot,
+            destination: DeviceClipboardDestination::Track {
+                track: flat_track,
+                index: 2,
+            },
+        }],
+    )
+    .unwrap();
+    let custom = Device {
+        track: flat_track,
+        stage: DeviceKind::Audio,
+        id: flat.device_id(flat_track, DeviceKind::Audio, 2).unwrap(),
+    };
+    assert_eq!(
+        flat.document().manifest()["tracks"][0]["devices"][2]["bypassed"],
+        true
+    );
+    flat.apply(
+        flat.stamp(),
+        &[Command::SetDeviceBypass {
+            device: custom.id,
+            bypassed: false,
+        }],
+    )
+    .unwrap();
+    let needs_approval = |approvals: &Approvals| {
+        approvals
+            .plan(&flat)
+            .unwrap()
+            .has_unapproved_track_device(0, &flat.document().manifest()["tracks"][0])
+    };
+    let review = Review::read(&flat, custom).unwrap();
+    assert_eq!(review.source, source);
+    assert_eq!(review.normalized(parameter), 0.375);
+    assert!(needs_approval(&approvals));
+    approvals
+        .apply(
+            &flat,
+            Action::Approve {
+                stamp: flat.stamp(),
+                review,
+            },
+        )
+        .unwrap();
+    assert!(!needs_approval(&approvals));
+    approvals
+        .apply(
+            &flat,
+            Action::Revoke {
+                stamp: flat.stamp(),
+                device: custom.into(),
+            },
+        )
+        .unwrap();
+    assert!(needs_approval(&approvals));
+    assert!(flat.rack_state(restored).unwrap().chains[0].effects[2].bypassed);
 }
 
 #[test]

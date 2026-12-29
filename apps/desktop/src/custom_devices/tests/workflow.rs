@@ -894,7 +894,11 @@ fn f2356_stopped_apply_reviews_before_changing_project_and_undo_drops_approval()
     let shapes = editor.frame(vec![]);
     let error = "invalid edit: custom program kind differs from the device kind";
     assert!(text_positions(&shapes, error).next().is_some());
-    assert!(text_positions(&shapes, "Approve and apply").next().is_none());
+    assert!(
+        text_positions(&shapes, "Approve and apply")
+            .next()
+            .is_none()
+    );
     assert_eq!(editor.session().stamp(), before);
     assert!(!editor.approved(stage, 0));
     assert_eq!(editor.render()[0], dry);
