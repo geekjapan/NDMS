@@ -261,6 +261,102 @@ fn rack_macros_carry_cv_to_their_midi_children_and_instruments() {
     }
 }
 
+/// A lane moves each of the eight macros of every rack (EngineAutomation.cpp:122-139). A cable
+/// does so too, except for an effect rack: its macros are plug-in parameters, and it has none of
+/// the parameters that a cable can address (RackDevice.h:79, Device.h:106,
+/// RenderRoutingPlan.cpp:202-209).
+#[test]
+fn every_rack_macro_takes_a_lane_and_all_but_an_effect_rack_a_cable() {
+    for kind in [
+        RackKind::Audio,
+        RackKind::Midi,
+        RackKind::Instrument,
+        RackKind::Drum,
+    ] {
+        for index in 0..8 {
+            let mut rack = RackState::empty(kind);
+            rack.thru = false;
+            // The gain of the first chain, or the rate of an Arp.
+            let (device, parameter, [min, max]) = match kind {
+                RackKind::Midi => (-1000, 3, [0.1, 1.5]),
+                _ => (-2, 0, [0.0, 1.0]),
+            };
+            rack.mappings.push(MacroMapping {
+                macro_index: index as i32,
+                chain: 0,
+                device,
+                parameter,
+                min,
+                max,
+                curve: 0,
+            });
+            let mut chain = Chain::default();
+            match kind {
+                RackKind::Midi => chain.midi.push(Child::default()),
+                RackKind::Instrument | RackKind::Drum => chain.instrument.kind = 0,
+                RackKind::Audio => {}
+            }
+            for trigger in [57, 64] {
+                chain.trigger = trigger;
+                rack.chains.push(chain.clone());
+                if kind != RackKind::Drum {
+                    break;
+                }
+            }
+            if let Some(arp) = rack.chains[0].midi.first_mut() {
+                arp.kind = 0;
+            }
+            let (doc, state) = ProjectDocument::new()
+                .with_plugin_state(&rack.encode().unwrap())
+                .unwrap();
+            let id = format!("macro{}", index + 1);
+            let synth = json!({"kind":0});
+            let row = |kind: i32| json!({"kind":kind,"state":state});
+            let (mut dry, mut link, lane) = match kind {
+                RackKind::Midi => (
+                    song(synth, json!([row(6)])),
+                    json!({"targetKind":2,"device":0}),
+                    json!({"target":4,"deviceIndex":0,"paramIndex":index}),
+                ),
+                RackKind::Audio => (
+                    song(synth, json!([])),
+                    json!({"targetKind":0,"device":0}),
+                    json!({"target":3,"deviceIndex":0,"paramIndex":-1,"pluginParamId":id}),
+                ),
+                _ => (
+                    song(row(if kind == RackKind::Drum { 4 } else { 3 }), json!([])),
+                    json!({"targetKind":1,"device":-1}),
+                    json!({"target":3,"deviceIndex":-1,"paramIndex":-1,"pluginParamId":id}),
+                ),
+            };
+            if kind == RackKind::Audio {
+                dry["tracks"][0]["devices"] = json!([{"builtinKind":5,"state":state}]);
+            }
+            link["param"] = json!(index);
+            link["mode"] = json!(2);
+            let mut cable = dry.clone();
+            square(&mut cable, link);
+            let mut automated = dry.clone();
+            automated["tracks"][0]["automation"] = json!([steps(lane, [0.0, 1.0])]);
+            let play = |row: Value| {
+                let doc = doc.with_manifest(row).unwrap();
+                let renderer = Renderer::prepare(&doc, RATE).unwrap();
+                (render(&doc, 128), renderer.skipped_controls().len())
+            };
+            let still = play(dry);
+            let automated = play(automated);
+            assert_eq!([still.1, automated.1], [0; 2], "{kind:?} {id}");
+            assert!(automated.0 != still.0, "{kind:?} {id}: lane");
+            let expected = if kind == RackKind::Audio {
+                (still.0, 1)
+            } else {
+                automated
+            };
+            assert!(play(cable) == expected, "{kind:?} {id}: cable");
+        }
+    }
+}
+
 /// The automatic length must cover the longest release a cable can select.
 #[test]
 fn cv_reserves_the_tail_of_a_lane_over_the_same_range() {
