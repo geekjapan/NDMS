@@ -69,6 +69,30 @@ impl<T> Capture<T> {
         self.requested = None;
     }
 
+    pub fn looks_like_encoder(&self, address: Address, encoder: Encoder) -> bool {
+        let Address::Plain(control) = address else {
+            return true;
+        };
+        if control.kind == Kind::Note {
+            return false;
+        }
+        if encoder != Encoder::Absolute {
+            return true;
+        }
+        let mut distinct = [false; 128];
+        for signal in &self.signals {
+            distinct[usize::from(signal.feedback_value())] = true;
+        }
+        distinct.iter().filter(|&&seen| seen).count() >= 3
+    }
+
+    pub fn settled(&self, now: u64) -> bool {
+        self.last.is_some_and(|last| {
+            ndms_io::midi_host_delta_frames(last, now, 1000)
+                .is_ok_and(|elapsed| elapsed >= GESTURE_IDLE_MS)
+        })
+    }
+
     pub fn candidate(&self, port: &str) -> Candidate {
         if self.interrupted {
             Candidate::Interrupted

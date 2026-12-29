@@ -900,12 +900,15 @@ fn parse(
     } else if root.get("controls").is_some() {
         return Err("Expected an array of controls.");
     }
-    if !declarations.values().any(|decl| {
-        matches!(
-            decl.role,
-            Role::Fader(_) | Role::Knob(_) | Role::MasterFader
-        )
-    }) {
+    if declarations.is_empty()
+        || !learned
+            && !declarations.values().any(|decl| {
+                matches!(
+                    decl.role,
+                    Role::Fader(_) | Role::Knob(_) | Role::MasterFader
+                )
+            })
+    {
         return Err("Profile has no supported mixer controls.");
     }
     let mut controls = BTreeMap::new();

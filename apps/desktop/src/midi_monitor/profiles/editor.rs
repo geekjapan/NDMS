@@ -1145,4 +1145,76 @@ mod tests {
             ["behringer.x-touch-mini: Saved assignments no longer match this profile."]
         );
     }
+
+    #[test]
+    fn f1055_setup_distinguishes_two_buttons_and_a_turn_and_persists_history() {
+        use super::super::{ProfileAction, ProfileFiles, Runtime, Wizard};
+        use crate::midi_monitor::mapping::Port;
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let port = Port {
+            id: 91,
+            name: "Synthetic paired controls".into(),
+        };
+        let catalog = Catalog::default();
+        let mut files = ProfileFiles::default();
+        let mut wizard = Wizard::new(port.clone());
+        let mut click_setup = |wizard: &mut Wizard, label| {
+            let mut result = None;
+            click(&ctx, label, |ui| {
+                result = wizard.show(ui, &catalog, &mut files, |_| true)
+            });
+            result
+        };
+        let press = |wizard: &mut Wizard, number| {
+            for value in [127, 0] {
+                wizard.capture(signal(number, value), ndms_io::midi_host_time());
+            }
+        };
+        click_setup(&mut wizard, "Extra");
+        click_setup(&mut wizard, "Listen for control");
+        press(&mut wizard, 73);
+        click_setup(&mut wizard, "Use control");
+        wizard.finish_capture();
+        assert!(wizard.learning());
+        press(&mut wizard, 73);
+        wizard.finish_capture();
+        assert!(wizard.learning());
+        click_setup(&mut wizard, "Back");
+        click_setup(&mut wizard, "Listen for control");
+        press(&mut wizard, 74);
+        click_setup(&mut wizard, "Use control");
+        wizard.finish_capture();
+        press(&mut wizard, 74);
+        press(&mut wizard, 75);
+        click_setup(&mut wizard, "Use control");
+        wizard.finish_capture();
+        assert!(!wizard.learning());
+        click_setup(&mut wizard, "Listen for control");
+        for value in [1, 1, 127, 127] {
+            wizard.capture(signal(76, value), ndms_io::midi_host_time());
+        }
+        click_setup(&mut wizard, "Use control");
+        wizard.finish_capture();
+        assert!(!wizard.learning());
+        click_setup(&mut wizard, "Review profile");
+        assert_eq!(click_setup(&mut wizard, "Save profile"), Some(true));
+        let mut storage = TestStorage::default();
+        files.save_learned(&mut storage);
+        let catalog = Catalog::load(&ProfileFiles::load_learned(Some(&storage)));
+        assert!(catalog.warnings.is_empty(), "{:?}", catalog.warnings);
+        let mut runtime = Runtime::default();
+        assert!(runtime.rematch_input(&catalog, &port.name, true, Some(&port)));
+        let mut run = |number, value, held| {
+            runtime
+                .decode(signal(number, value), held, |_| false)
+                .and_then(|x| x.action())
+        };
+        assert_eq!(run(73, 127, false), None);
+        assert_eq!(run(74, 127, false), Some(ProfileAction::Undo));
+        assert_eq!(run(74, 127, true), None);
+        assert_eq!(run(75, 127, false), Some(ProfileAction::Redo));
+        assert_eq!(run(76, 1, false), Some(ProfileAction::Tempo(1)));
+        assert_eq!(run(76, 127, false), Some(ProfileAction::Tempo(-1)));
+    }
 }
