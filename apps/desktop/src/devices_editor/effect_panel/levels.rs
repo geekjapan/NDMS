@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 
 use eframe::egui::{self, Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, Ui};
-use ndms_session::Stamp;
+use ndms_session::{Command, Stamp};
 
 use super::{Panel, tabs};
 use crate::devices_editor::parameters::graph_entry::{self, Edit, Field};
@@ -20,6 +20,110 @@ const LEVEL_END: usize = CEILING_HEADER + 7 * LEVEL_CELLS;
 const LOUDNESS_END: usize = LEVEL_END + 3 * LOUDNESS_CELLS;
 const LEVEL_SECONDS: f64 = 8.0;
 const LEVEL_TICK: f64 = 1.0 / 60.0;
+
+const CEILING_TARGETS: &[(i32, &str)] = &[
+    (-23, "broadcast"),
+    (-18, "audiobook"),
+    (-16, "podcast"),
+    (-14, "streaming"),
+    (-11, "loud"),
+    (-9, "club"),
+    (-8, "very loud"),
+];
+const LEVEL_TARGETS: &[(i32, &str)] = &[
+    (-9, "club"),
+    (-11, "loud master"),
+    (-14, "streaming"),
+    (-16, "podcast, Apple"),
+    (-18, "audiobook"),
+    (-23, "EBU R128"),
+    (-24, "ATSC A/85"),
+    (-27, "cinema dialogue"),
+];
+
+enum Target {
+    Ceiling,
+    Level { reference: bool },
+}
+
+fn target_menu(ui: &mut Ui, panel: &mut Panel<'_>, mode: Target, target: f32) {
+    let (index, standards, caption) = match mode {
+        Target::Ceiling => (10, CEILING_TARGETS, format!("Target {target:.0} LUFS")),
+        Target::Level { reference } => {
+            let source = if reference { "Ref" } else { "Target" };
+            (0, LEVEL_TARGETS, format!("{source} {target:.1} LUFS"))
+        }
+    };
+    let reference = matches!(mode, Target::Level { reference: true });
+    let response = egui::ComboBox::from_id_salt(("target-lufs", panel.stamp.revision))
+        .selected_text(caption)
+        .width(ui.available_width().min(200.0))
+        .truncate()
+        .height(310.0)
+        .show_ui(ui, |ui| {
+            for &(db, name) in standards {
+                let selected = !reference && (target - db as f32).abs() < 0.05;
+                if ui
+                    .selectable_label(selected, format!("−{} LUFS · {name}", -db))
+                    .clicked()
+                {
+                    if reference {
+                        panel.commands.push(Command::SetDeviceSidechain {
+                            device: panel.card.id,
+                            source: None,
+                        });
+                    }
+                    let value = match mode {
+                        Target::Ceiling => f64::from(db),
+                        Target::Level { .. } => f64::from(db + 36) / 36.0,
+                    };
+                    panel.set(index, value);
+                    ui.close();
+                }
+            }
+            if let Target::Level { .. } = mode
+                && let Some((owner, _)) = panel.session.audio_device_slot(panel.card.id)
+            {
+                ui.separator();
+                if ui
+                    .selectable_label(!reference, "Fixed target (no reference)")
+                    .clicked()
+                    && reference
+                {
+                    panel.commands.push(Command::SetDeviceSidechain {
+                        device: panel.card.id,
+                        source: None,
+                    });
+                    ui.close();
+                }
+                let routes = panel.session.sidechain_routes();
+                let tracks = super::super::array(&panel.session.document().manifest()["tracks"]);
+                for (i, row) in tracks.iter().enumerate() {
+                    let Some(source) = panel.session.track_id(i).filter(|_| i != owner) else {
+                        continue;
+                    };
+                    let current = panel.card.value["sidechainSource"] == i
+                        && panel.card.value["sidechainPart"].as_u64().is_none();
+                    let available = routes.len() < ndms_session::SIDECHAIN_ROUTE_CAPACITY
+                        || routes.contains(&(i, -1));
+                    let label = format!("Match track · {}", super::super::track_name(row, i));
+                    if ui
+                        .add_enabled(available, egui::Button::selectable(current, label))
+                        .clicked()
+                        && !current
+                    {
+                        panel.commands.push(Command::SetDeviceSidechain {
+                            device: panel.card.id,
+                            source: Some(source),
+                        });
+                        ui.close();
+                    }
+                }
+            }
+        })
+        .response;
+    super::super::parameters::cv_control(ui, &response, index);
+}
 
 pub(super) fn ceiling(ui: &mut Ui, panel: &mut Panel<'_>) {
     let scope = panel
@@ -334,7 +438,7 @@ fn ceiling_loudness(ui: &mut Ui, panel: &mut Panel<'_>, scope: &[f32]) {
         }
     }
     axis(&p, plot.rect, "−60 s");
-    ui.label(format!("Target {target:.0} LUFS"));
+    target_menu(ui, panel, Target::Ceiling, target);
     legend(ui, &[("M", SUBTLE), ("S", INK), ("I", MUTED)]);
     ui.label(format!(
         "M {} · S {} · I {}",
@@ -342,6 +446,29 @@ fn ceiling_loudness(ui: &mut Ui, panel: &mut Panel<'_>, scope: &[f32]) {
         readout(scope, 4, "LUFS"),
         readout(scope, 5, "LUFS")
     ));
+    let measured = scope
+        .get(5)
+        .copied()
+        .filter(|i| i.is_finite() && *i > -119.0);
+    let plr = if measured.is_some() {
+        readout(scope, 12, "dB")
+    } else {
+        "—".into()
+    };
+    ui.label(format!("LRA {} · PLR {plr}", readout(scope, 11, "LU")));
+    if let Some(integrated) = measured {
+        let difference = integrated - target;
+        let verdict = if difference.abs() <= 1.0 {
+            "On target"
+        } else if difference > 0.0 {
+            "Loud"
+        } else {
+            "Quiet"
+        };
+        ui.label(format!("{verdict} · {difference:+.1} LU from target"));
+    } else {
+        ui.weak("Measuring");
+    }
     panel.pad_fields(ui, &plot, [10]);
 }
 
@@ -664,11 +791,7 @@ fn level_loudness(
         dashed_line(&p, rect, loudness_y(target), AMBER);
     }
     axis(&p, plot.rect, "−8 s");
-    ui.label(if reference {
-        format!("Ref {target:.1} LUFS")
-    } else {
-        format!("Target {target:.1} LUFS")
-    });
+    target_menu(ui, panel, Target::Level { reference }, target);
     legend(ui, &[("In", SUBTLE), ("Out", INK), ("Target", AMBER)]);
     if !reference {
         panel.pad_fields(ui, &plot, [0]);

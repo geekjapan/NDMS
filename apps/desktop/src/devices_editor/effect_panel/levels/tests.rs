@@ -11,6 +11,10 @@ use crate::devices_editor::{
 };
 
 fn click(ctx: &Context, song: &ProjectSession, label: &str) {
+    assert!(press(ctx, song, label).is_empty());
+}
+
+fn press(ctx: &Context, song: &ProjectSession, label: &str) -> Vec<Command> {
     let first = panel_tests::frame(ctx, song, vec![]).0;
     let at = editor::text_position(&first.shapes, label);
     let (_, commands) = panel_tests::frame(
@@ -22,7 +26,124 @@ fn click(ctx: &Context, song: &ProjectSession, label: &str) {
             panel_tests::button(at, false),
         ],
     );
-    assert!(commands.is_empty());
+    commands
+}
+
+fn check_edit(song: &mut ProjectSession, edits: &[Command]) {
+    let before = song.document().manifest().clone();
+    song.apply_manual(song.stamp(), edits).unwrap();
+    let after = song.document().manifest().clone();
+    assert_ne!(before, after);
+    song.undo(song.stamp()).unwrap();
+    assert_eq!(song.document().manifest(), &before);
+    song.redo(song.stamp()).unwrap();
+    assert_eq!(song.document().manifest(), &after);
+    let saved = panel_tests::reopen(song);
+    assert_eq!(
+        saved.document().manifest()["tracks"][0]["devices"],
+        after["tracks"][0]["devices"]
+    );
+}
+
+#[test]
+fn ceiling_standards_select_native_lufs_without_changing_the_limiter() {
+    let ctx = editor::test_context();
+    let mut song = panel_tests::session(14);
+    click(&ctx, &song, "Loudness");
+    let mut previous = 14;
+    for (db, name) in [
+        (23, "broadcast"),
+        (18, "audiobook"),
+        (16, "podcast"),
+        (14, "streaming"),
+        (11, "loud"),
+        (9, "club"),
+        (8, "very loud"),
+    ] {
+        click(&ctx, &song, &format!("Target -{previous} LUFS"));
+        let edits = press(&ctx, &song, &format!("−{db} LUFS · {name}"));
+        assert!(
+            matches!(&edits[..], [Command::SetDeviceParameter { index:10, value, .. }] if *value == -f64::from(db)),
+            "{name}: {edits:?}"
+        );
+        check_edit(&mut song, &edits);
+        previous = db;
+    }
+}
+
+#[test]
+fn level_standards_clear_the_reference_and_restore_it_with_one_undo() {
+    let ctx = editor::test_context();
+    let mut song = ProjectSession::new(ndms_project::ProjectDocument::new().with_manifest(serde_json::json!({
+        "formatVersion":39, "tracks":[
+            {"type":0,"devices":[{"builtinKind":18,"sidechainSource":1,"sidechainTapPre":true,"sidechainGain":-2.0}]},
+            {"type":0,"name":"Synthetic key"}
+        ]
+    })).unwrap());
+    let mut caption = "Ref -14.0 LUFS".to_owned();
+    for (db, name) in [
+        (23, "EBU R128"),
+        (24, "ATSC A/85"),
+        (27, "cinema dialogue"),
+        (18, "audiobook"),
+        (16, "podcast, Apple"),
+        (14, "streaming"),
+        (11, "loud master"),
+        (9, "club"),
+    ] {
+        click(&ctx, &song, &caption);
+        let edits = press(&ctx, &song, &format!("−{db} LUFS · {name}"));
+        assert_eq!(edits.len(), if db == 23 { 2 } else { 1 }, "{edits:?}");
+        check_edit(&mut song, &edits);
+        let row = &song.document().manifest()["tracks"][0]["devices"][0];
+        assert_eq!(row["sidechainSource"], -1);
+        assert_eq!(row["sidechainTapPre"], true);
+        assert_eq!(row["sidechainGain"], -2.0);
+        let target = row["params"][0].as_f64().unwrap() * 36.0 - 36.0;
+        assert!((target + f64::from(db)).abs() < 1e-5);
+        caption = format!("Target -{db}.0 LUFS");
+    }
+    click(&ctx, &song, &caption);
+    let edits = press(&ctx, &song, "Match track · Synthetic key");
+    check_edit(&mut song, &edits);
+    assert_eq!(
+        song.document().manifest()["tracks"][0]["devices"][0]["sidechainSource"],
+        1
+    );
+    click(&ctx, &song, "Ref -9.0 LUFS");
+    let edits = press(&ctx, &song, "Fixed target (no reference)");
+    check_edit(&mut song, &edits);
+    assert_eq!(
+        song.document().manifest()["tracks"][0]["devices"][0]["sidechainSource"],
+        -1
+    );
+}
+
+#[test]
+fn ceiling_displays_range_peak_ratio_and_offset_only_for_available_measurements() {
+    let ctx = editor::test_context();
+    let song = panel_tests::session(14);
+    let mut scope = [0.0; CEILING_HEADER];
+    scope[20] = 48_000.0;
+    scope[5] = -10.760268;
+    scope[11] = 12.1;
+    scope[12] = 2.80194;
+    let _ = panel_tests::click_scope(&ctx, &song, &scope, ceiling, "Loudness");
+    let draw =
+        |scope: &[f32]| narrow_frame(&ctx, &song, scope, ctx.input(|i| i.time) + 0.1, ceiling);
+    let measured = draw(&scope);
+    editor::text_position(&measured.shapes, "LRA 12.1 LU · PLR 2.8 dB");
+    editor::text_position(&measured.shapes, "Loud · +3.2 LU from target");
+    scope[5] = -14.3;
+    editor::text_position(&draw(&scope).shapes, "On target · -0.3 LU from target");
+    scope[5] = -16.0;
+    editor::text_position(&draw(&scope).shapes, "Quiet · -2.0 LU from target");
+    scope[5] = -120.0;
+    scope[11] = 0.0;
+    let measuring = draw(&scope);
+    editor::text_position(&measuring.shapes, "LRA 0.0 LU · PLR —");
+    editor::text_position(&measuring.shapes, "Measuring");
+    editor::text_position(&draw(&scope[..12]).shapes, "LRA — · PLR —");
 }
 
 #[test]
