@@ -40,6 +40,7 @@ mod loop_brace;
 mod loop_outline;
 mod meter_track;
 mod sections;
+mod selection;
 pub(crate) use sections::ArrangementCommand;
 mod sizing;
 mod takes;
@@ -145,7 +146,7 @@ pub struct Arrangement {
     additional: Vec<(ClipId, bool)>,
     time_range: Option<TimeRange>,
     pending_range_copy: Option<TimeRange>,
-    range_drag: Option<(usize, f64, bool, Stamp)>,
+    range_drag: Option<selection::SelectionDrag>,
     headers: track_order::Headers,
     pub(crate) track_menu_shortcuts: [String; 3],
     sizing: Sizing,
@@ -956,7 +957,7 @@ impl Arrangement {
         }
         if self
             .range_drag
-            .is_some_and(|(_, _, _, stamp)| stamp != session.stamp())
+            .is_some_and(|drag| drag.stamp != session.stamp())
         {
             self.range_drag = None;
         }
@@ -1600,35 +1601,8 @@ impl Arrangement {
                         Sense::click_and_drag(),
                     );
                     let modifiers = ui.input(|input| input.modifiers);
-                    if empty.drag_started_by(egui::PointerButton::Primary)
-                        && modifiers.shift
-                        && let Some(origin) = ui.input(|input| input.pointer.press_origin())
-                    {
-                        self.select(track.id);
-                        self.range_drag = Some((
-                            index,
-                            self.snap_maybe(song, scale.beat(origin.x), modifiers.alt),
-                            modifiers.alt,
-                            session.stamp(),
-                        ));
-                    }
-                    if (empty.dragged() || empty.drag_stopped())
-                        && let Some((start_row, start, bypass, stamp)) =
-                            self.range_drag.filter(|(row, _, _, _)| index == *row)
-                        && let Some(pointer) = ui.input(|input| input.pointer.latest_pos())
-                    {
-                        let row = rows.index_at(pointer.y - top).min(outline.rows.len() - 1);
-                        let end = self.snap_maybe(song, scale.beat(pointer.x), modifiers.alt);
-                        self.time_range = (end != start).then_some(TimeRange {
-                            rows: outline.rows[start_row.min(row)..=start_row.max(row)].to_vec(),
-                            beats: [start.min(end), start.max(end)],
-                            bypass,
-                            stamp,
-                        });
-                        self.paste_cursor = end;
-                        if empty.drag_stopped() {
-                            self.range_drag = None;
-                        }
+                    if empty.drag_started_by(egui::PointerButton::Primary) {
+                        self.begin_selection(&empty, session.stamp(), modifiers);
                     }
                     if let Some(range) = self.time_range.as_ref().filter(|range| {
                         range.covers(
@@ -1666,14 +1640,11 @@ impl Arrangement {
                             }
                         }
                     }
-                    if empty.has_focus()
-                        && let Some(range) = self.time_range.clone()
-                    {
+                    let focused = self.selection_focus(&empty, session, song, &outline);
+                    if focused && let Some(range) = self.time_range.clone() {
                         self.range_keys(ui, session, song, range, &mut result.commands);
                     }
-                    if empty.has_focus()
-                        && let Some(action) = ui.input_mut(clipboard_shortcut)
-                    {
+                    if focused && let Some(action) = ui.input_mut(clipboard_shortcut) {
                         self.apply_clipboard(
                             session,
                             song,
@@ -1984,8 +1955,22 @@ impl Arrangement {
                     self.snap_beat(song, canonical_scale.beat(pointer.x)),
                 ));
             }
-            ui.interact(below_tracks, ui.id().with("empty-tracks"), Sense::click())
-                .context_menu(|ui| track_menu.items(ui, None, &mut result.add_track));
+            let empty = ui.interact(
+                below_tracks,
+                ui.id().with("empty-tracks"),
+                Sense::click_and_drag(),
+            );
+            if empty.drag_started_by(egui::PointerButton::Primary)
+                && ui.input(|i| {
+                    i.pointer
+                        .press_origin()
+                        .is_some_and(|p| timeline.x_range().contains(p.x))
+                })
+            {
+                self.begin_selection(&empty, session.stamp(), ui.input(|i| i.modifiers));
+            }
+            self.selection_focus(&empty, session, song, &outline);
+            empty.context_menu(|ui| track_menu.items(ui, None, &mut result.add_track));
         }
         if ui.input(|input| input.pointer.any_released() || input.key_pressed(egui::Key::Escape)) {
             self.drag = None;
@@ -1996,6 +1981,22 @@ impl Arrangement {
         let clip = body_canvas.intersect(scroll.inner_rect);
         let painter = ui.painter().with_clip_rect(clip);
         loop_region.paint_lanes(&painter, clip, scale);
+        self.update_selection(
+            ui,
+            ClipScene {
+                session,
+                song,
+                assets,
+                scale,
+            },
+            move_drag::Lanes {
+                outline: &outline,
+                rows: &rows,
+                top: scroll.inner,
+                canvas: clip,
+                last: last_row,
+            },
+        );
         for preview in drag_preview {
             let border = themed(AMBER);
             painter.rect_filled(preview.rect, 4.0, border.linear_multiply(0.22));
@@ -2889,13 +2890,31 @@ impl Arrangement {
         let placement = Placement::from_press(modifiers);
         let copying = start_drag && matches!(placement, Placement::Copy { .. });
         let device_track = self.selection.map(|selection| selection.track);
+        let band = modifiers.shift && !modifiers.command && !modifiers.ctrl && !shaping;
+        if start_drag && band {
+            self.begin_selection(&response, session.stamp(), modifiers);
+        }
+        let start_drag = start_drag && !band;
         let selecting = response.clicked() || response.secondary_clicked() || start_drag;
         if selecting && let Some(pointer) = response.interact_pointer_pos() {
             self.paste_cursor = scale.beat(pointer.x).max(0.0);
         }
         let range_context = response.secondary_clicked()
             && self.range_contains(session, track.number - 1, self.paste_cursor);
-        if selecting && !range_context {
+        if response.clicked() && modifiers.shift && !shaping {
+            self.select_to(
+                session,
+                song,
+                outline,
+                ClipTarget {
+                    id,
+                    track,
+                    index,
+                    clip,
+                    partner: false,
+                },
+            );
+        } else if selecting && !range_context {
             self.headers.reset_selection();
             let add = !copying && (modifiers.shift || modifiers.command || modifiers.ctrl);
             let additional = self
@@ -2989,7 +3008,7 @@ impl Arrangement {
                 .on_hover_cursor(egui::CursorIcon::Grab)
                 .on_hover_text_at_pointer(&clip.title)
         };
-        if response.has_focus() {
+        if self.selection_focus(&response, session, song, outline) {
             if let Some(action) = ui.input_mut(clipboard_shortcut) {
                 self.apply_clipboard(session, song, self.playhead, action, commands);
                 if action == ClipClipboardAction::Cut && self.clipboard_error.is_none() {
