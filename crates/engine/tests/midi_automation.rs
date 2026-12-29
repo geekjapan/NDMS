@@ -374,3 +374,113 @@ fn automated_timing_and_groove_match_the_same_saved_settings() {
         match_pcm(&render(&automated, 37), &expected);
     }
 }
+
+fn rack_timing_fixture(kind: RackKind, mapped: bool, automated: bool, fx: u8) -> ProjectDocument {
+    let mut rack = RackState::empty(kind);
+    rack.thru = false;
+    let mut params = ndms_midi_effects::parameter_values(&json!({"kind":fx})).unwrap();
+    let controls = if fx == 0 {
+        [(0, 7., 4.), (3, 0.1, 2.)]
+    } else {
+        [(2, 0., 1.), (3, 10., 750.)]
+    };
+    let mut lanes = vec![];
+    for (param, initial, value) in controls {
+        params[param] = if automated { initial } else { value };
+        if !automated {
+            continue;
+        }
+        if mapped {
+            rack.mappings.push(MacroMapping {
+                macro_index: 0,
+                chain: 0,
+                device: -1001,
+                parameter: param as i32,
+                min: initial,
+                max: value,
+                curve: 1,
+            });
+        } else {
+            let mut lane = constant_lane(param, value);
+            lane["deviceIndex"] = json!(if kind == RackKind::Midi { -1001 } else { -1 });
+            lane["chain"] = json!(0);
+            lane["slot"] = json!(-1001);
+            lanes.push(lane);
+        }
+    }
+    if automated && mapped {
+        let mut lane = constant_lane(0, 1.);
+        if kind == RackKind::Midi {
+            lane["deviceIndex"] = json!(1);
+        } else {
+            lane["deviceIndex"] = json!(-1);
+            lane["target"] = json!(3);
+            lane["pluginParamId"] = json!("macro1");
+            lane["paramIndex"] = json!(-1);
+        }
+        lanes.push(lane);
+    }
+    let mut chain = Chain {
+        midi: vec![
+            Child {
+                kind: 4,
+                ..Child::default()
+            },
+            Child {
+                kind: i32::from(fx),
+                params,
+                ..Child::default()
+            },
+        ],
+        ..Chain::default()
+    };
+    if kind == RackKind::Instrument {
+        chain.instrument.kind = 0;
+    }
+    rack.chains.push(chain);
+    let (doc, state) = ProjectDocument::new()
+        .with_plugin_state(&rack.encode().unwrap())
+        .unwrap();
+    let mut manifest = fixture(&doc, json!([]), json!(lanes), 64)
+        .manifest()
+        .clone();
+    if kind == RackKind::Midi {
+        manifest["tracks"][0]["midiEffects"] = json!([{"kind":4},{"kind":6,"state":state}]);
+    } else {
+        manifest["tracks"][0]["instrument"] = json!({"kind":3,"state":state});
+    }
+    doc.with_manifest(manifest).unwrap()
+}
+
+fn check_rack_timing(kind: RackKind, mapped: bool) {
+    for fx in [0, 3] {
+        let saved = rack_timing_fixture(kind, false, false, fx);
+        let automated = rack_timing_fixture(kind, mapped, true, fx);
+        assert_eq!(duration(&automated), duration(&saved), "kind {fx}");
+        let expected = render(&saved, 128);
+        assert!(expected.iter().flatten().any(|v| v.abs() > 0.01));
+        for block in [31, 256] {
+            match_pcm(&render(&automated, block), &expected);
+        }
+    }
+}
+
+#[test]
+fn midi_rack_child_timing_lanes_reach_the_second_slot() {
+    check_rack_timing(RackKind::Midi, false);
+}
+
+#[test]
+fn midi_rack_macro_drives_both_child_timing_controls() {
+    check_rack_timing(RackKind::Midi, true);
+}
+
+#[test]
+fn instrument_rack_child_timing_lanes_reach_the_second_slot() {
+    check_rack_timing(RackKind::Instrument, false);
+}
+
+#[test]
+fn instrument_rack_macro_drives_both_child_timing_controls() {
+    check_rack_timing(RackKind::Instrument, true);
+}
