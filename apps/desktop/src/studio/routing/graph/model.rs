@@ -12,6 +12,7 @@ use super::super::{Strip, index, label, send_gain, track_for_index};
 use super::keys;
 use crate::devices_editor::{device_name, registered_slug};
 use crate::song::array;
+use crate::studio::CvPorts;
 use crate::theme;
 
 mod cv;
@@ -139,7 +140,7 @@ pub(super) struct Node {
     pub(super) outputs: Vec<Jack>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct Wire {
     pub(super) from: Port,
     pub(super) to: Port,
@@ -157,6 +158,7 @@ pub(super) struct Graph {
     midi_outputs: BTreeMap<TrackId, NodeId>,
     pub(super) devices: BTreeMap<DeviceId, device::Controls>,
     pub(super) cv_devices: BTreeMap<NodeId, CvDevice>,
+    pub(super) cv_ports: CvPorts,
 }
 
 impl Graph {
@@ -176,7 +178,10 @@ impl Graph {
     ) -> Self {
         use Jack::*;
         let mut racks = racks::Reader::new(session, global);
-        let mut graph = Self::default();
+        let mut graph = Self {
+            cv_ports: editor.map_or_else(Default::default, |editor| editor.cv_ports.clone()),
+            ..Self::default()
+        };
         let mut instruments = Vec::new();
         let mut sidechains = Vec::new();
         for (track_index, strip) in strips.iter().enumerate() {
@@ -684,6 +689,10 @@ pub(super) fn returns<'a>(strips: &'a [Strip<'_>]) -> impl Iterator<Item = (Trac
         let bus = index(&strip.data["returnIndex"])?;
         (strip.data["type"].as_u64() == Some(2) && bus < 4).then_some((strip.id, bus as u8))
     })
+}
+
+pub(super) fn is_return(strips: &[Strip<'_>], track: Option<TrackId>) -> bool {
+    returns(strips).any(|(id, _)| Some(id) == track)
 }
 
 // Keep each source slot, including missing tracks. Editing a different cable must

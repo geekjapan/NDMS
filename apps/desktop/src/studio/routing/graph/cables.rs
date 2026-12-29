@@ -21,7 +21,7 @@ const SEGMENTS: usize = 40;
 struct Key {
     from: Port,
     to: Port,
-    cv: Option<(usize, Option<&'static str>, &'static str)>,
+    cv: Option<(usize, Option<&'static str>, usize)>,
 }
 
 impl Key {
@@ -29,7 +29,10 @@ impl Key {
         Self {
             from: wire.from,
             to: wire.to,
-            cv: wire.cv.map(|link| (link.index, link.source, link.target)),
+            cv: wire.cv.as_ref().map(|link| {
+                let target = link.identity.target();
+                (link.index, link.source, target.parameter)
+            }),
         }
     }
 }

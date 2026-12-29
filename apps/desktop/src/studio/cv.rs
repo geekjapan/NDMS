@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::{borrow::Cow, collections::HashMap, sync::Arc};
+
 use eframe::egui::Ui;
 use ndms_effects::{builtin_id, builtin_parameters};
-use ndms_session::{Command, CvOwner, ProjectSession, TrackId};
+use ndms_session::{Command, CvDevice, CvOwner, CvParameter, DeviceId, ProjectSession, TrackId};
 use serde_json::Value;
 
 use crate::mixer::number;
@@ -11,9 +13,32 @@ use crate::theme::{self, PANEL, WARNING};
 
 use super::{StudioInput, index, label, project_tracks, track_name};
 
+/// One control of a running instrument plug-in that a CV cable can drive.
+#[derive(Debug, PartialEq)]
+pub(crate) struct CvPort {
+    pub(crate) index: usize,
+    pub(crate) name: String,
+    /// The control's value from 0 to 1, where a cable starts.
+    pub(crate) value: f64,
+}
+
+/// The project does not store a plug-in's controls, so they come from the running instance.
+pub(crate) type CvPorts = HashMap<DeviceId, Arc<[CvPort]>>;
+
+pub(super) fn port(ports: &CvPorts, target: CvParameter) -> Option<&CvPort> {
+    let CvDevice::Track { id } = target.device else {
+        return None;
+    };
+    ports
+        .get(&id)?
+        .iter()
+        .find(|port| port.index == target.parameter)
+}
+
 pub(super) fn show(
     ui: &mut Ui,
     session: &ProjectSession,
+    ports: &CvPorts,
     selected: Option<TrackId>,
     input: &mut StudioInput,
 ) {
@@ -26,11 +51,11 @@ pub(super) fn show(
         ui.label(theme::strong("CV sends", 13.0));
         let mut displayed = false;
         if let Some((track, node)) = selected {
-            displayed |= show_links(ui, session, CvOwner::Track { track }, node, input);
+            displayed |= show_links(ui, session, ports, CvOwner::Track { track }, node, input);
         }
         if !array(&master["cvLinks"]).is_empty() {
             ui.label(theme::secondary("Master CV sends"));
-            displayed |= show_links(ui, session, CvOwner::Master, master, input);
+            displayed |= show_links(ui, session, ports, CvOwner::Master, master, input);
         }
         if !displayed {
             ui.label(theme::secondary("No CV sends on this track."));
@@ -41,6 +66,7 @@ pub(super) fn show(
 fn show_links(
     ui: &mut Ui,
     session: &ProjectSession,
+    ports: &CvPorts,
     owner: CvOwner,
     node: &Value,
     input: &mut StudioInput,
@@ -64,7 +90,10 @@ fn show_links(
                     _ => "Unknown mode",
                 }));
             });
-            if let Some((expected, parameter)) = session.cv_link(owner, index) {
+            if let Some((expected, mut parameter)) = session.cv_link(owner, index) {
+                if let Some(port) = port(ports, expected.target()) {
+                    parameter.name = Cow::Owned(port.name.clone());
+                }
                 ui.horizontal_wrapped(|ui| {
                     ui.label(theme::secondary(format!(
                         "Depth ×  ·  {} {:.2}…{:.2}",

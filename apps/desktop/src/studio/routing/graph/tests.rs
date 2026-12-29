@@ -16,6 +16,7 @@ mod racks;
 mod routes;
 mod scope;
 mod search;
+mod status;
 mod track;
 
 fn project(tracks: serde_json::Value) -> ProjectDocument {

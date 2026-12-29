@@ -8,7 +8,7 @@ use ndms_mcp::{
     HostAction, HostRequest, HostRequestError, McpServer, MosaicPackAction, MosaicPresetSelection,
     PreparedMosaicPreset, prepare_mosaic_factory,
 };
-use ndms_session::{ProjectSession, Stamp};
+use ndms_session::{MosaicSample, ProjectSession, Stamp};
 
 mod directory;
 pub(crate) mod generated;
@@ -353,11 +353,17 @@ impl Reviews {
                                 }
                             }
                             .ok()?;
-                            Some((plan, sources))
+                            let (plan, sources) = plan.with_readable(sources);
+                            Some((
+                                plan,
+                                sources.into_iter().map(Into::into).collect::<Vec<_>>(),
+                            ))
                         })
                     } else {
                         factory.and_then(|index| {
-                            prepare_mosaic_factory(index, || work.is_cancelled()).ok()
+                            let (plan, sources) =
+                                prepare_mosaic_factory(index, || work.is_cancelled()).ok()?;
+                            Some((plan, sources.into_iter().map(MosaicSample::from).collect()))
                         })
                     };
                     let result = if let Some((plan, sources)) = prepared {

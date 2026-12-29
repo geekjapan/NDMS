@@ -23,8 +23,8 @@ const EARLY_MS: [f64; 8] = [7.3, 11.9, 16.1, 23.4, 29.7, 37.9, 47.3, 61.1];
 const EARLY_GAIN: [f32; 8] = [1.0, 0.78, 0.86, 0.62, 0.66, 0.5, 0.42, 0.34];
 const WINDOWS: [f64; 9] = [0.5, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0];
 
-fn space(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, small: bool) {
-    tail(ui, panel);
+fn space(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, small: bool, measured: &Trace) {
+    tail(ui, panel, measured);
     if !small {
         graph::wet_level(ui, panel.scope);
     }
@@ -46,10 +46,12 @@ fn space(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, small: bool) {
 }
 
 pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
-    space(ui, panel, controls, true);
+    let measured = measure(ui, panel);
+    space(ui, panel, controls, true, &measured);
 }
 
 pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
+    let measured = measure(ui, panel);
     let c = Controls::new(panel);
     let modulation = tabs(ui, &["Space", "Tone · Mod"]) == 1;
     super::space::layout(
@@ -79,7 +81,7 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
                     c.dial(ui, panel, DAMP, ("HF damp %", "%"), PERCENT, 0);
                 });
             } else {
-                space(ui, panel, &c, false);
+                space(ui, panel, &c, false, &measured);
             }
         },
         |ui, panel| {
@@ -148,7 +150,34 @@ fn algorithm(panel: &Panel<'_>) -> usize {
     (panel.value(ALGORITHM) * 3.0).round().clamp(0.0, 3.0) as usize
 }
 
-fn tail(ui: &mut Ui, panel: &mut Panel<'_>) {
+/// ReverbTailView measures on every readout tick, also behind the other tab and while frozen.
+/// It lives as long as its card, so a card that was not drawn in the last pass starts over.
+fn measure(ui: &Ui, panel: &Panel<'_>) -> Trace {
+    #[derive(Clone, Default)]
+    struct Card {
+        pass: u64,
+        trace: Trace,
+    }
+
+    let pass = ui.ctx().cumulative_pass_nr();
+    let now = ui.input(|input| input.time);
+    let trace = ui.data_mut(|data| {
+        let card = data.get_temp_mut_or_default::<Card>(ui.id().with("measured-tail"));
+        if card.pass + 1 < pass {
+            card.trace = Trace::default();
+        }
+        card.pass = pass;
+        card.trace.update(History::read(panel.scope), now);
+        card.trace.clone()
+    });
+    if trace.hit.is_some() {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(33));
+    }
+    trace
+}
+
+fn tail(ui: &mut Ui, panel: &mut Panel<'_>, trace: &Trace) {
     let Some(plot) = panel.plot(
         ui,
         132.0,
@@ -225,18 +254,6 @@ fn tail(ui: &mut Ui, panel: &mut Panel<'_>) {
         return;
     }
 
-    let trace_id = ui.id().with(("measured-tail", panel.card.id));
-    let now = ui.input(|input| input.time);
-    let trace = ui.data_mut(|d| {
-        let (stamp, trace) =
-            d.get_temp_mut_or_insert_with(trace_id, || (panel.stamp, Trace::default()));
-        if *stamp != panel.stamp {
-            *stamp = panel.stamp;
-            *trace = Trace::default();
-        }
-        trace.update(History::read(panel.scope), now);
-        trace.clone()
-    });
     let project = |(sec, db)| egui::pos2(x(sec), y(db));
     let points = |series: &[(f64, f32)]| {
         series
@@ -333,7 +350,7 @@ impl Trace {
             ));
         } else if let Some((seen, age, ref_db)) = self.hit {
             let elapsed = age + (now - seen).max(0.0);
-            if elapsed > WINDOWS[WINDOWS.len() - 1] || history.wet.iter().all(|&db| db <= -120.0) {
+            if elapsed > WINDOWS[WINDOWS.len() - 1] {
                 *self = Self::default();
                 return;
             }
@@ -505,4 +522,26 @@ fn measured_decay_keeps_its_onset_after_it_leaves_the_observer_ring() {
 
     trace.update(None, 1.7);
     assert!(trace.input.is_empty() && trace.wet.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn a_silent_tail_stays_on_screen_until_the_longest_window_has_passed() {
+    // ReverbTailView.SetLive erases a trace that left the ring only past Windows[^1].
+    let mut input = [-120.0; LEVEL_POINTS];
+    let mut wet = [-120.0; LEVEL_POINTS];
+    input[LEVEL_POINTS - 100] = -2.0;
+    wet[LEVEL_POINTS - 50] = -16.0;
+    let mut trace = Trace::default();
+    let mut draw = |input: &[f32], wet: &[f32], now| {
+        trace.update(Some(History { input, wet }), now);
+        trace.wet.iter().any(|&(_, db)| db == 0.0)
+    };
+    assert!(draw(&input, &wet, 1.0));
+    input.fill(-120.0);
+    wet.fill(-120.0);
+    for now in [8.0, 12.0, 16.5] {
+        assert!(draw(&input, &wet, now), "{now}");
+    }
+    assert!(!draw(&input, &wet, 16.7));
 }

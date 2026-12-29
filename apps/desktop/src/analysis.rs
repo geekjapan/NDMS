@@ -195,7 +195,7 @@ impl AnalysisPanel {
                 self.show_progress(ui, ctx);
                 ui.add_enabled_ui(self.worker.is_none() && self.dialog.is_none(), |ui| {
                     if self.models.visible {
-                        self.show_models(ui, ctx);
+                        self.show_models(ui, ctx, language);
                         return;
                     }
                     self.show_setup(ui, ctx);

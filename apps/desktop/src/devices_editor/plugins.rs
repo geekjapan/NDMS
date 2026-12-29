@@ -171,7 +171,7 @@ enum HostEvent {
         parameter_only: bool,
     },
     Parameters(Vec<(u32, Option<ParameterReading>)>),
-    EditorUnavailable(String),
+    EditorUnavailable,
     PictureUnavailable,
     Saved {
         bytes: Vec<u8>,
@@ -806,7 +806,6 @@ impl PluginInspector {
         {
             self.focus = Some(focus);
         }
-        let native_required = editor.mcp.is_some();
         let event = editor.events.try_recv();
         if let Ok(event) = &event {
             editor.finish_mcp_event(event, stamp);
@@ -861,16 +860,11 @@ impl PluginInspector {
                 ctx.request_repaint();
                 None
             }
-            Ok(HostEvent::EditorUnavailable(error)) => {
+            Ok(HostEvent::EditorUnavailable) => {
                 if editor.phase == Phase::Opening {
                     // Keep the approved instance and any unsaved edits when attachment fails.
-                    if native_required {
-                        self.notice = Some((device, error));
-                        editor.phase = Phase::ParametersClosed;
-                    } else {
-                        editor.phase = Phase::ParametersOpen;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                    }
+                    editor.phase = Phase::ParametersOpen;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 ctx.request_repaint();
                 None
@@ -1808,7 +1802,7 @@ fn run_editor(
                 open = true;
                 HostEvent::Window { open }
             }
-            Err(PluginError::Rejected(error)) => HostEvent::EditorUnavailable(error),
+            Err(PluginError::Rejected(_)) => HostEvent::EditorUnavailable,
             Err(error) => return Err(error.to_string()),
         };
         if event.send(initial_event).is_err() {
@@ -1847,7 +1841,7 @@ fn run_editor(
                         open = true;
                         HostEvent::Window { open }
                     }
-                    Err(PluginError::Rejected(error)) => HostEvent::EditorUnavailable(error),
+                    Err(PluginError::Rejected(_)) => HostEvent::EditorUnavailable,
                     Err(error) => return Err(error.to_string()),
                 };
                 if event.send(status).is_err() {

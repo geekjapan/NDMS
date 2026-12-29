@@ -7,9 +7,7 @@ use eframe::egui::{
     self, Button, Context, Event, Id, InputState, Modifiers, PointerButton, Pos2, Rect, ScrollArea,
     Ui,
 };
-use ndms_session::{
-    Command, DeviceId, DeviceKind, ProjectSession, Stamp, TrackId, effect_uses_sidechain,
-};
+use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, Stamp, TrackId};
 use serde_json::Value;
 
 use crate::browser::device_drop::unfrozen_track_node;
@@ -18,6 +16,10 @@ use super::{
     Card, DeviceEditor, card_name, device_name, find_card, registered_slug, stage_values,
     track_name,
 };
+
+mod follow;
+
+pub(super) use follow::Transfers;
 
 pub(super) struct DeviceDrag {
     pub(super) header: HeaderDrag,
@@ -270,13 +272,6 @@ impl DeviceEditor {
             return Ok(Vec::new());
         }
 
-        if let Some(target_index) = session.track_index(drop.track)
-            && selected
-                .iter()
-                .any(|member| effect_uses_sidechain(node, member.stage, member.slot, target_index))
-        {
-            return Err("The transfer would disconnect a sidechain.".into());
-        }
         Ok(effect_transfer_commands(
             &selected, target, drop.track, drop.copy,
         ))
@@ -316,19 +311,6 @@ impl InstrumentTransfer {
         let tracks = crate::song::array(&session.document().manifest()["tracks"]);
         let source_node = &tracks[source_index];
         let count = selected.len();
-        let surviving_buses = || {
-            tracks
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| *index != source_index)
-                .map(|(index, track)| (Some(index), track))
-                .chain([(None, &session.document().manifest()["master"])])
-        };
-        let disconnects_track_route = !copy
-            && count > 1
-            && tracks.iter().enumerate().any(|(index, track)| {
-                index != source_index && uses_track_route(track, source_index as u64)
-            });
         let destinations = tracks
             .iter()
             .enumerate()
@@ -346,28 +328,10 @@ impl InstrumentTransfer {
                     index: 0,
                     copy,
                 });
-                let drops_key = |key, part_only| {
-                    surviving_buses().any(|(owner, bus)| {
-                        // The destination instrument is replaced, while its effects stay.
-                        bus_uses_key(bus, key, part_only, owner != Some(index))
-                    })
-                };
-                let unavailable = if disconnects_track_route {
-                    Some("The move would disconnect a track route.".into())
-                } else if count > 1
-                    && ((!copy && drops_key(source_index, false))
-                        || drops_key(index, true)
-                        || selected.iter().any(|member| {
-                            effect_uses_sidechain(source_node, member.stage, member.slot, index)
-                        }))
-                {
-                    Some("The move would disconnect a sidechain.".into())
-                } else {
-                    session
-                        .preview(stamp, &commands)
-                        .err()
-                        .map(|error| error.to_string())
-                };
+                let unavailable = session
+                    .preview(stamp, &commands)
+                    .err()
+                    .map(|error| error.to_string());
                 let replacement = session
                     .device_id(track, DeviceKind::Instrument, 0)
                     .map(|id| {
@@ -468,32 +432,6 @@ impl InstrumentTransfer {
         }
         None
     }
-}
-
-fn uses_track_route(track: &Value, source: u64) -> bool {
-    track["mainOutput"].as_u64() == Some(source)
-        || track["recordInput"].as_u64() == Some(source + 2)
-        || if track["midiFromTracks"].is_null() {
-            track["midiFrom"].as_u64() == Some(source)
-        } else {
-            crate::song::array(&track["midiFromTracks"])
-                .iter()
-                .any(|input| input.as_u64() == Some(source))
-        }
-}
-
-fn bus_uses_key(bus: &Value, source: usize, part_only: bool, keep_instrument: bool) -> bool {
-    let source = Some(source as u64);
-    let uses_key = |row: &Value, key: &str, part: &str| {
-        row[key].as_u64() == source && (!part_only || row[part].as_u64().is_some())
-    };
-    stage_values(bus, DeviceKind::Audio)
-        .iter()
-        .chain(keep_instrument.then_some(&bus["instrument"]))
-        .any(|row| uses_key(row, "sidechainSource", "sidechainPart"))
-        || crate::song::array(&bus["nestedSidechains"])
-            .iter()
-            .any(|row| uses_key(row, "source", "part"))
 }
 
 #[cfg(test)]
