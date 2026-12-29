@@ -8,6 +8,7 @@ use ndms_session::{Command, TrackId};
 use std::{path::PathBuf, time::Instant};
 
 use crate::edit_grid::{GridScale, GridTarget};
+use crate::midi_monitor::cue_learn::{Transport, transport_menu};
 use crate::palette::DetachedOrigin;
 use crate::record::live_midi::MidiTake;
 use crate::settings::{
@@ -46,6 +47,11 @@ pub(crate) use right_dock::review_custom_source;
 #[cfg(test)]
 mod tap_tempo_tests;
 pub(crate) mod time_ruler;
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
+mod transport_learn_tests;
 pub(super) mod transport_overflow;
 mod transport_readouts;
 #[cfg(test)]
@@ -910,6 +916,7 @@ impl Desktop {
             now,
             mixer_fits: false,
             reveal_mixer: false,
+            readout: crate::midi_monitor::marks::readout(ctx),
         };
         let fit = transport.fit(ctx, available.width() - frame.total_margin().sum().x);
         transport.mixer_fits =
@@ -979,6 +986,7 @@ impl Desktop {
             ))
             .on_disabled_hover_text(tr("Play needs a supported audio arrangement"));
         crate::connections::assistant_manual::outline(ui, &play_button, "ui:transport.play");
+        transport_menu(&play_button, Transport::Play);
         if play_button.clicked() {
             actions.push(if playing {
                 Action::PlayPause
@@ -994,6 +1002,7 @@ impl Desktop {
                 self.settings.current.label(ctx, Shortcut::Stop)
             ));
         crate::connections::assistant_manual::outline(ui, &stop_button, "ui:transport.stop");
+        transport_menu(&stop_button, Transport::Stop);
         if stop_button.clicked() {
             actions.push(Action::Stop);
         }
@@ -1030,6 +1039,7 @@ impl Desktop {
                 tr("Record"),
             )
         });
+        transport_menu(&record, Transport::Record);
         crate::connections::assistant_manual::outline(ui, &record, "ui:transport.record");
         if record.clicked() {
             actions.push(Action::Recording(crate::record::RecordingAction::Toggle));
@@ -3290,6 +3300,9 @@ impl Desktop {
 
     fn remote_window(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         let session = self.workspace.as_ref().map(|workspace| &workspace.session);
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        self.midi_monitor
+            .show_page_editor(ctx, session, &self.settings.preview().translation());
         let saved = self.settings.current.remote_listener;
         if self.remote_visible {
             egui::Window::new("Remote Control")

@@ -153,7 +153,9 @@ pub(super) fn send_bars(
             let gain = routing["sends"][bus].as_f64().unwrap_or(0.);
             let name = format!("{} send {letter} to {}", track.title, target.title);
             let key = ("send-bar", stamp.generation, bus, target.id);
-            let value = ui.push_id(key, |ui| send_bar(ui, &name, gain)).inner;
+            let (value, _rail) = ui.push_id(key, |ui| send_bar(ui, &name, gain)).inner;
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+            crate::midi_monitor::marks::send(ui, &_rail, track.id, bus);
             if value != gain && value.is_finite() {
                 input.commands.push(Command::SetSend {
                     track: track.id,
@@ -167,7 +169,7 @@ pub(super) fn send_bars(
 
 // Keep the slider's keyboard and accessibility support. Pointer edits are relative,
 // so pressing the middle of a quiet send must not raise its level.
-fn send_bar(ui: &mut Ui, name: &str, gain: f64) -> f64 {
+fn send_bar(ui: &mut Ui, name: &str, gain: f64) -> (f64, egui::Response) {
     let (pointer, fine, cancel) = ui.input(|i| {
         (
             i.pointer.primary_down() || i.pointer.primary_released(),
@@ -199,6 +201,6 @@ fn send_bar(ui: &mut Ui, name: &str, gain: f64) -> f64 {
         }
     }
     rail.widget_info(|| egui::WidgetInfo::slider(rail.enabled(), value, name));
-    project_focus(ui, rail).on_hover_text(format!("{name} · {:.0}%", value * 100.));
-    if cancel { gain } else { value }
+    let rail = project_focus(ui, rail).on_hover_text(format!("{name} · {:.0}%", value * 100.));
+    (if cancel { gain } else { value }, rail)
 }

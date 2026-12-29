@@ -321,6 +321,21 @@ impl RecordingState {
         Some((selected, channels))
     }
 
+    /// End the open capture and leave its take waiting for review.
+    #[cfg(test)]
+    pub(crate) fn test_take_awaiting_review(&mut self) {
+        let Phase::Capturing(capture) = std::mem::take(&mut self.phase) else {
+            panic!("no open capture");
+        };
+        let finished = capture.stop_streams().finish();
+        self.phase = Phase::Review(Box::new(Review {
+            origin: finished.origin,
+            recording: finished.recording.unwrap(),
+            report: finished.report,
+            applied: None,
+        }));
+    }
+
     #[cfg(test)]
     pub(crate) fn set_test_count_in(&mut self, bars: u8) {
         self.settings.count_in_bars = bars;

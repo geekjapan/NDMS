@@ -39,7 +39,7 @@ mod master;
 mod parameters;
 pub(crate) use parameters::automation_parameters;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-pub(crate) use parameters::learnable_effect_parameters;
+pub(crate) use parameters::{learnable_effect_parameters, surface_parameters};
 mod consort;
 mod keys;
 mod midi_panel;
@@ -1247,15 +1247,19 @@ impl DeviceEditor {
         } else {
             "device-card"
         };
-        ui.scope_builder(
-            egui::UiBuilder::new().id((id, chain.session.stamp().generation, card.id)),
-            |ui| {
-                let _text = theme::device_card_text(ui);
-                self.card_contents(ui, card, chain, commands, dock, placement);
-            },
-        )
-        .response
-        .rect
+        let rect = ui
+            .scope_builder(
+                egui::UiBuilder::new().id((id, chain.session.stamp().generation, card.id)),
+                |ui| {
+                    let _text = theme::device_card_text(ui);
+                    self.card_contents(ui, card, chain, commands, dock, placement);
+                },
+            )
+            .response
+            .rect;
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        crate::midi_monitor::marks::card(ui, rect, card.id);
+        rect
     }
 
     fn card_contents(
@@ -1415,6 +1419,7 @@ impl DeviceEditor {
                         documentation::Page::Device(card.stage, builtin).open(ui.ctx());
                         ui.close();
                     }
+                    editor.controller_pages_item(ui, chain.session, card, chain.language);
                     if can_compare {
                         let instrument = editor
                             .instrument_values
