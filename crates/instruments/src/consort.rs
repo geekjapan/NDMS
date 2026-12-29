@@ -1189,6 +1189,15 @@ fn start_poly(
 }
 
 impl VoiceEngine for Consort {
+    fn can_restart_release(&self, index: usize, bounds: &crate::AutomationBounds) -> bool {
+        crate::dsp::can_restart_release(
+            index,
+            bounds,
+            149,
+            [self.params.arcurve, self.params.aenvexp],
+        )
+    }
+
     fn set_automated_parameter(&mut self, index: usize, value: f32) {
         match index {
             75..=106 => self.sequence.set_step(index - 75, value),

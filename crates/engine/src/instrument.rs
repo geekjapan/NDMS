@@ -278,6 +278,8 @@ impl PlayedInstrument {
             }
             let end = offset + span;
             let count = events.partition_point(|event| (event.frame_offset as usize) < end);
+            self.automation
+                .fill_aurora_bends(&mut self.instrument, clock, frame, span, count != 0);
             let (current, remaining) = events.split_at_mut(count);
             for event in current.iter_mut() {
                 event.frame_offset -= offset as u32;

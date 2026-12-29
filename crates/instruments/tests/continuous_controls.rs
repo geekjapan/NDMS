@@ -42,7 +42,7 @@ fn automated_controls_match_a_saved_patch_and_unsupported_choices_stay_excluded(
         let index = |id| row.parameters.iter().position(|p| p.id == id).unwrap();
         if !configuration.is_empty() {
             let expected =
-                matches!(kind, 2 | 8 | 9 | 11 | 13 | 14 | 15 | 16).then_some(configuration);
+                matches!(kind, 2 | 5 | 8 | 9 | 11 | 13 | 14 | 15 | 16).then_some(configuration);
             assert_eq!(
                 named_automation_parameter(kind, index(configuration)),
                 expected

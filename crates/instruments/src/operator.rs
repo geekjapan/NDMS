@@ -560,6 +560,29 @@ impl VoiceEngine for Operator {
             .max()
             .unwrap()
     }
+
+    fn tail_frames_with_automation(&self, bounds: &crate::AutomationBounds) -> u64 {
+        self.operators
+            .iter()
+            .enumerate()
+            .map(|(i, op)| {
+                let release = bounds.get(&(9 + 8 * i)).map_or(op.env.release, |range| {
+                    rate(range[1], 0.002, 8., self.sample_rate)
+                });
+                crate::dsp::release_frames(release)
+            })
+            .max()
+            .unwrap()
+    }
+
+    fn can_restart_release(&self, index: usize, bounds: &crate::AutomationBounds) -> bool {
+        if !(48..60).contains(&index) || index.is_multiple_of(3) {
+            return false;
+        }
+        let op = (index - 48) / 3;
+        let [_, curve, exp] = self.operators[op].shape;
+        crate::dsp::can_restart_release(index, bounds, 49 + 3 * op, [curve, exp])
+    }
 }
 
 fn waveform(wave: usize, phase: f64) -> f64 {

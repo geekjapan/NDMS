@@ -798,6 +798,13 @@ impl VoiceEngine for Physical {
     fn tail_frames(&self) -> u64 {
         release_frames(self.release)
     }
+
+    fn tail_frames_with_automation(&self, bounds: &crate::AutomationBounds) -> u64 {
+        let release = bounds.get(&33).map_or(self.release, |range| {
+            release_coefficient(range[0], self.rate)
+        });
+        release_frames(release)
+    }
 }
 
 fn coefficient(seconds: f64, rate: f64) -> f32 {

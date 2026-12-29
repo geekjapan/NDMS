@@ -35,7 +35,7 @@ mod volt;
 pub use scope::InstrumentScope;
 use scope::{ScopeTiming, SynthScope};
 
-pub use aurora::{aurora_table_hash, authoring as aurora_authoring};
+pub use aurora::{AURORA_BEND_FRAMES, aurora_table_hash, authoring as aurora_authoring};
 pub use grain::GRAIN_SCOPE_VALUES;
 pub use mosaic::sfz as mosaic_sfz;
 pub use mosaic::{
@@ -132,19 +132,11 @@ pub fn named_automation_parameter(kind: i32, index: usize) -> Option<&'static st
         .get(index)?
         .id;
     match (kind, id) {
-        (0, _) if id != "view" => Some(id),
-        (1 | 2 | 8 | 9 | 11 | 13 | 14 | 15, _) => Some(id),
+        (0 | 16 | 17, _) if id != "view" => Some(id),
+        (1 | 2 | 5 | 8 | 9 | 11 | 13 | 14 | 15, _) => Some(id),
         (6, _) if volt::automatable(index) => Some(id),
         (7, _) if bass::automatable(index) => Some(id),
-        (
-            5,
-            "gain" | "outpan" | "bend" | "cutoff" | "resonance" | "fil1env" | "fil1lfo" | "fil1key"
-            | "fil2freq" | "fil2reso" | "fil2env" | "fil2lfo" | "fil2key" | "attack" | "decay"
-            | "sustain" | "release" | "dcurve" | "rcurve" | "env2attack" | "env2decay"
-            | "env2sustain" | "env2release" | "env2dcurve" | "env2rcurve",
-        )
-        | (12, "bank" | "bank_switch" | "volume") => Some(id),
-        (16 | 17, id) if id != "view" => Some(id),
+        (12, "bank" | "bank_switch" | "volume") => Some(id),
         (18, _) if twin_authoring::twin_automation_parameter_supported(index) => Some(id),
         _ => None,
     }
@@ -165,7 +157,7 @@ pub fn automation_release_frames(kind: i32, index: usize, peak: f32, sample_rate
         (16, Some("pedal")) if peak >= 0.5 => {
             return keys::release_frames(true, 1., 1., 0., sample_rate);
         }
-        (5, Some("release")) => (0.002, 4.),
+        (5, Some(id)) => return aurora::automation_release(id, peak, sample_rate),
         // Flux's single envelope control shortens the release as its value rises.
         // Routing React to Space can open the reverb even on a dry preset.
         (11, Some("env" | "listen" | "space" | "target")) => {
@@ -246,6 +238,10 @@ pub(crate) trait VoiceEngine: Send {
     fn set_automated_parameter(&mut self, _: usize, _: f32) {}
     fn reserve_automation_tail(&mut self, _: &dyn Fn(&str, f32) -> [f32; 2]) {}
 
+    fn aurora_bend_block(&mut self, _: usize) -> Option<&mut [f32]> {
+        None
+    }
+
     fn event(&mut self, event: &MidiEvent);
     fn render(&mut self, output: &mut [[f32; 2]]);
     fn render_with_key(&mut self, output: &mut [[f32; 2]], _: Option<&[[f32; 2]]>) {
@@ -266,6 +262,9 @@ pub(crate) trait VoiceEngine: Send {
     fn tail_frames(&self) -> u64;
     fn tail_frames_with_automation(&self, _: &AutomationBounds) -> u64 {
         self.tail_frames()
+    }
+    fn can_restart_release(&self, _: usize, _: &AutomationBounds) -> bool {
+        false
     }
     fn action_filter(&self) -> Option<fn(u32, i32) -> bool> {
         None
@@ -777,6 +776,12 @@ impl Instrument {
         std::mem::swap(&mut self.pedals, &mut previous.pedals);
     }
 
+    /// Fill the next Aurora block with normalized bend values, one per frame.
+    /// Returns None for other devices or blocks longer than AURORA_BEND_FRAMES.
+    pub fn aurora_bend_block(&mut self, frames: usize) -> Option<&mut [f32]> {
+        self.device.as_mut()?.aurora_bend_block(frames)
+    }
+
     /// Update a control that was validated for built-in instrument automation.
     pub fn set_automated_parameter(&mut self, index: usize, value: f32) {
         if value.is_finite()
@@ -998,6 +1003,12 @@ impl Instrument {
         self.device
             .as_ref()
             .map_or(0, |device| device.tail_frames_with_automation(bounds))
+    }
+
+    pub fn can_restart_release(&self, parameter: usize, bounds: &AutomationBounds) -> bool {
+        self.device
+            .as_ref()
+            .is_some_and(|device| device.can_restart_release(parameter, bounds))
     }
 
     /// Upper bound at the prepared sample rate for a released voice.

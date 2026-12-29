@@ -373,6 +373,15 @@ impl Params {
 }
 
 impl VoiceEngine for Monolith {
+    fn can_restart_release(&self, index: usize, bounds: &crate::AutomationBounds) -> bool {
+        crate::dsp::can_restart_release(
+            index,
+            bounds,
+            56,
+            [self.params.arcurve, self.params.aenvexp],
+        )
+    }
+
     fn set_automated_parameter(&mut self, index: usize, value: f32) {
         let Some(control) = Params::CONTROLS.get(index) else {
             return;

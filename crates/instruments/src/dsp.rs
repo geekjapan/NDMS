@@ -266,6 +266,29 @@ impl Adsr {
     }
 }
 
+/// Only a straight release discards the progress of a tracked envelope.
+/// The adjacent exponential switch moves the straight point from 0.5 to 0.2.
+pub(crate) fn can_restart_release(
+    index: usize,
+    bounds: &crate::AutomationBounds,
+    curve: usize,
+    [saved_curve, saved_exp]: [f32; 2],
+) -> bool {
+    if index != curve && index != curve + 1 {
+        return false;
+    }
+    let [lo, hi] = bounds.get(&curve).copied().unwrap_or([saved_curve; 2]);
+    let [a, b] = bounds.get(&(curve + 1)).copied().unwrap_or([saved_exp; 2]);
+    if index == curve && lo == hi || index != curve && (a >= 0.5) == (b >= 0.5) {
+        return false;
+    }
+    [a, b].into_iter().any(|exp| {
+        let offset = if exp >= 0.5 { 0.6 } else { 0. };
+        let bend = |v: f32| (v - 0.5) * 2. + offset;
+        bend(lo) <= 0. && bend(hi) >= 0.
+    })
+}
+
 pub(crate) fn release_frames(release: f32) -> u64 {
     // Near a level of 1, rounding a subtraction can lose half of one f32 step.
     let minimum_step = (f64::from(release) - f64::from(f32::EPSILON) * 0.25).max(0.0);

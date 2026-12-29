@@ -258,6 +258,18 @@ pub(super) fn automatable(index: usize) -> bool {
 }
 
 impl VoiceEngine for Bass {
+    fn can_restart_release(&self, index: usize, bounds: &crate::AutomationBounds) -> bool {
+        crate::dsp::can_restart_release(
+            index,
+            bounds,
+            Param::ReleaseCurve as usize,
+            [
+                self.parameters[Param::ReleaseCurve as usize],
+                self.parameters[Param::EnvelopeExponential as usize],
+            ],
+        )
+    }
+
     fn set_automated_parameter(&mut self, index: usize, value: f32) {
         if !automatable(index) {
             return;

@@ -880,6 +880,14 @@ impl InstrumentRack {
         }
     }
 
+    /// Fill only the selected Aurora child's next block, before routing MIDI.
+    pub fn chain_aurora_bend_block(&mut self, chain: usize, frames: usize) -> Option<&mut [f32]> {
+        match self.branches.get_mut(chain)?.source.as_mut()? {
+            Source::Instrument(leaf) => leaf.aurora_bend_block(frames),
+            _ => None,
+        }
+    }
+
     pub fn set_chain_instrument_parameter(&mut self, chain: usize, index: usize, value: f32) {
         if let Some(branch) = self.branches.get_mut(chain) {
             match &mut branch.source {

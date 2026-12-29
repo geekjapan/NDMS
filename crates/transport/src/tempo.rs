@@ -2,6 +2,10 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // TempoMap.h, AutomationTypes.h and TapTempo.cs at Nota ea4778c2.
 
+mod playback;
+
+use std::sync::Arc;
+
 use serde_json::Value;
 
 use crate::TimeError;
@@ -18,11 +22,20 @@ pub struct TempoPoint {
     pub curve: f64,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct TempoMap {
     segments: Vec<Segment>,
     has_tempo_lane: bool,
     sample_phase: f64,
+    playback: Option<Arc<playback::Table>>,
+}
+
+impl PartialEq for TempoMap {
+    fn eq(&self, other: &Self) -> bool {
+        self.has_tempo_lane == other.has_tempo_lane
+            && self.sample_phase == other.sample_phase
+            && self.segments == other.segments
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -113,6 +126,7 @@ impl TempoMap {
         Ok(Self {
             has_tempo_lane: false,
             sample_phase: 0.0,
+            playback: None,
             segments: vec![Segment {
                 beat: 0.0,
                 seconds: 0.0,
@@ -233,6 +247,7 @@ impl TempoMap {
             segments,
             has_tempo_lane: true,
             sample_phase: 0.0,
+            playback: None,
         })
     }
 

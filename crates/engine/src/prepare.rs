@@ -429,6 +429,7 @@ pub(super) fn renderer(
             || modulation.is_some()
             || !effects.is_empty());
     let midi_sources = midi_sources(tracks, &prepared)?;
+    let tempo = crate::instrument_automation::prepare_tempo(tempo, &prepared);
     let mut session_audio = None;
     let midi = if has_instruments || allow_audio_session || scene_meter {
         let timeline = MidiTimeline::prepare(routed_doc, &tempo, sample_rate)?;
@@ -497,7 +498,13 @@ pub(super) fn renderer(
                         .checked_add(
                             source
                                 .automation
-                                .tail_frames(&source.instrument, max_note_beats)
+                                .tail_frames(
+                                    &source.instrument,
+                                    max_note_beats,
+                                    timeline_end.saturating_add(midi_tail),
+                                    &tempo,
+                                    sample_rate,
+                                )
                                 .ok_or_else(|| {
                                     unsupported("Instrument", "unbounded rack MIDI effect tail")
                                 })?,

@@ -7,6 +7,7 @@ mod fx;
 mod parallel;
 mod params;
 mod table;
+pub(crate) use fx::automation_release;
 pub use table::aurora_table_hash;
 pub(crate) use table::split_parameter_state;
 
@@ -84,11 +85,45 @@ impl Svf {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct FilterValues {
+    log_cutoff: f64,
+    resonance: f64,
+}
+
+struct FilterSmoothing {
+    target: [FilterValues; 2],
+    current: Option<[FilterValues; 2]>,
+    coefficient: f64,
+}
+
+impl FilterSmoothing {
+    fn tick(&mut self) -> [FilterValues; 2] {
+        let current = self.current.get_or_insert(self.target);
+        for (value, target) in current.iter_mut().zip(self.target) {
+            let dc = target.log_cutoff - value.log_cutoff;
+            let dr = target.resonance - value.resonance;
+            if dc.abs().max(dr.abs()) < 1e-7 {
+                *value = target;
+            } else {
+                value.log_cutoff += dc * self.coefficient;
+                value.resonance += dr * self.coefficient;
+            }
+        }
+        *current
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Modulation {
+    bend: f64,
+    lfo: [f64; 2],
+    filters: [FilterValues; 2],
+}
+
 struct Filter {
     kind: usize,
     slope: bool,
-    cutoff: f64,
-    resonance: f64,
     env: f64,
     lfo: f64,
     key: f64,
@@ -150,7 +185,7 @@ impl Oscillator {
         phases: &mut [f64; UNISON],
         increment: f64,
         position: f32,
-        config: &Patch,
+        config: &UnisonStack,
         tables: &[f32],
     ) -> [f32; 2] {
         if self.level <= 1e-5 {
@@ -322,6 +357,42 @@ struct Transport {
     reanchor: bool,
 }
 
+struct UnisonStack {
+    unison_count: usize,
+    unison_norm: f32,
+    stereo_unison: bool,
+    detune: [f64; UNISON],
+    max_detune: f64,
+    unison_pan: [[f32; 2]; UNISON],
+}
+
+impl UnisonStack {
+    fn new(p: &Params, modifier: f64) -> Self {
+        let unison_count = 1 + steps(p[Unison], 6.0);
+        let unison_detune = (f64::from(p[UniDetune]) + modifier).clamp(0.0, 1.0) * 50.0;
+        let unison_x = |i| {
+            if unison_count > 1 {
+                (i as f64 / (unison_count - 1) as f64 - 0.5) * 2.0
+            } else {
+                0.0
+            }
+        };
+        let detune = std::array::from_fn(|i| (unison_x(i) * unison_detune / 1200.0).exp2());
+        let unison_pan = std::array::from_fn(|i| {
+            let pan = (unison_x(i) as f32 * p[UniSpread] + 1.0) * 0.125;
+            [sin_phase_fast(pan + 0.25), sin_phase_fast(pan)]
+        });
+        Self {
+            unison_count,
+            unison_norm: std::f32::consts::SQRT_2 / (unison_count as f32).sqrt(),
+            stereo_unison: unison_count > 1 && p[UniSpread] > 1e-6,
+            detune,
+            max_detune: detune[..unison_count].iter().copied().fold(1.0, f64::max),
+            unison_pan,
+        }
+    }
+}
+
 struct Patch {
     sample_rate: f64,
     inverse_sample_rate: f64,
@@ -329,17 +400,12 @@ struct Patch {
     sub_level: f32,
     sub_ratio: f64,
     sub_wave: usize,
-    unison_count: usize,
-    unison_norm: f32,
-    stereo_unison: bool,
-    detune: [f64; UNISON],
-    max_detune: f64,
-    unison_pan: [[f32; 2]; UNISON],
+    stack: UnisonStack,
     filter: [Filter; 2],
     route: [usize; 3],
     series: bool,
     envelope: [Adsr; 2],
-    macro_bus: [f64; 7],
+    macros: Macros,
     static_pitch: [Option<f64>; 2],
     matrix: Vec<(usize, usize, f64)>,
     bend: f64,
@@ -348,7 +414,46 @@ struct Patch {
     mono: bool,
 }
 
+pub const AURORA_BEND_FRAMES: usize = 256;
+
+fn bend_ratio(value: f32, range: f32) -> f64 {
+    pitch_ratio((f64::from(value) - 0.5) * 2.0 * f64::from(range))
+}
+
+struct BendBlock {
+    values: [f32; AURORA_BEND_FRAMES],
+    pending: std::ops::Range<usize>,
+    cursor: usize,
+    last: (f32, f32),
+    ratio: f64,
+}
+
+impl BendBlock {
+    fn begin_render(&mut self, frames: usize) {
+        // MIDI can split the block. Sleeping and early-exit slices still consume their time.
+        self.cursor = self.pending.start;
+        self.pending.start = (self.cursor + frames).min(self.pending.end);
+    }
+
+    fn next(&mut self, patch: &Patch) -> f64 {
+        if self.cursor == self.pending.start {
+            return patch.bend;
+        }
+        let value = self.values[self.cursor].clamp(0.0, 1.0);
+        self.cursor += 1;
+        if !value.is_finite() {
+            return patch.bend;
+        }
+        if self.last != (value, patch.bend_range) {
+            self.last = (value, patch.bend_range);
+            self.ratio = bend_ratio(value, patch.bend_range);
+        }
+        self.ratio
+    }
+}
+
 pub(crate) struct Aurora {
+    bend_block: BendBlock,
     patch: Patch,
     tables: &'static [f32],
     voices: [Voice; VOICES],
@@ -359,12 +464,100 @@ pub(crate) struct Aurora {
     sustain: crate::dsp::Sustain,
     effects: Effects,
     lfo: [Lfo; 2],
+    smoothing: FilterSmoothing,
     transport: Transport,
     global: [f32; 3],
     mod_wheel: f32,
-    initial_mod_wheel: f32,
+    midi_bend: f32,
+    params: Params,
+    matrix_changed: bool,
+    macros_changed: bool,
+    unison_changed: bool,
     rng: u32,
     quiet_frames: usize,
+}
+
+struct Macros {
+    bus: [f64; 7],
+    warp: f64,
+    osc2_level: f64,
+    sub_level: f64,
+    detune: f64,
+    drive: f64,
+}
+
+impl Macros {
+    fn warp(&self, value: f32) -> f64 {
+        (f64::from(value) + self.warp).clamp(0., 1.)
+    }
+
+    fn osc2_level(&self, p: &Params) -> f32 {
+        if p[Osc2On] > 0.5 {
+            (f64::from(p[Osc2Level]) + self.osc2_level).clamp(0., 2.) as f32
+        } else {
+            0.
+        }
+    }
+
+    fn sub_level(&self, p: &Params) -> f32 {
+        (f64::from(p[SubLevel]) + self.sub_level).clamp(0., 2.) as f32
+    }
+}
+
+impl Params {
+    fn macros(&self) -> Macros {
+        let mut macros = [0.0; 12];
+        for &[value, destination, amount] in self.0[MACRO_BASE..Bend as usize].as_chunks::<3>().0 {
+            let amount = f64::from(value) * (f64::from(amount) - 0.5) * 2.0;
+            if amount.abs() > 1e-4 {
+                macros[steps(destination, 11.0)] += amount;
+            }
+        }
+        Macros {
+            bus: [0, 2, 4, 6, 7, 9, 11].map(|i| macros[i]),
+            warp: macros[1],
+            osc2_level: macros[3],
+            sub_level: macros[5],
+            detune: macros[8],
+            drive: macros[10],
+        }
+    }
+
+    fn update_matrix(&self, matrix: &mut Vec<(usize, usize, f64)>) {
+        matrix.clear();
+        for (index, &value) in self.0[MATRIX_BASE..MACRO_BASE].iter().enumerate() {
+            let amount = (f64::from(value) - 0.5) * 2.0;
+            if amount.abs() > 1e-4 {
+                matrix.push((index / 7, index % 7, amount));
+            }
+        }
+    }
+
+    fn pitch(&self, oct: Param, semi: Param, detune: Param) -> f64 {
+        let octave = ((f64::from(self[oct]) - 0.5) * 6.0).round();
+        let semitone = ((f64::from(self[semi]) - 0.5) * 24.0).round();
+        let cents = (f64::from(self[detune]) - 0.5) * 100.0;
+        (octave + semitone / 12.0 + cents / 1200.0).exp2()
+    }
+
+    fn sub_ratio(&self) -> f64 {
+        f64::from(((self[SubOct] - 0.5) * 4.0).round() - 1.0).exp2()
+    }
+
+    fn bend_range(&self) -> f32 {
+        (1.0 + f64::from(self[BendRange]) * 11.0).round() as f32
+    }
+
+    fn bends(&self, second: bool) -> [f32; 3] {
+        let (dc, rc, exp) = if second {
+            (E2DCurve, E2RCurve, E2EnvExp)
+        } else {
+            (DCurve, RCurve, EnvExp)
+        };
+        let bend = if self[exp] >= 0.5 { 0.6 } else { 0.0 };
+        let curve = |id| ((self[id] - 0.5) * 2.0 + bend).clamp(-1.0, 1.0);
+        [bend, curve(dc), curve(rc)]
+    }
 }
 
 impl Aurora {
@@ -386,69 +579,25 @@ impl Aurora {
         let custom_sources = u8::from(slots[0].active) | (u8::from(slots[1].active) << 1);
         let [table1, table2] = slots.map(table::Slot::selected);
         let p = Params::decode(bytes)?;
-        let mut macros = [0.0; 12];
-        for &[value, destination, amount] in p.0[MACRO_BASE..Bend as usize].as_chunks::<3>().0 {
-            let amount = f64::from(value) * (f64::from(amount) - 0.5) * 2.0;
-            if amount.abs() > 1e-4 {
-                macros[steps(destination, 11.0)] += amount;
-            }
-        }
-        let mut matrix = Vec::new();
-        for (index, &value) in p.0[MATRIX_BASE..MACRO_BASE].iter().enumerate() {
-            let amount = (f64::from(value) - 0.5) * 2.0;
-            if amount.abs() > 1e-4 {
-                matrix.push((index / 7, index % 7, amount));
-            }
-        }
-        let unison_count = 1 + steps(p[Unison], 6.0);
-        let unison_detune = (f64::from(p[UniDetune]) + macros[8]).clamp(0.0, 1.0) * 50.0;
-        let unison_x = |i| {
-            if unison_count > 1 {
-                (i as f64 / (unison_count - 1) as f64 - 0.5) * 2.0
-            } else {
-                0.0
-            }
+        let macros = p.macros();
+        let mut matrix = Vec::with_capacity(MACRO_BASE - MATRIX_BASE);
+        p.update_matrix(&mut matrix);
+        let bend_range = p.bend_range();
+        let envelope = |[a, d, s, r]: [Param; 4], second| Adsr {
+            attack: rate(p[a], 0.001, 2.0, sample_rate),
+            decay: rate(p[d], 0.002, 3.0, sample_rate),
+            sustain: p[s],
+            release: rate(p[r], 0.002, 4.0, sample_rate),
+            bends: p.bends(second),
         };
-        let detune = std::array::from_fn(|i| (unison_x(i) * unison_detune / 1200.0).exp2());
-        let unison_pan = std::array::from_fn(|i| {
-            let pan = (unison_x(i) as f32 * p[UniSpread] + 1.0) * 0.125;
-            [sin_phase_fast(pan + 0.25), sin_phase_fast(pan)]
-        });
-        let pitch = |oct, semi, detune| {
-            let octave = ((f64::from(p[oct]) - 0.5) * 6.0).round();
-            let semitone = ((f64::from(p[semi]) - 0.5) * 24.0).round();
-            let cents = (f64::from(p[detune]) - 0.5) * 100.0;
-            (octave + semitone / 12.0 + cents / 1200.0).exp2()
-        };
-        let bend_range = (1.0_f32 + p[BendRange] * 11.0).round();
-        let envelope = |[a, d, s, r, dc, rc, exp]: [Param; 7]| {
-            let bend = if p[exp] >= 0.5 { 0.6 } else { 0.0 };
-            Adsr {
-                attack: rate(p[a], 0.001, 2.0, sample_rate),
-                decay: rate(p[d], 0.002, 3.0, sample_rate),
-                sustain: p[s],
-                release: rate(p[r], 0.002, 4.0, sample_rate),
-                bends: [
-                    bend,
-                    ((p[dc] - 0.5) * 2.0 + bend).clamp(-1.0, 1.0),
-                    ((p[rc] - 0.5) * 2.0 + bend).clamp(-1.0, 1.0),
-                ],
-            }
-        };
-        let filter = |[kind, slope, cutoff, reso, env, lfo, key]: [Param; 7]| Filter {
+        let filter = |[kind, slope, env, lfo, key]: [Param; 5]| Filter {
             kind: steps(p[kind], 4.0),
             slope: p[slope] > 0.5,
-            cutoff: exp_map(p[cutoff], 20.0, 18_000.0).log2().exp2(),
-            resonance: f64::from(p[reso]),
             env: (f64::from(p[env]) - 0.5) * 2.0,
             lfo: (f64::from(p[lfo]) - 0.5) * 2.0,
             key: f64::from(p[key]),
         };
-        let macro_bus = [0, 2, 4, 6, 7, 9, 11].map(|i| macros[i]);
-        let static_pitch = [0, 1].map(|dest| {
-            (!matrix.iter().any(|&(_, to, _)| to == dest)).then(|| (macro_bus[dest] * 2.0).exp2())
-        });
-        let patch = Patch {
+        let mut patch = Patch {
             sample_rate,
             inverse_sample_rate: 1.0 / sample_rate,
             oscillator: [
@@ -456,65 +605,46 @@ impl Aurora {
                     level: if p[Osc1On] > 0.5 { p[Osc1Level] } else { 0.0 },
                     bank: steps(p[Table], 3.0),
                     position: p[Position],
-                    warp: (f64::from(p[Warp]) + macros[1]).clamp(0.0, 1.0),
+                    warp: macros.warp(p[Warp]),
                     warp_mode: steps(p[Osc1WarpMode], 4.0),
-                    ratio: pitch(Osc1Oct, Osc1Semi, Osc1Detune),
+                    ratio: p.pitch(Osc1Oct, Osc1Semi, Osc1Detune),
                     table: table1,
                 },
                 Oscillator {
-                    level: if p[Osc2On] > 0.5 {
-                        (f64::from(p[Osc2Level]) + macros[3]).clamp(0.0, 2.0) as f32
-                    } else {
-                        0.0
-                    },
+                    level: macros.osc2_level(&p),
                     bank: steps(p[Osc2Table], 3.0),
                     position: p[Osc2Position],
-                    warp: (f64::from(p[Osc2Warp]) + macros[1]).clamp(0.0, 1.0),
+                    warp: macros.warp(p[Osc2Warp]),
                     warp_mode: steps(p[Osc2WarpMode], 4.0),
-                    ratio: pitch(Osc2Oct, Osc2Semi, Osc2Detune),
+                    ratio: p.pitch(Osc2Oct, Osc2Semi, Osc2Detune),
                     table: table2,
                 },
             ],
-            sub_level: (f64::from(p[SubLevel]) + macros[5]).clamp(0.0, 2.0) as f32,
-            sub_ratio: f64::from(((p[SubOct] - 0.5) * 4.0).round() - 1.0).exp2(),
+            sub_level: macros.sub_level(&p),
+            sub_ratio: p.sub_ratio(),
             sub_wave: steps(p[SubWave], 2.0),
-            unison_count,
-            unison_norm: std::f32::consts::SQRT_2 / (unison_count as f32).sqrt(),
-            stereo_unison: unison_count > 1 && p[UniSpread] > 1e-6,
-            detune,
-            max_detune: detune[..unison_count].iter().copied().fold(1.0, f64::max),
-            unison_pan,
+            stack: UnisonStack::new(&p, macros.detune),
             filter: [
-                filter([
-                    Fil1Type, Fil1Slope, Cutoff, Resonance, Fil1Env, Fil1Lfo, Fil1Key,
-                ]),
-                filter([
-                    Fil2Type, Fil2Slope, Fil2Freq, Fil2Reso, Fil2Env, Fil2Lfo, Fil2Key,
-                ]),
+                filter([Fil1Type, Fil1Slope, Fil1Env, Fil1Lfo, Fil1Key]),
+                filter([Fil2Type, Fil2Slope, Fil2Env, Fil2Lfo, Fil2Key]),
             ],
             route: [RouteOsc1, RouteOsc2, RouteSub].map(|id| steps(p[id], 3.0)),
             series: p[FilSeries] > 0.5,
             envelope: [
-                envelope([Attack, Decay, Sustain, Release, DCurve, RCurve, EnvExp]),
-                envelope([
-                    Env2Attack,
-                    Env2Decay,
-                    Env2Sustain,
-                    Env2Release,
-                    E2DCurve,
-                    E2RCurve,
-                    E2EnvExp,
-                ]),
+                envelope([Attack, Decay, Sustain, Release], false),
+                envelope([Env2Attack, Env2Decay, Env2Sustain, Env2Release], true),
             ],
-            macro_bus,
-            static_pitch,
+            macros,
+            static_pitch: [None; 2],
             matrix,
-            bend: pitch_ratio((f64::from(p[Bend]) - 0.5) * 2.0 * f64::from(bend_range)),
+            bend: bend_ratio(p[Bend], bend_range),
             bend_range,
             expression_coefficient: expression_coeff(sample_rate),
             mono: p[MonoMode] > 0.5,
         };
+        patch.update_static_pitch();
         Ok(Self {
+            effects: Effects::new(&p, patch.macros.drive, sample_rate),
             patch,
             tables: builtins(),
             voices: [Voice::default(); VOICES],
@@ -523,12 +653,32 @@ impl Aurora {
             custom_sources,
             held: Held::default(),
             sustain: crate::dsp::Sustain::default(),
-            effects: Effects::new(&p, macros[10], sample_rate),
+            smoothing: FilterSmoothing {
+                target: [(Cutoff, Resonance), (Fil2Freq, Fil2Reso)].map(|(cutoff, reso)| {
+                    FilterValues {
+                        log_cutoff: exp_map(p[cutoff], 20., 18_000.).log2(),
+                        resonance: f64::from(p[reso]),
+                    }
+                }),
+                current: None,
+                coefficient: 1.0 - (-1.0 / (0.005 * sample_rate)).exp(),
+            },
             lfo: [Lfo::new(&p, 0), Lfo::new(&p, 1)],
             transport: Transport::default(),
             global: [0.0; 3],
             mod_wheel: p[ModWheel],
-            initial_mod_wheel: p[ModWheel],
+            midi_bend: 0.,
+            bend_block: BendBlock {
+                values: [0.5; AURORA_BEND_FRAMES],
+                pending: 0..0,
+                cursor: 0,
+                last: (0.5, 0.0),
+                ratio: 1.0,
+            },
+            params: p,
+            matrix_changed: false,
+            macros_changed: false,
+            unison_changed: false,
             rng: RNG_SEED,
             quiet_frames: 0,
         })
@@ -572,26 +722,60 @@ impl Aurora {
     }
 
     fn release(&mut self, key: Key) {
-        if self.patch.mono {
-            let held = self.held.remove(key);
-            let voice = &mut self.voices[0];
-            if held && let Some(current) = self.held.last() {
-                voice.retune(current);
-                return;
-            }
-            if held || voice.key == key {
-                voice.release();
-            }
-        } else {
-            for voice in &mut self.voices {
-                if voice.envelope[0].playing() && voice.key == key {
+        let held = self.held.remove(key);
+        for (slot, voice) in self.voices.iter_mut().enumerate() {
+            if slot == 0 && self.patch.mono && held {
+                if let Some(current) = self.held.last() {
+                    voice.retune(current);
+                } else {
                     voice.release();
                 }
+            } else if voice.envelope[0].playing() && voice.key == key {
+                voice.release();
             }
         }
     }
 
+    fn update_modulation(&mut self) {
+        let p = &self.params;
+        let patch = &mut self.patch;
+        if self.matrix_changed {
+            p.update_matrix(&mut patch.matrix);
+        }
+        if self.macros_changed {
+            let macros = p.macros();
+            self.unison_changed |= macros.detune != patch.macros.detune;
+            if macros.drive != patch.macros.drive {
+                self.effects.set_drive(p, macros.drive);
+            }
+            patch.oscillator[0].warp = macros.warp(p[Warp]);
+            patch.oscillator[1].warp = macros.warp(p[Osc2Warp]);
+            patch.oscillator[1].level = macros.osc2_level(p);
+            patch.sub_level = macros.sub_level(p);
+            patch.macros = macros;
+        }
+        if self.unison_changed {
+            let stack = UnisonStack::new(p, patch.macros.detune);
+            if patch.stack.stereo_unison && !stack.stereo_unison {
+                for voice in &mut self.voices {
+                    voice.filter_state[1] = Default::default();
+                }
+            }
+            patch.stack = stack;
+        }
+        if self.matrix_changed || self.macros_changed {
+            patch.update_static_pitch();
+        }
+        self.matrix_changed = false;
+        self.macros_changed = false;
+        self.unison_changed = false;
+    }
+
     fn begin_render(&mut self, frames: usize) -> Option<[f64; 2]> {
+        self.bend_block.begin_render(frames);
+        if self.matrix_changed || self.macros_changed || self.unison_changed {
+            self.update_modulation();
+        }
         let spb = self.transport.samples_per_beat;
         let beat = self.transport.beat;
         if spb > 0.0 {
@@ -620,14 +804,14 @@ impl Aurora {
 
     fn render_linear(&mut self, output: &mut [[f32; 2]], increment: [f64; 2]) {
         for frame in output {
-            let lfo = self.tick_lfos(increment);
+            let modulation = self.tick_modulation(increment);
             let mut mix = [0.0; 2];
             let mut active = false;
             for voice in &mut self.voices {
                 if voice.envelope[0].stage != Stage::Off {
                     let sample = self.patch.voice_sample(
                         voice,
-                        lfo,
+                        modulation,
                         self.global,
                         self.mod_wheel,
                         self.tables,
@@ -643,11 +827,15 @@ impl Aurora {
         }
     }
 
-    fn tick_lfos(&mut self, increment: [f64; 2]) -> [f64; 2] {
-        [
-            self.lfo[0].tick(increment[0]),
-            self.lfo[1].tick(increment[1]),
-        ]
+    fn tick_modulation(&mut self, increment: [f64; 2]) -> Modulation {
+        Modulation {
+            bend: self.bend_block.next(&self.patch),
+            filters: self.smoothing.tick(),
+            lfo: [
+                self.lfo[0].tick(increment[0]),
+                self.lfo[1].tick(increment[1]),
+            ],
+        }
     }
 
     fn mix_frame(&mut self, frame: &mut [f32; 2], mix: [f32; 2], active: bool) -> bool {
@@ -672,6 +860,7 @@ impl Aurora {
         self.sustain = crate::dsp::Sustain::default();
         self.voices.fill(Voice::default());
         self.global = [0.0; 3];
+        self.midi_bend = 0.;
         self.quiet_frames = 0;
     }
 }
@@ -682,6 +871,13 @@ fn random(state: &mut u32) -> f64 {
 }
 
 impl Patch {
+    fn update_static_pitch(&mut self) {
+        self.static_pitch = [0, 1].map(|dest| {
+            (!self.matrix.iter().any(|&(_, to, _)| to == dest))
+                .then(|| (self.macros.bus[dest] * 2.0).exp2())
+        });
+    }
+
     fn filter_pair(&self, voice: &mut Voice, input: [f32; 3], lane: usize) -> f64 {
         let mut bus = [0.0; 3];
         for (&route, sample) in self.route.iter().zip(input.map(f64::from)) {
@@ -707,7 +903,7 @@ impl Patch {
     }
 
     fn modulation_bus(&self, voice: &Voice, lfo: [f64; 2], mod_wheel: f32) -> [f64; 7] {
-        let mut bus = self.macro_bus;
+        let mut bus = self.macros.bus;
         if self.matrix.is_empty() {
             return bus;
         }
@@ -736,16 +932,17 @@ impl Patch {
     fn voice_sample(
         &self,
         voice: &mut Voice,
-        lfo: [f64; 2],
+        modulation: Modulation,
         global: [f32; 3],
         mod_wheel: f32,
         tables: &[f32],
     ) -> [f32; 2] {
-        voice.envelope[0].tick(&self.envelope[0]);
+        let Modulation { bend, lfo, filters } = modulation;
+        voice.envelope[0].tick_tracked(&self.envelope[0]);
         if voice.envelope[0].stage == Stage::Off {
             return [0.0; 2];
         }
-        voice.envelope[1].tick(&self.envelope[1]);
+        voice.envelope[1].tick_tracked(&self.envelope[1]);
         let bus = self.modulation_bus(voice, lfo, mod_wheel);
         let [amp, aux] = &voice.envelope;
 
@@ -759,8 +956,7 @@ impl Patch {
         } else {
             pitch_ratio(expression_bend)
         };
-        let base =
-            voice.frequency * self.inverse_sample_rate * pitch(0) * self.bend * expression_ratio;
+        let base = voice.frequency * self.inverse_sample_rate * pitch(0) * bend * expression_ratio;
         let inc = [
             base * self.oscillator[0].ratio,
             base * self.oscillator[1].ratio * pitch(1),
@@ -768,8 +964,13 @@ impl Patch {
         let positions = self.positions(bus[2], voice.expression.slide());
         let mut oscillators = [[0.0; 2]; 2];
         for i in 0..2 {
-            oscillators[i] =
-                self.oscillator[i].tick(&mut voice.phase[i], inc[i], positions[i], self, tables);
+            oscillators[i] = self.oscillator[i].tick(
+                &mut voice.phase[i],
+                inc[i],
+                positions[i],
+                &self.stack,
+                tables,
+            );
         }
         let mut sub = 0.0;
         if self.sub_level > 1e-5 {
@@ -796,8 +997,8 @@ impl Patch {
                     + filter.lfo * 2.0 * lfo[i]
                     + cutoff_mod;
                 voice.filter_coefficients[i] = Svf::new(
-                    filter.cutoff * octaves.exp2(),
-                    filter.resonance + bus[4],
+                    filters[i].log_cutoff.exp2() * octaves.exp2(),
+                    filters[i].resonance + bus[4],
                     self.sample_rate,
                 );
             }
@@ -806,7 +1007,7 @@ impl Patch {
         let amplitude = amp.level * voice.velocity * (1.0 + bus[5] as f32) * (1.0 + 0.5 * pressure);
 
         let mid = self.filter_pair(voice, [oscillators[0][0], oscillators[1][0], sub], 0);
-        let side = if self.stereo_unison {
+        let side = if self.stack.stereo_unison {
             self.filter_pair(voice, [oscillators[0][1], oscillators[1][1], 0.0], 1)
         } else {
             0.0
@@ -820,21 +1021,98 @@ impl Patch {
 }
 
 impl VoiceEngine for Aurora {
+    fn can_restart_release(&self, index: usize, bounds: &crate::AutomationBounds) -> bool {
+        crate::dsp::can_restart_release(
+            index,
+            bounds,
+            RCurve as usize,
+            [self.params[RCurve], self.params[EnvExp]],
+        )
+    }
+
+    fn aurora_bend_block(&mut self, frames: usize) -> Option<&mut [f32]> {
+        let values = self.bend_block.values.get_mut(..frames)?;
+        self.bend_block.pending = 0..frames;
+        Some(values)
+    }
+
     fn set_automated_parameter(&mut self, index: usize, value: f32) {
         let Some(parameter) = PARAMETERS.get(index) else {
             return;
         };
+        if index == ModWheel as usize {
+            self.mod_wheel = value;
+        }
+        if self.params.0[index] == value {
+            return;
+        }
+        self.quiet_frames = 0;
+        self.params.0[index] = value;
+        if (MATRIX_BASE..MACRO_BASE).contains(&index) {
+            self.matrix_changed = true;
+            return;
+        }
+        if (MACRO_BASE..Bend as usize).contains(&index) {
+            self.macros_changed = true;
+            return;
+        }
         let id = parameter.id;
         let patch = &mut self.patch;
         let v = f64::from(value);
-        let filter = &mut patch.filter[usize::from(id.starts_with("fil2"))];
-        let env = &mut patch.envelope[usize::from(id.starts_with("env2"))];
+        let which = usize::from(id.starts_with("fil2"));
+        let filter = &mut patch.filter[which];
+        let target = &mut self.smoothing.target[which];
+        let second_env = id.starts_with("env2");
+        let env = &mut patch.envelope[usize::from(second_env)];
+        let lfo = &mut self.lfo[usize::from(id.starts_with("lfo2"))];
+        let osc = &mut patch.oscillator[usize::from(id.starts_with("osc2"))];
+        let p = &self.params;
         match id {
+            "table" | "osc2table" => osc.bank = steps(value, 3.),
+            "position" | "osc2position" => osc.position = value,
+            "osc1warpmode" | "osc2warpmode" => osc.warp_mode = steps(value, 4.),
+            "osc1oct" | "osc1semi" | "osc1detune" => {
+                osc.ratio = p.pitch(Osc1Oct, Osc1Semi, Osc1Detune)
+            }
+            "osc2oct" | "osc2semi" | "osc2detune" => {
+                osc.ratio = p.pitch(Osc2Oct, Osc2Semi, Osc2Detune)
+            }
+            "osc1on" | "osc1level" => osc.level = if p[Osc1On] > 0.5 { p[Osc1Level] } else { 0. },
+            "osc2on" | "osc2level" => osc.level = patch.macros.osc2_level(p),
+            "warp" | "osc2warp" => osc.warp = patch.macros.warp(value),
+            "sublevel" => patch.sub_level = patch.macros.sub_level(p),
+            "unison" | "unidetune" | "unispread" => self.unison_changed = true,
+            "suboct" => patch.sub_ratio = p.sub_ratio(),
+            "subwave" => patch.sub_wave = steps(value, 2.),
+            "fxdrive" | "fxdriveon" | "fxdrivemode" | "fxtone" => {
+                self.effects.set_drive(p, patch.macros.drive)
+            }
+            "fxchorus" | "fxchoruson" | "fxchorusrate" | "fxchorusvoices" => {
+                self.effects.set_chorus(p)
+            }
+            "fxreverb" | "fxreverbon" | "fxreverbmode" | "fxreverbsize" => {
+                self.effects.set_reverb(p)
+            }
             "gain" => self.effects.set_gain(value),
             "outpan" => self.effects.set_pan(value),
-            "bend" => patch.bend = pitch_ratio((v - 0.5) * 2.0 * f64::from(patch.bend_range)),
-            "cutoff" | "fil2freq" => filter.cutoff = exp_map(value, 20., 18_000.).log2().exp2(),
-            "resonance" | "fil2reso" => filter.resonance = v,
+            "mono" => patch.mono = value > 0.5,
+            "bend" | "bendrange" => {
+                patch.bend_range = self.params.bend_range();
+                self.global[0] = self.midi_bend * patch.bend_range;
+                patch.bend = bend_ratio(self.params[Bend], patch.bend_range);
+            }
+            "lfo1rate" | "lfo2rate" => lfo.hz = exp_map(value, 0.05, 20.),
+            "lfo1depth" | "lfo2depth" => lfo.depth = value,
+            "lfo1shape" | "lfo2shape" => lfo.shape = steps(value, 3.),
+            "lfo1sync" | "lfo2sync" => lfo.beats = SYNC_BEATS[steps(value, 7.)],
+            "cutoff" | "fil2freq" => target.log_cutoff = exp_map(value, 20., 18_000.).log2(),
+            "resonance" | "fil2reso" => target.resonance = v,
+            "fil1type" | "fil2type" => filter.kind = steps(value, 4.),
+            "fil1slope" | "fil2slope" => filter.slope = value > 0.5,
+            "routeosc1" | "routeosc2" | "routesub" => {
+                patch.route[index - RouteOsc1 as usize] = steps(value, 3.)
+            }
+            "filseries" => patch.series = value > 0.5,
             "fil1env" | "fil2env" => filter.env = (v - 0.5) * 2.,
             "fil1lfo" | "fil2lfo" => filter.lfo = (v - 0.5) * 2.,
             "fil1key" | "fil2key" => filter.key = v,
@@ -842,8 +1120,9 @@ impl VoiceEngine for Aurora {
             "decay" | "env2decay" => env.decay = rate(value, 0.002, 3., patch.sample_rate),
             "sustain" | "env2sustain" => env.sustain = value,
             "release" | "env2release" => env.release = rate(value, 0.002, 4., patch.sample_rate),
-            "dcurve" | "env2dcurve" => env.set_subtractive(4, value, patch.sample_rate),
-            "rcurve" | "env2rcurve" => env.set_subtractive(5, value, patch.sample_rate),
+            "dcurve" | "env2dcurve" | "rcurve" | "env2rcurve" | "envexp" | "env2exp" => {
+                env.bends = self.params.bends(second_env)
+            }
             _ => {}
         }
     }
@@ -931,7 +1210,8 @@ impl VoiceEngine for Aurora {
                 self.global[2] = velocity(value) - 0.5;
             }
             MidiEventKind::PitchBend { value } => {
-                self.global[0] = wheel(value) * self.patch.bend_range;
+                self.midi_bend = wheel(value);
+                self.global[0] = self.midi_bend * self.patch.bend_range;
             }
             MidiEventKind::ChannelPressure { value } => {
                 self.global[1] = velocity(value);
@@ -993,18 +1273,20 @@ impl VoiceEngine for Aurora {
     }
 
     fn release_for_playback_seek(&mut self) {
+        self.bend_block.pending = 0..0;
         self.stop_notes();
     }
 
     fn reset(&mut self) {
-        self.stop_notes();
+        self.release_for_playback_seek();
         self.effects.reset();
+        self.smoothing.current = None;
         self.transport = Transport::default();
         for lfo in &mut self.lfo {
             lfo.anchor(0.0);
         }
         self.rng = RNG_SEED;
-        self.mod_wheel = self.initial_mod_wheel;
+        self.mod_wheel = self.params[ModWheel];
     }
 
     fn tail_frames(&self) -> u64 {

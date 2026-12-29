@@ -727,6 +727,18 @@ fn seed_of(value: f32) -> u32 {
 }
 
 impl VoiceEngine for Pentad {
+    fn can_restart_release(&self, index: usize, bounds: &crate::AutomationBounds) -> bool {
+        crate::dsp::can_restart_release(
+            index,
+            bounds,
+            Param::ARCurve as usize,
+            [
+                self.parameters[Param::ARCurve as usize],
+                self.parameters[Param::AEnvExp as usize],
+            ],
+        )
+    }
+
     fn set_automated_parameter(&mut self, index: usize, value: f32) {
         use Param::*;
         let Some(current) = self.parameters.get_mut(index) else {

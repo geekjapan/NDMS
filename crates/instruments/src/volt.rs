@@ -730,6 +730,18 @@ pub(super) fn automatable(index: usize) -> bool {
 }
 
 impl VoiceEngine for Volt {
+    fn can_restart_release(&self, index: usize, bounds: &crate::AutomationBounds) -> bool {
+        crate::dsp::can_restart_release(
+            index,
+            bounds,
+            P::RCurve as usize,
+            [
+                self.params[P::RCurve as usize],
+                self.params[P::EnvExp as usize],
+            ],
+        )
+    }
+
     fn pitch_preview(&mut self) -> Option<&mut Option<f32>> {
         Some(&mut self.pitch_preview)
     }

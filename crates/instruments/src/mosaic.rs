@@ -936,6 +936,10 @@ impl Mosaic {
 }
 
 impl VoiceEngine for Mosaic {
+    fn can_restart_release(&self, index: usize, bounds: &crate::AutomationBounds) -> bool {
+        crate::dsp::can_restart_release(index, bounds, 32, [self.params[32], self.params[33]])
+    }
+
     fn set_automated_parameter(&mut self, index: usize, value: f32) {
         let Some(current) = self.params.get_mut(index) else {
             return;

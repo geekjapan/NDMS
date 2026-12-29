@@ -869,6 +869,10 @@ impl Params {
 }
 
 impl VoiceEngine for Sampler {
+    fn can_restart_release(&self, index: usize, bounds: &crate::AutomationBounds) -> bool {
+        crate::dsp::can_restart_release(index, bounds, 28, [self.params.rcurve, self.params.envexp])
+    }
+
     fn set_automated_parameter(&mut self, index: usize, value: f32) {
         let Some(param) = PARAMETERS.get(index) else {
             return;
