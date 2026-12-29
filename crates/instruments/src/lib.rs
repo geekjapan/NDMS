@@ -1057,7 +1057,7 @@ pub fn instrument_lfo_preview(
     };
     let count = match kind {
         1 if address == [0, 0, 0] => {
-            sampler::lfo_preview(&instrument["sampler"], state, live, output)
+            return sampler::lfo_preview(&instrument["sampler"], state, live, output);
         }
         kind if kind == i64::from(twin::REGISTRATION.kind) => {
             twin::lfo_preview(state, address, live, output)

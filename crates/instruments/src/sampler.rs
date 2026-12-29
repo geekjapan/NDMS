@@ -1340,18 +1340,22 @@ pub(super) fn lfo_preview(
     state: Option<&[u8]>,
     live: Option<crate::LfoPlayback>,
     output: &mut [f32],
-) -> Result<usize, InstrumentError> {
+) -> Result<(usize, crate::LfoPlayback), InstrumentError> {
     let (_, values) = read_program(sampler, state, false)?;
     let shape = steps(Params::read(values).lfoshape, 4.0);
-    let hold = live.filter(|playhead| playhead.phase >= 0.0).map_or_else(
-        || random_signed(&mut { RANDOM_SEED }),
-        |playhead| playhead.next,
-    );
+    let mut position = live.unwrap_or_default();
+    let hold = if position.phase >= 0.0 {
+        position.value = lfo_sample(shape, f64::from(position.phase), position.next);
+        position.next
+    } else {
+        position.value = 0.0;
+        random_signed(&mut { RANDOM_SEED })
+    };
     let count = output.len();
     for (index, sample) in output.iter_mut().enumerate() {
         *sample = lfo_sample(shape, index as f64 / count as f64, hold);
     }
-    Ok(count)
+    Ok((count, position))
 }
 
 fn lfo_sample(shape: usize, phase: f64, hold: f32) -> f32 {
