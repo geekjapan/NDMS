@@ -177,7 +177,7 @@ fn f1697_an_install_without_room_is_refused_before_any_file_is_read() {
     let read = store.install(&first, Package::Stems, None, &source, &mut job);
     assert_eq!(read.unwrap_err(), "stems.onnx · select a regular file.");
     // The folder's own disk answers when no test value is set.
-    assert!(free_bytes(&store.folder).is_some_and(|free| free > 0));
+    assert!(ndms_catalog::free_space(&store.folder).is_some_and(|free| free > 0));
 }
 
 #[test]

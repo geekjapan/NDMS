@@ -365,7 +365,8 @@ impl Store {
             }
         }
         need += need / 20;
-        let free = free_bytes(&self.folder);
+        // Where the system does not tell, the install goes on, as in Nota.
+        let free = ndms_catalog::free_space(&self.folder);
         #[cfg(test)]
         let free = self.free.or(free);
         match free {
@@ -437,30 +438,6 @@ fn size_label(bytes: u64) -> String {
     } else {
         format!("{size:.0} MB")
     }
-}
-
-/// None where the system does not tell. The install then goes on, as in Nota.
-#[cfg(unix)]
-fn free_bytes(folder: &Path) -> Option<u64> {
-    let disk = rustix::fs::statvfs(folder).ok()?;
-    disk.f_bavail.checked_mul(disk.f_frsize)
-}
-
-#[cfg(windows)]
-fn free_bytes(folder: &Path) -> Option<u64> {
-    use std::{os::windows::ffi::OsStrExt as _, ptr::null_mut};
-    let folder: Vec<u16> = folder.as_os_str().encode_wide().chain([0]).collect();
-    let mut free = 0;
-    // SAFETY: the path ends with a zero and `free` outlives the call. The other values are optional.
-    let known = unsafe {
-        windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
-            folder.as_ptr(),
-            &mut free,
-            null_mut(),
-            null_mut(),
-        )
-    };
-    (known != 0).then_some(free)
 }
 
 fn identities(files: &[Pin<'_>]) -> Vec<(u64, String)> {
