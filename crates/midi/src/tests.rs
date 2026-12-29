@@ -88,6 +88,100 @@ fn arrangement_loop_and_boundaries_are_sample_exact() {
     assert_eq!(midi.arrangement_note_length_beats(n[2].3), Some(0.25));
 }
 
+fn loop_with_controllers(count: usize, carry: bool) -> MidiTimeline {
+    let mut clips = vec![json!({
+        "startBeat":1, "lengthBeats":3.5, "loop":{"begin":1,"end":2,"offset":-0.75},
+        "notes":[{"pitch":60,"start":1.5,"length":0.25}],
+        "controllers":[
+            {"ctl":1,"beats":[1.375],"values":[0.25]},
+            {"ctl":64,"beats":[1.375],"values":[1]},
+            {"ctl":128,"beats":[1.375],"values":[0.5]},
+            {"ctl":129,"beats":[1.375],"values":[0.75]}
+        ]
+    })];
+    if carry {
+        clips.push(json!({"lengthBeats":5,"controllers":[
+            {"ctl":64,"beats":[0.875],"values":[1]},
+            {"ctl":128,"beats":[0.875],"values":[0.5]}
+        ]}));
+    }
+    clips.resize(count, json!({"startBeat":12, "lengthBeats":1}));
+    prepare_fixture(json!([{"type":1,"midiClips":clips}]), Value::Null, 48_000)
+}
+
+fn control_value(event: MidiEventKind) -> Option<(u8, u16)> {
+    match event {
+        MidiEventKind::ControlChange { controller, value } => Some((controller, value.into())),
+        MidiEventKind::PitchBend { value } => Some((128, value)),
+        MidiEventKind::ChannelPressure { value } => Some((129, value.into())),
+        _ => None,
+    }
+}
+
+#[test]
+fn arrangement_loop_repeats_notes_without_replaying_controller_lanes() {
+    for count in [1, 16, 17] {
+        let midi = loop_with_controllers(count, false);
+        let events = arrangement(&midi, 257);
+        let times: Vec<_> = notes(&events).iter().map(|n| n.0).collect();
+        assert_eq!(
+            times,
+            [30000, 36000, 54000, 60000, 78000, 84000, 102000, 108000]
+        );
+        let controls: Vec<_> = events
+            .iter()
+            .filter_map(|(frame, event)| Some((*frame, control_value(event.kind)?)))
+            .collect();
+        let resets = [(108000, (64, 0)), (108000, (128, 8192))];
+        assert_eq!(controls, if count == 17 { &resets[..] } else { &[] });
+    }
+}
+
+#[test]
+fn seeking_back_into_a_loop_chases_only_the_overlapping_clip_controls() {
+    let midi = loop_with_controllers(2, true);
+    let mut player = midi.new_player();
+    for start in [55123, 31111, 78001, 30001] {
+        player.seek(start);
+        let mut events = Vec::new();
+        player
+            .process(&midi, 16000, |event| {
+                events.push((event.frame_offset, event.kind))
+            })
+            .unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|(at, kind)| *at == 0
+                    && matches!(kind, MidiEventKind::NoteOn { pitch: 60, .. }))
+        );
+        let controls: Vec<_> = events
+            .iter()
+            .filter_map(|(frame, kind)| Some((*frame, control_value(*kind)?)))
+            .collect();
+        assert_eq!(controls, [(0, (64, 0)), (0, (64, 127)), (0, (128, 12288))]);
+    }
+}
+
+#[test]
+fn loop_wrap_does_not_run_the_indexed_controller_reset_pass() {
+    let midi = loop_with_controllers(17, false);
+    let mut player = midi.new_player();
+    player.wrap_arrangement(107999, Some(119000));
+    let mut events = Vec::new();
+    player.process(&midi, 128, |e| events.push(e)).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.frame_offset == 1 && matches!(e.kind, MidiEventKind::NoteOff { .. }))
+    );
+    let controls: Vec<_> = events
+        .iter()
+        .filter_map(|e| control_value(e.kind))
+        .collect();
+    assert_eq!(controls, [(64, 0)]);
+}
+
 #[test]
 fn note_expression_is_independent_of_point_density_and_chases_at_seek() {
     let prepare = |segments: u16| {
