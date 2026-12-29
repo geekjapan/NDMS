@@ -13,7 +13,7 @@ use unicode_normalization::UnicodeNormalization as _;
 
 use crate::{Cancellation, Error, Source, source};
 
-const MAX_CATALOG_BYTES: u64 = 2 * 1024 * 1024;
+pub(crate) const MAX_CATALOG_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_ENTRIES: usize = 4096;
 pub(crate) const MAX_THEME_BYTES: u64 = 256 * 1024;
 pub(crate) const MAX_SKILL_ZIP_BYTES: u64 = 2 * 1024 * 1024;
@@ -200,6 +200,7 @@ pub(crate) struct Asset {
 pub struct Catalog {
     pub(crate) source: Source,
     pub(crate) sha256: String,
+    pub(crate) saved: Option<std::time::SystemTime>,
     packages: Vec<Package>,
     skipped: usize,
 }
@@ -207,18 +208,15 @@ pub struct Catalog {
 impl Catalog {
     pub fn load(source: Source, cancel: &Cancellation) -> Result<Self, Error> {
         cancel.check()?;
-        let mut bytes = Vec::new();
-        source::copy(
-            &mut *source.reader(cancel)?,
-            &mut bytes,
-            MAX_CATALOG_BYTES,
-            cancel,
-            |_| {},
-        )?;
+        let bytes = source::read(&mut *source.reader(cancel)?, cancel)?;
         Self::from_bytes(source, &bytes, cancel)
     }
 
-    fn from_bytes(source: Source, bytes: &[u8], cancel: &Cancellation) -> Result<Self, Error> {
+    pub(crate) fn from_bytes(
+        source: Source,
+        bytes: &[u8],
+        cancel: &Cancellation,
+    ) -> Result<Self, Error> {
         let index: Index = serde_json::from_slice(bytes)?;
         if index.schema != 1 {
             return Err(Error::Invalid("Unsupported catalog schema"));
@@ -263,6 +261,7 @@ impl Catalog {
         Ok(Self {
             source,
             sha256: source::sha256(bytes),
+            saved: None,
             packages: found,
             skipped,
         })

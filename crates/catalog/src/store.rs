@@ -29,7 +29,7 @@ const MAX_TRANSFER_BYTES: u64 = 4 * crate::catalog::MAX_PACK_BYTES;
 
 #[derive(Clone, Debug)]
 pub struct Store {
-    root: PathBuf,
+    pub(crate) root: PathBuf,
     sample_folder: Option<PathBuf>,
 }
 

@@ -2,6 +2,7 @@
 // Catalog formats based on Nota DAW Team and contributors' schema-1 registries.
 
 mod catalog;
+mod index;
 mod payload;
 mod source;
 mod store;

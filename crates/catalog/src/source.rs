@@ -324,6 +324,19 @@ pub(crate) fn regular_file(path: &Path) -> Result<File, Error> {
     Ok(file)
 }
 
+/// A whole index within the size limit.
+pub(crate) fn read(reader: &mut dyn Read, cancel: &Cancellation) -> Result<Vec<u8>, Error> {
+    let mut bytes = Vec::new();
+    copy(
+        reader,
+        &mut bytes,
+        crate::catalog::MAX_CATALOG_BYTES,
+        cancel,
+        |_| {},
+    )?;
+    Ok(bytes)
+}
+
 pub(crate) fn copy(
     reader: &mut dyn Read,
     writer: &mut dyn Write,

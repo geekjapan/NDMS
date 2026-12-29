@@ -5,6 +5,7 @@ use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
+    time::Duration,
 };
 
 use eframe::egui::{self, Color32, Context, Id, Ui};
@@ -150,6 +151,8 @@ struct Worker {
 }
 
 enum Outcome {
+    /// The installed packages and the plug-in list of the last visit.
+    Opened(Vec<Installed>, Option<Catalog>),
     Plugin(project_plugins::Ready),
     Catalog(Catalog, BTreeSet<Key>),
     Installed(Vec<Installed>, String),
@@ -158,7 +161,20 @@ enum Outcome {
 }
 
 fn load_catalog(source: Source, cancel: &Cancellation) -> Result<Outcome, Error> {
-    let catalog = Catalog::load(source, cancel)?;
+    reviewed(Catalog::load(source, cancel)?, cancel)
+}
+
+/// Nota's registry: a copy of today, or the network after this click.
+fn load_public(
+    store: &Store,
+    kind: Kind,
+    refresh: bool,
+    cancel: &Cancellation,
+) -> Result<Outcome, Error> {
+    reviewed(store.public_index(kind, refresh, cancel)?, cancel)
+}
+
+fn reviewed(catalog: Catalog, cancel: &Cancellation) -> Result<Outcome, Error> {
     let mut incompatible = BTreeSet::new();
     if catalog.source().registry_kind() == Some(Kind::Theme) {
         for package in catalog.packages() {
@@ -289,8 +305,14 @@ impl Downloads {
     ) -> bool {
         self.poll();
         self.check_project_review(project.map(|(session, _)| session.stamp()), *open);
-        if std::mem::take(&mut self.initializing) && self.store.is_some() {
-            self.refresh(ctx);
+        if std::mem::take(&mut self.initializing)
+            && let Some(store) = self.store.clone()
+        {
+            self.start(ctx, move |cancel, _| {
+                cancel.check()?;
+                let saved = store.saved_index(Kind::Plugin, cancel);
+                store.installed().map(|items| Outcome::Opened(items, saved))
+            });
         }
         if !*open {
             self.confirmation = None;
@@ -425,8 +447,22 @@ impl Downloads {
                     .on_hover_text(source.description())
                     .clicked()
                 {
-                    self.start(ctx, move |cancel, _| load_catalog(source, cancel));
+                    let store = store.clone();
+                    self.start(ctx, move |cancel, _| {
+                        load_public(&store, kind, false, cancel)
+                    });
                 }
+            }
+            if let Some(kind) = public_kind
+                && ui
+                    .button("Refresh")
+                    .on_hover_text("Reload the registry")
+                    .clicked()
+            {
+                let store = store.clone();
+                self.start(ctx, move |cancel, _| {
+                    load_public(&store, kind, true, cancel)
+                });
             }
         });
         let Some(catalog) = &self.catalog else {
@@ -434,6 +470,9 @@ impl Downloads {
             return;
         };
         ui.label(catalog.source().description());
+        if let Some(saved) = catalog.saved_at() {
+            ui.weak(saved_label(saved.elapsed().unwrap_or_default()));
+        }
         if catalog.skipped() > 0 {
             ui.label(format!(
                 "Skipped {} invalid or duplicate entries.",
@@ -510,7 +549,7 @@ impl Downloads {
         egui::ScrollArea::vertical()
             .id_salt("catalog-results")
             .max_height(248.0)
-            .show_rows(ui, 25.0, count, |ui, range| {
+            .show_rows(ui, 42.0, count, |ui, range| {
                 for row in range {
                     if heading && row == available {
                         let count = found.len() - available;
@@ -564,7 +603,9 @@ impl Downloads {
                                     .on_hover_text(package.platforms.join(", "));
                             }
                             ui.label(status);
-                        })
+                        });
+                        let description = egui::RichText::new(&package.description).small();
+                        ui.add(egui::Label::new(description.weak()).truncate());
                     });
                 }
             });
@@ -1084,6 +1125,15 @@ impl Downloads {
         };
         self.active = None;
         match result {
+            Ok(Outcome::Opened(items, saved)) => {
+                if self.installed != items {
+                    self.clear_mcp();
+                }
+                self.set_installed(items);
+                if let Some(catalog) = saved {
+                    self.set_catalog(catalog);
+                }
+            }
             Ok(Outcome::Plugin(ready)) => self.project_plugins.ready = Some(ready),
             Ok(Outcome::Catalog(catalog, incompatible)) => {
                 self.clear_mcp();
@@ -1335,6 +1385,15 @@ fn show_reviewed_package(ui: &mut Ui, package: &Package, language: Language) {
             language
                 .text("Installing accepts the disk image's license agreement and opens the image."),
         );
+    }
+}
+
+fn saved_label(age: Duration) -> String {
+    let hours = age.as_secs() / 3600;
+    match hours {
+        0 => "Saved list, less than an hour old.".into(),
+        1..48 => format!("Saved list, {hours} h old."),
+        _ => format!("Saved list, {} days old.", hours / 24),
     }
 }
 
@@ -1822,6 +1881,48 @@ mod tests {
         let index = serde_json::json!({"schema": 1, "plugins": plugins});
         fs::write(path, index.to_string()).unwrap();
         Catalog::load(Source::file(path).unwrap(), &Cancellation::default()).unwrap()
+    }
+
+    /// The registry list of the last visit shows before any request (PreferencesWindow.Store.cs
+    /// 137-160, RegistryClient.cs 76-107).
+    #[test]
+    fn f1687_the_last_plugin_list_shows_without_a_request() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("catalog");
+        fs::create_dir(&folder).unwrap();
+        let url = "https://github.com/example/fixture/releases/download/v1/a.zip";
+        let mut entry = plugin_entry("a", this_platform(), url);
+        entry["repo"] = "https://github.com/example/fixture".into();
+        entry["description"] = "A synthetic delay for tests".into();
+        let index = serde_json::json!({"schema": 1, "plugins": [entry]});
+        fs::write(folder.join("index-plugin.json"), index.to_string()).unwrap();
+
+        let ctx = Context::default();
+        let mut downloads = Downloads::new(Some(root.path()));
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while downloads.installable_plugins() != Some(1) {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                downloads.show(ctx, &mut false, Language::English, None);
+            });
+            assert!(std::time::Instant::now() < limit);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let output = click_labels(&[], |ctx| {
+            downloads.show(ctx, &mut true, Language::English, None);
+        });
+        let shown = |text: &str| {
+            output.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(shape) if shape.galley.text() == text)
+            })
+        };
+        for text in [
+            "Fixture a",
+            "A synthetic delay for tests",
+            "Saved list, less than an hour old.",
+            "Refresh",
+        ] {
+            assert!(shown(text), "missing {text}");
+        }
     }
 
     /// Nota counts registry plug-ins with an asset for this computer that are not installed.

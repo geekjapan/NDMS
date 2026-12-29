@@ -57,6 +57,70 @@ fn load(index: Value) -> Catalog {
     Catalog::load(Source::nota(Kind::Plugin), &Cancellation::default()).unwrap()
 }
 
+/// RegistryClient.cs 20 and 47-92 at ea4778c2.
+#[test]
+fn f1687_a_public_index_is_kept_for_a_day_and_answers_without_the_network() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::new(root.path().join("catalog"));
+    let cancel = Cancellation::default();
+    let list = |version| serde_json::to_vec(&index(version, b"synthetic", RELEASE)).unwrap();
+    let failure = || {
+        ureq::http::Response::builder()
+            .status(503)
+            .body(ureq::Body::builder().data(Vec::new()))
+            .unwrap()
+    };
+    let url = index_url(Kind::Plugin);
+    let version = |catalog: &Catalog| catalog.packages()[0].version.clone();
+    assert!(store.saved_index(Kind::Plugin, &cancel).is_none());
+    serve(url, failure());
+    assert!(store.public_index(Kind::Plugin, false, &cancel).is_err());
+
+    serve(url, data(list("v1.0")));
+    let first = store.public_index(Kind::Plugin, false, &cancel).unwrap();
+    assert_eq!(version(&first), "v1.0");
+    assert!(first.saved_at().is_none());
+
+    // A copy of today answers without a request, and each registry has its own copy.
+    let copy = store.public_index(Kind::Plugin, false, &cancel).unwrap();
+    assert_eq!(version(&copy), "v1.0");
+    assert!(copy.saved_at().is_some());
+    assert_eq!(copy.source(), &Source::nota(Kind::Plugin));
+    assert!(store.saved_index(Kind::Skill, &cancel).is_none());
+
+    serve(url, data(list("v2.0")));
+    let fresh = store.public_index(Kind::Plugin, true, &cancel).unwrap();
+    assert_eq!(version(&fresh), "v2.0");
+
+    // A damaged list never replaces the copy, and an unreachable registry falls back to it.
+    for response in [data(b"{".to_vec()), failure()] {
+        serve(url, response);
+        let copy = store.public_index(Kind::Plugin, true, &cancel).unwrap();
+        assert_eq!(version(&copy), "v2.0");
+        assert!(copy.saved_at().is_some());
+    }
+
+    // After a day the registry is asked again.
+    let file = std::fs::read_dir(root.path().join("catalog")).unwrap();
+    let file = file.flatten().find(|file| file.path().is_file()).unwrap();
+    let old = std::time::SystemTime::now() - Duration::from_secs(25 * 60 * 60);
+    let copy = File::options().write(true).open(file.path()).unwrap();
+    copy.set_modified(old).unwrap();
+    let kept = store.saved_index(Kind::Plugin, &cancel).unwrap();
+    assert_eq!(kept.saved_at(), Some(old));
+    serve(url, data(list("v3.0")));
+    let renewed = store.public_index(Kind::Plugin, false, &cancel).unwrap();
+    assert_eq!(version(&renewed), "v3.0");
+
+    std::fs::write(file.path(), b"damaged").unwrap();
+    assert!(store.saved_index(Kind::Plugin, &cancel).is_none());
+    cancel.cancel();
+    assert!(matches!(
+        store.public_index(Kind::Plugin, true, &cancel),
+        Err(Error::Cancelled)
+    ));
+}
+
 #[test]
 fn approved_public_vst3_verifies_release_and_keeps_previous_build_on_failed_update() {
     let Some(module) = crate::payload::plugin_module("Synth.vst3") else {
