@@ -2156,3 +2156,33 @@ fn f0996_count_in_controller_without_a_lane_write_stays_in_the_clip() {
         64.0 / 127.0
     );
 }
+
+#[test]
+fn same_sample_tap_at_the_take_boundary_survives_save() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut plan = config();
+    plan.audio.clear();
+    plan.midi.push(MidiRoute {
+        track: 0,
+        mode: MidiMode::Overdub,
+    });
+    let source = session(&[TrackKind::Instrument]);
+    let (mut stream, recorder) = open(scratch.path(), plan).unwrap();
+    let events = [midi(127, 0, on(1, 60)), midi(127, 0, off(1, 60))];
+    assert_eq!(stream.midi.push(7, 0, &events), 2);
+    let result = recorder.finish(128).unwrap();
+    let destination = scratch.path().join("last-frame.nota");
+    result
+        .commit(&source, source.stamp(), &destination)
+        .unwrap();
+    let saved = ProjectDocument::open(&destination).unwrap();
+    let tempo = TempoMap::from_manifest(saved.manifest()).unwrap();
+    let timeline = MidiTimeline::prepare(&saved, &tempo, 48_000).unwrap();
+    let mut edges = Vec::new();
+    timeline.arrangement_events(0, 256, |event| match event.kind {
+        MidiEventKind::NoteOn { pitch, .. } => edges.push((event.frame_offset, pitch, true)),
+        MidiEventKind::NoteOff { pitch, .. } => edges.push((event.frame_offset, pitch, false)),
+        _ => {}
+    });
+    assert_eq!(edges, [(127, 60, true), (128, 60, false)]);
+}
