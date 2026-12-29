@@ -24,6 +24,16 @@ mod mcp;
     )
 ))]
 pub(crate) mod plugin;
+#[cfg_attr(
+    not(any(
+        target_os = "macos",
+        all(
+            any(windows, target_os = "linux"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )),
+    path = "downloads/project_plugins_unavailable.rs"
+)]
 mod project_plugins;
 
 const MAX_SKILL_PREVIEW_BYTES: usize = 32 * 1024;
