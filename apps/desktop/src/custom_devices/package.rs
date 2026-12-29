@@ -86,30 +86,54 @@ impl Package {
             ));
         }
         validate_source(&package.source)?;
+        if package.samples.len() > SLOTS
+            || package.samples.iter().any(|fingerprint| {
+                !fingerprint.is_empty()
+                    && (fingerprint.len() != 64
+                        || !fingerprint.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            })
+        {
+            return Err("Invalid device library sample slots.".into());
+        }
+
         package.name = clean_name(&package.name);
         if package.name.is_empty() {
-            package.name = name(&package.source)?;
+            package.name = name(&package.source).unwrap_or_else(|_| "Untitled device".into());
         }
         Ok(package)
     }
 
     pub(super) fn kind(&self) -> Result<Kind, String> {
-        match self.kind.as_str() {
-            "audioEffect" => Ok(Kind::Audio),
-            "midiEffect" => Ok(Kind::Midi),
-            "instrument" => Ok(Kind::Instrument),
-            _ => Err("Unknown Custom device kind.".into()),
-        }
+        parse_kind(&self.kind)
+    }
+
+    pub(super) fn check_archive(&self, expected: Kind) -> Result<(), String> {
+        self.decode_samples(expected).map(drop)
     }
 
     pub(super) fn draft(&self, expected: Kind) -> Result<DraftFile, String> {
+        let samples = self.decode_samples(expected)?;
+        for (i, key) in self.samples.iter().enumerate() {
+            if !key.is_empty() && !self.sample_data.contains_key(key) {
+                return Err(format!(
+                    "Device file is missing the WAV for sample slot {}.",
+                    i + 1
+                ));
+            }
+        }
+        Ok(DraftFile {
+            source: self.source.clone(),
+            samples: (expected == Kind::Instrument).then_some(samples),
+        })
+    }
+
+    fn decode_samples(&self, expected: Kind) -> Result<Vec<(u8, Vec<u8>)>, String> {
         if self.kind()? != expected {
             return Err(format!(
                 "This device file does not contain a {expected:?} program."
             ));
         }
         let Self {
-            source,
             samples,
             sample_data,
             ..
@@ -121,6 +145,12 @@ impl Package {
             return Err("Only a Custom instrument can import samples, up to eight slots.".into());
         }
 
+        if sample_data
+            .keys()
+            .any(|key| key.is_empty() || !samples.contains(key))
+        {
+            return Err("The device file contains WAVs with no matching slot.".into());
+        }
         let mut loaded = Vec::new();
         let mut remaining = SAMPLE_BYTES;
         for (slot, fingerprint) in samples.iter().enumerate() {
@@ -128,9 +158,9 @@ impl Package {
                 continue;
             }
             let at = slot + 1;
-            let encoded = sample_data
-                .get(fingerprint)
-                .ok_or_else(|| format!("Device file is missing the WAV for sample slot {at}."))?;
+            let Some(encoded) = sample_data.get(fingerprint) else {
+                continue;
+            };
             let wav = decode_base64(encoded, remaining + WAV_HEADER)
                 .ok_or_else(|| format!("Invalid or oversized base64 WAV in sample slot {at}."))?;
             if ProgramDigest::of(&wav).to_string() != *fingerprint {
@@ -144,10 +174,7 @@ impl Package {
             remaining -= wav.len() - WAV_HEADER;
             loaded.push((slot as u8, wav));
         }
-        Ok(DraftFile {
-            source: source.clone(),
-            samples: (expected == Kind::Instrument).then_some(loaded),
-        })
+        Ok(loaded)
     }
 }
 
@@ -236,6 +263,15 @@ pub(super) fn has_extension(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("notadevice"))
 }
 
+fn parse_kind(kind: &str) -> Result<Kind, String> {
+    match kind {
+        "audioEffect" => Ok(Kind::Audio),
+        "midiEffect" => Ok(Kind::Midi),
+        "instrument" => Ok(Kind::Instrument),
+        _ => Err("Unknown Custom device kind.".into()),
+    }
+}
+
 fn kind_name(kind: Kind) -> &'static str {
     match kind {
         Kind::Audio => "audioEffect",
@@ -249,6 +285,44 @@ fn validate_source(source: &str) -> Result<(), String> {
         return Err("The device source is empty, too large, or contains NUL.".into());
     }
     Ok(())
+}
+
+pub(super) fn source_kind(source: &str) -> Result<Kind, String> {
+    use ndms_session::device_patch::{self, DevicePatch};
+
+    if let Ok(bytes) = device_patch::compile(source, &[]) {
+        let program = ndms_custom::inspect_bytes(&bytes).map_err(|error| error.to_string())?;
+        device_patch::faceplate::validate(source, &program.parameters)
+            .map_err(|error| error.to_string())?;
+        return Ok(program.kind);
+    }
+    // Nota's library keeps unfinished devices. Insertion still requires a verified program.
+    if DevicePatch::looks_like(source) {
+        DevicePatch::parse(source).map_err(|error| error.to_string())?;
+        #[derive(Deserialize)]
+        struct Header<'a> {
+            kind: &'a str,
+        }
+        let header: Header<'_> = serde_json::from_str(source).map_err(|e| e.to_string())?;
+        return parse_kind(header.kind);
+    }
+    let mut kind = Kind::Audio;
+    for (at, _) in source.match_indices("kind") {
+        if source[..at].ends_with(|ch: char| ch.is_alphanumeric() || ch == '_') {
+            continue;
+        }
+        let Some(value) = source[at + 4..].trim_start().strip_prefix(':') else {
+            continue;
+        };
+        let value = value.trim_start();
+        if value.starts_with("'instrument'") || value.starts_with(r#""instrument""#) {
+            return Ok(Kind::Instrument);
+        }
+        if value.starts_with("'midi'") || value.starts_with(r#""midi""#) {
+            kind = Kind::Midi;
+        }
+    }
+    Ok(kind)
 }
 
 pub(super) fn name(source: &str) -> Result<String, String> {

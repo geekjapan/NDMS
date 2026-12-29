@@ -1138,3 +1138,127 @@ fn f2402_same_name_saves_only_the_selected_copy_and_rejects_external_edits() {
     assert_eq!(fs::read(&files[0]).unwrap(), b"edited elsewhere");
     assert_eq!(editor.session().stamp(), before);
 }
+
+#[test]
+fn f2402_library_roundtrips_inactive_source_and_unresolved_slots_without_running_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let input = root.join("Draft.notadevice");
+    let mut library = Library::default();
+    library.configure(Some(&root)).unwrap();
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    session
+        .apply_manual(
+            session.stamp(),
+            &[Command::CreateTrack {
+                kind: TrackKind::Audio,
+                name: "Fixture".into(),
+            }],
+        )
+        .unwrap();
+    let stamp = session.stamp();
+    let hash = ProgramDigest::of(&mono_wav()).to_string();
+    for (i, (kind, source)) in [
+        (
+            "audioEffect",
+            "export default device({name:'Unfinished',process(l,r){return unknown(l);}});",
+        ),
+        ("instrument", super::super::INSTRUMENT),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("00000000-0000-4000-8000-{:012}", i + 1);
+        let mut item = serde_json::json!({
+            "format":"nota.device","formatVersion":1,"id":id,"kind":kind,
+            "name":format!("Incomplete {i}"),"author":"Fixture","source":source
+        });
+        if i == 1 {
+            item["samples"] = serde_json::json!(["", hash]);
+        }
+        fs::write(&input, item.to_string()).unwrap();
+        library.import(&input).unwrap();
+        library.refresh().unwrap();
+        let entry = library.entries()[i].clone();
+        library.move_to_trash(&entry).unwrap();
+        let trash = library.trash_page(None).unwrap();
+        library.restore_from_trash(&trash.entries[0]).unwrap();
+        let output = root.join(format!("Copy{i}.notadevice"));
+        library
+            .export(&Destination::new(&output), &library.entries()[i])
+            .unwrap();
+        let exported: serde_json::Value =
+            serde_json::from_slice(&fs::read(output).unwrap()).unwrap();
+        for field in [
+            "id",
+            "kind",
+            "name",
+            "author",
+            "source",
+            "samples",
+            "sampleData",
+        ] {
+            assert_eq!(exported[field], item[field], "{field}");
+        }
+        let add = library.activate(&session, session.track_id(0), &library.entries()[i]);
+        if i == 0 {
+            let error = session.apply_manual(stamp, &[add.unwrap()]).unwrap_err();
+            assert!(error.to_string().contains("unknown"), "{error}");
+        } else {
+            assert!(
+                add.err()
+                    .unwrap()
+                    .contains("missing the WAV for sample slot 2")
+            );
+        }
+        assert_eq!(session.stamp(), stamp);
+        item["kind"] = "midiEffect".into();
+        fs::write(&input, item.to_string()).unwrap();
+        assert!(library.import(&input).is_err());
+        assert_eq!(library.entries().len(), i + 1);
+    }
+}
+
+#[test]
+fn f2402_incomplete_devices_still_require_matching_kinds_and_valid_sample_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let input = root.join("Unfinished.notadevice");
+    let mut library = Library::default();
+    library.configure(Some(&root)).unwrap();
+    let hash = ProgramDigest::of(&mono_wav()).to_string();
+    let mut item = serde_json::json!({
+        "format":"nota.device","formatVersion":1,"id":"00000000-0000-4000-8000-000000000009",
+        "kind":"instrument","source": "export default device({kind : \"instrument\",",
+        "samples":[hash],
+    });
+    let import = |library: &mut Library, candidate: &serde_json::Value| {
+        fs::write(&input, candidate.to_string()).unwrap();
+        library.import(&input)
+    };
+    item["sampleData"] = serde_json::json!({(&hash):"malformed"});
+    assert!(import(&mut library, &item).unwrap_err().contains("base64"));
+    item["sampleData"] = serde_json::json!({(&hash):"AA=="});
+    assert!(
+        import(&mut library, &item)
+            .unwrap_err()
+            .contains("fingerprint")
+    );
+    item["sampleData"] = serde_json::json!({});
+    item["samples"] = serde_json::json!(["short"]);
+    assert!(import(&mut library, &item).unwrap_err().contains("slots"));
+    item["samples"] = serde_json::json!([]);
+    for source in [
+        "export default device({kind:'midi',",
+        "export default device({otherkind:'instrument',",
+        r#"{"format":"nota.patch","formatVersion":1,"kind":"audioEffect"}"#,
+    ] {
+        let mut wrong = item.clone();
+        wrong["source"] = source.into();
+        assert!(import(&mut library, &wrong).unwrap_err().contains("kind"));
+    }
+    library.refresh().unwrap();
+    assert!(library.entries().is_empty());
+    import(&mut library, &item).unwrap();
+    assert_eq!(library.entries()[0].kind, Kind::Instrument);
+}

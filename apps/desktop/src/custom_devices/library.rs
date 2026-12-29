@@ -311,16 +311,10 @@ impl Library {
         }
         let mut package = package::load(path)?;
         let expected = package.kind()?;
-        let program = ndms_session::device_patch::compile(&package.source, &[])
-            .map_err(|error| error.to_string())?;
-        let program = ndms_custom::inspect_bytes(&program).map_err(|error| error.to_string())?;
-        if program.kind != expected {
+        if package::source_kind(&package.source)? != expected {
             return Err("The device file kind does not match its source.".into());
         }
-        ndms_session::device_patch::faceplate::validate(&package.source, &program.parameters)
-            .map_err(|error| error.to_string())?;
-        // Parsing the draft verifies embedded samples before keeping the package.
-        package.draft(expected)?;
+        package.check_archive(expected)?;
         let directory = self
             .directory(true)?
             .ok_or("No local device library is configured.")?;
@@ -380,7 +374,7 @@ impl Library {
 
     pub(crate) fn export(&self, path: &Destination, entry: &Entry) -> Result<(), String> {
         let package = self.recheck(entry)?;
-        package.draft(entry.kind)?;
+        package.check_archive(entry.kind)?;
         package::export(path, &package)
     }
 
@@ -571,15 +565,6 @@ fn summary(
 ) -> Result<Entry, String> {
     if !id_from_filename(&file).is_some_and(|id| id.eq_ignore_ascii_case(&package.id)) {
         return Err("The device library file ID does not match its filename.".into());
-    }
-    if package.samples.len() > 8
-        || package.samples.iter().any(|fingerprint| {
-            !fingerprint.is_empty()
-                && (fingerprint.len() != 64
-                    || !fingerprint.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        })
-    {
-        return Err("Invalid device library sample slots.".into());
     }
     Ok(Entry {
         file,
