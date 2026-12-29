@@ -4,7 +4,9 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use eframe::egui::Context;
-use ndms_mcp::{ApprovedUserToolSource, McpServer, UserTool, UserToolInvocation};
+use ndms_mcp::{
+    ApprovedUserToolSource, McpServer, PendingUserTool, UserTool, UserToolDraft, UserToolInvocation,
+};
 use ndms_scripts::{Cancellation, ScriptError, ScriptTransport, StagedRun, ToolAccess};
 use ndms_session::{ProjectSession, Stamp};
 use serde_json::json;
@@ -18,6 +20,7 @@ pub(crate) struct McpScripts {
     published: Vec<Arc<ScriptPublication>>,
     verify_at: Option<(Stamp, Instant)>,
     source_view: Option<SourceView>,
+    drafts: Vec<PendingUserTool>,
     run: Option<Pending>,
 }
 
@@ -25,7 +28,7 @@ struct SourceView {
     stamp: Stamp,
     id: String,
     fingerprint: ndms_scripts::Fingerprint,
-    has_draft: bool,
+    draft: Option<UserToolDraft>,
     verify_at: Instant,
 }
 
@@ -88,7 +91,7 @@ impl McpScripts {
             bundle,
             declaration,
             id,
-            has_draft,
+            draft,
         }) = share
         else {
             return self.withdraw_source(server);
@@ -98,7 +101,11 @@ impl McpScripts {
             view.stamp == session.stamp()
                 && view.id == id
                 && view.fingerprint == bundle.fingerprint()
-                && view.has_draft == has_draft
+                && view
+                    .draft
+                    .as_ref()
+                    .map(|draft| (draft.source.as_str(), draft.request.as_str()))
+                    == draft
         });
         if same
             && self
@@ -124,6 +131,10 @@ impl McpScripts {
         })
         .to_string();
         let operation = declaration.mcp_name();
+        let draft = draft.map(|(source, request)| UserToolDraft {
+            source: source.to_owned(),
+            request: request.to_owned(),
+        });
         server
             .publish_script_source(Some(ApprovedUserToolSource {
                 stamp: session.stamp(),
@@ -131,7 +142,7 @@ impl McpScripts {
                 name: bundle.name().to_owned(),
                 slug: operation["user_".len()..].to_owned(),
                 patch: bundle.kind() == ndms_scripts::BundleScriptKind::ToolPatch,
-                has_draft,
+                draft: draft.clone(),
                 read_only: declaration.can == ToolAccess::Read,
                 source: bundle.source().to_owned(),
                 declaration_json,
@@ -141,9 +152,43 @@ impl McpScripts {
             stamp: session.stamp(),
             id: id.to_owned(),
             fingerprint: bundle.fingerprint(),
-            has_draft,
+            draft,
             verify_at: now + REVIEW_INTERVAL,
         });
+        Ok(())
+    }
+
+    /// Clients may read back what they proposed. They never see a source that nobody shared.
+    pub(crate) fn sync_drafts(
+        &mut self,
+        server: &mut McpServer,
+        panel: &ScriptPanel,
+    ) -> std::io::Result<()> {
+        if panel
+            .mcp_proposals()
+            .map(|item| (&item.id, &item.source, &item.request))
+            .eq(self
+                .drafts
+                .iter()
+                .map(|item| (&item.id, &item.draft.source, &item.draft.request)))
+        {
+            return Ok(());
+        }
+        let drafts: Vec<_> = panel
+            .mcp_proposals()
+            .map(|item| PendingUserTool {
+                id: item.id.clone(),
+                name: item.name.clone(),
+                patch: item.kind == ndms_session::ScriptAssetKind::ToolPatch,
+                new: item.new,
+                draft: UserToolDraft {
+                    source: item.source.clone(),
+                    request: item.request.clone(),
+                },
+            })
+            .collect();
+        server.publish_script_drafts(drafts.clone())?;
+        self.drafts = drafts;
         Ok(())
     }
 

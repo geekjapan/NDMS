@@ -556,12 +556,7 @@ fn pedal_drag(
     free: bool,
 ) -> Vec<Point> {
     let snap = |time| coord.snap(time, free);
-    let min = if free {
-        TICK
-    } else {
-        coord.grid.step(coord.start + first)
-    }
-    .min(coord.end);
+    let min = if free { TICK } else { coord.grid.step() }.min(coord.end);
     let mut base = points.to_vec();
     let (from, to, mut segment) = if let Some((block, edge)) = hit {
         let mut segment = base.drain(block.first..block.off).collect::<Vec<_>>();

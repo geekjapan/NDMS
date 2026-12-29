@@ -1612,7 +1612,9 @@ fn controller_value(event: MidiEventKind) -> Option<(u8, f64)> {
             controller, value, ..
         } => Some((controller, f64::from(value))),
         MidiEventKind::ChannelPressure { value } => Some((129, f64::from(value) / 127.0)),
-        MidiEventKind::PitchBend { value } => Some((128, (f64::from(value) - 8192.0) / 8192.0)),
+        MidiEventKind::PitchBend { value } => {
+            Some((128, f64::from(ndms_midi::normalized_wheel(value))))
+        }
         _ => None,
     }
 }

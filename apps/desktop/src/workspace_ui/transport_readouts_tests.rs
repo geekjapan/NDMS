@@ -970,6 +970,60 @@ fn cancel_count_in_with(stop: &str) {
     assert!(ui.session().document().manifest()["master"]["automation"].is_null());
 }
 
+/// TransportViewModel.cs 347-365: the count-in takes the readout and its unit, in time
+/// display too. The click still chooses what follows it.
+#[test]
+fn f0120_the_position_shows_the_count_in_until_the_take_starts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion": 39, "transport": {"bpm": 120},
+            "tracks": [{"type": 0, "armed": true, "recordInput": -1}]
+        }))
+        .unwrap();
+    let mut ui = Harness::new(document);
+    ui.app.recording = crate::record::RecordingState::with_recovery_root(Some(tmp.path()));
+    ui.app.recording.set_test_count_in(2);
+    let mut clock = crate::record::stepped::SteppedClock::connect(&mut ui.app);
+    let region = bounds(node(&ui.frame(vec![]), POSITION).1);
+    ui.app.dispatch(
+        Action::Recording(crate::record::RecordingAction::Start),
+        &ui.ctx,
+    );
+    let shows = |ui: &mut Harness, text: &str| {
+        let output = ui.frame(vec![]);
+        assert!(
+            text_position(&output, text, region).is_some(),
+            "{text}: {:?}",
+            node(&output, POSITION).1.value()
+        );
+    };
+    shows(&mut ui, "\u{2212}2.1 count-in");
+    assert!(ui.app.playback.playing);
+    // One beat is 24,000 frames, or 46.875 blocks.
+    clock.render(47);
+    shows(&mut ui, "\u{2212}2.2 count-in");
+    ui.click(region.center());
+    shows(&mut ui, "\u{2212}2.2 count-in");
+    clock.render(47 * 3);
+    shows(&mut ui, "\u{2212}1.1 count-in");
+    ui.app.settings.current.language = Language::Japanese;
+    let japanese = ui.frame(vec![]);
+    let position = node(&japanese, "小節表示と時間表示を切り替え").1;
+    assert_eq!(position.value(), Some("\u{2212}1.1 カウントイン"));
+    ui.app.settings.current.language = Language::English;
+    clock.run_until(&mut ui.app, "the take", |app| {
+        !app.playback.slot_count_pending()
+    });
+    let output = ui.frame(vec![]);
+    let value = node(&output, POSITION).1.value().unwrap();
+    assert!(
+        value.starts_with("0:00.") && value.ends_with(" time"),
+        "{value}"
+    );
+    ui.app.dispatch(Action::Stop, &ui.ctx);
+}
+
 #[test]
 fn f1022_tempo_drag_survives_loop_wrap_and_saves_its_release_or_stop() {
     let document = ProjectDocument::new()

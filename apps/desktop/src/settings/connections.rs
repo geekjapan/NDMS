@@ -5,7 +5,7 @@ mod github;
 mod submission;
 #[cfg(test)]
 mod tests;
-mod vault;
+pub(crate) mod vault;
 
 use super::Translation;
 use eframe::egui;
@@ -19,10 +19,14 @@ use std::{
 };
 use submission::Submission;
 
-struct Token(String);
+pub(crate) struct Token(String);
 
 impl Token {
-    fn parse(value: String) -> Result<Self, Error> {
+    pub(crate) fn text(&self) -> &str {
+        &self.0
+    }
+
+    pub(crate) fn parse(value: String) -> Result<Self, Error> {
         if value.is_empty() || value.len() > 1024 || !value.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(Error::Failed);
         }
@@ -35,7 +39,7 @@ struct Account {
     token: Token,
 }
 
-trait Vault: Send + Sync {
+pub(crate) trait Vault: Send + Sync {
     fn load(&self) -> Result<Option<Token>, Error>;
     fn save(&self, token: &Token) -> bool;
     fn forget(&self) -> bool;
@@ -48,7 +52,7 @@ struct Client {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum Error {
+pub(crate) enum Error {
     Failed,
     Cancelled,
     Incomplete,
@@ -142,7 +146,7 @@ impl Connections {
             client: Some(Client {
                 id: id.to_owned(),
                 http: Arc::new(github::agent()),
-                vault: vault::system(id),
+                vault: vault::system(format!("github-themes-{id}"), "NDMS (GitHub themes)"),
             }),
             account: None,
             submission: None,

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use ndms_session::{Command, EditPreview, ProjectSession, Stamp};
+use ndms_session::{Command, EditPreview, ProjectSession, Stamp, TrackId};
 
 use crate::{AssistantError, Cancellation};
 
@@ -38,6 +38,11 @@ impl ActProposal {
 
     pub fn preview_manifest(&self) -> &serde_json::Value {
         self.preview.document().manifest()
+    }
+
+    /// The id a proposed track will have once the user confirms.
+    pub fn track_id(&self, index: usize) -> Option<TrackId> {
+        self.preview.track_id(index)
     }
 
     /// Resolve once. Cancellation drops the candidate without touching the session or history.
@@ -86,7 +91,9 @@ pub fn propose_act(
             | Command::SetMute { .. }
             | Command::SetSolo { .. }
             | Command::SetTempo { .. }
+            | Command::CreateInstrumentTrack { .. }
             | Command::CreateMidiClip { .. }
+            | Command::AppendMidiNotes { .. }
             | Command::MoveClip { .. }
             | Command::CreateNote { .. }
             | Command::MoveNote { .. }

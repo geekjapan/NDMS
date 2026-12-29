@@ -130,11 +130,13 @@ impl Capture {
     }
 
     /// The transport frame that this take has reached, or None once playback left its clock.
-    /// It stays at `reached` until the callback plays the newest tempo.
+    /// `frame` is the output's frame with song loops added back. The take stays at `reached` until
+    /// the callback plays the newest tempo.
     pub(in crate::record) fn slot_position(
         &self,
         project: &ProjectSession,
         clock: &Snapshot,
+        frame: u64,
         reached: u64,
     ) -> Option<u64> {
         let slot = self.tempo.slot.as_ref();
@@ -144,7 +146,7 @@ impl Capture {
         let map = project.playback_tempo().ok()?;
         let beat = map.frame_to_beat(clock.position, clock.sample_rate);
         let shift = slot.map_or(0, |slot| slot.shift);
-        ((clock.session_beat - beat).abs() <= 1e-4).then(|| clock.position.wrapping_add(shift))
+        ((clock.session_beat - beat).abs() <= 1e-4).then(|| frame.wrapping_add(shift))
     }
 
     /// The beats that a slot take has recorded at a capture sample.

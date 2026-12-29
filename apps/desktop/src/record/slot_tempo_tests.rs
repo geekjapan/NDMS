@@ -157,7 +157,7 @@ impl Take {
         let stamp = session.stamp();
         let joins = self.app.recording.slot_take_in_progress();
         let plan = if joins {
-            SessionTakePlan::joining(session, id, 0, RATE, position)
+            SessionTakePlan::while_playing(session, id, 0, RATE, position)
         } else {
             SessionTakePlan::new(session, id, 0, RATE, position)
         }
@@ -427,13 +427,20 @@ fn f0140_a_slot_that_reaches_its_length_before_the_new_tempo_plays_keeps_its_end
 
 #[test]
 fn f0140_a_tap_reaches_every_slot_that_records() {
-    let mut take = Take::new(json!([]), json!([]));
+    let lane = json!([{"target":6,"points":[{"beat":0,"value":120,"curve":0}]}]);
+    every_slot_follows(json!([]), 150.0);
+    // The slower tempo keeps the beat, so the playhead's sample jumps ahead of the other slot.
+    every_slot_follows(lane, 60.0);
+}
+
+fn every_slot_follows(lane: Value, tempo: f64) {
+    let mut take = Take::new(json!([]), lane);
     let original = manifest(&take.app).clone();
     let first = take.start(AUDIO);
     let second = take.start(MIDI);
     take.notes = vec![(second + 4_800, false), (second + 48_000, true)];
     take.run_to(second + 24_000);
-    let edit = take.retime(150.0);
+    let edit = take.retime(tempo);
     take.run_to(edit + 38_400);
     let end = take.input;
     take.stop(AUDIO);
@@ -444,14 +451,14 @@ fn f0140_a_tap_reaches_every_slot_that_records() {
     let again = take.retime(100.0);
     take.run_to(again + 28_800);
     let played =
-        beats(edit - second, 120.0) + beats(again - edit, 150.0) + beats(take.input - again, 100.0);
+        beats(edit - second, 120.0) + beats(again - edit, tempo) + beats(take.input - again, 100.0);
     take.stop(MIDI);
     let landed = slot(&take.app, MIDI);
     assert_eq!(landed["lengthBeats"], played.round());
     close(landed["notes"][0]["start"].as_f64().unwrap(), 0.2);
-    let length = beats(edit - second - 4_800, 120.0) + beats(second + 48_000 - edit, 150.0);
+    let length = beats(edit - second - 4_800, 120.0) + beats(second + 48_000 - edit, tempo);
     close(landed["notes"][0]["length"].as_f64().unwrap(), length);
-    for (slots, bpm) in [(1, 100.0), (1, 150.0), (0, 150.0), (0, 120.0)] {
+    for (slots, bpm) in [(1, 100.0), (1, tempo), (0, tempo), (0, 120.0)] {
         take.app.dispatch(Action::Undo, &take.ctx);
         let count = [AUDIO, MIDI]
             .iter()

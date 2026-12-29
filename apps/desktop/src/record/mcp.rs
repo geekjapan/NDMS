@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Weak, mpsc},
 };
 
@@ -22,10 +22,15 @@ pub(super) struct Authorization {
     track: ndms_session::TrackId,
 }
 
-/// An approved `stop`, answered once the project holds the take.
+/// An approved stop, answered once every take it ended is settled.
 pub(super) struct TakeStop {
     request: HostRequest,
-    recorded: bool,
+    /// The one slot it ends, or `None` for the whole recording.
+    track: Option<TrackId>,
+    /// Journals of its takes that have not settled yet. Any left at the end were lost.
+    takes: Vec<PathBuf>,
+    /// It also ends a Strata loop that the project does not hold yet.
+    strata: bool,
 }
 
 pub(super) enum Request {
@@ -163,12 +168,16 @@ impl Desktop {
 }
 
 impl RecordingState {
-    /// A permission prompt, a count-in or a queued slot has nothing to add to the project yet.
-    fn has_recorded_input(&self) -> bool {
-        if self.slot_take_in_progress() {
-            self.slot_indicators().any(|(_, _, pending)| !pending)
-        } else {
-            self.active_take_journal().is_some() && !self.arrangement_count_in_transport()
+    /// The project holds this take, or it ended without any input to add.
+    pub(super) fn take_settled(&mut self, journal: &Path) {
+        for stop in &mut self.mcp_stops {
+            stop.takes.retain(|take| take != journal);
+        }
+    }
+
+    pub(crate) fn strata_settled(&mut self) {
+        for stop in &mut self.mcp_stops {
+            stop.strata = false;
         }
     }
 
@@ -218,42 +227,52 @@ impl Desktop {
     }
 
     fn stop_take_for_mcp(&mut self, ctx: &Context, request: HostRequest) {
-        if request.is_cancelled() || !self.recording.can_stop() {
+        if request.is_cancelled() || !(self.recording.can_stop() || self.strata_take().is_some()) {
             let stamp = request.expected_stamp();
             request.finish(Err(HostRequestError::Unavailable), stamp);
             return;
         }
-        self.recording.mcp_stop = Some(TakeStop {
-            recorded: self.recording.has_recorded_input(),
-            request,
-        });
+        self.await_takes(request, None);
         self.dispatch(crate::Action::Stop, ctx);
-        self.finish_mcp_stop();
+        self.finish_mcp_stops();
         ctx.request_repaint();
     }
 
-    pub(super) fn finish_mcp_stop(&mut self) {
+    fn await_takes(&mut self, request: HostRequest, track: Option<TrackId>) {
+        request.begin_landing();
+        let takes = self.recording.unsettled_takes(track);
+        self.recording.mcp_stops.push(TakeStop {
+            request,
+            track,
+            takes,
+            strata: track.is_none() && self.strata_take().is_some(),
+        });
+    }
+
+    pub(super) fn finish_mcp_stops(&mut self) {
         let Some(stamp) = self.workspace.as_ref().map(|ws| ws.session.stamp()) else {
-            self.recording.mcp_stop = None;
+            self.recording.mcp_stops.clear();
             return;
         };
-        let capturing = self.recording.capturing();
-        let Some(TakeStop { request, recorded }) = self
-            .recording
-            .mcp_stop
-            .take_if(|stop| !capturing || stop.request.expected_stamp() != stamp)
-        else {
-            return;
-        };
-        let landed = request.expected_stamp() != stamp;
-        request.finish_at(
-            if landed || !recorded {
-                Ok(HostOutcome::RecorderDone)
-            } else {
+        let stops = std::mem::take(&mut self.recording.mcp_stops);
+        for stop in stops {
+            let settling = stop.track.map_or_else(
+                || self.recording.capturing() || self.strata_busy(),
+                |track| self.recording.slot_unsettled(track),
+            );
+            if settling {
+                self.recording.mcp_stops.push(stop);
+                continue;
+            }
+            let outcome = if !stop.takes.is_empty() {
                 Err(HostRequestError::TakeNotAdded)
-            },
-            stamp,
-        );
+            } else if stop.strata {
+                Err(HostRequestError::LoopNotStored)
+            } else {
+                Ok(HostOutcome::RecorderDone)
+            };
+            stop.request.finish_at(outcome, stamp);
+        }
     }
 
     fn approve_recording_request(
@@ -317,10 +336,26 @@ impl Desktop {
             action,
             RecorderAction::Stop | RecorderAction::StopSlot { .. }
         ) {
-            if let Some(stop) = stop {
-                self.recording_action(stop, ctx);
+            let Some(stop) = stop else {
+                request.finish(Ok(HostOutcome::RecorderDone), stamp);
+                return;
+            };
+            let track = match action {
+                RecorderAction::StopSlot { track } => Some(track),
+                _ => None,
+            };
+            match request {
+                Request::Mcp(request) => {
+                    self.await_takes(*request, track);
+                    self.recording_action(stop, ctx);
+                    self.finish_mcp_stops();
+                }
+                request => {
+                    self.recording_action(stop, ctx);
+                    request.finish(Ok(HostOutcome::RecorderDone), stamp);
+                }
             }
-            request.finish(Ok(HostOutcome::RecorderDone), stamp);
+            ctx.request_repaint();
             return;
         }
         if self.recording.mcp_authorization.is_some()

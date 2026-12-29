@@ -268,7 +268,7 @@ fn only_the_direct_instrument_can_claim_a_named_parameter() {
     let before = session.document().manifest().clone();
     owner(&mut server, &mut session, |client| {
         let list = |track| result(&client.tool("list_automation", json!({"trackId":track}), None));
-        for (track, indices) in [(volt, &[12, 13, 14][..]), (hosted, &[15]), (rack, &[16])] {
+        for (track, indices) in [(volt, &[12, 13, 14][..]), (hosted, &[15])] {
             let lanes = list(track);
             for (index, param) in indices.iter().enumerate() {
                 assert_eq!(lanes[index]["paramIndex"], *param);
@@ -290,7 +290,17 @@ fn only_the_direct_instrument_can_claim_a_named_parameter() {
             )
         };
         assert_eq!(add(hosted, "cutoff")["result"]["isError"], true);
-        assert_eq!(add(rack, "macro1")["result"]["isError"], true);
+        // A rack's macros are its named parameters: EngineAutomation.cpp:360-380,425 resolves the
+        // saved index from the ID, and AutomationTools.cs:60 writes points to any lane.
+        assert_eq!(list(rack)[0]["paramIndex"], 0);
+        assert_eq!(result(&add(rack, "macro1")), 0);
+        let points = json!([{"beat":0.,"value":0.4,"curve":0.}]);
+        let edit = json!({"trackId":rack,"laneIndex":0,"points":points});
+        result(&client.tool("set_automation_points", edit, None));
+        let lane = json!({"trackId":rack,"laneIndex":0});
+        let read = client.tool("get_automation_points", lane, None);
+        assert_eq!(result(&read), points);
+        assert_eq!(result(&client.tool("undo", json!({}), None)), true);
         assert_eq!(result(&add(synth, "cutoff")), 0);
         assert_eq!(list(synth)[0]["paramIndex"], 5);
         assert_eq!(result(&add(volt, "osc1wave")), 3);

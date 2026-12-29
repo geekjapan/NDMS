@@ -819,6 +819,12 @@ impl MidiPlayer {
         self.queue_recording(timeline, track, scene, boundary)
     }
 
+    /// Where a take that follows the launch quantum starts in a song that runs on.
+    pub fn recording_quantum(&self) -> u64 {
+        let beat = self.launch_beat(self.beat(), self.quant);
+        self.clock().frame(beat, 0.0).max(self.position)
+    }
+
     pub fn queue_recording(
         &mut self,
         timeline: &MidiTimeline,
@@ -835,11 +841,10 @@ impl MidiPlayer {
         } else {
             self.quant
         };
-        if let RecordingBoundary::Reserved(frame) = boundary {
-            let beat = self.launch_beat(self.beat(), quantum);
-            if self.clock().frame(beat, 0.0).max(self.position) != frame {
-                return Err(MidiError::RecordingBoundaryMissed);
-            }
+        if let RecordingBoundary::Reserved(frame) = boundary
+            && self.recording_quantum() != frame
+        {
+            return Err(MidiError::RecordingBoundaryMissed);
         }
         Ok(self.schedule_empty_slot(track, scene, quantum, LaunchOrigin::Recording))
     }
