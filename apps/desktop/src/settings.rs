@@ -1006,6 +1006,12 @@ impl Language {
             "Plug-ins" => "プラグイン",
             "Plug-in scan folders" => "プラグインの検索フォルダー",
             "Open plug-in editor on insert" => "挿入時にプラグインのエディターを開く",
+            "Save pictures of approved plug-in windows on track device cards" => {
+                "承認済みプラグインの編集窓の画像をトラックの機器カードに保存"
+            }
+            "Applies to new editor sessions. Pictures may include private names or paths and are saved with the project and its history." => {
+                "次に開く編集窓から適用します。画像には個人名やパスが写ることがあり、プロジェクトと履歴に保存されます。"
+            }
             "Allow approved plug-ins to access your X11 display when inserted." => {
                 "挿入時に承認済みのプラグインが X11 ディスプレイへアクセスすることを許可します。"
             }
@@ -1019,7 +1025,9 @@ impl Language {
             "Approved rescans use the saved scan folders." => {
                 "承認済みプラグインの再スキャンには保存済みの検索フォルダーを使います。"
             }
-            "Rescan approved plug-ins" => "承認済みプラグインを再スキャン",
+            "Search saved folders and rescan approved plug-ins" => {
+                "保存済みフォルダーを検索して承認済みプラグインを再スキャン"
+            }
             "Cancel approved scan" => "承認済みプラグインのスキャンをキャンセル",
             "Approved binaries checked" => "確認済みの承認済みバイナリー",
             "The approved plug-in scan was cancelled." => {
@@ -1539,6 +1547,7 @@ pub struct Preferences {
     pub(crate) plugin_visibility: plugin_visibility::Visibility,
     plugin_scan_paths: plugin_scan::Paths,
     pub(crate) open_plugin_editor_on_insert: bool,
+    pub(crate) save_plugin_card_pictures: bool,
     pub(crate) recent_instruments: Vec<crate::arrangement::add_track::Instrument>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     shortcuts: BTreeMap<Shortcut, KeyboardShortcut>,
@@ -1598,6 +1607,7 @@ impl Default for Preferences {
             plugin_visibility: Default::default(),
             plugin_scan_paths: Default::default(),
             open_plugin_editor_on_insert: false,
+            save_plugin_card_pictures: false,
             recent_instruments: Vec::new(),
             shortcuts: BTreeMap::new(),
             alternate_shortcuts: BTreeMap::new(),
@@ -2904,6 +2914,12 @@ impl Settings {
                                 if cfg!(target_os = "linux") {
                                     setting.on_hover_text(tr("Allow approved plug-ins to access your X11 display when inserted."));
                                 }
+                                settings_switch(
+                                    ui,
+                                    &mut draft.save_plugin_card_pictures,
+                                    tr("Save pictures of approved plug-in windows on track device cards"),
+                                );
+                                ui.small(tr("Applies to new editor sessions. Pictures may include private names or paths and are saved with the project and its history."));
                                 ui.separator();
                                 let selected = self.plugin_scan_editor.show(
                                     ui,
@@ -2917,13 +2933,15 @@ impl Settings {
                                         editor.select_discovered_plugin(session, format, path);
                                         ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
                                     }
-                                    editor.review_discovered_plugins(
+                                    if let Some(roots) = editor.review_discovered_plugins(
                                         ui,
                                         session,
                                         lang,
                                         || self.current.plugin_scan_paths.roots(self.plugin_scan_root.as_deref()),
                                         self.plugin_scan_root.as_ref().map(|root| root.join("logs")),
-                                    );
+                                    ) {
+                                        self.plugin_scan_editor.search(roots, lang);
+                                    }
                                 }
                             } else if self.page == Page::Updates {
                                 self.updates.show(ui, draft, self.current.last_update_check);

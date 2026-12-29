@@ -129,7 +129,7 @@ impl PluginInspector {
             };
             editor.mcp = Some(request);
         } else if action.open && self.pending_open.is_none() {
-            match start_editor(session, target, true) {
+            match start_editor(session, target, true, false) {
                 Ok(mut editor) => {
                     editor.mcp = Some(request);
                     self.editor = Some(editor);

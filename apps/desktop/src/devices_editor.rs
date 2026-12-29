@@ -528,6 +528,12 @@ impl DeviceEditor {
             }
             playback.hosted_load_status(session)
         });
+        self.plugins.allowed.clear();
+        if let Some(session) = session {
+            self.plugins
+                .allowed
+                .extend(playback.track_hosted_approvals(session));
+        }
         self.plugins.rack_approved = session.map_or_else(Default::default, |session| {
             playback.rack_hosted_approvals(session)
         });
@@ -561,7 +567,7 @@ impl DeviceEditor {
         self.plugins.revoke_rack_editor(device);
     }
 
-    pub(crate) fn poll_runtime_approval(&mut self) -> Option<HostedApproval> {
+    pub(crate) fn poll_runtime_approval(&mut self) -> Option<(HostedApproval, bool)> {
         #[cfg(any(
             target_os = "macos",
             all(
@@ -648,7 +654,7 @@ impl DeviceEditor {
         lang: crate::settings::Language,
         roots: impl FnOnce() -> crate::settings::plugin_scan::Roots,
         log_dir: Option<std::path::PathBuf>,
-    ) {
+    ) -> Option<crate::settings::plugin_scan::Roots> {
         #[cfg(any(
             target_os = "macos",
             all(
@@ -656,8 +662,11 @@ impl DeviceEditor {
                 any(target_arch = "x86_64", target_arch = "aarch64")
             )
         ))]
-        self.plugins
+        return self
+            .plugins
             .review_discovered_plugins(ui, session, lang, roots, log_dir);
+        #[allow(unreachable_code)]
+        None
     }
 
     pub(crate) fn cancel_plugin_inventory(&mut self) {
@@ -3198,7 +3207,8 @@ mod tests {
         let enable = text_position(&shapes, "Allow Apple Lowpass processing");
         let (_, commands) = frame(&ctx, &mut editor, &session, track, Some(enable));
         assert!(commands.is_empty());
-        let approval = editor.poll_runtime_approval().unwrap();
+        let (approval, enable) = editor.poll_runtime_approval().unwrap();
+        assert!(!enable);
         assert_eq!(approval.stamp, session.stamp());
         assert_eq!(approval.track, track);
         assert_eq!(approval.device, device);

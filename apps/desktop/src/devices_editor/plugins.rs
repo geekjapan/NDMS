@@ -52,12 +52,13 @@ pub(super) struct PluginInspector {
     editor: Option<ActiveEditor>,
     pending_open: Option<(Target, bool)>,
     pub(super) focus: Option<super::HostedFocus>,
-    approval: Option<HostedApproval>,
+    approval: Option<(HostedApproval, bool)>,
     pub(super) rack_request: Option<(super::RackHostedRequest, Option<ApprovedBinary>)>,
     pub(super) rack_approved: HashMap<DeviceId, Option<ApprovedBinary>>,
-    allowed: HashMap<(u64, DeviceId), Option<ApprovedBinary>>,
+    pub(super) allowed: HashMap<(u64, DeviceId, PluginId), Option<ApprovedBinary>>,
     binaries: BinaryInspector,
     pictures: picture::Cache,
+    save_card_pictures: bool,
     notice: Option<(DeviceId, String)>,
     failed_loads: HashMap<DeviceId, FailedLoad>,
     pub(super) playback_loads: HashMap<(TrackId, DeviceId), hosted_loading::Status>,
@@ -189,6 +190,19 @@ impl ActiveEditor {
 }
 
 impl super::DeviceEditor {
+    pub(crate) fn set_plugin_picture_preference(&mut self, enabled: bool) {
+        if self.plugins.save_card_pictures
+            && !enabled
+            && let Some(editor) = &self.plugins.editor
+        {
+            let consent = &editor.parameters.picture_consent;
+            if consent.load(Ordering::Acquire) % 2 != 0 {
+                consent.fetch_add(1, Ordering::Release);
+            }
+        }
+        self.plugins.save_card_pictures = enabled;
+    }
+
     pub(crate) fn hosted_midi_surface(
         &self,
         session: &ProjectSession,
@@ -402,13 +416,22 @@ impl PluginInspector {
         }
     }
 
-    pub(super) fn take_approval(&mut self) -> Option<HostedApproval> {
-        self.approval.take()
+    pub(super) fn take_approval(&mut self) -> Option<(HostedApproval, bool)> {
+        self.approval.take().filter(|(approval, _)| {
+            same_binary(
+                approval.binary.as_ref(),
+                self.binaries.approved(approval.plugin_id),
+            )
+        })
     }
 
     pub(super) fn confirm_processing(&mut self, approval: &HostedApproval) {
         self.allowed.insert(
-            (approval.stamp.generation, approval.device),
+            (
+                approval.stamp.generation,
+                approval.device,
+                approval.plugin_id,
+            ),
             approval.binary.clone(),
         );
     }
@@ -417,7 +440,9 @@ impl PluginInspector {
         let Some(plugin) = plugin_id(card) else {
             return false;
         };
-        let permission = self.allowed.get(&(session.stamp().generation, card.id));
+        let permission = self
+            .allowed
+            .get(&(session.stamp().generation, card.id, plugin));
         match (permission, self.binaries.approved(plugin)) {
             (Some(None), None) => plugin == APPROVED,
             (Some(Some(approved)), Some(current)) => approved.same_approval(current),
@@ -504,11 +529,11 @@ impl PluginInspector {
         lang: crate::settings::Language,
         roots: impl FnOnce() -> crate::settings::plugin_scan::Roots,
         log_dir: Option<std::path::PathBuf>,
-    ) {
+    ) -> Option<crate::settings::plugin_scan::Roots> {
         if let Some(track) = session.track_id(0) {
             self.binaries.review(ui, track, None, true);
         }
-        self.binaries.show_inventory(ui, lang, roots, log_dir);
+        self.binaries.show_inventory(ui, lang, roots, log_dir)
     }
 
     pub(super) fn cancel_plugin_inventory(&mut self) {
@@ -538,11 +563,11 @@ impl PluginInspector {
         }
         let generation = session.map(|session| session.stamp().generation);
         self.allowed
-            .retain(|(approved, _), _| Some(*approved) == generation);
+            .retain(|(approved, _, _), _| Some(*approved) == generation);
         if self
             .approval
             .as_ref()
-            .is_some_and(|approval| Some(approval.stamp.generation) != generation)
+            .is_some_and(|(approval, _)| Some(approval.stamp.generation) != generation)
         {
             self.approval = None;
         }
@@ -569,7 +594,10 @@ impl PluginInspector {
                 .filter(|session| target.matches(session, &self.binaries, &self.rack_approved))
         {
             self.failed_loads.remove(&target.device);
-            match start_editor(session, target.clone(), native_first) {
+            let capture = self.save_card_pictures
+                && native_first
+                && matches!(target.saved, SavedState::Insert(_));
+            match start_editor(session, target.clone(), native_first, capture) {
                 Ok(editor) => {
                     self.editor = Some(editor);
                     self.notice = None;
@@ -892,22 +920,32 @@ impl PluginInspector {
                 ui.label(theme::secondary(
                     "Processing allowed for this project session.",
                 ));
-            } else if ui
-                .button(if plugin == APPROVED {
-                    "Allow Apple Lowpass processing"
-                } else {
-                    "Allow this plug-in to process audio"
-                })
-                .clicked()
-            {
-                self.approval = Some(HostedApproval {
-                    stamp: session.stamp(),
-                    track,
-                    device: card.id,
-                    plugin_id: plugin,
-                    binary: binary.clone(),
-                });
-                ui.ctx().request_repaint();
+            } else {
+                let enable = card.value["bypassed"] == true
+                    && ui.button("Allow and enable this plug-in")
+                        .on_hover_text("Allow audio processing for this device in this project session and turn off bypass.")
+                        .clicked();
+                if enable
+                    || ui
+                        .button(if plugin == APPROVED {
+                            "Allow Apple Lowpass processing"
+                        } else {
+                            "Allow this plug-in to process audio"
+                        })
+                        .clicked()
+                {
+                    self.approval = Some((
+                        HostedApproval {
+                            stamp: session.stamp(),
+                            track,
+                            device: card.id,
+                            plugin_id: plugin,
+                            binary: binary.clone(),
+                        },
+                        enable,
+                    ));
+                    ui.ctx().request_repaint();
+                }
             }
             self.show_editor_notice(ui, card.id);
             if let Some(status) = self.playback_loads.get(&(track, card.id)) {
@@ -1083,7 +1121,7 @@ impl PluginInspector {
                             egui::Checkbox::new(&mut keep, "Save a card picture on close"))
                             .on_hover_text(concat!(
                                 "Include a picture of this plug-in window with its settings in the project and its history. ",
-                                "The picture may show private names or paths. Applies to this editor session."
+                                "The picture may show private names or paths. Applies to this editor session. Set the default in Plug-ins preferences."
                             ))
                             .changed()
                     {
@@ -1378,12 +1416,16 @@ fn start_editor(
     session: &ProjectSession,
     target: Target,
     native_first: bool,
+    capture: bool,
 ) -> Result<ActiveEditor, String> {
     let parameters = automation_parameters(session, &target);
     let doc = session.document().clone();
     let launch = target.clone();
     let (request, commands) = mpsc::sync_channel(1);
     let card = ParameterCard::default();
+    if capture {
+        card.picture_consent.store(1, Ordering::Release);
+    }
     let requests = EditorRequests {
         commands,
         picture_consent: card.picture_consent.clone(),
@@ -1554,11 +1596,17 @@ fn run_editor(
     {
         return host.close().map_err(|error| error.to_string());
     }
+    let mut consent_epoch = picture_consent.load(Ordering::Acquire);
     if native_first {
         if open_cancelled(&commands) {
             host.close().map_err(|error| error.to_string())?;
             let _ = event.send(HostEvent::Closed);
             return Ok(());
+        }
+        // X11 needs the isolated backing store before the first window is mapped.
+        if consent_epoch % 2 != 0 {
+            host.set_editor_preview_capture(true)
+                .map_err(|error| error.to_string())?;
         }
         let initial_event = match host.open_editor() {
             Ok(_) => {
@@ -1572,7 +1620,6 @@ fn run_editor(
             return host.close().map_err(|error| error.to_string());
         }
     }
-    let mut consent_epoch = 0;
     let mut picture = None;
     let (mut claimed, mut version) = (Vec::new(), 0);
     loop {
