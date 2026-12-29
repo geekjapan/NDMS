@@ -493,7 +493,9 @@ pub(super) fn renderer(
             || has_midi_effects
             || has_audio_slots
             || modulation.is_some()
-            || !effects.is_empty());
+            || !effects.is_empty()
+            // The loop's frames follow the song tempo.
+            || loop_window.is_some());
     let midi_sources = midi_sources(tracks, &prepared)?;
     let tempo = crate::instrument_automation::prepare_tempo(tempo, &prepared);
     let mut session_audio = None;

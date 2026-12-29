@@ -309,7 +309,7 @@ impl Renderer {
         if self.faulted {
             return Err(SceneError::Unavailable);
         }
-        if self.loop_window.is_some() || self.session_clock_conflict {
+        if self.session_clock_conflict {
             return Err(SceneError::IncompatibleClock);
         }
         self.midi

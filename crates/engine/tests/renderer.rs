@@ -785,6 +785,48 @@ fn audio_slots_keep_their_own_loop_while_the_song_loops() {
 }
 
 #[test]
+fn a_scene_without_a_tempo_launches_while_the_song_loops() {
+    // SessionOps::launchScene (EngineSession.cpp:238-291) launches every slot of the row and does
+    // not look at the song loop.
+    let project = |song_loop: bool| {
+        let doc = midi_session_project(song_loop);
+        let mut manifest = doc.manifest().clone();
+        manifest["session"]["scenes"] = json!([{"index":0},{"index":1}]);
+        manifest["transport"]["loopStart"] = json!(0);
+        manifest["transport"]["loopEnd"] = json!(0.5);
+        let mut second = manifest["tracks"][0].clone();
+        second["sessionSlots"][0]["notes"][0]["pitch"] = json!(76);
+        manifest["tracks"].as_array_mut().unwrap().push(second);
+        doc.with_manifest(manifest).unwrap()
+    };
+    let play = |song_loop, whole_row, block| {
+        let mut renderer = Renderer::prepare(&project(song_loop), RATE).unwrap();
+        let mut output = vec![[0.0; 2]; 40_000];
+        renderer.process(&mut output[..6_000]);
+        // The next quantum is one beat away. The song wraps after half a beat.
+        if whole_row {
+            assert_eq!(renderer.queue_scene(0), Ok(24_000));
+        } else {
+            for track in 0..2 {
+                assert_eq!(renderer.queue_slot(track, 0), Ok(24_000));
+            }
+        }
+        for block in output[6_000..].chunks_mut(block) {
+            renderer.process(block);
+        }
+        assert_eq!(renderer.active_slot(0), Some(0));
+        assert_eq!(renderer.active_slot(1), Some(0));
+        output
+    };
+    let slots = play(true, false, 512);
+    assert!(slots[12_000..].iter().any(|frame| *frame != [0.0; 2]));
+    for block in [512, 333, 34_000] {
+        assert_eq!(play(true, true, block), slots, "block {block}");
+    }
+    assert_ne!(play(false, true, 512), slots);
+}
+
+#[test]
 fn meters_observe_post_fader_main_and_tracks_with_independent_cue() {
     use ndms_engine::NodeId;
 
