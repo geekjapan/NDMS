@@ -521,6 +521,8 @@ pub struct Effect {
     processor: Option<Box<dyn Processor>>,
     sample_rate: f64,
     observation: Option<observation::Observation>,
+    /// Frames that the meters still need to fall to rest.
+    meters_fall: usize,
     actions: Option<ActionQueue>,
 }
 
@@ -576,6 +578,7 @@ impl Effect {
                 parameters: Box::default(),
                 sample_rate,
                 observation: None,
+                meters_fall: 0,
                 actions: None,
             });
         }
@@ -621,6 +624,7 @@ impl Effect {
             processor: Some(processor),
             sample_rate,
             observation: None,
+            meters_fall: 0,
             actions: None,
         })
     }
@@ -705,15 +709,39 @@ impl Effect {
     }
 
     pub fn needs_stopped_idle_render(&self) -> bool {
-        self.processor
-            .as_deref()
-            .is_some_and(Processor::needs_stopped_idle_render)
+        self.meters_fall > 0
+            || self
+                .processor
+                .as_deref()
+                .is_some_and(Processor::needs_stopped_idle_render)
     }
 
     pub fn has_pending_update(&self) -> bool {
-        self.processor
-            .as_deref()
-            .is_some_and(Processor::has_pending_update)
+        self.meters_fall > 0
+            || self
+                .processor
+                .as_deref()
+                .is_some_and(Processor::has_pending_update)
+    }
+
+    /// Nota runs the devices of a stopped song on, so these meters fall to rest there
+    /// (RenderGraphExecutor.cpp:151). The slowest is the short-term loudness of Ceiling, and
+    /// the peaks of Dynamic EQ need four seconds to reach -120 dB.
+    fn follow_meters(&mut self, frames: &[Frame], context: &ProcessContext<'_>) {
+        if self.observation.is_none()
+            || !matches!(
+                self.id,
+                Some("auto-filter" | "ceiling" | "dynamic-eq" | "shutter")
+            )
+        {
+            return;
+        }
+        let key = context.sidechain.map_or(&[][..], |key| key.frames);
+        self.meters_fall = if quiet_audio(frames) && quiet_audio(key) {
+            self.meters_fall.saturating_sub(frames.len())
+        } else {
+            (self.sample_rate * 5.0) as usize
+        };
     }
 
     pub fn cv_output(&self, index: u32) -> Option<f32> {
@@ -833,6 +861,7 @@ impl Effect {
     }
 
     pub fn skip_silence(&mut self, frames: usize) {
+        self.meters_fall = self.meters_fall.saturating_sub(frames);
         if let Some(processor) = self.processor.as_deref_mut() {
             processor.skip_silence(frames);
         }
@@ -854,6 +883,7 @@ impl Effect {
     }
 
     pub fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
+        self.follow_meters(frames, &context);
         if let Some(processor) = self.processor.as_deref_mut() {
             if let Some(actions) = &mut self.actions {
                 actions.drain(|action| {
