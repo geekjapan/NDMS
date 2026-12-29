@@ -371,8 +371,8 @@ impl Desktop {
             let mixer_requested = self.show_mixer && !self.detached && !maximized;
             let detail = detail_docked.then(|| self.detail_least_height());
             dock::fit_main_window(ctx, mixer_requested, detail);
-            let mixer_docked = mixer_requested
-                && Self::mixer_fits(ctx, detail, ctx.available_rect().height());
+            let mixer_docked =
+                mixer_requested && Self::mixer_fits(ctx, detail, ctx.available_rect().height());
             if maximized {
                 // The filled editor keeps the Assistant beside it, so it claims its side first.
                 self.right_dock(ctx, actions);
@@ -932,8 +932,7 @@ impl Desktop {
             readout: crate::midi_monitor::marks::readout(ctx),
         };
         let fit = transport.fit(ctx, available.width() - frame.total_margin().sum().x);
-        transport.mixer_fits =
-            Self::mixer_fits(ctx, detail, available.height() - fit.height());
+        transport.mixer_fits = Self::mixer_fits(ctx, detail, available.height() - fit.height());
         egui::TopBottomPanel::top("transport")
             .exact_height(fit.height())
             .frame(frame)
@@ -1894,8 +1893,8 @@ impl Desktop {
         } else {
             dock::MAIN_HEIGHT
         };
-            .max((available - dock::LEAST_MAIN_HEIGHT).min(dock::SHORT_DETAIL))
         let cap = (available - main)
+            .max((available - dock::LEAST_MAIN_HEIGHT).min(dock::SHORT_DETAIL))
             .max(available.min(tab.least_height(midi)))
             .max(0.0);
         let height = if maximized {
@@ -3080,7 +3079,9 @@ impl Desktop {
                         ui.small(fps);
                     }
                     let audio = self.playback.audio_status();
-                    let dropout = self.playback.dropout_notice(&audio, ctx, language);
+                    if let Some(message) = self.playback.dropout_notice(&audio, language) {
+                        self.report_dropout(message);
+                    }
                     if let Some(action) = audio.controls(ui, language, self.recording.busy()) {
                         actions.push(action);
                     }
@@ -3131,8 +3132,10 @@ impl Desktop {
                         (tr("Playback unavailable for this project").into(), WARNING)
                     } else if self.playback.preparing {
                         (tr("Preparing the audio graph…").into(), MUTED)
-                    } else if let Some(message) = dropout {
-                        (message, WARNING)
+                    } else if let Some(n) = &self.notice
+                        && n.dropout
+                    {
+                        (n.message.clone(), WARNING)
                     } else if self.playback.playing
                         && self.workspace.as_ref().is_some_and(|workspace| {
                             self.playback.hosted_graph_ready(&workspace.session)

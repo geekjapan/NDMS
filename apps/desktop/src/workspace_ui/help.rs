@@ -265,6 +265,7 @@ fn content(
             ui.label(format!("{}  {VERSION}", tr("Desktop version")));
             // Both ndms-desktop and ndms-engine inherit workspace.package.version.
             ui.label(format!("{}  {VERSION}", tr("NDMS Rust engine")));
+            copy_versions(ui, language);
             ui.label(tr("Rust port of Nota."));
             ui.label(tr("Original Nota © 2026 Nota DAW Team and contributors."));
             ui.label("AGPL-3.0-only");
@@ -280,6 +281,27 @@ fn content(
         }
         Page::Notices => notices.show(ui, language),
         Page::WhatsNew => release_notes::show(ui, language, releases),
+    }
+}
+
+/// Both versions as one line for a report (AboutWindow.cs 69-140).
+fn copy_versions(ui: &mut Ui, language: &Translation) {
+    const COPIED: f64 = 1.8;
+    let id = ui.id().with("copy-versions");
+    let now = ui.input(|input| input.time);
+    let left = ui
+        .data(|data| data.get_temp::<f64>(id))
+        .map_or(0., |copied| copied + COPIED - now);
+    let label = language.text(if left > 0. { "Copied" } else { "Copy versions" });
+    let button = ui.add(egui::Button::new(label).min_size(egui::vec2(124., 0.)));
+    if button.clicked() {
+        ui.ctx()
+            .copy_text(format!("NDMS {VERSION} · Engine {VERSION}"));
+        ui.data_mut(|data| data.insert_temp(id, now));
+        ui.ctx().request_repaint();
+    } else if left > 0. {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs_f64(left));
     }
 }
 

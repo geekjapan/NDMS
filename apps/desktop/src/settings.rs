@@ -920,6 +920,8 @@ impl Language {
             "What's New" => "新着情報",
             "Changelog source" => "変更履歴の原文",
             "Contributors" => "貢献者",
+            "Copy versions" => "バージョンをコピー",
+            "Copied" => "コピーしました",
             "Third-party notices" => "第三者ソフトウェアの告知",
             "Desktop version" => "デスクトップ版",
             "NDMS Rust engine" => "NDMS Rust エンジン",

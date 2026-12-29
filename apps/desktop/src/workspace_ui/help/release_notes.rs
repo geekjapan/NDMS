@@ -62,6 +62,19 @@ fn section_version(heading: &str) -> Option<Version> {
     Version::parse(token.trim_matches(['[', ']']).trim_start_matches('v'))
 }
 
+/// The version and the date of a changelog heading (Changelog.cs 142-150).
+fn heading_parts(heading: &str) -> (&str, &str) {
+    let heading = heading.trim();
+    let (version, date) = match heading.strip_prefix('[') {
+        Some(rest) => rest.split_once(']').unwrap_or((rest, "")),
+        None => heading
+            .split_once(char::is_whitespace)
+            .unwrap_or((heading, "")),
+    };
+    let date = date.trim_start_matches(|c: char| c.is_whitespace() || "—–-".contains(c));
+    (version.trim().trim_start_matches('v'), date)
+}
+
 fn sections(markdown: &str, range: Range, current: Version) -> Vec<(Version, &str, &str)> {
     let mut sections: Vec<_> = markdown
         .strip_prefix("## ")
@@ -120,7 +133,24 @@ pub(super) fn show(ui: &mut Ui, language: &Translation, range: Range) {
         });
     }
     for (version, heading, changelog) in sections {
-        ui.label(strong(heading, 14.0));
+        let (number, date) = heading_parts(heading);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            ui.label(strong(
+                format!(
+                    "{} {number}",
+                    if japanese {
+                        "バージョン"
+                    } else {
+                        "Version"
+                    }
+                ),
+                14.0,
+            ));
+            if !date.is_empty() {
+                ui.small(date);
+            }
+        });
         let (notes, source) = localized_notes(version, changelog, japanese);
         if let Some(source) = source {
             ui.small(source);
@@ -345,6 +375,18 @@ mod tests {
             sections(first, Range::Current, current)[0].2,
             "### Fixed\r\n- First"
         );
+    }
+
+    #[test]
+    fn f1958_a_heading_shows_the_version_and_its_date_apart() {
+        for (heading, parts) in [
+            ("[0.2.0] - 2026-12-28", ("0.2.0", "2026-12-28")),
+            ("[0.2.0] — 2026-12-28", ("0.2.0", "2026-12-28")),
+            ("0.1.0", ("0.1.0", "")),
+            ("v0.1.1", ("0.1.1", "")),
+        ] {
+            assert_eq!(heading_parts(heading), parts);
+        }
     }
 
     #[test]

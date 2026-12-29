@@ -533,6 +533,7 @@ enum Action {
     Rename,
     RenameTrack(TrackId),
     DeviceWindow,
+    AudioSettings,
     OutputBuffer(Option<u32>),
     ResetDropouts,
     Recovery,
@@ -566,6 +567,8 @@ enum View {
 struct Notice {
     message: String,
     error: bool,
+    /// Reports an audio dropout.
+    dropout: bool,
 }
 
 struct ExportDraft {
@@ -980,7 +983,20 @@ impl Desktop {
         self.notice = Some(Notice {
             message: message.into(),
             error: false,
+            dropout: false,
         });
+    }
+
+    /// The text stays until the next one replaces it (MainWindowViewModel.cs 213-223). An
+    /// error stays.
+    fn report_dropout(&mut self, message: String) {
+        if self.notice.as_ref().is_none_or(|notice| !notice.error) {
+            self.notice = Some(Notice {
+                message,
+                error: false,
+                dropout: true,
+            });
+        }
     }
 
     /// Says in the status line that a command does nothing until the take is finished.
@@ -996,6 +1012,7 @@ impl Desktop {
         self.notice = Some(Notice {
             message: format!("{task}. {error}"),
             error: true,
+            dropout: false,
         });
     }
 
@@ -3255,6 +3272,7 @@ impl Desktop {
                     | Action::ToggleFollowPlayhead
                     | Action::ToggleFullscreen
                     | Action::DeviceWindow
+                    | Action::AudioSettings
                     | Action::ResetDropouts
             )
         {
@@ -4737,6 +4755,9 @@ impl Desktop {
                 }
             }
             Action::DeviceWindow => self.devices.open(),
+            Action::AudioSettings => self
+                .settings
+                .open_page(settings::Page::Connection(settings::ConnectionPage::Audio)),
             Action::OutputBuffer(frames) => {
                 if self.recording.busy() {
                     self.status("Finish recording before changing the audio output.");
@@ -5394,9 +5415,14 @@ impl Desktop {
                 Some(earlier) if error => Notice {
                     message: format!("{} {message}", earlier.message),
                     error,
+                    dropout: false,
                 },
                 Some(earlier) if earlier.error => earlier,
-                _ => Notice { message, error },
+                _ => Notice {
+                    message,
+                    error,
+                    dropout: false,
+                },
             });
         }
         self.recording.sync_asio_input(self.playback.asio_input());
@@ -6392,7 +6418,7 @@ impl WindowApp for Desktop {
         let project = self
             .path()
             .map_or_else(|| language.text("Untitled").to_owned(), files::title);
-        let title = window_chrome::native_title(&project, self.dirty());
+        let title = window_chrome::native_title(&project);
         if title != self.title {
             ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
             self.title = title;

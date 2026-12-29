@@ -21,7 +21,7 @@ fn draw(
         chrome.show(
             ctx,
             PROJECT,
-            &native_title(PROJECT, true),
+            &native_title(PROJECT),
             Language::English,
             &zoom_macos,
         );
@@ -215,16 +215,16 @@ fn f1941_root_title_panel_follows_fullscreen_and_native_fallback() {
 }
 
 #[test]
-fn f1946_window_caption_uses_the_app_prefix_and_keeps_the_dirty_marker() {
-    assert_eq!(native_title("Untitled", false), "NDMS — Untitled");
-    assert_eq!(native_title(PROJECT, true), "NDMS — Synthetic session *");
+fn f1946_window_caption_uses_the_app_prefix_without_an_unsaved_mark() {
+    assert_eq!(native_title("Untitled"), "NDMS — Untitled");
+    assert_eq!(native_title(PROJECT), "NDMS — Synthetic session");
     let ctx = Context::default();
     ctx.enable_accesskit();
     assert!(control(&frame(&ctx, Chrome::Mac, false, false), PROJECT).is_some());
     assert!(
         control(
             &frame(&ctx, Chrome::Windows, false, false),
-            "NDMS — Synthetic session *",
+            "NDMS — Synthetic session",
         )
         .is_some()
     );

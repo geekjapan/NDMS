@@ -27,7 +27,6 @@ enum BufferOwner {
 pub(super) struct DropoutCounter {
     baseline: u64,
     reported: u64,
-    notice_until: f64,
 }
 
 impl DropoutCounter {
@@ -83,8 +82,10 @@ impl Playback {
         let reports_dropouts = output.asio().is_some();
         #[cfg(all(windows, not(target_pointer_width = "64")))]
         let reports_dropouts = false;
+        // Core Audio and ASIO report dropouts, PulseAudio and ALSA do not
+        // (IAudioOutputStream.h 30, CoreAudioDriver_mac.mm 266, AsioDriver_win.cpp 143).
         #[cfg(not(windows))]
-        let reports_dropouts = true;
+        let reports_dropouts = cfg!(target_os = "macos");
         if reports_dropouts {
             audio.dropouts = self.dropouts.count(output.xrun_count());
         }
@@ -98,27 +99,21 @@ impl Playback {
             let total = output.xrun_count();
             self.dropouts.log_new(total);
             self.dropouts.baseline = total;
-            self.dropouts.notice_until = 0.0;
         }
     }
 
+    /// The status text for a dropout that was not reported yet.
     pub(crate) fn dropout_notice(
         &mut self,
         audio: &AudioStatus,
-        ctx: &Context,
         language: Language,
     ) -> Option<String> {
         let count = audio.dropouts;
         if count == 0 {
             return None;
         }
-        let now = ctx.input(|input| input.time);
         let total = self.dropouts.baseline + count;
-        if self.dropouts.log_new(total) {
-            self.dropouts.notice_until = now + 3.0;
-            ctx.request_repaint_after(Duration::from_secs(3));
-        }
-        (now < self.dropouts.notice_until).then(|| match language {
+        self.dropouts.log_new(total).then(|| match language {
             Language::English => format!("Audio dropout #{count} detected."),
             Language::Japanese => format!("音切れが {count} 件発生しました。"),
         })
@@ -240,7 +235,7 @@ impl AudioStatus {
             }
             ui.separator();
             if ui.button(tr("Audio settings…")).clicked() {
-                action = Some(Action::DeviceWindow);
+                action = Some(Action::AudioSettings);
                 ui.close();
             }
         })
@@ -374,7 +369,8 @@ mod tests {
             vec![click(node(&out, "Audio settings…").unwrap())],
             false,
         );
-        assert!(matches!(action, Some(Action::DeviceWindow)));
+        // MainWindow.AudioFormat.cs 62 and 67 open the Audio page of the settings.
+        assert!(matches!(action, Some(Action::AudioSettings)));
     }
 
     #[cfg(any(
@@ -410,7 +406,7 @@ mod tests {
                     time: Some(time),
                     ..Default::default()
                 },
-                |ctx| {
+                |_| {
                     // Simulate an overload-reporting device using the silent stream's real counter.
                     let audio = AudioStatus {
                         dropouts: playback
@@ -418,7 +414,7 @@ mod tests {
                             .count(playback.output.as_ref().unwrap().xrun_count()),
                         ..AudioStatus::default()
                     };
-                    text = playback.dropout_notice(&audio, ctx, language);
+                    text = playback.dropout_notice(&audio, language);
                 },
             );
             text

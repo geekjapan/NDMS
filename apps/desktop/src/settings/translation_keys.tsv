@@ -25,6 +25,8 @@ common.undo	Undo
 common.whats_new	What's New
 about.audio_engine	Audio engine
 about.contributors	Contributors
+about.copied	Copied
+about.copy_versions	Copy versions
 about.library	Library
 app.settings	Settings…
 arrangement.add_audio_track	Add audio track
