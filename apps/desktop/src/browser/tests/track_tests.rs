@@ -618,3 +618,35 @@ fn f1741_inspector_live_freeze_edit_discard_done_and_confirm_flatten() {
     ws.session.undo(ws.session.stamp()).unwrap();
     assert_eq!(reopened.manifest(), &linked);
 }
+
+#[test]
+fn f1741_inspector_arm_replaces_the_previous_set_in_one_edit() {
+    let mut ui = Inspector::open(document(json!([
+        {"type":0,"name":"Old","armed":true},
+        {"type":3,"name":"Pair","editLink":true},
+        {"type":1,"name":"First","groupId":1},
+        {"type":1,"name":"Second","groupId":1}
+    ])));
+    ui.click("First");
+    let before = ui.manifest().clone();
+    ui.click("Arm");
+    let after = ui.manifest().clone();
+    assert_ne!(after["tracks"][0]["armed"], true);
+    assert_eq!(after["tracks"][2]["armed"], true);
+    assert_eq!(after["tracks"][3]["armed"], true);
+    ui.app.dispatch(crate::Action::Undo, &ui.ctx);
+    assert_eq!(ui.manifest(), &before);
+    ui.app.dispatch(crate::Action::Redo, &ui.ctx);
+    assert_eq!(ui.manifest(), &after);
+    ui.click("Arm");
+    assert_ne!(ui.manifest()["tracks"][2]["armed"], true);
+    assert_ne!(ui.manifest()["tracks"][3]["armed"], true);
+}
+
+#[test]
+fn f1741_inspector_opens_the_track_midi_port_and_channel_editor() {
+    let mut ui = Inspector::open(document(json!([{"type":1,"name":"Keys"}])));
+    ui.click("Keys");
+    ui.click("Ports and channels…");
+    assert!(crate::midi_monitor::ports::editing(&ui.ctx));
+}
