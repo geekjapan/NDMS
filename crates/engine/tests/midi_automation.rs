@@ -484,3 +484,43 @@ fn instrument_rack_child_timing_lanes_reach_the_second_slot() {
 fn instrument_rack_macro_drives_both_child_timing_controls() {
     check_rack_timing(RackKind::Instrument, true);
 }
+
+#[test]
+fn tempo_automation_keeps_delays_and_arp_lanes_aligned_across_loop_wraps() {
+    let mut lane = constant_lane(3, 0.45);
+    lane["points"] = json!([{"beat":0.,"value":0.3},{"beat":0.3,"value":1.4}]);
+    let doc = ProjectDocument::new().with_manifest(json!({
+        "formatVersion":39,
+        "transport":{"bpm":120,"loopOn":true,"loopStart":0.001,"loopEnd":0.42},
+        "master":{"automation":[{"target":6,"points":[{"beat":0.,"value":150.},
+            {"beat":0.24,"value":80.},{"beat":0.24,"value":65.}]}]},
+        "tracks":[{"type":1,"instrument":{"kind":0},
+            "midiEffects":[{"kind":0,"params":[7,1,8,1]},{"kind":5,"params":[1,0,0,0.12,0,0,0,0,0,1]},
+                {"kind":3,"params":[1,1,1,60]}],
+            "automation":[lane,{"target":4,"deviceIndex":2,"paramIndex":3,
+                "points":[{"beat":0,"value":19},{"beat":0.4,"value":90}]}],
+            "midiClips":[{"startBeat":0,"lengthBeats":0.5,
+                "notes":[{"pitch":60,"start":0.012,"length":0.39,"velocity":0.8}]}]
+        }]
+    })).unwrap();
+    let render = |block, offline| {
+        let mut renderer = Renderer::prepare(&doc, 48_000).unwrap();
+        let mut pcm = vec![[0.; 2]; 45000];
+        HEAP_OPS.set(Some(0));
+        for chunk in pcm.chunks_mut(block) {
+            if offline {
+                renderer.process_offline(chunk).unwrap();
+            } else {
+                renderer.process(chunk);
+            }
+        }
+        assert_eq!(HEAP_OPS.replace(None), Some(0));
+        assert!(!renderer.faulted());
+        assert!(renderer.position() < 20_000);
+        assert!(pcm[30_000..].iter().any(|f| f[0].abs() > 0.01));
+        pcm
+    };
+    let reference = render(128, false);
+    match_pcm(&render(23, false), &reference);
+    match_pcm(&render(379, true), &reference);
+}

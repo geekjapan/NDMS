@@ -572,3 +572,83 @@ fn a_replayed_chord_releases_old_voices_and_cancels_future_edges_in_the_same_blo
     );
     assert!(run(&mut fx, 256, 256, &[]).is_empty());
 }
+
+fn tempo_events(tempo: &TempoMap, fx: Value, block: u32, end: u32) -> Vec<(u32, bool)> {
+    let mut chain = MidiChain::prepare(&json!({"midiEffects":fx}), 48_000, tempo).unwrap();
+    let mut events = vec![];
+    let input = [note(0, true, 60, 90, 1), note(15_000, false, 60, 0, 1)];
+    for start in (0..end).step_by(block as usize) {
+        let mut piece = vec![];
+        for mut event in input {
+            if (start..start + block).contains(&event.frame_offset) {
+                event.frame_offset -= start;
+                piece.push(event);
+            }
+        }
+        for event in run(&mut chain, u64::from(start), block, &piece) {
+            events.push((
+                start + event.frame_offset,
+                matches!(event.kind, MidiEventKind::NoteOn { .. }),
+            ));
+        }
+    }
+    events
+}
+
+#[test]
+fn synced_arp_and_length_cross_a_tempo_jump_and_ramp_at_the_mapped_samples() {
+    let tempo = TempoMap::from_points(&[
+        ndms_transport::TempoPoint {
+            beat: 0.,
+            bpm: 120.,
+            curve: 0.,
+        },
+        ndms_transport::TempoPoint {
+            beat: 0.125,
+            bpm: 120.,
+            curve: 0.,
+        },
+        ndms_transport::TempoPoint {
+            beat: 0.125,
+            bpm: 60.,
+            curve: 0.,
+        },
+        ndms_transport::TempoPoint {
+            beat: 0.75,
+            bpm: 157.,
+            curve: 0.,
+        },
+    ])
+    .unwrap();
+    let frame = |beat| tempo.beat_to_frame(beat, 48_000) as u32;
+    for block in [17, 128, 379] {
+        assert_eq!(
+            tempo_events(&tempo, json!([{"kind":3}]), block, 30_000),
+            [(0, true), (frame(0.5), false)]
+        );
+        let arp = json!([{"kind":0,"params":[5,1,8,0.5]}]);
+        assert_eq!(
+            tempo_events(&tempo, arp, block, 30_000),
+            [
+                (0, true),
+                (3000, false),
+                (frame(0.25), true),
+                (frame(0.375), false)
+            ]
+        );
+        let free = json!([{"kind":0,"params":[5,0,10,0.5]}]);
+        assert_eq!(
+            tempo_events(&tempo, free, block, 30_000),
+            [
+                (0, true),
+                (2400, false),
+                (4800, true),
+                (7200, false),
+                (9600, true),
+                (12000, false),
+                (14400, true),
+                (16800, false)
+            ]
+        );
+    }
+}
