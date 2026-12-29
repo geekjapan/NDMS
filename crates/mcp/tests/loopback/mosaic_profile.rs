@@ -12,6 +12,162 @@ fn mosaic() -> ProjectSession {
     )
 }
 
+fn raw(state: &Value, id: &str) -> f32 {
+    state["parameters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == id)
+        .unwrap()["value"]
+        .as_f64()
+        .unwrap() as f32
+}
+
+#[test]
+fn mosaic_shared_units_match_nota_and_commit_as_one_edit() {
+    let mut session = mosaic();
+    let device = json!({"track":session.track_id(0).unwrap(),"chain":"instrument"});
+    let mut server = McpServer::start(0).unwrap();
+    owner(&mut server, &mut session, |client| {
+        let read = || {
+            result(&client.tool(
+                "get_device_state",
+                json!({"device":device,"raw":true}),
+                None,
+            ))
+        };
+        let before = read();
+        let changed = result(&client.tool(
+            "set_device_params",
+            json!({
+                "device":device, "values":{
+                    "voiceMode":" mono ", "polyphony":128,"perKey":3,"oldFadeMs":37,
+                    "releaseTriggers":false,"releaseVolumeDb":-6,"releaseDropDb":12,
+                    "velocityPercent":55,"velocityCurve":-30,"pedal":false,"bendSemitones":7,
+                    "attackMs":12,"decayMs":50,"sustainPercent":80,"releaseMs":325,
+                    "filter":" hP ","cutoffHz":6000,"resonancePercent":30,
+                    "transposeSemitones":-6.5,"glideMs":60,"volumeDb":-6
+                }
+            }),
+            None,
+        ));
+        assert!(changed["parameters"].is_null());
+        let after = read();
+        assert_eq!(changed["readouts"], after["readouts"]);
+        assert_eq!(after["readouts"]["voiceLimit"], 128);
+        assert_eq!(after["readouts"]["perKey"], 3);
+        for (id, expected) in [
+            ("voicemode", 0.5),
+            ("polyphony", 1.),
+            ("perkey", 2. / 3.),
+            ("oldfade", 0.68152165),
+            ("relon", 0.),
+            ("relvol", 30. / 42.),
+            ("rellen", 0.5),
+            ("velamount", 0.55),
+            ("velcurve", 0.35),
+            ("pedal", 0.),
+            ("bendrange", 7. / 24.),
+            ("attack", 0.35362014),
+            ("decay", 0.40203947),
+            ("sustain", 0.8),
+            ("release", 0.6358287),
+            ("filtertype", 2. / 3.),
+            ("cutoff", 0.8257071),
+            ("resonance", 0.3),
+            ("transpose", 0.375),
+            ("glide", 0.5386656),
+            ("volume", 0.5011872),
+        ] {
+            assert_eq!(raw(&after, id), expected, "{id}");
+        }
+        for (action, expected) in [("undo", before), ("redo", after)] {
+            assert_eq!(result(&client.tool(action, json!({}), None)), true);
+            assert_eq!(read(), expected);
+        }
+    });
+}
+
+#[test]
+fn mosaic_validates_named_and_raw_fields_before_changing_the_session() {
+    let mut session = mosaic();
+    let device = json!({"track":session.track_id(0).unwrap(),"chain":"instrument"});
+    let mut server = McpServer::start(0).unwrap();
+    owner(&mut server, &mut session, |client| {
+        let read = || {
+            client.tool(
+                "get_device_state",
+                json!({"device":device,"raw":true}),
+                None,
+            )
+        };
+        let edit = |mut args: Value| {
+            args["device"] = device.clone();
+            client.tool("set_device_params", args, None)
+        };
+        let mixed = result(&edit(json!({"values":{
+            "voiceMode":"Choke","polyphony":16,"perKey":17,"oldFadeMs":0,
+            "velocityCurve":-245,"velocityPercent":120,"pedal":null,"releaseVolumeDb":200,
+            "releaseDropDb":-90,"bendSemitones":-2,"attackMs":-3,"decayMs":8000,
+            "sustainPercent":-1,"releaseMs":0,"filter":"BP","cutoffHz":0,
+            "resonancePercent":160,"transposeSemitones":29,"glideMs":0,"volumeDb":-95
+        },"raw":[{"id":"polyphony","value":1.0},{"index":19,"value":0.33333334}]})));
+        assert_eq!(mixed["readouts"]["voiceLimit"], 32);
+        assert_eq!(mixed["readouts"]["perKey"], 4);
+        let before = read();
+        let saved = result(&before);
+        for id in [
+            "oldfade",
+            "velcurve",
+            "bendrange",
+            "attack",
+            "sustain",
+            "release",
+            "cutoff",
+            "glide",
+        ] {
+            assert_eq!(raw(&saved, id), 0., "{id}");
+        }
+        for id in [
+            "voicemode",
+            "velamount",
+            "pedal",
+            "relvol",
+            "rellen",
+            "decay",
+            "filtertype",
+            "resonance",
+            "transpose",
+        ] {
+            assert_eq!(raw(&saved, id), 1., "{id}");
+        }
+        assert_eq!(raw(&saved, "volume"), 0.001);
+        for args in [
+            json!({"values":{"voiceMode":"poly","polyphony":63}}),
+            json!({"values":{"voiceMode":"Poly 16","oldFadeMs":10}}),
+            json!({"values":{"polyphony":64,"perKey":1.5}}),
+            json!({"values":{"filter":"Notch","pedal":false}}),
+            json!({"values":{"pedal":1,"releaseTriggers":"true"}}),
+            json!({"values":{"bendSemitones":2147483648_i64,"releaseMs":"30"}}),
+            json!({"values":{"volumeDb":0,"sampleFile":"x","gainDb":null}}),
+            json!({"values":{"volumeDb":0},"part":"zone","partIndex":0}),
+            json!({"values":{"voiceMode":"Poly"},"raw":[{"id":"volume","value":1.5}]}),
+            json!({"values":{"pedal":false},"raw":[{"id":"unknown","value":1}]}),
+            json!({"values":{"oldFadeMs":true},"raw":[{"id":"volume","value":1}]}),
+        ] {
+            let denied = edit(args);
+            assert_eq!(denied["result"]["isError"], true, "{denied}");
+            assert_eq!(recent(&denied), recent(&before));
+        }
+        assert_eq!(result(&read()), saved);
+        let raw_only = result(&edit(json!({"raw":[{"id":"perkey","value":0}]})));
+        assert_eq!(raw_only["readouts"]["perKey"], 1);
+        assert_eq!(raw(&raw_only, "perkey"), 0.);
+        assert_eq!(result(&client.tool("undo", json!({}), None)), true);
+        assert_eq!(result(&read()), saved);
+    });
+}
+
 #[test]
 fn mosaic_empty_program_and_zone_options() {
     let mut session = mosaic();

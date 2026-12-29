@@ -1037,6 +1037,8 @@ pub(crate) fn edit_parameters(
         eq8::changes(&target, &parameters, args)?
     } else if sampler::supports(&target) {
         sampler::changes(&target, &parameters, &args["values"], &args["raw"], sample)?
+    } else if mosaic::supports(&target) {
+        mosaic::changes(&target, &parameters, args)?
     } else {
         parameter_changes(
             target.has_eq3_profile(),
@@ -1094,6 +1096,7 @@ pub(crate) fn edit_parameters(
         ..target
     };
     let raw = !staged.has_eq3_profile()
+        && (!mosaic::supports(&staged) || args["values"].is_null())
         && (!eq8::supports(&staged) || args["values"].is_null())
         && (midi::profile(&staged).is_none()
             || (args["values"].is_null() && args["part"].is_null()))
