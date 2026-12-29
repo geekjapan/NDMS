@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Controller feedback behavior adapted from Nota DAW Team and contributors.
 
+mod song;
+
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Weak};
@@ -105,7 +107,8 @@ pub(super) struct Controller {
     pub(super) learn_session: bool,
     pub(super) learn_rack: bool,
     rack_mappings: rack_learn::Mappings,
-    rack_mapping_edit: Option<(Stamp, Command)>,
+    song: song::Song,
+    song_mapping_edit: Option<(Stamp, Command)>,
     launch_mappings: Vec<(LaunchTarget, LaunchMapping)>,
     launch_holds: session_launch::Holds<Control>,
     mapping_edit: Option<(Stamp, Command)>,
@@ -156,6 +159,7 @@ impl ProfileEditor {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum LearnPicker {
     Mixer(Parameter),
+    Master,
     Cue,
     CueLevel,
     Device(device::Target),
@@ -459,6 +463,7 @@ impl Controller {
     }
 
     pub(super) fn profile_configuration_changed(&mut self) {
+        self.song.revoke();
         self.profile_revision += 1;
         self.script_learn = None;
     }
@@ -540,7 +545,9 @@ impl Controller {
     }
 
     pub fn load(storage: Option<&dyn eframe::Storage>) -> Self {
-        Self::load_at(storage, STORAGE_KEY, PROFILE_KEY)
+        let mut controller = Self::load_at(storage, STORAGE_KEY, PROFILE_KEY);
+        controller.song.load_defaults(storage);
+        controller
     }
 
     pub(super) fn load_at(
@@ -566,6 +573,7 @@ impl Controller {
 
     pub fn save(&self, storage: &mut dyn eframe::Storage) {
         self.save_at(storage, STORAGE_KEY, PROFILE_KEY);
+        self.song.save_defaults(storage);
     }
 
     pub(super) fn save_at(&self, storage: &mut dyn eframe::Storage, mappings: &str, profile: &str) {
@@ -574,6 +582,16 @@ impl Controller {
         preferences.discard_session_only_bindings();
         eframe::set_value(storage, mappings, &preferences);
         eframe::set_value(storage, profile, &self.owner_profile);
+    }
+
+    pub(super) fn approved_surface(&self, id: &str, switching: bool) -> bool {
+        self.test.is_none()
+            && self.input.is_some()
+            && self.verified_profile_port.is_some()
+            && self.verified_profile_port == self.preferences.source
+            && self.owner_profile.source == self.preferences.source
+            && self.owner_profile.choice.as_deref() == Some(id)
+            && (!switching || self.feedback.is_none())
     }
 
     fn restore_owner_profile(&mut self) {
@@ -979,7 +997,11 @@ impl Controller {
                     .map(|(session, track)| device::choices(session, track))
                     .unwrap_or_default()
             });
+            if !self.song.learn && self.picker == LearnPicker::Master {
+                self.picker = LearnPicker::default();
+            }
             let label = match self.picker {
+                LearnPicker::Master => "Master volume",
                 LearnPicker::Mixer(parameter) => parameter.label(),
                 LearnPicker::Cue => Parameter::Cue.label(),
                 LearnPicker::CueLevel => Parameter::CueLevel.label(),
@@ -998,6 +1020,9 @@ impl Controller {
                             parameter.label(),
                         );
                     }
+                    if self.song.learn {
+                        ui.selectable_value(&mut self.picker, LearnPicker::Master, "Master volume");
+                    }
                     ui.selectable_value(&mut self.picker, LearnPicker::Cue, Parameter::Cue.label());
                     ui.selectable_value(
                         &mut self.picker,
@@ -1012,8 +1037,12 @@ impl Controller {
                     }
                 });
             let target = match self.picker {
+                LearnPicker::Master => session.map(|_| (LearnTarget::Master, "Song")),
                 LearnPicker::Mixer(parameter) => {
-                    ui.checkbox(&mut self.follow_selection, "Follow track selection");
+                    ui.add_enabled(
+                        !self.song.learn,
+                        egui::Checkbox::new(&mut self.follow_selection, "Follow track selection"),
+                    );
                     session
                         .zip(selected)
                         .and_then(|(session, track)| Some((track, track_name(session, track)?)))
@@ -1066,6 +1095,7 @@ impl Controller {
         if !self.companion_input
             && let Some(session) = session
         {
+            self.song_ui(ui, session, selected);
             ui.add_enabled(
                 self.learn_input_available(),
                 egui::Checkbox::new(&mut self.learn_rack, "Learn rack mute and solo"),
@@ -1098,7 +1128,7 @@ impl Controller {
                             .on_hover_text(format!("Remove mapping to {label}"))
                             .clicked();
                         if remove || invert.changed() {
-                            self.rack_mapping_edit = Some((
+                            self.song_mapping_edit = Some((
                                 session.stamp(),
                                 target.mapping((!remove).then_some(mapping)),
                             ));
@@ -1304,6 +1334,8 @@ impl Controller {
         self.verified_profile_port = None;
         self.close_profile_editor();
         self.input_head = None;
+        self.song.revoke();
+        self.song.learn = false;
         self.profile = Runtime::default();
         self.remote_pages = None;
         self.restore_owner_profile();
@@ -1384,7 +1416,7 @@ impl Controller {
             self.arm(None);
             self.learn_session = false;
             self.learn_rack = false;
-            self.rack_mapping_edit = None;
+            self.song_mapping_edit = None;
             self.mapping_edit = None;
             self.launch_holds.clear();
             self.profile.reset();
@@ -1397,6 +1429,11 @@ impl Controller {
         }
         self.project_stamp = stamp;
         self.preferences.sync(session, changed_project);
+        if self.song.sync(session, changed_project) {
+            self.profile.clear_decoder();
+            self.profile.reset_pickup();
+            self.surface.reset_pickup();
+        }
         self.rack_mappings = session.map(rack_learn::read).unwrap_or_default();
         self.launch_mappings = session
             .map(|session| session.launch_mappings().collect())
@@ -1506,7 +1543,7 @@ impl Controller {
         let cue_pick = (!self.companion_input)
             .then(|| super::cue_learn::take_pick(ctx))
             .flatten();
-        let rack_mapping_edit = self.rack_mapping_edit.take().filter(|(stamp, _)| {
+        let song_mapping_edit = self.song_mapping_edit.take().filter(|(stamp, _)| {
             enabled && session.is_some_and(|session| session.stamp() == *stamp)
         });
         if !enabled || self.profile_learning() {
@@ -1589,6 +1626,9 @@ impl Controller {
         self.sync_launchkey_mode();
         let capturing_profile = self.profile_learning();
         let protocol = self.profile.protocol().filter(|_| self.test.is_none());
+        let song_input = !self.companion_input && self.test.is_none();
+        let learn_in_song =
+            song_input && self.song.learn && self.learn_armed != Some(LearnOrigin::Remote);
         let minilab_display = self.minilab_feedback_enabled();
         let enabled = enabled && !self.listening_paused;
         let mapping = enabled || (writing_parameters && !self.listening_paused);
@@ -1634,8 +1674,10 @@ impl Controller {
         let auto_mixer = self.profile.auto_mixer(self.preferences.auto_mixer);
         let mut edits = Edits::default();
         edits.read_latches(ctx, session);
-        if let Some((_, command)) = rack_mapping_edit {
-            edits.rack_mappings.push(command);
+        if let Some((_, command)) = song_mapping_edit {
+            *budget = 0;
+            ctx.request_repaint();
+            self.song.stage(command, &mut edits);
         }
         if let Some(routing) = launch_routing {
             if let Some((stamp, command)) = self.mapping_edit.take()
@@ -1735,9 +1777,11 @@ impl Controller {
                         }
                         let explicit = |signal: Signal| {
                             session.zip(source.as_ref()).is_some_and(|(session, port)| {
-                                self.preferences
-                                    .binding(port, signal.control, session)
-                                    .is_some()
+                                song_input && self.song.claims(signal.control)
+                                    || self
+                                        .preferences
+                                        .binding(port, signal.control, session)
+                                        .is_some()
                                     || signal.control.launch_source().is_some_and(|control| {
                                         (!self.companion_input
                                             && rack_learn::claims(&self.rack_mappings, control))
@@ -1798,6 +1842,7 @@ impl Controller {
                                     (session, &source, decoded)
                                 && self.input.is_some()
                                 && packet.host_time >= self.cutoff
+                                && !(decoded.master_motion() && self.song.master_unbound())
                                 && let Some(action) = self.surface.apply(
                                     decoded,
                                     packet.host_time,
@@ -1808,12 +1853,16 @@ impl Controller {
                                     &page,
                                     self.suppress_mirrored_faders,
                                     &mut edits,
-                                    |track, parameter| {
-                                        self.preferences
-                                            .has_target(port, session, selected, track, parameter)
+                                    |target| {
+                                        self.song.blocks_role(target, |track, parameter| {
+                                            self.preferences.has_target(
+                                                port, session, selected, track, parameter,
+                                            )
+                                        })
                                     },
                                 )
                                 && profile_actions
+                                && !self.song.blocks_action(action)
                             {
                                 self.profile_action = Some((action, packet.host_time));
                                 break;
@@ -1896,12 +1945,17 @@ impl Controller {
                                 LearnTarget::Rack(pick) => signal.control.launch_source()
                                     .ok_or("This surface event cannot be assigned to a rack button.")
                                     .and_then(|source| pick.bind(session, source))
-                                    .map(|command| edits.rack_mappings.push(command)),
+                                    .map(|command| edits.song_mappings.push(command)),
                                 LearnTarget::Session(learn) if launch_input.is_some() => {
                                     signal.control.launch_source()
                                         .ok_or("This surface event cannot be assigned to a Session launch.")
                                         .and_then(|source| session_launch::learn_command(learn, LaunchMapping::new(source), session))
                                         .map(|command| edits.launch_mappings.push(command))
+                                }
+                                LearnTarget::Fixed(..) | LearnTarget::Device(_) | LearnTarget::Master | LearnTarget::CueLevel if learn_in_song => {
+                                    learned_source = Some(signal.control);
+                                    song::bind(session, signal.control, target)
+                                        .map(|command| edits.song_mappings.push(command))
                                 }
                                 _ => self.preferences.bind(
                                     port.clone(),
@@ -1952,11 +2006,13 @@ impl Controller {
                                         rack_learn::claims(&self.rack_mappings, source)
                                     }
                                 });
-                            if matched || rack_matched || explicit {
+                            let song_matched = song_input && self.song.claims(signal.control);
+                            if matched || rack_matched || explicit || song_matched {
                                 self.profile.discard_extended_packet(signal.control);
                             }
-                            if (matched || rack_matched || learned_source == Some(signal.control))
-                                && !explicit
+                            let explicit = explicit || song_matched;
+                            if learned_source == Some(signal.control)
+                                || (matched || rack_matched) && !explicit
                             {
                                 continue;
                             }
@@ -1964,6 +2020,7 @@ impl Controller {
                                 let Some(profile_input) =
                                     self.profile.decode(signal, was_pressed, |control| {
                                         learned_source == Some(control)
+                                            || song_input && self.song.claims(control)
                                             || self
                                                 .preferences
                                                 .binding(port, control, session)
@@ -1984,8 +2041,28 @@ impl Controller {
                                 else {
                                     continue;
                                 };
+                                if song_input
+                                    && let Some(target) =
+                                        self.song.pin(&self.profile, profile_input.address)
+                                {
+                                    if let Some(action) = self.song.apply_pin(
+                                        target,
+                                        profile_input,
+                                        &mut self.profile,
+                                        session,
+                                        &mut edits,
+                                        mapping,
+                                    ) && enabled
+                                        && profile_actions
+                                    {
+                                        self.profile_action = Some((action, packet.host_time));
+                                        break;
+                                    }
+                                    continue;
+                                }
                                 if profile_actions
                                     && let Some(action) = profile_input.action()
+                                    && !self.song.blocks_action(action)
                                     && (enabled
                                         || matches!(
                                             action,
@@ -2033,16 +2110,13 @@ impl Controller {
                                         })
                                     } else {
                                         self.profile
-                                            .apply(
-                                                profile_input,
-                                                session,
-                                                &mut edits,
-                                                |track, parameter| {
+                                            .apply(profile_input, session, &mut edits, |target| {
+                                                self.song.blocks_role(target, |track, parameter| {
                                                     self.preferences.has_target(
                                                         port, session, selected, track, parameter,
                                                     )
-                                                },
-                                            )
+                                                })
+                                            })
                                             .map(minilab::Movement::Mixer)
                                     };
                                     if minilab_display && let Some(target) = target {
@@ -2050,6 +2124,14 @@ impl Controller {
                                     }
                                 }
                             } else if mapping {
+                                if !explicit
+                                    && auto_mixer
+                                    && let Some(track) = selected
+                                    && let Some(param) = signal.control.auto_parameter()
+                                    && self.song.track_unbound(track, param)
+                                {
+                                    continue;
+                                }
                                 let target = self.preferences.apply(
                                     port,
                                     signal,
@@ -2058,6 +2140,7 @@ impl Controller {
                                     was_pressed,
                                     auto_mixer,
                                     surface,
+                                    song_input.then_some(&self.song.routes),
                                     &mut edits,
                                 );
                                 if minilab_display && let Some(target) = target {
@@ -2144,21 +2227,34 @@ impl Controller {
                 };
                 let claimed = |control| {
                     self.preferences.binding(source, control, session).is_some()
+                        || song_input && self.song.claims(control)
                         || reserved(control)
                 };
                 let mut values = BTreeMap::new();
                 if enabled {
-                    values = self
-                        .preferences
-                        .feedback(source, session, selected, auto_mixer, surface);
+                    values = self.preferences.feedback(
+                        source,
+                        session,
+                        selected,
+                        auto_mixer,
+                        surface,
+                        song_input.then_some(&self.song.routes),
+                    );
                     values.retain(|&control, _| !reserved(control));
                     self.profile.value_feedback(
                         session,
                         &page,
                         claimed,
-                        |track, parameter| {
-                            self.preferences
-                                .has_target(source, session, selected, track, parameter)
+                        |address| {
+                            song_input
+                                .then(|| self.song.feedback(&self.profile, address, session))
+                                .flatten()
+                        },
+                        |target| {
+                            self.song.blocks_role(target, |track, parameter| {
+                                self.preferences
+                                    .has_target(source, session, selected, track, parameter)
+                            })
                         },
                         &mut values,
                     );
@@ -2478,6 +2574,7 @@ mod tests {
     mod gamepad_learn;
     mod hosted_learn;
     mod rack_learn;
+    mod song;
     mod tool_learn;
 
     #[test]
@@ -2752,6 +2849,7 @@ mod tests {
             false,
             preferences.auto_mixer,
             None,
+            None,
             &mut edits,
         );
         assert_eq!(edits.commands(), [Command::SetVolume { track, value: 1.5 }]);
@@ -2774,18 +2872,19 @@ mod tests {
             false,
             preferences.auto_mixer,
             None,
+            None,
             &mut edits,
         );
         let commands = edits.commands();
         assert_eq!(commands, [Command::SetPan { track, value: 1.0 }]);
         session.apply(session.stamp(), &commands).unwrap();
         assert_eq!(
-            preferences.feedback(&port, &session, Some(track), true, None),
+            preferences.feedback(&port, &session, Some(track), true, None, None),
             BTreeMap::from([(control.control, 127)]),
         );
         session.undo(session.stamp()).unwrap();
         assert_eq!(
-            preferences.feedback(&port, &session, Some(track), true, None)[&control.control],
+            preferences.feedback(&port, &session, Some(track), true, None, None)[&control.control],
             64
         );
     }
@@ -2824,6 +2923,7 @@ mod tests {
             false,
             preferences.auto_mixer,
             None,
+            None,
             &mut edits,
         );
         preferences.apply(
@@ -2834,6 +2934,7 @@ mod tests {
             true,
             preferences.auto_mixer,
             None,
+            None,
             &mut edits,
         );
         preferences.apply(
@@ -2843,6 +2944,7 @@ mod tests {
             None,
             true,
             preferences.auto_mixer,
+            None,
             None,
             &mut edits,
         );
@@ -3160,6 +3262,7 @@ mod tests {
                 None,
                 false,
                 controller.preferences.auto_mixer,
+                None,
                 None,
                 &mut edits,
             );

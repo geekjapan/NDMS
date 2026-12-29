@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::midi_monitor::mapping::{Control, Kind, Signal};
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-pub(super) enum Address {
+pub(in crate::midi_monitor) enum Address {
     Plain(Control),
     Cc14 { channel: u8, number: u8 },
     Nrpn { channel: u8, parameter: u16 },
@@ -39,7 +39,12 @@ impl Address {
         }
     }
 
-    pub(super) fn label(self) -> String {
+    pub(in crate::midi_monitor) fn key(self) -> String {
+        let (message, channel, number) = self.fields();
+        format!("{message}:{}:{number}", channel + 1)
+    }
+
+    pub(in crate::midi_monitor) fn label(self) -> String {
         match self {
             Self::Plain(control) => control.label(),
             Self::Cc14 { channel, number } => format!("14-bit CC {number} · Ch {}", channel + 1),

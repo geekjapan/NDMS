@@ -831,7 +831,7 @@ mod tests {
         let mut runtime = Runtime::default();
         let target = |runtime: &mut Runtime, number, value| {
             let input = runtime.decode(signal(number, value), false, |_| false)?;
-            runtime.apply(input, &session, &mut Edits::default(), |_, _| false)
+            runtime.apply(input, &session, &mut Edits::default(), |_| false)
         };
         assert!(runtime.rematch_input(&reopened, &port.name, true, Some(&port)));
         for (number, value) in nrpn {
@@ -1647,7 +1647,7 @@ mod tests {
             let mut edits = Edits::default();
             for &(number, value) in packets {
                 if let Some(input) = runtime.decode(signal(number, value), false, |_| false) {
-                    runtime.apply(input, &session, &mut edits, |_, _| false);
+                    runtime.apply(input, &session, &mut edits, |_| false);
                 }
             }
             edits.commands()

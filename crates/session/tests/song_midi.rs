@@ -1,0 +1,178 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use ndms_project::ProjectDocument;
+use ndms_session::{
+    Command, ControllerTarget, DeviceKind, LaunchMapping, LaunchSource, ProjectSession,
+    SongMidiTarget,
+};
+use ndms_storage::save_as;
+use serde_json::json;
+
+fn project() -> ProjectSession {
+    let mut doc=ProjectDocument::new().with_manifest(json!({"formatVersion":39,"tracks":[
+        {"type":1,"name":"A","devices":[{"builtinKind":4},{"builtinKind":0}],"midiEffects":[{"kind":2},{"kind":1}]},
+        {"type":1,"name":"B"}]})).unwrap();
+    doc.edit_midi_map().unwrap().extend([
+        json!({"Kind":4,"TrackIndex":0,"Number":9,"Future":{"name":"opaque"}}),
+        json!({"Kind":4,"TrackIndex":0,"Number":72,"ScopeTrackIndex":0,"SourceKind":3}),
+        json!({"Kind":30,"Key":"tool","Number":11}),
+        json!({"Kind":10,"SourceKind":1,"Number":60}),
+    ]);
+    ProjectSession::new(doc)
+}
+
+fn mapping(target: SongMidiTarget, n: u8) -> Command {
+    Command::SetSongMidiMapping {
+        target,
+        mapping: Some(LaunchMapping {
+            source: LaunchSource::Cc {
+                channel: 1,
+                number: n,
+            },
+            min: 0.2,
+            max: 0.9,
+            invert: true,
+        }),
+        name: "Parameter".into(),
+    }
+}
+
+#[test]
+fn range_edits_preserve_extensions_and_leave_scoped_controls_tools_and_transport_alone() {
+    let mut session = project();
+    assert_eq!(session.song_midi_mappings().count(), 1);
+    let target = SongMidiTarget::Mixer(ControllerTarget::Pan(session.track_id(0).unwrap()));
+    let prior = session.document().midi_map_rows().to_owned();
+    session
+        .apply_manual(session.stamp(), &[mapping(target, 17)])
+        .unwrap();
+    assert_eq!(
+        session.document().midi_map_rows()[0]["Future"],
+        prior[0]["Future"]
+    );
+    assert_eq!(&session.document().midi_map_rows()[1..], &prior[1..]);
+    let temp = tempfile::tempdir().unwrap();
+    let doc = save_as(session.document(), &temp.path().join("mapped.nota")).unwrap();
+    session.mark_saved_as(doc.clone()).unwrap();
+    let mut reopened = ProjectSession::new(doc);
+    let learned = reopened.song_midi_mappings().next().unwrap();
+    let control = learned.mapping;
+    let address = learned.target;
+    let name = learned.name.as_str();
+    assert_eq!(
+        (control.min, control.max, control.invert, name),
+        (0.2, 0.9, true, "Parameter")
+    );
+    reopened
+        .apply_manual(
+            reopened.stamp(),
+            &[Command::SetSongMidiMapping {
+                target: address,
+                mapping: None,
+                name: String::new(),
+            }],
+        )
+        .unwrap();
+    assert_eq!(reopened.document().midi_map_rows(), &prior[1..]);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().midi_map_rows(), prior);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(
+        session.song_midi_mappings().next().unwrap().mapping,
+        control
+    );
+}
+
+#[test]
+fn audio_and_midi_mappings_follow_device_moves_and_are_removed_with_their_owner() {
+    for stage in [DeviceKind::Audio, DeviceKind::Midi] {
+        let mut song = project();
+        let a = song.track_id(0).unwrap();
+        let b = song.track_id(1).unwrap();
+        let device = song.device_id(a, stage, 0).unwrap();
+        let target = SongMidiTarget::Device {
+            device,
+            parameter: 0,
+            custom: None,
+        };
+        song.apply_manual(
+            song.stamp(),
+            &[
+                mapping(target, 18),
+                Command::MoveDevice { device, index: 1 },
+            ],
+        )
+        .unwrap();
+        assert_eq!(song.document().midi_map_rows()[4]["DeviceIndex"], 1);
+        song.apply_manual(
+            song.stamp(),
+            &[Command::MoveDeviceToTrack {
+                device,
+                track: b,
+                index: 0,
+                copy: false,
+            }],
+        )
+        .unwrap();
+        assert_eq!(song.document().midi_map_rows()[4]["TrackIndex"], 1);
+        assert_eq!(song.document().midi_map_rows()[4]["DeviceIndex"], 0);
+        assert_eq!(song.song_midi_mappings().last().unwrap().target, target);
+        song.apply_manual(song.stamp(), &[Command::RemoveDevice { device }])
+            .unwrap();
+        assert_eq!(song.song_midi_mappings().count(), 1);
+        song.undo(song.stamp()).unwrap();
+        assert_eq!(song.song_midi_mappings().last().unwrap().target, target);
+    }
+}
+
+#[test]
+fn relearning_replaces_only_duplicate_rows_for_that_target_and_undo_restores_them() {
+    let mut doc = project().document().clone();
+    let other = json!({"Kind":3, "TrackIndex":0, "Channel":1, "Number":17});
+    doc.edit_midi_map().unwrap().extend([
+        json!({"Kind":4, "TrackIndex":0, "Number":50, "SourceKind":1}),
+        other.clone(),
+    ]);
+    let original = doc.midi_map_rows().to_vec();
+    let mut session = ProjectSession::new(doc);
+    let pan = SongMidiTarget::Mixer(ControllerTarget::Pan(session.track_id(0).unwrap()));
+    session
+        .apply_manual(session.stamp(), &[mapping(pan, 17)])
+        .unwrap();
+    let rows = session.document().midi_map_rows();
+    assert_eq!(rows.len(), original.len() - 1);
+    assert_eq!(rows.last().unwrap()["Future"], original[0]["Future"]);
+    assert_eq!(rows[rows.len() - 2], other);
+    let learned = session.song_midi_mappings().collect::<Vec<_>>();
+    assert_eq!(learned.len(), 2);
+    assert_eq!(learned[0].mapping.source, learned[1].mapping.source);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().midi_map_rows(), original);
+}
+
+#[test]
+fn relearning_onto_an_occupied_source_preserves_its_first_feedback_target() {
+    let mut song = project();
+    let id = song.track_id(0).unwrap();
+    let gain = SongMidiTarget::Mixer(ControllerTarget::Gain(id));
+    let pan = SongMidiTarget::Mixer(ControllerTarget::Pan(id));
+    song.apply_manual(song.stamp(), &[mapping(gain, 17), mapping(pan, 17)])
+        .unwrap();
+    let order = |p: &ProjectSession| p.song_midi_mappings().map(|m| m.target).collect::<Vec<_>>();
+    assert_eq!(order(&song), [gain, pan]);
+    let mut range = mapping(gain, 17);
+    if let Command::SetSongMidiMapping {
+        mapping: Some(binding),
+        ..
+    } = &mut range
+    {
+        binding.min = 0.4;
+    }
+    song.apply_manual(song.stamp(), &[range]).unwrap();
+    assert_eq!(order(&song), [gain, pan]);
+    song.undo(song.stamp()).unwrap();
+    song.undo(song.stamp()).unwrap();
+    assert_eq!(order(&song), [pan]);
+    song.redo(song.stamp()).unwrap();
+    assert_eq!(order(&song), [gain, pan]);
+}

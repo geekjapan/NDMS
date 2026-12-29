@@ -1,0 +1,950 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use super::*;
+use egui::accesskit::{Action, ActionRequest};
+use ndms_session::{ControllerOverride as Change, ControllerTarget as Target};
+use serde_json::json;
+
+fn song() -> ProjectSession {
+    let tracks = (0..12)
+        .map(|i| json!({"name":format!("Track {i}"),"type":0,"volume":0.5}))
+        .collect::<Vec<_>>();
+    ProjectSession::new(
+        ndms_project::ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39,"tracks":tracks
+            }))
+            .unwrap(),
+    )
+}
+
+fn controller() -> Controller {
+    let mut controller = Controller::default();
+    controller.preferences.source = Some(Port {
+        id: 1,
+        name: "KL Essential 61 mk3 MIDI".into(),
+    });
+    controller.rematch_profile(&Catalog::default());
+    controller.profile.pickup_choice = Some(false);
+    controller.profile_actions_enabled = true;
+    controller.connect_input(Subscription::synthetic_for_test());
+    controller
+}
+
+fn pin(target: Target, number: u8) -> Command {
+    Command::SetControllerOverride {
+        target,
+        change: Change::Pin {
+            profile: "arturia.keylab-essential-61-mk3-daw".into(),
+            control: format!("cc:1:{number}"),
+            label: "Fader".into(),
+        },
+    }
+}
+
+fn poll(
+    controller: &mut Controller,
+    session: &ProjectSession,
+    packets: &[[u8; 3]],
+) -> Vec<Command> {
+    controller.sync_project(Some(session));
+    let now = midi_host_time();
+    controller.queue_timed_for_test(session, packets.iter().map(|&p| (now, p)), true);
+    controller.poll(
+        &Context::default(),
+        Some(session),
+        session.track_id(0),
+        true,
+        &mut |_, _, _, _| {},
+    )
+}
+
+fn frame(
+    controller: &mut Controller,
+    session: &ProjectSession,
+    ctx: &Context,
+    click: Option<&str>,
+) -> Vec<Command> {
+    let mut events = vec![];
+    for pass in 0..=usize::from(click.is_some()) {
+        let output = ctx.run(
+            egui::RawInput {
+                events: std::mem::take(&mut events),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    controller.sync_project(Some(session));
+                    controller.mapping_ui(ui, Some(session), session.track_id(0));
+                });
+            },
+        );
+        if pass == 0
+            && let Some(label) = click
+        {
+            let tree = output.platform_output.accesskit_update.unwrap();
+            let target = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| {
+                    node.label().or_else(|| node.value()) == Some(label)
+                        && node.supports_action(Action::Click)
+                })
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{label} missing: {:?}",
+                        tree.nodes
+                            .iter()
+                            .filter_map(|(_, n)| n.label().or_else(|| n.value()))
+                            .collect::<Vec<_>>()
+                    )
+                })
+                .0;
+            events.push(egui::Event::AccessKitActionRequest(ActionRequest {
+                target,
+                action: Action::Click,
+                data: None,
+            }));
+        }
+    }
+    poll(controller, session, &[])
+}
+
+fn context() -> Context {
+    let ctx = Context::default();
+    crate::theme::install_offscreen(&ctx, false);
+    ctx.enable_accesskit();
+    ctx.style_mut(|style| style.animation_time = 0.);
+    ctx
+}
+
+#[test]
+fn unbind_reset_and_pin_from_monitor_survive_bank_changes_and_reopen() {
+    let mut session = song();
+    let first = session.track_id(0).unwrap();
+    let mut c = controller();
+    let ctx = context();
+    assert!(
+        matches!(&*poll(&mut c,&session,&[[0xb0,105,127]]),[Command::SetVolume{track,..}] if *track==first)
+    );
+    frame(&mut c, &session, &ctx, Some("Song controller assignments"));
+    let edits = frame(&mut c, &session, &ctx, Some("Unbind"));
+    session.apply_manual(session.stamp(), &edits).unwrap();
+    assert!(poll(&mut c, &session, &[[0xb0, 105, 127]]).is_empty());
+    let edits = frame(&mut c, &session, &ctx, Some("Back to default"));
+    session.apply_manual(session.stamp(), &edits).unwrap();
+    assert_eq!(poll(&mut c, &session, &[[0xb0, 105, 127]]).len(), 1);
+    frame(&mut c, &session, &ctx, Some("Pin to control"));
+    let edits = frame(&mut c, &session, &ctx, Some("CC 106 · Ch 1"));
+    session.apply_manual(session.stamp(), &edits).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let copy = ndms_storage::save_as(session.document(), &dir.path().join("copy.nota")).unwrap();
+    session.mark_saved_as(copy.clone()).unwrap();
+    c.profile.follow_track(11);
+    assert!(
+        matches!(&*poll(&mut c,&session,&[[0xb0,106,127]]),[Command::SetVolume{track,..}] if *track==first)
+    );
+    session.undo(session.stamp()).unwrap();
+    assert!(
+        matches!(&*poll(&mut c,&session,&[[0xb0,106,127]]),[Command::SetVolume{track,..}] if *track!=first)
+    );
+    session.redo(session.stamp()).unwrap();
+    assert!(
+        matches!(&*poll(&mut c,&session,&[[0xb0,106,127]]),[Command::SetVolume{track,..}] if *track==first)
+    );
+    let reopened = ProjectSession::new(copy);
+    let mut fresh = controller();
+    assert!(
+        matches!(&*poll(&mut fresh,&reopened,&[[0xb0,106,127]]),[Command::SetVolume{track,..}] if Some(*track)==reopened.track_id(0))
+    );
+    assert!(fresh.feedback.is_none() && fresh.preferences.bindings.is_empty());
+}
+
+#[test]
+fn song_pins_never_grant_transport_or_output_and_buttons_latch() {
+    let mut session = song();
+    let track = session.track_id(4).unwrap();
+    session
+        .apply_manual(
+            session.stamp(),
+            &[
+                pin(Target::Mute(track), 105),
+                pin(Target::Record, 106),
+                Command::SetControllerOverride {
+                    target: Target::Play,
+                    change: Change::Unbind,
+                },
+                Command::SetControllerOverride {
+                    target: Target::Master,
+                    change: Change::Unbind,
+                },
+            ],
+        )
+        .unwrap();
+    let mut c = controller();
+    assert!(
+        matches!(&*poll(&mut c,&session,&[[0xb0,105,127],[0xb0,105,127]]),[Command::SetMute{track:t,value:true}] if *t==track)
+    );
+    assert!(
+        poll(
+            &mut c,
+            &session,
+            &[
+                [0xb0, 105, 127],
+                [0xb0, 106, 127],
+                [0xb0, 21, 127],
+                [0xb0, 113, 0]
+            ]
+        )
+        .is_empty()
+    );
+    assert!(c.profile_action.is_none() && c.feedback.is_none());
+    let ctx = context();
+    frame(&mut c, &session, &ctx, Some("Song controller assignments"));
+    frame(
+        &mut c,
+        &session,
+        &ctx,
+        Some("Allow pinned transport buttons this session"),
+    );
+    poll(&mut c, &session, &[[0xb0, 106, 0], [0xb0, 106, 127]]);
+    assert!(matches!(
+        c.profile_action.take(),
+        Some((ProfileAction::Record, _))
+    ));
+    let mut other = song();
+    other
+        .apply_manual(other.stamp(), &[pin(Target::Record, 106)])
+        .unwrap();
+    poll(&mut c, &other, &[[0xb0, 106, 127]]);
+    assert!(c.profile_action.is_none() && c.feedback.is_none());
+}
+
+#[test]
+fn learn_into_song_with_range_removal_and_history_without_local_preferences() {
+    let mut session = song();
+    let mut c = controller();
+    let ctx = context();
+    frame(&mut c, &session, &ctx, Some("Save MIDI Learn in song"));
+    frame(&mut c, &session, &ctx, Some("Learn"));
+    let edits = poll(&mut c, &session, &[[0xb0, 21, 0], [0xb0, 21, 127]]);
+    assert!(matches!(
+        edits.as_slice(),
+        [Command::SetSongMidiMapping { .. }]
+    ));
+    assert!(c.profile_action.is_none());
+    session.apply_manual(session.stamp(), &edits).unwrap();
+    assert!(c.preferences.bindings.is_empty());
+    let edits = frame(&mut c, &session, &ctx, Some("Invert"));
+    session.apply_manual(session.stamp(), &edits).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let doc = ndms_storage::save_as(session.document(), &dir.path().join("mapped.nota")).unwrap();
+    let mut session = ProjectSession::new(doc);
+    let mut c = controller();
+    let first = session.track_id(0).unwrap();
+    let commands = poll(&mut c, &session, &[[0xb0, 21, 127]]);
+    assert!(
+        matches!(commands.as_slice(),[Command::SetVolume{track,value}] if *track==first && *value==0.0)
+    );
+    assert!(c.profile_action.is_none() && c.feedback.is_none());
+    let edits = frame(&mut c, &session, &context(), Some("Remove from song"));
+    session.apply_manual(session.stamp(), &edits).unwrap();
+    assert!(poll(&mut c, &session, &[[0xb0, 21, 0], [0xb0, 21, 127]]).is_empty());
+    assert!(matches!(
+        c.profile_action.take(),
+        Some((ProfileAction::Play, _))
+    ));
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(poll(&mut c, &session, &[[0xb0, 21, 127]]).len(), 1);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.song_midi_mappings().count(), 0);
+}
+
+#[test]
+fn nota_midi_learn_fans_out_without_releasing_notes_to_roles_or_tools() {
+    let mut doc = song().document().clone();
+    doc.edit_midi_map().unwrap().extend([
+        json!({"Kind":3,"TrackIndex":2,"SourceKind":1,"Number":65,"RangeMin":0.2,"RangeMax":0.6}),
+        json!({"Kind":5,"TrackIndex":3,"SourceKind":1,"Number":65}),
+        json!({"Kind":30,"SourceKind":1,"Number":65,"Key":"malicious"}),
+        json!({"Kind":10,"SourceKind":1,"Number":65}),
+        json!({"Kind":6,"TrackIndex":1,"ScopeTrackIndex":0,"Number":65,"SourceKind":1}),
+    ]);
+    let session = ProjectSession::new(doc);
+    let mut c = controller();
+    let edits = poll(
+        &mut c,
+        &session,
+        &[[0x90, 65, 127], [0x90, 65, 127], [0x80, 65, 0]],
+    );
+    assert_eq!(edits.len(), 2);
+    assert!(edits.contains(&Command::SetMute {
+        track: session.track_id(3).unwrap(),
+        value: true
+    }));
+    assert!(edits.iter().any(|e|matches!(e,Command::SetVolume{track,value} if Some(*track)==session.track_id(2) && (*value-0.9).abs()<1e-10)));
+    assert!(c.profile_action.is_none() && c.feedback.is_none());
+}
+
+#[test]
+fn custom_song_learn_validates_the_program_again_after_reopen() {
+    use ndms_session::DeviceKind;
+    let mut session = song();
+    let track = session.track_id(0).unwrap();
+    let source = "export default device({params:{gain:number(0.5,0,1)},process(l,r){return [l*gain,r*gain];}});";
+    session
+        .apply(
+            session.stamp(),
+            &[Command::InsertCustomDevice {
+                track: Some(track),
+                kind: DeviceKind::Audio,
+                index: 0,
+                source: source.into(),
+                samples: vec![],
+            }],
+        )
+        .unwrap();
+    let mut c = controller();
+    let target = device::choices(&session, track)
+        .into_iter()
+        .find(|(_, name)| name.contains("Custom Audio Effect"))
+        .unwrap()
+        .0;
+    frame(
+        &mut c,
+        &session,
+        &context(),
+        Some("Save MIDI Learn in song"),
+    );
+    c.learn_target(LearnTarget::Device(target));
+    let edits = poll(&mut c, &session, &[[0xb1, 36, 0]]);
+    session.apply_manual(session.stamp(), &edits).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let doc = ndms_storage::save_as(session.document(), &dir.path().join("custom.nota")).unwrap();
+    let mut app = crate::Desktop::empty(None, vec![]);
+    let ctx = context();
+    app.replace(doc, &ctx);
+    let mut c = controller();
+    let session = &app.workspace.as_ref().unwrap().session;
+    let commands = poll(&mut c, session, &[[0xb1, 36, 127]]);
+    let [Command::SetCustomDeviceParameter { device, .. }] = commands.as_slice() else {
+        panic!("Missing Custom edit: {commands:?}");
+    };
+    let device = *device;
+    let before = session.stamp();
+    app.dispatch(crate::Action::ControllerCommands(commands), &ctx);
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    assert_eq!(session.stamp(), before);
+    session
+        .apply(
+            session.stamp(),
+            &[Command::SetCustomDeviceSource {
+                device,
+                source: source.replace("0.5", "0.2"),
+            }],
+        )
+        .unwrap();
+    assert!(poll(&mut c, session, &[[0xb1, 36, 127]]).is_empty());
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(poll(&mut c, session, &[[0xb1, 36, 127]]).len(), 1);
+}
+
+#[test]
+fn custom_midi_and_instrument_controls_remain_distinct_from_builtin_midi_after_save_as() {
+    use ndms_session::DeviceKind;
+    let mut session = ProjectSession::new(
+        ndms_project::ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39,"tracks":[{"type":1,"name":"Synth","midiEffects":[{"kind":2}]}]
+            }))
+            .unwrap(),
+    );
+    let track = session.track_id(0).unwrap();
+    let insert = |kind, source: &str| Command::InsertCustomDevice {
+        track: Some(track),
+        kind,
+        index: 0,
+        source: source.into(),
+        samples: vec![],
+    };
+    session.apply(session.stamp(),&[
+        insert(DeviceKind::Midi,"export default device({kind:'midi',params:{amount:number(50,0,100)},onNote(n){send({...n,pitch:n.pitch+amount/5});}});"),
+        insert(DeviceKind::Instrument,"export default device({kind:'instrument',params:{level:number(0.25,0,1)},voice:{process(){return [level,level];}}});"),
+    ]).unwrap();
+    let targets = device::choices(&session, track);
+    let mut c = controller();
+    frame(
+        &mut c,
+        &session,
+        &context(),
+        Some("Save MIDI Learn in song"),
+    );
+    let built_in = session.device_id(track, DeviceKind::Midi, 1).unwrap();
+    for (number, target) in [
+        (
+            15,
+            targets
+                .iter()
+                .find(|(_, name)| name.contains("Custom MIDI Effect")),
+        ),
+        (
+            16,
+            targets
+                .iter()
+                .find(|(_, name)| name.contains("Custom Instrument")),
+        ),
+        (
+            17,
+            targets.iter().find(|(target, _)| {
+                target
+                    .midi_parameter()
+                    .is_some_and(|(id, _)| id == built_in)
+            }),
+        ),
+    ] {
+        let target = target.unwrap().0;
+        c.learn_target(LearnTarget::Device(target));
+        let commands = poll(&mut c, &session, &[[0xb1, number, 1]]);
+        session.apply_manual(session.stamp(), &commands).unwrap();
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let copy = ndms_storage::save_as(session.document(), &dir.path().join("Learn.nota")).unwrap();
+    let instrument = &copy.midi_map_rows()[1];
+    assert_eq!(instrument["Kind"], 1);
+    assert_eq!(instrument["ParamId"], "level");
+    assert_eq!(instrument["DeviceIndex"], -1);
+    let mut nota = copy.clone();
+    let native = &mut nota.edit_midi_map().unwrap()[1];
+    *native = json!({"Kind":1, "DeviceIndex":-1, "TrackIndex":0,
+                  "ParamIndex":3, "ParamId":"level", "Channel":1, "Number":16,
+                  "DisplayName":"Lead level", "SourceKind":0});
+    let original = ProjectSession::new(nota);
+    let expected = original
+        .device_id(original.track_id(0).unwrap(), DeviceKind::Instrument, 0)
+        .unwrap();
+    let result = poll(&mut controller(), &original, &[[0xb1, 16, 127]]);
+    assert!(
+        matches!(result.as_slice(),[Command::SetCustomDeviceParameter{device,..}] if *device==expected)
+    );
+    let reopened = ProjectSession::new(copy);
+    let track = reopened.track_id(0).unwrap();
+    let mut c = controller();
+    for (number, kind) in [(15, DeviceKind::Midi), (16, DeviceKind::Instrument)] {
+        let expected = reopened.device_id(track, kind, 0).unwrap();
+        let result = poll(&mut c, &reopened, &[[0xb1, number, 127]]);
+        assert!(
+            matches!(result.as_slice(),[Command::SetCustomDeviceParameter{device,..}] if *device==expected)
+        );
+    }
+    let expected = reopened.device_id(track, DeviceKind::Midi, 1).unwrap();
+    let result = poll(&mut c, &reopened, &[[0xb1, 17, 127]]);
+    assert!(
+        matches!(result.as_slice(),[Command::SetDeviceParameter{device,..}] if *device==expected)
+    );
+}
+
+#[test]
+fn mcp_surface_selection_requires_the_exact_saved_profile_and_shared_physical_input() {
+    use crate::midi_monitor::Monitor;
+    use ndms_mcp::ControllerAction;
+
+    let session = song();
+    let mut monitor = Monitor::default();
+    monitor.select_script_controller_fixture(&session, 7);
+    let uid = monitor.mcp_input(&session).unwrap();
+    let set = |id: &str| ControllerAction::SetController {
+        uid: uid.clone(),
+        profile: Some(id.into()),
+        enabled: Some(true),
+        pickup: Some(true),
+    };
+    let inventory = MidiPortInfo {
+        id: 7,
+        name: "Synthetic input 7".into(),
+    };
+    monitor
+        .controller
+        .verify_profile_port(std::slice::from_ref(&inventory));
+    assert!(monitor.mcp(&set("mcu"), &session, Some(&uid)).is_err());
+    let mut storage = Storage::default();
+    monitor.controller.owner_profile = OwnerProfile {
+        source: monitor.controller.preferences.source.clone(),
+        choice: Some("generic.mackie-control".into()),
+        pickup: Some(false),
+    };
+    monitor.controller.save(&mut storage);
+    monitor.controller = Controller::load(Some(&storage));
+    monitor.select_script_controller_fixture(&session, 7);
+    monitor.controller.profile.choice = Some("none".into());
+    monitor.controller.rematch_profile(&monitor.profiles);
+    assert!(monitor.mcp(&set("mcu"), &session, Some(&uid)).is_err());
+    monitor
+        .controller
+        .verify_profile_port(std::slice::from_ref(&inventory));
+    for denied in [
+        ("mcu", None),
+        ("hui", Some(uid.as_str())),
+        ("arturia.minilab-3-mcu", Some(uid.as_str())),
+    ] {
+        assert!(monitor.mcp(&set(denied.0), &session, denied.1).is_err());
+    }
+    assert_eq!(monitor.controller.profile.protocol(), None);
+    let report = monitor.mcp(&set("mcu"), &session, Some(&uid)).unwrap();
+    assert_eq!(report["protocol"], "mcu");
+    assert_eq!(report["pickup"], true);
+    assert!(monitor.controller.feedback.is_none());
+    monitor.controller.feedback = Some(Feedback::new(FeedbackOutput::Synthetic(TestOutput {
+        present: true,
+        fail_at: None,
+        packets: Vec::new(),
+    })));
+    assert!(monitor.mcp(&set("none"), &session, Some(&uid)).is_err());
+    let FeedbackOutput::Synthetic(ref output) = monitor.controller.feedback.take().unwrap().output
+    else {
+        panic!("expected synthetic output");
+    };
+    assert!(output.packets.is_empty());
+    let plain = monitor.mcp(&set("none"), &session, Some(&uid)).unwrap();
+    assert_eq!(plain["protocol"], "none");
+    monitor
+        .mcp(&set("generic.mackie-control"), &session, Some(&uid))
+        .unwrap();
+    assert!(monitor.mcp(&set("hui"), &session, Some(&uid)).is_err());
+    assert_eq!(
+        monitor.controller.profile.protocol(),
+        Some(surface::Protocol::Mcu)
+    );
+    monitor
+        .controller
+        .verify_profile_port(&[inventory.clone(), inventory]);
+    assert!(monitor.mcp(&set("mcu"), &session, Some(&uid)).is_err());
+    monitor.controller.save(&mut storage);
+    let mut local = Controller::load(Some(&storage));
+    local.rematch_profile(&Catalog::default());
+    assert_eq!(local.profile.protocol(), Some(surface::Protocol::Mcu));
+    assert!(!local.profile.pickup_enabled());
+    assert!(!local.input_connected());
+}
+
+#[test]
+fn autosave_and_recovery_include_controller_only_edits_from_desktop_dispatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ndms_history::RecoveryStore::new(&dir.path().join("recovery"));
+    let mut save = store.begin_session().unwrap();
+    let ctx = context();
+    let mut app = crate::Desktop::empty(None, vec![]);
+    app.replace(song().document().clone(), &ctx);
+    let session = &app.workspace.as_ref().unwrap().session;
+    let track = session.track_id(2).unwrap();
+    assert!(save.autosave(session.document(), None).unwrap());
+    app.dispatch(
+        crate::Action::ControllerCommands(vec![pin(Target::Pan(track), 105)]),
+        &ctx,
+    );
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert!(session.is_dirty());
+    assert!(save.autosave(session.document(), None).unwrap());
+    assert!(!save.autosave(session.document(), None).unwrap());
+    app.dispatch(crate::Action::Undo, &ctx);
+    assert!(
+        app.workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .controller_overrides()
+            .is_empty()
+    );
+    app.dispatch(crate::Action::Redo, &ctx);
+    assert_eq!(
+        app.workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .controller_overrides()
+            .len(),
+        1
+    );
+    drop(save);
+    let restored = store
+        .discover()
+        .unwrap()
+        .unwrap()
+        .restore(&dir.path().join("restored.nota"))
+        .unwrap();
+    let session = ProjectSession::new(restored);
+    let commands = poll(&mut controller(), &session, &[[0xb0, 105, 127]]);
+    assert!(
+        matches!(commands.as_slice(),[Command::SetPan{track,value}] if Some(*track)==session.track_id(2) && *value==1.0)
+    );
+}
+
+#[test]
+fn learn_master_volume_from_the_song_picker_without_a_track_or_a_local_binding() {
+    let mut session = ProjectSession::new(ndms_project::ProjectDocument::new());
+    let ctx = context();
+    let mut input = controller();
+    for action in ["Save MIDI Learn in song", "Gain", "Master volume", "Learn"] {
+        frame(&mut input, &session, &ctx, Some(action));
+    }
+    let commands = poll(&mut input, &session, &[[0xb1, 49, 1]]);
+    session.apply_manual(session.stamp(), &commands).unwrap();
+    assert_eq!(session.document().midi_map_rows()[0]["Kind"], 7);
+    assert!(input.preferences.bindings.is_empty());
+    assert_eq!(
+        poll(&mut input, &session, &[[0xb1, 49, 127]]),
+        [Command::SetMasterVolume { volume: 1.5 }]
+    );
+    session.undo(session.stamp()).unwrap();
+    assert!(poll(&mut input, &session, &[[0xb1, 49, 0]]).is_empty());
+}
+
+#[test]
+fn overlapping_local_and_song_notes_toggle_each_target_once_and_restore_on_undo() {
+    let mut session = song();
+    let track = session.track_id(0).unwrap();
+    let mut c = controller();
+    c.sync_project(Some(&session));
+    for t in [
+        LearnTarget::Selected(Parameter::Mute),
+        LearnTarget::Fixed(track, Parameter::Mute),
+        LearnTarget::Fixed(track, Parameter::Pan),
+    ] {
+        c.learn_target(t);
+        assert!(poll(&mut c, &session, &[[0x90, 65, 90], [0x80, 65, 0]]).is_empty());
+    }
+    let play = |c: &mut Controller, s: &ProjectSession| {
+        poll(c, s, &[[0x90, 65, 127], [0x90, 65, 127], [0x80, 65, 0]])
+    };
+    let mute = Command::SetMute { track, value: true };
+    let pan = Command::SetPan { track, value: 1.0 };
+    let local = play(&mut c, &session);
+    assert!(local.contains(&mute) && local.contains(&pan), "{local:?}");
+    let ctx = context();
+    frame(&mut c, &session, &ctx, Some("Save MIDI Learn in song"));
+    for p in [Parameter::Mute, Parameter::Solo] {
+        c.learn_target(LearnTarget::Fixed(track, p));
+        let edits = poll(&mut c, &session, &[[0x90, 65, 127], [0x80, 65, 0]]);
+        assert!(matches!(
+            edits.as_slice(),
+            [Command::SetSongMidiMapping { .. }]
+        ));
+        session.apply_manual(session.stamp(), &edits).unwrap();
+    }
+    let commands = play(&mut c, &session);
+    assert_eq!(commands.len(), 3, "{commands:?}");
+    assert!(commands.contains(&mute) && commands.contains(&pan));
+    assert!(commands.contains(&Command::SetSolo { track, value: true }));
+    session.apply_manual(session.stamp(), &commands).unwrap();
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(play(&mut c, &session), commands);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(play(&mut c, &session), local);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(play(&mut c, &session), commands);
+}
+
+#[test]
+fn strip_pins_require_arm_consent_and_send_to_the_pinned_bus() {
+    let mut project = ProjectSession::new(
+        ndms_project::ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39,"tracks":[{"name":"Track 0","type":0},{"type":2},{"type":2}]
+            }))
+            .unwrap(),
+    );
+    let track = project.track_id(0).unwrap();
+    let mut c = controller();
+    let ctx = context();
+    frame(&mut c, &project, &ctx, Some("Song controller assignments"));
+    frame(&mut c, &project, &ctx, Some("1 · Track 0 · Gain"));
+    frame(&mut c, &project, &ctx, Some("1 · Track 0 · Arm"));
+    frame(&mut c, &project, &ctx, Some("Pin to control"));
+    let edits = frame(&mut c, &project, &ctx, Some("CC 105 · Ch 1"));
+    assert!(
+        matches!(edits.as_slice(),[Command::SetControllerOverride {target:Target::Arm(t),..}] if *t==track)
+    );
+    project.apply_manual(project.stamp(), &edits).unwrap();
+    poll(&mut c, &project, &[[0xb0, 105, 127]]);
+    assert!(c.profile_action.is_none());
+    frame(
+        &mut c,
+        &project,
+        &ctx,
+        Some("Allow pinned arm buttons this session"),
+    );
+    poll(&mut c, &project, &[[0xb0, 105, 0], [0xb0, 105, 127]]);
+    assert!(matches!(c.profile_action.take(),Some((ProfileAction::ArmStrip(t),_)) if t==track));
+    project
+        .apply_manual(
+            project.stamp(),
+            &[
+                pin(Target::Select(track), 106),
+                pin(Target::Send(track, 1), 107),
+            ],
+        )
+        .unwrap();
+    poll(&mut c, &project, &[[0xb0, 105, 0], [0xb0, 105, 127]]);
+    assert!(c.profile_action.is_none());
+    poll(&mut c, &project, &[[0xb0, 106, 127]]);
+    assert!(matches!(c.profile_action.take(),Some((ProfileAction::SelectStrip(t),_)) if t==track));
+    let edits = poll(&mut c, &project, &[[0xb0, 107, 127]]);
+    assert!(matches!(edits.as_slice(),[Command::SetSend {track:t,bus:1,value:1.}] if *t==track));
+    let with_send_pin = project.controller_overrides();
+    assert_eq!(surface::send_level(&project, track, 1), Some(0.));
+    project.apply_manual(project.stamp(), &edits).unwrap();
+    assert_eq!(surface::send_level(&project, track, 1), Some(1.));
+    project.undo(project.stamp()).unwrap();
+    assert_eq!(surface::send_level(&project, track, 1), Some(1.));
+    let remaining = project.controller_overrides();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].0, Target::Arm(track));
+    project.redo(project.stamp()).unwrap();
+    assert_eq!(project.controller_overrides(), with_send_pin);
+    assert_eq!(surface::send_level(&project, track, 1), Some(1.));
+}
+
+#[test]
+fn queued_packets_use_the_new_pin_in_a_separate_undo_step() {
+    let mut project = song();
+    let track = project.track_id(2).unwrap();
+    let mut c = controller();
+    c.sync_project(Some(&project));
+    c.song_mapping_edit = Some((project.stamp(), pin(Target::Pan(track), 105)));
+    let edit = poll(&mut c, &project, &[[0xb0, 105, 127]]);
+    assert!(
+        matches!(edit.as_slice(), [Command::SetControllerOverride { .. }]),
+        "{edit:?}"
+    );
+    project.apply_manual(project.stamp(), &edit).unwrap();
+    let edits = c.poll(
+        &Context::default(),
+        Some(&project),
+        Some(track),
+        true,
+        &mut |_, _, _, _| {},
+    );
+    assert_eq!(edits, [Command::SetPan { track, value: 1.0 }]);
+    project.apply_manual(project.stamp(), &edits).unwrap();
+    project.undo(project.stamp()).unwrap();
+    assert_eq!(poll(&mut c, &project, &[[0xb0, 105, 127]]), edits);
+    project.undo(project.stamp()).unwrap();
+    assert!(matches!(
+        poll(&mut c, &project, &[[0xb0, 105, 127]]).as_slice(),
+        [Command::SetVolume { .. }]
+    ));
+}
+
+#[test]
+fn shared_cc_in_a_saved_song_is_one_hardware_edit_then_relearn_moves_only_one_target() {
+    let mut project = song();
+    let cc = |number| Control {
+        kind: Kind::Cc,
+        channel: 0,
+        number,
+    };
+    let bind = |p: &ProjectSession, track, parameter, number| {
+        super::super::song::bind(
+            p,
+            cc(number),
+            LearnTarget::Fixed(p.track_id(track).unwrap(), parameter),
+        )
+        .unwrap()
+    };
+    project
+        .apply_manual(
+            project.stamp(),
+            &[
+                bind(&project, 0, Parameter::Pan, 68),
+                bind(&project, 1, Parameter::Gain, 68),
+            ],
+        )
+        .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let copy = ndms_storage::save_as(project.document(), &temp.path().join("shared.nota")).unwrap();
+    let ctx = context();
+    let mut app = crate::Desktop::empty(None, vec![]);
+    app.replace(
+        ndms_project::ProjectDocument::open(copy.root()).unwrap(),
+        &ctx,
+    );
+    let mut c = controller();
+    let p = &app.workspace.as_ref().unwrap().session;
+    c.sync_project(Some(p));
+    assert_eq!(p.song_midi_mappings().count(), 2);
+    c.queue_timed_for_test(p, [(midi_host_time(), [0xb0, 68, 127])], true);
+    let (edits, _, _, _) = c.poll_edits(
+        &ctx,
+        (Some(p), p.track_id(0)),
+        (true, false),
+        (None, None),
+        &mut |_, _, _, _| {},
+        None,
+    );
+    assert_eq!(edits.len(), 2);
+    app.dispatch_hardware_controller_commands(edits, &ctx);
+    let values = |app: &crate::Desktop| {
+        let p = &app.workspace.as_ref().unwrap().session;
+        let t = &p.document().manifest()["tracks"];
+        (
+            t[0]["pan"].as_f64().unwrap_or(0.0),
+            t[1]["volume"].as_f64().unwrap(),
+        )
+    };
+    assert_eq!(values(&app), (1.0, 1.5));
+    app.dispatch(crate::Action::Undo, &ctx);
+    assert_eq!(values(&app), (0.0, 0.5));
+    app.dispatch(crate::Action::Redo, &ctx);
+    assert_eq!(values(&app), (1.0, 1.5));
+    let p = &app.workspace.as_ref().unwrap().session;
+    let edit = bind(p, 1, Parameter::Gain, 69);
+    app.dispatch(crate::Action::ControllerCommands(vec![edit]), &ctx);
+    let p = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(
+        poll(&mut c, p, &[[0xb0, 68, 0]]),
+        [Command::SetPan {
+            track: p.track_id(0).unwrap(),
+            value: -1.
+        }]
+    );
+    assert_eq!(
+        poll(&mut c, p, &[[0xb0, 69, 0]]),
+        [Command::SetVolume {
+            track: p.track_id(1).unwrap(),
+            value: 0.
+        }]
+    );
+    app.dispatch(crate::Action::Undo, &ctx);
+    let p = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(poll(&mut c, p, &[[0xb0, 68, 0]]).len(), 2);
+    assert!(poll(&mut c, p, &[[0xb0, 69, 0]]).is_empty());
+}
+
+#[test]
+fn only_local_track_free_edits_set_defaults_and_the_first_strip_edit_takes_a_song_copy() {
+    let mut first = song();
+    let mut c = controller();
+    let ctx = context();
+    frame(&mut c, &first, &ctx, Some("Song controller assignments"));
+    frame(&mut c, &first, &ctx, Some("1 · Track 0 · Gain"));
+    frame(&mut c, &first, &ctx, Some("Master volume"));
+    frame(&mut c, &first, &ctx, Some("Pin to control"));
+    let edits = frame(&mut c, &first, &ctx, Some("CC 105 · Ch 1"));
+    first.apply_manual(first.stamp(), &edits).unwrap();
+    assert!(matches!(
+        poll(&mut c, &first, &[[0xb0, 105, 0]]).as_slice(),
+        [Command::SetMasterVolume { .. }]
+    ));
+    let mut storage = Storage::default();
+    c.save(&mut storage);
+    let mut external = song();
+    external
+        .apply_manual(external.stamp(), &[pin(Target::Play, 105)])
+        .unwrap();
+    let mut fresh = Controller::load(Some(&storage));
+    fresh.rematch_profile(&Catalog::default());
+    fresh.profile_actions_enabled = true;
+    fresh.profile.pickup_choice = Some(false);
+    assert!(poll(&mut fresh, &external, &[[0xb0, 105, 127]]).is_empty());
+    assert!(fresh.profile_action.is_none() && fresh.feedback.is_none());
+    fresh.save(&mut storage);
+    let mut fresh = Controller::load(Some(&storage));
+    fresh.rematch_profile(&Catalog::default());
+    fresh.profile.pickup_choice = Some(false);
+    let mut second = song();
+    assert!(matches!(
+        poll(&mut fresh, &second, &[[0xb0, 105, 0]]).as_slice(),
+        [Command::SetMasterVolume { .. }]
+    ));
+    assert!(!second.is_dirty());
+    let ctx = context();
+    frame(
+        &mut fresh,
+        &second,
+        &ctx,
+        Some("Song controller assignments"),
+    );
+    let edits = frame(&mut fresh, &second, &ctx, Some("Unbind"));
+    second.apply_manual(second.stamp(), &edits).unwrap();
+    assert_eq!(second.controller_overrides().len(), 2);
+    let copy = second.document().clone();
+    second.undo(second.stamp()).unwrap();
+    assert!(second.controller_overrides().is_empty());
+    assert!(matches!(
+        poll(&mut fresh, &second, &[[0xb0, 105, 0]]).as_slice(),
+        [Command::SetMasterVolume { .. }]
+    ));
+    let edits = frame(&mut fresh, &second, &ctx, Some("Back to default"));
+    second.apply_manual(second.stamp(), &edits).unwrap();
+    assert!(matches!(
+        poll(&mut fresh, &second, &[[0xb0, 105, 0]]).as_slice(),
+        [Command::SetVolume { .. }]
+    ));
+    second.undo(second.stamp()).unwrap();
+    assert!(matches!(
+        poll(&mut fresh, &second, &[[0xb0, 105, 0]]).as_slice(),
+        [Command::SetMasterVolume { .. }]
+    ));
+    second.redo(second.stamp()).unwrap();
+    assert!(matches!(
+        poll(&mut fresh, &second, &[[0xb0, 105, 0]]).as_slice(),
+        [Command::SetVolume { .. }]
+    ));
+    fresh.save(&mut storage);
+    let mut cleared = Controller::load(Some(&storage));
+    cleared.rematch_profile(&Catalog::default());
+    cleared.profile.pickup_choice = Some(false);
+    assert!(matches!(
+        poll(&mut cleared, &song(), &[[0xb0, 105, 0]]).as_slice(),
+        [Command::SetVolume { .. }]
+    ));
+    let reopened = ProjectSession::new(copy);
+    assert!(matches!(
+        poll(&mut controller(), &reopened, &[[0xb0, 105, 0]]).as_slice(),
+        [Command::SetMasterVolume { .. }]
+    ));
+}
+
+#[test]
+fn a_song_rebind_takes_over_one_fixed_target_until_removed_or_undone() {
+    let mut project = song();
+    let track = project.track_id(0).unwrap();
+    let mut c = controller();
+    c.sync_project(Some(&project));
+    let port = c.preferences.source.clone().unwrap();
+    let cc = |number| Control {
+        kind: Kind::Cc,
+        channel: 0,
+        number,
+    };
+    for p in [Parameter::Gain, Parameter::Pan] {
+        c.preferences
+            .bind(
+                port.clone(),
+                cc(30),
+                LearnTarget::Fixed(track, p),
+                &project,
+                None,
+            )
+            .unwrap();
+    }
+    let move_pan =
+        super::super::song::bind(&project, cc(31), LearnTarget::Fixed(track, Parameter::Pan))
+            .unwrap();
+    project.apply_manual(project.stamp(), &[move_pan]).unwrap();
+    let old = |c: &mut Controller, p: &ProjectSession| poll(c, p, &[[0xb0, 30, 127]]);
+    assert_eq!(
+        old(&mut c, &project),
+        [Command::SetVolume { track, value: 1.5 }]
+    );
+    assert_eq!(
+        poll(&mut c, &project, &[[0xb0, 31, 127]]),
+        [Command::SetPan { track, value: 1.0 }]
+    );
+    project.undo(project.stamp()).unwrap();
+    assert_eq!(old(&mut c, &project).len(), 2);
+    project.redo(project.stamp()).unwrap();
+    let remove = frame(&mut c, &project, &context(), Some("Remove from song"));
+    project.apply_manual(project.stamp(), &remove).unwrap();
+    assert_eq!(old(&mut c, &project).len(), 2);
+    assert_eq!(c.preferences.bindings.len(), 2);
+}

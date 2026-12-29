@@ -151,7 +151,7 @@ pub(super) fn source_label(source: LaunchSource) -> String {
 struct Hold {
     control: PadControl,
     pads: BTreeSet<PadId>,
-    binding: Binding,
+    bindings: Vec<Binding>,
     selected: Option<TrackId>,
 }
 
@@ -335,12 +335,16 @@ impl State {
                     &mut edits,
                 );
             }
-            if let Some(binding) = learner.preferences.gamepad_binding(control, session) {
+            let mut bindings = learner
+                .preferences
+                .gamepad_bindings(control, routing.selected, session)
+                .peekable();
+            if let Some(binding) = bindings.peek() {
                 activity
                     .buttons
                     .insert((edge.pad, edge.button), binding.label(Some(session)));
                 if live && !captured {
-                    self.press(edge, control, binding, &routing, &mut edits);
+                    self.press(edge, control, bindings, &routing, &mut edits);
                 }
             } else if captured {
                 activity
@@ -405,7 +409,11 @@ impl State {
                     &mut edits,
                 );
             }
-            if let Some(binding) = learner.preferences.gamepad_binding(axis.control, session) {
+            for binding in
+                learner
+                    .preferences
+                    .gamepad_bindings(axis.control, routing.selected, session)
+            {
                 if receiving && !captured {
                     binding.apply(
                         session,
@@ -423,11 +431,11 @@ impl State {
         edits
     }
 
-    fn press(
+    fn press<'a>(
         &mut self,
         edge: ButtonEdge,
         control: PadControl,
-        binding: &Binding,
+        bindings: impl Iterator<Item = &'a Binding>,
         routing: &Routing<'_>,
         edits: &mut Edits,
     ) {
@@ -436,7 +444,7 @@ impl State {
         } else {
             let hold = Hold {
                 pads: BTreeSet::from([edge.pad]),
-                binding: binding.clone(),
+                bindings: bindings.cloned().collect(),
                 control,
                 selected: routing.selected,
             };
@@ -466,18 +474,22 @@ impl Routing<'_> {
         edits: &mut Edits,
     ) -> bool {
         self.session.is_some_and(|session| {
-            hold.binding.apply(
-                session,
-                hold.selected,
-                self.surface,
-                ValueChange {
-                    normalized: if pressed { 1.0 } else { 0.0 },
-                    source: Some(hold.control.launch_source()),
-                    edges: physical_edge.then_some((!pressed, pressed)),
-                    write_continuous: true,
-                },
-                edits,
-            )
+            let mut applied = false;
+            for binding in &hold.bindings {
+                applied |= binding.apply(
+                    session,
+                    hold.selected,
+                    self.surface,
+                    ValueChange {
+                        normalized: if pressed { 1.0 } else { 0.0 },
+                        source: Some(hold.control.launch_source()),
+                        edges: physical_edge.then_some((!pressed, pressed)),
+                        write_continuous: true,
+                    },
+                    edits,
+                );
+            }
+            applied
         })
     }
 }
@@ -504,7 +516,7 @@ impl Learner<'_> {
         let result = match target {
             LearnTarget::Rack(pick) => pick
                 .bind(session, control.launch_source())
-                .map(|command| edits.rack_mappings.push(command)),
+                .map(|command| edits.song_mappings.push(command)),
             LearnTarget::Session(learn) => session_launch::learn_command(
                 learn,
                 LaunchMapping::new(control.launch_source()),

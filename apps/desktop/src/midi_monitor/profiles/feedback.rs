@@ -4,10 +4,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ndms_session::{ProjectSession, TrackId};
+use ndms_session::ProjectSession;
 use serde_json::Value;
 
-use super::{Address, Mode, ProfileAction, Role, Runtime};
+use super::{Address, Mode, ProfileAction, Role, Runtime, Target};
 use crate::midi_monitor::mapping::{Control, Kind, Parameter, current};
 use crate::midi_monitor::surface::DeviceKnob;
 
@@ -151,7 +151,8 @@ impl Runtime {
         session: &ProjectSession,
         knobs: &[DeviceKnob],
         claimed: impl Fn(Control) -> bool,
-        target_learned: impl Fn(TrackId, Parameter) -> bool,
+        pin: impl Fn(Address) -> Option<Option<f64>>,
+        blocked: impl Fn(Target) -> bool,
         values: &mut BTreeMap<Control, u16>,
     ) {
         let Some(profile) = &self.active else { return };
@@ -161,7 +162,7 @@ impl Runtime {
         let bank = self.bank_origin(session);
         let track_value = |index, parameter| {
             let track = session.track_id(bank + index)?;
-            if target_learned(track, parameter) {
+            if blocked(Target::Track(track, parameter)) {
                 return None;
             }
             current(session, track, parameter)
@@ -178,8 +179,8 @@ impl Runtime {
                 Address::Plain(source) if claimed(source) => {
                     values.get(&source).map(|&value| f64::from(value) / 127.0)
                 }
-                _ => match decl.role {
-                    Role::MasterFader => Some(
+                _ => pin(address).unwrap_or_else(|| match decl.role {
+                    Role::MasterFader if !blocked(Target::Master) => Some(
                         session.document().manifest()["transport"]["masterVolume"]
                             .as_f64()
                             .unwrap_or(1.0)
@@ -192,13 +193,14 @@ impl Runtime {
                         Mode::Device => knobs.get(index).and_then(|k| k.normalized_at(None)),
                         Mode::Send(bus) => session
                             .track_id(bank + index)
+                            .filter(|&track| !blocked(Target::Send(track, bus)))
                             .and_then(|track| {
                                 crate::midi_monitor::surface::send_level(session, track, bus)
                             })
                             .map(|level| level / 2.0),
                     },
                     _ => None,
-                },
+                }),
             };
             if let Some(position) = normalized {
                 let value = (position.clamp(0.0, 1.0) * 16383.0).round() as u16;

@@ -19,6 +19,7 @@ pub(super) use cv::CvLink;
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(super) enum NodeId {
     Input(TrackId),
+    MissingMidi(TrackId, usize),
     Output(TrackId),
     Device(DeviceId),
     MasterDevice(usize),
@@ -351,12 +352,40 @@ impl Graph {
                 }
             }
         }
+        let mut missing_row = graph
+            .nodes
+            .iter()
+            .map(|node| node.row)
+            .max()
+            .unwrap_or_default();
         for (strip, to) in instruments {
             if let Some(sources) = midi_slots(session, strip) {
-                for source in sources.into_iter().flatten() {
-                    if let Some(&node) = graph.midi_outputs.get(&source) {
+                for (slot, source) in sources.into_iter().enumerate() {
+                    if let Some(&node) = source.and_then(|id| graph.midi_outputs.get(&id)) {
                         graph.link((node, Midi), (to, Midi), true);
+                        continue;
                     }
+                    let index = strip.data["midiFromTracks"][slot]
+                        .as_u64()
+                        .or_else(|| strip.data["midiFrom"].as_u64())
+                        .unwrap_or_default();
+                    let id = NodeId::MissingMidi(strip.id, slot);
+                    missing_row += 1;
+                    graph.nodes.push(Node {
+                        id,
+                        key: format!(
+                            "missing-midi/{}/{slot}/{index}",
+                            session.track_index(strip.id).unwrap_or_default()
+                        ),
+                        title: format!("Missing MIDI source · {}", index.saturating_add(1)),
+                        row: missing_row,
+                        column: 0,
+                        owner: None,
+                        scope: None,
+                        inputs: vec![],
+                        outputs: vec![Midi],
+                    });
+                    graph.link((id, Midi), (to, Midi), false);
                 }
             }
         }

@@ -50,8 +50,49 @@ pub(in crate::studio) struct Editor {
     no_match: bool,
     signals: Signals,
     selected_paths: bool,
+    summaries: bool,
     viewport: Option<(Stamp, View, Option<TrackId>, Rect, Pos2)>,
     palette_node: Option<(NodeId, Option<Pos2>)>,
+}
+
+// Nota ModularView.IslandNode counts one source and one output per track.
+fn track_summary(strip: &Strip<'_>, language: Language) -> String {
+    use crate::song::array;
+    let data = strip.data;
+    let instrument = data["type"] == 1;
+    let midi = if instrument {
+        array(&data["midiEffects"]).len()
+    } else {
+        0
+    };
+    let devices = array(&data["devices"]).len();
+    let mods = array(&data["modulators"]).len();
+    let cv = array(&data["cvLinks"]).len();
+    let nodes = 2 + midi + devices + mods;
+    let source = if instrument {
+        super::label(&data["instrument"]["name"]).unwrap_or(match language {
+            Language::English => "Instrument",
+            Language::Japanese => "楽器",
+        })
+    } else {
+        match language {
+            Language::English => "Audio in",
+            Language::Japanese => "オーディオ入力",
+        }
+    };
+    let name = &strip.name;
+    match language {
+        Language::English => {
+            let mod_unit = if mods == 1 { "modulator" } else { "modulators" };
+            let unit = if devices == 1 { "device" } else { "devices" };
+            format!(
+                "{name} · {nodes} nodes · {midi} MIDI FX · {source} → {devices} {unit} → Out · {mods} {mod_unit} · {cv} CV"
+            )
+        }
+        Language::Japanese => format!(
+            "{name} · {nodes} ノード · MIDI FX {midi} · {source} → デバイス {devices} → 出力 · モジュレーター {mods} · CV {cv}"
+        ),
+    }
 }
 
 impl Editor {
@@ -95,6 +136,7 @@ impl Editor {
         if self.view == View::Routes {
             self.toggle(View::Track);
         }
+        self.summaries = false;
         self.signals.cv = true;
         self.selected_paths = false;
         let node = NodeId::Modulator(Some(track), id);
@@ -211,6 +253,20 @@ impl Editor {
             self.focused = Some(id);
         }
         ui.horizontal_wrapped(|ui| {
+            if self.view == View::Global {
+                let caption = match language {
+                    Language::English => "Track summaries",
+                    Language::Japanese => "トラックの要約",
+                };
+                if ui.checkbox(&mut self.summaries, caption).changed() {
+                    self.patch = None;
+                    self.cv = cv::Editor::default();
+                    self.viewport = None;
+                }
+                if self.summaries {
+                    return;
+                }
+            }
             let label = ui.label(find);
             let search = ui
                 .add(egui::TextEdit::singleline(&mut self.search).desired_width(155.0))
@@ -241,6 +297,27 @@ impl Editor {
             }
             self.cv.show_status(ui, language);
         });
+        if self.view == View::Global && self.summaries {
+            egui::ScrollArea::vertical()
+                .id_salt("track-summaries")
+                .show(ui, |ui| {
+                    for strip in strips {
+                        ui.push_id(strip.id, |ui| {
+                            let title = track_summary(strip, language);
+                            if ui
+                                .selectable_label(Some(strip.id) == selected, title)
+                                .clicked()
+                            {
+                                input.select_track = Some(strip.id);
+                            }
+                        });
+                    }
+                });
+            if input.select_track.is_some() {
+                self.show_track_diagram();
+            }
+            return;
+        }
         let focused = self
             .focused
             .filter(|id| graph.nodes.iter().any(|node| node.id == *id));
@@ -343,7 +420,9 @@ impl Editor {
                     if let (Some(from), Some(to)) =
                         (anchor(wire.from, true), anchor(wire.to, false))
                     {
-                        let color = if wire.editable || wire.from.1 == Jack::Cv {
+                        let color = if matches!(wire.from.0, NodeId::MissingMidi(..)) {
+                            theme::DANGER
+                        } else if wire.editable || wire.from.1 == Jack::Cv {
                             wire.from.1.color()
                         } else {
                             theme::LINE
@@ -377,13 +456,27 @@ impl Editor {
                     });
                     let header = Rect::from_min_size(rect.min, egui::vec2(rect.width(), HEADER));
                     let grip = Rect::from_min_size(rect.max - Vec2::splat(17.0), Vec2::splat(17.0));
+                    let title_text = if matches!(node.id, NodeId::MissingMidi(..))
+                        && language == Language::Japanese
+                    {
+                        std::borrow::Cow::Owned(
+                            node.title
+                                .replace("Missing MIDI source", "不明な MIDI 送信元"),
+                        )
+                    } else {
+                        std::borrow::Cow::Borrowed(node.title.as_str())
+                    };
                     let header_response = ui.interact(
                         header,
                         ui.id().with((node.id, "header")),
                         Sense::click_and_drag(),
                     );
                     header_response.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &node.title)
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Button,
+                            true,
+                            title_text.as_ref(),
+                        )
                     });
                     let grip_response = ui
                         .interact(grip, ui.id().with((node.id, "resize")), Sense::drag())
@@ -425,7 +518,7 @@ impl Editor {
                     text.text(
                         header.left_center() + egui::vec2(10.0, 0.0),
                         Align2::LEFT_CENTER,
-                        &node.title,
+                        title_text.as_ref(),
                         theme::readable(13.0),
                         theme::INK,
                     );

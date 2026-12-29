@@ -1,0 +1,642 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Per-song assignments follow Nota ControllerOverrides and ControllerService at ea4778c2.
+// Copyright (c) 2026 Nota DAW Team and contributors.
+
+use ndms_session::{ControllerOverride as Change, ControllerTarget as Target};
+
+use super::*;
+use crate::midi_monitor::mapping;
+use crate::midi_monitor::mapping::MappingRange;
+use crate::midi_monitor::profiles::{Address, ProfileInput, Target as Key};
+use ndms_session::{SongMidiMapping, SongMidiTarget};
+
+const TRANSPORT: [(Target, ProfileAction, &str); 6] = [
+    (Target::Play, ProfileAction::Play, "Play"),
+    (Target::Stop, ProfileAction::Stop, "Stop"),
+    (Target::Record, ProfileAction::Record, "Record"),
+    (Target::Loop, ProfileAction::Loop, "Loop"),
+    (Target::Rewind, ProfileAction::Bar(-1), "Rewind"),
+    (Target::Forward, ProfileAction::Bar(1), "Forward"),
+];
+
+fn track_target(track: TrackId, parameter: Parameter) -> Option<Target> {
+    Some(match parameter {
+        Parameter::Gain => Target::Gain(track),
+        Parameter::Pan => Target::Pan(track),
+        Parameter::Mute => Target::Mute(track),
+        Parameter::Solo => Target::Solo(track),
+        Parameter::Cue => Target::Cue(track),
+        _ => return None,
+    })
+}
+
+fn mixer(target: Target) -> Option<(TrackId, Parameter)> {
+    Some(match target {
+        Target::Gain(t) => (t, Parameter::Gain),
+        Target::Pan(t) => (t, Parameter::Pan),
+        Target::Mute(t) => (t, Parameter::Mute),
+        Target::Solo(t) => (t, Parameter::Solo),
+        Target::Cue(t) => (t, Parameter::Cue),
+        _ => return None,
+    })
+}
+
+fn position(target: Target, session: &ProjectSession) -> Option<(Key, f64)> {
+    match target {
+        Target::Master => Some((Key::Master, surface::master(session))),
+        Target::Send(track, bus) => Some((
+            Key::Send(track, bus),
+            surface::send_level(session, track, bus)?,
+        )),
+        _ => {
+            let (track, param) = mixer(target)?;
+            Some((
+                Key::Track(track, param),
+                mapping::current(session, track, param)?,
+            ))
+        }
+    }
+}
+
+fn label(target: Target, session: &ProjectSession) -> String {
+    let strip = match target {
+        Target::Arm(t) => Some((t, "Arm".into())),
+        Target::Select(t) => Some((t, "Select".into())),
+        Target::Send(t, bus) => Some((t, format!("Send {}", char::from(b'A' + bus)))),
+        _ => mixer(target).map(|(track, param)| (track, param.label().to_string())),
+    };
+    if let Some((track, name)) = strip {
+        return format!(
+            "{} · {} · {name}",
+            session.track_index(track).unwrap_or_default() + 1,
+            track_name(session, track).unwrap_or_default()
+        );
+    }
+    match target {
+        Target::Master => "Master volume",
+        Target::CueLevel => "Cue level",
+        _ => TRANSPORT
+            .iter()
+            .find(|t| t.0 == target)
+            .map_or("Transport", |t| t.2),
+    }
+    .into()
+}
+
+const DEFAULTS_KEY: &str = "midi-controller-track-free-defaults";
+
+fn track_free(target: Target) -> bool {
+    matches!(target, Target::Master | Target::CueLevel)
+        || TRANSPORT.iter().any(|entry| entry.0 == target)
+}
+
+fn same_pin(a: &Change, b: &Change) -> bool {
+    match (a, b) {
+        (
+            Change::Pin {
+                profile: a,
+                control: x,
+                ..
+            },
+            Change::Pin {
+                profile: b,
+                control: y,
+                ..
+            },
+        ) => a == b && x == y,
+        _ => false,
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Song {
+    changes: Vec<(Target, Change)>,
+    defaults: Vec<(Target, Change)>,
+    inherited: Vec<(Target, Change)>,
+    using_defaults: bool,
+    submitted: Option<(Target, Change)>,
+    pub(super) learn: bool,
+    learned: Vec<SongMidiMapping>,
+    pub(super) routes: mapping::SongRoutes,
+    picker: Option<Target>,
+    allow_transport: bool,
+    allow_arm: bool,
+}
+
+impl Song {
+    pub(super) fn load_defaults(&mut self, storage: Option<&dyn eframe::Storage>) {
+        let entries: Vec<(Target, Change)> = storage
+            .and_then(|s| eframe::get_value(s, DEFAULTS_KEY))
+            .unwrap_or_default();
+        for (target, change) in entries {
+            if track_free(target) {
+                self.remember(target, change);
+            }
+        }
+    }
+
+    pub(super) fn save_defaults(&self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, DEFAULTS_KEY, &self.defaults);
+    }
+
+    fn remember(&mut self, target: Target, change: Change) {
+        self.defaults
+            .retain(|(t, c)| *t != target && !same_pin(c, &change));
+        if track_free(target) && change != Change::Reset {
+            self.defaults.push((target, change));
+        }
+    }
+
+    pub(super) fn stage(&mut self, command: Command, edits: &mut Edits) {
+        if let Command::SetControllerOverride { target, change } = &command {
+            if self.using_defaults {
+                edits.song_mappings.extend(
+                    self.changes
+                        .iter()
+                        .filter(|(t, _)| track_free(*t))
+                        .map(|(t, c)| Command::SetControllerOverride {
+                            target: *t,
+                            change: c.clone(),
+                        }),
+                );
+            }
+            self.submitted = Some((*target, change.clone()));
+        }
+        edits.song_mappings.push(command);
+    }
+
+    pub(super) fn sync(&mut self, session: Option<&ProjectSession>, changed_project: bool) -> bool {
+        self.learned = session
+            .into_iter()
+            .flat_map(ProjectSession::song_midi_mappings)
+            .collect();
+        let previous = std::mem::take(&mut self.routes);
+        if let Some(session) = session {
+            for row in &self.learned {
+                let m = row.mapping;
+                let Some(control) = Control::from_launch(m.source) else {
+                    continue;
+                };
+                let routes = self.routes.entry(control).or_default();
+                let Some(target) = resolve(row, session) else {
+                    continue;
+                };
+                if routes.iter().any(|(t, _)| *t == target) {
+                    continue;
+                }
+                let mut range = MappingRange {
+                    min: m.min,
+                    max: m.max,
+                    invert: m.invert,
+                };
+                if matches!(
+                    target,
+                    LearnTarget::Fixed(_, Parameter::Mute | Parameter::Solo | Parameter::Cue)
+                ) {
+                    range.min = 0.;
+                    range.max = 1.;
+                }
+                routes.push((target, range));
+            }
+        }
+        self.using_defaults = session.is_some_and(|s| {
+            s.document()
+                .controller_overrides()
+                .is_none_or(|file| file["global"] != true)
+        });
+        let mut changes = session
+            .map(ProjectSession::controller_overrides)
+            .unwrap_or_default();
+        if changed_project {
+            self.picker = None;
+            self.learn = false;
+            self.submitted = None;
+            self.inherited.clone_from(&self.defaults);
+        } else if let Some((target, change)) = self.submitted.take()
+            && !self.using_defaults
+            && changes
+                .iter()
+                .find(|(t, _)| *t == target)
+                .map_or(&Change::Reset, |(_, c)| c)
+                == &change
+        {
+            self.remember(target, change);
+        }
+        if self.using_defaults {
+            for (target, change) in &self.inherited {
+                if !changes.iter().any(|(_, c)| same_pin(c, change)) {
+                    changes.push((*target, change.clone()));
+                }
+            }
+        }
+        if changed_project || self.changes != changes {
+            self.changes = changes;
+            self.revoke();
+            return true;
+        }
+        previous != self.routes
+    }
+
+    pub(super) fn revoke(&mut self) {
+        self.allow_transport = false;
+        self.allow_arm = false;
+    }
+
+    fn unbound(&self, target: Target) -> bool {
+        self.changes.contains(&(target, Change::Unbind))
+    }
+
+    pub(super) fn track_unbound(&self, track: TrackId, parameter: Parameter) -> bool {
+        track_target(track, parameter).is_some_and(|t| self.unbound(t))
+    }
+
+    pub(super) fn blocks_role(
+        &self,
+        target: Key,
+        learned: impl FnOnce(TrackId, Parameter) -> bool,
+    ) -> bool {
+        match target {
+            Key::Track(track, param) => self.track_unbound(track, param) || learned(track, param),
+            Key::Send(track, bus) => self.unbound(Target::Send(track, bus)),
+            Key::Master => self.master_unbound(),
+            _ => false,
+        }
+    }
+
+    pub(super) fn blocks_action(&self, action: ProfileAction) -> bool {
+        match action {
+            ProfileAction::ArmStrip(t) => return self.unbound(Target::Arm(t)),
+            ProfileAction::SelectStrip(t) => return self.unbound(Target::Select(t)),
+            _ => {}
+        }
+        TRANSPORT
+            .iter()
+            .any(|&(target, role, _)| action == role && self.unbound(target))
+    }
+
+    pub(super) fn master_unbound(&self) -> bool {
+        self.unbound(Target::Master)
+    }
+
+    pub(super) fn pin(&self, runtime: &Runtime, address: Address) -> Option<Target> {
+        if self.changes.is_empty() {
+            return None;
+        }
+        let active = runtime.active.as_ref()?;
+        let message = address.key();
+        self.changes
+            .iter()
+            .find_map(|(target, change)| match change {
+                Change::Pin {
+                    profile, control, ..
+                } if *profile == active.id && *control == message => Some(*target),
+                _ => None,
+            })
+    }
+
+    pub(super) fn apply_pin(
+        &self,
+        target: Target,
+        input: ProfileInput,
+        profile: &mut Runtime,
+        session: &ProjectSession,
+        edits: &mut Edits,
+        enabled: bool,
+    ) -> Option<ProfileAction> {
+        if let Some(&(_, action, _)) = TRANSPORT.iter().find(|row| row.0 == target) {
+            return (self.allow_transport && input.pressed).then_some(action);
+        }
+        match target {
+            Target::Arm(track) => {
+                let node = &mapping::tracks(session)[session.track_index(track)?];
+                return (self.allow_arm
+                    && input.pressed
+                    && matches!(node["type"].as_u64().unwrap_or(0), 0 | 1))
+                .then_some(ProfileAction::ArmStrip(track));
+            }
+            Target::Select(track) => {
+                return input.pressed.then_some(ProfileAction::SelectStrip(track));
+            }
+            _ => {}
+        }
+        if !enabled
+            || matches!(input.address, Address::Plain(Control {kind: Kind::Note, ..}) if !input.pressed)
+        {
+            return None;
+        }
+        let value = match target {
+            Target::CueLevel => input.position(
+                edits
+                    .cue_level
+                    .map_or_else(|| mapping::cue_level(session), |v| v.1),
+            ),
+            Target::Mute(_) | Target::Solo(_) | Target::Cue(_) => 0.0,
+            _ => {
+                let (key, current) = position(target, session)?;
+                let pending = match key {
+                    Key::Send(track, bus) => {
+                        let level = edits
+                            .sends
+                            .entry((track, bus))
+                            .or_insert((current, current));
+                        level.1 = profile.knob_position(input, key, level.1)?;
+                        return None;
+                    }
+                    Key::Track(track, param) => edits.tracks.get(&(track, param)).copied(),
+                    Key::Master => edits.master,
+                    _ => return None,
+                };
+                profile.knob_position(input, key, pending.map_or(current, |p| p.1))?
+            }
+        };
+        mapping::apply_pin(mixer_target(target)?, value, input.pressed, session, edits);
+        None
+    }
+
+    pub(super) fn feedback(
+        &self,
+        runtime: &Runtime,
+        address: Address,
+        session: &ProjectSession,
+    ) -> Option<Option<f64>> {
+        let target = self.pin(runtime, address)?;
+        Some(if target == Target::CueLevel {
+            Some(mapping::cue_level(session))
+        } else {
+            position(target, session).map(|(_, v)| v)
+        })
+    }
+
+    pub(super) fn claims(&self, control: Control) -> bool {
+        self.routes.contains_key(&control)
+    }
+}
+
+fn mixer_target(target: Target) -> Option<LearnTarget> {
+    Some(match target {
+        Target::Master => LearnTarget::Master,
+        Target::CueLevel => LearnTarget::CueLevel,
+        t => {
+            let (track, param) = mixer(t)?;
+            LearnTarget::Fixed(track, param)
+        }
+    })
+}
+
+fn resolve(row: &SongMidiMapping, session: &ProjectSession) -> Option<LearnTarget> {
+    match row.target {
+        SongMidiTarget::Mixer(t) => mixer_target(t),
+        SongMidiTarget::Device {
+            device,
+            parameter,
+            custom,
+        } => Some(LearnTarget::Device(device::Target::from_song(
+            session,
+            device,
+            parameter,
+            custom,
+            row.parameter_id.as_deref(),
+        )?)),
+    }
+}
+
+pub(super) fn bind(
+    session: &ProjectSession,
+    control: Control,
+    target: LearnTarget,
+) -> Result<Command, &'static str> {
+    let source = control
+        .launch_source()
+        .ok_or("Use a MIDI CC or note to learn into a song.")?;
+    let (target, name) = match target {
+        LearnTarget::Fixed(track, param) if session.track_index(track).is_some() => (
+            SongMidiTarget::Mixer(track_target(track, param).ok_or("Select a mixer control.")?),
+            param.label().to_owned(),
+        ),
+        LearnTarget::Master => (
+            SongMidiTarget::Mixer(Target::Master),
+            "Master volume".to_owned(),
+        ),
+        LearnTarget::CueLevel => (
+            SongMidiTarget::Mixer(Target::CueLevel),
+            "Cue level".to_owned(),
+        ),
+        LearnTarget::Device(d) => d
+            .song_target(session)
+            .ok_or("Select an available built-in or Custom device parameter.")?,
+        _ => return Err("Select a fixed track, Cue level or a device parameter."),
+    };
+    Ok(Command::SetSongMidiMapping {
+        target,
+        mapping: Some(LaunchMapping::new(source)),
+        name,
+    })
+}
+
+impl Controller {
+    pub(super) fn song_ui(
+        &mut self,
+        ui: &mut Ui,
+        session: &ProjectSession,
+        selected: Option<TrackId>,
+    ) {
+        let learn = ui.add_enabled(
+            self.input_connected() && !self.listening_paused,
+            egui::Checkbox::new(&mut self.song.learn, "Save MIDI Learn in song"),
+        );
+        if learn
+            .on_hover_text("Save fixed mixer, Cue and built-in or Custom device controls with the song. Use a MIDI CC or note.")
+            .changed()
+        {
+            self.pending = None;
+            self.follow_selection = false;
+        }
+        if !self.song.learned.is_empty() && !self.preferences.bindings.is_empty() {
+            ui.label("Song mappings take priority over local mappings to the same fixed control.");
+        }
+        for (
+            i,
+            SongMidiMapping {
+                target,
+                mapping: binding,
+                name,
+                ..
+            },
+        ) in self.song.learned.iter().enumerate()
+        {
+            ui.push_id(("song-midi", i), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let title = match target {
+                        SongMidiTarget::Mixer(t) => label(*t, session),
+                        SongMidiTarget::Device {
+                            device, parameter, ..
+                        } => session
+                            .song_midi_device(*device)
+                            .map(|(t, stage, _)| {
+                                format!(
+                                    "{} · {stage:?} · {} · {name}",
+                                    track_name(session, t).unwrap_or_default(),
+                                    parameter.saturating_add(1)
+                                )
+                            })
+                            .unwrap_or_else(|| name.clone()),
+                    };
+                    let mut m = *binding;
+                    ui.label(format!(
+                        "Song · {} → {title}",
+                        gamepad::source_label(m.source)
+                    ));
+                    ui.add(
+                        egui::DragValue::new(&mut m.min)
+                            .range(0.0..=1.0)
+                            .speed(0.01)
+                            .prefix("Min "),
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut m.max)
+                            .range(0.0..=1.0)
+                            .speed(0.01)
+                            .prefix("Max "),
+                    );
+                    ui.checkbox(&mut m.invert, "Invert");
+                    let remove = ui
+                        .add(quiet_button("Remove from song"))
+                        .on_hover_text(format!("Remove song mapping to {title}"))
+                        .clicked();
+                    if m != *binding || remove {
+                        self.song_mapping_edit = Some((
+                            session.stamp(),
+                            Command::SetSongMidiMapping {
+                                target: *target,
+                                mapping: (!remove).then_some(m),
+                                name: name.clone(),
+                            },
+                        ));
+                    }
+                })
+            });
+        }
+        let mut edit = None;
+        ui.collapsing("Song controller assignments", |ui| {
+            let mut targets = Vec::new();
+            if let Some(track) = selected.filter(|t| session.track_index(*t).is_some()) {
+                targets.extend([
+                    Target::Gain(track),
+                    Target::Pan(track),
+                    Target::Mute(track),
+                    Target::Solo(track),
+                    Target::Cue(track),
+                    Target::Select(track),
+                ]);
+                let node = &mapping::tracks(session)[session.track_index(track).unwrap()];
+                if matches!(node["type"].as_u64().unwrap_or(0), 0 | 1) {
+                    targets.push(Target::Arm(track));
+                }
+                targets.extend(
+                    (0..4)
+                        .filter(|&bus| surface::send_level(session, track, bus).is_some())
+                        .map(|bus| Target::Send(track, bus)),
+                );
+            }
+            targets.extend([Target::Master, Target::CueLevel]);
+            targets.extend(TRANSPORT.map(|t| t.0));
+            let mut target = self
+                .song
+                .picker
+                .filter(|t| targets.contains(t))
+                .unwrap_or(targets[0]);
+            egui::ComboBox::from_id_salt("song-controller-target")
+                .selected_text(label(target, session))
+                .show_ui(ui, |ui| {
+                    for t in targets {
+                        ui.selectable_value(&mut target, t, label(t, session));
+                    }
+                });
+            self.song.picker = Some(target);
+            if track_free(target) {
+                ui.label("Master, cue level and transport changes also set this computer’s defaults for songs without their own assignments.");
+            }
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(!self.song.unbound(target), quiet_button("Unbind"))
+                    .clicked()
+                {
+                    edit = Some((target, Change::Unbind));
+                }
+                let active = self.profile.active.as_ref().filter(|p| {
+                    p.protocol.is_none() && self.input_connected() && !self.listening_paused
+                });
+                ui.add_enabled_ui(active.is_some(), |ui| {
+                    ui.menu_button("Pin to control", |ui| {
+                        if let Some(profile) = active {
+                            ui.label(&profile.name);
+                            egui::ScrollArea::vertical()
+                                .max_height(225.0)
+                                .show(ui, |ui| {
+                                    for control in profile.pinnable_controls() {
+                                        if ui.button(control.label()).clicked() {
+                                            edit = Some((
+                                                target,
+                                                Change::Pin {
+                                                    profile: profile.id.clone(),
+                                                    control: control.key(),
+                                                    label: control.label(),
+                                                },
+                                            ));
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                        }
+                    });
+                })
+                .response
+                .on_hover_text("Connect a generic controller profile to pin one of its controls.");
+            });
+            if self.song.changes.iter().any(|(t, c)| {
+                matches!(c, Change::Pin { .. }) && TRANSPORT.iter().any(|entry| entry.0 == *t)
+            }) {
+                ui.checkbox(
+                    &mut self.song.allow_transport,
+                    "Allow pinned transport buttons this session",
+                );
+            }
+            if self
+                .song
+                .changes
+                .iter()
+                .any(|(t, c)| matches!((t, c), (Target::Arm(_), Change::Pin { .. })))
+            {
+                ui.checkbox(
+                    &mut self.song.allow_arm,
+                    "Allow pinned arm buttons this session",
+                );
+            }
+            for (i, (t, change)) in self.song.changes.iter().enumerate() {
+                let description = match change {
+                    Change::Unbind => "Unbound".to_owned(),
+                    Change::Pin {
+                        profile,
+                        control,
+                        label,
+                    } => format!("Pinned · {profile} · {label} ({control})"),
+                    Change::Reset => continue,
+                };
+                ui.push_id(i, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(format!("{} · {description}", label(*t, session)));
+                        if ui.add(quiet_button("Back to default")).clicked() {
+                            edit = Some((*t, Change::Reset));
+                        }
+                    })
+                });
+            }
+        });
+        if let Some((target, change)) = edit {
+            self.song_mapping_edit = Some((
+                session.stamp(),
+                Command::SetControllerOverride { target, change },
+            ));
+        }
+    }
+}

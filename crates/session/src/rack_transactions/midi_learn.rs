@@ -114,6 +114,7 @@ pub(crate) fn remap_devices(
     kind: DeviceKind,
     old_to_new: &[Option<usize>],
 ) -> Result<(), SessionError> {
+    crate::song_midi::remap_devices(document, track, kind, old_to_new)?;
     remap(document, |row, (owner, host, _, _)| {
         if owner != track {
             return true;
@@ -159,6 +160,9 @@ pub(crate) fn take_device_rows(
     let host = crate::rack_edit::host(source)?;
     let matches = |row: &Value| {
         address(row).is_some_and(|(track, rack, _, _)| (track, rack) == (source.track, host))
+            || crate::song_midi::device_position(row).is_some_and(|pos| {
+                pos.track == source.track && pos.kind == source.kind && pos.index == source.index
+            })
     };
     if edit.document.midi_map_rows().is_empty() {
         return Ok(Vec::new());
@@ -181,7 +185,9 @@ pub(crate) fn append_device_rows(
         let host = crate::rack_edit::host(dest)?;
         for row in &mut moved {
             row["TrackIndex"] = json!(dest.track);
-            row["DeviceIndex"] = json!(host);
+            if !crate::song_midi::move_slot(row, dest) {
+                row["DeviceIndex"] = json!(host);
+            }
         }
         crate::launch_mapping::editable(edit.document.to_mut())?.append(&mut moved);
     }

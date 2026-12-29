@@ -68,14 +68,20 @@ impl Pickup {
 
 #[derive(Clone, Copy)]
 pub(in crate::midi_monitor) struct ProfileInput {
-    address: Address,
+    pub address: Address,
     declaration: Declaration,
     value: f64,
     steps: Option<i16>,
-    pressed: bool,
+    pub pressed: bool,
 }
 
 impl ProfileInput {
+    pub fn position(self, current: f64) -> f64 {
+        self.steps.map_or(self.value, |steps| {
+            (current + f64::from(steps) / 128.0).clamp(0.0, 1.0)
+        })
+    }
+
     pub fn action(self) -> Option<ProfileAction> {
         match self.declaration.role {
             Role::Pair(pair) => {
@@ -170,12 +176,8 @@ impl Runtime {
         target: Target,
         current: f64,
     ) -> Option<f64> {
-        if let Some(steps) = input.steps {
-            Some((current + f64::from(steps) / 128.0).clamp(0.0, 1.0))
-        } else {
-            self.accepts_value(input.address, input.value, target, current)
-                .then_some(input.value)
-        }
+        (input.steps.is_some() || self.accepts_value(input.address, input.value, target, current))
+            .then(|| input.position(current))
     }
 
     fn accepts_value(
@@ -427,7 +429,7 @@ impl Runtime {
         input: ProfileInput,
         session: &ProjectSession,
         edits: &mut Edits,
-        target_is_learned: impl Fn(TrackId, Parameter) -> bool,
+        blocked: impl Fn(Target) -> bool,
     ) -> Option<Target> {
         let ProfileInput {
             address,
@@ -494,11 +496,11 @@ impl Runtime {
             }
             _ => return None,
         };
+        if blocked(target) {
+            return None;
+        }
         let position = match target {
             Target::Track(track, parameter) => {
-                if target_is_learned(track, parameter) {
-                    return None;
-                }
                 let current = current(session, track, parameter)?;
                 let held = match parameter {
                     Parameter::Gain => edits
@@ -609,7 +611,7 @@ mod tests {
                 |_| false,
             )
             .unwrap();
-        runtime.apply(input, &session, &mut Edits::default(), |_, _| false);
+        runtime.apply(input, &session, &mut Edits::default(), |_| false);
         assert_eq!(runtime.mode_label(false), "Volume");
     }
 
@@ -680,7 +682,7 @@ mod tests {
                 Signal::decode(ndms_io::MidiEvent::new(1, &[control.word(data).unwrap()]).unwrap())
                     .unwrap();
             if let Some(input) = runtime.decode(signal, false, |_| false) {
-                runtime.apply(input, session, &mut edits, |_, _| false);
+                runtime.apply(input, session, &mut edits, |_| false);
             }
             let commands = edits.commands_for(Some(session));
             assert_eq!(commands.len(), 1, "beat {beat}");

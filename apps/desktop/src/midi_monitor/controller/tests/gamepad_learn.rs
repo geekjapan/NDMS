@@ -614,3 +614,50 @@ fn f2315_script_rack_learn_accepts_selected_midi_and_ignores_gamepad_buttons() {
     );
     assert_eq!(project.document().manifest()["tracks"][1]["mute"], true);
 }
+
+#[test]
+fn one_button_holds_all_learned_targets_until_the_last_pad_releases() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut project = session(dir.path(), "Track");
+    let track = project.track_id(0).unwrap();
+    let mut c = Controller::default();
+    let mut input = Input::new();
+    let sample = |token, pressed| pad(token, if pressed { &[0] } else { &[] }, [0.; AXES]);
+    input.drive(
+        &mut c,
+        &mut project,
+        1,
+        &[sample(1, false), sample(2, false)],
+    );
+    for param in [Parameter::Gain, Parameter::Mute, Parameter::Pan] {
+        c.learn_target(LearnTarget::Fixed(track, param));
+        input.drive(
+            &mut c,
+            &mut project,
+            16,
+            &[sample(1, true), sample(2, false)],
+        );
+        input.drive(
+            &mut c,
+            &mut project,
+            16,
+            &[sample(1, false), sample(2, false)],
+        );
+    }
+    assert_eq!(gain(&project), 1.0);
+    assert!(!muted(&project));
+    input.drive(
+        &mut c,
+        &mut project,
+        16,
+        &[sample(1, true), sample(2, true)],
+    );
+    assert_eq!(gain(&project), 1.5);
+    assert!(muted(&project));
+    input.drive(&mut c, &mut project, 16, &[sample(2, true)]);
+    assert_eq!(gain(&project), 1.5);
+    input.drive(&mut c, &mut project, 16, &[sample(2, false)]);
+    assert_eq!(gain(&project), 0.0);
+    assert_eq!(project.document().manifest()["tracks"][0]["pan"], -1.0);
+    assert!(muted(&project));
+}
