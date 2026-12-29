@@ -448,10 +448,14 @@ fn fraction(hz: f64) -> f64 {
 }
 
 fn tabs(ui: &mut Ui, labels: &[&str]) -> usize {
+    tabs_with_default(ui, labels, 0)
+}
+
+fn tabs_with_default(ui: &mut Ui, labels: &[&str], default: usize) -> usize {
     let id = ui.id().with("graph-tabs");
     let mut active = ui
         .data(|data| data.get_temp::<usize>(id))
-        .unwrap_or_default();
+        .unwrap_or(default);
     ui.horizontal_wrapped(|ui| {
         for (i, label) in labels.iter().enumerate() {
             ui.selectable_value(&mut active, i, *label);

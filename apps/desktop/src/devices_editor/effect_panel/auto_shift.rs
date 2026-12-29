@@ -4,7 +4,7 @@
 
 use eframe::egui::{self, Align2, ComboBox, FontId, Rect, Stroke, Ui};
 
-use super::{Panel, tabs};
+use super::{Panel, tabs_with_default};
 use crate::theme::{AMBER, AMBER_WELL, GRID, INK, MUTED, SOLO};
 
 pub(super) const NOTES: [&str; 12] = [
@@ -118,7 +118,12 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
         panel.set(VIEW, if compact { 0.0 } else { 1.0 });
     }
     let tab = if !compact {
-        tabs(ui, &["Trace", "Scale", "MIDI"])
+        let default = if selected(panel, SOURCE, 2) == 2 {
+            2
+        } else {
+            0
+        };
+        tabs_with_default(ui, &["Trace", "Scale", "MIDI"], default)
     } else {
         0
     };
@@ -616,6 +621,93 @@ pub(super) mod tests {
             vec![Event::PointerMoved(at), button(at, true), button(at, false)],
         )
         .1
+    }
+
+    #[test]
+    fn auto_shift_starts_on_the_midi_tab_for_a_midi_source() {
+        let ctx = editor::test_context();
+        let mut song = session(10);
+        let track = song.track_id(0).unwrap();
+        let device = song
+            .device_id(track, ndms_session::DeviceKind::Audio, 0)
+            .unwrap();
+        song.apply(
+            song.stamp(),
+            &[Command::SetDeviceParameter {
+                device,
+                index: SOURCE,
+                value: 1.0,
+            }],
+        )
+        .unwrap();
+        let (first, _) = frame(&ctx, &song, vec![]);
+        editor::text_position(&first.shapes, "Note target");
+        let trace = editor::text_position(&first.shapes, "Trace");
+        assert!(click(&ctx, &song, trace).is_empty());
+        let (switched, _) = frame(&ctx, &song, vec![]);
+        assert!(editor::find_text_position(&switched.shapes, "Note target").is_none());
+    }
+
+    #[test]
+    fn auto_shift_observer_displays_the_key_of_a_synthetic_tone() {
+        use ndms_effects::{Effect, ProcessContext};
+        let ctx = editor::test_context();
+        let mut song = session(10);
+        let before = song.document().manifest().clone();
+        let mut effect =
+            Effect::prepare(&serde_json::json!({"builtinKind":10}), 48_000, 1024).unwrap();
+        let observer = effect.enable_observation().unwrap();
+        assert!(effect.device_action(1, 1, 0.));
+        for block in 0..48 {
+            let start_frame = block * 1024;
+            let mut frames: [[f32; 2]; 1024] = std::array::from_fn(|i| {
+                let phase =
+                    (start_frame + i as u64) as f64 * std::f64::consts::TAU * 440. / 48_000.;
+                [0.3 * phase.sin() as f32; 2]
+            });
+            effect.process(
+                &mut frames,
+                ProcessContext {
+                    start_frame,
+                    beat: 0.,
+                    bpm: 120.,
+                    playing: true,
+                    beats_per_bar: 4.,
+                    sidechain: None,
+                },
+            );
+        }
+        let mut scope = [0.0; ndms_effects::EFFECT_SCOPE_CAPACITY];
+        assert!(observer.read_desktop_scope(&mut scope) >= 22);
+        assert_eq!(scope[16], 9.);
+        assert!(scope[18] > 0. && scope[18] >= scope[21]);
+        let render = |song: &ProjectSession, events| {
+            super::super::tests::frame_with_live(
+                &ctx,
+                song,
+                events,
+                330.,
+                Some((48_000., &observer)),
+            )
+        };
+        let (output, _) = render(&song, vec![]);
+        let scale = if scope[17] == 1.0 { "major" } else { "minor" };
+        editor::text_position(
+            &output.shapes,
+            &format!("A {scale} · {:.0}%", scope[18] * 100.),
+        );
+        let at = editor::text_position(&output.shapes, &format!("Use A {scale}"));
+        let (_, commands) = render(
+            &song,
+            vec![Event::PointerMoved(at), button(at, true), button(at, false)],
+        );
+        song.apply(song.stamp(), &commands).unwrap();
+        let after = song.document().manifest().clone();
+        assert_ne!(before, after);
+        song.undo(song.stamp()).unwrap();
+        assert_eq!(*song.document().manifest(), before);
+        song.redo(song.stamp()).unwrap();
+        assert_eq!(*song.document().manifest(), after);
     }
 
     #[test]
