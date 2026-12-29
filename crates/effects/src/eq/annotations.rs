@@ -47,6 +47,11 @@ impl<'a> EqAnnotations<'a> {
         self.labels.into_iter().zip(self.notes)
     }
 
+    /// Replace one label, retaining the other labels and all notes byte-for-byte.
+    pub fn with_label(&self, band: usize, label: &str) -> Result<Option<Vec<u8>>, EffectError> {
+        self.with_text(band, Some(label), None)
+    }
+
     /// Replace only the supplied fields. Clearing the last annotation removes the state.
     pub fn with_text(
         &self,

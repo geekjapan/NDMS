@@ -277,22 +277,45 @@ pub(super) fn state(
     let choice = |index, max| (p(index).round_ties_even() as usize).min(max);
     let tenth = |v: f64| (v * 10.).round_ties_even() / 10.;
     let scale = p(56).clamp(0., 200.) / 100.;
-    let bands:Vec<_> = text.iter().enumerate().map(|(b,(label,note))|{
-        let o=b*5;
-        let ty = choice(o+1,9);
-        let gain = if matches!(ty,1|2|4|7|8) {p(o+3)} else {0.};
-        let slope = if matches!(ty,0|1|2|4|5|7) {SLOPES[choice(40+b,7)]} else {12};
-        json!({"band":b+1,"on":p(o)>0.5,"type":TYPES[ty],"freqHz":p(o+2).round_ties_even(),
-            "gainDb":tenth(gain),"effectiveGainDb":tenth(gain*scale),"q":(p(o+4)*100.).round_ties_even()/100.,
-            "slopeDbPerOct":slope,"channel":CHANNELS[choice(48+b,4)],"label":label,"note":note})
-    }).collect();
+    let bands: Vec<_> = text
+        .iter()
+        .enumerate()
+        .map(|(band, (label, note))| {
+            let offset = band * 5;
+            let ty = choice(offset + 1, TYPES.len() - 1);
+            let gain = if matches!(ty, 1 | 2 | 4 | 7 | 8) {
+                p(offset + 3)
+            } else {
+                0.
+            };
+            let slope = if matches!(ty, 0 | 1 | 2 | 4 | 5 | 7) {
+                // Brickwall (8) and the steepest regular slope (7) both read back as 96.
+                SLOPES[choice(40 + band, SLOPES.len() - 1)]
+            } else {
+                12
+            };
+            json!({
+                "band": band + 1, "on": p(offset) > 0.5, "type": TYPES[ty],
+                "freqHz": p(offset + 2).round_ties_even(),
+                "gainDb": tenth(gain), "effectiveGainDb": tenth(gain * scale),
+                "q": (p(offset + 4) * 100.).round_ties_even() / 100.,
+                "slopeDbPerOct": slope, "channel": CHANNELS[choice(48 + band, CHANNELS.len() - 1)],
+                "label": label, "note": note
+            })
+        })
+        .collect();
     view["readouts"] = json!({
-        "summary":view["summary"],"live":view["reading"],"scalePercent":tenth(p(56)),"outputDb":tenth(p(57)),
-        "autoGain":p(58)>=0.5,"autoGainNowDb":0,"analyzer":ANALYZER[choice(59,2)],"analyzerRangeDb":RANGE[choice(60,2)],
-        "analyzerPeak":p(61)>=0.5,"inputPeakDb":-120,"outputPeakDb":-120,"sampleRate":0,"bands":bands,
-        "spectrumValid":false,"inputSpectrum":[],"outputSpectrum":[],"phaseMode":PHASE[choice(64,2)],
-        "linearQuality":QUALITY[choice(65,3)],"adaptiveQ":p(73)>=0.5,"character":CHARACTER[usize::from(p(74)>=0.5)],
-        "soloBand":choice(72,8),"collision":p(70)>=0.5,"sidechainSourceTrackId":sidechain_source(node,session).0,"latencySamples":0
+        "summary": view["summary"], "live": view["reading"],
+        "scalePercent": tenth(p(56)), "outputDb": tenth(p(57)),
+        "autoGain": p(58) >= 0.5, "autoGainNowDb": 0,
+        "analyzer": ANALYZER[choice(59, 2)], "analyzerRangeDb": RANGE[choice(60, 2)],
+        "analyzerPeak": p(61) >= 0.5, "inputPeakDb": -120, "outputPeakDb": -120,
+        "sampleRate": 0, "bands": bands,
+        "spectrumValid": false, "inputSpectrum": [], "outputSpectrum": [],
+        "phaseMode": PHASE[choice(64, 2)], "linearQuality": QUALITY[choice(65, 3)],
+        "adaptiveQ": p(73) >= 0.5, "character": CHARACTER[usize::from(p(74) >= 0.5)],
+        "soloBand": choice(72, 8), "collision": p(70) >= 0.5,
+        "sidechainSourceTrackId": sidechain_source(node, session).0, "latencySamples": 0
     });
     Ok(())
 }
