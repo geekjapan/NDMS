@@ -11,6 +11,7 @@ use crate::browser::device_drop::{self, RackPlacement, RackTarget};
 use crate::settings::plugin_visibility::{Format, Visibility};
 use crate::{mixer, theme};
 
+use super::super::factory_kits::KitDrop;
 use super::super::{Audition, Card, array, available_devices, device_name, sidechain};
 use super::ChainDetails;
 
@@ -88,7 +89,6 @@ pub(super) struct RackEditor<'a> {
     address: RackAddress,
     outer_chain: Option<usize>,
     pub(super) mapping: Option<usize>,
-    drum_audition: bool,
     meters: Option<&'a crate::playback::DeviceMeters>,
     #[cfg(any(
         target_os = "macos",
@@ -259,6 +259,18 @@ impl<'a> RackEditor<'a> {
             None,
             None,
         );
+        if self.outer_chain.is_none()
+            && kind != RackKind::Drum
+            && let Some(drop) = KitDrop::take(ui, rect, self.stamp, Some(self.track))
+        {
+            let chain = match placement {
+                RackPlacement::Chain(chain) => Some(chain),
+                RackPlacement::NewChain { .. } => None,
+            };
+            drop.load_chain(ui.ctx(), kind, self.track, self.rack, chain);
+        } else {
+            KitDrop::swallow(ui, rect);
+        }
     }
 
     pub(super) fn new(
@@ -280,7 +292,6 @@ impl<'a> RackEditor<'a> {
             },
             outer_chain: None,
             mapping: None,
-            drum_audition: surface.drum_audition,
             meters: surface.meters,
             #[cfg(any(
                 target_os = "macos",
@@ -307,7 +318,6 @@ impl<'a> RackEditor<'a> {
             address: RackAddress::Drum(outer_chain),
             outer_chain: Some(outer_chain),
             mapping: None,
-            drum_audition: false,
             meters: self.meters,
             #[cfg(any(
                 target_os = "macos",
@@ -317,7 +327,7 @@ impl<'a> RackEditor<'a> {
                 )
             ))]
             hosted: self.hosted.as_deref_mut(),
-            plugins: &[],
+            plugins: self.plugins,
             plugin_visibility: self.plugin_visibility,
             stamp: self.stamp,
             track: self.track,
@@ -792,17 +802,10 @@ impl ChainControls {
                 );
             }
             if kind == RackKind::Midi || (kind == RackKind::Instrument && chain < 16) {
-                add_effect(ui, edit, chain, DeviceKind::Midi, self.midi_count, false);
+                add_effect(ui, edit, kind, chain, DeviceKind::Midi, self.midi_count);
             }
             if kind != RackKind::Midi {
-                add_effect(
-                    ui,
-                    edit,
-                    chain,
-                    DeviceKind::Audio,
-                    self.audio_count,
-                    kind == RackKind::Audio,
-                );
+                add_effect(ui, edit, kind, chain, DeviceKind::Audio, self.audio_count);
             }
         });
     }
@@ -847,14 +850,13 @@ impl ChainControls {
                 )
                 .clicked()
             {
-                edit.apply(RackEdit::DuplicateChain {
-                    chain,
-                    index: count,
-                });
+                // The copy follows its source, so a series rack keeps its order (RackCore.cpp:289).
+                let index = chain + 1;
+                edit.apply(RackEdit::DuplicateChain { chain, index });
                 if kind == RackKind::Drum
                     && let Some(note) = target
                 {
-                    edit.apply(RackEdit::SetChainTrigger { chain: count, note });
+                    edit.apply(RackEdit::SetChainTrigger { chain: index, note });
                 }
             }
             let label = if kind == RackKind::Drum {
@@ -1021,10 +1023,10 @@ struct Mix {
 fn add_effect(
     ui: &mut Ui,
     edit: &mut RackEditor<'_>,
+    rack: RackKind,
     chain: usize,
     kind: DeviceKind,
     count: usize,
-    show_plugins: bool,
 ) {
     let label = if kind == DeviceKind::Midi {
         "Add chain MIDI effect"
@@ -1042,8 +1044,8 @@ fn add_effect(
             DeviceKind::Instrument => false,
         },
         |ui| {
-            if show_plugins {
-                rack_plugin_menu(ui, edit, chain);
+            if kind == DeviceKind::Audio {
+                rack_plugin_menu(ui, edit, rack, chain);
             }
         },
     ) {
@@ -1055,7 +1057,7 @@ fn add_effect(
     }
 }
 
-fn rack_plugin_menu(ui: &mut Ui, edit: &RackEditor<'_>, chain: usize) {
+fn rack_plugin_menu(ui: &mut Ui, edit: &RackEditor<'_>, kind: RackKind, chain: usize) {
     ui.separator();
     ui.menu_button("Plug-ins", |ui| {
         let mut plugins: Vec<_> = edit
@@ -1087,8 +1089,8 @@ fn rack_plugin_menu(ui: &mut Ui, edit: &RackEditor<'_>, chain: usize) {
                                 track: edit.track,
                                 rack: RackTarget {
                                     device: edit.rack,
-                                    outer_chain: None,
-                                    kind: RackKind::Audio,
+                                    outer_chain: edit.outer_chain,
+                                    kind,
                                     placement: RackPlacement::Chain(chain),
                                 },
                             },

@@ -15,6 +15,7 @@ mod controller_pages;
 mod device_chain;
 mod grid;
 mod modular;
+mod pads;
 mod worn_paint;
 
 const ROOT: ViewportId = ViewportId::ROOT;

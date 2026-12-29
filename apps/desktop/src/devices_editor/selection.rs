@@ -258,9 +258,9 @@ impl DeviceEditor {
             len: stage_values(node, DeviceKind::Audio).len(),
             language,
         };
-        ui.label(crate::theme::strong("Master · Audio Effects", 15.0));
+        let title = ui.label(crate::theme::strong("Master · Audio Effects", 15.0));
         ui.separator();
-        egui::ScrollArea::vertical()
+        let area = egui::ScrollArea::vertical()
             .id_salt("master-device-chain")
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -318,6 +318,10 @@ impl DeviceEditor {
                     });
                 }
             });
+        let rect = title.rect.union(area.inner_rect);
+        if let Some(drop) = super::factory_kits::KitDrop::take(ui, rect, session.stamp(), None) {
+            drop.enqueue(ui.ctx(), session);
+        }
         if ui.is_enabled() {
             self.racks
                 .show_confirmation(ui.ctx(), session, TrackId::MASTER, commands);

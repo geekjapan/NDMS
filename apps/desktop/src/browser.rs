@@ -58,7 +58,8 @@ use crate::midi_drop::{BrowserMidi, is_midi};
 use crate::playback::{GraphReadiness, Playback};
 use crate::theme;
 use audition::Audition;
-use library::{Entry, Preferences, Scan, normalize, scan, supported};
+pub(crate) use library::supported;
+use library::{Entry, Preferences, Scan, normalize, scan};
 use navigation::{Files, KeyAction, Mode, Row};
 use presets::PresetState;
 

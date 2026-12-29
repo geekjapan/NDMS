@@ -199,8 +199,15 @@ fn a_different_instrument_clears_only_its_own_mappings_after_confirmation() {
         session.apply_manual(plan.stamp, &plan.commands).unwrap();
         let after = state(&session);
         assert_eq!(after.chains[0].instrument.kind, 6);
-        assert_eq!(after.mappings, [before.mappings[1]]);
-        assert!(plan.confirmation.unwrap().contains("macro mappings"));
+        if kind == RackKind::Drum {
+            // A pad is replaced whole (RackCardView.Drum.cs:802-808), so no mapping survives.
+            assert_eq!(after.chains[0].trigger, 36);
+            assert!(after.mappings.is_empty());
+            assert!(plan.confirmation.unwrap().contains("drum pad"));
+        } else {
+            assert_eq!(after.mappings, [before.mappings[1]]);
+            assert!(plan.confirmation.unwrap().contains("macro mappings"));
+        }
         session.undo(session.stamp()).unwrap();
         assert_eq!(state(&session), before);
         session.redo(session.stamp()).unwrap();

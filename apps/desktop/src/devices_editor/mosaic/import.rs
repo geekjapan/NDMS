@@ -19,6 +19,7 @@ use serde_json::json;
 use super::*;
 
 mod picker;
+use crate::browser::kit_samples::{self, Sound};
 use picker::{Choice, Picker};
 
 type Prepared = (PreparedFactoryMosaicPreset, String);
@@ -86,6 +87,8 @@ pub(super) struct Import<T = Target> {
     relink: Option<Arc<MosaicLayout>>,
     picker: Option<Arc<Picker>>,
     choice: Choice,
+    /// A factory sound loads as soon as it is ready, without a review.
+    immediate: bool,
 }
 
 impl<T> Import<T> {
@@ -99,6 +102,40 @@ impl<T> Import<T> {
             relink: None,
             picker: None,
             choice: Choice::Default,
+            immediate: false,
+        }
+    }
+
+    /// One factory sound across the whole keyboard (MosaicInstrumentCard.cs:1288-1295).
+    fn sound(ctx: &egui::Context, key: (Stamp, T), sound: Sound) -> Self {
+        let phase = Self::work(ctx, 1, move |cancelled, _| {
+            let sample = sound.prepare()?;
+            if cancelled() {
+                return Err("Import cancelled".into());
+            }
+            let name = sound.file_stem();
+            let mut program = String::from("mosaic 1\nname ");
+            for byte in name.bytes() {
+                if byte.is_ascii_alphanumeric() {
+                    program.push(byte.into());
+                } else {
+                    program.push_str(&format!("%{byte:02X}"));
+                }
+            }
+            program.push_str(
+                "\nsource sample\nfile bundleSample:0\ngroup name=Sample\nzone f=0 g=0 root=60\n",
+            );
+            PreparedFactoryMosaicPreset::from_import(program, vec![sample], Vec::new())
+                .map(|preset| (preset, name))
+                .map_err(|error| error.to_string())
+        });
+        Self {
+            key,
+            phase,
+            relink: None,
+            picker: None,
+            choice: Choice::Default,
+            immediate: true,
         }
     }
 
@@ -109,6 +146,22 @@ impl<T> Import<T> {
         choice: Choice,
     ) -> Phase {
         let total = if relink.is_some() { 1 } else { paths.len() };
+        Self::work(ctx, total, move |cancelled, update| {
+            if let Some(layout) = relink {
+                prepare_relink(layout, &paths, cancelled)
+            } else {
+                prepare(&paths, choice, cancelled, update)
+            }
+        })
+    }
+
+    fn work(
+        ctx: &egui::Context,
+        total: usize,
+        prepare: impl FnOnce(&dyn Fn() -> bool, &mut dyn FnMut(Update)) -> Result<Prepared, String>
+        + Send
+        + 'static,
+    ) -> Phase {
         let cancel = Arc::new(AtomicBool::new(false));
         let cancelled = cancel.clone();
         let ctx = ctx.clone();
@@ -116,15 +169,10 @@ impl<T> Import<T> {
         let started = std::thread::Builder::new()
             .name("ndms-mosaic-import".into())
             .spawn(move || {
-                let cancelled = || cancelled.load(Relaxed);
-                let result = if let Some(layout) = relink {
-                    prepare_relink(layout, &paths, cancelled)
-                } else {
-                    prepare(&paths, choice, cancelled, |update| {
-                        let _ = sender.send(update);
-                        ctx.request_repaint();
-                    })
-                };
+                let result = prepare(&|| cancelled.load(Relaxed), &mut |update| {
+                    let _ = sender.send(update);
+                    ctx.request_repaint();
+                });
                 let _ = sender.send(Update::Finished(result));
                 ctx.request_repaint();
             });
@@ -200,6 +248,20 @@ fn replace(target: Target, preset: PreparedFactoryMosaicPreset) -> Command {
 
 pub(super) fn drop_on(ui: &Ui, rect: Rect, key: (Stamp, Target)) -> Option<Import> {
     use crate::browser::mosaic;
+    if ui.is_enabled()
+        && ui.rect_contains_pointer(rect)
+        && egui::DragAndDrop::has_payload_of_type::<kit_samples::Drag>(ui.ctx())
+    {
+        ui.painter().rect_stroke(
+            rect,
+            2.0,
+            egui::Stroke::new(1.5, theme::color(theme::AMBER)),
+            egui::StrokeKind::Inside,
+        );
+    }
+    if let Some(drag) = kit_samples::Drag::take(ui, rect) {
+        return (drag.stamp == key.0).then(|| Import::sound(ui.ctx(), key, drag.sound));
+    }
     if let Some(source) = mosaic::Instrument::drop_on(ui, rect, key.0) {
         return Some(Import {
             choice: Choice::library(&source.path),
@@ -265,6 +327,7 @@ pub(super) fn show(
                         picker: Some(picker),
                         relink: None,
                         choice,
+                        immediate: false,
                     });
                     ui.ctx().request_repaint();
                     return;
@@ -334,6 +397,14 @@ pub(super) fn show(
         }
         return;
     };
+    if import.immediate
+        && import.poll(ui.ctx())
+        && let Phase::Ready((preset, _)) = &import.phase
+    {
+        commands.push(replace(key.1, preset.clone()));
+        *active = None;
+        return;
+    }
     if import.review(ui, "Replace program", |preset| {
         commands.push(replace(key.1, preset))
     }) {
@@ -764,6 +835,7 @@ mod tests {
             relink: None,
             picker: None,
             choice: Choice::Default,
+            immediate: false,
             phase: Phase::Reading(Job {
                 cancel: cancel.clone(),
                 updates,

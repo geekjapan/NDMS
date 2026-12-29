@@ -11,14 +11,8 @@ use crate::theme;
 type Cached = (Stamp, Result<Arc<Review>, String>);
 
 impl RackEditor<'_> {
-    pub(in crate::devices_editor::racks) fn show_custom(
-        &mut self,
-        ui: &mut Ui,
-        chain: usize,
-        slot: usize,
-        bypassed: bool,
-    ) {
-        let device = Target::Rack {
+    fn custom_target(&self, chain: usize, slot: usize) -> Target {
+        Target::Rack {
             owner: match self.address {
                 ndms_engine::RackAddress::Audio(slot) if self.track == TrackId::MASTER => {
                     RackOwner::Master(slot)
@@ -36,19 +30,40 @@ impl RackEditor<'_> {
             outer_chain: self.outer_chain,
             chain,
             slot,
-        };
+        }
+    }
+
+    /// Read the saved source, once for each revision. This neither approves nor runs it.
+    pub(super) fn custom_review(
+        &self,
+        ctx: &egui::Context,
+        chain: usize,
+        slot: usize,
+    ) -> Result<Arc<Review>, String> {
+        let device = self.custom_target(chain, slot);
+        let id = egui::Id::new(("custom-rack-review", device));
+        let saved = ctx.data(|data| data.get_temp::<Cached>(id));
+        if let Some((when, review)) = saved
+            && when == self.stamp
+        {
+            return review;
+        }
+        let review = Review::read(self.session, device);
+        ctx.data_mut(|data| data.insert_temp(id, (self.stamp, review.clone())));
+        review
+    }
+
+    pub(in crate::devices_editor::racks) fn show_custom(
+        &mut self,
+        ui: &mut Ui,
+        chain: usize,
+        slot: usize,
+        bypassed: bool,
+    ) {
+        let device = self.custom_target(chain, slot);
         let stamp = self.stamp;
         let id = ui.make_persistent_id(("custom-rack", device));
-        let saved = ui
-            .data(|data| data.get_temp::<Cached>(id))
-            .filter(|(when, _)| *when == stamp)
-            .map(|(_, review)| review)
-            .unwrap_or_else(|| {
-                let review = Review::read(self.session, device);
-                ui.data_mut(|data| data.insert_temp(id, (stamp, review.clone())));
-                review
-            });
-        let review = match saved {
+        let review = match self.custom_review(ui.ctx(), chain, slot) {
             Ok(review) => review,
             Err(error) => {
                 ui.colored_label(theme::WARNING, error);

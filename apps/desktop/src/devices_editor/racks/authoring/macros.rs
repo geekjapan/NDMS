@@ -22,21 +22,33 @@ pub(super) struct Macros {
     values: [f32; 8],
     mappings: Vec<MacroMapping>,
     targets: Vec<Target>,
-    hosted: Vec<Hosted>,
+    groups: Vec<Group>,
+    programmed: Vec<Programmed>,
 }
 
-/// An external plug-in. Only its loaded worker knows its parameters.
-struct Hosted {
+/// The same control on several Drum Rack pads, by its place in the target list
+/// (RackCardView.Drum.cs:1046-1091).
+struct Group {
+    label: String,
+    targets: Vec<usize>,
+}
+
+/// A device that brings its own parameters: an external plug-in, or a Custom effect without a
+/// plug-in. Only the loaded worker of the one and the saved source of the other name them.
+struct Programmed {
     chain: usize,
     slot: Option<usize>,
-    plugin: PluginId,
+    plugin: Option<PluginId>,
     chain_name: String,
 }
 
-impl Hosted {
-    fn targets(&self, edit: &RackEditor<'_>) -> Option<Vec<Target>> {
+impl Programmed {
+    fn targets(&self, ctx: &egui::Context, edit: &RackEditor<'_>) -> Option<Vec<Target>> {
         let Self { chain, slot, .. } = *self;
-        let (name, parameters) = edit.hosted_parameters(chain, slot, self.plugin)?;
+        let Some(plugin) = self.plugin else {
+            return self.custom_targets(ctx, edit, slot?);
+        };
+        let (name, parameters) = edit.hosted_parameters(chain, slot, plugin)?;
         let title = match slot {
             Some(slot) => format!("{} • {name} {}", self.chain_name, slot + 1),
             None => format!("{} • {name}", self.chain_name),
@@ -46,21 +58,57 @@ impl Hosted {
                 .iter()
                 .enumerate()
                 .filter(|(_, info)| info.min.is_finite() && info.max.is_finite())
-                .map(|(parameter, info)| Target {
-                    label: format!("{title} • {}", info.name),
-                    address: (chain as i32, self.device(), parameter as i32),
-                    edit: RackMappingTarget::Hosted {
-                        chain,
-                        slot,
-                        plugin_id: self.plugin,
-                        parameter,
-                        parameter_count: parameters.len(),
-                    },
-                    min: info.min,
-                    max: info.max,
+                .map(|(parameter, info)| {
+                    Target::new(
+                        format!("{title} • {}", info.name),
+                        (chain as i32, self.device(), parameter as i32),
+                        RackMappingTarget::Hosted {
+                            chain,
+                            slot,
+                            plugin_id: plugin,
+                            parameter,
+                            parameter_count: parameters.len(),
+                        },
+                        info.min,
+                        info.max,
+                    )
                 })
                 .collect(),
         )
+    }
+
+    /// The knobs of a Custom effect, approved or not (CustomAudioEffect.h:41-44).
+    fn custom_targets(
+        &self,
+        ctx: &egui::Context,
+        edit: &RackEditor<'_>,
+        slot: usize,
+    ) -> Option<Vec<Target>> {
+        let review = edit.custom_review(ctx, self.chain, slot).ok()?;
+        let program = review.validation.as_ref().ok()?;
+        let knob = |parameter: &ndms_custom::Parameter| {
+            let index = usize::from(parameter.slot);
+            Target {
+                current: Some(review.normalized(parameter) as f32),
+                ..Target::new(
+                    format!(
+                        "{} • Custom Audio Effect {} • {}",
+                        self.chain_name,
+                        slot + 1,
+                        parameter.name
+                    ),
+                    (self.chain as i32, slot as i32, index as i32),
+                    RackMappingTarget::Audio {
+                        chain: self.chain,
+                        slot,
+                        parameter: index,
+                    },
+                    0.0,
+                    1.0,
+                )
+            }
+        };
+        Some(program.parameters.iter().map(knob).collect())
     }
 
     fn device(&self) -> i32 {
@@ -74,6 +122,120 @@ struct Target {
     edit: RackMappingTarget,
     min: f32,
     max: f32,
+    /// What a new mapping sweeps when that is not the whole control.
+    span: Option<(f32, f32)>,
+    /// Shows an editor page and makes no sound, so the menu does not offer it.
+    view: bool,
+    /// The value that a Custom effect holds. Other devices show theirs beside the target.
+    current: Option<f32>,
+}
+
+impl Target {
+    fn new(
+        label: String,
+        address: (i32, i32, i32),
+        edit: RackMappingTarget,
+        min: f32,
+        max: f32,
+    ) -> Self {
+        Self {
+            label,
+            address,
+            edit,
+            min,
+            max,
+            span: None,
+            view: false,
+            current: None,
+        }
+    }
+
+    fn span(&self) -> (f32, f32) {
+        self.span.unwrap_or((self.min, self.max))
+    }
+}
+
+/// The musical span of a new pad mapping (RackCardView.Drum.cs:1037-1044).
+fn pad_span(parameter: RackMixParameter) -> (f32, f32) {
+    match parameter {
+        RackMixParameter::Pan => (-1.0, 1.0),
+        RackMixParameter::Tune => (-12.0, 12.0),
+        RackMixParameter::Gain | RackMixParameter::Decay => (0.0, 1.0),
+    }
+}
+
+/// Every pad's own controls, then each effect that a pad holds, on the pads that hold it.
+fn pad_groups(rack: &RackState, targets: &[Target]) -> Vec<Group> {
+    if rack.kind != RackKind::Drum {
+        return Vec::new();
+    }
+    let mut pads: Vec<_> = (0..rack.chains.len())
+        .filter(|&chain| rack.chains[chain].trigger >= 0)
+        .collect();
+    pads.sort_by_key(|&chain| rack.chains[chain].trigger);
+    let count = |pads: usize| format!("{pads} pad{}", if pads == 1 { "" } else { "s" });
+    let find = |address| targets.iter().position(|target| target.address == address);
+    let mut groups = Vec::new();
+    for (parameter, title) in ["Gain", "Pan", "Pad tune", "Pad decay"]
+        .into_iter()
+        .enumerate()
+    {
+        let targets: Vec<_> = pads
+            .iter()
+            .filter_map(|&chain| find((chain as i32, -2, parameter as i32)))
+            .collect();
+        if !targets.is_empty() {
+            groups.push(Group {
+                label: format!("All {} • {title}", count(targets.len())),
+                targets,
+            });
+        }
+    }
+    let builtin = |child: &ndms_racks::Child| {
+        child.plugin_id.is_empty() && child.payload.rack().is_none() && child.kind >= 0
+    };
+    let mut kinds = Vec::new();
+    for child in pads.iter().flat_map(|&chain| &rack.chains[chain].effects) {
+        if builtin(child) && !kinds.contains(&child.kind) {
+            kinds.push(child.kind);
+        }
+    }
+    for kind in kinds {
+        let holders: Vec<_> = pads
+            .iter()
+            .filter_map(|&chain| {
+                let slot = rack.chains[chain]
+                    .effects
+                    .iter()
+                    .position(|child| builtin(child) && child.kind == kind)?;
+                Some((chain as i32, slot as i32))
+            })
+            .collect();
+        let Some((slug, parameters)) = u32::try_from(kind).ok().and_then(|kind| {
+            ndms_effects::builtin_id(kind).zip(ndms_effects::builtin_parameters(kind))
+        }) else {
+            continue;
+        };
+        for (parameter, info) in parameters.iter().enumerate() {
+            let targets: Vec<_> = holders
+                .iter()
+                .filter_map(|&(chain, slot)| find((chain, slot, parameter as i32)))
+                .filter(|&index| !targets[index].view)
+                .collect();
+            if targets.len() == holders.len() {
+                groups.push(Group {
+                    label: format!(
+                        "Every {} ({}) • {}",
+                        super::device_name(slug),
+                        count(holders.len()),
+                        info.name
+                    ),
+                    targets,
+                });
+            }
+        }
+    }
+    groups
 }
 
 impl RackControls {
@@ -121,8 +283,7 @@ impl RackControls {
             }
             return;
         }
-        if child.plugin.is_some() {
-            self.macros.map_hosted(ui, chain, address, edit);
+        if self.macros.map_programmed(ui, chain, address, edit) {
             return;
         }
         let Ok(params) = &child.parameters else {
@@ -176,15 +337,15 @@ impl Macros {
 
     pub(super) fn from_state(rack: &RackState, chains: &[ChainDetails]) -> Self {
         let mut targets = Vec::new();
-        let mut hosted = Vec::new();
+        let mut programmed = Vec::new();
         if matches!(rack.kind, RackKind::Audio | RackKind::Midi) {
-            targets.push(Target {
-                label: "Rack selector".into(),
-                address: (-1, -3, 0),
-                edit: RackMappingTarget::Selector,
-                min: 0.0,
-                max: 1.0,
-            });
+            targets.push(Target::new(
+                "Rack selector".into(),
+                (-1, -3, 0),
+                RackMappingTarget::Selector,
+                0.0,
+                1.0,
+            ));
         }
         for (chain, row) in rack.chains.iter().enumerate() {
             let label = if row.name.is_empty() {
@@ -198,11 +359,14 @@ impl Macros {
                     ("Pan", RackMixParameter::Pan, -1.0, 1.0),
                 ] {
                     targets.push(Target {
-                        label: format!("{label} • {title}"),
-                        address: (chain as i32, -2, parameter as i32),
-                        edit: RackMappingTarget::ChainMix { chain, parameter },
-                        min,
-                        max,
+                        span: (rack.kind == RackKind::Drum).then(|| pad_span(parameter)),
+                        ..Target::new(
+                            format!("{label} • {title}"),
+                            (chain as i32, -2, parameter as i32),
+                            RackMappingTarget::ChainMix { chain, parameter },
+                            min,
+                            max,
+                        )
                     });
                 }
             }
@@ -212,26 +376,36 @@ impl Macros {
                     ("Pad decay", RackMixParameter::Decay, 0.0, 1.0),
                 ] {
                     targets.push(Target {
-                        label: format!("{label} • {title}"),
-                        address: (chain as i32, -2, parameter as i32),
-                        edit: RackMappingTarget::ChainMix { chain, parameter },
-                        min,
-                        max,
+                        span: (rack.kind == RackKind::Drum).then(|| pad_span(parameter)),
+                        ..Target::new(
+                            format!("{label} • {title}"),
+                            (chain as i32, -2, parameter as i32),
+                            RackMappingTarget::ChainMix { chain, parameter },
+                            min,
+                            max,
+                        )
                     });
                 }
             }
 
             if rack.kind != RackKind::Midi {
                 let effects = row.effects.iter().enumerate();
-                hosted.extend(
+                programmed.extend(
                     std::iter::once((None, &row.instrument))
                         .chain(effects.map(|(slot, child)| (Some(slot), child)))
-                        .filter(|(_, child)| child.is_hosted_effect())
                         .filter_map(|(slot, child)| {
-                            Some(Hosted {
+                            let custom = child.kind == 28 && child.plugin_id.is_empty();
+                            let plugin = if child.is_hosted_effect() {
+                                Some(child.plugin_id.parse().ok()?)
+                            } else if slot.is_some() && custom {
+                                None
+                            } else {
+                                return None;
+                            };
+                            Some(Programmed {
                                 chain,
                                 slot,
-                                plugin: child.plugin_id.parse().ok()?,
+                                plugin,
                                 chain_name: label.clone(),
                             })
                         }),
@@ -242,16 +416,18 @@ impl Macros {
             if instrument.plugin_id.is_empty() {
                 if let Some(nested) = instrument.payload.rack() {
                     targets.extend(nested.macro_names.iter().enumerate().map(
-                        |(parameter, name)| Target {
-                            label: if name.is_empty() {
-                                format!("{label} • Drum Rack • Macro {}", parameter + 1)
-                            } else {
-                                format!("{label} • Drum Rack • {name}")
-                            },
-                            address: (chain as i32, -1, parameter as i32),
-                            edit: RackMappingTarget::Instrument { chain, parameter },
-                            min: 0.0,
-                            max: 1.0,
+                        |(parameter, name)| {
+                            Target::new(
+                                if name.is_empty() {
+                                    format!("{label} • Drum Rack • Macro {}", parameter + 1)
+                                } else {
+                                    format!("{label} • Drum Rack • {name}")
+                                },
+                                (chain as i32, -1, parameter as i32),
+                                RackMappingTarget::Instrument { chain, parameter },
+                                0.0,
+                                1.0,
+                            )
                         },
                     ));
                 } else if let Some(params) = chains[chain]
@@ -266,16 +442,16 @@ impl Macros {
                 {
                     for param in params {
                         let parameter = param.index;
-                        targets.push(Target {
-                            label: format!(
+                        targets.push(Target::new(
+                            format!(
                                 "{label} • Instrument • {}",
                                 super::device_name(param.name())
                             ),
-                            address: (chain as i32, -1, parameter as i32),
-                            edit: RackMappingTarget::Instrument { chain, parameter },
-                            min: 0.0,
-                            max: 1.0,
-                        });
+                            (chain as i32, -1, parameter as i32),
+                            RackMappingTarget::Instrument { chain, parameter },
+                            0.0,
+                            1.0,
+                        ));
                     }
                 }
             }
@@ -303,20 +479,23 @@ impl Macros {
                     .take(MAPPING_LIMIT - targets.len())
                 {
                     targets.push(Target {
-                        label: format!(
-                            "{label} • {} {} • {}",
-                            super::device_name(slug),
-                            slot + 1,
-                            info.name
-                        ),
-                        address: (chain as i32, slot as i32, parameter as i32),
-                        edit: RackMappingTarget::Audio {
-                            chain,
-                            slot,
-                            parameter,
-                        },
-                        min: info.minimum,
-                        max: info.maximum,
+                        view: info.flags & ndms_effects::ParameterInfo::EDITOR_VIEW != 0,
+                        ..Target::new(
+                            format!(
+                                "{label} • {} {} • {}",
+                                super::device_name(slug),
+                                slot + 1,
+                                info.name
+                            ),
+                            (chain as i32, slot as i32, parameter as i32),
+                            RackMappingTarget::Audio {
+                                chain,
+                                slot,
+                                parameter,
+                            },
+                            info.minimum,
+                            info.maximum,
+                        )
                     });
                 }
             }
@@ -337,22 +516,22 @@ impl Macros {
                     .filter_map(|parameter| kind.param(parameter).map(|info| (parameter, info)))
                     .take(MAPPING_LIMIT - targets.len())
                 {
-                    targets.push(Target {
-                        label: format!(
+                    targets.push(Target::new(
+                        format!(
                             "{label} • {} {} • {}",
                             super::device_name(kind.slug()),
                             slot + 1,
                             info.name
                         ),
-                        address: (chain as i32, -1000 - slot as i32, parameter as i32),
-                        edit: RackMappingTarget::Midi {
+                        (chain as i32, -1000 - slot as i32, parameter as i32),
+                        RackMappingTarget::Midi {
                             chain,
                             slot,
                             parameter,
                         },
-                        min: info.min,
-                        max: info.max,
-                    });
+                        info.min,
+                        info.max,
+                    ));
                 }
             }
             if targets.len() >= MAPPING_LIMIT {
@@ -364,8 +543,9 @@ impl Macros {
             names: rack.macro_names.clone(),
             values: rack.macro_values,
             mappings: rack.mappings.clone(),
+            groups: pad_groups(rack, &targets),
             targets,
-            hosted,
+            programmed,
         }
     }
 
@@ -585,31 +765,40 @@ impl Macros {
         }
     }
 
-    fn map_hosted(
+    /// Show the parameters that a plug-in or Custom effect brings. Returns false for other devices.
+    fn map_programmed(
         &self,
         ui: &mut Ui,
         chain: usize,
         address: ChildAddress,
         edit: &mut RackEditor<'_>,
-    ) {
-        let slot = (address.kind == DeviceKind::Audio).then_some(address.slot);
-        let targets = self
-            .hosted
+    ) -> bool {
+        let slot = match address.kind {
+            DeviceKind::Instrument => None,
+            DeviceKind::Audio => Some(address.slot),
+            DeviceKind::Midi => return false,
+        };
+        let device = self
+            .programmed
             .iter()
-            .find(|hosted| (hosted.chain, hosted.slot) == (chain, slot))
-            .and_then(|hosted| hosted.targets(edit));
-        let Some(targets) = targets else {
-            ui.label(theme::secondary("No available controls."))
-                .on_hover_text(LOAD_HOSTED);
-            return;
+            .find(|device| (device.chain, device.slot) == (chain, slot));
+        let Some(device) = device else {
+            return false;
+        };
+        let Some(targets) = device.targets(ui.ctx(), edit) else {
+            let label = ui.label(theme::secondary("No available controls."));
+            if device.plugin.is_some() {
+                label.on_hover_text(LOAD_HOSTED);
+            }
+            return true;
         };
         let height = ui.spacing().interact_size.y;
         egui::ScrollArea::vertical()
-            .id_salt("hosted-targets")
+            .id_salt("program-targets")
             .max_height(230.0)
             .show_rows(ui, height, targets.len(), |ui, rows| {
                 for target in &targets[rows] {
-                    self.pick_control(ui, edit, target, None, |ui| {
+                    self.pick_control(ui, edit, target, target.current, |ui| {
                         ui.add_sized(
                             [ui.available_width(), height],
                             egui::Label::new(&target.label).truncate(),
@@ -617,6 +806,7 @@ impl Macros {
                     });
                 }
             });
+        true
     }
 
     /// Without a current value, the mapping covers the whole parameter range.
@@ -707,9 +897,54 @@ impl Macros {
             .add_enabled(enabled, egui::Button::new(title).truncate())
             .clicked()
         {
-            self.assign(index, target, target.min, target.max, edit);
+            let (min, max) = target.span();
+            self.assign(index, target, min, max, edit);
             ui.close();
         }
+    }
+
+    /// Map every control of the group in one edit. A target on another macro moves here after
+    /// one confirmation; one that is already here takes the group's range.
+    fn map_group(&self, ui: &mut Ui, index: usize, group: &Group, edit: &mut RackEditor<'_>) {
+        let targets = || group.targets.iter().map(|&target| &self.targets[target]);
+        let mut here: Vec<_> = targets()
+            .filter_map(|target| self.mapped(target))
+            .filter(|&mapping| self.mappings[mapping].macro_index == index as i32)
+            .collect();
+        here.sort_unstable_by(|a, b| b.cmp(a));
+        let mapped = targets()
+            .filter(|target| self.mapped(target).is_some())
+            .count();
+        let added = group.targets.len() - mapped;
+        if !ui
+            .add_enabled(
+                self.mappings.len() + added <= MAPPING_LIMIT,
+                egui::Button::new(&group.label).truncate(),
+            )
+            .clicked()
+        {
+            return;
+        }
+        let edits = here
+            .iter()
+            .map(|&index| RackEdit::RemoveMapping { index })
+            .chain(targets().map(|target| {
+                let (min, max) = target.span();
+                RackEdit::AddMapping {
+                    macro_index: index,
+                    target: target.edit,
+                    min: f64::from(min),
+                    max: f64::from(max),
+                }
+            }));
+        if mapped > here.len() {
+            edit.confirm("Reassign", group.label.clone(), edits);
+        } else {
+            for request in edits {
+                edit.apply(request);
+            }
+        }
+        ui.close();
     }
 
     fn add_mapping(&self, ui: &mut Ui, index: usize, edit: &mut RackEditor<'_>) {
@@ -731,27 +966,41 @@ impl Macros {
             let filter = search.to_lowercase();
             ui.data_mut(|data| data.insert_temp(key, search));
             let loaded: Vec<_> = self
-                .hosted
+                .programmed
                 .iter()
-                .map(|hosted| hosted.targets(edit))
+                .map(|device| device.targets(ui.ctx(), edit))
                 .collect();
-            if loaded.iter().any(Option::is_none) {
+            let mut devices = self.programmed.iter().zip(&loaded);
+            if devices.any(|(device, found)| device.plugin.is_some() && found.is_none()) {
                 ui.label(theme::secondary(LOAD_HOSTED));
             }
+            let matches = |label: &str| label.to_lowercase().contains(&filter);
+            let groups: Vec<_> = self
+                .groups
+                .iter()
+                .filter(|group| matches(&group.label))
+                .collect();
             let choices: Vec<_> = self
                 .targets
                 .iter()
+                .filter(|target| !target.view)
                 .chain(loaded.iter().flatten().flatten())
-                .filter(|target| target.label.to_lowercase().contains(&filter))
+                .filter(|target| matches(&target.label))
                 .collect();
             let row_height = ui.spacing().interact_size.y;
             egui::ScrollArea::vertical().max_height(230.0).show_rows(
                 ui,
                 row_height,
-                choices.len(),
+                groups.len() + choices.len(),
                 |ui, rows| {
-                    for target in &choices[rows] {
-                        self.map_target(ui, index, target, &target.label, edit);
+                    for row in rows {
+                        match row.checked_sub(groups.len()) {
+                            None => self.map_group(ui, index, groups[row], edit),
+                            Some(row) => {
+                                let target = choices[row];
+                                self.map_target(ui, index, target, &target.label, edit);
+                            }
+                        }
                     }
                 },
             );
@@ -767,11 +1016,11 @@ impl Macros {
         position: Option<f32>,
     ) {
         let address = (mapping.chain, mapping.device, mapping.parameter);
-        let hosted = self
-            .hosted
+        let device = self
+            .programmed
             .iter()
-            .find(|hosted| (hosted.chain as i32, hosted.device()) == (address.0, address.1));
-        let loaded = hosted.and_then(|hosted| hosted.targets(edit));
+            .find(|device| (device.chain as i32, device.device()) == (address.0, address.1));
+        let loaded = device.and_then(|device| device.targets(ui.ctx(), edit));
         let target = self
             .targets
             .iter()
@@ -855,7 +1104,7 @@ impl Macros {
                             curve,
                         });
                     }
-                } else if hosted.is_some() {
+                } else if device.is_some_and(|device| device.plugin.is_some()) {
                     ui.label(theme::secondary(LOAD_HOSTED));
                 } else {
                     ui.label(theme::secondary("Saved target is read-only."));

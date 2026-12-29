@@ -1225,7 +1225,7 @@ impl GridControls<'_> {
             && let Some(drop) =
                 crate::devices_editor::factory_kits::KitDrop::take(ui, rect, self.stamp, track)
         {
-            self.input.kit_drop = Some(drop);
+            self.input.kit_drop = Some(drop.on_column());
         }
     }
 

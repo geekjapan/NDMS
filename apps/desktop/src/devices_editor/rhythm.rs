@@ -139,6 +139,7 @@ pub(super) fn show(
                 }
                 let response = ui.add(egui::Button::selectable(voice == pad, text).truncate());
                 sample_drop(ui, &response, chain, pad);
+                super::factory_kits::KitDrop::swallow(ui, response.rect);
                 response.context_menu(|ui| {
                     let voice = pad;
                     if ui.button("Load sample…").clicked() {

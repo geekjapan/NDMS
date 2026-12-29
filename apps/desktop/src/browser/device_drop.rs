@@ -675,6 +675,15 @@ impl Request {
                 None => (36..52).find(free).ok_or("All 16 drum pads are used."),
             }
         };
+        // Any instrument that lands on a filled pad replaces the whole pad (RackCardView.Drum.cs:802-815).
+        let mut replace_pad = |index: usize| {
+            let trigger = rack.chains[index].trigger;
+            if !(36..100).contains(&trigger) {
+                return Err("Drop onto a pad in banks C1 to C4.");
+            }
+            *confirmation = Some("Replace this drum pad, including its effects and mappings?");
+            Ok(trigger as u8)
+        };
         if let Source::Plugin(stage, plugin_id, _) = self.source {
             if let RackPlacement::Chain(index) = target.placement
                 && index >= rack.chains.len()
@@ -700,14 +709,9 @@ impl Request {
             let (chain, note) = match (target.kind, target.placement) {
                 (RackKind::Drum, RackPlacement::NewChain { pad }) => (next, Some(free_pad(pad)?)),
                 (RackKind::Drum, RackPlacement::Chain(index)) => {
-                    let trigger = rack.chains[index].trigger;
-                    if !(36..100).contains(&trigger) {
-                        return Err("Drop onto a pad in banks C1 to C4.".into());
-                    }
-                    *confirmation =
-                        Some("Replace this drum pad, including its effects and mappings?");
+                    let note = replace_pad(index)?;
                     push(RackEdit::RemoveChain { chain: index });
-                    (next - 1, Some(trigger as u8))
+                    (next - 1, Some(note))
                 }
                 _ => (next, None),
             };
@@ -736,19 +740,29 @@ impl Request {
                 }
                 (chain, 0)
             }
+            RackPlacement::Chain(chain)
+                if instrument
+                    && target.kind == RackKind::Drum
+                    && !self.source.is_preset()
+                    && chain < rack.chains.len() =>
+            {
+                let note = replace_pad(chain)?;
+                let last = rack.chains.len() - 1;
+                push(RackEdit::RemoveChain { chain });
+                push(RackEdit::AddChain {
+                    instrument_kind: Some(builtin),
+                });
+                push(RackEdit::SetChainTrigger { chain: last, note });
+                (last, 0)
+            }
             RackPlacement::Chain(chain) => {
                 let current = rack
                     .chains
                     .get(chain)
                     .ok_or("The rack chain no longer exists.")?;
                 if instrument {
-                    if !current.instrument.plugin_id.is_empty()
-                        || current.instrument.kind == 20
-                        || current.instrument.payload.rack().is_some()
-                    {
-                        return Err("Use a new chain to keep the current rack, hosted or Custom instrument.".into());
-                    }
-                    let clear_mappings = current.instrument.kind != builtin
+                    let clear_mappings = (current.instrument.kind != builtin
+                        || current.instrument.payload.rack().is_some())
                         && rack
                             .mappings
                             .iter()
@@ -761,7 +775,10 @@ impl Request {
                             chain,
                             instrument_kind: -1,
                         });
-                    } else if current.instrument.kind >= 0 || current.sampler.is_some() {
+                    } else if current.instrument.kind >= 0
+                        || !current.instrument.plugin_id.is_empty()
+                        || current.sampler.is_some()
+                    {
                         *confirmation = Some("Replace the instrument on this rack chain?");
                     }
                     let same_preset_kind =
@@ -834,7 +851,9 @@ impl RackTarget {
                     matches!(self.kind, RackKind::Instrument | RackKind::Drum)
                 }
                 Source::Plugin(DeviceKind::Audio, ..) => {
-                    self.kind == RackKind::Audio && self.outer_chain.is_none()
+                    self.kind != RackKind::Midi
+                        && (self.kind != RackKind::Drum
+                            || matches!(self.placement, RackPlacement::Chain(_)))
                 }
                 _ => false,
             };
@@ -1006,6 +1025,8 @@ pub(crate) fn highlight(ui: &Ui, rect: Rect, insert_at: Option<f32>) {
     }
 }
 
+#[cfg(test)]
+mod chain_tests;
 #[cfg(test)]
 mod grain_tests;
 

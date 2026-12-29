@@ -1018,10 +1018,11 @@ impl DeviceEditor {
         let node = &tracks[index];
         self.track_selection(Some((session.stamp().generation, track)));
 
-        ui.add(egui::Label::new(theme::strong(track_name(node, index), 15.0)).truncate());
+        let title =
+            ui.add(egui::Label::new(theme::strong(track_name(node, index), 15.0)).truncate());
         clipboard::show_notice(ui, session);
         ui.separator();
-        ScrollArea::vertical()
+        let chain = ScrollArea::vertical()
             .id_salt(("device-chain", track))
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -1212,6 +1213,15 @@ impl DeviceEditor {
                     self.select_one(None);
                 }
             });
+        // A kit released on none of the cards' own targets loads into the shown track.
+        if let Some(drop) = factory_kits::KitDrop::take(
+            ui,
+            title.rect.union(chain.inner_rect),
+            session.stamp(),
+            Some(track),
+        ) {
+            drop.enqueue(ui.ctx(), session);
+        }
         self.aurora
             .retain(session.stamp(), selected_track, self.selected);
         if ui.is_enabled() {
@@ -1792,7 +1802,7 @@ impl DeviceEditor {
             return;
         }
         if let Some(rack_kind) = rack_kind(card) {
-            let plugins = if rack_kind == ndms_racks::RackKind::Audio {
+            let plugins = if rack_kind != ndms_racks::RackKind::Midi {
                 self.browser_plugin_catalog(chain.session.stamp().generation)
             } else {
                 Vec::new()
@@ -1805,7 +1815,6 @@ impl DeviceEditor {
                 racks::RackSurface {
                     dock,
                     meters: self.device_meters.as_ref(),
-                    drum_audition: !in_window,
                     plugins: &plugins,
                     plugin_visibility: &self.rack_plugin_visibility,
                     #[cfg(any(

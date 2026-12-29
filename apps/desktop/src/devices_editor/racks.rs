@@ -37,7 +37,6 @@ pub(super) struct RackInspector {
 pub(super) struct RackSurface<'a> {
     pub(super) dock: Option<DockControls>,
     pub(super) meters: Option<&'a crate::playback::DeviceMeters>,
-    pub(super) drum_audition: bool,
     pub(super) plugins: &'a [ndms_plugins::PluginDescriptor],
     #[cfg(any(
         target_os = "macos",

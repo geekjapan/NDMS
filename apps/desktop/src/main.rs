@@ -275,12 +275,14 @@ impl AfterExit {
     fn finish(self, cli_safe_graphics: bool) -> std::io::Result<()> {
         let restart = if let Some((settings, project)) = self.restart {
             let project = project.map(std::path::absolute).transpose()?;
-            Some(startup::restart_command(
+            let mut command = startup::restart_command(
                 std::env::current_exe()?,
                 project,
                 cli_safe_graphics,
                 settings,
-            ))
+            );
+            settings::graphics::clear_restart_override(&mut command);
+            Some(command)
         } else {
             None
         };
@@ -1908,8 +1910,29 @@ impl Desktop {
             ctx.request_repaint();
             return;
         }
+        // Devices added after the others leave every slot a detached child window shows in place.
+        let before = plan
+            .commands
+            .iter()
+            .all(|command| {
+                matches!(
+                    command,
+                    Command::EditRack { edit, .. } | Command::EditNestedDrumRack { edit, .. }
+                        if matches!(
+                            edit,
+                            ndms_session::RackEdit::AddChain { .. }
+                                | ndms_session::RackEdit::AddChild { .. }
+                                | ndms_session::RackEdit::AddHostedEffect { .. }
+                        )
+                )
+            })
+            .then(|| workspace.session.document_identity());
         if !self.edit_device_commands(ctx, Some(plan.stamp), &plan.commands, true) {
             return;
+        }
+        if let (Some(before), Some(workspace)) = (before, &self.workspace) {
+            self.device_editor
+                .finish_rack_sample_assignment(&workspace.session, &before);
         }
         if let Some(key) = palette::browser_usage(&plan.commands) {
             self.palette_usage.record(key, false);

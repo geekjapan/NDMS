@@ -453,6 +453,11 @@ impl DeviceEditor {
             });
         let mut preset_id = child_page.and_then(|(_, preset)| preset);
         let mut child_commands = Vec::new();
+        let plugins = if child_page.is_some_and(|(page, _)| page.drum_rack.is_some()) {
+            self.browser_plugin_catalog(session.stamp().generation)
+        } else {
+            Vec::new()
+        };
         #[cfg(any(
             target_os = "macos",
             all(
@@ -634,8 +639,7 @@ impl DeviceEditor {
                                     super::racks::RackSurface {
                                         dock: Some(DockControls::window(language)),
                                         meters: self.device_meters.as_ref(),
-                                        drum_audition: false,
-                                        plugins: &[],
+                                        plugins: &plugins,
                                         plugin_visibility: &self.rack_plugin_visibility,
                                         #[cfg(any(
                                             target_os = "macos",

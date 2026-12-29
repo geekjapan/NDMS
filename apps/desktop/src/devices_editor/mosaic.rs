@@ -433,7 +433,7 @@ pub(crate) fn take_audition(ctx: &egui::Context, session: &ProjectSession) -> Op
     let Target::Track { track, device } = held.target else {
         return None;
     };
-    if held.frame != ctx.cumulative_frame_nr()
+    if held.frame != ctx.cumulative_frame_nr_for(egui::ViewportId::ROOT)
         || held.stamp != session.stamp()
         || session.device_id(track, DeviceKind::Instrument, 0) != Some(device)
     {
