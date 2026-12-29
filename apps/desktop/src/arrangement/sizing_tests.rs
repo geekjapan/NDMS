@@ -142,6 +142,7 @@ fn f0170_alt_on_a_height_preset_sizes_every_track_but_no_return() {
         &ui.ctx,
         false,
     ));
+    rows_of_72(&mut ui);
     let mut choose = |track: &str, preset: &str, modifiers| {
         let header = widget(&ui.frame(vec![]), track).center();
         let secondary = |pressed| Event::PointerButton {
