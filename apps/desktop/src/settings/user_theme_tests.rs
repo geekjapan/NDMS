@@ -170,7 +170,7 @@ fn f1916_appearance_discovers_user_themes_and_previews_with_cancel_and_persisten
 
 #[cfg(unix)]
 #[test]
-fn f1916_theme_discovery_refuses_links_and_bounds_files_and_directory_entries() {
+fn f1916_theme_discovery_refuses_links_and_large_files_and_sorts_by_name() {
     use std::os::unix::fs::symlink;
     use theme::user::UserThemes;
 
@@ -210,12 +210,24 @@ fn f1916_theme_discovery_refuses_links_and_bounds_files_and_directory_entries() 
         assert_eq!(result.problems.len(), 1);
     }
 
+    // ThemeFolder.cs:28 reads every file, and NotaColourTheme.cs:189 lists the themes by name.
     for index in 0..129 {
         fs::File::create(themes.join(index.to_string())).unwrap();
+        let name = format!("theme {:03}", 128 - index);
+        let file = themes.join(format!("many-{index:03}.json"));
+        write_theme(&file, &format!("many-{index}"), &name, "dark", "#172538");
     }
+    write_theme(&themes.join("zz.json"), "first", "THEME", "dark", "#172538");
     let result = UserThemes::scan(&themes);
-    assert!(result.choices.is_empty());
-    assert!(result.problems[0].1.contains("exceeds"));
+    assert_eq!(result.problems.len(), 3);
+    let names: Vec<_> = result
+        .choices
+        .iter()
+        .map(|theme| theme.data()["name"].as_str().unwrap().to_owned())
+        .collect();
+    let mut expected = vec!["THEME".to_owned()];
+    expected.extend((0..129).map(|index| format!("theme {index:03}")));
+    assert_eq!(names, expected);
 }
 
 #[test]
