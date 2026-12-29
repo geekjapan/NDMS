@@ -1762,3 +1762,45 @@ fn a_device_judges_silence_over_a_whole_nota_call() {
         }
     }
 }
+
+#[test]
+fn an_eighteen_db_bell_uses_two_stages() {
+    // Rendered by Nota at ea4778c2 (EqFilterBank.cpp 310-311): Bell, 1 kHz, +12 dB, 18 dB/oct.
+    let tone = |hz: f64, i: usize| match i {
+        300..1300 => (0.5 * (std::f64::consts::TAU * hz * i as f64 / f64::from(RATE)).sin()) as f32,
+        _ => 0.0,
+    };
+    let tones: Vec<Frame> = (0..2400)
+        .map(|i| [tone(440.0, i), tone(660.0, i)])
+        .collect();
+    let mut params: Vec<_> = ndms_effects::builtin_parameters(0)
+        .unwrap()
+        .iter()
+        .map(|parameter| parameter.default)
+        .collect();
+    (params[15], params[17], params[18], params[43]) = (1.0, 1000.0, 12.0, 4.0);
+    let (_dir, doc) = bundle(
+        json!({"formatVersion":39, "mixer":{"panLaw":"balance"}, "tracks":[{
+            "volume":1, "pan":0, "audioClips":[{"sample":"samples/tones.wav", "startBeat":0}],
+            "devices":[{"builtinKind":0, "params":params}]
+        }]}),
+        &[("tones.wav", &tones)],
+    );
+    let pcm = Renderer::prepare(&doc, RATE)
+        .unwrap()
+        .render(tones.len(), 256)
+        .unwrap()
+        .frames;
+    for (frame, expected) in [
+        (330, [0.5782478, -0.6703538]),
+        (711, [-0.5359527, -0.894284]),
+        (1200, [0.4784216, -0.5735804]),
+    ] {
+        for (sample, expected) in pcm[frame].into_iter().zip::<Frame>(expected) {
+            assert!(
+                (sample - expected).abs() < 2e-5,
+                "frame {frame}: {sample} != {expected}"
+            );
+        }
+    }
+}
