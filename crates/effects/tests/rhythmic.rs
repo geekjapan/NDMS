@@ -481,3 +481,46 @@ fn shutter_follows_external_tempo_and_runs_when_transport_stops() {
     }
     block(2.0, 60.0, true, 0.25, 499.0 / 8000.0, 60.0);
 }
+
+#[test]
+fn beat_repeat_stops_scheduled_bursts_but_holds_the_manual_slice_until_release() {
+    let rate = 8000;
+    let mut effect = prepare(11, &[0., 0., 0.6, 0., 1., 1.], rate);
+    let observer = effect.enable_observation().unwrap();
+    let mut scope = [0.; 352];
+    let stopped = ProcessContext {
+        playing: false,
+        ..context(3000, rate, None)
+    };
+    let mut signal = vec![[0.3, -0.2]; 2600];
+    process(&mut effect, &mut signal, context(0, rate, None));
+    observer.read_scope(&mut scope);
+    assert_eq!(scope[3], 2.);
+    let position = scope[7];
+    let mut block = [[0.; 2]; 128];
+    process(&mut effect, &mut block, stopped);
+    observer.read_scope(&mut scope);
+    assert_eq!(scope[24], 0.);
+    assert_eq!(scope[7], position);
+    assert_eq!(scope[3], 0.);
+    assert_eq!(block, [[0.; 2]; 128]);
+
+    effect.set_parameter(15, 1.);
+    let mut slice = [[0.25, -0.1]; 500];
+    process(&mut effect, &mut slice, stopped);
+    for _ in 0..22 {
+        block.fill([0.; 2]);
+        process(&mut effect, &mut block, stopped);
+        assert!(block.iter().any(|f| f[0] > 0.24 && f[1] < -0.09));
+    }
+    observer.read_scope(&mut scope);
+    assert_eq!((scope[3], scope[18], scope[24]), (2., 1., 0.));
+    effect.set_parameter(15, 0.);
+    block.fill([0.; 2]);
+    process(&mut effect, &mut block, stopped);
+    assert_eq!(block, [[0.; 2]; 128]);
+    process(&mut effect, &mut block, context(12_000, rate, None));
+    observer.read_scope(&mut scope);
+    assert_eq!((scope[3], scope[18], scope[24]), (0., 0., 1.));
+    assert_eq!(scope[23], 2.);
+}

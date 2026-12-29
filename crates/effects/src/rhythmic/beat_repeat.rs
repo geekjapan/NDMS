@@ -348,7 +348,7 @@ impl Processor for BeatRepeat {
         let mask = self.ring.len() - 1;
         let meter_release = (-1.0 / (0.080 * self.rate)).exp() as f32;
         if let Some(meter) = &mut self.meter {
-            meter.timelining = context.beat.is_finite();
+            meter.timelining = context.playing;
             meter.clock[1] = (2.0 * interval) as f32;
             meter.clock[2] = interval as f32;
             meter.clock[3] = context.bpm as f32;
@@ -364,14 +364,21 @@ impl Processor for BeatRepeat {
             if relative.is_finite() {
                 self.meter_phase = (relative - index) as f32;
             }
-            if self.interval.is_some_and(|previous| index > previous) && !hold {
-                if chance > 0.0 && self.random() < chance {
-                    self.start_burst(interval, spb, false);
-                } else if let Some(meter) = &mut self.meter {
-                    meter.skipped = meter.skipped.saturating_add(1);
+            if context.playing {
+                if self.interval.is_some_and(|previous| index > previous) && !hold {
+                    if chance > 0.0 && self.random() < chance {
+                        self.start_burst(interval, spb, false);
+                    } else if let Some(meter) = &mut self.meter {
+                        meter.skipped = meter.skipped.saturating_add(1);
+                    }
+                }
+                self.interval = Some(index);
+            } else {
+                self.interval = None;
+                if self.burst.as_ref().is_some_and(|burst| !burst.forced) {
+                    self.burst = None;
                 }
             }
-            self.interval = Some(index);
 
             if std::mem::take(&mut self.manual) {
                 self.start_burst(interval, spb, false);
