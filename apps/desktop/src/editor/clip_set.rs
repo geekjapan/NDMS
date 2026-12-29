@@ -108,11 +108,18 @@ pub(super) struct ClipSet<'a> {
     pub(super) references: Vec<OpenClip<'a>>,
     track_mode: bool,
     pub(super) origin: f64,
+    pub(super) bar_beats: f64,
     pub(super) length: f64,
 }
 
 impl<'a> ClipSet<'a> {
     pub(super) fn new(primary: SelectedClip<'a>, editor: &Editor) -> Option<Self> {
+        // Nota's roll counts the transport numerator even when the pointer grid
+        // follows a meter track. Multi-clip origin and Quantize use this same bar.
+        let bar_beats = primary.session.document().manifest()["transport"]["timeSigNumerator"]
+            .as_u64()
+            .unwrap_or(4)
+            .clamp(1, 32) as f64;
         if primary.session_slot.is_some() {
             let active = OpenClip::new(primary, false)?;
             return Some(Self {
@@ -121,6 +128,7 @@ impl<'a> ClipSet<'a> {
                 references: Vec::new(),
                 track_mode: false,
                 origin: primary.clip.start,
+                bar_beats,
                 length: primary.clip.end - primary.clip.start,
             });
         }
@@ -207,11 +215,10 @@ impl<'a> ClipSet<'a> {
         }
         let (origin, length) = if track_mode || clips.len() > 1 {
             let earliest = clips[0].target.clip.start;
-            let meter = &primary.song.meter;
             let origin = if track_mode {
                 0.0
             } else {
-                meter.beat_at_bar(meter.bar_at_beat(earliest)).min(earliest)
+                (earliest / bar_beats + EPS).floor() * bar_beats
             };
             let end = clips
                 .iter()
@@ -227,6 +234,7 @@ impl<'a> ClipSet<'a> {
             references,
             track_mode,
             origin,
+            bar_beats,
             length,
         })
     }

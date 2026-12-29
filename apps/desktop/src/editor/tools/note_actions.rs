@@ -254,14 +254,7 @@ impl Editor {
         } else {
             self.selected_roll_notes(clips, None)
         };
-        let bar = clips
-            .active
-            .target
-            .song
-            .meter
-            .at_beat(clips.origin)
-            .marker
-            .beats_per_bar();
+        let bar = clips.bar_beats;
         for n in members {
             let (at, lo, hi) = if clips.multi() {
                 let Some(onset) = n.clip.arrangement_onset(n.note) else {
@@ -292,16 +285,20 @@ impl Editor {
                 start + bar
             };
             let index = (at - start) / step;
-            let mut q = (start + index.round_ties_even() * step).min(end);
+            let lower = start + index.floor() * step;
+            let upper = (start + index.ceil() * step).min(end);
+            // The last interval may be short. Its far end is a candidate even
+            // before rounding would reach it, and an exact tie stays in this bar.
+            let mut q = if upper == end {
+                if end - at < at - lower { end } else { lower }
+            } else {
+                start + index.round_ties_even() * step
+            };
             if selected_only && !(lo..=hi).contains(&q) {
-                q = [
-                    start + index.floor() * step,
-                    (start + index.ceil() * step).min(end),
-                ]
-                .into_iter()
-                .filter(|b| (lo..=hi).contains(b))
-                .min_by(|a, b| (at - a).abs().total_cmp(&(at - b).abs()))
-                .unwrap_or(at);
+                q = [lower, upper]
+                    .into_iter()
+                    .find(|b| (lo..=hi).contains(b))
+                    .unwrap_or(at);
             }
             let delta = (at + (q - at) * strength).clamp(lo, hi) - at;
             if delta.abs() > 1e-9 {
