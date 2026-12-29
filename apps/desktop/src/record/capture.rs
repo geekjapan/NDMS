@@ -1574,7 +1574,8 @@ impl Capture {
                     }
                 }
             }
-            SessionEventKind::SceneClip { .. }
+            SessionEventKind::TakeTempo { .. }
+            | SessionEventKind::SceneClip { .. }
             | SessionEventKind::QueuedClip { .. }
             | SessionEventKind::ActiveSlotSnapshot { .. } => {}
             SessionEventKind::PassStarted { clock, .. } => {
