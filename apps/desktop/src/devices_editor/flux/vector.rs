@@ -4,7 +4,11 @@
 use eframe::egui::{self, Align2, PointerButton, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui};
 use ndms_session::Stamp;
 
-use crate::{mixer, theme};
+use super::super::{
+    Card, Chain,
+    parameters::{instrument_number, record_touch},
+};
+use crate::theme;
 
 const HEIGHT: f32 = 132.0;
 const INSET: f32 = 7.0;
@@ -17,11 +21,14 @@ struct Gesture {
 
 pub(super) fn show(
     ui: &mut Ui,
-    stamp: Stamp,
+    card: Card<'_>,
+    chain: Chain<'_>,
+    indices: [usize; 2],
     origin: [f64; 2],
     defaults: [f64; 2],
     effective: Option<[f32; 2]>,
 ) -> [f64; 2] {
+    let stamp = chain.session.stamp();
     let (bounds, response) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), HEIGHT),
         Sense::click_and_drag(),
@@ -67,6 +74,9 @@ pub(super) fn show(
                 f64::from(((at.y - plot.top()) / plot.height()).clamp(0.0, 1.0)),
             ]
         };
+        for (index, value) in indices.into_iter().zip(display) {
+            record_touch(ui, card, chain, index, Some((value, released)));
+        }
         if released {
             next = display;
         }
@@ -87,7 +97,9 @@ pub(super) fn show(
         ui.horizontal_wrapped(|ui| {
             for (axis, label) in ["Vector X", "Vector Y"].into_iter().enumerate() {
                 ui.label(theme::secondary(label));
-                if let Some(value) = mixer::number(ui, display[axis], 0.0..=1.0, 0.004, 3, label) {
+                if let Some(value) =
+                    instrument_number(ui, card, chain, indices[axis], display[axis], label)
+                {
                     next[axis] = value;
                 }
             }

@@ -248,6 +248,21 @@ pub(super) fn parameter_groups(
     }
 }
 
+pub(super) fn instrument_number(
+    ui: &mut Ui,
+    card: Card<'_>,
+    chain: Chain<'_>,
+    index: usize,
+    value: f64,
+    label: &str,
+) -> Option<f64> {
+    let (changed, response, touch) =
+        mixer::number_response_with_touch(ui, value, 0.0..=1.0, 0.004, 3, label);
+    record_touch(ui, card, chain, index, touch);
+    instrument_control(ui, &response, card, chain, index);
+    changed
+}
+
 pub(super) fn instrument_control(
     ui: &Ui,
     response: &egui::Response,

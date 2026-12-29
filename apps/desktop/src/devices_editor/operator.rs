@@ -6,7 +6,7 @@ use eframe::egui::{self, Align2, Pos2, Rect, Sense, Stroke, StrokeKind, Ui};
 use ndms_session::{Command, Stamp};
 
 use super::{Card, Chain, filter_graph, parameters::Parameter};
-use crate::{mixer, theme};
+use crate::theme;
 
 #[cfg(test)]
 mod tests;
@@ -93,17 +93,14 @@ pub(super) fn show(
         if let Some((feedback_index, feedback)) = parameter("feedback") {
             ui.horizontal_wrapped(|ui| {
                 ui.label("Feedback");
-                let (value, response, touch) = mixer::number_response_with_touch(
+                if let Some(value) = super::parameters::instrument_number(
                     ui,
+                    card,
+                    chain,
+                    feedback_index,
                     feedback,
-                    0.0..=1.0,
-                    0.004,
-                    3,
                     "Feedback",
-                );
-                super::parameters::record_touch(ui, card, chain, feedback_index, touch);
-                super::parameters::instrument_control(ui, &response, card, chain, feedback_index);
-                if let Some(value) = value {
+                ) {
                     commands.push(edit(feedback_index, value));
                 }
             });

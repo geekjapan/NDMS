@@ -246,3 +246,68 @@ fn actual_rendered_sidechain_reaches_the_react_card() {
     assert!(!stale.shapes.iter().any(|shape| matches!(&shape.shape,
         Shape::Rect(bar) if bar.fill == theme::TRACKS[0])));
 }
+
+#[test]
+fn vector_pad_records_both_axes_during_the_drag_and_undo_removes_the_take() {
+    use crate::{Action, Desktop, Workspace};
+    let Harness {
+        ctx,
+        mut editor,
+        session,
+        track,
+    } = Harness::new();
+    let mut app = Desktop::empty(None, vec![]);
+    let mut workspace = Workspace::new(session.document().clone(), &ctx, false);
+    workspace.session = session;
+    app.workspace = Some(workspace);
+    app.dispatch(Action::ToggleTempoRecording, &ctx);
+    app.playback.playing = true;
+    let mut frame = |app: &mut Desktop, beat: f64, events| {
+        app.playback.beat = beat;
+        let session = &app.workspace.as_ref().unwrap().session;
+        let stamp = session.stamp();
+        let (output, commands) =
+            editor::frame_with_events_at_height(&ctx, &mut editor, session, track, events, 1050.);
+        app.record_parameter_drags(&ctx);
+        if !commands.is_empty() {
+            app.dispatch(Action::PanelCommands(stamp, commands), &ctx);
+        }
+        output
+    };
+    let plot = pad(&frame(&mut app, 0., vec![]));
+    let from = plot.center();
+    let at = plot.left_top() + plot.size() * egui::vec2(0.75, 0.125);
+    let end = plot.left_top() + plot.size() * egui::vec2(0.25, 0.875);
+    frame(
+        &mut app,
+        1.,
+        vec![Event::PointerMoved(from), pointer(from, true)],
+    );
+    frame(&mut app, 2., vec![Event::PointerMoved(at)]);
+    frame(
+        &mut app,
+        3.,
+        vec![Event::PointerMoved(end), pointer(end, false)],
+    );
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    let lanes = &session.document().manifest()["tracks"][0]["automation"];
+    assert_eq!(lanes.as_array().unwrap().len(), 2);
+    for (id, value) in [("vecx", 0.75), ("vecy", 0.125)] {
+        let row = lanes
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|lane| lane["pluginParamId"] == id)
+            .unwrap();
+        assert!(
+            row["points"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["beat"] == 2. && p["value"] == value),
+            "{row}"
+        );
+    }
+    session.undo(session.stamp()).unwrap();
+    assert!(session.document().manifest()["tracks"][0]["automation"].is_null());
+}
