@@ -2701,3 +2701,5 @@ fn shapes_command_targets_a_shift_drag_even_when_it_contains_no_points() {
     session.redo(session.stamp()).unwrap();
     assert_eq!(session.document().manifest(), &inserted);
 }
+
+mod linked_edits;

@@ -34,7 +34,6 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             let pos = position(edit, *clip, ClipKind::Audio)?;
             let clip = edit.clip_mut(pos)?;
             if clip["reversed"].as_bool().unwrap_or(false) != *reversed {
-                ensure_simple(clip, &["retainedTiming", "takeId"])?;
                 object(clip, "audio clip")?.insert("reversed".into(), json!(reversed));
             }
         }
