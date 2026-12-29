@@ -821,13 +821,16 @@ impl Processor for Fusion {
         let Some(old) = (previous as &mut dyn std::any::Any).downcast_mut::<Self>() else {
             return false;
         };
-        if !old.is_idle() {
-            std::mem::swap(self, old);
-            std::mem::swap(&mut self.p, &mut old.p);
-            std::mem::swap(&mut self.mode, &mut old.mode);
-            std::mem::swap(&mut self.contour, &mut old.contour);
-            std::mem::swap(&mut self.meter, &mut old.meter);
+        // Wake as for a direct edit. Reset stale buffers but retain the
+        // running sample clock even if the preceding input was silent.
+        if old.is_idle() && self.p != old.p {
+            old.reset_dsp();
         }
+        std::mem::swap(self, old);
+        std::mem::swap(&mut self.p, &mut old.p);
+        std::mem::swap(&mut self.mode, &mut old.mode);
+        std::mem::swap(&mut self.contour, &mut old.contour);
+        std::mem::swap(&mut self.meter, &mut old.meter);
         true
     }
 }

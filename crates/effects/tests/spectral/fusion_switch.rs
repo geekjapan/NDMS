@@ -96,6 +96,36 @@ fn sustained_switches_survive_retargeting_and_irregular_blocks() {
 }
 
 #[test]
+fn fusion_graph_edit_after_idle_preserves_the_hop_clock() {
+    let prepare = |algorithm| {
+        let mut effect = processor(29, 48_000);
+        effect.set_parameter(4, algorithm as f32 / 14.0);
+        effect.set_parameter(5, 0.0);
+        effect
+    };
+    let mut direct = prepare(4);
+    let mut prior = prepare(4);
+    for effect in [&mut direct, &mut prior] {
+        for chunk in vec![[0.0; 2]; 24_317].chunks_mut(128) {
+            effect.process(chunk, context());
+        }
+        assert!(effect.is_idle());
+    }
+    let mut edited = prepare(8);
+    HEAP_OPS.set(0);
+    PROCESSING.set(true);
+    direct.set_parameter(4, 8.0 / 14.0);
+    assert!(edited.continue_morph_from(&mut prior));
+    PROCESSING.set(false);
+    assert_eq!(HEAP_OPS.get(), 0);
+    let mut expected = signal(4096);
+    let mut actual = expected.clone();
+    render_fusion(&mut direct, &mut expected, 128);
+    render_fusion(&mut edited, &mut actual, 128);
+    compare(&expected, &actual, 0.0);
+}
+
+#[test]
 fn fusion_reset_during_warmup_uses_only_the_saved_destination() {
     for (rate, window) in [(44_100, 4096), (96_000, 8192), (192_000, 16_384)] {
         let mut live = processor(29, rate);
