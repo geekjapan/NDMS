@@ -506,7 +506,9 @@ impl Desktop {
                     grants.change,
                 )
                 .map(|mut response| {
-                    grants.performance.append(action, &mut response);
+                    grants
+                        .performance
+                        .append(action, &mut response, &self.mcp.host.midi);
                     response
                 })
         };

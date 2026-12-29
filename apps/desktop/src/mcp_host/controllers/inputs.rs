@@ -113,14 +113,30 @@ impl Inputs {
         Ok(Value::Null)
     }
 
-    pub(super) fn append(&mut self, action: &ControllerAction, response: &mut Value) {
+    pub(super) fn append(
+        &mut self,
+        action: &ControllerAction,
+        response: &mut Value,
+        routes: &crate::mcp_host::midi::Grants,
+    ) {
         match action {
             ControllerAction::Devices => {
                 if let Some(rows) = response.as_array_mut() {
-                    rows.extend(self.ports.values().map(|input| json!({
-                        "uid": input.uid(), "name":ndms_mcp::midi_input_name(&input.port.connection.name),
-                        "enabled": input.enabled, "overLimit": input.enabled && input.activity.is_none(),
-                    })));
+                    rows.extend(self.ports.values().map(|input| {
+                        let mut row = json!({
+                            "uid": input.uid(),
+                            "name": ndms_mcp::midi_input_name(&input.port.connection.name),
+                            "enabled": input.enabled,
+                            "overLimit": input.enabled && input.activity.is_none(),
+                        });
+                        // Route and activity permissions can be withdrawn independently.
+                        if input.enabled
+                            && let Some(uid) = routes.input_uid(&input.port)
+                        {
+                            row["routeUid"] = Value::String(uid);
+                        }
+                        row
+                    }));
                 }
             }
             ControllerAction::Activity => {

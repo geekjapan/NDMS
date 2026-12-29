@@ -392,7 +392,7 @@ static TOOLS: &[Tool] = &[
         "list_midi_devices",
         ["controllers"],
         ControllerView,
-        "List explicitly shared performance inputs, the selected controller and approved test ports. Use the uid to change listening."
+        "List explicitly shared performance inputs, the selected controller and approved test ports. Use uid for listening and routeUid, when separately shared, for track MIDI input."
     ),
     tool!("set_midi_device_enabled", ["controllers"], HostChange, "Start or stop listening to a shared MIDI device by uid. Performance input changes affect playback and recording.", "uid":"string","enabled":"boolean"),
     tool!(

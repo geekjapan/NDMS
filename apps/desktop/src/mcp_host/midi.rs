@@ -209,6 +209,12 @@ impl Grants {
         self.disconnected |= count != self.inputs.len() + self.outputs.len();
     }
 
+    pub(super) fn input_uid(&self, device: &SharedPort) -> Option<String> {
+        let port = self.inputs.get(&device.connection.id)?;
+        (self.sharing && port.matches(Some(&device.connection)))
+            .then(|| format!("midi-input-{}", port.handle))
+    }
+
     pub fn playback_ports(&self) -> impl Iterator<Item = (u64, i32)> + '_ {
         self.outputs
             .iter()

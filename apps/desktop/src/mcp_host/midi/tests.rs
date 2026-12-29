@@ -224,9 +224,11 @@ fn toggle(app: &mut Desktop, ctx: &egui::Context, label: &str) {
             },
             |ctx| {
                 CentralPanel::default().show(ctx, |ui| {
-                    app.mcp.host.midi.show(
+                    app.mcp.host.show(
                         ui,
-                        app.mcp.server.as_ref().unwrap(),
+                        app.mcp.server.as_mut().unwrap(),
+                        &app.recording,
+                        &app.playback,
                         &app.settings.current,
                     );
                 });
@@ -365,5 +367,68 @@ fn f2269_scoped_port_picker_routes_twins_and_forgets_replaced_devices() {
     assert!(!http_tests::publishes(&mut app, "list_midi_outputs"));
     toggle(&mut app, &ctx, "Share saved MIDI routes");
     http_tests::assert_disabled(&call(&mut app, "list_midi_outputs", json!({})));
+    app.stop_mcp();
+}
+
+#[test]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn f2272_link_a_device_to_its_track_handle_only_with_both_grants() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39,"tracks":[{"type":1,"instrument":{"kind":0}}]
+        }))
+        .unwrap();
+    let mut app = http_tests::start(&ctx, dir.path(), "mixer,controllers", document);
+    for id in [11, 12] {
+        app.settings.current.set_performance_midi_input(id, true);
+    }
+    app.settings.set_midi_inventory(Ok(inventory()));
+    let track = app.workspace.as_ref().unwrap().session.track_id(0).unwrap();
+    let call = |app: &mut Desktop, name, args| {
+        http_tests::result(&http_tests::call(app, &ctx, name, args, |_| {}))
+    };
+    let devices = |app: &mut Desktop| call(app, "list_midi_devices", json!({}));
+    toggle(&mut app, &ctx, "Share saved MIDI routes");
+    toggle(&mut app, &ctx, "Share MIDI input Twin (12)");
+    toggle(&mut app, &ctx, "Allow MIDI input edits while stopped");
+    toggle(
+        &mut app,
+        &ctx,
+        "Share this controller input, loaded profile information, and the Session and device selections",
+    );
+    assert_eq!(devices(&mut app), json!([]));
+    toggle(&mut app, &ctx, "Share activity and listening for Twin (11)");
+    toggle(&mut app, &ctx, "Share activity and listening for Twin (12)");
+    let rows = devices(&mut app);
+    assert!(rows[0].get("routeUid").is_none());
+    let route = &rows[1]["routeUid"];
+    assert!(route.is_string());
+    let inputs = call(&mut app, "get_track_midi_input", json!({"trackId":track}));
+    assert_eq!(inputs["selectedInputs"][0]["uid"], *route);
+    call(
+        &mut app,
+        "set_track_midi_input",
+        json!({"trackId":track, "uid":route, "channel":6}),
+    );
+    assert_eq!(
+        app.workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest()["tracks"][0]["midiInputs"][0]["uid"],
+        midi_source_uid(12)
+    );
+    toggle(&mut app, &ctx, "Share MIDI input Twin (12)");
+    let unlinked = devices(&mut app);
+    assert_eq!(unlinked[1]["uid"], rows[1]["uid"]);
+    assert!(unlinked[1].get("routeUid").is_none());
+    toggle(&mut app, &ctx, "Share MIDI input Twin (12)");
+    assert_ne!(devices(&mut app)[1]["routeUid"], *route);
+    toggle(&mut app, &ctx, "Share activity and listening for Twin (12)");
+    assert_eq!(devices(&mut app), json!([rows[0]]));
     app.stop_mcp();
 }
