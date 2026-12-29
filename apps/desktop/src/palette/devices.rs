@@ -1007,7 +1007,7 @@ impl Desktop {
             failure = result.as_ref().err().map(ToString::to_string);
             result
         });
-        self.playback.forget_expected_custom_starters();
+        self.playback.custom_approvals().forget_expected();
         let palette = self.palette.as_mut().unwrap();
         palette.device_notice = failure;
         if palette.device_notice.is_some() {

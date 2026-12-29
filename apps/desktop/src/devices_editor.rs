@@ -1132,30 +1132,6 @@ impl DeviceEditor {
                                 Some(stage),
                                 None,
                             );
-                            // A Custom effect reaches the Master through its approval window.
-                            if !master
-                                && ui.is_enabled()
-                                && stage_label
-                                    .dnd_hover_payload::<crate::custom_devices::library::Drag>()
-                                    .is_some_and(|drag| drag.entry.stage() == stage)
-                            {
-                                ui.painter().rect_stroke(
-                                    stage_label.rect.expand(2.0),
-                                    2.0,
-                                    ui.visuals().selection.stroke,
-                                    egui::StrokeKind::Outside,
-                                );
-                                if let Some(drag) = stage_label
-                                    .dnd_release_payload::<crate::custom_devices::library::Drag>()
-                                {
-                                    match (*drag).clone().insert(session, track) {
-                                        Ok(command) => commands.push(command),
-                                        Err(error) => {
-                                            ui.label(RichText::new(error).color(WARNING));
-                                        }
-                                    }
-                                }
-                            }
                             let label = match stage {
                                 DeviceKind::Instrument => {
                                     if let Some(index) = session.track_index(track) {
@@ -2444,17 +2420,6 @@ enum InstrumentMenu {
     },
     /// A plug-in or Custom instrument, which is removed before the next one goes in.
     Swap,
-}
-
-pub(crate) fn can_insert_custom_instrument(
-    session: &ProjectSession,
-    track: TrackId,
-    index: usize,
-) -> bool {
-    matches!(
-        instrument_menu(session, track, index),
-        Some(InstrumentMenu::Insert | InstrumentMenu::Choose { custom: true })
-    )
 }
 
 fn instrument_menu(

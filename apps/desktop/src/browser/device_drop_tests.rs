@@ -2551,3 +2551,72 @@ fn dragged_custom_presets_wait_for_approval_or_a_script() {
         assert_eq!(session(&app).document().manifest(), &before);
     }
 }
+
+/// DeviceInsertService.cs:237-297: a saved device lands on a lane or a Session column like
+/// any other device. An instrument replaces one, or starts its own track.
+#[test]
+fn f2402_patch_rows_drop_on_lanes_and_session_columns() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    for (tab, kind, program) in [
+        (
+            Tab::AudioEffects,
+            "audioEffect",
+            "process(l,r){return [l,r];}",
+        ),
+        (
+            Tab::Instruments,
+            "instrument",
+            "kind:'instrument',voice:{process(){return [0,0];}}",
+        ),
+    ] {
+        let path = root.join(format!("{kind}.notadevice"));
+        let package = json!({
+            "format":"nota.device", "formatVersion":1, "id":"cb188481-6179-457a-a53b-cd1c824961c0",
+            "kind":kind, "name":"Saved Fixture", "source":format!("export default device({{{program}}});"),
+        });
+        std::fs::write(&path, package.to_string()).unwrap();
+        for (view, to, label) in [
+            (View::Arrangement, 0, "Keys arrangement lane"),
+            (View::Arrangement, 1, "Voice arrangement lane"),
+            (View::Session, 0, "Edit slot on Keys in scene 1"),
+            (View::Session, 1, "Edit slot on Voice in scene 1"),
+        ] {
+            let ctx = context();
+            let manifest = json!({"formatVersion":39,"tracks":[
+                {"type":1,"name":"Keys","instrument":{"kind":0}},
+                {"type":0,"name":"Voice"},
+                {"type":0,"name":"Last"},
+            ]});
+            let mut app = desktop(&ctx, manifest, tab);
+            let library = &mut app.browser.saved_devices;
+            library.configure(Some(&root.join(kind))).unwrap();
+            if library.entries().is_empty() {
+                library.import(&path).unwrap();
+            }
+            app.view = view;
+            let before = session(&app).document().manifest().clone();
+            let frame = search(&ctx, &mut app, "Saved Fix");
+            let row = text_position(&frame, "Saved Fixture").unwrap();
+            drop(&ctx, &mut app, row, bounds(&frame, label).center());
+            desktop_draw(&ctx, &mut app, vec![]);
+            let after = session(&app).document().manifest().clone();
+            let tracks = after["tracks"].as_array().unwrap();
+            if kind == "audioEffect" {
+                assert_eq!(tracks.len(), 3, "{label}");
+                assert_eq!(kinds(session(&app), to), [28], "{label}");
+            } else {
+                let landed = match (to, view) {
+                    (0, _) => 0,
+                    (_, View::Session) => 2,
+                    _ => 3,
+                };
+                assert_eq!(tracks.len(), 3 + to, "{label}");
+                assert_eq!(tracks[landed]["instrument"]["kind"], 20, "{label}");
+            }
+            app.dispatch(Action::Undo, &ctx);
+            assert_eq!(session(&app).document().manifest(), &before);
+            assert!(!session(&app).can_undo());
+        }
+    }
+}
