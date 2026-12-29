@@ -287,3 +287,48 @@ fn retained_seconds_drive_the_displayed_beat_even_for_warped_audio_and_manual_ov
     session.reenable_all_automation(session.stamp()).unwrap();
     check(session.document(), 5.);
 }
+
+#[test]
+fn a_frozen_print_with_only_natural_audio_keeps_its_original_playback_clock() {
+    use ndms_engine::freeze_blob::FrozenState;
+    let (dir, mut session) = project();
+    let mut freeze = Vec::new();
+    for track in 0..2 {
+        let capture = Audio {
+            sample_rate: RATE,
+            frames: samples(session.document(), track, true),
+        };
+        freeze.push(Command::SetTrackFreeze {
+            track: session.track_id(track).unwrap(),
+            state: Some(FrozenState::capture(session.document().manifest(), capture, 0).unwrap()),
+        });
+    }
+    session.apply(session.stamp(), &freeze).unwrap();
+    let before = samples(session.document(), 0, false);
+    let original = session.document().manifest().clone();
+    session
+        .apply_manual(session.stamp(), &[Command::SetTempo { bpm: 60. }])
+        .unwrap();
+    let changed = session.document().manifest().clone();
+    assert_eq!(onset(&samples(session.document(), 0, false)), START + 1);
+    assert_eq!(onset(&samples(session.document(), 1, false)), 2 * START);
+    assert_eq!(
+        changed["tracks"][1]["frozenState"],
+        original["tracks"][1]["frozenState"]
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &original);
+    session.redo(session.stamp()).unwrap();
+    session
+        .apply_manual(session.stamp(), &[Command::SetTempo { bpm: 90. }])
+        .unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["frozenState"],
+        changed["tracks"][0]["frozenState"]
+    );
+    assert_eq!(session.document().staged_plugin_states().count(), 2);
+    let saved = dir.path().join("Frozen.nota");
+    ndms_storage::save_as(session.document(), &saved).unwrap();
+    let reopened = ProjectDocument::open(&saved).unwrap();
+    assert!(samples(&reopened, 0, true) == before);
+}
