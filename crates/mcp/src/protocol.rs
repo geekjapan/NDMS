@@ -330,7 +330,6 @@ pub(crate) fn dispatch(
                         .map(|appearance| {
                             appearance.listing(
                                 catalogs.host.theme_preview.as_deref(),
-                                catalogs.host.theme_templates.as_deref(),
                                 catalogs.host.user_theme_view.as_ref(),
                                 catalogs.host.system_fonts.as_deref(),
                             )

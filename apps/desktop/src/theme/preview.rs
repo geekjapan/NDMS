@@ -229,6 +229,14 @@ pub(crate) fn templates() -> Arc<ThemeTemplates> {
             Arc::new(ThemeTemplates {
                 studio: stock_file(AppearanceLook::New),
                 classic: stock_file(AppearanceLook::Classic),
+                built_in: ndms_mcp::BuiltInTheme::ALL
+                    .map(|theme| {
+                        [false, true].map(|classic| {
+                            let file = Palette::from(theme).data(classic).clone();
+                            theme_template(file).expect("bundled Nota theme")
+                        })
+                    })
+                    .into(),
             })
         })
         .clone()
@@ -250,8 +258,14 @@ impl SkinPreview {
         &self.id
     }
 
-    pub(crate) fn applicable(look: AppearanceLook, theme: &ThemeDraft) -> bool {
-        prepare(look, theme).is_some()
+    /// Nota wears every valid theme (ThemeAccess.cs:165-171). A font name that could be a path
+    /// is refused here.
+    pub(crate) fn applicable(theme: &ThemeDraft) -> bool {
+        ["family", "values"].iter().all(|key| {
+            theme.data()["font"][key]
+                .as_str()
+                .is_none_or(typography::eligible_name)
+        })
     }
 
     pub(crate) fn apply(
@@ -260,17 +274,18 @@ impl SkinPreview {
         theme: &ThemeDraft,
         theme_accent: bool,
     ) -> Option<Self> {
-        let mut patch = prepare(look, theme)?;
-        MAPPING.with_borrow(|mapping| {
-            if let Some(previous) = mapping.as_ref() {
-                for (&stock, &color) in &previous.colors {
-                    patch.colors.entry(stock).or_insert(color);
-                }
-                for (&role, &color) in &previous.role_colors {
-                    patch.role_colors.entry(role).or_insert(color);
-                }
-            }
-        });
+        if !Self::applicable(theme) {
+            return None;
+        }
+        let mut patch = palette_patch(look, theme)?;
+        let templates = templates();
+        if [&templates.studio, &templates.classic]
+            .iter()
+            .any(|own| own.data()["radius"] == theme.data()["radius"])
+        {
+            // Native controls use their local defaults, even when they share a radius role.
+            patch.radii = Radii::from_theme(&Value::Null);
+        }
         Some(Self::wear(ctx, look, theme, patch, theme_accent))
     }
 
@@ -280,14 +295,7 @@ impl SkinPreview {
         theme: &ThemeDraft,
         theme_accent: bool,
     ) -> Option<Self> {
-        let mut patch = palette_patch(look, theme, |_| true)?;
-        let colors = &theme.data()["colors"];
-        for role in CONTROL_ROLES {
-            patch.role_colors.insert(role, file_color(colors, role)?);
-        }
-        patch
-            .colors
-            .insert(GRID.to_array(), file_color(colors, "GridBeat")?);
+        let patch = palette_patch(look, theme)?;
         Some(Self::wear(ctx, look, theme, patch, theme_accent))
     }
 
@@ -401,67 +409,17 @@ fn role_names(classic: bool) -> impl Iterator<Item = &'static str> {
         .chain(["WellTrack", "SurfaceDeep"])
 }
 
-fn prepare(look: AppearanceLook, theme: &ThemeDraft) -> Option<PalettePatch> {
-    let classic = look == AppearanceLook::Classic;
-    let templates = templates();
-    let bases = if classic {
-        [&templates.classic, &templates.studio]
-    } else {
-        [&templates.studio, &templates.classic]
-    };
-    let data = theme.data();
-    if ["family", "values"].iter().any(|key| {
-        data["font"][key]
-            .as_str()
-            .is_some_and(|name| !typography::eligible_name(name))
-    }) {
-        return None;
-    }
-    let supported: BTreeMap<_, _> = supported_names().collect();
-    let theme_colors = data["colors"].as_object()?;
-    let unchanged = |base: &ThemeDraft, name: &str| {
-        matches!(
-            (base.data()["colors"][name].as_str(), theme_colors.get(name).and_then(Value::as_str)),
-            (Some(stock), Some(shade)) if stock.eq_ignore_ascii_case(shade)
-        )
-    };
-    let base = bases.into_iter().find(|base| {
-        theme_colors.keys().all(|name| {
-            supported.contains_key(name)
-                || role_names(classic).any(|role| role == name)
-                || unchanged(base, name)
-        })
-    })?;
-    let mut patch = palette_patch(look, theme, |name| {
-        !unchanged(base, name)
-            || match name {
-                "TextOnAccent" => !unchanged(base, "Accent"),
-                "SurfaceActive" => !unchanged(base, "AccentSoft"),
-                _ => false,
-            }
-    })?;
-    if data["radius"] == base.data()["radius"] {
-        // Native controls use their local defaults, even when they share a radius role.
-        patch.radii = Radii::from_theme(&Value::Null);
-    }
-    Some(patch)
-}
-
-fn palette_patch(
-    look: AppearanceLook,
-    theme: &ThemeDraft,
-    include: impl Fn(&str) -> bool,
-) -> Option<PalettePatch> {
+fn palette_patch(look: AppearanceLook, theme: &ThemeDraft) -> Option<PalettePatch> {
     let classic = look == AppearanceLook::Classic;
     let data = theme.data();
-    let mut colors = BTreeMap::new();
-    for (name, stock) in supported_names().filter(|(name, _)| include(name)) {
+    let mut colors = BTreeMap::from([(GRID.to_array(), file_color(&data["colors"], "GridBeat")?)]);
+    for (name, stock) in supported_names() {
         let shade = file_color(&data["colors"], &name)?;
         colors.insert(stock.to_array(), shade);
         colors.insert(super::surface(stock, classic).to_array(), shade);
     }
     let role_colors = role_names(classic)
-        .filter(|role| include(role))
+        .chain(CONTROL_ROLES)
         .map(|role| Some((role, file_color(&data["colors"], role)?)))
         .collect::<Option<_>>()?;
     Some(PalettePatch {

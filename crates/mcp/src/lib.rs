@@ -50,9 +50,9 @@ mod tools;
 mod user_tool;
 
 pub use appearance::{
-    AppearanceAction, AppearanceLook, AppearanceView, ThemeAction, ThemeReadPublication,
-    ThemeReadSnapshot, ThemeReceipt, ThemeTemplates, UserThemeView, bind_script_theme_arguments,
-    parse_script_theme_action,
+    AppearanceAction, AppearanceLook, AppearanceView, BuiltInTheme, ThemeAction,
+    ThemeReadPublication, ThemeReadSnapshot, ThemeReceipt, ThemeTemplates, UserThemeView,
+    bind_script_theme_arguments, parse_script_theme_action,
 };
 pub use audio_analysis::{AnalysisAction, AnalysisKind};
 pub use host_request::{

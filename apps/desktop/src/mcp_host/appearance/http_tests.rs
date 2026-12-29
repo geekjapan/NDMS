@@ -191,8 +191,8 @@ fn f2220_save_and_update_reviewed_theme_without_wearing_or_exposing_paths() {
     assert_disabled(&call(&mut app, &ctx, "list_themes", json!({}), no_review));
     app.mcp.host.appearance.share = true;
     let listing = result(&call(&mut app, &ctx, "list_themes", json!({}), no_review));
-    assert_eq!(listing["worn"], "ndms-studio");
-    assert_eq!(listing["themes"][2]["name"], "Third");
+    assert_eq!(listing["worn"], "studio-dark");
+    assert_eq!(listing["themes"][4]["name"], "Third");
     assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
     assert!(!app.workspace.as_ref().unwrap().session.can_undo());
 }
@@ -385,17 +385,17 @@ fn desktop_appearance_http_grants_try_on_and_offscreen_preview() {
         },
     ));
     let appearance = |app: &mut Desktop| result(&read(app, "list_themes", json!({})));
-    assert_eq!(appearance(&mut app)["worn"], "ndms-studio");
+    assert_eq!(appearance(&mut app)["worn"], "studio-dark");
     assert_eq!(
         accept(&mut app, "apply_theme", classic),
-        json!({"worn":"ndms-classic"})
+        json!({"worn":"studio-dark"})
     );
-    assert_eq!(appearance(&mut app)["choice"]["single"], "ndms-classic");
+    assert_eq!(appearance(&mut app)["choice"]["single"], "studio-dark");
     assert_eq!(ctx.style().visuals.window_corner_radius.nw, 3);
     assert_eq!(ctx.style().visuals.widgets.inactive.corner_radius.nw, 3);
     assert_eq!(
         accept(&mut app, "set_look", json!({"look":"new"})),
-        json!({"look":"new","worn":"ndms-studio"})
+        json!({"look":"new","worn":"studio-dark"})
     );
     assert_eq!(appearance(&mut app)["choice"]["look"], "new");
 
@@ -441,7 +441,7 @@ fn desktop_appearance_http_grants_try_on_and_offscreen_preview() {
     let temporary = appearance(&mut app);
     assert_eq!(temporary["worn"], "synthetic");
     assert_eq!(temporary["tryOn"], true);
-    assert_eq!(temporary["choice"]["single"], "ndms-studio");
+    assert_eq!(temporary["choice"]["single"], "studio-dark");
     assert_eq!(ctx.style().visuals.window_corner_radius.nw, 11);
     assert_eq!(
         ctx.style().visuals.widgets.active.bg_fill,
@@ -450,7 +450,7 @@ fn desktop_appearance_http_grants_try_on_and_offscreen_preview() {
     assert_eq!(ctx.theme(), egui::Theme::Light);
     assert_eq!(
         accept(&mut app, "revert_try_on", json!({})),
-        json!({"worn":"ndms-studio"})
+        json!({"worn":"studio-dark"})
     );
     assert_eq!(appearance(&mut app)["tryOn"], false);
     assert_eq!(ctx.theme(), egui::Theme::Dark);
@@ -489,11 +489,103 @@ fn desktop_appearance_http_grants_try_on_and_offscreen_preview() {
     assert_eq!(&image[12..16], b"IHDR");
     let side = |at: usize| u32::from_be_bytes(image[at..at + 4].try_into().unwrap());
     assert_eq!([side(16), side(20)], [1200, 520]);
-    assert_eq!(appearance(&mut app)["worn"], "ndms-studio");
+    assert_eq!(appearance(&mut app)["worn"], "studio-dark");
     assert_disabled(&read(&mut app, "stop_preview", json!({})));
     let session = &app.workspace.as_ref().unwrap().session;
     assert_eq!(session.stamp(), stamp);
     assert_eq!(session.document().manifest(), &initial_manifest);
+}
+
+#[test]
+fn f2220_mcp_lists_wears_and_tries_on_each_built_in_theme() {
+    let fixture = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let mut app = start(&ctx, fixture.path(), "settings", ProjectDocument::new());
+    app.settings.apply_stored_appearance(&ctx);
+    let stamp = app.workspace.as_ref().unwrap().session.stamp();
+    app.mcp.host.appearance.share = true;
+    app.mcp.host.appearance.allow_changes = true;
+    app.mcp.host.appearance.allow_render = true;
+    let read = |app: &mut Desktop, tool, args| result(&call(app, &ctx, tool, args, no_review));
+    let accept = |app: &mut Desktop, tool, args| {
+        result(&call(app, &ctx, tool, args, |app| {
+            if let Some(request) = app.mcp.host.appearance.pending.take() {
+                app.mcp
+                    .host
+                    .appearance
+                    .approve(&ctx, stamp, &mut app.settings, request, |_| {
+                        panic!("no file dialog")
+                    });
+            }
+        }))
+    };
+    let shade = |file: &Value, token: &str| {
+        let hex = file["colors"][token].as_str().unwrap();
+        egui::Color32::from_hex(hex).unwrap()
+    };
+    // NotaColourTheme.cs:52 and ThemeAccess.cs:26-45, 158-171.
+    for (id, name, kind) in [
+        ("studio-light", "Studio Light", "light"),
+        ("ember-graphite", "Ember Graphite", "dark"),
+        ("ember-paper", "Ember Paper", "light"),
+        ("studio-dark", "Studio Dark", "dark"),
+    ] {
+        let listing = read(&mut app, "list_themes", json!({}));
+        let row = listing["themes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == id)
+            .unwrap();
+        assert_eq!([&row["name"], &row["kind"]], [name, kind]);
+        assert_eq!(row["source"], "built-in");
+
+        let file = read(&mut app, "get_theme", json!({"id":id}));
+        let mut file: Value = serde_json::from_str(file.as_str().unwrap()).unwrap();
+        assert_eq!([&file["id"], &file["name"]], [id, name]);
+        let applied = accept(&mut app, "apply_theme", json!({"id":id}));
+        assert_eq!(applied, json!({"worn":id}));
+        let listing = read(&mut app, "list_themes", json!({}));
+        assert_eq!(listing["worn"], id);
+        assert_eq!(listing["choice"]["single"], id);
+        assert_eq!(listing["choice"][kind], id);
+        assert_eq!(ctx.theme() == egui::Theme::Light, kind == "light");
+        for token in ["Panel", "Record", "TextAxis", "MiniKeyWhite"] {
+            assert_eq!(theme::role(token), shade(&file, token), "{id} {token}");
+        }
+
+        // Every valid theme is worn whole, also one that changes tokens without a stock name.
+        let before = ctx.style().visuals.window_fill;
+        file["id"] = json!("edited");
+        for (token, hex) in [
+            ("Panel", "#7A6A9C"),
+            ("Record", "#C01080"),
+            ("MiniKeyWhite", "#998877"),
+        ] {
+            file["colors"][token] = json!(hex);
+        }
+        let trial = json!({"theme":file.to_string()});
+        assert_eq!(
+            accept(&mut app, "try_on_theme", trial)["wearing"],
+            true,
+            "{id}"
+        );
+        for token in ["Panel", "Record", "MiniKeyWhite", "BgSunken", "TextAxis"] {
+            assert_eq!(theme::role(token), shade(&file, token), "{id} {token}");
+        }
+        assert_eq!(ctx.style().visuals.window_fill, shade(&file, "Panel"));
+        assert_eq!(
+            accept(&mut app, "revert_try_on", json!({})),
+            json!({"worn":id})
+        );
+        assert_eq!(ctx.style().visuals.window_fill, before);
+        let shown = read(
+            &mut app,
+            "preview_theme",
+            json!({"theme":file.to_string(),"surfaces":["top-bar"]}),
+        );
+        assert_eq!(shown["rendered"], json!(["top-bar"]), "{id}");
+    }
 }
 
 #[test]
@@ -625,19 +717,21 @@ fn f2220_mcp_reads_owner_shared_user_themes_without_exposing_file_metadata() {
     assert_eq!(
         ids,
         [
-            "ndms-studio",
-            "ndms-classic",
+            "studio-dark",
+            "studio-light",
+            "ember-graphite",
+            "ember-paper",
             "user:ndms-studio",
             "owner-skin",
             "same-name"
         ]
     );
     assert_eq!(themes[0]["source"], "built-in");
-    assert_eq!(themes[3]["source"], "user");
-    assert_eq!(themes[3]["name"], themes[4]["name"]);
-    assert_eq!(themes[3]["kind"], "dark");
-    assert_eq!(themes[3]["fontFamily"], "Fixture Sans");
-    assert_eq!(themes[3]["roundness"], 1.5);
+    assert_eq!(themes[5]["source"], "user");
+    assert_eq!(themes[5]["name"], themes[6]["name"]);
+    assert_eq!(themes[5]["kind"], "dark");
+    assert_eq!(themes[5]["fontFamily"], "Fixture Sans");
+    assert_eq!(themes[5]["roundness"], 1.5);
     assert_eq!(
         listing["problems"],
         json!([
@@ -688,7 +782,7 @@ fn f2220_mcp_reads_owner_shared_user_themes_without_exposing_file_metadata() {
             .as_array()
             .unwrap()
             .len(),
-        2
+        4
     );
     assert!(
         snapshot
@@ -701,8 +795,8 @@ fn f2220_mcp_reads_owner_shared_user_themes_without_exposing_file_metadata() {
     assert_eq!(result(&get(&mut app, "owner-skin", "new")), output);
     app.settings.apply_stored_appearance(&ctx);
     let listing = result(&list(&mut app));
-    assert_eq!(listing["worn"], "ndms-studio");
-    assert_eq!(listing["choice"]["single"], "ndms-studio");
+    assert_eq!(listing["worn"], "studio-dark");
+    assert_eq!(listing["choice"]["single"], "studio-dark");
     assert_eq!(
         get(&mut app, "owner-skin", "new")["result"]["isError"],
         true
@@ -868,7 +962,7 @@ fn f2220_mcp_applies_only_approved_catalog_themes_in_single_mode() {
     assert_eq!(attempt(&mut app, light.clone())["result"]["isError"], true);
     app.mcp.host.appearance.share = true;
     let initial = list(&mut app);
-    assert_eq!(initial["worn"], "ndms-studio");
+    assert_eq!(initial["worn"], "studio-dark");
     assert_eq!(
         initial["themes"]
             .as_array()
@@ -877,8 +971,10 @@ fn f2220_mcp_applies_only_approved_catalog_themes_in_single_mode() {
             .map(|theme| theme["id"].as_str().unwrap())
             .collect::<Vec<_>>(),
         [
-            "ndms-studio",
-            "ndms-classic",
+            "studio-dark",
+            "studio-light",
+            "ember-graphite",
+            "ember-paper",
             "user:ndms-studio",
             "night-fixture"
         ],
@@ -899,7 +995,8 @@ fn f2220_mcp_applies_only_approved_catalog_themes_in_single_mode() {
 
     let denied = call(&mut app, &ctx, "apply_theme", light.clone(), |app| {
         if let Some(request) = app.mcp.host.appearance.pending.take() {
-            assert!(app.settings.mcp_user_theme_view().stored_light.is_none());
+            let stored = app.settings.mcp_user_theme_view().stored_light;
+            assert_eq!(stored.as_deref(), Some("studio-light"));
             request.finish(Err(HostRequestError::Denied), stamp);
         }
     });
@@ -915,7 +1012,7 @@ fn f2220_mcp_applies_only_approved_catalog_themes_in_single_mode() {
         }
     });
     assert_eq!(stale["result"]["isError"], true);
-    assert_eq!(list(&mut app)["worn"], "ndms-studio");
+    assert_eq!(list(&mut app)["worn"], "studio-dark");
 
     let stock = ctx.style().visuals.window_fill;
     assert_eq!(apply(&mut app, "night-fixture")["worn"], "night-fixture");
@@ -962,8 +1059,8 @@ fn f2220_mcp_applies_only_approved_catalog_themes_in_single_mode() {
     app.settings.current = serde_json::from_str(&stored).unwrap();
     app.settings.apply_stored_appearance(&ctx);
     assert_eq!(list(&mut app), selected);
-    assert_eq!(apply(&mut app, "ndms-studio")["worn"], "ndms-studio");
-    assert_eq!(list(&mut app)["choice"]["single"], "ndms-studio");
+    assert_eq!(apply(&mut app, "ndms-studio")["worn"], "studio-dark");
+    assert_eq!(list(&mut app)["choice"]["single"], "studio-dark");
     assert_eq!(ctx.style().visuals.window_fill, stock);
     assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
 }

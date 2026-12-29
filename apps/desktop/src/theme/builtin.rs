@@ -4,6 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::{collections::BTreeMap, sync::OnceLock};
 
 use eframe::egui::{self, Color32};
+use ndms_mcp::BuiltInTheme;
 use serde::{Deserialize, Serialize};
 
 use super::track_palette::{RETURN_A, RETURN_B, SHADE_DOWN, SHADE_UP};
@@ -43,6 +44,17 @@ impl Palette {
 
     pub(crate) fn is_light(self) -> bool {
         matches!(self, Self::StudioLight | Self::EmberPaper)
+    }
+
+    /// The id that theme files, MCP and scripts use.
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Self::StudioDark => BuiltInTheme::StudioDark,
+            Self::EmberGraphite => BuiltInTheme::EmberGraphite,
+            Self::StudioLight => BuiltInTheme::StudioLight,
+            Self::EmberPaper => BuiltInTheme::EmberPaper,
+        }
+        .id()
     }
 
     pub(super) fn tokens(self, classic: bool) -> &'static [u32; 26] {
@@ -218,6 +230,17 @@ impl Appearance {
             ClipStyle::FollowLook => classic,
             ClipStyle::Solid => true,
             ClipStyle::Tinted => false,
+        }
+    }
+}
+
+impl From<BuiltInTheme> for Palette {
+    fn from(theme: BuiltInTheme) -> Self {
+        match theme {
+            BuiltInTheme::StudioDark => Self::StudioDark,
+            BuiltInTheme::EmberGraphite => Self::EmberGraphite,
+            BuiltInTheme::StudioLight => Self::StudioLight,
+            BuiltInTheme::EmberPaper => Self::EmberPaper,
         }
     }
 }

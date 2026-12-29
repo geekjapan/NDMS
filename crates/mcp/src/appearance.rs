@@ -46,10 +46,60 @@ impl AppearanceLook {
     }
 }
 
+/// Nota's built-in themes in the order that Preferences lists them (NotaColourTheme.cs:52).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BuiltInTheme {
+    StudioDark,
+    StudioLight,
+    EmberGraphite,
+    EmberPaper,
+}
+
+impl BuiltInTheme {
+    pub const ALL: [Self; 4] = [
+        Self::StudioDark,
+        Self::StudioLight,
+        Self::EmberGraphite,
+        Self::EmberPaper,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::StudioDark => "studio-dark",
+            Self::StudioLight => "studio-light",
+            Self::EmberGraphite => "ember-graphite",
+            Self::EmberPaper => "ember-paper",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::StudioDark => "Studio Dark",
+            Self::StudioLight => "Studio Light",
+            Self::EmberGraphite => "Ember Graphite",
+            Self::EmberPaper => "Ember Paper",
+        }
+    }
+
+    pub fn is_light(self) -> bool {
+        matches!(self, Self::StudioLight | Self::EmberPaper)
+    }
+
+    fn kind(self) -> &'static str {
+        if self.is_light() { "light" } else { "dark" }
+    }
+
+    fn parse(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|theme| theme.id() == id)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum AppearanceAction {
     SetLook(AppearanceLook),
+    /// Studio Dark in this look, under the ids that NDMS used before it listed Nota's themes.
     ApplyTheme(AppearanceLook),
+    ApplyBuiltIn(BuiltInTheme),
     ApplyUserTheme(crate::ThemeDraft),
 }
 
@@ -57,7 +107,7 @@ impl AppearanceAction {
     pub fn look(&self) -> Option<AppearanceLook> {
         match self {
             Self::SetLook(look) | Self::ApplyTheme(look) => Some(*look),
-            Self::ApplyUserTheme(_) => None,
+            Self::ApplyBuiltIn(_) | Self::ApplyUserTheme(_) => None,
         }
     }
 
@@ -81,10 +131,12 @@ impl AppearanceAction {
             "apply_theme" => match args["id"].as_str().unwrap_or_default() {
                 "ndms-studio" => Ok(Self::ApplyTheme(AppearanceLook::New)),
                 "ndms-classic" => Ok(Self::ApplyTheme(AppearanceLook::Classic)),
-                selector => user_themes
-                    .and_then(|view| view.find(selector))
-                    .cloned()
-                    .map(Self::ApplyUserTheme)
+                selector => BuiltInTheme::parse(selector)
+                    .map(Self::ApplyBuiltIn)
+                    .or_else(|| {
+                        let theme = user_themes?.find(selector)?;
+                        Some(Self::ApplyUserTheme(theme.clone()))
+                    })
                     .ok_or_else(|| "Unknown theme ID. See list_themes.".into()),
             },
             _ => Err("Unknown appearance operation".into()),
@@ -103,7 +155,13 @@ impl AppearanceAction {
             Self::SetLook(requested) if *requested == look => {
                 Ok(json!({"look":look.id(),"worn":worn}))
             }
-            Self::ApplyTheme(requested) if requested.theme_id() == worn => Ok(json!({"worn":worn})),
+            Self::ApplyTheme(requested)
+                if requested.theme_id() == worn
+                    || (*requested == look && worn == BuiltInTheme::StudioDark.id()) =>
+            {
+                Ok(json!({"worn":worn}))
+            }
+            Self::ApplyBuiltIn(theme) if theme.id() == worn => Ok(json!({"worn":worn})),
             Self::ApplyUserTheme(theme) if UserThemeView::selector(theme.id()) == worn => {
                 Ok(json!({"worn":worn}))
             }
@@ -122,21 +180,13 @@ impl AppearanceView {
     pub(crate) fn listing(
         self,
         preview: Option<&str>,
-        templates: Option<&ThemeTemplates>,
         user_themes: Option<&UserThemeView>,
         system_fonts: Option<&[String]>,
     ) -> Value {
-        let stock = [AppearanceLook::New, AppearanceLook::Classic].map(|look| {
-            let warnings = templates
-                .map(|templates| match look {
-                    AppearanceLook::New => &templates.studio,
-                    AppearanceLook::Classic => &templates.classic,
-                })
-                .and_then(|theme| theme.validation()["warnings"].as_array())
-                .map_or(0, Vec::len);
+        let stock = BuiltInTheme::ALL.map(|theme| {
             json!({
-                "id":look.theme_id(),"name":look.label(),"kind":"dark","source":"built-in",
-                "warnings":warnings,"fontMissing":false,"fontFamily":null,"roundness":1,
+                "id":theme.id(),"name":theme.label(),"kind":theme.kind(),"source":"built-in",
+                "warnings":0,"fontMissing":false,"fontFamily":null,"roundness":1,
             })
         });
         let mut themes = Vec::from(stock);
@@ -176,7 +226,12 @@ impl AppearanceView {
                 user.themes
                     .iter()
                     .find(|theme| Some(theme.id()) == choice && theme.data()["kind"] == kind)
-                    .map_or(stored, |theme| UserThemeView::selector(theme.id()))
+                    .map(|theme| UserThemeView::selector(theme.id()))
+                    .or_else(|| {
+                        let theme = BuiltInTheme::parse(choice?)?;
+                        (theme.kind() == kind).then_some(theme.id())
+                    })
+                    .unwrap_or(stored)
             };
             let dark = valid(user.stored_dark.as_deref(), "dark");
             let light = valid(user.stored_light.as_deref(), "light");
@@ -194,7 +249,8 @@ impl AppearanceView {
     }
 }
 
-/// Already loaded desktop themes and public selection metadata.
+/// Already loaded desktop themes and public selection metadata. The stored and worn ids name one
+/// of these themes or a built-in.
 #[derive(Clone)]
 pub struct UserThemeView {
     pub themes: Arc<[crate::ThemeDraft]>,
@@ -225,6 +281,20 @@ impl UserThemeView {
         self.themes
             .iter()
             .find(|theme| Self::selector(theme.id()) == selector)
+    }
+
+    /// The selection without the themes that the user made.
+    pub(crate) fn built_in_only(&self) -> Self {
+        let built_in =
+            |id: &Option<String>| id.clone().filter(|id| BuiltInTheme::parse(id).is_some());
+        Self {
+            themes: Arc::default(),
+            problems: Arc::default(),
+            stored_dark: built_in(&self.stored_dark),
+            stored_light: built_in(&self.stored_light),
+            worn: built_in(&self.worn),
+            ..self.clone()
+        }
     }
 
     pub(crate) fn file(&self, args: &Value) -> Option<Result<Value, String>> {
@@ -306,6 +376,8 @@ impl HostRequest {
 pub struct ThemeTemplates {
     pub studio: crate::ThemeDraft,
     pub classic: crate::ThemeDraft,
+    /// Each of `BuiltInTheme::ALL` in the new look and in the classic one.
+    pub built_in: Vec<[crate::ThemeDraft; 2]>,
 }
 
 impl ThemeTemplates {
@@ -317,6 +389,15 @@ impl ThemeTemplates {
     }
 
     pub(crate) fn file(&self, args: &Value) -> Result<Value, String> {
+        if let Some((index, look)) = built_in_selection(args)? {
+            let file = self
+                .built_in
+                .get(index)
+                .ok_or("Theme templates are unavailable")?;
+            return Ok(json!(
+                file[usize::from(look == AppearanceLook::Classic)].document_text()
+            ));
+        }
         let (selected, requested) = theme_selection(args)?;
         let selected = self.by_look(selected);
         let requested = self.by_look(requested);
@@ -330,6 +411,17 @@ impl ThemeTemplates {
             .map(|draft| json!(draft.document_text()))
             .map_err(|_| "The owner-published built-in theme is invalid".into())
     }
+}
+
+/// A built-in's place in `BuiltInTheme::ALL` and the look of its file, new unless the caller
+/// asks for the classic one (ThemeAccess.cs:42-43).
+fn built_in_selection(args: &Value) -> Result<Option<(usize, AppearanceLook)>, String> {
+    let id = args["id"].as_str().unwrap_or_default();
+    let Some(index) = BuiltInTheme::ALL.iter().position(|theme| theme.id() == id) else {
+        return Ok(None);
+    };
+    let look = requested_look(args)?.unwrap_or(AppearanceLook::New);
+    Ok(Some((index, look)))
 }
 
 fn theme_selection(args: &Value) -> Result<(AppearanceLook, AppearanceLook), String> {
