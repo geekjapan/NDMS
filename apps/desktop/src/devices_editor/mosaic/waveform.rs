@@ -51,6 +51,7 @@ impl Editor {
         ui: &mut Ui,
         session: &ProjectSession,
         selection: Selection,
+        loop_mode: u8,
         commands: &mut Vec<Command>,
     ) {
         if let Some(pending) = &self.pending {
@@ -81,10 +82,10 @@ impl Editor {
                     });
                 }
                 Ok(None) => {
-                    ui.label("Sample unavailable");
+                    empty(ui, loop_mode, "Sample unavailable");
                 }
                 Err(error) => {
-                    ui.label("Waveform unavailable").on_hover_text(error);
+                    empty(ui, loop_mode, "Waveform unavailable").on_hover_text(error);
                 }
             }
             return;
@@ -133,16 +134,61 @@ impl Editor {
                 }
             }
         }
-        ui.label("Loading waveform…");
+        empty(ui, loop_mode, "Loading waveform…");
     }
 }
 
+/// The section without a waveform. It keeps its size, so that what follows it stays in place
+/// when the waveform arrives. MosaicWaveSection.cs 73 and 74.
+fn empty(ui: &mut Ui, loop_mode: u8, text: &str) -> egui::Response {
+    ui.add_enabled_ui(false, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Loop");
+            for (mode, label) in MODES {
+                let _ = ui.selectable_label(loop_mode == mode as u8, label);
+            }
+        });
+        let size = vec2(ui.available_width(), HEIGHT);
+        let (bounds, response) = ui.allocate_exact_size(size, Sense::hover());
+        let line = Stroke::new(1.0, theme::color(theme::WELL));
+        let painter = ui.painter();
+        painter.rect_stroke(bounds, 3.0, line, egui::StrokeKind::Inside);
+        painter.text(
+            bounds.center(),
+            egui::Align2::CENTER_CENTER,
+            text,
+            egui::TextStyle::Body.resolve(ui.style()),
+            theme::color(theme::MUTED),
+        );
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, false, text));
+        for (_, name) in shown_markers(loop_mode) {
+            ui.horizontal(|ui| {
+                ui.label("–");
+                ui.add(egui::Label::new(*name).truncate());
+            });
+        }
+        response
+    })
+    .inner
+}
+
+const HEIGHT: f32 = 96.0;
+const MODES: [(MosaicLoop, &str); 3] = [
+    (MosaicLoop::Off, "Off"),
+    (MosaicLoop::Forward, "Forward"),
+    (MosaicLoop::PingPong, "Ping-pong"),
+];
 const MARKERS: [(Marker, &str); 4] = [
     (Marker::Start, "Sample start"),
     (Marker::End, "Sample end"),
     (Marker::LoopStart, "Loop start"),
     (Marker::LoopEnd, "Loop end"),
 ];
+
+/// The loop has markers only while it is on.
+fn shown_markers(loop_mode: u8) -> &'static [(Marker, &'static str)] {
+    &MARKERS[..if loop_mode == 0 { 2 } else { 4 }]
+}
 
 #[derive(Clone, Copy)]
 struct Drag {
@@ -167,11 +213,6 @@ impl Sample {
     }
 
     fn show(&self, ui: &mut Ui, (_, target, index): Selection, commands: &mut Vec<Command>) {
-        const MODES: [(MosaicLoop, &str); 3] = [
-            (MosaicLoop::Off, "Off"),
-            (MosaicLoop::Forward, "Forward"),
-            (MosaicLoop::PingPong, "Ping-pong"),
-        ];
         let mut edit = None;
         ui.horizontal_wrapped(|ui| {
             ui.label("Loop");
@@ -199,10 +240,10 @@ impl Sample {
             return;
         }
         let looping = self.loop_mode != 0;
-        let markers = &MARKERS[..if looping { 4 } else { 2 }];
+        let markers = shown_markers(self.loop_mode);
         let initial = effective_markers(self.markers, frame_count);
         let (bounds, response) =
-            ui.allocate_exact_size(vec2(ui.available_width(), 96.0), Sense::click_and_drag());
+            ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::click_and_drag());
         let plot = bounds.shrink(7.0);
         if plot.is_positive() {
             let x = |frame| egui::lerp(plot.x_range(), (frame / frame_count) as f32);

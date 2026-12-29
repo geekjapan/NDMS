@@ -2894,13 +2894,6 @@ fn f2013_rack_sampler_replacement_keeps_the_activated_fx_identity() {
     assert_binding(&session);
 }
 
-fn loading_waveform(output: &egui::FullOutput) -> bool {
-    let tree = output.platform_output.accesskit_update.as_ref().unwrap();
-    tree.nodes
-        .iter()
-        .any(|(_, node)| [node.label(), node.value()].contains(&Some("Loading waveform…")))
-}
-
 #[test]
 fn f1121_rack_children_show_live_envelopes_consort_notes_and_pitch_wheels() {
     use crate::devices_editor::{DeviceEditor, tests::text_position};
@@ -3003,7 +2996,6 @@ fn f1121_rack_children_show_live_envelopes_consort_notes_and_pitch_wheels() {
         audio.process(&mut [[0.0; 2]; 128]);
     }
     let mut submitted = Vec::new();
-    let held = std::cell::Cell::new(false);
     for (chain, kind) in kinds.into_iter().enumerate() {
         editor.open_child(
             &ctx,
@@ -3050,10 +3042,8 @@ fn f1121_rack_children_show_live_envelopes_consort_notes_and_pitch_wheels() {
                     preview.update(ctx, Some(&mut control), Some(&session), true);
                 },
             );
-            if !held.get() {
-                audio.process(&mut [[0.0; 2]; 128]);
-                assert_eq!(control.delivered_controller(0, 128), None);
-            }
+            audio.process(&mut [[0.0; 2]; 128]);
+            assert_eq!(control.delivered_controller(0, 128), None);
             out
         };
         draw(vec![]);
@@ -3063,14 +3053,6 @@ fn f1121_rack_children_show_live_envelopes_consort_notes_and_pitch_wheels() {
             let mut scope = [0.; 138];
             assert_eq!(meters.instrument_scope(chain, &mut scope), 138);
             assert_ne!(scope[136], 4., "Mosaic idle {scope:?}");
-            // The waveform takes more room than its loading label and moves the pages below it.
-            // Wait for its worker with the clock held, so that no later chain loses its note.
-            held.set(true);
-            while loading_waveform(&out) {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-                out = draw(vec![]);
-            }
-            held.set(false);
             // The map and zone tools fill the initial viewport.
             let zones = text_position(&out.shapes, "Zones");
             draw(vec![

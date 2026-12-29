@@ -377,8 +377,9 @@ impl Editor {
                         });
                     });
                     let wave = ui.push_id(selected, |ui| {
+                        let selection = (stamp, target, selected);
                         self.waveform
-                            .show(ui, session, (stamp, target, selected), commands);
+                            .show(ui, session, selection, zone.loop_mode, commands);
                     });
                     if open_sample {
                         wave.response.scroll_to_me(Some(egui::Align::Min));
