@@ -65,6 +65,18 @@ fn search_field(ui: &mut Ui, edit: egui::TextEdit<'_>, hint: &str) -> (Rect, egu
     (count, response)
 }
 
+/// Put the keyboard in a field with its text selected, so that typing replaces it.
+pub(super) fn focus_all(ui: &Ui, response: &egui::Response, text: &str) {
+    use egui::text::{CCursor, CCursorRange};
+    response.request_focus();
+    if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), response.id) {
+        let end = CCursor::new(text.chars().count());
+        let all = CCursorRange::two(CCursor::new(0), end);
+        state.cursor.set_char_range(Some(all));
+        state.store(ui.ctx(), response.id);
+    }
+}
+
 pub(super) fn count(ui: &mut Ui, rect: Rect, count: usize, description: &str) {
     let response = ui
         .new_child(

@@ -115,6 +115,7 @@ pub(super) struct State {
     pub(super) query: String,
     pages: [Page; 3],
     last_instrument: Option<(u64, TrackId)>,
+    pub(super) focus_search: bool,
     filter: tags::Filter,
     notice: Option<String>,
     pub(super) tag_editor: tags::Editor,
@@ -691,6 +692,9 @@ impl State {
                 });
             },
         );
+        if std::mem::take(&mut self.focus_search) {
+            results::focus_all(ui, &search, &self.query);
+        }
         search
             .labelled_by(title_label.id)
             .on_hover_text("Search devices by name, category, format, vendor, or tag");

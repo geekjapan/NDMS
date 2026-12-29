@@ -597,6 +597,11 @@ impl Desktop {
             actions.push(Action::ControlAutomation(stamp, request));
         }
         self.dialog(ctx, actions);
+        if self.device_editor.take_find_effect() {
+            self.browser_visible = true;
+            self.browser.find_audio_effect();
+            ctx.request_repaint();
+        }
         if let Some(focus) = self.device_editor.take_hosted_focus()
             && let Some(workspace) = &mut self.workspace
             && workspace
