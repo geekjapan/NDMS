@@ -376,7 +376,20 @@ fn seeks_to_tail_and_back_in_sparse_minute_long_stereo_wav() {
 
     let stage = root.path().join("staging");
     fs::create_dir(&stage).unwrap();
-    let staged = ImportJob::start(&path, &stage).unwrap().join().unwrap();
+    let mut seen_tail = false;
+    let staged = ndms_import::stage_import_with_peaks(&path, &stage, |tick| {
+        assert!(tick.peaks.len() <= 2048);
+        if tick.decoded < u64::from(total) {
+            assert!(tick.peaks.iter().all(|&peak| peak == [0.; 2]));
+        } else {
+            assert_eq!(tick.peaks.len(), 2048);
+            assert_eq!(tick.peaks.last(), Some(&[0.0, 0.125]));
+            seen_tail = true;
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert!(seen_tail);
     assert_eq!(staged.source, preview.metadata());
     assert_eq!(staged.waveform.frame_count, u64::from(total));
     let peaks = &staged.waveform.levels[0].peaks;
@@ -500,4 +513,80 @@ fn staging_measures_pitch_and_reclassifies_renamed_audio_on_cache_hits() {
     assert_eq!(cached.facts.key_source, SampleFactSource::Name);
     assert_eq!(cached.facts.adjustments(true, Some((2, false))), (120., 2));
     assert_eq!(ndms_import::sample_analysis_frames(48_000), 2_880_000);
+}
+
+#[test]
+fn import_shows_only_decoded_mix_peaks_and_keeps_the_stereo_cache_intact() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("asymmetric.wav");
+    let count = 32_771;
+    let mut audio = Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.5, -0.5]; count],
+    };
+    audio.frames[0] = [0.75, 0.25];
+    audio.frames[15] = [-0.5, -1.0];
+    audio.frames[16] = [0.0, 0.25];
+    audio.frames[count - 1] = [1.0; 2];
+    audio.write_wav(&source).unwrap();
+    let original = fs::read(&source).unwrap();
+    for cached in [false, true] {
+        let mut partial = false;
+        let mut complete = false;
+        let staged = ndms_import::stage_import_with_peaks(&source, root.path(), |tick| {
+            assert_eq!(tick.source.frames, Some(count as u64));
+            assert_eq!(tick.frames_per_peak, count as f64 / 2048.0);
+            let end = tick.decoded as usize;
+            let ready = (0..2048).take_while(|i| count * i / 2048 < end).count();
+            assert_eq!(tick.peaks.len(), ready);
+            if end > 16 {
+                assert_eq!(tick.peaks[0], [-0.75, 0.5]);
+                assert_eq!(tick.peaks[1], [0.0, 0.125]);
+                if end < count {
+                    partial = true;
+                    assert!(tick.peaks[2..].iter().all(|&peak| peak == [0.; 2]));
+                } else {
+                    complete = true;
+                    assert_eq!(tick.peaks[2047], [0.0, 1.0]);
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(partial && complete);
+        assert_eq!(staged.waveform_cache_hit, cached);
+        assert_eq!(staged.waveform, Waveform::analyze(&audio).unwrap());
+        assert_eq!(fs::read(&source).unwrap(), original);
+    }
+}
+
+#[test]
+fn lengthless_import_coalesces_mix_peaks_until_the_final_duration_is_known() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("impulses.mp3");
+    let mut data = MP3.to_vec();
+    let info = data.windows(4).position(|tag| tag == b"Info").unwrap();
+    data[info..info + 4].fill(0);
+    fs::write(&source, data).unwrap();
+    let audio = decode_with_metadata(&source).unwrap().audio;
+    let mut final_count = None;
+    ndms_import::stage_import_with_peaks(&source, root.path(), |tick| {
+        assert!(tick.peaks.len() <= 2048);
+        let width = tick.frames_per_peak as usize;
+        let expected = audio.frames[..tick.decoded as usize]
+            .chunks(width)
+            .map(|frames| {
+                frames.iter().fold(
+                    [f32::INFINITY, f32::NEG_INFINITY],
+                    |[low, high], &[v, _]| [low.min(v), high.max(v)],
+                )
+            });
+        assert!(expected.eq(tick.peaks.iter().copied()));
+        if tick.source.frames.is_some() {
+            final_count = tick.source.frames;
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(final_count, Some(audio.frames.len() as u64));
 }

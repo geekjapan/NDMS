@@ -67,6 +67,76 @@ pub fn stage_import_with_progress(
     staging_root: &Path,
     mut report: impl FnMut(AudioMetadata, u64) -> Result<(), ImportError>,
 ) -> Result<StagedImport, ImportError> {
+    stage_blocks(source, staging_root, |source, decoded, _| {
+        report(source, decoded)
+    })
+}
+
+/// A decoded prefix of the mono mix. Peak i covers source frames starting at
+/// floor(i * frames_per_peak). The last pair may still be filling in.
+pub struct ImportProgress<'a> {
+    pub source: AudioMetadata,
+    pub decoded: u64,
+    pub frames_per_peak: f64,
+    pub peaks: &'a [[f32; 2]],
+}
+
+/// Report up to 2048 signed min/max pairs without retaining decoded PCM.
+/// Returning an error cancels staging before publication.
+pub fn stage_import_with_peaks(
+    source: &Path,
+    staging_root: &Path,
+    mut report: impl FnMut(ImportProgress<'_>) -> Result<(), ImportError>,
+) -> Result<StagedImport, ImportError> {
+    const BUCKETS: u64 = 2048;
+    let mut peaks: Vec<[f32; 2]> = Vec::with_capacity(BUCKETS as usize);
+    let mut span = BUCKETS;
+    stage_blocks(source, staging_root, |source, decoded, mut block| {
+        if decoded == 0 {
+            span = source.frames.unwrap_or(BUCKETS).max(1);
+        }
+        let count = span.min(BUCKETS);
+        let mut at = decoded - block.len() as u64;
+        while !block.is_empty() {
+            if at == span {
+                // Lengthless streams double the time per bucket as they grow.
+                for i in 0..peaks.len() / 2 {
+                    let [lo, hi] = peaks[2 * i];
+                    let [l, h] = peaks[2 * i + 1];
+                    peaks[i] = [lo.min(l), hi.max(h)];
+                }
+                peaks.truncate(peaks.len() / 2);
+                span *= 2;
+            }
+            let i = ((at + 1) * count - 1) / span;
+            let end = ((i + 1) * span / count).min(decoded);
+            if i as usize == peaks.len() {
+                peaks.push([f32::INFINITY, f32::NEG_INFINITY]);
+            }
+            let [low, high] = &mut peaks[i as usize];
+            let (chunk, rest) = block.split_at((end - at) as usize);
+            for &[left, right] in chunk {
+                let mix = left * 0.5 + right * 0.5;
+                *low = low.min(mix);
+                *high = high.max(mix);
+            }
+            at = end;
+            block = rest;
+        }
+        report(ImportProgress {
+            source,
+            decoded,
+            frames_per_peak: span as f64 / count as f64,
+            peaks: &peaks,
+        })
+    })
+}
+
+fn stage_blocks(
+    source: &Path,
+    staging_root: &Path,
+    mut report: impl FnMut(AudioMetadata, u64, &[[f32; 2]]) -> Result<(), ImportError>,
+) -> Result<StagedImport, ImportError> {
     let root = staging_directory(staging_root)?;
     let path = source;
     let blocks = AudioBlocks::open(open_file(path)?)?;
@@ -75,7 +145,7 @@ pub fn stage_import_with_progress(
     if let Some(frames) = source.frames {
         wav_data_size(frames, channels)?;
     }
-    report(source, 0)?;
+    report(source, 0, &[])?;
 
     let temp = tempfile::NamedTempFile::new_in(&root)?;
     let mut digest = content_digest(source.sample_rate, channels);
@@ -98,7 +168,7 @@ pub fn stage_import_with_progress(
             })?;
             probe.push(block)?;
             analysis.push(&block.frames)?;
-            report(source, written)
+            report(source, written, &block.frames)
         })?;
         // The canonical RIFF header can only be finalized after a lengthless MP3 reaches EOF.
         let data_size = wav_data_size(frames, channels)?;
@@ -110,7 +180,7 @@ pub fn stage_import_with_progress(
         frames
     };
     source.frames = Some(frames);
-    report(source, frames)?;
+    report(source, frames, &[])?;
     let digest = digest.finalize();
     let mut name = String::from("ndms-v1-");
     for byte in digest {
