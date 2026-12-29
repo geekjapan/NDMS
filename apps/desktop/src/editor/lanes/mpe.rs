@@ -175,9 +175,11 @@ impl<'a> Lane<'a> {
             painter.hline(
                 self.area.x_range(),
                 neutral,
-                Stroke::new(1., themed(SUBTLE)),
+                Stroke::new(1., role_color("BorderStrong", themed(SUBTLE))),
             );
         }
+        // PianoRollView.Expression.cs:48-53.
+        let ink = role_color("VizInk", themed(INK));
         let hover = ui
             .input(|i| i.pointer.hover_pos())
             .filter(|p| self.area.contains(*p))
@@ -192,7 +194,7 @@ impl<'a> Lane<'a> {
                 let right = grid.x(span.last).max(left + 1.);
                 let bounds = Rect::from_x_y_ranges(left..=right, self.area.y_range());
                 if selected {
-                    painter.rect_filled(bounds, 0., themed(INK).gamma_multiply(0.08));
+                    painter.rect_filled(bounds, 0., ink.gamma_multiply(0.08));
                 }
                 let data;
                 let points = if let Some(draft) =
@@ -211,7 +213,7 @@ impl<'a> Lane<'a> {
                         ];
                         painter.extend(Shape::dashed_line(
                             &line,
-                            Stroke::new(1., themed(MUTED)),
+                            Stroke::new(1., ink.gamma_multiply(112. / 255.)),
                             3.,
                             3.,
                         ));
@@ -237,7 +239,7 @@ impl<'a> Lane<'a> {
                         painter.rect_filled(
                             Rect::from_center_size(p, vec2(side, side)),
                             1.,
-                            if hot { themed(AMBER) } else { themed(INK) },
+                            if hot { themed(AMBER) } else { ink },
                         );
                     }
                 }
@@ -246,7 +248,7 @@ impl<'a> Lane<'a> {
                     self.y(lane_value(points, span.last - span.onset)),
                 ));
                 let stroke = if selected {
-                    Stroke::new(1.5, themed(INK))
+                    Stroke::new(1.5, ink)
                 } else {
                     Stroke::new(
                         1.25,

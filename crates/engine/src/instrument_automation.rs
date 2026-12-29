@@ -19,6 +19,7 @@ pub(crate) enum Address {
     Instrument(usize),
     Macro(usize),
     ChainInstrument(usize, usize),
+    PadInstrument(usize, usize, usize),
     ChainMidi(usize, usize, usize),
     ChainEffect(ndms_racks::HostedEffectAddress, u32),
 }
@@ -30,6 +31,16 @@ struct Lane {
     can_restart_release: bool,
     twin_pattern: bool,
     rhythm_bank: bool,
+}
+
+/// An instrument control driven by CV and the range its cables can reach.
+pub(crate) struct Cable {
+    /// The rack chain holding a nested Drum rack, when the control is on one of its pads.
+    pub(crate) outer: Option<usize>,
+    /// Missing for the track's own instrument or its rack macros.
+    pub(crate) chain: Option<usize>,
+    pub(crate) parameter: usize,
+    pub(crate) range: [f32; 2],
 }
 
 pub(crate) struct InstrumentAutomation {
@@ -268,39 +279,117 @@ impl InstrumentAutomation {
             });
         }
         if !prepared.lanes.is_empty() {
-            let mut restarts = Vec::new();
-            prepared.audio_tail = match (instrument, rack) {
-                (TrackInstrument::Leaf(leaf), _) => {
-                    let mut bounds = BTreeMap::new();
-                    for (origin, lane) in prepared.lanes.iter().enumerate() {
-                        if let Address::Instrument(index) = lane.address {
-                            bounds.insert(index, TailLane::new(origin, lane));
-                        }
-                    }
-                    Some(leaf_tail(
-                        leaf,
-                        kind as i32,
-                        &bounds,
-                        sample_rate,
-                        &mut restarts,
-                        &mut prepared.rhythm_hold_end,
-                    ))
-                }
-                (TrackInstrument::Rack(rack, _), Some(state)) => Some(rack_tail(
-                    rack,
-                    &state,
-                    &prepared.lanes,
-                    sample_rate,
-                    &mut restarts,
-                    &mut prepared.rhythm_hold_end,
-                )),
-                _ => None,
-            };
-            for index in restarts {
-                prepared.lanes[index].can_restart_release = true;
-            }
+            prepared.measure_tail(instrument, kind, rack.as_ref(), &[], sample_rate);
         }
         Ok(prepared)
+    }
+
+    /// A cable can hold any value it reaches for as long as the song plays.
+    /// Replace the tail once the modulation graph is known.
+    pub(crate) fn reserve_cables(
+        &mut self,
+        document: &ProjectDocument,
+        track: &Value,
+        instrument: &TrackInstrument,
+        cables: &[Cable],
+        sample_rate: f64,
+    ) -> Result<(), RenderError> {
+        let kind = track["instrument"]["kind"].as_i64().unwrap_or(0);
+        let rack = match (instrument, kind) {
+            (TrackInstrument::Leaf(_), _) => None,
+            (TrackInstrument::Rack(..), 3) => Some(RackKind::Instrument),
+            (TrackInstrument::Rack(..), 4) => Some(RackKind::Drum),
+            _ => return Ok(()),
+        }
+        .map(|kind| crate::rack::load(document, &track["instrument"], kind, "CV instrument rack"))
+        .transpose()?;
+        let wired = cables
+            .iter()
+            .map(|cable| {
+                let index = cable.parameter;
+                let address = match (cable.outer, cable.chain) {
+                    (Some(outer), Some(chain)) => Address::PadInstrument(outer, chain, index),
+                    (Some(chain), None) | (None, Some(chain)) => {
+                        Address::ChainInstrument(chain, index)
+                    }
+                    (None, None) if rack.is_some() => Address::Macro(index),
+                    (None, None) => Address::Instrument(index),
+                };
+                Ok(Lane {
+                    address,
+                    curve: held_range(cable.range)?,
+                    applied: None,
+                    can_restart_release: false,
+                    twin_pattern: false,
+                    rhythm_bank: false,
+                })
+            })
+            .collect::<Result<Vec<_>, RenderError>>()?;
+        for lane in &mut self.lanes {
+            lane.can_restart_release = false;
+        }
+        self.rhythm_hold_end = 0.;
+        self.measure_tail(instrument, kind, rack.as_ref(), &wired, sample_rate);
+        Ok(())
+    }
+
+    fn measure_tail(
+        &mut self,
+        instrument: &TrackInstrument,
+        kind: i64,
+        rack: Option<&RackState>,
+        wired: &[Lane],
+        sample_rate: f64,
+    ) {
+        let lanes: Vec<_> = (self.lanes.iter().enumerate())
+            .map(|(origin, lane)| (lane.address, TailLane::new(Some(origin), lane)))
+            .chain(
+                wired
+                    .iter()
+                    .map(|lane| (lane.address, TailLane::new(None, lane))),
+            )
+            .collect();
+        let mut restarts = Vec::new();
+        let tail = match (instrument, rack) {
+            (TrackInstrument::Leaf(leaf), _) => {
+                let bounds = lanes
+                    .iter()
+                    .filter_map(|&(address, lane)| match address {
+                        Address::Instrument(index) => Some((index, lane)),
+                        _ => None,
+                    })
+                    .collect();
+                Some(leaf_tail(
+                    leaf,
+                    kind as i32,
+                    &bounds,
+                    sample_rate,
+                    &mut restarts,
+                    &mut self.rhythm_hold_end,
+                ))
+            }
+            (TrackInstrument::Rack(rack, _), Some(state)) => Some(rack_tail(
+                rack,
+                state,
+                &lanes,
+                sample_rate,
+                &mut restarts,
+                &mut self.rhythm_hold_end,
+            )),
+            _ => None,
+        };
+        // A straight release resumes at its current level. A cable alternating with
+        // a bent curve still spends at least half of every cycle falling.
+        self.audio_tail = tail.map(|frames| {
+            if restarts.contains(&None) {
+                frames.saturating_mul(2)
+            } else {
+                frames
+            }
+        });
+        for origin in restarts.into_iter().flatten() {
+            self.lanes[origin].can_restart_release = true;
+        }
     }
 
     pub(crate) fn tail_frames(
@@ -430,12 +519,13 @@ impl InstrumentAutomation {
         &mut self,
         instrument: &mut TrackInstrument,
         clock: AutomationClock<'_>,
-        frame: u64,
-        beat: f64,
+        (frame, beat): (u64, f64),
+        host_span: usize,
         span: &mut usize,
-    ) {
+    ) -> usize {
+        let mut ramp = host_span;
         if self.lanes.is_empty() {
-            return;
+            return ramp;
         }
         let (beat, phase) = match clock {
             AutomationClock::Song { tempo, rate } if tempo.has_playback_table() => (
@@ -458,13 +548,18 @@ impl InstrumentAutomation {
         };
         let mut grid_beat = None;
         for lane in &mut self.lanes {
+            let mut piece = host_span;
             let value = lane.curve.sample_piece(
                 grid_frame,
                 beat,
                 |grid| *grid_beat.get_or_insert_with(|| grid_at(grid)),
                 |beat| clock.instrument_sample(beat) - (frame - grid_frame) as f64,
-                span,
+                &mut piece,
             );
+            *span = (*span).min(piece);
+            if matches!(lane.address, Address::Macro(_)) {
+                ramp = ramp.min(piece);
+            }
             // Twin reads its pattern lane on the nominal step, independently
             // of swing. Every step rate is a multiple of 1/24 beat. Split at
             // those beats even when a ramp crosses between control samples.
@@ -522,6 +617,7 @@ impl InstrumentAutomation {
                 _ => {}
             }
         }
+        ramp
     }
 }
 
@@ -529,14 +625,26 @@ impl InstrumentAutomation {
 // alone cannot distinguish a cable from two jacks used at different times.
 #[derive(Clone, Copy)]
 struct TailLane<'a> {
-    origin: usize,
+    /// Index of the authored lane. Missing for a cable.
+    origin: Option<usize>,
     points: &'a [Point],
     mappings: [Option<&'a MacroMapping>; 2],
     range: [f32; 2],
 }
 
+/// The range as a ramp that outlasts any song, so neither end reads as a held value.
+fn held_range([low, high]: [f32; 2]) -> Result<Automation, RenderError> {
+    let point = |beat, value| Point {
+        beat,
+        value,
+        curve: 0.,
+    };
+    Automation::new(vec![point(0., low), point(1e8, high)])
+        .map_err(|_| RenderError::InvalidSetting("invalid CV range".into()))
+}
+
 impl<'a> TailLane<'a> {
-    fn new(origin: usize, lane: &'a Lane) -> Self {
+    fn new(origin: Option<usize>, lane: &'a Lane) -> Self {
         let points = lane.curve.points();
         let range = points.iter().fold([1_f32, 0_f32], |[lo, hi], p| {
             let value = p.value.clamp(0., 1.);
@@ -617,7 +725,7 @@ fn leaf_tail(
     kind: i32,
     lanes: &TailLanes<'_>,
     sample_rate: f64,
-    restarts: &mut Vec<usize>,
+    restarts: &mut Vec<Option<usize>>,
     rhythm_hold_end: &mut f64,
 ) -> u64 {
     let mut bounds: AutomationBounds = lanes.iter().map(|(&i, lane)| (i, lane.range)).collect();
@@ -634,6 +742,11 @@ fn leaf_tail(
         // A Rhythm macro can hold delay/reverb past the last note. Only a
         // hold still active after the final macro move has no finite tail.
         for (&index, &lane) in lanes.range(85..=92) {
+            if lane.origin.is_none() {
+                // A cable never settles. Measure the hold from the saved macro.
+                bounds.remove(&index);
+                continue;
+            }
             let last = &lane.points[lane.points.len() - 1..];
             *rhythm_hold_end = rhythm_hold_end.max(last[0].beat);
             let terminal = TailLane {
@@ -671,9 +784,9 @@ fn leaf_tail(
 fn rack_tail<'a>(
     rack: &InstrumentRack,
     state: &'a RackState,
-    lanes: &'a [Lane],
+    lanes: &[(Address, TailLane<'a>)],
     sample_rate: f64,
-    restarts: &mut Vec<usize>,
+    restarts: &mut Vec<Option<usize>>,
     rhythm_hold_end: &mut f64,
 ) -> u64 {
     let mut bounds = BTreeMap::<(Option<usize>, usize), TailLanes<'a>>::new();
@@ -694,16 +807,22 @@ fn rack_tail<'a>(
             bounds.entry((None, chain)).or_default().insert(index, lane);
         }
     };
-    for (origin, lane) in lanes.iter().enumerate() {
-        match lane.address {
-            Address::ChainInstrument(chain, index) => {
-                include(chain, index, TailLane::new(origin, lane))
-            }
+    let mut pads = Vec::new();
+    for &(address, lane) in lanes {
+        match address {
+            Address::ChainInstrument(chain, index) => include(chain, index, lane),
             Address::Macro(index) if rack.supports_macro(index) => {
-                map_macro(state, index, TailLane::new(origin, lane), &mut include);
+                map_macro(state, index, lane, &mut include);
             }
+            Address::PadInstrument(outer, pad, index) => pads.push((outer, pad, index, lane)),
             _ => {}
         }
+    }
+    for (outer, pad, index, lane) in pads {
+        bounds
+            .entry((Some(outer), pad))
+            .or_default()
+            .insert(index, lane);
     }
     rack.audio_tail_frames_with(|parent, chain, leaf| {
         let Some(values) = bounds.get(&(parent, chain)) else {
@@ -857,6 +976,14 @@ pub(crate) enum AutomationClock<'a> {
 }
 
 impl AutomationClock<'_> {
+    pub(crate) fn segment_span(self, end: u64, frame: u64, frames: usize) -> usize {
+        let tempo = match self {
+            Self::Song { tempo, rate } => Some((tempo, rate)),
+            Self::Session { .. } => None,
+        };
+        crate::effects::segment_span(end, tempo, frame, frames)
+    }
+
     fn instrument_beat(self, frame: u64) -> f64 {
         match self {
             Self::Song { tempo, rate } => tempo.playback_beat_at_sample(frame as f64, rate),

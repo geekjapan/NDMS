@@ -27,6 +27,7 @@ pub(in crate::devices_editor) enum Quantity {
     Compressor(usize),
     Native(&'static str, usize),
     Operator(super::super::operator::units::Scale),
+    Card(super::super::fields::Unit),
     Linear(f64, f64, &'static str, usize),
     PercentOr(&'static str, f64),
     Whole(f64, f64, &'static str),
@@ -271,6 +272,7 @@ impl Quantity {
             Self::Native("ratio", p) => return format!("{raw:.p$}:1"),
             Self::Native(u, p) => (raw, u, p),
             Self::Operator(scale) => return scale.format(raw),
+            Self::Card(unit) => return unit.format(raw),
             Self::Linear(lo, hi, u, p) => (lo + raw * (hi - lo), u, p),
             Self::PercentOr(word, zero) if raw <= zero => return word.into(),
             Self::PercentOr(..) => (raw * 100., "%", 0),
@@ -429,6 +431,7 @@ impl Quantity {
                 "dB"
             }
             Self::Operator(scale) => return scale.parse(text),
+            Self::Card(unit) => return unit.parse(text),
             Self::FilterHold if matches!(text.trim(), "∞" | "inf") => return Some(1.),
             Self::FilterSmooth if text.trim().eq_ignore_ascii_case("off") => return Some(0.),
             Self::FilterHold | Self::FilterSmooth => "ms",
@@ -467,6 +470,7 @@ impl Quantity {
             Self::SignedHz => 0.5 + 0.5 * value.signum() * (value.abs() / 10_000.).sqrt(),
             Self::Consort(_)
             | Self::Operator(_)
+            | Self::Card(_)
             | Self::Keys(_)
             | Self::DelayCut(..)
             | Self::DelayHold
@@ -522,6 +526,7 @@ impl Quantity {
             }
             Self::Sixteenths { .. } => (value * 16.).round() / 16.,
             Self::Operator(scale) => scale.snap(value),
+            Self::Card(unit) => unit.snap(value),
             Self::ChorusHpf => (value * 200.).round_ties_even() / 200.,
             Self::Whole(lo, hi, _) => ((lo + value * (hi - lo)).round_ties_even() - lo) / (hi - lo),
             Self::Linear(lo, hi, "st", 0) => (value * (hi - lo)).round() / (hi - lo),

@@ -38,6 +38,11 @@ impl ClipSet<'_> {
                         include(*clip, note.start, note.length);
                     }
                 }
+                Command::TransformMidiNotes { clip, changes, .. } => {
+                    for note in changes.iter().filter_map(|(_, note)| note.as_ref()) {
+                        include(*clip, note.start, note.length);
+                    }
+                }
                 Command::MoveNote { note, start } | Command::DuplicateNote { note, start } => {
                     changed.entry(*note).or_insert((None, None)).0 = Some(*start);
                 }
@@ -92,6 +97,11 @@ impl ClipSet<'_> {
                 }
                 Command::PasteNotes { clip, notes, .. } => {
                     for note in notes {
+                        note.start -= spans[clip].start;
+                    }
+                }
+                Command::TransformMidiNotes { clip, changes, .. } => {
+                    for note in changes.iter_mut().filter_map(|(_, note)| note.as_mut()) {
                         note.start -= spans[clip].start;
                     }
                 }

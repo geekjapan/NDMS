@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Raw device wire format adapted from Nota DAW, Copyright (c) 2026 Nota DAW Team and contributors.
 
-use ndms_instruments::{PENDULUM_SCOPE_VALUES, PendulumSnapshot, REGISTRATIONS, TWIN_SCOPE_VALUES};
+use ndms_instruments::{
+    PENDULUM_SCOPE_VALUES, PHYSICAL_SCOPE_VALUES, PendulumSnapshot, REGISTRATIONS,
+    TWIN_SCOPE_VALUES,
+};
 use ndms_midi_effects::MidiEffectKind;
 use ndms_project::ProjectDocument;
 use ndms_racks::{Child, RackState};
@@ -147,7 +150,8 @@ fn deserialize_kind<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Device
 
 struct Resolved<'a> {
     midi_observer: Option<ndms_midi_effects::MidiEffectObserver>,
-    instrument_scope: Option<ndms_instruments::InstrumentScope>,
+    /// The running instrument and the output rate it is tuned for.
+    instrument_scope: Option<(ndms_instruments::InstrumentScope, u32)>,
     address: DeviceRef,
     id: DeviceId,
     node: &'a Value,
@@ -278,14 +282,22 @@ impl Resolved<'_> {
             && view.playing == transport.playing
         {
             self.instrument_scope = (view.read)(session, self.address.track)
-                .filter(|scope| scope.kind() == Some(self.kind));
+                .filter(|scope| scope.kind() == Some(self.kind))
+                .map(|scope| (scope, view.sample_rate));
         }
         self
     }
 
     fn read_instrument_scope<const N: usize>(&self) -> Option<[f32; N]> {
         let mut values = [0.; N];
-        (self.instrument_scope.as_ref()?.read(&mut values) == N).then_some(values)
+        let (scope, _) = self.instrument_scope.as_ref()?;
+        (scope.read(&mut values) == N).then_some(values)
+    }
+
+    /// Slots 4 and 5 count the sounding voices of the lower and upper parts.
+    fn twin_voices(&self) -> Option<usize> {
+        let scope = self.read_instrument_scope::<TWIN_SCOPE_VALUES>()?;
+        Some((scope[4] + scope[5]) as usize)
     }
 
     fn identity(&self) -> Value {
@@ -406,21 +418,16 @@ impl Resolved<'_> {
                     Profile::Keys => {
                         keys::readouts(parameters, self.read_instrument_scope().as_ref())
                     }
-                    Profile::Physical => physical::readouts(parameters, &[], 0.),
+                    Profile::Physical => {
+                        let scope = self.read_instrument_scope::<PHYSICAL_SCOPE_VALUES>();
+                        let rate = self.instrument_scope.as_ref().map_or(0, |(_, rate)| *rate);
+                        let scope = scope.as_ref().map_or(&[][..], |scope| scope);
+                        physical::readouts(parameters, scope, rate.into())
+                    }
                     Profile::Pendulum => {
                         let scope = self.read_instrument_scope::<PENDULUM_SCOPE_VALUES>();
-                        let meter = ndms_transport::MeterMap::from_manifest(document.manifest())
-                            .map_err(|_| "Song meter could not be read")?;
                         let snapshot = scope.and_then(|values| PendulumSnapshot::read(&values));
-                        pendulum::readouts(
-                            parameters,
-                            snapshot.as_ref().map(|snapshot| pendulum::Live {
-                                snapshot,
-                                meter: &meter,
-                                voices: snapshot.levels.iter().filter(|&&level| level > 0.).count(),
-                                playing: transport.playing,
-                            }),
-                        )
+                        pendulum::readouts(parameters, snapshot.as_ref())
                     }
                     // A raw edit previews the staged lower part, including any changed routes.
                     Profile::Twin => {
@@ -433,7 +440,8 @@ impl Resolved<'_> {
                         let values = program
                             .parameters()
                             .map_err(|_| "Twin parameters could not be read")?;
-                        twin::readouts(ndms_session::twin::TwinPart::Lower, &values, &routes, None)?
+                        let part = ndms_session::twin::TwinPart::Lower;
+                        twin::readouts(part, &values, &routes, self.twin_voices())?
                     }
                 };
             }
@@ -1047,10 +1055,7 @@ pub(super) fn query(
                         .then(|| instrument_raw(resolved.kind, &values))
                         .transpose()?;
                     let mut view = state(resolved.identity(), parameters, transport.playing);
-                    // Slots 4 and 5 count the sounding voices of the lower and upper parts.
-                    let voices = resolved
-                        .read_instrument_scope::<TWIN_SCOPE_VALUES>()
-                        .map(|scope| (scope[4] + scope[5]) as usize);
+                    let voices = resolved.twin_voices();
                     view["readouts"] = twin::readouts(part, &values, &routes, voices)?;
                     return Ok(view);
                 }
@@ -1205,7 +1210,9 @@ pub(crate) fn edit_parameters(
     host: &HostPublications,
     apply: impl FnOnce(&mut ProjectSession, DeviceParameterEdit) -> Result<(), String>,
 ) -> Result<Value, String> {
-    let target = resolve_arg(args, session)?.observe_midi(session, host.midi_effects.as_ref());
+    let target = resolve_arg(args, session)?
+        .observe_midi(session, host.midi_effects.as_ref())
+        .observe_instrument(session, transport, host.instruments.as_ref());
     if !eq8::supports(&target)
         && !forge::supports(&target)
         && midi::profile(&target).is_none()
@@ -1300,11 +1307,12 @@ pub(crate) fn edit_parameters(
     } else {
         &chain[target.address.index as usize]
     };
-    // The active renderer predates this preview and cannot describe its notes.
+    // The active renderer predates this preview and cannot describe its notes. An instrument
+    // keeps sounding through the edit, so the reply shows it as Nota's does
+    // (DeviceInterfaceTools.cs:153).
     let staged = Resolved {
         node,
         midi_observer: None,
-        instrument_scope: None,
         ..target
     };
     let raw = !staged.has_eq3_profile()

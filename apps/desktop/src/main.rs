@@ -481,6 +481,7 @@ enum Action {
     ShowWorkspaceView(View),
     RunPaletteCommand(settings::Shortcut, ndms_session::Stamp, egui::ViewportId),
     ImportCustomDevice,
+    ImportPreset,
     TogglePalette,
     InsertPaletteItem(palette::Insert),
     NavigatePaletteTrack(u64, Option<TrackId>, bool),
@@ -493,6 +494,7 @@ enum Action {
     OpenPaletteTransform(ndms_session::Stamp, ndms_session::ClipId, &'static str),
     AudioEnvelopeCommand(editor::EnvelopeTarget, editor::EnvelopeCommand),
     Script(scripting::ScriptAction),
+    EditCustomScript(ndms_session::Stamp, custom_devices::Device),
     ReviewCustomDevice(ndms_session::Stamp, custom_devices::ReviewTarget),
     MasterCustomDevice(custom_devices::Action),
     PlayStop,
@@ -2518,6 +2520,9 @@ impl Desktop {
             let tempo_recording = &mut self.tempo_recording;
             let parameter_recording = &mut self.parameter_recording;
             let before = workspace.session.stamp();
+            let routing = playback
+                .has_graph()
+                .then(|| RoutingEdit::before(&workspace.session));
             let scripts = &mut self.mcp.scripts;
             let mut host_requests = Vec::new();
             let automation_recording =
@@ -2555,9 +2560,10 @@ impl Desktop {
                                 writing.then_some(playback.beat),
                                 |target| parameter_recording.owns(stamp, target),
                                 |session, track| {
-                                    let sender = playback.device_meters(session).and_then(|m| {
-                                        m.instrument_actions(session, track).cloned()
-                                    });
+                                    let sender =
+                                        playback.continuing_meters(session).and_then(|m| {
+                                            m.instrument_actions(session, track).cloned()
+                                        });
                                     let end = writing.then(|| {
                                         let rate = playback
                                             .active_render_sample_rate()
@@ -2624,7 +2630,7 @@ impl Desktop {
                 let change = if tempo_changed {
                     GraphChange::Tempo
                 } else {
-                    GraphChange::Replace
+                    Self::classify_edit(routing, &workspace.session, self.playback.playing, false)
                 };
                 self.revision_changed_for_graph(ctx, change);
             }
@@ -3164,6 +3170,9 @@ impl Desktop {
             self.status("Finish the Strata recording before changing the project.");
             return;
         }
+        if self.mixer_history_during_take(&action, ctx) {
+            return;
+        }
         if let Action::PanelCommands(stamp, commands) = &action
             && self.stage_recording_arms(*stamp, commands, ctx)
         {
@@ -3400,7 +3409,11 @@ impl Desktop {
                     || self.parameter_recording_pending()
                     || (self.tempo_recording.write_armed() && self.playback.playing);
                 if let Some(workspace) = &mut self.workspace {
-                    let meters = self.playback.device_meters(&workspace.session);
+                    let meters = self.playback.continuing_meters(&workspace.session);
+                    let routing = self
+                        .playback
+                        .has_graph()
+                        .then(|| RoutingEdit::before(&workspace.session));
                     if self.assistant.poll_tool(
                         &mut workspace.session,
                         (&self.scripts, self.scripts_visible),
@@ -3413,7 +3426,13 @@ impl Desktop {
                         },
                         meters.as_ref(),
                     ) {
-                        self.revision_changed(ctx);
+                        let change = Self::classify_edit(
+                            routing,
+                            &workspace.session,
+                            self.playback.playing,
+                            false,
+                        );
+                        self.revision_changed_for_graph(ctx, change);
                     }
                 }
             }
@@ -3787,6 +3806,7 @@ impl Desktop {
                 self.run_palette_command(command, stamp, host, ctx);
             }
             Action::ImportCustomDevice => self.browser.request_device_import(),
+            Action::ImportPreset => self.browser.request_preset_import(),
             Action::TogglePalette => self.toggle_palette(ctx),
             Action::InsertPaletteItem(insert) => self.insert_palette_item(insert, ctx),
             Action::NavigatePaletteTrack(generation, track, devices) => {
@@ -4516,6 +4536,15 @@ impl Desktop {
                     self.show_selection_detail(arrangement::SelectionDetail::Follow, ctx);
                 }
             }
+            Action::EditCustomScript(stamp, device) => {
+                if !self.device_editing_blocked()
+                    && let Some(ws) = &self.workspace
+                    && ws.session.stamp() == stamp
+                    && self.device_editor.script_target(ws) == Some(device)
+                {
+                    self.device_editor.edit_script(ctx, stamp, device);
+                }
+            }
             Action::ReviewCustomDevice(stamp, target) => {
                 if let Some(workspace) = &mut self.workspace
                     && workspace.session.stamp() == stamp
@@ -4764,7 +4793,6 @@ impl Desktop {
     fn script_confirmation_available(&self) -> bool {
         self.scripts_visible
             && !self.show_welcome
-            && !self.clip_maximized
             && self.pending_project_save.is_none()
             && self.modal.is_none()
             && !self.operation_modal_active()
@@ -4995,8 +5023,12 @@ impl Desktop {
                     selection,
                     orientation: self.settings.current.session_grid,
                     take: self.recording.remote_slot_take(before.generation),
+                    plugin: self.device_editor.remote_plugin(&workspace.session),
                 },
             );
+            let watched = self.remote.watched_plugin_parameters(&workspace.session);
+            self.device_editor
+                .watch_remote_plugin(&workspace.session, &watched);
         }
         let notes = if !recording
             && has_clients
@@ -5043,6 +5075,10 @@ impl Desktop {
                     if writing == self.parameter_write_available()
                         && let Some(workspace) = &self.workspace
                     {
+                        if !writing && !learning {
+                            self.device_editor
+                                .turn_remote_plugin(ctx, &workspace.session, &moves);
+                        }
                         let commands = self.midi_monitor.phone_commands(
                             &workspace.session,
                             moves,
@@ -5643,6 +5679,91 @@ impl Desktop {
             .and_then(|id| ctx.read_response(id))
             .is_some_and(|response| response.enabled() && response.sense.senses_click());
         let popup_open = egui::Popup::is_any_open(ctx);
+        let detail_focus = self.detail_has_focus(ctx);
+        if !self.studio.editing_selection()
+            && !popup_open
+            && !self.show_welcome
+            && text_active.is_none()
+            && ctx.memory(|m| m.top_modal_layer().is_none())
+        {
+            if self.view == View::Modular
+                && !detail_focus
+                && !self.device_editing_blocked()
+                && !self.browser.files_have_focus(ctx)
+                && let Some(ws) = &self.workspace
+                && let Some(commands) =
+                    self.studio
+                        .modular_shortcut(ctx, shortcuts, &ws.session, ws.selected_track())
+            {
+                if !commands.is_empty() {
+                    actions.push(Action::PanelCommands(ws.session.stamp(), commands));
+                }
+                return;
+            }
+            if detail_focus
+                && !self.device_editing_blocked()
+                && let Some(ws) = &self.workspace
+            {
+                let grid = !self.devices_detail_visible
+                    && ws.editor.grid_scale.is_some()
+                    && ws
+                        .editor
+                        .roll_grid_id
+                        .is_some_and(|id| ctx.memory(|m| m.has_focus(id)));
+                if ctx.input_mut(|input| {
+                    if grid
+                        && shortcuts
+                            .bindings(ClipToolHoldSecondary)
+                            .iter()
+                            .flatten()
+                            .any(|key| {
+                                input.key_pressed(key.logical_key)
+                                    && input.modifiers.matches_exact(key.modifiers)
+                            })
+                    {
+                        return false;
+                    }
+                    shortcuts.consume(input, CycleDetailTab)
+                }) {
+                    ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+                    ctx.data_mut(|data| data.insert_temp(egui::Id::new("cycle-detail-tab"), true));
+                    return;
+                }
+            }
+            if self.assistant.manual_anchor().is_none()
+                && (detail_focus || self.arrangement_visible() || self.view == View::Session)
+            {
+                self.retain_clip_focus_on_escape(ctx);
+                shortcuts.route_cancel(ctx);
+            }
+            if self.view == View::Session
+                && !self.clip_maximized
+                && !detail_focus
+                && !self.browser.files_have_focus(ctx)
+                && let Some(ws) = &self.workspace
+                && self.studio.session_selection(&ws.session).is_some()
+                && self.studio.session_keys_available(ctx, &ws.session)
+            {
+                if ctx.input_mut(|input| shortcuts.consume(input, RenameSession)) {
+                    if !self.recording.busy() {
+                        self.studio.rename_selection(&ws.session);
+                    }
+                    return;
+                }
+                if !(activation_focused && ctx.input(|i| i.key_pressed(egui::Key::Enter)))
+                    && let Some(key) = ctx
+                        .input_mut(|input| shortcuts.consume_binding(input, LaunchSelection, false))
+                {
+                    if let Some(action) =
+                        self.studio
+                            .launch_selection(&ws.session, key, &self.recording)
+                    {
+                        actions.push(action);
+                    }
+                    return;
+                }
+            }
+        }
         let track_menu = arrangement::add_track::TrackMenu::active_context(ctx);
         let mut rename_popup = None;
         let transport_overflow_open = workspace_ui::transport_overflow::is_open(ctx);
@@ -5652,11 +5773,8 @@ impl Desktop {
         }
         let browser_focused = browser_visible && self.browser.files_have_focus(ctx);
         let arrangement_visible = self.arrangement_visible();
-        if !self.show_welcome
-            && !popup_open
-            && text_active.is_none()
-            && palette::device_chain_has_focus(ctx, None)
-        {
+        let device_focus = palette::device_chain_has_focus(ctx, None);
+        if !self.show_welcome && !popup_open && text_active.is_none() && device_focus {
             self.device_editor.capture_group_shortcut(ctx, shortcuts);
         }
         let track_headers_focused = self.view == View::Arrangement
@@ -5675,6 +5793,18 @@ impl Desktop {
                 .workspace
                 .as_ref()
                 .is_some_and(|ws| ws.arrangement.clip_edit_focused(ctx));
+        if clip_focused
+            && self.assistant.manual_anchor().is_none()
+            && !popup_open
+            && text_active.is_none()
+            && !self.studio.editing_selection()
+            && !ctx.input(|i| i.pointer.any_down())
+            && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            && let Some(ws) = &mut self.workspace
+            && let Some(track) = ws.selected_track()
+        {
+            ws.arrangement.select(track);
+        }
         let clip_key = if clip_focused {
             shortcuts.focused_clip_key(
                 ctx,
@@ -5866,8 +5996,8 @@ impl Desktop {
                             ));
                         }
                     }
-                    let ungroup = shortcuts.consume(input, UngroupTracks);
-                    if ungroup || shortcuts.consume(input, GroupTracks) {
+                    let ungroup = !device_focus && shortcuts.consume(input, UngroupTracks);
+                    if !device_focus && (ungroup || shortcuts.consume(input, GroupTracks)) {
                         let commands = workspace.arrangement.group_selection(
                             &workspace.session,
                             &workspace.song,

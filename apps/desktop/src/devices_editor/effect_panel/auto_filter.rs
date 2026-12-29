@@ -438,7 +438,7 @@ fn response_graph(ui: &mut Ui, panel: &mut Panel<'_>, height: f32) {
         if let Some(spectrum) = panel
             .scope
             .get(INPUT..INPUT + SPECTRUM_SAMPLES)
-            .and_then(|samples| spectrum_bands(panel.rate, samples, hz))
+            .and_then(|samples| spectrum_bands::<128>(panel.rate, samples, hz))
         {
             p.add(Shape::line(
                 spectrum
