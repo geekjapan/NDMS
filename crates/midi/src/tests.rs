@@ -284,6 +284,49 @@ fn clip_curves_follow_same_sample_notes_without_reordering_discrete_midi() {
 }
 
 #[test]
+fn track_lanes_follow_same_sample_notes() {
+    let midi = timeline(
+        json!([{"type":1,
+            "automation":[{"target":7,"paramIndex":128,"points":[
+                {"beat":0,"value":-0.5},{"beat":0.5,"value":-0.5},{"beat":0.5,"value":0.5}
+            ]}],
+            "midiClips":[{"lengthBeats":1,"notes":[
+                {"pitch":60,"start":0,"length":0.5},{"pitch":62,"start":0.5,"length":0.25}
+            ]}]
+        }]),
+        Value::Null,
+    );
+    let at = |frame| -> Vec<_> {
+        arrangement(&midi, 64)
+            .into_iter()
+            .filter_map(|(at, event)| (at == frame).then_some(event.kind))
+            .collect()
+    };
+    for (frame, pitch, value) in [(0, 60, -0.5), (250, 62, 0.5)] {
+        let kinds = at(frame);
+        let note = kinds
+            .iter()
+            .position(
+                |kind| matches!(kind, MidiEventKind::NoteOn { pitch: on, .. } if *on == pitch),
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                kinds[note + 1..],
+                [.., MidiEventKind::Controller { controller: 128, value: wheel, .. }] if wheel == value
+            ),
+            "{kinds:?}"
+        );
+        assert!(
+            !kinds[..note]
+                .iter()
+                .any(|kind| matches!(kind, MidiEventKind::Controller { .. })),
+            "{kinds:?}"
+        );
+    }
+}
+
+#[test]
 fn loop_wrap_does_not_run_the_indexed_controller_reset_pass() {
     let midi = loop_with_controllers(17, false);
     for previous_end in [Some(119000), None] {

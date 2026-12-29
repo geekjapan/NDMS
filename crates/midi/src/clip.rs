@@ -251,7 +251,7 @@ impl Controller {
     }
 
     fn event(&self, dest: Destination, source: CurveSource, value: f32) -> MidiEvent {
-        let after_notes = source == CurveSource::Arrangement
+        let after_notes = source != CurveSource::OtherClip
             && dest.role == 0
             && dest.channel.unwrap_or(self.channel) == 0;
         dest.event(
