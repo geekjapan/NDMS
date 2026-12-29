@@ -2461,15 +2461,10 @@ impl Engine {
         let mut playback = self.project_recording_view(&document, ids)?;
         grains.project(&mut playback, &routing, ids);
         let playback = &playback;
-        // A rolling BPM drag follows the same samples. A stopped seek remains
-        // at its selected beat while the authoring graph is replaced.
+        // The playhead follows the same samples, unless a hand holds the tempo. A seek that no
+        // block has carried out remains at its selected beat (RenderBlockLoop.cpp 396-407).
         let keep_sample_time = committing_software_tempo
-            || (self.playing
-                && old["transport"]["bpm"] != new["transport"]["bpm"]
-                && crate::transport::tempo::tempo_points(old)
-                    == crate::transport::tempo::tempo_points(new)
-                && self.automation_write.held_tempo().is_none()
-                && !self.tempo.has_tempo_lane());
+            || (self.playing || !self.pending_seek) && self.automation_write.held_tempo().is_none();
         let tempo_change = if tempo_changed {
             self.playback_tempo_change(playback)?
                 .map(|(tempo, position)| {
