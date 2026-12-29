@@ -676,7 +676,7 @@ fn check_instrument_insert(index: usize, count: usize) {
             name: "VST2 Synth".into(),
             instrument: true,
             vendor: None,
-            category: None,
+            category: Some("Shell".into()),
             version: 1,
         },
         PluginDescriptor {
