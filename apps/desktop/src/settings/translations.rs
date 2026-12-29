@@ -5,7 +5,7 @@ mod catalog;
 mod pattern;
 pub(super) use catalog::Catalog;
 
-use super::Language;
+use super::{Language, Restart, Settings};
 use eframe::egui;
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer, de,
@@ -172,6 +172,57 @@ impl Translation {
     }
 }
 
+impl Settings {
+    pub(crate) fn poll_languages(&mut self, ctx: &egui::Context) {
+        self.translation_catalog
+            .poll(ctx, &mut self.current, self.draft.as_mut());
+    }
+
+    pub(crate) fn take_language_change(&mut self) -> bool {
+        std::mem::take(&mut self.translation_catalog.preferences_changed)
+    }
+
+    pub(crate) fn language_notice(
+        &mut self,
+        ui: &mut egui::Ui,
+        tr: &Translation,
+        actions: &mut Vec<crate::Action>,
+    ) {
+        if let Some(status) = self.translation_catalog.background_status(tr) {
+            ui.small(status);
+            return;
+        }
+        if self.translation_catalog.dismissed
+            || !self
+                .current
+                .language_restart_pending(&self.startup_translation)
+        {
+            return;
+        }
+        let saved = self.current.saved_translation();
+        let name = match &saved.pack {
+            Some(pack) => &pack.0.name,
+            None if saved.builtin == Language::Japanese => "日本語",
+            None => "English",
+        };
+        let label = tr.format("{0} is ready. Restart", &[name]);
+        if ui.small_button(tr.text("Not now")).clicked() {
+            self.translation_catalog.dismissed = true;
+        }
+        let response = ui
+            .add(egui::Button::new(&label).small().truncate())
+            .on_hover_text(&label);
+        ui.ctx().accesskit_node_builder(response.id, |node| {
+            node.set_live(egui::accesskit::Live::Polite);
+        });
+        if response.clicked() {
+            actions.push(crate::Action::Transition(
+                crate::Transition::RestartSettings(Restart::Language),
+            ));
+        }
+    }
+}
+
 impl Packs {
     pub(super) fn is_empty(&self) -> bool {
         self.installed.is_empty() && self.selected.is_none()
@@ -265,9 +316,21 @@ impl Packs {
         )
     }
 
-    pub(super) fn normalize(&mut self) {
-        if self.missing_code().is_some_and(|code| !valid_code(code)) {
-            self.use_builtin();
+    pub(super) fn normalize(&mut self, builtin: &mut Language) {
+        if let Some(code) = &mut self.selected {
+            *code = code.trim().to_ascii_lowercase();
+        }
+        match self.missing_code() {
+            Some(code @ ("en" | "ja")) => {
+                *builtin = if code == "ja" {
+                    Language::Japanese
+                } else {
+                    Language::English
+                };
+                self.use_builtin();
+            }
+            Some(code) if !valid_code(code) => self.use_builtin(),
+            _ => (),
         }
     }
 

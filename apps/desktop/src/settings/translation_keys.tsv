@@ -149,6 +149,9 @@ clip_tools.chord_minor	Minor
 assistant.title	Assistant
 main.updates.checking_for_updates	Checking for updates…
 main.updates.later	Later
+main.not_now	Not now
+main.updates.language_is_ready_restart	{0} is ready. Restart
+main.cancel_the_download	Cancel download
 main.view	View
 midi_map.play	Play
 midi_tools.apply	Apply
@@ -207,6 +210,8 @@ preferences.language.loaded_file	{0} · {1} translated · {2} unused
 preferences.language.load_file	Load file…
 preferences.language.remove	Remove translation
 preferences.language.download	Install
+preferences.language.download_language	Download {0}
+preferences.language.downloading	Downloading {0}…
 preferences.language.show_available_languages	Show available languages
 preferences.language.update	Update translation
 preferences.language.local_file	Local translation file

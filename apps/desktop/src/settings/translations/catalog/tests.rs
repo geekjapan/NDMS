@@ -538,3 +538,5 @@ fn f2138_catalog_prefers_the_running_key_set_and_skips_unusable_percentages() {
             .is_none()
     );
 }
+
+mod startup;

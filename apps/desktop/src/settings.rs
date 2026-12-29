@@ -752,6 +752,14 @@ impl Language {
             "Local translation file" => "ローカル翻訳ファイル",
             "Fetching available languages…" => "言語一覧を取得しています…",
             "Downloading translation…" => "翻訳をダウンロードしています…",
+            "Downloading {0}…" => "{0} をダウンロードしています…",
+            "Download {0}" => "{0} をダウンロード",
+            "{0} is ready. Restart" => "{0} が利用できます。再起動",
+            "Not now" => "今はしない",
+            "The selected language is not in the catalog." => "選択した言語は一覧にありません。",
+            "Automatic checks also look for translations and download your saved language if it is missing." => {
+                "自動確認を有効にすると翻訳も確認し、保存した言語が未導入の場合はダウンロードします。"
+            }
             "Finishing previous translation request…" => "前の翻訳リクエストを終了しています…",
             "No downloadable languages were found." => "ダウンロードできる言語が見つかりません。",
             "Could not reach the public translation catalog." => {
@@ -1817,7 +1825,7 @@ impl Preferences {
         let mut prefs: Self = storage
             .and_then(|s| eframe::get_value(s, "preferences"))
             .unwrap_or_default();
-        prefs.translations.normalize();
+        prefs.translations.normalize(&mut prefs.language);
         prefs.normalize_midi_input_priority();
         prefs.gamepad_octave = prefs.gamepad_octave.clamp(-4, 4);
         prefs.controller_lanes.normalize();
@@ -2974,10 +2982,10 @@ impl Settings {
         )>,
         mut connection_panel: impl FnMut(ConnectionPage, &mut egui::Ui, &mut Preferences),
     ) {
+        self.poll_languages(ctx);
         let Some(draft) = self.draft.as_mut() else {
             return;
         };
-        self.translation_catalog.poll(ctx, &mut draft.translations);
         let before = (
             draft.classic,
             draft.appearance,
@@ -3089,9 +3097,13 @@ impl Settings {
                                 }
                             } else if self.page == Page::Updates {
                                 self.updates.show(ui, draft, self.current.last_update_check);
+                                ui.small(tr("Automatic checks also look for translations and download your saved language if it is missing."));
                             } else if self.page == Page::Connections {
                                 self.connections.show(ui, &translation);
                             } else if self.page == Page::Language {
+                                if self.current.automatic_update_checks && draft.automatic_update_checks {
+                                    self.translation_catalog.check_list(ctx);
+                                }
                                 if draft.language_restart_pending(&self.startup_translation) {
                                     ui.small(tr("Restart NDMS to apply the language everywhere."));
                                 }
@@ -3224,6 +3236,11 @@ impl Settings {
             }
         }
         if apply {
+            if draft.language != self.current.language
+                || draft.translations != self.current.translations
+            {
+                self.translation_catalog.language_changed();
+            }
             draft.audio_input_setups.retain(|_, setup| {
                 setup.normalize();
                 !setup.is_empty()

@@ -2,6 +2,7 @@
 // Catalog format adapted from Nota ea4778c2, Copyright (c) 2026 Nota DAW Team and contributors.
 
 use super::{ENGLISH, MAX_FILE_BYTES, Pack, Packs, Translation, valid_code};
+use crate::settings::Preferences;
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -248,15 +249,42 @@ fn fetch(path: &str, limit: u64) -> Result<Vec<u8>, &'static str> {
 type Fetch = dyn Fn(&str, u64) -> Result<Vec<u8>, &'static str> + Send + Sync;
 type Outcome = Result<Reply, &'static str>;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Destination {
+    Draft,
+    Saved,
+}
+
+enum Job {
+    Browse,
+    Locate(String, Destination),
+    Download(String, Destination),
+    Discarded,
+}
+
+impl Job {
+    fn saved(&self) -> Option<&str> {
+        match self {
+            Self::Locate(code, Destination::Saved) | Self::Download(code, Destination::Saved) => {
+                Some(code)
+            }
+            _ => None,
+        }
+    }
+}
+
 struct Active {
     result: Receiver<Outcome>,
-    downloading: bool,
-    discarded: bool,
+    job: Job,
 }
 
 #[derive(Default)]
 pub(in crate::settings) struct Catalog {
     offers: Option<Vec<Offer>>,
+    startup_checked: bool,
+    list_checked: bool,
+    pub(super) preferences_changed: bool,
+    pub(super) dismissed: bool,
     active: Option<Active>,
     error: Option<&'static str>,
     #[cfg(test)]
@@ -264,6 +292,11 @@ pub(in crate::settings) struct Catalog {
 }
 
 impl Catalog {
+    pub(in crate::settings) fn language_changed(&mut self) {
+        self.dismissed = false;
+        self.preferences_changed = true;
+    }
+
     pub(super) fn installed_title(&self, pack: &Pack) -> String {
         let data = &pack.0;
         let name = format!("{} ({})", data.name, data.code);
@@ -295,32 +328,40 @@ impl Catalog {
                 .clicked()
             {
                 ui.close();
-                self.request(ui.ctx(), Request::Download(offer.clone()));
+                self.download(ui.ctx(), offer.clone(), Destination::Draft);
                 break;
             }
         }
     }
 
     pub(in crate::settings) fn discard(&mut self) {
-        self.error = None;
-        if let Some(active) = &mut self.active {
-            // Keep the slot until the bounded read ends, even across closing and reopening.
-            active.discarded = true;
+        if let Some(active) = &mut self.active
+            && active.job.saved().is_none()
+        {
+            active.job = Job::Discarded;
         }
     }
 
     pub(in crate::settings) fn editing_locked(&self) -> bool {
-        self.active
-            .as_ref()
-            .is_some_and(|active| active.downloading && !active.discarded)
+        matches!(
+            self.active.as_ref().map(|a| &a.job),
+            Some(Job::Locate(_, Destination::Draft) | Job::Download(_, Destination::Draft))
+        )
     }
 
-    fn request(&mut self, ctx: &egui::Context, request: Request) {
+    fn download(&mut self, ctx: &egui::Context, offer: Offer, destination: Destination) {
+        let job = Job::Download(offer.code.clone(), destination);
+        self.request(ctx, Request::Download(offer), job);
+    }
+
+    fn request(&mut self, ctx: &egui::Context, request: Request, job: Job) {
         if self.active.is_some() {
             return;
         }
         self.error = None;
-        let downloading = matches!(request, Request::Download(_));
+        if matches!(request, Request::Refresh) {
+            self.list_checked = true;
+        }
         let (tx, result) = mpsc::channel();
         let ctx = ctx.clone();
         #[cfg(test)]
@@ -328,27 +369,66 @@ impl Catalog {
         match std::thread::Builder::new()
             .name("translation-catalog".into())
             .spawn(move || {
+                #[cfg(not(test))]
                 let get: &Fetch = &fetch;
                 #[cfg(test)]
-                let get = test_fetch.as_deref().unwrap_or(get);
+                let get: &Fetch = test_fetch.as_deref().unwrap_or(&|_, _| Err(UNREACHABLE));
                 let _ = tx.send(request.read(get));
                 ctx.request_repaint();
             }) {
             Ok(_) => {
-                self.active = Some(Active {
-                    result,
-                    downloading,
-                    discarded: false,
-                });
+                self.active = Some(Active { result, job });
             }
             Err(_) => self.error = Some("Could not start the translation request."),
         }
     }
 
-    pub(in crate::settings) fn poll(&mut self, ctx: &egui::Context, packs: &mut Packs) {
-        let Some(active) = &self.active else {
+    pub(in crate::settings) fn check_list(&mut self, ctx: &egui::Context) {
+        if !self.list_checked {
+            self.request(ctx, Request::Refresh, Job::Browse);
+        }
+    }
+
+    fn startup(&mut self, ctx: &egui::Context, current: &Preferences) {
+        if !current.automatic_update_checks || current.startup_language_override.is_some() {
+            return;
+        }
+        let packs = &current.translations;
+        let Some(code) = &packs.selected else { return };
+        if let Some(installed) = packs.installed.get(code) {
+            if installed.0.repository.is_some() {
+                self.check_list(ctx);
+            }
+        } else if code.len() <= 12 && valid_code(code) && !matches!(code.as_str(), "en" | "ja") {
+            self.request(
+                ctx,
+                Request::Refresh,
+                Job::Locate(code.clone(), Destination::Saved),
+            );
+        }
+    }
+
+    pub(in crate::settings) fn poll(
+        &mut self,
+        ctx: &egui::Context,
+        current: &mut Preferences,
+        draft: Option<&mut Preferences>,
+    ) {
+        if !self.startup_checked {
+            self.startup_checked = true;
+            self.startup(ctx, current);
+        }
+        let Some(active) = &mut self.active else {
             return;
         };
+        if let Some(code) = active.job.saved() {
+            let wanted = |p: &Preferences| {
+                p.automatic_update_checks && p.translations.missing_code() == Some(code)
+            };
+            if !wanted(current) || draft.as_deref().is_some_and(|p| !wanted(p)) {
+                active.job = Job::Discarded;
+            }
+        }
         let result = match active.result.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Disconnected) => Err(UNREACHABLE),
@@ -357,25 +437,78 @@ impl Catalog {
                 return;
             }
         };
-        let discarded = active.discarded;
-        self.active = None;
-        if discarded {
+        let job = self.active.take().unwrap().job;
+        if matches!(job, Job::Discarded) {
             return;
         }
         match result {
-            Ok(Reply::Index(offers)) => self.offers = Some(offers),
-            Ok(Reply::Download(offer, mut pack)) => {
-                let action = offer.action(packs);
-                if matches!(action, Action::Install | Action::Update) {
-                    if matches!(action, Action::Install) {
-                        packs.selected = Some(offer.code.clone());
+            Ok(Reply::Index(offers)) => {
+                self.offers = Some(offers);
+                if let Job::Locate(code, destination) = job {
+                    match self.offer(&code).cloned() {
+                        Some(offer) => self.download(ctx, offer, destination),
+                        None => self.error = Some("The selected language is not in the catalog."),
                     }
-                    std::sync::Arc::make_mut(&mut pack.0).repository = Some(offer.source);
+                }
+            }
+            Ok(Reply::Download(offer, mut pack)) => {
+                let Job::Download(_, destination) = job else {
+                    return;
+                };
+                std::sync::Arc::make_mut(&mut pack.0).repository = Some(offer.source.clone());
+                if destination == Destination::Saved {
+                    let running = current.translation();
+                    current.startup_language_override = Some(running.clone());
+                    current
+                        .translations
+                        .installed
+                        .insert(offer.code.clone(), pack.clone());
+                    if let Some(draft) = draft {
+                        draft.startup_language_override = Some(running);
+                        draft.translations.installed.insert(offer.code, pack);
+                    }
+                    self.preferences_changed = true;
+                    self.dismissed = false;
+                } else if let Some(draft) = draft {
+                    let packs = &mut draft.translations;
+                    match offer.action(packs) {
+                        Action::Install => packs.selected = Some(offer.code.clone()),
+                        Action::Update => (),
+                        _ => return,
+                    }
                     packs.installed.insert(offer.code, pack);
                 }
             }
             Err(error) => self.error = Some(error),
         }
+    }
+
+    fn offer(&self, code: &str) -> Option<&Offer> {
+        self.offers
+            .as_ref()?
+            .iter()
+            .find(|offer| offer.code == code)
+    }
+
+    fn name<'a>(&'a self, code: &'a str) -> &'a str {
+        self.offer(code).map_or(code, |o| o.name.as_str())
+    }
+
+    fn status(&self, translation: &Translation) -> Option<String> {
+        Some(match &self.active.as_ref()?.job {
+            Job::Discarded => translation
+                .text("Finishing previous translation request…")
+                .to_owned(),
+            Job::Download(code, _) => translation.format("Downloading {0}…", &[self.name(code)]),
+            Job::Locate(..) | Job::Browse => {
+                translation.text("Fetching available languages…").to_owned()
+            }
+        })
+    }
+
+    pub(super) fn background_status(&self, tr: &Translation) -> Option<String> {
+        self.active.as_ref()?.job.saved()?;
+        self.status(tr)
     }
 
     pub(super) fn show(&mut self, ui: &mut egui::Ui, packs: &Packs, translation: &Translation) {
@@ -390,28 +523,43 @@ impl Catalog {
             .add_enabled(idle, egui::Button::new(tr(refresh)))
             .clicked()
         {
-            self.request(ui.ctx(), Request::Refresh);
+            self.request(ui.ctx(), Request::Refresh, Job::Browse);
+        }
+        if let Some(code) = packs.missing_code()
+            && code.len() <= 12
+            && ui
+                .add_enabled(
+                    idle,
+                    egui::Button::new(translation.format("Download {0}", &[self.name(code)])),
+                )
+                .clicked()
+        {
+            self.request(
+                ui.ctx(),
+                Request::Refresh,
+                Job::Locate(code.to_owned(), Destination::Draft),
+            );
         }
         if let Some(status) = self
-            .active
-            .as_ref()
-            .map(|active| {
-                if active.discarded {
-                    "Finishing previous translation request…"
-                } else if active.downloading {
-                    "Downloading translation…"
-                } else {
-                    "Fetching available languages…"
-                }
-            })
-            .or(self.error)
+            .status(translation)
+            .or_else(|| self.error.map(|s| tr(s).to_owned()))
         {
-            let response = ui.label(tr(status));
+            let response = ui.label(status);
             ui.ctx().accesskit_node_builder(response.id, |node| {
                 node.set_live(egui::accesskit::Live::Polite);
             });
         }
 
+        if let Some(active) = &mut self.active
+            && !matches!(active.job, Job::Discarded)
+        {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                if ui.small_button(tr("Cancel download")).clicked() {
+                    active.job = Job::Discarded;
+                }
+            });
+        }
         let Some(offers) = &self.offers else {
             return;
         };
@@ -445,7 +593,7 @@ impl Catalog {
             });
         }
         if let Some(offer) = requested {
-            self.request(ui.ctx(), Request::Download(offer));
+            self.download(ui.ctx(), offer, Destination::Draft);
         }
     }
 }

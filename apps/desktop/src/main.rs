@@ -5477,6 +5477,9 @@ impl eframe::App for Desktop {
         self.defer_quit(ctx, close_requested, menu_requested, &mut deferred);
         if self.startup.is_none() && !self.exit_approved {
             self.settings.updates.poll(ctx, &mut self.settings.current);
+            if !self.settings.is_open() {
+                self.settings.poll_languages(ctx);
+            }
         }
         if let Some(launch) = &self.startup {
             if deferred.is_empty()
@@ -5628,7 +5631,8 @@ impl eframe::App for Desktop {
             self.dispatch(Action::OpenUpdates { check: true }, ctx);
         }
         if let Some(storage) = frame.storage_mut() {
-            let changed_preferences = self.settings.current.appearance.scale != interface_scale
+            let changed_preferences = self.settings.take_language_change()
+                || self.settings.current.appearance.scale != interface_scale
                 || self.settings.current.last_seen_version != seen_version
                 || self.settings.current.last_update_check != last_check
                 || self.settings.current.automatic_update_checks != automatic_checks
