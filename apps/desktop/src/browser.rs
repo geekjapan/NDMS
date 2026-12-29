@@ -50,8 +50,8 @@ use eframe::egui::{self, AtomExt, Context, Sense, Stroke, Ui, vec2};
 use eframe::egui::{Rect, pos2};
 use import_progress::ImportPreview;
 use ndms_session::{
-    AudioImportTarget, ClipId, Command, DeviceKind, PreparedSampleTarget, ProjectSession, Stamp,
-    TrackId,
+    AudioImportTarget, ClipId, Command, DeviceKind, PreparedSampleTarget, ProjectSession,
+    StagedAudio, Stamp, TrackId,
 };
 
 use crate::midi_drop::{BrowserMidi, is_midi};
@@ -257,12 +257,28 @@ enum Request {
 }
 
 struct Pending {
-    job: std::thread::JoinHandle<Result<(ndms_session::EditPreview, TrackId), String>>,
+    job: std::thread::JoinHandle<Result<(StagedAudio, ndms_import::SampleFacts), String>>,
     source: PathBuf,
     original_source: Option<PathBuf>,
     destination: Destination,
     progress: Arc<Mutex<ImportPreview>>,
     remaining: std::vec::IntoIter<PathBuf>,
+}
+
+impl Pending {
+    /// Edits do not stop an import. Another song, or the loss of its track, does
+    /// (ImportSession.cs:60).
+    fn can_land(&self, session: &ProjectSession) -> bool {
+        self.destination.stamp.generation == session.stamp().generation
+            && target_exists(session, self.destination.target)
+    }
+
+    fn name(&self) -> std::borrow::Cow<'_, str> {
+        self.source
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+    }
 }
 
 pub(crate) struct PendingAudioTrack<'a> {
@@ -840,12 +856,7 @@ impl BrowserState {
     pub(crate) fn cancel_audio_import(&mut self) {
         // Dropping the only UI handle also interrupts the decoder at its next block.
         if let Some(pending) = self.pending.take() {
-            let name = pending
-                .source
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy();
-            self.notice = Some(Ok(format!("Cancelled import of {name}.")));
+            self.notice = Some(Ok(format!("Cancelled import of {}.", pending.name())));
         }
     }
 
@@ -853,11 +864,8 @@ impl BrowserState {
         self.pending.as_ref()?.progress.lock().ok()?.fraction
     }
 
-    fn pending_audio_track(&self, stamp: Stamp) -> Option<PendingAudioTrack<'_>> {
-        let pending = self.pending.as_ref()?;
-        if pending.destination.stamp != stamp {
-            return None;
-        }
+    fn pending_audio_track(&self, session: &ProjectSession) -> Option<PendingAudioTrack<'_>> {
+        let pending = (self.pending.as_ref()).filter(|pending| pending.can_land(session))?;
         let (track, beat) = match pending.destination.target {
             AudioImportTarget::NewArrangementTrack { beat } => (None, beat),
             AudioImportTarget::Arrangement { track, beat } => (Some(track), beat),
@@ -875,7 +883,7 @@ impl BrowserState {
         &self,
         session: &ProjectSession,
     ) -> ArrangementAudioImports<'_> {
-        let placeholder = self.pending_audio_track(session.stamp());
+        let placeholder = self.pending_audio_track(session);
         let mut queued = Vec::new();
         if let (Some(first), Some(pending)) = (&placeholder, &self.pending) {
             queued.extend(pending.remaining.as_slice().iter().filter_map(|path| {
@@ -1241,14 +1249,9 @@ impl BrowserState {
                     if let Some(pending) = self
                         .pending
                         .as_ref()
-                        .filter(|pending| pending.destination.stamp == session.stamp())
+                        .filter(|pending| pending.can_land(session))
                     {
-                        let name = pending
-                            .source
-                            .file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy();
-                        ui.label(theme::secondary(format!("Preparing {name}…")));
+                        ui.label(theme::secondary(format!("Preparing {}…", pending.name())));
                     }
                     if let Some(name) = self.processing_audio_import(session) {
                         ui.label(theme::secondary(format!("Processing… {name}")));
@@ -3127,11 +3130,12 @@ impl BrowserState {
         if changed {
             self.dismiss_device_audition();
         }
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|job| job.destination.stamp != session.stamp())
-        {
+        let lost = (self.pending.as_ref()).filter(|pending| !pending.can_land(session));
+        if lost.is_some_and(|pending| {
+            pending.destination.stamp.generation == session.stamp().generation
+        }) {
+            self.cancel_audio_import();
+        } else if lost.is_some() {
             self.pending = None;
             let message = "The project changed during audio import. Choose the destination again.";
             self.notice = Some(Err(message.into()));
@@ -3414,20 +3418,38 @@ impl BrowserState {
                 .join()
                 .map_err(|_| "Audio import worker stopped.".to_owned())
                 .and_then(|result| result)
-                .and_then(|(preview, track)| {
-                    session
-                        .commit_preview(preview)
+                .and_then(|(staged, facts)| {
+                    let project_key = session
+                        .document()
+                        .project_key()
+                        .filter(|_| self.preferences.match_key)
+                        .map(|key| (key.tonic(), key.is_minor()));
+                    let (tempo, transpose) =
+                        facts.adjustments(self.preferences.warp_loops != Some(false), project_key);
+                    let clip_name = pending
+                        .source
+                        .file_stem()
+                        .unwrap_or_default()
+                        .to_string_lossy();
+                    let (_, track) = session
+                        .place_staged_audio(
+                            session.stamp(),
+                            pending.destination.target,
+                            &staged,
+                            pending.original_source.as_deref(),
+                            ndms_session::AudioImportOptions {
+                                name: Some(&clip_name),
+                                warp_bpm: (tempo > 0.).then_some(tempo),
+                                transpose,
+                            },
+                        )
                         .map_err(|error| format!("Could not insert audio: {error}"))?;
                     let created_track = matches!(
                         pending.destination.target,
                         AudioImportTarget::NewArrangementTrack { .. }
                     )
                     .then_some(track);
-                    let name = pending
-                        .source
-                        .file_stem()
-                        .unwrap_or_default()
-                        .to_string_lossy();
+                    let name = clip_name;
                     changed = true;
                     let recent = pending.original_source.as_ref().unwrap_or(&pending.source);
                     if let Some(path) = recent.to_str() {
@@ -3466,7 +3488,7 @@ impl BrowserState {
                     Ok(())
                 });
             let next = if pending.remaining.len() > 0
-                && (result.is_ok() || pending.destination.stamp == session.stamp())
+                && pending.destination.stamp.generation == session.stamp().generation
             {
                 let destination =
                     Self::destination(session, None, pending.destination.target.beat());
@@ -3612,12 +3634,7 @@ impl BrowserState {
             return Err("The project changed before import. Choose the destination again.".into());
         }
         let beat = destination.target.beat();
-        let track_exists = match destination.target {
-            AudioImportTarget::Arrangement { track, .. }
-            | AudioImportTarget::Session { track, .. } => audio_track(session, track),
-            AudioImportTarget::NewArrangementTrack { .. } => true,
-        };
-        if !track_exists || !beat.is_finite() || beat < 0.0 {
+        if !target_exists(session, destination.target) || !beat.is_finite() || beat < 0.0 {
             return Err("Choose an audio track and a valid position.".into());
         }
         if self.pending.is_some() {
@@ -3627,21 +3644,8 @@ impl BrowserState {
         let original_source =
             is_original_source(&canonical, Some(&root), self.state_root.as_deref())
                 .then(|| canonical.clone());
-        let snapshot = session.command_snapshot();
-        let name = source
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
-        let project_key = session
-            .document()
-            .project_key()
-            .filter(|_| self.preferences.match_key)
-            .map(|key| (key.tonic(), key.is_minor()));
-        let warp_loops = self.preferences.warp_loops != Some(false);
         let progress = Arc::new(Mutex::new(ImportPreview::default()));
         let worker_progress = Arc::downgrade(&progress);
-        let worker_source = original_source.clone();
         let library_root = self
             .roots()
             .find(|root| canonical.starts_with(root))
@@ -3656,20 +3660,9 @@ impl BrowserState {
                     worker_progress,
                 )
                 .map_err(|error| format!("Audio import failed: {error}"))?;
-                let (tempo, transpose) = staged.facts.adjustments(warp_loops, project_key);
-                snapshot
-                    .preview_local_audio(
-                        destination.target,
-                        &root,
-                        &staged.wav_path,
-                        worker_source.as_deref(),
-                        ndms_session::AudioImportOptions {
-                            name: Some(&name),
-                            warp_bpm: (tempo > 0.).then_some(tempo),
-                            transpose,
-                        },
-                    )
-                    .map_err(|error| format!("Could not insert audio: {error}"))
+                let audio = StagedAudio::read(&root, &staged.wav_path)
+                    .map_err(|error| format!("Could not insert audio: {error}"))?;
+                Ok((audio, staged.facts))
             })
             .map_err(|error| format!("Could not prepare audio: {error}"))?;
         self.import_graph_notice = None;
@@ -3957,6 +3950,15 @@ fn next_row(
                 .map(|_| index + 1)
         }
         _ => None,
+    }
+}
+
+fn target_exists(session: &ProjectSession, target: AudioImportTarget) -> bool {
+    match target {
+        AudioImportTarget::Arrangement { track, .. } | AudioImportTarget::Session { track, .. } => {
+            audio_track(session, track)
+        }
+        AudioImportTarget::NewArrangementTrack { .. } => true,
     }
 }
 
