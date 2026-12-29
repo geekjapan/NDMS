@@ -845,36 +845,9 @@ impl PortResolver<'_> {
                     midi_child_port(&state, chain, slot, parameter)?
                 } else if kind == 6 {
                     let state = rack::load(self.doc, row, RackKind::Midi, "CV MIDI rack")?;
-                    let index =
-                        i32::try_from(parameter).map_err(|_| invalid("invalid CV MIDI macro"))?;
-                    let initial = *state
-                        .macro_values
-                        .get(parameter)
-                        .ok_or_else(|| invalid("invalid CV MIDI macro"))?;
-                    for mapping in state
-                        .mappings
-                        .iter()
-                        .filter(|mapping| mapping.macro_index == index)
-                    {
-                        if (mapping.device, mapping.parameter) == (-3, 0) {
-                            continue;
-                        }
-                        let chain = state
-                            .chains
-                            .get(mapping.chain as usize)
-                            .ok_or_else(|| invalid("missing CV MIDI macro chain"))?;
-                        let slot = usize::try_from(-1000_i64 - i64::from(mapping.device))
-                            .map_err(|_| invalid("invalid CV MIDI macro child index"))?;
-                        let child = chain
-                            .midi
-                            .get(slot)
-                            .ok_or_else(|| invalid("missing CV MIDI macro child"))?;
-                        midi_port(
-                            child.kind as usize,
-                            mapping.parameter as usize,
-                            &child.params,
-                        )?;
-                    }
+                    let initial = state
+                        .midi_cv_macro(parameter)
+                        .ok_or_else(|| unsupported("invalid or unavailable CV MIDI rack macro"))?;
                     (Parameter { min: 0.0, max: 1.0 }, initial)
                 } else {
                     let values = ndms_midi_effects::parameter_values(row).map_err(|source| {

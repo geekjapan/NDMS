@@ -120,7 +120,12 @@ impl Address {
             ),
             2 => row["midiEffects"]
                 .get(self.device as usize)
-                .is_some_and(|midi| midi_param(signed(&midi["kind"], 0), param)),
+                .is_some_and(|midi| match signed(&midi["kind"], 0) {
+                    6 => midi_rack(engine, self.track, self.device)
+                        .and_then(|state| state.midi_cv_macro(param))
+                        .is_some(),
+                    kind => midi_param(kind, param),
+                }),
             _ => false,
         }
     }
@@ -135,10 +140,14 @@ fn audio_param(kind: i32, param: usize) -> bool {
         .is_some_and(|parameter| !builtin_param_is_configuration(kind, param, parameter))
 }
 
+fn midi_rack(engine: &Engine, track: i32, device: i32) -> Option<ndms_racks::RackState> {
+    crate::rack::read_rack(engine, track, crate::midi_rack::midi_host(device)?).ok()
+}
+
 fn midi_param(kind: i32, param: usize) -> bool {
     MidiEffectKind::ALL
         .get(kind as usize)
-        .is_some_and(|kind| param < kind.param_count())
+        .is_some_and(|kind| kind.cv_parameter(param).is_some())
 }
 
 fn instrument_param(kind: i32, pending: bool, param: usize) -> bool {

@@ -38,7 +38,7 @@ pub(crate) fn validate_midi_rack_state(bytes: &[u8]) -> Result<(), NotaResult> {
         .map_err(|_| INVALID)
 }
 
-fn midi_host(index: i32) -> Option<i32> {
+pub(crate) fn midi_host(index: i32) -> Option<i32> {
     (0..MIDI_BASE - NESTED_BASE)
         .contains(&index)
         .then(|| MIDI_BASE - index)

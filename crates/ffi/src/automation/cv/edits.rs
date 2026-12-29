@@ -54,7 +54,16 @@ impl Address {
                     .map(|v| v as f32),
                 2 => {
                     let device = row["midiEffects"].get(self.device as usize)?;
-                    let info = midi_info(signed(&device["kind"], 0), self.param)?;
+                    let kind = signed(&device["kind"], 0);
+                    if kind == 6 {
+                        return crate::midi_rack::rack_macro_get(
+                            engine,
+                            self.track,
+                            self.device,
+                            self.param,
+                        );
+                    }
+                    let info = midi_info(kind, self.param)?;
                     Some(
                         device["params"][self.param as usize]
                             .as_f64()
@@ -297,6 +306,25 @@ fn remove(engine: &mut Engine, track: i32, index: i32) -> Result<(), NotaResult>
         list_mut(&mut owner.edit(manifest)["cvLinks"])?.remove(index as usize);
         Ok(())
     };
+    if target.chain < 0
+        && target.kind == 2
+        && let Some(host) = crate::midi_rack::midi_host(target.device)
+        && let Some(state) = midi_rack(engine, target.track, target.device)
+        && state.macro_values.get(target.param as usize).is_some()
+    {
+        return crate::rack::edit_rack_with_manifest(
+            engine,
+            target.track,
+            host,
+            true,
+            |rack, manifest, _| {
+                rack.macro_values[target.param as usize] = base.clamp(0.0, 1.0);
+                rack.apply_initial_macros()
+                    .map_err(|_| NotaResult::InvalidArg)?;
+                remove_row(manifest)
+            },
+        );
+    }
     if target.chain >= 0 && target.resolves(engine) {
         return crate::rack::edit_rack_with_manifest(
             engine,

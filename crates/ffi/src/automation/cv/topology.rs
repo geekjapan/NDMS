@@ -522,7 +522,7 @@ fn midi_ports(kind: i32) -> Vec<u8> {
         .get(kind as usize)
         .map_or_else(Vec::new, |midi| {
             (0..midi.param_count())
-                .map(|index| u8::from(midi.param(index).is_some_and(|param| param.name != "View")))
+                .map(|index| u8::from(midi.cv_parameter(index).is_some()))
                 .collect()
         })
 }
@@ -554,7 +554,17 @@ fn parameter_ports(engine: &Engine, address: NotaCvPortAddress) -> Vec<u8> {
                 }),
             2 => row["midiEffects"]
                 .get(address.slot as usize)
-                .map_or_else(Vec::new, |device| midi_ports(signed(&device["kind"], 0))),
+                .map_or_else(Vec::new, |device| match signed(&device["kind"], 0) {
+                    6 => super::midi_rack(engine, address.track, address.slot).map_or_else(
+                        Vec::new,
+                        |state| {
+                            (0..state.macro_values.len())
+                                .map(|index| u8::from(state.midi_cv_macro(index).is_some()))
+                                .collect()
+                        },
+                    ),
+                    kind => midi_ports(kind),
+                }),
             _ => Vec::new(),
         };
     }
