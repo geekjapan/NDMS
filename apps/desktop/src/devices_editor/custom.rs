@@ -11,6 +11,7 @@ use ndms_session::{Command, ProjectSession, Stamp};
 
 use crate::custom_devices::{
     Action, Device, Notice, ReplacementReview, Review, SampleSlots, Target,
+    export::Confirmation,
     library::{Card, CardLibrary},
     source_edit,
 };
@@ -107,6 +108,7 @@ struct Selection {
     remembered: bool,
     library: CardLibrary,
     save_name: Option<String>,
+    export: Option<Confirmation<Option<Arc<Review>>>>,
     feedback: Option<Result<&'static str, String>>,
     draft: Option<Draft>,
     replacement: Option<Box<ReplacementReview>>,
@@ -215,11 +217,16 @@ impl Inspector {
         {
             match asset {
                 Asset::Export => {
+                    let (path, reviewed) = Confirmation::select(
+                        &mut selection.export,
+                        path,
+                        selection.review.clone(),
+                    )?;
                     return Some(Action::Export {
                         stamp,
                         device,
                         path,
-                        reviewed: selection.review.clone(),
+                        reviewed,
                     });
                 }
                 Asset::Source(kind) => match crate::custom_devices::import::draft(&path, kind) {
@@ -402,6 +409,7 @@ impl Inspector {
                 remembered: false,
                 library: CardLibrary::default(),
                 save_name: None,
+                export: None,
                 feedback: None,
                 draft: None,
                 replacement: None,
@@ -428,11 +436,21 @@ impl Inspector {
             }
             selection.library = CardLibrary::default();
             selection.save_name = None;
+            selection.export = None;
             selection.telemetry = None;
             selection.remembered = false;
             selection.feedback = None;
             selection.knobs.clear();
             self.faceplate.refresh();
+        }
+        if let Some((path, reviewed)) = Confirmation::show(&mut selection.export, ui) {
+            self.request = Some(Action::Export {
+                stamp,
+                device,
+                path,
+                reviewed,
+            });
+            ui.ctx().request_repaint();
         }
         ui.separator();
         ui.horizontal_wrapped(|ui| {
@@ -517,14 +535,40 @@ impl Inspector {
             && selection.library.available
             && let Some(review) = &selection.review
         {
-            ui.label(theme::strong(&selection.library.name, 13.0));
+            let library = &mut selection.library;
+            ui.label(theme::strong(&library.name, 13.0));
+            if library.copies.len() > 1 {
+                ui.menu_button("Choose saved copy…", |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(240.0)
+                        .show(ui, |ui| {
+                            for (index, copy) in library.copies.iter().enumerate() {
+                                let entry = &copy.entry;
+                                if ui
+                                    .selectable_label(library.selected == Some(index), &entry.file)
+                                    .on_hover_text(&entry.description)
+                                    .clicked()
+                                {
+                                    library.selected = Some(index);
+                                    ui.close();
+                                }
+                            }
+                        });
+                });
+                if let Some(copy) = library.matching() {
+                    ui.label(theme::secondary(&copy.entry.file));
+                }
+            }
             let mut intent = None;
             let mut focus_name = false;
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .add_enabled(selection.library.can_save, egui::Button::new("Save"))
+                    .add_enabled(
+                        library.copies.is_empty() || library.matching().is_some(),
+                        egui::Button::new("Save"),
+                    )
                     .on_hover_text("Save this project version in the device library.")
-                    .on_disabled_hover_text("Several saved copies share this name. Use Save as.")
+                    .on_disabled_hover_text("Choose which saved copy to replace, or use Save as.")
                     .clicked()
                 {
                     intent = Some(Card::Save);
@@ -533,7 +577,9 @@ impl Inspector {
                     selection.save_name = Some(String::new());
                     focus_name = true;
                 }
-                if selection.library.differs && ui.button("Use the saved version").clicked() {
+                if library.matching().is_some_and(|copy| copy.differs)
+                    && ui.button("Use the saved version").clicked()
+                {
                     intent = Some(Card::UseSaved);
                 }
             });
@@ -570,7 +616,7 @@ impl Inspector {
                     stamp,
                     device,
                     review: Arc::clone(review),
-                    expected: selection.library.matching.clone(),
+                    expected: library.matching().map(|copy| copy.entry.clone()),
                     intent,
                 });
             }
@@ -778,7 +824,7 @@ impl Inspector {
                 review.validation.is_ok() && !selection.remembered,
                 egui::Button::new("Approve and remember on this computer"),
             )
-            .on_hover_text("Allow the same validated Custom DSP and samples when opening any project on this computer.")
+            .on_hover_text("Allow these exact Custom DSP and sample contents when adding a saved device or opening a project on this computer.")
             .clicked()
         {
             self.request = Some(Action::Remember {

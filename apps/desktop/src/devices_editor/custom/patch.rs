@@ -935,6 +935,7 @@ mod tests {
                     remembered: false,
                     library: Default::default(),
                     save_name: None,
+                    export: None,
                     feedback: None,
                     replacement: None,
                     draft: Some(Draft {

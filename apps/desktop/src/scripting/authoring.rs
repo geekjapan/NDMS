@@ -12,6 +12,7 @@ use ndms_session::{Command, ProjectSession, ScriptAsset, ScriptAssetKind, Stamp}
 use serde_json::Value;
 
 use super::{Intent, ScriptPanel, entries, library};
+use crate::custom_devices::export::Confirmation;
 use crate::theme;
 
 mod check;
@@ -88,6 +89,7 @@ pub(super) struct Draft {
     original: Option<BundleScript>,
     patch_graph: patch_graph::Editor,
     confirming_removal: bool,
+    export: Option<Confirmation<ScriptAsset>>,
     error_line: Option<usize>,
     library_twin: Option<(library::Entry, ImportedTool)>,
     copy_origin: Option<CopyOrigin>,
@@ -111,6 +113,22 @@ fn kind_label(kind: &ScriptAssetKind) -> &'static str {
         ScriptAssetKind::Script => "JavaScript script",
         ScriptAssetKind::Tool => "JavaScript tool",
         ScriptAssetKind::ToolPatch => "JSON tool patch",
+    }
+}
+
+fn imported_asset(tool: &ImportedTool) -> ScriptAsset {
+    ScriptAsset {
+        id: tool.id().to_ascii_lowercase(),
+        name: tool.name().trim_end().to_owned(),
+        kind: match tool.kind() {
+            BundleScriptKind::JavaScript => ScriptAssetKind::Script,
+            BundleScriptKind::ToolPatch => ScriptAssetKind::ToolPatch,
+        },
+        source: tool.source().to_owned(),
+        version: tool.version(),
+        enabled: true,
+        author: Some(tool.author().to_owned()),
+        description: Some(tool.description().to_owned()),
     }
 }
 
@@ -153,6 +171,7 @@ impl Draft {
             original: None,
             patch_graph: patch_graph::Editor::default(),
             confirming_removal: false,
+            export: None,
             error_line: None,
             library_twin: None,
             copy_origin: None,
@@ -192,6 +211,7 @@ impl Draft {
             original: Some(original),
             patch_graph: patch_graph::Editor::default(),
             confirming_removal: false,
+            export: None,
             error_line: None,
             library_twin: None,
             copy_origin: None,
@@ -207,19 +227,19 @@ impl Draft {
         let items = entries(session.document());
         let mut draft = Self::new();
         draft.copy_origin = Some(CopyOrigin::Import);
+        draft.asset = imported_asset(tool);
         let asset = &mut draft.asset;
-        asset.kind = match tool.kind() {
-            BundleScriptKind::JavaScript => ScriptAssetKind::Script,
-            BundleScriptKind::ToolPatch => ScriptAssetKind::ToolPatch,
-        };
-        let id = tool.id().to_ascii_lowercase();
-        if !script_slot_occupied(session.document(), &id, &asset.kind, tool.source(), None)
-            && !library.is_some_and(|items| items.contains_id(&id))
+        if script_slot_occupied(
+            session.document(),
+            &asset.id,
+            &asset.kind,
+            tool.source(),
+            None,
+        ) || library.is_some_and(|items| items.contains_id(&asset.id))
         {
-            asset.id = id;
+            asset.id = new_script_id();
         }
-        let mut base = tool.name().trim_end().to_owned();
-        asset.name = base.clone();
+        let mut base = asset.name.clone();
         let names: HashSet<_> = items
             .iter()
             .filter_map(|entry| entry["name"].as_str())
@@ -240,10 +260,6 @@ impl Draft {
             }
             asset.name = format!("{}{suffix}", base.trim_end());
         }
-        asset.source = tool.source().to_owned();
-        asset.version = tool.version();
-        asset.author = Some(tool.author().to_owned());
-        asset.description = Some(tool.description().to_owned());
         draft
     }
 
@@ -445,7 +461,7 @@ impl Draft {
         intent
     }
 
-    fn show_sharing(&self, ui: &mut Ui, library_available: bool, intent: &mut Option<Intent>) {
+    fn show_sharing(&mut self, ui: &mut Ui, library_available: bool, intent: &mut Option<Intent>) {
         ui.horizontal_wrapped(|ui| {
             if library_available {
                 let (label, action) = if self.library_twin.is_some()
@@ -460,15 +476,18 @@ impl Draft {
                 }
             }
             if ui.add(theme::quiet_button("Export .notatool…")).clicked()
-                && let Some(path) = crate::chooser::FileDialog::new()
-                    .set_title("Export a Nota tool")
-                    .set_file_name(format!("{}.notatool", self.asset.id))
-                    .add_filter("Nota tool", &["notatool"])
-                    .save_file()
+                && let Some(path) = library::choose_export(&self.asset.id)
+                && let Some((destination, _)) =
+                    Confirmation::select(&mut self.export, path, self.asset.clone())
             {
-                *intent = Some(Intent::ExportTool(path));
+                *intent = Some(Intent::ExportTool(destination));
             }
         });
+        if let Some((destination, original)) = Confirmation::show(&mut self.export, ui)
+            && original == self.asset
+        {
+            *intent = Some(Intent::ExportTool(destination));
+        }
         if let Some((_, tool)) = &self.library_twin
             && self.asset.source != tool.source()
         {
@@ -1121,6 +1140,11 @@ impl ScriptPanel {
             }
             Intent::RefreshLibrary => self.library.refresh()?,
             Intent::CloseLibrary => self.library.close(),
+            Intent::ExportLibrary(entry, destination) => {
+                let tool = self.library.recheck(&entry)?;
+                library::export(&destination, &imported_asset(&tool))?;
+                self.authoring_notice = Some("Exported .notatool.");
+            }
             Intent::OpenLibrary(entry) => {
                 if self.draft.is_some() {
                     return Err("Close the active editor before opening a library copy.".into());

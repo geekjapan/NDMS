@@ -15,7 +15,7 @@ const INLINE: usize = ((16 << 20) + 8 * WAV_HEADER).div_ceil(3) * 4;
 const LEGACY_LIMIT: usize = SOURCE_LIMIT * 6 + INLINE + 16_384;
 pub(super) const MAX_PAYLOAD: usize = SAMPLE_BYTES;
 
-// WAVs have already been checked by draft() or from_project(). Count each stored WAV once.
+// WAVs have already been checked by check_archive() or from_project(). Count each stored WAV once.
 fn pcm_bytes(package: &Package) -> Result<usize, String> {
     package
         .sample_data
@@ -87,7 +87,7 @@ pub(super) fn publish(
     if let Some(entry) = replacing {
         let previous = recheck(directory, entry)?;
         if entry.payload > 0 {
-            previous.draft(entry.kind)?;
+            previous.check_archive(entry.kind)?;
         }
         stage
             .replace_checked(file, entry.file_identity)

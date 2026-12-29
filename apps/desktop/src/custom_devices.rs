@@ -4,6 +4,7 @@ mod bundle;
 mod controller;
 pub(crate) use controller::{RACK_TARGET, rack_key, rack_lane};
 mod diagnostics;
+pub(crate) mod export;
 pub(crate) use bundle::SOURCE_LIMIT;
 pub(crate) use diagnostics::fault_status;
 pub(crate) mod import;
@@ -21,7 +22,6 @@ pub(crate) use source_share::ReviewedAudioSource;
 
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use ndms_custom::{Approval, Kind, Program, ProgramDescription, ProgramDigest, SavedState};
@@ -96,7 +96,7 @@ pub(crate) enum Action {
     Export {
         stamp: Stamp,
         device: Device,
-        path: PathBuf,
+        path: export::Destination,
         reviewed: Option<Arc<Review>>,
     },
     Library {
@@ -359,6 +359,7 @@ impl Approvals {
                     }
                     if let (Some(kind), Some(id)) =
                         (kind(stage, row), session.device_id(track, stage, slot))
+                        && !self.active.contains_key(&GrantKey::Track(id))
                         && let Ok(stored) = bundle::read(session.document(), row)
                     {
                         let binding = Key::binding(kind, &stored.identity);
@@ -414,6 +415,7 @@ impl Approvals {
             }
             true
         });
+        self.restore(session);
     }
 
     pub(crate) fn apply(
