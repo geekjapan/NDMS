@@ -257,9 +257,8 @@ impl Arrangement {
         if response.has_focus()
             && let Some(range) = self.time_range.clone()
         {
-            if delete_pressed(ui) {
-                self.delete_range(session, song, range, &mut result.commands);
-            } else if let Some(action) = ui.input_mut(clipboard_shortcut) {
+            self.range_keys(ui, session, song, range, &mut result.commands);
+            if let Some(action) = ui.input_mut(clipboard_shortcut) {
                 self.apply_clipboard(session, song, self.playhead, action, &mut result.commands);
             }
         }

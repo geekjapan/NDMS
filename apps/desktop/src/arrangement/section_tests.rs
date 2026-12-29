@@ -495,3 +495,33 @@ fn section_loop_snaps_to_the_marker_and_selection_delete_edits_every_track() {
     ui.app.dispatch(Action::Undo, &ui.ctx);
     assert_eq!(ui.workspace().session.document().manifest(), &before);
 }
+
+#[test]
+fn duplicating_a_selected_section_repeats_the_range_without_moving_markers_or_automation() {
+    let (mut ui, lane) = project(spans());
+    let before = ui.workspace().session.document().manifest().clone();
+    choose(&mut ui, beat(lane, 2.), "Select section");
+    for n in 1..=2 {
+        let event = |pressed| Event::Key {
+            key: egui::Key::D,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        };
+        ui.frame_with_modifiers(vec![event(true), event(false)], Modifiers::COMMAND);
+        let data = ui.workspace().session.document().manifest();
+        assert_eq!(data["sections"], before["sections"]);
+        assert_eq!(
+            data["tracks"][0]["automation"],
+            before["tracks"][0]["automation"]
+        );
+        let clips = data["tracks"][0]["midiClips"].as_array().unwrap();
+        assert_eq!(clips.len(), n + 1);
+        assert!(clips.iter().all(|c| c["name"] == "Hit"));
+        assert_eq!(clips[n]["startBeat"], (n * 4 + 1) as f64);
+    }
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+    assert_eq!(ui.workspace().session.document().manifest(), &before);
+}
