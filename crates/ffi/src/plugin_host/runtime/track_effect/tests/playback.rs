@@ -4,6 +4,77 @@ use super::*;
 use ndms_io::OutputConfig;
 use ndms_realtime::GraphStamp;
 
+#[test]
+#[ignore = "requires the self-built mixed AUv2 bundle and NDMS worker on macOS"]
+fn f1666_au_effect_requires_approval_after_reopen_and_restores_live_gain() {
+    use crate::history::{nota_engine_redo, nota_engine_undo};
+    let path = |key| CString::new(std::env::var(key).unwrap()).unwrap();
+    let worker = path("NDMS_TEST_RACK_EFFECT_WORKER");
+    let artifact = path("NDMS_TEST_AU_INSTRUMENT_FIXTURE");
+    let id = c"au:aufx:NDN1:Ndms";
+    let handle = Handle(nota_engine_create());
+    let e = handle.0;
+    let row = track(e);
+    let dry = output(e, 0);
+    assert!(dry.iter().flatten().any(|sample| sample.abs() > 1e-4));
+    let dry_peak = peak(e);
+    assert!(dry_peak > 1e-4);
+    assert_eq!(nota_transport_stop(e), NotaResult::Ok);
+    let receipt = stage(e, &worker, &artifact, id);
+    assert_eq!(approve(e, id, &receipt), NotaResult::Ok);
+    let catalog = unsafe { nota_pluginhost_index_of_id(id.as_ptr()) };
+    assert!(catalog >= 0);
+    assert_eq!(nota_track_add_effect_plugin(e, row, catalog), 0);
+    assert_eq!(nota_engine_plugin_loads_wait(e, 5_000), 0);
+    assert_eq!(nota_plugin_param_count(e, row, 0), 2);
+    assert_eq!(nota_plugin_param_set(e, row, 0, 0, 0.25), NotaResult::Ok);
+    assert!(state(e, row).starts_with(b"bplist00"));
+    assert_eq!(nota_engine_undo(e), NotaResult::Ok);
+    assert_eq!(output(e, 0), dry);
+    assert_eq!(nota_engine_redo(e), NotaResult::Ok);
+    assert_eq!(
+        ndms_pluginhost_attach_track_effect(e, row, 0),
+        NotaResult::Ok
+    );
+    assert_eq!(nota_engine_plugin_loads_wait(e, 5_000), 0);
+    assert_eq!(nota_plugin_param_get(e, row, 0, 0), 0.25);
+    let saved = editor_state::stored_state(e, row);
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("gain.nota");
+    assert!(access(e, false, false, |engine| ndms_storage::save_as(
+        engine.document(),
+        &project
+    )
+    .is_ok()));
+    nota_engine_reset(e);
+    let row = track(e);
+    let reopened = ProjectDocument::open(&project).unwrap();
+    assert!(access(e, false, false, |engine| engine
+        .edit_document(false, |_| Ok((reopened, ())))
+        .is_ok()));
+    assert_eq!(state(e, row), saved);
+    assert_eq!(
+        ndms_pluginhost_attach_track_effect(e, row, 0),
+        NotaResult::InvalidArg
+    );
+    assert_eq!(output(e, 0), dry);
+    let receipt = stage(e, &worker, &artifact, id);
+    assert_eq!(approve(e, id, &receipt), NotaResult::Ok);
+    assert_eq!(
+        ndms_pluginhost_attach_track_effect(e, row, 0),
+        NotaResult::Ok
+    );
+    assert_eq!(nota_engine_plugin_loads_wait(e, 5_000), 0);
+    let wet = output(e, 64);
+    for (actual, original) in wet.iter().flatten().zip(dry.iter().flatten()) {
+        assert!((actual - 0.25 * original).abs() < 1e-6);
+    }
+    assert!((peak(e) / dry_peak - 0.25).abs() < 0.01);
+    assert_eq!(nota_transport_stop(e), NotaResult::Ok);
+    assert_eq!(ndms_pluginhost_revoke_track_effect(e), NotaResult::Ok);
+    assert_eq!(output(e, 0), dry);
+}
+
 fn output(e: *mut NotaEngine, latency: usize) -> Vec<[f32; 2]> {
     let mut graph = None;
     access(e, (), (), |engine| {
