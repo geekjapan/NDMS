@@ -19,8 +19,8 @@ use std::sync::{
 use ndms_project::ProjectDocument;
 use ndms_scripts::{
     Cancellation, Fingerprint, ScriptError, ScriptHost, SharedCustomDeviceSource,
-    SharedCustomDeviceState, SharedUserToolDeclaration, SharedUserToolSource, ToolAccess,
-    review_session_script,
+    SharedCustomDeviceState, SharedUserToolDeclaration, SharedUserToolDraft, SharedUserToolSource,
+    ToolAccess, review_session_script,
 };
 use ndms_session::{DeviceKind, ProjectSession, Stamp};
 use serde_json::{Value, json};
@@ -83,7 +83,10 @@ fn tool() -> SharedUserToolSource {
         id: ID.into(),
         name: "Example".into(),
         patch: false,
-        has_draft: true,
+        draft: Some(SharedUserToolDraft {
+            source: "log('proposed');".into(),
+            request: "Synthetic".into(),
+        }),
         source: "log('reviewed');".into(),
         declaration: Some(SharedUserToolDeclaration {
             slug: "example".into(),
@@ -155,7 +158,7 @@ fn real_worker_exposes_only_the_owner_shared_sources_in_mcp_shapes() {
     );
     let selected = json!({
         "id": ID, "name": "Example", "source": "log('reviewed');",
-        "draftSource": null, "draftRequest": null,
+        "draftSource": "log('proposed');", "draftRequest": "Synthetic",
         "declarationJson": r#"{"name":"Example","can":"read"}"#
     });
     assert_eq!(read["selected"], selected);
@@ -248,10 +251,10 @@ fn draft_grant_is_scoped_to_one_checked_tool_and_expires_before_commit() {
     }})"#;
     host.approve(Fingerprint::of(source).unwrap());
     let current = Arc::new(AtomicBool::new(true));
-    let prepare = |session: &ProjectSession, has_draft| {
+    let prepare = |session: &ProjectSession, has_draft: bool| {
         let lease = current.clone();
         let mut selected = tool();
-        selected.has_draft = has_draft;
+        selected.draft = selected.draft.filter(|_| has_draft);
         host.prepare(session, source, json!({}))
             .unwrap()
             .with_tool_drafts()

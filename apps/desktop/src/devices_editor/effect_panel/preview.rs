@@ -1,47 +1,230 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use eframe::egui::{Context, Id};
-use ndms_engine::{EffectId, NodeId};
-use ndms_session::{ProjectSession, Stamp};
+use eframe::egui::{Context, Id, Key, Response};
+use ndms_engine::{EffectId, EffectTarget, EffectTouch, NodeId, RackAddress, RackControl};
+use ndms_racks::HostedEffectAddress;
+use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, Stamp, TrackId};
 
 use super::Panel;
 
-type Touch = (EffectId, u32, f32);
-type Pending = Option<(Stamp, Vec<Touch>)>;
+type Pending = Option<(Stamp, Vec<EffectTouch>)>;
 const KEY: &str = "effect-card-previews";
 
-pub(crate) fn take_effect_previews(ctx: &Context, session: &ProjectSession) -> Vec<Touch> {
+pub(crate) fn take_effect_previews(ctx: &Context, session: &ProjectSession) -> Vec<EffectTouch> {
     ctx.data_mut(|data| data.remove_temp::<Pending>(Id::new(KEY)).flatten())
         .filter(|(stamp, _)| *stamp == session.stamp())
         .map(|(_, values)| values)
         .unwrap_or_default()
 }
 
-impl Panel<'_> {
-    pub(super) fn preview(&self, index: usize, value: f64) {
-        if !matches!(super::kind(self.card), Some(1 | 3 | 7 | 11 | 17 | 21))
-            || self.card.value["bypassed"] == true
-            || crate::record::parameters::graph_recording(&self.ctx, self.stamp)
-        {
-            return;
+pub(super) fn valid_number_drag(response: &Response, stamp: Stamp) -> bool {
+    if !response.is_pointer_button_down_on() && !response.dragged() && !response.drag_stopped() {
+        return true;
+    }
+    let ctx = &response.ctx;
+    let key = response.id.with("effect-number-press");
+    let (pressed, cancelled) = ctx.input(|i| {
+        (
+            i.pointer.primary_pressed(),
+            !i.focused
+                || i.key_pressed(Key::Escape)
+                || i.pointer.secondary_pressed()
+                || response.drag_stopped() && !i.pointer.primary_released(),
+        )
+    });
+    let valid = ctx.data_mut(|data| {
+        if pressed && response.is_pointer_button_down_on() {
+            data.insert_temp(key, stamp);
         }
-        let Some((track, slot)) = self.session.audio_device_slot(self.card.id) else {
+        let valid = !cancelled && response.enabled() && data.get_temp::<Stamp>(key) == Some(stamp);
+        if !valid || response.drag_stopped() || response.clicked() {
+            data.remove::<Stamp>(key);
+        }
+        valid
+    });
+    if !valid && response.dragged() {
+        ctx.stop_dragging();
+    }
+    valid
+}
+
+/// Where a held control is heard before its edit is saved on release.
+#[derive(Clone, Copy)]
+pub(in crate::devices_editor) struct Audition {
+    stamp: Stamp,
+    /// The track device whose automation lane a held control may record.
+    device: Option<DeviceId>,
+    target: Option<EffectTarget>,
+}
+
+impl Audition {
+    pub(in crate::devices_editor) fn insert(session: &ProjectSession, device: DeviceId) -> Self {
+        Self {
+            stamp: session.stamp(),
+            device: Some(device),
+            target: insert_id(session, device).map(EffectTarget::Insert),
+        }
+    }
+
+    pub(in crate::devices_editor) fn rack_child(
+        session: &ProjectSession,
+        track: TrackId,
+        rack: DeviceId,
+        child: HostedEffectAddress,
+    ) -> Self {
+        let host = insert_id(session, rack).or_else(|| {
+            (session.device_id(track, DeviceKind::Instrument, 0) == Some(rack))
+                .then(|| session.track_index(track))
+                .flatten()
+                .map(|track| EffectId {
+                    node: NodeId::Track(track),
+                    slot: None,
+                })
+        });
+        Self {
+            target: host.map(|host| EffectTarget::Rack { host, child }),
+            ..Self::silent(session)
+        }
+    }
+
+    /// A rack's own control, or a chain's instrument or MIDI device.
+    pub(in crate::devices_editor) fn rack_control(
+        session: &ProjectSession,
+        track: TrackId,
+        rack: RackAddress,
+        control: RackControl,
+    ) -> Self {
+        Self {
+            target: node_id(session, track).map(|node| EffectTarget::RackControl {
+                node,
+                rack,
+                control,
+            }),
+            ..Self::silent(session)
+        }
+    }
+
+    pub(in crate::devices_editor) fn rhythm_voice(
+        session: &ProjectSession,
+        track: TrackId,
+        voice: u8,
+        index: u8,
+    ) -> Self {
+        Self {
+            target: session
+                .track_index(track)
+                .map(|track| EffectTarget::RhythmVoice {
+                    track,
+                    voice: usize::from(voice),
+                    slot: usize::from(index),
+                }),
+            ..Self::silent(session)
+        }
+    }
+
+    /// Cancel and stale-release rules still apply where the playing graph has no address.
+    pub(in crate::devices_editor) fn silent(session: &ProjectSession) -> Self {
+        Self {
+            stamp: session.stamp(),
+            device: None,
+            target: None,
+        }
+    }
+
+    pub(in crate::devices_editor) fn accepts(self, response: &Response) -> bool {
+        valid_number_drag(response, self.stamp)
+    }
+
+    /// Follow a number field through its drag. False means that its edit must not be saved.
+    pub(in crate::devices_editor) fn follow(
+        self,
+        response: &Response,
+        index: usize,
+        touch: Option<(f64, bool)>,
+    ) -> bool {
+        if !self.accepts(response) {
+            return false;
+        }
+        if let Some((value, released)) = touch {
+            self.number_touch(&response.ctx, index, value, released);
+        }
+        true
+    }
+
+    pub(in crate::devices_editor) fn number_touch(
+        self,
+        ctx: &Context,
+        index: usize,
+        value: f64,
+        released: bool,
+    ) {
+        if let Some(device) = self.device
+            && crate::record::parameters::graph_recording(ctx, self.stamp)
+        {
+            crate::record::parameters::touch(
+                ctx,
+                self.stamp,
+                Command::SetDeviceParameter {
+                    device,
+                    index,
+                    value,
+                },
+                released,
+            );
+        } else if !released {
+            self.preview(ctx, index, value);
+        }
+    }
+
+    fn preview(self, ctx: &Context, index: usize, value: f64) {
+        let Self { stamp, target, .. } = self;
+        let Some(target) = target else {
             return;
         };
-        let id = EffectId {
-            node: NodeId::Track(track),
-            slot: Some(slot),
-        };
-        self.ctx.data_mut(|data| {
-            let (stamp, values) = data
+        ctx.data_mut(|data| {
+            let (owner, values) = data
                 .get_temp_mut_or_default::<Pending>(Id::new(KEY))
-                .get_or_insert_with(|| (self.stamp, Vec::new()));
-            if *stamp != self.stamp {
-                *stamp = self.stamp;
+                .get_or_insert_with(|| (stamp, Vec::new()));
+            if *owner != stamp {
+                *owner = stamp;
                 values.clear();
             }
-            values.push((id, index as u32, value as f32));
+            values.push((target, index as u32, value as f32));
         });
+    }
+}
+
+pub(crate) fn node_id(session: &ProjectSession, track: TrackId) -> Option<NodeId> {
+    if track == TrackId::MASTER {
+        return Some(NodeId::Master);
+    }
+    session.track_index(track).map(NodeId::Track)
+}
+
+/// The playing insert of a track or the Master.
+pub(crate) fn insert_id(session: &ProjectSession, device: DeviceId) -> Option<EffectId> {
+    let (node, slot) = if let Some((track, slot)) = session.audio_device_slot(device) {
+        (NodeId::Track(track), slot)
+    } else {
+        let slot = (0..)
+            .map_while(|slot| session.master_audio_device_id(slot))
+            .position(|id| id == device)?;
+        (NodeId::Master, slot)
+    };
+    Some(EffectId {
+        node,
+        slot: Some(slot),
+    })
+}
+
+impl Panel<'_> {
+    pub(super) fn number_touch(&self, index: usize, value: f64, released: bool) {
+        self.audition
+            .number_touch(&self.ctx, index, value, released);
+    }
+
+    pub(super) fn preview(&self, index: usize, value: f64) {
+        self.audition.preview(&self.ctx, index, value);
     }
 }
 
@@ -90,10 +273,10 @@ mod tests {
             for ((id, index, value), command) in active.into_iter().zip(&edits) {
                 assert_eq!(
                     id,
-                    EffectId {
+                    EffectTarget::Insert(EffectId {
                         node: NodeId::Track(0),
                         slot: Some(0)
-                    }
+                    })
                 );
                 assert!(
                     matches!(command,Command::SetDeviceParameter{index:i,value:v,..} if *i==index as usize && *v as f32 ==value)
@@ -185,3 +368,8 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+pub(in crate::devices_editor) mod drag;
+#[cfg(test)]
+mod graphs;

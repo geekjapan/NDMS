@@ -245,7 +245,8 @@ fn bass_wheels_match_authored_audio_and_report_live_positions() {
     };
     let mut audio = [[0.0; 2]; 1024];
     let mut expected = [[0.0; 2]; 1024];
-    for (raw, position) in [(0, 0.0), (12288, 0.75), (16383, 16383.0 / 16384.0)] {
+    // Nota divides the centred wheel by 8191 (MpeInput.cpp:39).
+    for (raw, position) in [(0, 0.0), (12288, 0.5 + 0.5 * 4096.0 / 8191.0), (16383, 1.0)] {
         live.reset();
         allocation::assert_no_heap(|| live.process(&mut audio, &[bend(raw), cc, key]));
         scope.read(&mut readout);

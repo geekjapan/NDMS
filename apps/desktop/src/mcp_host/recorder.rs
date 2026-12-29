@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use eframe::egui::{self, Context};
 use ndms_mcp::{HostAction, HostRequest, HostRequestError, RecorderAction, SessionAction};
+use ndms_realtime::SessionRequestId;
 use ndms_session::{ProjectSession, Stamp};
 
 use crate::{Desktop, record::ScriptRecorderSnapshot};
@@ -68,8 +69,8 @@ struct Pending {
 pub(super) enum TakeGuard {
     Retry(Vec<PathBuf>),
     Stop(Box<ScriptRecorderSnapshot>),
-    /// The take a transport stop would finish, or `None` once nothing is left to stop.
-    Transport(Option<Vec<PathBuf>>),
+    /// The takes and Strata loop a transport stop would finish, or `None` once nothing is left.
+    Transport(Option<(Vec<PathBuf>, Option<SessionRequestId>)>),
 }
 
 impl TakeGuard {
@@ -83,7 +84,9 @@ impl TakeGuard {
         match request.action() {
             HostAction::Recorder(RecorderAction::RetryTake) => Some(Self::Retry(journals())),
             HostAction::Recorder(RecorderAction::StopTransport) => {
-                Some(Self::Transport(app.recording.can_stop().then(journals)))
+                let strata = app.strata_take();
+                let live = app.recording.can_stop() || strata.is_some();
+                Some(Self::Transport(live.then(|| (journals(), strata))))
             }
             HostAction::Session(_)
             | HostAction::Recorder(RecorderAction::Stop | RecorderAction::StopSlot { .. }) => {
@@ -109,6 +112,7 @@ impl Desktop {
             request.finish(Err(HostRequestError::Unavailable), stamp);
         } else {
             let take = TakeGuard::for_request(self, &request);
+            request.begin_review();
             self.mcp.host.recorder.0 = Some(Pending { request, take });
         }
     }
@@ -183,6 +187,14 @@ impl Review {
                 format!("Stop Session recording on {}?", track_label(*track))
             }
             RecorderAction::Stop => "Stop Session recording?".into(),
+            RecorderAction::StopTransport
+                if matches!(
+                    &expected_take,
+                    Some(TakeGuard::Transport(Some((_, Some(_)))))
+                ) =>
+            {
+                "Stop playback and store the Strata loop in the project?".into()
+            }
             RecorderAction::StopTransport => {
                 "Stop playback and add the current recording to the project?".into()
             }
@@ -505,6 +517,14 @@ mod tests {
     )
 ))]
 mod session;
+#[cfg(all(
+    test,
+    any(
+        target_os = "macos",
+        all(target_os = "linux", target_pointer_width = "64")
+    )
+))]
+mod strata_tests;
 #[cfg(all(
     test,
     any(

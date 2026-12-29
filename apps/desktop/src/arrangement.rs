@@ -68,7 +68,7 @@ const HEADER: f32 = 204.0;
 const OVERVIEW: f32 = 31.0;
 const RULER: f32 = 28.0;
 const ROW: f32 = 72.0;
-const MIN_ZOOM: f64 = 6.0;
+const MIN_ZOOM: f64 = 4.0;
 const MAX_ZOOM: f64 = 524_288.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1374,15 +1374,8 @@ impl Arrangement {
                         .sense(Sense::click()),
                 );
                 self.headers.register_fallback(&headers);
-                self.grid_settings.control(
-                    ui,
-                    self.pixels_per_beat,
-                    song.grid_meter()
-                        .at_beat(self.first_beat)
-                        .marker
-                        .beats_per_bar(),
-                    false,
-                );
+                let scale = self.edit_grid(song).scale();
+                self.grid_settings.control(ui, scale, false);
                 if let Some(error) = self.clipboard_error {
                     ui.label(
                         egui::RichText::new("Clip edit")
@@ -2192,11 +2185,16 @@ impl Arrangement {
         }
     }
 
-    fn edit_grid<'a>(&self, song: &'a Song) -> EditGrid<'a> {
+    pub(crate) fn edit_grid<'a>(&self, song: &'a Song) -> EditGrid<'a> {
         EditGrid {
             meter: song.grid_meter(),
             settings: self.grid_settings,
             zoom: self.pixels_per_beat,
+            bar: song
+                .grid_meter()
+                .at_beat(self.playhead)
+                .marker
+                .beats_per_bar(),
         }
     }
 
@@ -2440,6 +2438,8 @@ impl Arrangement {
             }
             WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, label)
         });
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        let header = response.clone();
         let response = if let Some(status) = live_status {
             let description = format!("{} · {status}", track_menu.language.text("Live freeze"));
             ui.ctx().accesskit_node_builder(response.id, |node| {
@@ -2981,6 +2981,8 @@ impl Arrangement {
             );
         }
         *ui.spacing_mut() = spacing;
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        crate::midi_monitor::marks::track_row(ui, &header, rect, track.id);
     }
 
     #[expect(
@@ -5333,6 +5335,7 @@ mod tests {
             meter: &meter,
             settings: GridSettings::default(),
             zoom: 32.0,
+            bar: 3.5,
         };
         assert_eq!(grid.snap(3.46), 3.5);
         assert_eq!(grid.snap(3.55), 3.5);
@@ -5348,6 +5351,90 @@ mod tests {
                     || drawn.subdivisions.contains(&actual)
             );
         }
+    }
+
+    #[test]
+    fn f0268_the_arrangement_zooms_out_to_four_pixels_a_beat() {
+        let mut arrangement = Arrangement::default();
+        arrangement.zoom_at(1e-6, 0.0);
+        assert_eq!(arrangement.pixels_per_beat, 4.0);
+        arrangement.fit(100_000.0, 800.0);
+        assert_eq!(arrangement.pixels_per_beat, 4.0);
+    }
+
+    #[test]
+    fn f0268_the_meter_at_the_playhead_picks_one_step_for_every_region() {
+        use crate::settings::Shortcut;
+        use ndms_transport::{MeterMap, MeterMarker};
+        let (mut session, ctx) = linked_fixture();
+        let assets = Assets::load(session.document(), &ctx);
+        let mut song = Song::read(&session, &assets);
+        song.meter =
+            MeterMap::new(&[MeterMarker::new(0, 4, 4), MeterMarker::new(4, 1, 4)]).unwrap();
+        song.bars = song.meter.screen_bars();
+        let mut arrangement = Arrangement {
+            pixels_per_beat: 8.0,
+            ..Arrangement::default()
+        };
+        // At 8 px per beat Auto picks 1/2 from a 4/4 bar and two bars from a 1/4 bar.
+        for (playhead, snapped, bars) in
+            [(0.0, 6.0, vec![0.0, 4.0, 8.0]), (16.0, 8.0, vec![0.0, 8.0])]
+        {
+            arrangement.playhead = playhead;
+            assert_eq!(arrangement.snap_beat(&song, 5.2), snapped, "{playhead}");
+            let lines = arrangement
+                .edit_grid(&song)
+                .lines(0.0, 11.0, PhraseBars::Off);
+            assert_eq!(
+                lines.bars.iter().map(|&(_, beat)| beat).collect::<Vec<_>>(),
+                bars,
+                "{playhead}"
+            );
+        }
+
+        // One fixed bar moves a clip by the bar at the playhead, not the bar under the clip.
+        for id in [
+            Shortcut::GridAdaptive,
+            Shortcut::GridWider,
+            Shortcut::GridWider,
+        ] {
+            arrangement.grid_settings.apply(id);
+        }
+        let before = session.document().manifest().clone();
+        for (playhead, start) in [(0.0, 12.0), (16.0, 9.0)] {
+            arrangement.playhead = playhead;
+            arrangement.selection = Some(Selection {
+                track: song.tracks[0].id,
+                clip: Some(1),
+            });
+            let commands = arrangement
+                .edit_selection(
+                    &session,
+                    &song,
+                    playhead,
+                    ClipEdit::Nudge {
+                        right: true,
+                        fine: false,
+                    },
+                )
+                .unwrap();
+            session.apply(session.stamp(), &commands).unwrap();
+            assert_eq!(
+                session.document().manifest()["tracks"][0]["midiClips"][1]["startBeat"],
+                start
+            );
+            session.undo(session.stamp()).unwrap();
+            assert_eq!(session.document().manifest(), &before);
+        }
+
+        // Without markers a 6/8 bar counts six beats, so one fixed bar is six beats too.
+        song.meter = MeterMap::from_manifest(&serde_json::json!({
+            "transport": {"timeSigNumerator": 6, "timeSigDenominator": 8}
+        }))
+        .unwrap();
+        song.bars = song.meter.screen_bars();
+        assert_eq!(arrangement.edit_grid(&song).step(), 6.0);
+        assert_eq!(arrangement.snap_beat(&song, 4.0), 6.0);
     }
 
     #[test]
@@ -5380,6 +5467,7 @@ mod tests {
             meter: &meter,
             settings: GridSettings::default(),
             zoom: 32.0,
+            bar: 4.0,
         };
         let scale = Scale {
             left: 30.0,

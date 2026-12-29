@@ -10,6 +10,8 @@ use egui::{
 use super::*;
 
 mod clip_scope;
+mod controller_focus;
+mod controller_pages;
 mod device_chain;
 mod grid;
 mod modular;
