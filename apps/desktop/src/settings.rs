@@ -2654,7 +2654,7 @@ impl Settings {
         self.system_theme = ctx.system_theme();
         self.user_skin = None;
         let prefs = self.draft.as_ref().unwrap_or(&self.current);
-        theme::apply_appearance(ctx, prefs.classic, prefs.appearance);
+        theme::apply_appearance(ctx, prefs.classic, prefs.base_appearance());
         let light = prefs
             .appearance
             .active(self.system_theme)

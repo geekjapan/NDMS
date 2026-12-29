@@ -9,6 +9,19 @@ use eframe::egui::{self, Rect, Stroke, StrokeKind, pos2, vec2};
 use super::{Preferences, Translation};
 use crate::theme::{self, Accent, Appearance, ClipStyle, ColorMode, Palette, WaveformStyle};
 
+impl Preferences {
+    pub(super) fn base_appearance(&self) -> Appearance {
+        let mut base = self.appearance;
+        if self.user_dark_theme.is_some() || base.dark.is_none() {
+            base.dark = Some(Palette::StudioDark);
+        }
+        if self.user_light_theme.is_some() {
+            base.light = Palette::StudioLight;
+        }
+        base
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Editor {
     hex: Option<String>,
@@ -167,7 +180,7 @@ impl Editor {
         let tr = |s| translation.text(s);
         let mut copy = None;
         let mut submission = None;
-        let appearance = draft.appearance;
+        let appearance = draft.base_appearance();
         let can_duplicate = self.themes.is_some();
         let catalog = self.catalog();
         for (mode, palettes) in [
@@ -183,6 +196,14 @@ impl Editor {
                 &mut draft.user_dark_theme
             };
             ui.horizontal_wrapped(|ui| {
+                let mut cards = Vec::new();
+                let mut user_ids = Vec::new();
+                let selected_user = slot.as_deref().filter(|id| {
+                    catalog.is_some_and(|manual| {
+                        manual.find(id, light).is_some()
+                            || installed.find(manual, id, light).is_some()
+                    })
+                });
                 for palette in palettes {
                     let pick = if light {
                         appearance.light
@@ -195,20 +216,9 @@ impl Editor {
                         ui,
                         palette.label(),
                         sample,
-                        active && pick == palette && slot.is_none(),
+                        active && pick == palette && selected_user.is_none(),
                         None,
                     );
-                    if card.clicked() {
-                        *slot = None;
-                        if light {
-                            draft.appearance.light = palette;
-                        } else {
-                            draft.appearance.dark = Some(palette);
-                        }
-                        if appearance.color_mode != ColorMode::System {
-                            draft.appearance.color_mode = mode;
-                        }
-                    }
                     if can_duplicate
                         && matches!(
                             card_menu(&card, translation, false),
@@ -217,6 +227,7 @@ impl Editor {
                     {
                         copy = Some((mode, data));
                     }
+                    cards.push(card);
                 }
                 let manual = catalog
                     .into_iter()
@@ -258,7 +269,7 @@ impl Editor {
                         };
                         format!("{source} · {} {word}", warnings.len())
                     };
-                    let selected = active && slot.as_deref() == Some(id);
+                    let selected = active && selected_user == Some(id);
                     let card = ui
                         .push_id(id, |ui| {
                             theme_card(ui, &name, sample, selected, Some(&caption))
@@ -290,18 +301,29 @@ impl Editor {
                             card.clone().on_hover_text(tip.join("\n"));
                         }
                     }
-                    if card.clicked() {
-                        *slot = Some(id.to_owned());
-                        if appearance.color_mode != ColorMode::System {
-                            draft.appearance.color_mode = mode;
-                        }
+                    match card_menu(&card, translation, receipt.is_none()) {
+                        Some(CardAction::Duplicate) => copy = Some((mode, data)),
+                        Some(CardAction::Submit) => submission = Some(user.clone()),
+                        None => {}
                     }
-                    if receipt.is_none() {
-                        match card_menu(&card, translation, true) {
-                            Some(CardAction::Duplicate) => copy = Some((mode, data)),
-                            Some(CardAction::Submit) => submission = Some(user.clone()),
-                            None => {}
+                    cards.push(card);
+                    user_ids.push(id);
+                }
+                if let Some(index) = theme::move_card_focus(&cards, false)
+                    .or_else(|| cards.iter().position(egui::Response::clicked))
+                {
+                    if let Some(&palette) = palettes.get(index) {
+                        *slot = None;
+                        if light {
+                            draft.appearance.light = palette;
+                        } else {
+                            draft.appearance.dark = Some(palette);
                         }
+                    } else {
+                        *slot = Some(user_ids[index - palettes.len()].to_owned());
+                    }
+                    if appearance.color_mode != ColorMode::System {
+                        draft.appearance.color_mode = mode;
                     }
                 }
             });
@@ -524,6 +546,9 @@ fn theme_card(
             .accesskit_node_builder(response.id, |node| node.set_description(caption));
     }
     paint_theme_card(ui, response.rect, name, sample, caption);
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
     if selected || response.has_focus() {
         let color = if response.has_focus() {
             theme::color(theme::AMBER)
@@ -533,7 +558,7 @@ fn theme_card(
         ui.painter().rect_stroke(
             response.rect,
             4.,
-            Stroke::new(1., color),
+            Stroke::new(if response.has_focus() { 2. } else { 1. }, color),
             StrokeKind::Inside,
         );
     }
