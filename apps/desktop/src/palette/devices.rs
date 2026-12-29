@@ -292,7 +292,9 @@ impl ItemId {
                 .find(|row| {
                     row.id == *id && row.kind == self.stage && row.builtin_kind == self.builtin
                 })
-                .and_then(|row| Some((row.patch(false)?, (row.id.clone(), row.name().into())))),
+                .and_then(|row| {
+                    Some((row.placement_patch()?, (row.id.clone(), row.name().into())))
+                }),
             Source::User(expected) => browser
                 .palette_presets()
                 .find(|(name, patch)| *name == self.name && patch == expected)

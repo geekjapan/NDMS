@@ -72,7 +72,7 @@ impl Source {
         let preset = match self {
             Self::Factory(preset) => (
                 preset
-                    .patch(preset.kind == DeviceKind::Instrument && preset.builtin_kind == 10)
+                    .placement_patch()
                     .ok_or("Factory preset is unavailable.")?,
                 (preset.id.clone(), preset.name().into()),
             ),

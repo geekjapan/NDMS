@@ -67,6 +67,10 @@ impl FactoryPreset {
         self.id.split_once('/').expect("factory preset group").1
     }
 
+    pub fn placement_patch(&self) -> Option<PresetPatch> {
+        self.patch(self.kind == DeviceKind::Instrument && self.builtin_kind == 10)
+    }
+
     pub fn patch(&self, reset: bool) -> Option<PresetPatch> {
         let mut patch =
             PresetPatch::factory(self.kind, self.builtin_kind, &self.named_params, reset)?;
