@@ -70,34 +70,43 @@ impl Device {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Inventory {
     inputs: Vec<Device>,
     outputs: Vec<Device>,
+    last_scan: Option<Instant>,
 }
 
 impl Inventory {
-    fn scan() -> Result<Self, NotaResult> {
+    fn refresh(&mut self) -> Result<(), NotaResult> {
+        self.last_scan = Some(Instant::now());
         let devices = driver::inventory().map_err(|_| NotaResult::Unknown)?;
-        Ok(Self {
-            inputs: devices
-                .inputs
-                .into_iter()
-                .filter_map(Device::from_native)
-                .collect(),
-            outputs: devices
-                .outputs
-                .into_iter()
-                .filter_map(Device::from_native)
-                .collect(),
-        })
+        let inputs = devices
+            .inputs
+            .into_iter()
+            .filter_map(Device::from_native)
+            .collect();
+        let outputs = devices
+            .outputs
+            .into_iter()
+            .filter_map(Device::from_native)
+            .collect();
+        if self.inputs != inputs || self.outputs != outputs {
+            self.inputs = inputs;
+            self.outputs = outputs;
+            GENERATION.fetch_add(1, Relaxed);
+        }
+        Ok(())
     }
 }
 
 static INVENTORY: Mutex<Inventory> = Mutex::new(Inventory {
     inputs: Vec::new(),
     outputs: Vec::new(),
+    last_scan: None,
 });
+// The C ABI keeps input name pointers valid across hot-plug polls until explicit refresh.
+static INPUT_LIST: Mutex<Vec<Device>> = Mutex::new(Vec::new());
 static GENERATION: AtomicU32 = AtomicU32::new(0);
 
 struct TestPort {
@@ -541,7 +550,11 @@ impl MidiState {
 
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     fn open(&mut self) -> Result<(), NotaResult> {
-        let inventory = Inventory::scan()?;
+        let inventory = {
+            let mut devices = INVENTORY.lock().map_err(|_| NotaResult::Unknown)?;
+            devices.refresh()?;
+            devices.clone()
+        };
         let mut slots = (0..SOURCES as i32)
             .filter(|source| !self.ports.iter().any(|port| port.source == *source));
         let mut rows = Vec::new();
@@ -772,29 +785,26 @@ fn wire_from_ump(words: &[u32]) -> ([u8; 8], usize) {
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_midi_refresh_devices() {
     guarded((), || {
-        if let Ok(devices) = Inventory::scan()
-            && let Ok(mut inventory) = INVENTORY.lock()
-            && (inventory.inputs != devices.inputs || inventory.outputs != devices.outputs)
+        if let Ok(mut devices) = INVENTORY.lock()
+            && devices.refresh().is_ok()
+            && let Ok(mut inputs) = INPUT_LIST.lock()
         {
-            *inventory = devices;
-            GENERATION.fetch_add(1, Relaxed);
+            inputs.clone_from(&devices.inputs);
         }
     });
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_midi_input_device_count() -> i32 {
-    INVENTORY
-        .lock()
-        .map_or(0, |inventory| inventory.inputs.len() as i32)
+    INPUT_LIST.lock().map_or(0, |inputs| inputs.len() as i32)
 }
 
 fn input_field(index: i32, uid: bool) -> *const c_char {
-    INVENTORY
+    INPUT_LIST
         .lock()
         .ok()
-        .and_then(|inventory| {
-            let device = inventory.inputs.get(index as usize)?;
+        .and_then(|inputs| {
+            let device = inputs.get(index as usize)?;
             Some(if uid {
                 device.uid.as_ptr()
             } else {
@@ -938,6 +948,15 @@ pub unsafe extern "C" fn nota_midi_poll_control_events(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_midi_ports_generation() -> u32 {
+    guarded((), || {
+        if let Ok(mut inventory) = INVENTORY.lock()
+            && inventory
+                .last_scan
+                .is_none_or(|time| time.elapsed() >= Duration::from_secs(1))
+        {
+            let _ = inventory.refresh();
+        }
+    });
     GENERATION.load(Relaxed)
 }
 
