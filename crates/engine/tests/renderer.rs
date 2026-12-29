@@ -1020,9 +1020,17 @@ fn frozen_print_retains_baked_latency_and_replaces_routed_input() {
 fn session_readiness_matches_the_prepared_clock_and_sources() {
     use ndms_engine::SceneError;
 
+    // An audio track records into its slots and launches scenes before it holds a clip there
+    // (EngineSession.cpp 238-298 and 434-483).
     let audio_only = Renderer::prepare(&reference(), RATE).unwrap();
-    assert!(!audio_only.session_available());
-    assert_eq!(audio_only.scene_readiness(), Err(SceneError::Unavailable));
+    assert!(audio_only.session_available() && audio_only.session_audio_available());
+    assert_eq!(audio_only.scene_readiness(), Ok(()));
+    let buses_only = ProjectDocument::new()
+        .with_manifest(json!({"formatVersion": 39, "tracks": [{"type": 2, "returnIndex": 0}]}))
+        .unwrap();
+    let buses_only = Renderer::prepare(&buses_only, RATE).unwrap();
+    assert!(!buses_only.session_available());
+    assert_eq!(buses_only.scene_readiness(), Err(SceneError::Unavailable));
 
     let midi = Renderer::prepare(&midi_session_project(false), RATE).unwrap();
     assert!(midi.session_available());
@@ -1041,7 +1049,6 @@ fn session_readiness_matches_the_prepared_clock_and_sources() {
 fn session_only_can_suppress_arrangement_before_first_slot_is_recorded() {
     let mut renderer = Renderer::prepare(&reference(), RATE).unwrap();
     assert!(renderer.arrangement_active());
-    assert!(!renderer.session_available());
     renderer.set_session_only();
     assert!(!renderer.arrangement_active());
     let mut audio = [[0.0; 2]; 1024];

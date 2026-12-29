@@ -122,12 +122,16 @@ impl Desktop {
 
 #[cfg(test)]
 mod tests {
-    use eframe::egui::{Context, Event, Modifiers, PointerButton, RawInput, pos2};
+    use eframe::egui::{Context, Event, Key, Modifiers, PointerButton, RawInput, pos2};
     use ndms_project::ProjectDocument;
     use ndms_session::Command;
     use serde_json::{Value, json};
 
-    use crate::{Action, Desktop, record::stepped::SteppedClock, studio::StudioPlayback};
+    use crate::{
+        Action, Desktop,
+        record::{RecordingAction, stepped::SteppedClock},
+        studio::StudioPlayback,
+    };
 
     /// Frames in a beat at 120 BPM.
     const BEAT: u64 = 24_000;
@@ -216,6 +220,23 @@ mod tests {
                 }
             }
             panic!("the project kept changing");
+        }
+
+        /// Hold the computer keyboard's first piano key.
+        fn press_key(&mut self) {
+            let input = RawInput {
+                focused: true,
+                events: vec![Event::Key {
+                    key: Key::A,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            };
+            let ctx = self.ctx.clone();
+            let _ = ctx.run(input, |ctx| self.app.typing_input(ctx));
         }
 
         fn scene_runs(&mut self, scene: usize) {
@@ -316,6 +337,50 @@ mod tests {
             wrapped
         });
         assert_eq!(stage.heard().active_scene, Some(0));
+    }
+
+    /// Nota has one clock, so a scene's tempo never keeps a slot from recording.
+    #[test]
+    fn a_slot_records_at_the_tempo_that_a_scene_set() {
+        for loops in [false, true] {
+            let mut stage = Stage::with(
+                json!({"bpm": 120, "loopOn": loops, "loopStart": 0, "loopEnd": 16}),
+                json!({"type": 1, "armed": true, "instrument": {"kind": 0}}),
+            );
+            stage.launch(0);
+            stage.scene_runs(0);
+            assert_eq!(stage.saved(), (160.0, 7, 8));
+            let session = &stage.app.workspace.as_ref().unwrap().session;
+            let track = session.track_id(1).unwrap();
+            stage.act(Action::Recording(RecordingAction::RecordSlot {
+                track,
+                scene: 2,
+            }));
+            assert!(stage.app.recording.capturing(), "loop {loops}");
+            // The take starts on the next launch boundary, beat 4. A key that is down there is
+            // recorded from it.
+            let at = |beat: f64| {
+                move |app: &Desktop| app.playback.snapshot.unwrap().session_beat >= beat
+            };
+            stage.run("beat 2", at(2.0));
+            stage.press_key();
+            stage.run("beat 6", at(6.0));
+            stage.act(Action::Recording(RecordingAction::Stop));
+            stage.run("the end of the take", |app| !app.recording.capturing());
+            stage.run("the landed take", |app| {
+                let session = &app.workspace.as_ref().unwrap().session;
+                session.document().manifest()["tracks"][1]["sessionSlots"].is_array()
+            });
+            let session = &stage.app.workspace.as_ref().unwrap().session;
+            let slot = &session.document().manifest()["tracks"][1]["sessionSlots"][0];
+            assert_eq!(slot["scene"], 2, "loop {loops}: {slot}");
+            let note = &slot["notes"][0];
+            for (field, expected) in [("start", 0.0), ("length", 2.0)] {
+                let beats = note[field].as_f64().unwrap();
+                assert!((beats - expected).abs() < 0.1, "loop {loops}: {note}");
+            }
+            assert_eq!(stage.saved(), (160.0, 7, 8));
+        }
     }
 
     #[test]

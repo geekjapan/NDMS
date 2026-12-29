@@ -91,9 +91,9 @@ pub(crate) fn parse(
         for midi in array(track, "midiClips")? {
             arrangements.push(read_clip(midi, shift, &art_map, false, &mut bend_routes)?);
         }
-        let kind = match track["type"].as_u64() {
-            Some(0) => TrackKind::Audio,
-            Some(1) => TrackKind::Midi,
+        let kind = match track["type"].as_u64().unwrap_or(0) {
+            0 => TrackKind::Audio,
+            1 => TrackKind::Midi,
             _ => TrackKind::Other,
         };
         let mut slots = Vec::new();

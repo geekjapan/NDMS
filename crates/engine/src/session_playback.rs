@@ -327,6 +327,14 @@ impl Renderer {
             .ok_or(SceneError::Unavailable)
     }
 
+    /// Whether any slot holds an audio clip. Empty ones only take recordings.
+    pub(crate) fn has_audio_slots(&self) -> bool {
+        self.session_audio
+            .iter()
+            .flatten()
+            .any(|slots| !slots.is_empty())
+    }
+
     pub fn session_audio_available(&self) -> bool {
         self.session_audio.is_some() && !self.faulted
     }

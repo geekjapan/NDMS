@@ -281,11 +281,12 @@ fn assert_in_song_except(
 #[test]
 fn a_session_slot_records_from_stop_and_over_playback_at_every_rate() {
     for rates @ (output, input) in RATES {
-        for (playing, bars) in [(false, 0), (false, 1), (true, 0)] {
+        // Any audio track records, armed or not (EngineSession.cpp 434-483).
+        for (playing, bars, armed) in [(false, 0, true), (false, 1, false), (true, 0, false)] {
             let mut manifest = song(
                 json!([
                     {"type":0,"audioClips":[{"sample":"tone.wav","startBeat":0}]},
-                    {"type":0,"armed":true,"inputFirst":1,"inputWidth":1}
+                    {"type":0,"armed":armed,"inputFirst":1,"inputWidth":1}
                 ]),
                 json!({"bpm":240}),
             );

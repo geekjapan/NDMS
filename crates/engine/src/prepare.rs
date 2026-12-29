@@ -456,14 +456,13 @@ pub(super) fn renderer(
             .as_array()
             .is_some_and(|slots| slots.iter().any(|slot| !slot["audio"].is_null()))
     });
-    // Empty audio slots accept physical inputs. Arming an Arrangement bus alone
-    // must not defer control recording until the first Session snapshot.
-    let armed_input = tracks.iter().any(|track| {
-        track["armed"] == true
-            && track["type"].as_u64().unwrap_or(0) == 0
-            && track["recordInput"].as_i64().unwrap_or(0) == 0
+    // The empty slots of every audio track accept a physical input, armed or not
+    // (EngineSession.cpp 434-483). A track that records a bus has no use for the clock, and must
+    // not defer control recording until the first Session snapshot.
+    let physical_input = tracks.iter().any(|track| {
+        track["type"].as_u64().unwrap_or(0) == 0 && track["recordInput"].as_i64().unwrap_or(0) == 0
     });
-    let allow_audio_session = has_audio_slots || armed_input;
+    let allow_audio_session = has_audio_slots || physical_input;
     let scene_tempo = !tempo.has_tempo_lane()
         && list(&manifest["session"], "scenes")?
             .iter()

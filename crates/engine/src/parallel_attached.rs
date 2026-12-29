@@ -345,7 +345,7 @@ impl Renderer {
             return Ok(None);
         }
         let fixed_instrument_clock = self.loop_window.is_none()
-            && self.session_audio.is_none()
+            && !self.has_audio_slots()
             && !self.tempo.has_tempo_lane()
             && self.modulation.is_none();
         let mut receives = vec![false; tracks.len()];

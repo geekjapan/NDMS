@@ -139,12 +139,19 @@ fn f2228_an_audio_only_song_reports_its_session_while_it_plays() {
 #[test]
 fn f2228_capture_scene_inserts_an_empty_row_when_the_playing_song_has_nothing_to_launch() {
     // EngineSessionScenes.cpp:260-300 inserts the row and copies the playing clips, if any.
+    // Only a song without audio or instrument tracks has no Session clock to read.
+    for track in [json!({"type":0}), json!({"type":2,"returnIndex":0})] {
+        capture_empty_scene(track);
+    }
+}
+
+fn capture_empty_scene(track: Value) {
     let directory = tempfile::tempdir().unwrap();
     let ctx = Context::default();
     ctx.enable_accesskit();
     let doc = ProjectDocument::new()
         .with_manifest(json!({
-            "formatVersion":39,"sceneCount":2,"tracks":[{"type":0}],
+            "formatVersion":39,"sceneCount":2,"tracks":[track],
             "transport":{"bpm":120,"loopOn":true,"loopStart":0,"loopEnd":4},
             "session":{"scenes":[{"index":1,"name":"Drop"}]}
         }))
@@ -159,7 +166,10 @@ fn f2228_capture_scene_inserts_an_empty_row_when_the_playing_song_has_nothing_to
         &ctx,
         ("capture_scene", json!({"at":1})),
         |app| transport_tests::choose(app, &ctx, "Capture scene"),
-        |app| tick(app, &ctx),
+        |app| {
+            tick(app, &ctx);
+            app.tick_mcp_scene_capture(&ctx);
+        },
     );
     result(&reply);
     let session = &mut app.workspace.as_mut().unwrap().session;
