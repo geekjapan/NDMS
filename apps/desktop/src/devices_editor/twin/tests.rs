@@ -15,7 +15,7 @@ fn project() -> ProjectSession {
         ProjectDocument::new()
             .with_manifest(json!({
                 "formatVersion": 39,
-                "tracks": [{"type": 1, "name": "Twin", "instrument": {"kind": 18}}]
+                "tracks": [{"type": 1, "name": "Test track", "instrument": {"kind": 18}}]
             }))
             .unwrap(),
     )
@@ -1112,6 +1112,10 @@ fn voice_menu_loads_only_the_donor_lower_and_copies_both_sides() {
     assert_eq!(p.control("mode"), 0.);
     p.redo();
     p.press("Upper");
+    p.edit("Upper → Lower");
+    assert_eq!(p.control("lo.a.ldcut"), 0.593);
+    p.undo();
+    assert_eq!(p.control("lo.a.ldcut"), cutoff);
     let b = p.control("up.b.ldcut");
     assert_ne!(b, 0.593);
     p.edit("Swap sides");
@@ -1241,4 +1245,116 @@ fn sound_tabs_address_the_selected_side_of_the_selected_part() {
     p.edit("B → A");
     assert_eq!(p.control("up.a.ldslope"), 0.);
     assert_eq!(p.control("up.a.revon"), 1.);
+}
+
+#[test]
+fn docked_twin_learns_a_rendered_key_and_exports_an_edit_at_the_workspace_beat() {
+    use crate::{devices_editor::DeviceEditor, playback::DeviceMeters};
+    use ndms_engine::{LiveMidiEvent, LiveMidiKind, MidiWireEvent, Renderer};
+    use ndms_realtime::GraphStamp;
+    let mut s = project();
+    let track = s.track_id(0).unwrap();
+    let param = ndms_instruments::twin_authoring::twin_parameter_index;
+    s.apply(
+        s.stamp(),
+        &[Command::SetDeviceParameter {
+            device: s.device_id(track, DeviceKind::Instrument, 0).unwrap(),
+            index: param("mode").unwrap(),
+            value: 1.,
+        }],
+    )
+    .unwrap();
+    let stamp = s.stamp();
+    let mut renderer = Renderer::prepare(s.document(), 48000).unwrap();
+    let mut editor = DeviceEditor {
+        device_meters: DeviceMeters::observe(
+            &mut renderer,
+            GraphStamp {
+                generation: stamp.generation,
+                revision: stamp.revision,
+            },
+        )
+        .unwrap(),
+        ..Default::default()
+    };
+    let ctx = editor_tests::test_context();
+    let mut frame = |s: &ProjectSession, click| {
+        editor.prepare_twin(&ctx, 17.25, Vec::new);
+        editor_tests::frame_at_height(&ctx, &mut editor, s, track, click, 1080.)
+    };
+    renderer.process_live_preview(&mut [[0.; 2]; 128], None);
+    let title = editor_tests::text_position(
+        &frame(&s, None).0,
+        &crate::devices_editor::device_name("twin"),
+    );
+    frame(&s, Some(title));
+    frame(&s, None);
+    for label in ["Voice", "Learn"] {
+        let pos = editor_tests::text_position(&frame(&s, None).0, label);
+        assert!(frame(&s, Some(pos)).1.is_empty());
+    }
+    editor_tests::text_position(&frame(&s, None).0, "Play a key");
+    renderer
+        .queue_live_midi(&[LiveMidiEvent::new(MidiWireEvent {
+            frame_offset: 0,
+            track: 0,
+            role: 0,
+            channel: 0,
+            kind: LiveMidiKind::NoteOn {
+                pitch: 72,
+                velocity: 0.5,
+                note_id: 1,
+            },
+        })])
+        .unwrap();
+    renderer.process_live_preview(&mut [[0.; 2]; 128], None);
+    let learned = frame(&s, None).1;
+    assert_eq!(learned.len(), 1);
+    s.apply(s.stamp(), &learned).unwrap();
+    assert_eq!(
+        s.twin_parameters(track).unwrap()[param("splitkey").unwrap()],
+        72. / 127.
+    );
+    for label in ["Seq", "Add C4", "To clip"] {
+        let pos = editor_tests::text_position(&frame(&s, None).0, label);
+        let commands = frame(&s, Some(pos)).1;
+        if label != "Seq" {
+            assert_eq!(commands.len(), 1, "{label}");
+            s.apply(s.stamp(), &commands).unwrap();
+        }
+    }
+    let start = |s: &ProjectSession| {
+        s.document().manifest()["tracks"][0]["midiClips"][0]["startBeat"].as_f64()
+    };
+    assert_eq!(start(&s), Some(16.));
+    s.undo(s.stamp()).unwrap();
+    assert_eq!(start(&s), None);
+    s.redo(s.stamp()).unwrap();
+    assert_eq!(start(&s), Some(16.));
+}
+
+#[test]
+fn arpeggiator_mode_hold_and_octaves_keep_sequence_notes() {
+    let mut p = Panel::new(232.);
+    p.press("Seq");
+    p.edit("Add C4");
+    let notes = p.pattern(0).steps;
+    p.press("Sequence");
+    p.edit("Arp");
+    assert_eq!(p.control("seq.kind"), 1.);
+    p.press("Up");
+    p.edit("As played");
+    assert_eq!(p.control("arp.mode"), 0.8);
+    p.press("1");
+    p.edit("4");
+    assert_eq!(p.control("arp.oct"), 1.);
+    p.edit("Hold");
+    assert_eq!(p.control("arp.hold"), 1.);
+    p.undo();
+    assert_eq!(p.control("arp.hold"), 0.);
+    p.redo();
+    assert_eq!(p.control("arp.hold"), 1.);
+    p.press("Arp");
+    p.edit("Sequence");
+    assert_eq!(p.pattern(0).steps, notes);
 }
