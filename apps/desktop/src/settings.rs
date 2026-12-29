@@ -885,6 +885,16 @@ impl Language {
             "Narrow grid" => "グリッドを細かく",
             "Widen grid" => "グリッドを粗く",
             "Triplets" => "三連符",
+            "Dotted" => "付点",
+            "Snap" => "スナップ",
+            "Snap is off" => "スナップは無効です",
+            "Snap resolution is finer than the visible grid" => {
+                "スナップの間隔は、表示中のグリッドより細かくなっています"
+            }
+            "Grid resolution and snap" => "グリッドの間隔とスナップ",
+            "Enable Warp to snap samples." => {
+                "サンプルをスナップするには、ワープを有効にしてください。"
+            }
             "Snap to grid" => "グリッドにスナップ",
             "Adaptive grid" => "自動グリッド",
             "Toggle sections" => "セクション表示切替",

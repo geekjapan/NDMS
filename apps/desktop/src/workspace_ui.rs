@@ -205,7 +205,7 @@ impl Desktop {
         let grid = self.settings.current.grid_mut(target);
         grid.apply(id);
         let label = if grid.snap {
-            grid.resolution_label(scale)
+            grid.resolution_label(scale, &tr)
         } else {
             tr.text("Snap off").to_owned()
         };
@@ -220,7 +220,9 @@ impl Desktop {
     pub fn draw(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         crate::devices_editor::TrackDrop::cancel_interrupted_drag(ctx);
         crate::settings::editor_keys::install(ctx, &self.settings.current);
-        documentation::set_language(ctx, &self.settings.preview().translation());
+        let translation = self.settings.preview().translation();
+        documentation::set_language(ctx, &translation);
+        translation.share(ctx);
         let anchor = self.assistant.manual_anchor();
         if !self.assistant_visible()
             || anchor.is_some()

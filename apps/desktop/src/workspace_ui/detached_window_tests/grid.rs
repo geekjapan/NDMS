@@ -349,3 +349,63 @@ fn f0268_audio_keys_and_palette_target_envelopes_or_warp_but_skip_adsr() {
         }
     }
 }
+
+#[test]
+fn f0268_grid_texts_follow_the_interface_language() {
+    let texts = |ui: &DesktopWindows, host| {
+        ui.inspect(host, |out| {
+            out.shapes
+                .iter()
+                .filter_map(|entry| match &entry.shape {
+                    Shape::Text(text) => Some(text.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    for host in [ROOT, clip_id()] {
+        let mut ui = audio_window(false);
+        if host != ROOT {
+            ui.click(ROOT, "Float");
+            ui.idle(host);
+        }
+        click_text(&mut ui, host, "Sample");
+        ui.app.settings.current.language = crate::settings::Language::Japanese;
+        ui.idle(ROOT);
+        ui.idle(host);
+        let shown = texts(&ui, host);
+        assert!(
+            shown.contains(&"サンプルをスナップするには、ワープを有効にしてください。".to_owned()),
+            "{host:?} {shown:?}"
+        );
+        let grid = shown
+            .iter()
+            .find(|text| text.starts_with("自動 · "))
+            .unwrap_or_else(|| panic!("{host:?} {shown:?}"))
+            .clone();
+        // The docked clip editor paints before the arrangement.
+        click_text(&mut ui, host, &grid);
+        ui.idle(host);
+        let menu = texts(&ui, host);
+        // Nota keeps the density and bar names in English.
+        for label in [
+            "自動 · Narrow",
+            "4 bars",
+            "三連符",
+            "付点",
+            "グリッドにスナップ",
+        ] {
+            assert!(
+                menu.contains(&label.to_owned()),
+                "{label} {host:?} {menu:?}"
+            );
+        }
+        press(&mut ui, host, Key::Escape, Modifiers::NONE);
+        press(&mut ui, ROOT, Key::Num1, Modifiers::COMMAND);
+        let notice = &ui.app.notice.as_ref().unwrap().message;
+        assert!(
+            notice.starts_with("アレンジのグリッド · 自動 · "),
+            "{notice}"
+        );
+    }
+}

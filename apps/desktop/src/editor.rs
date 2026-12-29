@@ -26,7 +26,10 @@ mod velocity;
 mod velocity_wheel;
 pub(crate) mod warp;
 
-use crate::settings::editor_keys::{self, Scope};
+use crate::settings::{
+    Translation,
+    editor_keys::{self, Scope},
+};
 use std::collections::BTreeSet;
 
 use clip_set::{ClipSet, MultiClip};
@@ -3424,7 +3427,8 @@ impl Editor {
                         true,
                     );
                     if !envelope && !adsr_handles {
-                        ui.label(secondary("Enable Warp to snap samples."));
+                        let tr = Translation::shared(ui.ctx());
+                        ui.label(secondary(tr.text("Enable Warp to snap samples.")));
                     }
                 });
             },

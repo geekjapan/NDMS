@@ -5,6 +5,7 @@
 use crate::settings::{
     Preferences, Shortcut,
     Shortcut::{GridAdaptive, GridNarrower, GridSnap, GridTriplets, GridWider},
+    Translation,
 };
 use eframe::egui::{self, Ui};
 use ndms_transport::{MeterMap, MeterMarker, MeterRegion};
@@ -175,34 +176,35 @@ impl GridSettings {
         }
     }
 
-    fn label(self, snap: Step) -> String {
+    fn label(self, snap: Step, tr: &Translation) -> String {
         let division = snap.label(self.feel);
         if self.auto {
-            format!("Auto · {division}")
+            format!("{} · {division}", tr.text("Auto"))
         } else {
             division
         }
     }
 
-    pub(crate) fn resolution_label(self, scale: GridScale) -> String {
-        self.label(self.resolve(scale.zoom, scale.bar).0)
+    pub(crate) fn resolution_label(self, scale: GridScale, tr: &Translation) -> String {
+        self.label(self.resolve(scale.zoom, scale.bar).0, tr)
     }
 
     pub(crate) fn control(&mut self, ui: &mut Ui, scale: GridScale, dotted: bool) {
         let (snap, draw) = self.resolve(scale.zoom, scale.bar);
-        let mut text = egui::RichText::new(self.label(snap));
+        let tr = Translation::shared(ui.ctx());
+        let mut text = egui::RichText::new(self.label(snap, &tr));
         if !self.snap || snap != draw {
             text = text.color(MUTED);
         }
         ui.menu_button(text, |ui| self.menu(ui, dotted))
             .response
-            .on_hover_text(if !self.snap {
+            .on_hover_text(tr.text(if !self.snap {
                 "Snap is off"
             } else if snap != draw {
                 "Snap resolution is finer than the visible grid"
             } else {
                 "Grid resolution and snap"
-            });
+            }));
     }
 
     pub(crate) fn menu(&mut self, ui: &mut Ui, dotted: bool) {
@@ -217,14 +219,18 @@ impl GridSettings {
         ui.spacing_mut().item_spacing.y = 2.;
         ui.spacing_mut().interact_size.y = 24.;
         self.menu_steps(ui, dotted);
+        let tr = Translation::shared(ui.ctx());
         if ui
-            .selectable_label(self.feel == Feel::Triplet, "Triplets")
+            .selectable_label(self.feel == Feel::Triplet, tr.text("Triplets"))
             .clicked()
         {
             self.apply(GridTriplets);
             ui.close();
         }
-        if ui.checkbox(&mut self.snap, "Snap to grid").changed() {
+        if ui
+            .checkbox(&mut self.snap, tr.text("Snap to grid"))
+            .changed()
+        {
             ui.close();
         }
     }
@@ -239,11 +245,12 @@ impl GridSettings {
     }
 
     pub(crate) fn menu_steps(&mut self, ui: &mut Ui, dotted: bool) {
+        let tr = Translation::shared(ui.ctx());
         for (density, label) in Density::ALL.into_iter().zip(["Narrow", "Medium", "Wide"]) {
             if ui
                 .selectable_label(
                     self.auto && self.density == density,
-                    format!("Auto · {label}"),
+                    format!("{} · {label}", tr.text("Auto")),
                 )
                 .clicked()
             {
@@ -271,7 +278,7 @@ impl GridSettings {
         ui.separator();
         if dotted
             && ui
-                .selectable_label(self.feel == Feel::Dotted, "Dotted")
+                .selectable_label(self.feel == Feel::Dotted, tr.text("Dotted"))
                 .clicked()
         {
             self.toggle_feel(Feel::Dotted);
