@@ -256,11 +256,27 @@ impl Placement {
             (headers, PreviewBlock::TrackHeaders),
             (editor, PreviewBlock::Detail),
         ];
-        let highlight = rows
+        let hovered = rows
             .iter()
-            .find(|(row, _)| row.response.contains_pointer())
-            .or_else(|| rows.iter().find(|(row, _)| row.inner))
-            .map_or(PreviewBlock::Detail, |(_, block)| *block);
+            .position(|(row, _)| row.response.contains_pointer());
+        let focused = rows.iter().position(|(row, _)| row.inner);
+        let active = ui.data_mut(|data| {
+            let last = data.get_temp_mut_or_default::<[Option<usize>; 3]>(response.id);
+            let [old_hover, old_focus, previous] = *last;
+            let active = if focused.is_some() && focused != old_focus {
+                focused
+            } else if hovered.is_some() && hovered != old_hover {
+                hovered
+            } else {
+                previous
+                    .filter(|&row| Some(row) == focused || Some(row) == hovered)
+                    .or(focused)
+                    .or(hovered)
+            };
+            *last = [hovered, focused, active];
+            active
+        });
+        let highlight = active.map_or(PreviewBlock::Detail, |index| rows[index].1);
         self.preview(ui, preview, highlight);
     }
 
