@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use ndms_engine::{HybridCounters, HybridObserver, HybridStatistics, Renderer};
+use ndms_engine::{HybridCounters, HybridObserver, HybridStatistics, RenderThreads, Renderer};
 use ndms_project::ProjectDocument;
 
-use crate::{NotaEngine, NotaResult, access, change, state::Engine};
+use crate::{NotaEngine, NotaResult, access, access_rolling, change, state::Engine};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[repr(i32)]
@@ -17,21 +17,42 @@ pub(crate) enum Mode {
 pub(crate) struct Configuration {
     pub(crate) mode: Mode,
     pub(crate) counters: HybridCounters,
+    /// Threads for the parallel tracks, which do not depend on the mode.
+    pub(crate) threads: RenderThreads,
 }
 
 impl Configuration {
+    /// Prepare a graph for a device. Only Auto renders ahead and is observed.
     pub(crate) fn attach(
         &self,
         renderer: &mut Renderer,
         document: &ProjectDocument,
         frame: u64,
     ) -> Result<Option<HybridObserver>, NotaResult> {
-        if self.mode == Mode::Off {
-            return Ok(None);
-        }
-        renderer
-            .enable_device_hybrid(document, frame, self.counters.clone())
-            .map_err(|_| NotaResult::Unknown)
+        renderer.use_render_threads(&self.threads);
+        self.observed(renderer.enable_device_workers(document, frame, self.lookahead(), None))
+    }
+
+    pub(crate) fn attach_simulated(
+        &self,
+        renderer: &mut Renderer,
+        document: &ProjectDocument,
+        frame: u64,
+    ) -> Result<Option<HybridObserver>, NotaResult> {
+        renderer.use_render_threads(&self.threads);
+        self.observed(renderer.enable_simulated_device_workers(document, frame, self.lookahead()))
+    }
+
+    fn lookahead(&self) -> Option<HybridCounters> {
+        (self.mode == Mode::Auto).then(|| self.counters.clone())
+    }
+
+    fn observed(
+        &self,
+        attached: Result<Option<HybridObserver>, ndms_engine::RenderError>,
+    ) -> Result<Option<HybridObserver>, NotaResult> {
+        let observer = attached.map_err(|_| NotaResult::Unknown)?;
+        Ok(observer.filter(|_| self.mode == Mode::Auto))
     }
 }
 
@@ -86,9 +107,7 @@ fn set_mode(engine: &mut Engine, mode: Mode) -> Result<(), NotaResult> {
     }
     if !engine.runtime.running() {
         engine.runtime.set_hybrid_mode(mode);
-        if mode == Mode::Off {
-            engine.detach_simulated_hybrid();
-        }
+        engine.detach_simulated_hybrid();
         return Ok(());
     }
     let document = engine.playback_document()?;
@@ -134,7 +153,7 @@ pub unsafe extern "C" fn nota_engine_hybrid_stats(
     if output.is_null() || !output.is_aligned() {
         return NotaResult::InvalidArg;
     }
-    access(
+    access_rolling(
         handle,
         NotaResult::InvalidArg,
         NotaResult::Unknown,

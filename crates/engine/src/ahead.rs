@@ -156,6 +156,8 @@ struct Shared {
     cursor: AtomicU64,
     due: AtomicU64,
     period: AtomicU64,
+    /// Callbacks that can come at once.
+    burst: AtomicU64,
     /// A change waits for a strip that is still being rendered.
     hold: AtomicBool,
     /// How long the worker sleeps when it finds nothing to do.
@@ -216,6 +218,71 @@ struct Lane {
     dropped: bool,
 }
 
+/// The rhythm of the callbacks. A device can deliver several of them at once and
+/// then pause, and the worker needs the pauses.
+struct Pace {
+    began: Option<Instant>,
+    /// Callbacks since the last pause, and in the longest recent burst.
+    run: u32,
+    burst: u32,
+    /// The last times from the final callback of a burst to the next one.
+    pauses: [Duration; 8],
+    seen: usize,
+}
+
+impl Default for Pace {
+    fn default() -> Self {
+        Self {
+            began: None,
+            run: 1,
+            burst: 1,
+            pauses: [Duration::MAX; 8],
+            seen: 0,
+        }
+    }
+}
+
+impl Pace {
+    fn begin(&mut self, now: Instant, period: Duration) {
+        let Some(began) = self.began.replace(now) else {
+            return;
+        };
+        let elapsed = now.saturating_duration_since(began);
+        if elapsed < period / 4 {
+            self.run = self.run.saturating_add(1);
+            return;
+        }
+        // Follow a longer burst at once and a shorter one slowly.
+        self.burst = self.run.max(self.burst - 1).max(1);
+        self.run = 1;
+        self.pauses[self.seen % self.pauses.len()] = elapsed;
+        self.seen = self.seen.wrapping_add(1);
+    }
+
+    /// Whether another callback of the same burst is about to start.
+    fn is_inside_burst(&self) -> bool {
+        self.run < self.burst
+    }
+
+    /// Time from the start of the last callback to the next one.
+    fn next(&self, period: Duration) -> Duration {
+        if self.is_inside_burst() {
+            Duration::ZERO
+        } else {
+            let shortest = self.pauses.iter().min().copied().unwrap_or_default();
+            shortest.min(period.saturating_mul(self.burst))
+        }
+    }
+
+    /// Whether the stream leaves the worker time. One that runs far ahead of its
+    /// clock, or drains the look-ahead in one burst, does not.
+    fn is_steady(&self, callback: usize) -> bool {
+        let burst = self.run.max(self.burst) as usize;
+        let known = self.pauses[2] != Duration::MAX;
+        known && callback > 0 && burst.saturating_mul(callback) <= MAX_CALLBACK
+    }
+}
+
 /// The callback's side of the look-ahead of one graph.
 pub(crate) struct Ahead {
     shared: Arc<Shared>,
@@ -224,9 +291,7 @@ pub(crate) struct Ahead {
     slots: Vec<Option<usize>>,
     counters: HybridCounters,
     recording: Option<usize>,
-    began: Option<Instant>,
-    /// The shortest recent time between two callbacks.
-    interval: Duration,
+    pace: Pace,
     rest: u64,
     /// A change waits for the next callback.
     waiting: bool,
@@ -281,6 +346,7 @@ impl Ahead {
             cursor: AtomicU64::new(0),
             due: AtomicU64::new(0),
             period: AtomicU64::new(0),
+            burst: AtomicU64::new(1),
             hold: AtomicBool::new(false),
             nap: AtomicU64::new(IDLE_NAP.as_nanos() as u64),
             stopped: AtomicBool::new(false),
@@ -337,8 +403,7 @@ impl Ahead {
             slots,
             counters,
             recording: None,
-            began: None,
-            interval: Duration::ZERO,
+            pace: Pace::default(),
             rest: 0,
             waiting: false,
             settled: false,
@@ -377,13 +442,8 @@ impl Ahead {
     }
 
     pub fn begin(&mut self, now: Instant) {
-        if let Some(began) = self.began.replace(now) {
-            let elapsed = now.saturating_duration_since(began);
-            // Follow a shorter interval at once and a longer one slowly. A device can
-            // deliver its callbacks in bursts.
-            let period = Duration::from_nanos(self.shared.period.load(Relaxed));
-            self.interval = elapsed.min(self.interval + period / 64);
-        }
+        let period = Duration::from_nanos(self.shared.period.load(Relaxed));
+        self.pace.begin(now, period);
     }
 
     /// Take back the strips a block cannot render in advance, before it reads any
@@ -608,25 +668,30 @@ impl Ahead {
         let resting = self.rest > 0;
         self.rest = self.rest.saturating_sub(callback as u64);
         let period = Duration::from_secs_f64(callback as f64 / transport.rate);
-        let interval = if self.settled {
-            period
-        } else {
-            self.interval.min(period)
-        };
-        let began = self.began.unwrap_or(self.shared.origin);
+        if self.settled {
+            self.pace = Pace {
+                began: self.pace.began,
+                pauses: [period; 8],
+                ..Pace::default()
+            };
+        }
+        let began = self.pace.began.unwrap_or(self.shared.origin);
         let shared = &*self.shared;
         shared.period.store(period.as_nanos() as u64, Relaxed);
         shared.cursor.store(transport.position, Relaxed);
-        shared.due.store(shared.time(began + interval), Relaxed);
-        // A stream that runs far ahead of its clock leaves the worker no time.
-        let paced = (1..=MAX_CALLBACK).contains(&callback) && interval >= period / 4;
+        let due = shared.time(began + self.pace.next(period));
+        shared.due.store(due, Relaxed);
+        let burst = u64::from(self.pace.burst);
+        shared.burst.store(burst, Relaxed);
+        let steady = self.pace.is_steady(callback);
+        let inside = self.pace.is_inside_burst();
         let mut eligible = 0;
         let (mut expecting, mut away) = (false, false);
         for (index, lane) in self.lanes.iter_mut().enumerate() {
             let slot = &shared.slots[index];
             let track = slot.track;
             away |= lane.away;
-            if !paced
+            if !steady
                 || self.recording == Some(track)
                 || lane.clip_preview
                 || slot.unreadable.load(Relaxed)
@@ -648,7 +713,7 @@ impl Ahead {
             }
             // The worker's blocks have to begin where the callbacks do.
             let lead = lane.lead.saturating_sub(transport.position);
-            if !waiting
+            if !(waiting || inside)
                 && transport.position < transport.loop_end
                 && lead.is_multiple_of(callback as u64)
             {
@@ -659,7 +724,7 @@ impl Ahead {
         // The callback never wakes the worker, which would cost it a system call.
         let nap = if expecting {
             (period / 8).clamp(Duration::from_micros(50), Duration::from_micros(500))
-        } else if away {
+        } else if away || !steady {
             (period / 2).clamp(Duration::from_micros(250), Duration::from_millis(4))
         } else {
             IDLE_NAP
@@ -880,6 +945,7 @@ impl Worker {
         let period = shared.period.load(Relaxed);
         let now = shared.time(Instant::now());
         let due = shared.due.load(Acquire);
+        let burst = shared.burst.load(Relaxed);
         let mut next = None;
         for (index, slot) in shared.slots.iter().enumerate() {
             if slot.state.load(Acquire) != PARKED
@@ -900,6 +966,7 @@ impl Worker {
             // HybridBufferController.cpp:575-582 hands a late track back. Leave a chunk
             // alone unless it takes at most half of the time that remains.
             let blocks = ahead / slot.callback.load(Relaxed) as u64;
+            let blocks = blocks.saturating_sub(burst - 1);
             let left = due.saturating_add(blocks * period).saturating_sub(now);
             let frames = slot.chunk(filled) as f64;
             let cost = self.costs[index].map_or(period as f64 / 16.0, |cost| cost * frames);

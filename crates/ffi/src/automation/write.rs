@@ -866,6 +866,10 @@ pub(crate) fn move_controller(
     sample_matching(engine, Some(lane))
 }
 
+pub(crate) fn is_writing(engine: &Engine) -> bool {
+    !engine.automation_write.active.is_empty()
+}
+
 pub(crate) fn sample(engine: &mut Engine) -> Result<(), NotaResult> {
     sample_matching(engine, None)
 }

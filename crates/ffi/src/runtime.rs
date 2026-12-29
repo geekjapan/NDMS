@@ -245,12 +245,15 @@ impl Runtime {
         document: &ProjectDocument,
         frame: u64,
     ) -> Result<Option<ndms_engine::HybridObserver>, NotaResult> {
-        if self.hybrid.mode == crate::hybrid::Mode::Off {
-            return Ok(None);
-        }
-        renderer
-            .enable_simulated_device_hybrid(document, frame, self.hybrid.counters.clone())
-            .map_err(|_| NotaResult::Unknown)
+        self.hybrid.attach_simulated(renderer, document, frame)
+    }
+
+    pub(crate) fn render_threads(&self) -> &ndms_engine::RenderThreads {
+        &self.hybrid.threads
+    }
+
+    pub(crate) fn set_render_threads(&mut self, threads: ndms_engine::RenderThreads) {
+        self.hybrid.threads = threads;
     }
 
     pub(crate) fn update_simulated_hybrid(

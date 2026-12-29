@@ -175,7 +175,8 @@ where
     })
 }
 
-/// Like access, while the look-ahead worker keeps the tracks it renders.
+/// Like access, while the look-ahead worker keeps the tracks it renders. A host polls
+/// between device blocks, which is the only time that the worker has.
 fn access_rolling<T>(
     handle: *const NotaEngine,
     missing: T,
@@ -280,12 +281,19 @@ pub extern "C" fn nota_engine_reset(handle: *mut NotaEngine) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nota_engine_poll(handle: *mut NotaEngine) -> NotaResult {
-    change(handle, |engine| {
+    let poll = |engine: &mut Engine| {
         recording::drain_input(engine)?;
         audio::poll_midi_input(engine)?;
         engine.runtime.external_midi.synthetic.pump();
         engine.keep_scene_clock()?;
         automation::write::sample(engine)
+    };
+    let (missing, failed) = (NotaResult::InvalidArg, NotaResult::Unknown);
+    access_rolling(handle, missing, failed, |engine| {
+        if engine.recording.active() || automation::write::is_writing(engine) {
+            engine.recall_ahead();
+        }
+        poll(engine).err().unwrap_or(NotaResult::Ok)
     })
 }
 
@@ -653,9 +661,11 @@ unsafe fn render(
         }
         let hybrid_began = if device_block {
             engine.prepare_simulated_hybrid()?;
-            engine
-                .cached_renderer_mut()
-                .and_then(|renderer| renderer.begin_device_hybrid_callback())
+            engine.cached_renderer_mut().and_then(|renderer| {
+                let began = renderer.begin_device_hybrid_callback();
+                renderer.begin_device_output_callback(frames as usize);
+                began
+            })
         } else {
             engine.detach_simulated_hybrid();
             engine.runtime.stop_audition_preview();

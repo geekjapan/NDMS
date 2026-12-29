@@ -9,10 +9,10 @@ use std::time::{Duration, Instant};
 use ndms_project::ProjectDocument;
 
 use crate::{
-    Frame, MIX_FRAMES, RenderError, Renderer, TrackSource, WorkerPool,
+    Frame, MIX_FRAMES, RenderError, RenderThreads, Renderer, TrackSource,
     ahead::{Ahead, AheadObserver},
     strands::{Statistics, Waves},
-    worker_pool::PoolHealth,
+    worker_pool::{PoolHealth, WorkerPool},
 };
 
 use super::{
@@ -288,18 +288,18 @@ impl Renderer {
 
     /// Start device workers without waiting for the first cache page. The
     /// simulator uses the ordinary realtime source on a cache miss.
-    pub fn enable_simulated_device_hybrid(
+    pub fn enable_simulated_device_workers(
         &mut self,
         project: &ProjectDocument,
         frame: u64,
-        counters: HybridCounters,
+        lookahead: Option<HybridCounters>,
     ) -> Result<Option<HybridObserver>, RenderError> {
-        self.attach_device_hybrid(project, frame, Some(counters), None, false)
+        self.attach_device_hybrid(project, frame, lookahead, None, false)
     }
 
     /// Prepare the device pool independently of clip buffering. None selects
     /// the machine default. A zero limit disables both. Tracks render on the pool
-    /// from use_worker_pool, or on one that belongs to this graph.
+    /// from use_render_threads, or on one that belongs to this graph.
     pub fn enable_device_workers(
         &mut self,
         project: &ProjectDocument,
@@ -329,13 +329,13 @@ impl Renderer {
         if limit == Some(0) || tracks.len() != self.tracks.len() {
             return Ok(None);
         }
-        let shared_pool = self.worker_pool.clone();
+        let threads = self.render_threads.clone();
         let waves = Waves::prepare(
             &mut self.mixer,
             (&self.tracks, &self.effects, self.midi.as_ref()),
             project,
-            |width| match shared_pool {
-                Some(pool) => Ok(pool),
+            |width| match threads {
+                Some(threads) => threads.pool(),
                 None => {
                     let limit = limit.unwrap_or_else(crate::thread_clock::default_workers);
                     WorkerPool::new(Some(limit.min(width)))
@@ -468,8 +468,8 @@ impl Renderer {
 
     /// Render tracks on threads shared by every graph of one output stream.
     /// Set this before enabling device workers.
-    pub fn use_worker_pool(&mut self, pool: WorkerPool) {
-        self.worker_pool = Some(pool);
+    pub fn use_render_threads(&mut self, threads: &RenderThreads) {
+        self.render_threads = Some(threads.clone());
     }
 
     /// Bind the prepared graph before handing it to the audio callback.

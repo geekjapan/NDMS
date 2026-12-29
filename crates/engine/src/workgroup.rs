@@ -60,6 +60,10 @@ impl DeviceWorkgroup {
         })
     }
 
+    pub(crate) fn is_same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     /// Wake this thread when the device starts or stops. Call follow afterwards.
     pub(crate) fn wake_on_change(&self, thread: Thread) {
         self.0.followers.lock().unwrap().push(thread);

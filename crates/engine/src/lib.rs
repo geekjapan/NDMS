@@ -61,7 +61,7 @@ pub use parallel::{
     AnticipativeStats, HybridCounters, HybridObserver, HybridStatistics, ParallelCancellation,
     ParallelOfflineRenderer, ParallelRenderError, ParallelWorkerStats, RenderWorkers,
 };
-pub use worker_pool::WorkerPool;
+pub use worker_pool::RenderThreads;
 mod mixer_meter;
 pub use mixer_meter::{MixerLevel, MixerMeterReader};
 pub mod freeze_blob;
@@ -298,7 +298,7 @@ pub struct Renderer {
     hybrid: Option<parallel::HybridLease>,
     ahead: Option<Box<ahead::Ahead>>,
     waves: Option<strands::Waves>,
-    worker_pool: Option<WorkerPool>,
+    render_threads: Option<RenderThreads>,
     mixer: Mixer,
     effects: Effects,
     midi_cc: Vec<Vec<midi_effects::CcRoute>>,

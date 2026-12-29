@@ -695,7 +695,7 @@ pub(super) fn renderer(
         hybrid: None,
         ahead: None,
         waves: None,
-        worker_pool: None,
+        render_threads: None,
         callback_left: 0,
         mixer,
         effects,

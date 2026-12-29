@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::{
-    ExternalMidiEvent, ExternalMidiOutput, LiveMidiEvent, MidiEventKind, Renderer,
+    ExternalMidiEvent, ExternalMidiOutput, LiveMidiEvent, MidiEventKind, RenderThreads, Renderer,
     test_heap::HEAP_OPERATIONS,
 };
 
@@ -248,9 +248,9 @@ fn song() -> ProjectDocument {
     .unwrap()
 }
 
-fn parallel_song(doc: &ProjectDocument, pool: &WorkerPool) -> Renderer {
+fn parallel_song(doc: &ProjectDocument, threads: &RenderThreads) -> Renderer {
     let mut renderer = Renderer::prepare(doc, RATE).unwrap();
-    renderer.use_worker_pool(pool.clone());
+    renderer.use_render_threads(threads);
     renderer
         .enable_device_workers(doc, 0, None, None)
         .unwrap()
@@ -304,10 +304,10 @@ fn note(track: usize, on: bool) -> LiveMidiEvent {
 #[test]
 fn instruments_racks_routes_and_live_input_match_the_serial_render_bit_for_bit() {
     let doc = song();
-    let pool = WorkerPool::new(Some(3)).unwrap();
+    let threads = RenderThreads::new(Some(3));
     for block in [64, 128, 512, 333] {
         let mut serial = Renderer::prepare(&doc, RATE).unwrap();
-        let mut parallel = parallel_song(&doc, &pool);
+        let mut parallel = parallel_song(&doc, &threads);
         let blocks = 16_384 / block;
         let mut worked = 0;
         for change in 0..4 {
@@ -333,19 +333,19 @@ fn instruments_racks_routes_and_live_input_match_the_serial_render_bit_for_bit()
             worked = completed;
         }
     }
-    assert_eq!(pool.health().failed_workers(), 0);
+    assert_eq!(threads.pool().unwrap().health().failed_workers(), 0);
 }
 
 #[test]
 fn rendering_on_any_thread_neither_allocates_nor_frees() {
     let doc = song();
-    let pool = WorkerPool::new(Some(3)).unwrap();
-    let mut renderer = parallel_song(&doc, &pool);
+    let threads = RenderThreads::new(Some(3));
+    let mut renderer = parallel_song(&doc, &threads);
     let mut main = [[0.0; 2]; 256];
     // Every lane takes exactly one task while the others wait for it.
     let on_every_thread = |task: &(dyn Fn() + Sync)| {
         let lanes = Barrier::new(4);
-        pool.run(4, 3, &|_, _| {
+        threads.pool().unwrap().run(4, 3, &|_, _| {
             lanes.wait();
             task();
         });
@@ -393,12 +393,12 @@ impl ExternalMidiOutput for Sink {
 fn an_armed_midi_receiver_stays_on_the_audio_thread() {
     // RenderGraphExecutor.cpp:504-511.
     let doc = song();
-    let pool = WorkerPool::new(Some(3)).unwrap();
+    let threads = RenderThreads::new(Some(3));
     for armed in [true, false] {
         let mut manifest = doc.manifest().clone();
         manifest["tracks"][7]["armed"] = json!(armed);
         let doc = doc.with_manifest(manifest).unwrap();
-        let mut renderer = parallel_song(&doc, &pool);
+        let mut renderer = parallel_song(&doc, &threads);
         let seen = Arc::new(Mutex::new(Vec::new()));
         assert!(renderer.connect_external_midi(
             7,
@@ -423,9 +423,9 @@ fn a_late_worker_is_awaited_and_no_track_falls_back_to_another_signal() {
     let mut manifest = song().manifest().clone();
     manifest["tracks"][7]["armed"] = json!(false);
     let doc = song().with_manifest(manifest).unwrap();
-    let pool = WorkerPool::new(Some(3)).unwrap();
+    let threads = RenderThreads::new(Some(3));
     let mut serial = Renderer::prepare(&doc, RATE).unwrap();
-    let mut parallel = parallel_song(&doc, &pool);
+    let mut parallel = parallel_song(&doc, &threads);
     let seen = Arc::new(Mutex::new(Vec::new()));
     // Several blocks of 64 frames pass while a worker sleeps.
     assert!(parallel.connect_external_midi(
@@ -449,15 +449,15 @@ fn a_late_worker_is_awaited_and_no_track_falls_back_to_another_signal() {
 #[test]
 fn graphs_on_one_pool_hand_over_without_changing_a_sample() {
     let doc = song();
-    let pool = WorkerPool::new(Some(2)).unwrap();
+    let threads = RenderThreads::new(Some(2));
     let mut serial = Renderer::prepare(&doc, RATE).unwrap();
-    let mut parallel = parallel_song(&doc, &pool);
+    let mut parallel = parallel_song(&doc, &threads);
     for _ in 0..3 {
         render(&mut parallel, 24, 128).check(&render(&mut serial, 24, 128), "handover");
         let mut next = Renderer::prepare(&doc, RATE).unwrap();
         assert!(next.continue_hosted_attach_from(&mut serial, true));
         serial = next;
-        let mut next = parallel_song(&doc, &pool);
+        let mut next = parallel_song(&doc, &threads);
         assert!(next.continue_hosted_attach_from(&mut parallel, true));
         parallel = next;
     }
@@ -465,5 +465,5 @@ fn graphs_on_one_pool_hand_over_without_changing_a_sample() {
     // The threads outlive the graphs, and a graph without them still renders.
     parallel.disable_device_hybrid();
     render(&mut parallel, 24, 128).check(&render(&mut serial, 24, 128), "handover");
-    assert_eq!(pool.workers(), 2);
+    assert_eq!(threads.pool().unwrap().workers(), 2);
 }

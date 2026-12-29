@@ -9,7 +9,7 @@ use std::{
     ptr,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle, Thread},
     time::{Duration, Instant},
@@ -25,11 +25,50 @@ const CLOCK_PAUSES: u32 = 16;
 const CLOSE_JOBS: Duration = Duration::from_micros(200);
 const MAX_LINGER: Duration = Duration::from_micros(40);
 
+/// The render threads that every graph of one engine or device output shares, as
+/// EngineRuntime.h:813 keeps one pool. The first graph with tracks to spread
+/// starts them. Drop the last clone on the control thread. It joins them.
+#[derive(Clone, Default)]
+pub struct RenderThreads(Arc<Reserved>);
+
+#[derive(Default)]
+struct Reserved {
+    count: Option<usize>,
+    pool: Mutex<Option<WorkerPool>>,
+}
+
+impl RenderThreads {
+    /// None selects the machine default. Zero renders everything on the caller.
+    pub fn new(count: Option<usize>) -> Self {
+        Self(Arc::new(Reserved {
+            count,
+            pool: Mutex::default(),
+        }))
+    }
+
+    pub fn count(&self) -> Option<usize> {
+        self.0.count
+    }
+
+    pub(crate) fn pool(&self) -> Result<WorkerPool, RenderError> {
+        let mut pool = self.0.pool.lock().unwrap();
+        if pool.is_none() {
+            *pool = Some(WorkerPool::new(self.0.count)?);
+        }
+        Ok(pool.clone().expect("started threads"))
+    }
+
+    /// CPU time that each started thread had used when it last went to sleep.
+    pub fn cpu_seconds(&self) -> Vec<f64> {
+        let pool = self.0.pool.lock().unwrap();
+        pool.as_ref().map_or_else(Vec::new, WorkerPool::cpu_seconds)
+    }
+}
+
 /// Threads that render independent tracks together with the audio callback.
-/// Clones share the threads, which outlive every graph using them. Drop the
-/// last clone on the control thread. It joins the workers.
+/// Clones share the threads, which outlive every graph using them.
 #[derive(Clone)]
-pub struct WorkerPool(Arc<Threads>);
+pub(crate) struct WorkerPool(Arc<Threads>);
 
 #[derive(Clone)]
 pub(crate) struct PoolHealth(Arc<Shared>);
@@ -62,13 +101,17 @@ struct Shared {
     workers: Box<[Slot]>,
     stopped: AtomicBool,
     failed: AtomicU64,
-    device: OnceLock<workgroup::DeviceWorkgroup>,
+    // Workers look at the device again when its number changes, so that none of
+    // them takes the lock between tasks.
+    device: Mutex<Option<workgroup::DeviceWorkgroup>>,
+    binding: AtomicU32,
 }
 
 #[derive(Default)]
 struct Slot {
     parked: AtomicBool,
     thread: OnceLock<Thread>,
+    cpu: AtomicU64,
 }
 
 type Task<'a> = dyn Fn(usize, usize) + Sync + 'a;
@@ -132,11 +175,24 @@ impl WorkerPool {
         PoolHealth(self.0.shared.clone())
     }
 
-    /// Follow one output device. A new stream needs a new pool.
+    /// Follow an output device in place of an earlier one.
     pub fn bind(&self, device: &workgroup::DeviceWorkgroup) {
         let shared = &self.0.shared;
-        shared.device.get_or_init(|| device.clone());
+        let mut bound = shared.device.lock().unwrap();
+        if bound.as_ref().is_some_and(|bound| bound.is_same(device)) {
+            return;
+        }
+        *bound = Some(device.clone());
+        shared.binding.fetch_add(1, Ordering::Release);
+        drop(bound);
         shared.wake_all();
+    }
+
+    fn cpu_seconds(&self) -> Vec<f64> {
+        let workers = self.0.shared.workers.iter();
+        workers
+            .map(|worker| worker.cpu.load(Ordering::Relaxed) as f64 * 1e-9)
+            .collect()
     }
 
     /// Call task(lane, index) once for every index below count and wait for all
@@ -251,15 +307,24 @@ impl Shared {
     }
 
     fn work(&self, index: usize) {
+        while !self.stopped.load(Ordering::Acquire) {
+            let binding = self.binding.load(Ordering::Acquire);
+            let device = self.device.lock().unwrap().clone();
+            if let Some(device) = &device {
+                device.wake_on_change(thread::current());
+            }
+            self.serve(index, device.as_ref(), binding);
+        }
+    }
+
+    /// Take tasks for as long as the pool follows this device.
+    fn serve(&self, index: usize, device: Option<&workgroup::DeviceWorkgroup>, binding: u32) {
         let slot = &self.workers[index];
         let mut group = workgroup::Worker::default();
-        let mut followed = false;
-        while !self.stopped.load(Ordering::Acquire) {
-            if let Some(device) = self.device.get() {
-                if !followed {
-                    device.wake_on_change(thread::current());
-                    followed = true;
-                }
+        while !self.stopped.load(Ordering::Acquire)
+            && self.binding.load(Ordering::Acquire) == binding
+        {
+            if let Some(device) = device {
                 group.follow(device);
             }
             let mut pauses = 0;
@@ -278,6 +343,9 @@ impl Shared {
                 }
                 pauses += 1;
                 spin_loop();
+            }
+            if let Some(used) = crate::thread_cpu_nanos() {
+                slot.cpu.store(used, Ordering::Relaxed);
             }
             // Pairs with run: publish parked before the last look at the job.
             slot.parked.store(true, Ordering::SeqCst);
@@ -383,7 +451,7 @@ mod tests {
     }
 
     #[test]
-    fn a_device_session_wakes_parked_workers_to_join_and_leave() {
+    fn parked_workers_join_and_leave_each_bound_device() {
         let pool = WorkerPool::new(Some(2)).unwrap();
         let device = workgroup::DeviceWorkgroup::default();
         pool.bind(&device);
@@ -403,8 +471,28 @@ mod tests {
             assert!(Instant::now() < limit);
             thread::yield_now();
         }
+        // The next stream of the same engine keeps these threads.
+        let next = workgroup::DeviceWorkgroup::default();
+        pool.bind(&next);
+        let moved = Arc::new(AtomicU32::new(0));
+        let joined = moved.clone();
+        let following = next
+            .start(move || {
+                joined.fetch_add(1, Ordering::Relaxed);
+                let left = joined.clone();
+                Some(Box::new(move || {
+                    left.fetch_sub(1, Ordering::Relaxed);
+                }))
+            })
+            .unwrap();
+        while moved.load(Ordering::Relaxed) < 2 || members.load(Ordering::Relaxed) > 0 {
+            assert!(Instant::now() < limit);
+            thread::yield_now();
+        }
         drop(session);
-        assert_eq!(members.load(Ordering::Relaxed), 0);
+        assert_eq!(moved.load(Ordering::Relaxed), 2);
+        drop(following);
+        assert_eq!(moved.load(Ordering::Relaxed), 0);
         let ran = AtomicU32::new(0);
         pool.run(4, 2, &|_, _| {
             ran.fetch_add(1, Ordering::Relaxed);

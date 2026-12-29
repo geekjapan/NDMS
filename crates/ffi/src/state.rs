@@ -3111,10 +3111,6 @@ impl Engine {
     }
 
     pub(crate) fn prepare_simulated_hybrid(&mut self) -> Result<(), NotaResult> {
-        if self.runtime.hybrid_mode() == crate::hybrid::Mode::Off {
-            self.detach_simulated_hybrid();
-            return Ok(());
-        }
         if !self.playing
             || self.freeze.capture_track().is_some()
             || self.hosted_nodes_active()
@@ -3214,9 +3210,11 @@ impl Engine {
                 | RendererHandoff::Sound(previous, _),
             ) = &mut self.gate_renderer
             {
+                previous.fence_ahead();
                 previous.release_ahead(false);
             }
             if let Some((previous, ..)) = &mut self.insert_continuation {
+                previous.fence_ahead();
                 previous.release_ahead(false);
             }
             let mut retained_tracks = Vec::new();
@@ -3346,6 +3344,7 @@ impl Engine {
 
     pub(crate) fn session_renderer(&mut self) -> Result<&mut Renderer, NotaResult> {
         self.ensure_renderer()?;
+        self.recall_ahead();
         Ok(self.renderer.as_mut().expect("prepared renderer"))
     }
 
@@ -3358,6 +3357,7 @@ impl Engine {
     }
 
     /// Take every track back from the look-ahead worker before a call reads or edits it.
+    /// Calls that enter through access_rolling need this only for a prepared track.
     pub(crate) fn recall_ahead(&mut self) {
         if let Some(renderer) = &mut self.renderer {
             renderer.fence_ahead();

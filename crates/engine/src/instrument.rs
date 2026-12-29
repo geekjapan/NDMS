@@ -150,7 +150,6 @@ impl PlayedInstrument {
     pub(crate) fn renders_ahead(&self) -> bool {
         self.instrument.is_native()
             && self.chain.is_empty()
-            && self.wire.is_none()
             && self.loading_midi.is_none()
             && self.rack_parts.is_empty()
             && !self.automation.active()

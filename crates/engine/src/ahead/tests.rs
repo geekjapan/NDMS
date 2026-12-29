@@ -311,6 +311,45 @@ fn a_played_track_turns_live_at_once_and_runs_ahead_again_after_the_release() {
 }
 
 #[test]
+fn callbacks_that_come_in_bursts_leave_their_pauses_to_the_worker() {
+    let period = Duration::from_millis(8);
+    let origin = Instant::now();
+    let mut pace = Pace::default();
+    let mut now = Duration::ZERO;
+    let mut call = |pace: &mut Pace, after: u64| {
+        now += Duration::from_millis(after);
+        pace.begin(origin + now, period);
+        (pace.is_steady(256), pace.next(period))
+    };
+    // A regular stream is trusted after three intervals.
+    call(&mut pace, 0);
+    for expected in [false, false, true] {
+        assert_eq!(call(&mut pace, 8).0, expected);
+    }
+    // One callback that hurries is not followed by another.
+    call(&mut pace, 1);
+    assert_eq!(call(&mut pace, 15), (true, Duration::ZERO));
+    assert_ne!(call(&mut pace, 8).1, Duration::ZERO);
+    // Four at a time. The worker starts after the last of them.
+    for _ in 0..8 {
+        call(&mut pace, 29);
+        for _ in 0..3 {
+            call(&mut pace, 1);
+        }
+    }
+    assert_eq!(call(&mut pace, 29), (true, Duration::ZERO));
+    assert_eq!(call(&mut pace, 1).1, Duration::ZERO);
+    assert_eq!(call(&mut pace, 1).1, Duration::ZERO);
+    assert_eq!(call(&mut pace, 1).1, Duration::from_millis(29));
+    // A stream that does not follow its clock at all, even when it stalls once.
+    for _ in 0..20 {
+        call(&mut pace, 1);
+    }
+    assert!(!call(&mut pace, 1).0);
+    assert!(!call(&mut pace, 40).0);
+}
+
+#[test]
 fn a_strip_the_worker_still_renders_is_silent_and_nothing_waits_for_it() {
     // HybridBufferController.cpp:391-399 and RenderGraphExecutor.cpp:722-731.
     let doc = song(|_| {});
