@@ -216,6 +216,50 @@ impl TrackInstrument {
         }
     }
 
+    /// Take over the voices of the same device after an edit. Returns whether they play on.
+    pub(crate) fn continue_from(
+        &mut self,
+        previous: &mut Self,
+        edit: &crate::continuity::InstrumentEdit,
+    ) -> bool {
+        use crate::continuity::InstrumentEdit;
+
+        match (self, previous, edit) {
+            (Self::Leaf(next), Self::Leaf(old), InstrumentEdit::Kept) => {
+                next.continue_from(old);
+                true
+            }
+            (Self::Leaf(next), Self::Leaf(old), InstrumentEdit::Rebuilt) => {
+                next.continue_program_from(old)
+            }
+            (Self::Rack(next, _), Self::Rack(old, _), InstrumentEdit::Rack(map)) => {
+                next.continue_from(old, map);
+                true
+            }
+            (Self::Custom(next), Self::Custom(old), InstrumentEdit::Kept)
+                if next.has_same_grant(old) =>
+            {
+                std::mem::swap(next, old);
+                true
+            }
+            #[cfg(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))]
+            (Self::Hosted(next), Self::Hosted(old), InstrumentEdit::Kept)
+                if next.can_continue_live_from(old) =>
+            {
+                crate::hosted::HostedProcessor::move_live_from(next, old);
+                true
+            }
+            // The output holds the notes. Both graphs write to the same one.
+            (Self::ExternalMidi(Some(next)), Self::ExternalMidi(Some(old)), _) => next
+                .route_identity()
+                .is_some_and(|route| old.route_identity() == Some(route)),
+            _ => false,
+        }
+    }
+
     pub(crate) fn continue_unchanged(&mut self, previous: &mut Self) -> bool {
         match (self, previous) {
             (Self::Leaf(next), Self::Leaf(old)) => {
@@ -553,6 +597,25 @@ impl TrackMidi {
                     next.continue_midi_routing_from(old);
                 }
                 _ => {}
+            }
+        }
+    }
+
+    /// Keep the notes held in the same MIDI effects after an edit of their controls.
+    pub(crate) fn continue_from(
+        &mut self,
+        previous: &mut Self,
+        link: &crate::continuity::MidiLink,
+    ) {
+        self.continue_midi_routing_from(previous);
+        for (next, old) in self.stages.iter_mut().zip(&mut previous.stages) {
+            if let (MidiStage::Custom(slot, next), MidiStage::Custom(_, old)) = (next, old)
+                && next.has_same_grant(old)
+            {
+                std::mem::swap(next, old);
+                for &(_, index, value) in link.controls.iter().filter(|(at, ..)| at == slot) {
+                    ndms_effects::Processor::set_parameter(next.as_mut(), index, value);
+                }
             }
         }
     }

@@ -3539,7 +3539,9 @@ dependencies = [
 name = "ndms-realtime"
 version = "0.1.0"
 dependencies = [
+ "ndms-effects",
  "ndms-engine",
+ "ndms-instruments",
  "ndms-plugins",
  "ndms-project",
  "ndms-racks",

@@ -678,7 +678,7 @@ pub(super) fn renderer(
         hosted_clock,
         #[cfg(unix)]
         audio_units,
-        bypass_fade_track: None,
+        bypass_fade_pending: false,
         duration,
         tracks: prepared,
         silent_monitor_inputs: Vec::new(),

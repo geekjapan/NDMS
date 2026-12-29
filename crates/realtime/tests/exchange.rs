@@ -25,6 +25,9 @@ mod device_actions;
 
 #[path = "exchange/edit_continuity.rs"]
 mod edit_continuity;
+
+#[path = "exchange/edit_device.rs"]
+mod edit_device;
 #[path = "exchange/effect_preview.rs"]
 mod effect_preview;
 

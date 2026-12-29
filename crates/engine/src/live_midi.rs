@@ -1013,7 +1013,7 @@ impl Renderer {
 
     fn has_audible_preview(&self) -> bool {
         self.effects.has_ringing_inserts()
-            || self.bypass_fade_track.is_some()
+            || self.bypass_fade_pending
             || self.modulation.is_some()
             || self.midi.as_ref().is_some_and(|midi| midi.live.engaged)
             || self.tracks.iter().any(|source| {

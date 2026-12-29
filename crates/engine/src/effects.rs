@@ -145,6 +145,35 @@ impl Insert {
     }
 }
 
+impl Insert {
+    /// Take over the state of the same device after an edit. Returns false when it starts again.
+    fn continue_from(&mut self, previous: &mut Self, link: &crate::continuity::InsertLink) -> bool {
+        match (self, previous) {
+            (Self::Leaf(next), Self::Leaf(old)) => next.continue_edit_from(old, &link.edit),
+            (Self::Rack(next), Self::Rack(old)) => {
+                next.continue_from(old, &link.rack);
+                true
+            }
+            (Self::Custom(next), Self::Custom(old)) if next.has_same_grant(old) => {
+                std::mem::swap(next, old);
+                for &(index, value) in link.edit.controls() {
+                    next.set_parameter(index, value);
+                }
+                true
+            }
+            #[cfg(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))]
+            (Self::Hosted(next), Self::Hosted(old)) if next.can_continue_live_from(old) => {
+                HostedProcessor::move_live_from(next, old);
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
 fn tail_without_latency(tail: u64, latency: usize) -> u64 {
     if tail == u64::MAX {
         tail
@@ -190,6 +219,8 @@ pub(crate) struct Effects {
     pub(crate) midi_keys: crate::midi_keys::MidiKeys,
     tracks: Vec<Vec<Option<Insert>>>,
     master: Vec<Option<Insert>>,
+    // One list per track, then Master.
+    parked: Vec<Vec<Option<Insert>>>,
     clock: EffectClock,
     tails: Vec<Vec<Tail>>,
     held_beat: Option<f64>,
@@ -660,13 +691,7 @@ impl Effects {
                         continue;
                     }
                     let base = device["params"][index].as_f64().map_or_else(
-                        || {
-                            if kind == 16 && index == 10 {
-                                0.0
-                            } else {
-                                info.default
-                            }
-                        },
+                        || ndms_effects::missing_parameter(kind, index, info.default),
                         |value| value as f32,
                     );
                     parameter_previews.push(ParameterPreview {
@@ -683,9 +708,13 @@ impl Effects {
             }
         }
         let active_parameter_previews = Vec::with_capacity(parameter_previews.len());
+        let parked = (tracks.iter().chain([&master]))
+            .map(|strip| strip.iter().map(|_| None).collect())
+            .collect();
         Ok(Self {
             tracks,
             master,
+            parked,
             clock,
             tails,
             held_beat: None,
@@ -1039,18 +1068,17 @@ impl Effects {
         });
     }
 
-    /// Move every insert that the map links, with its tail. An edited control is set on the
-    /// running device, as Nota does (devices/EngineDeviceParams.cpp 116, `deviceSetParam`).
+    /// Move every insert that the map links, with its tail.
     pub(crate) fn continue_from(&mut self, previous: &mut Self, map: &crate::GraphMap) {
         self.midi_keys.continue_from(&mut previous.midi_keys, map);
         for (index, parameter) in self.applied_rack_parameters.iter_mut().enumerate() {
-            let Some((effect, _)) = map.insert_before(parameter.effect) else {
+            let old = &previous.applied_rack_parameters;
+            let Some((effect, child)) = map.device_before(parameter.effect, Some(parameter.child))
+            else {
                 continue;
             };
-            let old = &previous.applied_rack_parameters;
             let same = |old: &&AppliedRackParameter| {
-                (old.effect, old.child, old.parameter)
-                    == (effect, parameter.child, parameter.parameter)
+                (old.effect, Some(old.child), old.parameter) == (effect, child, parameter.parameter)
             };
             // An unmoved row is at the same index.
             let old = old
@@ -1059,70 +1087,65 @@ impl Effects {
                 .or_else(|| old.iter().find(same));
             parameter.value = old.and_then(|old| old.value);
         }
-        let strips = self.tracks.len();
-        for (strip, tails) in self.tails.iter_mut().enumerate() {
-            let node = if strip == strips {
-                NodeId::Master
-            } else {
-                NodeId::Track(strip)
-            };
-            let inserts = match node {
-                NodeId::Track(track) => &mut self.tracks[track],
-                NodeId::Master => &mut self.master,
-            };
-            for (slot, (insert, tail)) in inserts.iter_mut().zip(tails).enumerate() {
+        let master = self.tracks.len();
+        for strip in 0..=master {
+            for slot in 0..self.tails[strip].len() {
+                let node = if strip == master {
+                    NodeId::Master
+                } else {
+                    NodeId::Track(strip)
+                };
                 let id = EffectId {
                     node,
                     slot: Some(slot),
                 };
-                let Some((from, controls)) = map.insert_before(id) else {
+                let Some(link) = map.insert(id) else {
                     continue;
                 };
-                let old_slot = from.slot.expect("linked insert");
-                let (old, old_tail) = match from.node {
-                    NodeId::Track(track) => (
-                        &mut previous.tracks[track][old_slot],
-                        &mut previous.tails[track][old_slot],
-                    ),
-                    NodeId::Master => (
-                        &mut previous.master[old_slot],
-                        previous
-                            .tails
-                            .last_mut()
-                            .map(|strip| &mut strip[old_slot])
-                            .expect("Master"),
-                    ),
-                };
-                let kept = match (insert, old) {
-                    (Some(Insert::Leaf(next)), Some(Insert::Leaf(old))) => {
-                        for &(index, value) in controls {
-                            old.set_parameter(index, value);
+                let (next, tail, parked) = self.place(id);
+                let (old, old_tail, old_parked) = previous.place(map.insert_place(link));
+                // A seek marks every tail idle, but a bypassed device keeps what it holds.
+                let resumed = old.is_none();
+                let old = if resumed { old_parked } else { old };
+                if let (Some(next), Some(old)) = (next.as_mut(), old.as_mut()) {
+                    if next.continue_from(old, link) {
+                        std::mem::swap(tail, old_tail);
+                        if (resumed || !link.edit.is_unchanged())
+                            && matches!(tail, Tail::Idle | Tail::Ringing(_))
+                        {
+                            *tail = Tail::Fed;
                         }
-                        next.continue_with_prepared_observation_from(old);
-                        true
                     }
-                    (Some(Insert::Rack(next)), Some(Insert::Rack(old)))
-                        if next.is_builtin() && old.is_builtin() =>
+                } else if link.parked && matches!(link.rack, ndms_racks::RackMap::Unchanged) {
+                    // The hosted worker of a bypassed plug-in is stopped.
+                    if let Some(Insert::Leaf(_) | Insert::Rack(_) | Insert::Custom(_)) = old
+                        && !matches!(link.edit, ndms_effects::EffectEdit::Morph)
                     {
-                        next.continue_hosted_from(old);
-                        true
-                    }
-                    (Some(Insert::Custom(next)), Some(Insert::Custom(old)))
-                        if next.has_same_grant(old) =>
-                    {
-                        std::mem::swap(next, old);
-                        true
-                    }
-                    _ => false,
-                };
-                if kept {
-                    std::mem::swap(tail, old_tail);
-                    if !controls.is_empty() && matches!(tail, Tail::Ringing(_)) {
-                        *tail = Tail::Fed;
+                        std::mem::swap(parked, old);
+                        std::mem::swap(tail, old_tail);
+                        for &(index, value) in link.edit.controls() {
+                            if let Some(insert) = parked {
+                                insert.set_parameter(index, value);
+                            }
+                        }
                     }
                 }
             }
         }
+    }
+
+    /// An insert, its tail, and the state that it keeps while it is bypassed.
+    fn place(&mut self, id: EffectId) -> (&mut Option<Insert>, &mut Tail, &mut Option<Insert>) {
+        let slot = id.slot.expect("insert slot");
+        let (strip, inserts) = match id.node {
+            NodeId::Track(track) => (track, &mut self.tracks[track]),
+            NodeId::Master => (self.tails.len() - 1, &mut self.master),
+        };
+        (
+            &mut inserts[slot],
+            &mut self.tails[strip][slot],
+            &mut self.parked[strip][slot],
+        )
     }
 
     fn continue_matching_inserts(

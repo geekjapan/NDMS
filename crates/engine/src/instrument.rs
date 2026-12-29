@@ -207,7 +207,7 @@ impl PlayedInstrument {
         self.instrument.custom_faulted() || self.chain.custom_faulted()
     }
 
-    /// Let every voice go without cutting its release.
+    /// End every voice at once, as `allNotesOff` does in Nota's instruments.
     pub(crate) fn release_voices(&mut self, (track, rate): (usize, f64), frame: u64) {
         let event = MidiEvent {
             track,

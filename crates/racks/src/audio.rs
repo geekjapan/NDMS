@@ -24,7 +24,7 @@ enum Mode {
 }
 
 pub struct AudioRack {
-    chains: Vec<PreparedChain>,
+    pub(crate) chains: Vec<PreparedChain>,
     mode: Mode,
     volume: f32,
     wet: f32,
@@ -32,20 +32,20 @@ pub struct AudioRack {
     selector_follow: bool,
     mappings: [Vec<Binding>; 8],
     buffers: [Vec<Frame>; 3],
-    dry_delay: Compensation,
+    pub(crate) dry_delay: Compensation,
     latency: usize,
     tail: u64,
-    sample_rate: f64,
+    pub(crate) sample_rate: f64,
     readback: Option<RackReadback>,
 }
 
-struct PreparedChain {
-    devices: Vec<AudioChild>,
+pub(crate) struct PreparedChain {
+    pub(crate) devices: Vec<AudioChild>,
     gain: f32,
     pan: f32,
     active: bool,
     zone: [f32; 2],
-    delay: Compensation,
+    pub(crate) delay: Compensation,
 }
 
 pub(crate) enum AudioChild {
@@ -78,7 +78,7 @@ enum Target {
 }
 
 #[derive(Default)]
-struct Compensation {
+pub(crate) struct Compensation {
     ring: Vec<Frame>,
     head: usize,
     filled: usize,
@@ -111,7 +111,7 @@ impl Compensation {
         }
     }
 
-    fn continue_from(&mut self, previous: &mut Self) {
+    pub(crate) fn continue_from(&mut self, previous: &mut Self) {
         // Nota invalidates queued frames when the compensation delay changes.
         if self.ring.len() == previous.ring.len() {
             std::mem::swap(self, previous);
