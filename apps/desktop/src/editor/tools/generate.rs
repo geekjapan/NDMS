@@ -18,16 +18,22 @@ const MAX_OUTPUT: usize = 16_384;
 const SCOPE_CLIP_LIST_HEIGHT: f32 = 80.0;
 const SCOPE_NOTE_LIST_HEIGHT: f32 = 100.0;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Source {
+    Existing(NoteId),
+    Added(Option<NoteId>),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Note {
-    source: Option<NoteId>,
+    source: Source,
     values: SessionNote,
 }
 
 impl Note {
     fn fresh(pitch: i32, start: f64, length: f64, velocity: f64, articulation: u32) -> Self {
         Self {
-            source: None,
+            source: Source::Added(None),
             values: SessionNote {
                 pitch: pitch.clamp(0, 127) as u8,
                 start,
@@ -693,22 +699,28 @@ fn build_preview(
     if roll.len() != ids.len() || roll.len() != data.len() {
         return Err("The clip notes could not be read.");
     }
-    let notes = roll
-        .iter()
-        .zip(ids)
-        .zip(data)
-        .map(|((note, &id), data)| Note {
-            source: Some(id),
-            values: SessionNote {
-                pitch: note.pitch as u8,
-                start: note.start,
-                length: data["length"].as_f64().unwrap_or(note.end - note.start),
-                velocity: number(&data["velocity"], 1.0),
-                articulation: data["articulation"].as_u64().unwrap_or(0) as u32,
-            },
-        });
-    let (input, keep): (Vec<_>, Vec<_>) =
-        notes.partition(|note| selected.is_empty() || selected.contains(&note.source.unwrap()));
+    let mut input = Vec::new();
+    let mut keep = Vec::new();
+    let mut replacements = BTreeMap::new();
+    for ((note, &id), data) in roll.iter().zip(ids).zip(data) {
+        let values = SessionNote {
+            pitch: note.pitch as u8,
+            start: note.start,
+            length: data["length"].as_f64().unwrap_or(note.end - note.start),
+            velocity: number(&data["velocity"], 1.0),
+            articulation: data["articulation"].as_u64().unwrap_or(0) as u32,
+        };
+        replacements.insert(id, (values, None));
+        let original = Note {
+            source: Source::Existing(id),
+            values,
+        };
+        if selected.is_empty() || selected.contains(&id) {
+            input.push(original);
+        } else {
+            keep.push(original);
+        }
+    }
     if input.len() > MAX_OUTPUT {
         return Err("Too many notes in the tool scope. Select a smaller passage.");
     }
@@ -721,44 +733,44 @@ fn build_preview(
     {
         return Err("Too many steps in the preview. Increase the step length or shorten the clip.");
     }
-    let mut produced = (tool.run)(input.clone(), settings, context);
+    if add {
+        keep.extend_from_slice(&input);
+        for note in &mut input {
+            if let Source::Existing(id) = note.source {
+                note.source = Source::Added(Some(id));
+            }
+        }
+    }
+    let produced = (tool.run)(input, settings, context);
     if produced.len() > MAX_OUTPUT {
         return Err("Too many notes in the preview. Select fewer notes or shorten the clip.");
     }
 
-    tidy(&mut produced, context.len);
-    let obstacles = keep.iter().chain(input.iter().filter(|_| add));
-    let produced = settle(produced, obstacles);
+    // A later hit can shorten a retained note, including one outside the selection.
+    // Stable sorting keeps the original first for simultaneous hits of the same pitch.
+    keep.extend(produced);
+    let merged = settle(keep, context.len);
     let mut result = ClipPreview {
         hide: BTreeSet::new(),
         visible: Vec::new(),
         command: None,
         before: roll.len(),
-        after: roll.len() - if add { 0 } else { input.len() } + produced.len(),
-    };
-    let mut replacements: BTreeMap<_, _> = if add {
-        BTreeMap::new()
-    } else {
-        input
-            .iter()
-            .map(|note| (note.source.unwrap(), (*note, None)))
-            .collect()
+        after: merged.len(),
     };
     let mut additions = Vec::new();
-    for note in produced {
-        if let Some(id) = note.source
-            && let Some((old, slot)) = replacements.get_mut(&id)
-            && slot.is_none()
-        {
-            *slot = Some(note.values);
-            if *old != note {
+    for note in merged {
+        match note.source {
+            Source::Existing(id) => {
+                let (old, slot) = replacements.get_mut(&id).expect("source note in clip");
+                *slot = Some(note.values);
+                if *old == note.values {
+                    continue;
+                }
                 result.hide.insert(id);
-                result.visible.push(note);
             }
-        } else {
-            additions.push((note.source, note.values));
-            result.visible.push(note);
+            Source::Added(from) => additions.push((from, note.values)),
         }
+        result.visible.push(note);
     }
     let changes: Vec<_> = replacements
         .into_iter()
@@ -766,7 +778,7 @@ fn build_preview(
             if value.is_none() {
                 result.hide.insert(id);
             }
-            (Some(old.values) != value).then_some((id, value))
+            (Some(old) != value).then_some((id, value))
         })
         .collect();
     if !changes.is_empty() || !additions.is_empty() {
@@ -805,52 +817,28 @@ fn chords(mut input: Vec<Note>) -> Vec<Vec<Note>> {
     groups
 }
 
-fn tidy(notes: &mut Vec<Note>, clip_len: f64) {
+fn settle(mut notes: Vec<Note>, clip_len: f64) -> Vec<Note> {
     notes.retain_mut(|note| {
         note.start = note.start.max(0.0);
         if note.start >= clip_len - 1e-9 {
             return false;
         }
-        note.length = note.length.max(TOOL_MIN_LENGTH).min(clip_len - note.start);
+        note.length = note.length.min(clip_len - note.start).max(TOOL_MIN_LENGTH);
         note.velocity = note.velocity.clamp(0.01, 1.0);
         true
     });
-    sort(notes);
-}
-
-fn settle<'a>(notes: Vec<Note>, obstacles: impl Iterator<Item = &'a Note>) -> Vec<Note> {
-    let mut spans: [Vec<(f64, f64)>; 128] = std::array::from_fn(|_| Vec::new());
-    for note in obstacles {
-        spans[note.pitch as usize].push((note.start, note.end()));
-    }
-    for lane in &mut spans {
-        lane.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut end = f64::NEG_INFINITY;
-        for (_, stop) in lane {
-            end = end.max(*stop);
-            *stop = end;
-        }
-    }
-
+    sort(&mut notes);
     let mut out: Vec<Note> = Vec::with_capacity(notes.len());
     let mut previous = [None; 128];
-    for mut note in notes {
+    for note in notes {
         let pitch = note.pitch as usize;
-        let lane = &spans[pitch];
-        let next = lane.partition_point(|&(start, _)| start <= note.start + 1e-6);
-        if next > 0 && lane[next - 1].1 > note.start + 1e-6 {
-            continue;
-        }
-        if let Some(&(start, _)) = lane.get(next) {
-            note.length = note.length.min(start - note.start);
-        }
         if let Some(index) = previous[pitch] {
             let prior: &mut Note = &mut out[index];
             let gap = note.start - prior.start;
             if gap < 1e-6 {
                 continue;
             }
-            prior.length = prior.length.min(gap);
+            prior.length = prior.length.min(gap.max(TOOL_MIN_LENGTH));
         }
         previous[pitch] = Some(out.len());
         out.push(note);

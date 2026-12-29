@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use super::*;
+
+#[test]
+fn same_pitch_hits_shorten_linked_notes_in_add_and_selected_replace() {
+    for add in [false, true] {
+        let mut roll = Roll::with_note_fixture(false, |notes| {
+            notes[0]["pitch"] = json!(36);
+            notes[2]["pitch"] = json!(36);
+            notes[2]["start"] = json!(1.75);
+        });
+        let before = roll.session.document().manifest().clone();
+        let ids = [roll.ids(0), roll.ids(1)];
+        if !add {
+            roll.editor.selected_notes.insert(ids[0][1]);
+        }
+        roll.generate("Euclidean", false);
+        if add {
+            for label in ["More…", "Add", "More…"] {
+                assert!(roll.control(label).1.is_empty());
+            }
+        }
+
+        let stamp = roll.session.stamp();
+        let (_, commands) = roll.editor.piano_preview(stamp).unwrap();
+        let preview = roll.session.preview(stamp, commands).unwrap();
+        let expected = preview.document().manifest().clone();
+        assert_eq!(roll.session.document().manifest(), &before);
+        assert!(!roll.session.can_undo());
+        let (_, commands) = roll.control("Apply");
+        roll.apply(&commands);
+        assert_eq!(roll.session.document().manifest(), &expected);
+        for (clip, ids) in ids.iter().enumerate() {
+            let original = &before["tracks"][0]["midiClips"][clip]["notes"];
+            let notes = roll.notes(clip);
+            assert_eq!(notes.len(), if add { 7 } else { 6 });
+            assert_eq!(roll.ids(clip)[0], ids[0]);
+            close(&notes[0]["length"], 0.5);
+            assert_eq!(notes[0]["extension"], original[0]["extension"]);
+            assert_eq!(notes[0]["mpe"]["bend"], json!([0.0, 0.0, 0.5, 0.8]));
+            assert_eq!(notes[0]["mpe"]["pressure"], json!([0.125, 0.4, 0.375, 0.6]));
+            assert_eq!(notes[1 + usize::from(add)], original[2]);
+            if add {
+                assert_eq!(notes[1], original[1]);
+            }
+            for (note, beat) in notes[notes.len() - 4..].iter().zip([0., 1., 2.5, 3.25]) {
+                assert_eq!(note["pitch"], 36);
+                close(&note["start"], beat);
+                close(&note["length"], 0.125);
+            }
+        }
+        roll.undo();
+        assert_eq!(roll.session.document().manifest(), &before);
+        roll.session.redo(roll.session.stamp()).unwrap();
+        assert_eq!(roll.session.document().manifest(), &expected);
+        let dir = tempfile::tempdir().unwrap();
+        let saved =
+            ndms_storage::save_as(roll.session.document(), &dir.path().join("hits.nota")).unwrap();
+        let reopened = ProjectDocument::open(saved.root()).unwrap();
+        assert_eq!(reopened.manifest()["tracks"], expected["tracks"]);
+    }
+}
+
+#[test]
+fn quantize_add_keeps_the_original_id_when_the_copy_moves_earlier() {
+    let mut roll = Roll::with_note_fixture(false, |notes| notes[0]["start"] = json!(0.6));
+    let id = roll.ids(0)[0];
+    let original = roll.notes(0).to_vec();
+    roll.editor.selected_notes.insert(id);
+    roll.generate("Quantize", true);
+    for label in ["More…", "Add", "More…"] {
+        assert!(roll.control(label).1.is_empty());
+    }
+    let (_, commands) = roll.control("Apply");
+    roll.apply(&commands);
+    assert_eq!(roll.ids(0)[0], id);
+    assert_eq!(&roll.notes(0)[..3], original);
+    let copy = &roll.notes(0)[3];
+    close(&copy["start"], 0.5);
+    close(&copy["length"], 0.1);
+    close(&copy["mpe"]["bend"][2], 0.1);
+    assert_eq!(copy["extension"], original[0]["extension"]);
+    roll.undo();
+    assert_eq!(roll.notes(0), original);
+}
+
+#[test]
+fn clip_end_and_close_retriggers_keep_the_minimum_length_and_drop_duplicates() {
+    let mut roll = Roll::with_note_fixture(false, |notes| {
+        *notes = json!([
+            {"pitch":60,"start":3.49,"length":0.61,"velocity":0.8},
+            {"pitch":60,"start":3.493,"length":0.9,"velocity":0.5},
+            {"pitch":60,"start":3.4930004,"length":0.09,"velocity":0.6},
+            {"pitch":65,"start":3.999,"length":0.4,"velocity":0.9},
+            {"pitch":69,"start":4.0,"length":0.25,"velocity":0.8}
+        ]);
+    });
+    let original = roll.notes(0).to_vec();
+    roll.generate("Velocity Shaper", true);
+    let (_, commands) = roll.control("Apply");
+    roll.apply(&commands);
+    let notes = roll.notes(0);
+    assert_eq!(notes.len(), 3);
+    close(&notes[0]["length"], 1.0 / 64.0);
+    close(&notes[1]["length"], 4.0 - 3.493);
+    close(&notes[2]["length"], 1.0 / 64.0);
+    roll.undo();
+    assert_eq!(roll.notes(0), original);
+}
