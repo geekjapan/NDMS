@@ -229,6 +229,17 @@ test('remote gestures follow one connection and one project generation', { timeo
     await hidePage();
     assert.equal(await page.evaluate(() => window.locks[1].released), true);
     await page.evaluate(() => {
+      const grant = navigator.wakeLock.request;
+      navigator.wakeLock.request = type => new Promise(resolve => {
+        window.lateLock = () => resolve(grant(type));
+      });
+    });
+    await header.tap();
+    await hidePage();
+    await page.evaluate(() => window.lateLock());
+    await page.waitForFunction(() => window.locks[2]?.released);
+    assert.equal(await video.evaluate(v => v.paused), true);
+    await page.evaluate(() => {
       navigator.wakeLock.request = () => Promise.reject(new DOMException('Denied', 'NotAllowedError'));
     });
     await header.tap();
@@ -1093,8 +1104,25 @@ test('remote gestures follow one connection and one project generation', { timeo
     await page.locator('#tracks').selectOption('8');
     await until(() => selected === 8 && !following, 'track selection is confirmed');
     await banks.getByText('C3').tap();
-    await page.locator('.note[data-pitch="48"][aria-label="Synthetic drum"]').waitFor();
+    const drum = page.locator('.note[data-pitch="48"][aria-label="Synthetic drum"]');
+    await drum.waitFor();
     assert.equal(await grid.count(), 16);
+    await pointer(drum, 'pointerdown', 10);
+    await until(() => held.has(48), 'held bank C3 before disconnect');
+    peer.close();
+    await until(() => resumed, 'Pads reconnects after a held note');
+    assert.deepEqual(resumed, { track: 8, follow: false, screen: 'Pads', fc: true });
+    resumed = null;
+    assert.equal(held.size, 0);
+    const afterResume = seen.length;
+    project(peer, 'play');
+    await page.locator('#workspace[aria-busy="false"]').waitFor();
+    assert.equal(await banks.getByText('C3').getAttribute('aria-pressed'), 'true');
+    await pointer(drum, 'pointerup', 10);
+    await drum.tap();
+    await until(() => seen.slice(afterResume).some(m => m.t === 'off'), 'new tap after reconnect');
+    assert.deepEqual(seen.slice(afterResume).filter(m => m.t === 'on' || m.t === 'off')
+      .map(m => [m.t, m.p]), [['on', 48], ['off', 48]]);
     await page.getByRole('button', { name: 'Macros', exact: true }).click();
     await page.getByText('40%', { exact: true }).waitFor();
     const followController = page.getByRole('button', { name: 'Follow the controller' });
