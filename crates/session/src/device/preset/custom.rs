@@ -27,11 +27,17 @@ const UNREADABLE: SessionError =
 
 /// Native state, the script it names and its samples. Both maps use content fingerprints.
 /// Applying one never approves its script.
-#[derive(Clone, Debug, Eq, PartialEq)]
+///
+/// A file from Nota can lack the script, or the state as well (PresetService.cs:88-104).
+/// Such a device is off until it gets a script that the user approves.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct CustomPreset {
     pub state: Vec<u8>,
     pub scripts: BTreeMap<String, String>,
     pub samples: BTreeMap<String, Vec<u8>>,
+    /// Knob values by name, for a preset without a state. A device in place takes the names
+    /// that it knows, and its other knobs return to their defaults.
+    pub controls: BTreeMap<String, f32>,
 }
 
 pub fn custom_preset_kind(kind: DeviceKind) -> i32 {
@@ -81,18 +87,30 @@ impl CustomPreset {
         let saved = state(document, row)?.ok_or(SessionError::InvalidEdit(
             "write a script for this Custom device before saving a preset",
         ))?;
-        let controls = CustomControls::read(document, document.manifest(), kind, row)?;
-        let values = controls
-            .parameters
-            .iter()
-            .map(|parameter| (parameter.id, controls.value(row, parameter)))
-            .collect();
-        let saved = SavedState::from_parts(
-            *saved.source_fingerprint(),
-            values,
-            saved.sample_fingerprints().copied(),
-        )?;
-        let source = source_file(document, document.manifest(), &saved)?;
+        let fingerprint = digest(saved.source_fingerprint());
+        let sources = document.manifest()["scripting"]["devices"].as_array();
+        let has_source = sources
+            .into_iter()
+            .flatten()
+            .any(|source| source["fingerprint"] == fingerprint.as_str());
+        let (saved, scripts) = if has_source {
+            let controls = CustomControls::read(document, document.manifest(), kind, row)?;
+            let values = controls
+                .parameters
+                .iter()
+                .map(|parameter| (parameter.id, controls.value(row, parameter)))
+                .collect();
+            let saved = SavedState::from_parts(
+                *saved.source_fingerprint(),
+                values,
+                saved.sample_fingerprints().copied(),
+            )?;
+            let source = source_file(document, document.manifest(), &saved)?;
+            (saved, [(fingerprint, source)].into())
+        } else {
+            // The device still waits for its script. Its preset waits too.
+            (saved, BTreeMap::new())
+        };
         let mut files = BTreeMap::new();
         for fingerprint in samples(&saved) {
             let reference = format!("custom/samples/{fingerprint}.wav");
@@ -107,20 +125,70 @@ impl CustomPreset {
         }
         let preset = Self {
             state: saved.to_bytes(),
-            scripts: [(digest(saved.source_fingerprint()), source)].into(),
+            scripts,
             samples: files,
+            controls: BTreeMap::new(),
         };
         preset.check(kind)?;
         Ok(preset)
     }
 
+    /// The preset holds the script that its state names.
+    pub fn is_complete(&self) -> bool {
+        self.saved()
+            .ok()
+            .flatten()
+            .is_some_and(|saved| self.source(&saved).is_some())
+    }
+
+    fn saved(&self) -> Result<Option<SavedState>, SessionError> {
+        if self.state.len() > STATE_LIMIT {
+            return Err(INVALID);
+        }
+        Ok(match self.state.as_slice() {
+            [] => None,
+            state => Some(SavedState::from_bytes(state)?),
+        })
+    }
+
+    fn source(&self, saved: &SavedState) -> Option<&str> {
+        let source = self.scripts.get(&digest(saved.source_fingerprint()))?;
+        Some(source)
+    }
+
     /// Check the state, its script and the device kind without staging anything.
+    /// The script may be missing.
     pub fn check(&self, kind: DeviceKind) -> Result<(), SessionError> {
-        self.program(kind).map(|_| ())
+        match self.saved()? {
+            None if self.scripts.is_empty() && self.samples.is_empty() => {
+                let valid = |value: &f32| (0.0..=1.0).contains(value);
+                self.controls
+                    .values()
+                    .all(valid)
+                    .then_some(())
+                    .ok_or(INVALID)
+            }
+            Some(saved) if self.controls.is_empty() => {
+                if saved.sample_fingerprints().is_some() && kind != DeviceKind::Instrument {
+                    return Err(INVALID);
+                }
+                if self.source(&saved).is_some() {
+                    self.program(kind)?;
+                }
+                Ok(())
+            }
+            _ => Err(INVALID),
+        }
     }
 
     /// The knob names and normalized values, for readers that match parameters by name.
     pub fn named_values(&self, kind: DeviceKind) -> Result<Vec<(String, f32)>, SessionError> {
+        if !self.is_complete() {
+            let controls = self.controls.iter();
+            return Ok(controls
+                .map(|(name, value)| (name.clone(), *value))
+                .collect());
+        }
         let (saved, _, parameters) = self.program(kind)?;
         Ok(parameters
             .into_iter()
@@ -142,17 +210,11 @@ impl CustomPreset {
         &self,
         kind: DeviceKind,
     ) -> Result<(SavedState, &str, Vec<Parameter>), SessionError> {
-        if self.state.len() > STATE_LIMIT {
-            return Err(INVALID);
-        }
-        let saved = SavedState::from_bytes(&self.state)?;
+        let saved = self.saved()?.ok_or(MISSING)?;
         if saved.sample_fingerprints().is_some() && kind != DeviceKind::Instrument {
             return Err(INVALID);
         }
-        let source = self
-            .scripts
-            .get(&digest(saved.source_fingerprint()))
-            .ok_or(MISSING)?;
+        let source = self.source(&saved).ok_or(MISSING)?;
         if source.len() > SCRIPT_LIMIT || source.contains('\0') {
             return Err(UNREADABLE);
         }
@@ -168,7 +230,11 @@ impl CustomPreset {
     }
 
     /// Keep only what the state names. Damaged samples stay missing, as in Nota.
-    fn assets(&self, saved: &SavedState, source: &str) -> Result<CustomAssets, SessionError> {
+    fn assets(
+        &self,
+        saved: &SavedState,
+        source: Option<&str>,
+    ) -> Result<CustomAssets, SessionError> {
         let mut total = 0usize;
         let mut files = BTreeMap::new();
         for fingerprint in samples(saved) {
@@ -192,7 +258,10 @@ impl CustomPreset {
             files.insert(name, wav.clone());
         }
         Ok(CustomAssets {
-            sources: [(digest(saved.source_fingerprint()), source.to_owned())].into(),
+            sources: source
+                .map(|source| (digest(saved.source_fingerprint()), source.to_owned()))
+                .into_iter()
+                .collect(),
             samples: files,
         })
     }
@@ -204,8 +273,8 @@ pub(in crate::device) fn apply(
     kind: DeviceKind,
     preset: &CustomPreset,
 ) -> Result<(), SessionError> {
-    let (saved, source, _) = preset.program(kind)?;
-    let assets = preset.assets(&saved, source)?;
+    preset.check(kind)?;
+    let saved = preset.saved()?;
     let builtin = custom_preset_kind(kind);
     let (track, index) = match target {
         PresetTarget::NewTrack if kind == DeviceKind::Instrument => {
@@ -243,6 +312,15 @@ pub(in crate::device) fn apply(
         ));
     }
     custom_kind(kind, row)?;
+    let Some(saved) = saved else {
+        // Nota refuses an instrument without a state here (PresetService.cs:886-891).
+        if kind == DeviceKind::Instrument && matches!(target, PresetTarget::InPlace { .. }) {
+            return Err(MISSING);
+        }
+        return apply_controls(edit, pos, &preset.controls);
+    };
+    let assets = preset.assets(&saved, preset.source(&saved))?;
+    let row = get(edit, pos);
     if let Some(previous) = row["state"].as_str() {
         edit.state_prune_candidates.insert(previous.to_owned());
     }
@@ -259,6 +337,26 @@ pub(in crate::device) fn apply(
         TAG,
     ] {
         row.remove(field);
+    }
+    Ok(())
+}
+
+/// Set the knobs that the running script has. A device without a script has none
+/// (PresetService.cs:385-407).
+fn apply_controls(
+    edit: &mut Candidate<'_>,
+    pos: DevicePosition,
+    controls: &BTreeMap<String, f32>,
+) -> Result<(), SessionError> {
+    if controls.is_empty() || state(&edit.document, get(edit, pos))?.is_none() {
+        return Ok(());
+    }
+    let parameters =
+        CustomControls::read(&edit.document, &edit.manifest, pos.kind, get(edit, pos))?.parameters;
+    for parameter in parameters {
+        let value = controls.get(&parameter.name).copied();
+        let value = value.unwrap_or_else(|| parameter.normalized(parameter.default) as f32);
+        crate::program_authoring::set_parameter_at(edit, pos, parameter.id, value)?;
     }
     Ok(())
 }

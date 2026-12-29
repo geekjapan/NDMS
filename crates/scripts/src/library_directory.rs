@@ -18,6 +18,7 @@ pub struct LibraryDirectory {
     path: PathBuf,
     handle: File,
     identity: LibraryDirectoryIdentity,
+    display_names: bool,
     #[cfg(windows)]
     _ancestors: Vec<File>,
 }
@@ -38,9 +39,24 @@ impl LibraryDirectory {
             path: path.into(),
             handle,
             identity,
+            display_names: false,
             #[cfg(windows)]
             _ancestors: ancestors,
         })
+    }
+
+    /// Accept file names that come from a display name. They may hold spaces and other scripts.
+    /// Each one still names a file directly in this directory.
+    pub fn with_display_names(mut self) -> Self {
+        self.display_names = true;
+        self
+    }
+
+    fn validate_name(&self, name: &OsStr) -> io::Result<()> {
+        if self.display_names && is_display_name(name) {
+            return Ok(());
+        }
+        validate_name(name)
     }
 
     pub fn path(&self) -> &Path {
@@ -89,7 +105,7 @@ impl LibraryDirectory {
 
     pub fn exists(&self, name: impl AsRef<OsStr>) -> io::Result<bool> {
         let name = name.as_ref();
-        validate_name(name)?;
+        self.validate_name(name)?;
         #[cfg(unix)]
         let info = rustix::fs::statat(&self.handle, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
             .map_err(io::Error::from);
@@ -131,7 +147,7 @@ impl LibraryDirectory {
     }
 
     fn open_regular_file(&self, name: &OsStr) -> io::Result<File> {
-        validate_name(name)?;
+        self.validate_name(name)?;
         #[cfg(unix)]
         let file = {
             use rustix::fs::{Mode, OFlags, openat};
@@ -250,13 +266,25 @@ impl LibraryDirectory {
         expected: LibraryFileIdentity,
         destination: &Self,
     ) -> io::Result<()> {
+        self.move_checked_as(name, expected, destination, name)
+    }
+
+    /// Move a checked file under another name. An existing file is never replaced.
+    pub fn move_checked_as(
+        &self,
+        name: &OsStr,
+        expected: LibraryFileIdentity,
+        destination: &Self,
+        new_name: &OsStr,
+    ) -> io::Result<()> {
+        destination.validate_name(new_name)?;
         self.check_current()?;
         destination.check_current()?;
         if self.file_identity(name)? != expected {
             return Err(io::Error::other("The library file was replaced"));
         }
         #[cfg(any(unix, windows))]
-        self.move_file(name, destination, name, false)?;
+        self.move_file(name, destination, new_name, false)?;
         #[cfg(not(any(unix, windows)))]
         return unsupported();
         self.check_current()?;
@@ -340,7 +368,7 @@ impl StagedLibraryFile<'_> {
         replace: bool,
         expected: Option<LibraryFileIdentity>,
     ) -> io::Result<()> {
-        validate_name(destination)?;
+        self.directory.validate_name(destination)?;
         self.directory.check_current()?;
         if let Some(expected) = expected
             && self.directory.file_identity(destination)? != expected
@@ -370,6 +398,28 @@ impl Drop for StagedLibraryFile<'_> {
         #[cfg(windows)]
         let _ = std::fs::remove_file(self.directory.path.join(name));
     }
+}
+
+fn is_display_name(name: &OsStr) -> bool {
+    let Some(text) = name.to_str() else {
+        return false;
+    };
+    let reserved = |ch: char| ch.is_ascii_control() || "\"<>|:*?\\/".contains(ch);
+    let device = |stem: &str| {
+        let stem = stem.trim_end().to_ascii_uppercase();
+        matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || stem
+                .strip_prefix("COM")
+                .or_else(|| stem.strip_prefix("LPT"))
+                .is_some_and(|port| port.len() == 1 && port.as_bytes()[0].is_ascii_digit())
+    };
+    let mut parts = Path::new(name).components();
+    matches!(parts.next(), Some(std::path::Component::Normal(part)) if part == name)
+        && parts.next().is_none()
+        && !text.contains('\0')
+        && !text.ends_with(['.', ' '])
+        && !(cfg!(windows)
+            && (text.contains(reserved) || device(text.split('.').next().unwrap_or_default())))
 }
 
 fn validate_name(name: &OsStr) -> io::Result<()> {
@@ -553,6 +603,41 @@ mod tests {
                 .names()?
                 .all(|name| !name.unwrap().to_string_lossy().starts_with(".ndms-stage-"))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn display_names_are_opt_in_and_stay_in_the_directory() -> io::Result<()> {
+        let fixture = Fixture::new()?;
+        let plain = LibraryDirectory::open(&fixture.0.join("plain"), true)?;
+        let named = LibraryDirectory::open(&fixture.0.join("named"), true)?.with_display_names();
+        let trash = LibraryDirectory::open(&fixture.0.join("trash"), true)?.with_display_names();
+        let name = OsStr::new("龍 & Bass (2).notapreset");
+        assert!(plain.exists(name).is_err());
+        assert!(plain.stage("text")?.publish_new(name).is_err());
+        named.stage("text")?.publish_new(name)?;
+        assert!(named.exists(name)?);
+        let outside = ["", ".", "..", "../x", "/x", "a/b", "a/", "x.", "x ", "a\0b"];
+        for name in outside {
+            assert!(named.exists(name).is_err(), "{name:?}");
+            assert!(named.stage("text")?.publish_new(name).is_err(), "{name:?}");
+        }
+
+        let identity = named.file_identity(name)?;
+        let renamed = OsStr::new("龍 & Bass (3).notapreset");
+        trash.stage("other")?.publish_new(renamed)?;
+        let error = named.move_checked_as(name, identity, &trash, renamed);
+        assert_eq!(error.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert!(
+            named
+                .move_checked_as(name, identity, &trash, OsStr::new("../x"))
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(named.path().join(name))?, "text");
+        named.move_checked_as(name, identity, &trash, OsStr::new("x y"))?;
+        assert_eq!(trash.file_identity(OsStr::new("x y"))?, identity);
+        assert!(!named.exists(name)?);
+        assert_eq!(fs::read_to_string(trash.path().join(renamed))?, "other");
         Ok(())
     }
 

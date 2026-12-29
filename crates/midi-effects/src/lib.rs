@@ -199,7 +199,7 @@ impl Block<'_> {
     }
 
     fn spb_at(self, beat: f64) -> f64 {
-        self.sample_rate * 60. / self.tempo.bpm_at(beat)
+        self.sample_rate * 60. / self.tempo.clock_bpm(beat)
     }
 
     fn frame_offset(self, frame: u64) -> u32 {
@@ -947,7 +947,7 @@ impl MidiChain {
             clock: self.clock,
             frames,
             beat,
-            spb: self.sample_rate * 60.0 / self.tempo.bpm_at(beat),
+            spb: self.sample_rate * 60.0 / self.tempo.clock_bpm(beat),
             sample_rate: self.sample_rate,
         };
         self.clock = block.end();

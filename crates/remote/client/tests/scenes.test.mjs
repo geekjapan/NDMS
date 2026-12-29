@@ -104,7 +104,8 @@ function client(saved = new Map()) {
     () => ({ receive, updateSurface, applyTheme: remoteTheme.receive, model, sceneSlots, clearSnapshots, selectScreen });
   `, {
     document, recordMessage: raw => sent.push(JSON.parse(raw)),
-    window: { devicePixelRatio: 2 },
+    window: { devicePixelRatio: 2 }, navigator: {}, performance, clearInterval() {},
+    requestAnimationFrame: () => 0,
     WebSocket: { OPEN: 1 },
     Option: class extends Element { constructor(name, id) { super('option'); this.value = id; this.textContent = name; } },
     localStorage: { getItem: key => saved.get(key) ?? null, setItem: (key, value) => saved.set(key, value) },
@@ -280,7 +281,9 @@ test('folded group summaries act on a single group target and share folding with
   const bass = app.surface.querySelector('[data-mix="8"]');
   assert.ok(bass);
   assert.equal(app.surface.querySelector('[data-mix="5"]'), undefined);
-  bass.querySelector('[data-kind="vol"]').emit('pointerdown', { button: 0, pointerId: 2 });
+  bass.querySelector('[data-kind="vol"]').parent.emit('pointerdown', {
+    button: 0, pointerId: 2, preventDefault() {},
+  });
   fold().emit('click');
   assert.deepEqual(app.sent.filter(message => message.t === 'vol'), [
     { t: 'vol', id: 8, v: 1, ph: 1, g: 4 },

@@ -17,15 +17,15 @@ const INVALID: SessionError = SessionError::InvalidEdit("invalid effect preset s
 const FUSION: i32 = 29;
 pub const MAX_EFFECT_STATE_BYTES: usize = 1024 * 1024;
 
-/// Effects whose presets replace the state too. A preset without state clears it.
+/// Effects whose presets carry a state.
 pub(super) fn has_state(kind: DeviceKind, builtin: i32) -> bool {
     kind == DeviceKind::Audio && matches!(builtin, 0 | 13 | FUSION)
 }
 
-/// The bytes that the device itself keeps. Nota's Fusion ignores a restored state
-/// (Device.h:92-93), and the NDMS Fusion refuses to play with one.
-pub(super) fn stored(builtin: i32, state: &[u8]) -> &[u8] {
-    if builtin == FUSION { &[] } else { state }
+/// Nota's Fusion takes a restored state without looking at it (Device.h:92-93). The bytes of a
+/// preset stay in its file, and a song keeps the ones that it came with.
+pub(super) fn is_kept(kind: DeviceKind, builtin: i32) -> bool {
+    has_state(kind, builtin) && builtin != FUSION
 }
 
 pub(super) fn validate(kind: DeviceKind, builtin: i32, state: &[u8]) -> Result<(), SessionError> {
@@ -82,7 +82,6 @@ pub(super) fn apply(
 ) -> Result<(), SessionError> {
     let node = location.node(&edit.manifest);
     let builtin = code(node, location.kind())?;
-    let state = stored(builtin, state);
     let previous = node["state"].as_str().unwrap_or_default().to_owned();
     // Unreadable text is replaced as a whole. Undo still holds it.
     if !previous.is_empty()

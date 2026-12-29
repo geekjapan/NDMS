@@ -10,7 +10,9 @@ use crate::device;
 use crate::edit::{Candidate, list, object};
 use crate::{DeviceId, DeviceKind, HostedEffect, SessionError, TrackId, identity::Identities};
 
+mod nota_plugin;
 mod vst3_recovery;
+pub use nota_plugin::NotaPlugin;
 
 /// The largest plug-in state that NDMS sends to a plug-in.
 pub(crate) const STATE_LIMIT: usize = PluginState::MAX_BYTES;

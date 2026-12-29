@@ -29,7 +29,7 @@ use ndms_transport::{TempoMap, Transport};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 
-pub use articulations::ArticulationSelection;
+pub use articulations::{ArticulationPalette, ArticulationSelection};
 pub use controls::{
     ControlBinding, ControlDevice, ControlKnob, ControlPage, DisplayDevice, DisplayProfile,
     DisplayReadback, PhoneControls, PhoneMove, TrackControls,
@@ -77,6 +77,8 @@ pub enum HostAction {
     },
     Play,
     Stop,
+    /// A phone took back the last edit. The session has already changed.
+    Undone,
     Seek {
         beat: f64,
     },
@@ -174,6 +176,9 @@ pub struct HostCapabilities {
     pub notes: bool,
     pub expression: bool,
     pub cc: bool,
+    /// The record button is on, whether or not the song plays.
+    pub record_on: bool,
+    /// Phones with Control may start a take. They may always end one.
     pub recording: bool,
     /// Keep the take's project revision fixed while accepting live performance.
     pub performance_only: bool,
@@ -191,7 +196,7 @@ impl HostCapabilities {
             Action::On { .. } => self.notes,
             Action::X { .. } => self.expression,
             Action::Cc { .. } => self.cc,
-            Action::Rec { .. } => self.recording,
+            Action::Rec { on } => self.recording || !on,
             Action::Mvol { .. } => self.master_volume,
             Action::Launch { .. }
             | Action::Scene { .. }
@@ -213,12 +218,17 @@ pub struct Client {
     pub connection: u64,
     pub device: Device,
     pub track: Option<TrackId>,
+    pub screen: String,
+    /// The phone's own average round trip in milliseconds, once it has one.
+    pub rtt: Option<u32>,
+    pub usb: bool,
 }
 
 struct Core {
     input_clock: Option<fn() -> u64>,
     pairing: Pairing,
     connections: BTreeMap<u64, Peer>,
+    heard: Option<Instant>,
     next_connection: u64,
     queue: VecDeque<Queued>,
     suspended: bool,
@@ -248,6 +258,7 @@ struct TransportFlags {
 
 struct Peer {
     via: &'static str,
+    rtt: Option<u32>,
     device: Option<String>,
     selection: ClientSettings,
     held: BTreeMap<u8, HeldNote>,
@@ -337,6 +348,7 @@ impl RemoteHub {
                 input_clock: None,
                 pairing: Pairing::new(CODE_TTL),
                 connections: BTreeMap::new(),
+                heard: None,
                 next_connection: 1,
                 queue: VecDeque::new(),
                 suspended: false,
@@ -401,6 +413,15 @@ impl RemoteHub {
                 "Stop Remote before changing network access.",
             ));
         }
+        self.open_listener(policy, port, approved)
+    }
+
+    fn open_listener(
+        &mut self,
+        policy: ListenerPolicy,
+        port: u16,
+        approved: Option<ApprovedBinding>,
+    ) -> io::Result<SocketAddr> {
         if self.is_stopping() {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -419,6 +440,10 @@ impl RemoteHub {
             self.name.clone(),
             approved,
         )?;
+        if let Some(old) = self.server.take() {
+            core.close_listener(old.private);
+            self.stopping = Some(old.request_stop());
+        }
         if private {
             core.pairing.clear_grants();
             core.queue.clear();
@@ -431,9 +456,54 @@ impl RemoteHub {
         Ok(addr)
     }
 
+    /// Move a running listener to `port` on loopback. The new port opens before the old one
+    /// closes, so a port that is taken changes nothing. Phones on the old address are
+    /// disconnected as `stop` does, and its pairing code ends.
+    pub fn move_to(&mut self, port: u16) -> io::Result<SocketAddr> {
+        self.move_listening(ListenerPolicy::Loopback, port, None)
+    }
+
+    /// As `move_to`, for a private address. The caller obtains the same approval as for
+    /// `start_private_with_binding`.
+    pub fn move_to_private_with_binding(
+        &mut self,
+        network: PrivateNetwork,
+        port: u16,
+        approved: ApprovedBinding,
+    ) -> io::Result<SocketAddr> {
+        self.move_listening(ListenerPolicy::Private(network), port, Some(approved))
+    }
+
+    fn move_listening(
+        &mut self,
+        policy: ListenerPolicy,
+        port: u16,
+        approved: Option<ApprovedBinding>,
+    ) -> io::Result<SocketAddr> {
+        let Some(old) = &self.server else {
+            return Err(io::ErrorKind::NotConnected.into());
+        };
+        let current = old.address;
+        if IpAddr::V4(policy.bind_address()?) == current.ip() && port == current.port() {
+            if !policy.is_private() {
+                return Ok(current);
+            }
+            // The approved clients may differ, and one address cannot be open twice.
+            self.stop();
+            return self.start_listening(policy, port, approved);
+        }
+        let address = self.open_listener(policy, port, approved)?;
+        self.join_stopped();
+        Ok(address)
+    }
+
     /// Mark every connected peer for release. Call `tick` to deliver note-offs to the host.
     pub fn stop(&mut self) {
         self.stop_in_background();
+        self.join_stopped();
+    }
+
+    fn join_stopped(&mut self) {
         if let Some(thread) = self.stopping.take() {
             let _ = thread.join();
         }
@@ -517,9 +587,28 @@ impl RemoteHub {
                     connection,
                     device: core.pairing.device(peer.device.as_deref()?)?.clone(),
                     track: peer.selection.track,
+                    screen: peer.selection.screen.clone(),
+                    rtt: peer.rtt,
+                    usb: peer.via == "usb",
                 })
             })
             .collect()
+    }
+
+    /// Who plays each track from a phone, by the short names phones see, in connection order.
+    pub fn players(&self) -> BTreeMap<TrackId, Vec<String>> {
+        let mut players = BTreeMap::<_, Vec<_>>::new();
+        for (_, track, name) in lock(&self.core).players() {
+            players.entry(track).or_default().push(name);
+        }
+        players
+    }
+
+    /// Whether a paired phone sent a command in this last short while.
+    pub fn heard_within(&self, time: Duration) -> bool {
+        lock(&self.core)
+            .heard
+            .is_some_and(|heard| heard.elapsed() < time)
     }
 
     pub fn has_active_clients(&self) -> bool {
@@ -541,6 +630,39 @@ impl RemoteHub {
                     .filter_map(|(&fader, touch)| touch.as_ref().map(|touch| (fader, touch.value)))
             })
             .collect()
+    }
+
+    /// XY and macro moves under fingers that are still down. The project changes on release.
+    /// Automation already takes every step of a move, and Learn must not change a value.
+    pub fn held_moves(&self, stamp: Stamp) -> Vec<PhoneMove> {
+        let core = lock(&self.core);
+        let Some(phone) = core
+            .phone
+            .as_ref()
+            .filter(|phone| !phone.writing && phone.pending.is_none())
+        else {
+            return Vec::new();
+        };
+        core.connections
+            .values()
+            .filter(|peer| !peer.is_closed())
+            .filter_map(|peer| peer.control_gesture.as_ref())
+            .flat_map(|gesture| gesture.moves(stamp, phone))
+            .collect()
+    }
+
+    /// Tell the phone what the control it just moved in MIDI Learn drives from now on.
+    pub fn learned(&self, connection: u64, control: u8, target: &str) {
+        if let Some(peer) = lock(&self.core).connections.get(&connection) {
+            peer.send(json!({"t":"learned","src":controls::control_name(control),"dst":target}));
+        }
+    }
+
+    /// Show a short message on one phone.
+    pub fn toast(&self, connection: u64, message: &str) {
+        if let Some(peer) = lock(&self.core).connections.get(&connection) {
+            peer.send(json!({"t":"toast","msg":message}));
+        }
     }
 
     pub fn set_access(&self, device_id: &str, access: Access) -> bool {
@@ -736,6 +858,11 @@ impl RemoteHub {
         }
     }
 
+    /// Colours for articulations that have none of their own, from the host's current theme.
+    pub fn set_articulation_palette(&self, palette: ArticulationPalette) {
+        lock(&self.core).articulations.set_palette(palette);
+    }
+
     pub fn has_scenes_clients(&self) -> bool {
         let core = lock(&self.core);
         core.connections.values().any(|peer| {
@@ -924,12 +1051,12 @@ impl Peer {
                 track,
                 kind,
                 bindings.clone(),
-                values[0],
+                values,
             ));
         } else if !self
             .control_gesture
             .as_mut()?
-            .update(stamp, track, kind, &bindings, values[0])
+            .update(stamp, track, kind, &bindings, values)
         {
             self.control_gesture = None;
             return None;
@@ -1031,6 +1158,19 @@ impl Peer {
 }
 
 impl Core {
+    /// Connection, track and short name of each paired phone that is still connected.
+    fn players(&self) -> Vec<(u64, TrackId, String)> {
+        self.connections
+            .iter()
+            .filter(|(_, peer)| !peer.is_closed())
+            .filter_map(|(&id, peer)| {
+                let device = self.pairing.device(peer.device.as_deref()?)?;
+                let name = snapshot::short_name(&device.name).to_owned();
+                Some((id, peer.selection.track?, name))
+            })
+            .collect()
+    }
+
     fn macro_peers(&self) -> impl Iterator<Item = &Peer> {
         self.connections.values().filter(|peer| {
             !peer.is_closed()
@@ -1099,16 +1239,22 @@ impl Core {
                     peer.send(json!({"t": "denied", "why": "forgotten"}));
                 }
             }
-            Packet::Ping { c, h } if peer.device.is_some() => {
+            Packet::Ping { c, rtt, h } if peer.device.is_some() => {
                 peer.send(json!({"t": "pong", "c": c}));
+                peer.rtt = rtt.or(peer.rtt);
                 if let Some(held) = h.filter(|held| held.len() <= 128) {
                     return self.enqueue(connection, self.generation, QueuedAction::Held(held));
                 }
             }
             Packet::Command if peer.device.is_some() => {
+                self.heard = Some(now);
                 if let Ok(request) = serde_json::from_str::<Request>(input) {
                     if matches!(request.action, Action::Bye) {
                         return false;
+                    }
+                    if let (Action::Name { s }, Some(id)) = (&request.action, &peer.device) {
+                        self.pairing.rename(id, s);
+                        return true;
                     }
                     if request
                         .g
@@ -1280,14 +1426,9 @@ impl Core {
                 .as_deref()
                 .and_then(|id| self.pairing.device(id))
                 .is_some_and(|d| d.access == Access::Control);
-            let selected = self.catalog.choose_track(
-                peer.selection.track,
-                peer.selection
-                    .follow
-                    .then_some(self.selected_track)
-                    .flatten(),
-                peer.selection.screen == "Macros",
-            );
+            let selected = self
+                .catalog
+                .choose_track(&mut peer.selection, self.selected_track);
             let clear_pedals = closed
                 || project_changed
                 || !self.capabilities.cc
@@ -1378,10 +1519,21 @@ impl Core {
                             continue;
                         }
                         if !self.capabilities.supports(&action) {
-                            peer.send(json!({"t":"toast","msg":"The host does not support this operation."}));
+                            let refusal = if matches!(action, Action::Rec { .. }) {
+                                "Recording from phones is off. Allow it in Remote Control on the computer."
+                            } else {
+                                "The host does not support this operation."
+                            };
+                            peer.send(json!({"t":"toast","msg":refusal}));
                         } else if !action.needs_control() || device.access == Access::Control {
+                            let undo = matches!(action, Action::Undo);
+                            let before = session.stamp();
                             let action = self.apply(action, &device, &mut peer, session, transport);
-                            if let Some(action) = action {
+                            let undone = undo && session.stamp() != before;
+                            for action in action
+                                .into_iter()
+                                .chain(undone.then_some(HostAction::Undone))
+                            {
                                 events.push(RemoteEvent {
                                     host_time: queued.host_time,
                                     connection,
@@ -1528,11 +1680,9 @@ impl Core {
             }
             A::Follow { on } => {
                 peer.selection.follow = on;
-                peer.selection.track = self.catalog.choose_track(
-                    track,
-                    on.then_some(self.selected_track).flatten(),
-                    peer.selection.screen == "Macros",
-                );
+                peer.selection.track = self
+                    .catalog
+                    .choose_track(&mut peer.selection, self.selected_track);
                 if peer.selection.track != track {
                     peer.articulations.revoke();
                     peer.control_gesture = None;
@@ -1595,7 +1745,6 @@ impl Core {
                 .unwrap_or_else(|| {
                     peer.send(json!({"t":"toast","msg":articulations::UNAVAILABLE}))
                 }),
-            A::Name { s } => self.pairing.rename(&device.id, &s),
             A::On { p, v } if p <= 127 => {
                 let track = track.filter(|&id| self.catalog.playable(id))?;
                 if peer.held.len() >= MAX_HELD || peer.held.contains_key(&p) {
@@ -1733,7 +1882,7 @@ impl Core {
                 if let Ok(tempo) = session.playback_tempo()
                     && transport.tempo() != &tempo
                 {
-                    let bpm = tempo.bpm_at(transport.position_beats());
+                    let bpm = tempo.clock_bpm(transport.position_beats());
                     if transport.set_tempo(tempo).is_ok() {
                         return Some(HostAction::Tempo { bpm });
                     }

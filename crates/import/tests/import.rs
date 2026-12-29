@@ -450,6 +450,36 @@ fn rejects_empty_unsupported_and_truncated_inputs_without_staging_output() {
     assert!(stage_import(&path, &root.path().join("does-not-exist")).is_err());
 }
 
+/// Nota opens compressed WAV files through dr_wav (WavCodec.cpp:42-78).
+#[test]
+fn ima_adpcm_wav_is_previewed_and_staged_like_any_other_sample() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("coded.wav");
+    let mut bytes = b"RIFF\x70\0\0\0WAVEfmt \x14\0\0\0\x11\0\x01\0".to_vec();
+    bytes.extend(8000_u32.to_le_bytes());
+    bytes.extend(4055_u32.to_le_bytes());
+    bytes.extend(b"\x24\0\x04\0\x02\0\x41\0data\x48\0\0\0");
+    for start in [8192_i16, -16384] {
+        bytes.extend(start.to_le_bytes());
+        bytes.extend([0; 34]);
+    }
+    fs::write(&path, bytes).unwrap();
+    let decoded = decode_with_metadata(&path).unwrap();
+    assert_eq!(decoded.metadata.format, InputFormat::Wav);
+    assert_eq!(decoded.metadata.frames, Some(130));
+    assert_eq!(decoded.audio.frames[0], [0.25; 2]);
+    assert_eq!(decoded.audio.frames[65], [-0.5; 2]);
+    let mut preview = Preview::open(&path).unwrap();
+    let part = preview.read_frames(60, 20).unwrap();
+    assert_eq!(part, decoded.audio.frames[60..80]);
+    let stage = root.path().join("staging");
+    fs::create_dir(&stage).unwrap();
+    let staged = stage_import(&path, &stage).unwrap();
+    let (canonical, channels) = Audio::read_with_channels(&staged.wav_path).unwrap();
+    assert_eq!(channels, 1);
+    assert_eq!(canonical.frames, decoded.audio.frames);
+}
+
 #[test]
 fn rf64_preview_uses_ds64_for_metadata_seek_and_decode_limits() {
     let root = tempfile::tempdir().unwrap();

@@ -42,17 +42,7 @@ fn save_through_browser(
         }),
         ..Default::default()
     };
-    let mut preferences = Preferences::load(preferences_path).unwrap();
-    assert_eq!(
-        browser.pump(session, &mut preferences.presets),
-        Ok((false, true))
-    );
-    preferences.save(preferences_path).unwrap();
-    Preferences::load(preferences_path)
-        .unwrap()
-        .presets
-        .pop()
-        .unwrap()
+    state_tests::save_capture(&mut browser, session, preferences_path).unwrap()
 }
 
 fn example_rack(kind: RackKind) -> RackState {
@@ -195,7 +185,7 @@ fn browser_rack_presets_roundtrip_all_four_racks_and_undo_as_one_edit() {
             }
         };
         let previous = fresh.document().manifest().clone();
-        let command = preset.rack_command(target).unwrap();
+        let command = preset.device_command(target).unwrap();
         fresh.apply(fresh.stamp(), &[command]).unwrap();
         let inserted = fresh
             .device_id(fresh.track_id(0).unwrap(), device_kind, 0)
@@ -328,7 +318,7 @@ fn browser_rack_preset_reopens_with_transient_mosaic_sample_and_no_original_gran
     );
 
     let mut destination = ProjectSession::new(ProjectDocument::new());
-    let command = preset.rack_command(PresetTarget::NewTrack).unwrap();
+    let command = preset.device_command(PresetTarget::NewTrack).unwrap();
     destination.apply(destination.stamp(), &[command]).unwrap();
     let project = root.path().join("restored.nota");
     ndms_storage::save_as(destination.document(), &project).unwrap();
@@ -507,13 +497,13 @@ fn browser_hosted_audio_rack_preset_reopens_with_dormant_effects_and_undo() {
 
     let previous = session.stamp();
     let in_place = preset
-        .rack_command(PresetTarget::InPlace { track, index: 0 })
+        .device_command(PresetTarget::InPlace { track, index: 0 })
         .unwrap();
     assert!(session.apply(previous, &[in_place]).is_err());
     assert_eq!(session.stamp(), previous);
     assert_eq!(session.document().manifest(), &source_manifest);
 
-    let command = preset.rack_command(PresetTarget::Append(track)).unwrap();
+    let command = preset.device_command(PresetTarget::Append(track)).unwrap();
     session.apply(previous, &[command]).unwrap();
     let restored = session.device_id(track, DeviceKind::Audio, 1).unwrap();
     assert_eq!(session.stamp().revision, previous.revision + 1);
@@ -546,7 +536,7 @@ fn browser_hosted_audio_rack_preset_reopens_with_dormant_effects_and_undo() {
     incoming.chains[0].effects[2].plugin_id = missing.to_string().replace("5a", "5A");
     Arc::make_mut(&mut forged.rack.as_mut().unwrap().0).state = incoming.encode().unwrap();
     let command = forged
-        .rack_command(PresetTarget::InPlace { track, index: 0 })
+        .device_command(PresetTarget::InPlace { track, index: 0 })
         .unwrap();
     destination.apply(destination.stamp(), &[command]).unwrap();
     assert_eq!(destination.rack_state(device).unwrap(), rack);
@@ -707,7 +697,7 @@ fn browser_hosted_instrument_and_drum_rack_presets_restore_unapproved_children()
         let original_song = destination.document().manifest().clone();
         let before = destination.stamp();
         destination
-            .apply(before, &[preset.rack_command(target).unwrap()])
+            .apply(before, &[preset.device_command(target).unwrap()])
             .unwrap();
         assert_eq!(destination.stamp().revision, before.revision + 1);
         let track_index = usize::from(kind == RackKind::Instrument);
@@ -843,8 +833,10 @@ fn browser_hosted_rack_presets_reject_untrusted_devices_and_state() {
         (
             RackKind::Audio,
             false,
+            // Nota also keeps a Custom device that never had a script (PresetService.cs:66-70, 100).
             Child {
                 kind: 28,
+                payload: Payload::Bytes(b"damaged".to_vec()),
                 ..Child::default()
             },
         ),
@@ -867,8 +859,10 @@ fn browser_hosted_rack_presets_reject_untrusted_devices_and_state() {
         (
             RackKind::Drum,
             false,
+            // Nota also keeps a Custom device that never had a script (PresetService.cs:66-70, 100).
             Child {
                 kind: 28,
+                payload: Payload::Bytes(b"damaged".to_vec()),
                 ..Child::default()
             },
         ),
@@ -906,6 +900,7 @@ fn browser_hosted_rack_presets_reject_untrusted_devices_and_state() {
         let forged = Preset {
             identity: Arc::new(()),
             file_id: Default::default(),
+            file: Default::default(),
             trash_position: None,
             name: "Untrusted fixture".into(),
             family: if kind == RackKind::Audio {
@@ -915,6 +910,9 @@ fn browser_hosted_rack_presets_reject_untrusted_devices_and_state() {
             },
             kind: builtin_kind,
             params: Vec::new(),
+            kept: Vec::new(),
+            partial: false,
+            compared: 0,
             aurora: None,
             twin: None,
             grain: None,
@@ -936,7 +934,7 @@ fn browser_hosted_rack_presets_reject_untrusted_devices_and_state() {
         preferences.presets.push(forged);
         preferences.save(&path).unwrap();
         let preset = Preferences::load(&path).unwrap().presets.pop().unwrap();
-        let command = preset.rack_command(target).unwrap();
+        let command = preset.device_command(target).unwrap();
         assert!(destination.apply(stamp, &[command]).is_err());
         assert_eq!(destination.stamp(), stamp);
         assert_eq!(destination.document().manifest(), &manifest);
@@ -977,15 +975,20 @@ fn browser_custom_rack_presets_restore_nested_sources_and_reject_dependencies_at
         ..Child::default()
     });
     let missing = fixture(&rack, Value::Null);
-    assert!(
-        preset::capture_rack(
-            &missing,
-            missing.track_id(0).unwrap(),
-            DeviceKind::Instrument,
-            0
-        )
-        .is_err()
+    // Nota saves a rack without looking for its scripts (PresetService.cs:66-70, 100). The preset
+    // marks the script as missing, so the device stays off wherever it lands.
+    let waiting = preset::capture_rack(
+        &missing,
+        missing.track_id(0).unwrap(),
+        DeviceKind::Instrument,
+        0,
+    )
+    .unwrap();
+    assert_eq!(
+        waiting.custom_sources,
+        BTreeMap::from([(digest.clone(), String::new())])
     );
+    assert!(!waiting.is_complete(DeviceKind::Instrument, 3));
     let doc = missing
         .document()
         .with_custom_source(&digest, &source)
@@ -1232,11 +1235,15 @@ fn f1659_browser_confirms_rack_replacement_and_restores_exact_bytes() {
     let reviewed = Preset {
         identity: Arc::new(()),
         file_id: Default::default(),
+        file: Default::default(),
         trash_position: None,
         name: "Reviewed rack".into(),
         family: Family::Audio,
         kind: 5,
         params: vec![],
+        kept: Vec::new(),
+        partial: false,
+        compared: 0,
         aurora: None,
         twin: None,
         grain: None,
@@ -1268,7 +1275,7 @@ fn f1659_browser_confirms_rack_replacement_and_restores_exact_bytes() {
             .apply(
                 stamp,
                 &[prefs.presets[0]
-                    .rack_command(PresetTarget::InPlace { track, index: 1 })
+                    .device_command(PresetTarget::InPlace { track, index: 1 })
                     .unwrap()]
             )
             .is_err()

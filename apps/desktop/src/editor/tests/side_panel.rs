@@ -431,6 +431,22 @@ fn points_edit_position_decibels_bend_and_steps_on_the_selected_material_only() 
     assert_eq!(view.session.document().manifest(), &after);
 }
 
+// ClipEditorView.cs:567 reads the ruler of the points at `Transport.Bpm`, the tempo that plays.
+#[test]
+fn points_show_their_time_at_the_playing_tempo() {
+    let mut view = points_view();
+    let mut manifest = view.session.document().manifest().clone();
+    manifest["master"]["automation"] = json!([{"target": 6, "points": [
+        {"beat": 0, "value": 60}, {"beat": 3, "value": 60}, {"beat": 4, "value": 240}]}]);
+    view.session = ProjectSession::new(view.session.document().with_manifest(manifest).unwrap());
+    view.selection.track = view.session.track_id(0).unwrap();
+    view.idle();
+    select_all_points(&mut view);
+    view.editor.show_time = true;
+    let output = view.idle();
+    assert!(painted(&output, "0:04.000 – 0:05.000"));
+}
+
 #[test]
 fn points_drag_previews_then_cancels_or_commits_and_time_entry_moves_the_group() {
     let mut view = points_view();

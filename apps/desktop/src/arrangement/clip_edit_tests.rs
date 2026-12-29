@@ -699,6 +699,22 @@ fn an_edge_drag_trims_a_clip_that_a_tempo_mapping_kept() {
     }
 }
 
+// Nota plays this lane at 92.3 BPM with the playhead at beat 1.7, and measures the slot with
+// that (EngineSessionSlots.cpp:384, TempoMap.h:195).
+#[test]
+fn f0283_a_clip_copied_to_session_lasts_as_long_as_it_plays_at_the_playhead() {
+    let (_dir, mut ui) = rising_project(json!({}), None);
+    ui.app.dispatch(Action::Seek(1.7), &ui.ctx);
+    let p = bounds(control(&ui.frame(vec![]), "Long").1).center();
+    let before = ui.manifest().clone();
+    let menu = context_menu(&mut ui, p);
+    click_control(&mut ui, &menu, "Copy to Session");
+    let slot = &ui.manifest()["tracks"][0]["sessionSlots"][0];
+    let length = slot["lengthBeats"].as_f64().unwrap();
+    assert!((length - 3.077_508_912_651_1).abs() < 1e-9, "{length}");
+    ui.history_and_save(&before);
+}
+
 #[test]
 fn f0283_audio_menu_sends_gain_pitch_warp_and_envelope_in_one_saved_edit() {
     let (_dir, mut ui) = audio_project(|data| {

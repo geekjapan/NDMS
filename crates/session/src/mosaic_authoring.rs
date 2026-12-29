@@ -140,7 +140,13 @@ fn is_mosaic(track: &Value) -> bool {
         && instrument["pluginId"].as_str().is_none_or(str::is_empty)
 }
 
-fn validate_install(program: &str, samples: &[MosaicSample]) -> Result<(), SessionError> {
+/// A `partial` program may name samples outside the bundle, and may lack the header or zones.
+/// Nota reads any text and skips what it does not know (MosaicProgram.cpp:27-116).
+fn validate_install(
+    program: &str,
+    samples: &[MosaicSample],
+    partial: bool,
+) -> Result<(), SessionError> {
     const INVALID: SessionError =
         SessionError::InvalidEdit("Mosaic requires prepared bundle samples and at least one zone");
     if program.len() > MAX_PROGRAM_BYTES || samples.len() > MAX_PROGRAM_FILES {
@@ -156,9 +162,15 @@ fn validate_install(program: &str, samples: &[MosaicSample]) -> Result<(), Sessi
         match fields.next() {
             Some("mosaic") if !version && fields.next() == Some("1") => version = true,
             Some("file") => {
-                let index = fields
-                    .next()
-                    .and_then(|value| value.strip_prefix(MOSAIC_SAMPLE_PREFIX))
+                let reference = fields.next().ok_or(INVALID)?;
+                if partial
+                    && !reference.starts_with(MOSAIC_SAMPLE_PREFIX)
+                    && !fields.any(|field| field.starts_with("copy="))
+                {
+                    continue;
+                }
+                let index = reference
+                    .strip_prefix(MOSAIC_SAMPLE_PREFIX)
                     .and_then(|index| index.parse::<usize>().ok())
                     .and_then(|index| seen.get_mut(index))
                     .ok_or(INVALID)?;
@@ -171,7 +183,8 @@ fn validate_install(program: &str, samples: &[MosaicSample]) -> Result<(), Sessi
             _ => (),
         }
     }
-    if !version || zones == 0 || seen.is_empty() || seen.into_iter().any(|used| !used) {
+    let incomplete = !version || zones == 0 || seen.is_empty();
+    if (incomplete && !partial) || seen.into_iter().any(|used| !used) {
         return Err(INVALID);
     }
     let frames = samples
@@ -378,7 +391,7 @@ impl PreparedMosaicProgram {
         parameter_overrides: &[(&str, f32)],
     ) -> Result<(EditPreview, TrackId), SessionError> {
         let samples: Vec<_> = samples.into_iter().map(Into::into).collect();
-        validate_install(program, &samples)?;
+        validate_install(program, &samples, false)?;
         let mut affected = None;
         let mut preview = self.snapshot.build_preview(
             self.expected,
