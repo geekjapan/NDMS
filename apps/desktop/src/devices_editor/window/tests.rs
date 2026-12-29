@@ -2317,12 +2317,13 @@ fn f2013_rack_sampler_popup_edits_only_its_own_sample_and_rejects_stale_edits() 
         let (document, state) = project()
             .with_plugin_state(&root.encode().unwrap())
             .unwrap();
+        let source_pcm: Vec<[f32; 2]> = (0..960)
+            .map(|frame| [0.25 + frame as f32 / 4000.0, -0.5])
+            .collect();
         let staged = ndms_project::PreparedAudio::stage(
             std::sync::Arc::new(ndms_media::Audio {
                 sample_rate: 48_000,
-                frames: (0..960)
-                    .map(|frame| [0.25 + frame as f32 / 4000.0, -0.5])
-                    .collect(),
+                frames: source_pcm.clone(),
             }),
             2,
         )
@@ -2331,12 +2332,12 @@ fn f2013_rack_sampler_popup_edits_only_its_own_sample_and_rejects_stale_edits() 
         let document = document.with_prepared_audio_asset(staged).unwrap();
         let mut manifest = document.manifest().clone();
         manifest["tracks"][0]["audioClips"] = json!([
-            { "sample": source, "name": "Drop source", "startBeat": 0.0,
-              "lengthFrames": 480, "reversed": true }
+            { "sample": source, "name": "Drop source", "startBeat": 0.0, "gain": 0.5,
+              "sourceOffsetFrames": 240, "lengthFrames": 480, "reversed": true }
         ]);
         manifest["tracks"][0]["sessionSlots"] = json!([
-            { "scene": 0, "audio": { "sample": source, "name": "Loader source",
-              "lengthFrames": 480 } }
+            { "scene": 0, "audio": { "sample": source, "name": "Loader source", "gain": 0.5,
+              "sourceOffsetFrames": 240, "lengthFrames": 480 } }
         ]);
         manifest["tracks"].as_array_mut().unwrap().push(json!({
             "type": 1, "name": "Samples", "instrument": {"kind": 3, "state": state}
@@ -2497,12 +2498,22 @@ fn f2013_rack_sampler_popup_edits_only_its_own_sample_and_rejects_stale_edits() 
         assert_eq!(imported.mappings, before_samplers.mappings);
         let sample = imported.chains[0].sampler.as_ref().unwrap();
         assert_eq!((sample.channels, sample.frames, sample.root), (2, 480, 60));
-        assert_eq!([sample.samples[1], sample.samples[481]], [0.0, -0.5]);
+        // ClipAudioExport.cs copies the trimmed source frames. Gain and the 3 ms edge fade
+        // belong to clip playback, so neither may be baked into the Sampler's PCM.
+        let mut trimmed = source_pcm[240..720].to_vec();
         if nested {
-            assert!(sample.samples[360] > sample.samples[600]);
-        } else {
-            assert!(sample.samples[360] < sample.samples[600]);
+            trimmed.reverse();
         }
+        assert_eq!(sample.samples, trimmed.as_flattened());
+        let source_audio = |document: &ProjectDocument| {
+            let sample = document.manifest()["tracks"][0]["audioClips"][0]["sample"]
+                .as_str()
+                .unwrap();
+            ndms_media::Audio::read(&document.resolve_sample(sample).unwrap())
+                .unwrap()
+                .frames
+        };
+        assert_eq!(source_audio(test.session().document()), source_pcm);
         let folder = tempfile::tempdir().unwrap();
         let bundle = folder.path().join("Imported Rack Sampler.nota");
         ndms_storage::save_as(test.session().document(), &bundle).unwrap();
@@ -2511,6 +2522,7 @@ fn f2013_rack_sampler_popup_edits_only_its_own_sample_and_rejects_stale_edits() 
             .device_id(reopened.track_id(2).unwrap(), DeviceKind::Instrument, 0)
             .unwrap();
         assert_eq!(reopened.rack_state(id).unwrap(), imported_rack);
+        assert_eq!(source_audio(reopened.document()), source_pcm);
         test.until_visible("Zoom in");
         test.dispatch(vec![Action::Undo]);
         assert_eq!(test.session().rack_state(rack).unwrap(), before);

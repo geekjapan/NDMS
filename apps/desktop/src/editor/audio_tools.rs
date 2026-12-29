@@ -16,6 +16,7 @@ mod points;
 mod trim;
 mod view;
 
+pub(crate) use detail::Detail;
 pub(super) use material::Material;
 pub(super) use trim::Window;
 
