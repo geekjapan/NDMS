@@ -137,6 +137,53 @@ fn folder(path: &Path, name: &str) -> PathBuf {
 }
 
 #[test]
+fn child_names_and_browse_files_use_secondary_ink_except_for_the_located_source() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let samples = folder(&root, "SamplesRoot");
+    folder(&samples, "Subfolder");
+    let source = samples.join("Signal.wav");
+    fs::write(&source, []).unwrap();
+    let mut browser = Browser::open(&root.join("state"), Tab::Files);
+    browser.drop_folders(&[&samples]);
+    browser.wait_for_scans();
+    browser.state.files.expanded.insert(samples);
+    let ink = |frame: &FullOutput, name: &str| {
+        frame
+            .shapes
+            .iter()
+            .find_map(|paint| {
+                let egui::Shape::Text(text) = &paint.shape else {
+                    return None;
+                };
+                (text.galley.text() == name).then(|| {
+                    let color = text.galley.job.sections[0].format.color;
+                    text.override_text_color
+                        .unwrap_or(if color == egui::Color32::PLACEHOLDER {
+                            text.fallback_color
+                        } else {
+                            color
+                        })
+                })
+            })
+            .unwrap_or_else(|| panic!("missing {name}"))
+    };
+    let tree = browser.frame(vec![]);
+    assert_eq!(ink(&tree, "SamplesRoot"), theme::color(theme::INK));
+    assert_eq!(ink(&tree, "Subfolder"), theme::color(theme::MUTED));
+    assert_eq!(ink(&tree, "Signal.wav"), theme::color(theme::MUTED));
+    browser.click(&tree, "Browse", 0);
+    let browse = browser.frame(vec![]);
+    assert_eq!(ink(&browse, "▸ Subfolder"), theme::color(theme::INK));
+    assert_eq!(ink(&browse, "Signal.wav"), theme::color(theme::MUTED));
+    browser.state.mark_clip_source(Some(source));
+    assert_eq!(
+        ink(&browser.frame(vec![]), "Signal.wav"),
+        theme::color(theme::AMBER)
+    );
+}
+
+#[test]
 fn f1781_selecting_a_volume_requests_the_picker_and_indexes_only_its_explicit_result() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();

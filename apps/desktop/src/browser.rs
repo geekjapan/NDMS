@@ -1677,13 +1677,22 @@ impl BrowserState {
                             || folders::label(&self.preferences, row.path),
                             |entry| entry.name.as_str(),
                         );
-                        let mut name = if row.file.is_none() && !tree {
-                            egui::RichText::new(format!("▸ {title}"))
+                        let source =
+                            row.file.is_some() && self.clip_source.as_deref() == Some(row.path);
+                        let child = row.depth > 0
+                            || (self.files.mode == Mode::Browse
+                                && row.file.is_some_and(|file| file.bytes.is_some()));
+                        let mut name = if child {
+                            theme::secondary(title)
+                        } else if row.file.is_none() && !tree {
+                            theme::strong(format!("▸ {title}"), 12.0)
                         } else {
-                            egui::RichText::new(title)
+                            theme::strong(title, 12.0)
                         };
                         if !row.selectable() || self.folders.unavailable.contains(row.path) {
-                            name = name.color(theme::MUTED);
+                            name = name.color(theme::color(theme::SUBTLE));
+                        } else if source {
+                            name = name.color(theme::color(theme::AMBER));
                         }
                         let sense = if !row.selectable() {
                             Sense::hover()
@@ -1729,13 +1738,11 @@ impl BrowserState {
                                 .selected(Some(index) == selected)
                                 .truncate(),
                         );
-                        let source =
-                            row.file.is_some() && self.clip_source.as_deref() == Some(row.path);
                         if source {
                             ui.painter().vline(
                                 response.rect.left() + 2.0,
                                 response.rect.shrink(4.0).y_range(),
-                                Stroke::new(2.0, theme::AMBER),
+                                Stroke::new(2.0, theme::color(theme::AMBER)),
                             );
                         }
                         if let Some(file) = row.file
