@@ -30,9 +30,9 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use session::{Command as SessionCommand, SessionAudio, SessionControl};
 
 pub use session::{
-    DeviceActionPermit, SESSION_EVENT_CAPACITY, SessionEvent, SessionEventKind, SessionOutcome,
-    SessionPass, SessionPlayback, SessionReceipt, SessionRequestId, SessionSubmitError,
-    SessionTempo,
+    DeviceActionPermit, MAX_RECORDING_SLOTS, SESSION_EVENT_CAPACITY, SessionEvent,
+    SessionEventKind, SessionOutcome, SessionPass, SessionPlayback, SessionReceipt,
+    SessionRequestId, SessionSubmitError, SessionTempo,
 };
 
 const GRAPH_QUEUE_CAPACITY: usize = 4;
@@ -1566,16 +1566,38 @@ impl Control {
         scene: usize,
         frame: Option<u64>,
     ) -> Result<SessionRequestId, SessionSubmitError> {
+        self.queue_recording_boundaries(stamp, &[(track, scene)], frame)
+    }
+
+    pub fn queue_recording_boundaries(
+        &mut self,
+        stamp: GraphStamp,
+        slots: &[(usize, usize)],
+        frame: Option<u64>,
+    ) -> Result<SessionRequestId, SessionSubmitError> {
         let id = self.submit_session(
             stamp,
             SessionCommand::QueueRecordingBoundary {
-                track,
-                scene,
+                slots: session::RecordingSlots::new(slots)?,
                 frame,
             },
         )?;
         self.recording_boundary = Some((id, None));
         Ok(id)
+    }
+
+    pub fn cancel_recording_boundaries(
+        &mut self,
+        stamp: GraphStamp,
+        slots: &[(usize, usize)],
+    ) -> Result<SessionRequestId, SessionSubmitError> {
+        if let &[(track, scene)] = slots {
+            return self.cancel_slot_if_pending(stamp, track, scene);
+        }
+        self.submit_session(
+            stamp,
+            SessionCommand::CancelRecordingBoundaries(session::RecordingSlots::new(slots)?),
+        )
     }
 
     pub fn recording_boundary_outcome(&self, id: SessionRequestId) -> Option<SessionOutcome> {

@@ -120,6 +120,29 @@ impl Renderer {
         self.queue_recording(track, scene, boundary, arrangement_running)
     }
 
+    /// Validate every lane before changing the shared Session clock or pending launches.
+    pub fn queue_recording_slots(
+        &mut self,
+        slots: impl Iterator<Item = (usize, usize)> + Clone,
+        frame: Option<u64>,
+        arrangement_running: bool,
+    ) -> Result<u64, SceneError> {
+        let midi = self.midi.as_ref().ok_or(SceneError::Unavailable)?;
+        for (track, scene) in slots.clone() {
+            self.validate_slot_track(track)?;
+            midi.player
+                .validate_slot_target(&midi.timeline, track, Some(scene))
+                .map_err(scene_error)?;
+        }
+        let boundary = frame.map_or(RecordingBoundary::Immediate, RecordingBoundary::Reserved);
+        let mut scheduled = None;
+        for (track, scene) in slots {
+            // All lanes use the same clock. A missed frame rejects the first launch.
+            scheduled = Some(self.queue_recording(track, scene, boundary, arrangement_running)?);
+        }
+        scheduled.ok_or(SceneError::Unavailable)
+    }
+
     pub fn queue_reserved_recording(
         &mut self,
         track: usize,

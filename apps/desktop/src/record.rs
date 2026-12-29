@@ -397,14 +397,6 @@ impl RecordingState {
                 .any(|capture| !capture.stopping())
     }
 
-    pub(crate) fn can_retry_take(&self) -> bool {
-        self.joined_slots.is_empty()
-            && self.joining_slot.is_none()
-            && matches!(&self.phase, Phase::Capturing(capture) if !capture.stopping()
-            && (self.active_slot.as_ref().is_some_and(|active| active.retry_boundary.is_none())
-                || capture.arrangement_beat().is_some()))
-    }
-
     pub(crate) fn arrangement_captures_parameters(&self) -> bool {
         matches!(&self.phase, Phase::Capturing(capture) if capture.takes_parameters())
     }
@@ -1102,13 +1094,26 @@ impl Desktop {
         }
         self.poll_session_capture();
         self.poll_slot_recording();
+        let awaiting_slot_retry = self.recording.awaiting_slot_retry();
         if let Phase::Capturing(capture) = &mut self.recording.phase {
             capture.poll_arrangement_count_in(&mut self.playback);
             capture.poll_rolling(&mut self.playback);
             if !self.playback.playing {
                 capture.arrangement_output_stopped(self.playback.error.as_deref());
             }
-            if capture.tick() {
+            if capture.tick()
+                && !awaiting_slot_retry
+                && !(self
+                    .recording
+                    .retry
+                    .as_ref()
+                    .is_some_and(retry::Retry::live_slot)
+                    && self
+                        .recording
+                        .joined_slots
+                        .iter()
+                        .any(|slot| slot.capture().is_some()))
+            {
                 if let Some(active) = &mut self.recording.active_slot
                     && active.count_in_clock.is_some()
                 {

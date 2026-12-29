@@ -10,6 +10,7 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use crate::GraphStamp;
 
 const REQUEST_CAPACITY: usize = 8;
+pub const MAX_RECORDING_SLOTS: usize = 16;
 // A 64-track snapshot and a Scene replacement need 64 starts, 64 stop/start pairs and clock markers.
 pub const SESSION_EVENT_CAPACITY: usize = 256;
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
@@ -65,6 +66,8 @@ impl Drop for SessionPass {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum SessionSubmitError {
+    #[error("invalid set of Session recording slots")]
+    InvalidSlots,
     #[error("Session command stamp does not match the latest published graph")]
     Stale,
     #[error("Session command or receipt queue is full")]
@@ -259,6 +262,45 @@ pub enum SessionPlayback {
     ReturnTrackToArrangement(usize),
 }
 
+// Keep a whole take in one callback request, including takes larger than the queue.
+#[derive(Clone, Copy)]
+pub(crate) struct RecordingSlots {
+    slots: [(u32, u32); MAX_RECORDING_SLOTS],
+    len: usize,
+}
+
+impl RecordingSlots {
+    pub(crate) fn new(slots: &[(usize, usize)]) -> Result<Self, SessionSubmitError> {
+        let mut result = Self {
+            slots: [(0, 0); MAX_RECORDING_SLOTS],
+            len: slots.len(),
+        };
+        if slots.is_empty() || slots.len() > MAX_RECORDING_SLOTS {
+            return Err(SessionSubmitError::InvalidSlots);
+        }
+        for (index, &(track, scene)) in slots.iter().enumerate() {
+            if slots[..index].iter().any(|&(other, _)| other == track) {
+                return Err(SessionSubmitError::InvalidSlots);
+            }
+            result.slots[index] = (
+                track
+                    .try_into()
+                    .map_err(|_| SessionSubmitError::InvalidSlots)?,
+                scene
+                    .try_into()
+                    .map_err(|_| SessionSubmitError::InvalidSlots)?,
+            );
+        }
+        Ok(result)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (usize, usize)> + Clone {
+        self.slots[..self.len]
+            .iter()
+            .map(|&(track, scene)| (track as usize, scene as usize))
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum Command {
     Playback(SessionPlayback),
@@ -271,10 +313,10 @@ pub(crate) enum Command {
         scene: usize,
     },
     QueueRecordingBoundary {
-        track: usize,
-        scene: usize,
+        slots: RecordingSlots,
         frame: Option<u64>,
     },
+    CancelRecordingBoundaries(RecordingSlots),
     CancelScene(Option<usize>),
     QueueSlot {
         track: usize,
@@ -796,21 +838,13 @@ impl SessionAudio {
                     Err(error) => SessionOutcome::Rejected(error),
                 }
             }
-            Command::QueueRecordingBoundary {
-                track,
-                scene,
-                frame,
-            } => {
+            Command::QueueRecordingBoundary { slots, frame } => {
                 if !playing {
                     return SessionOutcome::Rejected(SceneError::IncompatibleClock);
                 }
-                let queued = match frame {
-                    Some(frame) => {
-                        renderer.queue_reserved_recording(track, scene, frame, arrangement_running)
-                    }
-                    None => renderer.queue_empty_recording(track, scene, true, arrangement_running),
-                };
-                match queued {
+                let (track, scene) = slots.iter().next().expect("nonempty recording targets");
+                match renderer.queue_recording_slots(slots.iter(), frame, arrangement_running) {
+                    Ok(frame) if slots.len > 1 => SessionOutcome::SlotGroupQueued { frame },
                     Ok(frame) => SessionOutcome::SlotQueued {
                         track,
                         scene,
@@ -818,6 +852,13 @@ impl SessionAudio {
                     },
                     Err(error) => SessionOutcome::Rejected(error),
                 }
+            }
+            Command::CancelRecordingBoundaries(slots) => {
+                let mut was_pending = false;
+                for (track, scene) in slots.iter() {
+                    was_pending |= renderer.cancel_slot_if_pending(track, scene);
+                }
+                SessionOutcome::Canceled { was_pending }
             }
             // The Studio button targets the pending scene. MCP and scripts target the
             // whole row, including individual clips queued outside a scene launch.

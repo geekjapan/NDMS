@@ -1269,6 +1269,16 @@ impl Capture {
             origin.manual_bpm,
         )?;
         if let Some((first, _)) = source {
+            if plan.capture_frame < plan.start_frame {
+                assert_eq!(
+                    stream.audio[0].push(
+                        origin.stamp.generation,
+                        plan.start_frame - 1,
+                        &[[0.9; 2]]
+                    ),
+                    0
+                );
+            }
             let sample = if first == 0 { 0.25 } else { -0.5 };
             let frames = vec![[sample; 2]; frame_count as usize];
             assert_eq!(
@@ -1288,11 +1298,39 @@ impl Capture {
                     velocity: ndms_midi::normalized_velocity(90),
                 },
             };
+            if plan.capture_frame < plan.start_frame {
+                assert_eq!(
+                    stream
+                        .midi
+                        .push(origin.stamp.generation, plan.start_frame - 1, &[event]),
+                    0
+                );
+            }
+            let after_retry = plan.start_frame != 0;
+            let cc = |controller| ndms_midi::MidiEvent {
+                frame_offset: 240,
+                kind: ndms_midi::MidiEventKind::ControlChange {
+                    controller,
+                    value: if after_retry { 127 } else { 32 },
+                },
+                ..event
+            };
+            let pressure = ndms_midi::MidiEvent {
+                frame_offset: 120,
+                kind: ndms_midi::MidiEventKind::Expression {
+                    note_id: 1,
+                    pitch,
+                    dimension: ndms_midi::ExpressionDimension::Pressure,
+                    value: if after_retry { 0.75 } else { 0.25 },
+                },
+                ..event
+            };
+            let events = [event, pressure, cc(11), cc(1)];
             assert_eq!(
                 stream
                     .midi
-                    .push(origin.stamp.generation, plan.start_frame + 120, &[event]),
-                1
+                    .push(origin.stamp.generation, plan.start_frame + 120, &events),
+                events.len()
             );
         }
         Ok((
@@ -1687,6 +1725,10 @@ impl Capture {
             && !self.stopping()
             && !self.count_in_waiting
             && self.arrangement_beat().is_some()
+    }
+
+    pub(super) fn loop_midi_replay(&self) -> Option<(ndms_recording::MidiReplay, u32)> {
+        Some((self.recorder.midi_replay(self.now)?, self.rate))
     }
 
     pub(super) fn arrangement_midi_previews(
