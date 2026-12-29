@@ -17,6 +17,7 @@ use super::surface::Protocol;
 
 mod arturia;
 mod classifier;
+mod command_picker;
 mod editor;
 mod functions;
 mod high_resolution;
