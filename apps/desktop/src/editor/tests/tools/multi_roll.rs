@@ -2681,7 +2681,8 @@ fn f0495_auto_expand_follows_arrows_resize_and_duplicate_on_the_original_clip() 
             } else {
                 note.center() + vec2(6. * note.width(), -2. * PITCH_ROW)
             };
-            roll.editor.grid_settings.snap = false;
+            roll.editor.grid_settings =
+                serde_json::from_value(json!({"auto":false,"fixed":1,"snap":false})).unwrap();
             roll.editor.clip_panel.expand_notes = true;
             roll.click(start, Modifiers::NONE);
             assert_eq!(roll.editor.note, Some(ids[1]));
@@ -2698,7 +2699,10 @@ fn f0495_auto_expand_follows_arrows_resize_and_duplicate_on_the_original_clip() 
             let last = if shortcut == Key::D { 2 } else { 1 };
             let start = notes[last]["start"].as_f64().unwrap();
             let length = notes[last]["length"].as_f64().unwrap();
-            assert!(start + length > 4.);
+            close(
+                &notes[last]["length"],
+                if modifiers.shift { 0.625 } else { 0.5 },
+            );
             close(&clips[0]["lengthBeats"], start + length);
             close(
                 &notes[last]["start"],
@@ -2707,7 +2711,7 @@ fn f0495_auto_expand_follows_arrows_resize_and_duplicate_on_the_original_clip() 
                 } else if modifiers.shift {
                     3.5
                 } else {
-                    3.625
+                    3.75
                 },
             );
             assert_eq!(
@@ -2865,4 +2869,38 @@ fn f0138_triplet_q_falls_back_inside_the_clip_and_skips_a_trimmed_note() {
     );
     roll.undo();
     assert_eq!(roll.session.document().manifest(), &before);
+}
+
+#[test]
+fn f0495_arrows_preserve_an_off_grid_offset_and_resize_by_the_roll_minimum() {
+    for snap in [true, false] {
+        let mut roll = Roll::with_note_fixture(false, |notes| {
+            notes[0]["start"] = json!(0.61);
+        });
+        roll.editor.grid_settings =
+            serde_json::from_value(json!({"auto":false,"fixed":1,"snap":snap})).unwrap();
+        let before = roll.session.document().manifest().clone();
+        roll.click(roll.at(1., 60), Modifiers::NONE);
+        let move_right = key(&mut roll, Key::ArrowRight, Modifiers::NONE);
+        roll.apply(&move_right);
+        close(&roll.notes(0)[0]["start"], 0.86);
+        roll.undo();
+        let shorten = key(&mut roll, Key::ArrowLeft, Modifiers::SHIFT);
+        roll.apply(&shorten);
+        let after = roll.session.document().manifest().clone();
+        for clip in 0..2 {
+            let length = if snap { 0.75 } else { 0.875 };
+            let n = &roll.notes(clip)[0];
+            close(&n["start"], 0.61);
+            close(&n["length"], length);
+            close(&n["mpe"]["bend"][2], length);
+            close(&n["mpe"]["pressure"][0], length * 0.25);
+            assert_eq!(n["mpe"]["extra"], "keep");
+            assert_eq!(n["extension"], json!({"tag": 5+clip}));
+        }
+        roll.undo();
+        assert_eq!(roll.session.document().manifest(), &before);
+        roll.session.redo(roll.session.stamp()).unwrap();
+        assert_eq!(roll.session.document().manifest(), &after);
+    }
 }
