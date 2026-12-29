@@ -301,7 +301,7 @@ impl RecordedPass {
     pub(crate) fn project(
         &self,
         before: &ProjectDocument,
-        saved: &ProjectDocument,
+        saved: Option<&ProjectDocument>,
         ids: &mut Identities,
     ) -> Result<ProjectDocument, SessionError> {
         if self.tracks.is_empty() && self.midi_automation.is_empty() {
@@ -329,11 +329,15 @@ impl RecordedPass {
             }
             let mut next = Vec::with_capacity(pass.clips.len());
             for (index, (clip, origin)) in pass.clips.iter().enumerate() {
-                if matches!(origin, Origin::Played) && pass.kind == ClipKind::Audio {
+                if matches!(origin, Origin::Played)
+                    && pass.kind == ClipKind::Audio
+                    && let Some(saved) = saved
+                {
                     validate_recorded_audio(
                         saved,
                         &saved.manifest()["tracks"][track]["audioClips"][index],
                         "audioClips",
+                        saved.root(),
                     )?;
                 }
                 next.push(match origin {

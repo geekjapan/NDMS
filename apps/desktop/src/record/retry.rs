@@ -398,6 +398,7 @@ impl Desktop {
                     && !recording.takes().is_empty()
                 {
                     self.recording.phase = Phase::Review(Box::new(Review {
+                        applied: None,
                         origin: finished.origin,
                         recording,
                         report: finished.report,
@@ -662,6 +663,7 @@ mod tests {
         assert!(!preserved_events.is_empty());
         let replacement_origin = super::super::Origin::from_session(session);
         let finished = Finished {
+            prepared: None,
             origin,
             recording,
             report: super::super::CaptureReport {

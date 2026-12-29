@@ -14,6 +14,111 @@ fn render(document: &ProjectDocument) -> Vec<[f32; 2]> {
     pcm
 }
 
+fn stop_take(app: &mut Desktop, ctx: &Context) {
+    app.dispatch(Action::Recording(RecordingAction::Stop), ctx);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while app.recording.capturing() {
+        app.recording_tick(ctx);
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{:?}",
+            app.recording.message
+        );
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn f0694_stop_lands_in_the_open_song_and_save_as_preserves_the_single_undo() {
+    use super::live_midi::tests::event;
+    let ctx = Context::default();
+    for saved_before in [false, true] {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut app = Desktop::empty(None, vec![]);
+        let doc = ProjectDocument::new().with_manifest(json!({
+            "formatVersion":39, "uid":"738cd52a-84bd-460f-843e-da8b16a66e38","transport":{"bpm":120},
+            "tracks":[{"type":1,"armed":true,"midiClips":[{"active":true,"startBeat":0,
+                "lengthBeats":4,"notes":[{"pitch":48,"start":2.0,"length":0.25,"velocity":0.5}]}]}]
+        })).unwrap();
+        app.workspace = Some(Workspace::new(doc, &ctx, false));
+        let original = scratch.path().join("source.nota");
+        if saved_before {
+            assert!(app.save_to(&ctx, &original, false));
+        }
+        let session = &app.workspace.as_ref().unwrap().session;
+        let before = session.document().clone();
+        let stamp = session.stamp();
+        let track = session.track_id(0).unwrap();
+        let clip = session.clip_id(track, ClipKind::Midi, 0).unwrap();
+        let (mut take, mut input) = Capture::synthetic_midi_preview(
+            scratch.path(),
+            session,
+            ndms_recording::RecordingSpan {
+                start: 0,
+                punch_in: None,
+                punch_out: None,
+                loop_frames: None,
+                project_loop: None,
+            },
+            &[0],
+            true,
+        );
+        let journal = take.directory().to_owned();
+        assert_eq!(input.push(stamp.generation, 6_000, &[event(0, false)]), 1);
+        take.preview_test_clock(18_000);
+        app.recording.phase = Phase::Capturing(Box::new(take));
+        assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+        stop_take(&mut app, &ctx);
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert!(session.is_dirty(), "{:?}", app.recording.message);
+        assert!(!app.recording.busy());
+        assert_eq!(session.document().root(), before.root());
+        assert_eq!(session.stamp().generation, stamp.generation);
+        assert_eq!(session.clip_id(track, ClipKind::Midi, 0), Some(clip));
+        let after = session.document().manifest().clone();
+        let notes = &after["tracks"][0]["midiClips"][0]["notes"];
+        assert_eq!(notes[0]["pitch"], 48);
+        assert_eq!(notes[1]["pitch"], 61);
+        assert_eq!(notes[1]["start"], 0.25);
+        assert_eq!(notes[1]["length"], 0.5);
+        assert_eq!(ndms_recording::recover(&journal).unwrap().takes().len(), 1);
+        app.dispatch(Action::Undo, &ctx);
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(session.document().manifest(), before.manifest());
+        assert!(!session.can_undo());
+        app.dispatch(Action::Redo, &ctx);
+        assert_eq!(
+            app.workspace
+                .as_ref()
+                .unwrap()
+                .session
+                .document()
+                .manifest(),
+            &after
+        );
+        let copy = scratch.path().join("copy.nota");
+        assert!(app.save_to(&ctx, &copy, false));
+        assert!(!app.dirty());
+        assert_eq!(ProjectDocument::open(&copy).unwrap().manifest(), &after);
+        if saved_before {
+            assert_eq!(
+                ProjectDocument::open(&original).unwrap().manifest(),
+                before.manifest()
+            );
+        }
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(
+            app.workspace
+                .as_ref()
+                .unwrap()
+                .session
+                .document()
+                .manifest(),
+            before.manifest()
+        );
+    }
+}
+
 #[test]
 fn f0889_silent_punch_replaces_only_the_recorded_range_after_reopen_and_undo() {
     for (looped, frames, end, take_count) in [
