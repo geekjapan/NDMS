@@ -3,7 +3,7 @@
 use super::*;
 use crate::{Desktop, settings::Preferences, startup};
 
-/// Scripted drivers and default output. No test reaches a registry, driver or sound card.
+/// Scripted drivers and outputs. No test reaches a registry, driver or sound card.
 pub(in crate::playback) mod host {
     use super::*;
     use std::cell::RefCell;
@@ -16,6 +16,10 @@ pub(in crate::playback) mod host {
         /// Driver ID, input pair and requested settings of every attempt.
         pub(in crate::playback) opened: Vec<(String, u16, OutputSettings)>,
         pub(super) defaults_opened: usize,
+        /// What the open driver reports on the next frame.
+        pub(super) problem: Option<OutputProblem>,
+        /// The driver opened but has not asked for audio.
+        pub(super) not_run: bool,
     }
 
     thread_local! {
@@ -26,11 +30,28 @@ pub(in crate::playback) mod host {
         SCRIPT.with_borrow_mut(edit)
     }
 
-    pub(in crate::playback::asio) fn drivers() -> Result<Vec<AsioDriver>, IoError> {
+    pub(in crate::playback) fn driver_state(
+        _: &Output,
+        status: OutputStatus,
+    ) -> Option<(OutputStatus, bool)> {
+        let problem = script(|script| script.problem.take())?;
+        let status = OutputStatus {
+            needs_reconnect: true,
+            problem: Some(problem),
+            ..status
+        };
+        Some((status, false))
+    }
+
+    pub(in crate::playback) fn has_run(output: &Output) -> bool {
+        !script(|script| script.not_run) && output.status().callback_count > 0
+    }
+
+    pub(in crate::playback) fn drivers() -> Result<Vec<AsioDriver>, IoError> {
         Ok(script(|script| script.installed.clone()))
     }
 
-    pub(in crate::playback::asio) fn open(
+    pub(in crate::playback) fn open(
         driver: &str,
         input_pair: u16,
         settings: &mut OutputSettings,
@@ -46,7 +67,7 @@ pub(in crate::playback) mod host {
         })
     }
 
-    pub(in crate::playback::asio) fn default_output(
+    pub(in crate::playback) fn default_output(
         _: &Playback,
         _: &mut OutputRoute,
     ) -> (Option<String>, Result<OutputNegotiation, IoError>) {
@@ -503,19 +524,147 @@ fn f0035_driver_resets_reopen_until_they_repeat_without_pause() {
     assert!(app.playback.preferred.asio.is_some());
 }
 
+/// Make the open driver report a problem on the next frame.
+fn report(problem: OutputProblem) {
+    script(|script| script.problem = Some(problem));
+}
+
+/// One playback frame while a take holds the transport.
+fn tick_during_a_take(app: &mut Desktop, ctx: &Context) {
+    let workspace = app.workspace.as_mut().unwrap();
+    let recording = RecordingActivity {
+        transport: true,
+        ..Default::default()
+    };
+    app.playback.tick(
+        ctx,
+        &mut workspace.session,
+        &workspace.song.tempo,
+        128.0,
+        recording,
+        |_| {},
+    );
+}
+
+fn defaults_opened() -> usize {
+    script(|script| script.defaults_opened)
+}
+
+const STOPPED: &str = "Selected ASIO driver Synthetic ASIO failed. The driver stopped sending audio. Using the WASAPI default output.";
+
 #[test]
-fn f0035_failure_during_a_take_waits_for_the_next_play() {
+fn f0035_driver_that_stops_sending_audio_leaves_playback_on_the_default_output() {
+    let mut launches = Launches::with_saved_driver();
+    let mut app = launches.start();
+    app.playback.beat = 3.0;
+    play(&mut app, &launches.ctx).unwrap();
+    report(OutputProblem::DeviceUnavailable);
+    app.tick(&launches.ctx);
+    launches.settle(&mut app);
+    assert_eq!((opened().len(), defaults_opened()), (1, 1));
+    assert_eq!(route(&app), None);
+    assert!(app.playback.playing);
+    assert!(app.playback.beat >= 3.0, "{}", app.playback.beat);
+    assert_eq!(notice(&app), STOPPED);
+    launches.close(app);
+
+    let app = launches.start();
+    assert_eq!(opened(), [ID, ID]);
+    assert_eq!(route(&app), Some(DEVICE));
+}
+
+#[test]
+fn f0035_driver_failure_during_a_take_reopens_an_output_after_the_take() {
+    for (problem, drivers, defaults, device, message) in [
+        (OutputProblem::DeviceUnavailable, 1, 1, None, STOPPED),
+        (OutputProblem::DeviceChanged, 2, 0, Some(DEVICE), ""),
+    ] {
+        let launches = Launches::with_saved_driver();
+        let mut app = launches.start();
+        play(&mut app, &launches.ctx).unwrap();
+        report(problem);
+        for _ in 0..3 {
+            tick_during_a_take(&mut app, &launches.ctx);
+            assert!(!app.playback.playing);
+            assert!(app.playback.output.is_none() && !app.playback.connecting_output());
+            assert!(app.playback.error.is_some(), "the take needs a reason");
+        }
+
+        app.tick(&launches.ctx);
+        launches.settle(&mut app);
+        assert_eq!((opened().len(), defaults_opened()), (drivers, defaults));
+        assert_eq!(route(&app), device);
+        assert!(app.playback.output.is_some());
+        assert!(!app.playback.playing);
+        assert_eq!(notice(&app), message);
+    }
+}
+
+#[test]
+fn f0035_play_after_a_stopped_take_does_not_retry_the_driver() {
     let launches = Launches::with_saved_driver();
     let mut app = launches.start();
-    fail(&mut app, &launches.ctx, OutputProblem::DeviceChanged, true);
-    launches.settle(&mut app);
-    assert_eq!(opened(), [ID]);
-    assert!(app.playback.output.is_none());
-
+    report(OutputProblem::DeviceUnavailable);
+    tick_during_a_take(&mut app, &launches.ctx);
     play(&mut app, &launches.ctx).unwrap();
     launches.settle(&mut app);
-    assert_eq!(opened(), [ID, ID]);
+    assert_eq!((opened().len(), defaults_opened()), (1, 1));
     assert!(app.playback.playing);
+    assert_eq!(notice(&app), STOPPED);
+}
+
+#[test]
+fn f0035_take_is_kept_when_the_driver_stops() {
+    let launches = Launches::with_saved_driver();
+    let mut app = launches.start();
+    let take = tempfile::tempdir().unwrap();
+    let session = &app.workspace.as_ref().unwrap().session;
+    app.recording.start_synthetic_take(take.path(), session);
+    report(OutputProblem::DeviceUnavailable);
+    for _ in 0..3 {
+        app.tick(&launches.ctx);
+        assert!(app.recording.capturing());
+        assert!(app.playback.output.is_none() && !app.playback.connecting_output());
+    }
+
+    app.dispatch(crate::Action::Stop, &launches.ctx);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while app.recording.capturing() {
+        assert_eq!(defaults_opened(), 0);
+        app.tick(&launches.ctx);
+        assert!(Instant::now() < deadline, "the take did not finish");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    app.tick(&launches.ctx);
+    launches.settle(&mut app);
+    assert_eq!((opened().len(), defaults_opened()), (1, 1));
+    assert!(!app.playback.playing);
+    let kept = app
+        .recording
+        .save_synthetic_take(&take.path().join("take.nota"));
+    let track = &kept.manifest()["tracks"][0];
+    assert_eq!(track["midiClips"][0]["notes"][0]["pitch"], 61);
+}
+
+#[test]
+fn f0035_start_record_lasts_until_the_driver_asks_for_audio() {
+    let launches = Launches::with_saved_driver();
+    script(|script| script.not_run = true);
+    let mut app = launches.launch(Preferences::default());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while app.playback.output.is_none() {
+        app.tick(&launches.ctx);
+        assert!(Instant::now() < deadline, "the driver did not open");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    for _ in 0..3 {
+        app.tick(&launches.ctx);
+        let length = std::fs::metadata(launches.record()).unwrap().len();
+        assert_eq!(length, ID.len() as u64);
+    }
+    script(|script| script.not_run = false);
+    launches.settle(&mut app);
+    assert_eq!(std::fs::metadata(launches.record()).unwrap().len(), 0);
 }
 
 #[test]

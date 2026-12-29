@@ -11,11 +11,15 @@ mod device_settings;
 mod diagnostics;
 mod dsp_monitor;
 pub(crate) mod external_midi;
+#[cfg(all(windows, target_pointer_width = "64", not(test)))]
+mod host;
 #[cfg(any(
     unix,
     all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
 ))]
 pub(crate) mod hosted_loading;
+#[cfg(test)]
+use asio::startup_tests::host;
 mod listener;
 pub(crate) use listener::ListenerGraph;
 mod mapped_session;
@@ -900,6 +904,9 @@ pub struct Playback {
     asio_fallback: Option<asio::Fallback>,
     #[cfg(any(all(windows, target_pointer_width = "64"), test))]
     asio_recovery: Option<AsioSelection>,
+    /// A driver that failed during a take. The next output opens when the take ends.
+    #[cfg(any(all(windows, target_pointer_width = "64"), test))]
+    asio_stopped: Option<asio::Failure>,
     pending: Option<GraphRequest>,
     listener_graph: ListenerGraph,
     hosted_install: Option<(ndms_realtime::HostedAttachReceipt, GraphBindings)>,
@@ -3374,7 +3381,7 @@ impl Playback {
                             && asio::can_fallback(&error)
                         {
                             if let Err(error) =
-                                self.fallback_from_asio(ctx, session, driver, error, start_at)
+                                self.fallback_from_asio(ctx, session, driver, &error, start_at)
                             {
                                 self.setup_failed(error);
                             }
@@ -3436,7 +3443,7 @@ impl Playback {
             self.poll_graph(ctx, session, tempo, hold_hosted_attach);
         }
         #[cfg(any(all(windows, target_pointer_width = "64"), test))]
-        self.poll_asio_start(ctx, session);
+        self.poll_asio_start(ctx, session, recording.transport);
         if self.hosted_install.is_none()
             && let Some((_, change)) = self.edit_after_custom_audio_attach.take()
         {
@@ -3479,7 +3486,7 @@ impl Playback {
                 ctx.request_repaint_after(Duration::from_millis(16));
             }
         }
-        #[cfg(all(windows, target_pointer_width = "64"))]
+        #[cfg(any(all(windows, target_pointer_width = "64"), test))]
         if let Some(failure) = asio::Failure::detect(output, status, snapshot) {
             self.handle_asio_failure(ctx, session, tempo, failure, snapshot, recording.transport);
             return;

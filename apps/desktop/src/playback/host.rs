@@ -1,11 +1,23 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The calls that read the driver registry or open hardware. Tests script them.
+//! The calls that read the driver registry or reach hardware. Tests script them.
 
 use super::*;
+use ndms_io::{AsioDriver, IoError, OutputStatus};
 
 pub(super) fn drivers() -> Result<Vec<AsioDriver>, IoError> {
     ndms_io::asio::drivers()
+}
+
+/// An ASIO output's status and whether its driver changed the sample rate.
+pub(super) fn driver_state(output: &Output, status: OutputStatus) -> Option<(OutputStatus, bool)> {
+    output.asio()?;
+    Some((status, output.driver_sample_rate_changed()))
+}
+
+/// Whether the device has asked for audio since it started.
+pub(super) fn has_run(output: &Output) -> bool {
+    output.status().callback_count > 0
 }
 
 /// Load the driver and narrow the requested pairs to the ones it offers.
