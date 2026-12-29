@@ -427,18 +427,26 @@ impl Instance {
     }
 
     pub fn set_parameter(&mut self, slot: u8, normalized: f32) -> Result<(), Error> {
+        self.preview_parameter(slot, Some(normalized))?;
+        self.params[usize::from(slot)] = normalized.clamp(0., 1.);
+        Ok(())
+    }
+
+    /// Override the DSP target without replacing the underlying automation value.
+    /// Passing None restores the last value set by the project or playback.
+    pub fn preview_parameter(&mut self, slot: u8, normalized: Option<f32>) -> Result<(), Error> {
         let p = self
             .parameters()
             .iter()
             .find(|p| p.slot == slot)
             .ok_or(Error::Format("unknown parameter slot"))?;
+        let normalized = normalized.unwrap_or(self.params[usize::from(slot)]);
         if !normalized.is_finite() {
             return Err(Error::Format("non-finite parameter value"));
         }
         let normalized = normalized.clamp(0.0, 1.0);
         let display = p.display(f64::from(normalized));
         self.machine.targets[usize::from(slot)] = display;
-        self.params[usize::from(slot)] = normalized;
         Ok(())
     }
 

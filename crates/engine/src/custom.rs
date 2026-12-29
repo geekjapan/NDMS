@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 pub use ndms_custom::ProcessContext;
 
@@ -289,6 +289,8 @@ pub struct CustomTelemetry {
     load: AtomicU32,
     voices: AtomicU32,
     reset: AtomicU64,
+    touched: AtomicU64,
+    touches: [AtomicU32; ndms_custom::MAX_PARAMETERS],
     taps: [Tap; TAPS],
 }
 
@@ -302,6 +304,8 @@ impl Default for CustomTelemetry {
             load: AtomicU32::new(0),
             voices: AtomicU32::new(0),
             reset: AtomicU64::new(0),
+            touched: AtomicU64::new(0),
+            touches: std::array::from_fn(|_| AtomicU32::new(0)),
             taps: std::array::from_fn(|_| Tap::default()),
         }
     }
@@ -341,6 +345,30 @@ impl Tap {
 }
 
 impl CustomTelemetry {
+    /// Replace the live touches on this grant. Offline graphs have private telemetry.
+    pub fn preview_parameters(&self, values: impl Iterator<Item = (u8, f32)>) {
+        let mut touched = 0;
+        for (slot, value) in values {
+            if let Some(target) = self.touches.get(usize::from(slot))
+                && (0.0..=1.0).contains(&value)
+            {
+                target.store(value.to_bits(), Ordering::Relaxed);
+                touched |= 1_u64 << slot;
+            }
+        }
+        self.touched.store(touched, Ordering::Release);
+    }
+
+    fn apply_touches(&self, runtime: &mut Instance, mut mask: u64, active: bool) {
+        while mask != 0 {
+            let slot = mask.trailing_zeros() as u8;
+            let value = active
+                .then(|| f32::from_bits(self.touches[usize::from(slot)].load(Ordering::Relaxed)));
+            let _ = runtime.preview_parameter(slot, value);
+            mask &= mask - 1;
+        }
+    }
+
     pub fn read_tap(&self, tap: usize, output: &mut [f32]) -> usize {
         self.taps.get(tap).map_or(0, |tap| tap.read(output))
     }
@@ -548,7 +576,7 @@ impl CustomDevice {
         self.telemetry.voices.store(0, Ordering::Relaxed);
     }
 
-    fn before(&mut self) -> Instant {
+    fn before(&mut self) -> (Instant, u64) {
         let requested = self.telemetry.reset.load(Ordering::Relaxed);
         if requested != self.seen_reset {
             self.seen_reset = requested;
@@ -556,18 +584,29 @@ impl CustomDevice {
                 runtime.reset();
             }
         }
-        Instant::now()
+        let touched = self.telemetry.touched.load(Ordering::Acquire);
+        if touched != 0
+            && let Some(runtime) = &mut self.runtime
+        {
+            self.telemetry.apply_touches(runtime, touched, true);
+        }
+        (Instant::now(), touched)
     }
 
     fn after(
         &mut self,
-        elapsed: Duration,
+        (started, touched): (Instant, u64),
         result: &Result<(), ndms_custom::Error>,
         frames: usize,
         beat: f64,
     ) {
+        let seconds = started.elapsed().as_secs_f64();
+        if touched != 0
+            && let Some(runtime) = &mut self.runtime
+        {
+            self.telemetry.apply_touches(runtime, touched, false);
+        }
         self.last_error = result.is_err();
-        let seconds = elapsed.as_secs_f64();
         let budget = frames as f64 / self.rate;
         let measured = frames > 0 && result.is_ok();
         let ratio = if measured {
@@ -627,7 +666,7 @@ impl CustomDevice {
             0
         };
         self.telemetry.voices.store(voices, Ordering::Relaxed);
-        self.after(started.elapsed(), &result, frames.len(), context.beat);
+        self.after(started, &result, frames.len(), context.beat);
         result.map_err(Into::into)
     }
 
@@ -655,7 +694,7 @@ impl CustomDevice {
             .as_mut()
             .ok_or(ndms_custom::Error::Unapproved)?
             .process_midi_with_track_panic(frames, events, context, track_panic, emit);
-        self.after(started.elapsed(), &result, frames, context.beat);
+        self.after(started, &result, frames, context.beat);
         result.map_err(Into::into)
     }
 
@@ -752,7 +791,7 @@ impl Processor for CustomDevice {
         let result = self.render_with_fade(frames, Kind::Audio, |runtime, output, _| {
             runtime.process_audio(output, None, context)
         });
-        self.after(started.elapsed(), &result, frames.len(), context.beat);
+        self.after(started, &result, frames.len(), context.beat);
     }
 
     fn reset(&mut self) {

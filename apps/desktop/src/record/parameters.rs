@@ -22,6 +22,7 @@ pub(crate) struct ParameterRecording {
     pointer: Vec<Pass>,
     latched: Vec<Pass>,
     cancelled: Vec<AutomationTarget>,
+    custom_drag: Option<(Stamp, Command)>,
 }
 
 struct Pass {
@@ -469,6 +470,15 @@ impl Desktop {
         let beat = take_beat.or_else(|| self.parameter_write_position());
         let clock_available = beat.is_some();
         let can_touch = self.parameter_write_available() && !cancelled;
+        self.parameter_recording.custom_drag = touches
+            .as_ref()
+            .filter(|_| self.playback.playing && !clock_available && !cancelled)
+            .and_then(|rows| {
+                rows.iter().find(|(_, command, released)| {
+                    !released && matches!(command, Command::SetCustomDeviceParameter { .. })
+                })
+            })
+            .map(|(stamp, command, _)| (*stamp, command.clone()));
         if !cancelled && clock_available && !can_touch {
             self.parameter_recording.cancel_pointer();
         }
@@ -765,6 +775,23 @@ impl Desktop {
 
     pub(crate) fn hold_parameter_latches(&mut self) {
         let take_beat = self.advance_arrangement_parameter_lap();
+        if let Some(workspace) = &self.workspace {
+            let stamp = workspace.session.stamp();
+            let recording = &self.parameter_recording;
+            let active = recording
+                .latched
+                .iter()
+                .chain(&recording.pointer)
+                .filter(|pass| pass.stamp == stamp)
+                .map(|pass| &pass.command);
+            let drag = recording
+                .custom_drag
+                .as_ref()
+                .filter(|(start, _)| *start == stamp && self.playback.playing)
+                .map(|(_, command)| command);
+            self.playback
+                .preview_custom_parameters(stamp, active.chain(drag));
+        }
         let Some(beat) = take_beat.or_else(|| self.parameter_write_position()) else {
             return;
         };

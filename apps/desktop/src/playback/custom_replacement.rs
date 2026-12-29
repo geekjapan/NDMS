@@ -6,6 +6,14 @@ use super::*;
 use crate::custom_devices::{Notice, ReplacementReview};
 
 impl Playback {
+    pub(crate) fn preview_custom_parameters<'a>(
+        &self,
+        stamp: ndms_session::Stamp,
+        commands: impl Iterator<Item = &'a ndms_session::Command> + Clone,
+    ) {
+        self.custom_permissions.preview_parameters(stamp, commands);
+    }
+
     pub(crate) fn allows_custom_controller_parameter(
         &self,
         session: &ProjectSession,

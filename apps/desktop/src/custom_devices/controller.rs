@@ -110,6 +110,37 @@ impl Review {
 }
 
 impl Approvals {
+    pub(crate) fn preview_parameters<'a>(
+        &self,
+        stamp: Stamp,
+        commands: impl Iterator<Item = &'a ndms_session::Command> + Clone,
+    ) {
+        for (key, grant) in &self.active {
+            let GrantKey::Track(id) = key else { continue };
+            grant
+                .telemetry
+                .preview_parameters(commands.clone().filter_map(|command| {
+                    let ndms_session::Command::SetCustomDeviceParameter {
+                        device,
+                        parameter_id,
+                        normalized,
+                    } = command
+                    else {
+                        return None;
+                    };
+                    if id != device || grant.source_stamp != stamp {
+                        return None;
+                    }
+                    let p = grant
+                        .program
+                        .parameters()
+                        .iter()
+                        .find(|p| p.id == *parameter_id)?;
+                    Some((p.slot, *normalized))
+                }));
+        }
+    }
+
     pub(crate) fn allows_controller_parameter(
         &self,
         session: &ProjectSession,

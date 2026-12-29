@@ -243,3 +243,34 @@ fn f2372_reopened_curves_need_grants_and_reach_desktop_wav_export() {
     check(wav.frames[32][0], 63., 0.25 * 0.25);
     check(wav.frames[992][0], 72., 1.);
 }
+
+#[test]
+fn f2372_unarmed_pointer_drag_auditions_only_its_approved_slot() {
+    let ctx = Context::default();
+    let mut app = Desktop::empty(None, vec![]);
+    app.workspace = Some(Workspace::new(project(), &ctx, false));
+    let commands = approved(&mut app);
+    let session = &app.workspace.as_ref().unwrap().session;
+    let stamp = session.stamp();
+    let plan = app.playback.custom_permissions.live_plan(session).unwrap();
+    let doc = plan.prepare_document(session.document()).unwrap();
+    let mut live = Renderer::prepare_with_custom(&doc, RATE, plan.programs()).unwrap();
+    app.playback.playing = true;
+    let mut pcm = [[0.0; 2]; 960];
+    for (i, (pitch, gain)) in [(63., 0.25 * 0.25), (66., 1.), (72., 1.)]
+        .into_iter()
+        .enumerate()
+    {
+        let _ = ctx.run(Default::default(), |ctx| {
+            if i > 0 {
+                crate::record::parameters::touch(ctx, stamp, commands[0].clone(), i == 2);
+            }
+            app.record_parameter_drags(ctx);
+            app.hold_parameter_latches();
+        });
+        live.process(&mut pcm);
+        check(pcm[32][0], pitch, gain);
+        assert!(!app.parameter_recording_pending());
+        assert_eq!(stamp, app.workspace.as_ref().unwrap().session.stamp());
+    }
+}
