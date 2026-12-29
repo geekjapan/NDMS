@@ -116,6 +116,7 @@ impl<'a> Candidate<'a> {
             self.sync_track_sidecars()?;
         }
         crate::rack_edit::hosted::prune(&mut self);
+        crate::rack_edit::children::prune(&mut self);
         if !self.state_prune_candidates.is_empty() {
             self.document
                 .to_mut()

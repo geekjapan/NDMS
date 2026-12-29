@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+pub(crate) mod children;
 pub(crate) mod hosted;
 
 use ndms_midi_effects::MidiEffectKind;

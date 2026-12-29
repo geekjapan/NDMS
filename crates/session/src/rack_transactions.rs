@@ -282,6 +282,7 @@ pub(crate) fn apply(
 ) -> Result<(), SessionError> {
     let position = device::Location::resolve(&batch.ids, id)?;
     let mut root = rack_edit::read_at(&batch.document, position.node(&batch.manifest), position)?;
+    let devices = rack_edit::children::before(edit, &root);
     let (rack, host) = if let Some(index) = outer_chain {
         (nested_drum(&mut root, index)?, DRUM_BASE - index as i32)
     } else {
@@ -728,6 +729,10 @@ pub(crate) fn apply(
             }
         }
         rack_edit::stage_with_hosted(batch, position, id, &root, Some((outer_chain, edit)))?;
+        if let Some(devices) = devices {
+            let after = rack_edit::children::Shape::of(&root);
+            rack_edit::children::follow(batch, id, &devices, outer_chain, edit, &after);
+        }
     }
     Ok(())
 }

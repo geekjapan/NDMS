@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::edit::{Candidate, object};
+use crate::rack_edit::children;
 use crate::{SessionError, TrackId};
 
 mod factory_kit;
@@ -578,6 +579,7 @@ pub(super) fn apply(
     let current = bank(values[BANK_PARAM]);
     let mut source_row = None;
     let mut ids_edit = None;
+    let mut devices = None;
     match request {
         RhythmEdit::SelectBank { bank } => {
             let selection = checked(*bank, BANKS)?;
@@ -665,7 +667,10 @@ pub(super) fn apply(
             let voice = checked(*voice, VOICES)?;
             edit_tail(&mut next, layout, |tail| {
                 ids_edit = Some(FxIdentityEdit::Append(voice, tail.slot_count(voice)));
-                tail.add(voice, *kind)
+                let before = voice_shapes(tail);
+                tail.add(voice, *kind)?;
+                devices = Some((before, None, voice_shapes(tail)));
+                Ok(())
             })?;
         }
         RhythmEdit::RemoveVoiceFx { voice, index } => {
@@ -676,7 +681,11 @@ pub(super) fn apply(
                     usize::from(*index),
                     tail.slot_count(voice),
                 ));
-                tail.remove(voice, usize::from(*index))
+                let before = voice_shapes(tail);
+                tail.remove(voice, usize::from(*index))?;
+                let removed = Some((voice, usize::from(*index)));
+                devices = Some((before, removed, voice_shapes(tail)));
+                Ok(())
             })?;
         }
         RhythmEdit::SetVoiceFx {
@@ -750,6 +759,11 @@ pub(super) fn apply(
     if let Some(change) = ids_edit {
         update_fx_ids(&mut edit.manifest, track, change)?;
     }
+    if let Some((before, removed, after)) = devices
+        && let Some(rhythm) = edit.ids.0[track].instrument
+    {
+        children::follow_voices(edit, rhythm, &before, removed, &after);
+    }
     if next != original {
         let reference = edit.stage_tracked_state(&next)?;
         edit.manifest["tracks"][track]["instrument"]["state"] = json!(reference);
@@ -762,6 +776,15 @@ pub(super) fn apply(
         .insert("synth".into(), json!(!sample));
     }
     Ok(())
+}
+
+fn voice_shapes(tail: &Tail<'_>) -> Vec<children::Shape> {
+    (0..VOICES)
+        .map(|voice| children::Shape {
+            effects: tail.slot_count(voice),
+            ..Default::default()
+        })
+        .collect()
 }
 
 enum FxIdentityEdit {
