@@ -740,6 +740,7 @@ impl<'a> Candidate<'a> {
                     NoteEdit::Duplicate {
                         index,
                         start: *start,
+                        seconds_per_beat: pitch_expression::seconds_per_beat(&self.manifest),
                     },
                 )?;
             }
@@ -1571,7 +1572,14 @@ impl<'a> Candidate<'a> {
         }
         let mut value = original.clone();
         set_number(&mut value, "start", start, 0.0)?;
-        if !copy {
+        if copy {
+            lilt::retime(
+                &mut value,
+                length,
+                pitch_expression::seconds_per_beat(&self.manifest),
+                true,
+            )?;
+        } else {
             list(self.clip_mut(source)?, "notes")?.remove(index);
             self.ids.clip_mut(source).notes.remove(index);
         }
@@ -1981,6 +1989,7 @@ enum NoteEdit<'a> {
     Duplicate {
         index: usize,
         start: f64,
+        seconds_per_beat: f64,
     },
     Split {
         index: usize,
@@ -2071,9 +2080,15 @@ impl NoteEdit<'_> {
                 set_number(&mut notes[index], "start", start, 0.)?;
                 Ok(NoteIdentityChange::Keep)
             }
-            Self::Duplicate { index, start } => {
+            Self::Duplicate {
+                index,
+                start,
+                seconds_per_beat,
+            } => {
                 let mut copy = notes[index].clone();
                 set_number(&mut copy, "start", start, 0.)?;
+                let length = note_length(&copy)?;
+                lilt::retime(&mut copy, length, seconds_per_beat, true)?;
                 notes.push(copy);
                 Ok(NoteIdentityChange::Append(1))
             }

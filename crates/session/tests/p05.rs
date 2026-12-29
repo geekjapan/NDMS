@@ -1056,3 +1056,145 @@ fn an_unreadable_curve_aborts_a_multi_lane_edit_without_losing_original_points()
     assert_eq!(session.stamp(), stamp);
     assert!(!session.can_undo());
 }
+
+#[test]
+fn duplicating_a_take_and_shortening_by_the_note_handle_keep_its_rate_and_linked_curves() {
+    let mut session = fixture();
+    let (_, clip, note) = targets(&session);
+    apply(
+        &mut session,
+        &[
+            Command::SetNoteLength { note, length: 2. },
+            Command::GenerateNoteVibrato {
+                clip,
+                notes: vec![note],
+                depth_cents: 30.,
+                rate_hz: 6.,
+                phase: 0.,
+                delay_ms: 0.,
+                fade_ms: 50.,
+                replace_bend: true,
+            },
+        ],
+    );
+    let original = get(&session).clone();
+    let mpe = &original["tracks"][0]["midiClips"][0]["notes"][0]["mpe"];
+    assert!(mpe["liltVibrato"].is_array());
+    apply(&mut session, &[Command::DuplicateNote { note, start: 3. }]);
+    let duplicate = &get(&session)["tracks"][0]["midiClips"][0]["notes"][1]["mpe"];
+    assert_ne!(duplicate["bend"], mpe["bend"]);
+    assert_eq!(duplicate["liltSettings"][3], mpe["liltSettings"][3]);
+    assert_eq!(duplicate["pressure"], mpe["pressure"]);
+    let authored = ndms_session::SessionNote {
+        pitch: 60,
+        start: 0.25,
+        length: 1.,
+        velocity: 0.75,
+        articulation: 0,
+    };
+    apply(
+        &mut session,
+        &[Command::TransformMidiNotes {
+            clip,
+            changes: vec![(note, Some(authored))],
+            additions: vec![],
+        }],
+    );
+    let changed = get(&session).clone();
+    let resized = &changed["tracks"][0]["midiClips"][0]["notes"][0]["mpe"];
+    assert_eq!(
+        &resized["bend"].as_array().unwrap()[..150],
+        &mpe["bend"].as_array().unwrap()[..150]
+    );
+    assert_eq!(resized["bend"], resized["liltVibrato"]);
+    assert_eq!(resized["bendRoute"], mpe["bendRoute"]);
+    assert_eq!(
+        changed["tracks"][0]["midiClips"][0]["notes"],
+        changed["tracks"][0]["midiClips"][1]["notes"]
+    );
+    for _ in 0..2 {
+        session.undo(session.stamp()).unwrap();
+    }
+    assert_eq!(get(&session), &original);
+    for _ in 0..2 {
+        session.redo(session.stamp()).unwrap();
+    }
+    assert_eq!(get(&session), &changed);
+}
+
+#[test]
+fn stored_lilt_takes_retime_the_release_and_keep_drawn_bends_on_copies_and_bypass() {
+    let mut session = fixture();
+    let (_, clip, note) = targets(&session);
+    let take = ndms_session::NoteLiltEdit {
+        note,
+        fields: [
+            5., 11., 12., 13., 14., 5.5, 35., 0.7, 0.2, 0.05, 0.03, 0.02, 0.75, 1., 0.15, 1536.,
+            0., 0.,
+        ],
+        layers: [
+            Some(vec![[0., 0.], [0.25, 0.2], [0.5, 0.]]),
+            Some(vec![[0., 0.], [0.125, 0.1], [0.5, 0.]]),
+            Some(vec![[0., 0.], [0.375, 0.], [0.5, 0.125]]),
+            Some(vec![]),
+        ],
+    };
+    apply(
+        &mut session,
+        &[Command::StoreNoteLilt {
+            clip,
+            takes: vec![take],
+        }],
+    );
+    let original = get(&session).clone();
+    apply(
+        &mut session,
+        &[
+            Command::DuplicateNote { note, start: 1. },
+            Command::SetNoteLength { note, length: 1. },
+        ],
+    );
+    let after = get(&session).clone();
+    let notes = &after["tracks"][0]["midiClips"][0]["notes"];
+    let old = &original["tracks"][0]["midiClips"][0]["notes"][0]["mpe"];
+    let mpe = &notes[0]["mpe"];
+    assert_ne!(notes[1]["mpe"]["liltVibrato"], old["liltVibrato"]);
+    assert_ne!(notes[1]["mpe"]["liltSettings"][3], old["liltSettings"][3]);
+    assert_eq!(mpe["liltExpression"], old["liltExpression"]);
+    assert_eq!(mpe["liltRelease"], json!([0.5, 0., 0.875, 0., 1., 0.125]));
+    assert_eq!(mpe["bendRoute"], old["bendRoute"]);
+    apply(
+        &mut session,
+        &[Command::SetNoteLiltBypass {
+            clip,
+            notes: vec![note],
+            bypassed: true,
+        }],
+    );
+    let baked = &get(&session)["tracks"][0]["midiClips"][0]["notes"][0]["mpe"]["bend"];
+    for point in baked.as_array().unwrap().chunks_exact(2) {
+        assert!(
+            (point[1].as_f64().unwrap() - (point[0].as_f64().unwrap() * 2.).min(1.)).abs() < 1e-6
+        );
+    }
+    apply(
+        &mut session,
+        &[Command::SetNoteLength {
+            note,
+            length: 0.375,
+        }],
+    );
+    let short = &get(&session)["tracks"][0]["midiClips"][0]["notes"][0]["mpe"];
+    assert_eq!(short["liltSettings"][33], 1.);
+    assert_eq!(
+        short["liltRelease"],
+        json!([0., 0., 0.25, 0., 0.375, 0.125])
+    );
+    assert_eq!(short["pressure"], old["pressure"]);
+    for _ in 0..3 {
+        session.undo(session.stamp()).unwrap();
+    }
+    assert_eq!(get(&session), &original);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(get(&session), &after);
+}

@@ -21,7 +21,7 @@ pub(super) struct ManualVibrato {
 }
 
 impl ManualVibrato {
-    fn curve(self, length: f64, seconds_per_beat: f64) -> Value {
+    pub(super) fn curve(self, length: f64, seconds_per_beat: f64) -> Value {
         let duration = length * seconds_per_beat;
         let mut points = vec![0.0, 0.0];
         if duration - self.delay - self.fade >= 1.0 / self.rate {
@@ -210,15 +210,13 @@ pub(super) fn resize(
     length: f64,
     seconds_per_beat: f64,
 ) -> Result<(), SessionError> {
-    let mpe = &note["mpe"];
-    if mpe["bend"].is_null() || note["length"].as_f64() == Some(length) {
+    if note["length"].as_f64() == Some(length)
+        || super::lilt::retime(note, length, seconds_per_beat, false)?
+        || note["mpe"]["bend"].is_null()
+    {
         return Ok(());
     }
-    if mpe["bend"] == mpe["liltVibrato"]
-        && let Some(settings) = ManualVibrato::read(&mpe["liltSettings"])
-    {
-        return store(note, settings, &settings.curve(length, seconds_per_beat));
-    }
+    let mpe = &note["mpe"];
     if super::lilt::LAYERS
         .iter()
         .all(|field| mpe[*field].is_null())
