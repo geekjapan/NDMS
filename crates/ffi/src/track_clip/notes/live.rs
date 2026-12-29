@@ -244,3 +244,61 @@ fn recording_a_quick_tap_keeps_one_block_and_undoes_once() {
     assert_eq!(nota_clip_note_count(engine, track, 0), 1);
     nota_engine_destroy(engine);
 }
+
+#[test]
+fn consecutive_taps_share_neither_attack_nor_release_blocks() {
+    let play = |burst: bool| {
+        let engine = nota_engine_create();
+        let track = nota_engine_add_instrument_track(engine);
+        let mut audio = render(engine, 4);
+        for velocity in [0.4, 0.9] {
+            assert_eq!(
+                nota_track_note_on(engine, track, 60, velocity),
+                NotaResult::Ok
+            );
+            if !burst {
+                audio.extend(render(engine, 1));
+            }
+            assert_eq!(nota_track_note_off(engine, track, 60), NotaResult::Ok);
+            if !burst {
+                audio.extend(render(engine, 1));
+            }
+        }
+        audio.extend(render(engine, if burst { 40 } else { 36 }));
+        nota_engine_destroy(engine);
+        audio
+    };
+    let reference = play(false);
+    let burst = play(true);
+    assert!(peak(&reference[6 * 1024..7 * 1024]) > 0.001);
+    assert_eq!(burst.iter().zip(reference).position(|(a, b)| *a != b), None);
+}
+
+#[test]
+fn repeated_taps_record_the_two_attack_blocks() {
+    use crate::{recording::nota_engine_set_recording, track_clip::nota_track_set_armed};
+    let engine = nota_engine_create();
+    let track = nota_engine_add_instrument_track(engine);
+    assert_eq!(nota_track_set_armed(engine, track, 1), NotaResult::Ok);
+    assert_eq!(nota_engine_set_recording(engine, 1), NotaResult::Ok);
+    for velocity in [0.4, 0.9] {
+        assert_eq!(
+            nota_track_note_on(engine, track, 60, velocity),
+            NotaResult::Ok
+        );
+        assert_eq!(nota_track_note_off(engine, track, 60), NotaResult::Ok);
+    }
+    render(engine, 1);
+    let block = access(engine, 0.0, 0.0, |e| e.position());
+    render(engine, 5);
+    assert_eq!(crate::nota_transport_stop(engine), NotaResult::Ok);
+    let mut taps = [note(0, 0.0, 0.0); 2];
+    assert_eq!(
+        unsafe { nota_clip_get_notes(engine, track, 0, taps.as_mut_ptr(), 2) },
+        2
+    );
+    assert_eq!(taps[0].start_beat, 0.0);
+    assert!((taps[1].start_beat - 2.0 * block).abs() < 1e-9);
+    assert!(taps.iter().all(|t| (t.length_beats - block).abs() < 1e-9));
+    nota_engine_destroy(engine);
+}
