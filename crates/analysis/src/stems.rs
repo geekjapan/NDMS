@@ -6,7 +6,7 @@ use ndms_media::Audio;
 
 use crate::{AnalysisError, Cancellation, Input, Job, Stage, TensorRunner, dsp, zeros};
 
-const RATE: u32 = 44_100;
+pub(crate) const RATE: u32 = 44_100;
 const SEGMENT: usize = 343_980;
 const STRIDE: usize = SEGMENT * 3 / 4;
 const FFT: usize = 4096;
@@ -75,35 +75,50 @@ pub fn separate(
             allocate_stem()?,
         ],
     };
-    if len == 0 {
-        job.report(Stage::Decode, 0, 0)?;
-        return Ok(result);
-    }
-    let mono = |frame| f64::from(dsp::mono(frame));
-    let mut sum = 0.0;
-    for group in signal.chunks(8192) {
-        job.cancellation.check()?;
-        sum += group.iter().copied().map(mono).sum::<f64>();
-    }
-    let mean = sum / len as f64;
+    separate_blocks(
+        len,
+        |range, _| Ok(signal[range].to_vec()),
+        model,
+        job,
+        |index, offset, block| {
+            result.tracks[index].frames[offset..offset + block.frames.len()]
+                .copy_from_slice(&block.frames);
+            Ok(())
+        },
+    )?;
+    Ok(result)
+}
+
+pub(crate) fn separate_blocks(
+    len: usize,
+    mut read: impl FnMut(std::ops::Range<usize>, &Cancellation) -> Result<Vec<[f32; 2]>, AnalysisError>,
+    model: &mut impl TensorRunner,
+    job: &mut Job<'_>,
+    mut write: impl FnMut(usize, usize, &Audio) -> Result<(), AnalysisError>,
+) -> Result<(), AnalysisError> {
+    let mut mean = 0.0;
     let mut sum_squares = 0.0;
-    for group in signal.chunks(8192) {
-        job.cancellation.check()?;
-        sum_squares += group
-            .iter()
-            .copied()
-            .map(|frame| (mono(frame) - mean).powi(2))
-            .sum::<f64>();
+    for offset in (0..len).step_by(SEGMENT) {
+        job.report(Stage::PrepareAudio, offset, len)?;
+        let signal = read(offset..(offset + SEGMENT).min(len), job.cancellation)?;
+        for (i, frame) in signal.into_iter().enumerate() {
+            let sample = f64::from(dsp::mono(frame));
+            let delta = sample - mean;
+            mean += delta / (offset + i + 1) as f64;
+            sum_squares += delta * (sample - mean);
+        }
     }
-    let variance = sum_squares / len.saturating_sub(1).max(1) as f64;
-    let std = variance.sqrt();
+    let std = (sum_squares / len.saturating_sub(1).max(1) as f64).sqrt();
     if std < 1.0e-8 {
-        job.report(Stage::Decode, len, len)?;
-        return Ok(result);
+        return job.report(Stage::Decode, len, len);
     }
+    let mut tracks: [Audio; 4] = std::array::from_fn(|_| Audio {
+        sample_rate: RATE,
+        frames: vec![[0.; 2]; SEGMENT],
+    });
     let mut mix = zeros::<f32>(2 * SEGMENT)?;
     let mut spectra = zeros::<f32>(4 * PLANE)?;
-    let mut weights = zeros::<f32>(len)?;
+    let mut weights = zeros::<f32>(SEGMENT)?;
     let mut spec = Spectrogram::new();
     let mut inverse = zeros::<f64>(SEGMENT)?;
     let mean = mean as f32;
@@ -114,16 +129,16 @@ pub fn separate(
     for (part, offset) in (0..len).step_by(STRIDE).enumerate() {
         let chunk = (len - offset).min(SEGMENT);
         let trim = (SEGMENT - chunk) / 2;
-        for i in 0..SEGMENT {
-            if i % 8192 == 0 {
-                job.cancellation.check()?;
-            }
-            let location = offset as isize - trim as isize + i as isize;
-            let frame = signal.get(location as usize).map_or([0.0; 2], |frame| {
-                frame.map(|sample| (sample - mean) * reciprocal)
-            });
-            mix[i] = frame[0];
-            mix[SEGMENT + i] = frame[1];
+        let start = offset.saturating_sub(trim);
+        let padding = trim.saturating_sub(offset);
+        let signal = read(
+            start..(start + SEGMENT - padding).min(len),
+            job.cancellation,
+        )?;
+        mix.fill(0.0);
+        for (i, [left, right]) in signal.into_iter().enumerate() {
+            mix[padding + i] = (left - mean) * reciprocal;
+            mix[SEGMENT + padding + i] = (right - mean) * reciprocal;
         }
         for channel in 0..2 {
             let (real, imaginary) = spectra[channel * 2 * PLANE..].split_at_mut(PLANE);
@@ -160,7 +175,7 @@ pub fn separate(
         let spectral = spectral.validate(&[1, 4, 4, BINS, FRAMES])?;
         let waveform = waveform.validate(&[1, 4, 2, SEGMENT])?;
 
-        for (index, audio) in result.tracks.iter_mut().enumerate() {
+        for (index, audio) in tracks.iter_mut().enumerate() {
             for channel in 0..2 {
                 let plane = index * 4 + channel * 2;
                 let real = &spectral[plane * PLANE..(plane + 1) * PLANE];
@@ -169,32 +184,36 @@ pub fn separate(
                 let at = (index * 2 + channel) * SEGMENT + trim;
                 for i in 0..chunk {
                     let sample = inverse[trim + i] as f32 + waveform[at + i];
-                    audio.frames[offset + i][channel] += triangle(i) * sample;
+                    audio.frames[i][channel] += triangle(i) * sample;
                 }
             }
         }
-        for i in 0..chunk {
-            weights[offset + i] += triangle(i);
+        for (i, weight) in weights[..chunk].iter_mut().enumerate() {
+            *weight += triangle(i);
         }
+        // Only the last quarter can change after the next segment arrives.
+        let ready = chunk.min(STRIDE);
+        for (index, track) in tracks.iter_mut().enumerate() {
+            job.cancellation.check()?;
+            for (frame, weight) in track.frames[..ready].iter_mut().zip(&weights) {
+                for sample in frame {
+                    *sample = *sample / weight * std as f32 + mean;
+                    if !sample.is_finite() {
+                        return Err(AnalysisError::Tensor("non-finite reconstructed stem"));
+                    }
+                }
+            }
+            let tail = track.frames.split_off(ready);
+            write(index, offset, track)?;
+            track.frames.clear();
+            track.frames.extend(tail);
+            track.frames.resize(SEGMENT, [0.; 2]);
+        }
+        weights.copy_within(ready.., 0);
+        weights[SEGMENT - ready..].fill(0.);
         job.report(Stage::Inference, part + 1, segments)?;
     }
-
-    job.report(Stage::Decode, 0, len)?;
-    for (i, weight) in weights.into_iter().enumerate() {
-        if i > 0 && i % 8192 == 0 {
-            job.report(Stage::Decode, i, len)?;
-        }
-        for result in &mut result.tracks {
-            for sample in &mut result.frames[i] {
-                *sample = *sample / weight * std as f32 + mean;
-                if !sample.is_finite() {
-                    return Err(AnalysisError::Tensor("non-finite reconstructed stem"));
-                }
-            }
-        }
-    }
-    job.report(Stage::Decode, len, len)?;
-    Ok(result)
+    job.report(Stage::Decode, len, len)
 }
 
 fn triangle(i: usize) -> f32 {

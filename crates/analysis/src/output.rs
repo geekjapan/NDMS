@@ -2,13 +2,17 @@
 // Stem conversion adapted from Nota ClipAi.WriteStem and WavWriter at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use std::path::Path;
+use std::{
+    io::{Seek, SeekFrom},
+    ops::Range,
+    path::Path,
+};
 
-use ndms_media::Audio;
-use ndms_project::ProjectDocument;
+use ndms_media::{Audio, WavReader};
+use ndms_project::{ProjectDocument, StreamedAudio};
 use serde_json::json;
 
-use crate::{AnalysisError, Cancellation, Job, Note, Stem, Stems, dsp};
+use crate::{AnalysisError, Cancellation, Job, Note, Stage, Stem, Stems, TensorRunner, dsp, stems};
 
 #[derive(Debug, thiserror::Error)]
 pub enum OutputError {
@@ -135,14 +139,95 @@ pub fn fit_stem(
         .try_reserve(frames.saturating_sub(converted.len()))
         .map_err(|_| AnalysisError::TooLarge)?;
     converted.resize(frames, [0.0; 2]);
-    for block in converted.chunks_mut(8192) {
+    quantize(&mut converted, cancellation)?;
+    Ok(Audio {
+        sample_rate: rate,
+        frames: converted,
+    })
+}
+
+fn quantize(frames: &mut [[f32; 2]], cancellation: &Cancellation) -> Result<(), AnalysisError> {
+    for block in frames.chunks_mut(8192) {
         cancellation.check()?;
         for sample in block.as_flattened_mut() {
             *sample = (sample.clamp(-1.0, 1.0) * 8_388_607.0).round_ties_even() / 8_388_608.0;
         }
     }
-    Ok(Audio {
-        sample_rate: rate,
-        frames: converted,
-    })
+    Ok(())
+}
+
+/// Separate one region in source order. Only complete, source-length files leave this function.
+pub fn separate_wav(
+    reader: &mut WavReader,
+    region: Range<usize>,
+    model: &mut impl TensorRunner,
+    job: &mut Job<'_>,
+) -> Result<[StreamedAudio; 4], OutputError> {
+    let rate = reader.sample_rate();
+    let frames = reader.len();
+    Audio::write_wav_header(std::io::sink(), rate, frames, 2)?;
+    let mut signal = dsp::ConvertedWav::new(reader, region.clone(), stems::RATE)?;
+    let len = signal.len;
+    if len == 0 {
+        return Err(OutputError::Invalid);
+    }
+    let mut files = Vec::with_capacity(4);
+    for _ in Stem::ALL {
+        job.cancellation.check()?;
+        let mut file = tempfile::tempfile()?;
+        Audio::write_wav_header(&mut file, stems::RATE, len, 2)?;
+        files.push(file);
+    }
+    let mut silent = true;
+    stems::separate_blocks(
+        len,
+        |range, cancel| signal.read(range, |f| f, cancel),
+        model,
+        job,
+        |index, _, block| {
+            silent = false;
+            block
+                .write_wav_pcm(&mut files[index], 2)
+                .map_err(|_| AnalysisError::Audio("could not write separated audio"))
+        },
+    )?;
+    let mut assets = Vec::with_capacity(4);
+    for (index, mut file) in files.into_iter().enumerate() {
+        job.cancellation.check()?;
+        let mut model_audio = if silent {
+            None
+        } else {
+            file.rewind()?;
+            Some(WavReader::open(file)?)
+        };
+        let asset = StreamedAudio::stage_wav_with(|out| -> Result<(), OutputError> {
+            Audio::write_wav_header(&mut *out, rate, frames, 2)?;
+            // Unwritten parts of this new file are silent and keep the original trim coordinates.
+            let header = out.stream_position()?;
+            out.set_len(header + frames as u64 * 8)?;
+            out.seek(SeekFrom::Start(header + region.start as u64 * 8))?;
+            if let Some(reader) = &mut model_audio {
+                let mut fitted = dsp::ConvertedWav::new(reader, 0..len, rate)?;
+                let count = region.len().min(fitted.len);
+                for start in (0..count).step_by(32768) {
+                    job.report(
+                        Stage::Decode,
+                        index * region.len() + start,
+                        4 * region.len(),
+                    )?;
+                    let end = (start + 32768).min(count);
+                    let mut block = Audio {
+                        sample_rate: rate,
+                        frames: fitted.read(start..end, |f| f, job.cancellation)?,
+                    };
+                    quantize(&mut block.frames, job.cancellation)?;
+                    block.write_wav_pcm(&mut *out, 2)?;
+                }
+            }
+            Ok(())
+        })?;
+        assets.push(asset);
+    }
+    job.report(Stage::Decode, 4 * region.len(), 4 * region.len())?;
+    assets.try_into().map_err(|_| OutputError::Invalid)
 }

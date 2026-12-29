@@ -489,3 +489,82 @@ fn timbre_matches_pinned_native_feature_values() {
         }
     }
 }
+
+#[test]
+fn streamed_stems_match_full_resampling_and_discard_incomplete_segments() {
+    use ndms_analysis::{OutputError, fit_stem, separate_wav};
+    use ndms_media::WavReader;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("source.wav");
+    let source = sine(48_000, 372_500, 231.0);
+    source.write_wav(&path).unwrap();
+    let mut reader = WavReader::open(std::fs::File::open(&path).unwrap()).unwrap();
+    let range = 4200..371_737;
+    let input = Audio {
+        sample_rate: 48000,
+        frames: source.frames[range.clone()].to_vec(),
+    };
+    let mut backend = Demucs {
+        called: 0,
+        cancel: false,
+    };
+    let token = Cancellation::default();
+    let mut job = Job {
+        cancellation: &token,
+        progress: &mut |_| {},
+    };
+    let expected = separate(&input, &mut backend, &mut job).unwrap();
+    let files = separate_wav(&mut reader, range.clone(), &mut backend, &mut job).unwrap();
+    for (asset, stem) in files.iter().zip(Stem::ALL) {
+        let actual = Audio::read(asset.path()).unwrap();
+        let fitted = fit_stem(&expected, stem, &token).unwrap();
+        assert_eq!(actual.sample_rate, 48000);
+        assert_eq!(actual.frames.len(), source.frames.len());
+        assert!(actual.frames[..range.start].iter().all(|x| *x == [0.; 2]));
+        assert!(actual.frames[range.end..].iter().all(|x| *x == [0.; 2]));
+        assert!(actual.frames[range.clone()] == fitted.frames, "{stem:?}");
+    }
+    let mut job = Job {
+        cancellation: &token,
+        progress: &mut |p| {
+            if p.stage == Stage::Inference && p.completed == 1 {
+                token.cancel();
+            }
+        },
+    };
+    let stopped = separate_wav(&mut reader, range, &mut backend, &mut job);
+    assert!(matches!(
+        stopped,
+        Err(OutputError::Analysis(AnalysisError::Cancelled))
+    ));
+    assert_eq!(Audio::read(&path).unwrap().frames, source.frames);
+}
+
+#[test]
+fn silent_ten_minute_region_produces_four_full_length_files_without_inference() {
+    use ndms_analysis::separate_wav;
+    use ndms_media::WavReader;
+    use std::io::Seek;
+    let frames = 600 * 44100;
+    let mut file = tempfile::tempfile().unwrap();
+    Audio::write_wav_header(&mut file, 44100, frames, 2).unwrap();
+    file.set_len(44 + frames as u64 * 8).unwrap();
+    file.rewind().unwrap();
+    let mut reader = WavReader::open(file).unwrap();
+    let mut backend = Demucs {
+        called: 0,
+        cancel: false,
+    };
+    let mut job = Job {
+        cancellation: &Cancellation::default(),
+        progress: &mut |_| {},
+    };
+    let files = separate_wav(&mut reader, 0..frames, &mut backend, &mut job).unwrap();
+    assert_eq!(backend.called, 0);
+    for file in files {
+        assert_eq!(file.source().frames, frames);
+        let mut last = [[1.0; 2]; 1];
+        assert_eq!(file.source().read_frames(frames - 1, &mut last).unwrap(), 1);
+        assert_eq!(last, [[0.; 2]]);
+    }
+}
