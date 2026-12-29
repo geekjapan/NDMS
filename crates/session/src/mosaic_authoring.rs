@@ -5,8 +5,9 @@ use std::collections::BTreeSet;
 use std::ops::Range;
 
 use ndms_instruments::{
-    Instrument, MOSAIC_SAMPLE_PREFIX, MosaicZoneLayout, MosaicZoneSample, REGISTRATIONS,
-    mosaic_zone_layout, read_mosaic_zone_sample, with_mosaic_program, with_parameter_value,
+    Instrument, MOSAIC_SAMPLE_PREFIX, MosaicLayout, MosaicZoneLayout, MosaicZoneSample,
+    REGISTRATIONS, mosaic_zone_layout, read_mosaic_zone_sample, with_mosaic_program,
+    with_parameter_value,
 };
 use ndms_project::{PreparedAudio, ProjectDocument};
 use ndms_racks::{Payload, RackKind, RackState};
@@ -229,16 +230,19 @@ impl ProjectSession {
         })
     }
 
-    pub fn mosaic_zone_layout(
-        &self,
-        track: TrackId,
-    ) -> Result<Vec<MosaicZoneLayout>, SessionError> {
+    pub fn mosaic_layout(&self, track: TrackId) -> Result<MosaicLayout, SessionError> {
         let index = self
             .track_index(track)
             .ok_or(SessionError::UnknownTrack(track))?;
         let state = track_mosaic_state(self.document(), index)?;
-        let text = authoring_program(state.as_deref())?;
-        Ok(mosaic_zone_layout(text)?)
+        Ok(MosaicLayout::read(authoring_program(state.as_deref())?)?)
+    }
+
+    pub fn mosaic_zone_layout(
+        &self,
+        track: TrackId,
+    ) -> Result<Vec<MosaicZoneLayout>, SessionError> {
+        Ok(self.mosaic_layout(track)?.zones)
     }
 
     pub fn rack_mosaic_zone_layout(
@@ -256,10 +260,18 @@ impl ProjectSession {
         outer_chain: Option<usize>,
         chain: usize,
     ) -> Result<Vec<MosaicZoneLayout>, SessionError> {
+        Ok(self.rack_mosaic_layout_at(rack, outer_chain, chain)?.zones)
+    }
+
+    pub fn rack_mosaic_layout_at(
+        &self,
+        rack: DeviceId,
+        outer_chain: Option<usize>,
+        chain: usize,
+    ) -> Result<MosaicLayout, SessionError> {
         let rack = self.rack_state(rack)?;
         let state = rack_mosaic_state(mosaic_rack_at(&rack, outer_chain)?, chain)?;
-        let text = authoring_program(Some(state))?;
-        Ok(mosaic_zone_layout(text)?)
+        Ok(MosaicLayout::read(authoring_program(Some(state))?)?)
     }
 
     pub fn is_mosaic_track(&self, track: TrackId) -> bool {
@@ -464,6 +476,11 @@ pub enum MosaicEdit {
         marker: MosaicSampleMarker,
         frame: Option<u32>,
     },
+    GroupExclusive {
+        index: usize,
+        exclusive: Option<u8>,
+        off_by: Option<u8>,
+    },
     ZoneStackBounds {
         index: usize,
         keys: [u8; 2],
@@ -533,6 +550,35 @@ impl MosaicEdit {
                 fields.set(key, frame.map_or(default, i64::from));
                 records.replace_or_add("zone", *index, fields);
             }
+            Self::GroupExclusive {
+                index,
+                exclusive,
+                off_by,
+            } => {
+                if *index >= records.count("group") {
+                    return Err(INVALID_GROUP);
+                }
+                if exclusive.is_some_and(|v| v > 64)
+                    || off_by.is_some_and(|v| v > 64)
+                    || (exclusive.is_none() && off_by.is_none())
+                {
+                    return Err(SessionError::InvalidEdit("invalid Mosaic exclusive group"));
+                }
+                let zones = mosaic_zone_layout(&records.lines.join("\n"))?;
+                let mut found = false;
+                for (line, zone) in records.zone_lines().zip(zones) {
+                    if zone.group == *index {
+                        let mut fields = RecordFields::read(line);
+                        fields.option("excl", *exclusive);
+                        fields.option("off", *off_by);
+                        *line = format!("zone {}", fields.0.join(" "));
+                        found = true;
+                    }
+                }
+                if !found {
+                    return Err(INVALID_ZONE);
+                }
+            }
             Self::ZoneStackBounds {
                 index,
                 keys,
@@ -548,11 +594,7 @@ impl MosaicEdit {
                     ..Default::default()
                 };
                 let group_count = records.count("group");
-                let zone_lines = records
-                    .lines
-                    .iter_mut()
-                    .filter(|line| line.split_ascii_whitespace().next() == Some("zone"));
-                for (line, zone) in zone_lines.zip(zones) {
+                for (line, zone) in records.zone_lines().zip(zones) {
                     if selected.stacked_with(zone) {
                         let mut fields = RecordFields::read(line);
                         fields.zone(&changes, group_count)?;
@@ -1048,6 +1090,12 @@ impl ProgramLines {
             program.lines.push("group name=Group%201".into());
         }
         program
+    }
+
+    fn zone_lines(&mut self) -> impl Iterator<Item = &mut String> {
+        self.lines
+            .iter_mut()
+            .filter(|line| line.split_ascii_whitespace().next() == Some("zone"))
     }
 
     fn records<'a>(&'a self, kind: &'a str) -> impl Iterator<Item = usize> + 'a {

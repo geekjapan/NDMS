@@ -365,7 +365,10 @@ impl Map {
                 Stroke::new(1.0, color(theme::LINE)),
                 StrokeKind::Inside,
             );
-            if zone.exclusive && tile.width() > 5.0 && tile.height() > 5.0 {
+            if (zone.exclusive_group != 0 || zone.off_by != 0)
+                && tile.width() > 5.0
+                && tile.height() > 5.0
+            {
                 tiles.rect_stroke(
                     tile.shrink(2.0),
                     1.0,

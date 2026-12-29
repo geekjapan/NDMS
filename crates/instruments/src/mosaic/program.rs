@@ -65,6 +65,66 @@ impl Zone {
     }
 }
 
+/// Editable group and zone settings, without opening the sample files.
+#[derive(Debug, PartialEq)]
+pub struct MosaicLayout {
+    pub groups: Vec<MosaicGroupLayout>,
+    pub zones: Vec<MosaicZoneLayout>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct MosaicGroupLayout {
+    pub name: String,
+    pub gain_db: f32,
+    pub tune_cents: f32,
+    pub steps: usize,
+    pub round_robin: usize,
+}
+
+impl MosaicLayout {
+    pub fn read(text: &str) -> Result<Self, InstrumentError> {
+        if text.is_empty() {
+            return Ok(Self {
+                groups: Vec::new(),
+                zones: Vec::new(),
+            });
+        }
+        let (program, _) = Program::parse(text)?;
+        let mut names = text.lines().filter_map(|line| {
+            let mut fields = line.split_ascii_whitespace();
+            (fields.next() == Some("group")).then(|| {
+                fields
+                    .find_map(|field| field.strip_prefix("name="))
+                    .and_then(|name| unescape(name).ok())
+                    .unwrap_or_default()
+            })
+        });
+        let groups = program
+            .groups
+            .iter()
+            .enumerate()
+            .map(|(index, group)| {
+                let name = names.next().unwrap_or_default();
+                MosaicGroupLayout {
+                    name: if name.is_empty() {
+                        format!("Group {}", index + 1)
+                    } else {
+                        name
+                    },
+                    gain_db: group.gain_db,
+                    tune_cents: group.tune,
+                    steps: group.steps,
+                    round_robin: group.round_robin,
+                }
+            })
+            .collect();
+        Ok(Self {
+            groups,
+            zones: program.zone_layout(),
+        })
+    }
+}
+
 /// Editable zone values in program order, without loading samples.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MosaicZoneLayout {
@@ -76,7 +136,9 @@ pub struct MosaicZoneLayout {
     pub pan: f32,
     pub group: usize,
     pub release: bool,
-    pub exclusive: bool,
+    pub step: usize,
+    pub exclusive_group: i32,
+    pub off_by: i32,
 }
 
 impl MosaicZoneLayout {
@@ -366,8 +428,11 @@ impl Program {
 
     pub(super) fn layout(text: &str) -> Result<Vec<MosaicZoneLayout>, InstrumentError> {
         let (program, _) = Self::parse(text)?;
-        Ok(program
-            .zones
+        Ok(program.zone_layout())
+    }
+
+    fn zone_layout(self) -> Vec<MosaicZoneLayout> {
+        self.zones
             .into_iter()
             .map(|zone| MosaicZoneLayout {
                 keys: zone.keys,
@@ -378,9 +443,11 @@ impl Program {
                 pan: zone.pan,
                 group: zone.group,
                 release: zone.release,
-                exclusive: zone.exclusive != 0 || zone.off_by != 0,
+                step: zone.step,
+                exclusive_group: zone.exclusive,
+                off_by: zone.off_by,
             })
-            .collect())
+            .collect()
     }
 
     pub(super) fn summary(text: &str) -> Result<String, InstrumentError> {
