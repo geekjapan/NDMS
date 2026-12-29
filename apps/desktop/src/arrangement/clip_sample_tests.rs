@@ -1107,14 +1107,16 @@ fn f1136_sampler_keeps_extreme_forward_warp_editable() {
 }
 
 #[test]
-fn f1136_sampler_preserves_transposed_warp_pitch_and_duration() {
+fn f1136_sampler_plays_a_transposed_warp_at_its_source_pitch_and_length() {
     let pcm: Vec<_> = (0..24_000)
         .map(|frame| {
             let tone = 0.5 * (std::f32::consts::TAU * 220. * frame as f32 / 24_000.).sin();
             [tone, tone]
         })
         .collect();
-    for (pitch, expected_hz) in [(12, 440.), (-12, 110.)] {
+    // The sample and its program leave the clip's transposition behind (ClipAudioExport.cs:38-72).
+    let mut untransposed: Vec<Vec<[f32; 2]>> = Vec::new();
+    for pitch in [0, 12, -12] {
         let ctx = Context::default();
         let (temp, mut app) = project_with_audio(&ctx, pcm.clone(), |manifest| {
             warp_arrangement_clip(manifest);
@@ -1140,10 +1142,14 @@ fn f1136_sampler_preserves_transposed_warp_pitch_and_duration() {
         );
         assert_eq!(
             reopened.document().manifest()["tracks"][1]["instrument"]["sampler"]["rootNote"],
-            60 - pitch
+            60
         );
-        for bpm in [90, 180] {
+        for (index, bpm) in [90, 180].into_iter().enumerate() {
             let output = render_sampler_drop(reopened.document(), bpm);
+            if pitch == 0 {
+                untransposed.push(output.clone());
+            }
+            assert!(output == untransposed[index], "{pitch} st, {bpm} BPM");
             let end = (1.25 * 48_000. * 60. / f64::from(bpm)) as usize;
             let magnitude = |window: &[[f32; 2]], hz: f64| {
                 let [real, imaginary] =
@@ -1167,19 +1173,11 @@ fn f1136_sampler_preserves_transposed_warp_pitch_and_duration() {
                     .unwrap()
                     .0
             };
-            // Native Complex Pro peaks at 120 Hz early in the -12 st segment.
-            let early = peak(&output[end / 5..end * 2 / 5]);
-            let native = match (pitch, bpm) {
-                (-12, _) => 120.,
-                (12, 90) => 435.,
-                _ => 440.,
-            };
-            assert_eq!(early, native, "{pitch} st, {bpm} BPM");
-            let hz = peak(&output[end / 5..end * 4 / 5]);
-            assert!(
-                (hz - expected_hz).abs() < 10.,
-                "{pitch} st, {bpm} BPM: {hz} Hz"
-            );
+            // A fifth of the note resolves 12 Hz at 180 BPM.
+            for (window, near) in [(end / 5..end * 2 / 5, 12.), (end / 5..end * 4 / 5, 10.)] {
+                let hz = peak(&output[window]);
+                assert!((hz - 220.).abs() < near, "{pitch} st, {bpm} BPM: {hz} Hz");
+            }
             assert!(
                 output[end - 1_500..end - 500]
                     .iter()

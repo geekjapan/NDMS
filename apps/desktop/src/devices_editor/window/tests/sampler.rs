@@ -95,6 +95,51 @@ fn drop_audio(test: &mut DesktopTest, path: &Path, browser: bool) {
     test.app.tick_card_job(&test.ctx);
 }
 
+/// DeviceChainView.Drop.cs:108 and DeviceInsertService.cs:399-411.
+#[test]
+fn f0897_a_file_dropped_beside_the_cards_goes_to_the_track_instrument() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Beside.wav");
+    audio(0.5).write_wav(&path).unwrap();
+    for kind in [1, 4] {
+        let doc = project();
+        let mut manifest = doc.manifest().clone();
+        manifest["tracks"].as_array_mut().unwrap().push(json!({
+            "type":1, "name":"Drop", "instrument":{"kind":kind}
+        }));
+        let mut test = DesktopTest::with_project(doc.with_manifest(manifest).unwrap());
+        let track = test.session().track_id(2).unwrap();
+        test.dispatch(vec![Action::SelectTrack(track)]);
+        test.frame(vec![]);
+        test.frame(vec![]);
+        let before = test.session().document().manifest().clone();
+        let dock = egui::Id::new("palette-device-dock");
+        let (_, bounds): (u64, Rect) = test.ctx.data(|data| data.get_temp(dock)).unwrap();
+        let pos = bounds.right_center() - egui::vec2(24., 0.);
+        let file = egui::DroppedFile {
+            path: Some(path.clone()),
+            ..Default::default()
+        };
+        test.frame_with_drops(vec![Event::PointerMoved(pos)], vec![file]);
+        test.app.tick_card_job(&test.ctx);
+        finish(&mut test, false);
+        let session = test.session();
+        if kind == 1 {
+            let sampler = &session.document().manifest()["tracks"][2]["instrument"]["sampler"];
+            assert!(
+                sampler["sample"]
+                    .as_str()
+                    .is_some_and(|sample| !sample.is_empty())
+            );
+        } else {
+            let rack = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+            assert_eq!(session.rack_state(rack).unwrap().chains.len(), 1);
+        }
+        test.dispatch(vec![Action::Undo]);
+        assert_eq!(test.session().document().manifest(), &before);
+    }
+}
+
 fn finish(test: &mut DesktopTest, error: bool) {
     finish_within(test, error, 10);
 }
