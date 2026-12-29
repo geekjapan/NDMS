@@ -1616,6 +1616,125 @@ fn return_solo_keeps_the_post_fader_key_for_the_master_but_stems_mute_other_trac
     assert_eq!(master[..777], isolated[..777]);
 }
 
+fn with_print(
+    doc: &ProjectDocument,
+    track: usize,
+    pulse: usize,
+    latency: Option<usize>,
+) -> ProjectDocument {
+    use ndms_engine::freeze_blob::{Frozen, FrozenState};
+
+    let mut frames = vec![[0.0; 2]; pulse + 256];
+    frames[pulse] = [0.125, 0.0];
+    let audio = Audio {
+        sample_rate: RATE,
+        frames,
+    };
+    let state = FrozenState::capture(doc.manifest(), audio, latency.unwrap_or(0)).unwrap();
+    let (doc, reference) = if latency.is_none() {
+        let mut legacy = Frozen::decode(state.bytes(), RATE.into()).unwrap();
+        legacy.routing = None;
+        doc.with_plugin_state(&legacy.encoded().unwrap()).unwrap()
+    } else {
+        doc.with_plugin_state(state.bytes()).unwrap()
+    };
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"][track]["frozenState"] = json!(reference);
+    doc.with_manifest(manifest).unwrap()
+}
+
+#[test]
+fn return_solo_uses_the_printed_delay_once_and_distinguishes_legacy_audio() {
+    let cancel = AtomicBool::new(false);
+    let delayed = json!({"builtinKind":4,"params":[0,0,100,0,120,0,0,0,0,0,0,0,0,-14,0,1,-1]});
+    for (latency, live_fx, audible) in [
+        (None, true, false),
+        (Some(0), false, false),
+        (Some(0), true, true),
+        (Some(15), true, true),
+        (Some(16), true, false),
+        (Some(65_535), true, false),
+        (Some(65_536), true, true),
+    ] {
+        let root = TempDir::new().unwrap();
+        let doc = ProjectDocument::new();
+        let mut manifest = doc.manifest().clone();
+        manifest["tracks"] = json!([
+            {"type":0,"pan":-1,"sends":[0.5]},
+            {"type":0,"mute":true},
+            {"type":2,"returnIndex":0,"solo":true,"pan":-1}
+        ]);
+        if live_fx {
+            manifest["tracks"][1]["devices"] = json!([delayed]);
+        }
+        let doc = doc.with_manifest(manifest).unwrap();
+        let printed = latency.unwrap_or(0);
+        let doc = with_print(&doc, 0, 257 + printed, latency);
+        let arrival = printed.max(if live_fx { 16 } else { 0 });
+        let length = arrival + 512;
+        let options = ExportOptions {
+            range: Some(0..length as u64),
+            ..Default::default()
+        };
+        let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+        assert_eq!(renderer.main_latency(), arrival);
+        let playback = renderer.render(length, 53).unwrap().frames;
+        let path = root.path().join("mix.wav");
+        export_mix(&doc, &path, &options, &cancel).unwrap();
+        let stems = export_stems(&doc, &root.path().join("stems"), &options, &cancel).unwrap();
+        let master = Audio::read(&path).unwrap().frames;
+        let stem = Audio::read(&stems.files[0]).unwrap().frames;
+        let mut expected = vec![[0.0; 2]; length];
+        if audible {
+            expected[257 + arrival] = [0.1875, 0.0];
+        }
+        assert_eq!(
+            playback[257 + arrival],
+            expected[257 + arrival],
+            "{latency:?} live_fx={live_fx}"
+        );
+        assert!(playback == expected && master == expected && stem == expected);
+    }
+}
+
+#[test]
+fn a_frozen_receiver_passes_return_solo_upstream_without_mixing_its_input_twice() {
+    let root = TempDir::new().unwrap();
+    let doc = project_with_audio(root.path(), 1, FRAMES, |_, f| {
+        if f == 257 { [0.25, 0.0] } else { [0.0; 2] }
+    });
+    let mut manifest = doc.manifest().clone();
+    let tracks = manifest["tracks"].as_array_mut().unwrap();
+    tracks[0]["mainOutput"] = json!(1);
+    tracks[0]["sends"] = json!([0, 0.5]);
+    tracks[0]["volume"] = json!(1);
+    tracks[0]["pan"] = json!(-1);
+    tracks.push(json!({"type":0,"pan":-1,"sends":[0.5]}));
+    tracks.push(json!({"type":2,"returnIndex":0,"solo":true,"pan":-1}));
+    tracks.push(json!({"type":2,"returnIndex":1,"pan":-1}));
+    let doc = with_print(&doc.with_manifest(manifest).unwrap(), 1, 257, Some(0));
+    let cancel = AtomicBool::new(false);
+    let options = ExportOptions::default();
+    let path = root.path().join("master.wav");
+    export_mix(&doc, &path, &options, &cancel).unwrap();
+    let stems = export_stems(&doc, &root.path().join("stems"), &options, &cancel).unwrap();
+    let master = Audio::read(&path).unwrap().frames;
+    let playback = Renderer::prepare(&doc, RATE)
+        .unwrap()
+        .render(FRAMES, 53)
+        .unwrap();
+    assert_eq!(playback.frames[257], [0.3125, 0.0]);
+    assert!(master == playback.frames);
+    assert_eq!(
+        Audio::read(&stems.files[0]).unwrap().frames[257],
+        [0.125, 0.0]
+    );
+    assert_eq!(
+        Audio::read(&stems.files[1]).unwrap().frames[257],
+        [0.1875, 0.0]
+    );
+}
+
 #[test]
 fn only_the_first_stem_can_retain_its_solo_against_a_soloed_return() {
     let root = TempDir::new().unwrap();
