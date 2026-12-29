@@ -530,7 +530,7 @@ fn rack_parameters(child: &Child, address: RackRef) -> Result<Vec<Value>, String
 }
 
 fn rack_target(session: &ProjectSession, args: &Value) -> Result<Target, String> {
-    let (track, _) = track_at(session, args)?;
+    let track = super::track_id(args)?;
     let kind = if args.get("deviceIndex").is_some() {
         DeviceKind::Audio
     } else if args.get("midiIndex").is_some() {

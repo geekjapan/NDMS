@@ -193,3 +193,121 @@ fn f2249_master_sidechain_keys_share_routes_and_leave_invalid_requests_untouched
         assert_eq!(read()["sourceName"], "Kit");
     });
 }
+
+#[test]
+fn f2256_master_rack_edits_keep_chain_keys_mappings_and_child_parameters_together() {
+    let document = ProjectDocument::new();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"] = json!([{"type":0,"name":"Key"}]);
+    manifest["master"] = json!({"devices":[{"builtinKind":1,"sidechainSource":0,"sidechainTapPre":true},
+        {"builtinKind":4,"params":[-6]}]});
+    let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    let mut server = McpServer::start(0).unwrap();
+    owner(&mut server, &mut session, |client| {
+        let call = |name, extra: Value| {
+            let mut args = json!({"trackId":0,"deviceIndex":0});
+            args.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            result(&client.tool(name, args, None))
+        };
+        let tool = |name, args| result(&client.tool(name, args, None));
+        let snapshot = || call("get_effect_rack", json!({}));
+        assert_eq!(
+            tool(
+                "group_devices",
+                json!({"trackId":0,"fxFirst":0,"fxCount":2})
+            )["rackType"],
+            "audio"
+        );
+        assert_eq!(snapshot()["chains"][0]["deviceCount"], 2);
+        let device =
+            json!({"track":0,"chain":"audio","index":0,"rack":{"chain":0,"kind":"audio","slot":1}});
+        let read = || {
+            tool("get_device_state", json!({"device":device,"raw":true}))["parameters"][0]["value"]
+                .clone()
+        };
+        assert_eq!(read(), -6.);
+        let edited = tool(
+            "set_device_params",
+            json!({"device":device,"raw":[{"index":0,"value":-3.0}]}),
+        );
+        assert_eq!(edited["parameters"][0]["value"], -3.);
+        assert_eq!(read(), -3.);
+        for (mode, expected) in [(1, "series"), (-1, "parallel"), (3, "select")] {
+            call("set_effect_rack_mode", json!({"mode":mode}));
+            assert_eq!(snapshot()["modeName"], expected);
+        }
+        call("set_effect_rack_volume", json!({"value":0.75}));
+        call("set_effect_rack_drywet", json!({"value":0.5}));
+        call("set_effect_rack_chain_select", json!({"value":1.25}));
+        assert_eq!(snapshot()["volume"], 0.75);
+        assert_eq!(snapshot()["dryWet"], 0.5);
+        assert_eq!(snapshot()["chainSelect"], 1.);
+        assert_eq!(
+            call("add_effect_rack_chain", json!({"instrumentKind":3})),
+            1
+        );
+        assert_eq!(snapshot()["chains"][1]["instrumentKind"], -2);
+        assert_eq!(
+            call(
+                "set_effect_rack_chain_instrument",
+                json!({"chain":1,"instrumentKind":0})
+            ),
+            true
+        );
+        assert_eq!(snapshot()["chains"][1]["instrumentKind"], 0);
+        for (field, value) in [("gain", 0.25), ("pan", -2.), ("mute", 1.), ("solo", 0.)] {
+            call(
+                "set_effect_rack_chain_mix",
+                json!({"chain":1,"field":field,"value":value}),
+            );
+        }
+        let mix = &snapshot()["chains"][1];
+        assert_eq!(mix["gain"], 0.25);
+        assert_eq!(mix["pan"], -1.);
+        assert_eq!(mix["mute"], true);
+        let macros = || call("get_effect_rack_macros", json!({}));
+        let mappings = || call("list_effect_rack_mappings", json!({}));
+        assert_eq!(macros().as_array().unwrap().len(), 8);
+        assert_eq!(
+            call(
+                "add_effect_rack_mapping",
+                json!({"macro":7,"chain":99,"targetDevice":-3,"paramIndex":0})
+            ),
+            0
+        );
+        assert_eq!(
+            call(
+                "add_effect_rack_mapping",
+                json!({"macro":0,"chain":0,"targetDevice":1,"paramIndex":0,"rangeMin":-12,"rangeMax":0})
+            ),
+            1
+        );
+        call("set_effect_rack_macro", json!({"macro":7,"value":0.75}));
+        call("set_effect_rack_macro", json!({"macro":0,"value":0.5}));
+        assert_eq!(snapshot()["chainSelect"], 0.75);
+        assert_eq!(read(), -6.);
+        assert_eq!(call("set_macro_curve", json!({"macro":0,"curve":"exp"})), 1);
+        assert_eq!(macros()[0]["curve"], "exp");
+        assert_eq!(call("duplicate_effect_rack_chain", json!({"chain":0})), 1);
+        assert_eq!(mappings().as_array().unwrap().len(), 3);
+        assert_eq!(mappings()[2]["chain"], 1);
+        assert_eq!(call("remove_effect_rack_chain", json!({"chain":0})), true);
+        assert_eq!(mappings().as_array().unwrap().len(), 2);
+        assert_eq!(mappings()[1]["chain"], 0);
+        assert_eq!(mappings()[0]["chain"], -1);
+        tool("undo", json!({}));
+        assert_eq!(mappings().as_array().unwrap().len(), 3);
+        tool("redo", json!({}));
+        assert_eq!(macros()[0]["targets"], 1);
+        assert_eq!(call("remove_effect_rack_mapping", json!({"index":1})), true);
+        assert_eq!(macros()[0]["targets"], 0);
+        tool("undo", json!({}));
+    });
+    let master = &session.document().manifest()["master"];
+    assert_eq!(master["nestedSidechains"].as_array().unwrap().len(), 1);
+    assert_eq!(master["nestedSidechains"][0]["chain"], 0);
+    assert_eq!(master["nestedSidechains"][0]["source"], 0);
+    assert_eq!(session.sidechain_routes().len(), 1);
+}

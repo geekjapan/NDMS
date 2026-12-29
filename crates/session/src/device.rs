@@ -476,6 +476,13 @@ impl Location {
             .ok_or(SessionError::UnknownDevice(device))
     }
 
+    pub(crate) fn track(self) -> Result<DevicePosition, SessionError> {
+        match self {
+            Self::Track(pos) => Ok(pos),
+            Self::Master(_) => Err(SessionError::InvalidEdit("operation requires a track rack")),
+        }
+    }
+
     pub(crate) fn owner(self) -> LinkOwner {
         match self {
             Self::Master(_) => LinkOwner::Master,
@@ -1195,7 +1202,7 @@ pub(crate) fn remap(
     remap_bus(edit, LinkOwner::Track(track), kind, mapping)
 }
 
-fn bus_mut(manifest: &mut Value, owner: LinkOwner) -> &mut Value {
+pub(crate) fn bus_mut(manifest: &mut Value, owner: LinkOwner) -> &mut Value {
     match owner {
         LinkOwner::Master => &mut manifest["master"],
         LinkOwner::Track(index) => &mut manifest["tracks"][index],
