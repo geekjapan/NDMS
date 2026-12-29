@@ -33,8 +33,9 @@ fn tracks(count: usize) -> ProjectDocument {
                         "start":beat as f64 + 0.03 * voice as f64, "length":0.9, "velocity":0.7})
                 })
                 .collect();
+            let kind = [6, 0, 5][index % 3];
             let key = if index % 4 == 1 { index as i64 - 1 } else { -1 };
-            json!({"type":1, "instrument":{"kind":[6, 0, 5][index % 3]}, "midiClips":clip(notes),
+            json!({"type":1, "instrument":{"kind":kind}, "midiClips":clip(notes),
                 "volume":volume, "sends":[0.25], "devices":[
                     {"builtinKind":1, "params":[-30,8,0.1,20,0,0,100,1], "sidechainSource":key},
                     {"builtinKind":3}]})
