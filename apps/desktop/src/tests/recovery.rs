@@ -450,6 +450,8 @@ fn a_save_that_stopped_ends_at_the_next_start_and_shows_both_places() {
         ] {
             assert!(shown.contains(text), "{step}: {text}\n{shown}");
         }
+        // The start screen behind the dialog has a Close button of its own.
+        app.show_welcome = false;
         let output = desktop_frame(&ctx, &mut app, Default::default());
         desktop_frame(&ctx, &mut app, activate(&output, "Close", None));
         assert!(app.modal.is_none(), "{step}");
