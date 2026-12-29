@@ -1860,7 +1860,9 @@ impl DeviceEditor {
                             commands,
                             live.map(|(values, _, _)| values),
                         ),
-                        Some(keys::KIND) => keys::show(ui, card, chain, &params, commands, live),
+                        Some(keys::KIND) => {
+                            keys::show(ui, card, chain, &params, commands, observed)
+                        }
                         Some(mosaic::KIND) => self.mosaic.show(
                             ui,
                             chain.session,
@@ -1945,6 +1947,7 @@ impl DeviceEditor {
                         Some(
                             0 | 1
                                 | grain::KIND
+                                | keys::KIND
                                 | pendulum::KIND
                                 | aurora::KIND
                                 | flux::KIND
