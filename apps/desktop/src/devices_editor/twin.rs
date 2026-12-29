@@ -308,7 +308,11 @@ pub(super) fn show(
                     );
                 }
             }
-        } else if let Some(values) = pad(ui, stamp, [x.1, y.1, z.1]) {
+        } else if let Some(values) = pad(ui, stamp, [x.1, y.1, z.1], |ui, axes| {
+            for ((index, _), value) in [x, y, z].into_iter().zip(axes) {
+                super::parameters::child_touch(ui, card, chain, index, value);
+            }
+        }) {
             let values: Vec<_> = [x, y, z]
                 .into_iter()
                 .zip(values)
@@ -369,7 +373,12 @@ struct PadDrag {
     held: bool,
 }
 
-fn pad(ui: &mut Ui, stamp: Stamp, original: [f64; 3]) -> Option<[f64; 3]> {
+fn pad(
+    ui: &mut Ui,
+    stamp: Stamp,
+    original: [f64; 3],
+    held: impl Fn(&Ui, [f64; 3]),
+) -> Option<[f64; 3]> {
     let width = ui.available_width().clamp(1.0, 260.0);
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(width, 124.0), Sense::click_and_drag());
@@ -434,6 +443,7 @@ fn pad(ui: &mut Ui, stamp: Stamp, original: [f64; 3]) -> Option<[f64; 3]> {
         if !down && drag.axes[2] == 0.0 {
             commit = Some(drag.axes);
         } else {
+            held(ui, drag.axes);
             Gesture::store(ui, id, stamp, drag);
             ui.ctx().request_repaint();
         }

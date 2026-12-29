@@ -27,10 +27,23 @@ struct Bench {
     renderer: Renderer,
 }
 
+/// A galley also names its place in the font atlas, which depends on what was drawn before.
+fn describe(shape: &Shape) -> String {
+    match shape {
+        Shape::Vec(shapes) => shapes.iter().map(describe).collect(),
+        Shape::Text(text) => format!(
+            "{:?} {:?} {:?} {:?}\n",
+            text.pos, text.galley.job, text.fallback_color, text.override_text_color
+        ),
+        shape => format!("{shape:?}\n"),
+    }
+}
+
 impl Bench {
     fn open(session: ProjectSession, stage: DeviceKind, address: ChildAddress) -> Self {
         let ctx = test_context();
         ctx.set_embed_viewports(true);
+        ctx.enable_accesskit();
         let mut editor = DeviceEditor::default();
         let mut renderer = Renderer::prepare(session.document(), 48_000).unwrap();
         let stamp = session.stamp();
@@ -66,6 +79,11 @@ impl Bench {
     }
 
     fn draw(&mut self, events: Vec<Event>) -> (Vec<ClippedShape>, Vec<Command>) {
+        let (output, commands) = self.run(events);
+        (output.shapes, commands)
+    }
+
+    fn run(&mut self, events: Vec<Event>) -> (egui::FullOutput, Vec<Command>) {
         let mut commands = Vec::new();
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(
@@ -85,7 +103,7 @@ impl Bench {
                 |_, _| {},
             );
         });
-        (output.shapes, commands)
+        (output, commands)
     }
 
     /// The window once its layout has settled.
@@ -94,12 +112,15 @@ impl Bench {
             self.draw(vec![]);
         }
         loop {
-            let shapes = self.draw(vec![]).0;
-            // Grain reads its waveform on a thread.
-            if !shapes.iter().any(|shape| {
-                matches!(&shape.shape, Shape::Text(text) if text.galley.text() == "Loading waveform…")
-            }) {
-                return shapes;
+            let output = self.run(vec![]).0;
+            // Grain and Mosaic read their waveform on a thread, even below the visible part.
+            let nodes = output.platform_output.accesskit_update.unwrap().nodes;
+            let loading = |text: Option<&str>| text == Some("Loading waveform…");
+            if !nodes
+                .iter()
+                .any(|(_, node)| loading(node.label()) || loading(node.value()))
+            {
+                return output.shapes;
             }
             std::thread::yield_now();
         }
@@ -108,7 +129,7 @@ impl Bench {
     fn picture(&mut self) -> String {
         self.shapes()
             .iter()
-            .map(|shape| format!("{:?}\n", shape.shape))
+            .map(|shape| describe(&shape.shape))
             .collect()
     }
 

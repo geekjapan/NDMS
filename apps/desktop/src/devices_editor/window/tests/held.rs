@@ -648,6 +648,11 @@ fn operator_and_consort_panels_in_a_rack_send_the_values_they_save() {
 }
 
 #[test]
+fn grain_and_flux_panels_in_a_rack_send_the_values_they_save() {
+    panels_send_the_values_they_save(DeviceKind::Instrument, &[10, 11]);
+}
+
+#[test]
 fn keys_panel_in_a_rack_sends_the_values_it_saves() {
     panels_send_the_values_they_save(DeviceKind::Instrument, &[16]);
 }
@@ -790,8 +795,12 @@ impl Panel {
         take_effect_previews(&self.ctx, &self.session);
         early.extend(self.commands(vec![]));
         let held = take_effect_previews(&self.ctx, &self.session);
-        let saved = self.commands(vec![button(to, false)]);
-        self.commands(vec![Event::PointerMoved(egui::Pos2::ZERO)]);
+        let mut saved = self.commands(vec![button(to, false)]);
+        saved.extend(self.commands(vec![Event::PointerMoved(egui::Pos2::ZERO)]));
+        // The pressure of a Twin pad falls back before the gesture is saved.
+        for _ in 0..4 {
+            saved.extend(self.commands(vec![]));
+        }
         take_effect_previews(&self.ctx, &self.session);
         (early, held, saved)
     }
