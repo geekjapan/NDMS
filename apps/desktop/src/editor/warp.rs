@@ -429,7 +429,7 @@ pub(super) fn waveform(
     ui: &mut Ui,
     target: SelectedClip<'_>,
     wave: &std::sync::Arc<Waveform>,
-    mut timing: Timing,
+    (mut timing, retained): (Timing, Option<&audio_tools::RetainedTime>),
     (position, seek): (f64, &mut Option<f64>),
     settings: &mut GridSettings,
     show_time: bool,
@@ -582,7 +582,7 @@ pub(super) fn waveform(
     let x = |content| screen_x(mirror(content));
     let played_start = window.played_start();
     let length = window.end - window.start;
-    let material = audio_tools::Material::new(target, length);
+    let material = audio_tools::Material::new(target, length, retained);
     let frame = audio_view::AdsrFrame {
         rect: Rect::from_min_max(
             pos2(
@@ -616,7 +616,7 @@ pub(super) fn waveform(
             .min_by(|(_, a), (_, b)| a.total_cmp(b))
             .map(|(index, _)| index)
     };
-    let first = material.origin - played_start;
+    let song_at = |at| material.song_beat(at - played_start);
     let edit_frame = audio_tools::Frame {
         rect: Rect::from_min_max(
             pos2(screen_x(played_start), frame.rect.top()),
@@ -641,7 +641,7 @@ pub(super) fn waveform(
         |px, free| {
             let beat = mirror(played_at(px).clamp(0.0, total));
             let snapped = if free { beat } else { grid.snap(beat) };
-            first + mirror(snapped)
+            song_at(mirror(snapped))
         },
     );
     let position = seek.unwrap_or(position);
@@ -655,7 +655,7 @@ pub(super) fn waveform(
     {
         response.request_focus();
         let at = mirror(snap(mirror(played_at(pointer.x))));
-        audio_tools::split(target, first + at, out);
+        audio_tools::split(target, song_at(at), out);
     } else if editable && !segment_owns_pointer {
         if response.clicked_by(PointerButton::Primary) {
             response.request_focus();
@@ -814,8 +814,8 @@ pub(super) fn waveform(
         rect,
         target.song,
         show_time,
-        [first + left, first + right],
-        |beat| screen_x(beat - first),
+        [song_at(left), song_at(right)],
+        |beat| screen_x(played_start + material.local_beat(beat)),
     );
     if let Some(local) = material.position(position) {
         painter.vline(

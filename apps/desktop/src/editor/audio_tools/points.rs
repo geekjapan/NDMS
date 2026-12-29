@@ -256,7 +256,7 @@ impl Reading {
 pub(super) fn section(
     ui: &mut Ui,
     target: SelectedClip<'_>,
-    material: Material,
+    material: Material<'_>,
     show_time: bool,
     items: &[Item],
     bounds: Bounds,

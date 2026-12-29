@@ -2919,11 +2919,18 @@ impl Editor {
             .and_then(|source| warp::Timing::read(target, source, true, 0.));
         let tempo = &target.song.tempo;
         let ratio = (number(&target.data["pitchSemitones"], 0.0) / 12.0).exp2();
-        let anchor = target.clip.start - number(&target.data["loopTiming"]["offset"], 0.);
-        let begin = tempo.seconds_at(anchor);
+        let retained = audio_tools::RetainedTime::read(target.data);
+        let (clock, anchor) = retained.as_ref().map_or(
+            (
+                tempo,
+                target.clip.start - number(&target.data["loopTiming"]["offset"], 0.),
+            ),
+            |time| (&time.clock, time.anchor),
+        );
+        let begin = clock.seconds_at(anchor);
         let source_length = |frames: f64| {
             wave.map_or(0., |wave| {
-                tempo.beat_at_seconds(begin + frames / (f64::from(wave.sample_rate) * ratio))
+                clock.beat_at_seconds(begin + frames / (f64::from(wave.sample_rate) * ratio))
                     - anchor
             })
         };
@@ -2932,6 +2939,7 @@ impl Editor {
             mapping
                 .as_ref()
                 .map_or_else(|| source_length(length as f64), warp::Timing::length),
+            retained.as_ref(),
         );
         let split_frame = if self.anchor > 0.0 {
             self.anchor as u64
@@ -3078,7 +3086,7 @@ impl Editor {
                 ui,
                 target,
                 wave,
-                mapping,
+                (mapping, retained.as_ref()),
                 (position, &mut self.seek),
                 &mut self.grid_settings,
                 self.show_time,
@@ -3141,11 +3149,11 @@ impl Editor {
         }
         let rate = f64::from(wave.sample_rate) * ratio;
         let shown_length = source_length(played);
-        let material = audio_tools::Material::new(target, shown_length);
+        let material = audio_tools::Material::new(target, shown_length, retained.as_ref());
         let played_at = |x| axis.at(x) - window.played_start();
         let x_at = |frames| axis.x(frames + window.played_start());
-        let beat_at =
-            |x| material.origin + (tempo.beat_at_seconds(begin + played_at(x) / rate) - anchor);
+        let local_at = |x| clock.beat_at_seconds(begin + played_at(x) / rate) - anchor;
+        let beat_at = |x| material.song_beat(local_at(x));
         let frame = audio_view::AdsrFrame {
             rect: Rect::from_min_max(
                 pos2(x_at(0.) + 5.0, rect.top() + TIME_HEADER + 5.0),
@@ -3172,7 +3180,7 @@ impl Editor {
                 settings: self.grid_settings,
                 zoom: f64::from(x_at(played) - x_at(0.)) / shown_length,
             },
-            clock: Some((tempo, anchor)),
+            clock: Some((clock, anchor)),
         };
         self.seek = self.audio_tools.scrub_waveform(
             &response,
@@ -3235,7 +3243,7 @@ impl Editor {
             edit.preview != ClipAdsr::default() || !shown.volume.is_empty(),
             |x| source_at(x) - base,
             |x| {
-                let beat = beat_at(x) - material.origin;
+                let beat = local_at(x);
                 if !(0. ..=shown_length).contains(&beat) {
                     return *gain as f32;
                 }
@@ -3251,7 +3259,7 @@ impl Editor {
             target.song,
             self.show_time,
             [beat_at(rect.left()), beat_at(rect.right())],
-            |beat| x_at((tempo.seconds_at(anchor + (beat - material.origin)) - begin) * rate),
+            |beat| x_at((clock.seconds_at(anchor + material.local_beat(beat)) - begin) * rate),
         );
         if brackets {
             window.paint(&painter, wave_area, axis);

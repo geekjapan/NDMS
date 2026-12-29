@@ -461,3 +461,85 @@ fn f0961_ctrl_after_press_moves_at_quarter_speed_and_escapes_the_grid() {
     session.redo(session.stamp()).unwrap();
     assert_eq!(&moved, session.document().manifest());
 }
+
+#[test]
+fn f0909_split_uses_song_time_at_the_visible_midpoint_of_retained_material() {
+    for warped in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut frames = vec![[0.125, 0.0]; 48_000];
+        frames[24_000..].fill([0.75, 0.0]);
+        let mut clip = json!({
+            "sample":SAMPLE, "takeId":7, "startBeat":0.5, "reversed":true, "lengthFrames":48000,
+            "volumeEnvelope":[{"beat":1, "value":0.5}],
+            "retainedTiming":{"originalStartBeat":1,"flatBpm":240,"startSeconds":0.25,"endSeconds":0.75}
+        });
+        if warped {
+            clip["warpEnabled"] = json!(1);
+            clip["warpMode"] = json!(5);
+            clip["warpBeats"] = json!(2);
+            clip["warpMarkers"] = json!([{"beat":0,"src":0},{"beat":2,"src":48000}]);
+        } else {
+            clip["pitchSemitones"] = json!(12);
+        }
+        let track = json!({"type":0, "pan":-1,"audioClips":[clip],
+            "takes":[{"id":7,"group":2,"sample":SAMPLE,"originBeat":0,"sourceOffsetFrames":0,"lengthFrames":48000}]});
+        let mut view = EnvelopeView::new();
+        view.assets = assets(frames.clone());
+        view.editor.clip_panel.audio.pick(Section::Playback);
+        let mut session = project(&temp.path().join("original.nota"), track, frames);
+        let before = session.document().manifest().clone();
+        let audio = render(session.document());
+        let (screen, _) = view.draw(&session, 0, 0., vec![]);
+        let (screen, _) = view.click(&session, 0, 0., &screen, "Split");
+        let center = wave_rect(&screen).center();
+        let click = vec![
+            Event::PointerMoved(center),
+            button(center, true),
+            button(center, false),
+        ];
+        let (_, edits) = view.draw(&session, 0, 0., click.clone());
+        assert!(
+            matches!(edits.as_slice(),[Command::SplitAudioClipAtBeat{beat,..}] if (*beat-1.).abs()<1e-6),
+            "warp {warped}, {edits:?}"
+        );
+        let (screen, _) = view.click(&session, 0, 0., &screen, "Envelope");
+        let point = envelope_path(&screen)[1];
+        assert!(
+            (point.x - center.x).abs() < 1.,
+            "warp {warped}, point {point:?}, center {center:?}"
+        );
+        let (_, split) = view.draw(&session, 0, 0., click);
+        assert_eq!(edits, split);
+        session.apply(session.stamp(), &split).unwrap();
+        let sliced = session.document().manifest().clone();
+        let pieces = sliced["tracks"][0]["audioClips"].as_array().unwrap();
+        assert_eq!(pieces.len(), 2);
+        for (i, piece) in pieces.iter().enumerate() {
+            assert_eq!(piece["takeId"], 7);
+            assert_eq!(piece["reversed"], true);
+            let clock = &piece["retainedTiming"];
+            assert_eq!(clock["startSeconds"], 0.25 + 0.25 * i as f64);
+            assert_eq!(clock["endSeconds"], 0.5 + 0.25 * i as f64);
+            assert_eq!(clock["originalStartBeat"], 1. + i as f64);
+        }
+        let after = render(session.document());
+        for frame in [18_000, 30_000] {
+            assert_eq!(after[frame], audio[frame], "warp {warped}, frame {frame}");
+        }
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+        assert!(render(session.document()) == audio);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &sliced);
+        let saved = temp.path().join("split.nota");
+        ndms_storage::save_as(session.document(), &saved).unwrap();
+        let reopened = ProjectDocument::open(&saved).unwrap();
+        assert!(render(&reopened) == after);
+        let track = &reopened.manifest()["tracks"][0];
+        for (piece, expected) in track["audioClips"].as_array().unwrap().iter().zip(pieces) {
+            assert_eq!(piece["takeId"], 7);
+            assert_eq!(piece["sample"], track["takes"][0]["sample"]);
+            assert_eq!(piece["retainedTiming"], expected["retainedTiming"]);
+        }
+    }
+}

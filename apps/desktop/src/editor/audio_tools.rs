@@ -19,6 +19,7 @@ mod trim;
 mod view;
 
 pub(super) use material::Material;
+pub(crate) use material::RetainedTime;
 pub(super) use trim::Window;
 
 pub(crate) use commands::{EnvelopeCommand, EnvelopeContext, EnvelopeTarget};
@@ -64,7 +65,7 @@ pub(super) struct AudioTools {
 #[derive(Clone, Copy)]
 pub(super) struct Frame<'a> {
     pub(super) rect: Rect,
-    pub(super) material: Material,
+    pub(super) material: Material<'a>,
     pub(super) grid: EditGrid<'a>,
     pub(super) clock: Option<(&'a ndms_transport::TempoMap, f64)>,
 }
@@ -182,7 +183,7 @@ impl AudioTools {
         ui: &mut Ui,
         target: SelectedClip<'_>,
         section: side_panel::Section,
-        material: Material,
+        material: Material<'_>,
         show_time: bool,
         picked: bool,
     ) {
@@ -237,7 +238,7 @@ impl AudioTools {
         &mut self,
         ui: &mut Ui,
         target: SelectedClip<'_>,
-        material: Material,
+        material: Material<'_>,
         panel: &mut side_panel::Panel,
         out: &mut Vec<Command>,
     ) {
@@ -486,7 +487,7 @@ impl AudioTools {
             let at = frame.point(lane, pointer, mods.alt);
             let toggle = mods.command || mods.ctrl;
             if self.active_tool() == Tool::Split {
-                split(target, frame.material.origin + at.beat, out);
+                split(target, frame.material.song_beat(at.beat), out);
             } else {
                 let before = (self.selected.clone(), self.controls.range);
                 let (nearest, curve) = frame.hits(authored, bounds, pointer);
