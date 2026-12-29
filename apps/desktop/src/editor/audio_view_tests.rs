@@ -3082,3 +3082,4 @@ fn f2043_envelope_remapped_fine_motion_is_one_quarter_step_and_undoable() {
 }
 
 mod linked_edits;
+mod split_channels;

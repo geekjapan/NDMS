@@ -275,8 +275,12 @@ impl<'a> AudioWaveform<'a> {
             painter,
             area,
             wave,
-            (waveform_style(), ink),
-            self.adsr != ClipAdsr::default() || !self.volume.is_empty(),
+            audio_view::WaveLook {
+                style: waveform_style(),
+                ink,
+                shaped: self.adsr != ClipAdsr::default() || !self.volume.is_empty(),
+                split: false,
+            },
             |x| source_at(x) - base,
             |x| {
                 let beat = local(x);

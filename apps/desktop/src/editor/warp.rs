@@ -456,7 +456,7 @@ pub(super) fn waveform(
     (mut timing, retained): (Timing, Option<&audio_tools::RetainedTime>),
     (position, seek): (f64, &mut Option<f64>),
     settings: &mut GridSettings,
-    show_time: bool,
+    (show_time, split): (bool, bool),
     drag: &mut Option<MarkerDrag>,
     tools: &mut AudioTools,
     adsr: (&mut Option<audio_view::AdsrDrag>, bool, Option<ClipAdsr>),
@@ -814,8 +814,12 @@ pub(super) fn waveform(
         &painter,
         wave_area,
         detail,
-        (WaveformStyle::Smooth, track_color(target.track.color)),
-        edit.preview != ClipAdsr::default() || !shown.volume.is_empty(),
+        audio_view::WaveLook {
+            style: WaveformStyle::Smooth,
+            ink: track_color(target.track.color),
+            shaped: edit.preview != ClipAdsr::default() || !shown.volume.is_empty(),
+            split,
+        },
         |x| source(x) - base,
         |x| {
             let played = played_at(x) - played_start;

@@ -1001,6 +1001,24 @@ impl Editor {
                 {
                     self.lanes.cancel_gestures();
                 }
+                if self.page == Page::Clip
+                    && let ClipContent::Audio { reference, .. } = &clip.content
+                    && let Some(Ok(wave)) = assets.waveforms.get(reference)
+                    && wave.stereo
+                {
+                    let split = &mut self.clip_panel.split_channels;
+                    let response = ui
+                        .toggle_value(split, "L/R")
+                        .on_hover_text("Show the left and right channels separately");
+                    response.widget_info(|| {
+                        WidgetInfo::selected(
+                            WidgetType::SelectableLabel,
+                            true,
+                            *split,
+                            "Split channels",
+                        )
+                    });
+                }
                 if self.page == Page::Clip {
                     let panel = if midi {
                         &mut self.clip_panel.midi
@@ -3401,6 +3419,7 @@ impl Editor {
             );
             return;
         }
+        let split = wave.stereo && self.clip_panel.split_channels;
         let envelope = self.audio_tools.envelope();
         if let Some(mapping) = mapping {
             self.grid_scale = warp::waveform(
@@ -3410,7 +3429,7 @@ impl Editor {
                 (mapping, retained.as_ref()),
                 (position, &mut self.seek),
                 &mut self.grid_settings,
-                self.show_time,
+                (self.show_time, split),
                 &mut self.warp_drag,
                 &mut self.audio_tools,
                 (&mut self.adsr_drag, adsr_handles, value_preview),
@@ -3559,11 +3578,10 @@ impl Editor {
             .audio_tools
             .envelopes(&response, target, edit_frame, position, out);
         let wave_area = Rect::from_min_max(pos2(rect.left(), rect.top() + TIME_HEADER), rect.max);
-        painter.hline(
-            wave_area.x_range(),
-            wave_area.center().y,
-            Stroke::new(1.0, themed(GRID)),
-        );
+        for (row, _) in audio_view::channel_areas(wave_area, split) {
+            let middle = Stroke::new(1.0, themed(GRID));
+            painter.hline(row.x_range(), row.center().y, middle);
+        }
         if envelope {
             self.grid_scale = Some(edit_frame.grid.scale(0.));
             edit_frame.paint_grid(&painter);
@@ -3577,8 +3595,12 @@ impl Editor {
             &painter,
             wave_area,
             detail,
-            (WaveformStyle::Smooth, track_color(target.track.color)),
-            edit.preview != ClipAdsr::default() || !shown.volume.is_empty(),
+            audio_view::WaveLook {
+                style: WaveformStyle::Smooth,
+                ink: track_color(target.track.color),
+                shaped: edit.preview != ClipAdsr::default() || !shown.volume.is_empty(),
+                split,
+            },
             |x| source_at(x) - base,
             |x| {
                 let beat = local_at(x);
