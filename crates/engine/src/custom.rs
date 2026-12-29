@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub use ndms_custom::ProcessContext;
 
@@ -43,6 +43,7 @@ pub struct CustomSample {
 /// a supplied instance and cannot construct a grant.
 #[derive(Clone, Default)]
 pub struct CustomPrograms {
+    realtime_deadlines: bool,
     entries: HashMap<u64, Entry>,
     predecessor: Option<(u64, Approval)>,
 }
@@ -56,6 +57,12 @@ struct Entry {
 }
 
 impl CustomPrograms {
+    /// Enable wall-clock dropout detection for a live host. Offline graphs
+    /// always use the same instruction budget without a wall-clock deadline.
+    pub fn enable_realtime_deadlines(&mut self) {
+        self.realtime_deadlines = true;
+    }
+
     pub fn register(
         &mut self,
         instance: u64,
@@ -140,6 +147,7 @@ impl CustomPrograms {
     /// graph independent diagnostics and a separate Clear request.
     pub fn for_offline(&self) -> Self {
         Self {
+            realtime_deadlines: false,
             predecessor: None,
             entries: self
                 .entries
@@ -240,6 +248,7 @@ impl CustomPrograms {
         let scratch_len = if kind == Kind::Midi { 0 } else { max_block };
         Ok(Some(CustomDevice {
             id,
+            realtime_deadlines: self.realtime_deadlines && kind != Kind::Midi,
             predecessor: self
                 .predecessor
                 .as_ref()
@@ -274,6 +283,7 @@ pub fn parse_digest(value: &str) -> Option<ProgramDigest> {
 
 pub struct CustomTelemetry {
     fault: AtomicI32,
+    overrun_ms: AtomicU32,
     beat: AtomicU64,
     code: AtomicI32,
     load: AtomicU32,
@@ -286,6 +296,7 @@ impl Default for CustomTelemetry {
     fn default() -> Self {
         Self {
             fault: AtomicI32::new(4),
+            overrun_ms: AtomicU32::new(0),
             beat: AtomicU64::new(0),
             code: AtomicI32::new(-1),
             load: AtomicU32::new(0),
@@ -343,6 +354,10 @@ impl CustomTelemetry {
         )
     }
 
+    pub fn overrun_ms(&self) -> f32 {
+        f32::from_bits(self.overrun_ms.load(Ordering::Relaxed))
+    }
+
     pub fn load(&self) -> f32 {
         f32::from_bits(self.load.load(Ordering::Relaxed))
     }
@@ -355,17 +370,31 @@ impl CustomTelemetry {
         self.reset.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn record(&self, result: Result<(), &ndms_custom::Error>, beat: f64, load: f32) {
+    fn record(
+        &self,
+        result: Result<(), &ndms_custom::Error>,
+        beat: f64,
+        load: f32,
+        dropout: Option<f32>,
+    ) {
         let (code, location) = match result {
+            Ok(()) if dropout.is_some() => (2, -1),
             Ok(()) => (0, -1),
             Err(ndms_custom::Error::Unapproved) => (3, -1),
             Err(ndms_custom::Error::Instruction { instruction, .. }) => (5, *instruction as i32),
-            Err(ndms_custom::Error::Fault("non-finite DSP output")) => (1, -1),
-            Err(_) => (5, -1),
+            // Following blocks report the latched state, not a new cause or beat.
+            Err(ndms_custom::Error::Fault("instance stopped after a fault")) => return,
+            Err(ndms_custom::Error::Fault("non-finite DSP output" | "non-finite MIDI event")) => {
+                (1, -1)
+            }
+            Err(ndms_custom::Error::Limit(_)) => (5, -1),
+            Err(_) => (6, -1),
         };
         self.load.store(load.to_bits(), Ordering::Relaxed);
         let old = self.fault.load(Ordering::Relaxed);
-        if code != old {
+        if code != old || matches!(code, 1 | 2 | 5 | 6) {
+            self.overrun_ms
+                .store(dropout.unwrap_or_default().to_bits(), Ordering::Relaxed);
             self.beat.store(beat.to_bits(), Ordering::Relaxed);
             self.code.store(location, Ordering::Relaxed);
             self.fault.store(code, Ordering::Release);
@@ -381,6 +410,7 @@ struct Fade {
 
 pub struct CustomDevice {
     id: u64,
+    realtime_deadlines: bool,
     predecessor: Option<Approval>,
     runtime: Option<Box<Instance>>,
     fading: Option<Fade>,
@@ -531,17 +561,29 @@ impl CustomDevice {
 
     fn after(
         &mut self,
-        started: Instant,
+        elapsed: Duration,
         result: &Result<(), ndms_custom::Error>,
         frames: usize,
         beat: f64,
     ) {
         self.last_error = result.is_err();
-        let ratio = if frames > 0 && result.is_ok() {
-            (started.elapsed().as_secs_f64() * self.rate / frames as f64) as f32
+        let seconds = elapsed.as_secs_f64();
+        let budget = frames as f64 / self.rate;
+        let measured = frames > 0 && result.is_ok();
+        let ratio = if measured {
+            (seconds / budget) as f32
         } else {
             0.0
         };
+        let dropout = (self.realtime_deadlines && measured && seconds >= budget)
+            .then(|| ((seconds - budget) * 1000.0) as f32);
+        if dropout.is_some() {
+            self.cancel_fade();
+            if let Some(runtime) = &mut self.runtime {
+                runtime.stop_after_dropout();
+            }
+            self.telemetry.voices.store(0, Ordering::Relaxed);
+        }
         if let Some(runtime) = &self.runtime {
             for (i, cursor) in self.tap_cursors.iter_mut().enumerate() {
                 *cursor =
@@ -549,8 +591,12 @@ impl CustomDevice {
             }
         }
         let old = self.telemetry.load();
-        self.telemetry
-            .record(result.as_ref().copied(), beat, old + (ratio - old) * 0.05);
+        self.telemetry.record(
+            result.as_ref().copied(),
+            beat,
+            old + (ratio - old) * 0.05,
+            dropout,
+        );
     }
 
     pub fn process_instrument(
@@ -581,7 +627,7 @@ impl CustomDevice {
             0
         };
         self.telemetry.voices.store(voices, Ordering::Relaxed);
-        self.after(started, &result, frames.len(), context.beat);
+        self.after(started.elapsed(), &result, frames.len(), context.beat);
         result.map_err(Into::into)
     }
 
@@ -609,7 +655,7 @@ impl CustomDevice {
             .as_mut()
             .ok_or(ndms_custom::Error::Unapproved)?
             .process_midi_with_track_panic(frames, events, context, track_panic, emit);
-        self.after(started, &result, frames, context.beat);
+        self.after(started.elapsed(), &result, frames, context.beat);
         result.map_err(Into::into)
     }
 
@@ -706,7 +752,7 @@ impl Processor for CustomDevice {
         let result = self.render_with_fade(frames, Kind::Audio, |runtime, output, _| {
             runtime.process_audio(output, None, context)
         });
-        self.after(started, &result, frames.len(), context.beat);
+        self.after(started.elapsed(), &result, frames.len(), context.beat);
     }
 
     fn reset(&mut self) {

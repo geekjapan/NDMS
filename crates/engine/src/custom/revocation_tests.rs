@@ -158,3 +158,96 @@ fn all_notes_off_cuts_displaced_voices_at_the_event_frame() {
     assert_eq!(output[32..48], [[0.0; 2]; 16]);
     assert_eq!(output[48..], [[0.375; 2]; 16]);
 }
+
+#[test]
+fn f2356_live_dsp_keeps_the_first_fault_and_its_position_until_reset() {
+    let (_, mut device) = prepare(Kind::Audio, 2);
+    device.after(
+        Duration::ZERO,
+        &Err(Error::Limit("runtime instruction budget")),
+        48,
+        7.25,
+    );
+    assert_eq!(device.telemetry.fault(), (5, 7.25, -1));
+    device.after(
+        Duration::ZERO,
+        &Err(Error::Fault("non-finite DSP output")),
+        48,
+        11.0,
+    );
+    assert_eq!(device.telemetry.fault(), (1, 11.0, -1));
+    device.after(
+        Duration::ZERO,
+        &Err(Error::Fault("instance stopped after a fault")),
+        48,
+        12.5,
+    );
+    assert_eq!(device.telemetry.fault(), (1, 11.0, -1));
+}
+
+#[test]
+fn f2356_live_dropout_is_distinct_from_the_instruction_budget_and_can_be_reset() {
+    for kind in [Kind::Audio, Kind::Instrument] {
+        let (_, mut device) = prepare(kind, 2);
+        device.realtime_deadlines = true;
+        HEAP_OPERATIONS.set(Some(0));
+        device.after(Duration::from_micros(2500), &Ok(()), 48, 4.5);
+        assert_eq!(HEAP_OPERATIONS.replace(None), Some(0));
+        assert_eq!(device.telemetry.fault(), (2, 4.5, -1));
+        assert_eq!(device.telemetry.overrun_ms(), 1.5);
+        assert!(device.faulted());
+        let mut output = [[0.125; 2]; 48];
+        let render = |device: &mut CustomDevice, output: &mut [[f32; 2]]| {
+            let _started = device.before();
+            let result = device.render_with_fade(output, kind, |runtime, frames, _| {
+                if kind == Kind::Audio {
+                    runtime.process_audio(frames, None, ProcessContext::default())
+                } else {
+                    runtime.process_instrument(frames, &[NOTE_ON], ProcessContext::default())
+                }
+            });
+            device.after(Duration::from_micros(10), &result, 48, 6.0);
+        };
+        render(&mut device, &mut output);
+        assert_eq!(device.telemetry.fault(), (2, 4.5, -1));
+        let fallback = if kind == Kind::Audio { 0.125 } else { 0.0 };
+        assert_eq!(output, [[fallback; 2]; 48]);
+        device.telemetry.request_clear();
+        render(&mut device, &mut output);
+        assert_eq!(device.telemetry.fault().0, 0);
+        assert_eq!(device.telemetry.overrun_ms(), 0.0);
+        assert_eq!(output, [[0.25; 2]; 48]);
+        assert!(!device.faulted());
+    }
+}
+
+#[test]
+fn f2356_offline_copy_ignores_wall_time_but_keeps_the_instruction_budget() {
+    let bytes = compiler::compile("export default device({process(l,r){return [l,r];}});").unwrap();
+    let digest = ProgramDigest::of(&bytes);
+    let program = Program::load(&bytes, Some(Approval::for_reviewed_digest(digest))).unwrap();
+    let mut programs = CustomPrograms::default();
+    programs.enable_realtime_deadlines();
+    programs
+        .register(1, program, Default::default(), Arc::default())
+        .unwrap();
+    let offline = programs.for_offline();
+    let row = json!({INSTANCE_FIELD:1,DIGEST_FIELD:digest.to_string()});
+    for (set, expected) in [(&offline, 0), (&programs, 2)] {
+        let mut device = set
+            .prepare(&ProjectDocument::new(), &row, Kind::Audio, 48_000.0, 48)
+            .unwrap()
+            .unwrap();
+        device.after(Duration::from_millis(2), &Ok(()), 48, 1.0);
+        assert_eq!(device.telemetry.fault().0, expected);
+        if expected == 0 {
+            device.after(
+                Duration::ZERO,
+                &Err(Error::Limit("runtime instruction budget")),
+                48,
+                2.0,
+            );
+            assert_eq!(device.telemetry.fault().0, 5);
+        }
+    }
+}

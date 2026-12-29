@@ -400,6 +400,15 @@ impl Instance {
         })
     }
 
+    /// A live host that missed its block deadline stops this instance until reset.
+    pub fn stop_after_dropout(&mut self) {
+        self.fault = true;
+        self.approval_fade_remaining = 0;
+        if let Some(instrument) = &mut self.instrument {
+            instrument.silence();
+        }
+    }
+
     pub fn is_faulted(&self) -> bool {
         self.fault
     }
