@@ -1317,6 +1317,73 @@ fn fractional_seek_and_wrap_preserve_the_session_slot_clock() {
 }
 
 #[test]
+fn pattern_clearing_a_playing_slot_releases_the_last_channel_and_keeps_queued_launches() {
+    let prepare = |notes| {
+        timeline(
+            json!([{"type":1,"sessionSlots":[
+                {"scene":1,"quant":0,"lengthBeats":1,"notes":notes},
+                {"scene":0,"quant":2,"lengthBeats":1,"notes":[]}
+            ]}]),
+            json!({"launchQuant":0}),
+        )
+    };
+    let old = prepare(json!([{"pitch":60,"start":0,"length":0.9,"channel":7,
+        "velocity":0.8,"mpe":{"pressure":[0.0,0.5,0.75,0.9]}}]));
+    let cleared = prepare(json!([]));
+    let mut player = old.new_player();
+    player.queue_slot(&old, 0, 1).unwrap();
+    let mut events = vec![];
+    player
+        .process(&old, 125, |event| events.push(event))
+        .unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e.kind, MidiEventKind::NoteOn { pitch: 60, .. }))
+    );
+    assert!(events.iter().any(|e| matches!(
+        e.kind,
+        MidiEventKind::Expression {
+            dimension: ExpressionDimension::Pressure,
+            ..
+        }
+    )));
+    player.queue_slot(&old, 0, 0).unwrap();
+    assert!(player.rebind_resized_slot(&old, &cleared, &mut cleared.new_player(), (0, 1)));
+    events.clear();
+    player
+        .process(&cleared, 125, |event| events.push(event))
+        .unwrap();
+    assert_eq!(player.active_slot_position(&cleared, 0), Some(0.5));
+    assert_eq!(player.pending_slot(0), Some(0));
+    assert!(
+        events
+            .iter()
+            .any(|e| e.channel == 6 && matches!(e.kind, MidiEventKind::AllNotesOff))
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e.kind, MidiEventKind::NoteOn { .. }))
+    );
+    assert!(player.rebind_resized_slot(&cleared, &old, &mut old.new_player(), (0, 1)));
+    events.clear();
+    player.process(&old, 1, |event| events.push(event)).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e.kind, MidiEventKind::NoteOn { pitch: 60, .. }))
+    );
+    assert!(events.iter().any(|e| matches!(
+        e.kind,
+        MidiEventKind::Expression {
+            dimension: ExpressionDimension::Pressure,
+            ..
+        }
+    )));
+}
+
+#[test]
 fn resizing_an_active_midi_slot_releases_old_notes_and_chases_the_new_loop_phase() {
     let prepare = |length| {
         timeline(
