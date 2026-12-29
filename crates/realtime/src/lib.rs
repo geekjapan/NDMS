@@ -2058,7 +2058,7 @@ impl AudioEndpoint {
                 .as_mut()
                 .expect("active graph")
                 .renderer
-                .begin_master_pan_callback(callback_frames - pre_roll);
+                .begin_device_output_callback(callback_frames - pre_roll);
             let mut scratch = [[0.0; 2]; SCRATCH_FRAMES];
             let mut cue = [[0.0; 2]; SCRATCH_FRAMES];
             for chunk in output.chunks_mut(channels.saturating_mul(SCRATCH_FRAMES)) {

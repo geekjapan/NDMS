@@ -433,8 +433,12 @@ impl Renderer {
 
 // RenderGraphExecutor::beginParallelSegment targets half the available time
 // per lane, with a quarter-period floor. Never poll past the actual deadline.
-pub(crate) fn worker_time_left(period: Duration, elapsed: Duration, spent: Duration) -> Duration {
-    let serial = elapsed.saturating_sub(spent);
+pub(crate) fn worker_time_left(
+    period: Duration,
+    serial: Duration,
+    elapsed: Duration,
+    spent: Duration,
+) -> Duration {
     let target = (period / 4).max(period.saturating_sub(serial)) / 2;
     target
         .saturating_sub(spent)
@@ -442,7 +446,7 @@ pub(crate) fn worker_time_left(period: Duration, elapsed: Duration, spent: Durat
 }
 
 fn lookahead_time(period: Duration, foreground: Duration) -> Duration {
-    worker_time_left(period, foreground, Duration::ZERO)
+    worker_time_left(period, foreground, foreground, Duration::ZERO)
 }
 
 fn instrument_eligible(source: &TrackSource, track: &serde_json::Value) -> bool {
@@ -500,7 +504,14 @@ mod tests {
     #[test]
     fn hosted_inserts_share_the_grant_and_respect_the_device_deadline() {
         let time = Duration::from_micros;
-        let remaining = |elapsed, spent| worker_time_left(time(1000), time(elapsed), time(spent));
+        let remaining = |elapsed, spent| {
+            worker_time_left(
+                time(1000),
+                time(elapsed - spent),
+                time(elapsed),
+                time(spent),
+            )
+        };
         // 400 µs serial work and 200 µs spent on earlier hosted replies.
         assert_eq!(remaining(600, 200), time(100));
         assert_eq!(remaining(700, 300), time(0));
