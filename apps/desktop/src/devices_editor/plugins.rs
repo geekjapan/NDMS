@@ -751,6 +751,11 @@ impl PluginInspector {
                 None
             }
             Ok(HostEvent::Window { open }) => {
+                ctx.request_repaint();
+                // A project snapshot can queue Reopen before we see the previous window close.
+                if !open && editor.phase == Phase::Opening {
+                    return None;
+                }
                 if !open {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
@@ -761,7 +766,6 @@ impl PluginInspector {
                         Phase::EditorClosed
                     };
                 }
-                ctx.request_repaint();
                 None
             }
             Ok(HostEvent::Info {

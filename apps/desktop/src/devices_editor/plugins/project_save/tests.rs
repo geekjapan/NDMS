@@ -644,7 +644,12 @@ fn project_save_reopens_parameters_if_the_previous_native_view_is_unavailable() 
     assert!(
         tree.nodes
             .iter()
-            .any(|(_, node)| node.label() == Some("Restored gain"))
+            .any(|(_, node)| node.label().or(node.value()) == Some("Restored gain")),
+        "visible text {:?}",
+        tree.nodes
+            .iter()
+            .filter_map(|(_, node)| node.label().or(node.value()))
+            .collect::<Vec<_>>()
     );
     assert_eq!(
         saved_state(&copy).as_deref(),
