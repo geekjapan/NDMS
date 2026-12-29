@@ -44,6 +44,9 @@ mod pan_law;
 #[path = "exchange/piano_midi_preview.rs"]
 mod piano_midi_preview;
 
+#[path = "exchange/take_tempo.rs"]
+mod take_tempo;
+
 #[path = "exchange/workgroup.rs"]
 mod workgroup;
 
