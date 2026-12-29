@@ -5690,3 +5690,6 @@ mod midi_routing_tests {
 
 #[cfg(all(test, target_os = "macos"))]
 mod gamepad_tests;
+
+#[cfg(all(test, any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+mod keyboard_tests;
