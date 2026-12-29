@@ -581,3 +581,36 @@ fn write_sfz(root: &Path, source: &Path) -> std::path::PathBuf {
     .unwrap();
     wav
 }
+
+#[test]
+fn mosaic_imports_and_relinks_a_soundfont_over_128_mib() {
+    let folder = tempfile::tempdir().unwrap();
+    let small = folder.path().join("small.sf2");
+    let large = folder.path().join("large.sf2");
+    let mut font = synthetic_sf2();
+    fs::write(&small, &font).unwrap();
+    // Other presets' audio, which this one never reads. The file stays sparse.
+    let unused = 129 * 1024 * 1024_u32;
+    font.extend(b"JUNK");
+    font.extend(unused.to_le_bytes());
+    let length = font.len() as u32 + unused;
+    font[4..8].copy_from_slice(&(length - 8).to_le_bytes());
+    fs::write(&large, &font).unwrap();
+    let file = fs::OpenOptions::new().write(true).open(&large).unwrap();
+    file.set_len(length.into()).unwrap();
+
+    let options = MosaicImportOptions::Sf2("0:5".into());
+    let [expected, imported] = [&small, &large].map(|path| {
+        let source = File::open(path).unwrap();
+        let (preset, report) =
+            prepare_script_mosaic_import(&options, source, |_| unreachable!(), || false).unwrap();
+        (preset.script_snapshot().unwrap(), report)
+    });
+    assert_eq!(imported, expected);
+
+    let linked =
+        "mosaic 1\nsource sf2 large.sf2 0:5\nfile large.sf2 sf2=0\ngroup name=A\nzone f=0 g=0\n";
+    let layout = ndms_instruments::MosaicLayout::read(linked).unwrap();
+    let copied = layout.copy_soundfont_samples(&large, File::open(&large).unwrap(), || false);
+    assert_eq!(copied.unwrap().len(), 1);
+}

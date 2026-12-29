@@ -9,8 +9,7 @@ use std::sync::Arc;
 
 use ndms_instruments::mosaic_sfz::convert_sfz;
 use ndms_instruments::soundfont::{
-    MAX_SF2_INPUT_BYTES, Sf2Preset, Sf2PresetSelector, label_mosaic_import,
-    prepare_mosaic_soundfont,
+    Sf2Preset, Sf2PresetSelector, label_mosaic_import, prepare_mosaic_soundfont,
 };
 use ndms_media::{Audio, WavReader};
 use ndms_project::PreparedAudio;
@@ -414,8 +413,10 @@ fn stage(
     let script = matches!(audience, ImportAudience::Script);
     let (program, samples, parameters, report) = match options {
         MosaicImportOptions::Sf2(preset) => {
-            let bytes = read_bytes(source, MAX_SF2_INPUT_BYTES)?;
-            let import = prepare_mosaic_soundfont(&bytes, "SoundFont", preset_selector(preset)?)
+            if !source.metadata().is_ok_and(|m| m.is_file()) {
+                return Err(INPUT_FAILED);
+            }
+            let import = prepare_mosaic_soundfont(source, "SoundFont", preset_selector(preset)?)
                 .map_err(|error| match error {
                     ndms_instruments::soundfont::Sf2ImportError::PresetNotFound => {
                         "The requested SF2 preset does not exist"

@@ -8,7 +8,7 @@ use std::io::Read;
 
 use ndms_instruments::mosaic_sfz::{SfzSummary, convert_sfz};
 use ndms_instruments::soundfont::{
-    MAX_SF2_INPUT_BYTES, Sf2Preset, Sf2PresetSelector, prepare_mosaic_soundfont, soundfont_presets,
+    Sf2Preset, Sf2PresetSelector, prepare_mosaic_soundfont, soundfont_presets,
 };
 use ndms_media::WavReader;
 use ndms_project::PreparedAudio;
@@ -330,9 +330,8 @@ pub(super) fn prepare(
         if paths.len() != 1 {
             return Err("Select one SoundFont at a time.".into());
         }
-        let bytes = read_file(file, MAX_SF2_INPUT_BYTES)?;
-        check()?;
-        let presets = soundfont_presets(std::io::Cursor::new(&bytes)).map_err(|e| e.to_string())?;
+        let length = file.metadata().map_err(|e| e.to_string())?.len();
+        let presets = soundfont_presets(&file).map_err(|e| e.to_string())?;
         let current = match choice {
             Choice::Default => 0,
             Choice::Preset(index) => presets
@@ -348,9 +347,9 @@ pub(super) fn prepare(
         let index = presets[current].index;
         let picker = Picker::new(paths, Menu::SoundFont { presets, current });
         update(Update::Picker(picker.clone()));
-        update(Update::Read(1, bytes.len() as u64));
+        update(Update::Read(1, length));
         check()?;
-        let import = prepare_mosaic_soundfont(&bytes, name, Sf2PresetSelector::Index(index))
+        let import = prepare_mosaic_soundfont(&file, name, Sf2PresetSelector::Index(index))
             .map_err(|e| e.to_string())?;
         let mut samples = Vec::new();
         for audio in import.samples {
