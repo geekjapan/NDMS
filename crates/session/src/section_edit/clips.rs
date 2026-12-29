@@ -79,7 +79,7 @@ pub(super) fn apply(
     remap: &Remap,
     remap_takes: bool,
 ) -> Result<(), SessionError> {
-    let mut media = Media::new(&edit.document, TempoMap::from_manifest(&edit.manifest)?);
+    let mut media = Media::new(&edit.document, edit.audio_clock()?);
     let mut take_ids = remap_takes.then(|| takes::Identities::new(&edit.manifest));
     let Some(tracks) = edit
         .manifest

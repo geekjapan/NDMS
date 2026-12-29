@@ -21,6 +21,7 @@ use crate::freeze::{
     nota_track_bounce_range_begin, nota_track_freeze_begin, nota_track_freeze_cancel,
     nota_track_paste_audio_frames,
 };
+use crate::sections::nota_arrangement_insert_time;
 use crate::state::MASTER_TRACK_ID as MASTER;
 use crate::transport::nota_transport_set_loop;
 use crate::transport::tempo::TARGET as TEMPO;
@@ -112,10 +113,14 @@ impl Rig {
         );
     }
 
-    /// Take the tempo over by hand, as moving the BPM box during a tempo lane does.
-    fn hold(&self, bpm: f64) {
+    fn touch_tempo(&self) {
         self.spin();
         unsafe { nota_track_begin_automation_write(self.engine, MASTER, TEMPO, -1, -1, null(), 1) };
+    }
+
+    /// Take the tempo over by hand, as moving the BPM box during a tempo lane does.
+    fn hold(&self, bpm: f64) {
+        self.touch_tempo();
         assert_eq!(nota_transport_set_bpm(self.engine, bpm), NotaResult::Ok);
         self.spin();
     }
@@ -442,4 +447,38 @@ fn a_cut_within_the_first_frame_leaves_no_piece() {
         &rig.clips(),
         &[[1.9, 1.501_263_339_609_8, 52_349., 43_651.]],
     );
+}
+
+#[test]
+fn time_inserted_under_a_held_tempo_cuts_on_that_tempo() {
+    let rig = Rig::with_clip(RISING);
+    rig.hold(77.0);
+    assert_eq!(
+        nota_arrangement_insert_time(rig.engine, 2.1, 0.7, 1),
+        NotaResult::Ok
+    );
+    // Nota's copy is one frame shorter: it drops the fraction of its length a second time.
+    clips_near(
+        &rig.clips(),
+        &[
+            [0.25, 1.849_978_472_222_2, 0.0, 69_194.0],
+            [2.1, 0.700_004_861_111_1, 43_012.0, 26_182.0],
+            [2.8, 0.716_688_194_444_4, 69_194.0, 26_806.0],
+        ],
+    );
+
+    // A touch alone holds the 90 BPM at the playhead (holdTempo, EngineTransport.cpp:176).
+    let rig = Rig::with_clip(RISING);
+    rig.touch_tempo();
+    assert_eq!(
+        nota_arrangement_insert_time(rig.engine, 2.1, 0.7, 0),
+        NotaResult::Ok
+    );
+    clips_near(
+        &rig.clips(),
+        &[[0.25, 1.85, 0.0, 59_200.0], [2.8, 1.15, 59_200.0, 36_800.0]],
+    );
+    access(rig.engine, (), (), |e| {
+        assert_eq!(e.document().manifest()["transport"]["bpm"], 120.0);
+    });
 }

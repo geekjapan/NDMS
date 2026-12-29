@@ -237,6 +237,13 @@ impl ProjectSession {
         )
     }
 
+    /// Hold the tempo at the project BPM without editing its lane.
+    pub fn hold_tempo(&mut self, expected: Stamp) -> Result<Stamp, SessionError> {
+        self.apply_with_overrides(expected, std::iter::once(ManualTarget::Tempo), |_| {
+            Ok(expected)
+        })
+    }
+
     /// A manual control move takes over an existing curve until explicitly re-enabled.
     pub fn apply_manual(
         &mut self,

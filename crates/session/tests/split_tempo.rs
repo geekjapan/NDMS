@@ -309,6 +309,30 @@ fn a_held_tempo_decides_where_the_cut_falls() {
 }
 
 #[test]
+fn a_held_tempo_decides_where_inserted_time_cuts() {
+    let (_root, mut session) = project(json!({"startBeat":0.25}), &ramp());
+    session
+        .apply_with_manual_tempo(session.stamp(), &[Command::SetTempo { bpm: 77. }])
+        .unwrap();
+    let before = session.document().manifest().clone();
+    let insert = Command::InsertArrangementTime {
+        at_beat: 2.1,
+        length_beats: 0.7,
+        duplicate: false,
+    };
+    session.apply(session.stamp(), &[insert]).unwrap();
+    let [left, right] = &clips(&session)[..] else {
+        panic!("expected two clips");
+    };
+    assert_eq!(left["lengthFrames"], 69_194);
+    near(&right["startBeat"], 2.8);
+    near(&right["sourceOffsetFrames"], 69_194.);
+    assert_eq!(right["lengthFrames"], 26_806);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+}
+
+#[test]
 fn retained_clips_are_cut_on_the_clock_they_were_recorded_with() {
     let clip = with(warped(), retained(0.25, [1. / 6., 3.376_031_700_982_149_4]));
     let (_root, mut session) = project(clip, &remapped());
