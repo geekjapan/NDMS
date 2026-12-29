@@ -307,3 +307,125 @@ fn window_only_edits_keep_marker_extensions_but_replacing_a_marker_still_fails()
     session.redo(session.stamp()).unwrap();
     assert_eq!(session.document().manifest(), &expected);
 }
+
+#[test]
+fn editing_the_material_keeps_loop_phase_split_timing_and_audio_across_history() {
+    for warped in [false, true] {
+        let mut extra = shaped();
+        extra["warpEnabled"] = json!(i32::from(warped));
+        extra["reversed"] = json!(true);
+        extra["loop"] = json!({"begin":0.125,"end":0.875,"duration":4.0,"offset":1.75,"custom":17});
+        let (root, mut session, clip) = fixture(extra);
+        session
+            .apply(
+                session.stamp(),
+                &[Command::SplitAudioClipAtBeat {
+                    clip,
+                    beat: 0.5,
+                    fade_at_cut: false,
+                }],
+            )
+            .unwrap();
+        let right = session
+            .clip_id(session.track_id(0).unwrap(), ClipKind::Audio, 1)
+            .unwrap();
+        let before = session.document().manifest().clone();
+        let original = render(session.document());
+        let change = if warped {
+            Command::SetAudioClipWarpWindow {
+                clip: right,
+                warp: ndms_session::ClipWarp {
+                    beats: 4.,
+                    markers: [(0., 0.), (1.25, 20000.), (4., 48000.)]
+                        .map(|(beat, source_frame)| ndms_session::WarpMarker { beat, source_frame })
+                        .to_vec(),
+                },
+                play_window: [0.5, 3.5],
+            }
+        } else {
+            Command::SetAudioClipTrim {
+                clip: right,
+                source_offset_frames: 2400.,
+                length_frames: 42000,
+            }
+        };
+        session.apply(session.stamp(), &[change]).unwrap();
+        let after = session.document().manifest().clone();
+        let clips = &after["tracks"][0]["audioClips"];
+        let prior = &before["tracks"][0]["audioClips"];
+        assert_eq!(clips[0], prior[0]);
+        for key in [
+            "loop",
+            "loopTiming",
+            "adsr",
+            "panEnvelope",
+            "volumeEnvelope",
+            "extension",
+            "reversed",
+        ] {
+            assert_eq!(clips[1][key], prior[1][key]);
+        }
+        assert!(clips[1]["loopTiming"].is_object());
+        let changed = render(session.document());
+        assert_eq!(&changed[..12000], &original[..12000]);
+        assert!(changed[12000..] != original[12000..]);
+        let saved = root.path().join("loop.nota");
+        ndms_storage::save_as(session.document(), &saved).unwrap();
+        assert!(render(&ProjectDocument::open(&saved).unwrap()) == changed);
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+        assert!(render(session.document()) == original);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &after);
+        assert!(render(session.document()) == changed);
+    }
+}
+
+#[test]
+fn editing_split_warp_markers_cannot_escape_the_retained_source_window() {
+    for reversed in [false, true] {
+        let (_root, mut session, clip) = fixture(json!({"warpEnabled":1,"reversed":reversed}));
+        session
+            .apply(
+                session.stamp(),
+                &[Command::SplitAudioClipAtBeat {
+                    clip,
+                    beat: 1.,
+                    fade_at_cut: false,
+                }],
+            )
+            .unwrap();
+        let before = session.document().manifest().clone();
+        let warp = ndms_session::ClipWarp {
+            beats: 4.,
+            markers: [(0., 0.), (1.25, 20000.), (4., 48000.)]
+                .map(|(beat, source_frame)| ndms_session::WarpMarker { beat, source_frame })
+                .to_vec(),
+        };
+        let trim = |play_window| Command::SetAudioClipWarpWindow {
+            clip,
+            warp: warp.clone(),
+            play_window,
+        };
+        for edit in [
+            trim([0., 1.]),
+            trim([0.5, 0.]),
+            Command::SetAudioClipWarp { clip, warp: None },
+        ] {
+            assert!(session.apply(session.stamp(), &[edit]).is_err());
+            assert_eq!(session.document().manifest(), &before);
+        }
+        session.apply(session.stamp(), &[trim([0.5, 3.5])]).unwrap();
+        let after = session.document().manifest().clone();
+        let edited = &after["tracks"][0]["audioClips"][0];
+        assert_eq!(edited["warpMarkers"][1]["beat"], 1.25);
+        assert_eq!(
+            edited["warpSourceWindow"],
+            before["tracks"][0]["audioClips"][0]["warpSourceWindow"]
+        );
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &after);
+    }
+}
