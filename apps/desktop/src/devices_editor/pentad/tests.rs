@@ -275,3 +275,148 @@ fn pentad_vintage_seed_rerolls_are_undoable_and_survive_reopen() {
     dock.session.apply(dock.session.stamp(), &changes).unwrap();
     assert_ne!(render(&dock.session), rerolled);
 }
+
+#[test]
+fn pentad_dock_reads_the_active_voices_and_mixer_from_the_prepared_renderer() {
+    use crate::playback::DeviceMeters;
+    use ndms_realtime::GraphStamp;
+    let mut dock = Dock::new();
+    dock.press("Voices");
+    dock.change("10", "polyphony", 0.5);
+    dock.press("Mixer");
+    dock.change("×5", "unison", 1.);
+    let stamp = dock.session.stamp();
+    let mut renderer = ndms_engine::Renderer::prepare(dock.session.document(), 48000).unwrap();
+    dock.editor.device_meters = DeviceMeters::observe(
+        &mut renderer,
+        GraphStamp {
+            generation: stamp.generation,
+            revision: stamp.revision,
+        },
+    )
+    .unwrap();
+    renderer.process_live_preview(&mut [[0.; 2]; 128], None);
+    dock.position("0/10 voices");
+    strike(&mut renderer);
+    dock.position("5/10 voices");
+    let mut scope = [0.; 28];
+    let (data, _, _) = dock
+        .editor
+        .device_meters
+        .as_ref()
+        .unwrap()
+        .read(
+            &dock.session,
+            dock.session.track_id(0).unwrap(),
+            &mut scope,
+            &mut [],
+        )
+        .unwrap();
+    assert!(data[4] > 0.);
+    dock.position(&format!("Sum {:.1} dB", 20. * (data[4] * 0.6).log10()));
+    dock.change("×2", "unison", 0.5);
+    let (stale, _) = dock.frame(vec![]);
+    assert!(editor::find_text_position(&stale.shapes, "5/10 voices").is_none());
+}
+
+#[test]
+fn pentad_strip_only_lights_reported_voice_slots() {
+    let ctx = editor::test_context();
+    let mut scope = [0.; 28];
+    scope[0] = 16.;
+    scope[1] = 2.;
+    scope[8 + 3] = 0.17;
+    scope[8 + 14] = 0.8;
+    let cells = |n| {
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(214.);
+                    assert_eq!(ui.available_width(), 214.);
+                    super::meters::voices(ui, &scope[..n], 1.);
+                });
+            });
+        });
+        output
+            .shapes
+            .into_iter()
+            .filter_map(|s| match s.shape {
+                egui::Shape::Rect(r)
+                    if r.stroke.color == crate::theme::AMBER
+                        || r.stroke.color == crate::theme::LINE =>
+                {
+                    Some(r)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(cells(8).is_empty());
+    let cells = cells(28);
+    assert_eq!(cells.len(), 16);
+    assert_eq!(
+        cells
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.stroke.color == crate::theme::AMBER)
+            .map(|(i, _)| i)
+            .collect::<Vec<_>>(),
+        [3, 14]
+    );
+    assert_ne!(cells[3].fill, cells[14].fill);
+    assert!(cells.last().unwrap().rect.right() - cells[0].rect.left() <= 214.01);
+}
+
+#[test]
+fn all_pentad_factory_patches_render_and_survive_a_user_preset_round_trip() {
+    use ndms_session::preset::{self, PresetPatch, PresetTarget};
+    let mut dock = Dock::new();
+    let track = dock.session.track_id(0).unwrap();
+    let apply = |patch| Command::ApplyDevicePreset {
+        target: PresetTarget::InPlace { track, index: 0 },
+        patch,
+        tag: None,
+    };
+    let mut count = 0;
+    for preset in preset::factory_catalog()
+        .iter()
+        .filter(|p| p.kind == DeviceKind::Instrument && p.builtin_kind == 14)
+    {
+        let patch = preset.patch(true).unwrap();
+        let expected = patch.values.iter().map(|v| v.unwrap()).collect::<Vec<_>>();
+        dock.session
+            .apply(dock.session.stamp(), &[apply(patch)])
+            .unwrap();
+        let (kind, settings) =
+            preset::capture(&dock.session, track, DeviceKind::Instrument, 0).unwrap();
+        assert_eq!(kind, 14);
+        assert_eq!(settings, expected, "{}", preset.id);
+        let played = render(&dock.session);
+        let user = PresetPatch::from_values(
+            DeviceKind::Instrument,
+            kind,
+            &settings.into_iter().map(f64::from).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let device = dock
+            .session
+            .device_id(track, DeviceKind::Instrument, 0)
+            .unwrap();
+        dock.session
+            .apply(
+                dock.session.stamp(),
+                &[Command::SetDeviceParameter {
+                    device,
+                    index: index("volume"),
+                    value: 0.,
+                }],
+            )
+            .unwrap();
+        dock.session
+            .apply(dock.session.stamp(), &[apply(user)])
+            .unwrap();
+        assert_eq!(render(&dock.session), played, "{}", preset.id);
+        count += 1;
+    }
+    assert_eq!(count, 40);
+}

@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
 mod fields;
+mod meters;
 pub(super) use fields::{Format, definition};
 
 pub(super) const KIND: i32 = 14;
@@ -76,6 +77,10 @@ pub(super) fn show(
             ui.spacing_mut().item_spacing = egui::vec2(4., 3.);
             ui.spacing_mut().button_padding = egui::vec2(4., 2.);
             ui.spacing_mut().interact_size = egui::vec2(32., 18.);
+            if !live.scope.is_empty() {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(32));
+            }
             let key = ui.id().with("tabs");
             let (mut center, mut right) = ui
                 .data(|d| d.get_temp::<(Center, Right)>(key))
@@ -92,7 +97,7 @@ pub(super) fn show(
                     });
                     ui.vertical(|ui| {
                         ui.set_width(210.);
-                        panel.right(ui, &mut right);
+                        panel.right(ui, &mut right, live.scope);
                     });
                 });
             } else {
@@ -100,7 +105,7 @@ pub(super) fn show(
                 ui.separator();
                 panel.center(ui, &mut center, &live);
                 ui.separator();
-                panel.right(ui, &mut right);
+                panel.right(ui, &mut right, live.scope);
             }
             ui.data_mut(|d| d.insert_temp(key, (center, right)));
         },
@@ -288,7 +293,10 @@ impl Panel<'_> {
         });
         ui.separator();
         ui.push_id("center", |ui| match tab {
-            Center::Oscillators => self.oscillators(ui),
+            Center::Oscillators => {
+                self.oscillators(ui);
+                meters::voices(ui, live.scope, self.value("polyphony"));
+            }
             Center::Filter => {
                 ui.label(theme::secondary("4-pole LP · 24 dB/oct"));
                 filter_graph::show(
@@ -439,7 +447,7 @@ impl Panel<'_> {
         ui.horizontal_wrapped(|ui| self.field(ui, "wmmix", "LFO → Noise"));
     }
 
-    fn right(&mut self, ui: &mut Ui, tab: &mut Right) {
+    fn right(&mut self, ui: &mut Ui, tab: &mut Right, scope: &[f32]) {
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(tab, Right::Mixer, "Mixer");
             ui.selectable_value(tab, Right::Output, "Output");
@@ -462,6 +470,7 @@ impl Panel<'_> {
                 ui.separator();
                 self.choices(ui, "unison", "Unison");
                 ui.horizontal_wrapped(|ui| self.field(ui, "unidetune", "Detune"));
+                meters::sum(ui, scope);
             }
             Right::Output => {
                 ui.horizontal_wrapped(|ui| self.field(ui, "volume", "Volume"));
