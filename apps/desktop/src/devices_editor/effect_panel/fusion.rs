@@ -12,7 +12,7 @@ use super::{
 };
 use crate::{
     devices_editor::parameters::cv_control_region,
-    theme::{AMBER, DANGER, GRID, INK, MUTED, WARNING, color as themed, role_color},
+    theme::{DANGER, GRID, WARNING, color as themed, role, role_color},
 };
 
 const MORPH: usize = 2;
@@ -257,22 +257,20 @@ fn pad(ui: &mut Ui, panel: &mut Panel<'_>) {
     );
     let painter = ui.painter_at(plot.rect);
     let lines = if area.width() < 210.0 { 15 } else { 31 };
+    // FusionPadControl.cs:86-183
+    let [active, base] = [role("Accent").gamma_multiply_u8(0x88), role("VizGrid")];
     for i in 0..lines {
         let u = i as f32 / (lines - 1) as f32;
         let at = egui::lerp(area.x_range(), 0.04 + 0.92 * u);
         let half = area.height() * (0.035 + 0.4 * (2.0 * u - 1.0).abs());
-        let ink = if (u - x).abs() < 0.06 {
-            AMBER.gamma_multiply(0.55)
-        } else {
-            GRID
-        };
+        let ink = if (u - x).abs() < 0.06 { active } else { base };
         painter.vline(
             at,
             area.center().y - half..=area.center().y + half,
             Stroke::new(1.0, ink),
         );
     }
-    let guide = Stroke::new(1.0, AMBER.gamma_multiply(0.30));
+    let guide = Stroke::new(1.0, role("Accent").gamma_multiply_u8(0x40));
     painter.vline(cursor.x, area.y_range(), guide);
     painter.hline(area.x_range(), cursor.y, guide);
     if area.width() >= 55.0 {
@@ -297,12 +295,16 @@ fn pad(ui: &mut Ui, panel: &mut Panel<'_>) {
                 align,
                 text,
                 FontId::proportional(10.0),
-                if weight > 0.55 { INK } else { MUTED },
+                if weight > 0.55 {
+                    role("TextPrimary")
+                } else {
+                    role("TextAxis")
+                },
             );
         }
     }
-    painter.circle_stroke(cursor, 5.0, Stroke::new(2.0, AMBER));
-    painter.circle_filled(cursor, 1.5, AMBER);
+    painter.circle_stroke(cursor, 5.0, Stroke::new(2.0, role("Accent")));
+    painter.circle_filled(cursor, 1.5, role("Accent"));
     ui.horizontal_wrapped(|ui| {
         ui.label(format!("Morph {:.0}%", y * 100.0));
         ui.label(format!("X-fade {:.0}%", x * 100.0));
@@ -329,14 +331,15 @@ fn transients(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
                     )
                 })
                 .collect();
-            painter.add(egui::Shape::line(points, Stroke::new(1.5, AMBER)));
+            // NotaGraph.cs:53
+            painter.add(egui::Shape::line(points, Stroke::new(1.5, role("VizInk"))));
         } else if area.width() >= 100.0 {
             painter.text(
                 area.center(),
                 Align2::CENTER_CENTER,
                 "No formant signal",
                 FontId::proportional(11.0),
-                MUTED,
+                role("TextMuted"),
             );
         }
     }
@@ -415,14 +418,14 @@ fn parameter_bar(
     painter.rect_filled(
         Rect::from_min_size(area.min, egui::vec2(width, area.height())),
         2,
-        AMBER.gamma_multiply(0.20),
+        role("Accent").gamma_multiply(0.20),
     );
     painter.text(
         area.left_center() + egui::vec2(5.0, 0.0),
         Align2::LEFT_CENTER,
         name,
         FontId::proportional(11.0),
-        MUTED,
+        role("TextTertiary"), // DeviceCardKit.cs:135
     );
     if area.width() >= 130.0 {
         painter.text(
@@ -430,7 +433,7 @@ fn parameter_bar(
             Align2::RIGHT_CENTER,
             format(value),
             FontId::monospace(11.0),
-            INK,
+            role("TextSecondary"),
         );
     }
 }
