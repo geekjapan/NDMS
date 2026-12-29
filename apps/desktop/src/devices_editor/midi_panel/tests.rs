@@ -277,6 +277,43 @@ fn arp_pointer_stroke_writes_one_undoable_lane_edit() {
 }
 
 #[test]
+fn chord_previews_the_last_input_after_release_and_revoices_it_on_edit() {
+    use crate::playback::DeviceMeters;
+    use ndms_engine::Renderer;
+    use ndms_realtime::GraphStamp;
+
+    let effect = MidiEffectKind::Chord;
+    let session = project(effect);
+    let track = session.track_id(0).unwrap();
+    let mut renderer = Renderer::prepare(session.document(), 48_000).unwrap();
+    let meters = DeviceMeters::observe(
+        &mut renderer,
+        GraphStamp {
+            generation: session.stamp().generation,
+            revision: session.stamp().revision,
+        },
+    )
+    .unwrap()
+    .unwrap();
+    let observer = meters.midi_effect(&session, track, 0).unwrap();
+    let ctx = test_context();
+    let draw = |events| frame(&ctx, &session, effect, Some(observer), events);
+    text_position(&draw(vec![]).0, "Result preview · C3  C3 E3 G3 B3");
+    renderer.process(&mut [[0.0; 2]; 256]);
+    text_position(&draw(vec![]).0, "Result held · C♯4  C♯4 F4 G♯4 C5");
+    for _ in 0..200 {
+        renderer.process(&mut [[0.0; 2]; 256]);
+    }
+    let (released, commands) = draw(vec![]);
+    assert!(commands.is_empty());
+    text_position(&released, "Result preview · C♯4  C♯4 F4 G♯4 C5");
+    let (edited, _) = draw(click(text_position(&released, "5th")));
+    text_position(&edited, "Result preview · C♯4  C♯4 G♯4");
+    let (other, _) = frame(&ctx, &session, effect, None, vec![]);
+    text_position(&other, "Result preview · C3  C3 E3 G3 B3");
+}
+
+#[test]
 fn random_readback_survives_midi_processor_handoff_and_stale_meter_is_hidden() {
     use crate::playback::DeviceMeters;
     use ndms_engine::Renderer;
