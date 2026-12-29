@@ -747,7 +747,11 @@ impl MidiRack {
                         );
                     }
                 },
-                |_| {},
+                |slot| {
+                    if let Some(readback) = &self.readback {
+                        readback.midi_output(index, slot);
+                    }
+                },
             );
             if let Some(readback) = &self.readback {
                 let activity = if active {

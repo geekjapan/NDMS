@@ -768,6 +768,16 @@ impl TrackMidi {
         })
     }
 
+    pub(crate) fn measure_racks(&self, block: u32) {
+        for stage in &self.stages {
+            if let MidiStage::Rack(_, rack) = stage
+                && let Some(readback) = rack.readback()
+            {
+                readback.measure(block);
+            }
+        }
+    }
+
     pub(crate) fn observe_racks(
         &mut self,
         mut register: impl FnMut(usize, ndms_racks::RackReadback),

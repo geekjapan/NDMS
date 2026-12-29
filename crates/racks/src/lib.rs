@@ -24,7 +24,7 @@ pub use hosted::{
 pub use instrument::{InstrumentRack, NoteTimelines};
 pub use loading_midi::{LoadingMidi, MAX_LOADING_REPLAY_EVENTS};
 pub use midi::MidiRack;
-pub use observation::RackReadback;
+pub use observation::{BlockPeak, ChainDevice, RackReadback};
 pub use preview::RackControl;
 
 pub use state::{
