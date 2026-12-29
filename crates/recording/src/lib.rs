@@ -10,6 +10,8 @@ mod project;
 mod spool;
 mod stream;
 
+pub use spool::{delete_journal, journal_size};
+
 pub use capture::{
     AudioInput, CaptureStream, MidiInput, MonitorInput, MonitorOutput, Recorder, RecordingSpan,
     SessionInput, monitor_pair, open, open_arrangement_with_midi_previews, open_rolling,
@@ -22,7 +24,7 @@ pub use performance::{
 };
 pub use preview::{PreviewNote, TakePreview};
 pub use project::{MidiReplay, SessionTempoAnchor, midi_recording_target, select_saved_audio_take};
-pub use spool::{AudioTake, Recording, Take, delete_journal, journal_size, recover};
+pub use spool::{AudioTake, Recording, Take, recover};
 
 use std::path::PathBuf;
 
