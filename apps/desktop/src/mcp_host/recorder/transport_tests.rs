@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use crate::mcp_host::appearance::http_tests::{assert_declined, call, result};
+use crate::midi_monitor::{hardware_for_test, poll_hardware_for_test};
 use crate::{Action, Desktop, Workspace, record::RecordingAction};
 use eframe::egui::{self, Context};
 use ndms_io::InputWriter;
@@ -194,9 +195,10 @@ fn f2195_stop_needs_both_grants_and_review_then_commits_the_input_take() {
 fn f2195_every_stop_surface_lands_the_same_take_and_keeps_earlier_history() {
     let ctx = Context::default();
     let mut outcomes = Vec::new();
-    for surface in ["screen", "remote", "mcp"] {
+    for surface in ["screen", "controller", "remote", "mcp"] {
         let tmp = tempfile::tempdir().unwrap();
-        let mut app = start(&ctx, tmp.path(), hardware_project());
+        let document = hardware_project();
+        let mut app = start(&ctx, tmp.path(), document.clone());
         app.mcp.host.allow_recorder = true;
         let original = manifest(&app).clone();
         let track = app.workspace.as_ref().unwrap().session.track_id(0).unwrap();
@@ -210,6 +212,12 @@ fn f2195_every_stop_surface_lands_the_same_take_and_keeps_earlier_history() {
         push(&mut app, &ctx, &mut input, 0, [0.125, -0.25]);
         match surface {
             "screen" => app.dispatch(Action::Stop, &ctx),
+            // The Stop key of a Mackie control surface, from its raw MIDI bytes.
+            "controller" => {
+                let (mut surface, _) = hardware_for_test(document.manifest().clone());
+                std::mem::swap(&mut app.midi_monitor, &mut surface.midi_monitor);
+                poll_hardware_for_test(&mut app, &ctx, &[[0x90, 93, 127], [0x90, 93, 0]], false);
+            }
             "remote" => app.remote_event(&ctx, ndms_remote::HostAction::Stop),
             _ => {
                 let reply = reviewed(&mut app, &ctx, "stop", "Approve stop");
