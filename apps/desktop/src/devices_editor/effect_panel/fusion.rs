@@ -258,12 +258,18 @@ fn pad(ui: &mut Ui, panel: &mut Panel<'_>) {
     let painter = ui.painter_at(plot.rect);
     let lines = if area.width() < 210.0 { 15 } else { 31 };
     // FusionPadControl.cs:86-183
-    let [active, base] = [role("Accent").gamma_multiply_u8(0x88), role("VizGrid")];
+    let accent = role("Accent");
+    let [active, near] = [0x88, 0x38].map(|wash| accent.gamma_multiply_u8(wash));
+    let base = role("VizGrid");
     for i in 0..lines {
         let u = i as f32 / (lines - 1) as f32;
         let at = egui::lerp(area.x_range(), 0.04 + 0.92 * u);
         let half = area.height() * (0.035 + 0.4 * (2.0 * u - 1.0).abs());
-        let ink = if (u - x).abs() < 0.06 { active } else { base };
+        let ink = match (u - x).abs() {
+            ..0.055 => active,
+            ..0.14 => near,
+            _ => base,
+        };
         painter.vline(
             at,
             area.center().y - half..=area.center().y + half,
