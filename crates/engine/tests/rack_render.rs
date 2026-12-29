@@ -786,3 +786,61 @@ fn operator_curves_reach_held_notes_in_song_and_rack_exports() {
         assert_eq!(plain, tap(&make(&track), 0, 8192, 128));
     }
 }
+
+#[test]
+fn automated_operator_release_is_audible_past_the_preset_tail() {
+    let folder = tempfile::tempdir().unwrap();
+    let init = include_bytes!("../../instruments/src/operator/reference/operator0.bin");
+    let mut rack = RackState::empty(RackKind::Instrument);
+    rack.chains.push(Chain {
+        instrument: Child {
+            kind: 9,
+            payload: Payload::Bytes(init.to_vec()),
+            ..Child::default()
+        },
+        ..Chain::default()
+    });
+    rack.mappings.push(ndms_racks::MacroMapping {
+        macro_index: 0,
+        chain: 0,
+        device: -1,
+        parameter: 33,
+        min: 1.0,
+        max: 0.0,
+        curve: 0,
+    });
+    rack.macro_values[0] = 0.65;
+    let bytes = rack.encode().unwrap();
+    let states = [("op.bin", init.as_slice()), ("rack.bin", bytes.as_slice())];
+    for (kind, file, id) in [
+        (9, "op.bin", "drel"),
+        (3, "rack.bin", "drel"),
+        (3, "rack.bin", "macro1"),
+    ] {
+        let mut track = instrument(kind, file, json!([note(69, 127, 0, 5700)]));
+        let make = |track: &Value| {
+            Renderer::prepare(&project(folder.path(), json!([track]), &states), RATE).unwrap()
+        };
+        let plain_end = make(&track).duration_frames();
+        let mut lane = json!({"target":3, "deviceIndex":-1, "pluginParamId":id,
+            "points":[{"beat":0,"value":if id == "macro1" {0.25} else {0.75}}]});
+        if kind == 3 && id == "drel" {
+            lane["chain"] = json!(0);
+            lane["slot"] = json!(-1);
+        }
+        track["automation"] = json!([lane]);
+        let mut renderer = make(&track);
+        let end = renderer.duration_frames();
+        assert!(
+            end > plain_end + 8000,
+            "kind {kind} {id}: {end} vs {plain_end}"
+        );
+        let audio = renderer.render(end as usize, 127).unwrap();
+        assert!(
+            audio.frames[plain_end as usize..]
+                .iter()
+                .any(|x| x[0].abs() > 0.001)
+        );
+        assert_eq!(audio.frames.last(), Some(&[0.0; 2]));
+    }
+}

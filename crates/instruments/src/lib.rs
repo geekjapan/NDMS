@@ -143,6 +143,15 @@ pub fn named_automation_parameter(kind: i32, index: usize) -> Option<&'static st
     }
 }
 
+/// Upper bound for the part of a voice release controlled by a normalized lane.
+pub fn automation_release_frames(kind: i32, index: usize, peak: f32, sample_rate: f64) -> u64 {
+    let (min, max) = match (kind, named_automation_parameter(kind, index)) {
+        (9, Some("arel" | "brel" | "crel" | "drel")) => (0.002, 8.0),
+        _ => return 0,
+    };
+    dsp::release_frames(dsp::rate(peak.clamp(0.0, 1.0), min, max, sample_rate))
+}
+
 /// Normalized CV targets with a voice-safe setter and a fixed render tail.
 pub fn cv_parameter_id(kind: i32, index: usize) -> Option<&'static str> {
     named_automation_parameter(kind, index).filter(|id| {

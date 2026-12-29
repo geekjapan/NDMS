@@ -233,6 +233,7 @@ pub(super) fn renderer(
                 doc,
                 &processing_doc.manifest()["tracks"][index],
                 &instrument,
+                sample_rate,
                 &location,
             )?;
             let chain = TrackMidi::prepare(doc, track, sample_rate, &tempo, &location, custom)?;
@@ -490,9 +491,14 @@ pub(super) fn renderer(
                     });
                 tail = tail.max(
                     midi_tail
-                        .checked_add(source.instrument.tail_frames(max_note_beats).ok_or_else(
-                            || unsupported("Instrument", "unbounded rack MIDI effect tail"),
-                        )?)
+                        .checked_add(
+                            source
+                                .automation
+                                .tail_frames(&source.instrument, max_note_beats)
+                                .ok_or_else(|| {
+                                    unsupported("Instrument", "unbounded rack MIDI effect tail")
+                                })?,
+                        )
                         .ok_or_else(|| {
                             RenderError::InvalidSetting(
                                 "instrument tail exceeds the timeline".into(),

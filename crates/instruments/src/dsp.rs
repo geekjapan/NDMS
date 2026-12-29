@@ -236,10 +236,14 @@ pub struct Adsr {
 
 impl Adsr {
     pub fn tail_frames(&self) -> u64 {
-        // Near a level of 1, rounding a subtraction can lose half of one f32 step.
-        let minimum_step = (f64::from(self.release) - f64::from(f32::EPSILON) * 0.25).max(0.0);
-        ((1.0 / minimum_step).ceil() as u64).saturating_add(1)
+        release_frames(self.release)
     }
+}
+
+pub(crate) fn release_frames(release: f32) -> u64 {
+    // Near a level of 1, rounding a subtraction can lose half of one f32 step.
+    let minimum_step = (f64::from(release) - f64::from(f32::EPSILON) * 0.25).max(0.0);
+    ((1.0 / minimum_step).ceil() as u64).saturating_add(1)
 }
 
 pub fn exp_map(value: f32, lo: f64, hi: f64) -> f64 {
