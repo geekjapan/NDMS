@@ -210,6 +210,7 @@ pub(super) struct Vintage {
     filters: [[Biquad; 6]; 2],
     os: Oversampler,
     output: Ramp,
+    ramp_frames: usize,
     power: [f64; 2],
     compensation: f32,
     feed_peak: f32,
@@ -242,6 +243,7 @@ impl Vintage {
             filters: Default::default(),
             os: Default::default(),
             output: Default::default(),
+            ramp_frames: 0,
             power: [0.0; 2],
             compensation: 1.0,
             feed_peak: 0.0,
@@ -419,7 +421,12 @@ impl Processor for Vintage {
         self.feed_peak = 0.0;
     }
 
+    fn set_ramp_frames(&mut self, frames: usize) {
+        self.ramp_frames = frames;
+    }
+
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
+        let ramp = crate::take_ramp_frames(&mut self.ramp_frames, frames.len());
         let [
             mode,
             drive,
@@ -535,8 +542,7 @@ impl Processor for Vintage {
             return;
         }
         let curve = curve_for(model, drive, (stage * 2.0).round() as u8, even >= 0.5);
-        self.output
-            .begin(db_gain((output - 0.5) * 24.0), frames.len());
+        self.output.begin(db_gain((output - 0.5) * 24.0), ramp);
         let mut feed = 0.0_f32;
         let mut peak = 0.0_f32;
         let mut input_peak = 0.0_f32;

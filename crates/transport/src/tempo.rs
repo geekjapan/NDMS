@@ -266,6 +266,14 @@ impl TempoMap {
         self.segments.iter().map(|segment| segment.beat)
     }
 
+    /// The first tempo segment start after `beat`.
+    pub fn next_change_beat(&self, beat: f64) -> Option<f64> {
+        let next = self
+            .segments
+            .partition_point(|segment| segment.beat <= beat);
+        self.segments.get(next).map(|segment| segment.beat)
+    }
+
     pub fn bpm_at(&self, beat: f64) -> f64 {
         let segment = self.segment_at_beat(beat);
         segment.bpm_after((beat - segment.beat).max(0.0))

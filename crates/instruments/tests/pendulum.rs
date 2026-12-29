@@ -312,3 +312,24 @@ fn f2204_balls_drop_a_released_degree_until_the_grid_plays_them_again() {
     synth.process(&mut frames, &[]);
     assert_eq!(pitches()[..4], [low; 4]);
 }
+
+#[test]
+fn balls_beyond_the_count_are_published_at_rest_for_a_reader_that_adds_them() {
+    use ndms_instruments::{PENDULUM_SCOPE_VALUES, PendulumSnapshot};
+    let mut synth = prepare(8, DEFAULT, 39, RATE).unwrap();
+    synth.set_automated_parameter(0, 0.);
+    let scope = synth.observe_synth_scope().unwrap();
+    synth.process(&mut [[0.; 2]; 4096], &[note(0, 60, 95)]);
+    let mut values = [0.; PENDULUM_SCOPE_VALUES];
+    assert_eq!(scope.read(&mut values), values.len());
+    let snapshot = PendulumSnapshot::read(&values).unwrap();
+    assert_eq!(snapshot.ball_count, 2);
+    assert!(snapshot.balls[0].phase > 0.);
+    // PendulumSynth.cpp:454-476 publishes all six and leaves the unused ones where they start.
+    for index in 2..6 {
+        let ball = &snapshot.balls[index];
+        assert_eq!(ball.phase, (index as f64 / 6.) as f32);
+        assert_eq!(ball.pitch, None);
+        assert!(ball.next_wall.is_some());
+    }
+}

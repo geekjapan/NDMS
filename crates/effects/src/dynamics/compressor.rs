@@ -6,8 +6,9 @@ use super::{
     Delay, Param, Ramp, Svf, SvfState, fast_gain, follow, initial, param, parameter_index, retain,
 };
 use crate::{
-    CompressorObserver, DeviceState, EffectError, Frame, ProcessContext, Processor,
+    CompressorObserver, DeviceState, EffectError, Frame, ProcessContext, Processor, Sidechain,
     compressor_observer::Telemetry,
+    idle::{SleepGate, replay},
 };
 
 const PARAMS: [Param; 22] = [
@@ -52,7 +53,7 @@ pub(super) struct Compressor {
     detectors: [Detector; 2],
     makeup: Ramp,
     mix: Ramp,
-    quiet: usize,
+    gate: SleepGate,
     pristine: bool,
     telemetry: Option<Box<Telemetry>>,
 }
@@ -66,67 +67,33 @@ impl Compressor {
             detectors: [Detector::default(); 2],
             makeup: Ramp::default(),
             mix: Ramp::default(),
-            quiet: 0,
+            gate: SleepGate::default(),
             pristine: true,
             telemetry: None,
         })
     }
-}
 
-impl Processor for Compressor {
-    fn is_idle(&self) -> bool {
-        self.quiet > 16_384
+    /// Attack and release in seconds.
+    fn times(&self) -> [f64; 2] {
+        let character = self.params[12].round() as usize;
+        [
+            f64::from(self.params[2] * [1.0, 1.4, 0.5, 1.7, 0.3][character]) * 0.001,
+            f64::from(self.params[3] * [1.0, 1.7, 0.8, 2.2, 0.6][character]) * 0.001,
+        ]
     }
 
-    fn device_text_observed(
-        &self,
-        id: i32,
-        observer: Option<&crate::EffectObserver>,
-    ) -> Option<String> {
-        if id != 0 {
-            return None;
-        }
-        let p = self.params;
-        let character = ["Clean", "Glue", "Punch", "Opto", "FET"][p[12].round() as usize];
-        let detector = ["peak", "RMS", "auto"][p[8].round() as usize];
-        let range = if p[11] >= 47.5 {
-            "off".into()
-        } else {
-            format!("{:.0} dB", p[11])
-        };
-        let release = if p[9] >= 0.5 { " (auto)" } else { "" };
-        let mut observed = [0.0; 14];
-        if let Some(observer) = observer {
-            observer.read_scope(&mut observed);
-        } else if let Some(telemetry) = &self.telemetry {
-            telemetry.observer().read(&mut observed);
-        }
-        let external = if observed[12] > 0.5 {
-            " - external key"
-        } else {
-            ""
-        };
-        let unlinked = if p[20] >= 0.5 { "" } else { " - unlinked" };
-        let listen = if p[15] >= 0.5 {
-            " - LISTEN (key only)"
-        } else {
-            ""
-        };
-        Some(format!(
-            "{character} - threshold {:.1} dB - {:.1}:1 - knee {:.1} dB - attack {:.1} ms / release {:.0} ms{release} - {detector} - range {range} - mix {:.0} % - GR {:.1} dB{external}{unlinked}{listen}",
-            p[0], p[1], p[5], p[2], p[3], p[6], observed[4]
-        ))
-    }
-
-    fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
-        if frames.is_empty() {
-            return;
-        }
+    fn run(
+        &mut self,
+        frames: &mut [Frame],
+        context: ProcessContext<'_>,
+        ramp: usize,
+        exact_zeros: bool,
+    ) {
         let [
             thresh,
             ratio,
-            atk,
-            rel,
+            _,
+            _,
             makeup,
             knee,
             mix,
@@ -148,44 +115,17 @@ impl Processor for Compressor {
         ] = self.params;
         let character = character.round() as usize;
         let knee = knee + [0.0, 6.0, 1.0, 8.0, 2.0][character];
-        let atk = f64::from(atk * [1.0, 1.4, 0.5, 1.7, 0.3][character]) * 0.001;
-        let rel = f64::from(rel * [1.0, 1.7, 0.8, 2.2, 0.6][character]) * 0.001;
-        let key = context
-            .sidechain
-            .filter(|key| external >= 0.5 && key.frames.len() >= frames.len());
+        let [atk, rel] = self.times();
+        let key = external_key(&context, external, frames.len());
         let delay = self.latency_frames();
-        let exact_zeros = self.pristine
-            && exact_silence(frames)
-            && key.is_none_or(|key| exact_silence(&key.frames[..frames.len()]));
-        let self_silent = exact_zeros || crate::quiet_audio(frames);
-        let key_silent =
-            exact_zeros || key.is_none_or(|key| crate::quiet_audio(&key.frames[..frames.len()]));
-        if self_silent && key_silent && self.is_idle() {
-            if let Some(telemetry) = &mut self.telemetry {
-                telemetry.begin(frames.len());
-            }
-            self.delay.write_silence(frames.len());
-            if let Some(telemetry) = &mut self.telemetry {
-                telemetry.finish(
-                    frames.len(),
-                    atk as f32 * 1000.0,
-                    rel as f32 * 1000.0,
-                    context.bpm,
-                    delay,
-                    key.is_some(),
-                );
-            }
-            return;
-        }
-
         self.pristine = exact_zeros;
         if self.pristine {
             // Zero input leaves pristine detectors and a zero-filled delay unchanged.
             self.delay.write_silence(frames.len());
-            self.makeup.begin(makeup, frames.len());
-            self.mix.begin(mix * 0.01, frames.len());
-            self.makeup.tick_to_end();
-            self.mix.tick_to_end();
+            self.makeup.begin(makeup, ramp);
+            self.mix.begin(mix * 0.01, ramp);
+            self.makeup.advance(frames.len());
+            self.mix.advance(frames.len());
             if let Some(telemetry) = &mut self.telemetry {
                 telemetry.begin(frames.len());
                 telemetry.pristine_silence(frames.len());
@@ -198,7 +138,6 @@ impl Processor for Compressor {
                     key.is_some(),
                 );
             }
-            self.quiet = self.quiet.saturating_add(frames.len());
             return;
         }
 
@@ -235,8 +174,8 @@ impl Processor for Compressor {
         };
         let hp_filter = (hp > 20.5).then(|| filter(hp));
         let lp_filter = (lp < 19999.0).then(|| filter(lp));
-        self.makeup.begin(makeup, frames.len());
-        self.mix.begin(mix * 0.01, frames.len());
+        self.makeup.begin(makeup, ramp);
+        self.mix.begin(mix * 0.01, ramp);
 
         let mut block_reduction = 0.0f32;
         for (i, frame) in frames.iter_mut().enumerate() {
@@ -348,12 +287,112 @@ impl Processor for Compressor {
                 key.is_some(),
             );
         }
+    }
+}
 
-        if self_silent && key_silent && crate::quiet_audio(frames) {
-            self.quiet = self.quiet.saturating_add(frames.len());
-        } else {
-            self.quiet = 0;
+fn external_key<'a>(
+    context: &ProcessContext<'a>,
+    external: f32,
+    frames: usize,
+) -> Option<Sidechain<'a>> {
+    context
+        .sidechain
+        .filter(|key| external >= 0.5 && key.frames.len() >= frames)
+}
+
+impl Processor for Compressor {
+    fn is_idle(&self) -> bool {
+        self.gate.is_asleep()
+    }
+
+    fn device_text_observed(
+        &self,
+        id: i32,
+        observer: Option<&crate::EffectObserver>,
+    ) -> Option<String> {
+        if id != 0 {
+            return None;
         }
+        let p = self.params;
+        let character = ["Clean", "Glue", "Punch", "Opto", "FET"][p[12].round() as usize];
+        let detector = ["peak", "RMS", "auto"][p[8].round() as usize];
+        let range = if p[11] >= 47.5 {
+            "off".into()
+        } else {
+            format!("{:.0} dB", p[11])
+        };
+        let release = if p[9] >= 0.5 { " (auto)" } else { "" };
+        let mut observed = [0.0; 14];
+        if let Some(observer) = observer {
+            observer.read_scope(&mut observed);
+        } else if let Some(telemetry) = &self.telemetry {
+            telemetry.observer().read(&mut observed);
+        }
+        let external = if observed[12] > 0.5 {
+            " - external key"
+        } else {
+            ""
+        };
+        let unlinked = if p[20] >= 0.5 { "" } else { " - unlinked" };
+        let listen = if p[15] >= 0.5 {
+            " - LISTEN (key only)"
+        } else {
+            ""
+        };
+        Some(format!(
+            "{character} - threshold {:.1} dB - {:.1}:1 - knee {:.1} dB - attack {:.1} ms / release {:.0} ms{release} - {detector} - range {range} - mix {:.0} % - GR {:.1} dB{external}{unlinked}{listen}",
+            p[0], p[1], p[5], p[2], p[3], p[6], observed[4]
+        ))
+    }
+
+    fn set_ramp_frames(&mut self, frames: usize) {
+        self.gate.call.announce(frames);
+    }
+
+    fn skip_silence(&mut self, frames: usize) {
+        self.gate.skip(frames);
+    }
+
+    fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
+        if frames.is_empty() {
+            return;
+        }
+        let ramp = self.gate.enter(frames.len());
+        let key = external_key(&context, self.params[19], frames.len());
+        let exact_zeros = self.pristine
+            && exact_silence(frames)
+            && key.is_none_or(|key| exact_silence(&key.frames[..frames.len()]));
+        let silent = exact_zeros
+            || crate::quiet_audio(frames)
+                && key.is_none_or(|key| crate::quiet_audio(&key.frames[..frames.len()]));
+        if silent && self.gate.sleeps() {
+            let ([attack, release], delay) = (self.times(), self.latency_frames());
+            self.delay.write_silence(frames.len());
+            if let Some(telemetry) = &mut self.telemetry {
+                telemetry.begin(frames.len());
+                telemetry.finish(
+                    frames.len(),
+                    attack as f32 * 1000.0,
+                    release as f32 * 1000.0,
+                    context.bpm,
+                    delay,
+                    key.is_some(),
+                );
+            }
+            self.gate.sleep();
+            return;
+        }
+        let slept = self.gate.wake();
+        if slept > 0 {
+            let telemetry = self.telemetry.take();
+            replay(slept, ramp, context, |silence, context, ramp| {
+                self.run(silence, context, ramp, self.pristine);
+            });
+            self.telemetry = telemetry;
+        }
+        self.run(frames, context, ramp, exact_zeros);
+        self.gate
+            .observe(silent && (exact_zeros || crate::quiet_audio(frames)));
     }
 
     fn reset(&mut self) {
@@ -361,7 +400,7 @@ impl Processor for Compressor {
         self.detectors = [Detector::default(); 2];
         self.makeup = Ramp::default();
         self.mix = Ramp::default();
-        self.quiet = 0;
+        self.gate = SleepGate::default();
         self.pristine = true;
         if let Some(telemetry) = &mut self.telemetry {
             telemetry.reset();
@@ -387,7 +426,7 @@ impl Processor for Compressor {
         let index = index as usize;
         if let Some(spec) = PARAMS.get(index) {
             self.params[index] = spec.clamp(value);
-            self.quiet = 0;
+            self.gate.stay_awake();
         }
     }
 
@@ -401,17 +440,6 @@ impl Processor for Compressor {
 
     fn latency_frames(&self) -> usize {
         (f64::from(self.params[7]) * 0.001 * self.rate) as usize
-    }
-}
-
-impl Delay {
-    fn write_silence(&mut self, count: usize) {
-        let len = self.frames.len();
-        let count_to_clear = count.min(len);
-        let first = count_to_clear.min(len - self.write);
-        self.frames[self.write..self.write + first].fill([0.0; 2]);
-        self.frames[..count_to_clear - first].fill([0.0; 2]);
-        self.write = (self.write + count % len) % len;
     }
 }
 

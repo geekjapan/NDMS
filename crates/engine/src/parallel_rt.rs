@@ -325,6 +325,7 @@ impl AnticipativeRenderer {
             };
         }
         let mut ready = true;
+        self.renderer.callback_left = output.len();
         for (index, block) in output.chunks_mut(MIX_FRAMES).enumerate() {
             let start = self.renderer.position();
             self.shared.request.store(start, Ordering::Release);

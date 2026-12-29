@@ -225,6 +225,7 @@ impl Editor {
         let tr = |label| translation.text(label);
         let stamp = workspace.session.stamp();
         let (click, options) = transport_buttons(ui, workspace, language, preferences, blocked);
+        crate::connections::assistant_manual::outline(ui, &click, "ui:transport.metronome");
         if click.clicked() {
             actions.push(Action::ToggleMetronome);
         }

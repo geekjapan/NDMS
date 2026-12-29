@@ -164,6 +164,32 @@ impl AssistantPanel {
                 self.semantic = None;
             }
             self.installed_search = folder.map(std::path::Path::to_owned);
+            self.auto_search_paused = false;
+        }
+    }
+
+    pub(super) fn start_installed_search(&mut self) {
+        if self.semantic.is_some() || self.auto_search_paused || runtime_pin().is_none() {
+            return;
+        }
+        if let Some(folder) = self.installed_search.clone() {
+            self.start_search_worker(folder);
+        }
+    }
+
+    fn start_search_worker(&mut self, folder: PathBuf) {
+        match Worker::start(folder, Duration::from_secs(600)) {
+            Ok(worker) => {
+                self.semantic = Some(worker);
+                self.status = None;
+            }
+            Err(_) => {
+                self.auto_search_paused = true;
+                self.status = Some(Status {
+                    error: true,
+                    text: "Could not start local search. Word search still works.".into(),
+                })
+            }
         }
     }
 
@@ -179,16 +205,21 @@ impl AssistantPanel {
                     worker.waiting = false;
                     // Editing the field clears even an empty submitted result, including
                     // when the user retypes the original query without submitting it.
-                    if self.search_results.is_some()
+                    if let Some(previous) = &self.search_results
                         && worker.latest.is_none()
                         && query.language == self.manual_language
                         && query.text == manual_query_prefix(&self.search)
                         && !hits.is_empty()
                     {
+                        self.history.refine_manual_result(
+                            super::manual::turn(&self.search, previous),
+                            super::manual::turn(&self.search, &hits),
+                        );
                         self.search_results = Some(hits);
                     }
                 }
                 Ok(Update::Failed(reason)) => {
+                    self.auto_search_paused = true;
                     self.semantic = None;
                     self.status = Some(Status {
                         error: true,
@@ -236,6 +267,7 @@ impl AssistantPanel {
                     .clicked()
                 {
                     self.semantic = None;
+                    self.auto_search_paused = true;
                 }
             });
             return;
@@ -261,19 +293,9 @@ impl AssistantPanel {
             None
         };
         if let Some(folder) = folder {
-            match Worker::start(folder, Duration::from_secs(600)) {
-                Ok(worker) => {
-                    self.semantic = Some(worker);
-                    self.status = None;
-                    ui.ctx().request_repaint();
-                }
-                Err(_) => {
-                    self.status = Some(Status {
-                        error: true,
-                        text: "Could not start local search. Word search still works.".into(),
-                    })
-                }
-            }
+            self.auto_search_paused = false;
+            self.start_search_worker(folder);
+            ui.ctx().request_repaint();
         }
     }
 }
@@ -440,5 +462,33 @@ mod tests {
         let cancel = Arc::clone(&panel.semantic.as_ref().unwrap().cancel);
         panel.close_model();
         assert!(panel.semantic.is_none() && cancel.is_cancelled());
+    }
+
+    #[test]
+    fn f2024_installed_search_starts_on_demand_and_skips_recording_and_failed_models() {
+        if runtime_pin().is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut panel = AssistantPanel {
+            search: "tempo".into(),
+            ..Default::default()
+        };
+        panel.set_installed_search(Some(dir.path()));
+        assert!(panel.semantic.is_none());
+        panel.dispatch(AssistantAction::Search, None, true);
+        assert!(panel.semantic.is_none());
+        panel.dispatch(AssistantAction::Search, None, false);
+        assert!(panel.semantic.is_some());
+        let start = std::time::Instant::now();
+        while panel.semantic.is_some() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            panel.poll_manual_model();
+            std::thread::yield_now();
+        }
+        assert!(panel.auto_search_paused);
+        panel.dispatch(AssistantAction::Search, None, false);
+        assert!(panel.semantic.is_none());
+        assert!(!panel.search_results.unwrap().is_empty());
     }
 }

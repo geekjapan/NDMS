@@ -6,7 +6,7 @@ fn selected_roll(looped: bool, linked: bool) -> Roll {
     roll_with_clips(looped, linked, |_| [(0, 1), (1, 0)])
 }
 
-fn roll_with_clips(
+pub(super) fn roll_with_clips(
     looped: bool,
     linked: bool,
     edit: impl FnOnce(&mut Value) -> [(usize, usize); 2],
@@ -69,7 +69,7 @@ fn roll_with_clips(
     roll
 }
 
-fn grid(roll: &mut Roll) -> (Rect, Vec<egui::epaint::ClippedShape>) {
+pub(super) fn grid(roll: &mut Roll) -> (Rect, Vec<egui::epaint::ClippedShape>) {
     let (output, commands) = roll.frame(Vec::new());
     assert!(commands.is_empty());
     let tree = output.platform_output.accesskit_update.unwrap();
@@ -91,7 +91,7 @@ fn grid(roll: &mut Roll) -> (Rect, Vec<egui::epaint::ClippedShape>) {
     )
 }
 
-fn at(grid: Rect, beat: f32, pitch: u8) -> Pos2 {
+pub(super) fn at(grid: Rect, beat: f32, pitch: u8) -> Pos2 {
     pos2(
         grid.left() + beat / 11.0 * grid.width(),
         grid.top() + (f32::from(64 - pitch) + 0.5) * PITCH_ROW,

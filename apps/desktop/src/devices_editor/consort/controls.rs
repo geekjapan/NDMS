@@ -424,7 +424,7 @@ impl Controls<'_, '_> {
                             self.chain.session,
                             Some(wheel::Route::Track(self.chain.track, self.card.id)),
                             1. + (bend.value() * 11.).round(),
-                            wheel::Pitch::Bass(pitch.value()),
+                            wheel::Pitch::Stored(pitch.value()),
                         );
                         instrument_control(ui, &response, self.card, self.chain, pitch.index);
                     },
