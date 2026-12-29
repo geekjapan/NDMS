@@ -2,9 +2,12 @@
 // Device worker scheduling adapted from Nota's AudioThreadPool.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use std::sync::{
-    Arc, OnceLock, RwLock, RwLockReadGuard,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    sync::{
+        Arc, Mutex, OnceLock, RwLock, RwLockReadGuard,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::Thread,
 };
 
 #[cfg(unix)]
@@ -24,7 +27,14 @@ type Join = Box<dyn Fn() -> Option<Leave> + Send + Sync>;
 
 /// One output stream, including graphs published after the device starts.
 #[derive(Clone, Default)]
-pub struct DeviceWorkgroup(Arc<OnceLock<Running>>);
+pub struct DeviceWorkgroup(Arc<Device>);
+
+#[derive(Default)]
+struct Device {
+    running: OnceLock<Running>,
+    // Parked threads that need a wake-up to join or leave.
+    followers: Mutex<Vec<Thread>>,
+}
 
 pub(crate) struct Running {
     accepting: AtomicBool,
@@ -38,14 +48,27 @@ impl DeviceWorkgroup {
         join: impl Fn() -> Option<Leave> + Send + Sync + 'static,
     ) -> Option<WorkgroupSession> {
         self.0
+            .running
             .set(Running {
                 accepting: AtomicBool::new(true),
                 join: RwLock::new(Some(Box::new(join))),
             })
             .ok()?;
+        self.wake_followers();
         Some(WorkgroupSession {
             device: self.clone(),
         })
+    }
+
+    /// Wake this thread when the device starts or stops. Call follow afterwards.
+    pub(crate) fn wake_on_change(&self, thread: Thread) {
+        self.0.followers.lock().unwrap().push(thread);
+    }
+
+    fn wake_followers(&self) {
+        for thread in &*self.0.followers.lock().unwrap() {
+            thread.unpark();
+        }
     }
 }
 
@@ -58,8 +81,9 @@ pub struct WorkgroupSession {
 
 impl Drop for WorkgroupSession {
     fn drop(&mut self) {
-        let group = self.device.0.get().expect("started workgroup");
+        let group = self.device.0.running.get().expect("started workgroup");
         group.accepting.store(false, Ordering::Release);
+        self.device.wake_followers();
         let join = group.join.write().unwrap().take();
         drop(join);
     }
@@ -81,7 +105,7 @@ impl<'a> Worker<'a> {
     pub(crate) fn follow(&mut self, device: &'a DeviceWorkgroup) {
         match self {
             Self::Waiting => {
-                let Some(group) = device.0.get() else {
+                let Some(group) = device.0.running.get() else {
                     return;
                 };
                 let Ok(lease) = group.join.try_read() else {

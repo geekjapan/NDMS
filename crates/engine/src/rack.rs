@@ -136,6 +136,19 @@ impl TrackInstrument {
         matches!(self, Self::ExternalMidi(Some(output)) if output.suppress_note_replays())
     }
 
+    /// A plug-in, also inside a rack, keeps its whole strip on the audio thread.
+    pub(crate) fn renders_on_audio_thread(&self) -> bool {
+        match self {
+            Self::Rack(rack, _) => rack.hosts_plugins(),
+            #[cfg(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))]
+            Self::Hosted(_) => true,
+            Self::Leaf(_) | Self::Custom(_) | Self::ExternalMidi(_) => false,
+        }
+    }
+
     pub(crate) fn is_native(&self) -> bool {
         match self {
             Self::Leaf(_) => true,

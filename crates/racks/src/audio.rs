@@ -193,6 +193,13 @@ impl AudioRack {
             .any(AudioChild::custom_faulted)
     }
 
+    pub fn hosts_plugins(&self) -> bool {
+        self.chains
+            .iter()
+            .flat_map(|chain| &chain.devices)
+            .any(|child| matches!(child, AudioChild::Hosted(_)))
+    }
+
     pub fn is_builtin(&self) -> bool {
         self.chains.iter().all(|chain| {
             chain

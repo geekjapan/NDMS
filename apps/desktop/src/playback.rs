@@ -4273,18 +4273,17 @@ impl Playback {
         }
         if let Some((stamp, observer)) = &self.hybrid_observer
             && let Some(snapshot) = self.snapshot.filter(|snapshot| snapshot.stamp == *stamp)
-            && observer.insert_capacity() > 0
+            && observer.track_capacity() > 0
         {
             ui.label(format!(
-                "Render workers · {} / {} selected · {} inserts · {} dry fallbacks · {} failures",
+                "Render workers · {} / {} selected · {} tracks · {} failures",
                 if snapshot.playing {
-                    observer.insert_helpers()
+                    observer.track_helpers()
                 } else {
                     0
                 },
-                observer.insert_capacity(),
-                observer.callback_worker_inserts(),
-                observer.late_inserts(),
+                observer.track_capacity(),
+                observer.callback_worker_tracks(),
                 observer.failed_workers()
             ));
         }
@@ -5181,7 +5180,7 @@ fn render_workers_follow_graph_edits_with_lookahead_disabled()
             assert_eq!(pcm, expected);
             assert_eq!(observer.is_some(), limit > 0, "limit {limit}");
             if let Some(observer) = observer {
-                assert_eq!(observer.insert_capacity(), 1);
+                assert_eq!(observer.track_capacity(), 1);
                 assert_eq!(observer.stats(true).anticipative_tracks, 0);
                 assert_eq!(observer.stats(true).cache_hits, 0);
             }

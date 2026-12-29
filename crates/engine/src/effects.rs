@@ -28,6 +28,7 @@ use crate::{
     custom::{CustomDevice, CustomPrograms},
     prepare::custom_device,
     rack,
+    track_cell::{AppliedValue, TrackCell},
 };
 #[cfg(any(
     unix,
@@ -38,13 +39,7 @@ use crate::{HostedTelemetry, hosted::HostedProcessor};
 const SAMPLE_TOLERANCE: f64 = 1e-7;
 const MAX_STATE_BYTES: u64 = 128 * 1024 * 1024;
 
-pub(crate) mod waves;
-
 enum Insert {
-    OnWorker {
-        latency: usize,
-        reset: bool,
-    },
     Leaf(Effect),
     Rack(Box<AudioRack>),
     Custom(Box<CustomDevice>),
@@ -58,7 +53,6 @@ enum Insert {
 impl Insert {
     fn latency_frames(&self) -> usize {
         match self {
-            Self::OnWorker { latency, .. } => *latency,
             Self::Leaf(leaf) => leaf.latency_frames(),
             Self::Custom(custom) => custom.latency_frames(),
             Self::Rack(rack) => rack.latency_frames(),
@@ -72,7 +66,6 @@ impl Insert {
 
     fn tail_frames(&self) -> u64 {
         match self {
-            Self::OnWorker { .. } => unreachable!("tail prepared before dispatch"),
             Self::Leaf(leaf) => leaf.tail_frames(),
             Self::Custom(custom) => {
                 tail_without_latency(custom.tail_frames(), custom.latency_frames())
@@ -88,7 +81,6 @@ impl Insert {
 
     fn supports_parameter(&self, index: u32) -> bool {
         match self {
-            Self::OnWorker { .. } => false,
             Self::Leaf(leaf) => leaf.supports_parameter(index),
             Self::Custom(custom) => custom.supports_parameter(index),
             Self::Rack(rack) => rack.supports_parameter(index),
@@ -102,7 +94,6 @@ impl Insert {
 
     fn set_parameter(&mut self, index: u32, value: f32) {
         match self {
-            Self::OnWorker { .. } => unreachable!("controls run on the caller"),
             Self::Leaf(leaf) => leaf.set_parameter(index, value),
             Self::Custom(custom) => custom.set_parameter(index, value),
             Self::Rack(rack) => rack.set_parameter(index, value),
@@ -116,7 +107,6 @@ impl Insert {
 
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
         match self {
-            Self::OnWorker { .. } => unreachable!("busy insert uses delayed dry"),
             Self::Leaf(leaf) => leaf.process(frames, context),
             Self::Custom(custom) => custom.process(frames, context),
             Self::Rack(rack) => rack.process(frames, context),
@@ -132,7 +122,6 @@ impl Insert {
 
     fn reset(&mut self) {
         match self {
-            Self::OnWorker { reset, .. } => *reset = true,
             Self::Leaf(leaf) => leaf.reset(),
             Self::Custom(custom) => custom.reset(),
             Self::Rack(rack) => rack.reset(),
@@ -221,7 +210,7 @@ struct AppliedRackParameter {
     effect: EffectId,
     child: (usize, usize),
     parameter: u32,
-    value: Option<f32>,
+    value: AppliedValue,
 }
 
 impl crate::Renderer {
@@ -945,9 +934,6 @@ impl Effects {
                                     && next.is_approved()
                                     && next.latency_frames() == 0
                             }
-                            (Some(Insert::Leaf(next)), Some(Insert::OnWorker { latency, .. })) => {
-                                next.latency_frames() == *latency
-                            }
                             (Some(next), Some(old)) => {
                                 std::mem::discriminant(next) == std::mem::discriminant(old)
                             }
@@ -1084,8 +1070,8 @@ impl Effects {
             }
         }
         self.midi_keys.reset();
-        for parameter in &mut self.applied_rack_parameters {
-            parameter.value = None;
+        for parameter in &self.applied_rack_parameters {
+            parameter.value.set(None);
         }
         for effect in self
             .tracks
@@ -1133,28 +1119,87 @@ impl Effects {
             .find(|entry| {
                 entry.effect == effect && entry.child == child && entry.parameter == parameter
             })
-            .and_then(|entry| entry.value)
+            .and_then(|entry| entry.value.get())
     }
 
-    pub(crate) fn process(
-        &mut self,
+    /// Whether the strip hosts a plug-in, which keeps the whole strip on the
+    /// audio thread.
+    pub(crate) fn renders_on_audio_thread(&self, track: usize) -> bool {
+        self.tracks[track]
+            .iter()
+            .flatten()
+            .any(|insert| match insert {
+                Insert::Rack(rack) => rack.hosts_plugins(),
+                #[cfg(any(
+                    unix,
+                    all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+                ))]
+                Insert::Hosted(_) => true,
+                Insert::Leaf(_) | Insert::Custom(_) => false,
+            })
+    }
+
+    /// Lend every insert to the strands of one block.
+    pub(crate) fn block(&mut self) -> EffectBlock<'_> {
+        EffectBlock {
+            midi_keys: &self.midi_keys,
+            strips: TrackCell::slice(&mut self.tracks),
+            master: &TrackCell::slice(std::slice::from_mut(&mut self.master))[0],
+            clock: &self.clock,
+            tails: TrackCell::slice(&mut self.tails),
+            held_beat: self.held_beat,
+            offline: self.offline,
+            sleep_inhibited: self.sleep_inhibited.as_deref(),
+            applied_rack_parameters: &self.applied_rack_parameters,
+            cv_writes: &self.cv_writes,
+            parameter_previews: &self.parameter_previews,
+            active_parameter_previews: &self.active_parameter_previews,
+        }
+    }
+}
+
+/// The inserts of one graph while a block renders. Each strand processes its
+/// own strip. Everything else is fixed for the block.
+#[derive(Clone, Copy)]
+pub(crate) struct EffectBlock<'a> {
+    midi_keys: &'a crate::midi_keys::MidiKeys,
+    strips: &'a [TrackCell<Vec<Option<Insert>>>],
+    master: &'a TrackCell<Vec<Option<Insert>>>,
+    clock: &'a EffectClock,
+    tails: &'a [TrackCell<Vec<Tail>>],
+    held_beat: Option<f64>,
+    pub offline: bool,
+    sleep_inhibited: Option<&'a AtomicBool>,
+    applied_rack_parameters: &'a [AppliedRackParameter],
+    cv_writes: &'a [AudioCvWrite],
+    parameter_previews: &'a [ParameterPreview],
+    active_parameter_previews: &'a [usize],
+}
+
+impl EffectBlock<'_> {
+    /// # Safety
+    /// This thread must hold the strip of id alone. Its source and any track
+    /// whose part keys it must have rendered, with no writer until this returns.
+    pub(crate) unsafe fn process(
+        &self,
         id: EffectId,
         start: u64,
         frames: &mut [Frame],
         key: MixerSidechain<'_>,
         automation: ParameterBlock<'_>,
-        (tracks, midi_cc): (&[crate::TrackSource], &[crate::midi_effects::CcRoute]),
+        (tracks, midi_cc): (crate::Tracks<'_>, &[crate::midi_effects::CcRoute]),
     ) -> bool {
         let Some(slot) = id.slot else { return false };
-        let strip = match id.node {
-            NodeId::Track(index) => &mut self.tracks[index],
-            NodeId::Master => &mut self.master,
+        let (strip, tail_index) = match id.node {
+            NodeId::Track(index) => (&self.strips[index], index),
+            NodeId::Master => (self.master, self.tails.len() - 1),
         };
+        // SAFETY: the caller holds this strip alone, including its tails.
+        let (strip, tails) = unsafe { (strip.write(), self.tails[tail_index].write()) };
         let preview = self.held_beat.is_some();
         if !preview
             && !self
                 .sleep_inhibited
-                .as_ref()
                 .is_some_and(|inhibited| inhibited.load(Relaxed))
             && let NodeId::Track(track) = id.node
             && !key.connected
@@ -1167,7 +1212,8 @@ impl Effects {
                 .iter()
                 .flatten()
                 .all(|insert| matches!(insert, Insert::Leaf(effect) if effect.is_idle()))
-            && matches!(&tracks[track], crate::TrackSource::Instrument(source)
+            // SAFETY: the caller guarantees this strip's finished source.
+            && matches!(unsafe { tracks.rendered(track) }, crate::TrackSource::Instrument(source)
                 if source.instrument.active_voices() == Some(0))
             && frames.iter().all(|frame| *frame == [0.0; 2])
         {
@@ -1181,11 +1227,7 @@ impl Effects {
         let Some(effect) = strip[slot].as_mut() else {
             return false;
         };
-        let tail_index = match id.node {
-            NodeId::Track(index) => index,
-            NodeId::Master => self.tails.len() - 1,
-        };
-        let tail = &mut self.tails[tail_index][slot];
+        let tail = &mut tails[slot];
         if !matches!(tail, Tail::Untracked) && (preview || !matches!(tail, Tail::Fed)) {
             if frames.iter().any(|frame| *frame != [0.0; 2]) {
                 *tail = Tail::Fed;
@@ -1211,7 +1253,8 @@ impl Effects {
             all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
         ))]
         if let Insert::Hosted(hosted) = effect {
-            let key = effect_sidechain(tracks, key, 0, frames.len());
+            // SAFETY: the caller guarantees a finished keying track.
+            let key = unsafe { effect_sidechain(tracks, key, 0, frames.len()) };
             hosted.process_with_sidechain(frames, start, &[], key);
             return false;
         }
@@ -1236,20 +1279,15 @@ impl Effects {
                 .tempo
                 .frame_to_beat(frame, self.clock.sample_rate);
             let mut span = self.clock.limit_span(frame, frames.len() - offset);
-            self.midi_keys.send(
-                id,
-                tracks,
-                offset,
-                frames.len() - offset,
-                &mut span,
-                |child, key| match (&mut *effect, child) {
+            self.midi_keys.send(id, offset, &mut span, |child, key| {
+                match (&mut *effect, child) {
                     (Insert::Leaf(leaf), None) => leaf.set_midi_key(key),
                     (Insert::Rack(rack), Some((chain, slot))) => {
                         rack.set_chain_midi_key(chain, slot, key);
                     }
                     _ => unreachable!("prepared MIDI key destination"),
-                },
-            );
+                }
+            });
             let next_meter = self
                 .clock
                 .session_meters
@@ -1290,10 +1328,10 @@ impl Effects {
                         unreachable!("validated rack automation")
                     };
                     rack.set_chain_parameter(child.0, child.1, parameter, value);
-                    if let Some(entry) = self.applied_rack_parameters.iter_mut().find(|entry| {
+                    if let Some(entry) = self.applied_rack_parameters.iter().find(|entry| {
                         entry.effect == id && entry.child == child && entry.parameter == parameter
                     }) {
-                        entry.value = Some(value);
+                        entry.value.set(Some(value));
                     }
                 } else {
                     effect.set_parameter(parameter, value);
@@ -1319,7 +1357,9 @@ impl Effects {
                 let NodeId::Track(track) = id.node else {
                     continue;
                 };
-                let value = route.insert_value(&tracks[track], frame, &mut span);
+                // SAFETY: the caller guarantees this strip's finished source.
+                let source = unsafe { tracks.rendered(track) };
+                let value = route.insert_value(source, frame, &mut span);
                 match (value, child, &mut *effect) {
                     (Some(value), None, effect) if !touched(route.parameter) => {
                         effect.set_parameter(route.parameter, value);
@@ -1338,7 +1378,8 @@ impl Effects {
                 }
             }
             let end = offset + span;
-            let key = effect_sidechain(tracks, key, offset, end);
+            // SAFETY: the caller guarantees a finished keying track.
+            let key = unsafe { effect_sidechain(tracks, key, offset, end) };
             let context = self
                 .clock
                 .context(frame, beat, (span, !preview), meter, key);
@@ -1347,7 +1388,8 @@ impl Effects {
                 Insert::Rack(rack) => rack.process_with_sidechains(block, context, |path| {
                     let &[child] = path else { return None };
                     let key = automation.rack_sidechain(child)?;
-                    effect_sidechain(tracks, key, offset, end)
+                    // SAFETY: the caller guarantees a finished keying track.
+                    unsafe { effect_sidechain(tracks, key, offset, end) }
                 }),
                 _ => effect.process(block, context),
             }
@@ -1358,8 +1400,11 @@ impl Effects {
     }
 }
 
-fn effect_sidechain<'a>(
-    tracks: &'a [crate::TrackSource],
+/// # Safety
+/// A track whose part is the key must have rendered, with no writer while the
+/// result is in use.
+unsafe fn effect_sidechain<'a>(
+    tracks: crate::Tracks<'a>,
     key: MixerSidechain<'a>,
     offset: usize,
     end: usize,
@@ -1368,7 +1413,8 @@ fn effect_sidechain<'a>(
         return None;
     }
     let data = match key.part {
-        Some(part) => crate::part_output(tracks, &[], tracks.len(), part).unwrap_or_default(),
+        // SAFETY: guaranteed by the caller.
+        Some(part) => unsafe { tracks.part(part) }.unwrap_or_default(),
         None => key.frames,
     };
     Some(Sidechain {
@@ -1752,7 +1798,7 @@ fn validate_automation(
                     effect,
                     child,
                     parameter: index,
-                    value: None,
+                    value: AppliedValue::default(),
                 });
             }
         }

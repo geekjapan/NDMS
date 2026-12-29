@@ -27,6 +27,9 @@ struct ScaleRoute {
     target: EffectId,
     child: Option<(usize, usize)>,
     source: ScaleSource,
+    // Root and degrees at every frame of this span, once the source has run.
+    window: Vec<(u8, u16)>,
+    live: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,27 +70,31 @@ pub fn auto_shift_scale_source(
     })
 }
 
-impl ScaleSource {
-    fn span(
-        &self,
-        tracks: &[crate::TrackSource],
-        remaining: usize,
-        span: &mut usize,
-    ) -> Option<AutoShiftScale> {
-        if let Some(crate::TrackSource::Instrument(source)) = tracks.get(self.track)
-            && let Some((chain, slot)) = source.chain.leaf_at(self.slot)
-            && let Some(window) = chain.scale_window(slot, remaining)
+impl ScaleRoute {
+    fn capture(&mut self, tracks: &[crate::TrackSource], frames: usize) {
+        self.live = false;
+        if let Some(crate::TrackSource::Instrument(source)) = tracks.get(self.source.track)
+            && let Some((chain, slot)) = source.chain.leaf_at(self.source.slot)
+            && let Some(window) = chain.scale_window(slot, frames)
         {
-            let (root, mask) = window[0];
-            if let Some(change) = window[..*span]
-                .iter()
-                .position(|value| *value != (root, mask))
-            {
-                *span = change;
-            }
-            return AutoShiftScale::new(root, mask);
+            self.window[..frames].copy_from_slice(window);
+            self.live = true;
         }
-        self.scale
+    }
+
+    fn span(&self, offset: usize, span: &mut usize) -> Option<AutoShiftScale> {
+        if !self.live {
+            return self.source.scale;
+        }
+        let window = &self.window[offset..];
+        let (root, mask) = window[0];
+        if let Some(change) = window[..*span]
+            .iter()
+            .position(|value| *value != (root, mask))
+        {
+            *span = change;
+        }
+        AutoShiftScale::new(root, mask)
     }
 }
 
@@ -129,6 +136,8 @@ impl MidiKeys {
                     target,
                     child,
                     source,
+                    window: vec![(0, 0); MIX_FRAMES],
+                    live: false,
                 });
             }
         }
@@ -183,9 +192,7 @@ impl MidiKeys {
     pub fn send(
         &self,
         target: EffectId,
-        tracks: &[crate::TrackSource],
         offset: usize,
-        remaining: usize,
         span: &mut usize,
         mut set: impl FnMut(Option<(usize, usize)>, MidiKey),
     ) {
@@ -193,10 +200,7 @@ impl MidiKeys {
             set(route.child, route.span(offset, span));
         }
         for route in self.scales.iter().filter(|route| route.target == target) {
-            set(
-                route.child,
-                MidiKey::Scale(route.source.span(tracks, remaining, span)),
-            );
+            set(route.child, MidiKey::Scale(route.span(offset, span)));
         }
     }
 
@@ -274,6 +278,13 @@ impl MidiKeys {
                 key.apply(event.kind);
             }
             key.fill(cursor, frames);
+        }
+    }
+
+    /// Inserts then follow a Scale from any thread.
+    pub fn capture_scales(&mut self, tracks: &[crate::TrackSource], frames: usize) {
+        for route in &mut self.scales {
+            route.capture(tracks, frames);
         }
     }
 }

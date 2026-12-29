@@ -11,7 +11,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::effects::waves::Mailbox;
 use ndms_clip::Clip;
 use ndms_project::ProjectDocument;
 
@@ -192,7 +191,6 @@ fn start_lanes(
             })
             .collect(),
         frame,
-        &[],
     )?;
     control.wait_until_ready(frame, LOOKAHEAD, Duration::from_secs(5))?;
     Ok(control)
@@ -201,7 +199,6 @@ fn start_lanes(
 fn start_cache_lanes(
     lanes: Vec<Vec<CacheSource>>,
     frame: u64,
-    inserts: &[Arc<Mailbox>],
 ) -> Result<AnticipativeControl, RenderError> {
     let shared = Arc::new(Shared::default());
     shared.request.store(frame, Ordering::Relaxed);
@@ -225,18 +222,10 @@ fn start_cache_lanes(
             .collect::<Vec<_>>();
         control.tracks.extend(tracks.iter().cloned());
         let state = Arc::clone(&shared);
-        let mailbox = inserts.get(index).cloned();
         let worker = thread::Builder::new()
             .name(format!("ndms-anticipative-{index}"))
-            .spawn(move || {
-                run_worker_with_instruments(&state, &tracks, &mut instruments, mailbox.as_deref())
-            })
+            .spawn(move || run_worker_with_instruments(&state, &tracks, &mut instruments))
             .map_err(ParallelRenderError::Spawn)?;
-        if let Some(mail) = inserts.get(index) {
-            mail.worker
-                .set(worker.thread().clone())
-                .expect("one worker per insert mailbox");
-        }
         control.workers.push(worker);
     }
     Ok(control)
@@ -657,13 +646,11 @@ fn run_worker_with_instruments(
     shared: &Shared,
     tracks: &[Arc<PreparedTrack>],
     instruments: &mut [Option<Box<Renderer>>],
-    mailbox: Option<&Mailbox>,
 ) {
     shared.active_workers.fetch_add(1, Ordering::Release);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut scratch = Vec::new();
         let mut budget = LaneBudget::default();
-        let mut last_insert = None;
         let reads_disk = tracks.iter().any(|track| track.disk);
         let mut worker = crate::workgroup::Worker::default();
         'running: while !shared.stopped.load(Ordering::Acquire) {
@@ -672,9 +659,6 @@ fn run_worker_with_instruments(
                 && let Some(device) = shared.workgroup.get()
             {
                 worker.follow(device);
-            }
-            if mailbox.is_some_and(|mail| mail.assist(&mut last_insert, &shared.stopped)) {
-                continue;
             }
             let mut worked = shared.callback.assist(shared, tracks);
             let first = page_at(shared.request.load(Ordering::Acquire));
@@ -725,17 +709,7 @@ fn run_worker_with_instruments(
                 }
             }
             if !worked {
-                if let Some(mail) = mailbox {
-                    let active = mail.listening()
-                        && shared.callback.0.load(Ordering::Relaxed) != CallbackPages::INACTIVE;
-                    thread::park_timeout(if active {
-                        Duration::from_micros(40)
-                    } else {
-                        IDLE
-                    });
-                } else {
-                    thread::sleep(IDLE);
-                }
+                thread::sleep(IDLE);
             }
         }
     }));

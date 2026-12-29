@@ -46,12 +46,18 @@ mod thread_clock;
 pub use thread_clock::thread_cpu_nanos;
 mod parallel;
 mod parallel_schedule;
+mod strands;
+#[cfg(test)]
+mod test_heap;
+mod track_cell;
+mod worker_pool;
 pub mod workgroup;
 pub use parallel::{
     AnticipativeControl, AnticipativeMissPolicy, AnticipativeRenderStatus, AnticipativeRenderer,
     AnticipativeStats, HybridCounters, HybridObserver, HybridStatistics, ParallelCancellation,
     ParallelOfflineRenderer, ParallelRenderError, ParallelWorkerStats, RenderWorkers,
 };
+pub use worker_pool::WorkerPool;
 mod mixer_meter;
 pub use mixer_meter::{MixerLevel, MixerMeterReader};
 pub mod freeze_blob;
@@ -86,7 +92,10 @@ use std::{
     sync::Arc,
 };
 
-use crate::{custom::CustomPrograms, effects::Effects, modulation::Modulation};
+use crate::{
+    custom::CustomPrograms, effects::Effects, modulation::Modulation, strands::Tracks,
+    track_cell::TrackCell,
+};
 use ndms_clip::Clip;
 pub use ndms_mixer::{
     Automation as MixerAutomation, AutomationError, MixTarget, NodeId, PanLaw,
@@ -281,7 +290,8 @@ pub struct Renderer {
     silent_monitor_inputs: Vec<usize>,
     hardware_monitor_routes: Vec<(HardwareMonitorRoute, usize)>,
     hybrid: Option<parallel::HybridLease>,
-    insert_waves: Option<effects::waves::Waves>,
+    waves: Option<strands::Waves>,
+    worker_pool: Option<WorkerPool>,
     mixer: Mixer,
     effects: Effects,
     midi_cc: Vec<Vec<midi_effects::CcRoute>>,
@@ -883,7 +893,7 @@ impl Renderer {
             .as_ref()
             .filter(|_| !offline && !output.is_empty())
             .and_then(|clock| clock.begin_span(output.len()));
-        if let Some(waves) = &mut self.insert_waves {
+        if let Some(waves) = &mut self.waves {
             waves.span(output.len(), self.sample_rate);
         }
         let preview = preview_position.is_some();
@@ -977,9 +987,10 @@ impl Renderer {
                 && self.position == window.end_frame(self.tempo.sample_phase())
             {
                 if let Some(midi) = &mut self.midi
-                    && midi.routed_capture.enabled()
+                    && let capture = midi.routed_capture.get_mut()
+                    && capture.enabled()
                 {
-                    midi.routed_capture.wraps += 1;
+                    capture.wraps += 1;
                 }
                 let end_frame = self.position;
                 self.wrap_to_loop_start();
@@ -1050,7 +1061,7 @@ impl Renderer {
             impl FnMut(NodeId, u64, &[Frame]),
         ),
         preview: bool,
-        mut monitor: Option<&mut MonitorSource<'_>>,
+        monitor: Option<&mut MonitorSource<'_>>,
     ) {
         let start = self.position;
         let hybrid = &self.hybrid;
@@ -1076,6 +1087,7 @@ impl Renderer {
                 tempo,
                 midi,
                 sample_rate,
+                waves,
                 faulted,
                 custom_fault,
                 arrangement_running,
@@ -1092,11 +1104,6 @@ impl Renderer {
             if let Some(mixer_meter) = mixer_meter.as_mut() {
                 mixer_meter.begin(output.len(), *sample_rate);
             }
-            let mut insert_fault = false;
-            let waves = &mut self.insert_waves;
-            if let Some(waves) = waves {
-                waves.reclaim(effects);
-            }
             if let Some(pool) = offline_pool.as_mut() {
                 let eligible =
                     !preview && monitor.is_none() && hybrid.is_none() && modulation.is_none();
@@ -1107,9 +1114,9 @@ impl Renderer {
                     midi.as_ref().filter(|_| eligible),
                 );
             }
-            let (mut levels, mut midi_signals) =
+            let (mut levels, midi_signals) =
                 modulation.as_mut().map_or((None, None), |modulation| {
-                    (Some(&mut modulation.level), Some(&mut modulation.midi))
+                    (Some(&mut modulation.level), Some(&mut modulation.midi[..]))
                 });
             let clocks = if preview {
                 &[][..]
@@ -1141,160 +1148,66 @@ impl Renderer {
                     &mut effects.midi_keys,
                 );
             }
-            let offline = effects.offline;
-            mixer.process_insert_waves(
+            let mut scratch = midi
+                .as_mut()
+                .map(MidiRender::take_scratch)
+                .unwrap_or_default();
+            let faults = strands::Faults::default();
+            let mut caller = strands::Caller {
+                song: strands::Song {
+                    tracks: Tracks::new(tracks),
+                    effects: effects.block(),
+                    midi: midi.as_ref(),
+                    midi_cc,
+                    signals: midi_signals.map(TrackCell::slice),
+                    tempo,
+                    rate: *sample_rate,
+                    hybrid: hybrid.as_ref(),
+                    session_audio: session_audio.as_deref(),
+                    silent_monitor_inputs,
+                    activity,
+                    preview,
+                    arrangement_running: *arrangement_running,
+                    faults: &faults,
+                },
+                scratch: &mut scratch,
+                monitor,
+                offline: offline_pool.as_deref_mut(),
+                waves: waves.as_mut(),
+            };
+            mixer.process_waves(
                 start,
                 output,
                 (cue.as_deref_mut(), click),
-                (
-                    tracks.as_mut_slice(),
-                    |tracks, index, start, frames, instrument_key, rack_keys| {
-                        if let (Some(pool), Some(midi)) = (offline_pool.as_mut(), midi.as_mut()) {
-                            *faulted |= !pool.stage(
-                                tracks,
-                                midi,
-                                tempo,
-                                *sample_rate,
-                                start,
-                                (frames.len(), activity),
-                            );
+                &mut caller,
+                (tap, |node, start, frames| {
+                    if let NodeId::Track(index) = node {
+                        if let Some(stereo) = stereo {
+                            stereo.observe_track(index, frames, *sample_rate);
                         }
-                        let (track, mut keys) =
-                            keyed_source(tracks, index, instrument_key, rack_keys, start);
-                        keys.stopped = preview;
-                        keys.offline = offline;
-                        if keys.direct.is_none()
-                            && rack_keys.is_empty()
-                            && let Some(pool) = offline_pool.as_ref()
+                        if let Some(peaks) = peaks {
+                            peaks.observe(index, frames);
+                        }
+                        if let Some(levels) = levels.as_deref_mut()
+                            && let Some(level) = levels[index].as_mut()
                         {
-                            keys.pool = Some(&pool.threads);
-                            keys.prepared = pool.prepared(index, start);
-                        }
-                        if !matches!(track, TrackSource::Frozen { .. })
-                            && (silent_monitor_inputs.binary_search(&index).is_ok()
-                                || monitor
-                                    .as_deref_mut()
-                                    .is_some_and(|replace| replace(index, start, frames)))
-                        {
-                            return;
-                        }
-                        match track {
-                            TrackSource::Instrument(instrument) => {
-                                if let Some(midi) = midi.as_mut() {
-                                    let events = midi.process(
-                                        instrument,
-                                        tempo,
-                                        *sample_rate,
-                                        index,
-                                        (start, *arrangement_running),
-                                        (frames, keys, activity, &midi_cc[index]),
-                                    );
-                                    *faulted |= events.is_none();
-                                    *custom_fault |= instrument.custom_faulted();
-                                    if let Some(hybrid) = hybrid {
-                                        hybrid.read_instrument(index, start, frames);
-                                    }
-                                    if let Some(events) = events
-                                        && let Some(signals) = midi_signals.as_deref_mut()
-                                        && let Some(signal) = signals[index].as_mut()
-                                    {
-                                        signal.update(events);
-                                    }
-                                }
-                            }
-                            TrackSource::Clips(clips) if !preview => {
-                                let origin = start as f64 + tempo.sample_phase();
-                                let arrangement = |offset: usize, output: &mut [Frame]| {
-                                    let frame = start.saturating_add(offset as u64);
-                                    if !hybrid
-                                        .as_ref()
-                                        .is_some_and(|cache| cache.read_clips(index, frame, output))
-                                    {
-                                        for clip in clips.iter() {
-                                            clip.mix_at(output, origin + offset as f64);
-                                        }
-                                    }
-                                };
-                                if let Some(midi) = midi.as_ref().filter(|midi| midi.uses_player())
-                                    && let Some(slots) = session_audio.as_ref()
-                                {
-                                    midi.render_audio(index, frames, &slots[index], arrangement);
-                                } else if *arrangement_running {
-                                    arrangement(0, frames);
-                                }
-                            }
-                            source if !preview && *arrangement_running => {
-                                source.process_audio(start, frames)
-                            }
-                            _ => {}
-                        }
-                    },
-                ),
-                |tracks, start, mut batch| {
-                    if let Some(waves) = waves {
-                        let active =
-                            !preview && !offline && hybrid.as_ref().is_some_and(|h| h.running());
-                        insert_fault |=
-                            waves.process(effects, start, &mut batch, (tracks, midi_cc), active);
-                    } else {
-                        for index in 0..batch.len() {
-                            let (id, frames, key, params) = batch.get(index);
-                            let routes = match id.node {
-                                NodeId::Track(track) => midi_cc[track].as_slice(),
-                                NodeId::Master => &[],
-                            };
-                            insert_fault |=
-                                effects.process(id, start, frames, key, params, (tracks, routes));
+                            *level = modulation::rms(frames);
                         }
                     }
-                    if let Some(activity) = activity {
-                        for index in 0..batch.len() {
-                            let (id, frames, key, _) = batch.get(index);
-                            if let Some(slot) = id.slot {
-                                activity.audio_effect(
-                                    id.node,
-                                    slot,
-                                    frames,
-                                    key.connected.then_some(key.frames),
-                                );
-                            }
-                        }
+                    if let Some(mixer_meter) = mixer_meter.as_mut() {
+                        mixer_meter.observe(node, frames);
                     }
-                },
-                (
-                    tap,
-                    |node, start, frames| {
-                        if let NodeId::Track(index) = node {
-                            if let Some(stereo) = stereo {
-                                stereo.observe_track(index, frames, *sample_rate);
-                            }
-                            if let Some(peaks) = peaks {
-                                peaks.observe(index, frames);
-                            }
-                            if let Some(levels) = levels.as_deref_mut()
-                                && let Some(level) = levels[index].as_mut()
-                            {
-                                *level = modulation::rms(frames);
-                            }
-                        }
-                        if let Some(mixer_meter) = mixer_meter.as_mut() {
-                            mixer_meter.observe(node, frames);
-                        }
-                        meter(node, start, frames);
-                    },
-                    |node, frames| {
-                        if let Some(activity) = activity
-                            && node != NodeId::Master
-                        {
-                            activity.audio_boundary(node, frames);
-                        }
-                    },
-                ),
+                    meter(node, start, frames);
+                }),
             );
             if let Some(waves) = waves {
                 waves.finish(output.len());
             }
-            *custom_fault |= insert_fault;
+            if let Some(midi) = midi {
+                midi.return_scratch(scratch);
+            }
+            *faulted |= faults.render.into_inner();
+            *custom_fault |= faults.custom.into_inner();
         }
         if let Some(midi) = &mut self.midi {
             midi.live.finish_block(output.len());
@@ -1542,7 +1455,7 @@ impl Renderer {
     /// Keep one pan-law ramp and one worker budget across device conversion spans.
     pub fn begin_device_output_callback(&mut self, frames: usize) {
         self.begin_master_pan_callback(frames);
-        if let Some(waves) = &mut self.insert_waves {
+        if let Some(waves) = &mut self.waves {
             waves.begin(frames, self.sample_rate);
         }
         #[cfg(any(
@@ -1670,9 +1583,6 @@ impl Renderer {
         } else {
             self.preview_frame = None;
             self.effects.reset();
-            if let Some(waves) = &mut self.insert_waves {
-                waves.reset();
-            }
         }
         for (index, track) in self.tracks.iter_mut().enumerate() {
             if session_seek
@@ -1829,6 +1739,7 @@ impl Renderer {
             && midi.has_routed_inputs()
         {
             midi.routed_capture
+                .get_mut()
                 .events
                 .try_reserve_exact(capacity)
                 .map_err(|_| RenderError::MidiCapacity)?;
@@ -1840,22 +1751,19 @@ impl Renderer {
         self.midi
             .as_mut()
             .map_or_else(RoutedMidiCapture::default, |midi| {
-                std::mem::take(&mut midi.routed_capture)
+                std::mem::take(midi.routed_capture.get_mut())
             })
     }
 
     pub fn recycle_routed_capture(&mut self, capture: RoutedMidiCapture) {
         if let Some(midi) = &mut self.midi {
-            midi.routed_capture = capture;
+            *midi.routed_capture.get_mut() = capture;
         }
     }
 
     fn continue_insert_audio(&mut self, previous: &mut Self) {
-        if let Some(old) = &mut previous.insert_waves {
-            old.reclaim(&mut previous.effects);
-            if let Some(next) = &mut self.insert_waves {
-                next.continue_from(old, &previous.effects);
-            }
+        if let (Some(next), Some(old)) = (&mut self.waves, &mut previous.waves) {
+            next.continue_from(old);
         }
         self.effects.continue_unchanged(&mut previous.effects);
     }
@@ -2605,12 +2513,50 @@ pub(crate) struct InstrumentKeys<'a> {
     pub direct: Option<&'a [Frame]>,
     rack: ndms_mixer::RackKeyBlock<'a>,
     target: usize,
-    before: &'a [TrackSource],
-    after: &'a [TrackSource],
+    tracks: Option<Tracks<'a>>,
     start: u64,
 }
 
 impl<'a> InstrumentKeys<'a> {
+    /// # Safety
+    /// Every other track these keys tap must have rendered this block, with no
+    /// writer while the result is in use.
+    unsafe fn new(
+        tracks: Tracks<'a>,
+        target: usize,
+        key: Option<ndms_mixer::InstrumentKey<'a>>,
+        rack: ndms_mixer::RackKeyBlock<'a>,
+        start: u64,
+    ) -> Self {
+        use ndms_mixer::InstrumentKey;
+
+        let direct = key.map(|key| match key {
+            InstrumentKey::Track(frames) => frames,
+            InstrumentKey::Part {
+                track,
+                part,
+                audible,
+            } => {
+                let part = ndms_mixer::RackKeyPart {
+                    track,
+                    part,
+                    audible,
+                    pre: false,
+                };
+                // SAFETY: guaranteed by the caller.
+                unsafe { tracks.part_for(target, part) }.unwrap_or_default()
+            }
+        });
+        Self {
+            direct,
+            rack,
+            target,
+            tracks: Some(tracks),
+            start,
+            ..Self::default()
+        }
+    }
+
     pub fn span(self, offset: usize, end: usize) -> Self {
         Self {
             direct: self
@@ -2633,87 +2579,15 @@ impl<'a> InstrumentKeys<'a> {
         };
         let (key, part) = self.rack.get(address)?;
         let offset = usize::try_from(start.checked_sub(self.start)?).ok()?;
-        let source = part.map_or(key.frames, |part| {
-            part_output(self.before, self.after, self.target, part).unwrap_or_default()
-        });
+        let source = match part {
+            // SAFETY: new received finished keying tracks.
+            Some(part) => unsafe { self.tracks?.part_for(self.target, part) }.unwrap_or_default(),
+            None => key.frames,
+        };
         Some(ndms_effects::Sidechain {
             frames: source.get(offset..offset + len).unwrap_or_default(),
             gain_db: key.gain_db,
             mix: key.mix,
         })
     }
-}
-
-fn part_output<'a>(
-    before: &'a [TrackSource],
-    after: &'a [TrackSource],
-    target: usize,
-    part: ndms_mixer::RackKeyPart,
-) -> Option<&'a [Frame]> {
-    let source = if part.track < target {
-        before.get(part.track)
-    } else if part.track > target {
-        after.get(part.track - target - 1)
-    } else {
-        None
-    };
-    match (part.audible, source) {
-        (true, Some(TrackSource::Instrument(source))) => {
-            source.key_part_output(part.part, part.pre)
-        }
-        _ => None,
-    }
-}
-
-fn keyed_source<'a>(
-    tracks: &'a mut [TrackSource],
-    target: usize,
-    key: Option<ndms_mixer::InstrumentKey<'a>>,
-    rack: ndms_mixer::RackKeyBlock<'a>,
-    start: u64,
-) -> (&'a mut TrackSource, InstrumentKeys<'a>) {
-    use ndms_mixer::InstrumentKey;
-
-    let (before, from_target) = tracks.split_at_mut(target);
-    let (target_track, after) = from_target.split_first_mut().expect("prepared source");
-    let direct = match key {
-        Some(InstrumentKey::Track(frames)) => Some(frames),
-        Some(InstrumentKey::Part {
-            track,
-            part,
-            audible,
-        }) => Some(
-            part_output(
-                before,
-                after,
-                target,
-                ndms_mixer::RackKeyPart {
-                    track,
-                    part,
-                    audible,
-                    pre: false,
-                },
-            )
-            .unwrap_or_default(),
-        ),
-        None => None,
-    };
-    (
-        target_track,
-        InstrumentKeys {
-            notes: ndms_racks::NoteTimelines::default(),
-            pool: None,
-            prepared: None,
-            stopped: false,
-            offline: false,
-            rack_replays: &[],
-            external_replays: &[],
-            direct,
-            rack,
-            target,
-            before,
-            after,
-            start,
-        },
-    )
 }

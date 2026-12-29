@@ -144,6 +144,19 @@ fn pad_fall(decay: f32, sample_rate: f64) -> f32 {
 }
 
 impl Branch {
+    fn hosts_plugins(&self) -> bool {
+        let source = match &self.source {
+            Some(Source::Hosted(_)) => true,
+            Some(Source::Drum(rack)) => rack.branches.iter().any(Self::hosts_plugins),
+            Some(Source::Instrument(_)) | None => false,
+        };
+        source
+            || self
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, AudioChild::Hosted(_)))
+    }
+
     fn is_builtin(&self) -> bool {
         let native = match &self.source {
             Some(Source::Hosted(_)) => false,
@@ -392,6 +405,10 @@ impl InstrumentRack {
             branch.effects.iter().any(AudioChild::custom_faulted)
                 || matches!(&branch.source, Some(Source::Drum(rack)) if rack.custom_faulted())
         })
+    }
+
+    pub fn hosts_plugins(&self) -> bool {
+        self.branches.iter().any(Branch::hosts_plugins)
     }
 
     pub fn is_builtin(&self) -> bool {

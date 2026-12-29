@@ -8,7 +8,11 @@ use std::time::{Duration, Instant};
 
 use ndms_project::ProjectDocument;
 
-use crate::{Frame, MIX_FRAMES, RenderError, Renderer, TrackSource};
+use crate::{
+    Frame, InstrumentKeys, MIX_FRAMES, RenderError, Renderer, TrackSource, WorkerPool,
+    strands::{Statistics, Tracks, Waves},
+    worker_pool::PoolHealth,
+};
 
 use super::{
     AnticipativeControl, AnticipativeMissPolicy, CacheSource, LOOKAHEAD, PreparedTrack, Readiness,
@@ -80,34 +84,29 @@ pub struct HybridObserver {
     counters: HybridCounters,
     tracks: usize,
     total: usize,
-    inserts: Option<Arc<crate::effects::waves::Statistics>>,
-    insert_capacity: usize,
+    waves: Option<Arc<Statistics>>,
+    pool: Option<PoolHealth>,
+    capacity: usize,
 }
 
 impl HybridObserver {
-    /// Built-in insert results consumed in their originating device span.
-    pub fn callback_worker_inserts(&self) -> u64 {
-        self.inserts
+    /// Tracks and strips rendered by workers during a device callback.
+    pub fn callback_worker_tracks(&self) -> u64 {
+        self.waves
             .as_ref()
             .map_or(0, |s| s.completed.load(Ordering::Relaxed))
     }
 
-    /// Helpers prepared for independent inserts, excluding the caller.
-    pub fn insert_capacity(&self) -> usize {
-        self.insert_capacity
+    /// Workers the widest wave can use, excluding the caller.
+    pub fn track_capacity(&self) -> usize {
+        self.capacity
     }
 
     /// Most helpers selected for any wave of the last completed callback.
-    pub fn insert_helpers(&self) -> usize {
-        self.inserts
+    pub fn track_helpers(&self) -> usize {
+        self.waves
             .as_ref()
             .map_or(0, |s| s.helpers.load(Ordering::Relaxed) as usize)
-    }
-
-    pub fn late_inserts(&self) -> u64 {
-        self.inserts
-            .as_ref()
-            .map_or(0, |s| s.late.load(Ordering::Relaxed))
     }
 
     /// Pages published by workers for current device spans, excluding background lookahead.
@@ -115,15 +114,17 @@ impl HybridObserver {
         self.shared.callback_worker_pages.load(Ordering::Relaxed)
     }
 
-    /// Worker failures stop future cache reads. The mixer can still use its live sources.
+    /// Worker failures stop future cache reads. The mixer can still use its live
+    /// sources, and the callback renders a failed worker's share of the tracks.
     pub fn failed_workers(&self) -> u64 {
         self.shared.failed_workers.load(Ordering::Acquire)
+            + self.pool.as_ref().map_or(0, PoolHealth::failed_workers)
     }
 
     pub fn stats(&self, playing: bool) -> HybridStatistics {
         let active = playing
             && !self.shared.stopped.load(Ordering::Acquire)
-            && self.shared.active_workers.load(Ordering::Acquire) > 0;
+            && (self.pool.is_some() || self.shared.active_workers.load(Ordering::Acquire) > 0);
         let treated = if active {
             self.tracks - self.shared.suspended_tracks.load(Ordering::Relaxed)
         } else {
@@ -153,12 +154,6 @@ struct CachedSource {
 }
 
 impl HybridLease {
-    pub(crate) fn running(&self) -> bool {
-        let shared = &self.control.shared;
-        !shared.stopped.load(Ordering::Acquire)
-            && shared.callback.0.load(Ordering::Relaxed) != super::CallbackPages::INACTIVE
-    }
-
     pub(crate) fn seek(&self, frame: u64) {
         if self.control.shared.request.swap(frame, Ordering::AcqRel) != frame {
             self.counters.invalidate();
@@ -304,7 +299,8 @@ impl Renderer {
     }
 
     /// Prepare the device pool independently of clip buffering. None selects
-    /// the machine default. A zero limit disables both uses of the pool.
+    /// the machine default. A zero limit disables both. Tracks render on the pool
+    /// from use_worker_pool, or on one that belongs to this graph.
     pub fn enable_device_workers(
         &mut self,
         project: &ProjectDocument,
@@ -334,13 +330,19 @@ impl Renderer {
         if limit == Some(0) || tracks.len() != self.tracks.len() {
             return Ok(None);
         }
-        let limit = limit.map(|count| count.min(64));
-        let waves = crate::effects::waves::Waves::prepare(
+        let shared_pool = self.worker_pool.clone();
+        let waves = Waves::prepare(
             &mut self.mixer,
-            &self.effects,
-            &self.tracks,
-            limit.unwrap_or_else(crate::thread_clock::default_workers),
-        );
+            (&self.tracks, &self.effects, self.midi.as_ref()),
+            project,
+            |width| match shared_pool {
+                Some(pool) => Ok(pool),
+                None => {
+                    let limit = limit.unwrap_or_else(crate::thread_clock::default_workers);
+                    WorkerPool::new(Some(limit.min(width)))
+                }
+            },
+        )?;
         if waves.is_none() && lookahead.is_none() {
             return Ok(None);
         }
@@ -387,8 +389,7 @@ impl Renderer {
             .map(|(index, _)| index)
             .collect::<Vec<_>>();
         let counters = lookahead.unwrap_or_default();
-        let inserts = waves.as_ref().map(|w| w.mailboxes()).unwrap_or_default();
-        if eligible.is_empty() && inserts.is_empty() {
+        if eligible.is_empty() && waves.is_none() {
             return Ok(None);
         }
 
@@ -412,11 +413,10 @@ impl Renderer {
             lanes[selected % workers].push(source);
         }
         lanes.retain(|lane| !lane.is_empty());
-        lanes.resize_with(lanes.len().max(inserts.len()), Vec::new);
-        if lanes.is_empty() {
+        if lanes.is_empty() && waves.is_none() {
             return Ok(None);
         }
-        let control = start_cache_lanes(lanes, frame, &inserts)?;
+        let control = start_cache_lanes(lanes, frame)?;
         if preload {
             let ready_frames = LOOKAHEAD - (frame % MIX_FRAMES as u64) as usize;
             control.wait_until_ready(frame, ready_frames, Duration::from_secs(5))?;
@@ -433,15 +433,16 @@ impl Renderer {
             counters: counters.clone(),
             tracks: control.tracks.len(),
             total: self.tracks.len(),
-            inserts: waves.as_ref().map(|w| w.statistics()),
-            insert_capacity: inserts.len(),
+            waves: waves.as_ref().map(Waves::statistics),
+            pool: waves.as_ref().map(|waves| waves.pool.health()),
+            capacity: waves.as_ref().map_or(0, Waves::capacity),
         };
-        self.insert_waves = waves;
+        self.waves = waves;
         #[cfg(any(
             unix,
             all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
         ))]
-        if let Some(waves) = &mut self.insert_waves {
+        if let Some(waves) = &mut self.waves {
             waves.hosted = self.hosted_clock.clone();
         }
         self.hybrid = Some(HybridLease {
@@ -471,8 +472,17 @@ impl Renderer {
         }
     }
 
+    /// Render tracks on threads shared by every graph of one output stream.
+    /// Set this before enabling device workers.
+    pub fn use_worker_pool(&mut self, pool: WorkerPool) {
+        self.worker_pool = Some(pool);
+    }
+
     /// Bind the prepared graph before handing it to the audio callback.
     pub fn bind_device_workgroup(&self, device: &crate::workgroup::DeviceWorkgroup) {
+        if let Some(waves) = &self.waves {
+            waves.pool.bind(device);
+        }
         if let Some(hybrid) = &self.hybrid {
             hybrid
                 .control
@@ -540,9 +550,8 @@ impl Renderer {
 
     pub fn disable_device_hybrid(&mut self) {
         self.hybrid = None;
-        if let Some(mut waves) = self.insert_waves.take() {
-            waves.reclaim(&mut self.effects);
-            self.mixer.prepare_insert_waves(|_| false);
+        if self.waves.take().is_some() {
+            self.mixer.prepare_waves(|_| false, |_| false);
         }
     }
 
@@ -555,8 +564,14 @@ impl Renderer {
         if self.position != frame {
             self.seek(frame);
         }
-        let (source, keys) =
-            crate::keyed_source(&mut self.tracks, index, None, Default::default(), frame);
+        let tracks = Tracks::new(&mut self.tracks);
+        // SAFETY: this thread owns the whole renderer and the track has no keys.
+        let (source, keys) = unsafe {
+            (
+                tracks.source(index),
+                InstrumentKeys::new(tracks, index, None, Default::default(), frame),
+            )
+        };
         let TrackSource::Instrument(instrument) = source else {
             unreachable!("prepared worker instrument");
         };
@@ -565,15 +580,20 @@ impl Renderer {
             midi.schedule(frame, output.len() as u32, &mut |_| {}),
             "prepared instrument worker schedule"
         );
-        let events = midi.process(
-            instrument,
-            &self.tempo,
-            self.sample_rate,
-            index,
-            (frame, self.arrangement_running),
-            (output, keys, None, &self.midi_cc[index]),
-        );
+        let mut scratch = midi.take_scratch();
+        // SAFETY: as above.
+        let events = unsafe {
+            midi.process(
+                &mut scratch,
+                instrument,
+                (&self.tempo, self.sample_rate),
+                index,
+                (frame, self.arrangement_running),
+                (output, keys, None, &self.midi_cc[index]),
+            )
+        };
         assert!(events.is_some(), "prepared instrument worker MIDI capacity");
+        midi.return_scratch(scratch);
         midi.finish_block();
         self.position = frame.saturating_add(output.len() as u64);
     }
@@ -728,7 +748,10 @@ mod tests {
             super::super::CallbackPages::EMPTY
         );
         renderer.finish_device_hybrid_callback(0, began);
-        assert!(!renderer.hybrid.as_ref().unwrap().running());
+        assert_eq!(
+            shared.callback.0.load(Ordering::Acquire),
+            super::super::CallbackPages::INACTIVE
+        );
         assert_eq!(shared.device_grant.load(Ordering::Acquire) as u32, 0);
     }
 

@@ -7,7 +7,9 @@ use ndms_instruments::{MosaicReadback, SAMPLE_PLAYHEADS};
 use ndms_midi::{MidiEvent, MidiEventKind};
 pub use ndms_midi::{MidiEvent as MidiWireEvent, MidiEventKind as LiveMidiKind};
 
-use crate::{Frame, RenderError, Renderer, TrackSource, rack::TrackInstrument};
+use crate::{
+    Frame, RenderError, Renderer, TrackSource, rack::TrackInstrument, track_cell::TrackCell,
+};
 
 mod pressed;
 mod scopes;
@@ -407,7 +409,7 @@ impl SoundingTrack {
 }
 
 struct InstrumentObserver {
-    state: Vec<SoundingTrack>,
+    state: Vec<TrackCell<SoundingTrack>>,
     shared: Arc<InstrumentReadback>,
 }
 
@@ -554,7 +556,7 @@ impl LiveMidi {
         }
         if let Some(observer) = &mut self.instruments {
             for (track, readback) in observer.state.iter_mut().zip(&observer.shared.tracks) {
-                *track = SoundingTrack::default();
+                *track.get_mut() = SoundingTrack::default();
                 if let Some(input) = readback.twin.get() {
                     input.publish(MidiEventKind::AllNotesOff);
                 }
@@ -646,14 +648,16 @@ impl LiveMidi {
         true
     }
 
-    pub(crate) fn observe(
-        &mut self,
+    /// # Safety
+    /// No other thread may observe this track at the same time.
+    pub(crate) unsafe fn observe(
+        &self,
         track: usize,
         events: &[MidiEvent],
         (instrument, sounding): (&TrackInstrument, bool),
         frames: &[Frame],
     ) {
-        if let Some(observer) = &mut self.instruments {
+        if let Some(observer) = &self.instruments {
             let readback = &observer.shared.tracks[track];
             if sounding {
                 let channel_panic = match instrument {
@@ -664,7 +668,9 @@ impl LiveMidi {
                     TrackInstrument::Hosted(_) => true,
                     _ => false,
                 };
-                observer.state[track].observe(events, &readback.sounding, channel_panic);
+                // SAFETY: the caller observes this track alone.
+                let state = unsafe { observer.state[track].write() };
+                state.observe(events, &readback.sounding, channel_panic);
             }
             if let Some(positions) = instrument.sample_playheads() {
                 for (published, position) in readback.playheads.iter().zip(positions) {
@@ -825,7 +831,7 @@ impl Renderer {
         shared
             .try_reserve_exact(tracks)
             .map_err(RenderError::MidiAllocation)?;
-        state.resize_with(tracks, SoundingTrack::default);
+        state.resize_with(tracks, || TrackCell::new(SoundingTrack::default()));
         shared.extend(self.tracks.iter_mut().map(|track| {
             let instrument = match track {
                 TrackSource::Instrument(source) => Some(&mut source.instrument),

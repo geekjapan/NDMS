@@ -69,13 +69,8 @@ impl Drop for LastSpan {
 }
 
 impl HostedClock {
-    // Built-in helpers and hosted tiles both run during the same callback.
-    // Neither can spend time already used waiting on the other.
-    pub(crate) fn insert_wait_left(&self) -> Duration {
-        self.budget
-            .left(self.budget.elapsed(Instant::now()), Duration::MAX)
-    }
-
+    // Track workers and hosted tiles both run during the same callback. A hosted
+    // reply cannot spend time already used waiting for them.
     pub(crate) fn charge_insert_wait(&self, waited: Duration) {
         self.budget
             .spent_ns
@@ -127,13 +122,17 @@ mod tests {
     fn builtin_and_hosted_replies_cannot_each_spend_half_the_period() {
         let clock = HostedClock::prepare(&ProjectDocument::new(), 48_000.0).unwrap();
         let us = Duration::from_micros;
+        let left = || {
+            let budget = &clock.budget;
+            budget.left(budget.elapsed(Instant::now()), Duration::MAX)
+        };
         clock.begin_callback(48);
         clock.budget.spent_ns.store(300_000, Relaxed);
-        assert!(clock.insert_wait_left() <= us(200));
+        assert!(left() <= us(200));
         clock.charge_insert_wait(us(100));
         assert_eq!(clock.budget.left(us(450), Duration::MAX), us(100));
         clock.charge_insert_wait(us(100));
-        assert_eq!(clock.insert_wait_left(), Duration::ZERO);
+        assert_eq!(left(), Duration::ZERO);
         assert_eq!(clock.budget.left(us(500), Duration::MAX), Duration::ZERO);
     }
 

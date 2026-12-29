@@ -60,16 +60,6 @@ impl Default for Schedule {
 }
 
 impl Schedule {
-    // With n tasks per lane, a depth d needs n/d round trips and can
-    // leave d tasks on a slow lane. Balance the two without a time cutoff.
-    pub fn queue_depth(jobs: usize, helpers: usize) -> usize {
-        (jobs / (helpers + 1)).isqrt()
-    }
-
-    pub fn serial_time(&self, period: Duration) -> Duration {
-        period.mul_f64(self.serial.min(1.0))
-    }
-
     pub fn helpers(&self, available: usize, jobs: usize) -> usize {
         if matches!(self.mode, Mode::Solo { .. }) || jobs < 2 || available == 0 {
             return 0;

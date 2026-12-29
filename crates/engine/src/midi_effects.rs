@@ -3,8 +3,6 @@
 // Rack child CC routing follows Nota DAW ea4778c2's RenderLiveMidi.cpp.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use std::cell::Cell;
-
 use ndms_midi_effects::StepCc;
 use ndms_mixer::EffectId;
 use ndms_project::ProjectDocument;
@@ -13,7 +11,7 @@ use serde_json::Value;
 
 use crate::{
     MidiEffectObserver, NodeId, RenderError, Renderer, TrackSource, effects::Effects,
-    instrument::PlayedInstrument, rack,
+    instrument::PlayedInstrument, rack, track_cell::AppliedValue,
 };
 
 const _: () = assert!(crate::MIX_FRAMES <= StepCc::HISTORY_FRAMES);
@@ -73,7 +71,7 @@ pub(crate) struct CcRoute {
     min: f32,
     width: f32,
     depth: f32,
-    pub value: Cell<Option<f32>>,
+    pub value: AppliedValue,
 }
 
 impl CcRoute {
@@ -364,7 +362,7 @@ fn compile_cc(
         min,
         width: max - min,
         depth,
-        value: Cell::new(None),
+        value: AppliedValue::default(),
     }))
 }
 
