@@ -3001,6 +3001,8 @@ impl Desktop {
                         (tr("Preparing the audio graph…").into(), MUTED)
                     } else if let Some(message) = dropout {
                         (message, WARNING)
+                    } else if let Some(message) = self.playback.silent_clips() {
+                        (message, WARNING)
                     } else if self.playback.playing
                         && self.workspace.as_ref().is_some_and(|workspace| {
                             self.playback.hosted_graph_ready(&workspace.session)

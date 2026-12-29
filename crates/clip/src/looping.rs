@@ -9,8 +9,12 @@ use ndms_media::Audio;
 use serde_json::Value;
 
 use crate::{
-    ClipError, ClipTempo, PAGE_FRAMES, PageWindow, edge_gain, envelope::Envelopes, finite, invalid,
-    retained::Retained, setting, validate_frame, warp::WarpPlayback,
+    ClipError, ClipTempo, PAGE_FRAMES, PageWindow, edge_gain,
+    envelope::Envelopes,
+    finite, invalid,
+    retained::Retained,
+    setting, validate_frame,
+    warp::{WarpAudio, WarpPlayback},
 };
 
 #[derive(Clone, Debug)]
@@ -75,8 +79,11 @@ pub(crate) enum Source {
 }
 
 impl LoopPlayback {
-    pub(crate) fn supports_lookahead(&self) -> bool {
-        !matches!(&self.source, Source::Warp(WarpPlayback::Deferred { .. }))
+    pub(crate) fn warp(&self) -> Option<&WarpPlayback> {
+        match &self.source {
+            Source::Warp(warp) => Some(warp),
+            Source::Varispeed { .. } => None,
+        }
     }
 
     pub(crate) fn prepare(
@@ -168,6 +175,23 @@ impl LoopPlayback {
         ))
     }
 
+    /// Warped frames that a block starting at an exact song frame plays before the loop wraps.
+    pub(crate) fn stream_range(&self, start: f64, frames: usize) -> Option<(Range<usize>, bool)> {
+        let warp = self.warp()?;
+        let local = |frame| (self.timing.beat_at(frame) - self.start_beat).max(0.0);
+        let first = local(start);
+        let span = self.region.occurrence(first)?;
+        let last = local(start + frames.saturating_sub(1) as f64).min(span.instance_end);
+        let at = |local| self.progress(span.source_begin + local - span.instance_begin);
+        warp.stream_range(at(first)..at(last))
+    }
+
+    /// Warped frames that play right after the loop wraps.
+    pub(crate) fn head_range(&self, frames: usize) -> Option<(Range<usize>, bool)> {
+        let begin = self.progress(self.region.begin);
+        self.warp()?.stream_range(begin..begin + frames as f64)
+    }
+
     pub(crate) fn disk_window(&self) -> Option<PageWindow> {
         let Source::Varispeed {
             frames,
@@ -175,7 +199,15 @@ impl LoopPlayback {
             reversed,
         } = &self.source
         else {
-            return None;
+            let span = self.region.begin..self.region.begin + self.region.period;
+            let (frames, reverse) = self
+                .warp()?
+                .stream_range(self.progress(span.start)..self.progress(span.end))?;
+            return Some(PageWindow {
+                first: frames.start / PAGE_FRAMES,
+                last: (frames.end - 1) / PAGE_FRAMES,
+                reverse,
+            });
         };
         let source_at = |phase| varispeed_frame(frames, *ratio, *reversed, self.progress(phase));
         let first = source_at(self.region.begin);
@@ -260,7 +292,7 @@ impl Source {
         &self,
         audio: Option<&Audio>,
         progress: f64,
-        cache: Option<&crate::WarpPcm>,
+        cache: Option<WarpAudio<'_>>,
         interpolate: impl Fn(f64, i64) -> [f32; 2],
     ) -> Option<[f32; 2]> {
         match self {

@@ -967,6 +967,9 @@ fn playback_error(error: ClipError) -> SessionError {
         ClipError::Unsupported(_) => {
             SessionError::InvalidEdit("audio clip playback is unsupported")
         }
+        ClipError::Storage(_) => {
+            SessionError::InvalidEdit("not enough memory for the warped audio clip")
+        }
         ClipError::Invalid(_) => SessionError::InvalidEdit("invalid audio clip playback settings"),
     }
 }

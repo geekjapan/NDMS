@@ -17,7 +17,7 @@ use std::{
 use ndms_clip::{ClipPages, PAGE_FRAMES, PageObserver, PageWindow};
 use ndms_media::{Audio, DiskAudio, WavReader};
 
-use crate::RenderError;
+use crate::{RenderError, warp_store::SourceId};
 
 pub const MAX_STREAMED_CLIPS: usize = 128;
 const WAIT_LIMIT: Duration = Duration::from_secs(5);
@@ -123,7 +123,8 @@ enum FileStorage {
 }
 
 struct Reader {
-    path: PathBuf,
+    /// The sample it reads. A stretched clip's own file has none.
+    path: Option<PathBuf>,
     wav: Arc<DiskAudio>,
 }
 
@@ -134,7 +135,7 @@ struct Cache {
 
 pub(crate) struct AudioLoader<'a> {
     config: StreamConfig<'a>,
-    files: HashMap<PathBuf, FileStorage>,
+    files: HashMap<PathBuf, (FileStorage, SourceId)>,
     readers: Vec<Reader>,
     caches: Vec<Cache>,
     resident_bytes: u64,
@@ -158,7 +159,7 @@ impl<'a> AudioLoader<'a> {
         prepared: Option<(&Arc<Audio>, u16)>,
         streamed: Option<&Arc<DiskAudio>>,
         paged: bool,
-    ) -> Result<AudioStorage, RenderError> {
+    ) -> Result<(AudioStorage, SourceId), RenderError> {
         let decode = |source| RenderError::SampleDecode {
             reference: reference.into(),
             source,
@@ -169,12 +170,17 @@ impl<'a> AudioLoader<'a> {
                 .overrides
                 .and_then(|overrides| overrides.get(&path).copied())
                 .unwrap_or(self.config.default);
+            let source = match (prepared, streamed) {
+                (Some((audio, _)), _) => SourceId::Decoded(Arc::downgrade(audio)),
+                (None, Some(wav)) => SourceId::Open(Arc::downgrade(wav)),
+                (None, None) => SourceId::file(&path).map_err(|error| decode(error.into()))?,
+            };
             let storage = if let Some((audio, channels)) = prepared {
                 self.cached_memory(Arc::clone(audio), channels)
             } else if let Some(wav) = streamed {
                 let index = self.readers.len();
                 self.readers.push(Reader {
-                    path: path.clone(),
+                    path: Some(path.clone()),
                     wav: Arc::clone(wav),
                 });
                 FileStorage::Disk(index)
@@ -197,7 +203,7 @@ impl<'a> AudioLoader<'a> {
                 if use_disk {
                     let index = self.readers.len();
                     self.readers.push(Reader {
-                        path: path.clone(),
+                        path: Some(path.clone()),
                         wav: Arc::new(DiskAudio::new(reader)),
                     });
                     FileStorage::Disk(index)
@@ -208,16 +214,17 @@ impl<'a> AudioLoader<'a> {
                     self.cached_memory(Arc::new(audio), channels)
                 }
             };
-            self.files.insert(path.clone(), storage);
+            self.files.insert(path.clone(), (storage, source));
         }
-        match &self.files[&path] {
+        let (storage, source) = &self.files[&path];
+        let audio = match storage {
             FileStorage::Memory(audio, channels) => {
-                Ok(AudioStorage::Memory(Arc::clone(audio), *channels))
+                AudioStorage::Memory(Arc::clone(audio), *channels)
             }
             FileStorage::Disk(index) => {
                 let wav = &self.readers[*index].wav;
                 let pages = if paged {
-                    if self.caches.len() == MAX_STREAMED_CLIPS {
+                    if !self.has_streams() {
                         return Err(RenderError::Streaming(
                             "too many streamed clips in one graph",
                         ));
@@ -231,9 +238,26 @@ impl<'a> AudioLoader<'a> {
                 } else {
                     None
                 };
-                Ok(AudioStorage::Disk(Arc::clone(wav), pages))
+                AudioStorage::Disk(Arc::clone(wav), pages)
             }
-        }
+        };
+        Ok((audio, source.clone()))
+    }
+
+    pub(crate) fn has_streams(&self) -> bool {
+        self.caches.len() < MAX_STREAMED_CLIPS
+    }
+
+    /// Read a clip's own stretched audio ahead like any other streamed clip.
+    pub(crate) fn stream_warp(&mut self, wav: &Arc<DiskAudio>, pages: &Arc<ClipPages>) {
+        self.caches.push(Cache {
+            reader: self.readers.len(),
+            pages: Arc::clone(pages),
+        });
+        self.readers.push(Reader {
+            path: None,
+            wav: Arc::clone(wav),
+        });
     }
 
     fn cached_memory(&mut self, audio: Arc<Audio>, channels: u16) -> FileStorage {
@@ -256,7 +280,7 @@ impl<'a> AudioLoader<'a> {
         let paths = self
             .readers
             .iter()
-            .map(|reader| reader.path.clone())
+            .filter_map(|reader| reader.path.clone())
             .collect();
         let pages = self
             .caches

@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod resample;
+mod scratch;
 mod wav;
 
+pub use scratch::ScratchAudio;
 use std::{fmt, io};
 pub use wav::{DiskAudio, Encoding as WavEncoding, WavReader};
 

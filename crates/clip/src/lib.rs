@@ -29,8 +29,8 @@ use warp::{WarpPlayback, WarpSource};
 pub use pages::{ClipPages, PAGE_FRAMES, PageObserver, PageRequest, PageStats, PageWindow};
 pub use tempo::ClipTempo;
 pub use warp::{
-    WarpActivation, WarpCache, WarpPcm, WarpRequest, WarpWork, warp_play_window,
-    warp_window_markers,
+    LONG_WARP_FRAMES, WarpActivation, WarpCache, WarpInputs, WarpPcm, WarpRequest, WarpWork,
+    warp_play_window, warp_window_markers,
 };
 
 const MAX_EXACT_FRAME: f64 = (1_u64 << 53) as f64;
@@ -41,6 +41,9 @@ pub enum ClipError {
     Invalid(String),
     #[error("unsupported {0}")]
     Unsupported(&'static str),
+    /// The clip is sound, but there is no room for the audio that has to be prepared for it.
+    #[error("{0}")]
+    Storage(String),
 }
 
 #[derive(Clone, Debug)]
@@ -415,6 +418,7 @@ impl Clip {
 
         if matches!(audio, ClipAudio::Disk { .. })
             && let Playback::Loop(looped) = &playback
+            && looped.warp().is_none()
             && let Some(window) = looped.disk_window()
             && window.last - window.first + 1 > pages::CACHE_PAGES
         {
@@ -495,21 +499,34 @@ impl Clip {
         block: Range<u64>,
         phase: f64,
     ) -> Option<(&ClipPages, PageWindow)> {
-        let ClipAudio::Disk {
-            pages: Some(pages), ..
-        } = &self.audio
-        else {
-            return None;
-        };
-        let (frames, reverse) = self.stream_source_range(block, phase, pages.frames())?;
-        Some((
-            pages,
-            PageWindow {
-                first: frames.start / PAGE_FRAMES,
-                last: (frames.end - 1) / PAGE_FRAMES,
-                reverse,
-            },
-        ))
+        let pages = self.pages()?;
+        let range = self.stream_source_range(block, phase, pages.frames())?;
+        Some((pages, page_window(range)))
+    }
+
+    fn warp(&self) -> Option<&WarpPlayback> {
+        match &self.playback {
+            Playback::Varispeed { .. } => None,
+            Playback::Loop(looped) => looped.warp(),
+            Playback::Warp(warp) => Some(warp),
+        }
+    }
+
+    fn pages(&self) -> Option<&ClipPages> {
+        // A warped clip reads its stretched audio, never its source.
+        if let Some(warp) = self.warp() {
+            return warp.pages().map(Arc::as_ref);
+        }
+        match &self.audio {
+            ClipAudio::Disk { pages, .. } => pages.as_deref(),
+            ClipAudio::Memory(_) => None,
+        }
+    }
+
+    /// Warped audio on disk that a worker has to read into this clip's pages.
+    pub fn warp_stream(&self) -> Option<(&Arc<DiskAudio>, &Arc<ClipPages>)> {
+        let warp = self.warp()?;
+        Some((warp.disk()?, warp.pages()?))
     }
 
     fn stream_source_range(
@@ -518,22 +535,28 @@ impl Clip {
         phase: f64,
         total: usize,
     ) -> Option<(Range<usize>, bool)> {
-        let Playback::Varispeed {
-            start,
-            source_offset,
-            ratio,
-            reverse_from,
-            ..
-        } = self.playback
-        else {
-            return None;
-        };
         let range = self.playback_range(phase);
         let begin = range.start.max(block.start);
         let end = range.end.min(block.end);
         if !self.active || end <= begin || total == 0 {
             return None;
         }
+        let (start, source_offset, ratio, reverse_from) = match &self.playback {
+            &Playback::Varispeed {
+                start,
+                source_offset,
+                ratio,
+                reverse_from,
+                ..
+            } => (start, source_offset, ratio, reverse_from),
+            Playback::Warp(warp) => return warp.stream_frames(begin..end),
+            Playback::Loop(looped) => {
+                if self.pinned_loop_window().is_some() {
+                    return None;
+                }
+                return looped.stream_range(begin as f64 + phase, (end - begin) as usize);
+            }
+        };
         let coordinate = |frame: u64| {
             source_coordinate(
                 frame as f64 + phase,
@@ -552,28 +575,33 @@ impl Clip {
 
     /// A compact looping region fits in an immutable read-ahead window.
     pub fn pinned_loop_window(&self) -> Option<(&ClipPages, PageWindow)> {
-        match (&self.audio, &self.playback) {
-            (
-                ClipAudio::Disk {
-                    pages: Some(pages), ..
-                },
-                Playback::Loop(looped),
-            ) if self.active => Some((pages, looped.disk_window()?)),
+        match &self.playback {
+            Playback::Loop(looped) if self.active => {
+                let pages = self.pages()?;
+                let window = looped.disk_window()?;
+                (window.last - window.first < pages::CACHE_PAGES).then_some((pages, window))
+            }
+            _ => None,
+        }
+    }
+
+    /// Where a longer warped loop wraps to. Its pages must stay resident.
+    pub fn loop_head_window(&self, frames: usize) -> Option<(&ClipPages, PageWindow)> {
+        match &self.playback {
+            Playback::Loop(looped) if self.active && self.pinned_loop_window().is_none() => {
+                let pages = self.pages()?;
+                Some((pages, page_window(looped.head_range(frames)?)))
+            }
             _ => None,
         }
     }
 
     pub fn has_disk_pages(&self) -> bool {
-        matches!(&self.audio, ClipAudio::Disk { pages: Some(_), .. })
+        self.pages().is_some()
     }
 
     pub fn supports_lookahead(&self) -> bool {
-        // A warp cache may be installed after a dry lookahead page has rendered.
-        match &self.playback {
-            Playback::Varispeed { .. } => true,
-            Playback::Loop(playback) => playback.supports_lookahead(),
-            Playback::Warp(warp) => !matches!(warp, WarpPlayback::Deferred { .. }),
-        }
+        self.warp().is_none_or(WarpPlayback::supports_lookahead)
     }
 
     pub fn start_frame(&self) -> u64 {
@@ -594,10 +622,14 @@ impl Clip {
     }
 
     fn mix_with_pages(&self, output: &mut [[f32; 2]], block: Range<u64>, phase: f64) {
+        let span = block.start
+            ..block
+                .end
+                .min(block.start.saturating_add(output.len() as u64));
+        if let Some((pages, window)) = self.stream_window_on_grid(span, phase) {
+            pages.request(window, false);
+        }
         let _ = self.mix_with_disk(output, block, phase, |output, block, _, pages| {
-            if let Some((_, window)) = self.stream_window_on_grid(block.clone(), phase) {
-                pages.request(window, false);
-            }
             self.mix_varispeed(output, block.start as f64 + phase, |source| {
                 pages.interpolate(source)
             });
@@ -855,6 +887,14 @@ fn edge_gain(elapsed: f64, length: f64, edge: f64, joined_edges: u8) -> f32 {
         edge
     };
     (head.min(tail) / edge).clamp(0.0, 1.0) as f32
+}
+
+fn page_window((frames, reverse): (Range<usize>, bool)) -> PageWindow {
+    PageWindow {
+        first: frames.start / PAGE_FRAMES,
+        last: (frames.end - 1) / PAGE_FRAMES,
+        reverse,
+    }
 }
 
 fn invalid(message: impl Into<String>) -> ClipError {

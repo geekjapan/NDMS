@@ -463,6 +463,23 @@ impl DiskAudio {
         }
     }
 
+    /// Headerless stereo float frames that fill the file.
+    pub(crate) fn raw(file: File, sample_rate: u32, frames: usize) -> Self {
+        Self::new(WavReader {
+            input: BufReader::new(file),
+            layout: WaveLayout {
+                format: WaveFormat {
+                    sample_rate,
+                    channels: 2,
+                    encoding: Encoding::Float32,
+                },
+                data_offset: 0,
+                frames,
+                declared: frames,
+            },
+        })
+    }
+
     pub fn read_frames(&self, start: usize, out: &mut [[f32; 2]]) -> Result<usize, MediaError> {
         self.reader
             .lock()

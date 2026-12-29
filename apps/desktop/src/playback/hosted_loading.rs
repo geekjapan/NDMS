@@ -2440,6 +2440,7 @@ pub(super) mod tests {
             inserts: inserts.clone(),
             custom: Default::default(),
             policy: StreamingPolicy::Memory,
+            warps: Default::default(),
             lookahead: None,
             render_workers: None,
         };
