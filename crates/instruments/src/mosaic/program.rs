@@ -2,7 +2,10 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // Adapted from MosaicProgram.cpp and MosaicProgram.h at ea4778c2d0b1048340542d955fdaec28642636e7.
 
+mod cache;
+
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -14,6 +17,10 @@ use serde_json::Value;
 use crate::InstrumentError;
 
 use super::soundfont::SoundFont;
+
+// Match the authoring limits when opening a saved program, too.
+const MAX_FILES: usize = 4096;
+const MAX_PCM_FRAMES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 pub(super) struct Group {
@@ -166,6 +173,7 @@ pub struct MosaicSourceKey {
     pub post_frames: u64,
     pub disk_bytes: u64,
     pub modified: Option<SystemTime>,
+    identity: cache::Identity,
 }
 
 #[derive(Clone, Debug)]
@@ -243,7 +251,7 @@ impl Reference {
         &self,
         doc: &ProjectDocument,
         reference: &str,
-        fonts: &mut BTreeMap<PathBuf, SoundFont>,
+        fonts: &mut BTreeMap<PathBuf, File>,
     ) -> Result<Option<PathBuf>, InstrumentError> {
         let absolute = Path::new(reference);
         let imported = (self.index >= 0)
@@ -257,7 +265,7 @@ impl Reference {
                     let Some(file) = font.reopen(absolute) else {
                         return Ok(None);
                     };
-                    fonts.insert(canonical.clone(), SoundFont::read(file)?);
+                    fonts.insert(canonical.clone(), file);
                 }
                 Ok(Some(canonical))
             }
@@ -375,6 +383,9 @@ impl Program {
             };
             match record {
                 "file" => {
+                    if references.len() >= MAX_FILES {
+                        return Err(InstrumentError::Invalid("Mosaic file count exceeds limit"));
+                    }
                     let reference = fields
                         .clone()
                         .next()
@@ -581,6 +592,7 @@ impl Program {
         sample_references: &Value,
     ) -> Result<Self, InstrumentError> {
         let mut sources = BTreeMap::<MosaicSourceKey, (Arc<Audio>, u16)>::new();
+        let mut granted = BTreeMap::new();
         let mut fonts = BTreeMap::new();
         let mut files = Vec::with_capacity(references.len());
         let mut shares = BTreeMap::new();
@@ -596,26 +608,32 @@ impl Program {
             let staged = (index < 0)
                 .then(|| doc.prepared_audio(Path::new(reference)))
                 .flatten();
-            let (path, disk_bytes, modified) = if let Some(asset) = staged {
+            let (path, disk_bytes, modified, identity) = if let Some(asset) = staged {
                 let info = asset.info();
                 (
                     asset.path().to_path_buf(),
                     44 + info.frames as u64 * u64::from(info.channels) * 4,
                     None,
+                    cache::Identity::Staged(info.digest),
                 )
             } else {
-                let Some(path) = source.resolve_path(doc, reference, &mut fonts)? else {
+                let Some(path) = source.resolve_path(doc, reference, &mut granted)? else {
                     files.push(None);
                     continue;
                 };
                 let metadata = if index >= 0
-                    && let Some(font) = fonts.get(&path)
+                    && let Some(font) = granted.get(&path)
                 {
                     font.metadata()?
                 } else {
                     std::fs::metadata(&path)?
                 };
-                (path, metadata.len(), metadata.modified().ok())
+                (
+                    path,
+                    metadata.len(),
+                    metadata.modified().ok(),
+                    cache::Identity::disk(&metadata),
+                )
             };
             let key = MosaicSourceKey {
                 canonical_path: path.clone(),
@@ -624,6 +642,7 @@ impl Program {
                 post_frames: post,
                 disk_bytes,
                 modified,
+                identity,
             };
             if index >= 0 {
                 *shares.entry(path.clone()).or_insert(0_u64) += 1;
@@ -631,31 +650,34 @@ impl Program {
             let (audio, channels) = match sources.entry(key.clone()) {
                 std::collections::btree_map::Entry::Occupied(existing) => existing.get().clone(),
                 std::collections::btree_map::Entry::Vacant(empty) => {
-                    let (sample, channels) = if let Some(asset) = staged {
+                    let sample = if let Some(asset) = staged {
                         (Arc::clone(asset.audio()), asset.channels())
+                    } else if let Some(live) = key.cached() {
+                        live
                     } else if index < 0 {
-                        let (sample, channels) = Audio::read_with_channels(&path)?;
-                        (Arc::new(sample), channels)
+                        let file = File::open(&path)?;
+                        key.verify(file.metadata()?)?;
+                        let (sample, channels) = Audio::read_wav_file(&file)?;
+                        key.verify(file.metadata()?)?;
+                        key.remember((Arc::new(sample), channels))
                     } else {
                         if !fonts.contains_key(&path) {
-                            fonts.insert(
-                                path.clone(),
-                                SoundFont::read(std::fs::File::open(&path)?)?,
-                            );
+                            let file = match granted.get(&path) {
+                                Some(file) => file.try_clone()?,
+                                None => File::open(&path)?,
+                            };
+                            key.verify(file.metadata()?)?;
+                            fonts.insert(path.clone(), SoundFont::read(file)?);
                         }
-                        (
-                            Arc::new(fonts.get_mut(&path).unwrap().sample(
-                                index as u64,
-                                pre,
-                                post,
-                            )?),
-                            1,
-                        )
+                        let font = fonts.get_mut(&path).unwrap();
+                        let audio = font.sample(index as u64, pre, post)?;
+                        key.verify(font.metadata()?)?;
+                        key.remember((Arc::new(audio), 1))
                     };
-                    if sample.frames.is_empty() {
+                    if sample.0.frames.is_empty() {
                         return Err(InstrumentError::Invalid("Mosaic sample is empty"));
                     }
-                    empty.insert((sample, channels)).clone()
+                    empty.insert(sample).clone()
                 }
             };
             files.push(Some(MosaicZoneAsset {
