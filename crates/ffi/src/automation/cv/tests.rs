@@ -195,6 +195,68 @@ fn rack_knobs_update_only_matching_cv_bases_across_tracks_and_save() {
 }
 
 #[test]
+fn an_instrument_knob_moves_the_base_of_its_cables_and_keeps_the_note() {
+    use crate::plugin_host::device::{nota_plugin_param_get, nota_plugin_param_set};
+
+    // AutomationOps::pluginParamSet writes the base first, even when the control itself already
+    // has that value (EngineAutomation.cpp:334).
+    let peak = |e| {
+        (0..8).fold(0.0_f32, |peak, _| {
+            let mut pcm = [0.0; 1024];
+            let result = unsafe { nota_engine_render_device_block(e, pcm.as_mut_ptr(), 512) };
+            assert_eq!(result, NotaResult::Ok);
+            pcm.iter().fold(peak, |peak, sample| peak.max(sample.abs()))
+        })
+    };
+    let volume = 42;
+    let e = nota_engine_create();
+    let owner = crate::nota_engine_add_audio_track(e);
+    let track = nota_engine_add_volt_synth_track(e);
+    let far = nota_track_add_modulator(e, owner, 0);
+    let near = nota_track_add_modulator(e, track, 0);
+    for (source, id) in [(owner, far), (track, near)] {
+        assert_eq!(
+            nota_track_add_cv_link_to_target(e, source, id, 1, track, -1, volume),
+            0
+        );
+        assert_eq!(
+            nota_track_set_cv_link_depth(e, source, 0, 0.0),
+            NotaResult::Ok
+        );
+    }
+    assert_eq!(
+        nota_track_add_cv_link_to_target(e, track, near, 1, track, -1, volume + 1),
+        1
+    );
+    let bases = || {
+        [(owner, 0), (track, 0), (track, 1)].map(|(id, link)| nota_track_cv_link_base(e, id, link))
+    };
+    let other = bases()[2];
+    let set = |value| nota_plugin_param_set(e, track, -1, volume, value);
+    assert_eq!(set(1.0), NotaResult::Ok);
+    assert_eq!(bases(), [1.0, 1.0, other]);
+    assert_eq!(nota_track_note_on(e, track, 60, 0.9), NotaResult::Ok);
+    let loud = peak(e);
+    assert_eq!(set(0.25), NotaResult::Ok);
+    assert_eq!(bases(), [0.25, 0.25, other]);
+    peak(e);
+    let quiet = peak(e);
+    assert!(quiet > 0.0 && quiet < loud * 0.5, "{quiet} {loud}");
+
+    assert_eq!(
+        nota_track_set_cv_link_base(e, track, 0, 0.75),
+        NotaResult::Ok
+    );
+    assert_eq!(set(0.25), NotaResult::Ok);
+    assert_eq!(bases(), [0.25, 0.25, other]);
+    for source in [owner, track] {
+        assert_eq!(nota_track_remove_cv_link(e, source, 0), NotaResult::Ok);
+    }
+    assert_eq!(nota_plugin_param_get(e, track, -1, volume), 0.25);
+    nota_engine_destroy(e);
+}
+
+#[test]
 fn midi_rack_macro_cv_reads_and_restores_rack_state() {
     use crate::{
         devices::midi::nota_track_add_midi_effect,

@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicI32, Ordering};
 
 use ndms_instruments::{Instrument, REGISTRATIONS, Registration};
 use ndms_project::ProjectDocument;
+use ndms_racks::links::{CvTarget, LinkOwner};
 use ndms_racks::{Child, Payload, RackKind, RackState};
 use serde_json::{Value, json};
 
@@ -1115,9 +1116,19 @@ pub(crate) fn set_parameter(
         all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
     ))]
     if let Some(result) = runtime::set_parameter(engine, track, device, index, value) {
-        return result;
+        result?;
+        if with_cv_base(engine.document(), target, index, value)?.is_some() {
+            engine.edit_live_manifest(|manifest| {
+                set_cv_base(manifest, target, index, value);
+                Ok(())
+            })?;
+        }
+        return Ok(());
     }
-    let document = put_parameter(engine.document(), target, track, index, value)?;
+    let mut document = put_parameter(engine.document(), target, track, index, value)?;
+    if let Some(based) = with_cv_base(&document, target, index, value)? {
+        document = based;
+    }
     if std::ptr::eq(document.manifest(), engine.document().manifest()) {
         return Ok(());
     }
@@ -1137,6 +1148,31 @@ pub(crate) fn set_parameter(
         );
     }
     engine.edit_document(false, |_| Ok((document, ())))
+}
+
+/// The knob of a modulated instrument control sets the base of its cables
+/// (AutomationOps::pluginParamSet). Audio effects have their own setter for this.
+fn set_cv_base(manifest: &mut Value, target: Target, index: usize, value: f32) {
+    if let Target::Instrument(track) = target {
+        CvTarget::Instrument.set_base(manifest, LinkOwner::Track(track), index, value);
+    }
+}
+
+fn with_cv_base(
+    document: &ProjectDocument,
+    target: Target,
+    index: usize,
+    value: f32,
+) -> Result<Option<ProjectDocument>, NotaResult> {
+    let mut manifest = document.manifest().clone();
+    set_cv_base(&mut manifest, target, index, value);
+    if manifest == *document.manifest() {
+        return Ok(None);
+    }
+    document
+        .with_manifest(manifest)
+        .map(Some)
+        .map_err(|_| NotaResult::InvalidArg)
 }
 
 pub(crate) fn instrument_parameter(
