@@ -417,3 +417,73 @@ fn automation_picker_moves_marked_parameters_first_and_keeps_target_identity() {
         AutomationTarget::Device { device, param: 16 }
     );
 }
+
+#[test]
+fn rack_midi_picker_binds_the_second_arp_and_reopens_its_saved_lane() {
+    use ndms_racks::{Chain, Child, RackKind, RackState};
+
+    for kind in [DeviceKind::Midi, DeviceKind::Instrument] {
+        let mut rack = RackState::empty(if kind == DeviceKind::Midi {
+            RackKind::Midi
+        } else {
+            RackKind::Instrument
+        });
+        rack.chains.push(Chain {
+            instrument: Child {
+                kind: if kind == DeviceKind::Midi { -1 } else { 0 },
+                ..Child::default()
+            },
+            midi: vec![
+                Child {
+                    kind: 0,
+                    params: vec![6.],
+                    ..Child::default()
+                };
+                2
+            ],
+            ..Chain::default()
+        });
+        let (doc, state) = ProjectDocument::new()
+            .with_plugin_state(&rack.encode().unwrap())
+            .unwrap();
+        let mut track = json!({"type":1,"instrument":{"kind":0}});
+        if kind == DeviceKind::Midi {
+            track["midiEffects"] = json!([{"kind":6,"state":state}]);
+        } else {
+            track["instrument"] = json!({"kind":3,"state":state});
+        }
+        let mut session = ProjectSession::new(
+            doc.with_manifest(json!({"formatVersion":39,"tracks":[track]}))
+                .unwrap(),
+        );
+        let song_data = song(&session);
+        let owner = Owner::new(&session, song_data.tracks.first());
+        let rack = session
+            .device_id(session.track_id(0).unwrap(), kind, 0)
+            .unwrap();
+        let target = AutomationTarget::RackMidi {
+            rack,
+            chain: 0,
+            slot: 1,
+            param: 0,
+        };
+        let mut row = Row::default();
+        let (_, control) = row
+            .controls(&owner, kind, 0)
+            .iter()
+            .find(|(_, c)| c.lane.target == target)
+            .expect("second nested Arp Rate");
+        assert_eq!(control.lane.current, 6.);
+        assert_eq!(control.lane.range, [0., 7.]);
+        assert_eq!(control.lane.levels, 8);
+        assert!(control.name.contains("Rate"));
+        add_point(&mut session, target, 7.);
+        let updated = song(&session);
+        let owner = Owner::new(&session, updated.tracks.first());
+        let mut row = Row::default();
+        let selected = row.parameter(&owner).unwrap();
+        assert_eq!(row.resolve(&owner, selected).unwrap().lane.target, target);
+        assert_eq!(owner.points(selected).unwrap()[0]["value"], 7.);
+        Renderer::prepare(session.document(), 48_000).unwrap();
+    }
+}
