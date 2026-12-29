@@ -64,7 +64,7 @@ impl Options {
         let backend = OnnxRuntime::load_pinned(&self.models.join(runtime.library.name), &mut job)?;
         let mut session =
             backend.open_pinned(model, &self.models.join(model.pin().name), 0, &mut job)?;
-        let (audio, _) = ndms_import::decode(&input)?;
+        let audio = ndms_import::decode_preview(&input, usize::MAX, || false)?.audio;
         let document = match model {
             Model::BasicPitch => {
                 let notes = analysis::transcribe(&audio, &mut session, &mut job)?;

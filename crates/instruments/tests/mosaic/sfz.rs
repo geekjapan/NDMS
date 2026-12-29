@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use ndms_instruments::mosaic_sfz::{SfzError, convert_sfz};
+use ndms_instruments::mosaic_sfz::{SfzError, convert_sfz, sfz_text};
 use ndms_instruments::{Instrument, REGISTRATIONS, read_mosaic_program};
 use serde_json::json;
 
@@ -26,8 +26,42 @@ fn sfz_requires_complete_numbers_and_valid_note_names() {
     assert_eq!([zone.tune_cents, zone.gain_db, zone.pan], [0.0; 3]);
 }
 
+// Nota reads the file with File.ReadAllText and has no limit on a region's gain (SfzImporter.cs 219, 404).
 #[test]
-fn saved_mosaic_reads_numeric_prefixes_and_defaults_without_relaxing_limits() {
+fn sfz_with_other_text_encodings_and_one_extreme_region_still_imports() {
+    let text = "// Größe\n<region> sample=a.wav key=60 volume=900 tune=1e9\n\
+                <region> sample=a.wav key=61 volume=-3\n";
+    let latin: Vec<_> = text.chars().map(|c| c as u8).collect();
+    let wide = |order: fn(u16) -> [u8; 2]| {
+        "\u{feff}"
+            .encode_utf16()
+            .chain(text.encode_utf16())
+            .flat_map(order)
+            .collect::<Vec<_>>()
+    };
+    assert!(String::from_utf8(latin.clone()).is_err());
+    for bytes in [
+        latin,
+        ["\u{feff}", text].concat().into_bytes(),
+        wide(u16::to_le_bytes),
+        wide(u16::to_be_bytes),
+    ] {
+        let import = convert_sfz(
+            "main.sfz",
+            &sfz_text(&bytes),
+            &BTreeMap::new(),
+            |_| None,
+            |name| Some(name.into()),
+        )
+        .unwrap();
+        let zones = ndms_instruments::mosaic_zone_layout(&import.program).unwrap();
+        assert_eq!(zones.iter().map(|z| z.root).collect::<Vec<_>>(), [60, 61]);
+        assert_eq!(zones[1].gain_db, -3.0);
+    }
+}
+
+#[test]
+fn saved_mosaic_reads_numeric_prefixes_and_defaults_and_bounds_what_it_plays() {
     let text = "mosaic 1\nfile tone.wav\ngroup gain=bad seq=3steps\n\
         zone f=0 root=unset klo=+62.9x khi=-. vlo=3,5 vhi= seq=2x gain=-.25E+1dB tune=4.5e-1c pan=.5.6\n";
     let layout = ndms_instruments::MosaicLayout::read(text).unwrap();
@@ -39,9 +73,27 @@ fn saved_mosaic_reads_numeric_prefixes_and_defaults_without_relaxing_limits() {
     assert_eq!(zone.root, 60);
     assert_eq!(zone.step, 2);
     assert_eq!([zone.gain_db, zone.tune_cents, zone.pan], [-2.5, 0.45, 0.5]);
-    for field in ["gain=100dB", "tune=1e999", "pan=1e80"] {
-        let text = format!("mosaic 1\nfile tone.wav\nzone f=0 {field}\n");
-        assert!(ndms_instruments::MosaicLayout::read(&text).is_err());
+    // Nota reads any number (MosaicProgram.h 107-136, MosaicProgram.cpp 71-104).
+    let bundle = tempfile::tempdir().unwrap();
+    super::fixtures::sample(&bundle.path().join("tone.wav"));
+    let instrument = json!({"kind":17,"state":"plugin-states/device.bin"});
+    for (field, read) in [
+        ("gain=100dB", [100.0, 0.0, 0.0]),
+        ("gain=-1e999", [f32::MIN, 0.0, 0.0]),
+        ("tune=1e999", [0.0, f32::MAX, 0.0]),
+        ("tune=0e999", [0.0; 3]),
+        ("pan=1e80", [0.0, 0.0, 1.0]),
+        ("e=1e999 s=1e999 ls=1e300 le=1e999 lm=1 xf=1e99", [0.0; 3]),
+    ] {
+        let text = format!("mosaic 1\nfile tone.wav\ngroup gain=1e999\nzone f=0 {field}\n");
+        let zone = ndms_instruments::MosaicLayout::read(&text).unwrap().zones[0];
+        assert_eq!([zone.gain_db, zone.tune_cents, zone.pan], read, "{field}");
+        let doc = super::fixtures::open(bundle.path(), &instrument, &crate::state(&[], &text));
+        let track = super::fixtures::track(instrument.clone());
+        let mut device = Instrument::prepare(&doc, &track, super::fixtures::RATE).unwrap();
+        let mut audio = [[0.0; 2]; 512];
+        device.process(&mut audio, &[super::fixtures::note_on(60)]);
+        assert!(audio.iter().flatten().all(|v| v.is_finite()), "{field}");
     }
 }
 
@@ -285,7 +337,7 @@ fn sfz_import_rejects_unsafe_references_and_bounded_expansion() {
     assert!(matches!(result, Err(SfzError::Limit("include count"))));
     let result = convert_sfz(
         "main.sfz",
-        &"<region> sample=tone.wav\n".repeat(4097),
+        &"<region> sample=tone.wav\n".repeat(ndms_instruments::mosaic_sfz::MAX_REGIONS + 1),
         &BTreeMap::new(),
         |_| None,
         |_| panic!("region limit was not enforced before sample resolution"),

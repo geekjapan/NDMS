@@ -264,7 +264,8 @@ impl Sample {
                 Some((source.clone(), before)),
             )?
         } else {
-            let preview = ndms_import::Preview::open(&source).map_err(|err| err.to_string())?;
+            let preview =
+                ndms_import::Preview::open_import(&source).map_err(|err| err.to_string())?;
             let channels = preview.metadata().channels;
             let (head, waveform, encoding) = preview
                 .overview(
@@ -358,7 +359,7 @@ impl Sample {
                 return None;
             }
             if preview.is_none() {
-                preview = Some(ndms_import::Preview::open(&path).ok()?);
+                preview = Some(ndms_import::Preview::open_import(&path).ok()?);
             }
             let frames = preview.as_mut()?.read_frames(at, count).ok()?;
             (signature(&path) == Some(expected)).then_some(frames)

@@ -1195,7 +1195,7 @@ pub(crate) fn number_response_with_unit(
                 .format(value, decimals..=decimals)
         });
         let mut field = egui::DragValue::new(&mut value)
-            .range(range)
+            .range(range.clone())
             .clamp_existing_to_range(false)
             .speed(speed)
             .fixed_decimals(decimals)
@@ -1203,12 +1203,21 @@ pub(crate) fn number_response_with_unit(
         if let Some(initial) = entry.as_ref() {
             // DragValue parses its rounded label on blur, even when Tab was the only input.
             let typed = numeric::typed_text(ui, id);
+            let formatter = ui.style().number_formatter.clone();
+            // A field can read "off" or "−∞" at an end of its range. Typing that word sets the end.
+            let named_end = move |text: &str| {
+                [*range.start(), *range.end()].into_iter().find(|&end| {
+                    formatter
+                        .format(end, decimals..=decimals)
+                        .eq_ignore_ascii_case(text.trim())
+                })
+            };
             field = field.custom_parser(move |text| {
                 if !typed && text == initial {
                     return None;
                 }
                 if let Some(unit) = unit {
-                    numeric::parse_parameter_quantity(text, unit)
+                    numeric::parse_parameter_quantity(text, unit).or_else(|| named_end(text))
                 } else {
                     text.replace(char::is_whitespace, "")
                         .replace('−', "-")

@@ -545,7 +545,9 @@ fn the_arrangement_double_click_opens_selected_clips_in_the_dock_and_detached_ed
     for (name, modifiers) in [
         ("Opening", Modifiers::NONE),
         ("Repeat", Modifiers::SHIFT),
-        ("Second", Modifiers::SHIFT),
+        // This was a second Shift-click. Nota's replaces the selection (ArrangementView.cs
+        // line 2058), and Command-click adds to it (ArrangementView.LaneControl.cs line 741).
+        ("Second", Modifiers::COMMAND),
     ] {
         click(&mut app, clip(name), modifiers);
     }

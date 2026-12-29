@@ -644,7 +644,7 @@ fn read_sound(path: &Path) -> Result<Audio, String> {
     if !file.is_file() || file.len() > MAX_SOUND_BYTES {
         return Err("Invalid click sound file".into());
     }
-    let mut preview = ndms_import::Preview::open(path).map_err(|error| error.to_string())?;
+    let mut preview = ndms_import::Preview::open_import(path).map_err(|error| error.to_string())?;
     let info = preview.metadata();
     if !(1..=384_000).contains(&info.sample_rate) || !(1..=8).contains(&info.channels) {
         return Err("Invalid click sound format".into());

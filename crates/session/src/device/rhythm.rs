@@ -304,14 +304,19 @@ fn voice_samples(instrument: &Value) -> Result<[Option<VoiceSample<'_>>; VOICES]
             Value::String(path) => path.as_str(),
             _ => return Err(SessionError::MalformedField("voiceSamples.sample")),
         };
-        let voice = row["voice"]
-            .as_u64()
-            .and_then(|voice| usize::try_from(voice).ok())
+        // Nota skips a pad outside the machine and lets the last row for a pad win.
+        let voice = match &row["voice"] {
+            Value::Null => 0,
+            voice => voice
+                .as_i64()
+                .ok_or(SessionError::MalformedField("voiceSamples.voice"))?,
+        };
+        let Some(voice) = usize::try_from(voice)
+            .ok()
             .and_then(|voice| result.get_mut(voice))
-            .ok_or(SessionError::MalformedField("voiceSamples.voice"))?;
-        if voice.is_some() {
-            return Err(SessionError::InvalidEdit("duplicate Rhythm voice sample"));
-        }
+        else {
+            continue;
+        };
         let synth = row["synth"]
             .is_null()
             .then_some(false)

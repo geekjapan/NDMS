@@ -276,6 +276,78 @@ fn mcp_requires_fresh_sharing_when_the_same_input_reconnects_between_polls() {
 }
 
 #[test]
+fn list_controllers_names_every_connected_port_only_while_the_owner_shares_the_names() {
+    let root = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut app = start(&ctx, root.path());
+    let port = |id, name: &str| ndms_io::MidiPortInfo {
+        id,
+        name: name.into(),
+    };
+    app.settings.set_midi_inventory(Ok(ndms_io::MidiInventory {
+        backend: Some("synthetic"),
+        inputs: vec![
+            port(7, "Synthetic keys"),
+            port(1, "Synthetic input 1"),
+            port(9, "X-Touch MIDI"),
+        ],
+        outputs: vec![],
+        error: None,
+    }));
+    let session = &app.workspace.as_ref().unwrap().session;
+    app.midi_monitor
+        .select_script_controller_fixture(session, 1);
+    let share = "Share this controller input, loaded profile information, and the Session and device selections";
+    let names = "Share the names of all MIDI controller ports, including ports connected later";
+    let list = |app: &mut Desktop| call(app, &ctx, "list_controllers", json!({}));
+    toggle(&mut app, &ctx, share);
+    let hidden = list(&mut app);
+    assert_eq!(hidden.as_array().unwrap().len(), 1);
+    assert_eq!(hidden[0]["portName"], "Selected MIDI controller");
+
+    toggle(&mut app, &ctx, names);
+    let shown = list(&mut app);
+    let rows = shown.as_array().unwrap();
+    let name = |row: &Value| row["portName"].as_str().unwrap().to_owned();
+    assert_eq!(
+        rows.iter().map(name).collect::<Vec<_>>(),
+        ["Synthetic input 1", "Synthetic keys", "X-Touch MIDI"]
+    );
+    assert_eq!(rows[0]["portUid"], hidden[0]["portUid"]);
+    assert_eq!(rows[0]["enabled"], true);
+    assert_eq!(
+        (&rows[1]["enabled"], &rows[1]["stage"]),
+        (&json!(false), &json!("Unmatched"))
+    );
+    assert_eq!(rows[1]["profileId"], Value::Null);
+    assert_eq!(rows[2]["stage"], "Matched");
+    assert_eq!(rows[2]["protocol"], "mcu");
+    assert!(rows.iter().all(|row| row["outputUid"] == ""));
+    let devices = call(&mut app, &ctx, "list_midi_devices", json!({}));
+    assert_eq!(devices.as_array().unwrap().len(), 1);
+    assert_eq!(devices[0]["name"], "Synthetic input 1");
+
+    // Seeing a port does not let a client use it.
+    toggle(&mut app, &ctx, "Allow MIDI Learn and controller changes");
+    let set = json!({"portUid":rows[2]["portUid"],"enabled":true});
+    let reply = http_tests::call(&mut app, &ctx, "set_controller", set, |_| {});
+    assert_eq!(reply["result"]["isError"], true);
+    let set = json!({"portUid":rows[0]["portUid"],"pickup":false});
+    let changed = call(&mut app, &ctx, "set_controller", set);
+    assert_eq!(changed["portName"], "Synthetic input 1");
+
+    toggle(&mut app, &ctx, names);
+    let mut hidden_again = list(&mut app);
+    hidden_again[0]["pickup"] = hidden[0]["pickup"].clone();
+    assert_eq!(hidden_again, hidden);
+    toggle(&mut app, &ctx, names);
+    toggle(&mut app, &ctx, share);
+    toggle(&mut app, &ctx, share);
+    assert_eq!(list(&mut app)[0]["portName"], "Selected MIDI controller");
+}
+
+#[test]
 fn f2272_owner_selects_named_inputs_independently_and_recovers_a_waiting_port() {
     let root = tempfile::tempdir().unwrap();
     let ctx = Context::default();

@@ -72,7 +72,11 @@ pub(super) fn read(
     }
 }
 
-fn authored_effect(node: &Value, document: &ProjectDocument, rate: f64) -> Option<Effect> {
+pub(super) fn authored_effect(
+    node: &Value,
+    document: &ProjectDocument,
+    rate: f64,
+) -> Option<Effect> {
     const MAX_STATE_BYTES: u64 = 128 * 1024 * 1024;
     let kind = u32::try_from(node["builtinKind"].as_u64()?).ok()?;
     if !builtin_is_supported(kind) {
