@@ -38,6 +38,24 @@ pub(super) fn type_tag(ui: &Ui, text: egui::RichText, width: f32) -> Option<Arc<
     (letters > 0).then_some(tag)
 }
 
+/// The type, or the tempo and key, of a row in the room its name leaves.
+pub(super) fn row_tag(
+    ui: &Ui,
+    name: &egui::RichText,
+    tag: &str,
+    width: f32,
+) -> Option<Arc<egui::Galley>> {
+    let name = egui::WidgetText::from(name.clone()).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Button,
+    );
+    let spacing = ui.spacing();
+    let chrome = 2.0 * spacing.button_padding.x + spacing.icon_spacing;
+    type_tag(ui, theme::secondary(tag), width - name.size().x - chrome)
+}
+
 const MENU_WIDTH: f32 = 44.0;
 
 pub(super) fn search(

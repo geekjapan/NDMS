@@ -44,7 +44,10 @@ fn check_row(rail: &mut Rail, name: &str, tag: &str) {
         let ((name, name_area), (tag, tag_area)) = (shown(&output, name), shown(&output, tag));
         if tag != Shown::Hidden {
             assert!(name_area.right() < tag_area.left(), "{width}");
-            assert!(tag_area.right() <= width as f32, "{width}");
+            assert!(
+                tag_area.right() <= width as f32,
+                "{width} {name_area:?} {tag_area:?}"
+            );
         }
         seen.push((name, tag));
     }
@@ -177,4 +180,40 @@ fn f1765_a_file_type_tag_is_shortened_before_it_disappears() {
         String::new(),
     )];
     check_row(&mut rail, name, "aiff");
+}
+
+#[test]
+fn f1765_a_node_type_stands_at_the_right_edge_of_its_row() {
+    let mut rail = Rail::new(Vec::new());
+    rail.browser.tab = Tab::Modular;
+    rail.height = 1200.0;
+    for width in [150.0, 220.0, 300.0, 480.0] {
+        rail.width = width;
+        rail.frame(Vec::new());
+        let output = rail.frame(Vec::new());
+        let (follower, _) = shown(&output, "Envelope Follower");
+        assert!(follower == Shown::Whole || width < 200.0, "{width}");
+        let tree = output.platform_output.accesskit_update.as_ref().unwrap();
+        let label = Some("Envelope Follower · Modulator");
+        assert!(tree.nodes.iter().any(|(_, node)| node.label() == label));
+
+        let rows = [
+            ("Macro", "Control"),
+            ("Math", "CV utility"),
+            ("Scope", "Monitor"),
+        ];
+        for (name, tag) in rows {
+            let ((name, name_area), (tag, tag_area)) = (shown(&output, name), shown(&output, tag));
+            assert_eq!(name, Shown::Whole, "{width}");
+            if width < 200.0 {
+                assert_ne!(tag, Shown::Whole);
+                continue;
+            }
+            assert_eq!(tag, Shown::Whole, "{width}");
+            assert!((name_area.center().y - tag_area.center().y).abs() < 2.0);
+            assert!(name_area.right() < tag_area.left(), "{width}");
+            let edge = width - tag_area.right();
+            assert!((0.0..32.0).contains(&edge), "{width}: {edge}");
+        }
+    }
 }

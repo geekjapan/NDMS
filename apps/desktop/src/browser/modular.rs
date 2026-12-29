@@ -2,7 +2,7 @@
 // Catalog metadata based on Nota's ModularCatalog.cs and ModularBrowserItems.cs.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
-use eframe::egui::{self, Button, PointerButton, TextEdit, Ui};
+use eframe::egui::{self, AtomExt as _, Button, PointerButton, TextEdit, Ui};
 use ndms_session::{Stamp, TrackId};
 
 use super::{BrowserTarget, results};
@@ -59,6 +59,7 @@ impl Browser {
         menu: impl FnOnce(&mut Ui),
     ) {
         let tr = &Translation::of(ui.ctx());
+        let width = ui.available_width();
         let session = target.session;
         let track = target.selected_track.filter(|track| {
             !target.master_selected
@@ -111,16 +112,29 @@ impl Browser {
             for (kind, ((name, _), (category, description))) in nodes {
                 let kind = kind as u8;
                 let description = tr.text(description);
-                let caption = if type_tags {
-                    format!("{name} · {}", tr.text(category))
-                } else {
-                    name.to_owned()
-                };
-                let response = ui.add(
-                    Button::selectable(self.selected == Some(kind), caption)
-                        .wrap()
+                let selected = self.selected == Some(kind);
+                let title = egui::RichText::new(name);
+                let mut label = name.to_owned();
+                let mut row = egui::Atoms::default();
+                if type_tags {
+                    let category = tr.text(category);
+                    label = format!("{name} · {category}");
+                    if let Some(tag) = results::row_tag(ui, &title, category, width) {
+                        row.push_right(tag);
+                    }
+                }
+                row.push_left(title.atom_grow(true));
+                let size = [width, ui.spacing().interact_size.y];
+                let response = ui.add_sized(
+                    size,
+                    Button::selectable(selected, row)
+                        .truncate()
                         .sense(egui::Sense::click_and_drag()),
                 );
+                response.widget_info(|| {
+                    let kind = egui::WidgetType::Button;
+                    egui::WidgetInfo::selected(kind, ui.is_enabled(), selected, &label)
+                });
                 let response = project_focus(ui, response.on_hover_text(description));
                 ui.label(secondary(description));
                 if response.clicked() {

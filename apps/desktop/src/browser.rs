@@ -2004,7 +2004,9 @@ impl BrowserState {
                             let tag = Some(caption)
                                 .filter(|caption| !caption.is_empty())
                                 .or_else(|| file_extension(row.path).filter(|_| type_tags));
-                            if let Some(tag) = tag.and_then(|tag| row_tag(ui, &name, &tag, width)) {
+                            if let Some(tag) =
+                                tag.and_then(|tag| results::row_tag(ui, &name, &tag, width))
+                            {
                                 atoms.push_right(tag);
                             }
                         }
@@ -3888,19 +3890,6 @@ fn sample_drop_options(ui: &mut Ui, warp_loops: &mut Option<bool>, match_key: &m
 /// The type of a listed file.
 fn file_extension(path: &Path) -> Option<String> {
     Some(path.extension()?.to_str()?.to_lowercase())
-}
-
-/// The tempo and key or the file type of a row, in the room its name leaves.
-fn row_tag(ui: &Ui, name: &egui::RichText, tag: &str, width: f32) -> Option<Arc<egui::Galley>> {
-    let name = egui::WidgetText::from(name.clone()).into_galley(
-        ui,
-        Some(egui::TextWrapMode::Extend),
-        f32::INFINITY,
-        egui::TextStyle::Button,
-    );
-    let spacing = ui.spacing();
-    let chrome = 2.0 * spacing.button_padding.x + spacing.icon_spacing;
-    results::type_tag(ui, theme::secondary(tag), width - name.size().x - chrome)
 }
 
 const FILE_METADATA_WIDTH: f32 = 98.0;
