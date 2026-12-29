@@ -5456,6 +5456,11 @@ impl Desktop {
                 self.device_editor.finish_custom_replacement(result);
             }
         }
+        if let Some(message) = self.playback.take_skipped_notice()
+            && !self.notice.as_ref().is_some_and(|notice| notice.error)
+        {
+            self.status(message);
+        }
         self.keep_scene_clock(ctx);
         if was_playing && !self.playback.playing {
             self.finish_transport_automation(ctx);
@@ -6670,6 +6675,66 @@ mod tests {
             r#"{"formatVersion":39,"tracks":[{"type":0,"name":"Original","volume":0.5}],"transport":{"bpm":120}}"#,
         )?;
         Ok(path)
+    }
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        all(windows, target_pointer_width = "64")
+    ))]
+    #[test]
+    fn a_song_with_a_link_that_cannot_move_plays_and_says_so_once() {
+        let ctx = Context::default();
+        let lane = |parameter| {
+            serde_json::json!({"target":2,"deviceIndex":0,"paramIndex":parameter,
+                "points":[{"beat":0,"value":0},{"beat":1,"value":1}]})
+        };
+        let document = |lanes: serde_json::Value| {
+            ProjectDocument::new()
+                .with_manifest(serde_json::json!({
+                    "formatVersion":39,
+                    "tracks":[{"type":0,"devices":[{"builtinKind":0}],"automation":lanes}]
+                }))
+                .unwrap()
+        };
+        let open = |lanes: serde_json::Value| {
+            let mut app = Desktop::initialize_preferences(&ctx, None, Default::default(), None);
+            app.workspace = Some(Workspace::new(document(lanes), &ctx, false));
+            app
+        };
+        let prepare = |app: &mut Desktop| {
+            let session = &app.workspace.as_ref().unwrap().session;
+            app.playback
+                .prepare_test_output(&ctx, session, None)
+                .unwrap();
+            let until = Instant::now() + Duration::from_secs(20);
+            while app.playback.preparing {
+                assert!(Instant::now() < until);
+                app.tick(&ctx);
+                std::thread::yield_now();
+            }
+            app.tick(&ctx);
+            assert_eq!(app.playback.error, None);
+            app.notice
+                .take()
+                .map(|notice| (notice.error, notice.message))
+        };
+        let quality = "Track 1, insert 1: Linear Quality does not move during playback. \
+                       Its automation was skipped.";
+
+        let mut app = open(serde_json::json!([lane(65)]));
+        assert_eq!(prepare(&mut app), Some((false, quality.into())));
+        assert_eq!(prepare(&mut app), None);
+
+        let mut app = open(serde_json::json!([lane(65), lane(64), lane(500)]));
+        let message = format!("{quality} 2 more links were skipped.");
+        assert_eq!(prepare(&mut app), Some((false, message)));
+
+        assert_eq!(prepare(&mut open(serde_json::json!([lane(7)]))), None);
+        let mut app = open(serde_json::json!([lane(65)]));
+        app.error("Saving failed", "disk full");
+        let error = prepare(&mut app).unwrap();
+        assert!(error.0 && error.1.contains("disk full"));
     }
 
     #[test]

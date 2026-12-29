@@ -151,12 +151,12 @@ impl<'a> PresetRequest<'a> {
         };
         let address = DeviceAddress::flat(track, patch.kind, index);
         if patch.kind == DeviceKind::Audio && patch.builtin_kind == 19 {
-            // Validate Shutter's MIDI sidechain mode at each setter, as the session does.
+            // The script view follows Shutter's MIDI key mode to check later part choices.
             for index in [16, 24] {
                 if let Some(value) = patch.values.get(index).copied().flatten() {
                     project
                         .sidechains
-                        .device_parameters(address, &json!([[index, value]]))?;
+                        .device_parameters(address, &json!([[index, value]]));
                 }
             }
         }

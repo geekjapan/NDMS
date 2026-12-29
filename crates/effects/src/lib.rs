@@ -6,8 +6,8 @@ mod action;
 pub use action::{ActionQueue, ActionSender, DeviceAction};
 mod builtin_actions;
 pub use builtin_actions::{
-    LevelMeasurement, STRATA_LAYER_GAIN, STRATA_LAYER_GAIN_DB, accepts_builtin_action,
-    accepts_live_action, builtin_actions,
+    LearnedKey, LevelMeasurement, STRATA_LAYER_GAIN, STRATA_LAYER_GAIN_DB, accepts_builtin_action,
+    accepts_live_action, builtin_actions, commits_learned_key,
 };
 mod auto_pan;
 pub use auto_pan::orbit_lfo_preview;
@@ -29,6 +29,7 @@ mod modulation;
 pub use modulation::{auto_filter_lfo_value, auto_filter_sample_hold};
 mod observation;
 mod rhythmic;
+mod song_clock;
 pub use rhythmic::AutoShiftScale;
 mod spectral;
 pub use spectral::{ShifterReadback, shifter_lfo_preview};
@@ -43,7 +44,8 @@ pub use delay::reverb_comb_wrap_selftest;
 pub use dynamics::ceiling::{TruePeak as TruePeakMeter, TruePeakCoeffs, true_peak_coeffs};
 pub use metadata::{
     MidiKeyMode, ParameterInfo, builtin_accepts_midi_key, builtin_accepts_sidechain,
-    builtin_default_sidechain_tap_pre, builtin_midi_key_mode, builtin_parameters,
+    builtin_default_sidechain_tap_pre, builtin_midi_key_controls, builtin_midi_key_mode,
+    builtin_parameters,
 };
 pub use observation::{
     CpuReadback, CpuTimer, DeviceTelemetryMode, DeviceTelemetryPolicy, EFFECT_SCOPE_CAPACITY,
@@ -256,6 +258,9 @@ pub trait Processor: Send + std::any::Any {
     /// None means no route; Some(0) means a routed but empty key.
     fn set_midi_key_mask(&mut self, _mask: Option<u16>) {}
 
+    /// Tell which track keys the device. Only its texts mention it.
+    fn set_key_source(&mut self, _track: Option<i64>) {}
+
     fn set_midi_key(&mut self, key: MidiKey) {
         if let MidiKey::PitchClasses(mask) = key {
             self.set_midi_key_mask(Some(mask));
@@ -347,6 +352,10 @@ pub trait Processor: Send + std::any::Any {
     }
 
     fn utility_gain_match(&self) -> Option<UtilityGain> {
+        None
+    }
+
+    fn learned_key(&self) -> Option<LearnedKey> {
         None
     }
 
@@ -456,13 +465,10 @@ fn reads_state(id: &str) -> bool {
     )
 }
 
-/// Whether a built-in insert accepts this raw control with its saved parameters.
+/// Whether lanes, macros, CV links and controllers can move this raw control of a saved insert.
 pub fn builtin_parameter_mappable(device: &Value, parameter: usize) -> bool {
-    authored_builtin_parameters(device).is_some_and(|(kind, params)| {
-        builtin_parameter_mappable_with(kind, parameter, |index| {
-            params.get(index).and_then(finite_parameter)
-        })
-    })
+    authored_builtin_parameters(device)
+        .is_some_and(|(kind, _)| builtin_parameter_mappable_with(kind, parameter))
 }
 
 fn authored_builtin_parameters(device: &Value) -> Option<(u32, &[Value])> {
@@ -483,36 +489,16 @@ fn authored_builtin_parameters(device: &Value) -> Option<(u32, &[Value])> {
     .then_some((kind, params))
 }
 
-/// Whether the raw parameter is mappable with the provided finite authored controls.
-pub fn builtin_parameter_mappable_with(
-    kind: u32,
-    parameter: usize,
-    authored: impl FnOnce(usize) -> Option<f32>,
-) -> bool {
-    if builtin_parameters(kind)
-        .and_then(|params| params.get(parameter))
-        .is_none_or(|info| info.flags & ParameterInfo::CONFIG != 0)
-    {
+/// Whether lanes, macros, CV links and controllers can move this raw control. The effect's
+/// other settings do not matter.
+pub fn builtin_parameter_mappable_with(kind: u32, parameter: usize) -> bool {
+    let (Some(id), Some(info)) = (
+        builtin_id(kind).filter(|id| factory(id).is_some()),
+        builtin_parameters(kind).and_then(|parameters| parameters.get(parameter)),
+    ) else {
         return false;
-    }
-    match builtin_id(kind) {
-        Some("eq") => eq::supports_authored_parameter(parameter, authored),
-        Some("compressor") => parameter != 7,
-        Some("utility") => parameter != 15,
-        Some("auto-shift") => true,
-        Some("dynamic-eq") => parameter != 135,
-        Some("ceiling") => !matches!(parameter, 5 | 7),
-        Some("auto-gain") => !matches!(parameter, 4 | 7),
-        Some("shutter") => rhythmic::shutter_supports_authored_parameter(parameter, authored),
-        Some("color") => !matches!(parameter, 22 | 24 | 28 | 31),
-        Some("fusion") => !matches!(parameter, 4 | 5),
-        Some(
-            "chamber" | "reverb" | "delay" | "amp" | "auto-filter" | "vintage" | "auto-pan"
-            | "beat-repeat" | "crush" | "strata" | "eq3" | "forge" | "prism" | "lens" | "flanger"
-            | "phaser" | "chorus" | "vocoder" | "shifter",
-        ) => true,
-        _ => false,
-    }
+    };
+    info.flags & ParameterInfo::CONFIG == 0 && !metadata::configures_latency(id, parameter)
 }
 
 fn finite_parameter(value: &Value) -> Option<f32> {
@@ -761,6 +747,20 @@ impl Effect {
             .is_some_and(|processor| processor.supports_parameter(index))
     }
 
+    /// Whether lanes, macros, CV links and controllers move this control while audio runs.
+    pub fn automates_parameter(&self, index: u32) -> bool {
+        self.supports_parameter(index)
+            && self
+                .id
+                .is_some_and(|id| !metadata::configures_latency(id, index as usize))
+    }
+
+    pub fn parameter_name(&self, index: u32) -> Option<&'static str> {
+        let kind = DEVICE_IDS.iter().position(|id| self.id == Some(id))?;
+        let info = builtin_parameters(kind as u32)?.get(index as usize)?;
+        Some(info.name)
+    }
+
     pub fn parameter_index(&self, key: &str) -> Option<u32> {
         self.processor.as_deref()?.parameter_index(key)
     }
@@ -899,6 +899,11 @@ impl Effect {
         self.processor.as_deref()?.utility_gain_match()
     }
 
+    /// The key that Learn would set now. None unless it has heard enough.
+    pub fn learned_key(&self) -> Option<LearnedKey> {
+        self.processor.as_deref()?.learned_key()
+    }
+
     pub fn device_action(&mut self, id: u32, index: i32, value: f32) -> bool {
         value.is_finite()
             && self
@@ -1029,6 +1034,13 @@ impl Effect {
         self.processor
             .as_deref()
             .map_or(0, |processor| processor.read_layer_wave(layer, output))
+    }
+
+    /// Tell the texts of this device which track keys it.
+    pub fn set_key_source(&mut self, track: Option<i64>) {
+        if let Some(processor) = self.processor.as_deref_mut() {
+            processor.set_key_source(track);
+        }
     }
 
     /// Format a device-specific label or status on the control thread.

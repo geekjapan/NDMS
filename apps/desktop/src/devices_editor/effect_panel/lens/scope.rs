@@ -84,7 +84,7 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>, id: Id, height: f32, cont
             });
         });
     } else {
-        if let Some(track) = controls.track {
+        if let Some(track) = panel.key_owner() {
             let label = ui.label("Key source");
             // Lens draws a whole track. The AUX and carrier menus also offer individual parts.
             if let Some(change) = sidechain::picker(

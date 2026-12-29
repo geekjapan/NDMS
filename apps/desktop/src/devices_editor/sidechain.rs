@@ -73,6 +73,15 @@ impl Route {
     }
 }
 
+/// The saved key of an audio device inside a rack.
+pub(super) fn rack_row(bus: &Value, host: i32, chain: usize, slot: usize) -> Option<&Value> {
+    array(&bus["nestedSidechains"]).iter().find(|row| {
+        row["host"].as_i64().unwrap_or(0) == i64::from(host)
+            && row["chain"].as_u64().unwrap_or(0) == chain as u64
+            && row["slot"].as_u64().unwrap_or(0) == slot as u64
+    })
+}
+
 pub(super) struct Change {
     pub(super) source: Option<TrackId>,
     pub(super) part: Option<u8>,
@@ -109,6 +118,54 @@ pub(crate) fn effect(
             gain_db: None,
         }
     })
+}
+
+/// Whether the card shows the source. The other panels with a key hold their own menu.
+pub(super) fn card_picks_source(kind: i32) -> bool {
+    !matches!(kind, 10 | 19 | 22 | 26 | 27 | 29) && DeviceKind::builtin_sidechain(kind)
+}
+
+/// The card's source menu. A Compressor also switches its detector to the new key.
+pub(super) fn card(
+    ui: &mut Ui,
+    session: &ProjectSession,
+    track: TrackId,
+    card: super::Card<'_>,
+    commands: &mut Vec<Command>,
+) {
+    let label = ui.label(crate::theme::secondary("Sidechain source"));
+    let change = effect(
+        ui,
+        session,
+        track,
+        card.id,
+        card.slot,
+        card.value,
+        (label.id, "Internal"),
+    );
+    let enable_key = super::kind(card) == Some(1)
+        && card.value["params"][19].as_f64().is_some_and(|v| v < 0.5)
+        && matches!(
+            &change,
+            Some(
+                Command::SetDeviceSidechain {
+                    source: Some(_),
+                    ..
+                } | Command::SetTrackSidechain {
+                    source: Some(_),
+                    tap_pre: None,
+                    ..
+                }
+            )
+        );
+    commands.extend(change);
+    if enable_key {
+        commands.push(Command::SetDeviceParameter {
+            device: card.id,
+            index: 19,
+            value: 1.,
+        });
+    }
 }
 
 pub(super) fn hosted(

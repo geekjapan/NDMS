@@ -1905,43 +1905,9 @@ impl DeviceEditor {
         if card.stage == DeviceKind::Audio
             && !compact_effect
             && !expanded_eq
-            && kind(card).is_some_and(|kind| {
-                !matches!(kind, 10 | 19 | 22 | 26 | 27 | 29) && DeviceKind::builtin_sidechain(kind)
-            })
+            && kind(card).is_some_and(sidechain::card_picks_source)
         {
-            let label = ui.label(theme::secondary("Sidechain source"));
-            let change = sidechain::effect(
-                ui,
-                chain.session,
-                chain.track,
-                card.id,
-                card.slot,
-                card.value,
-                (label.id, "Internal"),
-            );
-            let enable_key = kind(card) == Some(1)
-                && card.value["params"][19].as_f64().is_some_and(|v| v < 0.5)
-                && matches!(
-                    &change,
-                    Some(
-                        Command::SetDeviceSidechain {
-                            source: Some(_),
-                            ..
-                        } | Command::SetTrackSidechain {
-                            source: Some(_),
-                            tap_pre: None,
-                            ..
-                        }
-                    )
-                );
-            commands.extend(change);
-            if enable_key {
-                commands.push(Command::SetDeviceParameter {
-                    device: card.id,
-                    index: 19,
-                    value: 1.,
-                });
-            }
+            sidechain::card(ui, chain.session, chain.track, card, commands);
         }
         if card.stage == DeviceKind::Instrument && kind(card) == Some(11) {
             let label = ui.label(theme::secondary("React source"));

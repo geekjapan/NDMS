@@ -443,10 +443,23 @@ pub(super) fn renderer(
         &prepared,
     )?;
     effects.midi_keys.prepare_scales(&mut prepared);
-    let midi_cc = crate::midi_effects::prepare_cc(routed_doc, &effects, &prepared)?;
-    let modulation = Modulation::prepare(routed_doc, &mut effects, &mut prepared, sample_rate)?;
+    let mut skipped = std::mem::take(&mut effects.skipped.notices);
+    for track in &prepared {
+        if let TrackSource::Instrument(source) = track {
+            skipped.extend_from_slice(&source.automation.skipped);
+            skipped.extend(source.chain.skipped().cloned());
+        }
+    }
+    let midi_cc = crate::midi_effects::prepare_cc(routed_doc, &effects, &prepared, &mut skipped)?;
+    let modulation = Modulation::prepare(
+        routed_doc,
+        &mut effects,
+        &mut prepared,
+        sample_rate,
+        &mut skipped,
+    )?;
     let instrument_mixer_doc =
-        crate::instrument_automation::mixer_document(processing_doc, &prepared)?;
+        crate::instrument_automation::mixer_document(processing_doc, &prepared, &effects.skipped)?;
     let mixer_doc = instrument_mixer_doc.as_ref().unwrap_or(processing_doc);
     let key_mixer_doc = effects.midi_keys.mixer_document(mixer_doc)?;
     let mixer_doc = key_mixer_doc.as_ref().unwrap_or(mixer_doc);
@@ -706,6 +719,7 @@ pub(super) fn renderer(
         track_peaks: None,
         mixer_meter: None,
         routing_activity: None,
+        skipped,
     };
     renderer.prime_streaming()?;
     Ok(renderer)

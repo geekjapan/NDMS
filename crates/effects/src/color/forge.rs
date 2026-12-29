@@ -3,8 +3,9 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use super::oversample::Oversampler;
-use super::{Ramp, SongClock, exp_map, parameter_index};
+use super::{Ramp, exp_map, parameter_index};
 use crate::fast_math::tanh;
+use crate::song_clock::SongClock;
 use crate::{DeviceState, EffectError, Frame, Fused, ProcessContext, Processor, db_gain};
 use std::f64::consts::TAU;
 
@@ -498,7 +499,7 @@ impl Processor for Forge {
         let amount = db_gain(p[0] * 30.0);
         let routing = (p[6] * 3.0).round() as u8;
         let (spb, jump) = self.clock.update(context, self.rate, frames.len());
-        let sync = p[10] >= 0.5 && spb > 0.0;
+        let sync = p[10] >= 0.5 && spb > 0.0 && context.beat.is_finite();
         let division = DIVISIONS[(p[9] * 7.0).round() as usize];
         let increment = exp_map(p[9], 0.05, 20.0) / self.rate;
         if let Some(sample) = jump.filter(|_| !sync) {

@@ -376,6 +376,70 @@ fn dynamic_eq_preserves_legacy_and_extended_analyzer_reads() {
     assert_eq!(observer.read_layer_wave(0, &mut scope), 0);
 }
 
+/// DynamicEq.cpp:176-186.
+#[test]
+fn a_dynamic_eq_reset_clears_the_peaks_and_the_spectrum_but_no_band() {
+    let make = || {
+        fx(
+            13,
+            &[(1, 2.0), (2, 440.0), (5, 1.0), (6, -55.0), (7, -20.0)],
+            None,
+        )
+    };
+    let (mut effect, mut reference) = (make(), make());
+    let observer = effect.enable_observation().unwrap();
+    render(&mut effect, 50, 440.0, 0.9, 0);
+    render(&mut reference, 50, 440.0, 0.9, 0);
+    let mut before = [0.0; 1056];
+    assert_eq!(observer.read_scope(&mut before), 1056);
+    assert!(
+        before[19] > -1.5 && before[20] > -40.0,
+        "{:?}",
+        &before[19..21]
+    );
+    let peak = |scope: &[f32]| scope[32..288].iter().copied().fold(-150.0, f32::max);
+    assert!(peak(&before) > -3.0);
+
+    let action = ndms_effects::DeviceAction {
+        id: 0,
+        index: 0,
+        value: 0.0,
+    };
+    assert!(ndms_effects::accepts_builtin_action(13, action));
+    assert!(effect.device_action(0, 0, 0.0));
+    assert!(!effect.device_action(1, 0, 0.0));
+    let mut after = [0.0; 1056];
+    assert_eq!(observer.read_scope(&mut after), 1056);
+    assert_eq!(&after[19..21], &[-120.0; 2]);
+    assert_eq!(&after[..16], &before[..16]);
+    assert_eq!(
+        render(&mut effect, 1, 440.0, 0.0, 50 * 256),
+        render(&mut reference, 1, 440.0, 0.0, 50 * 256)
+    );
+    assert_eq!(observer.read_scope(&mut after), 1056);
+    assert_eq!(after[19], -120.0);
+}
+
+/// AutoShift.cpp:80-105 and 779-782.
+#[test]
+fn learn_reports_the_key_that_it_sets_once_it_has_heard_enough() {
+    for (source, writes) in [(0.0, Some(0.5)), (0.5, None), (1.0, None)] {
+        let mut effect = fx(10, &[(8, source), (17, 1.0)], None);
+        assert!(effect.device_action(1, 1, 0.0));
+        render(&mut effect, 20, 440.0, 0.3, 0);
+        assert_eq!(effect.learned_key(), None);
+        render(&mut effect, 180, 440.0, 0.3, 20 * 256);
+        let key = effect.learned_key().unwrap();
+        let written: Vec<_> = key.parameters(source).collect();
+        assert_eq!(written[0], (0, 9.0 / 11.0));
+        assert!(written[1] == (1, 0.25) || written[1] == (1, 0.5));
+        assert_eq!(written[2], (17, 0.0));
+        assert_eq!(written.get(3).copied(), writes.map(|value| (8, value)));
+        assert!(effect.device_action(1, 0, 0.0));
+        assert_eq!(effect.learned_key(), None);
+    }
+}
+
 #[test]
 fn equalizer_spectrum_reads_external_key_without_changing_program_audio() {
     let mut plain = fx(0, &[], None);
@@ -506,6 +570,92 @@ fn device_text_matches_pinned_control_formatters() {
         );
         assert!(effect.device_text(2).is_some_and(|text| text.len() > 500));
         assert_eq!(effect.device_text(400), None);
+    }
+}
+
+/// The texts of Nota's own devices with a sidechain from track 7 and without one (ea4778c2).
+#[test]
+fn texts_name_the_track_that_keys_the_device() {
+    let level = "short-term 3 s - auto (slow, glide 6.0 s) - max gain 12 dB - true-peak safe -1.0 dBTP, look-ahead 20 ms";
+    let gate = "Gate - threshold -38.0 dB - return 3.0 dB - log 0.05 ms / 15.0 ms / 120 ms - floor -inf - look 1 ms";
+    let filter = "key filter 80 Hz...2.5 kHz";
+    let dynamic = "| B8 High cut 20000 Hz Q 0.71 | output +0.0 dB";
+    let ceiling = "- link 100 %";
+    let passes = "- no carrier track (passes through)";
+    let cases = [
+        (
+            7,
+            "LP 12 dB/oct - 1.01 kHz - Q 1.95 - mix 100 %".to_owned(),
+            "LP 12 dB/oct - 1.01 kHz - Q 1.95 - mix 100 % - sidechain key".to_owned(),
+        ),
+        (
+            13,
+            dynamic.to_owned(),
+            format!("{dynamic} - sidechain routed"),
+        ),
+        (
+            14,
+            format!("{ceiling} - target -14 LUFS"),
+            format!("{ceiling} - key from track 7 - target -14 LUFS"),
+        ),
+        (
+            18,
+            format!("target -14.0 LUFS - {level}"),
+            format!("target = the reference track (7) - {level}"),
+        ),
+        (
+            19,
+            format!("{gate} - internal key - {filter}"),
+            format!("{gate} - external key - {filter}"),
+        ),
+        (
+            26,
+            format!("- mix 100 % {passes}"),
+            "- mix 100 %".to_owned(),
+        ),
+    ];
+    for (kind, free, keyed) in cases {
+        let mut effect = fx(kind, if kind == 26 { &[(8, 1.0)] } else { &[] }, None);
+        for (track, expected) in [(None, &free), (Some(7), &keyed), (None, &free)] {
+            effect.set_key_source(track);
+            let text = effect.device_text(0).unwrap();
+            assert!(text.ends_with(expected.as_str()), "kind {kind}: {text}");
+        }
+    }
+    let mut lens = fx(22, &[], None);
+    lens.enable_observation().unwrap();
+    for (track, expected) in [(None, "· key none,"), (Some(7), "· key routed, silent,")] {
+        lens.set_key_source(track);
+        let text = lens.device_text(2).unwrap();
+        assert!(text.contains(expected), "{text}");
+    }
+}
+
+/// AutoFilter.cpp:100-106, Shutter.cpp:555 and the limiters' readings at rest.
+#[test]
+fn texts_format_the_filter_the_pattern_and_a_resting_limiter_like_nota() {
+    let pattern = fx(19, &[(16, 0.5), (24, 1.0)], None);
+    let text = pattern.device_text(0).unwrap();
+    assert!(text.contains(" %, MIDI retrig ["), "{text}");
+    for kind in [4, 18] {
+        let mut effect = fx(kind, &[], None);
+        let observer = effect.enable_observation().unwrap();
+        for block in 0..8 {
+            effect.process(
+                &mut [[0.0; 2]; 128],
+                ProcessContext {
+                    start_frame: block * 128,
+                    beat: 0.0,
+                    bpm: 120.0,
+                    playing: false,
+                    beats_per_bar: 4.0,
+                    sidechain: None,
+                },
+            );
+        }
+        let text = effect.device_text_observed(1, Some(&observer)).unwrap();
+        assert!(text.contains("limiter 0.0 dB"), "{text}");
+        assert!(!text.contains("-0.0"), "{text}");
     }
 }
 

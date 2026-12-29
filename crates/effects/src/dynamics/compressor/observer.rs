@@ -62,7 +62,7 @@ impl CompressorObserver {
                 ring_read(
                     &data.level_ring,
                     end,
-                    -180.0,
+                    -120.0,
                     &mut output[count..][..HISTORY],
                 );
                 count += HISTORY;

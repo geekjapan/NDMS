@@ -35,6 +35,7 @@ pub struct AudioRack {
     selector: Level,
     selector_follow: bool,
     mappings: [Vec<Binding>; 8],
+    skipped: Vec<SkippedMacro>,
     macros: [Level; 8],
     buffers: [Vec<Frame>; 3],
     dry_delay: Compensation,
@@ -67,6 +68,24 @@ impl ChildCall {
         end: u64::MAX,
         clock: None,
     };
+}
+
+/// A saved macro link that playback leaves out because its control does not move.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkippedMacro {
+    pub index: usize,
+    pub control: String,
+}
+
+/// How a notice names a built-in effect's control.
+pub fn control_name(effect: &Effect, parameter: u32) -> String {
+    effect
+        .parameter_name(parameter)
+        .map_or_else(|| numbered(parameter), str::to_string)
+}
+
+fn numbered(parameter: u32) -> String {
+    format!("Parameter {}", u64::from(parameter) + 1)
 }
 
 struct PreparedChain {
@@ -449,7 +468,7 @@ impl AudioRack {
                 }
             }
         }
-        let bindings = make_bindings(&mut chains, &state.mappings)?;
+        let (bindings, skipped) = make_bindings(&mut chains, &state.mappings)?;
         for (index, bindings) in bindings.iter().enumerate() {
             for binding in bindings {
                 if let Target::Parameter {
@@ -484,6 +503,7 @@ impl AudioRack {
             selector: Level::new(state.selector),
             selector_follow: state.selector_follow,
             mappings: bindings,
+            skipped,
             macros: std::array::from_fn(|index| Level::new(state.macro_values[index])),
             buffers: std::array::from_fn(|_| vec![[0.; 2]; cap]),
             dry_delay: Compensation::new(latency),
@@ -613,6 +633,19 @@ impl AudioRack {
             .get(chain)
             .and_then(|chain| chain.devices.get(slot))
             .is_some_and(|device| device.supports_parameter(parameter))
+    }
+
+    /// Missing for a child that is gone or bypassed.
+    pub fn chain_control_name(&self, chain: usize, slot: usize, parameter: u32) -> Option<String> {
+        self.chains
+            .get(chain)?
+            .devices
+            .get(slot)?
+            .control_name(parameter)
+    }
+
+    pub fn skipped_macros(&self) -> &[SkippedMacro] {
+        &self.skipped
     }
 
     pub fn set_chain_parameter(&mut self, chain: usize, slot: usize, parameter: u32, value: f32) {
@@ -969,13 +1002,22 @@ impl AudioChild {
         }
     }
 
+    pub(crate) fn control_name(&self, parameter: u32) -> Option<String> {
+        match self {
+            Self::Effect(effect) => Some(control_name(effect, parameter)),
+            Self::Hosted(_) => Some(numbered(parameter)),
+            _ => None,
+        }
+    }
+
+    /// Whether automation, a macro, CV or a controller can move this control.
     pub(crate) fn supports_parameter(&self, parameter: u32) -> bool {
         match self {
             Self::Bypassed | Self::UnavailableHosted => true,
             Self::Hosted(_) => false,
             // A removed Custom knob leaves a dormant automation slot.
             Self::Custom(_) => parameter < 64,
-            Self::Effect(effect) => effect.supports_parameter(parameter),
+            Self::Effect(effect) => effect.automates_parameter(parameter),
         }
     }
 
@@ -1011,15 +1053,18 @@ impl AudioChild {
     }
 }
 
+/// Nota ignores a link whose device is gone or whose control does not move (RackState.cpp:405).
 fn make_bindings(
     chains: &mut [PreparedChain],
     mappings: &[MacroMapping],
-) -> Result<[Vec<Binding>; 8], RackError> {
+) -> Result<([Vec<Binding>; 8], Vec<SkippedMacro>), RackError> {
     let mut bindings: [Vec<Binding>; 8] = std::array::from_fn(|_| Vec::new());
+    let mut skipped = Vec::new();
     for mapping in mappings {
-        let bucket = bindings
-            .get_mut(mapping.macro_index as usize)
-            .ok_or(RackError::Invalid("audio rack macro index"))?;
+        let index = mapping.macro_index as usize;
+        let Some(bucket) = bindings.get_mut(index) else {
+            continue;
+        };
         if !(mapping.max - mapping.min).is_finite() {
             return Err(RackError::Invalid("audio rack macro range"));
         }
@@ -1030,39 +1075,42 @@ fn make_bindings(
             (-2, 1) if chain < chains.len() => Target::Pan(chain),
             (d, p) if d >= 0 && p >= 0 => {
                 let (slot, parameter) = (d as usize, p as u32);
-                let device = chains
-                    .get_mut(chain)
-                    .and_then(|c| c.devices.get_mut(slot))
-                    .ok_or(RackError::Invalid("audio rack macro child reference"))?;
-                match device {
-                    AudioChild::Hosted(host) => {
-                        if !host.bind_macro_parameter(parameter) {
-                            return Err(RackError::Unsupported(
-                                "hosted audio rack macro parameter",
-                            ));
-                        }
-                        Target::HostedParameter {
-                            chain,
-                            slot,
-                            parameter,
-                        }
-                    }
-                    device if device.supports_parameter(parameter) => Target::Parameter {
+                let Some(device) = chains.get_mut(chain).and_then(|c| c.devices.get_mut(slot))
+                else {
+                    continue;
+                };
+                let hosted = matches!(device, AudioChild::Hosted(_));
+                let moves = match &mut *device {
+                    AudioChild::Hosted(host) => host.bind_macro_parameter(parameter),
+                    device => device.supports_parameter(parameter),
+                };
+                if !moves {
+                    let control = device.control_name(parameter);
+                    skipped.extend(control.map(|control| SkippedMacro { index, control }));
+                    continue;
+                }
+                if hosted {
+                    Target::HostedParameter {
                         chain,
                         slot,
                         parameter,
-                    },
-                    _ => return Err(RackError::Unsupported("audio rack macro child parameter")),
+                    }
+                } else {
+                    Target::Parameter {
+                        chain,
+                        slot,
+                        parameter,
+                    }
                 }
             }
-            _ => return Err(RackError::Unsupported("audio rack macro target")),
+            _ => continue,
         };
         bucket.push(Binding {
             target,
             mapping: *mapping,
         });
     }
-    Ok(bindings)
+    Ok((bindings, skipped))
 }
 
 fn level_selector(input: &[Frame]) -> f32 {

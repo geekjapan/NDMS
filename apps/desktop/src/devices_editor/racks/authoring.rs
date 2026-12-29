@@ -11,7 +11,7 @@ use crate::browser::device_drop::{self, RackPlacement, RackTarget};
 use crate::settings::plugin_visibility::{Format, Visibility};
 use crate::{mixer, theme};
 
-use super::super::{Audition, Card, array, available_devices, device_name, sidechain};
+use super::super::{Audition, Card, available_devices, device_name, sidechain};
 use super::ChainDetails;
 
 mod custom;
@@ -151,7 +151,7 @@ impl<'a> RackEditor<'a> {
                 bypassed,
             );
             if let Some(slot) = key_slot {
-                self.sidechain(ui, chain, slot, -1);
+                self.sidechain(ui, chain, slot, (-1, true));
             }
         }
         #[cfg(not(any(
@@ -343,7 +343,13 @@ impl<'a> RackEditor<'a> {
         }
     }
 
-    pub(super) fn sidechain(&mut self, ui: &mut Ui, chain: usize, slot: usize, kind: i32) {
+    pub(super) fn sidechain(
+        &mut self,
+        ui: &mut Ui,
+        chain: usize,
+        slot: usize,
+        (kind, parts): (i32, bool),
+    ) {
         let manifest = self.session.document().manifest();
         let bus = match self.session.track_index(self.track) {
             Some(index) => &manifest["tracks"][index],
@@ -351,12 +357,7 @@ impl<'a> RackEditor<'a> {
             None => return,
         };
         let host = self.host_index();
-        let row = array(&bus["nestedSidechains"]).iter().find(|row| {
-            row["host"].as_i64().unwrap_or(0) == i64::from(host)
-                && row["chain"].as_u64().unwrap_or(0) == chain as u64
-                && row["slot"].as_u64().unwrap_or(0) == slot as u64
-        });
-        let route = sidechain::Route::rack(row, kind);
+        let route = sidechain::Route::rack(sidechain::rack_row(bus, host, chain, slot), kind);
         let label = ui.label(theme::secondary("Sidechain source"));
         if let Some(change) = sidechain::picker(
             ui,
@@ -364,8 +365,8 @@ impl<'a> RackEditor<'a> {
             self.track,
             route,
             (label.id, "Internal"),
-            true,
-            true,
+            parts,
+            parts,
         ) {
             self.apply(RackEdit::SetSidechain {
                 chain,

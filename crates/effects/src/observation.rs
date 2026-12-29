@@ -134,16 +134,45 @@ impl StrataStatus {
     }
 }
 
+struct Link {
+    connected: AtomicBool,
+    heard: AtomicBool,
+}
+
 #[derive(Clone)]
-pub struct EffectObserver(Source, Option<LayerWaves>, Arc<AtomicBool>);
+pub struct EffectObserver(Source, Option<LayerWaves>, Arc<Link>);
 
 impl EffectObserver {
     fn new(source: Source, layers: Option<LayerWaves>) -> Self {
-        Self(source, layers, Arc::new(AtomicBool::new(true)))
+        let link = Link {
+            connected: AtomicBool::new(true),
+            heard: AtomicBool::new(false),
+        };
+        Self(source, layers, Arc::new(link))
+    }
+
+    /// A reading that was taken once and does not change.
+    pub(crate) fn taken(scope: &[f32]) -> Self {
+        let shared = SharedScope {
+            gain: AtomicU32::new(0),
+            revision: AtomicUsize::new(0),
+            cpu: None,
+            layout: ScopeLayout::Fixed(scope.len()),
+            scope: scope.iter().map(|v| AtomicU32::new(v.to_bits())).collect(),
+            lfo: [const { AtomicU64::new(0) }; 3],
+        };
+        let observer = Self::new(Source::Shared(Arc::new(shared)), None);
+        observer.2.heard.store(true, Ordering::Relaxed);
+        observer
     }
 
     fn is_connected(&self) -> bool {
-        self.2.load(Ordering::Relaxed)
+        self.2.connected.load(Ordering::Relaxed)
+    }
+
+    /// Whether the effect has processed a block since it was prepared.
+    pub fn has_heard(&self) -> bool {
+        self.2.heard.load(Ordering::Relaxed)
     }
 
     /// Whether both handles read the same prepared effect, rather than a rebuilt one.
@@ -399,7 +428,7 @@ impl Observation {
     }
 
     pub(crate) fn disconnect(&self) {
-        self.readback.2.store(false, Ordering::Relaxed);
+        self.readback.2.connected.store(false, Ordering::Relaxed);
     }
 
     pub(crate) fn tracks_processor(&self) -> bool {
@@ -407,6 +436,7 @@ impl Observation {
     }
 
     pub(crate) fn begin(&mut self, frames: usize) {
+        self.readback.2.heard.store(true, Ordering::Relaxed);
         if let (Some(timer), Source::Shared(shared)) = (&mut self.cpu, &self.readback.0)
             && let Some((_, cpu)) = &shared.cpu
         {

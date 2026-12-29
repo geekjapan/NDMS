@@ -2,6 +2,7 @@
 
 //! EngineCvTopology.cpp 70-85 (ea4778c2): every instrument parameter except the one with
 //! the ID "view", and every MIDI effect parameter except the one named "View", is a CV input.
+//! An effect plays a cable to every parameter but a latency setting (Device.h:112).
 
 use ndms_engine::Renderer;
 use ndms_instruments::REGISTRATIONS;
@@ -287,5 +288,75 @@ fn cv_reserves_the_tail_of_a_lane_over_the_same_range() {
                 parameter.id
             );
         }
+    }
+}
+
+/// Device.h:112 and its overrides: these change the latency, so no cable moves them.
+const LATENCY: [(u32, &[usize]); 5] = [
+    (0, &[64, 65]),
+    (4, &[15]),
+    (13, &[135]),
+    (27, &[22, 28, 31]),
+    (29, &[4, 5]),
+];
+
+fn effect(kind: u32, links: &Value) -> ProjectDocument {
+    let mut manifest = song(json!({"kind":0}), json!([]));
+    let track = &mut manifest["tracks"][0];
+    track["devices"] = json!([{"builtinKind":kind}]);
+    track["modulators"] = json!([
+        {"id":5,"kind":0,"waveform":3,"tempoSync":true,"rateSyncBeats":2.0 * HALF as f64 / BEAT}
+    ]);
+    track["cvLinks"] = links.clone();
+    open(manifest)
+}
+
+#[test]
+fn every_effect_control_but_a_latency_setting_takes_a_cable() {
+    for kind in (0..=30).filter(|&kind| kind != 5 && ndms_effects::builtin_is_supported(kind)) {
+        let fixed = LATENCY
+            .iter()
+            .find(|row| row.0 == kind)
+            .map_or(&[][..], |row| row.1);
+        let controls = ndms_effects::builtin_parameters(kind).unwrap();
+        // Pattern Out carries a signal out of Shutter.
+        let links: Vec<_> = (0..controls.len())
+            .filter(|&index| (kind, index) != (19, 27))
+            .map(|index| json!({"source":5,"device":0,"param":index,"mode":2}))
+            .collect();
+        let doc = effect(kind, &json!(links));
+        let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+        let expected: Vec<_> = fixed
+            .iter()
+            .map(|&index| {
+                format!(
+                    "Track 1, insert 1: {} does not move during playback. Its CV cable was skipped.",
+                    controls[index].name
+                )
+            })
+            .collect();
+        assert_eq!(renderer.skipped_controls(), expected, "kind {kind}");
+        for _ in 0..64 {
+            renderer.process(&mut [[0.0; 2]; 128]);
+        }
+        assert!(!renderer.faulted(), "kind {kind}");
+    }
+}
+
+#[test]
+fn cables_move_the_controls_that_change_a_look_ahead_or_a_display() {
+    for (kind, index) in [(0, 57), (1, 7), (14, 5), (14, 7), (18, 7), (21, 6)] {
+        let link = json!([{"source":5,"device":0,"param":index,"mode":2}]);
+        let info = ndms_effects::builtin_parameters(kind).unwrap()[index];
+        let cable = effect(kind, &link);
+        let mut lane = effect(kind, &json!([])).manifest().clone();
+        lane["tracks"][0]["automation"] = json!([steps(
+            json!({"target":2,"deviceIndex":0,"paramIndex":index}),
+            [info.minimum, info.maximum],
+        )]);
+        let still = render(&effect(kind, &json!([])), 64);
+        let played = render(&cable, 64);
+        assert!(played != still, "{kind}/{} is inert", info.name);
+        assert!(played == render(&open(lane), 64), "{kind}/{}", info.name);
     }
 }

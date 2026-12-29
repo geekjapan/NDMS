@@ -86,7 +86,7 @@ fn target_menu(ui: &mut Ui, panel: &mut Panel<'_>, mode: Target, target: f32) {
                 }
             }
             if let Target::Level { .. } = mode
-                && let Some(owner) = panel.owner()
+                && let Some(owner) = panel.key_owner()
             {
                 ui.separator();
                 if ui

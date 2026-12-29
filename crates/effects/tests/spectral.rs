@@ -548,6 +548,43 @@ fn fusion_shape_modes_are_zero_latency_and_reset_without_dropping_aux() {
     }
 }
 
+/// FusionProcess.cpp:52 and FusionMorphPath.cpp:501: the sixteenths cue Fracture only while the
+/// song plays.
+#[test]
+fn a_stopped_song_gives_fracture_no_sixteenths() {
+    const FRACTURE: usize = 10;
+    let render = |playing: bool, moving: bool| {
+        let mut effect = fusion(FRACTURE);
+        let mut pcm: Vec<_> = (0..48_000)
+            .map(|i| [((i * 13 % 59) as f32 - 29.0) / 128.0; 2])
+            .collect();
+        for (block, frames) in pcm.chunks_mut(256).enumerate() {
+            let key: Vec<_> = (0..frames.len())
+                .map(|i| [(((block * 256 + i) * 15 % 61) as f32 - 30.0) / 128.0; 2])
+                .collect();
+            let start = block * 256;
+            effect.process(
+                frames,
+                ProcessContext {
+                    sidechain: Some(Sidechain {
+                        frames: &key,
+                        gain_db: -3.0,
+                        mix: 1.0,
+                    }),
+                    start_frame: start as u64,
+                    beat: if moving { start as f64 / 24_000.0 } else { 0.0 },
+                    playing,
+                    ..context()
+                },
+            );
+        }
+        pcm
+    };
+    let held = render(false, false);
+    assert_eq!(render(false, true), held);
+    assert_ne!(render(true, true), held);
+}
+
 #[test]
 fn fusion_switch_aligns_short_pulses_and_cancels_warmup_without_losing_time() {
     let mut effect = fusion(4);

@@ -10,7 +10,7 @@ pub(super) const MODES: [&str; 3] = ["Static", "Duck", "Lift"];
 const PHASES: [&str; 3] = ["Zero latency", "Natural phase", "Linear phase"];
 
 pub(super) fn sidechain(ui: &mut Ui, panel: &mut Panel<'_>) {
-    if let Some(track) = super::super::compact::Controls::new(panel).track {
+    if let Some(track) = panel.key_owner() {
         let label = ui.label(crate::theme::secondary("Sidechain source"));
         panel
             .commands

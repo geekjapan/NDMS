@@ -206,29 +206,3 @@ fn random(seed: &mut u32) -> f32 {
     *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
     (*seed >> 8) as f32 / 16_777_216.0
 }
-
-#[derive(Default)]
-struct SongClock(Option<f64>);
-
-impl SongClock {
-    fn update(
-        &mut self,
-        context: crate::ProcessContext<'_>,
-        rate: f64,
-        frames: usize,
-    ) -> (f64, Option<f64>) {
-        if !(context.bpm > 0.0 && context.bpm.is_finite() && context.beat.is_finite()) {
-            self.0 = None;
-            return (0.0, None);
-        }
-        let samples_per_beat = rate * 60.0 / context.bpm;
-        let jumped = self
-            .0
-            .is_none_or(|expected| (context.beat - expected).abs() * samples_per_beat > 2.0);
-        self.0 = Some(context.beat + frames as f64 / samples_per_beat);
-        (
-            samples_per_beat,
-            jumped.then_some(context.beat * samples_per_beat),
-        )
-    }
-}
