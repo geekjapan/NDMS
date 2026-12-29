@@ -432,6 +432,9 @@ impl Language {
             "Enter the AppImage SHA-256 from an independent trusted source. The verified update applies when you quit." => {
                 "別の信頼できる経路で入手した AppImage の SHA-256 を入力してください。検証した更新を終了時に適用します。"
             }
+            "Enter the artifact.json SHA-256 from an independent trusted source. The verified update applies when you quit." => {
+                "別の信頼できる経路で入手した artifact.json の SHA-256 を入力してください。検証した更新を終了時に適用します。"
+            }
             "Download and update on quit" => "ダウンロードして終了時に更新",
             "Downloading and verifying…" => "ダウンロード・検証中…",
             "Checksum differs. Do not use this download." => {

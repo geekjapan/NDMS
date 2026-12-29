@@ -232,8 +232,8 @@ struct AfterExit {
 }
 
 impl AfterExit {
-    fn finish(self, cli_safe_graphics: bool) -> std::io::Result<()> {
-        let exe = match &self.update {
+    fn finish(mut self, cli_safe_graphics: bool) -> std::io::Result<()> {
+        let exe = match &mut self.update {
             Some(update) => update.apply()?,
             None => std::env::current_exe()?,
         };
@@ -242,7 +242,7 @@ impl AfterExit {
             #[cfg(target_os = "linux")]
             settings::graphics::mesa::clear_restart_override(&mut command);
             if let Err(error) = command.spawn() {
-                if let Some(update) = self.update {
+                if let Some(mut update) = self.update {
                     update.restore()?;
                 }
                 return Err(error);

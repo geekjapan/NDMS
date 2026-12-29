@@ -21,7 +21,12 @@ const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const PYTHON: &str = "/usr/bin/python3";
 
 fn target() -> String {
-    format!("{}-unknown-linux-gnu", std::env::consts::ARCH)
+    let arch = std::env::consts::ARCH;
+    if cfg!(target_os = "macos") {
+        format!("{arch}-apple-darwin")
+    } else {
+        format!("{arch}-unknown-linux-gnu")
+    }
 }
 
 fn checksum(value: &str) -> bool {
@@ -33,20 +38,60 @@ fn checksum(value: &str) -> bool {
 
 #[derive(Debug, PartialEq, Clone)]
 pub(super) struct Asset {
-    pub(super) version: String,
-    url: String,
-    pub(super) size: u64,
-    digest: String,
+    version: String,
+    image: ReleaseFile,
+    receipt: Option<ReleaseFile>,
 }
 
 impl Asset {
     pub(super) fn select(tag: &str, assets: &[Value]) -> Option<Self> {
+        Self::for_target(tag, assets, &target())
+    }
+
+    fn for_target(tag: &str, assets: &[Value], target: &str) -> Option<Self> {
         let version = tag.strip_prefix('v').unwrap_or(tag);
-        let name = format!("NDMS-{version}-{}.AppImage", target());
+        let apple = target.ends_with("-apple-darwin");
+        let suffix = if apple { "dmg" } else { "AppImage" };
+        let name = format!("NDMS-{version}-{target}.{suffix}");
+        let image = ReleaseFile::select(tag, assets, &name)?;
+        let receipt = if apple {
+            let receipt = ReleaseFile::select(tag, assets, "artifact.json")?;
+            if receipt.size > 16 * 1024 * 1024 {
+                return None;
+            }
+            Some(receipt)
+        } else {
+            None
+        };
+        Some(Self {
+            version: version.into(),
+            image,
+            receipt,
+        })
+    }
+
+    fn pin(&self) -> &str {
+        &self.receipt.as_ref().unwrap_or(&self.image).digest
+    }
+
+    pub(super) fn approved(&self, digest: &str) -> bool {
+        self.pin().eq_ignore_ascii_case(digest.trim())
+    }
+}
+
+#[derive(Debug, PartialEq, Clone)]
+struct ReleaseFile {
+    url: String,
+    size: u64,
+    digest: String,
+}
+
+impl ReleaseFile {
+    fn select(tag: &str, assets: &[Value], name: &str) -> Option<Self> {
         let url = format!("https://github.com/geekjapan/NDMS/releases/download/{tag}/{name}");
         let mut matching = assets
             .iter()
-            .filter(|asset| asset["name"].as_str() == Some(&name));
+            .filter(|asset| asset["name"].as_str() == Some(name));
         let asset = matching.next()?;
         let size = asset["size"].as_u64()?;
         let digest = asset["digest"].as_str()?.strip_prefix("sha256:")?;
@@ -55,15 +100,10 @@ impl Asset {
             && (1..=4 * 1024 * 1024 * 1024).contains(&size)
             && checksum(digest))
         .then(|| Self {
-            version: version.into(),
             url,
             size,
             digest: digest.to_owned(),
         })
-    }
-
-    pub(super) fn approved(&self, digest: &str) -> bool {
-        self.digest.eq_ignore_ascii_case(digest.trim())
     }
 
     fn open(&self) -> io::Result<Box<dyn Read>> {
@@ -112,24 +152,61 @@ fn valid_redirect(value: &str) -> bool {
         && !value.contains(['#', '\\'])
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Managed,
+    Bundle,
+}
+
 #[derive(Clone)]
 pub(super) struct Installation {
+    kind: Kind,
     root: PathBuf,
     active: String,
 }
 
 impl Installation {
     pub(super) fn running() -> Option<Self> {
-        if !cfg!(all(
-            target_os = "linux",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        )) || ![PYTHON, "/usr/bin/readelf", "/usr/bin/unsquashfs"]
-            .into_iter()
-            .all(|tool| Path::new(tool).is_file())
+        if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64"))
+            || !Path::new(PYTHON).is_file()
         {
             return None;
         }
-        Self::at(&std::env::current_exe().ok()?)
+        let exe = std::env::current_exe().ok()?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if cfg!(target_os = "macos") {
+            return Self::bundle(&exe);
+        }
+        if !cfg!(target_os = "linux")
+            || !["/usr/bin/readelf", "/usr/bin/unsquashfs"]
+                .into_iter()
+                .all(|tool| Path::new(tool).is_file())
+        {
+            return None;
+        }
+        Self::at(&exe)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn bundle(exe: &Path) -> Option<Self> {
+        let root = exe.ancestors().nth(3)?;
+        if root.file_name()? != "NDMS.app"
+            || root.join("Contents/MacOS/ndms-desktop") != exe
+            || root.starts_with("/Volumes")
+            || root
+                .components()
+                .any(|c| c.as_os_str() == "AppTranslocation")
+            || root.canonicalize().ok()? != root
+            || root.parent()?.metadata().ok()?.permissions().readonly()
+            || !root.join("Contents/Resources/package.json").is_file()
+        {
+            return None;
+        }
+        Some(Self {
+            root: root.to_owned(),
+            active: identity(root).ok()?,
+            kind: Kind::Bundle,
+        })
     }
 
     fn at(exe: &Path) -> Option<Self> {
@@ -137,7 +214,11 @@ impl Installation {
         let active = version_dir.file_name()?.to_str()?.to_owned();
         let namespace = version_dir.parent()?.parent()?;
         let root = namespace.parent()?.to_owned();
-        let install = Self { root, active };
+        let install = Self {
+            root,
+            active,
+            kind: Kind::Managed,
+        };
         let state = namespace.join("state.sqlite3");
         (checksum(&install.active)
             && install.executable(&install.active) == exe
@@ -148,6 +229,9 @@ impl Installation {
     }
 
     fn executable(&self, digest: &str) -> PathBuf {
+        if self.kind == Kind::Bundle {
+            return self.root.join("Contents/MacOS/ndms-desktop");
+        }
         self.root
             .join(NAMESPACE)
             .join("versions")
@@ -192,30 +276,76 @@ impl Installation {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn identity(path: &Path) -> io::Result<String> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = path.symlink_metadata()?;
+    if !meta.is_dir() {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    Ok(format!("{}:{}", meta.dev(), meta.ino()))
+}
+
 pub(crate) struct Ready {
     install: Installation,
     version: String,
     manifest: String,
     staging: tempfile::TempDir,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    bundle_identity: Option<String>,
 }
 
 impl Ready {
     fn run(&self, step: &str) -> io::Result<()> {
+        let name = if self.install.kind == Kind::Bundle {
+            "NDMS.app"
+        } else {
+            "NDMS.AppDir"
+        };
         self.install.run(
             step,
             &self.version,
             &self.manifest,
-            &self.staging.path().join("NDMS.AppDir"),
+            &self.staging.path().join(name),
         )?;
         Ok(())
     }
 
-    pub(crate) fn apply(&self) -> io::Result<PathBuf> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn swap(&mut self, restoring: bool) -> io::Result<()> {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        let stage = self.staging.path().join("NDMS.app");
+        let current = &self.install.root;
+        let (original, replacement) = if restoring {
+            (&stage, current)
+        } else {
+            (current, &stage)
+        };
+        if identity(original)? != self.install.active
+            || Some(&identity(replacement)?) != self.bundle_identity.as_ref()
+        {
+            return Err(io::Error::other("The installed NDMS bundle changed"));
+        }
+        renameat_with(CWD, &stage, CWD, current, RenameFlags::EXCHANGE)?;
+        // The staging directory now owns the old app. Retain it for recovery.
+        self.staging.disable_cleanup(true);
+        Ok(())
+    }
+
+    pub(crate) fn apply(&mut self) -> io::Result<PathBuf> {
         self.run("apply")?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if self.install.kind == Kind::Bundle {
+            self.swap(false)?;
+        }
         Ok(self.install.executable(&self.manifest))
     }
 
-    pub(crate) fn restore(&self) -> io::Result<()> {
+    pub(crate) fn restore(&mut self) -> io::Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if self.install.kind == Kind::Bundle {
+            return self.swap(true);
+        }
         self.run("restore")
     }
 }
@@ -237,7 +367,7 @@ impl Download {
         if !asset.approved(approved) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        let size = asset.size;
+        let size = asset.image.size;
         let cancel = Cancellation::default();
         let received = Arc::new(AtomicU64::new(0));
         let stop = cancel.clone();
@@ -245,22 +375,53 @@ impl Download {
         let worker = std::thread::Builder::new()
             .name("NDMS update".into())
             .spawn(move || {
-                let staging = tempfile::Builder::new().prefix("ndms-update-").tempdir()?;
-                let image = staging.path().join("update.AppImage");
+                let mut builder = tempfile::Builder::new();
+                builder.prefix(".ndms-update-");
+                let staging = match install.kind {
+                    Kind::Managed => builder.tempdir()?,
+                    Kind::Bundle => builder
+                        .tempdir_in(install.root.parent().ok_or(io::ErrorKind::InvalidInput)?)?,
+                };
+                let image = if let Some(receipt) = &asset.receipt {
+                    let mut bytes = Vec::new();
+                    download(
+                        receipt.open()?,
+                        &mut bytes,
+                        receipt.size,
+                        &stop,
+                        &AtomicU64::new(0),
+                    )?;
+                    let report: Value = serde_json::from_slice(&bytes)?;
+                    if ndms_catalog::sha256(&bytes) != receipt.digest
+                        || report["sha256"].as_str() != Some(&asset.image.digest)
+                    {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                    fs::write(staging.path().join("artifact.json"), bytes)?;
+                    staging.path().join("update.dmg")
+                } else {
+                    staging.path().join("update.AppImage")
+                };
                 #[cfg(test)]
                 let input: Box<dyn Read> = match fixture {
                     Some(path) => Box::new(File::open(path)?),
-                    None => asset.open()?,
+                    None => asset.image.open()?,
                 };
                 #[cfg(not(test))]
-                let input = asset.open()?;
+                let input = asset.image.open()?;
                 download(input, File::create_new(&image)?, size, &stop, &progress)?;
-                let manifest = install.run("unpack", &asset.version, &asset.digest, &image)?;
+                let manifest = install.run("unpack", &asset.version, asset.pin(), &image)?;
                 if !checksum(&manifest) {
                     return Err(io::ErrorKind::InvalidData.into());
                 }
                 fs::remove_file(image)?;
                 Ok(Ready {
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    bundle_identity: if install.kind == Kind::Bundle {
+                        Some(identity(&staging.path().join("NDMS.app"))?)
+                    } else {
+                        None
+                    },
                     install,
                     version: asset.version,
                     manifest,
@@ -321,10 +482,14 @@ fn download(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
     use crate::settings::updates::{Check, Updates, compare};
 
     fn asset(digest: &str, size: u64) -> Value {
-        let name = format!("NDMS-2.1.0-{}.AppImage", target());
+        let name = format!(
+            "NDMS-2.1.0-{}-unknown-linux-gnu.AppImage",
+            std::env::consts::ARCH
+        );
         serde_json::json!({
             "name": name,
             "browser_download_url": format!("https://github.com/geekjapan/NDMS/releases/download/v2.1.0/{name}"),
@@ -333,9 +498,59 @@ mod tests {
     }
 
     #[test]
+    fn f1964_dmg_requires_a_separately_pinned_receipt_for_the_release() {
+        let triple = "aarch64-apple-darwin";
+        let file = |name: &str, digit: &str| {
+            serde_json::json!({
+                "name": name,
+                "browser_download_url": format!("https://github.com/geekjapan/NDMS/releases/download/v2.1.0/{name}"),
+                "digest": format!("sha256:{}",digit.repeat(64)), "size": 256,
+            })
+        };
+        let image = file("NDMS-2.1.0-aarch64-apple-darwin.dmg", "a");
+        let select = |items: &[Value]| Asset::for_target("v2.1.0", items, triple);
+        assert!(select(std::slice::from_ref(&image)).is_none());
+        let offer = select(&[image, file("artifact.json", "b")]).unwrap();
+        assert!(!offer.approved(&"a".repeat(64)));
+        assert!(offer.approved(&"b".repeat(64)));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn f1964_swap_only_the_reviewed_bundle_and_restore_it_on_launch_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let original = root.path().canonicalize().unwrap().join("NDMS.app");
+        let exe = original.join("Contents/MacOS/ndms-desktop");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::create_dir(original.join("Contents/Resources")).unwrap();
+        fs::write(&exe, b"current").unwrap();
+        fs::write(original.join("Contents/Resources/package.json"), b"fixture").unwrap();
+        let staging = tempfile::tempdir_in(root.path()).unwrap();
+        let candidate = staging.path().join("NDMS.app");
+        fs::create_dir(&candidate).unwrap();
+        fs::write(candidate.join("new"), b"candidate").unwrap();
+        let mut ready = Ready {
+            install: Installation::bundle(&exe).unwrap(),
+            version: "2.1.0".into(),
+            manifest: String::new(),
+            bundle_identity: Some(identity(&candidate).unwrap()),
+            staging,
+        };
+        ready.swap(false).unwrap();
+        assert_eq!(fs::read(original.join("new")).unwrap(), b"candidate");
+        ready.swap(true).unwrap();
+        assert_eq!(fs::read(&exe).unwrap(), b"current");
+        fs::rename(&candidate, root.path().join("parked")).unwrap();
+        fs::create_dir(&candidate).unwrap();
+        assert!(ready.swap(false).is_err());
+        assert_eq!(fs::read(exe).unwrap(), b"current");
+    }
+
+    #[test]
     fn f1964_select_only_one_matching_ndms_package_and_trusted_redirect() {
         let valid = asset(&"a".repeat(64), 128);
-        let selected = |items: &[Value]| Asset::select("v2.1.0", items);
+        let triple = format!("{}-unknown-linux-gnu", std::env::consts::ARCH);
+        let selected = |items: &[Value]| Asset::for_target("v2.1.0", items, &triple);
         assert!(selected(std::slice::from_ref(&valid)).is_some());
         assert!(selected(&[valid.clone(), valid.clone()]).is_none());
         for (name, value) in [

@@ -295,7 +295,11 @@ impl Updates {
                 }
             }
             Transfer::Idle | Transfer::Failed => {
-                ui.label(lang.text("Enter the AppImage SHA-256 from an independent trusted source. The verified update applies when you quit."));
+                ui.label(lang.text(if cfg!(target_os = "macos") {
+                    "Enter the artifact.json SHA-256 from an independent trusted source. The verified update applies when you quit."
+                } else {
+                    "Enter the AppImage SHA-256 from an independent trusted source. The verified update applies when you quit."
+                }));
                 let hash = ui.add(
                     eframe::egui::TextEdit::singleline(&mut self.approval)
                         .hint_text("SHA-256")
