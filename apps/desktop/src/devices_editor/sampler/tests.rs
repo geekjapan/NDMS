@@ -895,6 +895,71 @@ fn sampler_opens_damaged_legacy_state_and_recovers_through_the_card() {
 }
 
 #[test]
+fn sampler_range_drag_previews_the_new_grid_before_one_undoable_edit() {
+    for (method, expected) in [
+        ("Beat cuts", vec![1200, -9000, 10000, -15000, -21000]),
+        (
+            "Equal regions",
+            vec![
+                1200, -5625, -8250, 10000, -10875, -13500, -16125, -18750, -21375,
+            ],
+        ),
+    ] {
+        let mut h = Harness::with_audio(vec![[0.25, -0.25]; 24_000]);
+        let mut program = h.program();
+        program.sliced = true;
+        program.source_bpm = 120.;
+        program.set_cuts(vec![1200, 10000]);
+        h.set_program(program);
+        let (_, shapes) = h.waveform();
+        let edits = h.click(card_test::text_position(&shapes, method));
+        h.apply(&edits);
+        let before = h.program();
+        let (wave, _) = h.waveform();
+        let from = wave.left_center() + egui::vec2(1., 0.);
+        let to = wave.left_center() + egui::vec2(wave.width() / 8., 0.);
+        assert!(
+            h.frame(vec![Event::PointerMoved(from), button(from, true)])
+                .1
+                .is_empty()
+        );
+        let (shapes, edits) = h.frame(vec![Event::PointerMoved(to)]);
+        assert!(edits.is_empty());
+        let drawn: Vec<_> = shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Rect(r)
+                    if r.rect.size() == egui::vec2(7., 9.) && wave.contains(r.rect.center()) =>
+                {
+                    let x = (r.rect.center().x - wave.left()) / wave.width();
+                    let frame = (x * 24000.).round() as i64;
+                    Some(if r.fill == crate::theme::INK {
+                        frame
+                    } else {
+                        -frame
+                    })
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(drawn, expected[1..], "{method}");
+        assert_eq!(h.program(), before);
+        let edits = h.frame(vec![button(to, false)]).1;
+        h.apply(&edits);
+        let after = h.program();
+        assert_eq!(after.cuts(), expected);
+        assert_eq!(h.controls()[4], 0.125);
+        h.session.undo(h.session.stamp()).unwrap();
+        assert!(h.frame(vec![]).1.is_empty());
+        assert_eq!(h.program(), before);
+        assert_eq!(h.controls()[4], 0.);
+        h.session.redo(h.session.stamp()).unwrap();
+        assert!(h.frame(vec![]).1.is_empty());
+        assert_eq!(h.program(), after);
+    }
+}
+
+#[test]
 fn sampler_grid_drag_commits_only_on_release_and_can_regenerate() {
     let mut h = Harness::with_audio(vec![[0.25, -0.25]; 24_000]);
     let mut program = h.program();
