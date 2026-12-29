@@ -324,6 +324,30 @@ fn explicit_init_clears_only_the_preset_tag_through_history_and_reopen() {
 }
 
 #[test]
+fn shutter_presets_survive_recall_edits_history_and_reopen() {
+    let rows: Vec<_> = shipped_rows()
+        .filter(|row| row.kind == DeviceKind::Audio && row.builtin_kind == 19)
+        .collect();
+    assert_eq!(rows.len(), 45);
+    assert_eq!(
+        rows.iter().filter(|row| row.category == "Pattern").count(),
+        15
+    );
+    for preset in factory_catalog()
+        .iter()
+        .filter(|p| p.kind == DeviceKind::Audio && p.builtin_kind == 19)
+    {
+        assert_eq!(
+            preset.patch(true).unwrap().values[27],
+            None,
+            "{}",
+            preset.id
+        );
+    }
+    verify_recall(rows.into_iter());
+}
+
+#[test]
 #[ignore = "opens and renders every preset bundle"]
 fn shipped_parameter_presets_recall_in_session_and_survive_edits_and_reopen() {
     verify_recall(shipped_rows());
