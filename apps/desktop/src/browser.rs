@@ -1161,6 +1161,9 @@ impl BrowserState {
                     } else {
                         show_tab(ui);
                     }
+                    if self.tab != Tab::TrackInspector {
+                        commands.extend(self.track_inspector.finish_name(&target));
+                    }
                     if preview_tab && !target.blocked && commands.is_empty() {
                         self.select_preview_row(
                             ui,

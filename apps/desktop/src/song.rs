@@ -169,9 +169,7 @@ impl Song {
             .enumerate()
             .filter_map(|(index, track)| {
                 let id = session.track_id(index)?;
-                let title = name(&track["name"])
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("Track {}", index + 1));
+                let title = track_title(track, index);
                 let kind = match track["type"].as_i64().unwrap_or(0) {
                     0 => "Audio",
                     1 => "MIDI",
@@ -295,6 +293,42 @@ pub fn array(value: &Value) -> &[Value] {
 
 fn name(value: &Value) -> Option<&str> {
     value.as_str().filter(|name| !name.trim().is_empty())
+}
+
+pub(crate) fn track_title(track: &Value, index: usize) -> String {
+    if let Some(title) = name(&track["name"]) {
+        return title.to_owned();
+    }
+    let number = index + 1;
+    match track["type"].as_i64().unwrap_or(0) {
+        0 => format!("Audio {number}"),
+        1 => {
+            let instrument = &track["instrument"];
+            let stage = ndms_session::DeviceKind::Instrument;
+            match crate::devices_editor::builtin_kind(stage, instrument) {
+                Some(-1) => name(&instrument["pluginName"]).map(str::to_owned),
+                Some(kind @ (0 | 7)) => crate::devices_editor::registered_slug(stage, kind)
+                    .map(crate::devices_editor::device_name),
+                Some(19) => Some("External MIDI".into()),
+                Some(20) => Some("Custom Instrument".into()),
+                kind => kind
+                    .and_then(|kind| u32::try_from(kind).ok())
+                    .and_then(|kind| {
+                        crate::arrangement::add_track::Instrument::Builtin(kind).name(|_| None)
+                    }),
+            }
+            .unwrap_or_else(|| format!("Inst {number}"))
+        }
+        2 => {
+            let slot = track["returnIndex"]
+                .as_u64()
+                .and_then(|slot| slot.checked_add(1))
+                .unwrap_or(number as u64);
+            format!("Return {slot}")
+        }
+        3 => "Group".into(),
+        _ => format!("Track {number}"),
+    }
 }
 
 pub(super) fn number(value: &Value, fallback: f64) -> f64 {

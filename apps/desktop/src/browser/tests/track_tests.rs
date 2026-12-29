@@ -86,6 +86,152 @@ impl Inspector {
     fn save(&mut self, path: &Path) {
         assert!(self.app.save_to(&self.ctx, path, false));
     }
+
+    fn edit_name(&mut self, expected: &str, replacement: &str) {
+        let frame = self.frame();
+        let (id, field) = frame
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find(|(_, node)| {
+                node.role() == egui::accesskit::Role::TextInput && node.value() == Some(expected)
+            })
+            .unwrap_or_else(|| panic!("Missing track name input {expected:?}"));
+        assert!(!field.is_disabled());
+        desktop_frame(
+            &self.ctx,
+            &mut self.app,
+            vec![egui::Event::AccessKitActionRequest(
+                egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Click,
+                    target: *id,
+                    data: None,
+                },
+            )],
+        );
+        desktop_frame(
+            &self.ctx,
+            &mut self.app,
+            vec![
+                key(egui::Key::A, egui::Modifiers::COMMAND),
+                key(egui::Key::Backspace, egui::Modifiers::NONE),
+                egui::Event::Text(replacement.into()),
+            ],
+        );
+    }
+
+    fn press(&mut self, button: egui::Key) {
+        desktop_frame(
+            &self.ctx,
+            &mut self.app,
+            vec![key(button, egui::Modifiers::NONE)],
+        );
+    }
+}
+
+fn key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+    egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    }
+}
+
+#[test]
+fn inspector_name_commits_on_enter_or_blur_and_esc_restores_the_owner() {
+    let mut ui = Inspector::open(document(json!([
+        {"type":0,"name":"Lead","extra":"keep"}, {"type":0,"name":"Bus"}
+    ])));
+    ui.click("Lead");
+    let original = ui.manifest().clone();
+    ui.edit_name("Lead", "  Test A  ");
+    assert_eq!(ui.manifest(), &original);
+    ui.press(egui::Key::Enter);
+    assert_eq!(ui.manifest()["tracks"][0]["name"], "Test A");
+    ui.edit_name("Test A", "discard");
+    ui.press(egui::Key::Escape);
+    ui.edit_name("Test A", "Test B");
+    ui.click("Bus");
+    assert_eq!(ui.manifest()["tracks"][0]["name"], "Test B");
+    assert_eq!(ui.manifest()["tracks"][1], original["tracks"][1]);
+    ui.app.dispatch(crate::Action::Undo, &ui.ctx);
+    assert_eq!(ui.manifest()["tracks"][0]["name"], "Test A");
+    ui.app.dispatch(crate::Action::Undo, &ui.ctx);
+    assert_eq!(ui.manifest(), &original);
+    assert!(!ui.app.workspace.as_ref().unwrap().session.can_undo());
+}
+
+#[test]
+fn inspector_name_respects_stale_edits_and_leaving_the_tab() {
+    let mut ui = Inspector::open(document(json!([{"type":0,"name":"  Manual  "}])));
+    ui.click("  Manual  ");
+    ui.edit_name("  Manual  ", "stale");
+    let session = &ui.app.workspace.as_ref().unwrap().session;
+    let track = session.track_id(0).unwrap();
+    ui.app.dispatch(
+        crate::Action::PanelCommands(
+            session.stamp(),
+            vec![Command::RenameTrack {
+                track,
+                name: "Current".into(),
+            }],
+        ),
+        &ui.ctx,
+    );
+    ui.press(egui::Key::Enter);
+    assert_eq!(ui.manifest()["tracks"][0]["name"], "Current");
+    ui.edit_name("Current", "Button");
+    ui.click("Rename");
+    ui.edit_name("Button", "Tab");
+    ui.click("Files");
+    assert_eq!(ui.manifest()["tracks"][0]["name"], "Tab");
+    for previous in ["Button", "Current", "  Manual  "] {
+        ui.app.dispatch(crate::Action::Undo, &ui.ctx);
+        assert_eq!(ui.manifest()["tracks"][0]["name"], previous);
+    }
+    assert!(!ui.app.workspace.as_ref().unwrap().session.can_undo());
+}
+
+#[test]
+fn inspector_name_reset_is_automatic_across_undo_redo_and_reopen() {
+    let mut ui = Inspector::open(document(json!([
+        {"type":0,"name":"Original","extra":"keep"},
+        {"type":1,"instrument":{"kind":6}},
+        {"type":2,"name":"","returnIndex":0},
+        {"type":3,"name":""}
+    ])));
+    ui.click("Original");
+    let original = ui.manifest().clone();
+    ui.edit_name("Original", "   ");
+    ui.press(egui::Key::Enter);
+    let mut automatic = original.clone();
+    automatic["tracks"][0]["name"] = json!("");
+    assert_eq!(ui.manifest(), &automatic);
+    ui.edit_name("Audio 1", "");
+    ui.press(egui::Key::Enter);
+    ui.edit_name("Audio 1", "Audio 1");
+    ui.press(egui::Key::Enter);
+    ui.app.dispatch(crate::Action::Undo, &ui.ctx);
+    assert_eq!(ui.manifest(), &original);
+    ui.app.dispatch(crate::Action::Redo, &ui.ctx);
+    assert_eq!(ui.manifest(), &automatic);
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("automatic.nota");
+    ui.save(&path);
+    let mut reopened = Inspector::open(ProjectDocument::open(&path).unwrap());
+    for title in ["Audio 1", "Nota Volt", "Return 1", "Group"] {
+        reopened.click(title);
+        reopened.edit_name(title, "");
+        reopened.press(egui::Key::Enter);
+        assert!(!reopened.app.workspace.as_ref().unwrap().session.can_undo());
+    }
+    assert_eq!(reopened.manifest()["tracks"], automatic["tracks"]);
 }
 
 fn control<'a>(output: &'a egui::FullOutput, label: &str) -> Option<&'a egui::accesskit::Node> {
