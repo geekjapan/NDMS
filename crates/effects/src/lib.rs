@@ -308,7 +308,6 @@ pub trait Processor: Send + std::any::Any {
     fn enable_scope_sampling(&mut self) {}
 
     /// Exchange independently prepared observation state without touching DSP history.
-    /// An effect that keeps the default restarts when a rack around it is replaced.
     fn swap_prepared_observation(&mut self, _previous: &mut dyn Processor) -> bool {
         false
     }
@@ -953,14 +952,14 @@ impl Effect {
             .chain(&previous.observation)
             .any(observation::Observation::tracks_processor)
         {
-            let (Some(next), Some(old), Some(_)) = (
-                &mut self.processor,
-                &mut previous.processor,
-                &self.observation,
-            ) else {
+            let (Some(next), Some(old)) = (&mut self.observation, &mut previous.observation) else {
                 return;
             };
-            if !next.swap_prepared_observation(old.as_mut()) {
+            if !old.readback().is_strata() {
+                next.take_over(old);
+            } else if let (Some(next), Some(old)) = (&mut self.processor, &mut previous.processor)
+                && !next.swap_prepared_observation(old.as_mut())
+            {
                 return;
             }
         }
