@@ -244,7 +244,8 @@ fn apply_preset(
         .checked_sub(preset.state.len())
         .ok_or(LIMIT)?;
     let mut state = RackState::decode(rack_kind, &preset.state)?;
-    if reviewed_before.is_some() {
+    let reviewed = reviewed_before.is_some();
+    if reviewed {
         validate_known_leaves(&state)?;
     }
     let mut used_sources = BTreeSet::new();
@@ -334,7 +335,10 @@ fn apply_preset(
                 }
             };
             check_grain_sources(&before, &edit.document, track, None)?;
-            if before == state
+            // Explicit replacement retires the old children and their assignments
+            // even when the portable bytes happen to match.
+            if !reviewed
+                && before == state
                 && samples.is_empty()
                 && grains.is_empty()
                 && node["mosaicSamples"].is_null()

@@ -1546,7 +1546,10 @@ fn f1659_review_retires_approval_even_for_identical_bypassed_state() {
         payload: Payload::Bytes(vec![0xff, 0, 0x42]),
         ..Child::default()
     });
-    let mut session = fixture(&original, Value::Null);
+    let mut document = fixture(&original, Value::Null).document().clone();
+    let binding = json!({"Kind":23, "TrackIndex":0, "DeviceIndex":0, "ParamIndex":0, "Sub":1});
+    document.edit_midi_map().unwrap().push(binding.clone());
+    let mut session = ProjectSession::new(document);
     let track = session.track_id(0).unwrap();
     let rack = session.device_id(track, DeviceKind::Audio, 0).unwrap();
     let activate = || Command::EditRack {
@@ -1608,6 +1611,7 @@ fn f1659_review_retires_approval_even_for_identical_bypassed_state() {
     session.commit_preview(preview).unwrap();
     assert_eq!(session.stamp().revision, stamp.revision + 1);
     assert_eq!(session.rack_state(rack).unwrap(), original);
+    assert!(session.document().midi_map_rows().is_empty());
     assert_eq!(session.rack_effect_id(rack, 0, 1), None);
     assert!(playback.rack_hosted_approvals(&session).is_empty());
     assert!(
@@ -1617,7 +1621,9 @@ fn f1659_review_retires_approval_even_for_identical_bypassed_state() {
     );
     session.undo(session.stamp()).unwrap();
     assert_eq!(session.rack_effect_id(rack, 0, 1), Some(old_id));
+    assert_eq!(session.document().midi_map_rows(), [binding]);
     session.redo(session.stamp()).unwrap();
+    assert!(session.document().midi_map_rows().is_empty());
     assert_eq!(session.rack_effect_id(rack, 0, 1), None);
     session.apply(session.stamp(), &[activate()]).unwrap();
     let id = session.rack_effect_id(rack, 0, 1).unwrap();
