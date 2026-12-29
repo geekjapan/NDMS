@@ -1310,7 +1310,7 @@ fn fold_midi(
             held.insert(key, carry);
         }
         let end = i128::from(take.frame_count);
-        if !next_pass || beat(end) - beat(note.start) >= 1.0 / 64.0 {
+        if !next_pass || beat(end) - beat(note.start) >= crate::MIN_LOOP_HEAD_BEATS {
             finish(&mut placement.notes, key, note, end, 0);
         }
     }

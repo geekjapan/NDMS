@@ -26,6 +26,9 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+/// Shorter held-note heads are carried over the loop seam without a separate attack.
+pub const MIN_LOOP_HEAD_BEATS: f64 = 1.0 / 64.0;
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 pub enum Source {
     /// Measured round-trip latency at the configured sample rate.

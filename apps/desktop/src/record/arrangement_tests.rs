@@ -120,6 +120,78 @@ fn f0694_stop_lands_in_the_open_song_and_save_as_preserves_the_single_undo() {
 }
 
 #[test]
+fn f0694_a_held_pickup_extends_the_clip_without_moving_the_authored_note() {
+    use super::live_midi::tests::event;
+    for (cue, frame) in [(0.0, 0), (2.0, 48_000)] {
+        let ctx = Context::default();
+        let scratch = tempfile::tempdir().unwrap();
+        let doc = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39, "transport":{"bpm":120}, "tracks":[
+                    {"type":1, "armed":true, "midiClips":[
+                        {"startBeat":cue,"lengthBeats":2,"notes":[
+                            {"start":0.75,"length":0.25,"pitch":48,"velocity":0.5}
+                        ]}
+                    ]}
+                ]
+            }))
+            .unwrap();
+        let mut app = Desktop::empty(None, vec![]);
+        app.workspace = Some(Workspace::new(doc, &ctx, false));
+        let session = &app.workspace.as_ref().unwrap().session;
+        let before = session.document().manifest().clone();
+        let clip = session
+            .clip_id(session.track_id(0).unwrap(), ClipKind::Midi, 0)
+            .unwrap();
+        let authored = session.note_id(clip, 0).unwrap();
+        let (mut capture, mut input) = Capture::synthetic_midi_preview(
+            scratch.path(),
+            session,
+            ndms_recording::RecordingSpan {
+                start: frame,
+                punch_in: None,
+                punch_out: None,
+                loop_frames: None,
+                project_loop: None,
+            },
+            &[0],
+            true,
+        );
+        assert_eq!(
+            input.push_pickup(session.stamp().generation, 6_000, &[event(0, false)]),
+            1
+        );
+        capture.preview_test_clock(frame + 12_000);
+        app.recording.phase = Phase::Capturing(Box::new(capture));
+        stop_take(&mut app, &ctx);
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(session.note_id(clip, 0), Some(authored));
+        let after = &session.document().manifest()["tracks"][0]["midiClips"][0];
+        let start = after["startBeat"].as_f64().unwrap();
+        assert_eq!(start, (cue - 0.25_f64).max(0.));
+        assert_eq!(
+            start + after["notes"][0]["start"].as_f64().unwrap(),
+            cue + 0.75
+        );
+        assert_eq!(
+            start + after["notes"][1]["start"].as_f64().unwrap(),
+            cue - 0.25
+        );
+        assert_eq!(after["notes"][1]["length"], 0.75);
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(
+            app.workspace
+                .as_ref()
+                .unwrap()
+                .session
+                .document()
+                .manifest(),
+            &before
+        );
+    }
+}
+
+#[test]
 fn f0694_a_stale_stop_preserves_the_edit_and_allows_a_separate_recovery_save() {
     use super::live_midi::tests::{event, setup};
     let ctx = Context::default();

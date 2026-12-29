@@ -277,7 +277,8 @@ impl MidiTake {
         let mut notes = Vec::new();
         for note in preview.notes() {
             let head = note.start_sample();
-            let release = note.end_sample();
+            // The journal gives a same-sample tap one frame of audible duration.
+            let release = note.end_sample().map(|end| end.max(head + 1));
             let stop = release.unwrap_or(now).min(now);
             let mut sample = replace.map_or(head, |cut| head.max(cut.into()));
             if sample > stop || sample > head && sample == stop {
@@ -294,6 +295,16 @@ impl MidiTake {
                 let shift = i128::from(part.frame) - i128::from(frame);
                 let left = beat(sample + shift);
                 let right = beat(until + shift);
+                if until == boundary
+                    && release != Some(until)
+                    && right - left < ndms_recording::MIN_LOOP_HEAD_BEATS
+                {
+                    if until == stop {
+                        break;
+                    }
+                    sample = until;
+                    continue;
+                }
                 start = start.min(left);
                 end = end.max(right);
                 let complete = until == boundary || release == Some(until);
@@ -302,7 +313,7 @@ impl MidiTake {
                         track: preview.track(),
                         pitch: note.pitch,
                         channel: note.channel,
-                        velocity: note.velocity,
+                        velocity: f32::from(ndms_midi::velocity_byte(note.velocity).max(1)) / 127.,
                         start: left,
                         end: right,
                     },
@@ -598,6 +609,69 @@ pub(super) mod tests {
             );
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    #[test]
+    fn f0700_taps_and_short_loop_heads_have_the_same_duration_live_and_after_stop() {
+        use crate::record::{Capture, arrangement_tests::stop_take};
+        let ctx = egui::Context::default();
+        let mut app = setup(&ctx);
+        let tmp = tempfile::tempdir().unwrap();
+        let session = &app.workspace.as_ref().unwrap().session;
+        let generation = session.stamp().generation;
+        let (mut capture, mut input) = Capture::synthetic_midi_preview(
+            tmp.path(),
+            session,
+            RecordingSpan {
+                start: 0,
+                punch_in: None,
+                punch_out: None,
+                loop_frames: Some(24_000),
+                project_loop: Some(ndms_recording::ProjectLoop {
+                    start_frame: 0,
+                    audio_first_frame: 0,
+                }),
+            },
+            &[0],
+            true,
+        );
+        for (frame, released) in [
+            (6_000, false),
+            (6_000, true),
+            (23_900, false),
+            (30_000, true),
+        ] {
+            assert_eq!(input.push(generation, frame, &[event(0, released)]), 1);
+        }
+        capture.preview_test_clock(42_000);
+        app.recording.phase = Phase::Capturing(Box::new(capture));
+        let takes = await_take(&app, |takes| {
+            takes
+                .first()
+                .and_then(|t| t.notes.last())
+                .is_some_and(|n| n.start == 0. && n.end == 0.25)
+        });
+        let replay: Vec<_> = takes[0]
+            .notes
+            .iter()
+            .filter_map(|n| n.replay)
+            .map(|n| (n.start, n.end))
+            .collect();
+        stop_take(&mut app, &ctx);
+        let doc = app.workspace.as_ref().unwrap().session.document();
+        let notes = doc.manifest()["tracks"][0]["midiClips"][0]["notes"]
+            .as_array()
+            .unwrap();
+        assert_eq!(notes.len(), 2);
+        assert_eq!(takes[0].notes.len(), notes.len());
+        let saved: Vec<_> = notes
+            .iter()
+            .map(|n| {
+                let start = n["start"].as_f64().unwrap();
+                (start, start + n["length"].as_f64().unwrap())
+            })
+            .collect();
+        assert_eq!(replay, saved);
     }
 
     #[test]
