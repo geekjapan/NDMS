@@ -160,6 +160,44 @@ fn sidechain_edits_may_close_a_loop_and_undo_together() {
     }
 }
 
+// A key needs only a part that exists (EngineDeviceSidechain.cpp:51-61, 165-177).
+#[test]
+fn f2249_parts_of_a_frozen_or_bypassed_instrument_can_be_keys() {
+    let host = host();
+    let cancel = Cancellation::default();
+    for (bypassed, frozen) in [(true, false), (false, true), (true, true)] {
+        let mut session = session(json!([
+            {"type":1,"name":"Flux","instrument":{"kind":11},"devices":[{"builtinKind":1}]},
+            {"type":1,"name":"Beats","instrument":{"kind":12,"bypassed":bypassed},
+                "frozenState":if frozen { "synthetic" } else { "" }}
+        ]));
+        let before = session.document().manifest().clone();
+        let source = r#"
+            tool({can:'change',run() {
+                const [flux,beats] = nota.get_overview().tracks.map(t=>({trackId:t.id}));
+                nota.set_instrument_sidechain({...flux,sourceTrackId:beats.trackId,sourcePart:0});
+                nota.set_device_sidechain({...flux,deviceIndex:0,sourceTrackId:beats.trackId,sourcePart:7});
+                const listed = nota.list_sidechain_sources();
+                const row = listed.sources.find(s => s.trackId === beats.trackId);
+                return [nota.get_instrument_sidechain(flux).sourceName, row.frozen, row.parts.length,
+                    listed.routesFree];
+            }});
+        "#;
+        let staged = stage(&host, &session, source, &cancel).unwrap();
+        let result = host.commit(&mut session, staged, &cancel).unwrap();
+        assert_eq!(result.result, json!(["Beats · 1 Kick", frozen, 8, 14]));
+        let flux = &session.document().manifest()["tracks"][0];
+        for (row, part) in [(&flux["instrument"], 0), (&flux["devices"][0], 7)] {
+            assert_eq!(
+                (&row["sidechainSource"], &row["sidechainPart"]),
+                (&json!(1), &json!(part))
+            );
+        }
+        session.undo(result.stamp).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+    }
+}
+
 #[test]
 fn sidechain_edits_reject_invalid_targets_atomically() {
     let host = host();
@@ -172,12 +210,12 @@ fn sidechain_edits_reject_invalid_targets_atomically() {
     ]));
     for edit in [
         "nota.set_instrument_sidechain({...flux,sourceTrackId:flux.trackId})",
-        "nota.set_instrument_sidechain({...flux,sourceTrackId:rhythm.trackId,sourcePart:0})",
+        "nota.set_instrument_sidechain({...flux,sourceTrackId:rhythm.trackId,sourcePart:8})",
         "nota.set_instrument_sidechain({...flux,sourceTrackId:-1,sourcePart:0})",
         "nota.set_instrument_sidechain({...hosted,sourceTrackId:rhythm.trackId})",
         "nota.set_device_sidechain({...hosted,deviceIndex:0,sourceTrackId:-1})",
         "nota.set_device_sidechain({...flux,deviceIndex:1,sourceTrackId:rhythm.trackId})",
-        "nota.set_device_sidechain({...flux,deviceIndex:0,sourceTrackId:rhythm.trackId,sourcePart:0})",
+        "nota.set_device_sidechain({...flux,deviceIndex:0,sourceTrackId:rhythm.trackId,sourcePart:8})",
         "nota.set_device_sidechain({...flux,deviceIndex:0,sourceTrackId:rhythm.trackId,tapPre:0})",
         "nota.set_device_sidechain({...flux,deviceIndex:0,sourceTrackId:rhythm.trackId,gainDb:'3'})",
     ] {

@@ -1910,10 +1910,25 @@ fn device_sidechain_tool_updates_part_tap_and_gain_atomically() {
     manifest["tracks"] = json!([
         {"type":0,"devices":[{"builtinKind":1,"sidechainMix":0.5},{"builtinKind":10}]},
         {"type":1,"name":"Rhythm","instrument":{"kind":12}},
+        {"type":1,"name":"Silent","instrument":{"kind":12,"bypassed":true}},
+        {"type":1,"name":"Frozen","instrument":{"kind":12},"frozenState":"synthetic"},
     ]);
     let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
     let target = session.track_id(0).unwrap();
     let source = session.track_id(1).unwrap();
+    // Parts that do not play now are still keys (EngineDeviceSidechain.cpp:51-61, F2249).
+    for (index, name) in [(2, "Silent · 1 Kick"), (3, "Frozen · 1 Kick")] {
+        let args = json!({"trackId":target,"deviceIndex":0,"sourcePart":0,
+            "sourceTrackId":session.track_id(index).unwrap()});
+        let stamp = session.stamp();
+        sidechain_edit(&args, &mut session, stamp, None).unwrap();
+        let read = sidechain_read(&args, &session, None).unwrap();
+        assert_eq!(
+            (&read["sourceName"], &read["sourcePart"]),
+            (&json!(name), &json!(0))
+        );
+        session.undo(session.stamp()).unwrap();
+    }
     let mut args = json!({"trackId":target,"deviceIndex":0,"sourceTrackId":source,
         "sourcePart":2,"tapPre":true,"gainDb":30.0});
     let stamp = session.stamp();

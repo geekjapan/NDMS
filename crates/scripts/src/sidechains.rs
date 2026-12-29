@@ -617,12 +617,10 @@ impl Sidechains {
             }
             let input = view.tracks.get(&source).ok_or("unknown sourceTrackId")?;
             if change.key.part >= 0
-                && (input.frozen
-                    || input.bypassed
-                    || change.key.part as usize
-                        >= input.part_count(project.rack_layouts.get(&source))?)
+                && change.key.part as usize
+                    >= input.part_count(project.rack_layouts.get(&source))?
             {
-                return Err("source has no playable instrument part at that index");
+                return Err("source has no instrument part at that index");
             }
         }
         let input = view

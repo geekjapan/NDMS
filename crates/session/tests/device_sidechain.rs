@@ -775,3 +775,198 @@ fn f0463_an_instrument_whose_part_is_a_key_can_be_bypassed_and_removed() {
     session.undo(session.stamp()).unwrap();
     assert_eq!(session.document().manifest(), &before);
 }
+
+// A key needs only a part that exists (EngineDeviceSidechain.cpp:51-61). The parts of a frozen
+// track and of a bypassed instrument are silent, not the detector's own input or the print
+// (RenderSessionAndMonitor.cpp:403, 442-469).
+#[test]
+fn f2249_a_part_of_a_frozen_or_bypassed_instrument_can_be_a_key_and_reads_silence() {
+    use ndms_engine::freeze_blob::FrozenState;
+    use ndms_racks::{Chain, Child, EmbeddedSample, RackKind, RackState};
+    use ndms_session::{
+        DeviceClipboardDestination, DeviceClipboardSource, DeviceKind, RackEdit, SessionError,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("keyed.nota");
+    fs::create_dir_all(root.join("samples")).unwrap();
+    fs::create_dir(root.join("plugin-states")).unwrap();
+    Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.05; 2]; 9600],
+    }
+    .write_wav(&root.join("samples/program.wav"))
+    .unwrap();
+    let rack = |name: &str, kind, chain| {
+        let mut rack = RackState::empty(kind);
+        rack.chains.push(chain);
+        let state = format!("plugin-states/{name}.bin");
+        fs::write(root.join(&state), rack.encode().unwrap()).unwrap();
+        state
+    };
+    let drums = rack(
+        "drums",
+        RackKind::Drum,
+        Chain {
+            trigger: 36,
+            instrument: Child {
+                kind: 1,
+                ..Child::default()
+            },
+            sampler: Some(EmbeddedSample {
+                root: 36,
+                loop_enabled: false,
+                channels: 1,
+                frames: 4096,
+                sample_rate: 48_000.0,
+                samples: vec![0.8; 4096],
+            }),
+            ..Chain::default()
+        },
+    );
+    let effects = rack(
+        "effects",
+        RackKind::Audio,
+        Chain {
+            effects: vec![Child {
+                kind: 1,
+                ..Child::default()
+            }],
+            ..Chain::default()
+        },
+    );
+    for (source, parts) in [
+        (json!({"kind":12}), 8),
+        (json!({"kind":4,"state":drums}), 1),
+    ] {
+        fs::write(
+            root.join("project.json"),
+            json!({
+                "formatVersion":39,
+                "tracks":[
+                    {"audioClips":[{"sample":"samples/program.wav","startBeat":0}],
+                        "devices":[{"builtinKind":1,"params":[-35,8,0.1,20,0,0,100,1]}]},
+                    {"type":1,"mainOutput":-1,"instrument":source,
+                        "midiClips":[{"startBeat":0,"lengthBeats":0.25,
+                            "notes":[{"pitch":36,"velocity":1.0,"start":0.0,"length":0.15}]}]},
+                    {"type":1,"mainOutput":-1,"instrument":{"kind":11}},
+                    {"mainOutput":-1,"devices":[{"builtinKind":5,"state":effects}]}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut session = ProjectSession::new(ProjectDocument::open(&root).unwrap());
+        let [program, key, flux, bus] = [0, 1, 2, 3].map(|index| session.track_id(index).unwrap());
+        let device = |track, kind| session.device_id(track, kind, 0).unwrap();
+        let instrument = device(key, DeviceKind::Instrument);
+        let compressor = device(program, DeviceKind::Audio);
+        let (flux, rack) = (
+            device(flux, DeviceKind::Instrument),
+            device(bus, DeviceKind::Audio),
+        );
+        let render = |session: &ProjectSession| {
+            Renderer::prepare(session.document(), 48_000)
+                .unwrap()
+                .render(4096, 256)
+                .unwrap()
+                .frames[2048][0]
+        };
+        let keys = |part| {
+            [
+                Command::SetTrackSidechain {
+                    track: program,
+                    device_index: Some(0),
+                    source: Some(key),
+                    part: Some(part),
+                    tap_pre: Some(true),
+                    gain_db: Some(12.0),
+                },
+                Command::SetInstrumentSidechain {
+                    device: flux,
+                    source: Some(key),
+                    part: Some(part),
+                },
+                Command::EditRack {
+                    rack,
+                    edit: RackEdit::SetSidechain {
+                        chain: 0,
+                        slot: 0,
+                        source: Some(key),
+                        part: Some(part),
+                        tap_pre: None,
+                    },
+                },
+            ]
+        };
+        let open = 0.05 * std::f32::consts::FRAC_1_SQRT_2;
+        // The print is loud, so a key that took the whole track would close the detector.
+        let print = Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.8; 2]; 9600],
+        };
+        let print = FrozenState::capture(session.document().manifest(), print, 0).unwrap();
+        let freeze = |state| Command::SetTrackFreeze { track: key, state };
+        let bypass = |bypassed| Command::SetDeviceBypass {
+            device: instrument,
+            bypassed,
+        };
+        for (silence, play) in [
+            (freeze(Some(print)), freeze(None)),
+            (bypass(true), bypass(false)),
+        ] {
+            let before = session.document().manifest().clone();
+            session.apply(session.stamp(), &[silence]).unwrap();
+            let silent = session.document().manifest().clone();
+            let stamp = session.stamp();
+            for missing in keys(parts) {
+                assert!(matches!(
+                    session.apply(stamp, &[missing]),
+                    Err(SessionError::InvalidEdit(_))
+                ));
+            }
+            assert_eq!(
+                (session.stamp(), session.document().manifest()),
+                (stamp, &silent)
+            );
+
+            session.apply(stamp, &keys(0)).unwrap();
+            let tracks = &session.document().manifest()["tracks"];
+            for (row, source, part) in [
+                (&tracks[0]["devices"][0], "sidechainSource", "sidechainPart"),
+                (&tracks[2]["instrument"], "sidechainSource", "sidechainPart"),
+                (&tracks[3]["nestedSidechains"][0], "source", "part"),
+            ] {
+                assert_eq!((&row[source], &row[part]), (&json!(1), &json!(0)));
+            }
+            let heard = render(&session);
+            assert!((heard - open).abs() < 1e-6, "{heard} {open}");
+
+            // A copied key keeps its part when it is pasted.
+            let snapshot = session
+                .snapshot_device(DeviceClipboardSource::Track(compressor))
+                .unwrap();
+            let paste = Command::PasteDeviceClipboard {
+                destination: DeviceClipboardDestination::Track {
+                    track: bus,
+                    index: 1,
+                },
+                snapshot,
+            };
+            session.apply(session.stamp(), &[paste]).unwrap();
+            let pasted = &session.document().manifest()["tracks"][3]["devices"][1];
+            assert_eq!(
+                (&pasted["sidechainSource"], &pasted["sidechainPart"]),
+                (&json!(1), &json!(0))
+            );
+
+            session.apply(session.stamp(), &[play]).unwrap();
+            let heard = render(&session);
+            assert!(heard < open / 2., "{heard} {open}");
+            for _ in 0..4 {
+                session.undo(session.stamp()).unwrap();
+            }
+            assert_eq!(session.document().manifest(), &before);
+        }
+    }
+}

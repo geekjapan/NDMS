@@ -763,7 +763,7 @@ static TOOLS: &[Tool] = &[
         "list_sidechain_sources",
         ["devices"],
         Read,
-        "List saved whole-track and instrument-part audio keys and the remaining sidechain routes."
+        "List saved whole-track and instrument-part audio keys and the remaining sidechain routes. A frozen track's parts are silent until it is unfrozen."
     ),
     tool!("get_instrument_sidechain", ["devices"], Read, "Read a built-in instrument's saved audio sidechain route.", "trackId":"integer"),
     tool!("get_device_sidechain", ["devices"], Read, "Read sidechain routing for a built-in effect or a shared plug-in.", "trackId":"integer","deviceIndex":"integer"),

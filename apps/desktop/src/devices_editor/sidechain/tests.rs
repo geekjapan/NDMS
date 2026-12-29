@@ -151,6 +151,79 @@ fn f0442_sidechain_picker_drives_the_selected_pad_or_chain_at_the_selected_tap()
     }
 }
 
+// SidechainSourcePicker.cs:172-181 disables the parts of a frozen track only. Its whole track and
+// the parts of a bypassed instrument stay on offer, and the tap switch is never blocked.
+#[test]
+fn f2249_the_picker_offers_bypassed_parts_and_only_the_whole_of_a_frozen_track() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut session = project(
+        &temp.path().join("silent.nota"),
+        json!({"builtinKind": 1, "params": [-35, 8, 0.1, 20, 0, 0, 100, 1]}),
+    );
+    let track = session.track_id(0).unwrap();
+    let drums = session.track_id(1).unwrap();
+    let ctx = test_context();
+    let mut editor = DeviceEditor::default();
+    let click = |editor: &mut DeviceEditor, session: &ProjectSession, name| {
+        let (shapes, _) = frame(&ctx, editor, session, track, None);
+        let at = text_position(&shapes, name);
+        frame(&ctx, editor, session, track, Some(at)).1
+    };
+    let key = |part| {
+        move |command: &Command| {
+            matches!(command, Command::SetTrackSidechain { source: Some(source), part: to, .. }
+                if *source == drums && *to == part)
+        }
+    };
+    click(&mut editor, &session, "Compressor");
+    let instrument = session
+        .device_id(drums, ndms_session::DeviceKind::Instrument, 0)
+        .unwrap();
+    let bypass = Command::SetDeviceBypass {
+        device: instrument,
+        bypassed: true,
+    };
+    session.apply(session.stamp(), &[bypass]).unwrap();
+    click(&mut editor, &session, "Internal");
+    let picked = click(&mut editor, &session, "Ghost pad");
+    assert!(matches!(&picked[..], [command] if key(Some(0))(command)));
+    session.apply(session.stamp(), &picked).unwrap();
+
+    let print = ndms_media::Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.5; 2]; 480],
+    };
+    let manifest = session.document().manifest();
+    let state = ndms_engine::freeze_blob::FrozenState::capture(manifest, print, 0).unwrap();
+    let freeze = Command::SetTrackFreeze {
+        track: drums,
+        state: Some(state),
+    };
+    session.apply(session.stamp(), &[freeze]).unwrap();
+    // The key that is already there keeps its part and its tap switch.
+    let tap = click(&mut editor, &session, "Post FX");
+    assert!(matches!(
+        &tap[..],
+        [Command::SetTrackSidechain {
+            tap_pre: Some(true),
+            ..
+        }]
+    ));
+    let clear = Command::SetTrackSidechain {
+        track,
+        device_index: Some(0),
+        source: None,
+        part: None,
+        tap_pre: None,
+        gain_db: None,
+    };
+    session.apply(session.stamp(), &[clear]).unwrap();
+    click(&mut editor, &session, "Internal");
+    assert!(click(&mut editor, &session, "Ghost pad").is_empty());
+    let picked = click(&mut editor, &session, "Drums");
+    assert!(matches!(&picked[..], [command] if key(None)(command)));
+}
+
 #[test]
 fn nested_sidechain_picker_keeps_the_selected_voice_when_switching_tap() {
     nested_picker(

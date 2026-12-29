@@ -267,11 +267,11 @@ pub(super) fn picker(
                                 selected && current.part == index_part,
                                 current.carrier,
                                 name,
-                                info.playable && available(index, index_part),
-                                if info.playable {
-                                    "All sidechain routes are in use."
+                                !info.frozen && available(index, index_part),
+                                if info.frozen {
+                                    "The track is frozen, so its parts do not play."
                                 } else {
-                                    "This instrument's parts are unavailable."
+                                    "All sidechain routes are in use."
                                 },
                             ) {
                                 change = Some(Change {
@@ -298,8 +298,7 @@ pub(super) fn picker(
         let part = u8::try_from(current.part).ok();
         let usable = current.part == -1
             || part.is_some_and(|part| {
-                part_info(index)
-                    .is_some_and(|info| info.playable && usize::from(part) < info.names.len())
+                part_info(index).is_some_and(|info| usize::from(part) < info.names.len())
             });
         let tap = if current.pre { "Pre FX" } else { "Post FX" };
         if ui
@@ -336,7 +335,9 @@ fn choice(
 
 struct Parts {
     names: Vec<String>,
-    playable: bool,
+    /// The parts of a frozen track are silent, so the picker does not offer them. Those of a
+    /// bypassed instrument stay on offer (Nota SidechainSourcePicker.cs:174-181).
+    frozen: bool,
 }
 
 fn part_catalog(ui: &Ui, session: &ProjectSession) -> Arc<BTreeMap<usize, Parts>> {
@@ -399,9 +400,10 @@ fn part_catalog(ui: &Ui, session: &ProjectSession) -> Arc<BTreeMap<usize, Parts>
                     }
                     _ => return None,
                 };
-                let playable = instrument["bypassed"] != true
-                    && track["frozenState"].as_str().is_none_or(str::is_empty);
-                Some((index, Parts { names, playable }))
+                let frozen = track["frozenState"]
+                    .as_str()
+                    .is_some_and(|state| !state.is_empty());
+                Some((index, Parts { names, frozen }))
             })
             .collect(),
     );

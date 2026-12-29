@@ -1600,6 +1600,8 @@ pub(super) fn validate_sidechain_capacity(
     Ok(())
 }
 
+/// A key needs only a part that exists. A frozen track and a bypassed instrument keep theirs,
+/// which are silent until they play again (Nota EngineDeviceSidechain.cpp:51-61).
 pub(super) fn validate_sidechain_part(
     edit: &Candidate<'_>,
     source: Option<usize>,
@@ -1609,15 +1611,9 @@ pub(super) fn validate_sidechain_part(
     let track = &edit.manifest["tracks"][source];
     let instrument = &track["instrument"];
     if track["type"].as_u64() != Some(1)
-        || track["frozenState"]
-            .as_str()
-            .is_some_and(|state| !state.is_empty())
         || (!instrument["pluginId"].is_null() && instrument["pluginId"] != "")
-        || instrument["bypassed"].as_bool() == Some(true)
     {
-        return Err(SessionError::InvalidEdit(
-            "source has no playable instrument parts",
-        ));
+        return Err(SessionError::InvalidEdit("source has no instrument parts"));
     }
     let part = usize::from(part);
     let present = match instrument["kind"].as_i64() {
