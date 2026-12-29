@@ -412,6 +412,10 @@ fn local_host_blocks_use_mcp_defaults_and_require_one_live_grant_on_run() {
             json!({"trackId":1,"deviceIndex":-1,"displayName":"Fixture"}),
         ),
         ("scan_sample_packs", json!({})),
+        (
+            "set_plugin_state",
+            json!({"trackId":1,"deviceIndex":0,"base64State":"AQIDBA=="}),
+        ),
         ("open_plugin_editor", json!({"trackId":1,"deviceIndex":0})),
         ("close_plugin_editor", json!({"trackId":1,"deviceIndex":-1})),
         (

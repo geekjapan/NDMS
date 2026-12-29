@@ -1873,7 +1873,7 @@ impl ScriptPanel {
                     if let Some(device) = plug_in
                         && mcp_scripting_available
                         && ui.add_enabled(enabled && !busy, theme::quiet_button("Run with selected plug-in state"))
-                            .on_hover_text("Share only the selected insert’s saved state with this run. Requires the plug-in catalog, script catalog access and saved-state permission. State can contain private settings.")
+                            .on_hover_text("Share only the selected plug-in’s saved state with this run. With restore permission, retain this snapshot until Scripts closes or access ends. State can contain private settings.")
                             .clicked()
                     {
                         intent = Some(Intent::RunWithPluginState(device));
@@ -2893,9 +2893,12 @@ impl ScriptPanel {
                         .live
                         .as_ref()
                         .ok_or("No current permission to read this plug-in state")?;
-                    let state = publication.selected_insert_state(session, device)?;
-                    inputs.selected_state = Some((device, state));
-                    run
+                    let state = publication.selected_plugin_state(session, device)?;
+                    inputs.selected_state = Some((device, state.base64()));
+                    review
+                        .host_tools
+                        .select_state(state, run)
+                        .map_err(|e| e.to_string())?
                 } else if share {
                     let device = inputs.shared_custom_source.take();
                     if require_device && device.is_none() {

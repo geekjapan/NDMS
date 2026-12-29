@@ -11,10 +11,14 @@ pub(super) struct Access {
     version: u64,
     names: Vec<&'static str>,
     lease: Arc<()>,
+    saved: Option<ndms_mcp::ScriptPluginState>,
 }
 
 impl Access {
     fn set(&mut self, version: u64, name: &'static str, enabled: bool) {
+        if version != self.version || name == "set_plugin_state" {
+            self.saved = None;
+        }
         if version != self.version {
             self.names.clear();
             self.version = version;
@@ -56,6 +60,7 @@ impl Access {
                         "scan_sample_packs" => "Request Mosaic presets for installed packs",
                         "open_plugin_editor" => "Request opening an approved plug-in editor",
                         "close_plugin_editor" => "Request closing an approved plug-in editor",
+                        "set_plugin_state" => "Remember the selected plug-in state for a confirmed restore",
                         _ => continue,
                     };
                     let mut enabled = self.names.contains(&name);
@@ -67,11 +72,29 @@ impl Access {
         }
     }
 
+    pub(super) fn select_state(
+        &mut self,
+        saved: ndms_mcp::ScriptPluginState,
+        run: ScriptRun,
+    ) -> Result<ScriptRun, ScriptError> {
+        if !self.names.contains(&"set_plugin_state") {
+            return Ok(run);
+        }
+        self.saved = Some(saved);
+        run.with_host_tools(&["set_plugin_state"], Arc::downgrade(&self.lease))
+    }
+
     pub(super) fn attach(&self, run: ScriptRun) -> Result<ScriptRun, ScriptError> {
         if self.names.is_empty() {
             return Ok(run);
         }
-        run.with_host_tools(&self.names, Arc::downgrade(&self.lease))
+        let offered = self
+            .names
+            .iter()
+            .copied()
+            .filter(|&name| name != "set_plugin_state" || self.saved.is_some())
+            .collect::<Vec<_>>();
+        run.with_host_tools(&offered, Arc::downgrade(&self.lease))
     }
 }
 
@@ -96,6 +119,14 @@ pub(super) fn prompt(ui: &mut Ui, name: &str, args: &Value) -> [&'static str; 2]
         });
         ui.monospace(args.to_string());
         return ["Review editor", "Cancel"];
+    }
+    if name == "set_plugin_state" {
+        ui.strong("Restore the state previously shared for this plug-in?");
+        ui.label(format!(
+            "Track {} · device {}. This replaces its saved settings. You can undo the change.",
+            args["trackId"], args["deviceIndex"]
+        ));
+        return ["Restore plug-in state", "Cancel"];
     }
     if name == "save_preset" {
         ui.strong("Review a new Browser preset?");
@@ -236,6 +267,37 @@ impl Desktop {
                 .ok_or("Script approval was revoked.")?;
             let server = self.mcp.server.as_ref().ok_or("Local host disconnected.")?;
             let (name, args) = staged.host_request().expect("matched host request");
+            if name == "set_plugin_state" {
+                if self.device_editor.has_plugin_editor()
+                    || self.playback.playing
+                    || self.recording.busy()
+                {
+                    return Err(
+                        "Stop playback and close the plug-in editor before restoring state.".into(),
+                    );
+                }
+                let saved = review
+                    .host_tools
+                    .saved
+                    .as_ref()
+                    .ok_or("Share the selected plug-in state first.")?;
+                let args = args.clone();
+                let mut outcome = host
+                    .authorize_host_request(session, staged, &run.cancel)
+                    .map_err(|e| e.to_string())?;
+                outcome.stamp = server.restore_script_plugin_state(
+                    session,
+                    review.host_tools.version,
+                    saved,
+                    &args,
+                )?;
+                let edited = action.stamp != outcome.stamp;
+                self.scripts.feedback = Some(Ok(Completion::run(outcome, edited)));
+                if edited {
+                    self.revision_changed(ctx);
+                }
+                return Ok(None);
+            }
             let (request, reply) = server.script_host_request(
                 action.stamp,
                 review.host_tools.version,
@@ -252,10 +314,11 @@ impl Desktop {
                 reply,
                 lease,
             });
-            Ok(request)
+            Ok(Some(request))
         })();
         match result {
-            Ok(request) => {
+            Ok(None) => {}
+            Ok(Some(request)) => {
                 self.route_mcp_request(ctx, request);
                 if let Some(workspace) = &self.workspace {
                     self.scripts.poll_host(&workspace.session, ctx);

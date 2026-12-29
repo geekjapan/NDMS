@@ -15,6 +15,10 @@ pub(crate) const CHANGE_OPERATIONS: &[(&str, &[&str])] = &[
     ("scan_sample_packs", &[]),
     ("open_plugin_editor", &["trackId", "deviceIndex"]),
     ("close_plugin_editor", &["trackId", "deviceIndex"]),
+    (
+        "set_plugin_state",
+        &["trackId", "deviceIndex", "base64State"],
+    ),
 ];
 pub(crate) const DESTROY_OPERATIONS: &[(&str, &[&str])] = &[
     ("install_downloads", &["source", "ids", "update"]),
@@ -44,7 +48,14 @@ pub(crate) const DESTROY_OPERATIONS: &[(&str, &[&str])] = &[
     ),
 ];
 
-pub(crate) const MAX_BYTES: usize = 2048;
+pub(crate) fn argument_limit(name: &str) -> usize {
+    if name == "set_plugin_state" {
+        // Saved states are capped at 32 KiB before Base64 encoding.
+        32_768usize.div_ceil(3) * 4 + 128
+    } else {
+        2048
+    }
+}
 
 pub(crate) fn access(name: &str) -> Option<ToolAccess> {
     [
@@ -67,7 +78,7 @@ impl Request {
     pub fn permitted(&self, offered: &[String], declared: Option<ToolAccess>) -> bool {
         offered.contains(&self.name)
             && self.arguments.is_object()
-            && self.arguments.to_string().len() <= MAX_BYTES
+            && self.arguments.to_string().len() <= argument_limit(&self.name)
             && match access(&self.name) {
                 Some(ToolAccess::Read) => declared.is_some(),
                 Some(ToolAccess::Change) => {

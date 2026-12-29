@@ -22,7 +22,7 @@ fn project(source: &[u8]) -> (tempfile::TempDir, Context, Desktop) {
     session
         .apply(
             session.stamp(),
-            &[FIXTURE, PluginId::Vst2(9)]
+            &[FIXTURE, PluginId::Vst2(9), FIXTURE]
                 .into_iter()
                 .enumerate()
                 .map(|(index, plugin_id)| Command::InsertHostedPlugin {
@@ -129,4 +129,106 @@ fn f2315_script_native_editor_waits_for_real_window_and_close() {
         assert_eq!(app.device_editor.has_plugin_editor(), opened);
         assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
     }
+}
+
+#[test]
+#[ignore = "requires self-built gain fixture, scanner and script worker"]
+fn f2315_script_saved_state_is_bound_to_one_approved_device_and_restores_with_undo() {
+    let (root, ctx, mut app) = project(
+        br#"
+        tool({can:"change",run({slot,base64State}) {
+            const trackId=nota.get_overview().tracks[0].id;
+            if (nota.get_plugin_state) return nota.get_plugin_state({trackId,deviceIndex:0});
+            return nota.set_plugin_state({trackId,deviceIndex:slot,base64State});
+        }});
+    "#,
+    );
+    approve_fixture(&mut app, &ctx);
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    let track = session.track_id(0).unwrap();
+    let device = session
+        .device_id(track, ndms_session::DeviceKind::Audio, 0)
+        .unwrap();
+    let first = 0.25_f64.to_le_bytes();
+    let second = 0.75_f64.to_le_bytes();
+    session
+        .set_plugin_state(session.stamp(), device, &first)
+        .unwrap();
+    app.device_editor
+        .select_palette_device(session.stamp(), track, device);
+    app.tick_mcp(&ctx);
+    assert!(run_intent(&mut app, &ctx, Intent::RunWithPluginState(device)).is_none());
+    assert!(app.scripts.feedback.as_ref().unwrap().is_err());
+    let granted = PluginPermissions {
+        saved_state: true,
+        ..Default::default()
+    };
+    app.share_script_plugin_fixture(granted);
+    app.tick_mcp(&ctx);
+    grant(&mut app, "set_plugin_state");
+    assert!(run_intent(&mut app, &ctx, Intent::RunWithPluginState(device)).is_none());
+    let original = result(&app).clone();
+    assert_eq!(original, "AAAAAAAA0D8=");
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    session
+        .set_plugin_state(session.stamp(), device, &second)
+        .unwrap();
+    let before = session.document().manifest().clone();
+    let stamp = session.stamp();
+    app.tick_mcp(&ctx);
+    let restore = json!({"slot":0,"base64State":original});
+    for (args, confirm) in [
+        (json!({"slot":2,"base64State":original}), true),
+        (json!({"slot":0,"base64State":"AQIDBA=="}), true),
+        (restore.clone(), false),
+    ] {
+        let id = run(&mut app, &ctx, args).unwrap();
+        dispatch(&mut app, &ctx, Intent::ResolveEdits { id, confirm });
+        if confirm {
+            assert!(app.scripts.feedback.as_ref().unwrap().is_err());
+        }
+        assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+    }
+    let id = run(&mut app, &ctx, restore.clone()).unwrap();
+    assert_eq!(
+        app.workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest(),
+        &before
+    );
+    dispatch(&mut app, &ctx, Intent::ResolveEdits { id, confirm: true });
+    assert!(result(&app).is_null());
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    let after = session.document().manifest().clone();
+    let state = |doc: &ProjectDocument| {
+        let reference = doc.manifest()["tracks"][0]["devices"][0]["state"]
+            .as_str()
+            .unwrap();
+        ndms_session::read_hosted_plugin_state(doc, FIXTURE, reference)
+            .unwrap()
+            .as_bytes()
+            .to_vec()
+    };
+    assert_eq!(state(session.document()), first);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    assert_eq!(state(session.document()), second);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &after);
+    let path = root.path().join("restored.nota");
+    ndms_storage::save_as(session.document(), &path).unwrap();
+    assert_eq!(state(&ProjectDocument::open(&path).unwrap()), first);
+    session.undo(session.stamp()).unwrap();
+    app.tick_mcp(&ctx);
+    let id = run(&mut app, &ctx, restore).unwrap();
+    app.share_script_plugin_fixture(PluginPermissions::default());
+    dispatch(&mut app, &ctx, Intent::ResolveEdits { id, confirm: true });
+    assert!(app.scripts.feedback.as_ref().unwrap().is_err());
+    assert_eq!(
+        state(app.workspace.as_ref().unwrap().session.document()),
+        second
+    );
 }

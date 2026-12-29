@@ -41,7 +41,11 @@ fn grant(app: &mut Desktop, name: &'static str) {
 
 fn run(app: &mut Desktop, ctx: &Context, arguments: Value) -> Option<u64> {
     app.scripts.review.as_mut().unwrap().arguments = arguments.to_string();
-    dispatch(app, ctx, Intent::Run);
+    run_intent(app, ctx, Intent::Run)
+}
+
+fn run_intent(app: &mut Desktop, ctx: &Context, intent: Intent) -> Option<u64> {
+    dispatch(app, ctx, intent);
     let deadline = Instant::now() + Duration::from_secs(5);
     while app.scripts.pending.is_some() {
         assert!(Instant::now() < deadline);

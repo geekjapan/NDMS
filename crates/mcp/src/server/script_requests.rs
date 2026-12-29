@@ -16,6 +16,7 @@ const SCRIPT_TOOLS: &[&str] = &[
     "scan_sample_packs",
     "open_plugin_editor",
     "close_plugin_editor",
+    "set_plugin_state",
 ];
 
 type ScriptReply = Box<dyn FnMut() -> Option<Result<(Stamp, Value), String>> + Send>;
@@ -86,6 +87,20 @@ impl McpServer {
     pub fn bind_script_host_arguments(name: &str, arguments: &mut Value) -> Result<(), String> {
         let tools = Toolsets::default();
         bind(name, arguments, &tools)?;
+        if name == "set_plugin_state" {
+            crate::PluginAddress::parse(arguments)?;
+            let base64 = arguments["base64State"].as_str().unwrap_or_default();
+            if base64.is_empty()
+                || base64.len() > crate::plugin_tools::MAX_STATE.div_ceil(3) * 4
+                || !base64.len().is_multiple_of(4)
+                || !base64
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
+            {
+                return Err("Invalid saved plug-in state".into());
+            }
+            return Ok(());
+        }
         if matches!(name, "install_downloads" | "remove_downloads") {
             return Ok(());
         }
@@ -106,21 +121,62 @@ impl McpServer {
                     .filter(|name| {
                         SCRIPT_TOOLS.contains(name)
                             && host.enabled(name)
-                            && (!matches!(*name, "open_plugin_editor" | "close_plugin_editor")
-                                || host
-                                    .plugins
-                                    .as_ref()
-                                    .is_some_and(|p| p.generation == stamp.generation))
-                            && (!matches!(*name, "install_downloads" | "remove_downloads")
-                                || host.catalog.as_ref().is_some_and(|catalog| {
-                                    catalog.offers_script_download(name, &self.toolsets)
-                                }))
-                            && (crate::AnalysisKind::tool(name).is_none()
-                                || host.analysis_generation == Some(stamp.generation))
+                            && match *name {
+                                "open_plugin_editor"
+                                | "close_plugin_editor"
+                                | "set_plugin_state" => {
+                                    host.plugins
+                                        .as_ref()
+                                        .is_some_and(|p| p.generation == stamp.generation)
+                                        && (*name != "set_plugin_state"
+                                            || host.script_catalogs == Some(stamp.generation))
+                                }
+                                "install_downloads" | "remove_downloads" => {
+                                    host.catalog.as_ref().is_some_and(|catalog| {
+                                        catalog.offers_script_download(name, &self.toolsets)
+                                    })
+                                }
+                                _ => {
+                                    crate::AnalysisKind::tool(name).is_none()
+                                        || host.analysis_generation == Some(stamp.generation)
+                                }
+                            }
                     }),
             );
         }
         (host.version, names)
+    }
+
+    /// Commit only the bytes captured by this script's explicit device selection.
+    pub fn restore_script_plugin_state(
+        &self,
+        session: &mut ProjectSession,
+        version: u64,
+        saved: &crate::ScriptPluginState,
+        args: &Value,
+    ) -> Result<Stamp, String> {
+        let stamp = session.stamp();
+        let (current, tools) = self.script_host_tools(stamp);
+        let denied = "Use a state shared with this script for the same approved device";
+        if current != version || !tools.contains(&"set_plugin_state") {
+            return Err(denied.into());
+        }
+        let catalogs = self.catalogs.lock().expect("MCP catalog lock");
+        let host = &catalogs.host;
+        let grant = host.plugins.as_ref().ok_or(denied)?;
+        let (device, plugin, _) = grant.target(crate::PluginAddress::parse(args)?, session)?;
+        if host.version != version
+            || !saved.lease.ptr_eq(&Arc::downgrade(&host.live_lease))
+            || saved.device != device
+            || saved.plugin != plugin
+            || saved.bytes.is_empty()
+            || args["base64State"] != saved.base64()
+        {
+            return Err(denied.into());
+        }
+        session
+            .set_plugin_state(stamp, device, &saved.bytes)
+            .map_err(|_| "Could not restore saved plug-in state".into())
     }
 
     /// Called only after script review. Dropping the reply cancels outstanding work.
@@ -131,6 +187,9 @@ impl McpServer {
         name: &str,
         mut arguments: Value,
     ) -> Result<(HostRequest, ScriptReply), String> {
+        if name == "set_plugin_state" {
+            return Err("Restoring state requires the owner's selected device".into());
+        }
         let (current, names) = self.script_host_tools(stamp);
         let tool = names
             .into_iter()

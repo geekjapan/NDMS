@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use crate::tools::{index, track_id};
 
-const MAX_STATE: usize = 32 * 1024;
+pub(crate) const MAX_STATE: usize = 32 * 1024;
 const STATE_RECEIPTS: usize = 16;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -76,6 +76,20 @@ pub(crate) struct PluginPublication {
     receipts: Mutex<VecDeque<StateReceipt>>,
 }
 
+/// One owner-selected snapshot. Local scripts cannot use MCP clients' restore receipts.
+pub struct ScriptPluginState {
+    pub(crate) lease: std::sync::Weak<()>,
+    pub(crate) device: DeviceId,
+    pub(crate) plugin: PluginId,
+    pub(crate) bytes: Vec<u8>,
+}
+
+impl ScriptPluginState {
+    pub fn base64(&self) -> String {
+        crate::protocol::encode_base64(&self.bytes)
+    }
+}
+
 struct StateReceipt {
     device: DeviceId,
     plugin: PluginId,
@@ -91,7 +105,7 @@ pub struct PluginAddress {
 }
 
 impl PluginAddress {
-    fn parse(args: &Value) -> Result<Self, String> {
+    pub(crate) fn parse(args: &Value) -> Result<Self, String> {
         let audio_index = if args["deviceIndex"].as_i64() == Some(-1) {
             None
         } else {

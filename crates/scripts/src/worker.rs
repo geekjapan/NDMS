@@ -1367,7 +1367,7 @@ fn install_bridge<'js>(
                 if !direct
                     || state.accepting_declarations
                     || state.host_request.is_some()
-                    || arguments.len() > crate::host_tools::MAX_BYTES
+                    || arguments.len() > crate::host_tools::argument_limit(&operation)
                 {
                     return Err(state.reject(&ctx, "expected one direct host request"));
                 }
