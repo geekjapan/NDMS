@@ -293,9 +293,10 @@ fn midi_rack(engine: &Engine, track: i32, device: i32) -> Option<ndms_racks::Rac
 }
 
 fn midi_param(kind: i32, param: usize) -> bool {
+    // targetValid (ModulationInternal.h:65) also takes the editor view, which changes no sound.
     MidiEffectKind::ALL
         .get(kind as usize)
-        .is_some_and(|kind| kind.cv_parameter(param).is_some())
+        .is_some_and(|kind| param < kind.param_count())
 }
 
 fn child_instrument_param(child: &ndms_racks::Child, param: usize) -> bool {
