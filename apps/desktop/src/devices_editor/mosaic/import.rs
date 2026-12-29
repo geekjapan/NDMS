@@ -464,6 +464,31 @@ mod tests {
     }
 
     #[test]
+    fn moved_sfz_matches_only_unambiguous_selected_sample_paths() {
+        use std::fs;
+
+        let dir = tempfile::tempdir().unwrap();
+        let layers = dir.path().join("layers");
+        fs::create_dir(&layers).unwrap();
+        let sfz = dir.path().join("Moved.sfz");
+        fs::write(&sfz, r"<region> sample=Layers\TONE.WAV key=60").unwrap();
+        let wav = layers.join("tone.wav");
+        ndms_media::Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.25; 2]; 128],
+        }
+        .write_wav(&wav)
+        .unwrap();
+        let import = |paths: &[PathBuf]| prepare(paths, || false, |_, _| {});
+        assert!(import(std::slice::from_ref(&sfz)).is_err());
+        import(&[sfz.clone(), wav.clone()]).unwrap();
+        let other = layers.join("Tone.wav");
+        assert!(import(&[sfz.clone(), wav.clone(), other.clone()]).is_err());
+        fs::write(&sfz, "<region> sample=layers/tone.wav key=60").unwrap();
+        import(&[sfz, wav, other]).unwrap();
+    }
+
+    #[test]
     fn pending_file_dialog_and_in_flight_read_can_be_cancelled_without_an_edit() {
         let session = ProjectSession::new(
             ndms_project::ProjectDocument::new()
