@@ -108,19 +108,13 @@ impl<'a> AudioWaveform<'a> {
             window: [low, high],
         } = &self.source
         {
-            let saved = &authored["warpSourceWindow"];
-            let (first, last) = if saved.is_null() {
-                (0., mapping.beats)
-            } else {
-                (saved["playStart"].as_f64()?, saved["playEnd"].as_f64()?)
-            };
-            if first < 0. || first > *low || *high > last || last > mapping.beats {
+            if *low < 0. || *high > mapping.beats {
                 return None;
             }
             let (before, after) = if self.reverse {
-                (last - high, low - first)
+                (mapping.beats - high, *low)
             } else {
-                (low - first, last - high)
+                (*low, mapping.beats - high)
             };
             (
                 (self.start - before).max(0.),

@@ -625,7 +625,7 @@ fn audio_edge_drag_trims_warp_and_loop_without_moving_the_source_or_its_markers(
 }
 
 #[test]
-fn warp_edge_respects_a_split_boundary_and_only_clears_an_exhausted_plain_loop() {
+fn warp_edge_passes_a_split_boundary_and_only_clears_an_exhausted_plain_loop() {
     for (fields, delta, remains_looped) in [
         (
             json!({"warpSourceWindow":{"playStart":0.25,"playEnd":1.75,"startBeat":0.75}}),
@@ -685,7 +685,9 @@ fn warp_edge_respects_a_split_boundary_and_only_clears_an_exhausted_plain_loop()
             clip.as_object_mut().unwrap().remove("loop");
             clip["warpPlayEnd"] = json!(1.);
         } else {
-            clip["warpPlayEnd"] = json!(1.75);
+            // resizeAudioClip (ClipArrangementOps.cpp:642-652) stops at warpBeats, not at the cut.
+            clip.as_object_mut().unwrap().remove("warpSourceWindow");
+            clip["warpPlayEnd"] = json!(2.);
         }
         assert_eq!(session(&app).document().manifest(), &expected);
         app.dispatch(Action::Undo, &ctx);

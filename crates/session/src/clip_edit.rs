@@ -458,21 +458,30 @@ fn trim_audio(
             let [first, last] = warp_bounds(clip, total)?;
             let minimum = total.min(1e-4);
             let rounding = 8. * f64::EPSILON * previous_start.max(start).max(total).max(1.);
-            if begin < first - rounding
-                || end > last + rounding
-                || end - begin < minimum - rounding
-                || last - first < minimum
-            {
+            if begin < -rounding || end > total + rounding || end - begin < minimum - rounding {
                 return Err(SessionError::InvalidEdit(
                     "trim must stay within the warp span",
                 ));
             }
-            let begin = begin.clamp(first, (last - minimum).max(first));
-            let end = end.clamp((begin + minimum).min(last), last);
+            // Dragging back to the cut returns to it exactly.
+            let settle = |beat: f64, cut: f64| {
+                if (beat - cut).abs() <= rounding {
+                    cut
+                } else {
+                    beat
+                }
+            };
+            let (begin, end) = (settle(begin, first), settle(end, last));
+            let begin = begin.clamp(0., total - minimum);
+            let end = end.clamp((begin + minimum).min(total), total);
             validate_span(begin, end - begin)?;
             let clip = edit.clip_mut(pos)?;
             set_number(clip, "warpPlayStart", begin, 0.)?;
             set_number(clip, "warpPlayEnd", end, 0.)?;
+            // A half that reaches past the clip it was cut from stretches its source anew.
+            if !plays_split_window(clip, total)? {
+                object(clip, "audio clip")?.remove("warpSourceWindow");
+            }
         } else {
             ensure_simple(clip, &["warpSourceWindow"])?;
             let tempo = TempoMap::from_manifest(&edit.manifest)?;
