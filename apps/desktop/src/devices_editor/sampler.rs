@@ -54,10 +54,12 @@ impl RackSample {
 pub(super) enum Target<'a> {
     Track {
         live: Option<(&'a [f32], f64, &'a [f32])>,
+        lfo: Option<ndms_instruments::LfoPlayback>,
         actions: Option<&'a ndms_effects::ActionSender>,
     },
     Rack {
         sample: &'a RackSample,
+        lfo: Option<ndms_instruments::LfoPlayback>,
         position: Option<f32>,
         destination: &'a ndms_session::PreparedSampleTarget,
     },
@@ -273,7 +275,8 @@ impl Editor {
                     );
                 }
                 Tab::Mod => {
-                    modulation::show(ui, chain, controls);
+                    let (Target::Track { lfo, .. } | Target::Rack { lfo, .. }) = target;
+                    modulation::show(ui, chain, controls, lfo);
                     controls.sliders(
                         ui,
                         commands,

@@ -476,6 +476,15 @@ impl DeviceMeters {
         (count >= 2).then_some((&scope[..count], reader.sample_playheads(index)?, self.rate))
     }
 
+    pub(crate) fn sampler_lfo(
+        &self,
+        session: &ProjectSession,
+        track: TrackId,
+    ) -> Option<ndms_instruments::LfoPlayback> {
+        let (index, reader) = self.instrument_reader(session, track)?;
+        reader.lfo_playback(index, 0, 0)
+    }
+
     pub(crate) fn instrument_actions(
         &self,
         session: &ProjectSession,
