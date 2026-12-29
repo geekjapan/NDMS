@@ -11,7 +11,7 @@ use ndms_media::{Audio, DiskAudio, WavReader};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use crate::{ProjectDocument, ProjectError, paths::SearchRoot};
+use crate::{ProjectDocument, ProjectError, StagedAudioBacking, paths::SearchRoot};
 
 /// Immutable decoded audio with a private, portable WAV copy prepared off the authoring thread.
 #[derive(Clone, Debug)]
@@ -32,30 +32,57 @@ pub struct StreamedAudio {
     root: SearchRoot,
     path: PathBuf,
     source: Arc<DiskAudio>,
+    backing: Arc<StagedAudioBacking>,
     _directory: Arc<tempfile::TempDir>,
 }
 
 impl StreamedAudio {
     pub fn stage_wav(mut file: File) -> Result<Self, ProjectError> {
+        Self::stage_wav_with(|staged| {
+            file.rewind()
+                .and_then(|_| io::copy(&mut file, staged))
+                .map_err(|error| ProjectError::io(Path::new("import.wav"), error))?;
+            Ok(())
+        })
+    }
+
+    /// Keep a generated WAV private until its writer and the layout check both succeed.
+    pub fn stage_wav_with<E: From<ProjectError>>(
+        write: impl FnOnce(&mut File) -> Result<(), E>,
+    ) -> Result<Self, E> {
         let directory =
             tempfile::tempdir().map_err(|error| ProjectError::io(&std::env::temp_dir(), error))?;
         let root = SearchRoot::new(directory.path())?;
         let path = root.path().join("import.wav");
-        file.rewind()
-            .map_err(|error| ProjectError::io(&path, error))?;
         let mut staged = File::options()
             .write(true)
             .create_new(true)
             .open(&path)
             .map_err(|error| ProjectError::io(&path, error))?;
-        io::copy(&mut file, &mut staged).map_err(|error| ProjectError::io(&path, error))?;
-        let source = open_disk(&path)?;
+        write(&mut staged)?;
+        drop(staged);
+        Self::from_private_file(root, path, Arc::new(directory)).map_err(Into::into)
+    }
+
+    fn from_private_file(
+        root: SearchRoot,
+        path: PathBuf,
+        directory: Arc<tempfile::TempDir>,
+    ) -> Result<Self, ProjectError> {
+        let (backing, file) = StagedAudioBacking::open(path.clone())?;
+        let reader = WavReader::open(file)
+            .map_err(|error| ProjectError::InvalidManifest(error.to_string()))?;
         Ok(Self {
             root,
             path,
-            source,
-            _directory: Arc::new(directory),
+            source: Arc::new(DiskAudio::new(reader)),
+            backing: Arc::new(backing),
+            _directory: directory,
         })
+    }
+
+    pub fn check_backing(&self) -> Result<(), ProjectError> {
+        self.backing.check_backing()
     }
 
     pub fn path(&self) -> &Path {
@@ -125,13 +152,6 @@ impl StreamedAudio {
             _directory: Arc::clone(&self._directory),
         })
     }
-}
-
-fn open_disk(path: &Path) -> Result<Arc<DiskAudio>, ProjectError> {
-    let file = File::open(path).map_err(|error| ProjectError::io(path, error))?;
-    let reader =
-        WavReader::open(file).map_err(|error| ProjectError::InvalidManifest(error.to_string()))?;
-    Ok(Arc::new(DiskAudio::new(reader)))
 }
 
 /// Content metadata with the PCM fingerprint used by v39 bundle sample names.
@@ -237,14 +257,13 @@ impl PreparedAudio {
     pub fn streamed(&self) -> Result<StreamedAudio, ProjectError> {
         self.require_mono_or_stereo()?;
         self.check_backing()?;
-        let source = open_disk(&self.path)?;
+        let staged = StreamedAudio::from_private_file(
+            self.root.clone(),
+            self.path.clone(),
+            Arc::clone(&self._directory),
+        )?;
         self.check_backing()?;
-        Ok(StreamedAudio {
-            root: self.root.clone(),
-            path: self.path.clone(),
-            source,
-            _directory: Arc::clone(&self._directory),
-        })
+        Ok(staged)
     }
 
     pub fn path(&self) -> &Path {
@@ -367,7 +386,7 @@ impl ProjectDocument {
                 path: asset.path.clone(),
                 decoded: None,
                 disk: Some(Arc::clone(&asset.source)),
-                import: None,
+                import: Some(asset.backing),
                 private_directory: Some(asset._directory),
             });
         }
