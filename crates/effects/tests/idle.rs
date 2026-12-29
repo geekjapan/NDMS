@@ -49,6 +49,7 @@ fn silent_inserts_wait_through_their_own_delay_before_reporting_idle() {
         (4, 4 * RATE as usize),
         (6, 16_384 + 512),
         (7, 16_384),
+        (10, 16_384 + 8192 + 4096),
         (11, 16_384),
         (13, 16_384),
         (14, 16_384),
@@ -59,6 +60,7 @@ fn silent_inserts_wait_through_their_own_delay_before_reporting_idle() {
         (19, 16_384 + 290),
         (21, 16_384),
         (25, 17_247),
+        (30, 8356),
     ] {
         let mut fx = effect(kind);
         silence(&mut fx, wait);
@@ -196,4 +198,30 @@ fn strata_waits_for_pending_commands_recording_and_silent_playback() {
     silence(&mut fx, 16_385);
     assert!(fx.is_idle());
     assert_eq!(fx.save_state().unwrap(), take);
+}
+
+#[test]
+fn auto_shift_waits_for_the_grains_even_at_zero_wet_mix() {
+    let mut fx = effect(10);
+    fx.set_parameter(5, 0.);
+    hit(&mut fx);
+    silence(&mut fx, 32_768);
+    assert!(!fx.is_idle());
+    silence(&mut fx, 48_000);
+    assert!(fx.is_idle());
+}
+
+#[test]
+fn shifter_tracks_delayed_wet_audio_even_when_mixed_out() {
+    let mut fx = effect(30);
+    fx.set_parameter(7, 1.0);
+    fx.set_parameter(9, 1.0);
+    fx.set_parameter(11, 0.0);
+    fx.set_parameter(32, 0.0);
+    hit(&mut fx);
+    silence(&mut fx, 96_000 + 8_356);
+    assert!(!fx.is_idle());
+    silence(&mut fx, 96_000);
+    assert!(fx.is_idle());
+    hit(&mut fx);
 }
