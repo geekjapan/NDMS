@@ -286,7 +286,7 @@ impl Draft {
             }
             if matches!(review.state, ReviewState::Withdrawn) {
                 ui.colored_label(
-                    theme::DANGER,
+                    theme::role("Danger"),
                     "Proposal withdrawn. Copy your edits before closing.",
                 );
             } else {

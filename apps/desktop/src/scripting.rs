@@ -1734,7 +1734,7 @@ impl ScriptPanel {
                 intent = Some(Intent::Import(path));
             }
             if let Some(notice) = self.authoring_notice {
-                ui.colored_label(theme::GREEN, notice);
+                ui.colored_label(theme::role("Success"), notice);
             }
         });
         ui.horizontal_wrapped(|ui| {
@@ -1967,12 +1967,12 @@ impl ScriptPanel {
                 .or(intent);
             self.invalidate_edited_review();
             if let Some(notice) = self.authoring_notice {
-                ui.colored_label(theme::GREEN, notice);
+                ui.colored_label(theme::role("Success"), notice);
             }
             if !self.reviewing_editor() {
                 self.console.show(ui);
                 if let Some(Err(error)) = &self.feedback {
-                    ui.colored_label(theme::DANGER, display_source(error));
+                    ui.colored_label(theme::role("Danger"), display_source(error));
                 }
                 return intent.map(|intent| ScriptAction {
                     stamp: session.stamp(),
@@ -2002,7 +2002,7 @@ impl ScriptPanel {
             }
             let enabled = review.run_enabled(scripts);
             if let Some(error) = &review.validation_error {
-                ui.colored_label(theme::DANGER, error);
+                ui.colored_label(theme::role("Danger"), error);
             }
             if review.approval.is_some() {
                 let mut share = review.share_versions.is_some();
@@ -2272,7 +2272,7 @@ impl ScriptPanel {
                         ),
                     };
                     if action.removes_mappings() {
-                        ui.colored_label(theme::DANGER, message);
+                        ui.colored_label(theme::role("Danger"), message);
                     } else {
                         ui.label(message);
                     }
@@ -2292,7 +2292,10 @@ impl ScriptPanel {
                         ndms_scripts::HistoryAction::Redo => "Redo",
                     };
                     if available {
-                        ui.colored_label(theme::DANGER, format!("{verb} one project edit?"));
+                        ui.colored_label(
+                            theme::role("Danger"),
+                            format!("{verb} one project edit?"),
+                        );
                         ui.label(theme::secondary(
                             "This can change an edit made outside this script.",
                         ));
@@ -2314,7 +2317,7 @@ impl ScriptPanel {
                                 .as_str()
                                 .unwrap_or("Mosaic");
                             ui.colored_label(
-                                theme::DANGER,
+                                theme::role("Danger"),
                                 format!(
                                     "Replace the Mosaic program on track {} ({name})?",
                                     index + 1
@@ -2339,7 +2342,7 @@ impl ScriptPanel {
                     }
                     if !operations.is_empty() {
                         ui.colored_label(
-                            theme::DANGER,
+                            theme::role("Danger"),
                             format!("Destructive operations in this run: {}", operations.len()),
                         );
                     }
@@ -2550,7 +2553,7 @@ impl ScriptPanel {
         match &self.feedback {
             Some(Err(error)) => {
                 let end = error.floor_char_boundary(error.len().min(OUTPUT_LIMIT));
-                ui.colored_label(theme::DANGER, display_source(&error[..end]));
+                ui.colored_label(theme::role("Danger"), display_source(&error[..end]));
                 if end < error.len() {
                     ui.label(theme::secondary("Error shortened to 8 KiB."));
                 }
@@ -2563,9 +2566,9 @@ impl ScriptPanel {
                             | CompletionEffect::PreparingVoice { .. }
                             | CompletionEffect::AwaitingRecorder { .. }
                     ) {
-                        theme::AMBER
+                        theme::role("Accent")
                     } else {
-                        theme::GREEN
+                        theme::role("TextPrimary") // ScriptsPanel.cs:544
                     },
                     match completion.effect {
                         CompletionEffect::PreparingVoice { .. } => "Preparing Rhythm preview…",

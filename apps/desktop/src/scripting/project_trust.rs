@@ -194,7 +194,10 @@ impl ProjectTrust {
                 ui.label("Verifying the script sandbox…");
             }
             View::Reviewing(batch) if batch.stamp != stamp => {
-                ui.colored_label(theme::DANGER, "The project changed. Open a new review.");
+                ui.colored_label(
+                    theme::role("Danger"),
+                    "The project changed. Open a new review.",
+                );
             }
             View::Reviewing(batch) => {
                 let count = batch.items.len();
@@ -230,7 +233,7 @@ impl ProjectTrust {
                         .show_source(ui, remembered.previous(session, &item.review.bundle));
                 });
                 if let Some(error) = &item.review.validation_error {
-                    ui.colored_label(theme::DANGER, display_source(error));
+                    ui.colored_label(theme::role("Danger"), display_source(error));
                 }
                 let len = item.review.bundle.source().len();
                 let last_page =

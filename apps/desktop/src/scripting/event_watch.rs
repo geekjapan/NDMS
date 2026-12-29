@@ -438,8 +438,13 @@ pub(super) fn show_listeners(ui: &mut Ui, specs: &[ListenerSpec], watch: Option<
             StopMode::Keep => "On stop: Keep",
         });
         if let Some(status) = status.filter(|status| status.failures > 0) {
+            // ToolInspector.cs:135
             ui.colored_label(
-                theme::WARNING,
+                theme::role(if status.disabled() {
+                    "Danger"
+                } else {
+                    "Warning"
+                }),
                 format!(
                     "Consecutive failures: {} / {FAILURE_LIMIT}",
                     status.failures

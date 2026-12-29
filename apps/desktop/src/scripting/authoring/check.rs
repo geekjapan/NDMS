@@ -71,8 +71,10 @@ impl Draft {
             }
             if let Some(Check::Finished(result)) = &self.check {
                 match result {
-                    Ok(()) => ui.colored_label(theme::GREEN, "Syntax checked. Nothing ran."),
-                    Err(error) => ui.colored_label(theme::DANGER, display_source(error)),
+                    Ok(()) => {
+                        ui.colored_label(theme::role("Success"), "Syntax checked. Nothing ran.")
+                    }
+                    Err(error) => ui.colored_label(theme::role("Danger"), display_source(error)),
                 };
             }
         });
