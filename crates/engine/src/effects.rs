@@ -510,14 +510,8 @@ impl Effects {
         node: NodeId,
         index: usize,
     ) -> Option<&ndms_racks::RackReadback> {
-        let strip = match node {
-            NodeId::Track(track) => self.tracks.get(track)?,
-            NodeId::Master => &self.master,
-        };
-        let Insert::Rack(rack) = strip.get(index)?.as_ref()? else {
-            return None;
-        };
-        rack.readback()
+        let slot = Some(index);
+        self.audio_rack(EffectId { node, slot })?.readback()
     }
 
     pub(crate) fn visit_effect_readbacks(
@@ -938,7 +932,7 @@ impl Effects {
         self.held_beat = preview_position.map(|frame| {
             self.clock
                 .tempo
-                .playback_beat_at_sample(frame as f64, self.clock.sample_rate)
+                .beat_at_sample(frame as f64, self.clock.sample_rate)
         });
         self.offline = offline;
     }
@@ -1006,6 +1000,22 @@ impl Effects {
             .any(|tail| matches!(tail, Tail::Fed | Tail::Ringing(_)))
     }
 
+    fn audio_rack(&self, id: EffectId) -> Option<&AudioRack> {
+        match self.insert(id)? {
+            Insert::Rack(rack) => Some(rack),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn has_strata(&self, id: EffectId) -> bool {
+        self.effect_kind_id(id) == Some("strata")
+            || self.audio_rack(id).is_some_and(AudioRack::has_strata)
+    }
+
+    pub(crate) fn continues_audio_rack(&self, id: EffectId) -> bool {
+        self.audio_rack(id).is_some_and(AudioRack::is_builtin)
+    }
+
     pub(crate) fn continue_strata(&mut self, previous: &mut Self, id: EffectId) {
         let (Some(Insert::Leaf(next)), Some(Insert::Leaf(old))) =
             (self.insert_mut(id), previous.insert_mut(id))
@@ -1022,6 +1032,16 @@ impl Effects {
             matches!((next, old), (Some(Insert::Leaf(next)), Some(Insert::Leaf(old)))
                 if next.id() == Some("strata") && old.id() == Some("strata"))
         });
+        let old = previous.tracks.iter_mut().chain([&mut previous.master]);
+        let next = self.tracks.iter_mut().chain([&mut self.master]);
+        for (next, old) in next
+            .zip(old)
+            .flat_map(|(next, old)| next.iter_mut().zip(old))
+        {
+            if let (Some(Insert::Rack(next)), Some(Insert::Rack(old))) = (next, old) {
+                next.continue_strata_from(old);
+            }
+        }
     }
 
     pub(crate) fn replacement_count(&self) -> usize {
@@ -1201,8 +1221,10 @@ impl Effects {
             .chain(&mut self.master)
             .flatten()
         {
-            if let Insert::Leaf(effect) = insert {
-                effect.finish_capture();
+            match insert {
+                Insert::Leaf(effect) => effect.finish_capture(),
+                Insert::Rack(rack) => rack.finish_captures(),
+                _ => {}
             }
         }
     }
@@ -1361,7 +1383,7 @@ impl Effects {
             let beat = self
                 .clock
                 .tempo
-                .playback_beat_at_sample(frame as f64, self.clock.sample_rate);
+                .beat_at_sample(frame as f64, self.clock.sample_rate);
             let mut span = self.clock.limit_span(frame, frames.len() - offset);
             let segment = self.clock.call(segment, frame, span);
             let host_span = segment.left(frame);
@@ -1570,15 +1592,12 @@ struct EffectClock {
 impl EffectClock {
     /// The value of a lane at `frame`. Shortens `piece` to the part of the lane that holds it.
     fn sample(&self, lane: &ndms_mixer::Automation, frame: u64, piece: &mut usize) -> f32 {
-        let beat_at = |frame| {
-            self.tempo
-                .playback_beat_at_sample(frame as f64, self.sample_rate)
-        };
+        let beat_at = |frame| self.tempo.beat_at_sample(frame as f64, self.sample_rate);
         lane.sample_piece(
             frame,
             beat_at(frame),
             beat_at,
-            |beat| self.tempo.playback_sample_at(beat, self.sample_rate),
+            |beat| self.tempo.sample_at(beat, self.sample_rate),
             piece,
         )
     }
@@ -1602,7 +1621,7 @@ impl EffectClock {
                     .change_beats()
                     .skip(1)
                     .chain(meter_beats)
-                    .map(|beat| tempo.playback_sample_at(beat, sample_rate) - SAMPLE_TOLERANCE),
+                    .map(|beat| tempo.sample_at(beat, sample_rate) - SAMPLE_TOLERANCE),
             );
             boundaries.sort_unstable_by(f64::total_cmp);
             boundaries.dedup();
@@ -1643,7 +1662,7 @@ impl EffectClock {
     ) -> HostCall {
         let start = if self.tempo.has_tempo_lane() {
             lane.piece_start(frame, beat, |beat| {
-                self.tempo.playback_sample_at(beat, self.sample_rate)
+                self.tempo.sample_at(beat, self.sample_rate)
             })
         } else {
             call.start
@@ -1664,17 +1683,13 @@ impl EffectClock {
         scene: Option<SessionMeter>,
     ) -> CallClock {
         let (beat, bpm) = call.clock(&self.tempo, self.sample_rate, frame);
-        let first = self
-            .tempo
-            .playback_beat_at_sample(metered as f64, self.sample_rate);
+        let first = self.tempo.beat_at_sample(metered as f64, self.sample_rate);
         self.clock((beat, bpm), first + METER_TOLERANCE, scene)
     }
 
     fn stopped(&self, frame: u64, scene: Option<SessionMeter>) -> CallClock {
-        let beat = self
-            .tempo
-            .playback_beat_at_sample(frame as f64, self.sample_rate);
-        self.clock((beat, self.tempo.bpm_at(beat)), beat, scene)
+        let beat = self.tempo.beat_at_sample(frame as f64, self.sample_rate);
+        self.clock((beat, self.tempo.clock_bpm(beat)), beat, scene)
     }
 
     fn clock(
@@ -1874,6 +1889,8 @@ fn prepare_insert(
         ));
     }
     let bytes = match device.get("state") {
+        // Not opened at all, so a missing file does not matter either.
+        _ if !ndms_effects::builtin_reads_state(kind) => None,
         None | Some(Value::Null) => None,
         Some(Value::String(path)) if !path.is_empty() => Some(read_state(doc, path, location)?),
         Some(_) => {

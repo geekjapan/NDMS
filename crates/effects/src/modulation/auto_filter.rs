@@ -632,6 +632,10 @@ impl Processor for AutoFilter {
         })
     }
 
+    fn swap_prepared_observation(&mut self, previous: &mut dyn Processor) -> bool {
+        crate::swap_meter(self, previous, |effect| &mut effect.state.meter).is_some()
+    }
+
     fn enable_scope_sampling(&mut self) {
         self.state.meter.get_or_insert_with(FilterMeter::new);
     }

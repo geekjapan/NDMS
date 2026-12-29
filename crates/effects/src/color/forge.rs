@@ -320,6 +320,18 @@ impl Processor for Forge {
         Some(5)
     }
 
+    fn swap_prepared_observation(&mut self, previous: &mut dyn Processor) -> bool {
+        let Some(previous) = crate::swap_meter(self, previous, |effect| &mut effect.meter) else {
+            return false;
+        };
+        if let Some(meter) = &previous.meter {
+            for (index, value) in previous.params.into_iter().enumerate() {
+                meter.set_parameter(index, value);
+            }
+        }
+        true
+    }
+
     fn enable_scope_sampling(&mut self) {
         self.meter
             .get_or_insert_with(|| Meter::new(self.rate, self.params));

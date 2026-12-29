@@ -113,7 +113,7 @@ impl<'a> Clock<'a> {
 
     fn time_at(&self, beat: f64) -> f64 {
         self.override_bpm.map_or_else(
-            || self.map.playback_sample_at(beat, 1.0) - self.map.playback_sample_at(self.beat, 1.0),
+            || self.map.sample_at(beat, 1.0) - self.map.sample_at(self.beat, 1.0),
             |bpm| (beat - self.beat) * (60.0 / bpm),
         )
     }
@@ -122,8 +122,8 @@ impl<'a> Clock<'a> {
         let elapsed = (frame + self.sample_phase - self.anchor_sample) / self.rate;
         self.override_bpm.map_or_else(
             || {
-                let anchor = self.map.playback_sample_at(self.beat, 1.0);
-                self.map.playback_beat_at_sample(anchor + elapsed, 1.0)
+                let anchor = self.map.sample_at(self.beat, 1.0);
+                self.map.beat_at_sample(anchor + elapsed, 1.0)
             },
             |bpm| self.beat + elapsed * (bpm / 60.0),
         )

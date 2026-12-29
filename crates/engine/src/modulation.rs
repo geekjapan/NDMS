@@ -595,7 +595,7 @@ impl Modulation {
             };
             CvSegment {
                 end: (call.around(rolling.then_some((tempo, rate)), frame, 1)).end,
-                beat: tempo.playback_beat_at_sample(frame as f64, rate),
+                beat: tempo.beat_at_sample(frame as f64, rate),
                 seconds: frame as f64 / rate,
             }
         });

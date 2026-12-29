@@ -126,7 +126,7 @@ impl MidiTimeline {
     /// Most render calls that can begin within this many frames of one host call, which only
     /// tempo changes and the length limit divide.
     pub(crate) fn calls_within(&self, frames: u32) -> usize {
-        let frame = |beat| self.tempo.playback_frame_at(beat, self.sample_rate);
+        let frame = |beat| self.tempo.beat_to_frame(beat, self.sample_rate);
         let changes: Vec<_> = self.tempo.change_beats().map(frame).collect();
         let mut first = 0;
         let mut most = 0;

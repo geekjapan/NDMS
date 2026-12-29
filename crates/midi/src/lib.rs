@@ -525,7 +525,7 @@ impl MidiTimeline {
                         note: note_index,
                     });
                 }
-                let nominal_end = tempo.playback_frame_at(clip.start + clip.length, sample_rate);
+                let nominal_end = tempo.beat_to_frame(clip.start + clip.length, sample_rate);
                 timeline.duration = timeline.duration.max(nominal_end);
                 let mut sink = clip::Sink::prepare(&mut arrangement, MAX_EVENTS, &mut moves);
                 clip.schedule(
@@ -543,7 +543,7 @@ impl MidiTimeline {
         timeline.moving = moving;
         for lane in timeline.tracks.iter().flat_map(|track| &track.controllers) {
             let end = lane.points.last().map_or(0.0, |point| point.beat);
-            let end = tempo.playback_frame_at(end, sample_rate).saturating_add(1);
+            let end = tempo.beat_to_frame(end, sample_rate).saturating_add(1);
             timeline.duration = timeline.duration.max(end);
         }
         arrangement.sort_unstable_by_key(|event| event.key());

@@ -545,7 +545,7 @@ pub(super) fn renderer(
             session_audio = Some(by_track);
         }
         let timeline_end = timeline.duration_frames();
-        let max_note_beats = tempo.playback_beat_at_sample(timeline_end as f64, sample_rate);
+        let max_note_beats = tempo.beat_at_sample(timeline_end as f64, sample_rate);
         let input_tail = ndms_midi_effects::MidiTail::new(max_note_beats);
         let note_tails = prepared
             .iter()
@@ -713,8 +713,7 @@ pub(super) fn renderer(
 
 /// The song's tempo with the table that Nota reads every position from (Transport.h 90-91).
 pub(super) fn playback_tempo(manifest: &Value) -> Result<TempoMap, ndms_transport::TimeError> {
-    let mut tempo = TempoMap::from_manifest(manifest)?;
-    tempo.prepare_playback();
+    let tempo = TempoMap::from_manifest(manifest)?;
     Ok(tempo)
 }
 
@@ -745,8 +744,8 @@ pub(super) fn loop_window(
         return Err(RenderError::Tempo(ndms_transport::TimeError::Loop));
     }
     let beats = [start, end];
-    let start_sample = tempo.playback_sample_at(start, rate);
-    let end_sample = tempo.playback_sample_at(end, rate);
+    let start_sample = tempo.sample_at(start, rate);
+    let end_sample = tempo.sample_at(end, rate);
     let start = start_sample.round() as u64;
     let end = end_sample.round() as u64;
     if end <= start || end >= 1_u64 << 53 {
@@ -768,7 +767,12 @@ fn legacy_print_timing(track: &Value, sample_rate: f64) -> SourceTiming {
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|device| device["state"].is_null())
+        .filter(|device| {
+            device["state"].is_null()
+                || device["builtinKind"].as_u64().is_some_and(|kind| {
+                    u32::try_from(kind).is_ok_and(|kind| !ndms_effects::builtin_reads_state(kind))
+                })
+        })
         .filter_map(|device| ndms_effects::Effect::prepare(device, sample_rate, MIX_FRAMES).ok())
         .map(|effect| effect.latency_frames())
         .fold(0, usize::saturating_add);

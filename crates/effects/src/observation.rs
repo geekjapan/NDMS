@@ -188,6 +188,11 @@ impl EffectObserver {
         shared.audio(index)
     }
 
+    /// Whether this reads a Strata, whose loops live in the observer itself.
+    pub fn is_strata(&self) -> bool {
+        matches!(self.1, Some(LayerWaves(LayerSource::Strata(_))))
+    }
+
     /// Read completed commands and recording activity together, including after transport stops.
     pub fn strata_status(&self) -> Option<StrataStatus> {
         if !self.is_connected() {

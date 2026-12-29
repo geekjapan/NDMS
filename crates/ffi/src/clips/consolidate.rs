@@ -245,8 +245,8 @@ fn bounce(
     let doc = engine.document();
     let rate = crate::sample_rate(engine.sample_rate())?;
     let tempo = engine.tempo();
-    let origin = tempo.playback_sample_at(selected.start, f64::from(rate));
-    let length = (tempo.playback_sample_at(selected.end, f64::from(rate)) - origin)
+    let origin = tempo.sample_at(selected.start, f64::from(rate));
+    let length = (tempo.sample_at(selected.end, f64::from(rate)) - origin)
         .round()
         .max(1.0);
     if !origin.is_finite()
@@ -300,7 +300,7 @@ fn bounce(
             clock
                 .warp_anchors(selected.start, selected.end)
                 .map(|(beat, _)| {
-                    let src = tempo.playback_sample_at(beat, f64::from(rate)) - origin;
+                    let src = tempo.sample_at(beat, f64::from(rate)) - origin;
                     json!({"src": src, "beat": beat - selected.start})
                 }),
         );

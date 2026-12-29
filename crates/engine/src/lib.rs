@@ -248,6 +248,7 @@ pub struct RhythmObserver {
     pub voice: usize,
     pub slot: usize,
     pub observer: ndms_effects::EffectObserver,
+    pub actions: Option<ndms_effects::ActionSender>,
 }
 
 /// An in-place control change to a leaf in a sample-aligned graph.
@@ -1078,7 +1079,7 @@ impl Renderer {
         let start_beat = window.beats[0];
         let old_beat = self
             .tempo
-            .playback_beat_at_sample(self.position as f64, self.sample_rate);
+            .beat_at_sample(self.position as f64, self.sample_rate);
         let phase = window.start_phase;
         if self.midi.as_mut().is_some_and(|midi| {
             midi.wrap_session(start, phase) || midi.retain_midi_on_wrap(start, phase, self.position)
@@ -1495,12 +1496,13 @@ impl Renderer {
             if let TrackSource::Instrument(source) = source
                 && let rack::TrackInstrument::Leaf(instrument) = &mut source.instrument
             {
-                instrument.enable_rhythm_observation(|voice, slot, observer| {
+                instrument.enable_rhythm_effects(|voice, slot, observer, actions| {
                     observers.push(RhythmObserver {
                         track,
                         voice,
                         slot,
                         observer,
+                        actions,
                     });
                 });
             }
@@ -1830,8 +1832,7 @@ impl Renderer {
         }
         if let Some(metronome) = &mut self.metronome {
             metronome.seek(
-                self.tempo
-                    .playback_beat_at_sample(frame as f64, self.sample_rate),
+                self.tempo.beat_at_sample(frame as f64, self.sample_rate),
                 self.midi
                     .as_ref()
                     .and_then(|midi| midi.player.scene_meter()),
@@ -2340,7 +2341,7 @@ impl Renderer {
     fn strata_tempo_position(&self, previous: &Self) -> (u64, f64) {
         let sample = self
             .tempo
-            .playback_sample_at(previous.session_beat(), self.sample_rate)
+            .sample_at(previous.session_beat(), self.sample_rate)
             + self.tempo.sample_phase();
         let frame = sample.round();
         (frame as u64, sample - frame)

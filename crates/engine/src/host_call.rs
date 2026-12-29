@@ -26,11 +26,11 @@ impl HostCall {
             return call;
         };
         loop {
-            let beat = tempo.playback_beat_at_sample(call.start as f64, rate) + CHANGE_TOLERANCE;
+            let beat = tempo.beat_at_sample(call.start as f64, rate) + CHANGE_TOLERANCE;
             let Some(change) = tempo.next_change_beat(beat) else {
                 return call;
             };
-            let until = tempo.playback_sample_at(change, rate) - call.start as f64;
+            let until = tempo.sample_at(change, rate) - call.start as f64;
             if until <= 0.5 || until >= (call.end - call.start) as f64 {
                 return call;
             }
@@ -54,12 +54,12 @@ impl HostCall {
             let start = self.start as f64 + tempo.sample_phase();
             return (start / samples_per_beat, samples_per_beat);
         }
-        let first = tempo.playback_beat_at_sample(self.start as f64, rate);
-        let last = tempo.playback_beat_at_sample(self.end as f64, rate);
+        let first = tempo.beat_at_sample(self.start as f64, rate);
+        let last = tempo.beat_at_sample(self.end as f64, rate);
         let samples_per_beat = if last > first {
             (self.end - self.start) as f64 / (last - first)
         } else {
-            60.0 * rate / tempo.bpm_at(first)
+            60.0 * rate / tempo.clock_bpm(first)
         };
         (first, samples_per_beat)
     }
@@ -68,7 +68,7 @@ impl HostCall {
     pub(crate) fn clock(self, tempo: &TempoMap, rate: f64, frame: u64) -> (f64, f64) {
         if !tempo.has_tempo_lane() {
             let beat = tempo.frame_to_beat(frame, rate);
-            return (beat, tempo.bpm_at(beat));
+            return (beat, tempo.clock_bpm(beat));
         }
         let (first, samples_per_beat) = self.line(tempo, rate);
         (
@@ -92,9 +92,7 @@ mod tests {
                 curve: 0.0,
             })
             .collect();
-        let mut tempo = TempoMap::from_points(&points).unwrap();
-        tempo.prepare_playback();
-        tempo
+        TempoMap::from_points(&points).unwrap()
     }
 
     #[test]
@@ -120,10 +118,10 @@ mod tests {
             start: 0,
             end: 8192,
         };
-        let end = tempo.playback_beat_at_sample(8192., 48_000.);
+        let end = tempo.beat_at_sample(8192., 48_000.);
         let (beat, bpm) = call.clock(&tempo, 48_000., 4096);
         assert!((beat - end / 2.).abs() < 1e-12);
         assert!((bpm - end / 8192. * 48_000. * 60.).abs() < 1e-6);
-        assert!(beat > tempo.playback_beat_at_sample(4096., 48_000.));
+        assert!(beat > tempo.beat_at_sample(4096., 48_000.));
     }
 }

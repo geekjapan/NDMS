@@ -519,7 +519,6 @@ pub(super) fn prepare(
     state: &DeviceState<'_>,
     spec: DspPrepareSpec,
 ) -> Result<Box<dyn Processor>, EffectError> {
-    state.reject_bytes()?;
     let p = state
         .parameters(DEFAULTS)?
         .map(|value| value.clamp(0.0, 1.0));

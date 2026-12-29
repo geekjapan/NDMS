@@ -1766,9 +1766,25 @@ impl ScriptHost {
                 if let wire::Edit::SetTrackGroup { track_id, group_id } = edit {
                     project.set_track_group(track_id, group_id);
                 }
+                // A copied audio clip lasts as long as it plays at the tempo staged so far.
+                match edit {
+                    wire::Edit::SetTempo { bpm } => project.hold_tempo(bpm),
+                    wire::Edit::ReenableAutomation {
+                        track_id,
+                        lane_index,
+                    } => {
+                        project
+                            .reenable_automation(track_id, lane_index)
+                            .map_err(ScriptError::Input)?;
+                    }
+                    _ => {}
+                }
                 let staged_command = if validate_clip_edits {
-                    match arrangement.stage(&edit).map_err(ScriptError::Input)? {
-                        arrangement::EditResult::ArrangementClipCopy(expected_length) => {
+                    match arrangement
+                        .stage(&edit, project.transport.bpm)
+                        .map_err(ScriptError::Input)?
+                    {
+                        arrangement::EditResult::ArrangementClipCopy { length, bpm } => {
                             let wire::Edit::ArrangementClipToSession {
                                 track_id,
                                 clip_index,
@@ -1781,7 +1797,8 @@ impl ScriptHost {
                                 track: track_order::resolve_track(&ids, track_id)?,
                                 index: clip_index,
                                 scene,
-                                expected_length,
+                                bpm,
+                                expected_length: length,
                             })
                         }
                         arrangement::EditResult::CaptureScene { at, active } => {
