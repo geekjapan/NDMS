@@ -200,7 +200,8 @@ fn local_wheel_matches_the_patch_and_releases_to_the_latest_midi_state() {
         patch(0.375).process(&mut expected, &[bend, key]);
         assert_eq!(audio, expected);
         patch(0.375).process(&mut expected, &[key]);
-        assert_ne!(audio, expected);
+        // Bass has a wheel on its card only: it does not hear the MIDI one (BassSynth.cpp:78-82).
+        assert_eq!(audio == expected, kind == 7);
     }
 }
 
@@ -245,8 +246,8 @@ fn bass_wheels_match_authored_audio_and_report_live_positions() {
     };
     let mut audio = [[0.0; 2]; 1024];
     let mut expected = [[0.0; 2]; 1024];
-    // Nota divides the centred wheel by 8191 (MpeInput.cpp:39).
-    for (raw, position) in [(0, 0.0), (12288, 0.5 + 0.5 * 4096.0 / 8191.0), (16383, 1.0)] {
+    // Only the card's wheel bends Bass. It takes the mod wheel from MIDI (BassSynth.cpp:78-82).
+    for (raw, position) in [(0, 0.5), (12288, 0.5), (16383, 0.5)] {
         live.reset();
         allocation::assert_no_heap(|| live.process(&mut audio, &[bend(raw), cc, key]));
         scope.read(&mut readout);
@@ -262,7 +263,7 @@ fn bass_wheels_match_authored_audio_and_report_live_positions() {
         .process(&mut expected, &[key]);
         assert_eq!(audio, expected);
         instrument(7, &[("modwheel", 101.0 / 127.0)]).process(&mut expected, &[key]);
-        assert_ne!(audio, expected);
+        assert_eq!(audio, expected);
         live.process(&mut audio, &[bend(8192)]);
         scope.read(&mut readout);
         assert_eq!(readout[4], 0.5);

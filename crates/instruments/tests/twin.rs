@@ -964,10 +964,12 @@ fn seq_transpose_keeps_matching_key_releases_after_switching_to_arp() {
         automate(&mut synth, "seq.transpose", 1.);
         synth.process(&mut frames, &[other]);
         automate(&mut synth, "seq.kind", 1.);
+        // The first note-off ends the key that the sequencer took (TwinVoices.cpp:327-332).
         synth.process(&mut frames, &[off(0, 60)]);
-        assert_eq!(synth.active_voices(), Some(0));
+        assert_eq!(synth.active_voices(), Some(1));
         automate(&mut synth, "seq.on", 0.);
         synth.process(&mut frames, &[other_off]);
+        assert_eq!(synth.active_voices(), Some(0));
         assert_eq!(synth.held_notes(&mut [0; 128]), 0);
     });
 }

@@ -1052,6 +1052,11 @@ impl Rhythm {
 }
 
 impl VoiceEngine for Rhythm {
+    // Drums ignore the pedal.
+    fn has_damper(&self) -> bool {
+        true
+    }
+
     fn rhythm_mut(&mut self) -> Option<&mut Rhythm> {
         Some(self)
     }

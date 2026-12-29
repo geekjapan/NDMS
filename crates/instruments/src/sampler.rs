@@ -737,6 +737,7 @@ impl Sampler {
             {
                 voice.key = key;
                 voice.velocity = velocity;
+                voice.key_up = false;
                 return;
             }
             for voice in &mut self.voices {
@@ -869,6 +870,10 @@ impl Params {
 }
 
 impl VoiceEngine for Sampler {
+    fn has_damper(&self) -> bool {
+        true
+    }
+
     fn can_restart_release(&self, index: usize, bounds: &crate::AutomationBounds) -> bool {
         crate::dsp::can_restart_release(index, bounds, 28, [self.params.rcurve, self.params.envexp])
     }
@@ -1081,20 +1086,16 @@ impl VoiceEngine for Sampler {
     }
 
     fn event(&mut self, event: &MidiEvent) {
-        let channel = event.channel.min(15);
-        let key = |id, pitch| Key { id, pitch, channel };
         match event.kind.with_normalized_controller() {
             MidiEventKind::NoteOn {
-                note_id,
                 pitch,
                 velocity: 0.0,
+                ..
             }
-            | MidiEventKind::NoteOff { note_id, pitch, .. } => self.note_off(key(note_id, pitch)),
+            | MidiEventKind::NoteOff { pitch, .. } => self.note_off(Key { pitch }),
             MidiEventKind::NoteOn {
-                note_id,
-                pitch,
-                velocity,
-            } => self.note_on(key(note_id, pitch), velocity, false),
+                pitch, velocity, ..
+            } => self.note_on(Key { pitch }, velocity, false),
             MidiEventKind::Controller {
                 controller: 128,
                 value,
@@ -1136,11 +1137,7 @@ impl VoiceEngine for Sampler {
             | MidiEventKind::AllNotesOff => self.all_notes_off(),
             MidiEventKind::PolyPressure { pitch, value } => {
                 for voice in &mut self.voices {
-                    if voice.key.channel == channel
-                        && voice.key.pitch == pitch
-                        && voice.envelope.playing()
-                        && !voice.sustained
-                    {
+                    if voice.key.pitch == pitch && voice.envelope.playing() && !voice.sustained {
                         voice.expression.set(
                             ExpressionDimension::Pressure,
                             velocity(value),
@@ -1150,16 +1147,13 @@ impl VoiceEngine for Sampler {
                 }
             }
             MidiEventKind::Expression {
-                note_id,
                 pitch,
                 dimension,
                 value,
+                ..
             } => {
                 for voice in &mut self.voices {
-                    if voice.key == key(note_id, pitch)
-                        && voice.envelope.playing()
-                        && !voice.sustained
-                    {
+                    if voice.key.pitch == pitch && voice.envelope.playing() && !voice.sustained {
                         voice.expression.set(dimension, value, self.global);
                     }
                 }
@@ -1170,14 +1164,7 @@ impl VoiceEngine for Sampler {
 
     fn render(&mut self, output: &mut [[f32; 2]]) {
         if let Some(pitch) = self.pending_audition.take() {
-            self.note_on(
-                Key {
-                    pitch,
-                    ..Key::default()
-                },
-                1.0,
-                true,
-            );
+            self.note_on(Key { pitch }, 1.0, true);
         }
         let Some(audio) = &self.sample else { return };
         let source_ratio = f64::from(audio.sample_rate) / self.sample_rate;

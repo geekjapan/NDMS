@@ -230,6 +230,10 @@ pub(crate) trait VoiceEngine: Send {
     fn can_continue_midi_routing(&self) -> bool {
         true
     }
+    /// It hears the sustain pedal itself. For the others, note-offs wait while it is down.
+    fn has_damper(&self) -> bool {
+        false
+    }
     fn set_live_parameter(&mut self, index: usize, value: f32) {
         self.set_automated_parameter(index, value);
     }
@@ -696,10 +700,15 @@ impl Instrument {
                 render(device.as_mut(), output, cursor, offset);
                 cursor = offset;
             }
-            device.event(&MidiEvent {
+            let event = MidiEvent {
                 frame_offset: 0,
                 ..event
-            });
+            };
+            if device.has_damper() {
+                device.event(&event);
+            } else {
+                self.pedals.hold(event, |event| device.event(event));
+            }
         }
         if cursor < output.len() {
             let end = output.len();

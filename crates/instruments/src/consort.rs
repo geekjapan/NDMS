@@ -798,8 +798,6 @@ pub(crate) struct Consort {
     voices: [Voice; VOICES],
     keys: sequence::Pitches,
     held: sequence::Pitches,
-    pedal_channels: u16,
-    deferred: u128,
     slots: [Slot; OSCILLATORS],
     slot_count: usize,
     rotate: usize,
@@ -853,8 +851,6 @@ impl Consort {
             voices: std::array::from_fn(|_| Voice::default()),
             keys: sequence::Pitches::default(),
             held: sequence::Pitches::default(),
-            pedal_channels: 0,
-            deferred: 0,
             slots: [Slot::default(); OSCILLATORS],
             slot_count,
             rotate: 0,
@@ -963,8 +959,6 @@ impl Consort {
         self.keys.clear();
         self.held.clear();
         self.sequence.clear();
-        self.pedal_channels = 0;
-        self.deferred = 0;
         self.slots.fill(Slot::default());
         self.rotate = 0;
     }
@@ -1303,7 +1297,6 @@ impl VoiceEngine for Consort {
             MidiEventKind::NoteOn {
                 pitch, velocity: v, ..
             } if pitch < 128 && v > 0.0 => {
-                self.deferred &= !(1 << pitch);
                 self.keys.push(pitch);
                 if self.sequence.settings.mode == 0 {
                     self.play_on(pitch, v);
@@ -1317,30 +1310,7 @@ impl VoiceEngine for Consort {
                 velocity: 0.0,
                 ..
             } if pitch < 128 => {
-                if self.pedal_channels != 0 {
-                    self.deferred |= 1 << pitch;
-                } else {
-                    self.key_off(pitch);
-                }
-            }
-            MidiEventKind::Controller {
-                controller: 64,
-                value,
-                ..
-            } => {
-                let mask = 1 << event.channel.min(15);
-                if value >= 0.5 {
-                    self.pedal_channels |= mask;
-                } else {
-                    self.pedal_channels &= !mask;
-                    if self.pedal_channels == 0 {
-                        let mut deferred = std::mem::take(&mut self.deferred);
-                        while deferred != 0 {
-                            self.key_off(deferred.trailing_zeros() as u8);
-                            deferred &= deferred - 1;
-                        }
-                    }
-                }
+                self.key_off(pitch);
             }
             MidiEventKind::AllNotesOff => {
                 for voice in &mut self.voices {
@@ -1349,20 +1319,10 @@ impl VoiceEngine for Consort {
                 self.clear_playback();
             }
             MidiEventKind::Controller {
-                controller: 128,
-                value,
-                ..
-            } => self.params.bend = 0.5 + value * 0.5,
-            MidiEventKind::Controller {
                 controller: 1,
                 value,
                 ..
             } => self.params.modwheel = value,
-            MidiEventKind::Controller {
-                controller: 129,
-                value,
-                ..
-            } => self.params.aftertouch = value,
             _ => {}
         }
     }
