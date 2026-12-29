@@ -18,6 +18,7 @@ use ndms_mcp::{
 use ndms_session::{ProjectSession, Stamp};
 
 use crate::Desktop;
+use crate::devices_editor::MosaicFileImport;
 
 const MAX_DEPENDENCIES: usize = 128;
 
@@ -34,6 +35,10 @@ impl Inputs {
             .set_title("Choose an SF2 or SFZ instrument")
             .add_filter("Sample instruments", &["sf2", "sfz"])
             .pick_file()?;
+        Self::instrument(source)
+    }
+
+    fn instrument(source: PathBuf) -> Option<Self> {
         let extension = source.extension()?.to_str()?;
         let format = if extension.eq_ignore_ascii_case("sf2") {
             MosaicImportFormat::Sf2
@@ -135,7 +140,7 @@ impl Dependencies<'_> {
 }
 
 #[cfg(unix)]
-fn open_file(path: &Path) -> io::Result<File> {
+pub(crate) fn open_file(path: &Path) -> io::Result<File> {
     use rustix::fs::{Mode, OFlags, open, openat};
 
     let mut components = path.components().peekable();
@@ -296,6 +301,7 @@ enum Completion {
 
 #[derive(Default)]
 pub(crate) struct Imports {
+    local: Option<(Selection, MosaicFileImport)>,
     selection: Option<Selection>,
     grants: BTreeMap<MosaicImportFormat, Grant>,
     pending: Option<HostRequest>,
@@ -305,7 +311,59 @@ pub(crate) struct Imports {
 
 impl Imports {
     pub(crate) fn choose_local(&mut self, stamp: Stamp) {
-        self.choose(stamp, Purpose::Import);
+        if let Some(inputs) = Inputs::choose() {
+            self.open_local(stamp, inputs.source, Vec::new());
+        }
+    }
+
+    pub(crate) fn open_local(&mut self, stamp: Stamp, source: PathBuf, dependencies: Vec<PathBuf>) {
+        if self.selection.is_some()
+            || self.pending.is_some()
+            || self.job.is_some()
+            || self.local.is_some()
+        {
+            return;
+        }
+        let Some(inputs) = Inputs::instrument(source.clone()) else {
+            return;
+        };
+        let selection = Selection {
+            inputs,
+            stamp,
+            purpose: Purpose::Import,
+            options: String::new(),
+            error: None,
+        };
+        let paths = std::iter::once(source).chain(dependencies).collect();
+        self.local = Some((selection, MosaicFileImport::new(stamp, paths)));
+    }
+
+    fn review_local(
+        &mut self,
+        ctx: &Context,
+        session: &mut ProjectSession,
+    ) -> Option<Result<ndms_session::TrackId, String>> {
+        let (selection, mut draft) = self.local.take()?;
+        if selection.stamp != session.stamp() {
+            return None;
+        }
+        let mut result = None;
+        let response = egui::Modal::new("mosaic-file-picker".into()).show(ctx, |ui| {
+            ui.set_width(340.);
+            ui.heading("Import a Mosaic instrument");
+            ui.label(selection.inputs.name());
+            let close = draft.review(ui, session, &mut result);
+            let manual = ui
+                .link("Enter a preset name, number or CC manually…")
+                .clicked();
+            (close, manual)
+        });
+        if response.inner.1 {
+            self.selection = Some(selection);
+        } else if !response.inner.0 && !response.should_close() {
+            self.local = Some((selection, draft));
+        }
+        result
     }
 
     fn choose(&mut self, stamp: Stamp, purpose: Purpose) {
@@ -667,13 +725,21 @@ impl Desktop {
         let Some(workspace) = self.workspace.as_mut() else {
             return false;
         };
+        let busy = self.recording.busy() || self.export.is_some() || self.after_export.is_some();
+        if self.mosaic_import.local.is_some() && !busy {
+            match self.mosaic_import.review_local(ctx, &mut workspace.session) {
+                Some(Ok(track)) => {
+                    workspace.arrangement.select_added_track(track);
+                    self.revision_changed(ctx);
+                }
+                Some(Err(error)) => self.status(error),
+                None => {}
+            }
+            return true;
+        }
         let reviewing =
             self.mosaic_import.selection.is_some() || self.mosaic_import.pending.is_some();
-        let changed = self.mosaic_import.show(
-            ctx,
-            &mut workspace.session,
-            self.recording.busy() || self.export.is_some() || self.after_export.is_some(),
-        );
+        let changed = self.mosaic_import.show(ctx, &mut workspace.session, busy);
         if changed {
             self.revision_changed(ctx);
         }

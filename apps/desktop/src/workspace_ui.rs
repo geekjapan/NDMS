@@ -522,7 +522,7 @@ impl Desktop {
             Action::ImportAudio,
             actions,
         );
-        if cfg!(unix) {
+        if cfg!(any(unix, windows)) {
             menu(
                 ui,
                 tr("Import SF2 or SFZ instrument…"),

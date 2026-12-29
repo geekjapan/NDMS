@@ -272,3 +272,85 @@ fn f1273_invalid_default_and_missing_alternate_leave_the_program_playable() {
     assert_eq!(h.session.stamp(), before);
     assert_eq!(rendered_pcm(h.session.document()), pcm);
 }
+
+#[test]
+fn f1273_local_picker_adds_one_selected_track_and_rejects_a_stale_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("Two.sf2");
+    fs::write(&path, font(2)).unwrap();
+    let ctx = test_context();
+    let mut app = crate::Desktop::empty(None, vec![]);
+    app.workspace = Some(crate::Workspace::new(ProjectDocument::new(), &ctx, false));
+    let frame = |app: &mut crate::Desktop, events| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800., 600.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                app.mosaic_import_window(ctx);
+            },
+        )
+    };
+    let wait = |app: &mut crate::Desktop, label: &str| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let output = frame(app, vec![]);
+            if let Some(pos) =
+                crate::devices_editor::tests::find_text_position(&output.shapes, label)
+            {
+                break pos;
+            }
+            assert!(std::time::Instant::now() < deadline, "Missing {label}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    let click = |app: &mut crate::Desktop, label: &str| {
+        wait(app, label);
+        let pos = wait(app, label);
+        frame(app, vec![Event::PointerMoved(pos), button(pos, true)]);
+        frame(app, vec![button(pos, false)]);
+    };
+    let session = &app.workspace.as_ref().unwrap().session;
+    let before = session.document().manifest().clone();
+    let first = session.stamp();
+    app.mosaic_import
+        .open_local(first, path.clone(), Vec::new());
+    wait(&mut app, "Add Mosaic track");
+    click(&mut app, "000:005 Bass");
+    click(&mut app, "000:005 Reed");
+    wait(&mut app, "Add Mosaic track");
+    wait(&mut app, "000:005 Reed");
+    assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), first);
+    click(&mut app, "Add Mosaic track");
+    let workspace = app.workspace.as_mut().unwrap();
+    let session = &mut workspace.session;
+    let track = session.track_id(0).unwrap();
+    assert!(session.track_id(1).is_none());
+    assert_eq!(session.mosaic_zone_layout(track).unwrap()[0].keys, [60, 66]);
+    let after = session.document().manifest().clone();
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &after);
+    app.mosaic_import
+        .open_local(session.stamp(), path, Vec::new());
+    wait(&mut app, "Add Mosaic track");
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    session.undo(session.stamp()).unwrap();
+    let output = frame(&mut app, vec![]);
+    assert!(
+        crate::devices_editor::tests::find_text_position(&output.shapes, "Add Mosaic track")
+            .is_none()
+    );
+    assert_eq!(
+        app.workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest(),
+        &before
+    );
+}

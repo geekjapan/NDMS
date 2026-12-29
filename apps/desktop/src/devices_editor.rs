@@ -36,7 +36,7 @@ mod consort;
 mod keys;
 mod midi_panel;
 mod mosaic;
-pub(crate) use mosaic::take_audition as take_mosaic_audition;
+pub(crate) use mosaic::{FileImport as MosaicFileImport, take_audition as take_mosaic_audition};
 mod operator;
 mod pendulum;
 mod physical;

@@ -79,17 +79,17 @@ enum Phase {
     Failed(String),
 }
 
-pub(super) struct Import {
-    key: (Stamp, Target),
+pub(super) struct Import<T = Target> {
+    key: (Stamp, T),
     phase: Phase,
     relink: Option<Arc<MosaicLayout>>,
     picker: Option<Arc<Picker>>,
     choice: Choice,
 }
 
-impl Import {
+impl<T> Import<T> {
     pub(super) fn choosing(
-        key: (Stamp, Target),
+        key: (Stamp, T),
         dialog: impl Future<Output = Option<Vec<PathBuf>>> + Send + 'static,
     ) -> Self {
         Self {
@@ -215,7 +215,12 @@ pub(super) fn show(
                 if let Some(choice) = picker.show(ui) {
                     *active = Some(Import {
                         key,
-                        phase: Import::start(ui.ctx(), picker.paths.clone(), None, choice.clone()),
+                        phase: Import::<Target>::start(
+                            ui.ctx(),
+                            picker.paths.clone(),
+                            None,
+                            choice.clone(),
+                        ),
                         picker: Some(picker),
                         relink: None,
                         choice,
@@ -283,82 +288,147 @@ pub(super) fn show(
         }
         return;
     };
-    if !import.poll(ui.ctx()) {
+    if import.review(ui, "Replace program", |preset| {
+        commands.push(replace(key.1, preset))
+    }) {
         *active = None;
-        ui.ctx().request_repaint();
-        return;
     }
-    if let Some(picker) = &import.picker {
-        if let Some(choice) = picker.show(ui) {
-            import.phase = Import::start(ui.ctx(), picker.paths.clone(), None, choice);
+}
+
+impl<T> Import<T> {
+    fn review(
+        &mut self,
+        ui: &mut Ui,
+        confirm: &str,
+        apply: impl FnOnce(PreparedFactoryMosaicPreset),
+    ) -> bool {
+        if !self.poll(ui.ctx()) {
             ui.ctx().request_repaint();
-        } else if matches!(import.phase, Phase::Failed(_) | Phase::Ready(_))
-            && let Some(paths) = picker.add_dependencies(ui)
-        {
-            import.phase = Import::start(ui.ctx(), paths, None, picker.choice());
-            ui.ctx().request_repaint();
+            return true;
         }
-    }
-    let close = match &import.phase {
-        Phase::Choosing(_) => {
-            ui.horizontal_wrapped(|ui| {
-                ui.spinner();
-                ui.label("Choosing files…");
-                ui.button("Cancel").clicked()
-            })
-            .inner
+        if let Some(picker) = &self.picker {
+            if let Some(choice) = picker.show(ui) {
+                self.phase = Self::start(ui.ctx(), picker.paths.clone(), None, choice);
+                ui.ctx().request_repaint();
+            } else if matches!(self.phase, Phase::Failed(_) | Phase::Ready(_))
+                && let Some(paths) = picker.add_dependencies(ui)
+            {
+                self.phase = Self::start(ui.ctx(), paths, None, picker.choice());
+                ui.ctx().request_repaint();
+            }
         }
-        Phase::Reading(job) => {
-            let fraction = job.done as f32 / job.total.max(1) as f32;
-            ui.add(egui::ProgressBar::new(fraction).show_percentage());
-            ui.horizontal_wrapped(|ui| {
-                ui.spinner();
-                ui.label(if job.done == job.total {
-                    "Mapping samples…".to_owned()
-                } else {
-                    format!(
-                        "Reading {} / {} files · {:.1} MiB",
-                        job.done,
-                        job.total,
-                        job.bytes as f64 / 1048576.0
-                    )
-                });
-                ui.button("Cancel").clicked()
-            })
-            .inner
-        }
-        Phase::Ready((preset, summary)) => {
-            ui.add(egui::ProgressBar::new(1.0).show_percentage());
-            let confirm = if import.relink.is_some() {
-                ui.add(egui::Label::new(summary).truncate())
-                    .on_hover_text(summary);
-                ui.label("Keep zones and save the SF2 path and WAV copies in this project.");
-                "Relink & copy"
-            } else {
-                ui.label(summary);
-                "Replace program"
-            };
-            ui.horizontal_wrapped(|ui| {
-                if ui.button(confirm).clicked() {
-                    if let Some(picker) = &import.picker {
-                        picker.remember(ui.ctx(), key.0.generation);
-                    }
-                    commands.push(replace(key.1, preset.clone()));
-                    true
-                } else {
+        match &self.phase {
+            Phase::Choosing(_) => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spinner();
+                    ui.label("Choosing files…");
                     ui.button("Cancel").clicked()
-                }
-            })
-            .inner
+                })
+                .inner
+            }
+            Phase::Reading(job) => {
+                let fraction = job.done as f32 / job.total.max(1) as f32;
+                ui.add(egui::ProgressBar::new(fraction).show_percentage());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spinner();
+                    ui.label(if job.done == job.total {
+                        "Mapping samples…".to_owned()
+                    } else {
+                        format!(
+                            "Reading {} / {} files · {:.1} MiB",
+                            job.done,
+                            job.total,
+                            job.bytes as f64 / 1048576.0
+                        )
+                    });
+                    ui.button("Cancel").clicked()
+                })
+                .inner
+            }
+            Phase::Ready((preset, summary)) => {
+                ui.add(egui::ProgressBar::new(1.0).show_percentage());
+                let confirm = if self.relink.is_some() {
+                    ui.add(egui::Label::new(summary).truncate())
+                        .on_hover_text(summary);
+                    ui.label("Keep zones and save the SF2 path and WAV copies in this project.");
+                    "Relink & copy"
+                } else {
+                    ui.label(summary);
+                    confirm
+                };
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button(confirm).clicked() {
+                        if let Some(picker) = &self.picker {
+                            picker.remember(ui.ctx(), self.key.0.generation);
+                        }
+                        apply(preset.clone());
+                        true
+                    } else {
+                        ui.button("Cancel").clicked()
+                    }
+                })
+                .inner
+            }
+            Phase::Failed(error) => {
+                ui.colored_label(theme::color(theme::WARNING), error);
+                ui.button("Dismiss").clicked()
+            }
         }
-        Phase::Failed(error) => {
-            ui.colored_label(theme::color(theme::WARNING), error);
-            ui.button("Dismiss").clicked()
-        }
-    };
-    if close {
-        *active = None;
     }
+}
+
+pub(crate) struct FileImport(Import<()>);
+
+impl FileImport {
+    pub(crate) fn new(stamp: Stamp, paths: Vec<PathBuf>) -> Self {
+        Self(Import::choosing((stamp, ()), async move { Some(paths) }))
+    }
+
+    pub(crate) fn review(
+        &mut self,
+        ui: &mut Ui,
+        session: &mut ProjectSession,
+        result: &mut Option<Result<TrackId, String>>,
+    ) -> bool {
+        if self.0.key.0 != session.stamp() {
+            return true;
+        }
+        self.0.review(ui, "Add Mosaic track", |preset| {
+            *result = Some(add_track(session, preset));
+        })
+    }
+}
+
+fn add_track(
+    session: &mut ProjectSession,
+    preset: PreparedFactoryMosaicPreset,
+) -> Result<TrackId, String> {
+    let reservation = session.reserve_track();
+    let track = reservation.id();
+    session
+        .apply_manual(
+            session.stamp(),
+            &[
+                Command::CreateReservedTrack {
+                    reservation,
+                    kind: ndms_session::TrackKind::Instrument,
+                    name: "Mosaic".into(),
+                },
+                Command::InsertDevice {
+                    track,
+                    kind: DeviceKind::Instrument,
+                    builtin_kind: KIND,
+                    index: 0,
+                },
+                Command::LoadFactoryMosaicPreset {
+                    track,
+                    chain: None,
+                    preset,
+                },
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(track)
 }
 
 fn prepare_relink(
@@ -465,6 +535,15 @@ fn prepare(
     Ok((preset, summary))
 }
 
+#[cfg(unix)]
+use crate::mcp_host::mosaic_import::open_file as open;
+
+#[cfg(windows)]
+fn open(path: &Path) -> std::io::Result<File> {
+    ndms_project::windows_files::open_source(path).map(|(file, _)| file)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn open(path: &Path) -> std::io::Result<File> {
     if !path.symlink_metadata()?.is_file() {
         return Err(std::io::ErrorKind::InvalidInput.into());
