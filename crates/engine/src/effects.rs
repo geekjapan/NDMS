@@ -1348,7 +1348,7 @@ impl Effects {
                 let settling = match *tail {
                     Tail::Idle => 0,
                     Tail::Settling(remaining) => remaining.saturating_sub(elapsed),
-                    _ => (MAX_SETTLE_SECONDS * f64::from(self.clock.sample_rate)) as u64,
+                    _ => (MAX_SETTLE_SECONDS * self.clock.sample_rate) as u64,
                 };
                 *tail = if remaining == u64::MAX {
                     Tail::Ringing(u64::MAX)

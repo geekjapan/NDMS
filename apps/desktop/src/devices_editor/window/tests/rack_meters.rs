@@ -88,15 +88,14 @@ impl RackWindow {
         let track = session.track_id(0).unwrap();
         let stamp = session.stamp();
         let mut renderer = Renderer::prepare(session.document(), 48_000).unwrap();
-        let mut editor = DeviceEditor::default();
-        editor.device_meters = DeviceMeters::observe(
-            &mut renderer,
-            ndms_realtime::GraphStamp {
-                generation: stamp.generation,
-                revision: stamp.revision,
-            },
-        )
-        .unwrap();
+        let graph = ndms_realtime::GraphStamp {
+            generation: stamp.generation,
+            revision: stamp.revision,
+        };
+        let mut editor = DeviceEditor {
+            device_meters: DeviceMeters::observe(&mut renderer, graph).unwrap(),
+            ..Default::default()
+        };
         let ctx = test_context();
         ctx.set_embed_viewports(true);
         {
