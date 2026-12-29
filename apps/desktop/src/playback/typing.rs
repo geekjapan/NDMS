@@ -246,6 +246,10 @@ impl Typing {
         self.holds.iter().flatten().any(|&p| p == Some(pitch))
     }
 
+    fn continued_press(&self, pitch: u8) -> bool {
+        self.keyboard_pitch_held(pitch) && !self.key_events.iter().any(|kind| matches!(kind,MidiEventKind::NoteOff {pitch:released,..} if *released==pitch))
+    }
+
     fn shift_velocity(&mut self, delta: i8) {
         self.velocity = (i16::from(self.velocity) + i16::from(delta)).clamp(1, 127) as u8;
     }
@@ -506,17 +510,6 @@ impl Desktop {
             });
             typing.change_arms(output.control.as_deref_mut(), tracks.collect());
         }
-        if restore_keys
-            && let (Some(control), Some(graph)) = (output.control.as_deref_mut(), typing.stamp)
-        {
-            for (&pitch, &(_, kind)) in &typing.presses {
-                if typing.keyboard_pitch_held(pitch)
-                    && let Err(error) = Typing::send_note(control, graph, &typing.armed, kind)
-                {
-                    self.playback.error = Some(format!("Keyboard note was dropped. {error}"));
-                }
-            }
-        }
         if let Err(error) = typing.audition(
             output.control.as_deref_mut(),
             ready.filter(|_| editing).and(audition),
@@ -572,11 +565,23 @@ impl Desktop {
                 }
             }
         }
+        if restore_keys
+            && let (Some(control), Some(graph)) = (output.control.as_deref_mut(), typing.stamp)
+        {
+            for (&pitch, &(_, kind)) in &typing.presses {
+                if typing.continued_press(pitch)
+                    && let Err(error) = Typing::send_note(control, graph, &typing.armed, kind)
+                {
+                    self.playback.error = Some(format!("Keyboard note was dropped. {error}"));
+                }
+            }
+        }
         if self.recording.accepts_live_input() {
             self.recording.seed_keyboard(
-                typing.presses.iter().filter_map(|(&pitch, &press)| {
-                    typing.keyboard_pitch_held(pitch).then_some(press)
-                }),
+                typing
+                    .presses
+                    .iter()
+                    .filter_map(|(&pitch, &press)| typing.continued_press(pitch).then_some(press)),
             );
         }
         if !typing.key_events.is_empty()
