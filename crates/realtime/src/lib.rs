@@ -2661,6 +2661,16 @@ impl AudioEndpoint {
                     GraphPosition::Sample | GraphPosition::Beat => Some(std::panic::catch_unwind(
                         std::panic::AssertUnwindSafe(|| {
                             graph.renderer.seek_for_graph_install(position);
+                            if let Some(tracks) = &graph.take_tracks
+                                && matches!(graph.position, GraphPosition::Sample)
+                                && graph
+                                    .renderer
+                                    .continue_session_tracks_from(&mut current.renderer, tracks)
+                            {
+                                for track in 0..graph.renderer.session_track_count() {
+                                    graph.renderer.chase_session_notes(track);
+                                }
+                            }
                         }),
                     )),
                 }

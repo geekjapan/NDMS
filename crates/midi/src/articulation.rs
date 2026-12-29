@@ -43,6 +43,8 @@ pub(crate) struct State {
     releases: Vec<Scheduled>,
     limit: usize,
     overflow: bool,
+    /// `releases` already holds keys that the next span must let go.
+    carried: bool,
 }
 
 impl State {
@@ -59,6 +61,7 @@ impl State {
             releases: Vec::new(),
             limit,
             overflow: false,
+            carried: false,
         }
     }
 
@@ -75,6 +78,64 @@ impl State {
         }
     }
 
+    /// Continue on a graph with other tracks, in the storage prepared for it. Keys of a deleted
+    /// track are forgotten with its instrument.
+    pub fn move_tracks(
+        &mut self,
+        replacement: &mut Self,
+        frame: u64,
+        previous_track: impl Fn(usize) -> Option<usize>,
+    ) {
+        let count = replacement.latch.len();
+        for track in 0..count {
+            if let Some(from) = previous_track(track) {
+                replacement.latch[track] = self.latch[from];
+                replacement.enabled[track] = self.enabled[from];
+                replacement.flush[track] = self.flush[from];
+            }
+        }
+        replacement.serial = self.serial;
+        let moved = |key: Key| {
+            let track = (0..count).find(|&next| previous_track(next) == Some(key.track))?;
+            Some(Key { track, ..key })
+        };
+        // Only a graph with articulations has room for held keys. Any other lets them go.
+        let holds = replacement.pending.capacity() > 0;
+        if !holds && self.has_holds() {
+            std::mem::swap(&mut self.releases, &mut replacement.releases);
+            if !std::mem::take(&mut self.carried) {
+                replacement.releases.clear();
+            }
+            replacement.releases.retain_mut(|entry| {
+                let track = &mut entry.event.track;
+                let next = (0..count).find(|&next| previous_track(next) == Some(*track));
+                next.map(|next| *track = next).is_some()
+            });
+            replacement.carried = true;
+        }
+        for (key, mut held) in self.held.drain() {
+            let Some(key) = moved(key) else { continue };
+            held.event.track = key.track;
+            if holds {
+                replacement.held.insert(key, held);
+            } else {
+                replacement.add_release(frame, held.event);
+            }
+        }
+        if holds {
+            let momentary = self.momentary.drain();
+            (replacement.momentary)
+                .extend(momentary.filter_map(|(key, note)| Some((moved(key)?, note))));
+            for Reverse((frame, serial, key)) in self.pending.drain() {
+                if let Some(key) = moved(key) {
+                    replacement.pending.push(Reverse((frame, serial, key)));
+                    replacement.pending_count[key.track] += 1;
+                }
+            }
+        }
+        std::mem::swap(self, replacement);
+    }
+
     pub fn clear(&mut self) {
         self.latch.fill(None);
         self.held.clear();
@@ -83,6 +144,7 @@ impl State {
         self.pending_count.fill(0);
         self.flush.fill(false);
         self.releases.clear();
+        self.carried = false;
     }
 
     pub fn set_enabled(&mut self, track: usize, enabled: bool) {
@@ -106,7 +168,7 @@ impl State {
     }
 
     pub fn has_holds(&self) -> bool {
-        !self.held.is_empty()
+        !self.held.is_empty() || self.carried
     }
 
     fn restore(
@@ -157,7 +219,9 @@ impl State {
         window: Range<u64>,
         capacity: usize,
     ) -> Result<(), MidiError> {
-        self.releases.clear();
+        if !std::mem::take(&mut self.carried) {
+            self.releases.clear();
+        }
         self.overflow = false;
         for track in 0..self.flush.len() {
             if std::mem::take(&mut self.flush[track]) {

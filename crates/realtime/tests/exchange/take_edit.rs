@@ -383,3 +383,96 @@ fn a_publication_that_does_not_carry_still_ends_the_take() {
     ));
     assert_eq!(take.control.snapshot().session_recording_position, None);
 }
+
+#[test]
+fn a_playing_slot_and_its_queued_launch_follow_a_moved_track() {
+    let material = material("moved-slot");
+    let looped = |scene: usize, beats: f64| {
+        json!({"scene": scene, "quant": 0.25, "lengthBeats": beats, "loop": true,
+            "audio": {"sample": material.path, "lengthFrames": 96_000}})
+    };
+    let tracks = |order: &[&str]| {
+        let mut tracks = material.tracks(&vec![0.25; order.len()]);
+        for (track, name) in tracks.iter_mut().zip(order) {
+            if *name == "slots" {
+                track["volume"] = json!(1.0);
+                track["sessionSlots"] = json!([looped(0, 0.05), looped(1, 0.03)]);
+            }
+        }
+        material
+            .document
+            .with_manifest(json!({
+                "formatVersion": 39, "sceneCount": 2, "transport": {"bpm": 120},
+                "session": {"launchQuant": 0.25}, "tracks": tracks
+            }))
+            .map(|document| Renderer::prepare(&document, RATE).unwrap())
+            .unwrap()
+    };
+    let start = |order: &[&str]| {
+        let source = order.iter().position(|name| *name == "slots").unwrap();
+        let (mut control, mut audio) = connect(tracks(order), FIRST);
+        control.seek(START);
+        control.play();
+        control.queue_slot_immediate(FIRST, source, 0).unwrap();
+        audio.process(&mut [[0.; 2]; BLOCK]);
+        let take = control
+            .arm_rolling_take(
+                FIRST,
+                Some((NodeId::Track(source), 1 << 16)),
+                None,
+                Box::new(|frame| frame.is_some()),
+                true,
+            )
+            .unwrap();
+        // Beat 0.25 falls between the two edits.
+        control.queue_slot(FIRST, source, 1).unwrap();
+        while control.poll_session_event().is_some() {}
+        Take {
+            control,
+            audio,
+            bus: take.bus.unwrap(),
+            pass: take.session.unwrap(),
+        }
+    };
+    let blocks = 3 * RATE as usize / 8 / BLOCK;
+    let first = ["other", "slots"];
+    let mut plain = start(&first);
+    plain.run(blocks);
+    let expected = plain.recorded();
+    let launches = |events: Vec<SessionEvent>| -> Vec<_> {
+        (events.iter())
+            .filter_map(|event| match event.kind {
+                SessionEventKind::Transition(change) => {
+                    Some((change.scene, change.started, change.frame, change.capture))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let expected_launches = launches(plain.events());
+    assert!(
+        expected_launches
+            .iter()
+            .any(|launch| launch.0 == 1 && launch.1),
+        "{expected_launches:?}"
+    );
+
+    let mut take = start(&first);
+    let mut previous = first.to_vec();
+    take.run(7);
+    let orders: [&[&str]; 2] = [&["slots", "new", "other"], &["new", "slots"]];
+    for (order, edit) in orders.into_iter().zip(1..) {
+        take.control
+            .carry_take(revision(edit), TrackMap::new(&previous, order));
+        take.control.publish(revision(edit), tracks(order)).unwrap();
+        previous = order.to_vec();
+        take.run((blocks - 7) / 2);
+    }
+    take.run(blocks - 7 - (blocks - 7) / 2 * 2);
+    assert_eq!(take.bus.fault(), None);
+    let recorded = take.recorded();
+    assert_eq!(recorded.len(), expected.len());
+    let moved = recorded.iter().zip(&expected).position(|(a, b)| a != b);
+    assert_eq!(moved, None, "the first different frame");
+    assert_eq!(launches(take.events()), expected_launches);
+}

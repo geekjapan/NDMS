@@ -14,6 +14,8 @@ pub use articulation::{articulation_buffer_check, articulation_pending_check};
 pub use bend_route::BendRoute;
 pub use pedal::PedalRoutes;
 
+use std::hash::Hasher;
+
 use ndms_project::ProjectDocument;
 use ndms_transport::TempoMap;
 
@@ -258,6 +260,7 @@ struct Slot {
     scene: usize,
     content: SlotContent,
     rules: player::SlotRules,
+    voices: u64,
 }
 
 /// A reversible note-only update for one Session slot. Prepare outside the audio callback.
@@ -270,6 +273,7 @@ pub struct SlotNotes {
     notes: Vec<clip::Note>,
     max_shift_ms: f64,
     tail: f64,
+    voices: u64,
 }
 
 impl SlotNotes {
@@ -303,12 +307,21 @@ impl SlotNotes {
             notes: clip.notes,
             max_shift_ms: clip.max_shift_ms,
             tail: clip.tail,
+            voices: slot.voices,
         })
     }
 
     pub fn target(&self) -> (usize, usize) {
         (self.track, self.scene)
     }
+}
+
+fn voices<'a>(clips: impl IntoIterator<Item = &'a clip::Clip>) -> u64 {
+    let mut hash = std::hash::DefaultHasher::new();
+    for clip in clips {
+        clip.hash_voices(&mut hash);
+    }
+    hash.finish()
 }
 
 impl Slot {
@@ -343,6 +356,7 @@ struct Track {
     no_stop: Vec<usize>,
     channels: u16,
     controllers: Vec<clip::Controller>,
+    arrangement_voices: u64,
 }
 
 impl Track {

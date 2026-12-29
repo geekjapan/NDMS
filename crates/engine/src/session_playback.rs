@@ -811,6 +811,38 @@ impl Renderer {
         }
     }
 
+    /// Continue launches, slot phases and the scene clock on a graph whose tracks were added,
+    /// deleted or moved, or whose slots were edited. The tempo and scene rows must be the same.
+    /// Call it after `seek_for_graph_install`.
+    ///
+    /// Notes that changed are released and started again. The caller moves the other voices, or
+    /// calls `chase_session_notes` for a track whose voices stay behind.
+    pub fn continue_session_tracks_from(
+        &mut self,
+        previous: &mut Self,
+        tracks: &crate::TrackMap,
+    ) -> bool {
+        if self.sample_rate != previous.sample_rate {
+            return false;
+        }
+        let (Some(midi), Some(old)) = (&mut self.midi, &mut previous.midi) else {
+            return false;
+        };
+        if !midi.continue_session_tracks(old, tracks) {
+            return false;
+        }
+        self.set_sample_phase(previous.tempo.sample_phase());
+        self.continue_playhead_from(previous);
+        true
+    }
+
+    /// Start the sounding notes of a track again on this graph's instrument.
+    pub fn chase_session_notes(&mut self, track: usize) {
+        if let Some(midi) = &mut self.midi {
+            midi.player.chase_track(track);
+        }
+    }
+
     /// Continue launches and slot phase after a same-generation mute, solo, or articulation map edit.
     pub fn continue_session_from(&mut self, previous: &mut Self) -> bool {
         self.continue_session_rows(previous, None)

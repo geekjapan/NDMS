@@ -1170,6 +1170,36 @@ impl MidiRender {
         true
     }
 
+    pub(crate) fn continue_session_tracks(
+        &mut self,
+        previous: &mut Self,
+        tracks: &crate::TrackMap,
+    ) -> bool {
+        if previous.mode != Schedule::Session
+            || !previous.player.rebind_session_tracks(
+                &previous.timeline,
+                &self.timeline,
+                &mut self.player,
+                |track| tracks.previous(track),
+            )
+        {
+            return false;
+        }
+        std::mem::swap(&mut self.player, &mut previous.player);
+        std::mem::swap(&mut self.preview_releases, &mut previous.preview_releases);
+        self.preview_releases.retain_mut(|event| {
+            let next = tracks.next(event.track);
+            next.map(|track| event.track = track).is_some()
+        });
+        let last = |event: &MidiEvent| event.kind == MidiEventKind::AllNotesOff;
+        self.preview_releases
+            .sort_unstable_by_key(|event| (event.track, event.channel, last(event)));
+        self.mode = Schedule::Session;
+        self.dispatched_stops = previous.dispatched_stops;
+        self.seam = previous.seam;
+        true
+    }
+
     pub(crate) fn can_continue_hosted_attach_from(
         &self,
         previous: &Self,
