@@ -900,4 +900,81 @@ pub(super) mod tests {
         editor::text_position(&out.shapes, "Target B4");
         editor::text_position(&out.shapes, "Output B4");
     }
+
+    fn select(ctx: &Context, song: &ProjectSession, label: &str) -> Vec<Command> {
+        let output = frame(ctx, song, vec![]).0;
+        click(ctx, song, editor::text_position(&output.shapes, label))
+    }
+
+    #[test]
+    fn auto_shift_follow_shows_the_source_and_switches_to_midi_with_one_undo() {
+        let ctx = editor::test_context();
+        let mut song=ProjectSession::new(ndms_project::ProjectDocument::new().with_manifest(serde_json::json!({
+            "formatVersion":39,"tracks":[
+                {"type":0,"name":"Lead","devices":[{"builtinKind":10}]},
+                {"type":0,"name":"Audio only"},
+                {"type":1,"name":"Guide","instrument":{"kind":0},"midiEffects":[{"kind":2,"params":[2,3]}]}
+            ]
+        })).unwrap());
+        let initial = song.document().manifest().clone();
+        assert!(select(&ctx, &song, "Scale").is_empty());
+        let commands = select(&ctx, &song, "Follow Scale");
+        song.apply(song.stamp(), &commands).unwrap();
+        let followed = song.document().manifest().clone();
+        let labels = frame(&ctx, &song, vec![]).0;
+        for label in ["D", "Dorian", "Guide"] {
+            editor::text_position(&labels.shapes, label);
+        }
+        assert!(select(&ctx, &song, "MIDI").is_empty());
+        assert!(select(&ctx, &song, "No source").is_empty());
+        let popup = frame(&ctx, &song, vec![]).0;
+        for label in ["Lead", "Audio only"] {
+            assert!(editor::find_text_position(&popup.shapes, label).is_none());
+        }
+        let commands = select(&ctx, &song, "Guide");
+        song.apply(song.stamp(), &commands).unwrap();
+        let routed = song.document().manifest().clone();
+        let fx = &routed["tracks"][0]["devices"][0];
+        assert_eq!(fx["sidechainSource"], 2);
+        assert_eq!(fx["params"][SOURCE], 1.);
+        assert_eq!(fx["params"][9], 1.);
+        song.undo(song.stamp()).unwrap();
+        assert_eq!(song.document().manifest(), &followed);
+        song.undo(song.stamp()).unwrap();
+        assert_eq!(song.document().manifest(), &initial);
+        song.redo(song.stamp()).unwrap();
+        song.redo(song.stamp()).unwrap();
+        let loaded = super::super::tests::reopen(&song);
+        assert_eq!(loaded.document().manifest()["tracks"], routed["tracks"]);
+        let ctx = editor::test_context();
+        let labels = frame(&ctx, &loaded, vec![]).0;
+        editor::text_position(&labels.shapes, "Guide");
+        editor::text_position(&labels.shapes, "Scale target");
+    }
+
+    #[test]
+    fn auto_shift_detect_and_missing_scale_are_editable_without_an_observer() {
+        let ctx = editor::test_context();
+        let mut song = session(10);
+        let controls = frame(&ctx, &song, vec![]).0;
+        for label in ["Low", "High", "Sensitivity"] {
+            editor::text_position(&controls.shapes, label);
+        }
+        let commands = select(&ctx, &song, "Skip sibilants");
+        song.apply(song.stamp(), &commands).unwrap();
+        assert!(select(&ctx, &song, "Scale").is_empty());
+        let commands = select(&ctx, &song, "Follow Scale");
+        song.apply(song.stamp(), &commands).unwrap();
+        editor::text_position(&frame(&ctx, &song, vec![]).0.shapes, "No Scale device");
+        let p = &song.document().manifest()["tracks"][0]["devices"][0]["params"];
+        assert_eq!(p[16], 1.);
+        assert_eq!(p[9], 1.);
+        assert!(select(&ctx, &song, "Major").is_empty());
+        let commands = select(&ctx, &song, "Custom");
+        song.apply(song.stamp(), &commands).unwrap();
+        assert_eq!(
+            song.document().manifest()["tracks"][0]["devices"][0]["params"][CUSTOM],
+            1.
+        );
+    }
 }
