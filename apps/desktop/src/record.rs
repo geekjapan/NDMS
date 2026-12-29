@@ -267,13 +267,7 @@ impl RecordingState {
         Some((selected, channels))
     }
 
-    #[cfg(all(
-        test,
-        any(
-            target_os = "macos",
-            all(target_os = "linux", target_pointer_width = "64")
-        )
-    ))]
+    #[cfg(test)]
     pub(crate) fn set_test_count_in(&mut self, bars: u8) {
         self.settings.count_in_bars = bars;
     }
