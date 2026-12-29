@@ -97,6 +97,46 @@ parameters! {
     aenvexp: 0.0, "normalized";
 }
 
+fn control(index: usize) -> Option<fn(&mut Params) -> &mut f32> {
+    Some(match index {
+        0 => |p| &mut p.tune,
+        1 => |p| &mut p.glide,
+        3 => |p| &mut p.modmix,
+        7 => |p| &mut p.drift,
+        14 => |p| &mut p.unidetune,
+        15 => |p| &mut p.volume,
+        17 => |p| &mut p.velvca,
+        18 => |p| &mut p.velvcf,
+        19 => |p| &mut p.bend,
+        20 => |p| &mut p.modwheel,
+        24 => |p| &mut p.o2tune,
+        27 => |p| &mut p.o3tune,
+        29 => |p| &mut p.mix1lvl,
+        31 => |p| &mut p.mix2lvl,
+        33 => |p| &mut p.mix3lvl,
+        35 => |p| &mut p.noiselvl,
+        38 => |p| &mut p.extlvl,
+        40 => |p| &mut p.feedback,
+        41 => |p| &mut p.cutoff,
+        42 => |p| &mut p.emph,
+        43 => |p| &mut p.contour,
+        46 => |p| &mut p.fattack,
+        47 => |p| &mut p.fdecay,
+        48 => |p| &mut p.fsustain,
+        49 => |p| &mut p.aattack,
+        50 => |p| &mut p.adecay,
+        51 => |p| &mut p.asustain,
+        52 => |p| &mut p.fdcurve,
+        53 => |p| &mut p.frcurve,
+        55 => |p| &mut p.adcurve,
+        56 => |p| &mut p.arcurve,
+        _ => return None,
+    })
+}
+pub(super) fn automatable(index: usize) -> bool {
+    control(index).is_some()
+}
+
 pub(crate) const REGISTRATION: Registration = Registration {
     category: "instrument",
     kind: 13,
@@ -239,45 +279,11 @@ impl Monolith {
             decode_params(bytes, &mut values, true)?;
         }
         let params = Params::read(values);
-        let contour = |[a, d, s, dc, rc, exp]: [f32; 6]| {
-            let attack = rate(a, 0.001, 10.0, sample_rate);
-            let decay = rate(d, 0.004, 20.0, sample_rate);
-            let exp = if exp >= 0.5 { 0.6 } else { 0.0 };
-            Adsr {
-                attack,
-                decay,
-                sustain: s,
-                release: if params.decayon > 0.5 {
-                    decay
-                } else {
-                    (1.0 / (0.004 * sample_rate)) as f32
-                },
-                bends: [
-                    exp,
-                    ((dc - 0.5) * 2.0 + exp).clamp(-1.0, 1.0),
-                    ((rc - 0.5) * 2.0 + exp).clamp(-1.0, 1.0),
-                ],
-            }
-        };
         // A-440 is editor state in Nota and does not enter the audio path.
         let _ = params.a440;
         Ok(Self {
-            amp: contour([
-                params.aattack,
-                params.adecay,
-                params.asustain,
-                params.adcurve,
-                params.arcurve,
-                params.aenvexp,
-            ]),
-            filter: contour([
-                params.fattack,
-                params.fdecay,
-                params.fsustain,
-                params.fdcurve,
-                params.frcurve,
-                params.fenvexp,
-            ]),
+            amp: params.amp(sample_rate),
+            filter: params.filter(sample_rate),
             bend: params.bend,
             mod_wheel: params.modwheel,
             voice: Voice::default(),
@@ -351,7 +357,70 @@ impl Monolith {
     }
 }
 
+impl Params {
+    fn contour(&self, sample_rate: f64, [a, d, s, dc, rc, exp]: [f32; 6]) -> Adsr {
+        let attack = rate(a, 0.001, 10.0, sample_rate);
+        let decay = rate(d, 0.004, 20.0, sample_rate);
+        let exp = if exp >= 0.5 { 0.6 } else { 0.0 };
+        Adsr {
+            attack,
+            decay,
+            sustain: s,
+            release: if self.decayon > 0.5 {
+                decay
+            } else {
+                (1.0 / (0.004 * sample_rate)) as f32
+            },
+            bends: [
+                exp,
+                ((dc - 0.5) * 2.0 + exp).clamp(-1.0, 1.0),
+                ((rc - 0.5) * 2.0 + exp).clamp(-1.0, 1.0),
+            ],
+        }
+    }
+    fn amp(&self, sr: f64) -> Adsr {
+        self.contour(
+            sr,
+            [
+                self.aattack,
+                self.adecay,
+                self.asustain,
+                self.adcurve,
+                self.arcurve,
+                self.aenvexp,
+            ],
+        )
+    }
+    fn filter(&self, sr: f64) -> Adsr {
+        self.contour(
+            sr,
+            [
+                self.fattack,
+                self.fdecay,
+                self.fsustain,
+                self.fdcurve,
+                self.frcurve,
+                self.fenvexp,
+            ],
+        )
+    }
+}
+
 impl VoiceEngine for Monolith {
+    fn set_automated_parameter(&mut self, index: usize, value: f32) {
+        let Some(control) = control(index) else {
+            return;
+        };
+        *control(&mut self.params) = value;
+        match index {
+            19 => self.bend = value,
+            20 => self.mod_wheel = value,
+            46..=48 | 52 | 53 => self.filter = self.params.filter(self.sample_rate),
+            49..=51 | 55 | 56 => self.amp = self.params.amp(self.sample_rate),
+            _ => {}
+        }
+    }
+
     fn synth_scope(&self) -> Option<SynthScope> {
         Some(SynthScope::EnvelopePair(self.envelope_trace))
     }

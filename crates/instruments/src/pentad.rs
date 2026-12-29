@@ -120,7 +120,15 @@ parameters! {
     AEnvExp => ("aenvexp", 1.0),
 }
 
+pub(super) fn automatable(index: usize) -> bool {
+    matches!(index,0..=3 | 11 | 15..=20 | 29 | 37 | 40 | 42 | 44 | 47..=59 | 63 | 65 | 71 | 72 | 76 | 77)
+}
+
 pub(crate) fn supports_live_parameter(index: usize) -> bool {
+    automatable(index) || envelope_parameter(index)
+}
+
+fn envelope_parameter(index: usize) -> bool {
     (Param::FAttack as usize..=Param::ARelease as usize).contains(&index)
         || (Param::FDCurve as usize..=Param::AEnvExp as usize).contains(&index)
         || index == Param::ReleaseOn as usize
@@ -655,13 +663,50 @@ const SYNC_BEATS: [f32; 14] = [
     0.125,
 ];
 
+fn release_frames(release: f32, native: bool, sr: f64) -> u64 {
+    let span = if native {
+        f64::from(release * 0.25) * -3e-5_f64.ln()
+    } else {
+        f64::from(release)
+    };
+    (span * 1.2 * sr).ceil() as u64 + 16_384 + (0.004 * sr).max(1.) as u64
+}
+
+pub(super) fn automation_release(peak: f32, sr: f64) -> u64 {
+    release_frames(exp_map(peak, 0.002, 15.) as f32, true, sr)
+}
+
 fn seed_of(value: f32) -> u32 {
     (value * 16_777_215.0).round() as u32
 }
 
 impl VoiceEngine for Pentad {
+    fn set_automated_parameter(&mut self, index: usize, value: f32) {
+        if automatable(index) {
+            self.set_live_parameter(index, value);
+        }
+    }
+
     fn set_live_parameter(&mut self, index: usize, value: f32) {
+        if index == Param::ModWheel as usize {
+            self.mod_wheel = value;
+        }
+        if self.parameters[index] == value {
+            return;
+        }
         self.parameters[index] = value;
+        if !envelope_parameter(index) {
+            match index {
+                16 => self.control.spread = value,
+                17 => self.control.velocity_amp = value,
+                18 => self.control.velocity_filter = value,
+                19 => self.control.pressure_cutoff = if value > 0. { 4. * value } else { 2. },
+                29 => self.control.duty[0] = value,
+                37 => self.control.duty[1] = value,
+                _ => {}
+            }
+            return;
+        }
         self.control.filter_env = envelope_model(&self.parameters, false);
         self.control.amp_env = envelope_model(&self.parameters, true);
         for voice in &mut self.voices {
@@ -778,14 +823,11 @@ impl VoiceEngine for Pentad {
     }
 
     fn tail_frames(&self) -> u64 {
-        let release = self.control.amp_env.time[2];
-        let native = self.control.amp_env.is_native();
-        let span = if native {
-            f64::from(release * 0.25) * -3e-5_f64.ln()
-        } else {
-            f64::from(release)
-        };
-        (span * 1.2 * self.sample_rate).ceil() as u64 + 16_384 + u64::from(self.control.fade)
+        release_frames(
+            self.control.amp_env.time[2],
+            self.control.amp_env.is_native(),
+            self.sample_rate,
+        )
     }
 
     fn set_samples_per_beat(&mut self, value: f64) {
