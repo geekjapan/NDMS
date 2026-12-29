@@ -23,8 +23,8 @@ impl super::focus::Scope {
                 let owner = id.with("edit-owner");
                 let preview = id.with("drag");
                 let stale = ui
-                    .data(|d| d.get_temp::<Stamp>(owner))
-                    .is_some_and(|s| Some(s) != self.stamp);
+                    .data(|d| d.get_temp::<(Stamp, Quantity)>(owner))
+                    .is_some_and(|(s, scale)| Some(s) != self.stamp || scale != quantity);
                 let cancel = stale || ui.input(|i| !i.focused || i.key_pressed(Key::Escape));
                 if cancel {
                     ui.memory_mut(|m| m.surrender_focus(id));
@@ -100,10 +100,10 @@ impl super::focus::Scope {
                     if let Some(stamp) = self.stamp
                         && !cancel
                     {
-                        ui.data_mut(|d| d.insert_temp(owner, stamp));
+                        ui.data_mut(|d| d.insert_temp(owner, (stamp, quantity)));
                     }
                 } else {
-                    ui.data_mut(|d| d.remove::<Stamp>(owner));
+                    ui.data_mut(|d| d.remove::<(Stamp, Quantity)>(owner));
                 }
                 if cancel {
                     return (None, response, None);

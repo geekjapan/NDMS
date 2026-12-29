@@ -405,12 +405,12 @@ mod tests {
                 graph.center().y,
             )
         };
-        let nyquist = 0.5 * 500.0 * 46.08_f64.powf(0.35);
+        let nyquist = 0.5 * 500.0 * 42.336_f64.powf(0.35);
         let edits = drag(&ctx, &song, at(nyquist), at(2_000.0));
         assert!(
             matches!(&edits[..], [
             Command::SetDeviceParameter { index: RATE, value, .. }
-        ] if (*value - 8.0_f64.ln() / 46.08_f64.ln()).abs() < 1e-5),
+        ] if (*value - 8.0_f64.ln() / 42.336_f64.ln()).abs() < 1e-5),
             "{edits:?}"
         );
         let filter = 200.0 * 100.0_f64.powf(0.85);

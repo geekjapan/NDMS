@@ -238,7 +238,7 @@ fn crush_graph_types_bits_and_rate_in_two_steps_with_save_and_redo() {
     );
     for (text, index, expected, end) in [
         ("12 bit", 0, 11.0 / 23.0, egui::Key::Tab),
-        ("8 kHz", 1, 16f64.ln() / 46.08f64.ln(), egui::Key::Enter),
+        ("8 kHz", 1, 16f64.ln() / 42.336f64.ln(), egui::Key::Enter),
     ] {
         frame(&ctx, &song, vec![]);
         assert!(ctx.wants_keyboard_input(), "{text}");
@@ -259,7 +259,7 @@ fn crush_graph_types_bits_and_rate_in_two_steps_with_save_and_redo() {
     let reopened = reopen(&song);
     editor::text_position(
         &frame(&ctx, &reopened, vec![]).0.shapes,
-        "12.0 bit · 8000 Hz · 6.0 samples/hold",
+        "12.0 bit · 8000 Hz · 5.5 samples/hold",
     );
 }
 
@@ -485,7 +485,7 @@ fn crush_and_shifter_general_fields_type_units_tab_and_preserve_raw_values() {
             "13.7 bit",
             [
                 ("8 bit", 0, 7.0 / 23.0),
-                ("4 kHz", 1, 8.0_f64.ln() / 46.08_f64.ln()),
+                ("4 kHz", 1, 8.0_f64.ln() / 42.336_f64.ln()),
             ],
         ),
         (30, "0 st", [("−12 st", 1, 0.25), ("25 ct", 2, 0.625)]),
@@ -837,9 +837,9 @@ fn f2014_tab_crosses_graph_and_knob_rows_in_both_directions() {
         ("", 0, 0., Modifiers::SHIFT),
         ("-7 dB", 9, 5.0 / 24., Modifiers::NONE),
         ("11 bits", 0, 10. / 23., Modifiers::NONE),
-        ("8 kHz", 1, 16_f64.ln() / 46.08_f64.ln(), Modifiers::NONE),
+        ("8 kHz", 1, 16_f64.ln() / 42.336_f64.ln(), Modifiers::NONE),
         ("8 bits", 0, 7. / 23., Modifiers::SHIFT),
-        ("2 kHz", 1, 4_f64.ln() / 46.08_f64.ln(), Modifiers::NONE),
+        ("2 kHz", 1, 4_f64.ln() / 42.336_f64.ln(), Modifiers::NONE),
     ] {
         frame(&ctx, &song, vec![]);
         assert!(ctx.wants_keyboard_input(), "{text}");
@@ -1054,5 +1054,57 @@ fn f2014_filter_edges_and_decay_handles_take_typed_frequencies_and_times() {
         Some("Sidechain"),
         |r| r.left_center() + egui::vec2(10., 0.),
         &[("250 Hz", 13, 250.), ("1.5", 18, 1.5), ("4k", 14, 4000.)],
+    );
+}
+
+#[test]
+fn f2014_crush_uses_observed_sample_rate_and_consistent_offline_units() {
+    use ndms_effects::{Effect, ProcessContext};
+    let mut effect = Effect::prepare(&serde_json::json!({"builtinKind":12}), 96_000, 256).unwrap();
+    let observer = effect.enable_observation().unwrap();
+    effect.process(
+        &mut [[0.0; 2]; 256],
+        ProcessContext {
+            start_frame: 0,
+            beat: 0.,
+            bpm: 120.,
+            playing: true,
+            beats_per_bar: 4.,
+            sidechain: None,
+        },
+    );
+    for (live, rate) in [(Some((96000., &observer)), 96000_f64), (None, 44100.)] {
+        let ctx = editor::test_context();
+        let mut song = session(12);
+        let original = song.document().manifest().clone();
+        let draw = |song: &ProjectSession, events| frame_with_live(&ctx, song, events, 330., live);
+        let at = plot(&draw(&song, vec![]).0).center();
+        draw(&song, click(at, PointerButton::Primary, Modifiers::ALT));
+        draw(&song, vec![]);
+        draw(&song, key(egui::Key::Tab, Modifiers::NONE));
+        draw(&song, vec![]);
+        draw(&song, vec![Event::Text("8 kHz".into())]);
+        let edits = draw(&song, key(egui::Key::Enter, Modifiers::NONE)).1;
+        let expected = 16f64.log(rate * 0.48 / 500.);
+        assert!(
+            matches!(&edits[..],[Command::SetDeviceParameter{index:1,value,..}] if (*value-expected).abs()<1e-6),
+            "{rate} {edits:?}"
+        );
+        song.apply(song.stamp(), &edits).unwrap();
+        song.undo(song.stamp()).unwrap();
+        assert_eq!(song.document().manifest(), &original);
+        song.redo(song.stamp()).unwrap();
+        let view = draw(&reopen(&song), vec![]).0;
+        assert!(view.shapes.iter().any(|shape|matches!(&shape.shape, Shape::Text(text) if text.galley.text().ends_with(&format!("8000 Hz · {:.1} samples/hold",rate/8000.)))));
+    }
+}
+
+#[test]
+fn f2014_vocoder_edges_take_frequencies_at_the_markers() {
+    type_graph(
+        26,
+        None,
+        |r| egui::pos2(egui::lerp(r.x_range(), fraction(80.) as f32), r.center().y),
+        &[("200 Hz", 1, 10f64.log(50.)), ("5 kHz", 2, 2.5f64.log(10.))],
     );
 }

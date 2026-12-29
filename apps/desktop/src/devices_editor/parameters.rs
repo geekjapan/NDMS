@@ -423,7 +423,7 @@ pub(super) fn parameters(
                     (12, 8 | 11 | 12) | (18, 2 | 7) | (30, 5 | 7 | 8 | 14 | 20 | 25 | 30 | 33) => {
                         Control::Toggle
                     }
-                    _ => Quantity::effect(kind, index, 48_000.0)
+                    _ => Quantity::effect(kind, index, units::CRUSH_DEFAULT_RATE)
                         .map_or(Control::Number { integral: false }, |unit| {
                             Control::Physical(unit, f64::from(p.default))
                         }),

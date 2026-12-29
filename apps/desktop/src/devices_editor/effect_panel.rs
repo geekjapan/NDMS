@@ -117,6 +117,11 @@ pub(super) fn show(
     let (rate, count) = live.map_or((48_000.0, 0), |(rate, observer)| {
         (rate, observer.read_desktop_scope(&mut samples))
     });
+    let rate = if kind == 12 {
+        super::parameters::units::crush_rate(live.map_or(0., |(rate, _)| rate))
+    } else {
+        rate
+    };
     let stamp = session.stamp();
     let mut panel = Panel {
         card,

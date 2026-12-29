@@ -10,7 +10,17 @@ pub(in crate::devices_editor) const BEATS: [&str; 13] = [
 
 pub(in crate::devices_editor) const WOW_SYNC_NAMES: [&str; 6] =
     ["4 bars", "2 bars", "1 bar", "1/2", "1/4", "1/8"];
-#[derive(Clone, Copy)]
+pub(in crate::devices_editor) const CRUSH_DEFAULT_RATE: f64 = 44_100.0;
+
+pub(in crate::devices_editor) fn crush_rate(rate: f64) -> f64 {
+    if rate.is_finite() && rate * 0.48 > 500. {
+        rate
+    } else {
+        CRUSH_DEFAULT_RATE
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
 pub(in crate::devices_editor) enum Quantity {
     Native(&'static str, usize),
     Linear(f64, f64, &'static str, usize),
@@ -57,7 +67,7 @@ impl Quantity {
             (10, 33) => Log(5., 800., "ms", 1),
             (10, 34) => Linear(0., 6., "st", 1),
             (12, 0) => Linear(1., 24., "bit", 1),
-            (12, 1) => Log(500., rate * 0.48, "Hz", 0),
+            (12, 1) => Log(500., crush_rate(rate) * 0.48, "Hz", 0),
             (12, 6) => Log(200., 20_000., "Hz", 0),
             (12, 9) | (18, 3) => Linear(-12., 12., "dB", 1),
             (12, 10) => Linear(-12., 24., "dB", 1),

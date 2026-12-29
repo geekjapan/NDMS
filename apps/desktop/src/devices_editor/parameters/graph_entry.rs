@@ -20,7 +20,7 @@ pub(in crate::devices_editor) enum Edit<'a> {
 #[derive(Clone)]
 struct Entry {
     handle: usize,
-    draft: Option<String>,
+    draft: Option<(String, String)>,
 }
 
 pub(in crate::devices_editor) fn option_clicked(ui: &Ui, response: &Response) -> bool {
@@ -124,12 +124,15 @@ pub(in crate::devices_editor) fn show(
     let mut changed = false;
     if let Some(Entry { handle, draft }) = active
         && let Some(description) = fields.get(handle)
+        && draft
+            .as_ref()
+            .is_none_or(|(initial, _)| *initial == description.initial)
         && let Some(bounds) = anchor(description.center, rect.intersect(ui.clip_rect()))
         && ui.input(|input| input.focused && !input.key_pressed(Key::Escape))
     {
         let starting = draft.is_none();
         let initial = &description.initial;
-        let mut draft = draft.unwrap_or_else(|| initial.clone());
+        let mut draft = draft.map_or_else(|| initial.clone(), |(_, text)| text);
         if starting {
             select_all(ui, field, &draft);
             ui.memory_mut(|memory| {
@@ -177,7 +180,7 @@ pub(in crate::devices_editor) fn show(
                         frame,
                         Entry {
                             handle,
-                            draft: Some(draft),
+                            draft: Some((initial.clone(), draft)),
                         },
                     ),
                 )
