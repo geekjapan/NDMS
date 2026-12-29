@@ -114,6 +114,28 @@ impl Source {
         Ok(Some(preset))
     }
 
+    /// Nota appends the effect, then moves it to its place (DeviceInsertService.Place).
+    fn insert_on_master(
+        &self,
+        session: &ProjectSession,
+        index: usize,
+    ) -> Result<Vec<Command>, String> {
+        let append = match self {
+            Self::PluginPreset { .. } => {
+                return Ok(vec![self.insert(session, TrackId::MASTER, index)?]);
+            }
+            Self::Plugin(_, plugin_id, name) => Command::AppendMasterHostedEffect {
+                plugin_id: *plugin_id,
+                name: name.clone(),
+            },
+            _ => Command::AppendMasterBuiltinEffect {
+                kind: self.builtin().expect("built-in Master effect"),
+                preset: self.patch()?,
+            },
+        };
+        Ok(vec![append, Command::PlaceMasterEffect { index }])
+    }
+
     pub(super) fn insert(
         &self,
         session: &ProjectSession,
@@ -253,16 +275,20 @@ impl Target {
     fn accepts(self, session: &ProjectSession, source: &Source) -> bool {
         let stage = source.stage();
         match self {
+            Self::Master
+            | Self::Track {
+                track: TrackId::MASTER,
+                ..
+            } => {
+                stage == DeviceKind::Audio
+                    && (source.plugin().is_some()
+                        || source.builtin().is_some_and(|kind| kind != 28))
+            }
             Self::Track { track, .. } => unfrozen_track_node(session, track)
                 .is_some_and(|node| stage == DeviceKind::Audio || node["type"] == 1),
             Self::Rack { track, rack } => {
                 (track == TrackId::MASTER || unfrozen_track_node(session, track).is_some())
                     && rack.accepts(source)
-            }
-            Self::Master => {
-                stage == DeviceKind::Audio
-                    && (source.plugin().is_some()
-                        || source.builtin().is_some_and(|kind| kind != 28))
             }
             Self::NewAudioTrack => matches!(
                 source,
@@ -448,16 +474,9 @@ impl Request {
                 created_track = Some(track);
             }
             Target::Master => {
-                commands.push(match &self.source {
-                    Source::Plugin(_, plugin_id, name) => Command::AppendMasterHostedEffect {
-                        plugin_id: *plugin_id,
-                        name: name.clone(),
-                    },
-                    _ => Command::AppendMasterBuiltinEffect {
-                        kind: self.source.builtin().expect("built-in Master effect"),
-                        preset: self.source.patch()?,
-                    },
-                });
+                let end =
+                    stage_values(&session.document().manifest()["master"], DeviceKind::Audio).len();
+                commands.extend(self.source.insert_on_master(session, end)?);
             }
             Target::Rack { rack, .. } => {
                 self.place_in_rack(session, rack, &mut commands, &mut confirmation)?;
@@ -466,7 +485,12 @@ impl Request {
                 track, placement, ..
             } => {
                 let stage = self.source.stage();
-                let node = track_node(session, track).expect("accepted track");
+                let master = track == TrackId::MASTER;
+                let node = if master {
+                    &session.document().manifest()["master"]
+                } else {
+                    track_node(session, track).expect("accepted track")
+                };
                 if stage == DeviceKind::Instrument {
                     self.instrument(
                         session,
@@ -511,8 +535,12 @@ impl Request {
                             index
                         }
                     };
-                    commands.push(self.source.insert(session, track, index)?);
-                    self.apply_preset(track, index, &mut commands)?;
+                    if master {
+                        commands.extend(self.source.insert_on_master(session, index)?);
+                    } else {
+                        commands.push(self.source.insert(session, track, index)?);
+                        self.apply_preset(track, index, &mut commands)?;
+                    }
                 }
             }
         }
@@ -1008,6 +1036,8 @@ pub(crate) fn highlight(ui: &Ui, rect: Rect, insert_at: Option<f32>) {
 
 #[cfg(test)]
 mod grain_tests;
+#[cfg(test)]
+mod master_tests;
 
 #[cfg(test)]
 mod tests {

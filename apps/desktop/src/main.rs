@@ -1882,7 +1882,7 @@ impl Desktop {
             return;
         };
         let selected = match plan.target {
-            Target::Track { track, scene, .. } => {
+            Target::Track { track, scene, .. } if track != TrackId::MASTER => {
                 workspace.arrangement.select(track);
                 Some((track, scene))
             }
@@ -1894,7 +1894,7 @@ impl Desktop {
                 workspace.arrangement.select_added_track(track);
                 (track, 0)
             }),
-            Target::Master | Target::Rack { .. } => {
+            Target::Master | Target::Track { .. } | Target::Rack { .. } => {
                 workspace.arrangement.select_master();
                 None
             }

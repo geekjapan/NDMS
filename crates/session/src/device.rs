@@ -61,6 +61,17 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             list(master, "devices")?.push(row);
             edit.ids.master_audio_devices_mut().push(DeviceId::new());
         }
+        PlaceMasterEffect { index } => {
+            let last = edit.ids.master_audio_devices_mut().last().copied();
+            let device = last.ok_or(SessionError::InvalidEdit("the Master has no effect"))?;
+            apply(
+                edit,
+                &MoveMasterDeviceCard {
+                    device,
+                    index: *index,
+                },
+            )?;
+        }
         MoveDevice { device, index } | MoveMasterDeviceCard { device, index } => {
             let (owner, kind, slot, count) = if matches!(command, MoveMasterDeviceCard { .. }) {
                 let slot = edit

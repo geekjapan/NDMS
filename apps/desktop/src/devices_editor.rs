@@ -1192,7 +1192,7 @@ impl DeviceEditor {
                                 };
                                 let rect =
                                     self.chain_card(ui, card, chain, commands, dock, placement);
-                                if master || stage == DeviceKind::Instrument {
+                                if stage == DeviceKind::Instrument {
                                     device_drop::drop_on(
                                         ui,
                                         rect,
