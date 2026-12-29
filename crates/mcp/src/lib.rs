@@ -86,6 +86,7 @@ pub use tools::device::{
 };
 pub use tools::midi_routes::{
     MidiInputAvailability, MidiRouteView, ScriptMidiAccess, SelectedMidiInput, SelectedMidiOutput,
+    midi_input_name,
 };
 pub use tools::rhythm::{
     ScriptRhythmControlQuery, bind_script_rhythm_pattern, parse_script_rhythm_audition,

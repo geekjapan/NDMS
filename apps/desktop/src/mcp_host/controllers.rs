@@ -15,6 +15,8 @@ use crate::{
     midi_monitor::{ControllerInputScope, Monitor, ScriptControllerSnapshot},
 };
 
+mod inputs;
+
 struct ScriptGrant {
     lease: Arc<()>,
     reload_profiles: bool,
@@ -53,7 +55,8 @@ impl ScriptControllerRun {
 
 #[derive(Default)]
 pub(crate) struct Grants {
-    share: bool,
+    pub(super) share: bool,
+    performance: inputs::Inputs,
     pub(super) scripts: bool,
     input: Option<ControllerInputScope>,
     script_controls: Option<ScriptGrant>,
@@ -67,13 +70,25 @@ pub(crate) struct Grants {
 }
 
 impl Grants {
-    pub(super) fn show(&mut self, ui: &mut egui::Ui, scripting: bool) {
+    pub(super) fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        scripting: bool,
+        prefs: &crate::settings::Preferences,
+    ) {
         ui.checkbox(
             &mut self.share,
             "Share this controller input, loaded profile information, and the Session and device selections",
         );
         if self.share && self.input.is_none() {
-            ui.label("No MIDI input shared. Connect a uniquely named input, then turn sharing off and on.");
+            ui.label(
+                "For MIDI Learn, connect a uniquely named controller and turn sharing off and on.",
+            );
+        }
+        if self.share {
+            self.performance.show(ui, prefs);
+        } else {
+            self.performance = inputs::Inputs::default();
         }
         if self.share && scripting {
             ui.checkbox(&mut self.scripts, "Let approved local scripts read this project's shared MIDI input, recent activity, mappings, profiles and device focus");
@@ -363,15 +378,24 @@ impl Desktop {
         let grants = &mut self.mcp.host.controllers;
         let (Some(server), Some(workspace)) = (&mut self.mcp.server, &self.workspace) else {
             grants.sync_input(None);
+            grants.performance = inputs::Inputs::default();
             self.midi_monitor.sync_script_learn(None);
             return;
         };
         if !server.has_toolset("controllers") {
             grants.sync_input(None);
+            grants.performance = inputs::Inputs::default();
             self.midi_monitor.sync_script_learn(None);
             return;
         }
         let idle = !self.recording.busy() && self.modal.is_none() && self.after_export.is_none();
+        if grants.share {
+            grants
+                .performance
+                .sync(workspace.session.stamp().generation, &self.settings.current);
+        } else {
+            grants.performance = inputs::Inputs::default();
+        }
         if grants.share && !grants.sharing {
             self.midi_monitor.clear_shared_activity();
         }
@@ -417,12 +441,27 @@ impl Desktop {
             request.finish(Err(HostRequestError::Disconnected), stamp);
             return;
         }
-        let grants = &self.mcp.host.controllers;
+        let grants = &mut self.mcp.host.controllers;
         if !grants.share {
             request.finish(Err(HostRequestError::Denied), stamp);
             return;
         }
-        let result = if matches!(action, ControllerAction::ReloadProfiles) {
+        let result = if let ControllerAction::SetDevice { uid, enabled } = action
+            && uid.starts_with("performance-")
+        {
+            if !grants.change
+                || self.recording.busy()
+                || self.modal.is_some()
+                || self.after_export.is_some()
+                || self.settings.is_open()
+            {
+                Err(HostRequestError::Denied)
+            } else {
+                grants
+                    .performance
+                    .set_enabled(uid, *enabled, &mut self.settings.current)
+            }
+        } else if matches!(action, ControllerAction::ReloadProfiles) {
             let input = self.midi_monitor.controller_input_scope(&workspace.session);
             if !grants.change
                 || !grants.reload_profiles
@@ -459,12 +498,17 @@ impl Desktop {
                 ))
             }
         } else {
-            self.midi_monitor.mcp_controller(
-                action,
-                &workspace.session,
-                grants.physical_uid(),
-                grants.change,
-            )
+            self.midi_monitor
+                .mcp_controller(
+                    action,
+                    &workspace.session,
+                    grants.physical_uid(),
+                    grants.change,
+                )
+                .map(|mut response| {
+                    grants.performance.append(action, &mut response);
+                    response
+                })
         };
         request.finish(result.map(HostOutcome::Controller), stamp);
     }

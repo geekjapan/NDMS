@@ -92,6 +92,10 @@ impl Grants {
     }
 
     pub(crate) fn needs_midi_inventory(&self) -> bool {
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        if self.controllers.share {
+            return true;
+        }
         self.midi.sharing
     }
 
@@ -120,7 +124,8 @@ impl Grants {
         }
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         if server.has_toolset("controllers") {
-            self.controllers.show(ui, server.has_toolset("scripting"));
+            self.controllers
+                .show(ui, server.has_toolset("scripting"), preferences);
         }
         if server.has_toolset("instruments") {
             self.factory_kits.controls(ui);

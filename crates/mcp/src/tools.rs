@@ -365,7 +365,7 @@ static TOOLS: &[Tool] = &[
         "get_midi_activity",
         ["controllers"],
         ControllerView,
-        "Read note and CC activity on the owner-shared controller inputs."
+        "Read note and CC activity on shared inputs. Performance input rows include their device uid."
     ),
     tool!(
         "clear_midi_activity",
@@ -392,9 +392,9 @@ static TOOLS: &[Tool] = &[
         "list_midi_devices",
         ["controllers"],
         ControllerView,
-        "List only the owner-selected controller input and approved test ports."
+        "List explicitly shared performance inputs, the selected controller and approved test ports. Use the uid to change listening."
     ),
-    tool!("set_midi_device_enabled", ["controllers"], HostChange, "Start or stop monitoring an already connected, owner-shared input or an approved test port.", "uid":"string","enabled":"boolean"),
+    tool!("set_midi_device_enabled", ["controllers"], HostChange, "Start or stop listening to a shared MIDI device by uid. Performance input changes affect playback and recording.", "uid":"string","enabled":"boolean"),
     tool!(
         "list_controllers",
         ["controllers"],

@@ -38,9 +38,14 @@ pub enum MidiInputAvailability {
     Ambiguous,
 }
 
+/// Use the same display rules for explicitly shared routes and activity.
+pub fn midi_input_name(name: &str) -> &str {
+    port_label(name, "Selected MIDI input")
+}
+
 impl SelectedMidiInput {
     fn name(&self) -> &str {
-        port_label(&self.name, "Selected MIDI input")
+        midi_input_name(&self.name)
     }
 
     fn handle(&self) -> String {
