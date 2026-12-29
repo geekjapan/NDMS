@@ -24,17 +24,20 @@ pub(crate) struct MidiAutomation {
     pub(crate) rack_bounds: RackMidiBounds,
 }
 
+/// Chain, slot and parameter of a rack's MIDI child.
+type ChildParameter = (usize, usize, usize);
+
 /// Macro values are normalized. MIDI child lanes use the device's own units.
 /// Resolve both in the same write order as playback, including reversed ranges.
 #[derive(Default)]
-pub(crate) struct RackMidiBounds(std::collections::BTreeMap<(usize, usize, usize), [f32; 2]>);
+pub(crate) struct RackMidiBounds(std::collections::BTreeMap<ChildParameter, [f32; 2]>);
 
 /// The MIDI child that one mapping of a macro moves, and how far.
 fn mapped_child(
     rack: &RackState,
     mapping: &ndms_racks::MacroMapping,
     range: [f32; 2],
-) -> Option<Result<((usize, usize, usize), [f32; 2]), ()>> {
+) -> Option<Result<(ChildParameter, [f32; 2]), ()>> {
     let slot = usize::try_from(-1000 - i64::from(mapping.device)).ok()?;
     let (chain, param) = (mapping.chain as usize, mapping.parameter as usize);
     let child = rack.chains.get(chain)?.midi.get(slot)?;
