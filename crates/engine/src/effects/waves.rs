@@ -176,6 +176,8 @@ enum State {
 struct Dry {
     ring: Vec<Frame>,
     cursor: usize,
+    warming: usize,
+    eligible: bool,
 }
 
 impl Dry {
@@ -204,6 +206,7 @@ pub(crate) struct Waves {
     pub(crate) hosted: Option<Arc<crate::hosted::HostedClock>>,
     lanes: Vec<Lane>,
     dry: Vec<Vec<Dry>>,
+    bridge: Box<[Frame; MIX_FRAMES]>,
     schedule: Schedule,
     stats: Arc<Statistics>,
     timing: Timing,
@@ -267,10 +270,12 @@ impl Waves {
                             node: NodeId::Track(track),
                             slot: Some(slot),
                         };
-                        let delay = if eligible(id) { effects.latency(id) } else { 0 };
+                        let eligible = eligible(id);
+                        let delay = if eligible { effects.latency(id) } else { 0 };
                         Dry {
                             ring: vec![[0.0; 2]; delay],
-                            cursor: 0,
+                            eligible,
+                            ..Dry::default()
                         }
                     })
                     .collect()
@@ -284,6 +289,7 @@ impl Waves {
             hosted: None,
             lanes,
             dry,
+            bridge: Box::new([[0.0; 2]; MIX_FRAMES]),
             schedule: Schedule::default(),
             stats: Arc::default(),
             timing: Timing::default(),
@@ -337,6 +343,26 @@ impl Waves {
         for dry in self.dry.iter_mut().flatten() {
             dry.ring.fill([0.0; 2]);
             dry.cursor = 0;
+            dry.warming = 0;
+        }
+    }
+
+    // Only called for sample-aligned edits that keep the insert layout.
+    // The old graph keeps its mailboxes, including any reply still in flight.
+    pub(crate) fn continue_from(&mut self, old: &mut Self, effects: &Effects) {
+        std::mem::swap(&mut self.schedule, &mut old.schedule);
+        self.cooldown = old.cooldown;
+        for ((strip, previous), inserts) in
+            self.dry.iter_mut().zip(&mut old.dry).zip(&effects.tracks)
+        {
+            for ((dry, old), insert) in strip.iter_mut().zip(previous).zip(inserts) {
+                if dry.eligible && old.eligible && dry.ring.len() == old.ring.len() {
+                    std::mem::swap(dry, old);
+                    if matches!(insert, Some(Insert::OnWorker { .. })) {
+                        dry.warming = dry.ring.len();
+                    }
+                }
+            }
         }
     }
 
@@ -368,6 +394,12 @@ impl Waves {
                     .take()
                     .or_else(|| lane.mail.request.take())
             {
+                if job.failed
+                    && let NodeId::Track(track) = id.node
+                {
+                    let dry = &mut self.dry[track][id.slot.unwrap()];
+                    dry.warming = dry.ring.len();
+                }
                 lane.restore(effects, id, job);
             }
         }
@@ -423,6 +455,10 @@ impl Waves {
                     .copy_from_slice(&job.audio[..job.frames]);
                 self.stats.completed.fetch_add(1, Ordering::Relaxed);
             } else {
+                if let NodeId::Track(track) = id.node {
+                    let dry = &mut self.dry[track][id.slot.unwrap()];
+                    dry.warming = dry.ring.len();
+                }
                 self.stats.late.fetch_add(1, Ordering::Relaxed);
             }
             lane.restore(effects, id, job);
@@ -442,7 +478,15 @@ impl Waves {
     ) -> bool {
         let (tracks, routes) = inputs;
         let mut fault = false;
-        let phase = (active && batch.len() > 1).then(Instant::now);
+        // The last level of a key chain may have a single task. Its cost
+        // still contributes to total work and the longest task estimate.
+        let phase = match batch.get(0).0 {
+            EffectId {
+                node: NodeId::Track(track),
+                slot: Some(slot),
+            } if active && self.dry[track][slot].eligible => Some(Instant::now()),
+            _ => None,
+        };
         let helpers = if self.cooldown == 0 && phase.is_some() {
             self.schedule.helpers(self.lanes.len(), batch.len())
         } else {
@@ -471,17 +515,22 @@ impl Waves {
                 if let Some(Insert::OnWorker { reset, .. }) = &mut effects.tracks[track][slot] {
                     *reset = true;
                     dry.advance(frames, true);
+                    dry.warming = dry.ring.len();
                     self.stats.late.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
                 if index + 1 < end
                     && can_offer
+                    && dry.warming == 0
                     && matches!(self.lanes[offered].state, State::Idle(_))
                     && key.part.is_none()
                     && params.addressed_lanes().next().is_none()
                     && routes[track].is_empty()
-                    && effects.cv_writes.is_empty()
-                    && effects.active_parameter_previews.is_empty()
+                    && !effects.cv_writes.iter().any(|write| write.effect == id)
+                    && !effects
+                        .active_parameter_previews
+                        .iter()
+                        .any(|&index| effects.parameter_previews[index].effect == id)
                     && effects.clock.limit_span(start, frames.len()) == frames.len()
                     && effects.clock.session_meters.is_empty()
                     && let Some(Insert::Leaf(leaf)) = &effects.tracks[track][slot]
@@ -491,13 +540,21 @@ impl Waves {
                     dry.advance(frames, true);
                     offered += 1;
                 } else {
-                    dry.advance(frames, false);
+                    // After a missed input, refill the processor's own delay
+                    // while continuing to emit the matching delayed input.
+                    let warm = dry.warming.min(frames.len());
+                    let bridge = &mut self.bridge[..warm];
+                    bridge.copy_from_slice(&frames[..warm]);
+                    dry.advance(bridge, true);
+                    dry.warming -= warm;
+                    dry.advance(&mut frames[warm..], false);
                     let began = phase.map(|_| Instant::now());
                     fault |=
                         effects.process(id, start, frames, key, params, (tracks, &routes[track]));
                     if let Some(began) = began {
                         self.timing.task(began.elapsed());
                     }
+                    frames[..warm].copy_from_slice(bridge);
                 }
             }
             for index in 0..offered {
@@ -673,6 +730,59 @@ mod tests {
         parallel.disable_device_hybrid();
         assert!(!observer.stats(true).active);
         assert_eq!(render(&mut parallel, 0.1), render(&mut serial, 0.1));
+    }
+
+    #[test]
+    fn replacing_a_busy_graph_keeps_its_delayed_dry_until_the_new_insert_is_ready() {
+        let doc = ProjectDocument::new().with_manifest(json!({
+            "formatVersion":39,"tracks":[
+                {"cue":true,"mainOutput":-1,"devices":[{"builtinKind":1,"params":[-25,8,0.1,20,0,0,100,1]}]},
+                {"devices":[{"builtinKind":1}]}
+            ]
+        })).unwrap();
+        let prepare = || {
+            let mut renderer = Renderer::prepare(&doc, 48_000).unwrap();
+            renderer
+                .enable_device_workers(&doc, 0, None, Some(1))
+                .unwrap()
+                .unwrap();
+            renderer
+        };
+        let mut old = prepare();
+        let mut next = prepare();
+        old.process_device_with_track_monitor(
+            &mut [[0.0; 2]; 64],
+            None,
+            |_, _, _| {},
+            |_| {},
+            Some(&mut |track, _, frames| {
+                if track == 0 {
+                    frames[60] = [0.5; 2];
+                }
+                true
+            }),
+        )
+        .unwrap();
+        // The worker still owns the old processor. A graph handoff cannot
+        // wait for it, re-enter it, or copy its future wet reply.
+        let _held = old.effects.tracks[0][0].replace(Insert::OnWorker {
+            latency: 48,
+            reset: false,
+        });
+        assert!(next.continue_hosted_attach_from(&mut old, true));
+        assert_eq!(next.position(), 64);
+        let mut cue = [[0.0; 2]; 64];
+        for block in cue.chunks_mut(17) {
+            next.process_device_observed(
+                &mut [[0.0; 2]; 17][..block.len()],
+                Some(block),
+                |_, _, _| {},
+                |_| {},
+            )
+            .unwrap();
+        }
+        assert_eq!(cue[44], [0.5; 2]);
+        assert_eq!(cue.iter().filter(|s| **s != [0.0; 2]).count(), 1);
     }
 
     #[test]

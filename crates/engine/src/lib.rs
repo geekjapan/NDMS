@@ -1806,6 +1806,16 @@ impl Renderer {
         }
     }
 
+    fn continue_insert_audio(&mut self, previous: &mut Self) {
+        if let Some(old) = &mut previous.insert_waves {
+            old.reclaim(&mut previous.effects);
+            if let Some(next) = &mut self.insert_waves {
+                next.continue_from(old, &previous.effects);
+            }
+        }
+        self.effects.continue_unchanged(&mut previous.effects);
+    }
+
     /// Transfer audio state across a clip edit or a change to the instrument switch.
     /// Call only when the track layout and insert settings are unchanged.
     pub fn continue_sound_from(
@@ -1817,7 +1827,7 @@ impl Renderer {
         if self.sample_rate != previous.sample_rate || self.position != previous.position {
             return;
         }
-        self.effects.continue_unchanged(&mut previous.effects);
+        self.continue_insert_audio(previous);
         self.continue_live_preview(previous);
         if let Some(track) = bypassed_track
             && let (Some(TrackSource::Instrument(next)), Some(TrackSource::Instrument(old))) =
@@ -1898,7 +1908,7 @@ impl Renderer {
             return false;
         }
         next.chain.continue_grouped(&mut old.chain, 0, 0, 0, None);
-        self.effects.continue_unchanged(&mut previous.effects);
+        self.continue_insert_audio(previous);
         if let (Some(midi), Some(old)) = (&mut self.midi, &mut previous.midi) {
             midi.continue_parameter_edit(old, edit.track);
         }

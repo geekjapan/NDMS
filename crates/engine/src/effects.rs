@@ -881,6 +881,9 @@ impl Effects {
                                     && next.is_approved()
                                     && next.latency_frames() == 0
                             }
+                            (Some(Insert::Leaf(next)), Some(Insert::OnWorker { latency, .. })) => {
+                                next.latency_frames() == *latency
+                            }
                             (Some(next), Some(old)) => {
                                 std::mem::discriminant(next) == std::mem::discriminant(old)
                             }

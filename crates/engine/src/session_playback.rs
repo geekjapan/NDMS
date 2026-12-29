@@ -475,7 +475,7 @@ impl Renderer {
     pub fn continue_gate_audio(&mut self, previous: &mut Self) {
         if self.sample_rate == previous.sample_rate && self.position == previous.position {
             self.mixer.continue_delays(&mut previous.mixer);
-            self.effects.continue_unchanged(&mut previous.effects);
+            self.continue_insert_audio(previous);
         }
     }
 
