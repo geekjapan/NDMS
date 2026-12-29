@@ -2045,7 +2045,11 @@ impl Desktop {
                         let (clip, row) =
                             self.studio
                                 .clip_detail_data(&workspace.session, track, scene)?;
-                        Some((track, scene, clip, row))
+                        Some((
+                            (track, scene, clip, row),
+                            self.playback
+                                .pattern_slot_position(&workspace.session, track, scene),
+                        ))
                     });
             crate::editor::DetachedClip::Session(slot)
         } else {

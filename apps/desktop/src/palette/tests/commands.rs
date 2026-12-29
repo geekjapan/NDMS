@@ -622,3 +622,69 @@ fn f2154_script_key_guard_rechecks_selection_before_opening_a_window() {
         Some(track)
     );
 }
+
+#[test]
+fn f2154_palette_bounce_uses_the_selected_audio_destination_and_undo_redo() {
+    use std::time::{Duration, Instant};
+    let ctx = Context::default();
+    let mut app = desktop(&ctx);
+    let project=ndms_project::ProjectDocument::new().with_manifest(json!({"formatVersion":39,"tracks":[
+        {"type":1,"name":"Source","instrument":{"kind":0},"midiClips":[
+            {"startBeat":1,"lengthBeats":4,"notes":[{"pitch":60,"start":0.5,"length":2,"velocity":1.0}]}]},
+        {"type":0,"name":"Print"}
+    ]})).unwrap();
+    app.workspace = Some(Workspace::new(project, &ctx, false));
+    let ws = app.workspace.as_mut().unwrap();
+    let start = Instant::now();
+    while ws.assets.validation.is_none() {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        if ws.assets.poll() {
+            ws.refresh();
+        }
+        std::thread::yield_now();
+    }
+    let source = ws.session.track_id(0).unwrap();
+    let dest = ws.session.track_id(1).unwrap();
+    ws.arrangement.bounce_source = Some(crate::freeze::BounceSource {
+        tracks: vec![source],
+        beats: [2., 3.],
+    });
+    ws.arrangement.select(source);
+    let manifest = |app: &Desktop| {
+        app.workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest()
+            .clone()
+    };
+    let before = manifest(&app);
+    open(&mut app, &ctx);
+    frame(
+        &mut app,
+        &ctx,
+        vec![egui::Event::Text(">edit.pasteBounced".into())],
+    );
+    assert!(
+        frame(&mut app, &ctx, vec![key(Key::Enter, Modifiers::NONE)])
+            .1
+            .is_empty()
+    );
+    frame(&mut app, &ctx, vec![key(Key::Escape, Modifiers::NONE)]);
+    app.workspace.as_mut().unwrap().arrangement.select(dest);
+    app.playback.beat = 5.;
+    run(&mut app, &ctx, "edit.pasteBounced");
+    let start = Instant::now();
+    while app.freeze.is_some() {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        app.tick_freeze(&ctx);
+        std::thread::yield_now();
+    }
+    let after = manifest(&app);
+    assert_eq!(after["tracks"][1]["audioClips"][0]["startBeat"], 5.);
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(manifest(&app), before);
+    app.dispatch(Action::Redo, &ctx);
+    assert_eq!(manifest(&app), after);
+}

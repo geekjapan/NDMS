@@ -86,7 +86,7 @@ pub(crate) type SessionSlot<'a> = (TrackId, usize, &'a Clip, &'a Value);
 
 pub(crate) enum DetachedClip<'a> {
     Arrangement(Option<Selection>),
-    Session(Option<SessionSlot<'a>>),
+    Session(Option<(SessionSlot<'a>, Option<f64>)>),
 }
 
 pub(crate) struct DetachedDevices<'a> {
@@ -480,7 +480,7 @@ impl Editor {
         session: &ProjectSession,
         song: &Song,
         assets: &Assets,
-        (track, scene, clip, row): SessionSlot<'_>,
+        (track, scene, clip, row): (ndms_session::TrackId, usize, &Clip, &Value),
     ) -> Vec<Command> {
         let Some(id) = session.session_clip_id(track, scene) else {
             return Vec::new();
@@ -605,8 +605,15 @@ impl Editor {
                     DetailSelection::Arrangement(selection),
                     &mut transport,
                 ),
-                DetachedClip::Session(Some(slot)) => (
-                    self.show_session_slot(&mut clip_ui, session, song, assets, slot),
+                DetachedClip::Session(Some((slot, pattern_position))) => (
+                    self.show_session_slot(
+                        &mut clip_ui,
+                        session,
+                        song,
+                        assets,
+                        slot,
+                        pattern_position,
+                    ),
                     Some(slot.0),
                 ),
                 DetachedClip::Session(None) => {
@@ -1921,27 +1928,6 @@ impl Editor {
             {
                 self.controller_lanes.roll_open = true;
             }
-        }
-
-        if response.has_focus()
-            && controls_available
-            && !escape
-            && !selection_changed
-            && !previewing
-            && !input_taken
-            && !self.dragging_notes()
-            && !self.tools.active()
-            && self.note_press.is_none()
-            && out.is_empty()
-        {
-            if shortcut_pressed(ui, Modifiers::NONE, Key::I) {
-                if let Some(beat) = cursor {
-                    self.split_selected_notes(clips, beat, out);
-                }
-            } else if shortcut_pressed(ui, Modifiers::NONE, Key::N) {
-                self.join_selected_notes(clips, out);
-            }
-            input_taken |= !out.is_empty();
         }
 
         let handle_hover = response.hover_pos().filter(|p| {
