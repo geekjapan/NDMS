@@ -116,3 +116,116 @@ fn f1022_transport_stops_input_clock_takes_and_preserves_the_last_gesture() {
         );
     }
 }
+
+fn looping(ctx: &Context) -> Desktop {
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39,"transport":{"bpm":120,"loopOn":true,"loopStart":2,"loopEnd":6},
+            "tracks":[{"type":0, "volume":1.0, "automation":[{"target":0,"points":[
+                {"beat":1,"value":1.0},{"beat":4,"value":0.5},{"beat":9,"value":1.0}
+            ]}]}]
+        }))
+        .unwrap();
+    let mut app = Desktop::empty(None, vec![]);
+    app.workspace = Some(Workspace::new(document, ctx, false));
+    app.playback.playing = true;
+    app.playback.beat = 5.0;
+    app.dispatch(Action::Recording(RecordingAction::Toggle), ctx);
+    app
+}
+
+fn manifest(app: &Desktop) -> &serde_json::Value {
+    app.workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .document()
+        .manifest()
+}
+
+#[test]
+fn f1022_loop_without_armed_tracks_records_both_sides_of_wrap_in_one_undo() {
+    let ctx = Context::default();
+    let mut app = looping(&ctx);
+    let before = manifest(&app).clone();
+    let track = app.workspace.as_ref().unwrap().session.track_id(0).unwrap();
+    let gain = |value| Action::ControllerCommands(vec![Command::SetVolume { track, value }]);
+    app.dispatch(gain(0.25), &ctx);
+    app.playback.beat = 5.75;
+    app.hold_parameter_latches();
+    app.playback.beat = 2.5;
+    app.dispatch(gain(0.75), &ctx);
+    assert_eq!(manifest(&app), &before);
+    app.playback.beat = 3.25;
+    app.dispatch(Action::Recording(RecordingAction::Toggle), &ctx);
+    assert!(app.playback.playing);
+    let after = manifest(&app).clone();
+    let points = after["tracks"][0]["automation"][0]["points"]
+        .as_array()
+        .unwrap();
+    let values: Vec<_> = points
+        .iter()
+        .map(|p| (p["beat"].as_f64().unwrap(), p["value"].as_f64().unwrap()))
+        .collect();
+    assert_eq!(
+        values,
+        [
+            (1., 1.),
+            (2., 5. / 6.),
+            (2., 0.25),
+            (2.5, 0.75),
+            (3.25, 0.75),
+            (4., 0.5),
+            (5., 0.6),
+            (5., 0.25),
+            (6., 0.25),
+            (9., 1.)
+        ]
+    );
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(manifest(&app), &before);
+    app.dispatch(Action::Redo, &ctx);
+    assert_eq!(manifest(&app), &after);
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("loop.nota");
+    crate::files::save_copy(
+        app.workspace.as_ref().unwrap().session.document(),
+        &path,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        ProjectDocument::open(&path).unwrap().manifest()["tracks"],
+        after["tracks"]
+    );
+}
+
+#[test]
+fn f1022_controller_holds_through_wrap_and_undo_does_not_erase_the_previous_edit() {
+    let ctx = Context::default();
+    let mut app = looping(&ctx);
+    let track = app.workspace.as_ref().unwrap().session.track_id(0).unwrap();
+    app.dispatch(
+        Action::Commands(vec![Command::SetMute { track, value: true }]),
+        &ctx,
+    );
+    let before = manifest(&app).clone();
+    app.dispatch(
+        Action::ControllerCommands(vec![Command::SetMasterPan { pan: -0.5 }]),
+        &ctx,
+    );
+    for beat in [5.5, 2.25, 5.75, 2.5, 5.5] {
+        app.playback.beat = beat;
+        app.record_parameter_drags(&ctx);
+        app.hold_parameter_latches();
+    }
+    app.playback.beat = 3.;
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(manifest(&app), &before);
+    app.dispatch(Action::Redo, &ctx);
+    let points = &manifest(&app)["master"]["automation"][0]["points"];
+    assert_eq!(points[0]["beat"], 2.);
+    assert_eq!(points[1], json!({"beat":2.0,"value":-0.5}));
+    assert_eq!(points[2], json!({"beat":3.0,"value":-0.5}));
+    assert_eq!(points[3], json!({"beat":6.0,"value":-0.5}));
+}
