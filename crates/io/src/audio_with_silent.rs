@@ -263,7 +263,7 @@ fn f0038_saved_device_falls_back_to_the_default_before_silence() {
     assert_eq!(tried, [saved.clone(), own_rate, plain.clone()]);
     output.unwrap();
     let (tried, output) = attempts(vec![IoError::OverlappingCue]);
-    assert_eq!(tried, [saved.clone()]);
+    assert_eq!(tried, std::slice::from_ref(&saved));
     assert!(matches!(output, Err(IoError::OverlappingCue)));
 }
 
