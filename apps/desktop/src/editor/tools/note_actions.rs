@@ -71,7 +71,7 @@ impl Editor {
             return true;
         }
         if shortcut_pressed(ui, Modifiers::NONE, Key::Q) {
-            self.quantize_notes(clips, true, out);
+            self.quantize_notes(clips, true);
             return true;
         }
         false
@@ -162,7 +162,7 @@ impl Editor {
                 .find(|c| c.target.id == *id && !c.locked)
                 .unwrap_or(clips.active);
             let mut note = original.clone();
-            let end = if self.expanding(clips) {
+            let end = if clips.expand {
                 f64::INFINITY
             } else {
                 source_length(dest.target)
@@ -215,12 +215,7 @@ impl Editor {
         }
     }
 
-    pub(in crate::editor) fn quantize_menu(
-        &mut self,
-        ui: &mut Ui,
-        clips: &ClipSet<'_>,
-        out: &mut Vec<Command>,
-    ) {
+    pub(in crate::editor) fn quantize_menu(&mut self, ui: &mut Ui, clips: &ClipSet<'_>) {
         ui.menu_button("Quantize", |ui| {
             let prefs = &mut self.clip_panel;
             ui.label("Note starts · Q snaps fully");
@@ -232,18 +227,30 @@ impl Editor {
             ui.checkbox(&mut prefs.quantize_triplet, "Triplets");
             ui.add(egui::Slider::new(&mut prefs.quantize_strength, 0..=100).text("Strength %"));
             if ui.button("Quantize notes").clicked() {
-                self.quantize_notes(clips, false, out);
+                self.quantize_notes(clips, false);
                 ui.close();
             }
         });
     }
 
-    pub(in crate::editor) fn quantize_notes(
+    fn quantize_notes(&mut self, clips: &ClipSet<'_>, selected_only: bool) {
+        let moves = self.quantized_moves(clips, selected_only);
+        self.placement.quantize = Some((
+            clips.active.target.session.stamp(),
+            clips.active.target.id,
+            moves,
+        ));
+    }
+
+    pub(in crate::editor) fn quantized_moves(
         &self,
         clips: &ClipSet<'_>,
         selected_only: bool,
-        out: &mut Vec<Command>,
-    ) {
+    ) -> Vec<Command> {
+        if selected_only && self.selected_notes.is_empty() {
+            return Vec::new();
+        }
+        let mut moves = Vec::new();
         let prefs = self.clip_panel;
         let step = STEPS[prefs.quantize_step.min(STEPS.len() - 1)].0
             * if prefs.quantize_triplet { 2. / 3. } else { 1. };
@@ -259,14 +266,7 @@ impl Editor {
         } else {
             self.selected_roll_notes(clips, None)
         };
-        let bar = clips
-            .active
-            .target
-            .song
-            .meter
-            .at_beat(clips.origin)
-            .marker
-            .beats_per_bar();
+        let bar = clips.bar_beats;
         for n in members {
             let (at, lo, hi) = if clips.multi() {
                 let Some(onset) = n.clip.arrangement_onset(n.note) else {
@@ -297,24 +297,29 @@ impl Editor {
                 start + bar
             };
             let index = (at - start) / step;
-            let mut q = (start + index.round_ties_even() * step).min(end);
+            let lower = start + index.floor() * step;
+            let upper = (start + index.ceil() * step).min(end);
+            // The last interval may be short. Its far end is a candidate even
+            // before rounding would reach it, and an exact tie stays in this bar.
+            let mut q = if upper == end {
+                if end - at < at - lower { end } else { lower }
+            } else {
+                start + index.round_ties_even() * step
+            };
             if selected_only && !(lo..=hi).contains(&q) {
-                q = [
-                    start + index.floor() * step,
-                    (start + index.ceil() * step).min(end),
-                ]
-                .into_iter()
-                .filter(|b| (lo..=hi).contains(b))
-                .min_by(|a, b| (at - a).abs().total_cmp(&(at - b).abs()))
-                .unwrap_or(at);
+                q = [lower, upper]
+                    .into_iter()
+                    .find(|b| (lo..=hi).contains(b))
+                    .unwrap_or(at);
             }
             let delta = (at + (q - at) * strength).clamp(lo, hi) - at;
             if delta.abs() > 1e-9 {
-                out.push(Command::MoveNote {
+                moves.push(Command::MoveNote {
                     note: n.id,
                     start: (n.note.start + delta).max(0.),
                 });
             }
         }
+        moves
     }
 }

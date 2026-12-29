@@ -846,7 +846,7 @@ impl Editor {
         self.multi_clip.track = track_scope;
         if let Some(clips) = &clips {
             if let Some(origin) = self.follow_origin.replace(clips.origin)
-                && (self.follow_end > 0.0 || (self.expanding(clips) && !changed_target))
+                && (self.follow_end > 0.0 || (clips.expand && !changed_target))
                 && clips.multi() == self.multi_clip.shared_axis
             {
                 self.first += origin - clips.origin;
@@ -1133,7 +1133,7 @@ impl Editor {
             {
                 self.tools.select_created(*dest);
             }
-            self.grow_for_notes(clips, &mut commands);
+            clips.grow_for_notes(&mut commands);
         }
         self.finish_placement(
             session.stamp(),
@@ -1345,7 +1345,7 @@ impl Editor {
                 .on_hover_text("Duplicate selected notes (Ctrl+D or Cmd+D in the piano roll)")
                 .clicked();
             if !editor.clip_panel.midi.shown {
-                editor.quantize_menu(ui, clips, out);
+                editor.quantize_menu(ui, clips);
                 if !array(&target.track_data["articulationMap"]["articulations"]).is_empty() {
                     ui.menu_button("Display", |ui| {
                         ui.checkbox(
@@ -2243,13 +2243,14 @@ impl Editor {
         if !cancelled {
             self.capture_note_press(&response, canvas, target.session.stamp());
         }
-        // Copies follow the same linked-source and clip boundary rules on either axis.
+        // Copying and growing a clip use the same drag rules on both axes.
         if self.multi_clip.dragging()
             || (drag_started
                 && hit.is_some()
-                && self
-                    .note_press
-                    .is_some_and(|(_, m)| m.command || m.ctrl || m.mac_cmd))
+                && (clips.expand
+                    || self
+                        .note_press
+                        .is_some_and(|(_, m)| m.command || m.ctrl || m.mac_cmd)))
         {
             self.multi_note_input(
                 ui,
@@ -2462,6 +2463,8 @@ impl Editor {
                 Some(DUPLICATE_STALE)
             } else if gesture || !out.is_empty() {
                 Some("Finish the current note edit before duplicating.")
+            } else if clips.expand {
+                self.duplicate_roll_notes(clips, out).err()
             } else {
                 self.duplicate_notes(target, ids, out).err()
             };
@@ -2494,6 +2497,10 @@ impl Editor {
                     }
                 }
             }
+            if clips.expand && self.note.is_some() {
+                self.multi_keys(ui, clips, grid, out);
+                return;
+            }
             if let Some(note) = self.note {
                 let original = &notes[self.note_index];
                 if shortcut_pressed(ui, Modifiers::NONE, Key::Backspace) {
@@ -2508,35 +2515,10 @@ impl Editor {
                 }
                 for (key, direction) in [(Key::ArrowLeft, -1.0), (Key::ArrowRight, 1.0)] {
                     if roll_arrow(ui, Modifiers::SHIFT, key) {
-                        let step = if !self.grid_settings.snap {
-                            MIN_LENGTH
-                        } else {
-                            self.edit_grid(target)
-                                .step(target.clip.start + original.start)
-                        };
-                        for (id, index) in self.selected_note_indices(ids) {
-                            let before = notes[index].end - notes[index].start;
-                            let end = length - notes[index].start;
-                            let after = if direction > 0.0 {
-                                (before + step).min(end.max(before))
-                            } else {
-                                (before - step).max(MIN_LENGTH.min(before))
-                            };
-                            if (after - before).abs() > 1e-9 {
-                                out.push(Command::SetNoteLength {
-                                    note: id,
-                                    length: after,
-                                });
-                            }
-                        }
+                        let members = self.selected_roll_notes(clips, self.note);
+                        self.resize_with_keys(clips, &members, direction, out);
                     } else if roll_arrow(ui, Modifiers::NONE, key) {
-                        let start = if !self.grid_settings.snap {
-                            original.start + direction * 0.125
-                        } else {
-                            self.edit_grid(target)
-                                .nudge(target.clip.start + original.start, direction)
-                                - target.clip.start
-                        };
+                        let start = original.start + direction * self.roll_key_step(clips);
                         if self.selected_notes.len() > 1 {
                             let members = self.selected_note_indices(ids);
                             let delta =
@@ -2678,7 +2660,7 @@ impl Editor {
                 *end = previous_end;
             }
         }
-        let original_ids = overwrite::duplicate(target, ids, &destinations, &mut commands)?;
+        let original_ids = overwrite::duplicate(target, ids, &destinations, false, &mut commands)?;
         self.note_copy = Some(PendingNoteCopy {
             before: target.session.stamp(),
             original_ids,
@@ -2764,20 +2746,7 @@ impl Editor {
     ) -> Option<Command> {
         let beat = grid.beat(pointer.x);
         let pitch = grid.pitch(pointer.y);
-        if self.expanding(clips) {
-            let target = clips.active.target;
-            let start = self.snap(target, beat).max(-target.clip.start);
-            let (length, velocity) = self
-                .draw_defaults
-                .unwrap_or_else(|| (self.edit_grid(target).step(target.clip.start + start), 0.8));
-            Some(Command::CreateNote {
-                clip: target.id,
-                pitch,
-                start,
-                length,
-                velocity,
-            })
-        } else if clips.multi() {
+        if clips.expand || clips.multi() {
             self.create_multi_note(clips, beat, pitch)
         } else {
             let local = clips.local_in_clip(clips.active, beat)?;
@@ -2935,6 +2904,9 @@ impl Editor {
                         .selected_text(label)
                         .show_ui(ui, |ui| self.articulation_choices(ui, clips, target, out));
                 }
+                if ui.available_size_before_wrap().x < ui.spacing().combo_width {
+                    ui.end_row();
+                }
                 ui.add_enabled_ui(self.drag.is_none() && !self.tools.active(), |ui| {
                     self.pitch_expression
                         .show(ui, clips, &self.selected_notes, out);
@@ -2976,13 +2948,13 @@ impl Editor {
             |ui, section, _| match section {
                 Section::Clip => {
                     self.midi_properties(ui, target, out, true);
-                    if Self::can_expand(clips) {
-                        ui.checkbox(&mut self.clip_panel.expand_notes,"Auto expand")
-                        .on_hover_text("Grow this MIDI clip when a note is drawn or stretched past an edge");
+                    if ClipSet::can_expand(&clips.clips) {
+                        ui.checkbox(&mut self.clip_panel.expand_notes, "Auto expand")
+                        .on_hover_text("Grow MIDI clips when notes are drawn, moved, copied or stretched past an edge");
                     }
                 }
                 Section::Notes => {
-                    self.quantize_menu(ui, clips, out);
+                    self.quantize_menu(ui, clips);
                     if !self.selected_notes.is_empty() {
                         side_panel::more(ui, 6.0, |ui| self.note_properties(ui, clips, out));
                     } else {

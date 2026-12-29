@@ -97,7 +97,7 @@ impl Handle {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
         let movement = f64::from(pointer.x - anchor.x) / grid.zoom;
         let free = ui.input(|input| input.modifiers.alt);
-        let mut delta = clip_set::snap_delta(editor, clips, time, movement, free);
+        let delta = clip_set::snap_delta(editor, clips, time, movement, free);
         let selected = editor.selected_roll_notes(clips, Some(self.note));
         let step = editor
             .edit_grid(clips.active.target)
@@ -108,11 +108,38 @@ impl Handle {
             step.min(0.125)
         }
         .max(MIN_LENGTH);
+        let painter = ui.painter().with_clip_rect(grid.canvas);
+        clips.resize_notes(&selected, left, delta, min_length, |member, start, next| {
+            clip_set::paint_pitch(
+                &painter,
+                clips,
+                grid,
+                member.clip,
+                start,
+                start + next,
+                member.note.pitch as u8,
+            );
+        })
+    }
+}
+
+impl ClipSet<'_> {
+    // Handles and Shift+arrows have the same bounds and expression retiming.
+    pub(super) fn resize_notes(
+        &self,
+        selected: &[clip_set::RollNote<'_>],
+        left: bool,
+        mut delta: f64,
+        min_length: f64,
+        mut preview: impl FnMut(clip_set::RollNote<'_>, f64, f64),
+    ) -> Vec<Command> {
         if left {
             // Keep every release beat fixed. The first member reaching a boundary stops the group.
-            for member in &selected {
+            for member in selected {
                 let note = member.note;
-                let first = if clips.multi() {
+                let first = if self.expand {
+                    -member.clip.target.clip.start
+                } else if self.multi() {
                     member.clip.source_bounds().start
                 } else {
                     0.
@@ -127,17 +154,19 @@ impl Handle {
         if delta.abs() < 1e-9 {
             return edits;
         }
-        let painter = ui.painter().with_clip_rect(grid.canvas);
         let mut retimed = std::collections::BTreeMap::<_, Vec<_>>::new();
-        for member in selected {
+        for &member in selected {
             let note = member.note;
             let length = note.end - note.start;
             let (start, next) = if left {
-                let start = (note.start + delta).max(0.);
+                let start = note.start + delta;
                 (start, note.end - start)
             } else {
                 let change = delta.max((min_length - length).min(0.));
-                let next = if editor.expanding(clips) {
+                let next = if self.expand {
+                    if change.abs() < 1e-9 {
+                        continue;
+                    }
                     length + change
                 } else if let Some(next) = clip_set::resized_length(member, change) {
                     next
@@ -173,15 +202,7 @@ impl Handle {
                     length: next,
                 });
             }
-            clip_set::paint_pitch(
-                &painter,
-                clips,
-                grid,
-                member.clip,
-                start,
-                start + next,
-                note.pitch as u8,
-            );
+            preview(member, start, next);
         }
         edits.extend(
             retimed
@@ -192,7 +213,6 @@ impl Handle {
                     additions: Vec::new(),
                 }),
         );
-        editor.grow_for_notes(clips, &mut edits);
         edits
     }
 }

@@ -1368,6 +1368,24 @@ impl Desktop {
         self.finish_saved_copy(ctx, saved, Some(&backup), next)
     }
 
+    fn finish_note_placement(&mut self, ctx: &Context) -> bool {
+        let Some(workspace) = &mut self.workspace else {
+            return true;
+        };
+        let stamp = workspace.session.stamp();
+        let notes = workspace.editor.settle_note_placement(stamp);
+        if notes.is_empty() {
+            return true;
+        }
+        let mut applied = false;
+        self.edit(ctx, |session| {
+            let next = session.apply_manual(stamp, &notes)?;
+            applied = true;
+            Ok(next)
+        });
+        applied
+    }
+
     fn begin_project_save(
         &mut self,
         ctx: &Context,
@@ -1385,25 +1403,7 @@ impl Desktop {
             }
             return false;
         }
-        if let Some(workspace) = &mut self.workspace {
-            let stamp = workspace.session.stamp();
-            let notes = workspace.editor.settle_note_placement(stamp);
-            if !notes.is_empty() {
-                let mut applied = false;
-                self.edit(ctx, |session| {
-                    let next = session.apply_manual(stamp, &notes)?;
-                    applied = true;
-                    Ok(next)
-                });
-                if !applied {
-                    if let Some(transition) = transition {
-                        self.finish_save_transition(transition, false, ctx);
-                    }
-                    return false;
-                }
-            }
-        }
-        if !self.finish_parameter_recording(ctx) {
+        if !self.finish_note_placement(ctx) || !self.finish_parameter_recording(ctx) {
             if let Some(transition) = transition {
                 self.finish_save_transition(transition, false, ctx);
             }
@@ -3694,7 +3694,22 @@ impl Desktop {
                 {
                     return;
                 }
-                match ws.editor.roll_command(&ws.session, &ws.song, selection, id) {
+                let result = ws.editor.roll_command(&ws.session, &ws.song, selection, id);
+                let stamp = if id == settings::Shortcut::RollQuantize && result.is_ok() {
+                    if !self.finish_note_placement(ctx) {
+                        return;
+                    }
+                    let Some(ws) = &self.workspace else { return };
+                    ws.session.stamp()
+                } else {
+                    stamp
+                };
+                match result {
+                    Ok(commands)
+                        if commands.is_empty() && id == settings::Shortcut::RollQuantize =>
+                    {
+                        self.status("No selected notes need quantizing.")
+                    }
                     Ok(commands) if commands.is_empty() => {
                         self.show_selection_detail(arrangement::SelectionDetail::Open, ctx)
                     }

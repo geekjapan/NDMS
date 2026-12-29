@@ -606,7 +606,7 @@ impl Editor {
                             note.pitch,
                         );
                     }
-                    if released || clips.multi() {
+                    if released || clips.multi() || clips.expand {
                         let clip = clips.source_representative(clip);
                         let notes = &mut batches
                             .entry(clip.target.id)
@@ -665,7 +665,8 @@ impl Editor {
             self.multi_clip.set_preview(stroke.stamp, Vec::new());
             out.extend(edits);
         } else if down {
-            if clips.multi() {
+            if clips.multi() || clips.expand {
+                clips.grow_for_notes(&mut edits);
                 self.multi_clip.set_preview(stroke.stamp, edits);
             }
             self.tools.stroke = Some(stroke);
@@ -691,27 +692,12 @@ impl Editor {
         clips: &ClipSet<'a>,
         modifiers: Modifiers,
     ) -> Vec<(OpenClip<'a>, SessionNote)> {
-        let expand = self.expanding(clips);
-        let left = if expand {
-            -clips.active.target.clip.start
-        } else {
-            0.
-        };
+        let expand = clips.expand;
+        let left = if expand { -clips.origin } else { 0. };
         let end = if expand {
             grid.beat(grid.canvas.right()).max(clips.length) + MIN_LENGTH
         } else {
             clips.length
-        };
-        let place_at = |start: f64| {
-            if expand {
-                (start >= left && start <= end).then_some(Placement {
-                    clip: clips.active,
-                    source_start: start,
-                    remaining: f64::INFINITY,
-                })
-            } else {
-                clips.placement(start)
-            }
         };
         let target = clips.active.target;
         let snap = |beat: f64| {
@@ -733,7 +719,7 @@ impl Editor {
         let mut notes = Vec::new();
         let mut add = |place: Option<Placement<'a>>, pitch: u8, length: f64, velocity: f64| {
             if let Some(place) = place
-                && place.source_start >= left
+                && (expand || place.source_start >= 0.)
                 && place.remaining >= MIN_LENGTH
             {
                 notes.push((
@@ -767,7 +753,7 @@ impl Editor {
                     };
                     previous = Some(keep_pitch(pitch, keep));
                     add(
-                        place_at(slot as f64 * self.tools.paint_step),
+                        clips.placement(slot as f64 * self.tools.paint_step),
                         pitch,
                         self.tools.paint_step,
                         f64::from(self.tools.paint_velocity) / 127.0,
@@ -781,7 +767,7 @@ impl Editor {
                     std::mem::swap(&mut left, &mut right);
                 }
                 let step = self.tools.line_step;
-                add(place_at(left.0), left.1, step, velocity);
+                add(clips.placement(left.0), left.1, step, velocity);
                 let span = right.0 - left.0;
                 let interior = ((span + 1e-9) / step).floor() as usize;
                 for slot in 1..interior {
@@ -789,14 +775,14 @@ impl Editor {
                     let pitch = f64::from(left.1)
                         + (f64::from(right.1) - f64::from(left.1)) * offset / span;
                     add(
-                        place_at(left.0 + offset),
+                        clips.placement(left.0 + offset),
                         pitch.round() as u8,
                         step,
                         velocity,
                     );
                 }
                 if right != left {
-                    add(place_at(right.0), right.1, step, velocity);
+                    add(clips.placement(right.0), right.1, step, velocity);
                 }
             }
             _ => {
@@ -813,7 +799,7 @@ impl Editor {
                     };
                     clips.placement_near(raw, start)
                 } else {
-                    place_at(start)
+                    clips.placement(start)
                 };
                 let root = pitch(if moved && modifiers.shift {
                     stroke.last

@@ -108,11 +108,19 @@ pub(super) struct ClipSet<'a> {
     pub(super) references: Vec<OpenClip<'a>>,
     track_mode: bool,
     pub(super) origin: f64,
+    pub(super) bar_beats: f64,
+    pub(super) expand: bool,
     pub(super) length: f64,
 }
 
 impl<'a> ClipSet<'a> {
     pub(super) fn new(primary: SelectedClip<'a>, editor: &Editor) -> Option<Self> {
+        // Nota's roll counts the transport numerator even when the pointer grid
+        // follows a meter track. Multi-clip origin and Quantize use this same bar.
+        let bar_beats = primary.session.document().manifest()["transport"]["timeSigNumerator"]
+            .as_u64()
+            .unwrap_or(4)
+            .clamp(1, 32) as f64;
         if primary.session_slot.is_some() {
             let active = OpenClip::new(primary, false)?;
             return Some(Self {
@@ -120,7 +128,9 @@ impl<'a> ClipSet<'a> {
                 active,
                 references: Vec::new(),
                 track_mode: false,
+                expand: false,
                 origin: primary.clip.start,
+                bar_beats,
                 length: primary.clip.end - primary.clip.start,
             });
         }
@@ -207,11 +217,10 @@ impl<'a> ClipSet<'a> {
         }
         let (origin, length) = if track_mode || clips.len() > 1 {
             let earliest = clips[0].target.clip.start;
-            let meter = &primary.song.meter;
             let origin = if track_mode {
                 0.0
             } else {
-                meter.beat_at_bar(meter.bar_at_beat(earliest)).min(earliest)
+                (earliest / bar_beats + EPS).floor() * bar_beats
             };
             let end = clips
                 .iter()
@@ -222,13 +231,22 @@ impl<'a> ClipSet<'a> {
             (primary.clip.start, source_length(primary))
         };
         Some(Self {
+            expand: editor.clip_panel.expand_notes && Self::can_expand(&clips),
             clips,
             active,
             references,
             track_mode,
             origin,
+            bar_beats,
             length,
         })
+    }
+
+    // A left trim would detach a linked source or alter loop phase.
+    pub(super) fn can_expand(clips: &[OpenClip<'_>]) -> bool {
+        clips
+            .iter()
+            .all(|c| c.locked || c.target.session_slot.is_none() && c.accepts_transfer())
     }
 
     pub(super) fn multi(&self) -> bool {
@@ -437,6 +455,14 @@ impl<'a> ClipSet<'a> {
 
     pub(super) fn placement(&self, editor_beat: f64) -> Option<Placement<'a>> {
         let active = self.active;
+        if self.expand {
+            let beat = self.origin + editor_beat;
+            return (beat >= 0.).then_some(Placement {
+                clip: active,
+                source_start: beat - active.target.clip.start,
+                remaining: f64::INFINITY,
+            });
+        }
         if !self.multi() {
             return self
                 .local_in_clip(active, editor_beat)
@@ -529,6 +555,9 @@ impl<'a> ClipSet<'a> {
         let from = member.clip;
         let note = member.note;
         let start = note.start + delta;
+        if self.expand {
+            return Some((from, start.max(-from.target.clip.start)));
+        }
         let length = note.end - note.start;
         let source = from.source_bounds();
         if (source.start - EPS..source.end - EPS).contains(&start) {
@@ -558,6 +587,9 @@ impl<'a> ClipSet<'a> {
 
     fn move_range(&self, member: RollNote<'a>) -> Range<f64> {
         let clip = member.clip;
+        if self.expand {
+            return (-clip.target.clip.start - member.note.start).min(0.)..f64::INFINITY;
+        }
         let mut source = clip.source_bounds();
         if clip.accepts_transfer() {
             let reach = self.reach(clip);
@@ -1394,6 +1426,7 @@ impl Editor {
             if stopped {
                 out.extend(edits);
             } else {
+                clips.grow_for_notes(&mut edits);
                 self.multi_clip.set_preview(stamp, edits);
             }
         }
@@ -1441,7 +1474,44 @@ impl Editor {
         }
     }
 
-    fn multi_keys(
+    // The roll's resolved subdivision applies even with pointer snap disabled.
+    // A nudge adds that duration, preserving the offset of an off-grid note.
+    pub(super) fn roll_key_step(&self, clips: &ClipSet<'_>) -> f64 {
+        let edit = self.edit_grid(clips.active.target);
+        if edit.meter.at_beat(0.).marker.beats_per_bar() == clips.bar_beats {
+            return edit.step(0.);
+        }
+        let meter = ndms_transport::MeterMap::new(&[ndms_transport::MeterMarker::new(
+            0,
+            clips.bar_beats as u32,
+            4,
+        )])
+        .expect("roll numerator is in 1..=32");
+        EditGrid {
+            meter: &meter,
+            ..edit
+        }
+        .step(0.)
+    }
+
+    pub(super) fn resize_with_keys(
+        &self,
+        clips: &ClipSet<'_>,
+        members: &[RollNote<'_>],
+        direction: f64,
+        out: &mut Vec<Command>,
+    ) {
+        let step = self.roll_key_step(clips);
+        let minimum = if self.grid_settings.snap {
+            step
+        } else {
+            step.min(0.125)
+        }
+        .max(MIN_LENGTH);
+        out.extend(clips.resize_notes(members, false, minimum * direction, minimum, |_, _, _| {}));
+    }
+
+    pub(super) fn multi_keys(
         &mut self,
         ui: &Ui,
         clips: &ClipSet<'_>,
@@ -1478,7 +1548,7 @@ impl Editor {
             self.update_note_index(clips.active.target);
         }
         let members = self.selected_roll_notes(clips, self.note);
-        let Some(focus) = members.first() else {
+        if members.is_empty() {
             if consume(ui, Key::Insert) {
                 let pitch = grid
                     .pitches
@@ -1486,7 +1556,7 @@ impl Editor {
                 out.extend(self.create_multi_note(clips, self.anchor, pitch));
             }
             return;
-        };
+        }
         if shortcut_pressed(ui, Modifiers::NONE, Key::Backspace) {
             out.extend(
                 members
@@ -1496,27 +1566,11 @@ impl Editor {
             self.clear_notes();
             return;
         }
-        let absolute = focus.clip.target.clip.start + focus.note.start;
-        let edit = self.edit_grid(focus.clip.target);
         for (key, direction) in [(Key::ArrowLeft, -1.0), (Key::ArrowRight, 1.0)] {
             if roll_arrow(ui, Modifiers::SHIFT, key) {
-                let step = if self.grid_settings.snap {
-                    edit.step(absolute)
-                } else {
-                    MIN_LENGTH
-                };
-                out.extend(members.iter().filter_map(|&member| {
-                    Some(Command::SetNoteLength {
-                        note: member.id,
-                        length: resized_length(member, step * direction)?,
-                    })
-                }));
+                self.resize_with_keys(clips, &members, direction, out);
             } else if roll_arrow(ui, Modifiers::NONE, key) {
-                let delta = if self.grid_settings.snap {
-                    edit.nudge(absolute, direction) - absolute
-                } else {
-                    0.125 * direction
-                };
+                let delta = self.roll_key_step(clips) * direction;
                 let delta = clips.keyboard_delta(&members, delta);
                 self.move_roll_notes(
                     clips,
@@ -1613,7 +1667,7 @@ impl Editor {
         }
     }
 
-    fn duplicate_roll_notes(
+    pub(super) fn duplicate_roll_notes(
         &mut self,
         clips: &ClipSet<'_>,
         out: &mut Vec<Command>,
@@ -1685,7 +1739,8 @@ impl Editor {
                     return Err(DUPLICATE_OVERLAP);
                 }
             }
-            let original_ids = overwrite::duplicate(clip.target, clip.ids, &spans, &mut commands)?;
+            let original_ids =
+                overwrite::duplicate(clip.target, clip.ids, &spans, clips.expand, &mut commands)?;
             pending.push((id, original_ids, values));
         }
         self.multi_clip.copy = Some(PendingCopies {
@@ -1749,6 +1804,13 @@ pub(super) fn paint_pitch(
     end: f64,
     pitch: u8,
 ) {
+    if clips.expand {
+        let offset = clip.target.clip.start - clips.origin;
+        if grid.visible_pitch(pitch) {
+            paint_note_preview(painter, grid.note_rect(start + offset, end + offset, pitch));
+        }
+        return;
+    }
     for (offset, range) in clips.slices(clip, grid) {
         if let Some(rect) = note_rect(grid, start, end, pitch, offset, &range) {
             paint_note_preview(painter, rect);
@@ -1922,10 +1984,7 @@ impl Editor {
                 on: target.track_data["pianoFold"] != true,
             }),
             RollQuantize => {
-                self.quantize_notes(&clips, true, &mut edits);
-                if edits.is_empty() {
-                    return Err("No selected notes need quantizing.");
-                }
+                edits = self.quantized_moves(&clips, true);
             }
             RollRemoveOutOfScale => {
                 edits.extend(

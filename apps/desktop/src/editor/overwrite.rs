@@ -12,6 +12,7 @@ type Spans = [Vec<(f64, f64)>; 128];
 pub(super) struct Placement {
     expected: Option<Stamp>,
     pending: Option<Pending>,
+    pub(super) quantize: Option<(Stamp, ClipId, Vec<Command>)>,
 }
 
 struct Pending {
@@ -61,9 +62,10 @@ fn resolve(
     target: SelectedClip<'_>,
     spans: &Spans,
     placed: &BTreeSet<usize>,
+    expand: bool,
 ) -> Result<Vec<(usize, f64)>, &'static str> {
     let check = |clip: &Value| {
-        if placed.is_empty() {
+        if placed.is_empty() && !expand {
             let length = midi_loop(clip)
                 .map_or_else(|| number(&clip["lengthBeats"], 0.), |region| region.end);
             if spans
@@ -132,12 +134,13 @@ pub(super) fn duplicate(
     target: SelectedClip<'_>,
     ids: &[NoteId],
     spans: &Spans,
+    expand: bool,
     edits: &mut Vec<Command>,
 ) -> Result<Vec<NoteId>, &'static str> {
     if ids.len() != array(&target.data["notes"]).len() {
         return Err(DUPLICATE_STALE);
     }
-    let cuts = resolve(target, spans, &BTreeSet::new())?;
+    let cuts = resolve(target, spans, &BTreeSet::new(), expand)?;
     apply_cuts(target, ids, &cuts, edits);
     let removed: BTreeSet<_> = cuts
         .iter()
@@ -197,7 +200,7 @@ impl Editor {
                     span.1 = end;
                 }
             }
-            let Ok(cuts) = resolve(clip.target, &spans, &placed) else {
+            let Ok(cuts) = resolve(clip.target, &spans, &placed, false) else {
                 self.duplicate_feedback =
                     Some("Cannot resolve overlapping notes. Check linked clip timing.");
                 continue;
@@ -225,6 +228,23 @@ impl Editor {
         lost_focus: bool,
         commands: &mut Vec<Command>,
     ) {
+        // Quantize settles the previous placement as its own undo step. Moving
+        // starts onto the grid must never schedule another same-pitch overwrite.
+        if let Some((mut expected, owner, moves)) = self.placement.quantize.take()
+            && expected == stamp
+            && owner == active
+            && self.page == Page::Clip
+            && commands.is_empty()
+        {
+            *commands = self.settle_note_placement(stamp);
+            if commands.is_empty() {
+                *commands = moves;
+            } else if !moves.is_empty() {
+                expected.revision = stamp.revision.saturating_add(1);
+                self.placement.quantize = Some((expected, owner, moves));
+            }
+            return;
+        }
         let pending = self.placement.pending.as_ref();
         let discard = pending.is_some_and(|p| {
             commands
