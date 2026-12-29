@@ -475,3 +475,41 @@ fn local_host_blocks_use_mcp_defaults_and_require_one_live_grant_on_run() {
         );
     }
 }
+
+#[test]
+fn reviewed_host_result_flows_to_patch_print_only_after_confirmation() {
+    use std::sync::Arc;
+
+    let host = host();
+    let cancel = Cancellation::default();
+    let patch = json!({"format":"nota.patch","formatVersion":1,"kind":"tool",
+        "blocks":[{"id":"start","type":"event.run"},{"id":"scan","type":"op.scan_sample_packs"},{"id":"print","type":"logic.print"}],
+        "wires":[{"from":"start.fired","to":"scan.run"},{"from":"scan.done","to":"print.run"},{"from":"scan.result","to":"print.value"}]});
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let review = put_patch(&mut session, patch.to_string());
+    let stamp = session.stamp();
+    host.approve(review.fingerprint());
+    for revoke in [false, true] {
+        let lease = Arc::new(());
+        let run = host
+            .prepare_bundle(&session, &review, json!({}))
+            .unwrap()
+            .with_host_tools(&["scan_sample_packs"], Arc::downgrade(&lease))
+            .unwrap();
+        let staged = host.execute(run, &cancel).unwrap();
+        let (before, next) = host
+            .authorize_with_continuation(&mut session, staged, &cancel)
+            .unwrap();
+        assert!(before.log.is_empty());
+        assert!(before.result.is_null());
+        let next = next.unwrap();
+        if revoke {
+            drop(lease);
+            assert!(next.finish(json!(3)).is_err());
+        } else {
+            let (_, log) = next.finish(json!(3)).unwrap();
+            assert_eq!(log, ["3"]);
+        }
+        assert_eq!(session.stamp(), stamp);
+    }
+}

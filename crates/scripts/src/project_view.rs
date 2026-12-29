@@ -66,6 +66,8 @@ pub(crate) struct ProjectView {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) host_tools: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) host_reply: Option<crate::host_tools::Receipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) shared_appearance: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) shared_live: Option<String>,

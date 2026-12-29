@@ -12,6 +12,7 @@ mod exchange;
 mod factory_kits;
 mod factory_presets;
 mod host_tools;
+pub use host_tools::HostContinuation;
 mod insert_macros;
 mod instrument_macros;
 mod library_directory;
@@ -901,6 +902,7 @@ impl ScriptHost {
                     midi_controller: None,
                     theme_actions: None,
                     host_tools: Vec::new(),
+                    host_reply: None,
                     shared_appearance: None,
                     shared_live: None,
                     shared_samples: None,
@@ -1065,15 +1067,7 @@ impl ScriptHost {
             && (!matches!(run.request.mode, RunMode::Run)
                 || (output.theme_action.is_some() && output.host_request.is_some())
                 || run.request.project.can_annotate_versions
-                || output.history.is_some()
-                || output.transport_action.is_some()
-                || output.midi_controller.is_some()
-                || output.version_request.is_some()
-                || output.draft.is_some()
-                || !output.edits.is_empty()
-                || !output.granted_edits.is_empty()
-                || !output.listeners.is_empty()
-                || output.stop_mode.is_some()
+                || !output.standalone()
                 || !output.result.is_null())
         {
             return Err(ScriptError::Input("expected one standalone owner request"));
@@ -1088,7 +1082,15 @@ impl ScriptHost {
                 .take()
                 .filter(|lease| lease.strong_count() != 0)
                 .ok_or(ScriptError::Input("host permission was withdrawn"))?;
-            Some((request, lease))
+            let input = request
+                .needs_result()
+                .then(|| serde_json::to_vec(&run.request))
+                .transpose()?;
+            Some(host_tools::Pending {
+                request,
+                lease,
+                input,
+            })
         } else {
             None
         };
@@ -2167,7 +2169,7 @@ impl ScriptHost {
         source_reads::check(staged.source_publication.as_deref())?;
         sample_info::publication::check(staged.sample_publication.as_deref())?;
         mosaic::import::check_multisample(staged.multisample_access.as_ref())?;
-        if let Some((_, lease)) = &staged.host_request {
+        if let Some(host_tools::Pending { lease, .. }) = &staged.host_request {
             if staged.stamp != session.stamp() || lease.strong_count() == 0 {
                 return Err(ScriptError::Input("host permission or project changed"));
             }
@@ -2685,7 +2687,7 @@ pub struct StagedRun {
     playback: Option<PlaybackRequest>,
     midi_controller: Option<ControllerRequest>,
     theme_action: Option<(theme::Action, Weak<()>)>,
-    host_request: Option<(host_tools::Request, Weak<()>)>,
+    host_request: Option<host_tools::Pending>,
     draft: Option<EditorDraft>,
     listeners: Vec<ListenerSpec>,
     stop_mode: Option<StopMode>,
@@ -2726,7 +2728,7 @@ impl StagedRun {
     pub fn host_request(&self) -> Option<(&str, &Value)> {
         self.host_request
             .as_ref()
-            .map(|(request, _)| (request.name.as_str(), &request.arguments))
+            .map(|pending| (pending.request.name.as_str(), &pending.request.arguments))
     }
 
     pub fn theme_action(&self) -> Option<(&str, &Value)> {

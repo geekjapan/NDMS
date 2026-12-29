@@ -67,7 +67,7 @@ pub(crate) fn access(name: &str) -> Option<ToolAccess> {
     .find_map(|(operations, kind)| operations.iter().any(|(op, _)| *op == name).then_some(kind))
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Request {
     pub name: String,
@@ -75,6 +75,13 @@ pub(crate) struct Request {
 }
 
 impl Request {
+    pub(crate) fn needs_result(&self) -> bool {
+        matches!(
+            self.name.as_str(),
+            "install_downloads" | "remove_downloads" | "save_preset" | "scan_sample_packs"
+        )
+    }
+
     pub fn permitted(&self, offered: &[String], declared: Option<ToolAccess>) -> bool {
         offered.contains(&self.name)
             && self.arguments.is_object()
@@ -87,6 +94,106 @@ impl Request {
                 Some(ToolAccess::Destroy) => declared == Some(ToolAccess::Destroy),
                 None => false,
             }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Receipt {
+    pub request: Request,
+    pub value: Value,
+}
+
+pub(crate) struct Pending {
+    pub request: Request,
+    pub lease: Weak<()>,
+    pub input: Option<Vec<u8>>,
+}
+
+impl crate::wire::Output {
+    pub(crate) fn standalone(&self) -> bool {
+        self.history.is_none()
+            && self.transport_action.is_none()
+            && self.midi_controller.is_none()
+            && self.version_request.is_none()
+            && self.draft.is_none()
+            && self.edits.is_empty()
+            && self.granted_edits.is_empty()
+            && self.listeners.is_empty()
+            && self.stop_mode.is_none()
+    }
+}
+
+/// Re-evaluate only the original sandbox input, with one matching host call answered by data.
+/// No dispatcher or project session is available during this pass.
+pub struct HostContinuation {
+    input: Vec<u8>,
+    request: Request,
+    host: crate::ScriptHost,
+    fingerprint: crate::Fingerprint,
+    approval: std::sync::Arc<crate::Approval>,
+    lease: Weak<()>,
+    cancel: crate::Cancellation,
+}
+
+impl crate::ScriptHost {
+    /// Check the same approval and project as a standalone host request before dispatch.
+    pub fn authorize_with_continuation(
+        &self,
+        session: &mut ndms_session::ProjectSession,
+        mut staged: crate::StagedRun,
+        cancel: &crate::Cancellation,
+    ) -> Result<(crate::RunResult, Option<HostContinuation>), ScriptError> {
+        let next = staged.host_request.as_mut().and_then(|pending| {
+            Some(HostContinuation {
+                input: pending.input.take()?,
+                request: pending.request.clone(),
+                host: self.clone(),
+                fingerprint: staged.fingerprint,
+                approval: staged.approval.clone(),
+                lease: pending.lease.clone(),
+                cancel: cancel.clone(),
+            })
+        });
+        let outcome = self.authorize_host_request(session, staged, cancel)?;
+        Ok((outcome, next))
+    }
+}
+
+impl HostContinuation {
+    /// Consume the actual owner receipt once. Only a value and console output can leave this pass.
+    pub fn finish(self, value: Value) -> Result<(Value, Vec<String>), ScriptError> {
+        let check = || {
+            if self.cancel.is_cancelled() || self.lease.strong_count() == 0 {
+                return Err(ScriptError::Cancelled);
+            }
+            crate::check_approval(
+                &self.host.approvals.lock().unwrap(),
+                self.fingerprint,
+                &self.approval,
+            )
+        };
+        check()?;
+        let mut input: crate::wire::Request = serde_json::from_slice(&self.input)?;
+        input.project.host_reply = Some(Receipt {
+            request: self.request.clone(),
+            value,
+        });
+        let output =
+            crate::process::evaluate(&self.host.executable, &input, check)?.map_err(|failure| {
+                failure.into_error(crate::javascript_line_breaks(&input.source).count() + 1)
+            })?;
+        if output.host_request.as_ref() != Some(&self.request)
+            || !output.standalone()
+            || output.theme_action.is_some()
+            || !self.request.permitted(
+                &input.project.host_tools,
+                output.declaration.as_ref().map(|t| t.can),
+            )
+        {
+            return Err(ScriptError::Input("expected only the approved host call"));
+        }
+        Ok((output.result, output.log))
     }
 }
 
@@ -117,12 +224,22 @@ mod tests {
     use serde_json::json;
 
     fn run(names: &[&str], can: &str, body: &str) -> Outcome<crate::wire::Failure> {
+        evaluate(names, can, body, None)
+    }
+
+    fn evaluate(
+        names: &[&str],
+        can: &str,
+        body: &str,
+        host_reply: Option<Receipt>,
+    ) -> Outcome<crate::wire::Failure> {
         let request = Request {
             mode: RunMode::Run,
             source: format!("tool({{can:'{can}',run(){{{body}}}}});"),
             arguments: json!({}),
             project: ProjectView {
                 host_tools: names.iter().map(|name| (*name).into()).collect(),
+                host_reply,
                 ..Default::default()
             },
             new_track_ids: None,
@@ -136,6 +253,45 @@ mod tests {
         )
         .unwrap();
         serde_json::from_slice(&response).unwrap()
+    }
+
+    #[test]
+    fn only_a_matching_owner_result_can_reach_the_next_statement() {
+        let names = ["install_downloads", "remove_downloads"];
+        let body = "const rows=nota.install_downloads({source:'packs',ids:['alpha']});";
+        let call = format!("{body}return rows[0].outcome;");
+        let staged = run(&names, "destroy", &call).unwrap();
+        assert!(staged.result.is_null());
+        let request = staged.host_request.unwrap();
+        let finish = |code: &str| {
+            evaluate(
+                &names,
+                "destroy",
+                code,
+                Some(Receipt {
+                    request: request.clone(),
+                    value: json!([{"id":"alpha","outcome":"installed"}]),
+                }),
+            )
+        };
+        assert_eq!(finish(&call).unwrap().result, "installed");
+        for invalid in [
+            call.replace("alpha", "bravo"),
+            call.replace("install_downloads", "remove_downloads"),
+            format!("{body}{call}"),
+            format!("{body}nota.set_tempo({{bpm:90}});"),
+        ] {
+            assert!(finish(&invalid).is_err(), "{invalid}");
+        }
+        assert!(run(&names, "change", &call).is_err());
+        assert!(
+            run(
+                &names,
+                "destroy",
+                &call.replace("install_downloads", "INSTALL_DOWNLOADS")
+            )
+            .is_err()
+        );
     }
 
     #[test]

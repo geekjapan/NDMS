@@ -551,7 +551,18 @@ fn finish_review(app: &mut Desktop, ctx: &Context) {
         app.scripts
             .poll_host(&app.workspace.as_ref().unwrap().session, ctx);
         if app.scripts.host_job.is_some() {
-            let _ = ctx.run(egui::RawInput::default(), |ctx| app.mcp_reviews(ctx));
+            app.tick_mcp(ctx);
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.scripts.review.as_mut().unwrap().host_tools.controls(
+                        ui,
+                        app.mcp.server.as_ref(),
+                        app.workspace.as_ref().unwrap().session.stamp(),
+                        app.scripts.host_job.as_ref(),
+                    );
+                });
+                app.mcp_reviews(ctx);
+            });
             std::thread::sleep(Duration::from_millis(2));
         }
     }
@@ -564,7 +575,8 @@ fn f2315_script_preset_save_needs_both_approvals_and_never_replaces_a_preset() {
         br#"
         tool({can:'destroy',run({slot}){
             const trackId = nota.get_overview().tracks[0].id;
-            return nota.save_preset({trackId,deviceIndex:slot,displayName:"Synthetic preset"});
+            const ok = nota.save_preset({trackId,deviceIndex:slot,displayName:"Synthetic preset"});
+            return ok ? "made" : "skipped";
         }});
     "#,
     );
@@ -596,12 +608,12 @@ fn f2315_script_preset_save_needs_both_approvals_and_never_replaces_a_preset() {
     submit(&mut app, &ctx, json!({"slot":4}));
     host_button(&mut app, &ctx, "Save preset");
     finish_review(&mut app, &ctx);
-    assert_eq!(result(&app), false);
+    assert_eq!(result(&app), "skipped");
     assert!(!path.exists());
     submit(&mut app, &ctx, args.clone());
     host_button(&mut app, &ctx, "Save preset");
     finish_review(&mut app, &ctx);
-    assert_eq!(result(&app), true);
+    assert_eq!(result(&app), "made");
     let stored = std::fs::read(&path).unwrap();
     let mut reopened = crate::browser::BrowserState::default();
     reopened.configure(Some(root.path().to_owned()));
@@ -618,8 +630,13 @@ fn f2315_script_preset_save_needs_both_approvals_and_never_replaces_a_preset() {
 #[ignore = "requires sibling ndms-script-host and its native sandbox"]
 fn f2315_script_scan_creates_only_missing_presets_after_review() {
     use std::fs;
-    let (root, ctx, mut app) =
-        audio_project(br#"tool({can:'change',run(){return nota.scan_sample_packs();}});"#);
+    let (root, ctx, mut app) = audio_project(
+        br#"tool({can:'change',run({again}){
+            const n=nota.scan_sample_packs();
+            if (again && n===0) nota.set_tempo({bpm:97});
+            return {created:n, next:n+1};
+        }});"#,
+    );
     let root = root.path().canonicalize().unwrap();
     let pack = root.join("Samples/Downloaded/Synthetic");
     let presets = root.join("Mosaic Packs");
@@ -648,7 +665,7 @@ fn f2315_script_scan_creates_only_missing_presets_after_review() {
     submit(&mut app, &ctx, json!({}));
     host_button(&mut app, &ctx, "Allow");
     finish_review(&mut app, &ctx);
-    assert_eq!(result(&app), 1);
+    assert_eq!(result(&app), &json!({"created":1,"next":2}));
     let saved = fs::read_to_string(&output).unwrap();
     assert!(saved.contains("samples:Downloaded/Synthetic/Pulse.wav"));
     app.tick_mcp(&ctx);
@@ -656,7 +673,21 @@ fn f2315_script_scan_creates_only_missing_presets_after_review() {
     submit(&mut app, &ctx, json!({}));
     host_button(&mut app, &ctx, "Allow");
     finish_review(&mut app, &ctx);
-    assert_eq!(result(&app), 0);
+    assert_eq!(result(&app), &json!({"created":0,"next":1}));
+    app.tick_mcp(&ctx);
+    grant(&mut app, "scan_sample_packs");
+    submit(&mut app, &ctx, json!({"again":true}));
+    host_button(&mut app, &ctx, "Allow");
+    finish_review(&mut app, &ctx);
+    let error = app
+        .scripts
+        .feedback
+        .as_ref()
+        .unwrap()
+        .as_ref()
+        .err()
+        .unwrap();
+    assert!(error.contains("completed"), "{error}");
     assert_eq!(fs::read_to_string(output).unwrap(), saved);
     assert_eq!(fs::read(wave).unwrap(), original);
     assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
@@ -672,7 +703,11 @@ fn f2315_script_packages_only_apply_the_selected_managed_items() {
     ] {
         let (root, ctx, mut app) = audio_project(
             br#"
-            tool({can:"destroy",run({op,source,ids}){return nota[op]({source,ids});}});
+            tool({can:"destroy",run({op,source,ids}){
+                const rows=nota[op]({source,ids});
+                log(rows[0].outcome);
+                return {rows, outcomes:rows.map(row=>row.outcome)};
+            }});
         "#,
         );
         let root = root.path().canonicalize().unwrap();
@@ -699,7 +734,7 @@ fn f2315_script_packages_only_apply_the_selected_managed_items() {
         finish_review(&mut app, &ctx);
         assert_eq!(
             result(&app),
-            &json!([{"id":"alpha","outcome":"installed"},{"id":"bravo","outcome":"denied"}])
+            &json!({"rows":[{"id":"alpha","outcome":"installed"},{"id":"bravo","outcome":"denied"}],"outcomes":["installed","denied"]})
         );
         let items = store.installed().unwrap();
         assert_eq!(items.len(), 1);
@@ -723,7 +758,10 @@ fn f2315_script_packages_only_apply_the_selected_managed_items() {
         assert!(path.exists());
         host_button(&mut app, &ctx, "Remove selected (1)");
         finish_review(&mut app, &ctx);
-        assert_eq!(result(&app), &json!([{"id":"alpha","outcome":"removed"}]));
+        assert_eq!(
+            result(&app),
+            &json!({"rows":[{"id":"alpha","outcome":"removed"}],"outcomes":["removed"]})
+        );
         assert!(!path.exists());
         assert!(store.installed().unwrap().is_empty());
         assert_eq!(std::fs::read(foreign).unwrap(), b"keep");

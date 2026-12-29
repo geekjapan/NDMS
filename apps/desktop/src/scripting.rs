@@ -1799,7 +1799,9 @@ impl ScriptPanel {
                         );
                     });
                 }
-                review.host_tools.controls(ui, mcp_server, session.stamp());
+                review
+                    .host_tools
+                    .controls(ui, mcp_server, session.stamp(), self.host_job.as_ref());
                 let publication = mcp_server.and_then(McpServer::script_sample_publication);
                 if review.bundle.kind() == BundleScriptKind::JavaScript {
                     ui.add_enabled_ui(enabled && !busy && review.mosaic_import.is_none(), |ui| {
@@ -2246,11 +2248,17 @@ impl ScriptPanel {
                 });
             });
         }
-        if self.host_job.is_some() {
+        if let Some(job) = &self.host_job {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label("Waiting for the local host…");
-                if ui.button("Cancel request").clicked() {
+                let button = if job.reading_result() {
+                    ui.label("Host operation completed. Reading the script result…");
+                    "Cancel result"
+                } else {
+                    ui.label("Waiting for the local host…");
+                    "Cancel request"
+                };
+                if ui.button(button).clicked() {
                     intent = Some(Intent::Cancel);
                 }
             });
@@ -2549,8 +2557,8 @@ impl ScriptPanel {
             Intent::StartWatch => self.start_event_watch(session)?,
             Intent::StopWatch => self.stop_event_watch(),
             Intent::Cancel => {
-                if self.host_job.take().is_some() {
-                    return Err("Script host request cancelled.".into());
+                if let Some(job) = self.host_job.take() {
+                    return Err(job.cancel());
                 }
                 if let Some(pending) = &self.pending {
                     pending.cancel.cancel();

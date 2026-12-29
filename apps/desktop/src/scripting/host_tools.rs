@@ -36,7 +36,19 @@ impl Access {
         }
     }
 
-    pub(super) fn controls(&mut self, ui: &mut Ui, server: Option<&McpServer>, stamp: Stamp) {
+    pub(super) fn controls(
+        &mut self,
+        ui: &mut Ui,
+        server: Option<&McpServer>,
+        stamp: Stamp,
+        active: Option<&Running>,
+    ) {
+        // Finishing a scan or package operation republishes the catalog. The
+        // already-approved result pass has no host access. Refresh the grants
+        // before the next run, without invalidating this receipt mid-frame.
+        if active.is_some_and(Running::reading_result) {
+            return;
+        }
         let (version, names) = server
             .map(|server| server.script_host_tools(stamp))
             .unwrap_or_default();
@@ -45,7 +57,8 @@ impl Access {
         }
         if !names.is_empty() {
             ui.collapsing("Local host permissions", |ui| {
-                ui.label("Review one request per Run. The console shows the result after completion. Closing Scripts ends access.");
+                ui.label("Review one request per Run. Closing Scripts ends access.");
+                ui.label("For presets, pack scans and downloads, the script runs again on the original snapshot with the confirmed result. It can print or return values only. A script error cannot undo a completed request.");
                 for name in names {
                     let label = match name {
                         "controller_inject" => "Send MIDI to a virtual test port",
@@ -175,11 +188,93 @@ pub(super) fn prompt(ui: &mut Ui, name: &str, args: &Value) -> [&'static str; 2]
 
 type Reply = Box<dyn FnMut() -> Option<Result<(Stamp, Value), String>> + Send>;
 
+enum Phase {
+    Owner(Reply, Option<Box<ndms_scripts::HostContinuation>>),
+    Result(mpsc::Receiver<Result<(Value, Vec<String>), ScriptError>>),
+}
+
 pub(super) struct Running {
     outcome: RunResult,
-    reply: Reply,
+    phase: Phase,
+    cancel: Cancellation,
     export: bool,
     lease: Weak<()>,
+}
+
+impl Running {
+    pub(super) fn reading_result(&self) -> bool {
+        matches!(self.phase, Phase::Result(_))
+    }
+
+    pub(super) fn cancel(self) -> String {
+        self.cancel.cancel();
+        if self.reading_result() {
+            "Host operation completed. Script result cancelled.".into()
+        } else {
+            "Script host request cancelled.".into()
+        }
+    }
+
+    fn poll(
+        &mut self,
+        stamp: Stamp,
+        current: bool,
+        ctx: &Context,
+    ) -> Option<Result<Stamp, String>> {
+        let after_commit =
+            |reason: &str| format!("Host operation completed. Script result unavailable. {reason}");
+        match &mut self.phase {
+            Phase::Owner(reply, next) => {
+                let (completed, value) = match reply()? {
+                    Ok(receipt) => receipt,
+                    Err(error) => return Some(Err(error)),
+                };
+                if !current || stamp != completed {
+                    return Some(Err(after_commit("Permission or project changed.")));
+                }
+                self.outcome.result = value;
+                let Some(next) = next.take() else {
+                    return Some(Ok(completed));
+                };
+                let (tx, rx) = mpsc::sync_channel(1);
+                let receipt = self.outcome.result.clone();
+                let ctx = ctx.clone();
+                if let Err(error) = std::thread::Builder::new()
+                    .name("script-result".into())
+                    .spawn(move || {
+                        let _ = tx.send(next.finish(receipt));
+                        ctx.request_repaint();
+                    })
+                {
+                    return Some(Err(after_commit(&error.to_string())));
+                }
+                self.phase = Phase::Result(rx);
+                None
+            }
+            Phase::Result(rx) => {
+                if !current || stamp != self.outcome.stamp {
+                    return Some(Err(after_commit("Permission or project changed.")));
+                }
+                match rx.try_recv() {
+                    Ok(Ok((value, log))) => {
+                        self.outcome.log = log;
+                        if !value.is_null() && value != self.outcome.result {
+                            self.outcome
+                                .log
+                                .insert(0, format!("Host result · {}", self.outcome.result));
+                            self.outcome.result = value;
+                        }
+                        Some(Ok(stamp))
+                    }
+                    Ok(Err(error)) => Some(Err(after_commit(&error.to_string()))),
+                    Err(mpsc::TryRecvError::Empty) => None,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        Some(Err(after_commit("Worker stopped.")))
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl ScriptPanel {
@@ -191,8 +286,8 @@ impl ScriptPanel {
         if let Some(review) = self.review.as_mut() {
             review.host_tools.revoke();
         }
-        if self.host_job.take().is_some() {
-            self.feedback = Some(Err("Script host request cancelled.".into()));
+        if let Some(job) = self.host_job.take() {
+            self.feedback = Some(Err(job.cancel()));
         }
     }
 
@@ -209,13 +304,12 @@ impl ScriptPanel {
                     .is_some_and(|host| host.is_approved(job.outcome.fingerprint))
                     && review.verify(session).is_ok()
             });
-        let result = (job.reply)();
+        let result = job.poll(stamp, current, ctx);
         self.feedback = Some(match result {
             Some(Err(error)) => Err(error),
-            Some(Ok((completed, value))) if current && completed == stamp => {
+            Some(Ok(completed)) => {
                 let edited = job.outcome.stamp != completed;
                 job.outcome.stamp = completed;
-                job.outcome.result = value;
                 Ok(Completion::run(job.outcome, edited))
             }
             None if current && stamp == job.outcome.stamp => {
@@ -239,7 +333,9 @@ impl Desktop {
         let Intent::ResolveEdits { id, confirm: true } = action.intent else {
             return false;
         };
-        let Some(RunConfirmation { run, staged, .. }) = self
+        let Some(RunConfirmation {
+            mut run, staged, ..
+        }) = self
             .scripts
             .confirmation
             .take_if(|pending| pending.id == id && pending.staged.host_request().is_some())
@@ -304,14 +400,18 @@ impl Desktop {
                 name,
                 args.clone(),
             )?;
-            let outcome = host
-                .authorize_host_request(session, staged, &run.cancel)
+            // Pending cancels on drop. Transfer the token to the result pass, which
+            // also stops when the panel closes or the owner revokes the grant.
+            let cancel = std::mem::take(&mut run.cancel);
+            let (outcome, next) = host
+                .authorize_with_continuation(session, staged, &cancel)
                 .map_err(|e| e.to_string())?;
             let lease = Arc::downgrade(&review.host_tools.lease);
             self.scripts.host_job = Some(Running {
                 outcome,
                 export: matches!(request.action(), ndms_mcp::HostAction::Export(_)),
-                reply,
+                phase: Phase::Owner(reply, next.map(Box::new)),
+                cancel,
                 lease,
             });
             Ok(Some(request))

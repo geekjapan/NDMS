@@ -228,7 +228,9 @@ fn evaluate(mut request: Request) -> Outcome<Failure> {
         return Err("a version request must be the only edit in a run".into());
     }
     let result = result?;
-    let result = if state.theme_action.is_some() || state.host_request.is_some() {
+    let result = if state.theme_action.is_some()
+        || (state.host_request.is_some() && state.project.host_reply.is_none())
+    {
         serde_json::Value::Null
     } else {
         result
@@ -1269,7 +1271,11 @@ fn install_bridge<'js>(
     let stage = Function::new(ctx.clone(), {
         let state = state.clone();
         let sources = source_snapshot.clone();
-        move |ctx: Ctx<'js>, operation: String, value: Value<'js>, check_number: Function<'js>| {
+        move |ctx: Ctx<'js>,
+              operation: String,
+              value: Value<'js>,
+              check_number: Function<'js>,
+              pending: rquickjs::function::Opt<Value<'js>>| {
             let theme_action = crate::theme::is_action(&operation);
             let host_request = crate::host_tools::access(&operation).is_some();
             let midi_control = crate::controller::is_control(&operation);
@@ -1389,8 +1395,23 @@ fn install_bridge<'js>(
                 ) {
                     return Err(state.reject(&ctx, "unapproved script host operation"));
                 }
+                let result = if let Some(receipt) = &state.project.host_reply {
+                    if receipt.request != request || !request.needs_result() {
+                        return Err(
+                            state.reject(&ctx, "host request differs from the approved call")
+                        );
+                    }
+                    ctx.json_parse(serialize(&receipt.value)?)
+                } else if request.needs_result() {
+                    let marker = pending
+                        .0
+                        .ok_or_else(|| state.reject(&ctx, "missing host review"))?;
+                    Err(ctx.throw(marker))
+                } else {
+                    Ok(Value::new_null(ctx))
+                };
                 state.host_request = Some(request);
-                return Ok(Value::new_null(ctx));
+                return result;
             }
             if theme_action {
                 let access = state.declaration.as_ref().map(|tool| tool.can);
