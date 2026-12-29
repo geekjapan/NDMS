@@ -300,7 +300,7 @@ fn renders_every_model_against_pinned_nota() {
 
 #[test]
 fn a_caller_seed_replaces_the_kit_seed() {
-    // KitRenderer.Render(pad, 0x51 + note), as GrainSources.Drums calls it (GrainSources.cs:860).
+    // KitRenderer.Render(pad, 0x51 + note), as GrainSources.Drums calls it (GrainSources.cs:858).
     let references = [
         (36, 28146, [(47, 0.482830167), (701, -0.719272316)]),
         (38, 16842, [(47, 0.552030444), (701, -0.319133282)]),
