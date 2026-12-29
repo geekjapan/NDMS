@@ -343,6 +343,17 @@ pub(super) fn choices(channels: u16) -> impl Iterator<Item = ChannelPair> {
     })
 }
 
+/// Main uses every channel of a mono or stereo device. Zero means the width is unknown.
+pub(super) fn too_narrow_for_cue(channels: u16) -> bool {
+    (1..=2).contains(&channels)
+}
+
+pub(super) fn narrow_cue_label(ui: &mut Ui, channels: u16) {
+    ui.label(secondary(format!(
+        "Cue needs at least 3 outputs. This device has {channels}."
+    )));
+}
+
 pub(super) fn pair_picker(
     ui: &mut Ui,
     bus: &str,
@@ -461,6 +472,8 @@ pub(super) fn asio_output_pairs(
 ) {
     let main_choices = asio_choices(supported, setup.cue);
     let has_stereo = main_choices.clone().any(|pair| pair.left != pair.right);
+    let count = u16::try_from(supported.len()).unwrap_or(0);
+    let narrow = too_narrow_for_cue(count);
     let label = |pair: ChannelPair| {
         let group = pair_label(pair, names);
         if pair.supported_by(supported) {
@@ -482,13 +495,20 @@ pub(super) fn asio_output_pairs(
                 .response
                 .labelled_by(main.id);
         });
+        // A Cue saved for more outputs can still be turned off.
+        if narrow {
+            narrow_cue_label(ui, count);
+        }
         ui.scope(|ui| {
+            if narrow && setup.cue.is_none() {
+                return;
+            }
             let cue = ui.label(secondary("Cue"));
             egui::ComboBox::from_id_salt("asio-cue")
                 .selected_text(setup.cue.map_or_else(|| "No cue output".into(), label))
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut setup.cue, None, "No cue output");
-                    for pair in asio_choices(supported, Some(setup.main)) {
+                    for pair in asio_choices(supported, Some(setup.main)).filter(|_| !narrow) {
                         ui.selectable_value(&mut setup.cue, Some(pair), label(pair));
                     }
                 })
@@ -896,6 +916,117 @@ mod tests {
         panel.device.output_channels = Some(6);
         playback.restore_device_pairs(&mut settings, std::slice::from_ref(&panel.device));
         assert_eq!(OutputPairs::from(&settings), OutputPairs { cue, ..wide });
+    }
+
+    fn shows(nodes: &[(NodeId, Node)], text: &str) -> bool {
+        nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some(text) || node.value() == Some(text))
+    }
+
+    /// The picker that a visible caption names.
+    fn captioned_combo(nodes: &[(NodeId, Node)], caption: &str) -> Option<NodeId> {
+        nodes
+            .iter()
+            .find(|(_, node)| {
+                node.role() == Role::ComboBox
+                    && node.labelled_by().iter().any(|id| {
+                        nodes
+                            .iter()
+                            .any(|(other, label)| other == id && label.value() == Some(caption))
+                    })
+            })
+            .map(|(id, _)| *id)
+    }
+
+    #[test]
+    fn f0031_cue_cannot_be_chosen_on_a_device_with_two_outputs() {
+        let wide = OutputPairs {
+            main: ChannelPair { left: 4, right: 5 },
+            cue: Some(ChannelPair { left: 2, right: 3 }),
+        };
+        let reason = "Cue needs at least 3 outputs. This device has 2.";
+        for (channels, saved) in [
+            (2, None),
+            (2, Some(wide)),
+            (3, Some(OutputPairs::default())),
+        ] {
+            let id = "test:two";
+            let mut playback = Playback::default();
+            if let Some(saved) = saved {
+                assert!(playback.set_output_pairs(id.into(), saved));
+            }
+            let mut panel = DevicePanel::new(id, channels);
+            panel.frame(&mut playback, None);
+            let (nodes, _) = panel.frame(&mut playback, None);
+            assert_eq!(shows(&nodes, reason), channels == 2, "{saved:?}");
+            panel.frame(&mut playback, Some(button(&nodes, "Individual channels")));
+            let nodes = (0..30)
+                .map(|_| panel.frame(&mut playback, None).0)
+                .last()
+                .unwrap();
+            assert!(captioned_combo(&nodes, "Main").is_some());
+            assert!(captioned_combo(&nodes, "Left").is_some());
+            for caption in ["Cue", "Cue left", "Cue right"] {
+                let picker = captioned_combo(&nodes, caption);
+                assert!(picker.is_none(), "{caption} {saved:?}");
+            }
+
+            // A Cue saved for a wider device can still be turned off here.
+            let cue = nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some("Separate Cue output"))
+                .unwrap();
+            assert_eq!(cue.1.is_disabled(), channels == 2 && saved.is_none());
+            if saved == Some(wide) {
+                let target = cue.0;
+                panel.frame(&mut playback, Some(target));
+                assert_eq!(playback.output_pairs[id], OutputPairs { cue: None, ..wide });
+            }
+        }
+    }
+
+    #[test]
+    fn f0031_asio_cue_picker_needs_three_outputs() {
+        let reason = "Cue needs at least 3 outputs. This device has 2.";
+        let wide = OutputPairs {
+            main: ChannelPair { left: 4, right: 5 },
+            cue: Some(ChannelPair { left: 2, right: 3 }),
+        };
+        for (outputs, saved) in [(2, OutputPairs::default()), (2, wide), (3, wide)] {
+            let ctx = Context::default();
+            ctx.enable_accesskit();
+            let names = vec![String::new(); outputs];
+            let mut pairs = saved;
+            let mut frame = |target: Option<NodeId>| {
+                let events = target.map(|target| {
+                    egui::Event::AccessKitActionRequest(ActionRequest {
+                        action: Action::Click,
+                        target,
+                        data: None,
+                    })
+                });
+                let input = egui::RawInput {
+                    events: events.into_iter().collect(),
+                    ..Default::default()
+                };
+                let output = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        asio_output_pairs(ui, &names, &vec![true; outputs], &mut pairs);
+                    });
+                });
+                output.platform_output.accesskit_update.unwrap().nodes
+            };
+            let nodes = frame(None);
+            assert_eq!(shows(&nodes, reason), outputs == 2);
+            let picker = captioned_combo(&nodes, "Cue");
+            assert_eq!(picker.is_some(), saved.cue.is_some());
+            let Some(picker) = picker else { continue };
+            frame(Some(picker));
+            let choices = frame(None);
+            assert!(shows(&choices, "No cue output"));
+            assert_eq!(shows(&choices, "Output 1/2"), outputs == 3);
+        }
     }
 
     #[test]

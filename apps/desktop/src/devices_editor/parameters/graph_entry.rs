@@ -99,6 +99,8 @@ pub(in crate::devices_editor) fn show_automated(
 pub(in crate::devices_editor) enum Menu<'a> {
     WithActions(Option<usize>, &'a mut dyn FnMut(&mut Ui, usize)),
     Handle(Option<usize>),
+    // Values that have no default to go back to.
+    Typed(Option<usize>),
     Pad(Card<'a>, Chain<'a>, usize),
 }
 
@@ -113,12 +115,13 @@ pub(in crate::devices_editor) fn show_with_menu(
 ) -> Option<Stamp> {
     let (device, stamp) = owner;
     let mut actions = None;
+    let resettable = !matches!(menu, Menu::Typed(_));
     let (hit, automation) = match menu {
         Menu::WithActions(hit, draw) => {
             actions = Some(draw);
             (hit, None)
         }
-        Menu::Handle(hit) => (hit, None),
+        Menu::Handle(hit) | Menu::Typed(hit) => (hit, None),
         Menu::Pad(card, chain, index) => {
             (Some(0), super::instrument_automation(card, chain, index))
         }
@@ -143,7 +146,7 @@ pub(in crate::devices_editor) fn show_with_menu(
             open = Some(handle);
             ui.close();
         }
-        if ui.button("Reset to default").clicked() {
+        if resettable && ui.button("Reset to default").clicked() {
             apply(handle, Edit::Reset);
             ui.close();
         }

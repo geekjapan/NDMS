@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use ndms_effects::ParameterInfo;
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -48,6 +49,15 @@ pub struct CvParameter {
     pub parameter: usize,
 }
 
+/// A CV port as the picker and the cable list show it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CvParameterInfo {
+    pub name: Cow<'static, str>,
+    pub minimum: f32,
+    pub maximum: f32,
+    pub default: f32,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CvDevice {
@@ -70,9 +80,14 @@ impl CvOwner {
 impl ProjectSession {
     /// Resolve a live DSP-compatible top-level link using the current document
     /// and stable track and device identifiers.
-    pub fn cv_link(&self, owner: CvOwner, index: usize) -> Option<(CvLinkIdentity, ParameterInfo)> {
+    pub fn cv_link(
+        &self,
+        owner: CvOwner,
+        index: usize,
+    ) -> Option<(CvLinkIdentity, CvParameterInfo)> {
         let track = owner.track_index(&self.current.ids).ok()?;
-        read_link(self.document().manifest(), &self.current.ids, track, index)
+        let (link, info) = read_link(self.document().manifest(), &self.current.ids, track, index)?;
+        Some((link, self.cv_target_info(link.target, info)))
     }
 }
 
@@ -111,7 +126,7 @@ fn read_link(
     ids: &Identities,
     owner: Option<usize>,
     index: usize,
-) -> Option<(CvLinkIdentity, ParameterInfo)> {
+) -> Option<(CvLinkIdentity, CvParameterInfo)> {
     let node = channel(manifest, owner)?;
     let row = items(&node["cvLinks"]).get(index)?;
     if !row.is_object()
@@ -178,7 +193,7 @@ fn parameter(
     track: Option<usize>,
     row: &Value,
     port: Port,
-) -> Option<(CvParameter, ParameterInfo)> {
+) -> Option<(CvParameter, CvParameterInfo)> {
     let (kind, device_key, parameter_key) = match port {
         Port::Source => (0, "sourceDevice", "sourceParam"),
         Port::Target => (integer(row, "targetKind", 0)?, "device", "param"),
