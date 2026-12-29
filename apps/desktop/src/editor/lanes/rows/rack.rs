@@ -9,10 +9,18 @@ use ndms_racks::{
 };
 use ndms_session::{DeviceId, RackReadBudget};
 
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+struct Location {
+    device: DeviceId,
+    outer: usize,
+    chain: usize,
+    slot: i32,
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) struct Key {
     pub index: usize,
-    device: DeviceId,
+    location: Location,
     stage: DeviceKind,
     kind: i32,
     parameter: usize,
@@ -31,6 +39,7 @@ impl Row {
         self.racks.get_or_init(|| {
             let mut budget = RackReadBudget::default();
             let mut racks = HashMap::new();
+            let mut seen = std::collections::HashSet::new();
             array(&owner.node["automation"])
                 .iter()
                 .enumerate()
@@ -86,8 +95,20 @@ impl Row {
                     } else {
                         path.slot
                     };
-                    let entry = resolve(rack, device, chain, leaf, lane, index)?;
-                    Some((index, entry))
+                    let location = Location {
+                        device,
+                        outer: if path.family == Family::Instrument {
+                            path.index
+                        } else {
+                            0
+                        },
+                        chain,
+                        slot: leaf,
+                    };
+                    let entry = resolve(rack, location, lane, index)?;
+                    // Only the first readable lane for this child appears in quick access.
+                    seen.insert((location, entry.key.parameter))
+                        .then_some((index, entry))
                 })
                 .collect()
         })
@@ -103,15 +124,9 @@ impl Row {
     }
 }
 
-fn resolve(
-    rack: &RackState,
-    device: DeviceId,
-    chain: usize,
-    slot: i32,
-    lane: &Value,
-    index: usize,
-) -> Option<Lane> {
-    let branch = rack.chains.get(chain)?;
+fn resolve(rack: &RackState, location: Location, lane: &Value, index: usize) -> Option<Lane> {
+    let branch = rack.chains.get(location.chain)?;
+    let slot = location.slot;
     let target = lane["target"].as_i64()?;
     let number = || usize::try_from(lane["paramIndex"].as_u64()?).ok();
     let (stage, child, parameter, name, low, high) = match (target, slot) {
@@ -184,7 +199,7 @@ fn resolve(
     Some(Lane {
         key: Key {
             index,
-            device,
+            location,
             stage,
             kind: child.kind,
             parameter,

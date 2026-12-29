@@ -134,6 +134,7 @@ fn f1018_rack_picker_keeps_midi_instrument_and_nested_drum_destinations_distinct
         {"target":4,"deviceIndex":-1,"chain":0,"slot":-1000,"paramIndex":2,"points":points},
         {"target":4,"deviceIndex":-1000,"chain":0,"slot":-1000,"paramIndex":0,"points":points},
         {"target":2,"deviceIndex":-100001,"chain":0,"slot":0,"paramIndex":0,"points":points},
+        {"target":2,"deviceIndex":-100001,"chain":0,"slot":0,"paramIndex":0,"points":[{"beat":1,"value":1.5}]},
         {"target":2,"deviceIndex":-100001,"chain":0,"slot":0,"paramIndex":1,"suppressRead":true,"points":points}
     ]}]);
     let mut ui = Harness::new(doc.with_manifest(manifest).unwrap());
