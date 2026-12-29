@@ -200,10 +200,32 @@ fn explicit_stop_trims_the_overrun_tail_on_every_reopen() {
     }
 }
 
+fn volume_checkpoint(
+    source: &ProjectSession,
+    track: usize,
+    beat: f64,
+    value: f64,
+) -> ndms_session::ParameterCheckpoint {
+    let writes = vec![(
+        Command::SetVolume {
+            track: source.track_id(track).unwrap(),
+            value,
+        },
+        vec![ndms_session::AutomationBreakpoint {
+            beat,
+            value,
+            curve: 0.,
+        }],
+    )];
+    source
+        .command_snapshot()
+        .checkpoint_parameters(&[(0, writes)].into())
+        .unwrap()
+}
+
 #[test]
 fn interrupted_stalled_writer_keeps_the_overrun_tail_midi_and_parameters() {
     use ndms_recording::{RecordingSpan, open_rolling};
-    use ndms_session::AutomationBreakpoint;
 
     let scratch = tempfile::tempdir().unwrap();
     let original = scratch.path().join("original.nota");
@@ -231,21 +253,7 @@ fn interrupted_stalled_writer_keeps_the_overrun_tail_midi_and_parameters() {
     assert_eq!(stream.audio[0].push(7, 13, &[[0.25, -0.5]; 8]), 2);
     let notes = [midi(0, 1, on(1, 51)), midi(3, 1, off(1, 51))];
     assert_eq!(stream.midi.push(7, 10, &notes), 2);
-    let writes = vec![(
-        Command::SetVolume {
-            track: source.track_id(1).unwrap(),
-            value: 0.25,
-        },
-        vec![AutomationBreakpoint {
-            beat: 0.3,
-            value: 0.25,
-            curve: 0.,
-        }],
-    )];
-    let checkpoint = source
-        .command_snapshot()
-        .checkpoint_parameters(&[(0, writes)].into())
-        .unwrap();
+    let checkpoint = volume_checkpoint(&source, 1, 0.3, 0.25);
     recorder.checkpoint_parameters(&checkpoint).unwrap();
     drop(recorder);
     assert_eq!(stream.midi.push(7, 14, &notes), 0);
@@ -297,6 +305,52 @@ fn interrupted_stalled_writer_keeps_the_overrun_tail_midi_and_parameters() {
         ProjectDocument::open(&original).unwrap().manifest(),
         &before
     );
+}
+
+#[test]
+fn interrupted_parameter_checkpoint_survives_without_a_media_frame() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut source = session(&[TrackKind::Instrument]);
+    let stamp = source.stamp();
+    let checkpoint = volume_checkpoint(&source, 0, 1., 0.5);
+    let mut plan = config();
+    plan.audio.clear();
+    plan.midi.push(MidiRoute {
+        track: 0,
+        mode: MidiMode::Overdub,
+    });
+    let (_, recorder) = open(scratch.path(), plan.clone()).unwrap();
+    recorder.checkpoint_parameters(&checkpoint).unwrap();
+    let canceled = recorder.finish(0).unwrap();
+    assert!(matches!(
+        canceled.prepare_for_adoption(&source, stamp),
+        Err(RecordingError::Empty)
+    ));
+
+    let (_, recorder) = open(scratch.path(), plan).unwrap();
+    recorder.checkpoint_parameters(&checkpoint).unwrap();
+    let directory = recorder.directory().to_owned();
+    drop(recorder);
+    let interrupted = journal::recover_after_drop(&directory).unwrap();
+    let (saved, pass) = interrupted
+        .save_for_adoption(&source, stamp, &scratch.path().join("volume.nota"))
+        .unwrap();
+    let track = &saved.manifest()["tracks"][0];
+    assert_eq!(track["midiClips"], json!([]));
+    assert_eq!(
+        track["automation"][0]["points"][1],
+        json!({"beat":1., "value":0.5})
+    );
+    let applied = source
+        .adopt_recorded_pass(stamp, saved.clone(), &pass)
+        .unwrap();
+    let undone = source.undo(applied).unwrap();
+    assert_eq!(
+        source.document().manifest()["tracks"][0]["automation"],
+        json!([])
+    );
+    source.redo(undone).unwrap();
+    assert_eq!(source.document().manifest(), saved.manifest());
 }
 
 #[test]
