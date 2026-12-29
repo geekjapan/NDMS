@@ -369,7 +369,8 @@ fn strata_tempo_chases_custom_session_and_arrangement_voices() {
         },
     ));
     assert_eq!(replacement.active_slot(1), Some(0));
-    assert_eq!(replacement.position(), 512);
+    // The playhead keeps its sample: reference Transport.h 47-59.
+    assert_eq!(replacement.position(), 256);
     for (track, pitch) in [(1, 67.0), (2, 72.0)] {
         replacement
             .process_track_tap(&mut block, track, &mut tap)

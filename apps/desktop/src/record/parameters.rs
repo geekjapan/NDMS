@@ -204,6 +204,16 @@ impl ParameterRecording {
     fn advance_take(&mut self, capture: &mut Capture, position: ParameterPosition) -> bool {
         let mut simplified = false;
         if let Some(mut previous) = capture.parameter_lap {
+            // The writes follow every revision that the take continues through.
+            previous.stamp = position.stamp;
+            for (left, landed) in capture.returns(previous.frame, position.frame) {
+                // A slower tempo took the playhead back. What was written up to there stays.
+                simplified |= self.finish_lap(capture, previous, left);
+                for pass in self.pointer.iter_mut().chain(&mut self.latched) {
+                    pass.restart(landed);
+                    pass.simplified = false;
+                }
+            }
             while previous.index < position.index {
                 simplified |= self.finish_lap(capture, previous, previous.end_beat);
                 let Some(next) = capture
@@ -891,6 +901,7 @@ impl Desktop {
             .finish(&mut workspace.session, self.playback.beat);
         if workspace.session.stamp() != before {
             let change = if matches!(tempo, Ok(true)) {
+                self.playback.release_recorded_tempo();
                 crate::playback::GraphChange::Tempo
             } else {
                 crate::playback::GraphChange::Replace

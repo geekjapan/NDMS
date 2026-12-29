@@ -338,7 +338,9 @@ struct Graph {
 enum GraphPosition {
     Sample,
     Beat,
+    Tempo,
     ListenerTempo,
+    TakeTempo,
     StrataTempo {
         source_renderer: GraphStamp,
         effect: ndms_engine::EffectId,
@@ -1028,6 +1030,16 @@ impl Control {
         self.publish_graph(stamp, renderer, GraphPosition::Beat)
     }
 
+    /// Install a tempo edit at the next block. The playhead keeps its sample, or its beat while a
+    /// manual tempo leads over the Tempo lane before or after the edit.
+    pub fn publish_tempo(
+        &mut self,
+        stamp: GraphStamp,
+        renderer: Renderer,
+    ) -> Result<(), PublishError> {
+        self.publish_graph(stamp, renderer, GraphPosition::Tempo)
+    }
+
     /// Replace a listener's temporary mix or transport on the current revision.
     /// The caller keeps track order, devices and media unchanged. A changed loop
     /// needs a seek at the current beat to arm the replacement window.
@@ -1075,6 +1087,19 @@ impl Control {
             return Err(PublishError::Recording);
         }
         self.publish_graph(stamp, renderer, GraphPosition::ListenerTempo)
+    }
+
+    /// Install a tempo-only edit under the running take. Its bus and Session pass continue on the
+    /// next graph from the same rendered sample. The count-in must have finished.
+    pub fn publish_take_tempo(
+        &mut self,
+        stamp: GraphStamp,
+        renderer: Renderer,
+    ) -> Result<(), PublishError> {
+        if self.count_in_pending() {
+            return Err(PublishError::Recording);
+        }
+        self.publish_graph(stamp, renderer, GraphPosition::TakeTempo)
     }
 
     /// Install a tempo-only edit while continuing Session and the current Strata inserts.
@@ -2437,8 +2462,10 @@ impl AudioEndpoint {
                 Ok(true)
             };
             let cold_tempo = can_defer
-                && (matches!(graph.position, GraphPosition::ListenerTempo)
-                    || matches!(graph.position, GraphPosition::StrataTempo { source_renderer, effect }
+                && (matches!(
+                    graph.position,
+                    GraphPosition::ListenerTempo | GraphPosition::TakeTempo
+                ) || matches!(graph.position, GraphPosition::StrataTempo { source_renderer, effect }
                     if source_renderer == current.render_stamp
                         && current.renderer.has_strata(effect)))
                 && !graph
@@ -2567,10 +2594,7 @@ impl AudioEndpoint {
                     _ => false,
                 };
             let position = if same_generation {
-                if matches!(
-                    graph.position,
-                    GraphPosition::Beat | GraphPosition::StrataTempo { .. }
-                ) {
+                if matches!(graph.position, GraphPosition::Beat) {
                     graph
                         .renderer
                         .arrangement_frame_at(current.renderer.session_beat())
@@ -2582,13 +2606,17 @@ impl AudioEndpoint {
                 self.playing = false;
                 0
             };
-            self.session.event(
-                current.stamp,
-                SessionEventKind::GraphReplaced {
-                    next: graph.stamp,
-                    frame: outgoing_position,
-                },
-            );
+            let carries_take =
+                same_generation && matches!(graph.position, GraphPosition::TakeTempo);
+            if !carries_take {
+                self.session.event(
+                    current.stamp,
+                    SessionEventKind::GraphReplaced {
+                        next: graph.stamp,
+                        frame: outgoing_position,
+                    },
+                );
+            }
             let continued_sound = if same_generation {
                 match graph.position {
                     GraphPosition::Session
@@ -2620,11 +2648,20 @@ impl AudioEndpoint {
                             }
                         }),
                     )),
-                    GraphPosition::ListenerTempo => Some(std::panic::catch_unwind(
+                    GraphPosition::Tempo
+                    | GraphPosition::ListenerTempo
+                    | GraphPosition::TakeTempo => Some(std::panic::catch_unwind(
                         std::panic::AssertUnwindSafe(|| {
-                            graph
-                                .renderer
-                                .continue_session_tempo_from(&mut current.renderer);
+                            if matches!(graph.position, GraphPosition::Tempo) {
+                                graph.renderer.seek_for_tempo_install(&current.renderer);
+                            } else {
+                                graph
+                                    .renderer
+                                    .continue_session_tempo_from(&mut current.renderer);
+                            }
+                            if self.playing {
+                                graph.renderer.wrap_passed_loop(&current.renderer);
+                            }
                         }),
                     )),
                     GraphPosition::StrataTempo {
@@ -2637,7 +2674,10 @@ impl AudioEndpoint {
                                     .renderer
                                     .continue_strata_tempo_from(&mut current.renderer, effect)
                             {
-                                graph.renderer.seek_for_graph_install(position);
+                                graph.renderer.seek_for_tempo_install(&current.renderer);
+                            }
+                            if self.playing {
+                                graph.renderer.wrap_passed_loop(&current.renderer);
                             }
                         },
                     ))),
@@ -2691,6 +2731,16 @@ impl AudioEndpoint {
             } else {
                 None
             };
+            if carries_take && matches!(continued_sound, Some(Ok(()))) {
+                self.session.carry_tempo(
+                    current.stamp,
+                    &current.renderer,
+                    outgoing_position,
+                    graph.stamp,
+                    &graph.renderer,
+                );
+                self.bus.carry(current.render_stamp, graph.render_stamp);
+            }
             graph
                 .renderer
                 .continue_click_sounds_from(&mut current.renderer);

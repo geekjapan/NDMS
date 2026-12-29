@@ -46,9 +46,17 @@ use crate::{Action, Desktop, Workspace, files};
 #[cfg(test)]
 mod arrangement_tests;
 #[cfg(test)]
+mod live_tempo_tests;
+#[cfg(test)]
 mod loop_mode_tests;
 #[cfg(test)]
 mod retry_shortcut_tests;
+#[cfg(test)]
+mod slot_tempo_tests;
+#[cfg(test)]
+mod tapped_tempo_tests;
+#[cfg(test)]
+pub(crate) mod tempo_follow_tests;
 #[cfg(test)]
 mod transport_tests;
 
@@ -64,6 +72,7 @@ pub(crate) struct RecordingState {
     phase: Phase,
     loop_preview: live_midi::LoopPreview,
     pending_arms: Option<arming::PendingArms>,
+    tapped_tempo: Option<tempo::TappedTempo>,
     message: Option<String>,
     recovery_root: Option<PathBuf>,
     active_slot: Option<slot::Active>,
@@ -350,6 +359,37 @@ impl RecordingState {
     #[cfg(test)]
     pub(crate) fn set_test_count_in(&mut self, bars: u8) {
         self.settings.count_in_bars = bars;
+    }
+
+    pub(crate) fn restore_count_in(&mut self, storage: Option<&dyn eframe::Storage>) {
+        self.settings.count_in_bars = storage
+            .and_then(|storage| eframe::get_value::<i32>(storage, "count_in_bars"))
+            .unwrap_or_default()
+            .clamp(0, 4) as u8;
+    }
+
+    pub(crate) fn count_in_bars(&self) -> u8 {
+        self.settings.count_in_bars
+    }
+
+    pub(crate) fn show_count_in(&mut self, ui: &mut Ui, language: Language) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(language.text("Count-in"));
+            for (bars, label) in [(0, "Off"), (1, "1 bar"), (2, "2 bars"), (4, "4 bars")] {
+                let label = language.text(label);
+                let bars_now = &mut self.settings.count_in_bars;
+                let response = ui.selectable_value(bars_now, bars, label);
+                let selected = *bars_now == bars;
+                response.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::WidgetType::RadioButton,
+                        response.enabled(),
+                        selected,
+                        label,
+                    )
+                });
+            }
+        });
     }
 
     #[cfg(test)]
@@ -1072,11 +1112,33 @@ impl Desktop {
         Ok(())
     }
 
+    /// Read the Session events that no take needs. A take without a Session pass still learns
+    /// from them where a new tempo started to play.
+    pub(crate) fn drain_session_events(&mut self) {
+        if self.recording.session_capture() || self.recording.awaits_tempo() {
+            return;
+        }
+        while let Some(event) = self.playback.recording_session_event() {
+            self.playback.accept_scene_snapshot_event(event);
+        }
+    }
+
     fn poll_session_capture(&mut self) {
+        if self.recording.slot_take_in_progress() {
+            self.poll_slot_tempo();
+            return;
+        }
         let Phase::Capturing(capture) = &mut self.recording.phase else {
             return;
         };
         let Some(request) = capture.session_request() else {
+            if capture.awaits_tempo() && capture.follows_graph() {
+                while let Some(event) = self.playback.recording_session_event() {
+                    self.playback.accept_scene_snapshot_event(event);
+                    capture.session_event(event);
+                }
+                capture.session_loss(self.playback.recording_session_loss());
+            }
             return;
         };
         for _ in 0..1024 {
@@ -1086,7 +1148,10 @@ impl Desktop {
             capture.session_event(event);
         }
         let loss = self.playback.recording_session_loss();
-        match self.playback.recording_session_clock(request) {
+        match self
+            .playback
+            .recording_session_clock(request, capture.tempo_graphs())
+        {
             Some((rate, Some(frame))) => capture.session_position(Some((rate, frame)), loss),
             Some((_, None)) => {}
             None => capture.session_position(None, loss),
@@ -1109,6 +1174,7 @@ impl Desktop {
         });
         self.update_loop_preview(ctx);
         self.commit_recording_arms(ctx, None);
+        self.commit_tapped_tempo(ctx);
         self.finish_mcp_stops();
     }
 
@@ -1180,6 +1246,7 @@ impl Desktop {
             }
         }
         self.poll_session_capture();
+        self.poll_take_tempo();
         self.poll_slot_recording(open_slot);
         let awaiting_slot_retry = self.recording.awaiting_slot_retry();
         if let Phase::Capturing(capture) = &mut self.recording.phase {
@@ -1266,6 +1333,20 @@ impl Desktop {
                 retry.defers_restart(std::time::Instant::now(), || {
                     self.playback.arrangement_callback_playing()
                 })
+            })
+        {
+            ctx.request_repaint_after(Duration::from_millis(12));
+            return;
+        }
+        // A tempo set just before the retry still has to reach the output.
+        if matches!(self.recording.phase, Phase::Finishing(..))
+            && self
+                .recording
+                .retry
+                .as_ref()
+                .is_some_and(|retry| !retry.cancelled())
+            && self.workspace.as_ref().is_some_and(|workspace| {
+                self.playback.graph_readiness(&workspace.session) == GraphReadiness::Preparing
             })
         {
             ctx.request_repaint_after(Duration::from_millis(12));
@@ -1663,10 +1744,7 @@ impl RecordingState {
         let playing = playback.playing;
         let gamepad = preferences.gamepad_input_enabled();
         let language = preferences.ui_language();
-        ui.horizontal(|ui| {
-            ui.label("Count-in bars");
-            ui.add(egui::DragValue::new(&mut self.settings.count_in_bars).range(0..=4));
-        });
+        self.show_count_in(ui, language);
         ui.checkbox(&mut self.settings.session_slots, "Record Session launches");
         if self.settings.session_slots {
             ui.label(secondary(

@@ -9,7 +9,9 @@ use serde_json::json;
 fn canceling_one_frame_before_the_bar_preserves_the_clip_tempo_and_follow() {
     const RATE: u32 = 48_000;
     const BAR: u64 = 96_000;
-    const FOLLOW: u64 = BAR + 128_000; // Four beats at the candidate scene's 90 BPM.
+    // The candidate scene's 90 BPM puts the bar on beat 3 (Transport.h 47-59). The follow stays due
+    // on beat 8 (EngineSessionScenes.cpp 423).
+    const FOLLOW: u64 = BAR + 5 * 32_000;
     let stamp = GraphStamp {
         generation: 1,
         revision: 0,

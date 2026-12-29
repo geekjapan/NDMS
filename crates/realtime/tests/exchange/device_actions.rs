@@ -495,7 +495,7 @@ fn a_held_layer_gain_ends_when_a_tempo_graph_takes_over_the_loop() {
 }
 
 #[test]
-fn strata_tempo_continues_concurrent_strata_and_session_pcm_at_the_same_beat() {
+fn strata_tempo_continues_concurrent_strata_and_session_pcm_at_the_same_sample() {
     use ndms_project::PreparedAudio;
     use std::sync::Arc;
 
@@ -592,8 +592,10 @@ fn strata_tempo_continues_concurrent_strata_and_session_pcm_at_the_same_beat() {
     assert_eq!(after.stamp, revision(1));
     assert!(after.session_slots_active);
     assert_eq!(after.session_bpm, 150.0);
-    assert_eq!(after.position, 499);
-    assert!((after.session_beat - before.session_beat - 17.0 / 19_200.0).abs() < 1e-12);
+    // The playhead keeps its sample, so its beat moves: reference Transport.h 47-59.
+    assert_eq!(after.position, before.position + 17);
+    assert_eq!(after.position, 619);
+    assert!((after.session_beat - 619.0 / 19_200.0).abs() < 1e-12);
     let read = control.read_slot(revision(1), 2).unwrap();
     assert_eq!(memory_operations(|| audio.process(&mut [])), (0, 0));
     let receipt = control.poll_session_receipt().unwrap();
@@ -605,7 +607,7 @@ fn strata_tempo_continues_concurrent_strata_and_session_pcm_at_the_same_beat() {
             pending: None,
             active: Some(0),
             position_millibeats: Some(26),
-            frame: 499,
+            frame: 619,
         }
     );
     for (reading, frame) in observers.iter().zip([619, 318]) {
@@ -689,6 +691,13 @@ fn strata_tempo_handoff_keeps_a_long_streamed_session_slot_audible() {
         assert_eq!(memory_operations(|| audio.process(&mut output)), (0, 0));
         let state = control.snapshot();
         let start = state.position as usize - output.len();
+        // The slot keeps its own beat, and one beat at 150 BPM is 0.8 of the frames at 120:
+        // reference RenderSessionAndMonitor.cpp 222-247. The playhead stays on its sample.
+        let start = if state.stamp == revision(1) {
+            start - (start as f64 * 0.2).round() as usize
+        } else {
+            start
+        };
         let expected = &pcm.frames[start..start + output.len()];
         let pan = std::f32::consts::FRAC_1_SQRT_2;
         for (actual, expected) in output.iter().zip(expected) {

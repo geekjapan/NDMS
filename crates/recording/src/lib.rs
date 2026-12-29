@@ -8,6 +8,7 @@ mod passes;
 mod performance;
 mod preview;
 mod project;
+mod slot_tempo;
 mod spool;
 mod stream;
 
@@ -21,7 +22,11 @@ pub use input_time::InputTime;
 pub use passes::{ProjectLoop, TakeFrame};
 pub use performance::{EXPRESSION_FIELDS, SessionSpan, SessionWrap, repetitions, unroll_midi};
 pub use preview::{PreviewNote, TakePreview};
-pub use project::{MidiReplay, SessionTempoAnchor, midi_recording_target, select_saved_audio_take};
+pub use project::{
+    MidiReplay, ProjectTempo, RETURNED_NOTE_BEATS, SessionTempoAnchor, midi_recording_target,
+    select_saved_audio_take,
+};
+pub use slot_tempo::SlotTempo;
 pub use spool::{AudioTake, Recording, Take, recover};
 
 use std::path::PathBuf;

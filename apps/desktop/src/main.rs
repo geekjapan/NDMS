@@ -807,6 +807,7 @@ impl Desktop {
         );
         app.playback.load_audio_settings(storage, &mut app.devices);
         app.recording.load_input_device(storage);
+        app.recording.restore_count_in(storage);
         app
     }
 
@@ -2254,6 +2255,9 @@ impl Desktop {
         playing: bool,
         route_while_stopped: bool,
     ) -> GraphChange {
+        if let Some(change) = routing.as_ref().and_then(|r| r.tempo_change(session)) {
+            return change;
+        }
         match routing {
             Some(before) if before.presentation_only(session) => GraphChange::Presentation,
             Some(before) if before.instrument_controls(session) => GraphChange::Routing,
@@ -2287,6 +2291,8 @@ impl Desktop {
             |id| self.device_editor.approved_instrument_name(generation, id),
         );
         workspace.assets.refresh(workspace.session.document(), ctx);
+        self.playback
+            .follow_tempo(&workspace.session, &workspace.song.tempo);
         workspace.refresh();
         self.device_editor.prune_compare(&workspace.session);
         if self
@@ -2326,7 +2332,6 @@ impl Desktop {
             && !self.settings.is_open()
             && !self.ime_active
             && !self.ime_input
-            && !self.recording.capturing()
             && self.after_export.is_none()
     }
 
@@ -2584,7 +2589,6 @@ impl Desktop {
             let automation_recording =
                 parameter_recording.pending(before) || tempo_recording.transport_drag_pending();
             let mut reduced_automation = false;
-            let mut tempo_changed = false;
             let mut automation_error = None;
             let automation_clock_ready = !self.settings.is_open()
                 && !self.recording.busy()
@@ -2628,6 +2632,10 @@ impl Desktop {
                         );
                     }
                 };
+                let edited = (session.stamp() != before)
+                    .then(|| playback.follow_unrefreshed_tempo(session, tempo))
+                    .flatten();
+                let tempo = edited.as_ref().unwrap_or(tempo);
                 match command {
                     TransportCommand::Play => {
                         playback.request_play(ctx, session, tempo, end_beat, can_play)?
@@ -2637,7 +2645,9 @@ impl Desktop {
                     }
                     TransportCommand::Stop | TransportCommand::Seek { .. } => {
                         let tempo = tempo_recording.finish_transport_drag(session, playback.beat);
-                        tempo_changed |= matches!(tempo, Ok(true));
+                        if matches!(tempo, Ok(true)) {
+                            playback.release_recorded_tempo();
+                        }
                         match parameter_recording.finish(session, playback.beat) {
                             Ok((_, reduced)) => reduced_automation |= reduced,
                             Err(error) if matches!(command, TransportCommand::Stop) => {
@@ -2696,11 +2706,8 @@ impl Desktop {
                 scripts.finish(&mut workspace.session);
             }
             if workspace.session.stamp() != before {
-                let change = if tempo_changed {
-                    GraphChange::Tempo
-                } else {
-                    Self::classify_edit(routing, &workspace.session, self.playback.playing, false)
-                };
+                let change =
+                    Self::classify_edit(routing, &workspace.session, self.playback.playing, false);
                 self.revision_changed_for_graph(ctx, change);
             }
             if let Some((task, error)) = automation_error {
@@ -4314,15 +4321,8 @@ impl Desktop {
                 self.tap_tempo_until = time + 3.0;
                 let bpm = self.tap_tempo.tap(time * 1000.0);
                 ctx.request_repaint();
-                if let Some(bpm) = bpm
-                    && let Some(stamp) = self
-                        .workspace
-                        .as_ref()
-                        .map(|workspace| workspace.session.stamp())
-                    && self.tempo_gesture(stamp, Some(record::tempo::Gesture::Set(bpm)), ctx)
-                {
-                    let label = self.settings.preview().ui_language().text("Tap tempo");
-                    self.status(format!("{label} · {bpm:.0} BPM"));
+                if let Some(bpm) = bpm {
+                    self.set_tapped_tempo(bpm, ctx);
                 }
             }
             Action::ToggleMetronome => {
@@ -4918,6 +4918,7 @@ impl Desktop {
                 .cv_readback(&workspace.session, &workspace.song.tempo),
         };
         let before_script = workspace.session.stamp();
+        let clock = (self.playback.has_graph()).then(|| RoutingEdit::before(&workspace.session));
         let change = self.scripts.poll_with_transport(
             &mut workspace.session,
             ctx,
@@ -4932,14 +4933,15 @@ impl Desktop {
             &mut self.device_editor,
         );
         if workspace.session.stamp() != previous {
-            self.revision_changed_for_graph(
-                ctx,
-                if previous == before_script {
-                    change
-                } else {
-                    GraphChange::Replace
-                },
-            );
+            let change = if previous != before_script {
+                GraphChange::Replace
+            } else {
+                clock
+                    .filter(|_| change == GraphChange::Replace)
+                    .and_then(|clock| clock.tempo_change(&workspace.session))
+                    .unwrap_or(change)
+            };
+            self.revision_changed_for_graph(ctx, change);
         }
         if let Some(landed) = self.browser.take_imported_clip()
             && let Some(workspace) = &mut self.workspace
@@ -5369,11 +5371,7 @@ impl Desktop {
         if !recording_after_typing {
             self.recording_tick(ctx);
         }
-        if !self.recording.session_capture() {
-            while let Some(event) = self.playback.recording_session_event() {
-                self.playback.accept_scene_snapshot_event(event);
-            }
-        }
+        self.drain_session_events();
         self.tick_mcp_scene_capture(ctx);
         scripting::SceneCapture::poll(
             &mut self.script_scene_capture,
@@ -6239,6 +6237,7 @@ impl WindowApp for Desktop {
         let last_check = self.settings.current.last_update_check;
         let automatic_checks = self.settings.current.automatic_update_checks;
         let showed_fps = self.settings.current.show_graphics_fps;
+        let count_in_bars = self.recording.count_in_bars();
         let kept_listeners = self.settings.current.kept_listeners();
         let remote_port = self.settings.current.remote_listener.last;
         self.settings.sample_graphics_frame_rate(ctx);
@@ -6411,6 +6410,10 @@ impl WindowApp for Desktop {
             self.dispatch(Action::OpenUpdates { check: true }, ctx);
         }
         if let Some(storage) = storage {
+            let changed_count_in = self.recording.count_in_bars() != count_in_bars;
+            if changed_count_in {
+                eframe::set_value(storage, "count_in_bars", &self.recording.count_in_bars());
+            }
             let changed_preferences = self.settings.take_language_change()
                 || self.settings.current.appearance.scale != interface_scale
                 || self.settings.current.last_seen_version != seen_version
@@ -6428,6 +6431,7 @@ impl WindowApp for Desktop {
             if self.playback.save_custom_approvals(storage)
                 || saved_profile
                 || changed_preferences
+                || changed_count_in
                 || saved_language_index
             {
                 storage.flush();
@@ -6517,6 +6521,7 @@ impl eframe::App for Desktop {
         self.settings.current.dock_sizes.mixer_hidden = !self.show_mixer;
         self.settings.current.dock_sizes.mixer_floating = self.detached;
         eframe::set_value(storage, "preferences", &self.settings.current);
+        eframe::set_value(storage, "count_in_bars", &self.recording.count_in_bars());
         self.settings.save_language_index(storage);
         eframe::set_value(
             storage,
