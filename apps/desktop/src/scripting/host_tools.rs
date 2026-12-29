@@ -26,12 +26,18 @@ impl Access {
         self.lease = Arc::new(());
     }
 
+    fn revoke(&mut self) {
+        if !self.names.is_empty() {
+            *self = Self::default();
+        }
+    }
+
     pub(super) fn controls(&mut self, ui: &mut Ui, server: Option<&McpServer>, stamp: Stamp) {
         let (version, names) = server
             .map(|server| server.script_host_tools(stamp))
             .unwrap_or_default();
         if self.version != version || names.is_empty() {
-            *self = Self::default();
+            self.revoke();
         }
         if !names.is_empty() {
             ui.collapsing("Local host permissions", |ui| {
@@ -114,7 +120,7 @@ impl ScriptPanel {
 
     pub(crate) fn clear_host_tools(&mut self) {
         if let Some(review) = self.review.as_mut() {
-            review.host_tools = Access::default();
+            review.host_tools.revoke();
         }
         if self.host_job.take().is_some() {
             self.feedback = Some(Err("Script host request cancelled.".into()));

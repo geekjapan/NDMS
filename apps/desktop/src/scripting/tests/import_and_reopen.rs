@@ -349,3 +349,58 @@ fn a_sidecar_created_after_import_cannot_be_overwritten_by_saving_the_draft() {
     assert_eq!(added["version"], 1);
     assert_eq!(fs::read(&sidecar).unwrap(), ORIGINAL.as_bytes());
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn f2315_script_panel_grants_one_virtual_operation_and_shows_the_owner_receipt() {
+    let (_root, _, project) = fixture(
+        br#"tool({can:'change',run(){
+        if(typeof nota.controller_sent !== 'undefined') throw Error('extra read grant');
+        return nota.controller_inject({portName:'Demo',bytes:'B0 07 7F'});
+    }});"#,
+    );
+    let (mut app, ctx) = desktop();
+    open(&mut app, &ctx, project.document().root());
+    press(&mut app, &ctx, "Review Synthetic");
+    press(&mut app, &ctx, "Approve these bytes");
+    finish(&mut app, &ctx);
+    app.mcp.server = Some(McpServer::start(0).unwrap());
+    app.tick_mcp(&ctx);
+    let header = "Local host permissions";
+    assert!(
+        !frame(&mut app, &ctx, None)
+            .iter()
+            .any(|(_, node)| node.label() == Some(header))
+    );
+    app.mcp
+        .host
+        .controllers
+        .allow_script_simulation_for_test(true);
+    app.tick_mcp(&ctx);
+    press(&mut app, &ctx, header);
+    press(&mut app, &ctx, "Send MIDI to a virtual test port");
+    let run = |app: &mut Desktop| {
+        press(app, &ctx, "Run script");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.scripts.pending.is_some() {
+            assert!(Instant::now() < deadline);
+            app.poll_panels(&ctx);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    run(&mut app);
+    assert!(!app.midi_monitor.has_test_port("test:Demo"));
+    press(&mut app, &ctx, "Send to test port");
+    assert!(app.midi_monitor.has_test_port("test:Demo"));
+    assert_eq!(outcome(&app).result, "test:Demo");
+    assert!(
+        frame(&mut app, &ctx, None)
+            .iter()
+            .any(|(_, node)| { node.value().is_some_and(|text| text.contains("test:Demo")) })
+    );
+    app.scripts.suspend_interaction();
+    run(&mut app);
+    assert!(app.scripts.confirmation.is_none());
+    assert!(app.scripts.feedback.as_ref().unwrap().is_err());
+}
