@@ -71,7 +71,7 @@ pub fn inspect_sample(
     path: &Path,
     cancelled: impl Fn() -> bool,
 ) -> Result<(SampleSummary, Audio), ImportError> {
-    let blocks = AudioBlocks::open(open_file(path)?)?;
+    let blocks = AudioBlocks::open_import(open_file(path)?)?;
     let rate = blocks.metadata().sample_rate;
     let mut probe = SampleProbe::new(rate);
     let limit = (rate as usize)
