@@ -1296,6 +1296,74 @@ fn nota_stems_include_group_but_mute_both_parent_and_child_in_separate_passes() 
 }
 
 #[test]
+fn stems_fold_in_returns_and_distinguish_legacy_and_explicit_solo_routes() {
+    let root = TempDir::new().unwrap();
+    let doc = impulses(root.path(), 1, FRAMES);
+    let cancel = AtomicBool::new(false);
+    let options = ExportOptions::default();
+    let mut amplitudes = vec![];
+    for (name, muted, solo, explicit) in [
+        ("wet", false, false, false),
+        ("dry", true, false, false),
+        ("legacy-solo", false, true, false),
+        ("main-solo", false, true, true),
+    ] {
+        let mut manifest = doc.manifest().clone();
+        manifest["tracks"][0]["sends"] = json!([0.5]);
+        if explicit {
+            manifest["tracks"][0]["mainOutput"] = json!(-2);
+        }
+        manifest["tracks"].as_array_mut().unwrap().insert(
+            0,
+            json!({
+                "id": 14, "type": 2, "returnIndex": 0, "volume": 0.75,
+                "mute": muted, "solo": solo
+            }),
+        );
+        let doc = doc.with_manifest(manifest).unwrap();
+        let mix = root.path().join(format!("{name}.wav"));
+        export_mix(&doc, &mix, &options, &cancel).unwrap();
+        let stems = export_stems(&doc, &root.path().join(name), &options, &cancel).unwrap();
+        assert_eq!(stems.files.len(), 1);
+        let stem = Audio::read(&stems.files[0]).unwrap().frames;
+        assert_eq!(stem, Audio::read(&mix).unwrap().frames);
+        amplitudes.push(stem[2048][0]);
+    }
+    let [wet, dry, legacy_solo, main_solo] = amplitudes[..] else {
+        unreachable!()
+    };
+    assert!(wet > dry && dry > 0.1, "{amplitudes:?}");
+    assert_eq!(legacy_solo, 0.0, "{amplitudes:?}");
+    assert_eq!(main_solo, wet, "{amplitudes:?}");
+}
+
+#[test]
+fn only_the_first_stem_can_retain_its_solo_against_a_soloed_return() {
+    let root = TempDir::new().unwrap();
+    let doc = impulses(root.path(), 2, FRAMES);
+    let mut manifest = doc.manifest().clone();
+    let tracks = manifest["tracks"].as_array_mut().unwrap();
+    for track in tracks.iter_mut() {
+        track["sends"] = json!([0.5]);
+        track["solo"] = json!(true);
+    }
+    tracks.insert(0, json!({"type":2, "returnIndex":0, "solo":true}));
+    let doc = doc.with_manifest(manifest).unwrap();
+    let options = ExportOptions::default();
+    let cancel = AtomicBool::new(false);
+    let mix = root.path().join("master.wav");
+    export_mix(&doc, &mix, &options, &cancel).unwrap();
+    let master = Audio::read(&mix).unwrap().frames;
+    assert!(master[2048][0] > 0.1 && master[2051][0] > 0.1);
+    let report = export_stems(&doc, &root.path().join("solo"), &options, &cancel).unwrap();
+    let first = Audio::read(&report.files[0]).unwrap().frames;
+    let second = Audio::read(&report.files[1]).unwrap().frames;
+    assert_eq!(first[2048], master[2048]);
+    assert_eq!(first[2051], [0.0; 2]);
+    assert!(second.iter().all(|f| *f == [0.0; 2]));
+}
+
+#[test]
 fn stems_preserve_group_and_return_paths() {
     let root = TempDir::new().unwrap();
     let doc = impulses(root.path(), 4, FRAMES);
