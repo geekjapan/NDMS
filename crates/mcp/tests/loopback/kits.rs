@@ -353,14 +353,10 @@ fn kit_tools_multisample_reviews_dry_run_and_commits_one_real_program() {
     let reason = save_without_library["result"]["content"][0]["text"]
         .as_str()
         .unwrap();
-    if cfg!(windows) {
-        assert!(reason.contains("unsupported on Windows"), "{reason}");
-    } else {
-        assert!(
-            reason.contains("share the selected Samples and Mosaic Packs folders"),
-            "{reason}"
-        );
-    }
+    assert!(
+        reason.contains("share the selected Samples and Mosaic Packs folders"),
+        "{reason}"
+    );
     let pcm: Vec<_> = fixture
         .iter()
         .map(|(_, hz)| {
@@ -502,6 +498,39 @@ fn kit_tools_multisample_reviews_dry_run_and_commits_one_real_program() {
     );
     session.undo(session.stamp()).unwrap();
     assert!(session.track_id(0).is_none());
+
+    // MosaicTools.cs:283, 289, 306: an octave other than C3 reads the names as they are, an
+    // unknown instrument is the first one, and a track without a Mosaic gets a new one.
+    session
+        .apply(
+            session.stamp(),
+            &[Command::CreateTrack {
+                kind: TrackKind::Audio,
+                name: "Voice".into(),
+            }],
+        )
+        .unwrap();
+    let voice = session.track_id(0).unwrap();
+    let mut args = json!({"folder":"published-samples","dryRun":false,"octave":"D3",
+        "instrument":"REED","trackId":voice});
+    let added = result(&call(&mut server, &mut session, args.clone(), true));
+    let mosaic = session.track_id(1).unwrap();
+    assert_eq!(added["trackId"], json!(mosaic));
+    assert_eq!(added["octaveShift"], 0);
+    let zones = |session: &ProjectSession| session.mosaic_layout(mosaic).unwrap().zones.len();
+    assert_eq!(zones(&session), 5);
+    args["instrument"] = json!("reed");
+    args["trackId"] = json!(mosaic);
+    let replaced = result(&call(&mut server, &mut session, args, true));
+    assert_eq!(replaced["trackId"], json!(mosaic));
+    assert_eq!(zones(&session), 1);
+    assert_eq!(
+        session.document().manifest()["tracks"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
 }
 
 #[test]

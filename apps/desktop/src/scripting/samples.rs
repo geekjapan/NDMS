@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-#[cfg(unix)]
 use crate::mcp_host::mosaic_packs::generated::{self, Destination, GeneratedWrite};
 use eframe::egui;
 use ndms_mcp::SamplePublication;
@@ -121,7 +120,6 @@ pub(super) struct MultisampleSelection {
     stamp: ndms_session::Stamp,
     sources: Vec<ndms_mcp::MultisampleSource>,
     access: MultisampleAccess,
-    #[cfg(unix)]
     destination: Option<std::sync::Weak<Destination>>,
 }
 
@@ -131,7 +129,6 @@ pub(super) struct MultisampleReview {
 
 impl MultisampleSelection {
     pub(super) fn review(&self) -> MultisampleReview {
-        #[cfg(unix)]
         let preset_paths = self
             .destination
             .as_ref()
@@ -142,8 +139,6 @@ impl MultisampleSelection {
                     destination.presets_path().display().to_string(),
                 ]
             });
-        #[cfg(not(unix))]
-        let preset_paths = None;
         MultisampleReview { preset_paths }
     }
 
@@ -161,18 +156,13 @@ impl MultisampleSelection {
             stamp,
             sources,
             access,
-            #[cfg(unix)]
             destination,
         } = self;
-        #[cfg(unix)]
         let (preset_collection, work_destination) = (
             destination.as_ref().map(|_| generated::collection_name()),
             destination.clone(),
         );
-        #[cfg(not(unix))]
-        let preset_collection = None;
         let current = move || {
-            #[cfg(unix)]
             if destination
                 .as_ref()
                 .is_some_and(|destination| destination.strong_count() == 0)
@@ -195,7 +185,6 @@ impl MultisampleSelection {
                     let (preset, report, generated) = catalog
                         .prepare(args, &sources, cancelled)
                         .map_err(ScriptError::Rejected)?;
-                    #[cfg(unix)]
                     let publish = if generated.is_empty() {
                         None
                     } else {
@@ -231,11 +220,6 @@ impl MultisampleSelection {
                         };
                         Some(Box::new(publish) as _)
                     };
-                    #[cfg(not(unix))]
-                    let publish = {
-                        debug_assert!(generated.is_empty());
-                        None
-                    };
                     Ok((preset, report, publish))
                 }),
             ))
@@ -248,7 +232,7 @@ impl MultisampleSelection {
         analysis: &crate::analysis::AnalysisPanel,
         stamp: ndms_session::Stamp,
         selection: &mut Option<Self>,
-        #[cfg(unix)] destination: Option<&Arc<Destination>>,
+        destination: Option<&Arc<Destination>>,
     ) {
         if selection.as_ref().is_some_and(|selection| {
             selection.stamp != stamp
@@ -328,11 +312,9 @@ impl MultisampleSelection {
                             },
                         )
                     }),
-                    #[cfg(unix)]
                     destination: None,
                 });
             }
-            #[cfg(unix)]
             if let Some(selected) = selection.as_mut() {
                 let Some(destination) = destination else {
                     if selected.destination.is_some() {
@@ -488,7 +470,7 @@ mod tests {
                     instrument:preview.instruments[0].name,
                     octave:'C4',
                     edgeStretch:3,
-                    trackId:mode === 'wrong track' ? nota.get_overview().tracks[0].id : -1,
+                    trackId:mode === 'other track' ? nota.get_overview().tracks[0].id : -1,
                     savePresets:mode.startsWith('save')
                 });
                 const afterApply = nota.create_multisample({folder, octave:'C3'});
@@ -577,9 +559,7 @@ mod tests {
             frames: vec![[0.25, -0.25]; 256],
         });
 
-        #[cfg(unix)]
         let shelf_root = tempfile::tempdir().unwrap();
-        #[cfg(unix)]
         let shelf = Destination::synthetic(shelf_root.path());
         for mode in [
             "unshared",
@@ -587,28 +567,22 @@ mod tests {
             "large preview",
             "path",
             "twice",
-            "wrong track",
+            "other track",
             "save without folders",
             "error",
             "reject",
             "revoked",
             "apply",
-            #[cfg(unix)]
             "save reject",
-            #[cfg(unix)]
             "save stale",
-            #[cfg(unix)]
             "save missing",
-            #[cfg(unix)]
             "save",
         ] {
             let stamp = session.stamp();
-            #[cfg(unix)]
             panel.sync_multisample_destination(
                 matches!(mode, "save" | "save reject" | "save stale" | "save missing")
                     .then(|| shelf.clone()),
             );
-            #[cfg(unix)]
             let destination = panel.multisample_destination.as_ref().map(Arc::downgrade);
             let current = Arc::new(AtomicBool::new(true));
             let review = panel.review.as_mut().unwrap();
@@ -640,7 +614,6 @@ mod tests {
                     stamp,
                     sources,
                     access: Box::new(move || live.load(Relaxed)),
-                    #[cfg(unix)]
                     destination,
                 });
             }
@@ -706,7 +679,7 @@ mod tests {
                         matches!(command, egui::OutputCommand::CopyText(text) if text == &result)
                     }));
                 }
-                "path" | "wrong track" | "save without folders" | "error" | "twice" => {
+                "path" | "save without folders" | "error" | "twice" => {
                     assert!(panel.confirmation.is_none(), "{mode}");
                     assert!(matches!(outcome, Some(Err(_))), "{mode}");
                     if mode == "twice" {
@@ -738,7 +711,6 @@ mod tests {
                     if mode == "revoked" {
                         current.store(false, Relaxed);
                     }
-                    #[cfg(unix)]
                     if mode == "save missing" {
                         let dir = std::fs::read_dir(shelf.samples_path())
                             .unwrap()
@@ -748,7 +720,6 @@ mod tests {
                             .path();
                         std::fs::remove_file(dir.join("01-01.wav")).unwrap();
                     }
-                    #[cfg(unix)]
                     if mode == "save stale" {
                         panel.sync_multisample_destination(None);
                     }
@@ -762,7 +733,7 @@ mod tests {
                         transport,
                     );
                     assert!(panel.confirmation.is_none());
-                    if matches!(mode, "apply" | "save") {
+                    if matches!(mode, "apply" | "other track" | "save") {
                         result.unwrap();
                         let result = &panel
                             .feedback
@@ -791,7 +762,6 @@ mod tests {
                                     .any(|token| token == *field))),
                             "{snapshot}"
                         );
-                        #[cfg(unix)]
                         let receipt = (mode == "save").then(|| {
                             let receipts = result["mapped"]["presets"].as_array().unwrap();
                             assert_eq!(receipts.len(), 1);
@@ -808,7 +778,6 @@ mod tests {
                         let undo = session.undo(session.stamp()).unwrap();
                         assert_eq!(session.document().manifest(), &before);
                         assert!(!session.can_undo());
-                        #[cfg(unix)]
                         if let Some(file) = receipt {
                             assert!(file.is_file());
                             assert!(panel.take_generated_multisample());
@@ -820,7 +789,6 @@ mod tests {
                         assert!(result.is_err(), "{mode}");
                         assert_eq!(session.stamp(), stamp);
                         assert!(!session.can_undo());
-                        #[cfg(unix)]
                         if mode.starts_with("save") {
                             assert_eq!(std::fs::read_dir(shelf.samples_path()).unwrap().count(), 0);
                             assert_eq!(std::fs::read_dir(shelf.presets_path()).unwrap().count(), 0);

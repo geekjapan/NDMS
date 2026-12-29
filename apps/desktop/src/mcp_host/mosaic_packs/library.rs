@@ -15,10 +15,9 @@ use ndms_mcp::{
 };
 use ndms_media::Audio;
 use ndms_project::StagedWav;
-use rustix::fs::FileType;
 use serde::Deserialize;
 
-use super::directory::{Directory, SCAN_BUDGET, bytes, invalid, text};
+use super::directory::{Directory, FileType, SCAN_BUDGET, bytes, invalid, text};
 
 const EXTENSION: &str = ".notapreset";
 const MAX_TEXT: u64 = 4 * 1024 * 1024;
@@ -561,6 +560,7 @@ fn pretty(stem: &str) -> String {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
     use std::path::Path;
 
@@ -601,7 +601,9 @@ mod tests {
         .unwrap();
         wave(&pack.join("Audio/Key.wav"));
         wave(&root.join("ungranted.wav"));
+        #[cfg(unix)]
         symlink(root.join("ungranted.wav"), pack.join("Audio/link.wav")).unwrap();
+        #[cfg(unix)]
         symlink(&root, root.join("Samples/Downloaded/Other")).unwrap();
         fs::write(
             pack.join("Bad.sfz"),
@@ -636,6 +638,7 @@ mod tests {
         assert!(Scan::generate(&samples, &presets, || true).is_err());
 
         fs::remove_file(pack.join("Audio/Key.wav")).unwrap();
+        #[cfg(unix)]
         symlink(root.join("ungranted.wav"), pack.join("Audio/Key.wav")).unwrap();
         assert!(prepare_audio(Some(&samples), &plan, || false).is_err());
         assert!(Directory::open(&root.join("Samples/Downloaded/Other")).is_err());
@@ -837,7 +840,9 @@ mod tests {
         fs::remove_file(new.join("Sibling/key.wav")).unwrap();
         fs::remove_file(new.join("Other/KEY.WAV")).unwrap();
         wave(&root.join("Key.wav"));
+        #[cfg(unix)]
         symlink(root.join("Key.wav"), new.join("Audio/Key.wav")).unwrap();
+        #[cfg(unix)]
         symlink(&root, new.join("Linked")).unwrap();
         assert!(prepare_relocated_audio(&picked, &plan, || false).is_err());
 

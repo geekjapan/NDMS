@@ -25,7 +25,7 @@ use windows_sys::Win32::{
         BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
         FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_TRAVERSE, GetDriveTypeW,
-        GetFileInformationByHandle, SYNCHRONIZE,
+        GetFileInformationByHandle, MOVEFILE_REPLACE_EXISTING, MoveFileExW, SYNCHRONIZE,
     },
     System::{
         IO::IO_STATUS_BLOCK,
@@ -187,6 +187,24 @@ pub fn lock_directory(path: &Path, create: bool) -> io::Result<Vec<File>> {
         handles.push(file);
     }
     Ok(handles)
+}
+
+/// Rename a file or folder on its volume. Without `replace`, an existing destination is an error.
+pub fn move_file(source: &Path, destination: &Path, replace: bool) -> io::Result<()> {
+    let [source, destination] = [source, destination].map(|path| {
+        let wide = path.as_os_str().encode_wide().chain([0]);
+        wide.collect::<Vec<_>>()
+    });
+    let flags = if replace {
+        MOVEFILE_REPLACE_EXISTING
+    } else {
+        0
+    };
+    // SAFETY: both strings are NUL-terminated and live through the call.
+    if unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), flags) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Opens an absolute local file and retains the directory for relative dependencies.

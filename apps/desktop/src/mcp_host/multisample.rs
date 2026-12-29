@@ -11,7 +11,6 @@ use ndms_session::ProjectSession;
 
 use super::samples::{Sample, Shared};
 
-#[cfg(unix)]
 use super::mosaic_packs::{
     self,
     generated::{Destination, GeneratedWrite},
@@ -25,14 +24,12 @@ pub(super) struct Reviews {
 
 struct Staging {
     references: Vec<String>,
-    #[cfg(unix)]
     destination: Option<Destination>,
     result: mpsc::Receiver<Staged>,
 }
 
 struct Staged {
     edit: PreparedMultisample,
-    #[cfg(unix)]
     files: Option<GeneratedWrite>,
 }
 
@@ -51,7 +48,7 @@ impl Reviews {
         shared: Shared<'_>,
         session: &mut ProjectSession,
         recording_busy: bool,
-        #[cfg(unix)] library: &mut mosaic_packs::Reviews,
+        library: &mut mosaic_packs::Reviews,
     ) -> (bool, bool) {
         let stamp = session.stamp();
         let authorized = |references: &[String]| {
@@ -59,7 +56,6 @@ impl Reviews {
         };
         if let Some(job) = self.staging.take() {
             let allowed = authorized(&job.references);
-            #[cfg(unix)]
             let allowed = allowed
                 && job
                     .destination
@@ -67,7 +63,6 @@ impl Reviews {
                     .is_none_or(|destination| destination.still_approved(library));
             return match job.result.try_recv() {
                 Ok(staged) if allowed => {
-                    #[cfg(unix)]
                     if let Some(files) = staged.files {
                         let result = staged.edit.commit_with_presets(session, || files.publish());
                         if result.is_ok() {
@@ -103,12 +98,6 @@ impl Reviews {
             request.finish(Err(HostRequestError::Disconnected), stamp);
             return (true, false);
         }
-        #[cfg(not(unix))]
-        if spec.save_presets {
-            request.finish(Err(HostRequestError::Unavailable), stamp);
-            return (true, false);
-        }
-        #[cfg(unix)]
         let destination = if spec.save_presets {
             let Some(destination) = library.save_destination() else {
                 request.finish(Err(HostRequestError::Unavailable), stamp);
@@ -145,7 +134,7 @@ impl Reviews {
             ui.heading("Share a multisample mapping with the local MCP client?");
             ui.label("The report includes the file names shown below and the estimated notes.");
             if !spec.dry_run {
-                if let Some(track) = spec.track {
+                if let Some(track) = spec.target(session) {
                     let name = session
                         .track_index(track)
                         .and_then(|index| {
@@ -157,7 +146,6 @@ impl Reviews {
                     ui.label("Add a Mosaic track to the current project.");
                 }
             }
-            #[cfg(unix)]
             if let Some(destination) = &destination {
                 ui.label("Save presets and copies of their samples in new library folders.");
                 ui.label(format!(
@@ -200,7 +188,6 @@ impl Reviews {
                 if let Ok(work) = request.prepare_multisample(session) {
                     let (sender, result) = mpsc::channel();
                     let ctx = ctx.clone();
-                    #[cfg(unix)]
                     let approved_destination = destination.clone();
                     if std::thread::Builder::new()
                         .name("ndms-mcp-multisample".into())
@@ -211,8 +198,8 @@ impl Reviews {
                                 work.prepare_files(files)
                             };
                             if let Ok(edit) = edit {
-                                #[cfg(unix)]
                                 let files = approved_destination
+                                    .filter(|_| !edit.generated_presets().is_empty())
                                     .map(|destination| {
                                         GeneratedWrite::stage(
                                             destination,
@@ -221,17 +208,12 @@ impl Reviews {
                                         )
                                     })
                                     .transpose();
-                                #[cfg(unix)]
                                 let Ok(files) = files else {
                                     edit.reject(HostRequestError::Failed);
                                     ctx.request_repaint();
                                     return;
                                 };
-                                let _ = sender.send(Staged {
-                                    edit,
-                                    #[cfg(unix)]
-                                    files,
-                                });
+                                let _ = sender.send(Staged { edit, files });
                             }
                             ctx.request_repaint();
                         })
@@ -239,7 +221,6 @@ impl Reviews {
                     {
                         self.staging = Some(Staging {
                             references,
-                            #[cfg(unix)]
                             destination,
                             result,
                         });

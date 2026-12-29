@@ -273,9 +273,6 @@ impl Load {
             track.filter(|&id| project.native_instrument_kind(id) == Some(17))
         };
         if track_id > 0 && existing.is_none() {
-            if multisample {
-                return Err("a positive multisample destination must be a native Mosaic track");
-            }
             if matches!(edit, Edit::ImportSf2 { .. }) {
                 return Err("a positive SoundFont destination must be a native Mosaic track");
             }

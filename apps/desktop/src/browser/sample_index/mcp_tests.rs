@@ -530,6 +530,8 @@ fn f2267_pack_grants_stay_visible_when_their_parent_is_added_to_files() {
     );
 }
 
+const METADATA: &str =
+    "Share metadata for approved instrument samples, including detected root notes";
 const REQUESTS: &str = "Review approved sample loading requests";
 
 /// Call a tool whose request the owner answers with `button`, and count the reviews.
@@ -610,14 +612,18 @@ fn f2267_search_results_load_only_after_the_owner_reviews_each_one() {
     let tracks = session.document().manifest()["tracks"].as_array().unwrap();
     assert_eq!(tracks.len(), 2);
     for track in tracks {
-        assert_eq!(track["instrument"]["rootNote"], 54, "{track}");
+        assert_eq!(track["instrument"]["sampler"]["rootNote"], 54, "{track}");
         assert!(!track.to_string().contains(root.to_str().unwrap()));
         assert!(!track.to_string().contains("Hit_F"));
     }
     let track = session.track_id(0).unwrap();
+    // The name and the root need the owner's separate permission for sample metadata.
+    let device = json!({"device":{"track":track,"chain":"instrument","index":0}});
+    let state = read(&mut app, &ctx, "get_device_state", device.clone());
+    assert_eq!(state["readouts"]["sampleName"], "");
+    toggle(&mut app, &ctx, METADATA);
     let info = read(&mut app, &ctx, "get_sampler_info", json!({"trackId":track}));
     assert_eq!(info["name"], "Hit_F#3");
-    let device = json!({"device":{"track":track,"chain":"instrument","index":0}});
     let state = read(&mut app, &ctx, "get_device_state", device);
     assert_eq!(state["readouts"]["sampleName"], "Hit_F#3");
     assert_eq!(state["readouts"]["detectedRoot"], "F#3");

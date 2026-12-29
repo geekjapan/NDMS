@@ -47,7 +47,6 @@ mod midi;
 mod midi_effects_tests;
 mod mixer;
 pub(crate) mod mosaic_import;
-#[cfg(unix)]
 pub(crate) mod mosaic_packs;
 mod multisample;
 mod plugins;
@@ -105,7 +104,6 @@ pub(super) struct Grants {
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     pub(super) controllers: controllers::Grants,
     presets: presets::PresetGrants,
-    #[cfg(unix)]
     mosaic: mosaic_packs::Reviews,
     plugins: plugins::Grants,
     pending: Option<HostRequest>,
@@ -230,7 +228,6 @@ impl Grants {
                     .then_some(self.script_catalogs && self.script_project.is_some()),
             );
         }
-        #[cfg(unix)]
         if server.has_toolset("instruments") {
             self.mosaic.controls(ui);
         }
@@ -511,7 +508,6 @@ impl Desktop {
     }
 
     pub(super) fn sync_script_views(&mut self) {
-        #[cfg(unix)]
         self.scripts.sync_multisample_destination(
             self.mcp
                 .server
@@ -648,7 +644,6 @@ impl Desktop {
                 .script_project
                 .filter(|_| self.mcp.host.script_catalogs),
         );
-        #[cfg(unix)]
         self.mcp.host.mosaic.sync(server, session.stamp())?;
         {
             let drafts = self.mcp.host.script_drafts && server.has_toolset("scripting");
@@ -752,12 +747,7 @@ impl Desktop {
             HostAction::MosaicImport(_) => self.mosaic_import.submit(request, stamp),
             HostAction::FactoryKit(_) => self.mcp.host.factory_kits.submit(request, stamp),
             HostAction::ProjectHistory(_) => self.mcp.host.history.submit(request, stamp),
-            HostAction::MosaicPack(_) => {
-                #[cfg(unix)]
-                self.mcp.host.mosaic.submit(request, stamp);
-                #[cfg(not(unix))]
-                request.finish(Err(HostRequestError::Unavailable), stamp);
-            }
+            HostAction::MosaicPack(_) => self.mcp.host.mosaic.submit(request, stamp),
             HostAction::SavePreset(_) => self.mcp.host.presets.submit(request, &workspace.session),
             HostAction::ScriptDraft(_) => {
                 {
@@ -832,7 +822,6 @@ impl Desktop {
                 self.revision_changed(ctx);
             }
         }
-        #[cfg(unix)]
         if self.scripts.take_generated_multisample() {
             self.mcp.host.mosaic.refresh_generated(ctx);
         }
@@ -864,7 +853,6 @@ impl Desktop {
         ) {
             return;
         }
-        #[cfg(unix)]
         {
             let (shown, changed) = self.mcp.host.mosaic.show(
                 ctx,
@@ -945,7 +933,6 @@ impl Desktop {
             samples::Shared::new(&self.analysis, &self.browser),
             &mut workspace.session,
             self.recording.busy(),
-            #[cfg(unix)]
             &mut self.mcp.host.mosaic,
         );
         if showed {
