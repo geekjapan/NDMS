@@ -405,7 +405,7 @@ pub extern "C" fn nota_track_remove_automation_lane(
         });
         let follow_audio = removing_tempo && engine.tempo_automated();
         let from = follow_audio
-            .then(|| ndms_transport::TempoMap::from_manifest(engine.document().manifest()))
+            .then(|| crate::transport::clock::tempo_of(engine.document().manifest()))
             .transpose()
             .map_err(|_| NotaResult::InvalidArg)?;
         engine.edit_manifest(|manifest| {
@@ -415,9 +415,9 @@ pub extern "C" fn nota_track_remove_automation_lane(
             }
             lanes.remove(index);
             if let Some(from) = &from {
-                let to = ndms_transport::TempoMap::from_manifest(manifest)
+                let to = crate::transport::clock::tempo_of(manifest)
                     .map_err(|_| NotaResult::InvalidArg)?;
-                crate::transport::tempo::reproject_clip_starts(manifest, from, &to)?;
+                crate::transport::tempo::reproject_audio(manifest, from, &to)?;
             }
             Ok(())
         })?;
@@ -532,7 +532,7 @@ fn replace_points(
     let retime = addressed.is_some_and(|(_, _, tempo)| tempo)
         && engine.automation_write.held_tempo().is_none();
     let from = retime
-        .then(|| ndms_transport::TempoMap::from_manifest(engine.document().manifest()))
+        .then(|| crate::transport::clock::tempo_of(engine.document().manifest()))
         .transpose()
         .map_err(|_| NotaResult::InvalidArg)?;
     let edit = |manifest: &mut Value| {
@@ -543,9 +543,9 @@ fn replace_points(
         };
         *destination = replacement;
         if let Some(from) = &from {
-            let to = ndms_transport::TempoMap::from_manifest(manifest)
-                .map_err(|_| NotaResult::InvalidArg)?;
-            crate::transport::tempo::reproject_clip_starts(manifest, from, &to)?;
+            let to =
+                crate::transport::clock::tempo_of(manifest).map_err(|_| NotaResult::InvalidArg)?;
+            crate::transport::tempo::reproject_audio(manifest, from, &to)?;
         }
         Ok(())
     };

@@ -247,7 +247,8 @@ fn import_audio_record_versions_and_checkout_to_independent_copy() {
         cli("render")
             .arg(&restored)
             .arg(&pcm)
-            .args(["--frames", "8192", "--format", "f32le"]),
+            .args(["--frames", "8192", "--format", "f32le"])
+            .args(["--block-size", "128"]),
     );
     let actual = fs::read(pcm).unwrap();
     let expected = include_bytes!("../../../tests/reference/offline128.f32le");
@@ -334,7 +335,8 @@ fn default_render_keeps_float_wav_and_the_exact_arrangement_until_tail_is_reques
         let target = dir.path().join(name);
         let report = success(ndms("render").arg(&target).args(args));
         assert_eq!(report["frames"], frames);
-        assert_eq!(report["block_size"], 128);
+        // AudioExporter.cs 17
+        assert_eq!(report["block_size"], 8192);
         assert_eq!(report["gain"], 1.0);
         let file = if target.is_dir() {
             let mut files = fs::read_dir(target).unwrap();
@@ -363,6 +365,8 @@ fn export_tail_and_raw_range_preserve_position_and_unsupported_options_publish_n
         "--frames",
         "1",
         "--one-bar-tail",
+        "--block-size",
+        "128",
     ]));
     assert_eq!(report["frames"], 96001);
     let data = fs::read(&raw).unwrap();

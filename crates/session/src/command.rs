@@ -1224,6 +1224,13 @@ pub enum Command {
         builtin_kind: i32,
         preset: std::sync::Arc<crate::preset::RackPreset>,
     },
+    /// Restore a Custom device's values, script and samples. The script still needs approval.
+    #[serde(skip)]
+    ApplyCustomPreset {
+        target: crate::preset::PresetTarget,
+        kind: DeviceKind,
+        preset: std::sync::Arc<crate::preset::CustomPreset>,
+    },
     SetBuiltinDeviceParameters {
         track: TrackId,
         chain: DeviceKind,
