@@ -37,6 +37,13 @@ enum Right {
     Voices,
 }
 
+enum Wave {
+    Saw,
+    Triangle,
+    Pulse,
+    Square,
+}
+
 struct Panel<'a> {
     card: Card<'a>,
     chain: Chain<'a>,
@@ -229,6 +236,91 @@ impl Panel<'_> {
         });
     }
 
+    fn wave(&mut self, ui: &mut Ui, id: &'static str, shape: Wave) {
+        let on = self.on(id);
+        let icon = ui.id().with(id);
+        let (label, points): (&str, &[(f32, f32)]) = match shape {
+            Wave::Saw => ("Saw", &[(0., 1.), (0.5, 0.), (0.5, 1.), (1., 0.), (1., 1.)]),
+            Wave::Triangle => ("Triangle", &[(0., 0.5), (0.25, 0.), (0.75, 1.), (1., 0.5)]),
+            Wave::Pulse => (
+                "Pulse",
+                &[
+                    (0., 1.),
+                    (0., 0.),
+                    (0.32, 0.),
+                    (0.32, 1.),
+                    (1., 1.),
+                    (1., 0.),
+                ],
+            ),
+            Wave::Square => (
+                "Square",
+                &[(0., 1.), (0., 0.), (0.5, 0.), (0.5, 1.), (1., 1.), (1., 0.)],
+            ),
+        };
+        let chip = egui::Button::new((egui::Atom::custom(icon, [14., 7.]), label))
+            .selected(on)
+            .atom_ui(ui);
+        if let Some(rect) = chip.rect(icon) {
+            let path = points
+                .iter()
+                .map(|&(x, y)| rect.lerp_inside(egui::vec2(x, y)))
+                .collect();
+            ui.painter().line(
+                path,
+                egui::Stroke::new(1.25, if on { theme::AMBER } else { theme::MUTED }),
+            );
+        }
+        let response = chip.response.on_hover_text(definition(id, false).0);
+        self.bind(
+            ui,
+            self.index(id),
+            &response,
+            response.clicked().then_some(f64::from(!on)),
+            None,
+        );
+    }
+
+    fn slider(&mut self, ui: &mut Ui, id: &'static str, active: bool) {
+        let original = self.value(id);
+        let index = self.index(id);
+        let (name, format) = definition(id, false);
+        if ui.layout().main_wrap() && ui.available_size_before_wrap().x < 122. {
+            ui.end_row();
+        }
+        ui.push_id(("level", id, self.chain.session.stamp().revision), |ui| {
+            if !active {
+                ui.multiply_opacity(0.55);
+            }
+            let key = ui.id().with("drag");
+            let mut value = ui.data(|d| d.get_temp::<f64>(key)).unwrap_or(original);
+            let vertical = id == "modwheel";
+            ui.spacing_mut().slider_width = if vertical { 54. } else { 62. };
+            let slider = egui::Slider::new(&mut value, 0.0..=1.0)
+                .show_value(false)
+                .smart_aim(false);
+            let response = ui
+                .add(if vertical { slider.vertical() } else { slider })
+                .on_hover_text(name);
+            if vertical {
+                ui.label(theme::secondary("Mod"));
+            }
+            let focused = ui.input(|i| i.focused && !i.key_pressed(egui::Key::Escape));
+            if focused {
+                let touch = crate::mixer::pointer_touch(ui, &response, value, original);
+                let change = crate::mixer::finish_gesture(ui, key, original, value, &response);
+                self.bind(ui, index, &response, change, touch);
+            } else {
+                ui.data_mut(|d| d.remove::<f64>(key));
+            }
+            if response.dragged() {
+                ui.label(format.text(value));
+            } else {
+                self.field(ui, id, "");
+            }
+        });
+    }
+
     fn wheels(&mut self, ui: &mut Ui, route: Option<wheel::Route<'_>>) {
         let range = 1. + (11. * self.value("bendrange")).round();
         ui.horizontal_top(|ui| {
@@ -251,35 +343,7 @@ impl Panel<'_> {
             });
             ui.vertical(|ui| {
                 ui.set_width(54.);
-                ui.spacing_mut().slider_width = 54.;
-                let key = ui
-                    .id()
-                    .with(("mod-wheel", self.chain.session.stamp().revision));
-                let original = self.value("modwheel");
-                let mut value = ui
-                    .data(|data| data.get_temp::<f64>(key))
-                    .unwrap_or(original);
-                let response = ui
-                    .add(
-                        egui::Slider::new(&mut value, 0.0..=1.0)
-                            .vertical()
-                            .show_value(false),
-                    )
-                    .on_hover_text("Mod Wheel");
-                let index = self.index("modwheel");
-                if ui.input(|i| i.focused && !i.key_pressed(egui::Key::Escape)) {
-                    let touch = crate::mixer::pointer_touch(ui, &response, value, original);
-                    let change = crate::mixer::finish_gesture(ui, key, original, value, &response);
-                    self.bind(ui, index, &response, change, touch);
-                } else {
-                    ui.data_mut(|d| d.remove::<f64>(key));
-                }
-                ui.label(theme::secondary("Mod"));
-                if response.dragged() {
-                    ui.label(format!("{:.0}%", value * 100.));
-                } else {
-                    self.field(ui, "modwheel", "");
-                }
+                self.slider(ui, "modwheel", true);
             });
         });
     }
@@ -352,17 +416,22 @@ impl Panel<'_> {
             });
             ui.horizontal_wrapped(|ui| {
                 if oct == "oaoct" {
-                    self.toggle(ui, "oasaw", "Saw");
-                    self.toggle(ui, "oapulse", "Pulse");
+                    self.wave(ui, "oasaw", Wave::Saw);
+                    self.wave(ui, "oapulse", Wave::Pulse);
                     self.toggle(ui, "oasync", "Sync");
                 } else {
-                    self.toggle(ui, "obsaw", "Saw");
-                    self.toggle(ui, "obtri", "Triangle");
-                    self.toggle(ui, "obpulse", "Pulse");
+                    self.wave(ui, "obsaw", Wave::Saw);
+                    self.wave(ui, "obtri", Wave::Triangle);
+                    self.wave(ui, "obpulse", Wave::Pulse);
                     self.toggle(ui, "oblofreq", "Lo freq");
                     self.toggle(ui, "obkbd", "Kbd");
                 }
-                self.field(ui, pw, "PW");
+                ui.label(theme::secondary("PW"));
+                self.slider(
+                    ui,
+                    pw,
+                    self.on(if pw == "oapw" { "oapulse" } else { "obpulse" }),
+                );
             });
         }
         ui.separator();
@@ -399,7 +468,8 @@ impl Panel<'_> {
         };
         for (id, label) in sources {
             ui.horizontal_wrapped(|ui| {
-                self.field(ui, id, label);
+                ui.label(theme::secondary(label));
+                self.slider(ui, id, !active.is_empty() && self.value(id) >= 0.001);
                 let text = format!("→ {destination}");
                 if active.is_empty() || self.value(id) < 0.001 {
                     ui.label(theme::secondary(text));
@@ -422,9 +492,9 @@ impl Panel<'_> {
         ui.separator();
         ui.horizontal_wrapped(|ui| {
             ui.label(theme::strong("LFO", 12.));
-            self.toggle(ui, "lfotri", "Triangle");
-            self.toggle(ui, "lfosaw", "Saw");
-            self.toggle(ui, "lfosquare", "Square");
+            self.wave(ui, "lfotri", Wave::Triangle);
+            self.wave(ui, "lfosaw", Wave::Saw);
+            self.wave(ui, "lfosquare", Wave::Square);
         });
         self.choices(ui, "lfosync", "Tempo");
         ui.horizontal_wrapped(|ui| {
@@ -444,7 +514,11 @@ impl Panel<'_> {
                 self.toggle(ui, id, label);
             }
         });
-        ui.horizontal_wrapped(|ui| self.field(ui, "wmmix", "LFO → Noise"));
+        ui.horizontal_wrapped(|ui| {
+            ui.label(theme::secondary("LFO"));
+            self.slider(ui, "wmmix", true);
+            ui.label(theme::secondary("Noise"));
+        });
     }
 
     fn right(&mut self, ui: &mut Ui, tab: &mut Right, scope: &[f32]) {
@@ -463,13 +537,20 @@ impl Panel<'_> {
                 ] {
                     ui.horizontal_wrapped(|ui| {
                         self.toggle(ui, on, label);
-                        self.field(ui, id, "Level");
+                        self.slider(ui, id, self.on(on));
                     });
                 }
                 self.choices(ui, "noisecolor", "Color");
                 ui.separator();
                 self.choices(ui, "unison", "Unison");
-                ui.horizontal_wrapped(|ui| self.field(ui, "unidetune", "Detune"));
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(theme::secondary("Detune"));
+                    self.slider(
+                        ui,
+                        "unidetune",
+                        self.value("voicemode") >= 0.25 || self.value("unison") >= 0.25,
+                    );
+                });
                 meters::sum(ui, scope);
             }
             Right::Output => {

@@ -420,3 +420,48 @@ fn all_pentad_factory_patches_render_and_survive_a_user_preset_round_trip() {
     }
     assert_eq!(count, 40);
 }
+
+#[test]
+fn pentad_wave_switches_sum_and_a_mixer_drag_commits_once() {
+    let mut dock = Dock::new();
+    let dry = render(&dock.session);
+    dock.change("Pulse", "oapulse", 1.);
+    assert_eq!(values(&dock.session)[index("oasaw")], 1.);
+    let combined = render(&dock.session);
+    assert_ne!(combined, dry);
+    dock.change("Saw", "oasaw", 0.);
+    assert_ne!(render(&dock.session), combined);
+    dock.change("Triangle", "obtri", 1.);
+    dock.change("Sync", "oasync", 1.);
+    dock.ctx.enable_accesskit();
+    let (frame, _) = dock.frame(vec![]);
+    let positions = frame.platform_output.accesskit_update.unwrap();
+    let slider = positions
+        .nodes
+        .iter()
+        .find_map(|(_, node)| {
+            (node.role() == egui::accesskit::Role::Slider
+                && (node.numeric_value()? - 0.8).abs() < 0.001)
+                .then(|| node.bounds())
+                .flatten()
+        })
+        .expect("Osc A mixer fader");
+    let start = egui::pos2(
+        (slider.x0 + slider.width() * 0.8) as f32,
+        ((slider.y0 + slider.y1) * 0.5) as f32,
+    );
+    let end = egui::pos2((slider.x0 + 2.) as f32, start.y);
+    let before = values(&dock.session);
+    assert!(
+        dock.frame(vec![Event::PointerMoved(start), button(start, true)])
+            .1
+            .is_empty()
+    );
+    assert!(dock.frame(vec![Event::PointerMoved(end)]).1.is_empty());
+    let (_, edits) = dock.frame(vec![button(end, false)]);
+    assert_eq!(edits.len(), 1);
+    dock.session.apply(dock.session.stamp(), &edits).unwrap();
+    assert!(values(&dock.session)[index("mixa")] < 0.1);
+    dock.session.undo(dock.session.stamp()).unwrap();
+    assert_eq!(values(&dock.session), before);
+}
