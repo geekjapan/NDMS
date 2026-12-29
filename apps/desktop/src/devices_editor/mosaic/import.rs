@@ -431,7 +431,7 @@ pub(super) fn show(
     };
     // A sound of the list loads at once, and so does one sample into a Mosaic that holds nothing
     // (MosaicInstrumentCard.cs:1288).
-    let direct = match import.choice {
+    let direct = match &import.choice {
         Choice::Sound(_) => true,
         Choice::Single => layout.zones.is_empty(),
         _ => false,
@@ -441,7 +441,7 @@ pub(super) fn show(
         && let Phase::Ready((preset, _)) = &import.phase
     {
         commands.push(replace(key.1, preset.clone()));
-        if let Choice::Sound(sound) = import.choice {
+        if let Choice::Sound(sound) = &import.choice {
             commands.extend(sound.settings(key.1));
         }
         *active = None;
@@ -700,7 +700,7 @@ fn prepare(
     if let Choice::Sound(sound) = choice {
         return Ok((
             sound.prepare(cancelled)?,
-            format!("Ready · {}", sound.name()),
+            format!("Ready · {}", sound.label()),
         ));
     }
     let mut programs = paths

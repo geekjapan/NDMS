@@ -25,6 +25,7 @@ use crate::devices_editor::show_mosaic_mapping;
 use crate::{Desktop, theme};
 
 mod files;
+pub(crate) mod saved;
 #[cfg(test)]
 mod tests;
 
@@ -32,7 +33,7 @@ use files::{Created, Draft, Found, Job, Load, Samples};
 pub(crate) use files::{is_audio, prepare_single};
 
 const REQUEST: &str = "create-multisample";
-const PRESETS: &str = "Mosaic Packs";
+pub(crate) const PRESETS: &str = "Mosaic Packs";
 const ROW: f32 = 18.0;
 const INSTRUMENT: f32 = 34.0;
 
@@ -870,6 +871,7 @@ impl Desktop {
             }
             Outcome::Created(created) => {
                 self.multisample.0 = None;
+                self.browser.rescan_packs();
                 self.place_multisample(ctx, created, track);
             }
         }

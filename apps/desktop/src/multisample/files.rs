@@ -21,7 +21,7 @@ use crate::devices_editor::open_sample;
 /// One Mosaic program holds as many samples.
 pub(super) const MAX_FILES: usize = 4096;
 const MAX_SFZ_BYTES: u64 = 4 * 1024 * 1024;
-const EXTENSION: &str = "notapreset";
+pub(super) const EXTENSION: &str = "notapreset";
 const CANCELLED: &str = "Cancelled.";
 
 #[derive(Default)]

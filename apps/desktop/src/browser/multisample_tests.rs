@@ -177,6 +177,54 @@ fn f1273_the_create_window_corrects_the_octave_and_the_range_before_it_saves() {
     assert_eq!(session.document().manifest(), &after);
 }
 
+impl Sampling {
+    /// The labels of the Packs folder, once `done` accepts them.
+    fn packs(&mut self, done: impl Fn(&[String]) -> bool) -> Vec<String> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let presets = self.fonts.app.browser.pack_presets(&self.fonts.ctx);
+            let labels: Vec<_> = presets.iter().map(|preset| preset.label()).collect();
+            if done(&labels) {
+                return labels;
+            }
+            assert!(Instant::now() < deadline, "{labels:?}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+/// MainWindow.Mosaic.cs:49 rebuilds the browser once the presets are written, and
+/// DeviceChainView.Instruments.cs:141-182 lists them on the card.
+#[test]
+fn f1760_the_presets_that_the_window_creates_join_the_packs_and_the_card() {
+    let mut bank = Sampling::new();
+    assert!(bank.packs(|_| true).is_empty());
+    bank.open(None);
+    bank.create();
+    let labels = bank.packs(|labels| !labels.is_empty());
+    assert_eq!(labels, ["Grand Piano / Bell", "Grand Piano / Piano"]);
+
+    // The card of the new track names its preset, and the next one down the list is the last.
+    let track = bank.fonts.track(5);
+    let app = &mut bank.fonts.app;
+    app.inspector = crate::Inspector::Devices;
+    app.dispatch(crate::Action::SelectTrack(track), &bank.fonts.ctx);
+    bank.wait_for("Grand Piano / Piano");
+    let before = bank.fonts.manifest();
+    bank.click("Grand Piano / Piano");
+    bank.wait_for("Grand Piano / Bell");
+    bank.click("Grand Piano / Bell");
+    let old = bank.fonts.session().stamp();
+    bank.fonts
+        .wait(|app| app.workspace.as_ref().unwrap().session.stamp() != old);
+    let session = bank.fonts.session();
+    assert_eq!(session.stamp().revision, old.revision + 1);
+    assert_eq!(session.mosaic_layout(track).unwrap().name, "Bell");
+    assert_eq!(session.mosaic_zone_layout(track).unwrap().len(), 1);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+}
+
 #[test]
 fn f1273_only_the_checked_instruments_become_presets() {
     let mut bank = Sampling::new();

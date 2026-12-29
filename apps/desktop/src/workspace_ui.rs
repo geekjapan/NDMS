@@ -341,6 +341,10 @@ impl Desktop {
                 .or_else(|| workspace.assets.mosaic.active());
             self.device_editor
                 .set_mosaic_progress(&workspace.session, progress);
+            if self.device_editor.lists_mosaic_sounds() {
+                self.device_editor
+                    .set_mosaic_packs(self.browser.pack_presets(ctx));
+            }
             workspace
                 .editor
                 .set_lilt_models(self.analysis.lilt_models());

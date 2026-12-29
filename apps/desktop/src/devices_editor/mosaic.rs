@@ -14,6 +14,7 @@ use ndms_session::{
 };
 
 use super::{parameters::Parameter, window::rack_command};
+use crate::browser::mosaic_packs::PackPreset;
 use crate::{editor::note_name, mixer, settings::Language, theme};
 
 mod groups;
@@ -129,9 +130,21 @@ pub(super) struct Editor {
     loading: Option<((Stamp, Target), MosaicProgress)>,
     import: Option<import::Import>,
     waveform: waveform::Editor,
+    packs: sounds::Packs,
 }
 
 impl super::DeviceEditor {
+    /// Whether the last frame had a list of sounds, which the packs belong to.
+    pub(crate) fn lists_mosaic_sounds(&mut self) -> bool {
+        let shown = std::mem::take(&mut self.mosaic.packs.shown);
+        self.mosaic.packs.asked &= shown;
+        shown
+    }
+
+    pub(crate) fn set_mosaic_packs(&mut self, presets: &[Arc<PackPreset>]) {
+        self.mosaic.packs.presets = presets.to_vec();
+    }
+
     pub(crate) fn set_mosaic_progress(
         &mut self,
         session: &ProjectSession,
