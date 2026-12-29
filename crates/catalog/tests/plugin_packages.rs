@@ -954,6 +954,10 @@ fn f1687_links_that_leave_a_bundle_install_nothing() {
         ),
         ("cycle", bundle(&[("a", "b"), ("b", "a")], None)),
         ("own folder", bundle(&[("Contents/up", ".")], None)),
+        (
+            "folders that lead to each other",
+            bundle(&[("A/to-b", "../B"), ("B/to-a", "../A")], None),
+        ),
         ("missing", bundle(&[("link", "Contents/none")], None)),
         ("empty", bundle(&[("link", "")], None)),
         (

@@ -24,6 +24,7 @@ use crate::{
 mod macos;
 
 pub(super) const MAX_BUNDLES: usize = 64;
+const MAX_LINKS: usize = 1024;
 const MAX_LINKS_PER_PATH: usize = 32;
 const FORBIDDEN: Error = Error::Invalid("Links and special files are forbidden in packages");
 const UNSAFE_LINK: Error = Error::Invalid("A link leaves its VST3 bundle or leads nowhere");
@@ -413,6 +414,9 @@ impl<'a> Tree<'a> {
                     Entry::Link(link) if !relative.as_os_str().is_empty() => {
                         link_parts(&link)?;
                         self.links.insert(target, link);
+                        if self.links.len() > MAX_LINKS {
+                            return Err(Error::Invalid("A VST3 bundle has too many links"));
+                        }
                         return Ok(());
                     }
                     Entry::Link(_) | Entry::Other => return Err(FORBIDDEN),
@@ -476,8 +480,25 @@ impl<'a> Tree<'a> {
             let folder = link.parent().ok_or(Error::Unavailable)?;
             fs::create_dir_all(self.dir.join(folder))?;
         }
+        let mut targets = BTreeMap::new();
         for link in self.links.keys() {
-            self.resolve(link)?;
+            targets.insert(link, self.resolve(link)?);
+        }
+        // A link is on a cycle if following the links below its target never ends.
+        while !targets.is_empty() {
+            let before = targets.len();
+            let endless: BTreeSet<_> = targets
+                .iter()
+                .filter(|(_, target)| {
+                    let below = targets.range::<PathBuf, _>(*target..).next();
+                    below.is_some_and(|(link, _)| link.starts_with(target))
+                })
+                .map(|(link, _)| *link)
+                .collect();
+            if endless.len() == before {
+                return Err(UNSAFE_LINK);
+            }
+            targets.retain(|link, _| endless.contains(link));
         }
         #[cfg(unix)]
         for (link, target) in &self.links {
@@ -494,7 +515,7 @@ impl<'a> Tree<'a> {
     }
 
     /// The approval snapshot follows the same rule. See `resolve_bundle_links`.
-    fn resolve(&self, link: &Path) -> Result<(), Error> {
+    fn resolve(&self, link: &Path) -> Result<PathBuf, Error> {
         let mut current = link.parent().ok_or(UNSAFE_LINK)?.to_owned();
         let mut remaining = link_parts(&self.links[link])?;
         let mut followed = 0;
@@ -528,11 +549,7 @@ impl<'a> Tree<'a> {
                 }
             }
         }
-        // A folder that contains itself has no end for a program that follows links.
-        if link.starts_with(&current) {
-            return Err(UNSAFE_LINK);
-        }
-        Ok(())
+        Ok(current)
     }
 
     /// Reads only the wanted paths of a mounted image or an expanded installer.
