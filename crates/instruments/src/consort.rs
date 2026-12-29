@@ -25,6 +25,7 @@ const VOICES: usize = 16;
 const OSCILLATORS: usize = 4;
 const BASE_COUNT: usize = 75;
 const PARAM_COUNT: usize = 151;
+const CABLES: usize = 12;
 const SOURCES: usize = 21;
 const DESTINATIONS: usize = 23;
 
@@ -570,9 +571,7 @@ fn control(index: usize) -> Option<fn(&mut Params) -> &mut f32> {
     })
 }
 pub(super) fn automatable(index: usize) -> bool {
-    control(index).is_some()
-        || matches!(index, 107 | 108)
-        || (111..=144).contains(&index) && (index - 111).is_multiple_of(3)
+    control(index).is_some() || matches!(index, 107..=144)
 }
 
 pub(crate) const REGISTRATION: Registration = Registration {
@@ -582,46 +581,65 @@ pub(crate) const REGISTRATION: Registration = Registration {
     parameters: &PARAMETERS,
 };
 
-#[derive(Clone, Copy)]
 struct Cable {
-    slot: usize,
-    scale: f32,
     source: usize,
     destination: usize,
     depth: f32,
 }
 
-impl Cable {
-    fn set_depth(&mut self, value: f32) {
-        let amount = (value - 0.5) * 2.;
-        self.depth = amount * amount.abs() * self.scale;
-    }
-}
-
 struct Patch {
+    // A disconnected slot still owns its other jack and its bipolar depth.
+    slots: [[f32; 3]; CABLES],
     global: Vec<Cable>,
     local: Vec<Cable>,
     patched: [bool; DESTINATIONS],
     atten: [f32; 2],
+    dirty: bool,
 }
 
 impl Patch {
     fn new(values: &[f32]) -> Result<Self, InstrumentError> {
-        let depth = |value: f32| (value - 0.5) * 2.0;
-        let mut result = Self {
-            global: Vec::new(),
-            local: Vec::new(),
-            patched: [false; DESTINATIONS],
-            atten: [depth(values[0]), depth(values[1])],
-        };
-        for (slot, cable) in values[2..].chunks_exact(3).enumerate() {
-            let source = steps(cable[0], 63.0);
-            let destination = steps(cable[1], 63.0);
-            if source == 0 || destination == 0 {
-                continue;
-            }
-            if source >= SOURCES || destination >= DESTINATIONS {
+        let slots = std::array::from_fn(|i| {
+            let start = 2 + 3 * i;
+            [values[start], values[start + 1], values[start + 2]]
+        });
+        for [src, dst, _] in slots {
+            let (src, dst) = (steps(src, 63.), steps(dst, 63.));
+            if src != 0 && dst != 0 && (src >= SOURCES || dst >= DESTINATIONS) {
                 return Err(InstrumentError::Unsupported("Consort patch jack"));
+            }
+        }
+        let mut patch = Self {
+            slots,
+            global: Vec::with_capacity(CABLES),
+            local: Vec::with_capacity(CABLES),
+            patched: [false; DESTINATIONS],
+            atten: [values[0], values[1]].map(|v| (v - 0.5) * 2.),
+            dirty: true,
+        };
+        patch.refresh();
+        Ok(patch)
+    }
+
+    fn set(&mut self, index: usize, value: f32) {
+        let field = &mut self.slots[index / 3][index % 3];
+        self.dirty |= *field != value;
+        *field = value;
+    }
+
+    fn refresh(&mut self) {
+        if !std::mem::take(&mut self.dirty) {
+            return;
+        }
+        self.patched.fill(false);
+        self.global.clear();
+        self.local.clear();
+        for [src, dst, amount] in self.slots {
+            let source = steps(src, 63.);
+            let destination = steps(dst, 63.);
+            // A ramp between jack IDs may pass through unused or disconnected jacks.
+            if !(1..SOURCES).contains(&source) || !(1..DESTINATIONS).contains(&destination) {
+                continue;
             }
             let scale = match destination {
                 DST_LFO_RATE => 4.0,
@@ -631,22 +649,19 @@ impl Patch {
                 DST_DELAY => 2.0,
                 _ => 1.0,
             };
-            let mut entry = Cable {
-                slot,
-                scale,
+            let amount = (amount - 0.5) * 2.;
+            let cable = Cable {
                 source,
                 destination,
-                depth: 0.,
+                depth: amount * amount.abs() * scale,
             };
-            entry.set_depth(cable[2]);
-            result.patched[destination] = true;
+            self.patched[destination] = true;
             if destination == DST_LFO_RATE || (DST_DELAY..DST_DELAY + 3).contains(&destination) {
-                result.global.push(entry);
+                self.global.push(cable);
             } else {
-                result.local.push(entry);
+                self.local.push(cable);
             }
         }
-        Ok(result)
     }
 }
 
@@ -772,7 +787,6 @@ impl Consort {
         let sr = sample_rate;
         let slot_count = [1, 2, 4][steps(p.voicemode, 2.0)];
         let patch = Patch::new(&values[107..145])?;
-        let delay_enabled = p.dlymix > 0.0 || patch.patched[DST_DELAY + 2];
         let sequence = Sequence::new(&p, &values[75..91], &values[91..107]);
         let mut synth = Self {
             circuit: voice::Circuit::new(&p, sr),
@@ -811,7 +825,6 @@ impl Consort {
                 p.dlyspacing - 0.5,
                 p.dlydigital > 0.5,
                 p.dlyping > 0.5,
-                delay_enabled,
             ),
             params: p,
         };
@@ -1047,18 +1060,7 @@ impl VoiceEngine for Consort {
     fn set_automated_parameter(&mut self, index: usize, value: f32) {
         match index {
             107 | 108 => self.patch.atten[index - 107] = (value - 0.5) * 2.,
-            111..=144 if (index - 111).is_multiple_of(3) => {
-                let slot = (index - 111) / 3;
-                if let Some(cable) = self
-                    .patch
-                    .local
-                    .iter_mut()
-                    .chain(&mut self.patch.global)
-                    .find(|c| c.slot == slot)
-                {
-                    cable.set_depth(value);
-                }
-            }
+            109..=144 => self.patch.set(index - 109, value),
             _ => {
                 let Some(control) = control(index) else {
                     return;
@@ -1207,6 +1209,7 @@ impl VoiceEngine for Consort {
     }
 
     fn render(&mut self, output: &mut [[f32; 2]]) {
+        self.patch.refresh();
         let sr = self.circuit.sample_rate;
         let [bend_range, waveform] = [
             1 + steps(self.params.bendrange, 11.0),

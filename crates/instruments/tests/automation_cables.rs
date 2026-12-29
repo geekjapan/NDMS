@@ -94,3 +94,89 @@ fn pendulum_lane_tail_covers_both_gate_and_release() {
     }
     assert_eq!(automation_release_frames(8, 15, 1., RATE.into()), 0);
 }
+
+#[test]
+fn consort_repatches_held_audio_and_restores_the_normal_input() {
+    // With 1x sampling and no feedback, the ladder keeps running behind a patched VCA.
+    let mut dry = prepared(15, &[(6, 0.)]);
+    let mut live = prepared(15, &[(6, 0.)]);
+    let mut a = [[0.; 2]; 79];
+    let mut b = a;
+    no_allocations(|| {
+        live.process(&mut a, &[note(0, 62, 99)]);
+        dry.process(&mut b, &[note(0, 62, 99)]);
+        for slot in 0..12 {
+            let src = 109 + slot * 3;
+            live.set_automated_parameter(src + 2, 0.5);
+            live.set_automated_parameter(src + 1, 15. / 63.);
+            live.process(&mut a, &[]);
+            dry.process(&mut b, &[]);
+            assert_eq!(a, b);
+            // A connected cable with zero depth must still open the normalled input.
+            live.set_automated_parameter(src, 15. / 63.);
+            live.process(&mut a, &[]);
+            dry.process(&mut b, &[]);
+            assert_eq!(a, [[0.; 2]; 79], "slot {slot}");
+            assert!(b.iter().flatten().any(|s| s.abs() > 0.001));
+            live.set_automated_parameter(src + 2, 1.);
+            live.process(&mut a, &[]);
+            dry.process(&mut b, &[]);
+            assert!(a.iter().flatten().all(|s| *s > 0.));
+            // Unused jack IDs during a ramp must not route a signal or corrupt the next patch.
+            live.set_automated_parameter(src, 1.);
+            live.process(&mut a, &[]);
+            dry.process(&mut b, &[]);
+            assert_eq!(a, b);
+            live.set_automated_parameter(src, 14. / 63.);
+            live.process(&mut a, &[]);
+            dry.process(&mut b, &[]);
+            assert!(a.iter().flatten().all(|s| *s > 0.));
+            live.set_automated_parameter(src + 1, 0.);
+            live.process(&mut a, &[]);
+            dry.process(&mut b, &[]);
+            assert_eq!(a, b);
+        }
+    });
+}
+
+#[test]
+fn consort_keeps_shared_jacks_until_the_last_unplug_and_moves_a_cable_to_delay() {
+    let mut live = prepared(
+        15,
+        &[(6, 0.), (61, 0.), (62, 0.5), (63, 0.), (65, 0.), (66, 1.)],
+    );
+    let mut dry = prepared(15, &[(6, 0.)]);
+    let mut a = [[0.; 2]; 1024];
+    let mut b = a;
+    no_allocations(|| {
+        live.process(&mut a, &[note(0, 62, 99)]);
+        dry.process(&mut b, &[note(0, 62, 99)]);
+        assert_eq!(a, b);
+        for src in [109, 142] {
+            live.set_automated_parameter(src, 14. / 63.);
+            live.set_automated_parameter(src + 1, 15. / 63.);
+            live.set_automated_parameter(src + 2, 0.5);
+        }
+        live.process(&mut a[..1], &[]);
+        dry.process(&mut b[..1], &[]);
+        live.set_automated_parameter(109, 0.);
+        live.process(&mut a[1..65], &[]);
+        dry.process(&mut b[1..65], &[]);
+        assert_eq!(a[..65], [[0.; 2]; 65]);
+        live.set_automated_parameter(143, 18. / 63.);
+        live.set_automated_parameter(144, 1.);
+        live.process(&mut a[..256], &[]);
+        dry.process(&mut b[..256], &[]);
+        // The dry prefix is already in the line. The first echo cannot come from new audio.
+        assert!(
+            a[..256]
+                .iter()
+                .zip(&b)
+                .any(|(l, r)| (l[0] - r[0]).abs() > 0.001)
+        );
+        live.set_automated_parameter(142, 0.);
+        live.process(&mut a, &[]);
+        dry.process(&mut b, &[]);
+        assert_eq!(a, b);
+    });
+}

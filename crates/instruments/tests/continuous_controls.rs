@@ -115,7 +115,11 @@ fn consort_keeps_cable_slots_across_gaps_and_modulates_a_held_note() {
     let mut a = [[0.; 2]; 1024];
     let mut b = a;
     let depth = index("c12amt");
-    assert_eq!(named_automation_parameter(15, index("c12dst")), None);
+    assert_eq!(
+        named_automation_parameter(15, index("c12dst")),
+        Some("c12dst")
+    );
+    assert_eq!(named_automation_parameter(15, row.parameters.len()), None);
     assert_eq!(named_automation_parameter(15, depth), Some("c12amt"));
     no_allocations(|| {
         for device in [&mut active, &mut reference] {
