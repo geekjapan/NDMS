@@ -885,8 +885,9 @@ impl DeviceEditor {
             InstrumentMenu::Insert => ("Choose instrument", None, true),
             InstrumentMenu::Choose { custom } => ("Choose instrument", Some(0), custom),
             InstrumentMenu::Replace { current } => ("Replace instrument", Some(current), false),
+            InstrumentMenu::Swap => ("Replace instrument", None, false),
         };
-        let kind = device_picker(
+        let source = instrument_picker(
             ui,
             label,
             [(EXTERNAL_MIDI_KIND, "external-midi")]
@@ -896,7 +897,29 @@ impl DeviceEditor {
                     !matches!(menu, InstrumentMenu::Replace { current } if *kind == current)
                         && (*kind != 20 || custom)
                 }),
+            || self.instrument_plugins(stamp.generation),
         )?;
+        let kind = match source {
+            device_drop::Source::Builtin(_, kind)
+                if kind != device_drop::RHYTHM && !matches!(menu, InstrumentMenu::Swap) =>
+            {
+                kind
+            }
+            // Rhythm waits for its default kit. A plug-in or Custom instrument on either side
+            // needs the browser's checks for the approved catalog and for lost routing.
+            source => {
+                source.queue(
+                    ui.ctx(),
+                    stamp,
+                    device_drop::Target::Track {
+                        track,
+                        scene: 0,
+                        placement: device_drop::Placement::ReplaceInstrument { ask: true },
+                    },
+                );
+                return None;
+            }
+        };
         if current == Some(kind) {
             return None;
         }
@@ -913,6 +936,25 @@ impl DeviceEditor {
                 index: 0,
             }
         })
+    }
+
+    /// Enabled plug-in instruments by name, as `DeviceChainView.PluginInstruments` in Nota DAW.
+    fn instrument_plugins(&self, generation: u64) -> Vec<(String, ndms_plugins::PluginDescriptor)> {
+        use crate::settings::plugin_visibility::{Format, plugin_stage};
+        let mut plugins: Vec<_> = self
+            .browser_plugin_catalog(generation)
+            .into_iter()
+            .filter(|plugin| {
+                plugin_stage(plugin) == Some(DeviceKind::Instrument)
+                    && self.rack_plugin_visibility.enabled(plugin.id)
+            })
+            .map(|plugin| {
+                let format = Format::of(plugin.id).label();
+                (format!("{} ({format})", plugin.name), plugin)
+            })
+            .collect();
+        plugins.sort_by_cached_key(|(label, _)| label.to_lowercase());
+        plugins
     }
 
     pub(crate) const XL_DOCK_HEIGHT: f32 = xl::DOCK_HEIGHT;
@@ -2249,8 +2291,14 @@ pub(crate) fn stage_values(track: &Value, stage: DeviceKind) -> &[Value] {
 #[derive(Clone, Copy)]
 enum InstrumentMenu {
     Insert,
-    Choose { custom: bool },
-    Replace { current: i32 },
+    Choose {
+        custom: bool,
+    },
+    Replace {
+        current: i32,
+    },
+    /// A plug-in or Custom instrument, which is removed before the next one goes in.
+    Swap,
 }
 
 pub(crate) fn can_insert_custom_instrument(
@@ -2272,10 +2320,11 @@ fn instrument_menu(
     let manifest = session.document().manifest();
     let node = &manifest["tracks"][index];
     let instrument = &node["instrument"];
-    if (!node["frozenState"].is_null() && node["frozenState"] != "")
-        || !instrument["pluginId"].is_null()
-    {
+    if !node["frozenState"].is_null() && node["frozenState"] != "" {
         return None;
+    }
+    if !instrument["pluginId"].is_null() || instrument["kind"].as_i64() == Some(20) {
+        return Some(InstrumentMenu::Swap);
     }
     if instrument.is_null() || instrument["kind"].as_i64() == Some(-2) {
         return Some(InstrumentMenu::Insert);
@@ -2562,6 +2611,46 @@ fn device_picker(
                     ui.close();
                 }
             }
+        });
+    });
+    selected
+}
+
+/// The built-in instruments and racks, then a submenu of plug-ins when there are any.
+fn instrument_picker(
+    ui: &mut Ui,
+    label: &str,
+    devices: impl IntoIterator<Item = (i32, &'static str)>,
+    plugins: impl FnOnce() -> Vec<(String, ndms_plugins::PluginDescriptor)>,
+) -> Option<device_drop::Source> {
+    let mut selected = None;
+    ui.menu_button(label, |ui| {
+        ScrollArea::vertical().max_height(270.0).show(ui, |ui| {
+            for (kind, slug) in devices {
+                if ui.button(device_name(slug)).clicked() {
+                    selected = Some(device_drop::Source::Builtin(DeviceKind::Instrument, kind));
+                    ui.close();
+                }
+            }
+        });
+        let plugins = plugins();
+        if plugins.is_empty() {
+            return;
+        }
+        ui.separator();
+        ui.menu_button("Plug-ins", |ui| {
+            ScrollArea::vertical().max_height(270.0).show(ui, |ui| {
+                for (label, plugin) in plugins {
+                    if ui.button(label).clicked() {
+                        selected = Some(device_drop::Source::Plugin(
+                            DeviceKind::Instrument,
+                            plugin.id,
+                            plugin.name,
+                        ));
+                        ui.close();
+                    }
+                }
+            });
         });
     });
     selected

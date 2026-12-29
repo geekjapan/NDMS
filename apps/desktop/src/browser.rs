@@ -34,6 +34,7 @@ mod theme_preview;
 mod track;
 mod user_dirs;
 
+pub(crate) use audition::DEFAULT_RHYTHM_KIT;
 pub(crate) use modular::Insert as ModularInsert;
 pub(crate) use projects::{ProjectAction, ProjectTarget};
 pub(crate) use track::{Controls as TrackInspectorControls, record_input_menu};
