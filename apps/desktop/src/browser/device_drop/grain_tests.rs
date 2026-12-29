@@ -134,6 +134,35 @@ fn grain_drop_resets_unnamed_controls_on_nested_pad() {
 }
 
 #[test]
+fn grain_corrupt_user_sample_preserves_nested_pad_and_undo_history() {
+    let (mut session, mut destination) = target(Some(RackKind::Drum));
+    let empty = session.document().manifest().clone();
+    drop_preset(&mut session, &mut destination, factory("grain/Glass Pad"));
+    let stamp = session.stamp();
+    let before = session.document().manifest().clone();
+    let expected = play(session.document());
+    let (mut patch, _) = factory("grain/Shimmer").patch().unwrap().unwrap();
+    patch.grain_sample = Some(ndms_session::preset::GrainSample {
+        root_note: 60,
+        wav: b"RIFF".as_slice().into(),
+    });
+    let plan = Request {
+        stamp,
+        source: Source::User(patch, "Truncated".into()),
+        target: destination,
+    }
+    .plan(&session)
+    .unwrap();
+    assert!(plan.confirmation.is_some());
+    assert!(session.apply_manual(stamp, &plan.commands).is_err());
+    assert_eq!(session.stamp(), stamp);
+    assert_eq!(session.document().manifest(), &before);
+    assert!(play(session.document()) == expected);
+    session.undo(stamp).unwrap();
+    assert_eq!(session.document().manifest(), &empty);
+}
+
+#[test]
 fn grain_user_drop_restores_embedded_audio_and_root_in_one_edit() {
     use base64::{Engine, engine::general_purpose::STANDARD};
     use ndms_session::preset::{GrainSource, factory_catalog};
