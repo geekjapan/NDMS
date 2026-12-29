@@ -107,7 +107,7 @@ impl PluginInspector {
                     | Phase::CaptureFailed,
                     _,
                 )
-                | (Phase::EditorUnavailable, true) => {
+                | (Phase::ParametersOpen | Phase::ParametersClosed, true) => {
                     request.finish(Err(HostRequestError::Unavailable), stamp);
                     return;
                 }
