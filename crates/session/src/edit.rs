@@ -581,6 +581,13 @@ impl<'a> Candidate<'a> {
                 start_beat,
                 clip,
             } => crate::clipboard::paste(self, *track, *start_beat, clip)?,
+            DuplicateClipBlock {
+                clips,
+                linked,
+                manual_tempo,
+            } => {
+                crate::clipboard::duplicate_block(self, clips, *linked, *manual_tempo)?;
+            }
             DuplicateClip {
                 clip,
                 track,
@@ -1404,7 +1411,7 @@ impl<'a> Candidate<'a> {
         Ok(())
     }
 
-    fn duplicate_clip(
+    pub(crate) fn duplicate_clip(
         &mut self,
         id: ClipId,
         track: TrackId,

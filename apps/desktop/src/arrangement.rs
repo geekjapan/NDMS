@@ -30,6 +30,8 @@ use serde_json::Value;
 pub(crate) mod add_track;
 mod automation;
 mod clip_fades;
+mod copy_drag;
+use copy_drag::{ClipPress, PendingCopy, Placement};
 mod loop_brace;
 mod meter_track;
 mod sizing;
@@ -108,6 +110,8 @@ pub struct Arrangement {
     revealing_pending_audio: bool,
     initial_view: bool,
     selected_clip: Option<ClipId>,
+    clip_press: Option<ClipPress>,
+    pending_copy: Option<PendingCopy>,
     drag: Option<ClipDrag>,
     sample_hover: Option<(TrackId, Option<f64>)>,
     adsr_drag: Option<audio_view::AdsrDrag>,
@@ -160,6 +164,8 @@ impl Default for Arrangement {
             revealing_pending_audio: false,
             initial_view: true,
             selected_clip: None,
+            clip_press: None,
+            pending_copy: None,
             drag: None,
             sample_hover: None,
             adsr_drag: None,
@@ -292,6 +298,7 @@ impl Arrangement {
         self.additional.clear();
         self.time_range = None;
         self.pending_unique = None;
+        self.pending_copy = None;
     }
 
     pub(crate) fn select_added_track(&mut self, track: TrackId) {
@@ -805,6 +812,9 @@ impl Arrangement {
             self.range_drag = None;
         }
 
+        if let Some(copy) = self.pending_copy.take() {
+            copy.reselect(self, session, song);
+        }
         if let Some((track, beat, length, previous)) = self.pending_unique
             && previous != session.stamp()
         {
@@ -994,13 +1004,19 @@ impl Arrangement {
         self.observe_playback(playing);
         self.sync_selection(session, song);
         if self.drag.is_some_and(|drag| drag.stamp != session.stamp())
+            || self
+                .clip_press
+                .is_some_and(|press| press.stamp != session.stamp())
             || ui.input(|input| {
-                input.key_pressed(egui::Key::Escape)
+                !input.focused
+                    || !input.pointer.has_pointer()
+                    || input.key_pressed(egui::Key::Escape)
                     || !input.pointer.primary_down()
                         && !input.pointer.button_released(egui::PointerButton::Primary)
             })
         {
             self.drag = None;
+            self.clip_press = None;
         }
         let bounds = ui.available_rect_before_wrap();
         let width = bounds.width();
@@ -1014,7 +1030,8 @@ impl Arrangement {
                 self.fit(1.0_f64.max(song.end_beat), timeline_width);
             }
         }
-        if !tempo_mapping.active() && ui.rect_contains_pointer(bounds) {
+        if !tempo_mapping.active() && self.clip_press.is_none() && ui.rect_contains_pointer(bounds)
+        {
             let (pointer, scroll, zoom, shifted) = ui.input(|input| {
                 (
                     input.pointer.hover_pos(),
@@ -1737,6 +1754,7 @@ impl Arrangement {
         }
         if ui.input(|input| input.pointer.any_released() || input.key_pressed(egui::Key::Escape)) {
             self.drag = None;
+            self.clip_press = None;
             self.adsr_drag = None;
             self.takes.finish_swipe();
         }
@@ -2637,9 +2655,35 @@ impl Arrangement {
         });
         let shaping = adsr_edit.as_ref().is_some_and(|edit| edit.owns_pointer);
         let partner = selected_partners.contains(&id);
+        if !shaping
+            && response.is_pointer_button_down_on()
+            && let Some(modifiers) = ui.input(|input| {
+                input.events.iter().find_map(|event| match event {
+                    egui::Event::PointerButton {
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if input.focused => Some(*modifiers),
+                    _ => None,
+                })
+            })
+        {
+            self.clip_press = Some(ClipPress {
+                id,
+                stamp: session.stamp(),
+                modifiers,
+            });
+        }
+        let press = self.clip_press.filter(|p| p.id == id);
+        let start_drag = response.drag_started_by(egui::PointerButton::Primary) && press.is_some();
+        let modifiers = press
+            .map(|p| p.modifiers)
+            .unwrap_or_else(|| ui.input(|input| input.modifiers));
+        let placement = Placement::from_press(modifiers);
+        let copying = start_drag && matches!(placement, Placement::Copy { .. });
         let device_track = self.selection.map(|selection| selection.track);
-        let selecting =
-            response.clicked() || response.secondary_clicked() || response.drag_started();
+        let selecting = response.clicked() || response.secondary_clicked() || start_drag;
         if selecting && let Some(pointer) = response.interact_pointer_pos() {
             self.paste_cursor = scale.beat(pointer.x).max(0.0);
         }
@@ -2647,16 +2691,27 @@ impl Arrangement {
             && self.range_contains(session, track.number - 1, self.paste_cursor);
         if selecting && !range_context {
             self.headers.reset_selection();
-            let modifiers = ui.input(|input| input.modifiers);
-            let add = modifiers.shift || modifiers.command;
+            let add = !copying && (modifiers.shift || modifiers.command || modifiers.ctrl);
             let additional = self
                 .additional
                 .iter()
                 .position(|(candidate, _)| *candidate == id);
-            if add && !selected && additional.is_some() && !response.drag_started() {
+            if selected
+                && response.clicked()
+                && !modifiers.shift
+                && matches!(placement, Placement::Copy { .. })
+            {
+                if let Some((previous, alone)) = self.additional.pop() {
+                    self.selected_clip = Some(previous);
+                    self.picked_alone = alone;
+                    self.sync_selection(session, song);
+                } else {
+                    self.select(track.id);
+                }
+            } else if add && !selected && additional.is_some() && !response.drag_started() {
                 self.additional.retain(|(candidate, _)| *candidate != id);
             } else {
-                let direct_member = selected || additional.is_some();
+                let direct_member = selected || additional.is_some() || copying && partner;
                 if !direct_member && !add {
                     self.additional.clear();
                 }
@@ -2669,7 +2724,11 @@ impl Arrangement {
                 let alone = additional.map(|position| self.additional[position].1);
                 self.additional.retain(|(candidate, _)| *candidate != id);
                 if !response.secondary_clicked() || !selected {
-                    self.picked_alone = (modifiers.alt && !shaping) || alone.unwrap_or(false);
+                    self.picked_alone = if copying {
+                        selected && self.picked_alone || alone.unwrap_or(false)
+                    } else {
+                        (modifiers.alt && !shaping) || alone.unwrap_or(false)
+                    };
                 }
                 self.selected_clip = Some(id);
                 self.master_selected = false;
@@ -2934,8 +2993,9 @@ impl Arrangement {
             }
         });
         if !shaping
-            && response.drag_started_by(egui::PointerButton::Primary)
+            && start_drag
             && let Some(cursor) = ui.input(|input| input.pointer.press_origin())
+            && (!copying || edge_at(cursor.x).is_none())
         {
             self.collect_drag_edges(session, song);
             let stamp = session.stamp();
@@ -2944,11 +3004,12 @@ impl Arrangement {
                 id,
                 stamp,
                 edge,
+                placement,
                 anchor_beat: scale.beat(cursor.x),
                 sample_only: false,
                 device_track,
             });
-            if edge.is_none() && matches!(clip.content, ClipContent::Audio { .. }) {
+            if !copying && edge.is_none() && matches!(clip.content, ClipContent::Audio { .. }) {
                 egui::DragAndDrop::set_payload(ui.ctx(), ClipSample { stamp, clip: id });
             }
         }
@@ -2971,7 +3032,10 @@ impl Arrangement {
             let target_row = rows.index_at(pointer.y - rows_top);
             let row_offset = target_row as isize - source_row as isize;
             let mut sample_handoff = false;
-            if drag.edge.is_none() && matches!(clip.content, ClipContent::Audio { .. }) {
+            if matches!(drag.placement, Placement::Move)
+                && drag.edge.is_none()
+                && matches!(clip.content, ClipContent::Audio { .. })
+            {
                 let outside = !ui.rect_contains_pointer(ui.clip_rect());
                 if outside && let Some(drag) = &mut self.drag {
                     drag.sample_only = true;
@@ -3032,6 +3096,42 @@ impl Arrangement {
                         }),
                     });
                     edits.extend(trim.commands);
+                }
+            } else if let Placement::Copy { linked } = drag.placement {
+                if lane.x_range().contains(pointer.x)
+                    && ui.clip_rect().contains(pointer)
+                    && (0.0..rows.bottom()).contains(&(pointer.y - rows_top))
+                    && let Some(copies) =
+                        copy_drag::targets(song, outline, &scope, target - clip.start, row_offset)
+                {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Copy);
+                    for item in &copies {
+                        if let Some(row) = item.row {
+                            previews.push(DragPreview {
+                                rect: preview(row, item.start, item.end),
+                                audio: None,
+                            });
+                        }
+                    }
+                    if response.drag_stopped_by(egui::PointerButton::Primary) {
+                        self.pending_copy = Some(PendingCopy {
+                            before: drag.stamp,
+                            destinations: copies
+                                .iter()
+                                .map(|item| (item.track, item.start))
+                                .collect(),
+                        });
+                        edits.push(Command::DuplicateClipBlock {
+                            clips: copies
+                                .into_iter()
+                                .map(|item| (item.id, item.track, item.start))
+                                .collect(),
+                            linked,
+                            manual_tempo: session.manual_tempo_bpm(),
+                        });
+                    }
+                } else {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
                 }
             } else if !sample_handoff
                 && lane.x_range().contains(pointer.x)
@@ -3286,6 +3386,7 @@ struct ClipDrag {
     id: ClipId,
     stamp: Stamp,
     edge: Option<TrimEdge>,
+    placement: Placement,
     anchor_beat: f64,
     sample_only: bool,
     device_track: Option<TrackId>,
@@ -4228,6 +4329,24 @@ mod tests {
             ProjectSession::new(doc.with_manifest(manifest).unwrap()),
             egui::Context::default(),
         )
+    }
+
+    #[test]
+    fn copy_targets_shift_link_partners_as_a_group_and_clamp_the_earliest_start() {
+        let (session, ctx) = groups_fixture();
+        let assets = Assets::load(session.document(), &ctx);
+        let song = Song::read(&session, &assets);
+        let outline = Outline::new(&session, &song);
+        let scope = linked_targets(&session, &song, &song.tracks[2], 0, false);
+        assert!(copy_drag::targets(&song, &outline, &scope, 4., 2).is_none());
+        let copies = copy_drag::targets(&song, &outline, &scope, -8., 1).unwrap();
+        assert_eq!(
+            copies
+                .iter()
+                .map(|item| (item.row, item.start))
+                .collect::<Vec<_>>(),
+            [(Some(3), 0.), (Some(4), 0.)]
+        );
     }
 
     #[test]

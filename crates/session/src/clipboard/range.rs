@@ -168,7 +168,6 @@ pub(crate) fn paste_range(
     manual_tempo: Option<f64>,
 ) -> Result<(), SessionError> {
     let clock = tempo(&edit.manifest, manual_tempo)?;
-    let mut inserted = BTreeSet::new();
     let mut landings = Vec::with_capacity(clips.len());
     for (track, start, clip) in clips {
         let automation = clip
@@ -198,12 +197,110 @@ pub(crate) fn paste_range(
         let kind = clip.kind();
         paste(edit, *track, *start, clip)?;
         let id = edit.ids.0[index].clips(kind).last().unwrap().id;
-        inserted.insert(id);
-        landings.push((index, kind, id, *start, same_track, automation));
+        landings.push(Landing {
+            track: index,
+            kind,
+            id,
+            start: *start,
+            layout_matches: same_track,
+            automation,
+        });
     }
+    land_clips(edit, clock, landings, &[])
+}
+
+struct Landing<'a> {
+    track: usize,
+    kind: ClipKind,
+    id: ClipId,
+    start: f64,
+    layout_matches: bool,
+    automation: &'a AutomationSlice,
+}
+
+// Nota ClipArrangementOps.cpp copies full clips (including loops and links), then
+// carves stationary material and lands the captured automation in two passes.
+pub(crate) fn duplicate_block(
+    edit: &mut Candidate<'_>,
+    clips: &[(ClipId, TrackId, f64)],
+    linked: bool,
+    manual_tempo: Option<f64>,
+) -> Result<(), SessionError> {
+    let clock = tempo(&edit.manifest, manual_tempo)?;
+    let mut media = SessionMedia::new(&edit.document, clock.clone());
+    let mut seen = BTreeSet::new();
+    let mut sources = Vec::with_capacity(clips.len());
+    let mut saved = Vec::with_capacity(clips.len());
+    for &(clip, track, _) in clips {
+        let pos = edit.clip_position(clip)?;
+        if pos.session || !seen.insert(clip) {
+            return Err(SessionError::InvalidEdit(
+                "expected distinct arrangement clips",
+            ));
+        }
+        let destination = edit.track_index(track)?;
+        let src = &edit.manifest["tracks"][pos.track];
+        let dst = &edit.manifest["tracks"][destination];
+        ensure_unfrozen(src)?;
+        ensure_unfrozen(dst)?;
+        let span = media
+            .arrangement_clip(edit.clip(pos), pos.kind, f64::INFINITY)?
+            .ok_or(SessionError::InvalidEdit("missing source clip span"))?;
+        let automation = capture_automation(
+            &edit.manifest,
+            &edit.ids.0,
+            pos.track,
+            span.start,
+            span.end,
+            0.,
+        )?;
+        let layout_matches = pos.track == destination
+            || src["instrument"]["kind"] == dst["instrument"]["kind"]
+                && rows(&src["devices"], "devices")?
+                    .iter()
+                    .map(|d| &d["builtinKind"])
+                    .eq(rows(&dst["devices"], "devices")?
+                        .iter()
+                        .map(|d| &d["builtinKind"]));
+        sources.push((pos.track, span.start, span.end));
+        saved.push((destination, pos.kind, layout_matches, automation));
+    }
+    let mut landings = Vec::with_capacity(clips.len());
+    for (&(clip, track, start), (destination, kind, layout_matches, automation)) in
+        clips.iter().zip(&saved)
+    {
+        edit.duplicate_clip(clip, track, start, linked)?;
+        let id = edit.ids.0[*destination].clips(*kind).last().unwrap().id;
+        landings.push(Landing {
+            track: *destination,
+            kind: *kind,
+            id,
+            start,
+            layout_matches: *layout_matches,
+            automation,
+        });
+    }
+    land_clips(edit, clock, landings, &sources)
+}
+
+fn land_clips(
+    edit: &mut Candidate<'_>,
+    clock: TempoMap,
+    landings: Vec<Landing<'_>>,
+    sources: &[(usize, f64, f64)],
+) -> Result<(), SessionError> {
+    let inserted = landings.iter().map(|landing| landing.id).collect();
     let mut media = SessionMedia::new(&edit.document, clock.clone());
     let mut automations = Vec::with_capacity(landings.len());
-    for (track, kind, id, start, same_track, automation) in landings {
+    for Landing {
+        track,
+        kind,
+        id,
+        start,
+        layout_matches,
+        automation,
+    } in landings
+    {
         let pos = edit.ids.clip_position(id).unwrap();
         let row = &mut edit.manifest["tracks"][track];
         let pasted = &row[kind.field()][pos.index];
@@ -216,7 +313,14 @@ pub(crate) fn paste_range(
             ));
         }
         let bounds = [start, span.end];
-        automation.validate_landing(bounds, same_track, &clock)?;
+        if sources.iter().any(|&(source, from, to)| {
+            source == track && start < to - 1e-9 && span.end > from + 1e-9
+        }) {
+            return Err(SessionError::InvalidEdit(
+                "copy would replace a source clip",
+            ));
+        }
+        automation.validate_landing(bounds, layout_matches, &clock)?;
         carve_track(
             row,
             kind,
@@ -226,7 +330,7 @@ pub(crate) fn paste_range(
             false,
             &inserted,
         )?;
-        automations.push((track, bounds, same_track, automation));
+        automations.push((track, bounds, layout_matches, automation));
     }
     for clear in [true, false] {
         for &(track, bounds, same_track, automation) in &automations {

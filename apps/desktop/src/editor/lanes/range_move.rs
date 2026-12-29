@@ -383,7 +383,7 @@ fn cut_at(points: &mut Vec<Point>, beat: f64, lane: AutomationLane) {
     );
 }
 
-fn inverse_shape(fraction: f64, curve: f64) -> f64 {
+pub(super) fn inverse_shape(fraction: f64, curve: f64) -> f64 {
     let k = -8.0 * curve;
     if k.abs() < 1e-6 {
         return fraction;

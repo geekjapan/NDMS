@@ -300,3 +300,134 @@ fn audio_range_automation_clamps_only_the_quantized_end_and_rejects_collisions()
     assert_eq!(session.stamp(), stamp);
     assert_eq!(session.document().manifest(), &before);
 }
+
+#[test]
+fn drag_copy_uses_audio_duration_and_retains_original_when_linked() {
+    use ndms_session::ClipKind;
+    let (_dir, mut session) = fixture(
+        json!({"startBeat":0,"lengthFrames":48000,"active":true}),
+        json!([]),
+    );
+    let track = session.track_id(0).unwrap();
+    let clip = session.clip_id(track, ClipKind::Audio, 0).unwrap();
+    let copy = |beat| Command::DuplicateClipBlock {
+        clips: vec![(clip, track, beat)],
+        linked: true,
+        manual_tempo: Some(120.),
+    };
+    let before = session.stamp();
+    assert!(session.apply_manual(before, &[copy(1.99)]).is_err());
+    session.apply_manual(before, &[copy(2.)]).unwrap();
+    let clips = &session.document().manifest()["tracks"][0]["audioClips"];
+    assert_eq!(clips[1]["startBeat"], 2.);
+    assert_eq!(clips[1]["lengthFrames"], 48000);
+    assert!(clips[0]["clipSourceId"].as_u64().unwrap() > 0);
+    assert_eq!(clips[1]["clipSourceId"], clips[0]["clipSourceId"]);
+    session.undo(session.stamp()).unwrap();
+    assert!(session.document().manifest()["tracks"][0]["audioClips"][0]["clipSourceId"].is_null());
+}
+
+#[test]
+fn drag_copy_protects_every_source_and_carves_stationary_clips_once() {
+    use ndms_session::ClipKind;
+    let doc = ProjectDocument::new();
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"] = json!([{"type":1,"midiClips":[
+        {"startBeat":1.,"lengthBeats":2.,"clipSourceId":9,"notes":[]},
+        {"startBeat":4.,"lengthBeats":2.,"notes":[]},
+        {"startBeat":7.,"lengthBeats":8.,"notes":[]}
+    ],"automation":[{"target":0,"points":[{"beat":2.,"value":0.5},{"beat":5.,"value":0.25},{"beat":8.5,"value":0.1}]}]}]);
+    for linked in [true, false] {
+        let mut session = ProjectSession::new(doc.clone().with_manifest(manifest.clone()).unwrap());
+        let manifest = session.document().manifest().clone();
+        let track = session.track_id(0).unwrap();
+        let a = session.clip_id(track, ClipKind::Midi, 0).unwrap();
+        let b = session.clip_id(track, ClipKind::Midi, 1).unwrap();
+        let copy = |first, second| Command::DuplicateClipBlock {
+            clips: vec![(a, track, first), (second, track, 11.)],
+            linked,
+            manual_tempo: None,
+        };
+        let before = session.stamp();
+        assert!(session.apply_manual(before, &[copy(4., b)]).is_err());
+        assert!(session.apply_manual(before, &[copy(8., a)]).is_err());
+        assert_eq!(session.document().manifest(), &manifest);
+        session.apply_manual(before, &[copy(8., b)]).unwrap();
+        let after = session.document().manifest().clone();
+        let clips = after["tracks"][0]["midiClips"].as_array().unwrap();
+        assert_eq!(clips.len(), 7);
+        assert_eq!(
+            clips
+                .iter()
+                .map(|clip| (
+                    clip["startBeat"].as_f64().unwrap(),
+                    clip["lengthBeats"].as_f64().unwrap()
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (1., 2.),
+                (4., 2.),
+                (7., 1.),
+                (10., 1.),
+                (13., 2.),
+                (8., 2.),
+                (11., 2.)
+            ]
+        );
+        assert_eq!(clips[0]["clipSourceId"], 9);
+        if linked {
+            assert_eq!(clips[5]["clipSourceId"], 9);
+            assert_eq!(clips[6]["clipSourceId"], clips[1]["clipSourceId"]);
+            assert_ne!(clips[6]["clipSourceId"].as_u64().unwrap(), 9);
+        } else {
+            assert!(clips[5]["clipSourceId"].is_null() && clips[6]["clipSourceId"].is_null());
+        }
+        assert_eq!(
+            after["tracks"][0]["automation"][0]["points"],
+            json!([
+                {"beat":2.,"value":0.5},{"beat":5.,"value":0.25},{"beat":9.,"value":0.5},{"beat":12.,"value":0.25}
+            ])
+        );
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &manifest);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &after);
+    }
+}
+
+#[test]
+fn drag_copy_transfers_device_automation_only_to_matching_layouts() {
+    use ndms_session::ClipKind;
+    let doc = ProjectDocument::new();
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"] = json!([
+        {"type":1,"devices":[{"builtinKind":4}],"midiClips":[{"startBeat":2.,"lengthBeats":1.,"notes":[]}],
+         "automation":[{"target":0,"points":[{"beat":2.5,"value":0.6}]},
+           {"target":2,"deviceIndex":0,"paramIndex":6,"points":[{"beat":2.25,"value":1.}]}]},
+        {"type":1,"devices":[{"builtinKind":4}]},
+        {"type":1,"devices":[]},
+        {"type":0}]);
+    let mut session = ProjectSession::new(doc.with_manifest(manifest).unwrap());
+    let source = session.track_id(0).unwrap();
+    let id = session.clip_id(source, ClipKind::Midi, 0).unwrap();
+    let copy = |track| Command::DuplicateClipBlock {
+        clips: vec![(id, track, 1.)],
+        linked: false,
+        manual_tempo: None,
+    };
+    for row in [3, 1, 2] {
+        let track = session.track_id(row).unwrap();
+        let result = session.apply_manual(session.stamp(), &[copy(track)]);
+        if row == 3 {
+            assert!(result.is_err());
+            continue;
+        }
+        result.unwrap();
+        let lanes = &session.document().manifest()["tracks"][row]["automation"];
+        assert_eq!(lanes[0]["points"][0]["beat"], 1.5);
+        assert_eq!(
+            lanes.as_array().unwrap().len(),
+            if row == 1 { 2 } else { 1 }
+        );
+    }
+}
