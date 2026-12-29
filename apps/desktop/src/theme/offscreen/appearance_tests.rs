@@ -117,6 +117,122 @@ fn f1898_piano_keys_device_cards_and_mixer_switch_with_the_palette_and_skin() {
 }
 
 #[test]
+fn mcp_mixer_preview_fits_every_strip_and_label_and_wears_the_theme() {
+    let templates = theme::templates();
+    for (look, template) in [
+        (AppearanceLook::New, &templates.studio),
+        (AppearanceLook::Classic, &templates.classic),
+    ] {
+        let mut draft = template.data().clone();
+        draft["id"] = json!("mixer-fixture");
+        draft["colors"]["Panel"] = json!("#204060");
+        draft["colors"]["TextPrimary"] = json!("#F0F8FF");
+        let draft = ThemeDraft::parse(&draft.to_string()).unwrap();
+        let surface = ThemePreviewSurface::Mixer;
+        let ctx = Context::default();
+        let image = render_surface(&ctx, surface, look, &draft, None, &|| false)
+            .unwrap()
+            .color_image();
+        assert_eq!(image.size, [1200, 520]);
+
+        ctx.enable_accesskit();
+        let skin = theme::SkinPreview::apply(&ctx, look, &draft, true).unwrap();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200., 520.));
+        let mut app = sample_desktop(look == AppearanceLook::Classic, surface);
+        let mut frame = || {
+            ctx.run(
+                RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| draw(&mut app, ctx, surface),
+            )
+        };
+        frame();
+        let output = frame();
+        drop(skin);
+
+        let bounds = |label: &str| {
+            let bounds = node(&output, label).1.bounds().unwrap();
+            Rect::from_min_max(
+                egui::pos2(bounds.x0 as f32, bounds.y0 as f32),
+                egui::pos2(bounds.x1 as f32, bounds.y1 as f32),
+            )
+        };
+        for track in ["Keys", "Drums", "Bass", "Room"] {
+            for control in [
+                format!("Mixer · {track}"),
+                format!("Sends for {track}"),
+                format!("{track} gain, linear multiplier value"),
+                format!("Mute {track}"),
+                format!("Solo {track}"),
+            ] {
+                assert!(screen.contains_rect(bounds(&control)), "{look:?} {control}");
+            }
+        }
+        for control in ["Master gain", "Compact", "MIDI routes"] {
+            assert!(screen.contains_rect(bounds(control)), "{look:?} {control}");
+        }
+
+        let mut labels = Vec::new();
+        for shape in &output.shapes {
+            if let Shape::Text(text) = &shape.shape {
+                let visible = shape.clip_rect.intersect(screen).expand(1.);
+                let rect = text.galley.rect.translate(text.pos.to_vec2());
+                let label = text.galley.text();
+                assert!(
+                    visible.contains_rect(rect),
+                    "{look:?} cut {label:?} {rect:?}"
+                );
+                assert!(!text.galley.elided, "{look:?} shortened {label:?}");
+                labels.push((label.to_owned(), rect));
+            }
+        }
+        let label = |name: &str| {
+            labels
+                .iter()
+                .find_map(|(label, rect)| (label == name).then_some(*rect))
+                .unwrap_or_else(|| panic!("{look:?} missing {name:?}"))
+        };
+        for name in [
+            "Keys",
+            "Drums",
+            "Bass",
+            "Room",
+            "Master",
+            "Sends",
+            "Pan · L / R",
+        ] {
+            assert!(label(name).width() > 10., "{look:?} {name}");
+        }
+
+        let pixels = |rect: Rect| {
+            let image = &image;
+            (rect.top() as usize..rect.bottom() as usize).flat_map(move |y| {
+                (rect.left() as usize..rect.right() as usize)
+                    .map(move |x| image.pixels[y * image.size[0] + x])
+            })
+        };
+        let near = |a: Color32, b: Color32| {
+            a.to_array()
+                .into_iter()
+                .zip(b.to_array())
+                .all(|(a, b)| a.abs_diff(b) <= 24)
+        };
+        let panel = Color32::from_rgb(0x20, 0x40, 0x60);
+        let ink = Color32::from_rgb(0xF0, 0xF8, 0xFF);
+        for track in ["Drums", "Bass", "Room"] {
+            let title = pixels(label(track)).collect::<Vec<_>>();
+            assert!(title.contains(&panel), "{look:?} {track} strip");
+            assert!(
+                title.iter().any(|&pixel| near(pixel, ink)),
+                "{look:?} {track} title"
+            );
+        }
+    }
+}
+
+#[test]
 fn settings_previews_current_and_classic_across_desktop_viewports_then_cancels() {
     let ctx = Context::default();
     theme::install_offscreen(&ctx, false);
