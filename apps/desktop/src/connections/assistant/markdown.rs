@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Assistant replies and manual rendering from Nota ea4778c2. See AUTHORS.
 
+use crate::settings::loc;
 use std::borrow::Cow;
 
 use eframe::egui::{self, OpenUrl, RichText, ScrollArea, Ui};
@@ -19,7 +20,7 @@ pub(super) fn reply(ui: &mut Ui, answer: &str) -> Option<String> {
         target = None;
     }
     if ui
-        .add(theme::quiet_button("Copy reply"))
+        .add(theme::quiet_button(loc("Copy reply")))
         .on_hover_text(crate::settings::loc("Copy the original Markdown"))
         .clicked()
     {

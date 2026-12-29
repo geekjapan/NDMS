@@ -218,7 +218,10 @@ impl Selection {
                 "{} SFZ dependencies selected",
                 self.inputs.dependencies.len()
             ));
-            if ui.button("Add samples and include files…").clicked() {
+            if ui
+                .button(crate::settings::loc("Add samples and include files…"))
+                .clicked()
+            {
                 let mut picker = crate::chooser::FileDialog::new()
                     .set_title("Choose exact SFZ dependency files");
                 if let Some(root) = self.inputs.source.parent() {

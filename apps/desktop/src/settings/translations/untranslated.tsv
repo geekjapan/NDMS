@@ -27,6 +27,7 @@ open	Add another Return track to route sends.
 open	Add articulation
 open	Add block
 open	Add controller lane
+open	Add samples and include files…
 open	Add unmapped rows
 open	Added
 open	After approval, new Mosaic presets are written outside project undo. Existing presets are kept.
@@ -88,6 +89,7 @@ open	Backup route
 open	Bank
 open	Bend output
 open	Both
+open	Bytes
 open	CC74 replaces slide.
 open	Calibrated input frames
 open	Cancel LILT generation
@@ -109,6 +111,7 @@ open	Capture this track after its fader.
 open	Captures Session launches activated by playback and places them in the Arrangement.
 open	Category
 open	Center pan
+open	Chain
 open	Change model
 open	Changes between library and editor
 open	Chat history
@@ -119,6 +122,7 @@ open	Choose Mosaic Packs folder…
 open	Choose Mosaic Samples folder…
 open	Choose a bundle for review. Nothing will run until you approve the scan.
 open	Choose a continuous controller.
+open	Choose a local folder
 open	Choose a local or public catalog, or a loopback test server.
 open	Choose a new destination in the next dialog. Export stops playback. The script receives only a receipt or file count.
 open	Choose a target for the model or prepare a manual edit.
@@ -178,10 +182,12 @@ open	Control grants transport, session launch, MIDI controller and mixer access.
 open	Controller assignments
 open	Controller profiles
 open	Copy Markdown
+open	Copy URL
 open	Copy articulation
 open	Copy endpoint
 open	Copy full proposal
 open	Copy link
+open	Copy reply
 open	Copy the client address without a pairing code
 open	Copy the original Markdown
 open	Copy the saved clip in this slot.
@@ -213,6 +219,8 @@ open	Dismiss preview
 open	Do not allow
 open	Dock clip editor
 open	Double-click to add or remove a point. Alt-drag to bend a curve. Shift-drag to select. Ctrl-drag a beat or bar to map time. Ctrl+Left/Right maps the boundary at the playhead.
+open	Download a model or install it from a local folder. NDMS checks file sizes and SHA-256 before installation. Analysis runs on this computer.
+open	Download and install
 open	Drag to adjust, or press Enter to confirm an entered value
 open	Drag to resize. Up and Down resize the focused divider.
 open	Drag to scroll the arrangement
@@ -240,8 +248,10 @@ open	Expand controller lanes
 open	Export .notamap…
 open	Export .notatool…
 open	Export device…
+open	Feedback sends mapped MIDI values to the selected output.
 open	Fetch an index from nota-daw.github.io
 open	File name
+open	Files and SHA-256
 open	Filter models
 open	Finalizing recorded takes…
 open	Find a block
@@ -276,6 +286,7 @@ open	Hide lane and keep its data
 open	Hide map library
 open	Highlight pitches in the selected scale
 open	Host operation completed. Reading the script result…
+open	I checked both values with the provider and have permission to use these models.
 open	I trust this network and accept plaintext access for this start.
 open	If the slot already contains audio, this replaces its source.
 open	Import .notatool…
@@ -295,6 +306,8 @@ open	Input devices
 open	Input monitoring is active.
 open	Inspect tool
 open	Install in the NDMS catalog.
+open	Installation requires an NDMS storage folder.
+open	Installed · Verified
 open	Instructions and manual sections
 open	Instrument name
 open	Invalid MIDI action
@@ -307,6 +320,7 @@ open	Keep drawn notes in the scale
 open	Keep existing
 open	Keep for later
 open	Keep journal and close review
+open	Keep model
 open	Keep original assignment
 open	Keep published and close review
 open	Keep script
@@ -419,6 +433,7 @@ open	No Cue output
 open	No audio frames in the selected source range.
 open	No clients paired.
 open	No connection
+open	No cue output
 open	No editable parameters
 open	No manual topics matched.
 open	No matching MIDI routes
@@ -458,6 +473,7 @@ open	Open or create a project first.
 open	Open or create a project to connect an output.
 open	Open saved project…
 open	Open script library
+open	Open the project page in the browser.
 open	OpenGL
 open	OpenGL (WGL)
 open	Opening the system file dialog…
@@ -499,6 +515,8 @@ open	Project undo restores the track and keeps the saved library files.
 open	Proposal withdrawn. Copy your edits before closing.
 open	Proposed linear gain
 open	Proposed tempo
+open	Provide both file sizes and SHA-256 values to enable installation.
+open	Provider verification for LILT
 open	Publish to MCP
 open	Punch and loop
 open	Punch offsets are measured from the playhead.
@@ -537,6 +555,7 @@ open	Remove block
 open	Remove chat
 open	Remove from song
 open	Remove saved chat
+open	Remove the NDMS copies? The original files will stay in place.
 open	Remove this script from the project?
 open	Remove…
 open	Rename chat
@@ -686,6 +705,7 @@ open	Share the approved plug-in catalog
 open	Share the approved plug-in catalog and enable catalog reads for local scripts.
 open	Share the channels here and allow live input monitoring in Recording.
 open	Share the current sample\'s duration, format and sound boundaries. This enables edits in seconds, trimming and zero snapping. File names and paths stay private.
+open	Share the names of all MIDI controller ports, including ports connected later
 open	Share this controller input, loaded profile information, and the Session and device selections
 open	Share this output with approved local scripts
 open	Share version labels and notes for this run. Review one annotation, save or switch. Copies always require a new project destination.
@@ -756,6 +776,7 @@ open	The voice will play through the active audio output.
 open	Theme preview
 open	This MIDI address is already assigned to another function.
 open	This adds a new Mosaic track.
+open	This also removes the shared ONNX Runtime.
 open	This also shares tables, patterns and device state. External plug-ins and Custom scripts still need your approval before a preset can run them.
 open	This articulation plays when a note has no available articulation.
 open	This block is unavailable in the tool patch compiler.
@@ -795,6 +816,7 @@ open	VST3 bundles contain executable code. Use a trusted catalog. Installation s
 open	VST3 scanning is unavailable on this platform.
 open	Verified
 open	Verify a local runtime and model in Audio analysis.
+open	Verify and use installed models
 open	Verifying the script sandbox…
 open	WAV, FLAC or MP3, from 0.1 seconds to 10 minutes.
 open	Wait until an absolute control reaches the current value.
@@ -818,6 +840,7 @@ open	device
 open	http://127.0.0.1:PORT/index.json
 open	macro
 open	{:.0} dB
+raw	 and ONNX Runtime
 raw	 beats
 raw	 beats per take
 raw	 · Stopped
@@ -855,8 +878,6 @@ raw	Activate an instrument to add it on a new track.
 raw	Active ASIO inputs · {channels}
 raw	Adaptive fit
 raw	Add
-raw	Add WAV samples and include files…
-raw	Add WAV samples or includes…
 raw	Add a Volt track with the detected notes.
 raw	Add box
 raw	Add chain
@@ -869,6 +890,7 @@ raw	Add mapping
 raw	Add pad
 raw	Add parameter
 raw	Add role
+raw	Add samples or includes…
 raw	Add section here
 raw	Add tag
 raw	Add this folder
@@ -971,7 +993,6 @@ raw	Author
 raw	Auto gain {:+.1} dB
 raw	Auto-pan
 raw	Automatic name
-raw	Automation
 raw	Automation for the selected devices moves with them.
 raw	Available on local MCP as {}
 raw	Available when the device has a current playback graph
@@ -1028,7 +1049,6 @@ raw	Catalog SHA-256 {sha}
 raw	Catalog: {}
 raw	Ceiling {ceiling:.1} {unit}
 raw	Centre
-raw	Chain
 raw	Chain settings
 raw	Chance A
 raw	Chance B
@@ -1043,7 +1063,6 @@ raw	Choke
 raw	Choose Share candidates, then enable Review approved sample loading requests.
 raw	Choose a destination input.
 raw	Choose a folder with model_quantized.onnx, tokenizer.json and {}. Runs offline.
-raw	Choose a local folder
 raw	Choose a preset to replace this sound.
 raw	Choose a target track, or offer tools to create one.
 raw	Choose an empty instrument track first.
@@ -1051,7 +1070,7 @@ raw	Choose controller profile files
 raw	Choose or drop audio here. Uses the first 10 minutes as mono, up to 128 MiB per instrument.
 raw	Choose project clip
 raw	Choose project sample
-raw	Choose samples, an SF2, or an SFZ together with its WAV files.
+raw	Choose samples, an SF2, or an SFZ together with its samples.
 raw	Choose saved copy…
 raw	Choose the source files again to restore the preset or articulation list.
 raw	Choose this bundle from the VST3 picker to review its contents before scanning.
@@ -1076,6 +1095,7 @@ raw	Clear {}
 raw	Click a control to map or unmap it. Esc finishes mapping.
 raw	Click for next page, right-click for previous
 raw	Click for next target, right-click for previous
+raw	Click or drag to edit start and end · Alt-click to type · Double-click to replace · Drop audio to load
 raw	Click the waveform or drop audio to replace the missing sample
 raw	Click to add a note. Drag either edge to resize.
 raw	Click to add or drag onto the card
@@ -1118,8 +1138,6 @@ raw	Copy
 raw	Copy library folder path
 raw	Copy path
 raw	Copy recovery path
-raw	Copy reply
-raw	Copy source URL
 raw	Copy to {label}
 raw	Copy {} reference
 raw	Copy {} to {}
@@ -1133,8 +1151,8 @@ raw	Counting in
 raw	Create MIDI clip
 raw	Crest {:.1} dB
 raw	Ctrl+S to save and review. Ctrl+Enter runs approved source.
-raw	Cue
 raw	Cue left
+raw	Cue needs at least 3 outputs. This device has {channels}.
 raw	Cue right
 raw	Current program: {current}
 raw	Current project
@@ -1180,6 +1198,7 @@ raw	Detected
 raw	Detecting…
 raw	Detector idle
 raw	Detune
+raw	Device action queue full
 raw	Device dropouts: {} frames
 raw	Device dropouts: {} frames    ·    Audio queue: {} lost frames    ·    MIDI queue: {} lost events
 raw	Dice
@@ -1200,9 +1219,7 @@ raw	Double-click to add a note. Drag either edge to resize.
 raw	Double-click to add {} · {detail}\nDrag to a track or device chain
 raw	Double-click to add · {}
 raw	Double-click to apply or drag to a track or device chain.
-raw	Download a model or install it from a local folder. NDMS checks file sizes and SHA-256 before installation. Analysis runs on this computer.
-raw	Download and install
-raw	Download {name}{requirements} ({:.2} MB)?
+raw	Download {name}{requirements} ({size:.2} MB)?
 raw	Download {}…
 raw	Draft validated. Review and apply it now, or save without approval.
 raw	Draft validated. Save it to the project, then review it for playback.
@@ -1217,7 +1234,7 @@ raw	Drag sideways to pan or vertically to zoom. Double-click to fit.
 raw	Drag to a compatible track or device chain.
 raw	Drag to blend the four timbres. Option-click to type X and Y. Double-click to reset.
 raw	Drag to change. Double-click to reset.
-raw	Drag to edit start and end · Double-click to replace · Drop audio to load
+raw	Drag to edit hit decay and tune · Alt-click to type
 raw	Drag to move Position · double-click to reset · drop a sample to load it
 raw	Drag to paint · Shift-drag for velocity
 raw	Drag to set gain. Double-click to reset.\n{readings}
@@ -1252,7 +1269,6 @@ raw	Echo spectrum
 raw	Edit
 raw	Edit Tags
 raw	Edit card
-raw	Edit hit decay and tune
 raw	Edit matching clips together. Hold Alt to pick one clip.
 raw	Edit path
 raw	Edit point
@@ -1304,7 +1320,6 @@ raw	Favorite
 raw	Favorites only
 raw	Fed by convolution
 raw	Feedback also sends the setup messages of {}.
-raw	Feedback sends mapped MIDI values to the selected output.
 raw	Feedback {:+.0}%
 raw	Feedback {:.0}%
 raw	Fetch Nota plug-ins
@@ -1340,7 +1355,7 @@ raw	Follow Scale
 raw	Follow after (beats)
 raw	Follow paused
 raw	Follow selector
-raw	For a local installation, include {}, license.txt and third-party-notices.txt with the first model.
+raw	For a local installation, include {library}, license.txt and third-party-notices.txt with the first model.
 raw	Format
 raw	Format priority
 raw	Formats  WAV, AIFF, FLAC, MP3
@@ -1367,7 +1382,6 @@ raw	Gate · input / output
 raw	Generated notes · Bar {}
 raw	GitHub · @{}
 raw	Glide
-raw	Global shape
 raw	Grant a Mosaic instrument
 raw	Grid accent at subdivision {}
 raw	Groove
@@ -1401,7 +1415,6 @@ raw	Host request {}
 raw	Host requests completed. Undo applies separately to project edits.
 raw	Host time {}
 raw	Hover the keyboard to probe at velocity 100.
-raw	I checked both values with the provider and have permission to use these models.
 raw	IR waveform unavailable
 raw	IR {:.3} s
 raw	Ignored on import
@@ -1436,10 +1449,7 @@ raw	Inspecting in sandbox…
 raw	Install
 raw	Install in
 raw	Install {}…
-raw	Installation requires an NDMS storage folder.
 raw	Installed pack · {}
-raw	Installed · Verified
-raw	Installed · {status}
 raw	Installed: {} · {}
 raw	Installs the instrument in the empty destination slot.
 raw	Instrument
@@ -1458,7 +1468,6 @@ raw	Its clips, Session slots, and unselected effects are removed.
 raw	Jump to scene
 raw	Keep all cuts when the playable range changes.
 raw	Keep candidate audio for reviewed MCP loading before comparing samples.
-raw	Keep model
 raw	Keep the zone map. Choose one SF2 or select several to match by name.
 raw	Keep zones and save the SF2 path and WAV copies in this project.
 raw	Key
@@ -1597,6 +1606,7 @@ raw	Mark source reviewed
 raw	Master
 raw	Master CV sends
 raw	Master bias %
+raw	Master offsets
 raw	Master output
 raw	Master tone %
 raw	Master width %
@@ -1612,8 +1622,10 @@ raw	Metadata only
 raw	Meter reset queue full
 raw	Middle
 raw	Middle {y_value:.1} · {mid_hz:.0} Hz
+raw	Missing on import · {}
 raw	Missing sample · Playing synth
 raw	Missing table · {}
+raw	Missing · {} / {} files
 raw	Mix silent
 raw	Mix {:.1} dB
 raw	Mixed
@@ -1815,6 +1827,7 @@ raw	Physical inputs · {channels}
 raw	Piano roll
 raw	Piano ruler
 raw	Pick controls on the rack\'s devices
+raw	Pick the modulation target
 raw	Pickup · {}
 raw	Pickup: {pickup}
 raw	Pinned · {label}
@@ -1843,6 +1856,7 @@ raw	Plug-in playback requires explicit activation.
 raw	Plug-in settings may include file paths. This preset stays on this device.
 raw	Plug-in unavailable. Saved state is retained.
 raw	Plug-in view
+raw	Plug-ins
 raw	Poly
 raw	Poly Mod
 raw	Poly {count}/16
@@ -1888,8 +1902,6 @@ raw	Project key · {}
 raw	Project tempo ±5%
 raw	Project · {}
 raw	Projects folder…
-raw	Provide both file sizes and SHA-256 values to enable installation.
-raw	Provider verification for LILT
 raw	Provides VST3: {}
 raw	Publisher: {} · {}
 raw	Publishing lets local MCP clients call {} and {permission}.
@@ -1919,6 +1931,7 @@ raw	React source
 raw	Read
 raw	Read and clear virtual test port feedback
 raw	Read only
+raw	Reading IR…
 raw	Reading native preset…
 raw	Reading plug-in settings for project save…
 raw	Reading plug-in settings…
@@ -1980,7 +1993,6 @@ raw	Remove row ({} notes)
 raw	Remove song mapping to {title}
 raw	Remove star
 raw	Remove tag
-raw	Remove the NDMS copies? The original files will stay in place.
 raw	Remove this parameter, its wires and its controls
 raw	Remove this saved chat and discard its unsaved messages?
 raw	Remove this saved chat?
@@ -2139,7 +2151,6 @@ raw	Select a track to edit its devices.
 raw	Select a track to inspect it.
 raw	Select a track with a built-in effect, instrument or rack.
 raw	Select a zone and change its layer to add it here.
-raw	Select adjacent devices that can share a rack.
 raw	Select an ASIO driver
 raw	Select an active band and leave one band off to split
 raw	Select an editable track to add nodes.
@@ -2283,11 +2294,10 @@ raw	The library folder is scripting/devices/library under the NDMS data folder.
 raw	The picture may show private names or paths. Applies to this editor session. Set the default in Plug-ins preferences.
 raw	The primary input skipped {} armed audio tracks.
 raw	The project changed during editing. Copy the draft before reopening the source.
+raw	These samples could not be read, so their zones are silent.
 raw	This address uses HTTP without encryption. Others on the network can read your messages and the API key.
-raw	This also removes the shared ONNX Runtime.
 raw	This approval applies only to the open project.
 raw	This box is already on the board.
-raw	This build or platform does not support the pinned ONNX Runtime.
 raw	This computer’s private IPv4 address
 raw	This device cannot be activated from the rack inspector.
 raw	This plug-in does not match the selected device type.
@@ -2346,7 +2356,7 @@ raw	Use Mixer or Chain to select layered pads.
 raw	Use at most 32 UTF-8 bytes
 raw	Use default folder
 raw	Use for Home and save new packs in Downloaded.
-raw	Use independently published values from the trusted provider. Each decoder must be a standalone ONNX file, up to {} MiB.
+raw	Use independently published values from the trusted provider. Each decoder must be a standalone ONNX file, up to {limit} MiB.
 raw	Use notes from the selected sidechain track
 raw	Use the folder name
 raw	Use the saved version
@@ -2365,7 +2375,6 @@ raw	Vel → Volume
 raw	Velocity
 raw	Vendor
 raw	Verified. The update applies on clean exit. Restart now or continue working.
-raw	Verify and use installed models
 raw	Verifying the script sandbox…
 raw	Verifying…
 raw	Version annotation applied.
@@ -2423,6 +2432,7 @@ raw	Your echoes
 raw	Zero
 raw	Zero every modulation route
 raw	Zone
+raw	Zones left out because their sample could not be read
 raw	aarch64
 raw	all matching Custom DSP in the open project.
 raw	bar
@@ -2463,6 +2473,7 @@ raw	outpan
 raw	output
 raw	pan
 raw	preview
+raw	root off
 raw	sample-keys
 raw	samples
 raw	st
@@ -2480,7 +2491,7 @@ raw	{:.0}% in scale
 raw	{:.1} BPM
 raw	{:.1} bit · {:.0} Hz · {:.1} samples/hold
 raw	{:.1} dB
-raw	{:.2} MB · Files and SHA-256
+raw	{:.2} MB · {}
 raw	{:.2} beat
 raw	{:.2} beat  ·  {:.1} BPM
 raw	{:?} · {:?} · {} Hz
@@ -2536,7 +2547,7 @@ raw	{mode} · Step {}/{count}
 raw	{mode} · probe {:.1} dBFS
 raw	{mode} · {count} steps · {levels:.0} levels
 raw	{name}  ·  Tab / Shift+Tab
-raw	{name} (sidechain source)
+raw	{name} {requirements}をダウンロードしますか？（{size:.2} MB）
 raw	{name} · Automated
 raw	{name} · Double-click to reset
 raw	{name} · Drag for gain, Shift for fine steps, Alt-click to type
@@ -2663,4 +2674,7 @@ raw	−60 dB
 raw	−90 dB
 raw	−{} LUFS · {name}
 raw	−∞ dB
+raw	と ONNX Runtime
+raw	ローカルからインストールするときは、最初のモデルと一緒に {library}、license.txt、third-party-notices.txt を入れてください。
 raw	上下にドラッグして調整。Shiftで16分音符単位。ダブルクリックまたはAlt＋クリックで小節・拍・16分音符を入力。
+raw	信頼できる提供元が別に公開した値を使ってください。デコーダーはそれぞれ単独の ONNX ファイルで、{limit} MiB までです。

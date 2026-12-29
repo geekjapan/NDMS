@@ -1006,9 +1006,9 @@ impl Controller {
             }
         });
         if self.feedback.is_some() {
-            ui.label(secondary(
+            ui.label(secondary(crate::settings::loc(
                 "Feedback sends mapped MIDI values to the selected output.",
-            ));
+            )));
         }
         if self.input.is_some()
             && let Some(profile) = &self.profile.active

@@ -1179,7 +1179,8 @@ fn f2154_a_click_on_a_cv_out_leads_to_the_choice_of_a_parameter() {
     let input = graph.click(&session, "Volt · CV parameter input");
     assert!(input.commands.is_empty());
     graph.frame(&session, vec![]);
-    let choice = graph.click(&session, "Cutoff");
+    graph.frame(&session, vec![egui::Event::Text("filter 1 freq".into())]);
+    let choice = graph.click(&session, "Filter 1 Freq");
     assert_eq!(choice.commands.len(), 1);
     session.apply(session.stamp(), &choice.commands).unwrap();
     let links = &session.document().manifest()["tracks"][0]["cvLinks"];

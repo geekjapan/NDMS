@@ -204,7 +204,7 @@ impl View {
     fn chain_button(&mut self, ui: &mut Ui, panel: &Panel<'_>) {
         if choice(panel.value(ROUTING), 3) < 2
             && ui
-                .horizontal(|ui| ui.selectable_label(self.chain, "Chain").clicked())
+                .horizontal(|ui| ui.selectable_label(self.chain, loc("Chain")).clicked())
                 .inner
         {
             self.chain = true;

@@ -470,11 +470,15 @@ pub(super) fn asio_output_pairs(
             if narrow && setup.cue.is_none() {
                 return;
             }
-            let cue = ui.label(secondary("Cue"));
+            let cue = ui.label(secondary(crate::settings::loc("Cue")));
             egui::ComboBox::from_id_salt("asio-cue")
                 .selected_text(setup.cue.map_or_else(|| "No cue output".into(), label))
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut setup.cue, None, "No cue output");
+                    ui.selectable_value(
+                        &mut setup.cue,
+                        None,
+                        crate::settings::loc("No cue output"),
+                    );
                     for pair in asio_choices(supported, Some(setup.main)).filter(|_| !narrow) {
                         ui.selectable_value(&mut setup.cue, Some(pair), label(pair));
                     }

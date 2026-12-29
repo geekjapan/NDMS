@@ -2262,7 +2262,7 @@ impl DeviceEditor {
                             .automation
                             .show(ui, card, chain, &params, eligible, commands),
                         Err(error) => {
-                            ui.collapsing("Automation", |ui| {
+                            ui.collapsing(crate::settings::loc("Automation"), |ui| {
                                 ui.label(RichText::new(error).color(WARNING).size(12.0));
                             });
                         }

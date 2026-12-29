@@ -90,7 +90,9 @@ impl Grants {
         if self.share {
             ui.checkbox(
                 &mut self.port_names,
-                "Share the names of all MIDI controller ports, including ports connected later",
+                crate::settings::loc(
+                    "Share the names of all MIDI controller ports, including ports connected later",
+                ),
             );
             self.performance.show(ui, prefs);
         } else {

@@ -756,6 +756,7 @@ device.aurora.import	Import…
 device.aurora.oct	Oct
 device.aurora.remove_imported_table	Remove imported table
 device.auto_filter.hold	HOLD
+device.auto_filter.modulation	Modulation
 device.auto_filter.stereo	Stereo
 device.auto_gain.waiting_for_signal	Waiting for signal
 device.auto_shift.key	Key
