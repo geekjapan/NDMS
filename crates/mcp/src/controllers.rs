@@ -202,13 +202,16 @@ fn parse_packets(bytes: &str) -> Result<Vec<[u8; 3]>, String> {
             let mut byte = || u8::from_str_radix(std::str::from_utf8(pairs.next()?).ok()?, 16).ok();
             let message = [byte()?, byte()?, byte()?];
             (chunk.len() == 6
-                && matches!(message[0] & 0xF0, 0x80 | 0x90 | 0xB0)
+                && matches!(message[0] & 0xF0, 0x80 | 0x90 | 0xB0 | 0xE0)
                 && message[1] < 128
                 && message[2] < 128
                 && (message[0] & 0xF0 != 0xB0 || message[1] < 120))
                 .then_some(message)
         };
-        data.push(packet().ok_or("Use complete MIDI note or CC messages in hex, e.g. B0 07 7F")?);
+        data.push(
+            packet()
+                .ok_or("Use complete MIDI note, CC or pitch bend messages in hex, e.g. B0 07 7F")?,
+        );
     }
     Ok(data)
 }

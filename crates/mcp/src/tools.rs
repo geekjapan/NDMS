@@ -422,7 +422,7 @@ static TOOLS: &[Tool] = &[
         ControllerView,
         "Read the current Session slot or scene selection shared by the desktop owner."
     ),
-    tool!("controller_inject", ["controllers"], HostChange, "Inject complete MIDI note or CC messages in hex into an approved in-memory test port.", "portName":"string","bytes":"string"),
+    tool!("controller_inject", ["controllers"], HostChange, "Inject complete MIDI note, CC or pitch bend messages in hex into an approved in-memory test port.", "portName":"string","bytes":"string"),
     tool!("controller_sent", ["controllers"], ControllerView, "Drain the hex MIDI feedback sent to an approved in-memory test port.", "portName":"string"),
     tool!("read_custom_device", ["scripting"], DspSource, "Read the Custom audio effect source explicitly published for this project revision.", "trackId":"integer","deviceIndex":"integer"),
     tool!(
