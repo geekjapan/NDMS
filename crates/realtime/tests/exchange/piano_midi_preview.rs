@@ -421,3 +421,76 @@ fn compare_chord_edit(routed: bool, retune: bool) {
         assert!(actual == expected, "chord changed in block {block}");
     }
 }
+
+#[test]
+fn editing_at_the_wrap_releases_the_outgoing_chord_and_preserves_live_input() {
+    use ndms_engine::{LiveMidiEvent, LiveMidiKind, MidiWireEvent};
+
+    for start in [0.0, 0.125, 0.12501] {
+        let make = |extra| {
+            let base = document(Some(60), true);
+            let mut manifest = base.manifest().clone();
+            manifest["transport"]["loopStart"] = json!(start);
+            manifest["transport"]["loopEnd"] = json!(0.25);
+            if extra {
+                manifest["tracks"][0]["midiClips"][0]["notes"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"pitch":67,"start":0.2,"length":1,"velocity":0.7}));
+            }
+            base.with_manifest(manifest).unwrap()
+        };
+        let base = make(true);
+        let edited = make(false);
+        let connect_base = || connect(Renderer::prepare(&base, RATE).unwrap(), FIRST);
+        let (mut control, mut audio) = connect_base();
+        let (mut reference, mut plain) = connect_base();
+        let live = |velocity| {
+            LiveMidiEvent::new(MidiWireEvent {
+                track: 0,
+                channel: 1,
+                role: 0,
+                frame_offset: 0,
+                kind: LiveMidiKind::NoteOn {
+                    note_id: u64::MAX,
+                    pitch: 69,
+                    velocity,
+                },
+            })
+        };
+        for sender in [&mut control, &mut reference] {
+            sender.play();
+            sender.enqueue_live_midi(FIRST, &[live(0.8)]).unwrap();
+        }
+        for block in 0..15 {
+            if block == 12 {
+                assert_eq!(
+                    control.snapshot().position,
+                    if start == 0.0 { 0 } else { 3000 }
+                );
+                control
+                    .publish_midi_notes(revision(2), Renderer::prepare(&edited, RATE).unwrap())
+                    .unwrap();
+            }
+            if block == 13 {
+                control
+                    .enqueue_live_midi(revision(2), &[live(0.0)])
+                    .unwrap();
+                reference.enqueue_live_midi(FIRST, &[live(0.0)]).unwrap();
+            }
+            let mut expected = [[0.0; 2]; 500];
+            let mut actual = expected;
+            plain.process(&mut expected);
+            assert_eq!(memory_operations(|| audio.process(&mut actual)), (0, 0));
+            assert!(!control.snapshot().render_faulted);
+            // The deleted attack would not recur until frame 4800.
+            assert!(actual == expected, "loop start {start} block {block}");
+            if block >= 12 {
+                assert_eq!(
+                    control.pressed_pitches(revision(2), 0),
+                    if block == 12 { 1 << 69 } else { 0 }
+                );
+            }
+        }
+    }
+}

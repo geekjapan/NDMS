@@ -507,3 +507,64 @@ fn quick_chord_and_retrigger_keep_pedal_order_across_callbacks() {
     assert_eq!(control.pressed_pitches(stamp, 0), 0);
     assert_eq!(frames, [[0.0; 2]; 512]);
 }
+
+#[test]
+fn a_note_edit_keeps_pending_multi_channel_taps_and_pedal_up_in_order() {
+    let stamp = GraphStamp {
+        generation: 1,
+        revision: 1,
+    };
+    let next = GraphStamp {
+        revision: 2,
+        ..stamp
+    };
+    let mut events = Vec::new();
+    for velocity in [0.8, 0.0] {
+        for channel in 0..16 {
+            let pitch = 48 + channel;
+            events.push(LiveMidiEvent::new(ndms_engine::MidiWireEvent {
+                track: 0,
+                channel,
+                role: 0,
+                frame_offset: 0,
+                kind: MidiEventKind::NoteOn {
+                    note_id: u64::MAX - u64::from(channel),
+                    pitch,
+                    velocity,
+                },
+            }));
+        }
+    }
+    let pedal = |value| {
+        event(MidiEventKind::ControlChange {
+            controller: 64,
+            value,
+        })
+    };
+    events.push(pedal(0));
+    let (mut control, mut audio) = connect(renderer(), stamp);
+    let (mut reference, mut plain) = connect(renderer(), stamp);
+    for sender in [&mut control, &mut reference] {
+        sender.play();
+        sender.enqueue_live_midi(stamp, &[pedal(127)]).unwrap();
+    }
+    for block in 0..65 {
+        if block == 1 {
+            control.enqueue_live_midi(stamp, &events).unwrap();
+            reference.enqueue_live_midi(stamp, &events).unwrap();
+            control.publish_midi_notes(next, renderer()).unwrap();
+        }
+        let mut expected = [[0.0; 2]; 256];
+        let mut actual = expected;
+        plain.process(&mut expected);
+        check_callback(|| audio.process(&mut actual));
+        if block == 1 {
+            assert!(expected.iter().flatten().any(|s| s.abs() > 1e-3));
+            assert_eq!(control.pressed_pitches(next, 0), 0xffff << 48);
+        }
+        assert!(actual == expected, "lost input in block {block}");
+    }
+    assert_eq!(control.pressed_pitches(next, 0), 0);
+    assert_eq!(control.delivered_controller(0, 64), Some(0.0));
+    assert_eq!(control.live_midi_stats().stale_batches, 0);
+}
