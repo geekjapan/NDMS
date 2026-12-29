@@ -513,34 +513,59 @@ struct Track {
     parts: Vec<Part>,
 }
 
+impl Part {
+    fn render(self, beats: f64, bpm: f64, cancelled: &AtomicBool) -> Result<Audio, String> {
+        let phrase = Phrase {
+            notes: self.notes,
+            beats,
+            tail: 1.5,
+            rolling: false,
+        };
+        let excerpt = match self.sound {
+            Sound::Kit(id) => kit_notes(id, false, phrase, bpm, cancelled)?,
+            Sound::Preset(id) => {
+                let patch = ndms_session::preset::factory_catalog()
+                    .iter()
+                    .find(|preset| preset.id == id)
+                    .and_then(|preset| preset.patch(false))
+                    .ok_or("The stock demo patch is unavailable.")?;
+                preset_notes(patch, phrase, bpm, None, cancelled)?
+            }
+        };
+        render(excerpt, cancelled)
+    }
+}
+
 impl Track {
     /// Mixes the parts and brings the loop to one level, so an effect compares fairly across them.
     fn render(self, cancelled: &AtomicBool) -> Result<Audio, String> {
         const SOURCE_PEAK: f32 = 0.6;
+        // The first preview waits for this, so play the parts side by side.
+        let sounds: Vec<_> = std::thread::scope(|scope| {
+            let started: Vec<_> = self
+                .parts
+                .into_iter()
+                .map(|part| {
+                    scope.spawn(move || {
+                        let gain = part.gain;
+                        Ok::<_, String>((part.render(self.beats, self.bpm, cancelled)?, gain))
+                    })
+                })
+                .collect();
+            started
+                .into_iter()
+                .map(|part| {
+                    part.join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                })
+                .collect::<Result<_, _>>()
+        })?;
         let mut mix: Vec<[f32; 2]> = Vec::new();
-        for part in self.parts {
-            let phrase = Phrase {
-                notes: part.notes,
-                beats: self.beats,
-                tail: 1.5,
-                rolling: false,
-            };
-            let excerpt = match part.sound {
-                Sound::Kit(id) => kit_notes(id, false, phrase, self.bpm, cancelled)?,
-                Sound::Preset(id) => {
-                    let patch = ndms_session::preset::factory_catalog()
-                        .iter()
-                        .find(|preset| preset.id == id)
-                        .and_then(|preset| preset.patch(false))
-                        .ok_or("The stock demo patch is unavailable.")?;
-                    preset_notes(patch, phrase, self.bpm, None, cancelled)?
-                }
-            };
-            let sound = render(excerpt, cancelled)?;
+        for (sound, gain) in sounds {
             mix.resize(mix.len().max(sound.frames.len()), [0.0; 2]);
             for (out, frame) in mix.iter_mut().zip(sound.frames) {
-                out[0] += frame[0] * part.gain;
-                out[1] += frame[1] * part.gain;
+                out[0] += frame[0] * gain;
+                out[1] += frame[1] * gain;
             }
         }
         let peak = mix
