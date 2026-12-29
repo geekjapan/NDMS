@@ -390,8 +390,11 @@ impl Effects {
         else {
             return false;
         };
+        // Fusion aligns a change of window internally. The requested latency
+        // matches the new graph only after the mode is set on the live path.
+        let fusion_mode = old.id() == Some("fusion") && matches!(index, 4 | 5);
         if new.id() != old.id()
-            || new.latency_frames() != old.latency_frames()
+            || (!fusion_mode && new.latency_frames() != old.latency_frames())
             || !old.supports_parameter(index)
         {
             return false;

@@ -79,6 +79,58 @@ fn compare_paths(doc: &ProjectDocument, frames: usize) -> Vec<Frame> {
 }
 
 #[test]
+fn fusion_offline_parameter_edits_keep_history_and_repeat_across_block_sizes() {
+    use ndms_engine::{EffectId, InsertContinuation, NodeId};
+
+    let mut input = vec![[0.25, -0.125]; 8192];
+    input[1049] = [0.75, 0.5];
+    input[4352] = [-0.5, 0.75];
+    let (_dir, doc) = bundle(
+        json!({
+            "formatVersion":39,
+            "tracks":[{"audioClips":[{"sample":"samples/synthetic.wav"}]}]
+        }),
+        &[("synthetic.wav", &input)],
+    );
+    let prepare = |algorithm: u8, quality: u8| {
+        let mut manifest = doc.manifest().clone();
+        manifest["tracks"][0]["devices"] = json!([{
+            "builtinKind":29, "params":[0.5,0.5,0.5,0,f32::from(algorithm)/14.0,f32::from(quality)/2.0]
+        }]);
+        Renderer::prepare(&doc.with_manifest(manifest).unwrap(), RATE).unwrap()
+    };
+    let id = EffectId {
+        node: NodeId::Track(0),
+        slot: Some(0),
+    };
+    let render = |block| {
+        let mut engine = prepare(4, 0);
+        let mut pcm = engine.render(1024, block).unwrap().frames;
+        for (quality, index, value, latency) in [(0, 4, 3.0 / 14.0, 256), (2, 5, 1.0, 1024)] {
+            let mut next = prepare(3, quality);
+            assert_eq!(next.main_latency(), latency);
+            next.seek(engine.position());
+            next.continue_insert_from(
+                &mut engine,
+                id,
+                InsertContinuation::Parameter { index, value },
+            );
+            pcm.extend(next.render(3072, block).unwrap().frames);
+            engine = next;
+        }
+        pcm
+    };
+    let dry = compare_paths(&doc, input.len());
+    let pcm = render(128);
+    assert_eq!(pcm, render(223));
+    assert!(pcm[1024..].iter().all(|s| s[0].abs() > 0.01));
+    // The delay grows by half a frame per frame on both edits.
+    assert_eq!(pcm[1075], dry[1049]);
+    assert_eq!(pcm[5121], dry[4352]);
+    assert_eq!(&pcm[6200..], &dry[6200 - 1024..pcm.len() - 1024]);
+}
+
+#[test]
 fn stopped_chamber_finishes_at_the_parked_position_on_audio_tracks_and_master() {
     let strip = json!({
         "devices":[{"builtinKind":20},{"builtinKind":22}],
