@@ -170,6 +170,74 @@ struct Stroke {
 }
 
 impl Stroke {
+    // A single frame may contain an entire sweep, including changes of direction.
+    fn trace(&mut self, ui: &Ui, rects: &[Rect]) -> bool {
+        ui.input(|input| {
+            let mut changed = self.values.is_empty();
+            let mut pressed = !input.pointer.button_pressed(PointerButton::Primary);
+            if changed {
+                self.advance(self.origin, rects);
+            }
+            for event in &input.events {
+                match *event {
+                    egui::Event::PointerButton {
+                        button: PointerButton::Primary,
+                        pressed: down,
+                        pos,
+                        ..
+                    } => {
+                        if !down {
+                            if pos != self.last {
+                                self.advance(pos, rects);
+                            }
+                            return true;
+                        }
+                        pressed = true;
+                    }
+                    egui::Event::PointerMoved(pos) if pressed && pos != self.last => {
+                        self.advance(pos, rects);
+                        changed = true;
+                    }
+                    _ => {}
+                }
+            }
+            changed
+        })
+    }
+
+    fn stage(&mut self, ui: &Ui, target: SelectedClip<'_>, mut edits: Vec<Command>) {
+        if let Some(scene) = target.session_slot
+            && !edits.is_empty()
+        {
+            edits = vec![Command::EditSessionClip {
+                track: target.track.id,
+                scene,
+                clip: target.id,
+                edits,
+            }];
+        }
+        if edits != self.preview {
+            self.revision = ui.ctx().cumulative_pass_nr();
+            self.preview = edits;
+        }
+    }
+
+    fn show_tip(&self, ui: &Ui, rects: &[Rect]) {
+        if self.preview.is_empty() || matches!(self.mode, Gesture::Paint(false)) {
+            return;
+        }
+        let index = rects
+            .partition_point(|rect| rect.right() <= self.last.x)
+            .min(rects.len() - 1);
+        if let Some(&velocity) = self
+            .values
+            .get(&index)
+            .or_else(|| self.values.values().next())
+        {
+            velocity_tip(ui, (self.last, velocity));
+        }
+    }
+
     fn advance(&mut self, point: Pos2, rects: &[Rect]) {
         let index = |x| {
             rects
@@ -330,13 +398,12 @@ impl Pattern {
             .collect();
 
         let primary = PointerButton::Primary;
-        let (press, point, down, released, shift, cancelled) = ui.input(|input| {
+        let (press, down, released, shift, cancelled) = ui.input(|input| {
             (
                 input
                     .pointer
                     .press_origin()
                     .filter(|_| input.pointer.button_pressed(primary)),
-                input.pointer.interact_pos(),
                 input.pointer.button_down(primary),
                 input.pointer.button_released(primary),
                 input.modifiers.shift,
@@ -546,7 +613,7 @@ impl Pattern {
         }
         let mut menu_shown = false;
         let mut all_steps = None;
-        scroll.show_rows(ui, height, rows.len(), |ui, visible| {
+        let grid = scroll.show_rows(ui, height, rows.len(), |ui, visible| {
             ui.spacing_mut().interact_size.y = height.min(ui.spacing().interact_size.y);
             ui.spacing_mut().button_padding = vec2(3.0, 1.0);
             for &row in &rows[visible] {
@@ -728,8 +795,7 @@ impl Pattern {
                         if let Some(stroke) = self.stroke.as_mut().filter(|stroke| {
                             stroke.row == row && stroke.viewport == viewport && !rects.is_empty()
                         }) {
-                            if let Some(point) = point && (point != stroke.last || stroke.values.is_empty() || released) {
-                                stroke.advance(point, &rects);
+                            if stroke.trace(ui, &rects) {
                                 ui.ctx().request_repaint();
                                 let mut edits = Vec::new();
                                 let mode = match stroke.mode {
@@ -743,23 +809,11 @@ impl Pattern {
                                 if released {
                                     out.extend(edits);
                                 } else {
-                                    if let Some(scene) = target.session_slot && !edits.is_empty() {
-                                        edits = vec![Command::EditSessionClip {
-                                            track: target.track.id, scene, clip: target.id, edits,
-                                        }];
-                                    }
-                                    if edits != stroke.preview {
-                                        stroke.revision = ui.ctx().cumulative_pass_nr();
-                                        stroke.preview = edits;
-                                    }
+                                    stroke.stage(ui, target, edits);
                                 }
                             }
-                            if !released && !stroke.preview.is_empty() && !matches!(stroke.mode, Gesture::Paint(false)) {
-                                let at = stroke.last;
-                                let index = rects.partition_point(|rect| rect.right() <= at.x).min(rects.len() - 1);
-                                if let Some(&velocity) = stroke.values.get(&index).or_else(|| stroke.values.values().next()) {
-                                    velocity_tip(ui, (at, velocity));
-                                }
+                            if !released {
+                                stroke.show_tip(ui, &rects);
                             }
                         }
                     });
@@ -771,6 +825,14 @@ impl Pattern {
         }
         if let Some(left) = grid_left {
             pattern_ruler(ui, ruler, left, first..end, beat_width, meter, cursor);
+            if let Some(beat) = cursor.filter(|beat| (first..end).contains(beat)) {
+                let x = left + (beat - first) as f32 * beat_width;
+                ui.painter().with_clip_rect(grid.inner_rect).vline(
+                    x,
+                    grid.inner_rect.y_range(),
+                    egui::Stroke::new(1., AMBER),
+                );
+            }
         }
         if let Some(wheel) = &self.wheel {
             ui.ctx()
