@@ -907,6 +907,7 @@ raw	ASIO declined the sample rate. Using {}.
 raw	AUX source
 raw	Above / below threshold ratios
 raw	Above {:.1} dB
+raw	Accent
 raw	Active ASIO inputs · {channels}
 raw	Adaptive fit
 raw	Add
@@ -1158,7 +1159,7 @@ raw	Cue left
 raw	Cue needs at least 3 outputs. This device has {channels}.
 raw	Cue right
 raw	Current program: {current}
-raw	Current: {current:.3}
+raw	Current: {}
 raw	Curve
 raw	Curves
 raw	Custom
@@ -1217,6 +1218,7 @@ raw	Draft validated. Save it to the project, then review it for playback.
 raw	Drag X/Y, hold for Z. Double-click or Home to center.
 raw	Drag a handle to move it. Double-click to reset a handle or add or remove a marker. Middle-drag to zoom and pan. Scroll to zoom, Shift-scroll to pan.
 raw	Drag a marker to change its beat. Double-click to add or remove a marker. Hold Alt to turn off snap.
+raw	Drag across for decay, up for tune · Shift for fine · Alt-click to type
 raw	Drag across steps to paint · Alt erases
 raw	Drag an operator onto another operator or out
 raw	Drag horizontally for symmetry and vertically for distance
@@ -1224,7 +1226,6 @@ raw	Drag or scroll to pan · Ctrl/Command + scroll to zoom
 raw	Drag sideways to pan or vertically to zoom. Double-click to fit.
 raw	Drag to blend the four timbres. Option-click to type X and Y. Double-click to reset.
 raw	Drag to change. Double-click to reset.
-raw	Drag to edit hit decay and tune · Alt-click to type
 raw	Drag to move Position · double-click to reset
 raw	Drag to move Position · double-click to reset · drop a sample to load it
 raw	Drag to paint · Shift-drag for velocity
@@ -1517,6 +1518,7 @@ raw	Locate SF2…
 raw	Lock as a read-only reference
 raw	Lock clip
 raw	Lookahead · {} buffered / {} live tracks · {} hits / {} misses · {} invalidations · {} drops
+raw	Loop
 raw	Loop recording needs Strata on a track or in a rack
 raw	Loop section
 raw	Loop · {}
@@ -1904,6 +1906,7 @@ raw	Remove row ({} notes)
 raw	Remove song mapping to {title}
 raw	Remove star
 raw	Remove this parameter, its wires and its controls
+raw	Remove this receiver
 raw	Remove this saved chat and discard its unsaved messages?
 raw	Remove this saved chat?
 raw	Remove warp marker {}
@@ -2006,13 +2009,11 @@ raw	Running in sandbox…
 raw	SHA-256
 raw	SHA-256  {}
 raw	SHA-256 {}
-raw	Sample
 raw	Sample PCM unavailable. Check the bound WAV files.
 raw	Sample PCM · {:.2} / {} MiB
 raw	Sample is too short for range editing
 raw	Sample region
 raw	Sample slots
-raw	Sample unavailable
 raw	Sample {} will be cleared.
 raw	Sample {}: {}
 raw	Sample · Embedded sample
@@ -2187,7 +2188,6 @@ raw	Tilt
 raw	To clip
 raw	To save a card picture on X11, close the editor and enable capture before reopening it.
 raw	Toggle 90° stereo phase · Right-click to advance 45°
-raw	Toggle accent
 raw	Toggle repeat
 raw	Track {} · device {}. This replaces its saved settings. You can undo the change.
 raw	Transcribe to MIDI
@@ -2309,6 +2309,7 @@ raw	dBFS
 raw	dBTP
 raw	env → freq off
 raw	env → freq {octaves:+.1} oct
+raw	fx
 raw	gain
 raw	held
 raw	http://{address}/
@@ -2395,7 +2396,6 @@ raw	{label} · Drag vertically · Option-click to type · Double-click to reset
 raw	{label} · {:.0}%\nDrag or use the arrow keys.
 raw	{label} · {note} · MIDI {pitch}
 raw	{label} · {state}\nClick to toggle, Shift for accent, Alt for quiet. Drag across to paint.
-raw	{label} · {} · Drop audio or right-click to load
 raw	{label}, unpatched
 raw	{left} · {}. Press the right button for {right}.
 raw	{length:.2} s · {:.1} kHz
@@ -2510,6 +2510,7 @@ raw	{} · {:.2} beats out · {:.0} sounding
 raw	{} · {seconds:.1} s · ≈ {megabytes:.2} MB · {file_label}
 raw	{} · {} MIDI actions
 raw	{} · {} bytes
+raw	{} · {} of {STEPS} · bank {}
 raw	{} · {} · {:.0}% velocity
 raw	{} · −{reduction:.1} / +{boost:.1} dB
 raw	{} → {count} points
