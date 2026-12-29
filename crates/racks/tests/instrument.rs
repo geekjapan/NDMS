@@ -222,7 +222,7 @@ fn local_pitch_wheel_changes_only_the_selected_chain_or_nested_pad() {
     let reference = render(&mut rack);
     for (i, wheel) in wheels.into_iter().enumerate() {
         assert!(reference[i].iter().any(|frame| *frame != [0.0; 2]));
-        wheel.set(12_288);
+        wheel.set(0.75);
         let bent = render(&mut rack);
         assert_ne!(bent[i], reference[i]);
         assert_eq!(bent[1 - i], reference[1 - i]);

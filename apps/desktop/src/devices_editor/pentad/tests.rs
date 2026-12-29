@@ -539,7 +539,10 @@ fn pentad_wide_card_bends_live_audio_then_returns_to_center_without_a_project_ed
         .nodes
         .into_iter()
         .find_map(|(_, node)| {
-            (node.role() == egui::accesskit::Role::Slider && node.numeric_value()? == 8192.)
+            // The wheel rests at 0.5 of its 0..1 travel (Nota's PerformWheel.cs:107).
+            (node.role() == egui::accesskit::Role::Slider
+                && node.label() == Some("Pitch bend")
+                && node.numeric_value()? == 0.5)
                 .then(|| node.bounds())
                 .flatten()
         })

@@ -10,7 +10,8 @@ use ndms_realtime::{Control, GraphStamp, LiveMidiSubmitError};
 use ndms_session::{DeviceId, DeviceKind, ProjectSession, Stamp, TrackId};
 
 const REQUEST: &str = "ndms.volt.pitch-wheel";
-const CENTER: u16 = 8192;
+/// The wheel rests halfway along its 0..1 travel, as in Nota's PerformWheel.
+const CENTER: f64 = 0.5;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Target {
@@ -60,7 +61,7 @@ struct Request {
     stamp: Stamp,
     destination: Destination,
     frame: u64,
-    value: u16,
+    value: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -78,19 +79,19 @@ pub(in crate::devices_editor) fn show(
 ) -> egui::Response {
     let (inline, resting) = match pitch {
         Pitch::Volt { inline } => (inline, CENTER),
-        Pitch::Bass(bend) => (true, (bend * 16_384.0).round().clamp(0.0, 16_383.0) as u16),
+        Pitch::Bass(bend) => (true, bend),
     };
     let key = ui.id().with("volt-pitch-wheel");
     let stamp = session.stamp();
     let active = ui
-        .data(|data| data.get_temp::<(Stamp, u16)>(key))
+        .data(|data| data.get_temp::<(Stamp, f64)>(key))
         .filter(|(started, _)| *started == stamp);
     let mut value = active.map_or(resting, |(_, value)| value);
     ui.spacing_mut().slider_width = if inline { 54.0 } else { 98.0 };
     let response = ui
         .add_enabled(
             route.is_some(),
-            egui::Slider::new(&mut value, 0..=16_383)
+            egui::Slider::new(&mut value, 0.0..=1.0)
                 .vertical()
                 .show_value(false),
         )
@@ -146,17 +147,17 @@ pub(in crate::devices_editor) fn show(
             data.insert_temp(Id::new(REQUEST), request);
         });
     } else {
-        ui.data_mut(|data| data.remove::<(Stamp, u16)>(key));
+        ui.data_mut(|data| data.remove::<(Stamp, f64)>(key));
         value = resting;
     }
-    let semitones = (f64::from(value) / f64::from(CENTER) - 1.0) * range;
+    let semitones = (value - CENTER) * 2.0 * range;
     let readout = if matches!(pitch, Pitch::Bass(_)) && semitones.abs() < 0.05 {
         format!("±{range:.0} st")
     } else {
         format!("{semitones:+.1} st")
     };
     response.widget_info(|| {
-        let mut info = egui::WidgetInfo::slider(true, f64::from(value), "Pitch bend");
+        let mut info = egui::WidgetInfo::slider(true, value, "Pitch bend");
         info.current_text_value = Some(readout.clone());
         info
     });
@@ -167,7 +168,7 @@ pub(in crate::devices_editor) fn show(
 
 #[derive(Default)]
 pub(crate) struct VoltBendPreview {
-    held: Option<(Target, u16, GraphStamp)>,
+    held: Option<(Target, f64, GraphStamp)>,
     rack: Option<HeldWheel>,
 }
 
@@ -220,7 +221,7 @@ impl VoltBendPreview {
             _ => (None, None),
         };
         if let Some((wheel, value)) = rack_request {
-            wheel.set(value);
+            wheel.set(value as f32);
             if self.rack.as_ref().is_none_or(|held| held.0 != wheel) {
                 self.rack = Some(HeldWheel(wheel));
             }
@@ -247,7 +248,7 @@ impl VoltBendPreview {
     }
 }
 
-fn send(control: &mut Control, graph: GraphStamp, track: usize, value: u16, ctx: &Context) -> bool {
+fn send(control: &mut Control, graph: GraphStamp, track: usize, value: f64, ctx: &Context) -> bool {
     if control.requested_stamp() != graph {
         ctx.request_repaint_after(std::time::Duration::from_millis(16));
         return false;
@@ -259,7 +260,7 @@ fn send(control: &mut Control, graph: GraphStamp, track: usize, value: u16, ctx:
             track,
             role: 0,
             channel: 0,
-            kind: MidiEventKind::PitchBend { value },
+            kind: MidiEventKind::controller(128, value as f32 * 2.0 - 1.0),
         })],
     ) {
         Ok(()) | Err(LiveMidiSubmitError::Closed) => true,
@@ -348,6 +349,13 @@ mod tests {
                 .1
                 .is_some_and(|value| value > 0.5)
         );
+        assert_eq!(frame(true, vec![button(top, false)]).1, Some(0.0));
+        // PerformWheel.cs:107 clamps the wheel to 0..1, so both ends reach the whole range.
+        frame(true, vec![Event::PointerMoved(top), button(top, true)]);
+        for (y, value) in [(-50.0, 1.0), (400.0, -1.0)] {
+            let past = egui::pos2(top.x, y);
+            assert_eq!(frame(true, vec![Event::PointerMoved(past)]).1, Some(value));
+        }
         assert_eq!(frame(true, vec![button(top, false)]).1, Some(0.0));
         assert_eq!(session.stamp(), stamp);
     }

@@ -179,17 +179,13 @@ fn local_wheel_matches_the_patch_and_releases_to_the_latest_midi_state() {
         let mut live = patch(0.375);
         let wheel = live.enable_pitch_wheel().unwrap();
         assert!(wheel == live.enable_pitch_wheel().unwrap());
-        for (raw, position) in [
-            (0, 0.0),
-            (8192, 0.5),
-            (12288, 0.75),
-            (u16::MAX, 16383.0 / 16384.0),
-        ] {
+        // PerformWheel.cs:107 clamps the position, so the top is 1 rather than 16383 / 16384.
+        for (held, position) in [(-1.0, 0.0), (0.5, 0.5), (0.75, 0.75), (2.0, 1.0)] {
             live.reset();
-            wheel.set(raw);
+            wheel.set(held);
             allocation::assert_no_heap(|| live.process(&mut audio, &[key]));
             patch(position).process(&mut expected, &[key]);
-            assert_eq!(audio, expected, "kind {kind} raw {raw}");
+            assert_eq!(audio, expected, "kind {kind} held {held}");
             patch(0.375).process(&mut expected, &[key]);
             assert_ne!(audio, expected);
         }
@@ -212,11 +208,11 @@ fn old_local_wheel_cannot_retune_voices_moved_to_a_new_graph() {
     for kind in [6, 7] {
         let mut previous = instrument(kind, &[]);
         let wheel = previous.enable_pitch_wheel().unwrap();
-        wheel.set(4096);
+        wheel.set(0.25);
         previous.process(&mut [], &[]);
         let mut current = instrument(kind, &[]);
         current.continue_midi_routing_from(&mut previous);
-        wheel.set(16383);
+        wheel.set(1.0);
         allocation::assert_no_heap(|| current.process(&mut audio, &[key]));
         instrument(kind, &[]).process(&mut expected, &[key]);
         assert_eq!(audio, expected);

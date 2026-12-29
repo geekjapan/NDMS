@@ -232,7 +232,7 @@ fn wheel_targets_the_current_graph_and_scope_follows_live_edits() {
     assert!(current.continue_parameter_from(&mut old, 44, 1.));
     reference.set_automated_parameter(44, 1.);
     reference.set_automated_parameter(43, 0.75);
-    wheel.set(12288);
+    wheel.set(0.75);
     no_allocations(|| current.process(&mut actual, &[]));
     reference.process(&mut expected, &[]);
     assert_eq!(actual, expected);
