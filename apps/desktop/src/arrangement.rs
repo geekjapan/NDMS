@@ -4355,10 +4355,7 @@ fn paint_session_recording(
         rect
     };
     if let ClipContent::Audio {
-        reference,
-        source_start,
-        gain,
-        reverse,
+        reference, gain, ..
     } = &clip.content
     {
         let Ok(starts) = ndms_recording::repetitions(span, length, looping) else {
@@ -4368,26 +4365,10 @@ fn paint_session_recording(
             .waveforms
             .get(reference)
             .and_then(|result| result.as_ref().ok());
-        let audio = &slot["audio"];
-        let offset = audio["sourceOffsetFrames"]
-            .as_f64()
-            .unwrap_or(*source_start as f64)
-            .max(0.);
-        let available = wave.map_or(0., |wave| wave.frames as f64);
-        let limit = audio["lengthFrames"]
-            .as_u64()
-            .filter(|&n| n > 0)
-            .map_or(available, |n| (offset + n as f64).min(available));
-        let warp = (audio["warpEnabled"].as_i64().unwrap_or(0) != 0)
-            .then(|| warp::read_mapping(audio, offset..limit, length, true))
-            .flatten()
-            .map(|mapping| {
-                let window = warp::play_window(audio, mapping.beats);
-                (mapping, window)
-            });
+        let source = wave.and_then(|wave| warp::SlotSource::read(slot, length, wave.frames));
         for at in starts {
             let rect = paint_piece(at.max(start), (at + length).min(end));
-            let Some(wave) = wave.filter(|_| limit > offset) else {
+            let (Some(wave), Some(source)) = (wave, &source) else {
                 continue;
             };
             let area = waveform_rect(rect);
@@ -4400,15 +4381,7 @@ fn paint_session_recording(
                 wave,
                 waveform_style(),
                 themed(INK),
-                |x| {
-                    let phase = ((scale.beat(x) - at) / length).clamp(0., 1.);
-                    let phase = if *reverse { 1. - phase } else { phase };
-                    if let Some((mapping, [lo, hi])) = &warp {
-                        warp::source_at(&mapping.markers, lo + phase * (hi - lo))
-                    } else {
-                        offset + phase * (limit - offset)
-                    }
-                },
+                |x| source.at((scale.beat(x) - at) / length),
                 |_| *gain as f32 * span.gain,
             );
         }

@@ -20,10 +20,12 @@ pub(crate) use routing::{Activity, RoutingMeters};
 const MAX_SCENES: usize = 65_536;
 
 #[derive(Clone, Copy, Default)]
-pub(crate) struct SessionLayout {
+pub(crate) struct SessionLayout<'a> {
     pub(crate) orientation: SessionGridOrientation,
     pub(crate) inspector: bool,
     pub(crate) track_headers: TrackHeadersSide,
+    /// The waveforms drawn in the clips.
+    pub(crate) assets: Option<&'a crate::song::Assets>,
 }
 
 pub(crate) struct ModularCards<'a> {
@@ -170,6 +172,8 @@ pub(crate) struct StudioLaunch {
 pub(crate) struct StudioSlots {
     pub(crate) active: Vec<(TrackId, usize)>,
     pub(crate) pending: Vec<(TrackId, usize)>,
+    /// Beats into the clip each track is playing.
+    pub(crate) positions: Vec<(TrackId, f64)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -491,7 +495,7 @@ impl StudioState {
         session: &ProjectSession,
         runtime: &StudioRuntime,
         track_menu: TrackMenu<'_>,
-        layout: SessionLayout,
+        layout: SessionLayout<'_>,
         cue_output: &crate::mixer::CueOutput,
     ) -> StudioInput {
         let language = track_menu.language;

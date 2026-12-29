@@ -84,6 +84,7 @@ impl SessionView {
                             orientation: self.preferences.session_grid,
                             inspector: self.preferences.session_inspector,
                             track_headers: self.preferences.dock_placement.track_headers,
+                            assets: None,
                         },
                         &self.cue_output,
                     );

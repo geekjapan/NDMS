@@ -11,7 +11,7 @@ use crate::browser::device_drop;
 use crate::mixer::cue_key;
 use crate::mixer::group_link::{self, GroupLinks};
 use crate::settings::{Language, SessionGridOrientation, Shortcut, shown_key};
-use crate::song::{array, track_palette_index};
+use crate::song::{Assets, array, track_palette_index};
 use crate::theme::menu::{self, Glyph};
 use crate::theme::{self, AMBER, AMBER_WELL, CONTROL, GREEN, MUTED, PANEL, WARNING, WELL};
 use crate::workspace_ui::dock::TrackHeadersSide;
@@ -22,7 +22,9 @@ use super::{
 };
 
 use super::authoring::{SlotAddress, Target};
+use preview::Preview;
 
+mod preview;
 mod slot_length;
 
 const SESSION_KEY_FOCUS: &str = "session-key-focus";
@@ -53,7 +55,7 @@ const RETURN_WIDTH: f32 = 26.0;
 const MONITOR_WIDTH: f32 = 36.0;
 const SCENE_WIDTH: f32 = 196.0;
 const TRACK_WIDTH: f32 = 150.0;
-const ROW_HEIGHT: f32 = 34.0;
+const ROW_HEIGHT: f32 = 58.0;
 
 pub(super) struct SessionGrid {
     scene_count: usize,
@@ -114,11 +116,89 @@ struct ClipSlot {
     audio: bool,
     held: bool,
     length: f64,
+    looping: bool,
     legato: bool,
     velocity_amount: f64,
+    preview: Preview,
 }
 
 impl ClipSlot {
+    fn tint(&self, track: &TrackColumn) -> usize {
+        self.color
+            .map_or(track.effective_color, |color| color as usize)
+    }
+
+    /// How much of the clip has played, from 0 to 1, while it is the one playing on its track.
+    fn played(&self, launch: Option<&StudioLaunch>, track: TrackId, scene: usize) -> Option<f32> {
+        let slots = launch?.slots.as_ref()?;
+        if slot_at(&slots.active, track) != Some(scene) {
+            return None;
+        }
+        let &(_, beat) = slots.positions.iter().find(|(id, _)| *id == track)?;
+        let played = beat / self.length;
+        played
+            .is_finite()
+            .then(|| if self.looping { played.fract() } else { played } as f32)
+    }
+
+    /// The clip's name, length and content, over its body (SessionView.Grid.cs:638-657).
+    fn paint(
+        &self,
+        ui: &Ui,
+        bounds: Rect,
+        (name, tint): (egui::Color32, egui::Color32),
+        length: String,
+        assets: Option<&Assets>,
+        slot: (&ProjectSession, TrackId, usize),
+        played: Option<f32>,
+    ) {
+        if !ui.is_rect_visible(bounds) {
+            return;
+        }
+        let painter = ui
+            .painter()
+            .with_clip_rect(bounds.intersect(ui.clip_rect()));
+        let row = Rect::from_min_max(
+            bounds.min + egui::vec2(7., 4.),
+            egui::pos2(bounds.right() - 6., bounds.top() + 20.),
+        );
+        let length = painter.layout_no_wrap(length, theme::numeric(9.), theme::color(MUTED));
+        let left = row.right() - length.size().x;
+        let mut job = egui::text::LayoutJob::simple_singleline(
+            self.title.clone(),
+            theme::readable(11.),
+            name,
+        );
+        // A narrow cell keeps the name and drops the length.
+        let fits = left - row.left() >= 40.;
+        let room = if fits { left - 4. } else { row.right() } - row.left();
+        job.wrap = egui::text::TextWrapping::truncate_at_width(room.max(0.));
+        let title = painter.layout_job(job);
+        painter.galley(
+            egui::pos2(row.left(), row.center().y - title.size().y / 2.),
+            title,
+            name,
+        );
+        if fits {
+            painter.galley(
+                egui::pos2(left, row.center().y - length.size().y / 2.),
+                length,
+                theme::color(MUTED),
+            );
+        }
+        let area = Rect::from_min_max(
+            egui::pos2(bounds.left() + 7., bounds.top() + 24.),
+            bounds.max - egui::vec2(7., 9.),
+        );
+        self.preview
+            .paint(&painter, area, tint, preview::CELL, assets, || {
+                super::filled_slot(slot.0, slot.1, slot.2)
+            });
+        if let Some(played) = played {
+            preview::playhead(&painter, area, preview::CELL, played);
+        }
+    }
+
     /// Legato and velocity amount, one edit per click or drag (SessionView.Inspector.cs:255-262).
     fn launch_options(&self, ui: &mut Ui, language: Language) -> Option<SessionSlotPatch> {
         let mut settings = None;
@@ -275,6 +355,8 @@ impl SessionGrid {
                                 audio,
                                 held,
                                 length,
+                                looping: slot["loop"].as_bool().unwrap_or(true),
+                                preview: Preview::read(slot, length),
                                 legato: slot["legato"] == true,
                                 velocity_amount: slot["velocityAmount"].as_f64().unwrap_or(0.),
                             },
@@ -384,12 +466,13 @@ impl SessionGrid {
         ),
         edit: &mut Option<Target>,
         track_menu: TrackMenu<'_>,
-        (layout, selected, show_cue, fold_id): (SessionLayout, Option<Target>, bool, egui::Id),
+        (layout, selected, show_cue, fold_id): (SessionLayout<'_>, Option<Target>, bool, egui::Id),
     ) -> StudioInput {
         let SessionLayout {
             orientation,
             inspector,
             track_headers,
+            assets,
         } = layout;
         let stamp = session.stamp();
         if clipboard.is_some_and(|slot| {
@@ -682,6 +765,12 @@ impl SessionGrid {
                         *edit = selected;
                     }
                 });
+                if let Some(Target::Slot { track, scene }) = selected
+                    && let Some(slot) = selected_slot
+                    && let Some(column) = self.tracks.iter().find(|column| column.id == track)
+                {
+                    self.show_clip_preview(ui, (session, column, scene), slot, launch, assets);
+                }
                 let pick = |ui: &mut Ui, color| {
                     ui.add_enabled_ui(!runtime.session_recording, |ui| {
                         ui.push_id(stamp.revision, |ui| {
@@ -757,6 +846,7 @@ impl SessionGrid {
         let selected = input.selection.or(selected);
         let mut controls = GridControls {
             session,
+            assets,
             runtime,
             launch,
             stamp,
@@ -1186,6 +1276,41 @@ impl SessionGrid {
         response
     }
 
+    /// The selected clip's content above its settings (SessionView.Inspector.cs:651-701).
+    fn show_clip_preview(
+        &self,
+        ui: &mut Ui,
+        (session, track, scene): (&ProjectSession, &TrackColumn, usize),
+        slot: &ClipSlot,
+        launch: Option<&StudioLaunch>,
+        assets: Option<&Assets>,
+    ) {
+        let size = egui::vec2(ui.available_width().min(260.), 68.);
+        let (bounds, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+        if !ui.is_rect_visible(bounds) {
+            return;
+        }
+        let tint = theme::track_color(slot.tint(track));
+        let painter = ui
+            .painter()
+            .with_clip_rect(bounds.intersect(ui.clip_rect()));
+        painter.rect_filled(bounds, 4., tint.gamma_multiply(0.12));
+        painter.rect_stroke(
+            bounds,
+            4.,
+            Stroke::new(1., theme::color(theme::LINE)),
+            egui::StrokeKind::Inside,
+        );
+        let area = bounds.shrink(10.);
+        slot.preview
+            .paint(&painter, area, tint, preview::INSPECTOR, assets, || {
+                super::filled_slot(session, track.id, scene)
+            });
+        if let Some(played) = slot.played(launch, track.id, scene) {
+            preview::playhead(&painter, area, preview::INSPECTOR, played);
+        }
+    }
+
     fn can_launch_scene(&self, launch: &StudioLaunch, scene: usize) -> bool {
         launch.scene_error.is_none() && (launch.audio_slots || !self.audio_scenes.contains(&scene))
     }
@@ -1268,6 +1393,7 @@ enum GridDrag {
 
 struct GridControls<'a> {
     session: &'a ProjectSession,
+    assets: Option<&'a Assets>,
     runtime: &'a StudioRuntime,
     launch: Option<&'a StudioLaunch>,
     stamp: Stamp,
@@ -1386,9 +1512,8 @@ impl GridControls<'_> {
                     .push_id((self.stamp.revision, track.id, scene), |ui| {
                         ui.add_sized(
                             [width - EDIT_WIDTH - EDIT_GAP, ROW_HEIGHT],
-                            Button::selectable(self.selected == Some(target), &slot.title)
-                                .sense(egui::Sense::click_and_drag())
-                                .truncate(),
+                            Button::selectable(self.selected == Some(target), "")
+                                .sense(egui::Sense::click_and_drag()),
                         )
                     })
                     .inner;
@@ -1411,12 +1536,25 @@ impl GridControls<'_> {
                 {
                     self.input.clip_detail = Some(SessionClipDetail::Open);
                 }
-                mark_color(
+                let length = grid
+                    .slot_meter(self.launch)
+                    .label(slot.length, self.track_menu.language);
+                ui.ctx()
+                    .accesskit_node_builder(response.id, |node| node.set_description(&*length));
+                let name = ui
+                    .style()
+                    .interact_selectable(&response, self.selected == Some(target))
+                    .text_color();
+                slot.paint(
                     ui,
-                    &response,
-                    slot.color
-                        .map_or(track.effective_color, |color| color as usize),
+                    response.rect,
+                    (name, theme::track_color(slot.tint(track))),
+                    length,
+                    self.assets,
+                    (self.session, track.id, scene),
+                    slot.played(self.launch, track.id, scene),
                 );
+                mark_color(ui, &response, slot.tint(track));
                 response.on_hover_text(caption)
             });
             let slot_rect = body
@@ -2405,12 +2543,20 @@ fn show_slot(
         LaunchState::Ready if reason.is_some() => " · Unavailable",
         LaunchState::Ready => "",
     };
+    // The triangle comes back while another clip waits to take over this track.
+    let played = slot
+        .filter(|_| {
+            live.and_then(|slots| slot_at(&slots.pending, track.id))
+                .is_none()
+        })
+        .and_then(|slot| slot.played(launch, track.id, scene));
     let (response, learning) = launch_button(
         ui,
         width,
         if slot.is_some() && track.kind.editable() {
             match slot_state {
                 LaunchState::Queued => "×",
+                LaunchState::Active if played.is_some() => "",
                 LaunchState::Active | LaunchState::Ready => "▶",
             }
             .into()
@@ -2429,11 +2575,8 @@ fn show_slot(
             &track.name,
         ),
     );
-    if let Some(slot) = slot.filter(|_| !track.kind.editable()) {
-        let color = slot
-            .color
-            .map_or(track.effective_color, |color| color as usize);
-        mark_color(ui, &response, color);
+    if let Some(played) = played {
+        preview::pie(ui.painter(), response.rect.center(), played);
     }
     if learning {
         return response;
