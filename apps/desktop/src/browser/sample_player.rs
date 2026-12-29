@@ -86,8 +86,8 @@ impl Sample {
             return Err("Audition cancelled.".into());
         }
         if let Some(sound) = kit_samples::Sound::find(&source) {
-            let (audio, channels) = sound.render();
-            return Self::from_audio(audio, channels, None, None);
+            let (audio, channels, encoding) = sound.preview();
+            return Self::from_audio(audio, channels, encoding, None);
         }
         let before = signature(&source).ok_or("The selected sample's location changed.")?;
         let (audio, channels, encoding) = if is_midi(&source) {

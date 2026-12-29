@@ -244,7 +244,7 @@ pub struct FactoryKitRow {
     rendered: bool,
 }
 
-/// Catalog metadata only. The render status reflects the owner's current cache.
+/// The render status includes the last kit prepared in memory and every kit published on disk.
 pub fn factory_kit_catalog() -> Vec<FactoryKitRow> {
     let rendered = rendered_factory_kit();
     factory_kits()
@@ -254,7 +254,8 @@ pub fn factory_kit_catalog() -> Vec<FactoryKitRow> {
             name: kit.name.clone(),
             description: kit.blurb.clone(),
             pads: kit.pads.len(),
-            rendered: rendered == Some(kit.id.as_str()),
+            rendered: rendered == Some(kit.id.as_str())
+                || kit.files().is_some_and(|files| files.is_ready()),
         })
         .collect()
 }
@@ -289,12 +290,9 @@ fn render_samples(
         if cancelled() {
             return Err(SessionError::InvalidEdit("factory kit request cancelled"));
         }
-        let (mut audio, channels) = kit.render_pad(index).ok_or(SessionError::InvalidEdit(
+        let (audio, channels) = kit.load_pcm24_pad(index).ok_or(SessionError::InvalidEdit(
             "factory kit pad could not be rendered",
         ))?;
-        for sample in audio.frames.iter_mut().flatten() {
-            *sample = (*sample * 8_388_607.0).round_ties_even() / 8_388_608.0;
-        }
         pads.push(PreparedAudio::stage(Arc::new(audio), channels)?);
     }
     if cancelled() {
