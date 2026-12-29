@@ -371,3 +371,5 @@ mod tests {
 
 #[cfg(test)]
 pub(in crate::devices_editor) mod drag;
+#[cfg(test)]
+mod graphs;
