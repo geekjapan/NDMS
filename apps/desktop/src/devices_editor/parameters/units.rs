@@ -23,6 +23,7 @@ pub(in crate::devices_editor) fn crush_rate(rate: f64) -> f64 {
 #[derive(Clone, Copy, PartialEq)]
 pub(in crate::devices_editor) enum Quantity {
     Consort(crate::devices_editor::consort::units::Scale),
+    Keys(crate::devices_editor::keys::Scale),
     Native(&'static str, usize),
     Linear(f64, f64, &'static str, usize),
     Log(f64, f64, &'static str, usize),
@@ -139,6 +140,7 @@ impl Quantity {
         };
         let (value, unit, places) = match self {
             Self::Consort(scale) => return scale.format(raw),
+            Self::Keys(scale) => return scale.format(raw),
             Self::Native("ratio", p) => return format!("{raw:.p$}:1"),
             Self::Native(u, p) => (raw, u, p),
             Self::Linear(lo, hi, u, p) => (lo + raw * (hi - lo), u, p),
@@ -191,6 +193,7 @@ impl Quantity {
     pub(in crate::devices_editor) fn parse(self, text: &str) -> Option<f64> {
         let unit = match self {
             Self::Consort(scale) => return scale.parse(text),
+            Self::Keys(scale) => return scale.parse(text),
             Self::Native(u, _)
             | Self::Linear(_, _, u, _)
             | Self::Log(_, _, u, _)
@@ -268,6 +271,7 @@ impl Quantity {
             Self::Square(max, _) => (value.max(0.) / max).sqrt(),
             Self::SignedHz => 0.5 + 0.5 * value.signum() * (value.abs() / 10_000.).sqrt(),
             Self::Consort(_)
+            | Self::Keys(_)
             | Self::VelocityCurve
             | Self::AboveRatio
             | Self::BelowRatio

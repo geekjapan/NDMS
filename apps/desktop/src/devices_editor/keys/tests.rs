@@ -11,11 +11,14 @@ use serde_json::{Value, json};
 use super::*;
 use crate::devices_editor::{DeviceEditor, tests as editor};
 
+mod render;
+
 struct Harness {
     ctx: egui::Context,
     editor: DeviceEditor,
     session: ProjectSession,
     track: TrackId,
+    height: f32,
 }
 
 impl Harness {
@@ -47,6 +50,7 @@ impl Harness {
             editor: DeviceEditor::default(),
             session,
             track,
+            height: 620.,
         };
         let (closed, _) = harness.frame(vec![]);
         let title = editor::text_position(&closed, "Keys");
@@ -55,13 +59,15 @@ impl Harness {
     }
 
     fn frame(&mut self, events: Vec<Event>) -> (Vec<ClippedShape>, Vec<Command>) {
-        editor::frame_with_events(
+        let (output, commands) = editor::frame_with_events_at_height(
             &self.ctx,
             &mut self.editor,
             &self.session,
             self.track,
             events,
-        )
+            self.height,
+        );
+        (output.shapes, commands)
     }
 
     fn click(&mut self, at: Pos2) -> Vec<Command> {
@@ -74,7 +80,38 @@ impl Harness {
     }
 
     fn apply(&mut self, edits: &[Command]) {
-        self.session.apply(self.session.stamp(), edits).unwrap();
+        self.session
+            .apply_manual(self.session.stamp(), edits)
+            .unwrap();
+    }
+
+    fn pick(&mut self, label: &str) {
+        let pos = editor::text_position(&self.frame(vec![]).0, label);
+        let edits = self.click(pos);
+        if !edits.is_empty() {
+            self.apply(&edits);
+        }
+    }
+
+    fn enter(&mut self, displayed: &str, text: &str) {
+        self.ctx
+            .options_mut(|o| o.input_options.max_double_click_delay = 0.);
+        let at = editor::text_position(&self.frame(vec![]).0, displayed);
+        assert!(self.click(at).is_empty());
+        self.frame(vec![]);
+        assert!(
+            self.ctx.wants_keyboard_input(),
+            "focus {displayed} at {at:?}"
+        );
+        self.frame(vec![Event::Text(text.into())]);
+        let edits = self
+            .frame(crate::devices_editor::effect_panel::tests::key(
+                egui::Key::Enter,
+                Modifiers::NONE,
+            ))
+            .1;
+        assert_eq!(edits.len(), 1, "{displayed} -> {text}");
+        self.apply(&edits);
     }
 
     fn set(&mut self, id: &str, value: f64) {
@@ -130,6 +167,240 @@ fn instrument(session: &ProjectSession) -> &Value {
 
 fn values(session: &ProjectSession) -> Vec<f32> {
     ndms_instruments::read_parameter_values(session.document(), instrument(session)).unwrap()
+}
+
+#[test]
+fn f1264_sound_fields_accept_musical_units_and_change_one_value_per_undo() {
+    let mut ui = Harness::new("keys/Mk I Stage");
+    ui.height = 940.;
+    let open = ui.frame(vec![]).0;
+    for label in ["Hammer", "Resonator", "Damper", "Play", "Vel→H", "Key→Br"] {
+        editor::text_position(&open, label);
+    }
+    assert!(editor::find_text_position(&open, "model · normalized").is_none());
+    for (field, text, id, expected) in [
+        ("-36.0 dB", "-24 dB", "noise", 0.5625),
+        ("100%", "200%", "decay", 0.75),
+        ("30%", "−40%", "keybright", 0.3),
+        ("0 ct", "+25 ct", "tune", 0.75),
+        ("15%", "48%", "age", 0.48),
+        ("70%", "35%", "damper", 0.35),
+        ("-33.7 dB", "off", "relnoise", 0.),
+    ] {
+        let before = values(&ui.session);
+        ui.enter(field, text);
+        let mut after = before.clone();
+        after[index(id)] = expected;
+        assert_eq!(values(&ui.session), after, "{id}");
+        ui.session.undo(ui.session.stamp()).unwrap();
+        assert_eq!(values(&ui.session), before);
+        ui.session.redo(ui.session.stamp()).unwrap();
+        assert_eq!(values(&ui.session), after);
+    }
+    editor::text_position(&ui.frame(vec![]).0, "off");
+}
+
+#[test]
+fn f1264_play_sliders_preview_then_commit_one_edit_each() {
+    let mut ui = Harness::new("keys/Mk I Stage");
+    ui.height = 940.;
+    for (label, id, expected) in [
+        ("Tune", "tune", "50 ct"),
+        ("Age", "age", "100%"),
+        ("Stretch", "stretch", "100%"),
+    ] {
+        let before = values(&ui.session);
+        let anchor = editor::text_position(&ui.frame(vec![]).0, label);
+        let start = anchor + egui::vec2(44., 0.);
+        let end = start + egui::vec2(40., 0.);
+        assert!(
+            ui.frame(vec![Event::PointerMoved(start), button(start, true)])
+                .1
+                .is_empty()
+        );
+        let (preview, edits) = ui.frame(vec![Event::PointerMoved(end)]);
+        assert!(edits.is_empty());
+        editor::text_position(&preview, expected);
+        let edits = ui.frame(vec![button(end, false)]).1;
+        assert_eq!(edits.len(), 1, "{label}");
+        ui.apply(&edits);
+        let mut after = before.clone();
+        after[index(id)] = 1.;
+        assert_eq!(values(&ui.session), after);
+        ui.session.undo(ui.session.stamp()).unwrap();
+        assert_eq!(values(&ui.session), before);
+        ui.session.redo(ui.session.stamp()).unwrap();
+        assert_eq!(values(&ui.session), after);
+    }
+}
+
+#[test]
+fn f1264_fx_switches_and_fields_preserve_the_rest_of_the_chain() {
+    let mut ui = Harness::new("keys/Mk I Stage");
+    ui.height = 940.;
+    ui.pick("FX");
+    let before = values(&ui.session);
+    let mut expected = before.clone();
+    for (label, id, value) in [
+        ("Preamp", "preon", 0.),
+        ("Tremolo", "tremon", 1.),
+        ("Mono", "tremmode", 0.),
+        ("Tempo", "tremsync", 1.),
+        ("1/8T", "tremrate", 4. / 7.),
+        ("Phaser", "phaseron", 1.),
+        ("Chorus", "choruson", 1.),
+        ("Combo", "cab", 2. / 3.),
+    ] {
+        ui.pick(label);
+        expected[index(id)] = value;
+        assert_eq!(values(&ui.session), expected, "{label}");
+    }
+    let frame = ui.frame(vec![]).0;
+    editor::text_position(&frame, "Wurli speaker");
+    editor::text_position(&frame, "— → trem → phaser → chorus → Combo");
+    for (field, text, id, value) in [
+        ("+0.0 dB", "+3 dB", "volume", 0.9),
+        ("C", "50 L", "pan", 0.25),
+        ("2.9 dB", "6 dB", "bass", 0.75),
+        ("0.20 Hz", "0.5 Hz", "phaserrate", 0.5),
+    ] {
+        ui.enter(field, text);
+        expected[index(id)] = value;
+        assert_eq!(values(&ui.session), expected, "{field}");
+    }
+    for _ in 0..12 {
+        ui.session.undo(ui.session.stamp()).unwrap();
+    }
+    assert_eq!(values(&ui.session), before);
+    for _ in 0..12 {
+        ui.session.redo(ui.session.stamp()).unwrap();
+    }
+    assert_eq!(values(&ui.session), expected);
+}
+
+#[test]
+fn f1264_compact_knob_previews_and_commits_only_on_release() {
+    let mut ui = Harness::new("keys/Bark Lead");
+    ui.pick("S");
+    let before = values(&ui.session);
+    let open = ui.frame(vec![]).0;
+    let start = editor::text_position(&open, "Hard").lerp(editor::text_position(&open, "75%"), 0.5);
+    let end = start + egui::vec2(0., 42.);
+    assert!(
+        ui.frame(vec![Event::PointerMoved(start), button(start, true)])
+            .1
+            .is_empty()
+    );
+    let (preview, commands) = ui.frame(vec![Event::PointerMoved(end)]);
+    assert!(commands.is_empty());
+    editor::text_position(&preview, "45%");
+    let commands = ui.frame(vec![button(end, false)]).1;
+    assert_eq!(commands.len(), 1);
+    ui.apply(&commands);
+    let mut after = before.clone();
+    after[index("hard")] = 0.45;
+    assert_eq!(values(&ui.session), after);
+    ui.session.undo(ui.session.stamp()).unwrap();
+    assert_eq!(values(&ui.session), before);
+}
+
+#[test]
+fn f1264_small_controls_share_the_large_sound_and_fx_settings() {
+    let mut ui = Harness::new("keys/Bark Lead");
+    ui.pick("S");
+    let small = ui.frame(vec![]).0;
+    for name in ["Hard", "Pickup", "Drive", "Trem"] {
+        editor::text_position(&small, name);
+    }
+    for name in ["Hammer", "Play", "FX", "Sound", "H1–H8"] {
+        assert!(editor::find_text_position(&small, name).is_none());
+    }
+    let mut expected = values(&ui.session);
+    for (field, text, id, value) in [
+        ("75%", "43%", "hard", 0.43),
+        ("12%", "80%", "dist", 0.8),
+        ("55%", "72%", "drive", 0.72),
+        ("50%", "41%", "tremdepth", 0.41),
+    ] {
+        ui.enter(field, text);
+        expected[index(id)] = value;
+        assert_eq!(values(&ui.session), expected);
+    }
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("small.nota");
+    ndms_storage::save_as(ui.session.document(), &path).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    assert_eq!(values(&reopened), expected);
+    ui.pick("L");
+    editor::text_position(&ui.frame(vec![]).0, "43%");
+    ui.pick("FX");
+    let fx = ui.frame(vec![]).0;
+    editor::text_position(&fx, "72%");
+    editor::text_position(&fx, "41%");
+}
+
+#[test]
+fn f1264_model_pick_restores_only_the_voicing_in_one_edit() {
+    let mut ui = Harness::new("keys/Bark Lead");
+    ui.set("pupos", 1.0);
+    for (name, model, sym, dist, cab) in [
+        ("Reed", 2. / 3., 0.5, 0.28, 2. / 3.),
+        ("Clav", 1., 0.5, 0.5, 1.),
+        ("Suitcase", 1. / 3., 0.64, 0.46, 1. / 3.),
+        ("Tine", 0., 0.6, 0.4, 1.),
+    ] {
+        let before = values(&ui.session);
+        ui.pick(name);
+        let mut expected = before.clone();
+        for (id, value) in [("model", model), ("sym", sym), ("dist", dist), ("cab", cab)] {
+            expected[index(id)] = value;
+        }
+        assert_eq!(values(&ui.session), expected, "{name}");
+        editor::text_position(&ui.frame(vec![]).0, &format!("Pickup · {name}"));
+        assert_eq!(instrument(&ui.session)["preset"]["id"], "keys/Bark Lead");
+        ui.session.undo(ui.session.stamp()).unwrap();
+        assert_eq!(values(&ui.session), before);
+        ui.session.redo(ui.session.stamp()).unwrap();
+        assert_eq!(values(&ui.session), expected);
+    }
+}
+
+#[test]
+fn f1264_compact_reselect_revoices_after_individual_edits_but_raw_model_does_not() {
+    let mut ui = Harness::new("keys/200A Classic");
+    ui.pick("S");
+    assert_eq!(values(&ui.session)[index("view")], 1.);
+    let small = ui.frame(vec![]).0;
+    assert!(editor::find_text_position(&small, "FX").is_none());
+    ui.pick("Case");
+    let defaults = values(&ui.session);
+    assert_eq!(defaults[index("model")], 1. / 3.);
+    let plot = bounds(&ui.frame(vec![]).0, 60.).shrink(PADDING);
+    let changes = ui.click(plot.right_top());
+    ui.apply(&changes);
+    ui.pick("L");
+    ui.pick("FX");
+    ui.pick("Off");
+    ui.pick("S");
+    let manual = values(&ui.session);
+    assert_eq!(manual[index("sym")], 1.);
+    assert_eq!(manual[index("dist")], 0.);
+    assert_eq!(manual[index("cab")], 0.);
+    ui.pick("Case");
+    assert_eq!(values(&ui.session), defaults);
+    let case = editor::text_position(&ui.frame(vec![]).0, "Case");
+    assert!(ui.click(case).is_empty());
+    ui.session.undo(ui.session.stamp()).unwrap();
+    assert_eq!(values(&ui.session), manual);
+    ui.session.redo(ui.session.stamp()).unwrap();
+    assert_eq!(values(&ui.session), defaults);
+    ui.pick("L");
+    editor::text_position(&ui.frame(vec![]).0, "Cabinet");
+    ui.set("model", 1.);
+    let mut expected = defaults;
+    expected[index("view")] = 0.;
+    expected[index("model")] = 1.;
+    assert_eq!(values(&ui.session), expected);
 }
 
 #[test]

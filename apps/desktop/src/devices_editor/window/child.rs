@@ -420,7 +420,11 @@ impl Page {
                     let n = rack.map_or(0, |(rack, i)| rack.instrument_scope(i, &mut scope));
                     consort::show(ui, card, chain, params, &mut edits, &scope[..n], None);
                 }
-                16 => keys::show(ui, card, chain, params, &mut edits, None),
+                keys::KIND => {
+                    let mut scope = [0.0; 9];
+                    let n = rack.map_or(0, |(rack, i)| rack.instrument_scope(i, &mut scope));
+                    keys::show(ui, card, chain, params, &mut edits, &scope[..n]);
+                }
                 _ => {}
             },
         });
