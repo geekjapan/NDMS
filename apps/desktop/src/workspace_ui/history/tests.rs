@@ -753,3 +753,124 @@ fn version_details_show_controller_assignments_and_midi_map_for_saved_changes() 
     let output = run(vec![click(&output, "A")]);
     assert!(!has(&output, "Controller assignments"));
 }
+
+fn note_key(key: Key, modifiers: egui::Modifiers) -> Event {
+    Event::Key {
+        key,
+        physical_key: Some(key),
+        pressed: true,
+        repeat: false,
+        modifiers,
+    }
+}
+
+fn note_shortcut(app: &mut Desktop, ctx: &Context) {
+    let command = if cfg!(target_os = "macos") {
+        egui::Modifiers::MAC_CMD
+    } else {
+        egui::Modifiers::CTRL
+    };
+    let modifiers = command | egui::Modifiers::COMMAND | egui::Modifiers::ALT;
+    let mut actions = Vec::new();
+    frame_with_modifiers(ctx, vec![note_key(Key::S, modifiers)], modifiers, |ctx| {
+        app.shortcuts(ctx, &mut actions)
+    });
+    assert_eq!(actions.len(), 1);
+    app.dispatch(actions.pop().unwrap(), ctx);
+}
+
+fn save_note(app: &mut Desktop, ctx: &Context, note: &str) {
+    note_shortcut(app, ctx);
+    history_dialog(app, ctx, vec![]);
+    let output = history_dialog(app, ctx, vec![Event::Text(note.into())]);
+    assert!(has(&output, "What changed in this version?"));
+    history_dialog(app, ctx, vec![note_key(Key::Enter, egui::Modifiers::NONE)]);
+    assert!(app.modal.is_none());
+}
+
+#[test]
+fn f0100_note_shortcut_reuses_the_working_copy_and_appends_to_an_unchanged_head() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().canonicalize().unwrap().join("Notes.nota");
+    let ctx = context();
+    let mut app = Desktop::empty(None, vec![]);
+    app.replace(ProjectDocument::new(), &ctx);
+    files::TEST_DESTINATION.with_borrow_mut(|dest| *dest = Some(path.clone()));
+    save_note(&mut app, &ctx, "  初版  ");
+    assert_eq!(app.path(), Some(path.as_path()));
+    let initial = read_history(&path).unwrap();
+    assert_eq!(initial.versions.len(), 1);
+    assert_eq!(initial.versions[0].note.as_deref(), Some("初版"));
+    assert!(!app.dirty());
+    save_note(&mut app, &ctx, "追記");
+    let appended = read_history(&path).unwrap();
+    assert_eq!(appended.head, initial.head);
+    assert_eq!(appended.versions.len(), 1);
+    assert_eq!(appended.versions[0].note.as_deref(), Some("初版\n追記"));
+
+    app.dispatch(
+        Action::Commands(vec![ndms_session::Command::SetTempo { bpm: 145. }]),
+        &ctx,
+    );
+    save_note(&mut app, &ctx, "New tempo");
+    let edited = read_history(&path).unwrap();
+    assert_eq!(edited.versions.len(), 2);
+    assert_eq!(edited.versions[1].parent, initial.head);
+    assert_eq!(edited.versions[1].note.as_deref(), Some("New tempo"));
+    assert_eq!(
+        ProjectDocument::open(&path).unwrap().manifest()["transport"]["bpm"],
+        145.
+    );
+    assert!(!app.dirty());
+    app.dispatch(Action::Undo, &ctx);
+    assert!(app.dirty());
+    app.dispatch(Action::Redo, &ctx);
+    assert!(!app.dirty());
+    assert_eq!(read_history(&path).unwrap(), edited);
+    app.dispatch(Action::Undo, &ctx);
+    app.dispatch(Action::Save, &ctx);
+    let plain = read_history(&path).unwrap();
+    assert_eq!(plain.versions.len(), 3);
+    assert!(plain.versions[2].note.is_none());
+}
+
+#[test]
+fn f0100_cancel_blank_and_disabled_notes_do_not_save() {
+    let temp = tempfile::tempdir().unwrap();
+    let ctx = context();
+    let mut app = Desktop::empty(None, vec![]);
+    app.replace(ProjectDocument::new(), &ctx);
+    let path = temp.path().join("NoNote.nota");
+    assert!(app.save_to(&ctx, &path, false));
+    let before = read_history(&path).unwrap();
+    app.dispatch(
+        Action::Commands(vec![ndms_session::Command::SetTempo { bpm: 145. }]),
+        &ctx,
+    );
+    note_shortcut(&mut app, &ctx);
+    history_dialog(&mut app, &ctx, vec![]);
+    history_dialog(&mut app, &ctx, vec![Event::Text("discard".into())]);
+    history_dialog(
+        &mut app,
+        &ctx,
+        vec![note_key(Key::Escape, egui::Modifiers::NONE)],
+    );
+    assert!(app.modal.is_none());
+    save_note(&mut app, &ctx, "   ");
+    app.settings.current.record_version_history = false;
+    note_shortcut(&mut app, &ctx);
+    assert!(app.modal.is_none());
+    assert!(
+        app.notice
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("Version recording is off")
+    );
+    assert!(app.dirty());
+    assert_eq!(read_history(&path).unwrap(), before);
+    assert_ne!(
+        ProjectDocument::open(&path).unwrap().manifest()["transport"]["bpm"],
+        145.
+    );
+}
