@@ -4,6 +4,7 @@
 use std::{
     borrow::Cow,
     cell::RefCell,
+    collections::BTreeSet,
     ffi::{CString, c_char},
     path::Path,
     ptr,
@@ -440,7 +441,12 @@ pub(crate) fn write_param(
     }
     let mut state = RhythmState::read(document, track_index, track_id)?;
     let value = value.clamp(0.0, 1.0);
-    *state.params.get_mut(parameter).ok_or(INVALID)? = value;
+    let previous = std::mem::replace(state.params.get_mut(parameter).ok_or(INVALID)?, value);
+    let targets_changed = (MACRO..BANK).contains(&parameter)
+        && state.apply_macro((parameter - MACRO) as i32, None)?;
+    if previous == value && !targets_changed {
+        return Ok(document.clone());
+    }
     if parameter == BANK {
         state.pattern[0] = (value * 3.0).round() as u8;
     }
@@ -919,9 +925,22 @@ pub unsafe extern "C" fn nota_rhythm_macro_mapping_info(
 }
 
 impl RhythmState {
-    fn apply_macro(&mut self, mac: i32, rate: f64) -> Result<(), NotaResult> {
+    fn apply_macro(&mut self, mac: i32, validate_at: Option<f64>) -> Result<bool, NotaResult> {
         let value = self.params[MACRO + mac as usize];
-        for mapping in self.mappings.iter().filter(|mapping| mapping.mac == mac) {
+        let mut changed = false;
+        // The last mapping wins. Earlier writes to the same destination must
+        // not turn an unchanged gesture into a new state.
+        let mut seen = BTreeSet::new();
+        for mapping in self
+            .mappings
+            .iter()
+            .rev()
+            .filter(|mapping| mapping.mac == mac)
+        {
+            let slot = (mapping.device >= 0).then_some((mapping.voice, mapping.device));
+            if !seen.insert((slot, mapping.parameter)) {
+                continue;
+            }
             let curve = match mapping.curve {
                 1 => value * value,
                 2 => value.sqrt(),
@@ -933,23 +952,35 @@ impl RhythmState {
                 return Err(INVALID);
             }
             if mapping.device < 0 {
-                *self
-                    .params
+                let parameter = self.params[..MACRO]
                     .get_mut(mapping.parameter as usize)
-                    .ok_or(INVALID)? = target.clamp(0.0, 1.0);
+                    .ok_or(INVALID)?;
+                let target = target.clamp(0.0, 1.0);
+                changed |= *parameter != target;
+                *parameter = target;
             } else {
                 let effect = self
                     .devices
                     .get_mut(mapping.voice as usize)
                     .and_then(|chain| chain.get_mut(mapping.device as usize))
                     .ok_or(INVALID)?;
+                let (info, current) = effect.parameter(mapping.parameter).ok_or(INVALID)?;
+                if info.flags & ParameterInfo::CONFIG != 0 {
+                    return Err(INVALID);
+                }
+                if target.clamp(info.minimum, info.maximum) == current {
+                    continue;
+                }
                 effect.set(mapping.parameter, target)?;
-                if !effect.bypassed {
+                changed = true;
+                if !effect.bypassed
+                    && let Some(rate) = validate_at
+                {
                     effect.prepare(&effect.state, rate).map_err(|_| INVALID)?;
                 }
             }
         }
-        Ok(())
+        Ok(changed)
     }
 }
 
@@ -1004,7 +1035,7 @@ pub extern "C" fn nota_rhythm_add_macro_mapping(
             high,
             curve: 0,
         });
-        state.apply_macro(mac, rate)?;
+        state.apply_macro(mac, Some(rate))?;
         Ok(index)
     })
 }
@@ -1043,7 +1074,7 @@ pub extern "C" fn nota_rhythm_set_macro_mapping_range(
         if !(0..8).contains(&mac) {
             return Err(INVALID);
         }
-        state.apply_macro(mac, rate)?;
+        state.apply_macro(mac, Some(rate))?;
         Ok(1)
     })
 }
@@ -1062,7 +1093,7 @@ pub extern "C" fn nota_rhythm_set_macro_mapping_curve(
         if !(0..8).contains(&mac) {
             return Err(INVALID);
         }
-        state.apply_macro(mac, rate)?;
+        state.apply_macro(mac, Some(rate))?;
         Ok(1)
     })
 }
