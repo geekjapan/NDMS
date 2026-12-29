@@ -256,11 +256,37 @@ impl TrackInstrument {
         match (outer, self) {
             (None, Self::Custom(custom)) => custom.set_parameter(parameter, value),
             (None, Self::Leaf(leaf)) => leaf.set_automated_parameter(parameter as usize, value),
+            #[cfg(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))]
+            (None, Self::Hosted(hosted)) => hosted.set_cv(parameter, value),
             (outer, instrument) => {
                 if let Some(rack) = instrument.rack_mut(outer) {
                     rack.set_macro(parameter as usize, value);
                 }
             }
+        }
+    }
+
+    pub(crate) fn hosted_cv_default(&self, _parameter: u32) -> Option<f32> {
+        match self {
+            #[cfg(any(
+                unix,
+                all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+            ))]
+            Self::Hosted(hosted) => hosted.cv_default(_parameter),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn bind_hosted_cv(&mut self, _parameter: u32, _base: f32) {
+        #[cfg(any(
+            unix,
+            all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))
+        ))]
+        if let Self::Hosted(hosted) = self {
+            hosted.bind_cv(_parameter, _base);
         }
     }
 

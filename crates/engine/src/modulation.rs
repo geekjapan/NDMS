@@ -355,16 +355,30 @@ impl Modulation {
                 endpoint,
                 parameter,
             } = ports[link.target].address;
+            if let Endpoint::ChainInstrument {
+                track,
+                outer,
+                chain,
+            } = endpoint
+                && let TrackSource::Instrument(source) = &mut prepared[track]
+                && let Some(host) = source
+                    .instrument
+                    .rack_mut(outer)
+                    .and_then(|rack| rack.chain_hosted_instrument(chain))
+            {
+                host.bind_cv(parameter, link.base);
+            }
             match endpoint {
                 Endpoint::InstrumentParameter { track, outer: None } => {
-                    if let TrackSource::Instrument(source) = &mut prepared[track]
-                        && matches!(
+                    if let TrackSource::Instrument(source) = &mut prepared[track] {
+                        source.instrument.bind_hosted_cv(parameter, link.base);
+                        if matches!(
                             source.instrument,
                             crate::rack::TrackInstrument::Leaf(_)
                                 | crate::rack::TrackInstrument::Custom(_)
-                        )
-                    {
-                        source.automation.driven_by_cv(parameter as usize);
+                        ) {
+                            source.automation.driven_by_cv(parameter as usize);
+                        }
                     }
                 }
                 Endpoint::InstrumentMidi { track, chain, slot } => {
@@ -1155,9 +1169,10 @@ impl PortResolver<'_> {
                         parameter,
                     });
                 }
-                if self.instrument_rack(track, outer).is_none() {
-                    return Err(invalid("missing CV instrument rack"));
-                }
+                let rack = self
+                    .instrument_rack(track, outer)
+                    .ok_or_else(|| invalid("missing CV instrument rack"))?;
+                let hosted = rack.chain_hosted_cv_default(chain, parameter);
                 let state = nested_state(self.rack_state(NodeId::Track(track), None)?, outer)?;
                 let child = &state
                     .chains
@@ -1165,22 +1180,26 @@ impl PortResolver<'_> {
                     .ok_or_else(|| invalid("missing CV instrument chain"))?
                     .instrument;
                 let index = parameter as usize;
-                if !child.plugin_id.is_empty()
-                    || ndms_instruments::cv_parameter_id(child.kind, index).is_none()
-                {
-                    return Err(unsupported("non-modulatable rack instrument parameter"));
-                }
-                let values = ndms_instruments::parameter_values(
-                    child.kind,
-                    child.payload.bytes().filter(|data| !data.is_empty()),
-                )
-                .map_err(|source| RenderError::Instrument {
-                    location: "CV rack instrument".into(),
-                    source,
-                })?;
-                let initial = *values
-                    .get(index)
-                    .ok_or_else(|| invalid("invalid CV rack instrument parameter"))?;
+                let initial = if let Some(initial) = hosted {
+                    initial
+                } else {
+                    if !child.plugin_id.is_empty()
+                        || ndms_instruments::cv_parameter_id(child.kind, index).is_none()
+                    {
+                        return Err(unsupported("non-modulatable rack instrument parameter"));
+                    }
+                    let values = ndms_instruments::parameter_values(
+                        child.kind,
+                        child.payload.bytes().filter(|data| !data.is_empty()),
+                    )
+                    .map_err(|source| RenderError::Instrument {
+                        location: "CV rack instrument".into(),
+                        source,
+                    })?;
+                    *values
+                        .get(index)
+                        .ok_or_else(|| invalid("invalid CV rack instrument parameter"))?
+                };
                 (
                     (Parameter { min: 0.0, max: 1.0 }, initial.clamp(0.0, 1.0)),
                     None,
@@ -1195,6 +1214,16 @@ impl PortResolver<'_> {
                 let initial = custom
                     .normalized_parameter(parameter)
                     .ok_or_else(|| invalid("invalid Custom instrument CV parameter index"))?;
+                (
+                    (Parameter { min: 0.0, max: 1.0 }, initial),
+                    None,
+                    Vec::new(),
+                )
+            }
+            Endpoint::InstrumentParameter { track, outer: None }
+                if let Some(TrackSource::Instrument(source)) = self.prepared.get(track)
+                    && let Some(initial) = source.instrument.hosted_cv_default(parameter) =>
+            {
                 (
                     (Parameter { min: 0.0, max: 1.0 }, initial),
                     None,

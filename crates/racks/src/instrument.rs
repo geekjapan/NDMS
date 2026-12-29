@@ -986,8 +986,23 @@ impl InstrumentRack {
             match &mut branch.source {
                 Some(Source::Instrument(leaf)) => leaf.set_automated_parameter(index, value),
                 Some(Source::Drum(rack)) => rack.set_macro(index, value),
-                _ => {}
+                Some(Source::Hosted(host)) => host.set_cv(index as u32, value),
+                None => {}
             }
+        }
+    }
+
+    pub fn chain_hosted_instrument(&mut self, chain: usize) -> Option<&mut dyn HostedInstrument> {
+        match self.branches.get_mut(chain)?.source.as_mut()? {
+            Source::Hosted(host) => Some(host.as_mut()),
+            _ => None,
+        }
+    }
+
+    pub fn chain_hosted_cv_default(&self, chain: usize, index: u32) -> Option<f32> {
+        match self.branches.get(chain)?.source.as_ref()? {
+            Source::Hosted(host) => host.cv_default(index),
+            _ => None,
         }
     }
 
