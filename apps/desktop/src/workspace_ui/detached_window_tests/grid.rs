@@ -60,6 +60,23 @@ fn f0268_default_grid_steps_follow_the_focused_editor_without_project_edits() {
 }
 
 #[test]
+fn f0268_grid_keys_in_device_windows_follow_the_owner_and_mixer_keys_stay_local() {
+    let mut ui = DesktopWindows::new();
+    ui.idle(ROOT);
+    ui.click(ROOT, "Devices");
+    ui.click(ROOT, "Synth: Open this device in a separate window");
+    let device = *ui.children.borrow().output.keys().next().unwrap();
+    press(&mut ui, device, Key::Num4, Modifiers::COMMAND);
+    assert!(!ui.app.settings.current.arrangement_grid.snap);
+    assert!(ui.app.settings.current.clip_grid.snap);
+    ui.click(ROOT, "Pop out");
+    press(&mut ui, mixer_id(), Key::Num4, Modifiers::COMMAND);
+    assert!(!ui.app.settings.current.arrangement_grid.snap);
+    assert!(ui.app.settings.current.clip_grid.snap);
+    assert!(!ui.app.workspace.as_ref().unwrap().session.can_undo());
+}
+
+#[test]
 fn f0268_rebound_grid_keys_replace_the_defaults_in_both_windows() {
     let mut ui = DesktopWindows::new();
     ui.open_clip_and_mixer();

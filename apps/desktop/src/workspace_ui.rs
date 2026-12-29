@@ -2030,12 +2030,8 @@ impl Desktop {
             },
         );
         let active = workspace.editor.is_floating() && floating;
-        if active
-            && editing
-            && detached_keys::edits(ctx, window_shortcuts, &mut window_actions)
-            && let Some(prefs) = window_shortcuts
-        {
-            GridCommand::shortcuts(ctx, prefs, &mut window_actions);
+        if active && editing {
+            detached_keys::edits(ctx, window_shortcuts, &mut window_actions);
         }
         if can_toggle_devices {
             self.settings.current.detached_clip_show_devices = show_devices;
