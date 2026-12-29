@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod replies;
 mod undo;
 
 use egui::accesskit::{Action, ActionRequest};
@@ -11,6 +12,7 @@ use super::super::{AssistantAction, AssistantPanel};
 use super::*;
 use crate::connections::assistant::tools::runs_on_arrival;
 use crate::scripting::{ScriptPanel, assistant_fixture::publish};
+use ndms_assistant::ToolCall;
 
 fn model(address: &str) -> ChatModel {
     let protocol = ModelProtocol::OpenAi;
@@ -70,15 +72,17 @@ impl Fixture {
 
     fn propose(&mut self, query: &str, name: &str, arguments: Value) {
         self.panel.local.continuation = None;
-        let run = Run {
-            offer: self.offer(query),
-            chat: model("127.0.0.1:1")
-                .conversation("", Vec::new(), query, None)
-                .unwrap(),
-            grounding: Grounding::default(),
-            send: false,
+        let chat = model("127.0.0.1:1")
+            .conversation("", Vec::new(), query, None)
+            .unwrap();
+        let mut run = Run::new(self.offer(query), chat, Grounding::default());
+        let call = ToolCall {
+            id: None,
+            name: name.into(),
+            arguments: Some(arguments),
         };
-        self.panel.tool = Some(Box::new(run.proposal(None, name, arguments).unwrap()));
+        run.take(String::new(), vec![call]);
+        self.panel.tool = Some(Box::new(run.next_call().ok().unwrap()));
     }
 
     fn poll_tool(&mut self, recording: bool) -> bool {
@@ -828,7 +832,15 @@ fn f2032_one_request_runs_25_reads_and_sends_none_of_them_alone() {
         let last = request["messages"].as_array().unwrap().last().unwrap();
         assert_eq!(last["tool_call_id"], format!("read_{step}"));
     }
+    // Nota stops at the 26th call, not after the 25th (ModelResponder.cs:184, 196).
     suggest(stream, "read_25", "get_transport", json!({}));
+    f.wait_for("Continue with result");
+    assert_no_request(&listener);
+    f.click("Continue with result");
+    let (stream, request) = read_model_request(&listener);
+    let last = request["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["tool_call_id"], "read_25");
+    suggest(stream, "read_26", "get_transport", json!({}));
     f.wait_for("Tool step limit reached. Start a new request.");
     let view = f.frame(vec![]);
     assert!(control(&view, "Continue with result").is_none());

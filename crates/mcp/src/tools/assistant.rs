@@ -2,8 +2,8 @@
 
 use super::{
     Access, BATCH_TOOLS, ClipKind, Command, DeviceKind, EditInput, MIN_CLIP_BEATS, ProjectSession,
-    Toolsets, TrackId, TrackKind, TransportView, Value, at_least, catalog, clip_at, device, json,
-    parse_notes, project_command, query, track_at,
+    SkillSource, Toolsets, TrackId, TrackKind, TransportView, Value, at_least, catalog, clip_at,
+    device, json, parse_notes, project_command, query, track_at,
 };
 use ndms_assistant::ToolDescriptor;
 use ndms_session::DeviceId;
@@ -138,6 +138,18 @@ impl Toolsets {
                 read_only: tool.access != Access::Change,
             })
             .collect()
+    }
+
+    /// Query the local references, with the skills of `source`.
+    pub fn assistant_reference(
+        &self,
+        name: &str,
+        args: Value,
+        source: &SkillSource,
+    ) -> Option<Result<Value, String>> {
+        REFERENCES
+            .contains(&name)
+            .then(|| source.read(|skills| self.reference(name, args, skills)))
     }
 
     pub fn assistant_read(

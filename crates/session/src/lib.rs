@@ -57,8 +57,8 @@ pub use mosaic_authoring::{
     factory_mosaic_presets,
 };
 pub use mosaic_authoring::{
-    MosaicEdit, MosaicGroupEdit, MosaicLoop, MosaicRoundRobin, MosaicSampleMarker, MosaicZoneEdit,
-    PreparedMosaicProgram,
+    MosaicEdit, MosaicGroupEdit, MosaicLoop, MosaicRoundRobin, MosaicSample, MosaicSampleMarker,
+    MosaicZoneEdit, PreparedMosaicProgram,
 };
 mod note_journal;
 mod prepared_sample;
@@ -131,7 +131,8 @@ pub use session_scenes::{
     SessionTimeSignature,
 };
 pub use studio::{
-    CvDevice, CvEdit, CvInput, CvLinkIdentity, CvOwner, CvParameter, CvRouteRef, CvRouteSource,
+    CvDevice, CvEdit, CvInput, CvLinkIdentity, CvOwner, CvParameter, CvParameterInfo, CvRouteRef,
+    CvRouteSource,
 };
 
 use std::collections::{HashMap, VecDeque};

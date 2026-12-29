@@ -105,6 +105,8 @@ fn prepared_sample_sharing_is_scoped_to_the_owner_selected_track_and_audio() {
         );
         let original = read(client);
         let view = &original["readouts"];
+        assert_eq!(view["hasSample"], true);
+        assert_eq!(view["sampleName"], "");
         assert_eq!(view["durationSec"], 2.);
         assert_eq!(view["soundStartSec"], 0.5);
         assert_eq!(view["soundEndSec"], 1.5);

@@ -339,6 +339,7 @@ struct HostedWorker {
     facts: hosted_loading::CardFacts,
     parameters: Arc<[ndms_plugins::ParameterInfo]>,
     automation: Option<HostedAutomation>,
+    cv_ports: Arc<[crate::studio::CvPort]>,
     control: Arc<Mutex<PluginControl>>,
     continuation: HostedContinuation,
 }
@@ -574,7 +575,7 @@ impl DeviceMeters {
         u32::try_from(self.rack(session, track, address)?.voice_count(chain)?).ok()
     }
 
-    pub(crate) fn rack_utility(
+    pub(crate) fn rack_effect(
         &self,
         session: &ProjectSession,
         track: TrackId,
@@ -584,13 +585,13 @@ impl DeviceMeters {
     ) -> Option<(
         f64,
         &ndms_engine::EffectObserver,
-        &ndms_effects::ActionSender,
+        Option<&ndms_effects::ActionSender>,
     )> {
         let rack = self.rack(session, track, address)?;
         Some((
             self.rate,
             rack.effect(chain, slot)?,
-            rack.effect_actions(chain, slot)?,
+            rack.effect_actions(chain, slot),
         ))
     }
 
@@ -1187,6 +1188,7 @@ impl HostedPlan {
                 (control, effect, info)
             };
             let automation = automation::approved_parameters(&binding, &info);
+            let cv_ports = hosted_loading::cv_ports(&info.parameters, control.starting_values());
             let control = Arc::new(Mutex::new(control));
             let node = binding.track.map_or(HostedNode::Master, HostedNode::Track);
             let insert = match (binding.rack_address(), binding.slot) {
@@ -1227,6 +1229,7 @@ impl HostedPlan {
                 facts: hosted_loading::CardFacts::from(&info),
                 parameters: info.parameters.into(),
                 automation,
+                cv_ports,
                 control,
                 continuation: insert.continuation().expect("prepared hosted binding"),
             });

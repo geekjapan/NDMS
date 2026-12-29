@@ -55,7 +55,7 @@ impl Wake for Repaint {
 
 async fn choose() -> Option<Vec<PathBuf>> {
     let files = crate::chooser::AsyncFileDialog::new()
-        .set_title("Choose samples, SF2, or SFZ with its WAV files")
+        .set_title("Choose samples, SF2, or SFZ with its samples")
         .add_filter(
             "Mosaic",
             &["wav", "aif", "aiff", "flac", "mp3", "sf2", "sfz", "inc"],
@@ -289,7 +289,10 @@ pub(super) fn drop_on(ui: &Ui, rect: Rect, key: (Stamp, Target)) -> Option<Impor
             .dropped_files
             .extract_if(.., |f| {
                 f.path.as_deref().is_some_and(|p| {
-                    mosaic::supported(p) || extension(p, "wav") || extension(p, "inc")
+                    mosaic::supported(p)
+                        || ["wav", "flac", "mp3", "inc"]
+                            .iter()
+                            .any(|kind| extension(p, kind))
                 })
             })
             .filter_map(|f| f.path)
@@ -365,6 +368,13 @@ pub(super) fn show(
                 });
             }
         }
+        if layout.missing_on_import > 0 {
+            ui.colored_label(
+                theme::color(theme::WARNING),
+                format!("Missing on import · {}", layout.missing_on_import),
+            )
+            .on_hover_text("Zones left out because their sample could not be read");
+        }
         if let Some(name) = layout.soundfont_name() {
             let source = if layout.soundfont_copied() {
                 "WAV copy"
@@ -389,7 +399,7 @@ pub(super) fn show(
         }
         if ui
             .button("Load files…")
-            .on_hover_text("Choose samples, an SF2, or an SFZ together with its WAV files.")
+            .on_hover_text("Choose samples, an SF2, or an SFZ together with its samples.")
             .clicked()
         {
             *active = Some(Import::choosing(key, choose()));

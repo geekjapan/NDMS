@@ -208,6 +208,37 @@ fn f1273_sfz_articulation_preserves_other_controllers_and_reopens() {
 }
 
 #[test]
+fn f1273_sfz_imports_flac_and_mp3_and_names_the_missing_samples() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixtures =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/import/tests/fixtures");
+    let mut paths = vec![dir.path().join("Mixed.sfz")];
+    fs::write(
+        &paths[0],
+        "<region> sample=lost.wav key=59\n<region> sample=impulses.flac key=60\n\
+         <region> sample=impulses.mp3 key=61\n<region> sample=broken.wav key=62\n",
+    )
+    .unwrap();
+    for name in ["impulses.flac", "impulses.mp3"] {
+        paths.push(dir.path().join(name));
+        fs::copy(fixtures.join(name), dir.path().join(name)).unwrap();
+    }
+    paths.push(dir.path().join("broken.wav"));
+    fs::write(&paths[3], "not audio").unwrap();
+    let mut h = Harness::new();
+    h.import(paths);
+    h.wait_for("Replace program");
+    text_position(
+        &h.render().shapes,
+        "Ready · 2 zones · 2 skipped\nMissing · 2 · lost.wav, broken.wav",
+    );
+    h.click_edit("Replace program");
+    let zones: Vec<_> = h.zones().iter().map(|z| (z.file, z.keys[0])).collect();
+    assert_eq!(zones, [(0, 60), (1, 61)]);
+    text_position(&h.render().shapes, "Missing on import · 2");
+}
+
+#[test]
 fn f1273_sf2_search_beyond_the_first_128_and_step_wrap() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("Bank.sf2");

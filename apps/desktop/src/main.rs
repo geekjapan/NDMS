@@ -1790,10 +1790,7 @@ impl Desktop {
                 let title = files::title(&path);
                 let mut message = format!("Saved {title}");
                 for warning in workspace.session.document().warnings() {
-                    if warning
-                        .split_once(": ")
-                        .is_some_and(|(_, detail)| detail.starts_with("missing plug-in ID."))
-                    {
+                    if warning.contains(": missing plug-in ID.") {
                         message.push_str(" · ");
                         message.push_str(warning);
                     }
@@ -1901,6 +1898,7 @@ impl Desktop {
         let plan = match request.plan(&workspace.session) {
             Ok(plan) => plan,
             Err(error) => {
+                self.palette_kit = None;
                 self.status(error);
                 return;
             }
@@ -1934,7 +1932,8 @@ impl Desktop {
             self.device_editor
                 .finish_rack_sample_assignment(&workspace.session, &before);
         }
-        if let Some(key) = palette::browser_usage(&plan.commands) {
+        let from_browser = plan.target.is_browser();
+        if from_browser && let Some(key) = palette::browser_usage(&plan.commands) {
             self.palette_usage.record(key, false);
         }
         let Some(workspace) = &mut self.workspace else {
@@ -1949,10 +1948,12 @@ impl Desktop {
                 workspace.arrangement.select(track);
                 Some((track, 0))
             }
-            Target::NewAudioTrack | Target::NewTrack { .. } => plan.created_track.map(|track| {
-                workspace.arrangement.select_added_track(track);
-                (track, 0)
-            }),
+            Target::NewAudioTrack | Target::NewTrack { .. } | Target::AddTrack(_) => {
+                plan.created_track.map(|track| {
+                    workspace.arrangement.select_added_track(track);
+                    (track, 0)
+                })
+            }
             Target::Master | Target::Rack { .. } => {
                 workspace.arrangement.select_master();
                 None
@@ -1961,8 +1962,13 @@ impl Desktop {
         if let Some((track, scene)) = selected {
             self.browser
                 .remember_instrument(&workspace.session, track, &plan.commands);
-            self.studio
-                .select_slot(workspace.session.stamp(), track, scene);
+            if from_browser {
+                self.studio
+                    .select_slot(workspace.session.stamp(), track, scene);
+            }
+            if self.finish_palette_kit(ctx, plan.stamp, track) {
+                self.show_devices_detail();
+            }
         }
         ctx.request_repaint();
     }
@@ -4282,6 +4288,16 @@ impl Desktop {
                 };
                 if workspace.session.stamp() != stamp {
                     self.status("The project changed before the track could be added.");
+                    return;
+                }
+                if add.kind == arrangement::add_track::NewTrack::RHYTHM {
+                    use browser::device_drop::{RHYTHM, Source, Target};
+                    // The kit is prepared off the UI thread and comes with the track in one edit.
+                    Source::Builtin(ndms_session::DeviceKind::Instrument, RHYTHM).queue(
+                        ctx,
+                        stamp,
+                        Target::AddTrack(add),
+                    );
                     return;
                 }
                 let result = arrangement::add_track::commands(&workspace.session, add, |id| {

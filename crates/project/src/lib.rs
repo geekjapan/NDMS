@@ -20,7 +20,7 @@ mod paths;
 pub use paths::{StagedAudioBacking, plugin_state_reference, sample_reference};
 mod plugin_preview;
 mod prepared_audio;
-pub use prepared_audio::{PreparedAudio, PreparedAudioInfo, StreamedAudio};
+pub use prepared_audio::{PreparedAudio, PreparedAudioInfo, StagedWav, StreamedAudio};
 mod project_key;
 mod projection;
 pub use project_key::ProjectKey;
