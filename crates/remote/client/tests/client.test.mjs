@@ -1190,10 +1190,19 @@ test('remote gestures follow one connection and one project generation', { timeo
     await until(() => resumed, 'later reconnect uses the replacement project selection');
     assert.deepEqual(resumed, { track: 5, follow: false, screen: 'Macros', fc: false });
     resumed = null;
+    // Upgrade an open tab from the previous shell's per-tab appearance cache.
+    await page.evaluate(() => {
+      const key = 'ndms-remote-theme';
+      const previous = JSON.parse(localStorage.getItem(key));
+      sessionStorage.setItem(key, JSON.stringify({ ...previous, unused: 'discard' }));
+      localStorage.removeItem(key);
+    });
     let resumeScript;
     await page.route('**/client.js', route => { resumeScript = () => route.continue(); });
     await page.reload({ waitUntil: 'commit' });
     await until(() => resumeScript, 'browser requested app script');
+    await page.waitForFunction(() => document.readyState !== 'loading');
+    assert.equal(await page.evaluate(() => sessionStorage.getItem('ndms-remote-theme')), null);
     await page.waitForFunction(() => getComputedStyle(document.documentElement)
       .getPropertyValue('--background').trim() === '#0B0A09');
     assert.equal(resumed, null);

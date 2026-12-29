@@ -125,6 +125,7 @@ const remoteTheme = (() => {
   function store() {
     try {
       localStorage.setItem(storageKey, JSON.stringify({ theme: last, followPhone }));
+      sessionStorage.removeItem(storageKey);
     } catch { /* Theme remains available for the current page. */ }
   }
 
@@ -132,13 +133,17 @@ const remoteTheme = (() => {
     last = null;
     followPhone = false;
     try { localStorage.removeItem(storageKey); } catch { /* Storage may be unavailable. */ }
+    try { sessionStorage.removeItem(storageKey); } catch { /* Old per-tab cache. */ }
     paint();
   }
 
   try {
-    const cached = JSON.parse(localStorage.getItem(storageKey));
+    // An open tab may still hold the previous shell's theme. Revalidate it before saving.
+    const saved = localStorage.getItem(storageKey);
+    const cached = JSON.parse(saved ?? sessionStorage.getItem(storageKey));
     last = checkedTheme(cached?.theme?.on, cached?.theme?.dark, cached?.theme?.light, cached?.theme?.ink);
     followPhone = cached?.followPhone === true;
+    if (saved === null && last) store();
   } catch { /* Use the built-in theme. */ }
   paint();
   phone.addEventListener('change', () => { if (followPhone) paint(); });
