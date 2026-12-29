@@ -1548,18 +1548,29 @@ fn listener_tempo_preview_keeps_launched_slots_at_their_current_beat() {
     assert!(before.session_slots_active);
     while control.poll_session_receipt().is_some() {}
     let mut beat = before.session_beat;
-    for bpm in [180, 120] {
-        control
-            .publish_listener_preview(FIRST, session_renderer_at(bpm), true)
-            .unwrap();
+    for (bpm, stamp) in [(180, FIRST), (120, FIRST), (160, revision(1))] {
+        if stamp == FIRST {
+            control
+                .publish_listener_preview(stamp, session_renderer_at(bpm), true)
+                .unwrap();
+        } else {
+            control
+                .publish_listener_tempo(stamp, session_renderer_at(bpm))
+                .unwrap();
+        }
         assert_eq!(memory_operations(|| audio.process(&mut frames)), (0, 0));
         let after = control.snapshot();
         beat += frames.len() as f64 * f64::from(bpm) / (60. * f64::from(RATE));
+        eprintln!(
+            "listener bpm={bpm} beat={} position={} peak={:?}",
+            after.session_beat, after.position, after.peak
+        );
+        assert_eq!(after.stamp, stamp);
         assert_eq!(after.session_bpm, f64::from(bpm));
         assert!((after.session_beat - beat).abs() < 1e-9);
         assert!(after.session_slots_active);
         assert!(after.peak[0] > 1e-3);
-        let read = control.read_slot(FIRST, 0).unwrap();
+        let read = control.read_slot(stamp, 0).unwrap();
         assert_eq!(memory_operations(|| audio.process(&mut [])), (0, 0));
         let receipt = control.poll_session_receipt().unwrap();
         assert_eq!(receipt.id, read);
@@ -1576,7 +1587,7 @@ fn listener_tempo_preview_keeps_launched_slots_at_their_current_beat() {
     }
     // A normal project replacement still drops the outgoing launches.
     control
-        .publish_preserving_beat(revision(1), session_renderer_at(150))
+        .publish_preserving_beat(revision(2), session_renderer_at(150))
         .unwrap();
     assert_eq!(memory_operations(|| audio.process(&mut frames)), (0, 0));
     assert!(!control.snapshot().session_slots_active);

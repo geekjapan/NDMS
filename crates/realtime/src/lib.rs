@@ -227,6 +227,7 @@ struct Graph {
 enum GraphPosition {
     Sample,
     Beat,
+    ListenerTempo,
     StrataTempo {
         source_renderer: GraphStamp,
         effect: ndms_engine::EffectId,
@@ -922,7 +923,7 @@ impl Control {
             return Err(PublishError::Recording);
         }
         let position = if transport_changed {
-            GraphPosition::Beat
+            GraphPosition::ListenerTempo
         } else {
             GraphPosition::Routing
         };
@@ -941,6 +942,19 @@ impl Control {
         self.listener_applied
             .as_ref()
             .is_some_and(|applied| !applied.load(Acquire))
+    }
+
+    /// A kept listener changes the revision. Its transport changes leave the
+    /// launched slots intact, unlike an arbitrary project edit at the same beat.
+    pub fn publish_listener_tempo(
+        &mut self,
+        stamp: GraphStamp,
+        renderer: Renderer,
+    ) -> Result<(), PublishError> {
+        if self.recording_blocks_hosted_attach() || self.count_in_pending() {
+            return Err(PublishError::Recording);
+        }
+        self.publish_graph(stamp, renderer, GraphPosition::ListenerTempo)
     }
 
     /// Install a tempo-only edit while continuing Session and the current Strata inserts.
@@ -2249,14 +2263,15 @@ impl AudioEndpoint {
             } else {
                 Ok(true)
             };
-            let cold_strata = can_defer
-                && matches!(graph.position, GraphPosition::StrataTempo { source_renderer, effect }
+            let cold_tempo = can_defer
+                && (matches!(graph.position, GraphPosition::ListenerTempo)
+                    || matches!(graph.position, GraphPosition::StrataTempo { source_renderer, effect }
                     if source_renderer == current.render_stamp
-                        && current.renderer.has_strata(effect))
+                        && current.renderer.has_strata(effect)))
                 && !graph
                     .renderer
                     .strata_tempo_session_pages_ready(&current.renderer);
-            if can_defer && (matches!(attach_ready, Ok(false)) || cold_strata) {
+            if can_defer && (matches!(attach_ready, Ok(false)) || cold_tempo) {
                 // Polling commands does not consume a device buffer.
                 self.graph_page_wait += u8::from(frames != 0);
                 break;
@@ -2430,6 +2445,13 @@ impl AudioEndpoint {
                                     !matches!(graph.position, GraphPosition::Session),
                                 );
                             }
+                        }),
+                    )),
+                    GraphPosition::ListenerTempo => Some(std::panic::catch_unwind(
+                        std::panic::AssertUnwindSafe(|| {
+                            graph
+                                .renderer
+                                .continue_session_tempo_from(&mut current.renderer);
                         }),
                     )),
                     GraphPosition::StrataTempo {

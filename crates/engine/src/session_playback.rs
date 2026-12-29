@@ -760,6 +760,14 @@ impl Renderer {
             return false;
         }
 
+        self.continue_session_tempo_from(previous);
+        self.effects.continue_all_strata(&mut previous.effects);
+        true
+    }
+
+    /// Adopt the new Arrangement clock at the outgoing beat and carry compatible
+    /// Session launches across the change, including their sub-frame phase.
+    pub fn continue_session_tempo_from(&mut self, previous: &mut Self) {
         let position = self.strata_tempo_position(previous);
         self.seek_for_graph_install_with_phase(position);
         if let (Some(midi), Some(old)) = (&mut self.midi, &mut previous.midi)
@@ -768,8 +776,6 @@ impl Renderer {
             self.arrangement_running = previous.arrangement_running;
             self.continue_session_wires_at_beat(previous, true, ReplacementVoices::Chase);
         }
-        self.effects.continue_all_strata(&mut previous.effects);
-        true
     }
 
     /// Continue launches and slot phase after a same-generation mute, solo, or articulation map edit.
