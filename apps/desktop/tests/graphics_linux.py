@@ -59,6 +59,8 @@ def edit_and_detach(window):
     xdo("windowactivate", "--sync", picker, "key", "Escape")
     wait_until(lambda: not visible("Open a Nota project"), "cancel file chooser")
     xdo("windowactivate", "--sync", window, "sleep", "2")
+    # The mixer starts hidden, as in Nota.
+    xdo("key", "ctrl+shift+m", "sleep", "1")
     xdo("mousemove", "--window", window, "1276", "572", "sleep", "1", "click", "1")
     mixer = wait_until(lambda: visible("Mixer"), "detached mixer")[0]
     xdo("windowactivate", "--sync", mixer, "key", "alt+F4")

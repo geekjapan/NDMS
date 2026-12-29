@@ -44,8 +44,7 @@ pub(super) fn install_instrument(
             "instrument rack has routed children",
         ));
     }
-    // Part identity belongs to the old instance, even when the new one has the same indices.
-    retire_instrument_parts(manifest, source);
+    retire_parts(manifest, source);
     // As in DeviceOps, replacement keeps indexed controls. Only removal clears them.
     if kind == -2 {
         clear_instrument_controls(manifest, source, true);
@@ -54,7 +53,9 @@ pub(super) fn install_instrument(
     Ok(())
 }
 
-fn retire_instrument_parts(manifest: &mut Value, source: usize) {
+/// Leave the keys on the instrument's parts without one, so they read silence. A part
+/// belongs to its instance, even when the next one has the same indices.
+pub(super) fn retire_parts(manifest: &mut Value, source: usize) {
     let retire = |bus: &mut Value| {
         let mark = |row: &mut Value, from, part| {
             if row[from].as_u64() == Some(source as u64) && row[part].as_u64().is_some() {
