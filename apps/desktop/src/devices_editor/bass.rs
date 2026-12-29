@@ -1,18 +1,36 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Bass performance controls follow Nota at ea4778c2.
+// The Signal, Mod and Global controls follow BassInstrumentCard.cs at Nota ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
-use eframe::egui::{self, Ui};
-use ndms_session::{Command, Stamp};
+use eframe::egui::Ui;
+use ndms_session::Command;
 
 use super::{
-    Card, Chain,
-    parameters::{Parameter, instrument_control},
-    volt::wheel,
+    Card, Chain, envelope,
+    fields::{BIPOLAR, Fields, PERCENT, Unit, Wave, dimmed, row, tabs},
+    filter_graph,
+    parameters::Parameter,
+    volt::{Live, wheel},
 };
 use crate::theme;
 
 pub(super) const KIND: i32 = 7;
+
+const WHEELS: f32 = 134.0;
+const RAIL: f32 = 170.0;
+const THIRD: f64 = 1.0 / 3.0;
+// The oscillator morphs through these corners; its buttons jump to them.
+const OSC_WAVES: [(f64, Wave); 4] = [
+    (0.0, Wave::Sine),
+    (THIRD, Wave::Triangle),
+    (2.0 * THIRD, Wave::Saw),
+    (1.0, Wave::Square),
+];
+const SUB_WAVES: [(f64, Wave); 3] = [
+    (0.0, Wave::Sine),
+    (0.5, Wave::Square),
+    (1.0, Wave::Triangle),
+];
 
 pub(super) fn show(
     ui: &mut Ui,
@@ -20,116 +38,183 @@ pub(super) fn show(
     chain: Chain<'_>,
     params: &[Parameter],
     commands: &mut Vec<Command>,
-    scope: &[f32],
-    route: Option<wheel::Route<'_>>,
+    live: Live<'_>,
 ) {
-    // BassSynth.h appends Bend, BendRange and ModWheel after Mono.
-    let Some([bend, range, modulation]) = params.get(34..37) else {
+    let Some(mut fields) = Fields::new(card, chain, params, commands) else {
         return;
     };
-    let stamp = chain.session.stamp();
-    let mut set = |param: &Parameter, value: f64| {
-        if (value - param.value()).abs() > 1e-7 {
-            commands.push(Command::SetDeviceParameter {
-                device: card.id,
-                index: param.index,
-                value,
-            });
+    // The voice scope follows incoming MIDI, so the wheels move with the controller.
+    let [pitch, amount] = match live.scope.get(4..6) {
+        Some(&[pitch, amount]) => {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(32));
+            [pitch, amount].map(f64::from)
         }
+        _ => [fields.value("bend"), fields.value("modwheel")],
     };
-    let mut semitones = (1.0 + range.value() * 11.0).round() as u8;
-    let (pitch, amount) = if let Some([pitch, amount]) = scope.get(4..6) {
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(32));
-        (f64::from(*pitch), f64::from(*amount))
+    let generation = chain.session.stamp().generation;
+    ui.push_id(("bass", card.id, generation), |ui| {
+        let width = ui.available_width().min(700.0);
+        let wheels = |ui: &mut Ui, fields: &mut Fields<'_>| {
+            let pitch = wheel::Pitch::Stored(pitch);
+            fields.wheels(
+                ui,
+                live.pitch_wheel,
+                pitch,
+                amount,
+                "Mod wheel · LFO to cutoff",
+            );
+        };
+        if width >= 600.0 {
+            let gap = ui.spacing().item_spacing.x;
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(WHEELS);
+                    wheels(ui, &mut fields);
+                });
+                ui.vertical(|ui| {
+                    ui.set_width(width - WHEELS - RAIL - 2.0 * gap);
+                    sound(ui, &mut fields, &live);
+                });
+                ui.vertical(|ui| {
+                    ui.set_width(RAIL);
+                    global(ui, &mut fields);
+                });
+            });
+        } else {
+            wheels(ui, &mut fields);
+            sound(ui, &mut fields, &live);
+            ui.separator();
+            global(ui, &mut fields);
+        }
+    });
+}
+
+fn sound(ui: &mut Ui, fields: &mut Fields<'_>, live: &Live<'_>) {
+    if tabs(ui, &["Signal", "Mod"]) == 0 {
+        signal(ui, fields, live.spectrum);
     } else {
-        (bend.value(), modulation.value())
-    };
-    ui.push_id(("bass-wheels", card.id, stamp.generation), |ui| {
-        ui.horizontal_top(|ui| {
-            ui.vertical(|ui| {
-                ui.set_width(60.0);
-                let response = wheel::show(
-                    ui,
-                    chain.session,
-                    route,
-                    f64::from(semitones),
-                    wheel::Pitch::Bass(pitch),
-                );
-                instrument_control(ui, &response, card, chain, bend.index);
-            });
-            ui.vertical(|ui| {
-                ui.set_width(66.0);
-                ui.spacing_mut().slider_width = 54.0;
-                let key = ui.id().with("mod-wheel");
-                let preview = ui
-                    .data(|data| data.get_temp::<(Stamp, f64)>(key))
-                    .filter(|(start, _)| *start == stamp);
-                let mut value = preview.map_or(amount, |(_, value)| value);
-                let wheel = ui
-                    .add(
-                        egui::Slider::new(&mut value, 0.0..=1.0)
-                            .vertical()
-                            .show_value(false),
-                    )
-                    .on_hover_text("Mod wheel · LFO to cutoff");
-                let label = ui.label(theme::secondary("Mod wheel"));
-                let wheel = wheel.labelled_by(label.id);
-                instrument_control(ui, &wheel, card, chain, modulation.index);
-                let field = ui.add(
-                    egui::DragValue::new(&mut value)
-                        .range(0.0..=1.0)
-                        .speed(0.01)
-                        .update_while_editing(false)
-                        .custom_formatter(|value, _| format!("{:.0}%", value * 100.0))
-                        .custom_parser(|s| {
-                            Some(s.trim_end_matches('%').trim().parse::<f64>().ok()? / 100.0)
-                        }),
-                );
-                let focused = ui.input(|i| i.focused && !i.key_pressed(egui::Key::Escape));
-                let response = wheel.union(field);
-                if focused && response.dragged() && (response.drag_started() || preview.is_some()) {
-                    ui.data_mut(|data| data.insert_temp(key, (stamp, value)));
-                } else {
-                    ui.data_mut(|data| data.remove::<(Stamp, f64)>(key));
-                    let commit = if response.drag_stopped() {
-                        preview.is_some()
-                    } else {
-                        !response.dragged() && response.changed()
-                    };
-                    if focused && commit {
-                        set(modulation, value);
-                    }
-                }
-            });
-        });
-        ui.horizontal_wrapped(|ui| {
-            let label = ui.label(theme::secondary("Bend range"));
-            let response = ui
-                .add(
-                    egui::DragValue::new(&mut semitones)
-                        .range(1..=12)
-                        .suffix(" st"),
-                )
-                .labelled_by(label.id);
-            response.widget_info(|| {
-                let mut info = egui::WidgetInfo::drag_value(ui.is_enabled(), f64::from(semitones));
-                info.label = Some("Bend range".into());
-                info
-            });
-            instrument_control(ui, &response, card, chain, range.index);
-            if response.changed() {
-                set(range, f64::from(semitones - 1) / 11.0);
-            }
-            for stop in [2, 5, 12] {
-                if ui
-                    .selectable_label(semitones == stop, format!("±{stop}"))
-                    .clicked()
-                {
-                    set(range, f64::from(stop - 1) / 11.0);
-                }
+        modulation(ui, fields, live.scope);
+    }
+}
+
+fn signal(ui: &mut Ui, fields: &mut Fields<'_>, spectrum: Option<(f64, &[f32])>) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(theme::strong("Osc", 12.0));
+        let shape = (fields.value("oscshape") * 3.0).round() as usize;
+        fields.waves(ui, "oscshape", "Osc", &OSC_WAVES, shape);
+    });
+    row(ui, |ui| {
+        fields.number(ui, "oscshape", "Shape", PERCENT);
+        fields.number(ui, "oscpw", "PW", Unit::Range(5.0, 95.0, "%", 0));
+        fields.number(ui, "oscoctave", "Octave", Unit::Range(-2.0, 2.0, "oct", 0));
+        fields.number(ui, "oscsemi", "Semi", Unit::Range(-12.0, 12.0, "st", 0));
+        fields.number(ui, "osclevel", "Level", PERCENT);
+    });
+    ui.separator();
+    ui.horizontal_wrapped(|ui| {
+        ui.label(theme::strong("Sub", 12.0));
+        let shape = (fields.value("subwave") * 2.0).round() as usize;
+        fields.waves(ui, "subwave", "Sub", &SUB_WAVES, shape);
+        ui.label(theme::secondary("Oct"));
+        fields.chips(ui, "suboctave", "Sub octave", &["−1", "−2"]);
+    });
+    row(ui, |ui| {
+        fields.number(ui, "sublevel", "Level", PERCENT);
+        let sum = fields.value("osclevel") + fields.value("sublevel");
+        ui.label(theme::secondary(if sum <= 0.001 {
+            "Mix silent".to_owned()
+        } else {
+            format!("Mix {:.1} dB", 20.0 * sum.min(1.0).log10()).replace('-', "−")
+        }))
+        .on_hover_text("Oscillator and sub level together");
+    });
+    ui.separator();
+    filter_graph::show(
+        ui,
+        fields.card,
+        fields.chain,
+        fields.params,
+        fields.commands,
+        spectrum,
+    );
+    ui.horizontal_wrapped(|ui| {
+        fields.chips(ui, "filtype", "", &["LP", "HP", "BP", "Notch"]);
+        fields.chips(ui, "filslope", "", &["12 dB", "24 dB"]);
+    });
+    row(ui, |ui| {
+        fields.number(ui, "filfreq", "Cutoff", Unit::Hertz(30.0, 18_000.0));
+        fields.number(ui, "filreso", "Reso", PERCENT);
+        fields.number(ui, "fildrive", "Drive", PERCENT);
+        fields.number(ui, "filenv", "Env", BIPOLAR);
+        fields.number(ui, "filkey", "Key", PERCENT);
+    });
+}
+
+fn modulation(ui: &mut Ui, fields: &mut Fields<'_>, scope: &[f32]) {
+    envelope::show(
+        ui,
+        fields.card,
+        fields.chain,
+        fields.params,
+        fields.commands,
+        scope,
+    );
+    for (title, prefix) in [("Amp", ""), ("Filter", "f")] {
+        row(ui, |ui| {
+            ui.label(theme::strong(title, 12.0));
+            for (id, caption, unit) in [
+                ("attack", "A", Unit::Seconds(0.001, 2.0)),
+                ("decay", "D", Unit::Seconds(0.002, 4.0)),
+                ("sustain", "S", PERCENT),
+                ("release", "R", Unit::Seconds(0.002, 5.0)),
+                ("dcurve", "D curve", BIPOLAR),
+                ("rcurve", "R curve", BIPOLAR),
+            ] {
+                fields.number(ui, &format!("{prefix}{id}"), caption, unit);
             }
         });
+    }
+    ui.separator();
+    ui.horizontal_wrapped(|ui| {
+        ui.label(theme::strong("LFO", 12.0));
+        fields.chips(ui, "lfowave", "LFO", &["Sin", "Tri", "Saw", "Sqr", "S&H"]);
+        ui.label(theme::secondary(if fields.value("modwheel") > 0.001 {
+            "→ cutoff · pitch · wheel"
+        } else {
+            "→ cutoff · pitch"
+        }));
+    });
+    row(ui, |ui| {
+        fields.number(ui, "lforate", "Rate", Unit::Hertz(0.05, 30.0));
+        fields.number(ui, "fillfo", "→ Filter", BIPOLAR);
+        fields.number(ui, "lfopitch", "→ Pitch", Unit::Range(-12.0, 12.0, "st", 1));
+        fields.number(ui, "velamp", "Vel → Amp", PERCENT);
+        fields.number(ui, "velfilter", "Vel → Fil", PERCENT);
+    });
+}
+
+fn global(ui: &mut Ui, fields: &mut Fields<'_>) {
+    let poly = !fields.on("mono");
+    ui.horizontal_wrapped(|ui| {
+        ui.label(theme::strong("Global", 12.0));
+        fields.chips(ui, "mono", "", &["Poly", "Mono"]);
+    });
+    row(ui, |ui| {
+        // Poly starts every note on its own pitch, so glide and legato wait for Mono.
+        dimmed(ui, poly, |ui| {
+            fields.number(ui, "glide", "Glide", Unit::Glide(0.005, 0.6));
+        });
+        fields.number(ui, "unison", "Unison", Unit::Amount);
+        fields.number(ui, "drive", "Drive", PERCENT);
+    });
+    row(ui, |ui| {
+        fields.number(ui, "bendrange", "Bend", Unit::Steps(1.0, 12.0, "st"));
+        dimmed(ui, poly, |ui| fields.toggle(ui, "legato", "Legato"));
+    });
+    row(ui, |ui| {
+        fields.number(ui, "volume", "Volume", PERCENT);
+        fields.number(ui, "outpan", "Pan", Unit::Pan);
     });
 }
 
@@ -137,6 +222,7 @@ pub(super) fn show(
 mod tests {
     use super::*;
     use crate::devices_editor::{DeviceEditor, tests::text_position};
+    use eframe::egui;
     use eframe::egui::{Event, Pos2, RawInput};
     use ndms_engine::{LiveMidiEvent, Renderer};
     use ndms_midi::{MidiEvent, MidiEventKind};

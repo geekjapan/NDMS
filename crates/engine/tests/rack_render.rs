@@ -4,6 +4,8 @@
 mod bend;
 #[path = "rack_render/grain.rs"]
 mod grain;
+#[path = "rack_render/instrument_cv.rs"]
+mod instrument_cv;
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
