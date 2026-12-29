@@ -16,6 +16,7 @@ transport = []
 sidechain = []
 mono = ["sidechain"]
 instrument = []
+shell = []
 
 [dependencies]
 vst = "=0.4.0"
