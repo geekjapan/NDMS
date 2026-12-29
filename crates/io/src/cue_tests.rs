@@ -199,3 +199,61 @@ fn f0418_stopped_preview_and_count_in_meter_follow_live_click_routing_and_visibi
     assert_eq!(reading.peak, [0.0625, 0.03125]);
     assert_eq!(reading.rms, reading.peak);
 }
+
+#[test]
+fn f0031_open_output_narrows_wide_pairs_and_ignores_missing_channels() {
+    let renderer = || Renderer::prepare(&ProjectDocument::new(), 48_000).unwrap();
+    // The software clock holds the stream open while this test drives a five-output callback.
+    let mut out = Output::negotiate_silent()
+        .open_prepared(renderer(), STAMP)
+        .unwrap();
+    let (control, mut endpoint) = ndms_realtime::connect(renderer(), STAMP);
+    let (_, _, mut monitor) = monitor::connect();
+    out.control = control;
+    out.config = output(5);
+    out.counters = Arc::new(Counters::default());
+    let first = ChannelPair::default();
+    let wide = ChannelPair { left: 4, right: 5 };
+    let missing = ChannelPair { left: 6, right: 7 };
+    for (main, cue, expected) in [
+        (wide, Some(first), [0.125, -0.375, 0.0, 0.0, 0.25]),
+        (ChannelPair::mono(1), None, [0.0, 0.25, 0.0, 0.0, 0.0]),
+        (first, Some(wide), [0.75, -0.25, 0.0, 0.0, -0.125]),
+    ] {
+        assert!(out.set_output_pairs(main, cue));
+        assert!(!out.set_output_pairs(missing, None));
+        assert!(!out.set_output_pairs(main, Some(main)));
+        assert_eq!(out.config().pair, main.at_width(5));
+        assert_eq!(out.config().cue_pair, cue.map(|pair| pair.at_width(5)));
+        out.control()
+            .play_after_count_in(
+                1,
+                Box::new(|main, cue| {
+                    main.fill([0.75, -0.25]);
+                    if let Some(cue) = cue {
+                        cue.fill([0.125, -0.375]);
+                    }
+                }),
+            )
+            .unwrap();
+        let mut pcm = [f32::NAN; 5];
+        write_output(
+            &mut endpoint,
+            &mut pcm,
+            &out.config,
+            &out.counters,
+            &mut monitor,
+            std::convert::identity,
+        );
+        assert_eq!(pcm, expected);
+        out.control().stop();
+        write_output(
+            &mut endpoint,
+            &mut pcm,
+            &out.config,
+            &out.counters,
+            &mut monitor,
+            std::convert::identity,
+        );
+    }
+}

@@ -83,12 +83,12 @@ impl OutputNegotiation {
         if !matches!(self.device, asio::Device::WasapiExclusive(_)) {
             return Err(IoError::UnsupportedOutputConfig);
         }
-        OutputSettings {
+        let (pair, cue_pair) = OutputSettings {
             pair,
             cue_pair,
             ..Default::default()
         }
-        .validate_channels(self.config.channels)?;
+        .stream_pairs(self.config.channels)?;
         self.config.pair = pair;
         self.config.cue_pair = cue_pair;
         Ok(())

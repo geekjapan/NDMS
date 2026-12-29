@@ -4712,7 +4712,6 @@ fn cue_channels(ui: &mut Ui, draft: &mut OutputSettings, channels: u16) {
         .changed()
     {
         draft.cue_pair = available.filter(|_| enabled);
-        draft.pair = draft.pair.at_width(channels);
     }
     if let Some(cue) = &mut draft.cue_pair {
         output_routing::pair_picker(ui, "Cue", cue, Some(draft.pair), channels);

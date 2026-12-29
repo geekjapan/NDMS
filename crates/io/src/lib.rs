@@ -167,7 +167,7 @@ fn backend_error(operation: &'static str, error: impl std::fmt::Display) -> IoEr
     }
 }
 
-/// Zero-based physical channels. A lone final output uses its index on both sides.
+/// Zero-based physical channels. The same index on both sides selects one mono output.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ChannelPair {
     pub left: u16,
@@ -220,13 +220,10 @@ impl ChannelPair {
 
     pub fn available_output(self, channels: u16) -> Option<Self> {
         let pair = self.at_width(channels);
-        pair.validate_output(Some(channels)).ok().map(|_| pair)
+        pair.validate(channels).ok().map(|_| pair)
     }
 
     fn validate(self, channels: u16) -> Result<(), IoError> {
-        if self.left == self.right {
-            return Err(IoError::DuplicateChannels);
-        }
         if self.left >= channels || self.right >= channels {
             return Err(IoError::ChannelOutOfRange {
                 pair: self,
@@ -234,14 +231,6 @@ impl ChannelPair {
             });
         }
         Ok(())
-    }
-
-    fn validate_output(self, width: Option<u16>) -> Result<(), IoError> {
-        if self.is_mono() && self.left.is_multiple_of(2) && width.is_none_or(|n| n == self.left + 1)
-        {
-            return Ok(());
-        }
-        self.validate(width.unwrap_or(u16::MAX))
     }
 }
 
@@ -257,33 +246,25 @@ pub struct OutputSettings {
 
 impl OutputSettings {
     pub fn validate_channels(&self, channels: u16) -> Result<(), IoError> {
-        Self::validate_routes(self.pair, self.cue_pair, Some(channels))
+        self.stream_pairs(channels).map(drop)
     }
 
+    /// The pairs this device plays. Saved pairs keep their width for a wider device.
     fn stream_pairs(&self, channels: u16) -> Result<(ChannelPair, Option<ChannelPair>), IoError> {
         let main = self.pair.at_width(channels);
         let cue = self.cue_pair.map(|pair| pair.at_width(channels));
-        Self::validate_routes(main, cue, Some(channels))?;
-        Ok((main, cue))
-    }
-
-    fn validate_routes(
-        main: ChannelPair,
-        cue: Option<ChannelPair>,
-        channels: Option<u16>,
-    ) -> Result<(), IoError> {
-        main.validate_output(channels)?;
+        main.validate(channels)?;
         if let Some(cue) = cue {
-            cue.validate_output(channels)?;
+            cue.validate(channels)?;
             if main.overlaps(cue) {
                 return Err(IoError::OverlappingCue);
             }
         }
-        Ok(())
+        Ok((main, cue))
     }
 
     fn validate(&self) -> Result<(), IoError> {
-        Self::validate_routes(self.pair, self.cue_pair, None)?;
+        self.validate_channels(u16::MAX)?;
         if self.sample_rate == Some(0) {
             return Err(IoError::ZeroSetting {
                 setting: "sample rate",
@@ -801,16 +782,14 @@ impl Output {
                 return false;
             }
         }
-        if (OutputSettings {
+        let requested = OutputSettings {
             pair: main,
             cue_pair: cue,
             ..Default::default()
-        })
-        .validate_channels(self.config.channels)
-        .is_err()
-        {
+        };
+        let Ok((main, cue)) = requested.stream_pairs(self.config.channels) else {
             return false;
-        }
+        };
         self.counters.set_output_pairs(main, cue);
         self.config.pair = main;
         self.config.cue_pair = cue;
@@ -1095,7 +1074,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cue_pair_must_not_overlap_main_or_itself() {
+    fn cue_pair_must_not_overlap_main() {
         let legacy: OutputSettings = serde_json::from_str("{}").unwrap();
         assert!(legacy.validate().is_ok());
         assert_eq!(legacy.cue_pair, None);
@@ -1110,7 +1089,7 @@ mod tests {
                 .unwrap(),
             settings
         );
-        for (left, right) in [(0, 2), (3, 1), (2, 2), (3, 3)] {
+        for (left, right) in [(0, 2), (3, 1), (1, 1), (3, 4)] {
             let output: OutputSettings = serde_json::from_value(serde_json::json!({
                 "cue_pair": {"left": left, "right": right}
             }))
@@ -1193,6 +1172,7 @@ mod tests {
             };
             assert!(settings.validate().is_ok());
             assert!(settings.validate_channels(channels).is_ok());
+            assert_eq!(settings.stream_pairs(channels + 1).unwrap(), (mono, None));
             settings.cue_pair = Some(mono);
             assert!(matches!(
                 settings.validate_channels(channels),
@@ -1203,6 +1183,10 @@ mod tests {
                 assert!(settings.validate().is_ok());
                 assert!(settings.validate_channels(channels).is_ok());
                 assert!(settings.validate_channels(channels - 1).is_err());
+                assert_eq!(
+                    settings.stream_pairs(channels + 1).unwrap(),
+                    (ChannelPair::default(), Some(mono))
+                );
             }
         }
     }
@@ -1692,10 +1676,6 @@ mod tests {
             Err(IoError::ZeroSetting {
                 setting: "sample rate"
             })
-        ));
-        assert!(matches!(
-            ChannelPair { left: 0, right: 0 }.validate(2),
-            Err(IoError::DuplicateChannels)
         ));
         assert!(matches!(
             ChannelPair { left: 2, right: 3 }.validate(2),

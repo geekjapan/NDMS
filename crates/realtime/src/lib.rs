@@ -2734,7 +2734,7 @@ impl AudioEndpoint {
                         .as_ref()
                         .is_some_and(|graph| graph.renderer.has_live_preview()))
             {
-                self.mix_count_in_preview(prefix, cue_prefix.as_deref_mut(), source.as_deref_mut());
+                self.mix_count_in_preview(prefix, cue_prefix, source.as_deref_mut());
             }
             sanitize_and_measure(prefix, peak);
             if let Some(hook) = monitor.as_deref_mut() {
@@ -2893,8 +2893,7 @@ impl AudioEndpoint {
             && let Some(graph) = &self.active
             && !graph.renderer.faulted()
         {
-            self.click
-                .render(&graph.renderer, frames, cue.as_deref_mut());
+            self.click.render(&graph.renderer, frames, cue);
         }
         sanitize_and_measure(frames, peak);
     }

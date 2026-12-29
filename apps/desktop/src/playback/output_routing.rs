@@ -233,7 +233,11 @@ impl Playback {
             .copied()
             .unwrap_or_default()
             .apply(output, pairs.cue.is_some());
-        self.accept_live_output_pairs(&device, previous, pairs);
+        let playing = OutputPairs {
+            main: output.config().pair,
+            cue: output.config().cue_pair,
+        };
+        self.accept_live_output_pairs(&device, previous, playing);
         true
     }
 
@@ -461,6 +465,7 @@ pub(super) fn asio_output_pairs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::accesskit::{Action, ActionRequest, Node, NodeId, Role};
 
     #[derive(Default)]
     struct Storage(BTreeMap<String, String>);
@@ -528,40 +533,41 @@ mod tests {
         );
     }
 
-    #[test]
-    fn f0031_select_and_reopen_main_cue_and_click_on_mono_and_odd_devices() {
-        use egui::accesskit::{Action, ActionRequest, Node, NodeId, Role};
+    fn button(nodes: &[(NodeId, Node)], text: &str) -> NodeId {
+        nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some(text) && !n.is_disabled())
+            .unwrap_or_else(|| panic!("missing button {text}"))
+            .0
+    }
 
-        fn button(nodes: &[(NodeId, Node)], text: &str) -> NodeId {
-            nodes
-                .iter()
-                .find(|(_, n)| n.label() == Some(text) && !n.is_disabled())
-                .unwrap_or_else(|| panic!("missing button {text}"))
-                .0
-        }
-        fn combo(nodes: &[(NodeId, Node)], text: &str) -> NodeId {
-            nodes
-                .iter()
-                .find(|(_, n)| {
-                    n.role() == Role::ComboBox
-                        && (n.value() == Some(text) || n.label() == Some(text))
-                        && !n.is_disabled()
-                })
-                .unwrap_or_else(|| panic!("missing picker {text}"))
-                .0
-        }
+    fn combo(nodes: &[(NodeId, Node)], text: &str) -> NodeId {
+        nodes
+            .iter()
+            .find(|(_, n)| {
+                n.role() == Role::ComboBox
+                    && (n.value() == Some(text) || n.label() == Some(text))
+                    && !n.is_disabled()
+            })
+            .unwrap_or_else(|| panic!("missing picker {text}"))
+            .0
+    }
 
-        let mut storage = Storage::default();
-        for channels in [1, 3, 4, 5] {
+    struct DevicePanel {
+        ctx: Context,
+        device: AudioDeviceInfo,
+        devices: Devices,
+        midi: crate::midi_monitor::Monitor,
+        session: ProjectSession,
+    }
+
+    impl DevicePanel {
+        fn new(id: &str, channels: u16) -> Self {
             let ctx = Context::default();
             crate::theme::install_offscreen(&ctx, false);
             ctx.enable_accesskit();
-            let mut playback = Playback::default();
-            playback.load_output_pairs(Some(&storage));
-            let mut midi = crate::midi_monitor::Monitor::default();
-            let id = format!("test:{channels}");
             let device = AudioDeviceInfo {
-                id: id.clone(),
+                id: id.into(),
                 name: "Synthetic".into(),
                 is_default_output: true,
                 is_default_input: false,
@@ -570,61 +576,90 @@ mod tests {
                 sample_rate: Some(48_000),
                 buffer_frames: Some(128),
             };
-            let mut devices = Devices {
-                visible: true,
-                inventory: Some(Ok(DeviceInventory {
-                    audio: vec![device.clone()],
-                    midi: ndms_io::MidiInventory {
-                        backend: None,
-                        inputs: vec![],
-                        outputs: vec![],
-                        error: None,
-                    },
-                })),
+            Self {
+                ctx,
+                devices: Devices {
+                    visible: true,
+                    inventory: Some(Ok(DeviceInventory {
+                        audio: vec![device.clone()],
+                        midi: ndms_io::MidiInventory {
+                            backend: None,
+                            inputs: vec![],
+                            outputs: vec![],
+                            error: None,
+                        },
+                    })),
+                    ..Default::default()
+                },
+                device,
+                midi: Default::default(),
+                session: ProjectSession::new(ProjectDocument::new()),
+            }
+        }
+
+        /// Click a control, apply the edit and return the pairs of a requested connection.
+        fn frame(
+            &mut self,
+            playback: &mut Playback,
+            target: Option<NodeId>,
+        ) -> (Vec<(NodeId, Node)>, Option<OutputPairs>) {
+            let mut action = None;
+            let input = egui::RawInput {
+                events: target
+                    .into_iter()
+                    .map(|target| {
+                        egui::Event::AccessKitActionRequest(ActionRequest {
+                            action: Action::Click,
+                            target,
+                            data: None,
+                        })
+                    })
+                    .collect(),
                 ..Default::default()
             };
-            let session = ProjectSession::new(ProjectDocument::new());
-            let mut frame = |playback: &mut Playback, target: Option<NodeId>| {
-                let mut action = None;
-                let output = ctx.run(
-                    egui::RawInput {
-                        events: target
-                            .into_iter()
-                            .map(|target| {
-                                egui::Event::AccessKitActionRequest(ActionRequest {
-                                    action: Action::Click,
-                                    target,
-                                    data: None,
-                                })
-                            })
-                            .collect(),
-                        ..Default::default()
-                    },
-                    |ctx| {
-                        action =
-                            devices.show(ctx, playback, Some(&session), None, &mut midi, false);
-                    },
+            let output = self.ctx.clone().run(input, |ctx| {
+                action = self.devices.show(
+                    ctx,
+                    playback,
+                    Some(&self.session),
+                    None,
+                    &mut self.midi,
+                    false,
                 );
-                let mut connected = None;
-                match action {
-                    Some(crate::Action::SetOutputPairs(key, pairs)) => {
-                        assert_eq!(key, id);
-                        assert!(playback.set_output_pairs(key, pairs));
-                    }
-                    Some(crate::Action::SetClickOutput(key, click)) => {
-                        playback.set_click_output(key, click)
-                    }
-                    Some(crate::Action::Connect(route)) => {
-                        connected = Some(OutputPairs::from(&route.settings))
-                    }
-                    None => {}
-                    _ => panic!("unexpected device action"),
+            });
+            let mut connected = None;
+            match action {
+                Some(crate::Action::SetOutputPairs(id, pairs)) => {
+                    assert_eq!(id, self.device.id);
+                    assert!(playback.set_output_pairs(id, pairs));
                 }
-                (
-                    output.platform_output.accesskit_update.unwrap().nodes,
-                    connected,
-                )
-            };
+                Some(crate::Action::SetClickOutput(id, click)) => {
+                    playback.set_click_output(id, click)
+                }
+                Some(crate::Action::Connect(route)) => {
+                    connected = Some(OutputPairs::from(&route.settings))
+                }
+                None => {}
+                _ => panic!("unexpected device action"),
+            }
+            (
+                output.platform_output.accesskit_update.unwrap().nodes,
+                connected,
+            )
+        }
+    }
+
+    #[test]
+    fn f0031_select_and_reopen_main_cue_and_click_on_mono_and_odd_devices() {
+        let mut storage = Storage::default();
+        for channels in [1, 3, 4, 5] {
+            let id = format!("test:{channels}");
+            let mut panel = DevicePanel::new(&id, channels);
+            let device = panel.device.clone();
+            let session = ProjectSession::new(ProjectDocument::new());
+            let mut playback = Playback::default();
+            playback.load_output_pairs(Some(&storage));
+            let mut frame = |playback: &mut Playback, target| panel.frame(playback, target);
             frame(&mut playback, None);
             let (initial, _) = frame(&mut playback, None);
             if channels == 1 {
@@ -675,6 +710,10 @@ mod tests {
             let mut settings = OutputSettings::default();
             restored.restore_device_pairs(&mut settings, std::slice::from_ref(&device));
             assert_eq!(OutputPairs::from(&settings), expected);
+            let mut expanded = device.clone();
+            expanded.output_channels = Some(channels + 1);
+            restored.restore_device_pairs(&mut settings, &[expanded]);
+            assert_eq!(OutputPairs::from(&settings), expected);
             restored.route.settings = settings;
             restored.route.settings.device_id = Some(id.clone());
             assert!(restored.cue_monitor(&session).click);
@@ -705,8 +744,88 @@ mod tests {
                     }
                 );
             }
-            assert!(!session.can_undo());
+            assert!(!panel.session.can_undo());
         }
+    }
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        all(windows, target_pointer_width = "64")
+    ))]
+    #[test]
+    fn f0418_playback_hands_the_cue_bus_level_to_the_mixer_only_while_it_is_visible() {
+        let ctx = Context::default();
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        let tempo = session.playback_tempo().unwrap();
+        let mut playback = Playback::default();
+        playback.prepare_test_output(&ctx, &session, None).unwrap();
+        let mut tick = |playback: &mut Playback| {
+            let idle = RecordingActivity::default();
+            playback.tick(&ctx, &mut session, &tempo, 128.0, idle, |_| {});
+            playback.cue_monitor(&session).level
+        };
+        playback.show_mixer_meters(true);
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while playback.mixer_reader.is_none() || playback.snapshot.is_none() {
+            assert!(Instant::now() < deadline, "silent output did not start");
+            assert_eq!(tick(&mut playback), None);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // The silent stereo clock has no Cue pair, so feed the same meter from a separate renderer.
+        let mut device = ndms_engine::Renderer::prepare(&ProjectDocument::new(), 48_000).unwrap();
+        let graph = playback.mixer_reader.take().unwrap().0;
+        playback.mixer_reader = Some((graph, device.observe_mixer_levels().unwrap()));
+        assert_eq!(tick(&mut playback), None);
+        device.observe_device_cue(&[[0.5, -0.25]; 64]);
+        let level = tick(&mut playback).unwrap();
+        assert_eq!((level.peak, level.rms), ([0.5, 0.25], [0.5, 0.25]));
+
+        playback.show_mixer_meters(false);
+        device.observe_device_cue(&[[0.5, -0.25]; 64]);
+        assert_eq!(tick(&mut playback), None);
+    }
+
+    #[test]
+    fn f0031_editing_cue_on_a_narrower_device_keeps_the_saved_wide_main() {
+        let id = "test:narrowed";
+        let wide = OutputPairs {
+            main: ChannelPair { left: 4, right: 5 },
+            cue: Some(ChannelPair { left: 2, right: 3 }),
+        };
+        let mut playback = Playback::default();
+        assert!(playback.set_output_pairs(id.into(), wide));
+        let mut panel = DevicePanel::new(id, 5);
+        panel.frame(&mut playback, None);
+        let (nodes, _) = panel.frame(&mut playback, None);
+        combo(&nodes, "Output 5 (mono)");
+        panel.frame(&mut playback, Some(combo(&nodes, "Output 3/4")));
+        let (choices, _) = panel.frame(&mut playback, None);
+        panel.frame(&mut playback, Some(button(&choices, "Output 1/2")));
+        let cue = Some(ChannelPair::default());
+        assert_eq!(playback.output_pairs[id], OutputPairs { cue, ..wide });
+
+        let (nodes, _) = panel.frame(&mut playback, None);
+        let (_, route) = panel.frame(&mut playback, Some(button(&nodes, "Connect output")));
+        let main = ChannelPair::mono(4);
+        assert_eq!(route, Some(OutputPairs { main, cue }));
+
+        for expected in [None, cue] {
+            let (nodes, _) = panel.frame(&mut playback, None);
+            panel.frame(&mut playback, Some(button(&nodes, "Separate Cue output")));
+            assert_eq!(
+                playback.output_pairs[id],
+                OutputPairs {
+                    cue: expected,
+                    ..wide
+                }
+            );
+        }
+        let mut settings = OutputSettings::default();
+        panel.device.output_channels = Some(6);
+        playback.restore_device_pairs(&mut settings, std::slice::from_ref(&panel.device));
+        assert_eq!(OutputPairs::from(&settings), OutputPairs { cue, ..wide });
     }
 
     #[test]
