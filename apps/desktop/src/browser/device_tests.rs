@@ -1496,6 +1496,23 @@ fn f2402_patch_rows_add_with_double_click_and_drop_on_matching_chain() {
         source
     );
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        browser.saved_devices.mock_system_trash = Some(|command| {
+            let source = std::path::Path::new(command.get_args().last().unwrap());
+            assert_eq!(source.parent().unwrap().file_name().unwrap(), ".trash");
+            assert!(source.is_absolute());
+            #[cfg(target_os = "linux")]
+            {
+                assert_eq!(command.get_program(), "/usr/bin/gio");
+                assert_eq!(
+                    command.get_args().take(2).collect::<Vec<_>>(),
+                    ["trash", "--"]
+                );
+            }
+            std::fs::rename(source, source.with_extension("mock-trash")).is_ok()
+        });
+    }
     let stamp = session.stamp();
     let filename = "cb188481-6179-457a-a53b-cd1c824961c0.notadevice";
     let live = root.join("scripting/devices/library").join(filename);
@@ -1534,11 +1551,13 @@ fn f2402_patch_rows_add_with_double_click_and_drop_on_matching_chain() {
         frame(pointer(row, secondary, true));
         frame(pointer(row, secondary, false));
         let menu = frame(vec![]);
-        frame(vec![click(&menu, "Move to Library Trash…")]);
+        frame(vec![click(&menu, "Move to Trash…")]);
         frame(vec![])
     };
 
     let modal = open_confirmation(&mut frame);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    assert!(control(&modal, "Move to System Trash", accesskit::Action::Click).is_some());
     assert_eq!(std::fs::read(&live).unwrap(), bytes);
     assert!(!trashed.exists());
     frame(vec![click(&modal, "Cancel")]);
@@ -1582,6 +1601,28 @@ fn f2402_patch_rows_add_with_double_click_and_drop_on_matching_chain() {
     assert!(text_position(&output, "Saved Fixture").is_some());
     assert_eq!(std::fs::read(&live).unwrap(), bytes);
     assert!(!trashed.exists());
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let mock = trashed.with_extension("mock-trash");
+        let modal = open_confirmation(&mut frame);
+        assert!(!mock.exists());
+        frame(vec![click(&modal, "Move to System Trash")]);
+        assert!(!live.exists());
+        assert!(!trashed.exists());
+        assert_eq!(std::fs::read(&mock).unwrap(), bytes);
+        std::fs::rename(&mock, &trashed).unwrap();
+        let mut reopened = crate::custom_devices::library::Library::default();
+        reopened.configure(Some(&root)).unwrap();
+        let moved = reopened.trash_page(None).unwrap().next.unwrap();
+        let restored = reopened
+            .trash_page(Some(&moved))
+            .unwrap()
+            .entries
+            .pop()
+            .unwrap();
+        reopened.restore_from_trash(&restored).unwrap();
+        assert_eq!(std::fs::read(&live).unwrap(), bytes);
+    }
     assert_eq!(session.stamp(), stamp);
 
     let live_dir = live.parent().unwrap();

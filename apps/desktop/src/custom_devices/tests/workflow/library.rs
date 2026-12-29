@@ -288,7 +288,7 @@ fn roundtrip_large_sample(rate: u32, pcm_bytes: u32, first_save: Card) {
         .unwrap()
         .join(key.strip_prefix("patch:").unwrap());
     let portable = crate::custom_devices::import::draft(&file, Kind::Instrument).unwrap();
-    assert_eq!(portable.samples[0].1, wav);
+    assert_eq!(portable.samples.as_ref().unwrap()[0].1, wav);
     drop(portable);
     assert!(!library.path().unwrap().join(".samples").exists());
     wav[44..48].copy_from_slice(&0.75_f32.to_le_bytes());
@@ -825,4 +825,47 @@ fn write_library_fixture(
     let path = directory.join(format!("{id}.notadevice"));
     fs::write(&path, package.to_string()).unwrap();
     path
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn f2402_system_trash_refusal_returns_the_intact_instrument_to_the_library() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let (session, _) = project(&root.join("Origin.nota"));
+    let instrument = device(&session, DeviceKind::Instrument);
+    let review = Review::read(&session, instrument).unwrap();
+    let mut library = Library::default();
+    library.configure(Some(&root)).unwrap();
+    library
+        .apply_card(
+            &session,
+            session.stamp(),
+            instrument,
+            &review,
+            None,
+            Card::Save,
+        )
+        .unwrap();
+    let entry = library.entries()[0].clone();
+    let shared = root.join("Before.notadevice");
+    library.export(&shared, &entry).unwrap();
+    for success_without_move in [false, true] {
+        library.mock_system_trash = Some(if success_without_move {
+            |_| true
+        } else {
+            |_| false
+        });
+        let failure = library.move_to_system_trash(&entry).unwrap_err();
+        assert!(failure.contains("returned to the library"));
+        assert!(library.trash_page(None).unwrap().entries.is_empty());
+        assert_eq!(library.entries(), std::slice::from_ref(&entry));
+        let after = root.join(format!("After{success_without_move}.notadevice"));
+        library.export(&after, &entry).unwrap();
+        assert_eq!(fs::read(&shared).unwrap(), fs::read(after).unwrap());
+    }
+    library.move_to_trash(&entry).unwrap();
+    library.mock_system_trash = Some(|_| panic!("A stale row must not reach the OS"));
+    assert!(library.move_to_system_trash(&entry).is_err());
+    assert_eq!(library.trash_page(None).unwrap().entries.len(), 1);
 }

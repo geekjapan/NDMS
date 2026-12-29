@@ -109,7 +109,6 @@ fn show_saved_review(
                                 "Approved · DSP load {:.1}%",
                                 telemetry.load() * 100.0
                             )));
-                            let (fault, beat, _) = telemetry.fault();
                             if ui
                                 .add_enabled(can_change, egui::Button::new("Revoke approval"))
                                 .clicked()
@@ -118,17 +117,19 @@ fn show_saved_review(
                                     stamp,
                                     device: version.target,
                                 })
-                            } else if matches!(fault, 1 | 5) {
-                                ui.colored_label(
-                                    crate::theme::WARNING,
-                                    format!("DSP processing halted at beat {beat:.2}"),
-                                );
-                                ui.add_enabled(can_change, egui::Button::new("Clear DSP fault"))
-                                    .clicked()
-                                    .then_some(custom_devices::Action::ClearFault {
-                                        stamp,
-                                        device: version.target,
-                                    })
+                            } else if let Some(status) = custom_devices::fault_status(telemetry) {
+                                ui.colored_label(crate::theme::WARNING, status.message);
+                                (status.can_clear
+                                    && ui
+                                        .add_enabled(
+                                            can_change,
+                                            egui::Button::new("Clear DSP fault"),
+                                        )
+                                        .clicked())
+                                .then_some(custom_devices::Action::ClearFault {
+                                    stamp,
+                                    device: version.target,
+                                })
                             } else {
                                 None
                             }

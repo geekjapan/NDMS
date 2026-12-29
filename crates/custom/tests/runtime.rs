@@ -1210,3 +1210,77 @@ fn f2372_explicit_pitch_release_and_copied_release_have_distinct_ownership() {
         );
     }
 }
+
+#[test]
+fn f2392_expression_on_the_press_frame_reaches_the_retriggered_sample_voice() {
+    let bytes = compile(
+        r#"
+        const empty = sample();
+        const wave = sample();
+        export default device({kind:"instrument", voices:2, voice:{
+            noteOn(){first=wave.read(0)+empty.length;},
+            noteOff(){first=0;},
+            process(){
+                const [l,r]=wave.play(note.hz/440,1);
+                return [l*note.gate*note.pressure, first*note.slide+r*note.gate];
+            }
+        }});
+    "#,
+    )
+    .unwrap();
+    let mut instrument = load(&bytes).prepare(RATE, BLOCK).unwrap();
+    instrument
+        .set_sample(1, RATE / 2, 2, &[0.25, -0.25, 0.5, -0.5, 0.75, -0.75])
+        .unwrap();
+    let event = |offset, kind| MidiEvent {
+        kind,
+        ..midi(true, offset, 69, 127, 1)
+    };
+    let pressure = |offset| {
+        event(
+            offset,
+            MidiEventKind::PolyPressure {
+                pitch: 69,
+                value: 127,
+            },
+        )
+    };
+    let expression = |offset, note_id, dimension, value| {
+        event(
+            offset,
+            MidiEventKind::Expression {
+                pitch: 69,
+                note_id,
+                dimension,
+                value,
+            },
+        )
+    };
+    let mut frames = [[0.; 2]; 9];
+    let input = [
+        pressure(1),
+        expression(1, 1, ExpressionDimension::Timbre, 0.5),
+        midi(true, 1, 69, 127, 1),
+        expression(3, 1, ExpressionDimension::Pitch, 12.),
+        expression(6, 2, ExpressionDimension::Timbre, 1.),
+        pressure(6),
+        midi(true, 6, 69, 127, 2),
+        midi(false, 7, 69, 0, 1),
+        midi(false, 8, 69, 0, 2),
+    ];
+    realtime(|| instrument.process_instrument(&mut frames, &input, context(0))).unwrap();
+    assert_eq!(
+        frames,
+        [
+            [0., 0.],
+            [0.25, -0.125],
+            [0.375, -0.25],
+            [0.5, -0.375],
+            [0.75, -0.625],
+            [0.25, -0.125],
+            [0.25, 0.],
+            [0.375, -0.125],
+            [0., 0.]
+        ]
+    );
+}

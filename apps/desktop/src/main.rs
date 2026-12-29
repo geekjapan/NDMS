@@ -2601,13 +2601,44 @@ impl Desktop {
             .session;
         use custom_devices::{Action, Notice, library::Card};
 
-        if let Action::ReplaceLive(reviewed) = action {
+        if let Action::ReviewReplacement {
+            stamp,
+            device,
+            source,
+            samples,
+        } = action
+        {
+            if stamp != session.stamp() {
+                return Err(
+                    "The project changed. Open the current device before continuing.".into(),
+                );
+            }
+            return self
+                .playback
+                .review_custom_replacement(session, device, &source, samples)
+                .map(Some);
+        }
+        if let Action::ApplyReviewed(reviewed) = action {
             if self.device_editing_blocked()
                 || self.pending_project_save.is_some()
                 || self.recording.busy()
                 || self.strata_busy()
             {
                 return Err("Finish the current operation before switching the device.".into());
+            }
+            if !reviewed.live() {
+                let session = &mut self.workspace.as_mut().expect("open project").session;
+                let mut notice = self.playback.apply_stopped_custom(session, *reviewed)?;
+                self.revision_changed(ctx);
+                if let Notice::ReplacementApplied {
+                    review, library, ..
+                } = &mut notice
+                    && self.browser.saved_devices.available()
+                    && let Ok(card) = self.browser.saved_devices.card(review)
+                {
+                    *library = card;
+                }
+                return Ok(Some(notice));
             }
             let device = reviewed.successor.target;
             self.playback
@@ -2623,6 +2654,22 @@ impl Desktop {
         {
             self.begin_custom_sample(ctx, stamp, device.id, slot, source)?;
             return Ok(None);
+        }
+        if let Action::Export {
+            stamp,
+            device,
+            path,
+            reviewed,
+        } = action
+        {
+            self.browser.saved_devices.export_device(
+                session,
+                stamp,
+                device,
+                reviewed.as_deref(),
+                &path,
+            )?;
+            return Ok(Some(Notice::Exported(device)));
         }
         if let Action::Library {
             stamp,
@@ -3710,7 +3757,23 @@ impl Desktop {
                     self.edit_device_commands(ctx, None, &commands, true);
                 }
             }
-            Action::ControllerCommands(commands) => {
+            Action::ControllerCommands(mut commands) => {
+                // Remembering a MIDI binding never grants permission to change a
+                // custom program. Check again at dispatch, including after reopen.
+                commands.retain(|command| match *command {
+                    Command::SetCustomDeviceParameter {
+                        device,
+                        parameter_id,
+                        ..
+                    } => self.workspace.as_ref().is_some_and(|workspace| {
+                        self.playback.allows_custom_controller_parameter(
+                            &workspace.session,
+                            device,
+                            parameter_id,
+                        )
+                    }),
+                    _ => true,
+                });
                 let commands = self.controller_parameter_commands(commands);
                 if !commands.is_empty() {
                     self.edit_device_commands(ctx, None, &commands, true);

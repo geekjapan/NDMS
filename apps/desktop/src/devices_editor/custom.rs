@@ -10,7 +10,7 @@ use ndms_engine::custom::CustomTelemetry;
 use ndms_session::{Command, ProjectSession, Stamp};
 
 use crate::custom_devices::{
-    Action, Device, Notice, ReplacementReview, Review, Target,
+    Action, Device, Notice, ReplacementReview, Review, SampleSlots, Target,
     library::{Card, CardLibrary},
     source_edit,
 };
@@ -62,7 +62,7 @@ struct Selection {
 struct Draft {
     stamp: Stamp,
     source: String,
-    samples: Arc<[(u8, Vec<u8>)]>,
+    samples: Option<SampleSlots>,
     patch_editor: patch::Editor,
     validation: Option<Result<(), String>>,
     submitted: bool,
@@ -109,7 +109,7 @@ impl Inspector {
             draft: Draft {
                 stamp,
                 source: source.to_owned(),
-                samples: Arc::default(),
+                samples: None,
                 patch_editor: patch::Editor::default(),
                 validation: None,
                 submitted: false,
@@ -140,7 +140,7 @@ impl Inspector {
 
     fn replacement_pending(&self, device: Device) -> bool {
         self.pending_replacement == Some(device)
-            || matches!(&self.request, Some(Action::ReplaceLive(review))
+            || matches!(&self.request, Some(Action::ApplyReviewed(review))
                 if review.successor.target == Target::Track(device))
     }
 
@@ -171,7 +171,7 @@ impl Inspector {
                         selection.draft = Some(Draft {
                             stamp,
                             source: file.source,
-                            samples: file.samples.into(),
+                            samples: file.samples.map(Arc::from),
                             patch_editor: patch::Editor::default(),
                             validation: None,
                             submitted: false,
@@ -241,6 +241,7 @@ impl Inspector {
                 current.feedback = None;
             }
             Ok(Some(Notice::ReplacementApplied {
+                live,
                 stamp,
                 review,
                 telemetry,
@@ -257,7 +258,12 @@ impl Inspector {
                 current.remembered = remembered;
                 current.knobs.clear();
                 self.faceplate.refresh();
-                current.feedback = Some(Ok("Approved and switched during playback."));
+                current.inspected = true;
+                current.feedback = Some(Ok(if live {
+                    "Approved and switched during playback."
+                } else {
+                    "Applied and approved for this open project."
+                }));
             }
             Ok(Some(Notice::Approved {
                 device,
@@ -389,9 +395,15 @@ impl Inspector {
                 )));
             }
         });
-        ui.label(theme::secondary(
-            "Custom DSP needs approval. You can remember approval for this exact source and samples.",
-        ));
+        if !saved {
+            ui.label(theme::secondary(
+                "No program is loaded. Choose Write source to create one.",
+            ));
+        } else if selection.telemetry.is_none() {
+            ui.label(theme::secondary(
+                "Custom DSP needs approval. You can remember approval for this exact source and samples.",
+            ));
+        }
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(saved, egui::Button::new("Inspect saved source"))
@@ -422,7 +434,7 @@ impl Inspector {
                     stamp,
                     source: review
                         .map_or_else(|| starter(kind).to_owned(), |review| review.source.clone()),
-                    samples: Arc::default(),
+                    samples: None,
                     patch_editor: patch::Editor::default(),
                     validation: None,
                     submitted: false,
@@ -538,7 +550,12 @@ impl Inspector {
             let (approve, cancel) = ui
                 .horizontal_wrapped(|ui| {
                     (
-                        ui.button("Approve, save and switch").clicked(),
+                        ui.button(if review.live() {
+                            "Approve, save and switch"
+                        } else {
+                            "Approve and apply"
+                        })
+                        .clicked(),
                         ui.button("Back to draft").clicked(),
                     )
                 })
@@ -546,7 +563,7 @@ impl Inspector {
             if approve || cancel {
                 let reviewed = selection.replacement.take().expect("reviewing replacement");
                 if approve {
-                    self.request = Some(Action::ReplaceLive(reviewed));
+                    self.request = Some(Action::ApplyReviewed(reviewed));
                 }
             }
             return;
@@ -709,24 +726,13 @@ impl Inspector {
             ui.label(theme::secondary("Approval remembered on this computer"));
         }
         if let Some(telemetry) = &selection.telemetry {
-            let (fault, beat, instruction) = telemetry.fault();
             ui.label(theme::secondary(format!(
                 "Approved · DSP load {:.1}%",
                 telemetry.load() * 100.0
             )));
-            if fault != 0 {
-                let reason = match fault {
-                    1 => "Non-finite DSP output",
-                    3 => "Program approval was revoked",
-                    _ => "DSP processing halted",
-                };
-                let message = if instruction >= 0 {
-                    format!("{reason} at beat {beat:.2}, instruction {instruction}")
-                } else {
-                    format!("{reason} at beat {beat:.2}")
-                };
-                ui.label(RichText::new(message).color(WARNING));
-                if ui.button("Clear DSP fault").clicked() {
+            if let Some(status) = crate::custom_devices::fault_status(telemetry) {
+                ui.label(RichText::new(status.message).color(WARNING));
+                if status.can_clear && ui.button("Clear DSP fault").clicked() {
                     self.request = Some(Action::ClearFault {
                         stamp,
                         device: device.into(),
@@ -741,7 +747,9 @@ fn show_replacement_review(ui: &mut Ui, review: &ReplacementReview) {
     let successor = &review.successor;
     if let Ok(program) = &successor.validation {
         ui.label(format!("Review {:?} DSP for this device", program.kind));
-        ui.label(format!("Current program: {}", review.outgoing_digest()));
+        if let Some(current) = review.outgoing_digest() {
+            ui.label(format!("Current program: {current}"));
+        }
         ui.label(format!("New program: {}", program.digest));
         ui.label(format!("Source digest: {}", review.source_digest()));
         for (slot, fingerprint) in successor.samples.iter().enumerate() {
@@ -751,9 +759,13 @@ fn show_replacement_review(ui: &mut Ui, review: &ReplacementReview) {
                     slot + 1,
                     ProgramDigest::from_bytes(*fingerprint),
                 ));
+            } else if review.clears_sample(slot) {
+                ui.label(format!("Sample {} will be cleared.", slot + 1));
             }
         }
-        ui.label(if program.kind == Kind::Instrument {
+        ui.label(if !review.live() {
+            "Approval applies the reviewed source and sample slots to this project in one edit."
+        } else if program.kind == Kind::Instrument {
             "Approval saves this draft and switches during playback. Held voices fade out over 10 ms. New notes use the approved draft."
         } else {
             "Approval saves this draft and switches during playback with a 10 ms crossfade."
@@ -818,14 +830,19 @@ fn edit_source(
         draft.validation = None;
         draft.submitted = false;
     }
-    if !draft.samples.is_empty() {
-        ui.label(format!("Imported sample slots: {}", draft.samples.len()));
+    if let Some(samples) = &draft.samples {
+        ui.label(format!(
+            "Replace all sample slots with this package ({} loaded).",
+            samples.len()
+        ));
     }
     if let Some(result) = &draft.validation {
         match result {
-            Ok(()) => ui.label(theme::secondary(
-                "Draft validated. Save it to the project, then review it for playback.",
-            )),
+            Ok(()) => ui.label(theme::secondary(if kind == Kind::Midi {
+                "Draft validated. Save it to the project, then review it for playback."
+            } else {
+                "Draft validated. Review and apply it now, or save without approval."
+            })),
             Err(error) => ui.label(RichText::new(error).color(WARNING)),
         };
     }
@@ -839,15 +856,19 @@ fn edit_source(
                 .add_enabled(valid, egui::Button::new("Save source"))
                 .clicked()
             {
-                commands.extend(source_edit(selection.device, &draft.source, &draft.samples));
+                commands.extend(source_edit(
+                    selection.device,
+                    &draft.source,
+                    draft.samples.clone(),
+                    selection.review.as_deref(),
+                ));
                 draft.submitted = true;
             }
             let review = matches!(kind, Kind::Audio | Kind::Instrument)
-                && selection.telemetry.is_some()
                 && ui
-                    .add_enabled(valid, egui::Button::new("Review live replacement…"))
+                    .add_enabled(valid, egui::Button::new("Review and apply…"))
                     .on_hover_text(
-                        "Review this draft before approving and switching during playback.",
+                        "Review the exact source and samples before approving them for this project. During playback, the current device must already be approved.",
                     )
                     .clicked();
             (ui.button("Discard draft").clicked(), review)

@@ -13,6 +13,8 @@ use super::BundleIdentity;
 
 pub(crate) const SOURCE_LIMIT: usize = 262_144;
 const STATE_LIMIT: usize = 1024;
+const MISSING_SOURCE: &str =
+    "Saved DSP source unavailable. Restore the original program from a backup, then inspect again.";
 pub(super) const SAMPLE_BYTES: usize = ndms_custom::MAX_SAMPLE_PCM_BYTES;
 pub(super) const WAV_HEADER: usize = ndms_custom::sample_wav::HEADER;
 
@@ -63,9 +65,13 @@ fn reference<'a>(
         .into_iter()
         .flatten()
         .filter(|row| row["fingerprint"].as_str() == Some(fingerprint));
-    let row = matches
-        .next()
-        .ok_or_else(|| format!("Missing embedded custom asset {expected}."))?;
+    let row = matches.next().ok_or_else(|| {
+        if collection == "devices" {
+            MISSING_SOURCE.to_owned()
+        } else {
+            format!("Missing embedded custom asset {expected}.")
+        }
+    })?;
     if matches.next().is_some() {
         return Err(format!("Ambiguous embedded custom asset {expected}."));
     }
@@ -77,10 +83,20 @@ fn reference<'a>(
 }
 
 fn asset(document: &ProjectDocument, reference: &str, limit: usize) -> Result<Vec<u8>, String> {
-    let path = document
-        .resolve_bundle_file(reference)
-        .map_err(|error| error.to_string())?;
-    let file = open_regular(&path).map_err(|error| format!("{reference}: {error}"))?;
+    use ndms_project::ProjectError;
+    let source = reference.ends_with(".js");
+    let path = document.resolve_bundle_file(reference).map_err(|error| {
+        let missing = matches!(&error,ProjectError::MissingSample(_))
+            || matches!(&error,ProjectError::Io{source:err,..} if err.kind()==std::io::ErrorKind::NotFound);
+        if source && missing {MISSING_SOURCE.to_owned()} else {error.to_string()}
+    })?;
+    let file = open_regular(&path).map_err(|error| {
+        if source && error.kind() == std::io::ErrorKind::NotFound {
+            MISSING_SOURCE.to_owned()
+        } else {
+            format!("{reference}: {error}")
+        }
+    })?;
     read_bounded(file, reference, limit)
 }
 

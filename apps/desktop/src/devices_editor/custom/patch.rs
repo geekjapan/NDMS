@@ -813,7 +813,7 @@ mod tests {
                     draft: Some(Draft {
                         stamp,
                         source: source.to_owned(),
-                        samples: Default::default(),
+                        samples: None,
                         patch_editor: Default::default(),
                         validation: None,
                         submitted: false,

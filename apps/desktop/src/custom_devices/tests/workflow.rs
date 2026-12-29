@@ -783,7 +783,7 @@ fn f2356_desktop_live_replacement_review_shows_exact_draft_before_approval() {
     let draft = "export default device({ process(l,r){return [l*0.5,r*0.5];} });";
     editor.replace_text(draft);
     editor.click("Validate draft");
-    editor.click("Review live replacement…");
+    editor.click("Review and apply…");
     let shapes = editor.frame(vec![]);
     let disclosure =
         "Approval saves this draft and switches during playback with a 10 ms crossfade.";
@@ -868,4 +868,262 @@ fn script_proposal_reaches_the_selected_custom_editor_and_saves_once() {
     editor.app.dispatch(crate::Action::Undo, &editor.ctx);
     assert_eq!(editor.session().document().manifest(), &original);
     assert!(!editor.session().can_undo());
+}
+
+#[test]
+fn f2356_stopped_apply_reviews_before_changing_project_and_undo_drops_approval() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("Stopped.nota");
+    project(&path);
+    let mut editor = Editor::open(&path);
+    let stage = DeviceKind::Audio;
+    let target = device(editor.session(), stage);
+    let read = |editor: &Editor| super::Review::read(editor.session(), target).unwrap();
+    editor.click("Custom Instrument");
+    editor.click("Inspect saved source");
+    editor.click("Approve this version");
+    editor.frame(vec![]);
+    let dry = editor.render()[0];
+    assert!(dry[0] > 0.0);
+    let before = editor.session().stamp();
+    editor.click("Custom Audio Effect");
+    editor.click("Inspect saved source");
+    editor.click("Edit source");
+    editor.click(super::EFFECT);
+    let first = "export default device({process(l,r){return [l*0.25,r*0.25];}});";
+    editor.replace_text(first);
+    editor.click("Validate draft");
+    editor.click("Review and apply…");
+    let shapes = editor.frame(vec![]);
+    assert!(text_positions(&shapes, first).next().is_some());
+    editor.click("Back to draft");
+    assert_eq!(editor.session().stamp(), before);
+    assert!(!editor.approved(stage, 0));
+    assert_eq!(editor.render()[0], dry);
+    let second = "export default device({process(l,r){return [l*0.75,r*0.75];}});";
+    editor.click(first);
+    editor.replace_text(second);
+    editor.click("Validate draft");
+    editor.click("Review and apply…");
+    let shapes = editor.frame(vec![]);
+    assert!(text_positions(&shapes, second).next().is_some());
+    assert_eq!(read(&editor).source, super::EFFECT);
+    editor.click("Approve and apply");
+    editor.frame(vec![]);
+    assert_eq!(editor.session().stamp().revision, before.revision + 1);
+    assert_eq!(read(&editor).source, second);
+    assert!(editor.approved(stage, 0));
+    assert!(!editor.app.playback.has_remembered_custom_approvals());
+    assert!((editor.render()[0][0] - dry[0] * 0.75).abs() < 1e-6);
+    editor.app.dispatch(crate::Action::Undo, &editor.ctx);
+    assert_eq!(read(&editor).source, super::EFFECT);
+    assert!(!editor.approved(stage, 0));
+    assert_eq!(editor.render()[0], dry);
+    editor.app.dispatch(crate::Action::Redo, &editor.ctx);
+    assert_eq!(read(&editor).source, second);
+    assert!(!editor.approved(stage, 0));
+    assert_eq!(editor.render()[0], dry);
+}
+
+#[test]
+fn f2392_stopped_apply_keeps_the_approved_instrument_if_sample_preparation_fails() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("Failure.nota");
+    project(&path);
+    let mut editor = Editor::open(&path);
+    let stage = DeviceKind::Instrument;
+    let target = device(editor.session(), stage);
+    editor.click("Custom Instrument");
+    editor.click("Inspect saved source");
+    editor.click("Approve this version");
+    editor.frame(vec![]);
+    let before = editor.session().stamp();
+    let previous = super::Review::read(editor.session(), target).unwrap();
+    let original = editor.render();
+    editor.click("Edit source");
+    editor.click(super::INSTRUMENT);
+    editor.replace_text("const s=sample(); export default device({kind:'instrument',voice:{process(){return s.read(0);}}});");
+    editor.click("Validate draft");
+    editor.click("Review and apply…");
+    let shapes = editor.frame(vec![]);
+    let digest = ProgramDigest::of(&mono_wav());
+    assert!(
+        text_positions(&shapes, &format!("Sample 1: {digest}"))
+            .next()
+            .is_some()
+    );
+    let wav = path.join(format!("custom/samples/{digest}.wav"));
+    let moved = folder.path().join("moved.wav");
+    std::fs::rename(&wav, &moved).unwrap();
+    editor.click("Approve and apply");
+    editor.frame(vec![]);
+    assert_eq!(editor.session().stamp(), before);
+    assert!(!editor.session().can_undo());
+    assert_eq!(
+        super::Review::read(editor.session(), target)
+            .unwrap()
+            .source,
+        previous.source
+    );
+    assert!(editor.approved(stage, 0));
+    std::fs::rename(moved, wav).unwrap();
+    assert_eq!(editor.render(), original);
+    editor.click("Review and apply…");
+    editor.click("Approve and apply");
+    editor.frame(vec![]);
+    assert_eq!(editor.session().stamp().revision, before.revision + 1);
+    assert!(editor.approved(stage, 0));
+    assert!((editor.render()[0][0] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
+}
+
+#[test]
+fn f2392_saved_clip_delivers_pressure_and_mpe_at_the_first_sample_of_a_note() {
+    use ndms_session::Command;
+    use serde_json::json;
+
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("Expression.nota");
+    let (mut session, _) = project(&path);
+    let stage = DeviceKind::Instrument;
+    let id = device(&session, stage).id;
+    session
+        .apply(
+            session.stamp(),
+            &[Command::SetCustomDeviceSource {
+                device: id,
+                source: "const s=sample(); export default device({kind:'instrument',voice:{
+            noteOn(){first=s.read(0);},
+            process(){return [first*note.pressure/2, note.slide*note.hz/1760];}
+        }});"
+                    .into(),
+            }],
+        )
+        .unwrap();
+    let mut manifest = session.document().manifest().clone();
+    let clip = &mut manifest["tracks"][0]["midiClips"][0];
+    clip["notes"] = json!([{"pitch":69,"start":0.001,"length":0.25,"velocity":1.0,
+        "mpe":{"bend":[0,12],"slide":[0,0.5]}}]);
+    clip["events"] = json!([{"beat":0.001,"pitch":69,"pressure":127}]);
+    let document = session.document().clone().with_manifest(manifest).unwrap();
+    let saved = folder.path().join("WithExpression.nota");
+    crate::files::save_copy(&document, &saved, false).unwrap();
+    let mut editor = Editor::open(&saved);
+    editor.click("Custom Instrument");
+    editor.click("Inspect saved source");
+    editor.click("Approve this version");
+    editor.frame(vec![]);
+    let frames = editor.render();
+    let gain = std::f32::consts::FRAC_1_SQRT_2;
+    assert_eq!(frames[..24], [[0.0; 2]; 24]);
+    for frame in &frames[24..] {
+        assert!(
+            (frame[0] - 0.5 * gain).abs() < 1e-6 && (frame[1] - 0.25 * gain).abs() < 1e-6,
+            "{frame:?}"
+        );
+    }
+}
+
+#[test]
+fn f2392_stopped_apply_checks_the_render_block_before_replacing_approved_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Polyphonic.nota");
+    project(&path);
+    let mut editor = Editor::open(&path);
+    editor.click("Custom Instrument");
+    editor.click("Inspect saved source");
+    editor.click("Approve this version");
+    editor.frame(vec![]);
+    let before = editor.session().stamp();
+    let previous = editor.render();
+    editor.click("Edit source");
+    editor.click(super::INSTRUMENT);
+    editor.replace_text("const s=sample(); export default device({kind:'instrument',voices:64,voice:{process(){return [s.read(0)*note.velocity*note.pressure*note.gate, s.read(1)*note.velocity*note.slide*note.gate];}}});");
+    editor.click("Validate draft");
+    editor.click("Review and apply…");
+    editor.click("Approve and apply");
+    let action = editor.app.device_editor.poll_custom_action().unwrap();
+    let result = editor.app.apply_custom_device_action(action, &editor.ctx);
+    assert_eq!(editor.session().stamp(), before);
+    assert!(
+        result
+            .err()
+            .unwrap()
+            .contains("aggregate processing cost per block")
+    );
+    assert!(editor.approved(DeviceKind::Instrument, 0));
+    assert_eq!(editor.render(), previous);
+}
+
+#[test]
+fn f2356_stopped_apply_cannot_reuse_a_review_after_revocation() {
+    use crate::custom_devices::Action;
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("Revoked.nota");
+    project(&path);
+    let mut editor = Editor::open(&path);
+    editor.click("Custom Audio Effect");
+    editor.click("Inspect saved source");
+    editor.click("Approve this version");
+    editor.frame(vec![]);
+    let stage = DeviceKind::Audio;
+    let target = device(editor.session(), stage);
+    let stamp = editor.session().stamp();
+    editor.click("Edit source");
+    editor.click(super::EFFECT);
+    editor.replace_text("export default device({process(l,r){return [r,l];}});");
+    editor.click("Validate draft");
+    editor.click("Review and apply…");
+    editor.click("Approve and apply");
+    let action = editor.app.device_editor.poll_custom_action().unwrap();
+    editor
+        .app
+        .apply_custom_device_action(
+            Action::Revoke {
+                stamp,
+                device: target.into(),
+            },
+            &editor.ctx,
+        )
+        .unwrap();
+    assert_eq!(editor.session().stamp(), stamp);
+    let error = editor
+        .app
+        .apply_custom_device_action(action, &editor.ctx)
+        .err()
+        .unwrap();
+    assert!(error.contains("approval changed"));
+    assert_eq!(editor.session().stamp(), stamp);
+    assert_eq!(
+        super::Review::read(editor.session(), target)
+            .unwrap()
+            .source,
+        super::EFFECT
+    );
+    assert!(!editor.approved(stage, 0));
+}
+
+#[test]
+fn f2356_missing_source_and_waiting_for_first_playback_have_distinct_recovery_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("Program.nota");
+    let (_, source) = project(&root);
+    let mut editor = Editor::open(&root);
+    editor.click("Custom Audio Effect");
+    let saved = dir.path().join("kept.js");
+    std::fs::rename(root.join(&source), &saved).unwrap();
+    editor.click("Inspect saved source");
+    let shapes = editor.frame(vec![]);
+    assert!(text_positions(&shapes,"Saved DSP source unavailable. Restore the original program from a backup, then inspect again.").next().is_some());
+    assert!(text_positions(&shapes, "Clear DSP fault").next().is_none());
+    std::fs::rename(saved, root.join(source)).unwrap();
+    editor.click("Inspect saved source");
+    editor.click("Approve this version");
+    let shapes = editor.frame(vec![]);
+    assert!(
+        text_positions(&shapes, "Approved. Waiting for the first playback block.")
+            .next()
+            .is_some()
+    );
+    assert!(text_positions(&shapes, "Clear DSP fault").next().is_none());
+    assert!(!editor.session().is_dirty());
 }

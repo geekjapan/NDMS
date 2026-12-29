@@ -24,6 +24,8 @@ pub(crate) struct Library {
     path: Option<PathBuf>,
     entries: Vec<Entry>,
     recovery: Option<RecoveryPage>,
+    #[cfg(test)]
+    pub(crate) mock_system_trash: Option<fn(&std::process::Command) -> bool>,
 }
 
 pub(crate) struct RecoveryPage {
@@ -237,25 +239,12 @@ impl Library {
                 .filter(|entry| differs(entry, review))
                 .ok_or("There is no different saved copy to use.")?;
             let draft = self.draft(entry)?;
-            let mut commands = vec![Command::SetCustomDeviceSource {
-                device: device.id,
-                source: draft.source,
-            }];
-            for (slot, digest) in review.samples.iter().enumerate() {
-                if *digest != [0; 32] {
-                    commands.push(Command::SetCustomDeviceSample {
-                        device: device.id,
-                        slot: slot as u8,
-                        wav: None,
-                    });
-                }
-            }
-            if !draft.samples.is_empty() {
-                commands.push(Command::SetCustomDeviceSamples {
-                    device: device.id,
-                    samples: draft.samples.into(),
-                });
-            }
+            let commands = super::source_edit(
+                device,
+                &draft.source,
+                draft.samples.map(Arc::from),
+                Some(review),
+            );
             return session
                 .preview(stamp, &commands)
                 .map(Some)
@@ -296,11 +285,7 @@ impl Library {
             None
         };
         if let Some(entry) = replacing {
-            let previous = recheck_index(&directory, entry)?;
-            package.id = previous.id;
-            package.author = previous.author;
-            package.version = previous.version;
-            package.description = previous.description;
+            package.keep_metadata(recheck_index(&directory, entry)?);
         }
         let file = replacing.map_or_else(|| filename(&package.id), |entry| entry.file.clone());
         let (text, payload) =
@@ -346,6 +331,40 @@ impl Library {
         self.record(&directory, file, &text, payload, &package)
     }
 
+    pub(crate) fn export_device(
+        &self,
+        session: &ProjectSession,
+        stamp: Stamp,
+        device: Device,
+        reviewed: Option<&Review>,
+        path: &Path,
+    ) -> Result<(), String> {
+        if stamp != session.stamp() {
+            return Err("The project changed. Open the current device before continuing.".into());
+        }
+        let review = Review::read(session, device)?;
+        if reviewed
+            .is_some_and(|old| old.target != device.into() || old.identity != review.identity)
+        {
+            return Err(
+                "The saved inputs changed. Inspect the current device before exporting.".into(),
+            );
+        }
+        let mut package = package::from_project(session.document(), &review, &review.source)?;
+        // Only a unique saved copy with identical source can supply attribution.
+        // Samples always come from the project, even if its slots have changed.
+        if let Ok(Some(entry)) = named(&self.entries, package.kind()?, &package.name)
+            && entry.source == ProgramDigest::of(package.source.as_bytes())
+        {
+            let directory = self.directory(false)?.ok_or_else(changed)?;
+            let previous = recheck_index(&directory, entry)?;
+            if previous.source == package.source {
+                package.keep_metadata(previous);
+            }
+        }
+        package::export(path, &package)
+    }
+
     pub(crate) fn export(&self, path: &Path, entry: &Entry) -> Result<(), String> {
         let package = self.recheck(entry)?;
         package.draft(entry.kind)?;
@@ -382,7 +401,7 @@ impl Library {
             kind: entry.stage(),
             index,
             source,
-            samples,
+            samples: samples.unwrap_or_default(),
         })
     }
 

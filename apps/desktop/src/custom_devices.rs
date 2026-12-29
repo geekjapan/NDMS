@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod bundle;
+mod controller;
+mod diagnostics;
 pub(crate) use bundle::SOURCE_LIMIT;
+pub(crate) use diagnostics::fault_status;
 pub(crate) mod import;
 pub(crate) mod library;
 mod package;
@@ -71,6 +74,8 @@ impl Target {
     }
 }
 
+pub(crate) type SampleSlots = Arc<[(u8, Vec<u8>)]>;
+
 pub(crate) enum Action {
     Inspect {
         stamp: Stamp,
@@ -107,9 +112,9 @@ pub(crate) enum Action {
         stamp: Stamp,
         device: Device,
         source: String,
-        samples: Arc<[(u8, Vec<u8>)]>,
+        samples: Option<SampleSlots>,
     },
-    ReplaceLive(Box<ReplacementReview>),
+    ApplyReviewed(Box<ReplacementReview>),
     Revoke {
         stamp: Stamp,
         device: Target,
@@ -137,6 +142,7 @@ pub(crate) enum Notice {
     ReplacementReviewed(Box<ReplacementReview>),
     ReplacementQueued(Target),
     ReplacementApplied {
+        live: bool,
         stamp: Stamp,
         review: Arc<Review>,
         telemetry: Arc<CustomTelemetry>,
@@ -407,7 +413,9 @@ impl Approvals {
             | Action::ReviewReplacement { stamp, .. }
             | Action::Revoke { stamp, .. }
             | Action::ClearFault { stamp, .. } => *stamp,
-            Action::ReplaceLive(..) => return Err("Live replacement requires playback.".into()),
+            Action::ApplyReviewed(..) => {
+                return Err("Apply the reviewed device through the device editor.".into());
+            }
         };
         if stamp != session.stamp() {
             return Err("The project changed. Open the current device before continuing.".into());
@@ -428,24 +436,7 @@ impl Approvals {
                     library: library::CardLibrary::default(),
                 })
             }
-            Action::Export {
-                device,
-                path,
-                reviewed,
-                ..
-            } => {
-                let review = Review::read(session, device)?;
-                if reviewed.is_some_and(|old| {
-                    old.target != Target::Track(device) || old.identity != review.identity
-                }) {
-                    return Err(
-                        "The saved inputs changed. Inspect the current device before exporting."
-                            .into(),
-                    );
-                }
-                package::write(&path, session.document(), &review)?;
-                Ok(Notice::Exported(device))
-            }
+            Action::Export { .. } => Err("Export through the device editor.".into()),
             Action::LoadSample { .. } => Err("Load the sample through the device editor.".into()),
             Action::Library { .. } => Err("Use the local device library.".into()),
             Action::Approve { review, .. } | Action::Remember { review, .. } => {
@@ -482,16 +473,10 @@ impl Approvals {
                         && self.remembered.keys.contains(&key),
                 })
             }
-            Action::ReviewReplacement {
-                device,
-                source,
-                samples,
-                ..
-            } => {
-                let review = self.review_replacement(session, device, &source, &samples)?;
-                Ok(Notice::ReplacementReviewed(Box::new(review)))
+            Action::ReviewReplacement { .. } => {
+                Err("Review the draft through the device editor.".into())
             }
-            Action::ReplaceLive(..) => unreachable!("handled before dispatch"),
+            Action::ApplyReviewed(..) => unreachable!("handled before dispatch"),
             Action::Revoke { device, .. } => {
                 let active = self.active.remove(&device.key());
                 if matches!(device, Target::Master(_)) {
@@ -550,22 +535,25 @@ impl Approvals {
         review: Arc<Review>,
         key: Key,
     ) -> Result<Arc<CustomTelemetry>, String> {
-        if self.active.len() == MAX_APPROVALS && !self.active.contains_key(&review.target.key()) {
-            return Err("This project has reached its active custom device limit.".into());
-        }
         if let Some(telemetry) = self.telemetry(&review, session.stamp()) {
             return Ok(telemetry.clone());
         }
-        let instance = self
-            .next_instance
-            .checked_add(1)
-            .ok_or("Custom DSP instance IDs are exhausted.")?;
+        let instance = self.next_instance_for(review.target)?;
         let consent =
             self.build_consent(session.document(), session.stamp(), instance, review, key)?;
         self.next_instance = instance;
         let telemetry = consent.telemetry.clone();
         self.active.insert(consent.review.target.key(), consent);
         Ok(telemetry)
+    }
+
+    fn next_instance_for(&self, target: Target) -> Result<u64, String> {
+        if self.active.len() == MAX_APPROVALS && !self.active.contains_key(&target.key()) {
+            return Err("This project has reached its active custom device limit.".into());
+        }
+        self.next_instance
+            .checked_add(1)
+            .ok_or_else(|| "Custom DSP instance IDs are exhausted.".into())
     }
 
     fn build_consent(
@@ -735,6 +723,10 @@ impl Approvals {
                 needed: contains_custom(document),
                 ..Plan::default()
             };
+            // Offline copies explicitly discard the wall clock. The desktop
+            // test harness drives synthetic callbacks without a hardware clock.
+            #[cfg(not(test))]
+            plan.programs.enable_realtime_deadlines();
             for (instance, row, review, program, samples, telemetry, predecessor) in grants {
                 let Some(stored) = review.stored_at(document, row) else {
                     if predecessor.is_some() {
@@ -1080,3 +1072,5 @@ fn contains_custom(document: &ProjectDocument) -> bool {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::mono_wav;

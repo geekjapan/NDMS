@@ -22,7 +22,8 @@ pub(super) const PACKAGE_LIMIT: usize =
 
 pub(crate) struct DraftFile {
     pub(crate) source: String,
-    pub(crate) samples: Vec<(u8, Vec<u8>)>,
+    // An instrument package defines every slot, including the empty ones.
+    pub(crate) samples: Option<Vec<(u8, Vec<u8>)>>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -64,6 +65,13 @@ fn initial_version() -> String {
 }
 
 impl Package {
+    pub(super) fn keep_metadata(&mut self, previous: Self) {
+        self.id = previous.id;
+        self.author = previous.author;
+        self.version = previous.version;
+        self.description = previous.description;
+    }
+
     pub(super) fn parse(text: &str) -> Result<Self, String> {
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut package: Self =
@@ -138,17 +146,9 @@ impl Package {
         }
         Ok(DraftFile {
             source: source.clone(),
-            samples: loaded,
+            samples: (expected == Kind::Instrument).then_some(loaded),
         })
     }
-}
-
-pub(super) fn write(
-    path: &Path,
-    document: &ndms_project::ProjectDocument,
-    review: &Review,
-) -> Result<(), String> {
-    export(path, &from_project(document, review, &review.source)?)
 }
 
 pub(super) fn from_project(

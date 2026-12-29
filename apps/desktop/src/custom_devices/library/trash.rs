@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::process::{Command, Stdio};
+
 use super::{
     Entry, Library, LibraryDirectory, OsStr, PathBuf, access, changed, io, listing, recheck,
     scan_page, sort,
@@ -32,6 +34,36 @@ impl Library {
     }
 
     pub(crate) fn move_to_trash(&mut self, entry: &Entry) -> Result<(), String> {
+        self.move_to_trash_with(entry, None)
+    }
+
+    pub(crate) fn move_to_system_trash(&mut self, entry: &Entry) -> Result<(), String> {
+        let mut command = if cfg!(target_os = "linux") {
+            let mut gio = Command::new("/usr/bin/gio");
+            gio.args(["trash", "--"]);
+            gio
+        } else if cfg!(target_os = "macos") {
+            // Pass the local path as data, never as Finder script text.
+            let mut finder = Command::new("/usr/bin/osascript");
+            finder.args([
+                "-e",
+                r#"on run argv
+                set savedFile to POSIX file (item 1 of argv)
+                tell application "Finder" to delete savedFile
+            end run"#,
+            ]);
+            finder
+        } else {
+            return Err("Use Library Trash on this system.".into());
+        };
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        self.move_to_trash_with(entry, Some(command))
+    }
+
+    fn move_to_trash_with(&mut self, entry: &Entry, system: Option<Command>) -> Result<(), String> {
         let directory = self
             .directory(false)?
             .filter(|directory| directory.identity() == entry.directory)
@@ -46,11 +78,39 @@ impl Library {
             false,
             "A copy with the same ID is already in Library Trash. Both copies were kept.",
         )?;
+        // Only offer the checked, recoverable Library Trash copy to the OS.
+        // Restoring it in the file manager returns it to Library Trash.
+        if let Some(mut command) = system {
+            command.arg(trash.path().join(&entry.file));
+            #[cfg(test)]
+            let accepted = self.mock_system_trash.is_some_and(|run| run(&command));
+            #[cfg(not(test))]
+            let accepted = command.status().is_ok_and(|status| status.success());
+            if trash.exists(&entry.file).map_err(access)? {
+                let mut staged = entry.clone();
+                staged.directory = trash.identity();
+                super::recheck_index(&trash, &staged)?;
+                move_entry(
+                    &trash,
+                    &staged,
+                    &directory,
+                    false,
+                    "A different copy is in the library. The original is in Library Trash.",
+                )?;
+                return Err(
+                    "System Trash was unavailable. The saved device was returned to the library."
+                        .into(),
+                );
+            }
+            if !accepted {
+                self.entries.retain(|current| current != entry);
+                return Err("Could not confirm the move. Check System Trash and Library Trash, then refresh the library.".into());
+            }
+        }
         self.entries.retain(|current| current != entry);
         if self.recovery.is_some() {
-            self.show_recovery_page(None).map_err(|error| {
-                format!("Saved device moved to Library Trash. Refresh failed: {error}")
-            })?;
+            self.show_recovery_page(None)
+                .map_err(|error| format!("Saved device moved to Trash. Refresh failed: {error}"))?;
         }
         Ok(())
     }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // MIDI Learn parameter dispatch adapted from Nota DAW Team and contributors.
 
+mod custom;
 mod rack;
 mod rhythm;
 
@@ -32,6 +33,7 @@ enum Kind {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ChildPath {
+    Custom(custom::Path),
     Rack(rack::Path),
     Gain(rack::Gain),
     Rhythm(rhythm::Path),
@@ -40,6 +42,7 @@ enum ChildPath {
 impl ChildPath {
     fn label(self) -> String {
         match self {
+            Self::Custom(path) => path.label(),
             Self::Rack(path) => format!("Rack · {}", path.label()),
             Self::Gain(path) => path.label(),
             Self::Rhythm(path) => path.label(),
@@ -53,6 +56,7 @@ impl ChildPath {
         id: DeviceId,
     ) -> Option<Vec<Parameter>> {
         match self {
+            Self::Custom(path) => path.read(session, track, id),
             Self::Rack(path) => path.read(session, id),
             Self::Gain(path) => path.read(session, id).map(|parameter| vec![parameter]),
             Self::Rhythm(path) => path.read(session, track, id),
@@ -149,6 +153,7 @@ impl Target {
 
     pub(super) fn child_edit(self, value: f64) -> Option<ndms_session::Command> {
         Some(match self.child? {
+            ChildPath::Custom(path) => path.command(self.id, value),
             ChildPath::Rack(path) => path.command(self.id, self.index, value),
             ChildPath::Gain(path) => path.command(self.id, value),
             ChildPath::Rhythm(path) => path.command(self.track, self.index, value),
@@ -248,6 +253,12 @@ pub(in crate::midi_monitor) fn choices(
                 child: None,
                 index: 0,
             };
+            if matches!(stage, DeviceKind::Audio | DeviceKind::Instrument)
+                && crate::custom_devices::kind(stage, node).is_some()
+            {
+                custom::choices(session, host, slot, &mut choices);
+                continue;
+            }
             if stage == DeviceKind::Instrument && kind == 12 {
                 rhythm::choices(session, host, &mut choices);
                 continue;
@@ -289,6 +300,8 @@ pub(super) struct Location {
     rack_gain: Option<rack::Gain>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rhythm_fx: Option<rhythm::Path>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    custom: Option<custom::Path>,
     index: usize,
     parameter: String,
     values: Option<Snapshot>,
@@ -303,6 +316,7 @@ impl Location {
             .map(ChildPath::Rack)
             .or_else(|| self.rack_gain.map(ChildPath::Gain))
             .or_else(|| self.rhythm_fx.map(ChildPath::Rhythm))
+            .or_else(|| self.custom.map(ChildPath::Custom))
     }
 
     pub fn capture(
@@ -329,6 +343,10 @@ impl Location {
             },
             rack_gain: match target.child {
                 Some(ChildPath::Gain(path)) => Some(path),
+                _ => None,
+            },
+            custom: match target.child {
+                Some(ChildPath::Custom(path)) => Some(path),
                 _ => None,
             },
             rhythm_fx: match target.child {

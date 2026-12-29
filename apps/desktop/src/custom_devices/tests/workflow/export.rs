@@ -7,7 +7,7 @@ use ndms_session::Command;
 use serde_json::{Value, json};
 
 use super::{CASES, DeviceKind, Editor, MemoryStorage, ProgramDigest, device, mono_wav, project};
-use crate::custom_devices::{Action, Approvals, Device, import};
+use crate::custom_devices::{Approvals, Device, import, library::Library};
 
 #[test]
 fn f2402_custom_card_writes_saved_device_packages_that_import_as_untrusted_drafts() {
@@ -126,9 +126,12 @@ fn f2402_custom_card_writes_saved_device_packages_that_import_as_untrusted_draft
             use base64::{Engine, engine::general_purpose::STANDARD};
             expected["samples"] = json!([fingerprint, "", fingerprint]);
             expected["sampleData"] = json!({ (&fingerprint): STANDARD.encode(&wav) });
-            assert_eq!(package.samples, [(0, wav.clone()), (2, wav.clone())]);
+            assert_eq!(
+                package.samples.unwrap(),
+                [(0, wav.clone()), (2, wav.clone())]
+            );
         } else {
-            assert!(package.samples.is_empty());
+            assert!(package.samples.is_none());
         }
         assert_eq!(json, expected);
         imported.click(label);
@@ -145,7 +148,11 @@ fn f2402_custom_card_writes_saved_device_packages_that_import_as_untrusted_draft
         assert!(
             super::text_positions(
                 &validated,
-                "Draft validated. Save it to the project, then review it for playback.",
+                if stage == DeviceKind::Midi {
+                    "Draft validated. Save it to the project, then review it for playback."
+                } else {
+                    "Draft validated. Review and apply it now, or save without approval."
+                },
             )
             .next()
             .is_some()
@@ -201,20 +208,12 @@ fn f2402_device_export_refuses_stale_missing_mismatched_and_occupied_inputs() {
     let stamp = session.stamp();
     let destination = root.join("Refused.notadevice");
     let mut approvals = Approvals::default();
-    let mut failure =
+    let library = Library::default();
+    let failure =
         |session: &ndms_session::ProjectSession, target: Device, stamp, path: &std::path::Path| {
-            approvals
-                .apply(
-                    session,
-                    Action::Export {
-                        stamp,
-                        device: target,
-                        path: path.to_owned(),
-                        reviewed: None,
-                    },
-                )
-                .err()
-                .expect("export must be refused")
+            library
+                .export_device(session, stamp, target, None, path)
+                .unwrap_err()
         };
     assert!(failure(&session, audio, original_stamp, &destination).contains("changed"));
     assert!(
@@ -305,25 +304,16 @@ fn f2402_device_export_refuses_stale_missing_mismatched_and_occupied_inputs() {
         )
         .contains("Unexpected bundle path")
     );
-    let reviewed = super::super::inspect(&mut Approvals::default(), &session, DeviceKind::Audio);
+    let reviewed = super::super::inspect(&mut approvals, &session, DeviceKind::Audio);
     let original = fs::read_to_string(&source).unwrap();
     fs::write(
         &source,
         format!("{original}\n// Text changed after inspection"),
     )
     .unwrap();
-    let changed = Approvals::default()
-        .apply(
-            &session,
-            Action::Export {
-                stamp,
-                device: audio,
-                path: destination.clone(),
-                reviewed: Some(reviewed),
-            },
-        )
-        .err()
-        .expect("stale inspection must be refused");
+    let changed = library
+        .export_device(&session, stamp, audio, Some(&reviewed), &destination)
+        .unwrap_err();
     assert!(changed.contains("saved inputs changed"));
     fs::write(&source, original).unwrap();
     assert!(!destination.exists());
@@ -334,4 +324,194 @@ fn f2402_device_export_refuses_stale_missing_mismatched_and_occupied_inputs() {
     assert_eq!(session.stamp(), stamp);
     assert!(session.can_undo());
     assert!(!approvals.has_remembered());
+}
+
+#[test]
+fn f2402_package_replaces_all_sample_slots_but_source_edits_keep_them() {
+    use crate::custom_devices::Review;
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("Instrument.nota");
+    project(&path);
+    let file = temp.path().join("Import.notadevice");
+    let js = temp.path().join("Source.js");
+    let source = "const a = sample(); const b = sample(); export default device({kind:'instrument',voice:{process(){return [a.read(0), b.read(0)];}}});";
+    fs::write(&js, source).unwrap();
+    let wav = mono_wav();
+    let digest = ProgramDigest::of(&wav);
+    let original = *digest.as_bytes();
+    let mut package = json!({
+        "format":"nota.device","formatVersion":1,"id":"00000000-0000-4000-8000-000000000001",
+        "kind":"instrument","source":source,
+    });
+    for (input, expected) in [
+        (&js, [original, [0; 32]]),
+        (&file, [[0; 32]; 2]),
+        (&file, [[0; 32], original]),
+    ] {
+        let mut editor = Editor::open(&path);
+        let stage = DeviceKind::Instrument;
+        let target = device(editor.session(), stage);
+        let read = |editor: &Editor| Review::read(editor.session(), target).unwrap();
+        if expected[1] == original {
+            package["samples"] = json!(["", digest.to_string()]);
+            package["sampleData"] = json!({(digest.to_string()): STANDARD.encode(&wav)});
+        }
+        fs::write(&file, package.to_string()).unwrap();
+        editor.click("Custom Instrument");
+        editor.click("Inspect saved source");
+        editor.click("Edit source");
+        editor.click("Load DSP file into draft…");
+        editor.picked_file = Some(input.clone());
+        editor.frame(vec![]);
+        editor.click("Validate draft");
+        let before = editor.session().stamp();
+        editor.click("Save source");
+        assert_eq!(editor.session().stamp().revision, before.revision + 1);
+        assert_eq!(read(&editor).samples[..2], expected);
+        assert!(!editor.approved(stage, 0));
+        editor.frame(vec![]);
+        editor.frame(vec![]);
+        editor.click("Approve this version");
+        editor.frame(vec![]);
+        let output = editor.render()[0];
+        assert_eq!(output[0] > 0.0, expected[0] == original);
+        assert_eq!(output[1] > 0.0, expected[1] == original);
+        editor.app.dispatch(crate::Action::Undo, &editor.ctx);
+        assert_eq!(read(&editor).samples[0], original);
+        assert_eq!(read(&editor).source, super::super::INSTRUMENT);
+        editor.app.dispatch(crate::Action::Redo, &editor.ctx);
+        assert_eq!(read(&editor).samples[..2], expected);
+        assert!(!editor.approved(stage, 0));
+    }
+}
+
+#[test]
+fn f2402_card_export_keeps_matching_metadata_but_embeds_current_slots() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    let project_path = root.join("Current.nota");
+    project(&project_path);
+    let mut editor = Editor::open(&project_path);
+    let library = &mut editor.app.browser.saved_devices;
+    library.configure(Some(&root)).unwrap();
+    let source = "const hit=sample(); export default device({name:'Test pulse',kind:'instrument',voice:{process(){return hit.read(0);}}});";
+    let original = json!({
+        "format":"nota.device", "formatVersion":1, "id":"00000000-0000-4000-8000-000000000020",
+        "kind":"instrument", "source":source, "name":"Test pulse", "version":"3",
+        "description":"A short pulse", "author":"Fixture"
+    });
+    let input = root.join("Original.notadevice");
+    fs::write(&input, original.to_string()).unwrap();
+    library.import(&input).unwrap();
+    let instrument = device(editor.session(), DeviceKind::Instrument);
+    let digest = ProgramDigest::of(&mono_wav()).to_string();
+    for (version, matches) in [("Same", true), ("Edited", false)] {
+        editor.app.dispatch(
+            crate::Action::Commands(vec![Command::SetCustomDeviceSource {
+                device: instrument.id,
+                source: if matches {
+                    source.to_owned()
+                } else {
+                    source.replace("read(0)", "read(1)")
+                },
+            }]),
+            &editor.ctx,
+        );
+        let output = root.join(format!("{version}.notadevice"));
+        editor.click("Custom Instrument");
+        editor.click("Export device…");
+        editor.picked_file = Some(output.clone());
+        editor.frame(vec![]);
+        let package: Value = serde_json::from_slice(&fs::read(output).unwrap()).unwrap();
+        assert_eq!(package["samples"], json!([digest]));
+        assert!(package["sampleData"][&digest].is_string());
+        for field in ["id", "version", "description", "author"] {
+            assert_eq!(
+                package[field] == original[field],
+                matches,
+                "{field}: {}",
+                package[field]
+            );
+        }
+        assert!(!editor.approved(DeviceKind::Instrument, 0));
+    }
+}
+
+#[test]
+fn f2392_apply_reviews_sample_removals_and_uses_only_the_inspected_package() {
+    use crate::custom_devices::Review;
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("Review.nota");
+    project(&path);
+    let mut editor = Editor::open(&path);
+    let stage = DeviceKind::Instrument;
+    let target = device(editor.session(), stage);
+    let before = editor.session().stamp();
+    let wav = mono_wav();
+    let digest = ProgramDigest::of(&wav);
+    let package = temp.path().join("Slots.notadevice");
+    let source = "const a=sample();const b=sample();export default device({kind:'instrument',voice:{process(){return [a.read(0),b.read(0)];}}});";
+    fs::write(
+        &package,
+        json!({
+            "format":"nota.device","formatVersion":1,"id":"00000000-0000-4000-8000-000000000019",
+            "kind":"instrument","source":source,"samples":["",digest.to_string()],
+            "sampleData":{(digest.to_string()): STANDARD.encode(wav)}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    editor.click("Custom Instrument");
+    editor.click("Inspect saved source");
+    editor.click("Edit source");
+    editor.click("Load DSP file into draft…");
+    editor.picked_file = Some(package.clone());
+    editor.frame(vec![]);
+    editor.click("Validate draft");
+    editor.click("Review and apply…");
+    let review = editor.frame(vec![]);
+    for label in [
+        "Sample 1 will be cleared.".to_owned(),
+        format!("Sample 2: {digest}"),
+    ] {
+        assert!(
+            super::text_positions(&review, &label).next().is_some(),
+            "{label}"
+        );
+    }
+    // The draft is a snapshot. A subsequent edit to the file picker input is unrelated.
+    fs::write(
+        package,
+        json!({
+            "format":"nota.device","formatVersion":1,"id":"00000000-0000-4000-8000-000000000019",
+            "kind":"instrument","source":super::super::INSTRUMENT
+        })
+        .to_string(),
+    )
+    .unwrap();
+    editor.click("Approve and apply");
+    editor.frame(vec![]);
+    assert_eq!(editor.session().stamp().revision, before.revision + 1);
+    let applied = Review::read(editor.session(), target).unwrap();
+    assert_eq!(applied.source, source);
+    assert_eq!(applied.samples[..2], [[0; 32], *digest.as_bytes()]);
+    assert!(editor.approved(stage, 0));
+    let frame = editor.render()[0];
+    assert_eq!(frame[0], 0.0);
+    assert!(frame[1] > 0.0);
+    editor.app.dispatch(crate::Action::Undo, &editor.ctx);
+    assert_eq!(
+        Review::read(editor.session(), target).unwrap().samples[..2],
+        [*digest.as_bytes(), [0; 32]]
+    );
+    assert!(!editor.approved(stage, 0));
+    editor.app.dispatch(crate::Action::Redo, &editor.ctx);
+    assert_eq!(
+        Review::read(editor.session(), target).unwrap().samples,
+        applied.samples
+    );
+    assert!(!editor.approved(stage, 0));
 }

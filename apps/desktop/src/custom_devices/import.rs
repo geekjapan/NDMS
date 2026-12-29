@@ -15,7 +15,7 @@ pub(crate) fn draft(path: &Path, expected: Kind) -> Result<DraftFile, String> {
     }
     Ok(DraftFile {
         source: source(path)?,
-        samples: Vec::new(),
+        samples: None,
     })
 }
 

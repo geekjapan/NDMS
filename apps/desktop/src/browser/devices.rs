@@ -106,6 +106,7 @@ pub(super) enum SavedAction {
     LibraryPage(Option<String>),
     ConfirmTrash(SavedEntry),
     Trash(SavedEntry),
+    SystemTrash(SavedEntry),
     OpenTrash(Option<String>),
     Restore(SavedEntry),
 }
@@ -1130,10 +1131,7 @@ impl State {
                                     }
                                     ui.separator();
                                     if ui
-                                        .add_enabled(
-                                            !target.blocked,
-                                            Button::new("Move to Library Trash…"),
-                                        )
+                                        .add_enabled(!target.blocked, Button::new("Move to Trash…"))
                                         .clicked()
                                     {
                                         saved_action =
@@ -1224,22 +1222,32 @@ impl State {
         if let Some(entry) = &self.confirm_trash {
             let modal = egui::Modal::new("confirm-saved-device-trash".into()).show(ctx, |ui| {
                 ui.set_max_width(420.0);
-                ui.heading("Move saved device to Library Trash?");
+                ui.heading("Move saved device to Trash?");
                 ui.label(&entry.name);
-                ui.label("You can restore it from the device browser’s view options.");
+                ui.label("Restore devices from Library Trash in the device browser’s view options.");
                 show_trash_path(ui, library);
-                ui.horizontal_wrapped(|ui| {
+                let (cancel, confirm) = ui.horizontal_wrapped(|ui| {
                     let cancel = ui.button("Cancel");
                     let cancel = project_focus(ui, cancel).clicked();
                     let confirm = ui.button("Move to Library Trash");
-                    let confirm = project_focus(ui, confirm).clicked();
-                    (cancel, confirm)
-                })
-                .inner
+                    (cancel, project_focus(ui, confirm).clicked())
+                }).inner;
+                let system = if cfg!(any(target_os = "linux", target_os = "macos")) {
+                    ui.separator();
+                    ui.label("System Trash can be emptied outside NDMS. Restore there first, then restore from Library Trash.");
+                    let button = ui.button("Move to System Trash");
+                    project_focus(ui, button).clicked()
+                } else {
+                    false
+                };
+                (cancel, confirm, system)
             });
-            let (cancel, confirm) = modal.inner;
+            let (cancel, confirm, system) = modal.inner;
             if confirm {
                 return self.confirm_trash.take().map(SavedAction::Trash);
+            }
+            if system {
+                return self.confirm_trash.take().map(SavedAction::SystemTrash);
             }
             if cancel || modal.should_close() {
                 self.confirm_trash = None;

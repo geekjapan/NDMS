@@ -222,7 +222,8 @@ pub enum RenderError {
 
 type Frame = [f32; 2];
 pub type MonitorSource<'a> = dyn FnMut(usize, u64, &mut [Frame]) -> bool + 'a;
-const MIX_FRAMES: usize = 256;
+/// Maximum frames prepared for each device in a renderer mix block.
+pub const MIX_FRAMES: usize = 256;
 
 /// Readback handles that can be retained after the prepared renderer moves to audio.
 pub struct ModulatorObservers {

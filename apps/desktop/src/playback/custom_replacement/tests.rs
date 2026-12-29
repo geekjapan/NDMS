@@ -130,6 +130,14 @@ impl Player {
     }
 
     fn review(&mut self, source: &str) -> Box<ReplacementReview> {
+        self.review_with_samples(source, None)
+    }
+
+    fn review_with_samples(
+        &mut self,
+        source: &str,
+        samples: Option<custom_devices::SampleSlots>,
+    ) -> Box<ReplacementReview> {
         let stamp = self.session().stamp();
         let Some(Notice::ReplacementReviewed(review)) = self
             .app
@@ -138,7 +146,7 @@ impl Player {
                     stamp,
                     device: self.device,
                     source: source.into(),
-                    samples: Arc::default(),
+                    samples,
                 },
                 &self.ctx,
             )
@@ -153,7 +161,7 @@ impl Player {
     fn queue(&mut self, review: Box<ReplacementReview>) {
         let notice = self
             .app
-            .apply_custom_device_action(Action::ReplaceLive(review), &self.ctx)
+            .apply_custom_device_action(Action::ApplyReviewed(review), &self.ctx)
             .expect("replacement confirmation");
         assert!(matches!(notice, Some(Notice::ReplacementQueued(_))));
     }
@@ -583,7 +591,7 @@ fn f2356_desktop_live_replacement_cancels_stale_review_and_rolls_back_a_claimed_
     assert!(
         player
             .app
-            .apply_custom_device_action(Action::ReplaceLive(stale), &player.ctx)
+            .apply_custom_device_action(Action::ApplyReviewed(stale), &player.ctx)
             .is_err()
     );
     assert_eq!(player.raw_source(), EFFECT_OLD);
@@ -754,7 +762,7 @@ fn f2356_desktop_live_replacement_locks_the_draft_until_callback_accepts_or_reje
         click(&mut player, EFFECT_OLD);
         paste(&mut player, EFFECT_NEW);
         click(&mut player, "Validate draft");
-        click(&mut player, "Review live replacement…");
+        click(&mut player, "Review and apply…");
         click(&mut player, "Approve, save and switch");
         frame(&mut player, Vec::new());
 
@@ -805,5 +813,41 @@ fn f2356_desktop_live_replacement_locks_the_draft_until_callback_accepts_or_reje
             assert_eq!(player.raw_source(), EFFECT_NEW);
             assert!(position(&shapes, "Edit source").is_some());
         }
+    }
+}
+
+#[test]
+fn f2392_live_replacement_fades_old_voices_while_the_next_press_reads_a_sparse_slot() {
+    let mut player = Player::new(DeviceKind::Instrument);
+    let mut first = [[0.0; 2]; 128];
+    player.audio.process(&mut first);
+    let level = first[0][0];
+    assert!(level > 0.0);
+    let source =
+        "const empty=sample(); const hit=sample(); export default device({kind:'instrument',voice:{
+        noteOn(){gain=hit.read(0)*0.25;},process(){return [empty.read(0),gain];}
+    }});";
+    let wav = custom_devices::mono_wav();
+    let digest = ndms_custom::ProgramDigest::of(&wav);
+    let review = player.review_with_samples(source, Some(vec![(1, wav)].into()));
+    assert_eq!(review.successor.samples[..2], [[0; 32], *digest.as_bytes()]);
+    let before = player.session().stamp();
+    player.queue(review);
+    player.wait_for_publication();
+    let mut frames = [[0.0; 2]; 512];
+    for block in frames.chunks_mut(64) {
+        player.audio.process(block);
+        player.app.tick(&player.ctx);
+    }
+    assert_eq!(player.session().stamp().revision, before.revision + 1);
+    assert_eq!(player.raw_source(), source);
+    for (index, [left, right]) in frames.into_iter().enumerate() {
+        let fading = level * (1.0 - index.min(480) as f32 / 480.0);
+        let new = if index >= 256 { level * 2.0 } else { 0.0 };
+        assert!((left - fading).abs() < 1e-6, "frame {index} left {left}");
+        assert!(
+            (right - fading - new).abs() < 1e-6,
+            "frame {index} right {right}"
+        );
     }
 }
