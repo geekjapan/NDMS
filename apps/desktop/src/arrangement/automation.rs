@@ -236,10 +236,12 @@ impl Arrangement {
                         .track(track)
                         .is_some_and(|track| self.lanes.follow(session, Some(track), target))
             }
-            AutomationTarget::Device { .. } => song.tracks.iter().any(|track| {
-                self.automation.shows(self.automation_mode, Some(track.id))
-                    && self.lanes.follow(session, Some(track), target)
-            }),
+            AutomationTarget::Device { .. } | AutomationTarget::RackCustom { .. } => {
+                song.tracks.iter().any(|track| {
+                    self.automation.shows(self.automation_mode, Some(track.id))
+                        && self.lanes.follow(session, Some(track), target)
+                })
+            }
             AutomationTarget::MasterPan | AutomationTarget::MasterVolume
                 if self.master_lane_visible(session)
                     && self.lanes.follow(session, None, target) =>

@@ -30,6 +30,7 @@ pub(super) struct RackInspector {
     loaded: Option<(CacheKey, LoadResult)>,
     pending_focus: Option<(CacheKey, DockControls)>,
     confirmation: Option<ConfirmRackEdit>,
+    pub(super) pending_custom: Option<crate::custom_devices::Action>,
     mapping: Option<(DeviceId, usize)>,
 }
 
@@ -159,6 +160,7 @@ impl RackInspector {
                     chain.track,
                     commands,
                     &mut self.confirmation,
+                    &mut self.pending_custom,
                     &surface,
                 );
                 #[cfg(any(
@@ -232,6 +234,7 @@ impl RackInspector {
                     chain.track,
                     commands,
                     &mut self.confirmation,
+                    &mut self.pending_custom,
                     &surface,
                 );
                 #[cfg(any(
@@ -340,6 +343,7 @@ struct ChildDetails {
     parameters: Result<Vec<Parameter>, String>,
     bypassed: bool,
     may_activate: bool,
+    custom: bool,
     plugin: Option<ndms_plugins::PluginId>,
     sidechain_kind: Option<i32>,
     editor_builtin: Option<i32>,
@@ -486,6 +490,10 @@ impl RackDetails {
                     }
                     if address.kind != DeviceKind::Instrument {
                         child_actions(ui, index, address, child, edit);
+                    }
+                    if child.custom {
+                        edit.show_custom(ui, index, address.slot, child.bypassed);
+                        return;
                     }
                     if let Some(kind) = child.sidechain_kind {
                         edit.sidechain(ui, index, address.slot, kind);
@@ -667,6 +675,7 @@ fn child_device(
     sample: Option<&EmbeddedSample>,
 ) -> ChildDetails {
     let stage = address.kind;
+    let custom = stage == DeviceKind::Audio && child.kind == 28 && child.plugin_id.is_empty();
     let rack = child.payload.rack();
     let mut name = if !child.plugin_id.is_empty() {
         child.plugin_id.clone()
@@ -678,7 +687,7 @@ fn child_device(
             RackKind::Midi => "MIDI Effect Rack",
         }
         .into()
-    } else if stage == DeviceKind::Audio && child.kind == 28 {
+    } else if custom {
         "Custom Audio Effect".into()
     } else if let Some(slug) = registered_slug(stage, child.kind) {
         device_name(slug)
@@ -696,8 +705,8 @@ fn child_device(
         && plugin.is_none()
     {
         Err("Unsupported plug-in. Saved state is retained.".into())
-    } else if stage == DeviceKind::Audio && child.kind == 28 {
-        Err("Custom audio is inactive in racks. Ungroup to review the saved program.".into())
+    } else if custom {
+        Ok(Vec::new())
     } else if child.plugin_id.is_empty() && rack.is_none() {
         if stage == DeviceKind::Instrument && matches!(child.kind, 0..=2 | 5..=11 | 13..=18) {
             let state = child.payload.bytes().filter(|bytes| !bytes.is_empty());
@@ -751,7 +760,8 @@ fn child_device(
                 child.params.get(index).copied()
             }))
         .then_some(child.kind),
-        may_activate,
+        may_activate: may_activate || custom,
+        custom,
         plugin,
         editor_builtin: can_detach.then_some(child.kind),
         can_copy: ndms_session::DeviceSnapshot::supports_rack_child(stage, child),
@@ -809,8 +819,254 @@ mod tests {
 
     use crate::devices_editor::{
         DeviceEditor,
-        tests::{frame, frame_with_events, test_context, text_position},
+        tests::{frame, frame_at_height, frame_with_events, test_context, text_position},
     };
+
+    fn open_rack(session: &ProjectSession, id: ndms_session::DeviceId) -> DeviceEditor {
+        let mut inspector = RackInspector::default();
+        inspector.refresh(
+            session.document(),
+            session.stamp(),
+            Some(Card {
+                id,
+                stage: DeviceKind::Audio,
+                slot: 0,
+                value: &session.document().manifest()["tracks"][0]["devices"][0],
+            }),
+        );
+        let (key, receiver) = inspector.pending.take().unwrap();
+        let details = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        inspector.loaded = Some((key, Ok(details)));
+
+        DeviceEditor {
+            selected: Some(id),
+            racks: inspector,
+            ..DeviceEditor::default()
+        }
+    }
+
+    fn custom_rack_session() -> ProjectSession {
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        session
+            .apply(
+                session.stamp(),
+                &[Command::CreateTrack {
+                    kind: TrackKind::Audio,
+                    name: "Review".into(),
+                }],
+            )
+            .unwrap();
+        let track = session.track_id(0).unwrap();
+        session
+            .apply(
+                session.stamp(),
+                &[Command::InsertDevice {
+                    track,
+                    kind: DeviceKind::Audio,
+                    builtin_kind: 5,
+                    index: 0,
+                }],
+            )
+            .unwrap();
+        let rack = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+        let edit = |edit| Command::EditRack { rack, edit };
+        session
+            .apply(
+                session.stamp(),
+                &[
+                    edit(RackEdit::AddChain {
+                        instrument_kind: None,
+                    }),
+                    edit(RackEdit::AddChild {
+                        chain: 0,
+                        kind: DeviceKind::Audio,
+                        builtin_kind: 28,
+                    }),
+                ],
+            )
+            .unwrap();
+        session
+    }
+
+    #[test]
+    fn f2356_rack_card_reviews_the_saved_effect_before_approval() {
+        use crate::custom_devices::{Action, Target};
+        let session = custom_rack_session();
+        let track = session.track_id(0).unwrap();
+        let rack = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+        let mut editor = open_rack(&session, rack);
+        let ctx = test_context();
+        for title in [
+            "Chain 1",
+            "Custom Audio Effect",
+            "Review saved source",
+            "Approve this version",
+        ] {
+            assert!(editor.poll_custom_action().is_none());
+            let (shapes, _) = frame_at_height(&ctx, &mut editor, &session, track, None, 1400.);
+            let position = text_position(&shapes, title);
+            let (_, commands) =
+                frame_at_height(&ctx, &mut editor, &session, track, Some(position), 1400.);
+            assert!(commands.is_empty());
+        }
+        let Some(Action::Approve { stamp, review }) = editor.poll_custom_action() else {
+            panic!("no approval")
+        };
+        assert_eq!(stamp, session.stamp());
+        assert!(matches!(
+            review.target,
+            Target::Rack {
+                chain: 0,
+                slot: 0,
+                outer_chain: None,
+                ..
+            }
+        ));
+        assert!(review.source.contains("gain: percent(100)"));
+    }
+
+    #[test]
+    fn f2372_rack_slider_shows_its_lane_and_writes_one_drag() {
+        use crate::devices_editor::tests::frame_with_events_at_height;
+        use crate::{Action, Desktop, Workspace, control_automation};
+        use egui::{Event, PointerButton, pos2};
+        let ctx = test_context();
+        ctx.enable_accesskit();
+        let mut app = Desktop::empty(None, vec![]);
+        app.workspace = Some(Workspace::new(
+            custom_rack_session().document().clone(),
+            &ctx,
+            false,
+        ));
+        let session = &app.workspace.as_ref().unwrap().session;
+        let track = session.track_id(0).unwrap();
+        let rack = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+        let before = session.document().manifest().clone();
+        let mut editor = open_rack(session, rack);
+        for title in ["Chain 1", "Custom Audio Effect"] {
+            let (shapes, _) = frame_at_height(&ctx, &mut editor, session, track, None, 1400.);
+            let position = text_position(&shapes, title);
+            frame_at_height(&ctx, &mut editor, session, track, Some(position), 1400.);
+        }
+        let mut frame = |app: &mut Desktop, events| {
+            let session = &app.workspace.as_ref().unwrap().session;
+            let stamp = session.stamp();
+            let (output, commands) =
+                frame_with_events_at_height(&ctx, &mut editor, session, track, events, 1400.);
+            app.record_parameter_drags(&ctx);
+            if !commands.is_empty() {
+                app.dispatch(Action::PanelCommands(stamp, commands), &ctx);
+            }
+            output
+        };
+        let output = frame(&mut app, vec![]);
+        let gain = text_position(&output.shapes, "gain");
+        let slider = output
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .into_iter()
+            .filter(|(_, node)| node.role() == egui::accesskit::Role::Slider)
+            .filter_map(|(_, node)| node.bounds())
+            .filter(|bounds| bounds.y0 > f64::from(gain.y))
+            .min_by(|a, b| a.y0.total_cmp(&b.y0))
+            .expect("gain slider");
+        let at = |fraction: f64| {
+            pos2(
+                (slider.x0 + fraction * (slider.x1 - slider.x0)) as f32,
+                ((slider.y0 + slider.y1) * 0.5) as f32,
+            )
+        };
+        let press = |pos, button, pressed| Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mid = at(0.5);
+        let secondary = PointerButton::Secondary;
+        let primary = PointerButton::Primary;
+        frame(
+            &mut app,
+            vec![
+                Event::PointerMoved(mid),
+                press(mid, secondary, true),
+                press(mid, secondary, false),
+            ],
+        );
+        let show = text_position(&frame(&mut app, vec![]).shapes, "Show automation");
+        frame(
+            &mut app,
+            vec![
+                Event::PointerMoved(show),
+                press(show, primary, true),
+                press(show, primary, false),
+            ],
+        );
+        let (stamp, control_automation::Request::Show(owner, target)) =
+            control_automation::take(&ctx).unwrap()
+        else {
+            panic!("missing lane action")
+        };
+        let workspace = app.workspace.as_mut().unwrap();
+        assert_eq!(workspace.session.stamp(), stamp);
+        assert_eq!(owner, Some(track));
+        assert!(
+            matches!(target,ndms_session::AutomationTarget::RackCustom{rack:id,..} if id==rack)
+        );
+        assert!(workspace.arrangement.reveal_automation_control(
+            &workspace.session,
+            &workspace.song,
+            owner,
+            target
+        ));
+        assert!(workspace.arrangement.follow_automation_control(
+            &workspace.session,
+            &workspace.song,
+            target
+        ));
+        app.dispatch(Action::ToggleTempoRecording, &ctx);
+        app.playback.playing = true;
+        app.playback.beat = 1.;
+        let start = at(0.95);
+        frame(
+            &mut app,
+            vec![Event::PointerMoved(start), press(start, primary, true)],
+        );
+        frame(&mut app, vec![Event::PointerMoved(mid)]);
+        app.playback.beat = 2.;
+        let end = at(0.25);
+        frame(&mut app, vec![Event::PointerMoved(end)]);
+        frame(&mut app, vec![press(end, primary, false)]);
+        let session = &app.workspace.as_ref().unwrap().session;
+        let lane = &session.document().manifest()["tracks"][0]["automation"][0];
+        assert_eq!(lane["target"], 2, "{lane}");
+        assert_eq!(lane["chain"], 0);
+        assert_eq!(lane["slot"], 0);
+        assert_eq!(lane["paramIndex"], 0);
+        let points = lane["points"].as_array().unwrap();
+        assert!(
+            points
+                .iter()
+                .any(|p| p["beat"] == 1. && (0.4..0.6).contains(&p["value"].as_f64().unwrap())),
+            "{points:?}"
+        );
+        assert!(points.last().unwrap()["value"].as_f64().unwrap() < 0.4);
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(
+            app.workspace
+                .as_ref()
+                .unwrap()
+                .session
+                .document()
+                .manifest(),
+            &before
+        );
+    }
 
     #[test]
     fn edits_and_duplicates_a_child_in_a_staged_native_rack() {
@@ -841,32 +1097,11 @@ mod tests {
         session.replace(session.document().with_manifest(manifest).unwrap());
         let track = session.track_id(0).unwrap();
         let id = session.device_id(track, DeviceKind::Audio, 0).unwrap();
-        let mut inspector = RackInspector::default();
-        inspector.refresh(
-            session.document(),
-            session.stamp(),
-            Some(Card {
-                id,
-                stage: DeviceKind::Audio,
-                slot: 0,
-                value: &session.document().manifest()["tracks"][0]["devices"][0],
-            }),
-        );
-        let (key, receiver) = inspector.pending.take().unwrap();
-        let details = receiver
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap()
-            .unwrap();
+        let ctx = test_context();
+        let mut editor = open_rack(&session, id);
+        let details = editor.racks.loaded.as_ref().unwrap().1.as_ref().unwrap();
         assert_eq!(details.chains[0].name, "Test chain");
         assert_eq!(details.chains[0].devices[0].name, "Utility · Bypassed");
-        inspector.loaded = Some((key, Ok(details)));
-
-        let ctx = test_context();
-        let mut editor = DeviceEditor {
-            selected: Some(id),
-            racks: inspector,
-            ..DeviceEditor::default()
-        };
         let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
         let chain = text_position(&shapes, "Test chain");
         frame(&ctx, &mut editor, &session, track, Some(chain));

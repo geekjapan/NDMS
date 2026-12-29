@@ -129,6 +129,12 @@ impl<'a> Owner<'a> {
     }
 
     fn lane_key(&self, lane: &Value) -> Option<LaneKey> {
+        if lane["target"] == 2 && !lane["chain"].is_null() {
+            return custom_devices::rack_lane(lane).map(LaneKey::from);
+        }
+        if lane["target"] == custom_devices::RACK_TARGET {
+            return None;
+        }
         if lane["target"].as_i64() == Some(3) {
             let slot = lane["deviceIndex"].as_i64().unwrap_or(-1);
             if !control_automation::named_slot(lane, slot) {
@@ -222,6 +228,26 @@ impl<'a> Owner<'a> {
                 slot,
                 param,
             }),
+            AutomationTarget::RackCustom { rack, control } => {
+                let host = if let Some(track) = self.id()
+                    && self.session.device_id(track, DeviceKind::Instrument, 0) == Some(rack)
+                {
+                    -1
+                } else {
+                    array(&self.node["devices"])
+                        .iter()
+                        .enumerate()
+                        .position(|(slot, _)| {
+                            (match self.id() {
+                                Some(track) => {
+                                    self.session.device_id(track, DeviceKind::Audio, slot)
+                                }
+                                None => self.session.master_audio_device_id(slot),
+                            }) == Some(rack)
+                        })? as i64
+                };
+                Some(custom_devices::rack_key(host, control).into())
+            }
             AutomationTarget::Device { device, param } => {
                 let track = self.id()?;
                 for (kind, slots) in [
@@ -373,6 +399,71 @@ impl<'a> Owner<'a> {
                     },
                 ))
             })
+            .chain(self.rack_controls(kind, slot, node, index))
+    }
+
+    fn rack_controls(
+        &self,
+        kind: DeviceKind,
+        slot: usize,
+        node: &Value,
+        host: i64,
+    ) -> Vec<(LaneKey, Control)> {
+        use custom_devices::RackOwner;
+        let mut choices = Vec::new();
+        let (owner, rack) = match self.id() {
+            Some(track) => {
+                let Some(id) = self.session.device_id(track, kind, slot) else {
+                    return choices;
+                };
+                (
+                    RackOwner::Track(Device {
+                        track,
+                        id,
+                        stage: kind,
+                    }),
+                    id,
+                )
+            }
+            None => {
+                let Some(id) = self.session.master_audio_device_id(slot) else {
+                    return choices;
+                };
+                (RackOwner::Master(slot), id)
+            }
+        };
+        for (effect, controls) in custom_devices::rack_controls(self.session, owner, node, slot) {
+            let Target::Rack {
+                outer_chain,
+                chain,
+                slot,
+                ..
+            } = effect.location
+            else {
+                continue;
+            };
+            for parameter in &controls.parameters {
+                let control = ndms_session::RackCustomParameter {
+                    outer_chain,
+                    chain,
+                    slot,
+                    parameter: parameter.slot,
+                };
+                choices.push((
+                    custom_devices::rack_key(host, control).into(),
+                    Control {
+                        name: format!("{} · {}", effect.label, parameter.name),
+                        lane: AutomationLane {
+                            target: AutomationTarget::RackCustom { rack, control },
+                            range: [0., 1.],
+                            current: parameter.current,
+                            levels: parameter.levels,
+                        },
+                    },
+                ));
+            }
+        }
+        choices
     }
 
     fn choose(
@@ -606,7 +697,16 @@ impl Row {
         if let Some(control) = owner.base(key) {
             return Some(control);
         }
-        let (kind, slot, _) = key.device()?;
+        let (kind, slot) = if let Address(custom_devices::RACK_TARGET, host, _) = key {
+            if host < 0 {
+                (DeviceKind::Instrument, 0)
+            } else {
+                (DeviceKind::Audio, host as usize)
+            }
+        } else {
+            let (kind, slot, _) = key.device()?;
+            (kind, slot)
+        };
         self.controls(owner, kind, slot)
             .iter()
             .find_map(|(id, control)| (*id == key).then(|| control.clone()))

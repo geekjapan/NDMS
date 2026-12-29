@@ -185,19 +185,40 @@ fn set_device_source(
     device: DeviceId,
     source: &str,
 ) -> Result<(), SessionError> {
+    let pos = device::position(edit, device)?;
+    let current_row = device::get(edit, pos);
+    let kind = custom_kind(pos.kind, current_row)?;
+    let old_state = state(&edit.document, current_row)?;
+    let params = current_row["params"].clone();
+    let state = author_source(edit, kind, source, old_state, &params)?;
+    let (staged, state_path) = edit.document.with_plugin_state(&state.to_bytes())?;
+    let row = object(device::get_mut(edit, pos)?, "custom device")?;
+    row.insert("state".into(), json!(state_path));
+    row.remove("params");
+    row.remove("ndmsCustomInstance");
+    row.remove("ndmsCustomProgram");
+    row.remove("ndmsCustomDisabled");
+    edit.document = std::borrow::Cow::Owned(staged);
+    Ok(())
+}
+
+fn author_source(
+    edit: &mut Candidate<'_>,
+    kind: Kind,
+    source: &str,
+    old_state: Option<SavedState>,
+    params: &Value,
+) -> Result<SavedState, SessionError> {
     if source.len() > SCRIPT_LIMIT || source.contains('\0') || source.contains(SLOT_MARKER) {
         return Err(SessionError::InvalidEdit(
             "invalid custom source or reserved automation-slot marker",
         ));
     }
-    let pos = device::position(edit, device)?;
-    let current_row = device::get(edit, pos);
-    let kind = custom_kind(pos.kind, current_row)?;
-    let old_state = state(&edit.document, current_row)?;
     let prior = if let Some(old_state) = &old_state {
         let previous = source_file(&edit.document, &edit.manifest, old_state)?;
         let (previous_source, slots) = split_slots(&previous)?;
-        let old_program = inspect_bytes(&device_patch::compile(previous_source, &slots)?)?;
+        let (_, old_program) =
+            device_patch::compile_saved(previous_source, &slots, old_state.source_fingerprint())?;
         if old_program.kind != kind {
             return Err(SessionError::InvalidEdit(
                 "saved custom program differs from the device kind",
@@ -234,7 +255,7 @@ fn set_device_source(
         .iter()
         .map(|parameter| {
             let at = |slot: usize| {
-                current_row["params"]
+                params
                     .get(slot)
                     .and_then(Value::as_f64)
                     .map(|value| value.clamp(0.0, 1.0) as f32)
@@ -260,25 +281,60 @@ fn set_device_source(
             .unwrap_or_default()
     });
     let state = SavedState::from_parts(program.source_fingerprint, values, samples)?;
-    let staged = edit
-        .document
-        .with_script_sidecar(&reference, stored.as_bytes())?;
-    let (staged, state_path) = staged.with_plugin_state(&state.to_bytes())?;
+    let staged = edit.document.with_custom_source(&fingerprint, &stored)?;
     let devices = script_rows(&mut edit.manifest, "devices")?;
     if let Some(index) = unique_row(devices, "fingerprint", &fingerprint)? {
-        let device = object(&mut devices[index], "custom source")?;
-        device.insert("file".into(), json!(reference));
+        if devices[index]["file"] != reference {
+            return Err(SessionError::InvalidEdit("conflicting custom source path"));
+        }
     } else {
         devices.push(json!({"fingerprint":fingerprint,"file":reference}));
     }
-    let row = object(device::get_mut(edit, pos)?, "custom device")?;
-    row.insert("state".into(), json!(state_path));
-    row.remove("params");
-    row.remove("ndmsCustomInstance");
-    row.remove("ndmsCustomProgram");
-    row.remove("ndmsCustomDisabled");
     edit.document = std::borrow::Cow::Owned(staged);
-    Ok(())
+    Ok(state)
+}
+
+pub(crate) fn rack_source(
+    edit: &mut Candidate<'_>,
+    child: &mut ndms_racks::Child,
+    source: &str,
+    expected: Option<[u8; 32]>,
+) -> Result<bool, SessionError> {
+    let bytes = custom_child_bytes(child)?;
+    let old = if bytes.is_empty() {
+        None
+    } else {
+        Some(SavedState::from_bytes(bytes)?)
+    };
+    if old.as_ref().map(|saved| *saved.source_fingerprint()) != expected
+        || old
+            .as_ref()
+            .is_some_and(|saved| saved.sample_fingerprints().is_some())
+    {
+        return Err(SessionError::InvalidEdit(
+            "the rack effect changed since the draft was opened",
+        ));
+    }
+    let state = author_source(edit, Kind::Audio, source, old, &json!(child.params))?;
+    let next = state.to_bytes();
+    if bytes == next && child.params.is_empty() {
+        return Ok(false);
+    }
+    child.payload = ndms_racks::Payload::Bytes(next);
+    child.params.clear();
+    Ok(true)
+}
+
+fn custom_child_bytes(child: &ndms_racks::Child) -> Result<&[u8], SessionError> {
+    child
+        .payload
+        .bytes()
+        .filter(|bytes| {
+            child.kind == 28 && child.plugin_id.is_empty() && bytes.len() <= STATE_LIMIT
+        })
+        .ok_or(SessionError::InvalidEdit(
+            "expected a custom rack audio effect",
+        ))
 }
 
 pub(crate) struct CustomControls {
@@ -297,9 +353,32 @@ impl CustomControls {
         let saved = state(document, row)?.ok_or(SessionError::InvalidEdit(
             "custom device has no authored source",
         ))?;
+        Self::from_saved(document, manifest, kind, saved)
+    }
+
+    pub fn rack(
+        document: &ProjectDocument,
+        manifest: &Value,
+        child: &ndms_racks::Child,
+    ) -> Result<Self, SessionError> {
+        let saved = SavedState::from_bytes(custom_child_bytes(child)?)?;
+        if saved.sample_fingerprints().is_some() {
+            return Err(SessionError::InvalidEdit(
+                "unexpected custom effect sample slots",
+            ));
+        }
+        Self::from_saved(document, manifest, Kind::Audio, saved)
+    }
+
+    fn from_saved(
+        document: &ProjectDocument,
+        manifest: &Value,
+        kind: Kind,
+        saved: SavedState,
+    ) -> Result<Self, SessionError> {
         let source = source_file(document, manifest, &saved)?;
         let (source, slots) = split_slots(&source)?;
-        let program = inspect_bytes(&device_patch::compile(source, &slots)?)?;
+        let (_, program) = device_patch::compile_saved(source, &slots, saved.source_fingerprint())?;
         if program.kind != kind || program.source_fingerprint != *saved.source_fingerprint() {
             return Err(SessionError::InvalidEdit(
                 "saved custom program differs from the device state",
@@ -309,6 +388,48 @@ impl CustomControls {
             saved,
             parameters: program.parameters,
         })
+    }
+
+    pub fn rack_value(&self, child: &ndms_racks::Child, slot: u8) -> Result<f32, SessionError> {
+        let parameter = self
+            .parameters
+            .iter()
+            .find(|p| p.slot == slot)
+            .ok_or(SessionError::InvalidEdit("unknown custom rack parameter"))?;
+        Ok(child
+            .params
+            .get(slot as usize)
+            .copied()
+            .map_or_else(|| self.value(&Value::Null, parameter), |v| v.clamp(0., 1.)))
+    }
+
+    pub fn set_rack_value(
+        &self,
+        child: &mut ndms_racks::Child,
+        slot: u8,
+        value: f32,
+    ) -> Result<bool, SessionError> {
+        if !(0.0..=1.0).contains(&value) {
+            return Err(SessionError::InvalidEdit(
+                "invalid normalized custom rack parameter",
+            ));
+        }
+        if self.rack_value(child, slot)? == value {
+            return Ok(false);
+        }
+        let id = self.parameters.iter().find(|p| p.slot == slot).unwrap().id;
+        let mut values = self.saved.values().to_vec();
+        if let Some((_, v)) = values.iter_mut().find(|(key, _)| *key == id) {
+            *v = value;
+        } else {
+            values.push((id, value));
+        }
+        let next = SavedState::from_parts(*self.saved.source_fingerprint(), values, None)?;
+        if let Some(param) = child.params.get_mut(slot as usize) {
+            *param = value;
+        }
+        child.payload = ndms_racks::Payload::Bytes(next.to_bytes());
+        Ok(true)
     }
 
     pub fn value(&self, row: &Value, parameter: &Parameter) -> f32 {

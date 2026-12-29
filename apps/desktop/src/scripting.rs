@@ -1604,7 +1604,13 @@ impl ScriptPanel {
             "Approved Master custom effects",
             "custom-master-approvals",
         );
-        pending.or(approved)
+        let racks = Self::custom_review_list(
+            ui,
+            &reviews.approved_racks,
+            "Approved rack custom effects",
+            "custom-rack-approvals",
+        );
+        pending.or(approved).or(racks)
     }
 
     fn custom_review_list(

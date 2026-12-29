@@ -884,7 +884,7 @@ fn f2356_clearing_an_approved_fault_resumes_dsp_without_changing_trust() {
 }
 
 #[test]
-fn f2356_scripts_reviews_master_and_keeps_nested_racks_inactive() {
+fn f2356_scripts_reviews_master_and_approves_rack_children_individually() {
     use crate::{Desktop, Workspace};
     use eframe::egui::{self, Context, Event, RawInput, Rect, accesskit};
     use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
@@ -895,7 +895,6 @@ fn f2356_scripts_reviews_master_and_keeps_nested_racks_inactive() {
     const MASTER_RACK: &str = "Master · Audio Effect Rack 2 · Chain 1 · Custom Audio Effect 1";
     const NESTED_RACK: &str = "Rack owner · Instrument Rack · Chain 1 (Layer) · Drum Rack · Chain 1 (Pad) · Custom Audio Effect 1";
     const PENDING: &str = "3 custom devices awaiting approval";
-    const LIMIT: &str = "Playback approval is unavailable for this device location.";
 
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path();
@@ -1050,12 +1049,6 @@ fn f2356_scripts_reviews_master_and_keeps_nested_racks_inactive() {
             update
                 .nodes
                 .iter()
-                .any(|(_, node)| node.value() == Some(LIMIT))
-        );
-        assert!(
-            update
-                .nodes
-                .iter()
                 .any(|(_, node)| node.label() == Some(PENDING))
         );
         let (id, source) = update
@@ -1075,12 +1068,27 @@ fn f2356_scripts_reviews_master_and_keeps_nested_racks_inactive() {
             "Source exceeded the narrow viewport for {label}: {:?}",
             source.bounds()
         );
+        click(&mut app, "Approve this version");
+        let approved = frame(&mut app, vec![]);
         assert!(
-            !update
+            approved
                 .nodes
                 .iter()
-                .any(|(_, node)| node.label() == Some("Approve this version"))
+                .any(|(_, node)| node.label() == Some("2 custom devices awaiting approval"))
         );
+        assert!(
+            approved
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Approved rack custom effects"))
+        );
+        assert!(
+            !approved
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Approve and remember on this computer"))
+        );
+        click(&mut app, "Revoke approval");
     }
     assert!(app.devices_detail_visible);
 

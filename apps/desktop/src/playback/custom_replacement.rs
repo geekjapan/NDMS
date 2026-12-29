@@ -7,9 +7,7 @@ use crate::custom_devices::{Notice, ReplacementReview};
 
 impl Playback {
     pub(crate) fn publish_custom_readbacks(&self, ctx: &Context) {
-        if self.playing {
-            self.custom_permissions.publish_readbacks(ctx);
-        }
+        self.custom_permissions.publish_readbacks(ctx, self.playing);
     }
 
     pub(crate) fn preview_custom_parameters<'a>(

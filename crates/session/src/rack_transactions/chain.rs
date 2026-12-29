@@ -199,7 +199,7 @@ fn add_chain(
     Ok(true)
 }
 
-fn at_mut(rack: &mut RackState, chain: usize) -> Result<&mut Chain, SessionError> {
+pub(super) fn at_mut(rack: &mut RackState, chain: usize) -> Result<&mut Chain, SessionError> {
     rack.chains
         .get_mut(chain)
         .ok_or(SessionError::InvalidEdit("unknown rack chain"))

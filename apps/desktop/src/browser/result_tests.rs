@@ -667,8 +667,11 @@ fn custom_rack_preset_roundtrip(source: &str, program: &[u8]) {
         .pending
         .pop()
         .unwrap();
-    assert!(review.location.approvable().is_none());
-    assert_eq!(review.location.saved_source(&session).unwrap(), source);
+    let saved = crate::custom_devices::Review::read(&session, review.location).unwrap();
+    assert_eq!(saved.source, source);
+    let restored = saved.validation.as_ref().unwrap();
+    assert_eq!(restored.source_fingerprint, program.source_fingerprint);
+    assert_eq!(restored.digest, program.digest);
     ndms_engine::Renderer::prepare(session.document(), 48_000)
         .unwrap()
         .render(64, 64)

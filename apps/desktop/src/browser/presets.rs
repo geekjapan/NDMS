@@ -1185,7 +1185,7 @@ impl PresetState {
                     }
                     ui.label(name);
                     ui.label("This replaces the chains, their MIDI assignments and saved device state. Undo restores the previous rack.");
-                    ui.label("External plug-ins need approval again. Custom effects stay bypassed inside the rack.");
+                    ui.label("External plug-ins need approval again. Review each Custom effect and clear its bypass to enable it.");
                     ui.horizontal_wrapped(|ui| {
                         let cancel = ui.button("Cancel");
                         let confirm = ui.button("Replace rack contents");

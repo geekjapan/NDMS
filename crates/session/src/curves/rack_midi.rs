@@ -79,6 +79,7 @@ impl RackMidiLane {
             SessionError::InvalidEdit("invalid rack MIDI automation target"),
         )?;
         Ok(LaneAddress {
+            child: None,
             track: Some(position.track),
             kind: 4,
             device: i64::from(rack_edit::host(position)?),

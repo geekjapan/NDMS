@@ -112,6 +112,20 @@ pub enum RackEdit {
         builtin_kind: i32,
     },
     #[serde(skip)]
+    SetCustomSource {
+        chain: usize,
+        slot: usize,
+        expected: Option<[u8; 32]>,
+        source: String,
+    },
+    #[serde(skip)]
+    SetCustomParameter {
+        chain: usize,
+        slot: usize,
+        parameter: u8,
+        normalized: f32,
+    },
+    #[serde(skip)]
     AddHostedEffect {
         chain: usize,
         plugin_id: crate::PluginId,
@@ -294,7 +308,83 @@ pub(crate) fn apply(
     }
     let mut chain_remap = None;
     let mut reset_slots = None;
+    if let RackEdit::SetChildBypass {
+        chain,
+        slot,
+        kind: DeviceKind::Audio,
+        bypassed: false,
+    } = *edit
+        && let Some(child) = rack.chains.get(chain).and_then(|row| row.effects.get(slot))
+        && child.kind == 28
+    {
+        crate::program_authoring::CustomControls::rack(&batch.document, &batch.manifest, child)?;
+    }
     let changed = match edit {
+        RackEdit::AddChild {
+            chain,
+            kind: DeviceKind::Audio,
+            builtin_kind: 28,
+        } if rack.kind != RackKind::Midi => {
+            let effects = &mut chain::at_mut(rack, *chain)?.effects;
+            if effects.len() >= 1024 {
+                return Err(SessionError::InvalidEdit("rack child capacity reached"));
+            }
+            let mut child = ndms_racks::Child {
+                kind: 28,
+                ..Default::default()
+            };
+            crate::program_authoring::rack_source(
+                batch,
+                &mut child,
+                "export default device({\n  params: { gain: percent(100) },\n  process(l, r) { return [l * gain, r * gain]; }\n});",
+                None,
+            )?;
+            effects.push(child);
+            true
+        }
+        RackEdit::SetCustomSource {
+            chain,
+            slot,
+            expected,
+            source,
+        } => {
+            let child = chain::at_mut(rack, *chain)?
+                .effects
+                .get_mut(*slot)
+                .ok_or(SessionError::InvalidEdit("unknown rack effect"))?;
+            crate::program_authoring::rack_source(batch, child, source, *expected)?
+        }
+        RackEdit::SetCustomParameter {
+            chain,
+            slot,
+            parameter,
+            normalized,
+        } => {
+            let child = chain::at_mut(rack, *chain)?
+                .effects
+                .get_mut(*slot)
+                .ok_or(SessionError::InvalidEdit("unknown rack effect"))?;
+            let controls = crate::program_authoring::CustomControls::rack(
+                &batch.document,
+                &batch.manifest,
+                child,
+            )?;
+            let changed = controls.set_rack_value(child, *parameter, *normalized)?;
+            if changed {
+                ndms_racks::links::CvTarget::Child {
+                    host,
+                    chain: *chain,
+                    slot: *slot as i32,
+                }
+                .set_base(
+                    &mut batch.manifest,
+                    owner,
+                    usize::from(*parameter),
+                    *normalized,
+                );
+            }
+            changed
+        }
         RackEdit::SetChainMidiMapping { .. } => unreachable!(),
         RackEdit::ActivateHostedEffect {
             chain,

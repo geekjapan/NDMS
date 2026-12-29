@@ -739,7 +739,8 @@ impl RackTarget {
                 !matches!(kind, 3 | 19 | 20) && (kind != 4 || self.kind == RackKind::Instrument)
             }
             (RackKind::Audio | RackKind::Instrument | RackKind::Drum, DeviceKind::Audio) => {
-                !matches!(kind, 5 | 28)
+                kind != 5
+                    && (kind != 28 || matches!(source, Source::Builtin(..)))
                     && (self.kind != RackKind::Drum
                         || matches!(self.placement, RackPlacement::Chain(_)))
             }
@@ -980,6 +981,45 @@ mod tests {
         assert_eq!(session.document().manifest(), &before);
         session.redo(session.stamp()).unwrap();
         assert_eq!(session.rack_state(device).unwrap(), rack);
+    }
+
+    #[test]
+    fn f2356_drop_custom_audio_on_instrument_rack_appends_an_unapproved_effect() {
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        session
+            .apply_manual(
+                session.stamp(),
+                &[Command::CreateInstrumentTrack { kind: 3 }],
+            )
+            .unwrap();
+        let track = session.track_id(0).unwrap();
+        let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+        let before = session.rack_state(device).unwrap();
+        let plan = Request {
+            stamp: session.stamp(),
+            source: Source::Builtin(DeviceKind::Audio, 28),
+            target: Target::Rack {
+                track,
+                rack: RackTarget {
+                    device,
+                    outer_chain: None,
+                    kind: RackKind::Instrument,
+                    placement: RackPlacement::NewChain { pad: None },
+                },
+            },
+        }
+        .plan(&session)
+        .unwrap();
+        session.apply_manual(plan.stamp, &plan.commands).unwrap();
+        let after = session.rack_state(device).unwrap();
+        let child = &after.chains[before.chains.len()].effects[0];
+        assert_eq!(child.kind, 28);
+        let mut approvals = crate::custom_devices::Approvals::default();
+        assert_eq!(approvals.reviews(&session).pending.len(), 1);
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.rack_state(device).unwrap(), before);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.rack_state(device).unwrap(), after);
     }
 
     #[test]
