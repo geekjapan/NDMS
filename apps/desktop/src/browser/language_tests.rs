@@ -105,7 +105,7 @@ fn a_language_file_reaches_the_chips_types_counts_and_search() {
 }
 
 /// Names of devices, makers, formats and files. They stay as they are in every language.
-const NAMES: [&str; 21] = [
+const NAMES: [&str; 19] = [
     "Custom instrument",
     "Custom audio effect",
     "Custom MIDI effect",
@@ -124,8 +124,6 @@ const NAMES: [&str; 21] = [
     "AIFF",
     "FLAC",
     "Enter",
-    "Mute",
-    "Solo",
     "synth",
 ];
 

@@ -14,6 +14,8 @@ pub(super) fn japanese(english: &str) -> Option<&'static str> {
         "Map" => "マップ",
         "History" => "履歴",
         "Track inspector" => "トラックインスペクター",
+        "Mute" => "ミュート",
+        "Solo" => "ソロ",
         "Synths" => "シンセ",
         "Keys & physical" => "鍵盤・物理モデル",
         "Drums" => "ドラム",
