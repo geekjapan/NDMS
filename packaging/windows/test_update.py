@@ -36,12 +36,13 @@ def compile_fixture(output):
                 if record["target"]["name"] == "windows_sys" and "@0.61.2" not in record["package_id"]:
                     continue
                 libs[record["target"]["name"]] = path
-    args = ["rustc", "--edition=2024", "--target", triple, "-C", "strip=symbols",
+    args = ["rustc", "--edition=2024", "--cfg", "test", "--target", triple, "-C", "strip=symbols",
             "-L", f"dependency={libs['serde_json'].parent}",
             "-L", f"dependency={test_setup.ROOT}/target/debug/deps"]
     for name in ("windows_sys", "ndms_catalog", "serde_json", "serde", "semver", "tempfile", "ureq"):
         args.extend(["--extern", f"{name}={libs[name]}"])
-    subprocess.run([*args, test_setup.HERE / "fixture.rs", "-o", output], check=True)
+    subprocess.run([*args, test_setup.HERE / "fixture.rs", "-o", output], check=True,
+                   env={**os.environ, "CARGO_PKG_VERSION": "1.0.0"})
 
 
 class Update(test_setup.WineTest):
@@ -88,12 +89,22 @@ class Update(test_setup.WineTest):
         return installer
 
     def stage(self, setup, *args, pin=None, success=True):
-        scratch = Path(tempfile.mkdtemp(dir=self.installed.parent, prefix=".ndms-update-"))
+        scratch = Path(tempfile.mkdtemp(dir=self.installed.parent, prefix="fixture-"))
         candidate = scratch / "NDMS-Update.exe"
         shutil.copyfile(setup, candidate)
         windows_path = "C:\\" + str(candidate.relative_to(self.prefix / "drive_c")).replace("/", "\\")
+        before = set(self.installed.parent.glob(".ndms-update-*"))
         self.wine(self.desktop, windows_path, pin or digest(setup), *args, success=success)
-        return scratch
+        if not success or args in (("cancel",), ("discard",)):
+            self.assertEqual(set(self.installed.parent.glob(".ndms-update-*")), before)
+            return scratch
+        return self.installed.parent / (scratch / "location").read_text()
+
+    def test_approval_cancel_and_discard_leave_no_pending_update(self):
+        self.stage(self.setup, "unapproved", success=False)
+        self.stage(self.setup, "cancel")
+        self.stage(self.setup, "discard")
+        self.assertEqual(digest(self.desktop), digest(self.fixture))
 
     def test_checks_setup_before_running_and_verifies_payload(self):
         rejected = self.stage(self.setup, pin="0" * 64, success=False)

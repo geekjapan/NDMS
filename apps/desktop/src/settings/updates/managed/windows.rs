@@ -237,7 +237,7 @@ fn run(mut command: Command, timeout_ms: u32) -> io::Result<Vec<u8>> {
 }
 
 #[derive(Clone)]
-pub(super) struct Installation {
+pub(crate) struct Installation {
     pub(super) root: PathBuf,
     active: String,
 }
@@ -253,6 +253,11 @@ impl Installation {
         }
         let (_, active) = manifest(&root, CURRENT).ok()?;
         Some(Self { root, active })
+    }
+
+    pub(super) fn staging(&self) -> io::Result<tempfile::TempDir> {
+        self.check()?;
+        super::update_dir(self.root.parent())
     }
 
     pub(super) fn check(&self) -> io::Result<()> {
