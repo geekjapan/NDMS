@@ -745,6 +745,90 @@ fn a_built_in_instrument_control_is_saved_in_the_song_by_its_nota_id() {
     }
 }
 
+// RhythmInstrumentCard.cs 154, 172 and 394 and MacroPanel.cs 168 bind these values.
+#[test]
+fn f1213_every_rhythm_value_learned_into_the_song_moves_only_itself_after_reopen() {
+    use ndms_session::DeviceKind;
+    let mut session = ProjectSession::new(
+        ndms_project::ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39,"tracks":[{"type":1,"name":"Drums","instrument":{"kind":12}}]
+            }))
+            .unwrap(),
+    );
+    let track = session.track_id(0).unwrap();
+    let values = |session: &ProjectSession| {
+        let node = &session.document().manifest()["tracks"][0]["instrument"];
+        crate::devices_editor::learnable_parameters(
+            session.document(),
+            DeviceKind::Instrument,
+            node,
+        )
+        .collect::<Vec<_>>()
+    };
+    let device = |session: &ProjectSession| {
+        let track = session.track_id(0).unwrap();
+        session.device_id(track, DeviceKind::Instrument, 0).unwrap()
+    };
+    let address = |at: usize| [0xb1 + (at / 100) as u8, (at % 100) as u8 + 1];
+    let parameters = values(&session);
+    assert!(parameters.len() > 50);
+    let mut c = controller();
+    frame(
+        &mut c,
+        &session,
+        &context(),
+        Some("Save MIDI Learn in song"),
+    );
+    for (at, (index, name, ..)) in parameters.iter().enumerate() {
+        let target = device::Target::for_card(&session, track, device(&session), *index);
+        c.learn_target(LearnTarget::Device(target.unwrap()));
+        let [status, number] = address(at);
+        let commands = poll(&mut c, &session, &[[status, number, 0]]);
+        assert_eq!(commands.len(), 1, "{name}");
+        session.apply_manual(session.stamp(), &commands).unwrap();
+    }
+    assert_eq!(values(&session), parameters);
+
+    let dir = tempfile::tempdir().unwrap();
+    let copy = ndms_storage::save_as(session.document(), &dir.path().join("Learn.nota")).unwrap();
+    assert_eq!(copy.midi_map_rows().len(), parameters.len());
+    let mut reopened = ProjectSession::new(copy);
+    let mut c = controller();
+    for (at, (index, name, current, low, high)) in parameters.iter().enumerate() {
+        let before = values(&reopened);
+        let [status, number] = address(at);
+        let to = if (current - high).abs() < 1e-6 {
+            0
+        } else {
+            127
+        };
+        let commands = poll(&mut c, &reopened, &[[status, number, to]]);
+        assert!(
+            matches!(commands.as_slice(), [Command::SetDeviceParameter { device: id, index: moved, .. }]
+                if *id == device(&reopened) && moved == index),
+            "{name}: {commands:?}"
+        );
+        reopened.apply_manual(reopened.stamp(), &commands).unwrap();
+        for (old, new) in before.iter().zip(values(&reopened)) {
+            if old.0 != *index {
+                assert_eq!(*old, new, "{name} moved {}", old.1);
+                continue;
+            }
+            let expected = if to == 0 { low } else { high };
+            assert!(
+                (new.2 - expected).abs() < 1e-3,
+                "{name}: {} of {expected}",
+                new.2
+            );
+        }
+        reopened.undo(reopened.stamp()).unwrap();
+        assert_eq!(values(&reopened), before, "{name}");
+        // The control goes back too, so the next message is no jump from the undone value.
+        poll(&mut c, &reopened, &[]);
+    }
+}
+
 #[test]
 fn mcp_surface_selection_requires_the_exact_saved_profile_and_shared_physical_input() {
     use crate::midi_monitor::Monitor;
