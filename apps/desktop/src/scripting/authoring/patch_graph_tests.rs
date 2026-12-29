@@ -1270,3 +1270,52 @@ fn f2310_editor_shortcuts_keep_failed_run_logs_and_clear_console() {
     app.click("Clear console");
     assert!(!app.sees("stage 11"));
 }
+
+#[test]
+#[ignore = "requires sibling ndms-script-host"]
+fn f2344_failed_run_reveals_the_box_and_preserves_the_json() {
+    let mut app = Headless::new();
+    app.click("New tool patch");
+    let patch = json!({
+        "format":"nota.patch","kind":"tool","formatVersion":1,
+        "meta":{"name":"Mapped"},
+        "blocks":[
+            {"id":"start","type":"event.run"},
+            {"id":"trace","type":"logic.print","params":{"value":"printed"}},
+            {"id":"bad-id","type":"op.set_tempo","params":{"bpm":"invalid"}}
+        ],
+        "wires":[{"from":"start.fired","to":"trace.run"},{"from":"trace.done","to":"bad-id.run"}],
+        "layout":{"bad-id":[-101,800]}
+    })
+    .to_string();
+    let asset = &mut app.panel.draft.as_mut().unwrap().asset;
+    asset.name = "Mapped".into();
+    asset.source = patch.clone();
+    app.click("Save and continue");
+    app.click("Approve these bytes");
+    app.wait_for("Run script");
+    let before = app.session.stamp();
+    app.click("Run script");
+    app.wait_for("Failed block bad-id");
+    let draft = app.panel.draft.as_ref().unwrap();
+    assert_eq!(draft.patch_graph.failed.as_deref(), Some("bad-id"));
+    assert_eq!(draft.error_line, None);
+    assert_eq!(draft.asset.source, patch);
+    assert_eq!(app.session.stamp(), before);
+    assert_eq!(
+        review_session_script(&app.session, 0).unwrap().source(),
+        patch
+    );
+    app.click("JSON source");
+    app.type_into("Tool patch JSON", " ");
+    assert!(
+        app.panel
+            .draft
+            .as_ref()
+            .unwrap()
+            .patch_graph
+            .failed
+            .is_none()
+    );
+    assert!(app.panel.review.is_none());
+}

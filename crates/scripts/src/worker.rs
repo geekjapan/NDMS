@@ -216,6 +216,13 @@ fn evaluate(mut request: Request) -> Outcome<Failure> {
     }
     let mut state = state.borrow_mut();
     if let Some(reason) = state.rejected {
+        if state.local_run
+            && let Err(Failure::Source(mut diagnostic)) = result
+            && diagnostic.message == reason
+        {
+            diagnostic.log = std::mem::take(&mut state.log);
+            return Err(Failure::Source(diagnostic));
+        }
         return Err(reason.into());
     }
     if (state.history.is_some() || state.transport_action.is_some())

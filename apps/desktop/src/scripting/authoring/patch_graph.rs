@@ -96,6 +96,7 @@ pub(super) struct Editor {
     selected: Option<String>,
     output: Option<(String, &'static str)>,
     field: Option<(String, String)>,
+    pub(super) failed: Option<String>,
     error: Option<&'static str>,
     preview: Option<Result<String, String>>,
     undo: VecDeque<Snapshot>,
@@ -322,7 +323,16 @@ impl Editor {
         self.reset_transient();
     }
 
+    pub(super) fn mark_failed(&mut self, id: String) {
+        self.selected = Some(id.clone());
+        self.failed = Some(id);
+        self.board.reveal = true;
+        self.field = None;
+        self.output = None;
+    }
+
     pub(super) fn tools_changed(&mut self) {
+        self.failed = None;
         self.preview = None;
     }
 
@@ -332,6 +342,7 @@ impl Editor {
         self.output = None;
         self.field = None;
         self.error = None;
+        self.failed = None;
         self.preview = None;
     }
 
@@ -461,6 +472,9 @@ impl Editor {
                 }
             }
         });
+        if let Some(id) = &self.failed {
+            ui.colored_label(theme::DANGER, format!("Failed block {id}"));
+        }
         let mut graph = match Graph::parse(source, name) {
             Ok(graph) => graph,
             Err(error) => {
@@ -581,6 +595,7 @@ impl Editor {
                 });
                 self.redo.clear();
                 self.error = None;
+                self.failed = None;
                 self.preview = None;
             } else {
                 self.error = Some("Edited patch exceeds its source size limit.");

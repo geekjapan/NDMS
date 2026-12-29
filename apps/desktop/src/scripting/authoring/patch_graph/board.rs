@@ -179,7 +179,8 @@ impl Editor {
                 .filter(|reason| {
                     reason.starts_with(&format!("script rejected: patch block {id:?}:"))
                 });
-            let color = if error.is_some() {
+            let failed = error.is_some() || self.failed.as_deref() == Some(id);
+            let color = if failed {
                 theme::DANGER
             } else if selected {
                 theme::AMBER
@@ -193,7 +194,7 @@ impl Editor {
                     body,
                     4.,
                     theme::PANEL,
-                    Stroke::new(if selected || error.is_some() { 2. } else { 1. }, color),
+                    Stroke::new(if selected || failed { 2. } else { 1. }, color),
                     StrokeKind::Inside,
                 );
                 painter.rect_filled(

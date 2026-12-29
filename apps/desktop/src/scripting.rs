@@ -219,6 +219,7 @@ struct Review {
     library_checked: Option<std::time::Instant>,
     page: usize,
     source_error: Option<SourceErrorMark>,
+    failed_block: Option<String>,
     arguments: String,
     approval: Option<ScriptHost>,
     inspection: Option<ScriptInspection>,
@@ -575,6 +576,7 @@ impl Review {
             library_checked: None,
             page: 0,
             source_error: None,
+            failed_block: None,
             arguments: "{}".into(),
             approval: None,
             inspection: None,
@@ -1785,7 +1787,10 @@ impl ScriptPanel {
             if self.pending.is_some() {
                 return "Running";
             }
-            if review.validation_error.is_some() || review.source_error.is_some() {
+            if review.validation_error.is_some()
+                || review.source_error.is_some()
+                || review.failed_block.is_some()
+            {
                 return "Error";
             }
             if let Some(inspection) = &review.inspection {
@@ -2905,6 +2910,7 @@ impl ScriptPanel {
                 let can_draft = matches!(intent, Intent::Run | Intent::RunWithSources(_));
                 if let Some(review) = &mut self.review {
                     review.source_error = None;
+                    review.failed_block = None;
                 }
                 if let Some(draft) = &mut self.draft {
                     draft.clear_error();
@@ -3506,19 +3512,37 @@ impl ScriptPanel {
                 if pending.cancel.is_cancelled() {
                     return "Script run cancelled.".into();
                 }
+                let line = diagnostic.line.get() as usize;
                 if matches!(
                     pending.purpose,
                     Purpose::Run | Purpose::Inspect | Purpose::Annotation(_)
                 ) && let Ok(review) = self.verified_review(session)
-                    && review.bundle.kind() == BundleScriptKind::JavaScript
-                    && review.mark_source_error(diagnostic.line.get() as usize)
                 {
-                    self.console
-                        .record(&diagnostic.log, &diagnostic.to_string(), true);
-                    if let Some(draft) = &mut self.draft {
-                        draft.mark_error(diagnostic.line.get() as usize);
+                    if review.bundle.kind() == BundleScriptKind::ToolPatch {
+                        // The reported line belongs to generated JavaScript, never to the JSON.
+                        let bundle = review.bundle.clone();
+                        let tools = self.tools_for(&bundle);
+                        if let Some(id) =
+                            ndms_scripts::tool_patch_block_at(bundle.source(), &tools, line)
+                        {
+                            let message =
+                                format!("Failed block {id} (generated JavaScript {diagnostic})");
+                            self.console.record(&diagnostic.log, &message, true);
+                            self.review.as_mut().expect("verified review").failed_block =
+                                Some(id.clone());
+                            if let Some(draft) = &mut self.draft {
+                                draft.mark_failed_block(id);
+                            }
+                            return message;
+                        }
+                    } else if review.mark_source_error(line) {
+                        self.console
+                            .record(&diagnostic.log, &diagnostic.to_string(), true);
+                        if let Some(draft) = &mut self.draft {
+                            draft.mark_error(line);
+                        }
+                        return ScriptError::Source(diagnostic).to_string();
                     }
-                    return ScriptError::Source(diagnostic).to_string();
                 }
                 ScriptError::Rejected(diagnostic.message).to_string()
             })

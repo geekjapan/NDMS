@@ -108,7 +108,12 @@ fn kind_label(kind: &ScriptAssetKind) -> &'static str {
 }
 
 impl Draft {
+    pub(super) fn mark_failed_block(&mut self, id: String) {
+        self.patch_graph.mark_failed(id);
+    }
+
     pub(super) fn clear_error(&mut self) {
+        self.patch_graph.failed = None;
         self.check = None;
         self.error_line = None;
     }
@@ -978,6 +983,9 @@ impl ScriptPanel {
             {
                 if review.bundle == *original {
                     draft.error_line = review.source_error.as_ref().map(|error| error.line);
+                    if let Some(id) = &review.failed_block {
+                        draft.mark_failed_block(id.clone());
+                    }
                 }
                 review.revoke();
                 self.review = None;

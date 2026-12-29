@@ -350,6 +350,7 @@ struct Graph<'a> {
     values: BTreeMap<Endpoint<'a>, Endpoint<'a>>,
     visit_budget: usize,
     destructive: bool,
+    origins: Option<Vec<(usize, &'a str)>>,
 }
 
 #[derive(Clone)]
@@ -377,7 +378,7 @@ impl<'a> FlowScope<'a> {
 }
 
 pub(crate) fn compile(source: &str) -> Result<String, ScriptError> {
-    let (script, _) = lower(source, false, &[])?;
+    let (script, _, _) = lower(source, false, &[], None)?;
     script.ok_or(ScriptError::Input("patch requires unsupported user tools"))
 }
 
@@ -412,7 +413,7 @@ fn check(
     tools: &[Arc<CallableTool>],
 ) -> Result<(Option<String>, String), ScriptError> {
     crate::Fingerprint::of(source)?;
-    let (script, meta) = lower(source, review, tools)?;
+    let (script, meta, _) = lower(source, review, tools, None)?;
     let name = meta.name.trim();
     if name.encode_utf16().count() > 48
         || name.chars().any(char::is_control)
@@ -426,11 +427,23 @@ fn check(
     ))
 }
 
+/// Find the box that emitted a one-based JavaScript source line. Never
+/// inject labels or IDs into executable script text to recover a location.
+pub fn tool_patch_block_at(
+    source: &str,
+    tools: &[Arc<CallableTool>],
+    line: usize,
+) -> Option<String> {
+    crate::Fingerprint::of(source).ok()?;
+    lower(source, false, tools, Some(line)).ok()?.2
+}
+
 fn lower(
     source: &str,
     review: bool,
     tools: &[Arc<CallableTool>],
-) -> Result<(Option<String>, Meta), ScriptError> {
+    line: Option<usize>,
+) -> Result<(Option<String>, Meta, Option<String>), ScriptError> {
     let patch: Patch = serde_json::from_str(source)?;
     if patch.format != "nota.patch" || patch.format_version != 1 || patch.kind != "tool" {
         return Err(ScriptError::Input("expected a Nota v1 tool patch"));
@@ -445,6 +458,7 @@ fn lower(
         values: BTreeMap::new(),
         visit_budget: MAX_EDITS * 4,
         destructive: false,
+        origins: line.map(|_| Vec::new()),
     };
     for tool in tools {
         if graph
@@ -557,7 +571,7 @@ fn lower(
         }
     }
     if unresolved {
-        return Ok((None, patch.meta));
+        return Ok((None, patch.meta, None));
     }
     let mut output = String::new();
     let mut limits = String::new();
@@ -592,6 +606,11 @@ fn lower(
         )
         .unwrap();
         output.push_str(&limits);
+        if let Some(map) = &mut graph.origins {
+            for (offset, _) in map {
+                *offset += output.len();
+            }
+        }
         output.push_str(&body);
         output.push_str("}});\n");
     }
@@ -609,7 +628,18 @@ fn lower(
     if output.len() > MAX_SOURCE {
         return Err(ScriptError::Input("compiled source exceeds its size limit"));
     }
-    Ok((Some(output), patch.meta))
+    let origin = line.and_then(|line| {
+        let offset = match line {
+            0 => return None,
+            1 => 0,
+            _ => crate::javascript_line_breaks(&output).nth(line - 2)?,
+        };
+        graph
+            .origins?
+            .into_iter()
+            .find_map(|(start, id)| (start == offset).then(|| id.to_owned()))
+    });
+    Ok((Some(output), patch.meta, origin))
 }
 
 impl<'a> Graph<'a> {
@@ -648,6 +678,9 @@ impl<'a> Graph<'a> {
                 return Err(invalid(id, "event wires form a cycle"));
             }
             scope.path.push(id);
+            if let Some(map) = &mut self.origins {
+                map.push((out.len(), id));
+            }
             let block = self.block(id)?;
             match block.kind.as_str() {
                 "logic.print" => {
@@ -671,6 +704,9 @@ impl<'a> Graph<'a> {
                         "for (let i_{name} = 0; i_{name} < {length}; i_{name}++) {{"
                     )
                     .unwrap();
+                    if let Some(map) = &mut self.origins {
+                        map.push((out.len(), id));
+                    }
                     out.push_str(
                         "if (--remaining < 0) throw Error('Patch iteration limit exceeded');\n",
                     );
