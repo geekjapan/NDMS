@@ -52,7 +52,7 @@ impl Package {
 type Receipt = BTreeMap<Package, Vec<(u64, String)>>;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct Inventory {
+pub(in crate::analysis) struct Inventory {
     receipt: Receipt,
     pub(super) status: BTreeMap<Package, AssetStatus>,
     pub(super) pair: Option<DecoderPair>,

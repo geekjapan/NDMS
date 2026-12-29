@@ -23,6 +23,7 @@ enum Update {
 }
 
 pub(super) struct Worker {
+    folder: PathBuf,
     cancel: Arc<Cancellation>,
     queries: mpsc::SyncSender<String>,
     updates: mpsc::Receiver<Update>,
@@ -42,6 +43,7 @@ impl Worker {
         let (queries, input) = mpsc::sync_channel(1);
         let (output, updates) = mpsc::channel();
         let cancel = Arc::new(Cancellation::default());
+        let selected = folder.clone();
         let stop = Arc::clone(&cancel);
         std::thread::Builder::new()
             .name("ndms-manual-search".into())
@@ -51,6 +53,7 @@ impl Worker {
                 }
             })?;
         Ok(Self {
+            folder: selected,
             cancel,
             queries,
             updates,
@@ -139,6 +142,20 @@ fn run(
 }
 
 impl AssistantPanel {
+    pub(crate) fn set_installed_search(&mut self, folder: Option<&std::path::Path>) {
+        if self.installed_search.as_deref() != folder {
+            if let Some(previous) = &self.installed_search
+                && self
+                    .semantic
+                    .as_ref()
+                    .is_some_and(|worker| worker.folder == *previous)
+            {
+                self.semantic = None;
+            }
+            self.installed_search = folder.map(std::path::Path::to_owned);
+        }
+    }
+
     fn poll_manual_model(&mut self) {
         let Some(worker) = self.semantic.as_mut() else {
             return;
@@ -209,6 +226,14 @@ impl AssistantPanel {
                     self.semantic = None;
                 }
             });
+            return;
+        }
+        let folder = if let Some(installed) = &self.installed_search
+            && ui
+                .add(theme::quiet_button("Use installed search model"))
+                .clicked()
+        {
+            Some(installed.clone())
         } else if ui
             .add(theme::quiet_button("Load local search model…"))
             .on_hover_text(format!(
@@ -216,10 +241,14 @@ impl AssistantPanel {
                 runtime.library.name
             ))
             .clicked()
-            && let Some(folder) = crate::chooser::FileDialog::new()
+        {
+            crate::chooser::FileDialog::new()
                 .set_title("Local multilingual-e5-small model and ONNX Runtime")
                 .pick_folder()
-        {
+        } else {
+            None
+        };
+        if let Some(folder) = folder {
             match Worker::start(folder, Duration::from_secs(600)) {
                 Ok(worker) => {
                     self.semantic = Some(worker);
@@ -290,6 +319,7 @@ mod tests {
         let (output, updates) = mpsc::channel();
         let cancel = Arc::new(Cancellation::default());
         panel.semantic = Some(Worker {
+            folder: PathBuf::new(),
             cancel: Arc::clone(&cancel),
             queries,
             updates,

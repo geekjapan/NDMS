@@ -212,6 +212,8 @@ impl Desktop {
                 .arrangement
                 .observe_playback(self.playback.playing);
         }
+        self.assistant
+            .set_installed_search(self.analysis.installed_search_folder());
         self.top(ctx, actions);
         self.footer(ctx, actions);
         let mut mixer_visible = false;
@@ -234,7 +236,7 @@ impl Desktop {
         {
             workspace
                 .editor
-                .set_lilt_model_folder(self.analysis.lilt_model_folder());
+                .set_lilt_models(self.analysis.lilt_models());
             workspace.editor.single_click_adds_note =
                 self.settings.current.piano_roll_single_click_adds_note;
             workspace.editor.label_all_notes = self.settings.current.piano_roll_label_all_notes;
@@ -370,11 +372,16 @@ impl Desktop {
             actions.push(Action::Transition(Transition::Open(path)));
         }
         if self.modal.is_none() && !self.operation_modal_active() {
-            self.downloads.show(
+            if self.downloads.show(
                 ctx,
                 &mut self.downloads_visible,
                 self.settings.preview().ui_language(),
-            );
+            ) {
+                self.downloads_visible = false;
+                self.analysis_visible = true;
+                self.analysis.show_model_manager();
+                ctx.request_repaint();
+            }
             if let Some(roots) = self.downloads.take_sample_roots() {
                 self.browser.set_pack_roots(ctx, roots);
                 self.settings.refresh_catalog_themes(ctx);

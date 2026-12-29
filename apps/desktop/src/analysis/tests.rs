@@ -7,7 +7,7 @@ use ndms_media::Audio;
 
 use super::jobs::{self, Operation, Output};
 
-mod workflow;
+pub(super) mod workflow;
 
 pub(super) fn tone(path: &Path, frequency: f64, length: f64) -> Audio {
     let sample_rate = 44_100;
@@ -146,6 +146,7 @@ fn lilt_analysis_folder_rechecks_named_local_assets_before_loading() {
     let mut panel = super::AnalysisPanel::default();
     let assets = jobs::checked_assets(folder.to_owned(), &mut job).unwrap();
     let pins = ndms_analysis::lilt::decoder_pins();
+    let pair = ndms_analysis::lilt::DecoderPair::configured();
     assert_eq!(
         assets.lilt,
         pins.map(|[vibrato, _]| [
@@ -157,11 +158,11 @@ fn lilt_analysis_folder_rechecks_named_local_assets_before_loading() {
         ])
     );
     panel.assets = Some(assets);
-    assert!(panel.lilt_model_folder().is_none());
+    assert!(panel.lilt_models().is_none());
 
     let Some(runtime) = runtime_pin() else {
         assert!(matches!(
-            jobs::open_lilt(folder, &mut job),
+            jobs::open_lilt(folder, pair.as_ref(), &mut job),
             Err(AnalysisError::Runtime)
         ));
         return;
@@ -169,24 +170,24 @@ fn lilt_analysis_folder_rechecks_named_local_assets_before_loading() {
     fs::write(folder.join(runtime.library.name), []).unwrap();
     let Some([vibrato_pin, _]) = pins else {
         assert!(matches!(
-            jobs::open_lilt(folder, &mut job),
+            jobs::open_lilt(folder, pair.as_ref(), &mut job),
             Err(AnalysisError::Asset(AssetStatus::InvalidPin))
         ));
         return;
     };
     assert!(matches!(
-        jobs::open_lilt(folder, &mut job),
+        jobs::open_lilt(folder, pair.as_ref(), &mut job),
         Err(AnalysisError::Asset(AssetStatus::Missing))
     ));
     fs::create_dir(&expression).unwrap();
     assert!(matches!(
-        jobs::open_lilt(folder, &mut job),
+        jobs::open_lilt(folder, pair.as_ref(), &mut job),
         Err(AnalysisError::Asset(AssetStatus::NotAFile))
     ));
     fs::remove_dir(&expression).unwrap();
     fs::write(&expression, []).unwrap();
     assert!(matches!(
-        jobs::open_lilt(folder, &mut job),
+        jobs::open_lilt(folder, pair.as_ref(), &mut job),
         Err(AnalysisError::Asset(AssetStatus::LengthMismatch { expected, actual: 0 }))
             if expected == vibrato_pin.bytes
     ));
@@ -206,16 +207,16 @@ fn lilt_analysis_folder_rechecks_named_local_assets_before_loading() {
         let assets = jobs::checked_assets(folder.to_owned(), &mut job).unwrap();
         assert_eq!(assets.lilt, Some([AssetStatus::Verified; 2]));
         panel.assets = Some(assets);
-        assert!(panel.lilt_model_folder().is_none());
+        assert!(panel.lilt_models().is_none());
         assert!(matches!(
-            jobs::open_lilt(folder, &mut job),
+            jobs::open_lilt(folder, pair.as_ref(), &mut job),
             Err(AnalysisError::Asset(AssetStatus::LengthMismatch { expected, actual: 0 }))
                 if expected == runtime.library.bytes
         ));
     }
     cancellation.cancel();
     assert!(matches!(
-        jobs::open_lilt(folder, &mut job),
+        jobs::open_lilt(folder, pair.as_ref(), &mut job),
         Err(AnalysisError::Cancelled)
     ));
 }

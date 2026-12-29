@@ -778,7 +778,7 @@ impl Desktop {
             browser_visible: false,
             downloads: downloads::Downloads::new(state_root),
             downloads_visible: false,
-            analysis: analysis::AnalysisPanel::default(),
+            analysis: analysis::AnalysisPanel::new(state_root),
             analysis_visible: false,
             editor_visible: false,
             devices_detail_visible: false,

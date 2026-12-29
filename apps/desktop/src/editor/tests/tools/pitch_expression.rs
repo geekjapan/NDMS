@@ -388,6 +388,13 @@ fn notes_lilt_generates_all_layers_and_retakes_one_through_the_notes_workflow() 
     roll.undo();
     assert_eq!(roll.session.document().manifest(), &before);
     assert_eq!(bend_events(&roll, 60), initial_bend);
+    roll.session.redo(roll.session.stamp()).unwrap();
+    assert_eq!(roll.notes(0)[0]["mpe"], baked);
+    roll.session.redo(roll.session.stamp()).unwrap();
+    assert_eq!(
+        roll.notes(0)[0]["mpe"],
+        saved.manifest()["tracks"][0]["midiClips"][0]["notes"][0]["mpe"]
+    );
 }
 
 #[test]

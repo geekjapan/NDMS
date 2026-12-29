@@ -12,13 +12,13 @@ pub(crate) use {
     clip::ClipAnalysis,
     clip_drums::DrumMidiMode,
     clip_midi::MidiMode,
-    jobs::open_lilt,
+    jobs::LiltModels,
     sharing::{SampleCandidate, detect_root},
 };
 
 use std::{
     future::Future,
-    path::{Path, PathBuf},
+    path::PathBuf,
     pin::Pin,
     sync::{Arc, Mutex, mpsc},
     task::{Context as TaskContext, Poll, Wake, Waker},
@@ -42,6 +42,7 @@ use sharing::Sharing;
 
 #[derive(Default)]
 pub(crate) struct AnalysisPanel {
+    models: models::Manager,
     operation: Operation,
     assets: Option<Assets>,
     source: Option<PathBuf>,
@@ -61,6 +62,7 @@ pub(crate) struct AnalysisPanel {
 type Dialog = Pin<Box<dyn Future<Output = Option<Selection>>>>;
 
 enum Selection {
+    Install(models::Import),
     Assets(PathBuf),
     Source(PathBuf),
     Candidates(Vec<PathBuf>),
@@ -69,6 +71,7 @@ enum Selection {
 
 #[derive(Clone, Copy)]
 enum Task {
+    Manage(models::Change),
     Verify,
     Analyze,
     Convert,
@@ -83,6 +86,7 @@ impl Task {
 
     fn label(self) -> &'static str {
         match self {
+            Self::Manage(action) => action.label(),
             Self::Verify => "Checking asset sizes and SHA-256",
             Self::Analyze | Self::Convert | Self::Clip(_) => "Analyzing audio",
             Self::Save => "Writing the new project",
@@ -91,6 +95,7 @@ impl Task {
 }
 
 enum Completed {
+    Managed(Box<models::Inventory>),
     Assets(Assets),
     Analysis(Output),
     McpAnalysis(Result<Box<ndms_session::AudioAnalysisEdit>, ndms_mcp::HostRequestError>),
@@ -115,11 +120,17 @@ impl Wake for Repaint {
 }
 
 impl AnalysisPanel {
-    pub(crate) fn lilt_model_folder(&self) -> Option<&Path> {
+    pub(crate) fn lilt_models(&self) -> Option<LiltModels> {
         let assets = self.assets.as_ref()?;
-        (assets.runtime == Some(AssetStatus::Verified)
-            && assets.lilt == Some([AssetStatus::Verified; 2]))
-        .then_some(assets.folder.as_path())
+        if assets.runtime != Some(AssetStatus::Verified)
+            || assets.lilt != Some([AssetStatus::Verified; 2])
+        {
+            return None;
+        }
+        Some(LiltModels {
+            folder: assets.folder.clone(),
+            pair: self.lilt_pair()?,
+        })
     }
 
     pub(crate) fn show(
@@ -129,14 +140,16 @@ impl AnalysisPanel {
         language: Language,
     ) -> Option<PathBuf> {
         self.poll_worker();
+        self.restore_models(ctx);
         self.poll_dialog(ctx);
         if !*open {
+            self.models.close();
             self.show_conversion_progress(ctx, language);
             return None;
         }
         let mut project = None;
         egui::Window::new("Audio analysis")
-            .default_width(480.0)
+            .default_width(560.0)
             .open(open)
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -145,15 +158,29 @@ impl AnalysisPanel {
                         Operation::Separation,
                         Operation::Similarity,
                     ] {
-                        let previous = self.operation;
                         ui.add_enabled_ui(self.worker.is_none() && self.dialog.is_none(), |ui| {
-                            ui.selectable_value(&mut self.operation, operation, operation.title());
+                            if ui
+                                .selectable_label(
+                                    !self.models.visible && self.operation == operation,
+                                    operation.title(),
+                                )
+                                .clicked()
+                            {
+                                self.models.close();
+                                if self.operation != operation {
+                                    self.operation = operation;
+                                    self.output = None;
+                                    self.saved = None;
+                                    self.error = None;
+                                }
+                            }
                         });
-                        if self.operation != previous {
-                            self.output = None;
-                            self.saved = None;
-                            self.error = None;
-                        }
+                    }
+                    if ui
+                        .selectable_label(self.models.visible, "AI models")
+                        .clicked()
+                    {
+                        self.models.visible = true;
                     }
                 });
                 ui.separator();
@@ -162,6 +189,10 @@ impl AnalysisPanel {
                 }
                 self.show_progress(ui, ctx);
                 ui.add_enabled_ui(self.worker.is_none() && self.dialog.is_none(), |ui| {
+                    if self.models.visible {
+                        self.show_models(ui, ctx);
+                        return;
+                    }
                     self.show_setup(ui, ctx);
                     self.show_output(ui, ctx, &mut project);
                 });
@@ -372,7 +403,9 @@ impl AnalysisPanel {
                 ]
                 .into_iter()
                 .chain(
-                    ndms_analysis::lilt::decoder_pins()
+                    self.lilt_pair()
+                        .as_ref()
+                        .map(|pair| pair.pins())
                         .into_iter()
                         .flatten()
                         .enumerate()
@@ -515,6 +548,7 @@ impl AnalysisPanel {
         };
         self.dialog = None;
         match selection {
+            Some(Selection::Install(import)) => self.install_model(ctx, import),
             Some(Selection::Assets(folder)) => {
                 self.invalidate_model_sharing();
                 self.start(ctx, Task::Verify, move |job| {
@@ -629,6 +663,7 @@ impl AnalysisPanel {
             return;
         }
         match result {
+            Ok(Completed::Managed(installed)) => self.apply_models(*installed),
             Ok(Completed::Assets(assets)) => self.assets = Some(assets),
             Ok(Completed::Analysis(_)) if cancelled => {
                 self.error = Some(AnalysisError::Cancelled.to_string());

@@ -15,14 +15,14 @@ use super::super::{AnalysisPanel, Completed, Selection, Task};
 use super::*;
 
 #[derive(Default)]
-struct Panel {
+pub(in crate::analysis) struct Panel {
     ctx: egui::Context,
-    panel: AnalysisPanel,
+    pub(in crate::analysis) panel: AnalysisPanel,
     open_project: Option<PathBuf>,
 }
 
 impl Panel {
-    fn new() -> Self {
+    pub(in crate::analysis) fn new() -> Self {
         let ui = Self::default();
         crate::theme::install(&ui.ctx);
         ui.ctx.enable_accesskit();
@@ -30,7 +30,7 @@ impl Panel {
         ui
     }
 
-    fn frame(&mut self, event: Option<egui::Event>) -> egui::FullOutput {
+    pub(in crate::analysis) fn frame(&mut self, event: Option<egui::Event>) -> egui::FullOutput {
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -48,7 +48,11 @@ impl Panel {
         })
     }
 
-    fn click(&mut self, frame: &egui::FullOutput, label: &str) -> egui::FullOutput {
+    pub(in crate::analysis) fn click(
+        &mut self,
+        frame: &egui::FullOutput,
+        label: &str,
+    ) -> egui::FullOutput {
         self.frame(Some(egui::Event::AccessKitActionRequest(
             accesskit::ActionRequest {
                 target: node(frame, label).0,
@@ -58,12 +62,12 @@ impl Panel {
         )))
     }
 
-    fn select(&mut self, selection: Selection) -> egui::FullOutput {
+    pub(in crate::analysis) fn select(&mut self, selection: Selection) -> egui::FullOutput {
         self.panel.open_dialog(&self.ctx, ready(Some(selection)));
         self.frame(None)
     }
 
-    fn wait(&mut self) -> egui::FullOutput {
+    pub(in crate::analysis) fn wait(&mut self) -> egui::FullOutput {
         let deadline = Instant::now() + Duration::from_secs(90);
         loop {
             let frame = self.frame(None);
@@ -76,7 +80,10 @@ impl Panel {
     }
 }
 
-fn node<'a>(frame: &'a egui::FullOutput, label: &str) -> (accesskit::NodeId, &'a accesskit::Node) {
+pub(in crate::analysis) fn node<'a>(
+    frame: &'a egui::FullOutput,
+    label: &str,
+) -> (accesskit::NodeId, &'a accesskit::Node) {
     frame
         .platform_output
         .accesskit_update
@@ -84,7 +91,11 @@ fn node<'a>(frame: &'a egui::FullOutput, label: &str) -> (accesskit::NodeId, &'a
         .expect("analysis accessibility tree")
         .nodes
         .iter()
-        .find_map(|(id, node)| (node.label() == Some(label)).then_some((*id, node)))
+        .find_map(|(id, node)| {
+            [node.label(), node.value()]
+                .contains(&Some(label))
+                .then_some((*id, node))
+        })
         .unwrap_or_else(|| panic!("analysis control is missing: {label}"))
 }
 
@@ -177,6 +188,27 @@ fn device_only_sample_loading_needs_a_separate_owner_grant() {
         assert_eq!(owner.panel.mcp_sample_candidate(id).is_some(), approved);
     }
     assert!(!has_tool(&server, "search_samples"));
+}
+
+#[test]
+fn model_manager_lists_the_pinned_packages_without_installing_or_loading_them() {
+    let mut ui = Panel::new();
+    ui.frame(None);
+    let frame = ui.frame(None);
+    ui.click(&frame, "AI models");
+    let frame = ui.frame(None);
+    for label in [
+        "Basic Pitch",
+        "HTDemucs",
+        "multilingual-e5-small",
+        "LILT",
+        "ONNX Runtime 1.23.2",
+    ] {
+        node(&frame, label);
+    }
+    assert!(node(&frame, "Install Basic Pitch…").1.is_disabled());
+    assert!(ui.panel.worker.is_none());
+    assert!(ui.panel.assets.is_none());
 }
 
 #[test]

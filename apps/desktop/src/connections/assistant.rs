@@ -36,6 +36,7 @@ pub(crate) struct AssistantPanel {
     manual_reader: manual::Reader,
     manual_guidance: Option<&'static str>,
     semantic: Option<semantic::Worker>,
+    installed_search: Option<std::path::PathBuf>,
     draft: Draft,
     proposal: Option<Proposal>,
     status: Option<Status>,
