@@ -530,7 +530,12 @@ static TOOLS: &[Tool] = &[
         Transport,
         "Start playback from the current playhead."
     ),
-    tool!("stop", ["core"], Transport, "Stop playback."),
+    tool!(
+        "stop",
+        ["core"],
+        Transport,
+        "Stop playback. During a take the owner must approve, then the recording is finished and added to the project before this returns."
+    ),
     tool!("seek", ["core"], Transport, "Move the playhead to the given song beat.", "beat":"number"),
     tool!("load_device_file", ["devices"], HostChange, "Request owner approval to load an approved mono, stereo or four-channel true-stereo audio reference as the Chamber impulse response.", "trackId":"integer", "deviceIndex":"integer", "path":"string"),
     tool!("group_devices", ["devices"], Change, "Group a contiguous run of built-in devices into a single rack in one undo step.", "trackId":"integer", "midiFirst":"integer?" = -1, "midiCount":"integer?" = 0, "withInstrument":"boolean?" = false, "fxFirst":"integer?" = -1, "fxCount":"integer?" = 0),

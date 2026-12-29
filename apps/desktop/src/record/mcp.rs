@@ -22,6 +22,12 @@ pub(super) struct Authorization {
     track: ndms_session::TrackId,
 }
 
+/// An approved `stop`, answered once the project holds the take.
+pub(super) struct TakeStop {
+    request: HostRequest,
+    recorded: bool,
+}
+
 pub(super) enum Request {
     Mcp(Box<HostRequest>),
     Script(Box<ScriptRecorderRequest>),
@@ -157,6 +163,15 @@ impl Desktop {
 }
 
 impl RecordingState {
+    /// A permission prompt, a count-in or a queued slot has nothing to add to the project yet.
+    fn has_recorded_input(&self) -> bool {
+        if self.slot_take_in_progress() {
+            self.slot_indicators().any(|(_, _, pending)| !pending)
+        } else {
+            self.active_take_journal().is_some() && !self.arrangement_count_in_transport()
+        }
+    }
+
     pub(crate) fn share_slot_capture(&self, view: &mut SessionRuntimeView) {
         for take in self
             .live_slot_takes()
@@ -195,7 +210,50 @@ impl Desktop {
             );
             return;
         };
+        if action == RecorderAction::StopTransport {
+            self.stop_take_for_mcp(ctx, request);
+            return;
+        }
         self.approve_recording_request(ctx, action, Request::Mcp(Box::new(request)));
+    }
+
+    fn stop_take_for_mcp(&mut self, ctx: &Context, request: HostRequest) {
+        if request.is_cancelled() || !self.recording.can_stop() {
+            let stamp = request.expected_stamp();
+            request.finish(Err(HostRequestError::Unavailable), stamp);
+            return;
+        }
+        self.recording.mcp_stop = Some(TakeStop {
+            recorded: self.recording.has_recorded_input(),
+            request,
+        });
+        self.dispatch(crate::Action::Stop, ctx);
+        self.finish_mcp_stop();
+        ctx.request_repaint();
+    }
+
+    pub(super) fn finish_mcp_stop(&mut self) {
+        let Some(stamp) = self.workspace.as_ref().map(|ws| ws.session.stamp()) else {
+            self.recording.mcp_stop = None;
+            return;
+        };
+        let capturing = self.recording.capturing();
+        let Some(TakeStop { request, recorded }) = self
+            .recording
+            .mcp_stop
+            .take_if(|stop| !capturing || stop.request.expected_stamp() != stamp)
+        else {
+            return;
+        };
+        let landed = request.expected_stamp() != stamp;
+        request.finish_at(
+            if landed || !recorded {
+                Ok(HostOutcome::RecorderDone)
+            } else {
+                Err(HostRequestError::TakeNotAdded)
+            },
+            stamp,
+        );
     }
 
     fn approve_recording_request(

@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::*;
-use ndms_mcp::{HostAction, HostOutcome, HostRequestError, RecorderAction, TakeRetryResult};
+use ndms_mcp::{
+    HostAction, HostOutcome, HostRequest, HostRequestError, RecorderAction, TakeRetryResult,
+    TransportCommand,
+};
 
 #[test]
 fn take_controls_are_core_owner_requests_and_keep_the_project_stamp() {
@@ -86,4 +89,200 @@ fn take_controls_are_core_owner_requests_and_keep_the_project_stamp() {
     });
     assert!(replies.next().is_none());
     assert_eq!(session.stamp(), before);
+}
+
+fn recording(
+    server: &mut McpServer,
+    session: &mut ProjectSession,
+    call: impl FnOnce(Client) -> Value + Send,
+    mut review: impl FnMut(&mut McpServer, &mut ProjectSession, HostRequest),
+) -> Value {
+    recorder::wait_for_call(server, session, call, |server, session| {
+        let mut requests = Vec::new();
+        server.poll_during_session_recording(session, TransportView::default(), |_, request| {
+            requests.push(request)
+        });
+        for request in requests {
+            review(server, session, request);
+        }
+    })
+}
+
+fn no_review(_: &mut McpServer, _: &mut ProjectSession, request: HostRequest) {
+    panic!("reached the owner: {:?}", request.action())
+}
+
+fn take_server(session: &mut ProjectSession) -> McpServer {
+    let mut server = McpServer::start_with_toolsets(0, Toolsets::parse("core").unwrap()).unwrap();
+    server.enable_transport_commands(true);
+    server.set_recorder_requests_enabled(true);
+    server.poll(session);
+    server
+}
+
+#[test]
+fn f2195_stop_during_a_take_needs_both_grants_and_returns_the_landed_revision() {
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let mut server = take_server(&mut session);
+    let before = session.stamp();
+    for (transport, recorder) in [(false, false), (false, true), (true, false)] {
+        server.enable_transport_commands(transport);
+        server.set_recorder_requests_enabled(recorder);
+        let refused = recording(
+            &mut server,
+            &mut session,
+            |client| client.tool("stop", json!({}), None),
+            no_review,
+        );
+        if transport {
+            assert_eq!(refused["result"]["isError"], true, "{refused}");
+        } else {
+            assert_eq!(refused["error"]["code"], -32602, "{refused}");
+        }
+    }
+    server.set_recorder_requests_enabled(true);
+    for (tool, args) in [
+        ("play", json!({})),
+        ("seek", json!({"beat":8})),
+        ("set_tempo", json!({"bpm":90})),
+        (
+            "set_loop",
+            json!({"enabled":true,"startBeat":0,"endBeat":4}),
+        ),
+        ("set_time_signature", json!({"numerator":3,"denominator":4})),
+        ("set_metronome", json!({"enabled":true})),
+    ] {
+        let refused = recording(
+            &mut server,
+            &mut session,
+            move |client| client.tool(tool, args, None),
+            no_review,
+        );
+        assert_eq!(refused["result"]["isError"], true, "{tool}: {refused}");
+    }
+    assert_eq!(session.stamp(), before);
+
+    let stale = recording(
+        &mut server,
+        &mut session,
+        |client| {
+            client.tool(
+                "stop",
+                json!({}),
+                Some(&json!({"generation":before.generation,"revision":before.revision + 1})),
+            )
+        },
+        no_review,
+    );
+    assert_eq!(stale["result"]["isError"], true, "{stale}");
+
+    let stopped = recording(
+        &mut server,
+        &mut session,
+        |client| {
+            let stopped = client.tool("stop", json!({}), None);
+            let next = client.tool("get_overview", json!({}), Some(recent(&stopped)));
+            assert!(result(&next).is_object());
+            stopped
+        },
+        |_, session, request| {
+            assert_eq!(
+                request.action(),
+                &HostAction::Recorder(RecorderAction::StopTransport)
+            );
+            assert_eq!(request.expected_stamp(), before);
+            session
+                .apply(
+                    before,
+                    &[Command::CreateTrack {
+                        kind: TrackKind::Audio,
+                        name: "Landed take".into(),
+                    }],
+                )
+                .unwrap();
+            request.finish_at(Ok(HostOutcome::RecorderDone), session.stamp());
+        },
+    );
+    assert!(result(&stopped).is_null());
+    assert_ne!(session.stamp(), before);
+    assert_eq!(*recent(&stopped), json!(session.stamp()));
+
+    let lost = recording(
+        &mut server,
+        &mut session,
+        |client| client.tool("stop", json!({}), None),
+        |_, session, request| {
+            request.finish_at(Err(HostRequestError::TakeNotAdded), session.stamp())
+        },
+    );
+    assert_eq!(lost["result"]["isError"], true, "{lost}");
+    assert_eq!(
+        lost["result"]["content"][0]["text"],
+        HostRequestError::TakeNotAdded.message()
+    );
+
+    let mut stops = 0;
+    let idle = recorder::wait_for_call(
+        &mut server,
+        &mut session,
+        |client| client.tool("stop", json!({}), None),
+        |server, session| {
+            server.poll_with_host_requests(
+                session,
+                TransportView::default(),
+                |_, command| {
+                    assert_eq!(command, TransportCommand::Stop);
+                    stops += 1;
+                    Ok(TransportView::default())
+                },
+                |_, _| panic!("user tool was reached"),
+                |_, request| panic!("reached the owner: {:?}", request.action()),
+            );
+        },
+    );
+    assert!(result(&idle).is_null());
+    assert_eq!(stops, 1);
+}
+
+#[test]
+fn f2195_a_reviewed_stop_outlasts_the_dispatch_deadline_and_ends_with_either_grant() {
+    // Each withdrawal waits past the dispatch deadline, so run them side by side.
+    thread::scope(|scope| {
+        for transport in [true, false] {
+            scope.spawn(move || {
+                let mut session = ProjectSession::new(ProjectDocument::new());
+                let mut server = take_server(&mut session);
+                let mut held = None;
+                let started = Instant::now();
+                let mut withdrawn = None;
+                let reply = recorder::wait_for_call(
+                    &mut server,
+                    &mut session,
+                    |client| client.tool("stop", json!({}), None),
+                    |server, session| {
+                        server.poll_during_session_recording(
+                            session,
+                            TransportView::default(),
+                            |_, request| held = Some(request),
+                        );
+                        if withdrawn.is_none() && started.elapsed() > Duration::from_millis(3300) {
+                            assert!(!held.as_ref().unwrap().is_cancelled());
+                            if transport {
+                                server.enable_transport_commands(false);
+                            } else {
+                                server.set_recorder_requests_enabled(false);
+                            }
+                            withdrawn = Some(Instant::now());
+                        }
+                    },
+                );
+                let withdrawn = withdrawn.expect("the review ended before the grant did");
+                assert!(withdrawn.elapsed() < Duration::from_secs(2), "{reply}");
+                assert_eq!(reply["result"]["isError"], true, "{reply}");
+                let request = held.unwrap();
+                assert!(request.is_cancelled());
+                request.finish_at(Ok(HostOutcome::RecorderDone), session.stamp());
+            });
+        }
+    });
 }
