@@ -869,7 +869,6 @@ impl Processor for Chamber {
         let mut feed_peak = 0.0_f32;
         let feed_target: f32 = if freeze && p[25] < 0.5 { 0.0 } else { 1.0 };
         for frames in frames.chunks_mut(CHUNK) {
-            let mut detector = [0.0_f32; CHUNK];
             let mut conv = [[0.0; 2]; CHUNK];
             let mut algo = [[0.0; 2]; CHUNK];
             let mut algo_input = 0.0_f32;
@@ -885,7 +884,6 @@ impl Processor for Chamber {
                     duck_release
                 };
                 mix.duck_env = detector_coeff.mul_add(mix.duck_env - peak, peak);
-                detector[i] = mix.duck_env;
                 mix.feed = smooth.mul_add(feed_target - mix.feed, mix.feed);
                 let mut feed = frame.map(|sample| sample * mix.feed);
                 feed_peak = feed_peak.max(feed[0].abs()).max(feed[1].abs());
@@ -925,6 +923,13 @@ impl Processor for Chamber {
                     self.algo.reset(false);
                 }
             }
+            // Chamber measures the whole chunk before smoothing its target gain per sample.
+            let duck_target = if duck > 0.01 {
+                let db = linear_to_db(mix.duck_env.max(1.0e-6));
+                db_to_linear(-duck * ((db + 42.0) / 30.0).clamp(0.0, 1.0))
+            } else {
+                1.0
+            };
             for (i, frame) in frames.iter_mut().enumerate() {
                 mix.conv = smooth.mul_add(conv_gain - mix.conv, mix.conv);
                 mix.algo = smooth.mul_add(algo_gain - mix.algo, mix.algo);
@@ -942,13 +947,7 @@ impl Processor for Chamber {
                     mix.bass[1] = mono.mul_add(mix.bass[0] - mix.bass[1], mix.bass[1]);
                     side -= mix.bass[1];
                 }
-                let duck_gain = if duck > 0.01 {
-                    let db = linear_to_db(detector[i].max(1.0e-6));
-                    db_to_linear(-duck * ((db + 42.0) / 30.0).clamp(0.0, 1.0))
-                } else {
-                    1.0
-                };
-                mix.duck_gain = smooth.mul_add(duck_gain - mix.duck_gain, mix.duck_gain);
+                mix.duck_gain = smooth.mul_add(duck_target - mix.duck_gain, mix.duck_gain);
                 mix.wet = smooth.mul_add(wet_mix - mix.wet, mix.wet);
                 mix.dry = smooth.mul_add(dry_mix - mix.dry, mix.dry);
                 mix.output = smooth.mul_add(out_gain - mix.output, mix.output);
