@@ -198,6 +198,15 @@ fn tail(ui: &mut Ui, panel: &mut Panel<'_>, trace: &Trace) {
     let window = fitting_window(&WINDOWS, (pre + if frozen { 2.0 } else { rt }) * 1.15);
     let x = |sec: f64| egui::lerp(rect.x_range(), (sec / window).clamp(0.0, 1.0) as f32);
     let y = |db: f32| egui::lerp(rect.y_range(), (-db / 72.0).clamp(0.0, 1.0));
+    // ReverbViews.cs:128,295-298
+    let hot = plot
+        .drag(ui)
+        .map(|g| g.start)
+        .or_else(|| plot.response.hover_pos())
+        .map(|at| {
+            let dist = |sec, db| (at.x - x(sec)).abs() + (at.y - y(db)).abs() * 0.5;
+            dist(pre, 0.0) <= dist(pre + rt, -60.0)
+        });
     if let Some(g) = plot.drag(ui).filter(|_| !frozen) {
         let dist = |sec, db| (g.start.x - x(sec)).abs() + (g.start.y - y(db)).abs() * 0.5;
         let sec = f64::from((g.at.x - rect.left()) / rect.width()).clamp(0.0, 1.0) * window;
@@ -253,7 +262,8 @@ fn tail(ui: &mut Ui, panel: &mut Panel<'_>, trace: &Trace) {
             [egui::pos2(x(pre), y(0.0)), rect.right_top()],
             Stroke::new(1.8, role("AccentBright")),
         );
-        ui.label("HOLD · Tail held · input muted");
+        // ReverbViews.cs:224
+        ui.colored_label(role("AccentBright"), "HOLD · Tail held · input muted");
         return;
     }
 
@@ -305,8 +315,8 @@ fn tail(ui: &mut Ui, panel: &mut Panel<'_>, trace: &Trace) {
             );
         }
     }
-    handle(&p, pre_at, true);
-    handle(&p, egui::pos2(x(pre + rt), y(-60.0)), true);
+    handle(&p, pre_at, hot == Some(true));
+    handle(&p, egui::pos2(x(pre + rt), y(-60.0)), hot == Some(false));
     ui.horizontal_wrapped(|ui| {
         ui.label(format!("Pre {} · RT60 {}", duration(pre), duration(rt)));
         ui.weak(if measured {
@@ -376,7 +386,7 @@ fn tone(ui: &mut Ui, panel: &mut Panel<'_>) {
         return;
     };
     let rect = plot.rect.shrink2(egui::vec2(7.0, 16.0));
-    let [low, high] = graph::edit_cuts(
+    let ([low, high], held) = graph::edit_cuts(
         ui,
         panel,
         &plot,
@@ -444,10 +454,19 @@ fn tone(ui: &mut Ui, panel: &mut Panel<'_>) {
             .collect(),
         Stroke::new(1.7, role(if frozen { "AccentBright" } else { "VizInk" })),
     ));
-    for (hz, enabled) in [(low.1, low.0 > 0.001), (high.1, true)] {
+    let hot = held.or_else(|| {
+        let at = plot.response.hover_pos()?;
+        Some(usize::from((at.x - high_x).abs() < (at.x - low_x).abs()))
+    });
+    for (i, (hz, enabled)) in [(low.1, low.0 > 0.001), (high.1, true)]
+        .into_iter()
+        .enumerate()
+    {
         let at = point(hz);
         // SpaceGraphs.cs:242-244
-        let ink = role(if enabled {
+        let ink = role(if hot == Some(i) {
+            "Accent"
+        } else if enabled {
             "TextSecondary"
         } else {
             "TextDisabled"
@@ -466,7 +485,8 @@ fn tone(ui: &mut Ui, panel: &mut Panel<'_>) {
             hz_label(high.1)
         ));
         if frozen {
-            ui.label("HOLD · Tail held · input muted");
+            // ReverbDeviceBody.cs:306-307
+            ui.colored_label(role("AccentBright"), "HOLD · Tail held · input muted");
         } else {
             ui.weak(format!(
                 "250 Hz {} · 4 kHz {}",

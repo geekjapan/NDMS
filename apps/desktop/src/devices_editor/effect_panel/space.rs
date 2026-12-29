@@ -7,6 +7,7 @@ use eframe::egui::{self, Align, Layout, Sense, Shape, Stroke, Ui};
 use super::{
     Panel,
     compact::{Controls, Scale},
+    kind,
 };
 use crate::theme::role;
 
@@ -89,14 +90,23 @@ impl Controls {
                         rect.center()
                             + egui::Vec2::angled(std::f32::consts::PI * (0.75 + 1.5 * t)) * 13.
                     };
-                    // Knob.cs:30-38
-                    for (end, ink) in [(1., role("KnobTrack")), (raw as f32, role("Accent"))] {
+                    // Knob.cs:30-39,287-289, ReverbDeviceBody.cs:236,322
+                    let dim = kind(panel.card) == Some(2)
+                        && matches!(index, 12 | 14)
+                        && panel.value(19) >= 0.5;
+                    let [arc, pointer] = if dim {
+                        ["TextDisabled"; 2]
+                    } else {
+                        ["Accent", "TextPrimary"]
+                    }
+                    .map(role);
+                    for (end, ink) in [(1., role("KnobTrack")), (raw as f32, arc)] {
                         let points = (0..=32).map(|i| point(end * i as f32 / 32.)).collect();
                         painter.add(Shape::line(points, Stroke::new(2.5, ink)));
                     }
                     painter.line_segment(
                         [rect.center(), point(raw as f32)],
-                        Stroke::new(1.8, role("TextPrimary")),
+                        Stroke::new(1.8, pointer),
                     );
                     let field = self.field(ui, panel, (index, raw), label, scale, decimals);
                     self.automation(ui, panel, index, &response, Some(field.id));
