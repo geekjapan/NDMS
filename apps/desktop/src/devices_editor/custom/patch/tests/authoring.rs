@@ -473,3 +473,36 @@ fn f2379_input_history_survives_more_than_32_changes_and_a_wire_edit() {
     }
     assert_eq!(ui.draft().source, last);
 }
+
+#[test]
+fn f2379_script_edit_keeps_the_card_and_back_restores_it_after_conversion() {
+    use eframe::egui::{Event, Key, Modifiers};
+    let card = serde_json::json!({"controls":[{"type":"label","text":"Source","x":8,"y":8}]});
+    let source = crate::devices_editor::custom::starter(Kind::Audio);
+    let wrapped =
+        ndms_session::device_patch::faceplate::write(source, Kind::Audio, card.clone()).unwrap();
+    let mut ui = Headless::new(&wrapped);
+    assert!(
+        ui.shows_text(
+            "Converting to code drops the separate card. Edit the Script box to keep it."
+        )
+    );
+    ui.click("Select source");
+    ui.click("source Script source");
+    ui.key(Key::A, Modifiers::COMMAND);
+    let changed = source.replace("[left, right]", "[right, left]");
+    ui.frame(vec![Event::Paste(changed.clone())]);
+    ui.click("Validate draft");
+    assert_eq!(ui.draft().validation, Some(Ok(())));
+    assert_eq!(ui.graph()["blocks"][0]["source"], changed);
+    assert_eq!(ui.graph()["card"], card);
+    let patch = ui.draft().source.clone();
+    ui.click("Convert to code");
+    assert_eq!(ui.draft().source.trim(), changed.trim());
+    ui.click("Back to the patch");
+    assert_eq!(ui.draft().source, patch);
+    for _ in 0..3 {
+        ui.click("Undo patch edit");
+    }
+    assert_eq!(ui.draft().source, wrapped);
+}

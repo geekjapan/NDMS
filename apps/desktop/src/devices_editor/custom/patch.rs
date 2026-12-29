@@ -109,6 +109,12 @@ impl Editor {
         let add = if script {
             ui.strong(patch.name());
             ui.label("A Script box runs alone. Select it to edit its code.");
+            if document.get("card").is_some_and(Value::is_object) {
+                ui.colored_label(
+                    theme::WARNING,
+                    "Converting to code drops the separate card. Edit the Script box to keep it.",
+                );
+            }
             None
         } else {
             self.palette.show(ui, &patch, &definitions)
