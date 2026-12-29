@@ -536,3 +536,64 @@ fn f1121_sampler_uses_time_progress_even_when_the_envelope_level_is_curved() {
     scope.read(&mut data);
     assert!((data[9] - 0.5).abs() < 1e-6);
 }
+
+#[test]
+fn f1121_operator_updates_the_current_graph_after_parameter_or_routing_edits() {
+    for parameter_edit in [true, false] {
+        let mut before = instrument(9, &[]);
+        let mut after = instrument(9, &[]);
+        let stale = before.observe_synth_scope().unwrap();
+        let current = after.observe_synth_scope().unwrap();
+        let mut audio = [[0.; 2]; 256];
+        before.process(&mut audio, &[note(1, 69, true)]);
+        let mut previous = [0.; 40];
+        stale.read(&mut previous);
+        allocation::assert_no_heap(|| {
+            if parameter_edit {
+                assert!(after.continue_parameter_from(&mut before, 0, 0.5));
+            } else {
+                after.continue_midi_routing_from(&mut before);
+            }
+            after.process(&mut audio, &[]);
+        });
+        let mut values = [0.; 40];
+        current.read(&mut values);
+        assert!(values[..32].contains(&1.), "{values:?}");
+        assert_ne!(values[32], 4.);
+        stale.read(&mut values);
+        assert_eq!(values, previous);
+    }
+}
+
+#[test]
+fn f1121_seek_clears_live_envelopes_before_the_next_render() {
+    for (kind, offset) in [
+        (2, 100),
+        (5, 6),
+        (6, 0),
+        (7, 0),
+        (9, 32),
+        (13, 0),
+        (14, 24),
+        (15, 25),
+        (18, 26),
+    ] {
+        let mut synth = instrument(
+            kind,
+            if kind == 2 {
+                &[("noisevol", 0.75)]
+            } else {
+                &[]
+            },
+        );
+        let scope = synth.observe_synth_scope().unwrap();
+        synth.process(&mut [[0.; 2]; 128], &[note(1, 64, true)]);
+        let mut values = [0.; 102];
+        let n = scope.read(&mut values);
+        assert!(n >= offset + 2);
+        assert_ne!(values[offset], 4., "{kind}");
+        allocation::assert_no_heap(|| synth.release_for_playback_seek());
+        scope.read(&mut values);
+        assert_eq!(values[offset..offset + 2], [4., 0.], "{kind}");
+    }
+}

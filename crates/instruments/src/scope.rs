@@ -284,7 +284,9 @@ impl ScopeTiming {
             snapshot: match scope {
                 SynthScope::Operator { rate, .. } => {
                     let spectrum = Arc::new(crate::operator::Spectrum::new(rate));
-                    device.bind_operator_spectrum(spectrum.clone());
+                    *device
+                        .operator_spectrum()
+                        .expect("Operator spectrum writer") = Some(spectrum.clone());
                     Some(SnapshotScope {
                         format: SnapshotFormat::Operator(spectrum),
                         ..SnapshotScope::new(length, None)

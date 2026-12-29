@@ -349,8 +349,8 @@ impl Operator {
 }
 
 impl VoiceEngine for Operator {
-    fn bind_operator_spectrum(&mut self, spectrum: Arc<Spectrum>) {
-        self.spectrum = Some(spectrum);
+    fn operator_spectrum(&mut self) -> Option<&mut Option<Arc<Spectrum>>> {
+        Some(&mut self.spectrum)
     }
 
     fn synth_scope(&self) -> Option<crate::SynthScope> {

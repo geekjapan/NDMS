@@ -289,7 +289,9 @@ pub(crate) trait VoiceEngine: Send {
     fn synth_scope(&self) -> Option<SynthScope> {
         None
     }
-    fn bind_operator_spectrum(&mut self, _: Arc<operator::Spectrum>) {}
+    fn operator_spectrum(&mut self) -> Option<&mut Option<Arc<operator::Spectrum>>> {
+        None
+    }
     fn pendulum_scope(&self) -> [f32; PENDULUM_SCOPE_VALUES] {
         [0.0; PENDULUM_SCOPE_VALUES]
     }
@@ -741,9 +743,26 @@ impl Instrument {
             actions.drain(|action| old.apply_action(action));
         }
         old.set_live_parameter(index, value);
+        self.swap_voices(previous);
+        true
+    }
+
+    fn swap_voices(&mut self, previous: &mut Self) {
+        // Operator writes pre-volume samples directly into its graph's spectrum ring.
+        // Keep both writers attached to their observers, including unobserved graphs.
+        if let (Some(new), Some(old)) = (
+            self.device
+                .as_deref_mut()
+                .and_then(VoiceEngine::operator_spectrum),
+            previous
+                .device
+                .as_deref_mut()
+                .and_then(VoiceEngine::operator_spectrum),
+        ) {
+            std::mem::swap(new, old);
+        }
         std::mem::swap(&mut self.device, &mut previous.device);
         std::mem::swap(&mut self.pedals, &mut previous.pedals);
-        true
     }
 
     /// Whether the device has no observer writers that would follow its voice state.
@@ -773,8 +792,7 @@ impl Instrument {
                 }
             }
         }
-        std::mem::swap(&mut self.device, &mut previous.device);
-        std::mem::swap(&mut self.pedals, &mut previous.pedals);
+        self.swap_voices(previous);
     }
 
     /// Fill the next Aurora block with normalized bend values, one per frame.
@@ -893,6 +911,9 @@ impl Instrument {
         self.clear_seek_actions();
         if let Some(device) = &mut self.device {
             device.release_for_playback_seek();
+            if let Some(scope) = &mut self.scope {
+                scope.reset(device.as_ref());
+            }
         }
     }
 
