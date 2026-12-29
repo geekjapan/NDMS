@@ -108,6 +108,20 @@ impl GroupLinks {
             .collect()
     }
 
+    pub(crate) fn arm_click(&self, ui: &Ui, track: TrackId) -> Vec<Command> {
+        let Some(target) = self.tracks.get(&track) else {
+            return Vec::new();
+        };
+        let modifiers = ui.input(|input| input.modifiers);
+        self.arm_commands(
+            track,
+            target,
+            !target.armed,
+            modifiers.command,
+            !modifiers.alt,
+        )
+    }
+
     pub(crate) fn arm_button(
         &self,
         ui: &mut Ui,
@@ -137,14 +151,7 @@ impl GroupLinks {
             )
         });
         if project_focus(ui, response).clicked() {
-            let modifiers = ui.input(|input| input.modifiers);
-            commands.extend(self.arm_commands(
-                track,
-                target,
-                !target.armed,
-                modifiers.command,
-                !modifiers.alt,
-            ));
+            commands.extend(self.arm_click(ui, track));
         }
     }
 }

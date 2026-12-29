@@ -45,6 +45,7 @@ pub(crate) fn map_selected(ctx: &egui::Context) -> bool {
 
 pub(crate) use cue::{Output as CueOutput, track_key as cue_key};
 pub(crate) use midi_input::show as midi_source_picker;
+pub(crate) use midi_routes::channels as midi_channels;
 pub(crate) use stereo_map::{
     cancel_gesture as cancel_map_gesture, mix_previews as map_mix_previews,
 };
