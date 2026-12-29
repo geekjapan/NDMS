@@ -635,27 +635,6 @@ pub unsafe extern "C" fn nota_routing_set_cv_live_settings(
     })
 }
 
-pub(crate) fn remap_audio_ports(
-    manifest: &mut Value,
-    node: crate::devices::Node,
-    mapping: impl Fn(usize) -> usize,
-) {
-    for_audio_routes(manifest, |owner, target, route| {
-        if owner == node
-            && route["sourceKind"].as_i64() == Some(1)
-            && let Some(index) = route["sourceDevice"].as_u64()
-        {
-            route["sourceDevice"] = json!(mapping(index as usize));
-        }
-        if target == node
-            && route["targetKind"].as_i64().unwrap_or(0) == 0
-            && let Some(index) = route["device"].as_u64()
-        {
-            route["device"] = json!(mapping(index as usize));
-        }
-    });
-}
-
 pub(crate) fn update_audio_base(
     manifest: &mut Value,
     node: crate::devices::Node,

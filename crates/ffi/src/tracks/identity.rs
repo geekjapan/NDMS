@@ -740,17 +740,3 @@ pub(crate) fn with_edit<T>(
     prior.install(engine);
     Ok(result)
 }
-
-pub(crate) fn structural_manifest<T>(
-    engine: &mut Engine,
-    transact: impl FnOnce(&mut Value) -> Result<T, crate::NotaResult>,
-) -> Result<T, crate::NotaResult> {
-    engine.edit_document(true, |document| {
-        let mut manifest = document.manifest().clone();
-        let result = transact(&mut manifest)?;
-        let updated = document
-            .with_manifest(manifest)
-            .map_err(|_| crate::NotaResult::InvalidArg)?;
-        Ok((updated, result))
-    })
-}
