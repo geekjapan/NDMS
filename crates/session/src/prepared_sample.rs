@@ -603,13 +603,15 @@ fn import_audio(
     });
     candidate.document = Cow::Owned(candidate.document.with_prepared_audio_asset(asset)?);
     match target {
-        AudioImportTarget::Arrangement { track, beat } => {
+        AudioImportTarget::Arrangement { beat, .. }
+        | AudioImportTarget::NewArrangementTrack { beat } => {
             crate::edit::validate_position(beat)?;
+            let index = target.arrangement_index(candidate)?;
             clip["startBeat"] = json!(beat);
             clip["active"] = json!(true);
             clip["name"] = json!(name);
-            candidate.insert_clip(candidate.track_index(track)?, ClipKind::Audio, clip)?;
-            Ok(track)
+            candidate.insert_clip(index, ClipKind::Audio, clip)?;
+            Ok(candidate.ids.0[index].id)
         }
         AudioImportTarget::Session { track, scene, beat } => {
             crate::edit::validate_position(beat)?;

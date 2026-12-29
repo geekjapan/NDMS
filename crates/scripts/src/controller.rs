@@ -102,13 +102,23 @@ pub(crate) fn name(id: u16) -> String {
 }
 
 /// A standalone request for the currently approved MIDI input.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum MidiControllerAction {
     ClearActivity,
     SetLearn(bool),
     ClearMappings,
-    SetDeviceEnabled { uid: String, enabled: bool },
+    RemoveMapping(i32),
+    SetMappingRange {
+        index: i32,
+        min: f64,
+        max: f64,
+        invert: bool,
+    },
+    SetDeviceEnabled {
+        uid: String,
+        enabled: bool,
+    },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -116,9 +126,44 @@ pub enum MidiControllerAction {
 pub(crate) struct ControlOffer {
     pub uid: String,
     pub remove: bool,
+    pub mapping_count: Option<usize>,
+}
+
+impl ControlOffer {
+    pub(crate) fn check_mappings(&mut self, mappings: Option<&serde_json::Value>) {
+        // A size-limited publication may omit the controller snapshot entirely.
+        self.mapping_count = self.mapping_count.filter(|count| {
+            mappings.and_then(|v| v.as_array()).is_some_and(|rows| {
+                rows.len() >= *count
+                    && rows
+                        .iter()
+                        .enumerate()
+                        .all(|(i, row)| row["index"] == i && row["selectedInput"] == (i < *count))
+            })
+        });
+    }
 }
 
 impl MidiControllerAction {
+    pub fn mapping_index(&self) -> Option<i32> {
+        match self {
+            Self::RemoveMapping(index) | Self::SetMappingRange { index, .. } => Some(*index),
+            _ => None,
+        }
+    }
+
+    pub fn removes_mappings(&self) -> bool {
+        matches!(self, Self::ClearMappings | Self::RemoveMapping(_))
+    }
+
+    pub(crate) fn in_bounds(&self, offer: &ControlOffer) -> bool {
+        self.mapping_index().is_none_or(|i| {
+            offer
+                .mapping_count
+                .is_some_and(|count| i >= 0 && (i as usize) < count)
+        })
+    }
+
     pub(crate) fn permitted(
         &self,
         offer: &ControlOffer,
@@ -126,8 +171,18 @@ impl MidiControllerAction {
     ) -> bool {
         use crate::ToolAccess;
 
+        if self.mapping_index().is_some() && offer.mapping_count.is_none() {
+            return false;
+        }
         match self {
-            Self::ClearMappings => offer.remove && access == Some(ToolAccess::Destroy),
+            action if action.removes_mappings() => {
+                offer.remove && access == Some(ToolAccess::Destroy)
+            }
+            Self::SetMappingRange { min, max, .. }
+                if !(0.0..=1.0).contains(min) || !(0.0..=1.0).contains(max) =>
+            {
+                false
+            }
             Self::SetDeviceEnabled { uid, .. } if uid != &offer.uid => false,
             _ => matches!(access, Some(ToolAccess::Change | ToolAccess::Destroy)),
         }
@@ -138,18 +193,25 @@ impl MidiControllerAction {
 pub(crate) const CHANGE_OPERATIONS: &[(&str, &[&str])] = &[
     ("clear_midi_activity", &[]),
     ("set_midi_learn", &["armed"]),
+    (
+        "set_midi_mapping_range",
+        &["index", "rangeMin", "rangeMax", "invert"],
+    ),
     ("set_midi_device_enabled", &["uid", "enabled"]),
 ];
 
 #[cfg(feature = "worker")]
-pub(crate) const DESTROY_OPERATION: (&str, &[&str]) = ("clear_midi_mappings", &[]);
+pub(crate) const DESTROY_OPERATIONS: &[(&str, &[&str])] = &[
+    ("clear_midi_mappings", &[]),
+    ("remove_midi_mapping", &["index"]),
+];
 
 #[cfg(feature = "worker")]
 pub(crate) fn is_control(name: &str) -> bool {
     CHANGE_OPERATIONS
         .iter()
+        .chain(DESTROY_OPERATIONS)
         .any(|(operation, _)| *operation == name)
-        || name == DESTROY_OPERATION.0
 }
 
 #[cfg(feature = "worker")]
@@ -169,7 +231,40 @@ pub(crate) fn parse_control(name: &str, arguments: &str) -> Option<MidiControlle
         enabled: bool,
     }
 
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Remove {
+        index: i32,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Range {
+        index: i32,
+        range_min: f64,
+        range_max: f64,
+        invert: bool,
+    }
+
     match name {
+        "remove_midi_mapping" => {
+            let Remove { index } = serde_json::from_str(arguments).ok()?;
+            Some(RemoveMapping(index))
+        }
+        "set_midi_mapping_range" => {
+            let Range {
+                index,
+                range_min,
+                range_max,
+                invert,
+            } = serde_json::from_str(arguments).ok()?;
+            Some(SetMappingRange {
+                index,
+                min: range_min,
+                max: range_max,
+                invert,
+            })
+        }
         "clear_midi_activity" | "clear_midi_mappings" => {
             let fields: serde_json::Map<String, serde_json::Value> =
                 serde_json::from_str(arguments).ok()?;

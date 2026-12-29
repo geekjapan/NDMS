@@ -83,8 +83,9 @@ pub use tools::midi_routes::{
     MidiRouteView, ScriptMidiAccess, SelectedMidiInput, SelectedMidiOutput,
 };
 pub use tools::rhythm::{
-    ScriptRhythmControlQuery, bind_script_rhythm_pattern, parse_script_rhythm_control,
-    parse_script_rhythm_edit, script_rhythm_control_summary, script_rhythm_pattern_voice,
+    ScriptRhythmControlQuery, bind_script_rhythm_pattern, parse_script_rhythm_audition,
+    parse_script_rhythm_control, parse_script_rhythm_edit, script_rhythm_control_summary,
+    script_rhythm_pattern_voice,
 };
 pub use tools::twin::{
     bind_script_twin_pattern, parse_script_twin_edit,

@@ -221,6 +221,22 @@ struct Plot {
     gesture: Option<Gesture>,
 }
 
+impl Plot {
+    // A press outside a typed field can commit it and begin a drag in the same frame.
+    fn carry_new_press(&self, ui: &Ui, before: Stamp, after: Stamp) {
+        if self.response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed()) {
+            let capture = self.response.id.with("capture");
+            ui.data_mut(|data| {
+                if let Some((owner, at)) = data.get_temp::<(Stamp, Pos2)>(capture)
+                    && owner == before
+                {
+                    data.insert_temp(capture, (after, at));
+                }
+            });
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Gesture {
     start: Pos2,

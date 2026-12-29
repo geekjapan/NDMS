@@ -22,6 +22,14 @@ pub(crate) fn validate_rate(output_rate: f64) -> Result<(), ClipError> {
     Ok(())
 }
 
+pub(crate) fn pitch_factor(pitch: f32, rate_ratio: f64) -> Result<f32, ClipError> {
+    let factor = ((f64::from(pitch) / 12.0).exp2() * rate_ratio) as f32;
+    if !(0.001..=1000.0).contains(&factor) {
+        return Err(invalid("pitch exceeds the supported stretch range"));
+    }
+    Ok(factor)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Mode {
     Beats,
@@ -72,10 +80,7 @@ impl Work {
             .filter(|&length| length <= MAX_CACHE_FRAMES)
             .ok_or_else(|| invalid("stretch cache exceeds the clip frame limit"))?;
         let rate_ratio = f64::from(audio.sample_rate()) / output_rate;
-        let pitch_factor = ((f64::from(pitch) / 12.0).exp2() * rate_ratio) as f32;
-        if !(0.001..=1000.0).contains(&pitch_factor) {
-            return Err(invalid("pitch exceeds the supported stretch range"));
-        }
+        let pitch_factor = pitch_factor(pitch, rate_ratio)?;
 
         let (window, hop) = match mode {
             Mode::Beats => (0.06, 0.012),

@@ -298,7 +298,7 @@ impl Bar<'_> {
                 let _ = ui.button(tr("MIDI Learn"));
             }
             Group::Optional(Remote) => {
-                let _ = ui.button(remote_caption(&translation, false, remote_label));
+                let _ = ui.add(remote_button(&translation, false, remote_label));
             }
             Group::Optional(Dsp) => {
                 ui.add(app.playback.dsp_meter_button());
@@ -454,6 +454,7 @@ impl Bar<'_> {
         let tr = |label| translation.text(label);
         let label = tr("More transport controls");
         let scale = self.app.settings.current.appearance.scale;
+        let was_open = is_open(ui.ctx());
         let (button, _) = ui
             .add_enabled_ui(
                 !self.app.settings.is_open() && self.app.modal.is_none(),
@@ -497,11 +498,17 @@ impl Bar<'_> {
         ui.data_mut(|data| data.insert_temp(egui::Id::new(OVERFLOW_ID), popup_id));
         if !button.enabled() {
             egui::Popup::close_id(ui.ctx(), popup_id);
+        } else if was_open
+            && !egui::Popup::is_id_open(ui.ctx(), popup_id)
+            && ui.input(|input| input.key_pressed(egui::Key::Escape))
+        {
+            button.request_focus();
         }
         let button = project_focus(ui, button.on_hover_text(label));
         button.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::Button, button.enabled(), label)
         });
+        // Like Nota, mark label-only compaction even though Remote stays on the bar.
         if !fit.hidden.is_empty() || !fit.remote_label {
             ui.painter()
                 .circle_filled(button.rect.right_top() + vec2(-2.0, 2.0), 2.5, AMBER);
@@ -728,6 +735,15 @@ impl Bar<'_> {
                         ui.close();
                     }
                 }
+                if menu_item
+                    && self.overrides > 0
+                    && ui
+                        .add_enabled(!self.blocked, Button::new(tr("Re-enable automation")))
+                        .clicked()
+                {
+                    actions.push(Action::ReenableAutomation);
+                    ui.close();
+                }
             }
             AutomationRecord => {
                 let mut armed = self.app.tempo_recording.armed;
@@ -798,7 +814,7 @@ impl Bar<'_> {
             Remote => {
                 let label = tr("Remote Control…");
                 let remote = ui
-                    .button(remote_caption(&translation, menu_item, remote_label))
+                    .add(remote_button(&translation, menu_item, remote_label))
                     .on_hover_text(label);
                 remote.widget_info(|| {
                     egui::WidgetInfo::labeled(egui::WidgetType::Button, remote.enabled(), label)
@@ -918,13 +934,13 @@ fn follow_label<'a>(workspace: &Workspace, translation: &'a Translation) -> &'a 
     })
 }
 
-fn remote_caption(translation: &Translation, menu_item: bool, remote_label: bool) -> &str {
+fn remote_button(translation: &Translation, menu_item: bool, remote_label: bool) -> Button<'_> {
     if menu_item {
-        translation.text("Remote Control…")
+        Button::new(translation.text("Remote Control…"))
     } else if remote_label {
-        translation.text("Remote")
+        Button::new(("↗", translation.text("Remote")))
     } else {
-        "↗"
+        Button::new("↗")
     }
 }
 

@@ -1027,6 +1027,170 @@ fn script_history_can_discover_other_tools_but_not_invoke_them() {
 }
 
 #[test]
+fn script_rhythm_voice_preview_requires_a_direct_review_and_current_transport() {
+    use ndms_scripts::{PlaybackAction, ScriptTransport};
+    let mut tracks = vec![json!({"type":1,"instrument":{"kind":12,"bypassed":true}}); 8];
+    tracks.push(json!({"type":1,"instrument":{"kind":12,"pluginId":""}}));
+    tracks.push(json!({"type":1,"instrument":{"kind":12,"pluginId":"fixture.instrument"}}));
+    tracks.push(json!({"type":1,"instrument":{"kind":0}}));
+    let doc = ProjectDocument::new()
+        .with_manifest(json!({"formatVersion":39,"tracks":tracks}))
+        .unwrap();
+    let mut session = ProjectSession::new(doc);
+    // Preview needs the instrument, not one of the eight shared pattern snapshots.
+    let track = session.track_id(8).unwrap();
+    let host = host();
+    let token = Cancellation::default();
+    for (args, voice, velocity, name) in [
+        ("voice:'hh'", 4, 0.8, "Closed Hat"),
+        ("voice:'1',velocity:2", 1, 1.0, "Snare"),
+    ] {
+        let source = format!(
+            r#"tool({{can:'change',run(){{
+            const trackId=nota.get_overview().tracks[8].id;
+            if (!nota.describe('audition_rhythm_voice')) throw new Error('missing audition');
+            return nota.audition_rhythm_voice({{trackId,{args}}});
+        }}}});"#
+        );
+        let tool = put(&mut session, 1, ScriptAssetKind::Tool, &source);
+        host.approve(tool.fingerprint());
+        let stamp = session.stamp();
+        let stage = |session: &ProjectSession| {
+            let run = host
+                .prepare_bundle(session, &tool, json!({}))
+                .unwrap()
+                .with_playback_controls(session, 7)
+                .unwrap();
+            host.execute(run, &token).unwrap()
+        };
+        let plain = host.prepare_bundle(&session, &tool, json!({})).unwrap();
+        assert!(host.execute(plain, &token).is_err());
+        let unconfirmed = stage(&session);
+        assert!(host.commit(&mut session, unconfirmed, &token).is_err());
+        for epoch in [8, 7] {
+            let staged = stage(&session);
+            let expected = PlaybackAction::AuditionRhythmVoice {
+                track,
+                voice,
+                velocity,
+            };
+            assert_eq!(staged.transport_action(), Some(expected));
+            let mut requested = vec![];
+            let result = host.commit_transport_action(
+                &mut session,
+                staged,
+                &token,
+                epoch,
+                ScriptTransport::default(),
+                &mut |_, request| {
+                    requested.push(request);
+                    Ok(())
+                },
+            );
+            if epoch == 7 {
+                assert_eq!(result.unwrap().result, json!(format!("played {name}")));
+                assert_eq!(requested, [expected]);
+            } else {
+                assert!(result.is_err() && requested.is_empty());
+            }
+        }
+        assert_eq!(session.stamp(), stamp);
+    }
+    for (can, index, params, other) in [
+        ("read", 8, "voice:'bd'", ""),
+        ("change", 1, "voice:'bd'", ""),
+        ("change", 9, "voice:'bd'", ""),
+        ("change", 10, "voice:'bd'", ""),
+        ("change", 8, "voice:'8'", ""),
+        ("change", 8, "voice:'bd',velocity:'loud'", ""),
+        ("change", 8, "voice:'bd',path:'outside.wav'", ""),
+        ("change", 8, "voice:'bd'", "nota.play({});"),
+    ] {
+        let source = format!(
+            "tool({{can:'{can}',run(){{const trackId=nota.get_overview().tracks[{index}].id;{other}return nota.audition_rhythm_voice({{trackId,{params}}});}}}});"
+        );
+        let tool = put(&mut session, 1, ScriptAssetKind::Tool, &source);
+        host.approve(tool.fingerprint());
+        let run = host
+            .prepare_bundle(&session, &tool, json!({}))
+            .unwrap()
+            .with_playback_controls(&session, 3)
+            .unwrap();
+        assert!(
+            host.execute(run, &token).is_err(),
+            "{can} {index} {params} {other}"
+        );
+    }
+}
+
+#[test]
+fn script_loop_record_mode_waits_for_confirmation_and_rejects_stale_preferences() {
+    use ndms_scripts::ScriptTransport;
+    for replace in [false, true] {
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        let tool = put(
+            &mut session,
+            1,
+            ScriptAssetKind::Tool,
+            &format!(
+                "tool({{name:'RecordMode',can:'change',run(){{return nota.set_loop_record_mode({{replace:{replace}}});}}}});"
+            ),
+        );
+        let host = host();
+        host.approve(tool.fingerprint());
+        let stamp = session.stamp();
+        let token = Cancellation::default();
+        let live = ScriptTransport {
+            loop_record_replace: !replace,
+            ..Default::default()
+        };
+        let stage = |s: &ProjectSession| {
+            let run = host
+                .prepare_bundle(s, &tool, json!({}))
+                .unwrap()
+                .with_transport(s, live)
+                .unwrap()
+                .with_playback_controls(s, 1)
+                .unwrap();
+            host.execute(run, &token).unwrap()
+        };
+        let unconfirmed = stage(&session);
+        assert!(host.commit(&mut session, unconfirmed, &token).is_err());
+        let stale = stage(&session);
+        let mut called = 0;
+        let mut apply = |_: &ProjectSession, action| {
+            assert_eq!(
+                serde_json::to_value(action).unwrap(),
+                json!({"set_loop_record_mode":{"replace":replace}})
+            );
+            called += 1;
+            Ok(())
+        };
+        assert!(
+            host.commit_transport_action(
+                &mut session,
+                stale,
+                &token,
+                1,
+                ScriptTransport {
+                    loop_record_replace: replace,
+                    ..live
+                },
+                &mut apply
+            )
+            .is_err()
+        );
+        let ready = stage(&session);
+        let outcome = host
+            .commit_transport_action(&mut session, ready, &token, 1, live, &mut apply)
+            .unwrap();
+        assert_eq!(outcome.result, serde_json::Value::Null);
+        assert_eq!(session.stamp(), stamp);
+        assert_eq!(called, 1);
+    }
+}
+
+#[test]
 fn script_transport_is_a_single_confirmed_owner_request() {
     use ndms_scripts::{PlaybackAction, ScriptTransport};
     use ndms_session::TransportCommand::{Play, Seek, Stop};
@@ -1113,6 +1277,22 @@ fn script_transport_is_a_single_confirmed_owner_request() {
 fn script_transport_rejects_mixed_or_invalid_actions_even_if_caught() {
     for (access, body) in [
         ("read", "nota.play()"),
+        ("read", "nota.set_loop_record_mode({replace:true})"),
+        ("change", "nota.set_loop_record_mode({})"),
+        ("change", "nota.set_loop_record_mode({replace:1})"),
+        ("change", "nota.set_loop_record_mode([true])"),
+        (
+            "change",
+            "nota.set_loop_record_mode({toJSON(){return [true]}})",
+        ),
+        (
+            "change",
+            "nota.set_loop_record_mode({replace:true,extra:false})",
+        ),
+        (
+            "change",
+            "nota.set_loop_record_mode({replace:false});nota.play()",
+        ),
         ("change", "nota.play(); nota.stop()"),
         ("change", "nota.play({anything:0})"),
         ("change", "nota.seek({})"),
@@ -1239,7 +1419,7 @@ fn script_session_playback_stages_one_confirmed_action() {
             &format!(
                 "tool({{name:'Session',can:'change',run(){{
                     if (!nota.list().some(op => op.name === '{operation}' && op.safety === 'change')
-                        || nota.cancel_scene_launch || nota.cancel_slot_launch)
+                        || !nota.cancel_scene_launch || !nota.cancel_slot_launch)
                         throw new Error('invalid playback catalogue');
                     nota.describe('{operation}');
                     return nota.{call};
@@ -1275,12 +1455,117 @@ fn script_session_playback_stages_one_confirmed_action() {
 }
 
 #[test]
+fn script_session_playback_cancels_only_a_captured_launch_or_group_descendant() {
+    use ndms_scripts::{PlaybackAction, ScriptTransport};
+    use ndms_session::SessionAction::{CancelScene, CancelSlot};
+
+    let mut session = session_playback_project();
+    let child = session.track_id(1).unwrap();
+    let group = session.track_id(0).unwrap();
+    let host = host();
+    let token = Cancellation::default();
+    for (call, expected) in [
+        ("cancel_scene_launch({scene:1})", CancelScene { scene: 1 }),
+        (
+            "cancel_slot_launch({trackId:tracks[1].id,scene:0})",
+            CancelSlot {
+                track: child,
+                scene: 0,
+            },
+        ),
+        (
+            "cancel_slot_launch({trackId:tracks[0].id,scene:0})",
+            CancelSlot {
+                track: group,
+                scene: 0,
+            },
+        ),
+    ] {
+        let tool = put(&mut session, 1, ScriptAssetKind::Tool, &format!(
+            "tool({{name:'Cancel',can:'change',run(){{
+                const tracks=nota.get_overview().tracks;
+                if (!nota.describe('cancel_slot_launch') || !nota.list().some(op=>op.name==='cancel_scene_launch'&&op.safety==='change')) throw new Error('missing queue operation');
+                return nota.{call};
+            }}}});"
+        ));
+        host.approve(tool.fingerprint());
+        let stamp = session.stamp();
+        let run = |s: &ProjectSession| {
+            host.prepare_bundle(s, &tool, json!({}))
+                .unwrap()
+                .with_playback_controls(s, 7)
+                .unwrap()
+        };
+        assert!(host.execute(run(&session), &token).is_err());
+        let no_match = host
+            .execute(
+                run(&session)
+                    .with_queued_launches(stamp, 40, Some(0), vec![(child, 1, false)])
+                    .unwrap(),
+                &token,
+            )
+            .unwrap();
+        assert!(no_match.transport_action().is_none());
+        assert_eq!(
+            host.commit(&mut session, no_match, &token).unwrap().result,
+            json!(false)
+        );
+        for epoch in [8, 7] {
+            let staged = host
+                .execute(
+                    run(&session)
+                        .with_queued_launches(stamp, 41, Some(1), vec![(child, 0, true)])
+                        .unwrap(),
+                    &token,
+                )
+                .unwrap();
+            assert_eq!(staged.queue_revision(), Some(41));
+            assert_eq!(
+                staged.transport_action(),
+                Some(PlaybackAction::Session(expected))
+            );
+            let mut applied = Vec::new();
+            let result = host.commit_transport_action(
+                &mut session,
+                staged,
+                &token,
+                epoch,
+                ScriptTransport::default(),
+                &mut |_, action| {
+                    applied.push(action);
+                    Ok(())
+                },
+            );
+            if epoch == 7 {
+                assert_eq!(result.unwrap().result, json!(true));
+                assert_eq!(applied, [PlaybackAction::Session(expected)]);
+            } else {
+                assert!(result.is_err());
+                assert!(applied.is_empty());
+            }
+        }
+        assert_eq!(stamp, session.stamp());
+    }
+}
+
+#[test]
 fn script_session_playback_rejects_invalid_or_mixed_actions() {
     let mut session = session_playback_project();
     let host = host();
     let token = Cancellation::default();
     for (access, body) in [
         ("read", "nota.launch_scene({scene:0})"),
+        ("read", "nota.cancel_scene_launch({scene:0})"),
+        ("change", "nota.cancel_scene_launch({scene:0,unexpected:1})"),
+        ("change", "nota.cancel_scene_launch({scene:0.5})"),
+        (
+            "change",
+            "nota.cancel_slot_launch({trackId:tracks[3].id,scene:0})",
+        ),
+        (
+            "change",
+            "nota.cancel_slot_launch({trackId:tracks[1].id,scene:0,extra:false})",
+        ),
         ("change", "nota.launch_scene({scene:2})"),
         ("change", "nota.launch_scene({scene:-1})"),
         ("change", "nota.launch_scene({scene:0.5})"),

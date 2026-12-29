@@ -62,6 +62,8 @@ pub(crate) struct StudioInput {
     pub(crate) audio_drop: Option<(crate::browser::AudioDrop, TrackId, usize)>,
     pub(crate) select_track: Option<TrackId>,
     pub(crate) add_track: Option<AddTrack>,
+    pub(crate) track_navigation: Option<(TrackId, crate::arrangement::add_track::TrackNavigation)>,
+    pub(crate) delete_track: Option<TrackId>,
     pub(crate) kit_drop: Option<crate::devices_editor::factory_kits::KitDrop>,
     pub(crate) playback: Option<StudioPlayback>,
     pub(crate) clip_location: Option<crate::file_reveal::ClipLocation>,
@@ -73,6 +75,7 @@ pub(crate) struct StudioInput {
     pub(crate) session_grid: Option<SessionGridOrientation>,
     pub(crate) session_inspector: Option<bool>,
     pub(crate) open_mixer: bool,
+    pub(crate) modular_palette: Option<crate::palette::ModularTarget>,
     pub(crate) clip_detail: Option<SessionClipDetail>,
     selection: Option<authoring::Target>,
 }
@@ -561,7 +564,8 @@ impl StudioState {
         stamp: Stamp,
         track: Option<TrackId>,
     ) -> Option<egui::Pos2> {
-        self.routing.palette_position(ctx, stamp, track)
+        self.routing
+            .palette_position(ctx.pointer_hover_pos(), stamp, track)
     }
 
     pub(crate) fn reveal_palette_modulator(
@@ -571,6 +575,10 @@ impl StudioState {
         position: Option<egui::Pos2>,
     ) {
         self.routing.reveal_palette_modulator(track, id, position);
+    }
+
+    pub(crate) fn show_track_diagram(&mut self) {
+        self.routing.show_track_diagram();
     }
 
     pub(crate) fn show_modular(

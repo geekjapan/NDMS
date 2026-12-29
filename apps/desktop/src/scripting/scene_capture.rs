@@ -5,30 +5,40 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::Context;
 use ndms_scripts::{ScriptError, ScriptRun};
-use ndms_session::{ProjectSession, Stamp, TrackId};
+use ndms_session::{ProjectSession, Stamp};
 
-use crate::playback::{Playback, SceneSnapshotOwner};
+use crate::playback::{LaunchSnapshot, Playback, SceneSnapshotOwner};
 
 const TIMEOUT: Duration = Duration::from_millis(200);
-type Slots = Vec<(TrackId, usize)>;
 
 #[derive(Default)]
 pub(super) enum Snapshot {
     #[default]
     Unavailable,
     Stopped,
-    Pending(Receiver<Slots>),
+    Pending(Receiver<LaunchSnapshot>),
 }
 
 impl Snapshot {
     pub(super) fn attach(self, run: ScriptRun, stamp: Stamp) -> Result<ScriptRun, ScriptError> {
         let slots = match self {
             Self::Unavailable => None,
-            Self::Stopped => Some(Vec::new()),
+            Self::Stopped => Some(LaunchSnapshot {
+                revision: Some(0),
+                ..LaunchSnapshot::default()
+            }),
             Self::Pending(receiver) => receiver.recv_timeout(TIMEOUT).ok(),
         };
         match slots {
-            Some(active) => run.with_session_capture(stamp, active),
+            Some(snapshot) => {
+                let run = run.with_session_capture(stamp, snapshot.active)?;
+                match snapshot.revision {
+                    Some(revision) => {
+                        run.with_queued_launches(stamp, revision, snapshot.scene, snapshot.queued)
+                    }
+                    None => Ok(run),
+                }
+            }
             None => Ok(run),
         }
     }
@@ -37,7 +47,7 @@ impl Snapshot {
 pub(crate) struct SceneCapture {
     stamp: Stamp,
     started: Instant,
-    reply: Sender<Slots>,
+    reply: Sender<LaunchSnapshot>,
 }
 
 impl SceneCapture {
@@ -46,7 +56,7 @@ impl SceneCapture {
         playback: &mut Playback,
         session: &ProjectSession,
     ) -> Snapshot {
-        if !playback.playing {
+        if !playback.playing && !playback.has_scene_output() {
             return Snapshot::Stopped;
         }
         if capture.is_some()

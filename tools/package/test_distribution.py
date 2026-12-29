@@ -67,6 +67,7 @@ class DistributionTest(unittest.TestCase):
                      "apps/desktop/fonts/Geist-Regular.ttf", "apps/desktop/fonts/GeistMono-Regular.ttf",
                      "apps/desktop/fonts/GeistMono-SemiBold.ttf", "apps/desktop/fonts/Geist-Medium.ttf"):
             self.write(name, name.encode())
+        self.write("packaging/linux/AppRun", b"#!/bin/sh\nexit 0\n")
         self.write("packaging/cargo-notices/index.json", b"[]")
         self.write("packaging/macos/Info.plist", plistlib.dumps({
             "CFBundleExecutable": "ndms-desktop",
@@ -234,6 +235,52 @@ class DistributionTest(unittest.TestCase):
         _, self.resources = layout(self.stage, self.kind)
         self.manifest = self.resources / MANIFEST
         stage_package(self.target, binaries, self.stage, source_build=(archive, record))
+
+    def test_linux_launch_assets_must_match_source_with_regenerated_manifest(self):
+        for from_source in (False, True):
+            if from_source:
+                self.build_source_stage()
+            code, stdout, stderr = self.check()
+            self.assertEqual((code, stderr), (2, ""))
+            self.assertEqual(json.loads(stdout)["status"], "UNRESOLVED")
+            for name in ("AppRun", "io.github.geekjapan.ndms.desktop", "ndms.png", ".DirIcon"):
+                with self.subTest(from_source=from_source, asset=name):
+                    asset = self.stage / name
+                    original = asset.read_bytes()
+                    asset.write_bytes(original + b"changed fixture")
+                    document = json.loads(self.manifest.read_bytes())
+                    document["files"] = file_inventory(self.stage, self.manifest)
+                    self.manifest.write_text(json.dumps(document))
+                    code, stdout, stderr = self.check()
+                    self.assertEqual((code, stdout), (1, ""))
+                    self.assertIn(f"Linux launch asset differs from source: {name}", stderr)
+                    asset.write_bytes(original)
+
+    def test_linux_legacy_stage_with_dirty_checkout_stays_unresolved(self):
+        launcher = b"#!/bin/sh\nexit 1\n"
+        self.write("packaging/linux/AppRun", launcher)
+        self.stage = self.root / "dirty" / self.stage.name
+        _, self.resources = layout(self.stage, self.kind)
+        self.manifest = self.resources / MANIFEST
+        stage_package(self.target, self.root / "binaries", self.stage)
+        self.assertEqual((self.stage / "AppRun").read_bytes(), launcher)
+        code, stdout, stderr = self.check()
+        self.assertEqual((code, stderr), (2, ""))
+        report = json.loads(stdout)
+        self.assertEqual(report["status"], "UNRESOLVED")
+        self.assertIn("clean_source_checkout", report["unresolved"]["distribution_evidence_missing"])
+        self.assertIn("binary_build_source", report["unresolved"]["distribution_evidence_missing"])
+
+    def test_verified_linux_stage_copies_archived_launcher_before_checkout_conversion(self):
+        subprocess.run(["git", "config", "--local", "core.autocrlf", "true"], cwd=self.repo, check=True)
+        launcher = "packaging/linux/AppRun"
+        self.write(launcher, b"#!/bin/sh\r\nexit 0\r\n")
+        subprocess.run(["git", "add", "--", launcher], cwd=self.repo, check=True)
+        self.build_source_stage()
+        self.assertEqual((self.stage / "AppRun").read_bytes(), b"#!/bin/sh\nexit 0\n")
+        code, stdout, stderr = self.check()
+        self.assertEqual((code, stderr), (2, ""))
+        self.assertEqual(json.loads(stdout)["status"], "UNRESOLVED")
 
     def test_archive_and_local_build_are_checked_separately_from_publication(self):
         self.build_source_stage()

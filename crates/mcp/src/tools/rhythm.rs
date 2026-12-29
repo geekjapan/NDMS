@@ -470,6 +470,11 @@ fn bind_script_rhythm_args(name: &str, args: &mut Value) -> Result<u32, String> 
         .ok_or_else(|| "Invalid Rhythm trackId".into())
 }
 
+pub fn parse_script_rhythm_audition(mut args: Value) -> Result<crate::RhythmAudition, String> {
+    bind_script_rhythm_args("audition_rhythm_voice", &mut args)?;
+    crate::RhythmAudition::parse(&args)
+}
+
 pub fn bind_script_rhythm_pattern(mut args: Value) -> Result<(u32, Option<u8>), String> {
     let track = bind_script_rhythm_args("get_rhythm", &mut args)?;
     let bank = if args["bank"] == -1 {

@@ -14,7 +14,10 @@ sys.dont_write_bytecode = True
 
 from inventory import collect, collect_notices, release_version, sha256, source
 from native import text
-from package import BUNDLE_ID, MANIFEST, TARGETS, file_inventory, file_names, layout, signed_artifact_option, verify_package
+from package import (
+    BUNDLE_ID, LINUX_LAUNCH_ASSETS, MANIFEST, TARGETS, file_inventory, file_names, layout, signed_artifact_option,
+    verify_package,
+)
 from update import check_manifest
 from source_build import ARCHIVE, inventory_source, verify_build
 
@@ -51,6 +54,8 @@ def reconcile(target, stage, manifest_digest, repo, *, signed_artifact=None):
     skills = skill_sources(repo)
     # include_str! sees the archived bytes, even on a checkout with Git CRLF conversion.
     archived = dict.fromkeys(path.relative_to(repo).as_posix() for path in skills.values())
+    launch_assets = LINUX_LAUNCH_ASSETS if kind == "linux" else {}
+    archived.update(dict.fromkeys(launch_assets.values()))
     fonts = {}
     inferred_rust_sources = set()
     with tempfile.TemporaryDirectory(prefix="ndms-distribution-") as scratch:
@@ -61,6 +66,11 @@ def reconcile(target, stage, manifest_digest, repo, *, signed_artifact=None):
                   for name in file_names(kind)}
         build = verify_build(repo, target, recorded_source, resources / ARCHIVE, hashes,
                              assets=archived, destination=extracted)
+        for name, relative in launch_assets.items():
+            expected = archived[relative] if build is not None else (repo / relative).read_bytes()
+            with (stage / name).open("rb") as asset:
+                if expected is None or asset.read(len(expected) + 1) != expected:
+                    raise ValueError(f"Linux launch asset differs from source: {name}")
         notice_repo, cargo_options = inventory_source(repo, build, extracted)
         cargo = collect(notice_repo, target, reference, font_sources=fonts,
                         inferred_rust_sources=inferred_rust_sources, **cargo_options)
@@ -113,7 +123,7 @@ def reconcile(target, stage, manifest_digest, repo, *, signed_artifact=None):
     classified.update((binaries / name).relative_to(stage).as_posix() for name in file_names(kind))
     classified.update({
         "macos": ("Contents/Info.plist", "Contents/_CodeSignature/CodeResources"),
-        "linux": (".DirIcon", "AppRun", f"{BUNDLE_ID}.desktop", "ndms.png"),
+        "linux": launch_assets,
         "windows": (),
     }[kind])
     unclassified = sorted(document["files"].keys() - classified)

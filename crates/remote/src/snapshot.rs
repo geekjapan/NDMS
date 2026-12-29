@@ -20,6 +20,31 @@ pub(crate) struct Wire {
     pub(crate) macro_frame: Option<crate::controls::MacroFrame>,
 }
 
+impl Wire {
+    pub(crate) fn changed_packets<'a>(&'a self, sent: &'a Self) -> impl Iterator<Item = &'a Value> {
+        let project = self.packets.first().unwrap_or(&Value::Null);
+        let last_project = sent.packets.first().unwrap_or(&Value::Null);
+        let generation_changed = project["g"] != last_project["g"];
+        // Project updates can invalidate controls or acknowledge a pending selection.
+        let refresh_controls = project != last_project;
+        let ordinary_changed = self.packets != sent.packets;
+        self.packets.iter().filter(move |packet| {
+            if generation_changed
+                || (refresh_controls && matches!(packet["t"].as_str(), Some("xy" | "art")))
+            {
+                return true;
+            }
+            let same_type = |candidate: &&Value| candidate["t"] == packet["t"];
+            ordinary_changed
+                && !self
+                    .packets
+                    .iter()
+                    .filter(same_type)
+                    .eq(sent.packets.iter().filter(same_type))
+        })
+    }
+}
+
 const MAX_TRACKS: usize = 128;
 const MAX_SCENES: usize = 128;
 
@@ -36,6 +61,7 @@ struct Track {
     kind: &'static str,
     row: Value,
     mixer: Value,
+    display_level: f64,
     slots: Value,
     group_complete: bool,
 }
@@ -115,6 +141,7 @@ impl Catalog {
                     kind,
                     row,
                     mixer: mixer(id, source),
+                    display_level: 0.0,
                     slots,
                     group_complete,
                 })
@@ -134,6 +161,37 @@ impl Catalog {
                 track.mixer = mixer(track.id, &manifest["tracks"][index]);
             }
         }
+    }
+
+    fn refresh_display_levels(&mut self, meters: Option<&Meters>, stamp: Stamp) {
+        let meters = meters.filter(|meters| meters.stamp == stamp && self.stamp == Some(stamp));
+        for (index, track) in self.tracks.iter_mut().enumerate() {
+            let Some(pair) = meters.and_then(|meters| meters.tracks.get(index)) else {
+                track.display_level = 0.0;
+                continue;
+            };
+            let peak = pair
+                .iter()
+                .copied()
+                .filter(|peak| peak.is_finite())
+                .fold(0.0, f32::max);
+            let level = if peak > 0.001 {
+                ((20.0 * f64::from(peak).log10() + 60.0) / 60.0).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            track.display_level = level.max(track.display_level * 0.85 + level * 0.15);
+        }
+    }
+
+    pub(crate) fn track_level(&self, stamp: Stamp, track: Option<TrackId>) -> f64 {
+        if self.stamp != Some(stamp) {
+            return 0.0;
+        }
+        self.tracks
+            .iter()
+            .find(|entry| Some(entry.id) == track)
+            .map_or(0.0, |entry| entry.display_level)
     }
 
     pub(crate) fn articulation_tracks(&self) -> impl Iterator<Item = (TrackId, &Value)> {
@@ -348,6 +406,8 @@ fn meter_position(peak: f32) -> f64 {
 
 pub(crate) fn push(core: &mut Core, session: &ProjectSession, transport: &Transport, host: &str) {
     let stamp = session.stamp();
+    core.catalog
+        .refresh_display_levels(core.meters.as_ref(), stamp);
     let manifest = session.document().manifest();
     let colors = core
         .track_colors
@@ -576,6 +636,7 @@ pub(crate) fn push(core: &mut Core, session: &ProjectSession, transport: &Transp
                             track,
                             stamp.generation,
                             peer.control_gesture.as_ref(),
+                            core.catalog.track_level(stamp, track),
                         ));
                     }
                 }

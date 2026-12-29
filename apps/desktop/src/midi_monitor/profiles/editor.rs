@@ -6,22 +6,37 @@ use std::collections::{BTreeMap, BTreeSet};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 
-use super::high_resolution::Address;
+use super::classifier::{Candidate, Capture};
+use super::high_resolution::{Address, nrpn_packet};
 use super::{Declaration, Encoder, MAX_CONTROLS, MAX_FILES, Mode, Profile, ProfileKey, Role};
 use crate::midi_monitor::mapping::{Control, Kind, Signal};
 
 const STORAGE_KEY: &str = "midi-controller-profile-assignments";
 
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
-struct Assignment {
-    original: Control,
-    control: Option<Control>,
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
+struct Assignment<T> {
+    original: T,
+    control: Option<T>,
 }
 
 #[derive(Deserialize, Serialize)]
 struct SavedAssignments {
     definition: String,
-    changes: Vec<Assignment>,
+    changes: Vec<Assignment<Control>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    extended_changes: Vec<Assignment<Address>>,
+}
+
+impl SavedAssignments {
+    fn changes(&self) -> impl Iterator<Item = Assignment<Address>> {
+        self.changes
+            .iter()
+            .map(|change| Assignment {
+                original: change.original.into(),
+                control: change.control.map(Address::from),
+            })
+            .chain(self.extended_changes.iter().copied())
+    }
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -54,49 +69,77 @@ impl Overrides {
         if saved.definition != key.definition {
             return Err("Saved assignments no longer match this profile.");
         }
-        let controls = remap(&profile.controls, &profile.extended, &saved.changes)?;
-        profile.original_controls = Some(std::mem::replace(&mut profile.controls, controls));
+        let originals = profile
+            .original_controls
+            .clone()
+            .unwrap_or_else(|| profile.assignments().collect());
+        let mut assignments = originals.clone();
+        let mut assigned = BTreeSet::new();
+        if saved
+            .changes
+            .len()
+            .saturating_add(saved.extended_changes.len())
+            > MAX_CONTROLS
+        {
+            return Err("Saved controller assignments exceed the control limit.");
+        }
+        for change in saved.changes() {
+            if !assigned.insert(change.original) || assignments.remove(&change.original).is_none() {
+                return Err("Saved assignments no longer match this profile.");
+            }
+        }
+        for change in saved.changes() {
+            if let Some(address) = change.control {
+                let declaration = originals[&change.original];
+                if !can_assign(address, declaration) || assignments.contains_key(&address) {
+                    return Err("Saved assignments contain an invalid or duplicate MIDI address.");
+                }
+                if assignments.keys().any(|&used| used.conflicts(address)) {
+                    return Err("Saved assignments overlap a high-resolution MIDI control.");
+                }
+                assignments.insert(address, declaration);
+            }
+        }
+
+        profile.controls.clear();
+        profile.extended.clear();
+        for (address, declaration) in assignments {
+            match address {
+                Address::Plain(control) => profile.controls.insert(control, declaration),
+                _ => profile.extended.insert(address, declaration),
+            };
+        }
+        profile.original_controls = Some(originals);
         Ok(())
     }
 }
 
-fn remap(
-    originals: &BTreeMap<Control, Declaration>,
-    extended: &BTreeMap<Address, Declaration>,
-    changes: &[Assignment],
-) -> Result<BTreeMap<Control, Declaration>, &'static str> {
-    let mut controls = originals.clone();
-    let mut assigned = BTreeSet::new();
-    if changes.len() > MAX_CONTROLS {
-        return Err("Saved controller assignments exceed the control limit.");
-    }
-    for change in changes {
-        if !assigned.insert(change.original) || controls.remove(&change.original).is_none() {
-            return Err("Saved assignments no longer match this profile.");
+fn can_assign(address: Address, declaration: Declaration) -> bool {
+    let absolute = matches!(declaration.encoder, Encoder::Absolute);
+    match address {
+        Address::Plain(control) => {
+            control.channel < 16
+                && match control.kind {
+                    Kind::Cc => control.number < 120,
+                    Kind::Note => control.number < 128 && absolute,
+                    _ => false,
+                }
         }
+        Address::Cc14 { channel, number } => absolute && channel < 16 && number < 32,
+        Address::Nrpn { channel, parameter } => absolute && channel < 16 && parameter < 16384,
     }
-    for change in changes {
-        if let Some(control) = change.control {
-            let declaration = originals[&change.original];
-            if extended.keys().any(|&used| used.conflicts(control.into())) {
-                return Err("Saved assignments overlap a high-resolution MIDI control.");
-            }
-            if !can_assign(control, declaration) || controls.insert(control, declaration).is_some()
-            {
-                return Err("Saved assignments contain an invalid or duplicate MIDI address.");
-            }
-        }
-    }
-    Ok(controls)
 }
 
-pub(super) fn can_assign(control: Control, declaration: Declaration) -> bool {
-    control.channel < 16
-        && match control.kind {
-            Kind::Cc => control.number < 120,
-            Kind::Note => control.number < 128 && matches!(declaration.encoder, Encoder::Absolute),
-            _ => false,
-        }
+fn needs_confirmation(address: Address) -> bool {
+    match address {
+        Address::Plain(Control {
+            kind: Kind::Cc,
+            number,
+            ..
+        }) => number < 64 || nrpn_packet(number),
+        Address::Plain(_) => false,
+        _ => true,
+    }
 }
 
 impl Role {
@@ -120,116 +163,174 @@ impl Role {
 pub(in crate::midi_monitor) struct Editor {
     id: String,
     key: ProfileKey,
-    rows: Vec<(Control, Declaration)>,
-    reserved: Vec<Address>,
-    assigned: Vec<Option<Control>>,
+    rows: Vec<(Address, Declaration)>,
+    assigned: Vec<Option<Address>>,
     selected: usize,
-    learn_since: Option<u64>,
-    conflict: Option<(usize, Control)>,
+    capture: Option<Capture<Address>>,
+    conflict: Option<(usize, Address)>,
     error: Option<&'static str>,
 }
 
 impl Editor {
     pub fn new(profile: &Profile, overrides: &Overrides) -> Option<Self> {
-        let originals = profile
-            .original_controls
-            .as_ref()
-            .unwrap_or(&profile.controls);
-        if profile.protocol.is_some() || originals.is_empty() {
+        if !profile.has_editable_assignments() {
             return None;
         }
-        let rows: Vec<_> = originals.iter().map(|(&key, &decl)| (key, decl)).collect();
+        let rows: Vec<_> = if let Some(originals) = &profile.original_controls {
+            originals
+                .iter()
+                .map(|(&address, &declaration)| (address, declaration))
+                .collect()
+        } else {
+            profile.assignments().collect()
+        };
         let key = profile.assignment_key.clone()?;
-        let changes = profile
+        let changes: BTreeMap<_, _> = profile
             .original_controls
             .as_ref()
             .and_then(|_| overrides.for_profile(&key))
-            .map(|saved| saved.changes.as_slice());
+            .into_iter()
+            .flat_map(SavedAssignments::changes)
+            .map(|change| (change.original, change.control))
+            .collect();
         let assigned = rows
             .iter()
-            .map(|(original, _)| {
-                changes
-                    .and_then(|changes| changes.iter().find(|change| change.original == *original))
-                    .map_or(Some(*original), |change| change.control)
-            })
+            .map(|(original, _)| changes.get(original).copied().unwrap_or(Some(*original)))
             .collect();
         Some(Self {
             id: profile.id.clone(),
             key,
             rows,
-            reserved: profile.extended.keys().copied().collect(),
             assigned,
             selected: 0,
-            learn_since: None,
+            capture: None,
             conflict: None,
             error: None,
         })
     }
 
-    fn assign(&mut self, control: Control) {
+    fn assign(&mut self, address: Address) {
         self.error = None;
         self.conflict = None;
-        if !can_assign(control, self.rows[self.selected].1) {
+        if !can_assign(address, self.rows[self.selected].1) {
             self.error = Some(
-                "This assignment requires a valid CC or note. Relative encoders require a CC.",
+                "This assignment requires a valid MIDI address. Relative encoders require a 7-bit CC.",
             );
             return;
         }
-        if self
-            .reserved
-            .iter()
-            .any(|&used| used.conflicts(control.into()))
-        {
-            self.error = Some("This MIDI address belongs to a high-resolution control.");
+        if self.assigned.iter().enumerate().any(|(index, used)| {
+            index != self.selected
+                && used.is_some_and(|used| used != address && used.conflicts(address))
+        }) {
+            self.error = Some("This MIDI address overlaps another control.");
             return;
         }
-        if let Some(other) = self
-            .assigned
-            .iter()
-            .position(|assigned| *assigned == Some(control))
+        if let Some(other) = self.assigned.iter().position(|&used| used == Some(address))
             && other != self.selected
         {
-            self.conflict = Some((other, control));
+            self.conflict = Some((other, address));
         } else {
-            self.assigned[self.selected] = Some(control);
+            self.assigned[self.selected] = Some(address);
+        }
+    }
+
+    fn resolve_conflict(&mut self, swap: bool) {
+        if let Some((other, address)) = self.conflict.take() {
+            self.assigned[other] = if swap {
+                self.assigned[self.selected]
+            } else {
+                None
+            };
+            self.assigned[self.selected] = Some(address);
         }
     }
 
     pub fn learning(&self) -> bool {
-        self.learn_since.is_some()
+        self.capture.as_ref().is_some_and(Capture::active)
     }
 
     pub fn capture(&mut self, signal: Signal, timestamp: u64) {
-        if self.learn_since.is_some_and(|since| timestamp >= since) && signal.learnable() {
-            self.learn_since = None;
-            self.assign(signal.control);
+        if let Some(capture) = &mut self.capture {
+            capture.record(signal, timestamp);
         }
     }
 
-    fn changes(&self) -> Vec<Assignment> {
-        self.rows
-            .iter()
-            .zip(&self.assigned)
-            .filter(|((original, _), assigned)| Some(*original) != **assigned)
-            .map(|(&(original, _), &control)| Assignment { original, control })
-            .collect()
+    pub fn interrupt_capture(&mut self) {
+        if let Some(capture) = &mut self.capture {
+            capture.interrupt();
+        }
+    }
+
+    fn candidate(&self) -> Candidate {
+        let Some(capture) = &self.capture else {
+            return Candidate::Empty;
+        };
+        // The role retains its encoder mode, so only the classified address is used.
+        let candidate = capture.candidate("");
+        if let Candidate::Single(address @ Address::Plain(_), _) = candidate
+            && self
+                .assigned
+                .iter()
+                .flatten()
+                .copied()
+                .any(|used| used != address && used.conflicts(address))
+        {
+            return Candidate::Empty;
+        }
+        candidate
+    }
+
+    pub fn finish_capture(&mut self) {
+        let candidate = self.candidate();
+        let Some(capture) = &mut self.capture else {
+            return;
+        };
+        let requested = capture.requested.take();
+        if let Candidate::Single(address, _) = candidate
+            && (requested == Some(address) || (requested.is_none() && !needs_confirmation(address)))
+        {
+            self.capture = None;
+            self.assign(address);
+        } else if requested.is_some() {
+            capture.interrupt();
+        }
     }
 
     fn save(&self, overrides: &mut Overrides) -> Result<(), &'static str> {
-        let changes = self.changes();
-        if changes.is_empty() {
+        let mut saved = SavedAssignments {
+            definition: self.key.definition.clone(),
+            changes: Vec::new(),
+            extended_changes: Vec::new(),
+        };
+        for (&(original, _), &control) in self.rows.iter().zip(&self.assigned) {
+            if control == Some(original) {
+                continue;
+            }
+            match (original, control) {
+                (Address::Plain(original), None) => {
+                    saved.changes.push(Assignment {
+                        original,
+                        control: None,
+                    });
+                }
+                (Address::Plain(original), Some(Address::Plain(control))) => {
+                    saved.changes.push(Assignment {
+                        original,
+                        control: Some(control),
+                    });
+                }
+                _ => saved
+                    .extended_changes
+                    .push(Assignment { original, control }),
+            }
+        }
+        if saved.changes.is_empty() && saved.extended_changes.is_empty() {
             overrides.0.remove(&self.key.location);
         } else {
             if overrides.0.len() >= MAX_FILES && !overrides.0.contains_key(&self.key.location) {
                 return Err("At most 16 controller profiles can have saved assignment edits.");
             }
-            overrides.0.insert(
-                self.key.location.clone(),
-                SavedAssignments {
-                    definition: self.key.definition.clone(),
-                    changes,
-                },
-            );
+            overrides.0.insert(self.key.location.clone(), saved);
         }
         Ok(())
     }
@@ -245,7 +346,7 @@ impl Editor {
                 for (index, (original, declaration)) in self.rows.iter().enumerate() {
                     ui.push_id(index, |ui| {
                         let assignment = self.assigned[index]
-                            .map_or_else(|| "Unassigned".into(), Control::label);
+                            .map_or_else(|| "Unassigned".into(), Address::label);
                         let label = format!("{} · {assignment}", declaration.role.label());
                         if ui
                             .selectable_label(self.selected == index, label)
@@ -253,7 +354,7 @@ impl Editor {
                             .clicked()
                         {
                             self.selected = index;
-                            self.learn_since = None;
+                            self.capture = None;
                             self.conflict = None;
                             self.error = None;
                         }
@@ -261,7 +362,7 @@ impl Editor {
                 }
             });
         ui.horizontal_wrapped(|ui| {
-            let learning = self.learn_since.is_some();
+            let learning = self.learning();
             if ui
                 .button(if learning {
                     "Cancel Learn"
@@ -270,23 +371,47 @@ impl Editor {
                 })
                 .clicked()
             {
-                self.learn_since = (!learning).then(ndms_io::midi_host_time);
+                self.capture = (!learning).then(|| Capture::new(ndms_io::midi_host_time()));
                 self.conflict = None;
                 self.error = None;
             }
             if ui.button("Clear assignment").clicked() {
                 self.assigned[self.selected] = None;
-                self.learn_since = None;
+                self.capture = None;
                 self.conflict = None;
                 self.error = None;
             }
             if ui.button("Restore assignment").clicked() {
-                self.learn_since = None;
+                self.capture = None;
                 self.assign(self.rows[self.selected].0);
             }
         });
-        if self.learn_since.is_some() {
-            ui.label("Move a control or press a button on this MIDI input.");
+        if self.capture.is_some() {
+            match self.candidate() {
+                Candidate::Empty => {
+                    ui.label("Move a control or press a button on this MIDI input.");
+                }
+                Candidate::Single(address, _) => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(address.label());
+                        let label = match address {
+                            Address::Plain(Control { kind: Kind::Cc, .. }) => "Use 7-bit CC",
+                            _ => "Use control",
+                        };
+                        if ui.button(label).clicked()
+                            && let Some(capture) = &mut self.capture
+                        {
+                            capture.requested = Some(address);
+                        }
+                    });
+                }
+                Candidate::Multiple => {
+                    ui.label("Received multiple MIDI addresses. Cancel Learn and try again.");
+                }
+                Candidate::Interrupted => {
+                    ui.label("MIDI capture was interrupted. Select Learn assignment to retry.");
+                }
+            }
         }
         if let Some((other, control)) = self.conflict {
             ui.label(format!(
@@ -296,9 +421,14 @@ impl Editor {
             ));
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Move here").clicked() {
-                    self.assigned[other] = None;
-                    self.assigned[self.selected] = Some(control);
-                    self.conflict = None;
+                    self.resolve_conflict(false);
+                }
+                if self.conflict.is_some()
+                    && self.assigned[self.selected]
+                        .is_some_and(|address| can_assign(address, self.rows[other].1))
+                    && ui.button("Swap assignments").clicked()
+                {
+                    self.resolve_conflict(true);
                 }
                 if ui.button("Keep original assignment").clicked() {
                     self.conflict = None;
@@ -313,7 +443,7 @@ impl Editor {
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled(
-                        self.conflict.is_none() && self.learn_since.is_none(),
+                        self.conflict.is_none() && !self.learning(),
                         egui::Button::new("Save assignments"),
                     )
                     .clicked()
@@ -339,6 +469,184 @@ mod tests {
     use super::*;
     use crate::midi_monitor::profiles::Catalog;
     use serde_json::json;
+
+    #[derive(Default)]
+    struct TestStorage(BTreeMap<String, String>);
+
+    impl eframe::Storage for TestStorage {
+        fn get_string(&self, key: &str) -> Option<String> {
+            self.0.get(key).cloned()
+        }
+
+        fn set_string(&mut self, key: &str, value: String) {
+            self.0.insert(key.to_owned(), value);
+        }
+
+        fn flush(&mut self) {}
+    }
+
+    fn click(ctx: &egui::Context, label: &str, mut show: impl FnMut(&mut egui::Ui)) {
+        let frame = |events, show: &mut dyn FnMut(&mut egui::Ui)| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(280.0, 420.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| show(ui));
+                },
+            )
+        };
+        let action = egui::accesskit::Action::Click;
+        let output = frame(Vec::new(), &mut show);
+        let target = output
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(label) && node.supports_action(action))
+            .map(|(id, _)| *id)
+            .unwrap_or_else(|| panic!("Missing action: {label}"));
+        frame(
+            vec![egui::Event::AccessKitActionRequest(
+                egui::accesskit::ActionRequest {
+                    action,
+                    target,
+                    data: None,
+                },
+            )],
+            &mut show,
+        );
+    }
+
+    fn signal(number: u8, value: u8) -> Signal {
+        Signal {
+            control: Control {
+                kind: Kind::Cc,
+                channel: 0,
+                number,
+            },
+            value: f64::from(value) / 127.0,
+        }
+    }
+
+    #[test]
+    fn f1055_high_resolution_remap_wizard_profile_swaps_clears_and_reopens() {
+        use crate::midi_monitor::mapping::{Edits, Parameter, Port};
+        use crate::midi_monitor::profiles::{ProfileFiles, Runtime, Target, Wizard};
+        use ndms_project::ProjectDocument;
+        use ndms_session::ProjectSession;
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let port = Port {
+            id: 8,
+            name: "Synthetic high-resolution controller".into(),
+        };
+        let mut wizard = Wizard::new(port.clone());
+        let defaults = Catalog::default();
+        let mut files = ProfileFiles::default();
+        let cc14 = [(7, 70), (39, 10)];
+        let nrpn = [(99, 2), (98, 44), (6, 127), (38, 127)];
+        for packets in [cc14.as_slice(), nrpn.as_slice()] {
+            click(&ctx, "Listen for control", |ui| {
+                assert!(wizard.show(ui, &defaults, &mut files, |_| true).is_none());
+            });
+            for &(number, value) in packets {
+                wizard.capture(signal(number, value), ndms_io::midi_host_time());
+            }
+            click(&ctx, "Use control", |ui| {
+                assert!(wizard.show(ui, &defaults, &mut files, |_| true).is_none());
+            });
+            wizard.finish_capture();
+        }
+        click(&ctx, "Review profile", |ui| {
+            assert!(wizard.show(ui, &defaults, &mut files, |_| true).is_none());
+        });
+        let mut completed = None;
+        click(&ctx, "Save profile", |ui| {
+            completed = wizard.show(ui, &defaults, &mut files, |_| true);
+        });
+        assert_eq!(completed, Some(true));
+
+        let mut overrides = Overrides::default();
+        let catalog = Catalog::load(&files);
+        let profile = catalog.matched_port(&port).unwrap();
+        assert!(profile.controls.is_empty());
+        let mut editor = Editor::new(profile, &overrides).unwrap();
+        let mut action = |label, editor: &mut Editor| {
+            let mut result = None;
+            click(&ctx, label, |ui| result = editor.show(ui, &mut overrides));
+            result
+        };
+        action("Learn assignment", &mut editor);
+        for (number, value) in nrpn {
+            editor.capture(signal(number, value), ndms_io::midi_host_time());
+            editor.finish_capture();
+            assert!(editor.learning());
+        }
+        action("Use control", &mut editor);
+        editor.finish_capture();
+        action("Swap assignments", &mut editor);
+        assert_eq!(action("Save assignments", &mut editor), Some(true));
+
+        let mut storage = TestStorage::default();
+        files.save_learned(&mut storage);
+        overrides.save(&mut storage);
+        let mut reopened = Catalog::load(&ProfileFiles::load_learned(Some(&storage)));
+        let mut overrides = Overrides::load(Some(&storage));
+        reopened.apply_assignments(&overrides);
+        assert!(reopened.warnings.is_empty(), "{:?}", reopened.warnings);
+        let session = ProjectSession::new(ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion": 39, "tracks": [{"type": 0, "name": "One"}, {"type": 0, "name": "Two"}]
+            })).unwrap());
+        let mut runtime = Runtime::default();
+        let target = |runtime: &mut Runtime, number, value| {
+            let input = runtime.decode(signal(number, value), false, |_| false)?;
+            runtime.apply(input, &session, &mut Edits::default(), |_, _| false)
+        };
+        assert!(runtime.rematch_input(&reopened, &port.name, true, Some(&port)));
+        for (number, value) in nrpn {
+            let expected =
+                (number < 98).then(|| Target::Track(session.track_id(0).unwrap(), Parameter::Gain));
+            assert!(target(&mut runtime, number, value) == expected);
+        }
+        for (number, value) in cc14 {
+            assert!(
+                target(&mut runtime, number, value)
+                    == Some(Target::Track(session.track_id(1).unwrap(), Parameter::Gain))
+            );
+        }
+
+        let mut editor = Editor::new(reopened.matched_port(&port).unwrap(), &overrides).unwrap();
+        click(&ctx, "Fader 1 · NRPN 300 · Ch 1", |ui| {
+            editor.show(ui, &mut overrides);
+        });
+        click(&ctx, "Clear assignment", |ui| {
+            editor.show(ui, &mut overrides);
+        });
+        click(&ctx, "Save assignments", |ui| {
+            editor.show(ui, &mut overrides);
+        });
+        overrides.save(&mut storage);
+        let mut reopened = Catalog::load(&ProfileFiles::load_learned(Some(&storage)));
+        reopened.apply_assignments(&Overrides::load(Some(&storage)));
+        assert!(reopened.warnings.is_empty(), "{:?}", reopened.warnings);
+        assert!(runtime.rematch_input(&reopened, &port.name, true, Some(&port)));
+        for (number, value) in nrpn {
+            assert!(target(&mut runtime, number, value).is_none());
+        }
+        assert!(
+            target(&mut runtime, 7, 127)
+                == Some(Target::Track(session.track_id(1).unwrap(), Parameter::Gain))
+        );
+    }
 
     #[test]
     fn f1055_profile_learning_remap_respects_high_resolution_addresses() {
@@ -378,7 +686,7 @@ mod tests {
         let profile = catalog.explicit(id).unwrap();
         let mut overrides = Overrides::default();
         let mut editor = Editor::new(profile, &overrides).unwrap();
-        editor.assign(fine_cc);
+        editor.assign(fine_cc.into());
         assert!(editor.error.is_some());
         editor.save(&mut overrides).unwrap();
         assert!(overrides.0.is_empty());
@@ -392,6 +700,7 @@ mod tests {
                     original,
                     control: Some(fine_cc),
                 }],
+                extended_changes: Vec::new(),
             },
         );
         catalog.apply_assignments(&overrides);
@@ -405,16 +714,349 @@ mod tests {
         assert!(profile.controls.contains_key(&original));
         assert!(!profile.controls.contains_key(&fine_cc));
 
-        editor.assign(other_channel);
+        editor.assign(other_channel.into());
         editor.save(&mut overrides).unwrap();
         catalog.apply_assignments(&overrides);
         let profile = catalog.explicit(id).unwrap();
         assert!(profile.controls.contains_key(&other_channel));
         assert!(!profile.controls.contains_key(&original));
-        assert!(profile.extended.contains_key(&Address::Cc14 {
+        let cc14 = Address::Cc14 {
             channel: 0,
-            number: 7
+            number: 7,
+        };
+        assert!(profile.extended.contains_key(&cc14));
+
+        editor.assign(cc14);
+        assert!(editor.conflict.is_some());
+        editor.resolve_conflict(true);
+        editor.save(&mut overrides).unwrap();
+        let mut storage = TestStorage::default();
+        overrides.save(&mut storage);
+        catalog.apply_assignments(&Overrides::load(Some(&storage)));
+        let profile = catalog.explicit(id).unwrap();
+        assert!(matches!(profile.extended[&cc14].role, Role::Fader(1)));
+        assert!(matches!(
+            profile.controls[&other_channel].role,
+            Role::Fader(0)
+        ));
+    }
+
+    #[test]
+    fn f1055_high_resolution_remap_rechecks_late_partial_and_stale_packets() {
+        let config = json!({
+            "format": 1, "id": "synthetic.hires", "name": "Synthetic high resolution",
+            "match": {"portNames": ["^Synthetic Mixer$"]},
+            "controls": [
+                {"message": "cc14", "role": "fader", "index": 1, "channel": 1, "number": 7},
+                {"message": "cc", "role": "fader", "index": 2, "channel": 1, "number": 74}
+            ]
+        });
+        let mut catalog = Catalog {
+            profiles: vec![],
+            warnings: vec![],
+        };
+        catalog.add(
+            config.to_string().as_bytes(),
+            "test.json",
+            true,
+            "managed:synthetic".into(),
+            false,
+        );
+        let overrides = Overrides::default();
+        let mut editor =
+            Editor::new(catalog.explicit("synthetic.hires").unwrap(), &overrides).unwrap();
+        editor.capture = Some(Capture::new(100));
+        editor.capture(signal(7, 64), 99);
+        assert_eq!(editor.candidate(), Candidate::Empty);
+        editor.capture(signal(39, 64), 100);
+        assert_eq!(editor.candidate(), Candidate::Empty);
+        editor.finish_capture();
+        assert!(editor.learning());
+
+        editor.capture = Some(Capture::new(100));
+        editor.capture(signal(10, 10), 100);
+        let Candidate::Single(plain, _) = editor.candidate() else {
+            panic!("Standalone CC candidate unavailable");
+        };
+        editor.capture.as_mut().unwrap().requested = Some(plain);
+        editor.capture(signal(42, 64), 101);
+        editor.finish_capture();
+        assert_eq!(editor.candidate(), Candidate::Interrupted);
+        assert_eq!(editor.assigned[0], Some(editor.rows[0].0));
+
+        editor.capture = Some(Capture::new(100));
+        editor.capture(signal(99, 2), 100);
+        editor.capture(signal(98, 44), 101);
+        assert_eq!(editor.candidate(), Candidate::Empty);
+        editor.capture(signal(6, 127), u64::MAX / 16);
+        assert!(matches!(
+            editor.candidate(),
+            Candidate::Single(Address::Plain(Control { number: 6, .. }), _)
+        ));
+        editor.interrupt_capture();
+        editor.finish_capture();
+        assert!(!editor.learning());
+        assert_eq!(editor.candidate(), Candidate::Interrupted);
+        assert_eq!(editor.assigned[0], Some(editor.rows[0].0));
+
+        editor.capture = Some(Capture::new(100));
+        for (number, value) in [
+            (99, 2),
+            (98, 44),
+            (6, 10),
+            (98, 45),
+            (6, 20),
+            (98, 44),
+            (99, 2),
+            (6, 30),
+        ] {
+            editor.capture(signal(number, value), 100);
+        }
+        assert_eq!(editor.candidate(), Candidate::Multiple);
+
+        for number in 98..=101 {
+            editor.capture = Some(Capture::new(100));
+            editor.capture(signal(number, 127), 100);
+            let Candidate::Single(address, _) = editor.candidate() else {
+                panic!("Standalone selector CC unavailable");
+            };
+            editor.capture.as_mut().unwrap().requested = Some(address);
+            editor.finish_capture();
+            assert_eq!(editor.assigned[0], Some(address));
+        }
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut overrides = overrides;
+        click(&ctx, "Fader 1 · 14-bit CC 7 · Ch 1", |ui| {
+            editor.show(ui, &mut overrides);
+        });
+        click(&ctx, "Clear assignment", |ui| {
+            editor.show(ui, &mut overrides);
+        });
+        click(&ctx, "Learn assignment", |ui| {
+            editor.show(ui, &mut overrides);
+        });
+        editor.capture(signal(39, 127), ndms_io::midi_host_time());
+        click(&ctx, "Use 7-bit CC", |ui| {
+            editor.show(ui, &mut overrides);
+        });
+        editor.finish_capture();
+        editor.save(&mut overrides).unwrap();
+        let mut storage = TestStorage::default();
+        overrides.save(&mut storage);
+        catalog.apply_assignments(&Overrides::load(Some(&storage)));
+        let profile = catalog.explicit("synthetic.hires").unwrap();
+        assert!(catalog.warnings.is_empty());
+        assert!(profile.extended.is_empty());
+        assert!(matches!(
+            profile.controls[&signal(39, 127).control].role,
+            Role::Fader(0)
+        ));
+    }
+
+    #[test]
+    fn f1055_cc14_remap_routes_ordered_transport_and_focused_device() {
+        use crate::Action;
+        use crate::midi_monitor::{
+            hardware_for_test, keylab_for_test,
+            mapping::{LearnTarget, Parameter, Port},
+            poll_hardware_for_test,
+        };
+        use ndms_io::{MidiEvent, midi_host_time};
+        use ndms_session::Command;
+
+        let reassign = |catalog: &Catalog, port: &str, role: fn(Role) -> bool, address| {
+            let mut overrides = Overrides::default();
+            let mut editor = Editor::new(catalog.matched(port).unwrap(), &overrides).unwrap();
+            editor.selected = editor
+                .rows
+                .iter()
+                .position(|(_, declaration)| role(declaration.role))
+                .unwrap();
+            editor.assign(address);
+            assert!(editor.error.is_none());
+            assert!(editor.conflict.is_none());
+            editor.save(&mut overrides).unwrap();
+            let mut storage = TestStorage::default();
+            overrides.save(&mut storage);
+            Overrides::load(Some(&storage))
+        };
+
+        let (mut app, ctx) = keylab_for_test(json!({"formatVersion": 39, "tracks": [{"type": 0}]}));
+        let monitor = &mut app.midi_monitor;
+        let overrides = reassign(
+            &monitor.profiles,
+            "KL Essential 61 mk3 MIDI",
+            |role| matches!(role, Role::Action(super::super::ProfileAction::Play)),
+            Address::Cc14 {
+                channel: 1,
+                number: 7,
+            },
+        );
+        monitor.profiles.apply_assignments(&overrides);
+        monitor.controller.rematch_profile(&monitor.profiles);
+        let session = &app.workspace.as_ref().unwrap().session;
+        let track = session.track_id(0);
+        monitor.controller.queue_timed_for_test(session, [], true);
+        monitor.controller.profile_actions_enabled = true;
+        let poll = |monitor: &mut crate::midi_monitor::Monitor,
+                    [status, number, value]: [u8; 3]| {
+            let word = u32::from_be_bytes([0x20, status, number, value]);
+            let packet = MidiEvent::new(midi_host_time(), &[word]).unwrap();
+            monitor
+                .controller
+                .input_for_test()
+                .queue_packet_for_test(packet);
+            let commands = monitor
+                .controller
+                .poll_with_hosted(
+                    &ctx,
+                    (Some(session), track),
+                    (true, false),
+                    (None, None),
+                    &mut |_, _, _, _| {},
+                    None,
+                )
+                .0;
+            let action = monitor.take_profile_action().map(|(action, _, _)| action);
+            (action, commands)
+        };
+        let action = |monitor: &mut crate::midi_monitor::Monitor, packet| poll(monitor, packet).0;
+        let port = monitor.controller.preferences.source.clone().unwrap();
+        let bind =
+            |monitor: &mut crate::midi_monitor::Monitor, port: Port, channel, number, parameter| {
+                monitor
+                    .controller
+                    .preferences
+                    .bind(
+                        port,
+                        Control {
+                            kind: Kind::Cc,
+                            channel,
+                            number,
+                        },
+                        LearnTarget::Selected(parameter),
+                        session,
+                        None,
+                    )
+                    .unwrap();
+            };
+
+        bind(
+            monitor,
+            Port {
+                id: 11,
+                name: "Other synthetic port".into(),
+            },
+            1,
+            39,
+            Parameter::Pan,
+        );
+        bind(monitor, port.clone(), 2, 39, Parameter::Gain);
+        use super::super::ProfileAction;
+        assert_eq!(action(monitor, [0xB0, 21, 127]), None);
+        assert_eq!(action(monitor, [0xB1, 39, 127]), None);
+        assert_eq!(action(monitor, [0xB1, 7, 127]), Some(ProfileAction::Play));
+        assert_eq!(action(monitor, [0xB1, 39, 127]), None);
+        assert_eq!(action(monitor, [0xB1, 7, 0]), None);
+        assert_eq!(action(monitor, [0xB1, 7, 127]), Some(ProfileAction::Play));
+        assert_eq!(action(monitor, [0xB0, 20, 127]), Some(ProfileAction::Stop));
+
+        bind(monitor, port.clone(), 1, 39, Parameter::Pan);
+        assert_eq!(poll(monitor, [0xB1, 7, 127]), (None, vec![]));
+        assert_eq!(
+            poll(monitor, [0xB1, 39, 127]),
+            (
+                None,
+                vec![Command::SetPan {
+                    track: track.unwrap(),
+                    value: 1.0
+                }]
+            )
+        );
+        assert_eq!(poll(monitor, [0xB1, 7, 127]), (None, vec![]));
+
+        let overrides = reassign(
+            &monitor.profiles,
+            &port.name,
+            |role| matches!(role, Role::Action(ProfileAction::Play)),
+            Address::Nrpn {
+                channel: 1,
+                parameter: 300,
+            },
+        );
+        monitor.profiles.apply_assignments(&overrides);
+        monitor.controller.rematch_profile(&monitor.profiles);
+        for packet in [[0xB1, 99, 2], [0xB1, 98, 44]] {
+            assert_eq!(poll(monitor, packet), (None, vec![]));
+        }
+        assert_eq!(action(monitor, [0xB1, 6, 127]), Some(ProfileAction::Play));
+        assert_eq!(action(monitor, [0xB1, 6, 0]), None);
+        bind(monitor, port, 1, 38, Parameter::Gain);
+        for packet in [[0xB1, 99, 2], [0xB1, 98, 44], [0xB1, 6, 127]] {
+            assert_eq!(poll(monitor, packet), (None, vec![]));
+        }
+        assert_eq!(
+            poll(monitor, [0xB1, 38, 127]),
+            (
+                None,
+                vec![Command::SetVolume {
+                    track: track.unwrap(),
+                    value: 1.5
+                }]
+            )
+        );
+
+        let (mut app, ctx) = hardware_for_test(json!({
+            "formatVersion": 39,
+            "tracks": [{"type": 0, "devices": [{"builtinKind": 4, "params": [0.8]}]}],
         }));
+        let monitor = &mut app.midi_monitor;
+        let port = "MiniLab 3 MIDI";
+        let overrides = reassign(
+            &monitor.profiles,
+            port,
+            |role| matches!(role, Role::Knob(0)),
+            Address::Cc14 {
+                channel: 1,
+                number: 7,
+            },
+        );
+        monitor.profiles.apply_assignments(&overrides);
+        monitor.controller.preferences.source = Some(Port {
+            id: 71,
+            name: port.into(),
+        });
+        monitor.controller.rematch_profile(&monitor.profiles);
+        monitor.controller.profile.pickup_choice = Some(true);
+        let track = app.workspace.as_ref().unwrap().session.track_id(0).unwrap();
+        app.dispatch(Action::SelectTrack(track), &ctx);
+        let value = |app: &crate::Desktop| {
+            app.workspace
+                .as_ref()
+                .unwrap()
+                .session
+                .document()
+                .manifest()["tracks"][0]["devices"][0]["params"][0]
+                .as_f64()
+                .unwrap()
+        };
+        poll_hardware_for_test(
+            &mut app,
+            &ctx,
+            &[[0xB0, 86, 127], [0xB1, 7, 0], [0xB1, 39, 0]],
+            false,
+        );
+        assert!((value(&app) - 0.8).abs() < 1e-8);
+        poll_hardware_for_test(&mut app, &ctx, &[[0xB1, 7, 121], [0xB1, 39, 30]], false);
+        let normalized = f64::from(121 * 128 + 30) / 16383.0;
+        let expected_gain = -24.0 + normalized * 48.0;
+        let actual_gain = value(&app);
+        assert!(
+            (actual_gain - expected_gain).abs() < 1e-8,
+            "expected {expected_gain} dB, got {actual_gain} dB"
+        );
     }
 
     #[test]
@@ -451,7 +1093,7 @@ mod tests {
         let mut overrides = Overrides::default();
         let mut managed = catalog(config.clone(), "managed:first");
         let mut editor = Editor::new(managed.explicit(id).unwrap(), &overrides).unwrap();
-        editor.assign(assigned);
+        editor.assign(assigned.into());
         editor.save(&mut overrides).unwrap();
         managed.apply_assignments(&overrides);
         assert!(

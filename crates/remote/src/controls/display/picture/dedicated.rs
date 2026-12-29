@@ -13,6 +13,8 @@ pub(in crate::controls) enum Dedicated {
     Shaper {
         drive: f64,
         bias: f64,
+        phase: f64,
+        track_level: f64,
     },
     Bars {
         values: [Option<f64>; 8],
@@ -221,6 +223,7 @@ impl Dedicated {
         n: impl Fn(&str, f64) -> f64,
         raw: impl Fn(&str, f64) -> f64,
         time: f64,
+        track_level: f64,
     ) -> Option<Self> {
         use DisplayDevice::{Audio, Instrument, Midi};
 
@@ -270,6 +273,8 @@ impl Dedicated {
                 Self::Shaper {
                     drive: (1.0 + p("Amount") * 10.0) * (1.0 + lfo * 0.5),
                     bias: bi("Bias") * 0.5,
+                    phase: time * 0.05,
+                    track_level,
                 }
             }
             (Audio("forge"), 1) => bars(
@@ -281,10 +286,14 @@ impl Dedicated {
             (Audio("amp"), 0) => Self::Shaper {
                 drive: 1.0 + p("Gain") * 12.0,
                 bias: 0.0,
+                phase: 0.0,
+                track_level: 0.0,
             },
             (Audio("vintage"), 0) => Self::Shaper {
                 drive: 1.0 + p("Drive") * 8.0,
                 bias: 0.0,
+                phase: 0.0,
+                track_level: 0.0,
             },
             (Audio("utility"), 0) => stereo(
                 bi("Balance"),
@@ -595,7 +604,12 @@ impl Dedicated {
 
     pub(super) fn draw(&self, dots: &mut Dots) {
         match *self {
-            Self::Shaper { drive, bias } => {
+            Self::Shaper {
+                drive,
+                bias,
+                phase,
+                track_level,
+            } => {
                 let size = BOTTOM - TOP;
                 let end = 2 + size;
                 let shape = |input: f64| {
@@ -609,9 +623,14 @@ impl Dedicated {
                 }
                 curve(dots, 2, end + 1, 2, |x| x);
                 curve(dots, 2, end + 1, 13, |x| 0.5 + 0.5 * shape(x * 2.0 - 1.0));
+                if track_level > 0.01 {
+                    let x = 2 + ((track_level + 1.0) * 0.5 * size as f64).round() as usize;
+                    let y = row(0.5 + 0.5 * shape(track_level)).clamp(TOP + 1, BOTTOM - 1);
+                    fill(dots, x - 1, y - 1, 3, 3, 15);
+                }
                 line(dots, [end + 8, MID], [WIDTH - 1, MID], 2);
                 curve(dots, end + 8, WIDTH, 9, |x| {
-                    0.5 + 0.5 * shape((TAU * x * 2.0).sin())
+                    0.5 + 0.5 * shape((TAU * (x * 2.0 + phase)).sin())
                 });
             }
             Self::Bars { values, labels } => {
@@ -1462,6 +1481,7 @@ mod tests {
                         |_, _| value,
                         |_, fallback| fallback,
                         0.0,
+                        value,
                     );
                     let preview = preview.unwrap_or_else(|| panic!("missing {kind:?} page {page}"));
                     let mut dots = [0; WIDTH * super::super::super::HEIGHT];

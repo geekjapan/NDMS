@@ -4,7 +4,7 @@ use eframe::egui::{
     self, Align, Button, Context, Key, Layout, Rect, RichText, Sense, Stroke, Ui, ViewportBuilder,
     ViewportClass, ViewportId, pos2, vec2,
 };
-use ndms_session::Command;
+use ndms_session::{Command, TrackId};
 use std::{path::PathBuf, time::Instant};
 
 use crate::edit_grid::GridTarget;
@@ -22,7 +22,7 @@ pub(super) mod app_menu;
 mod automation_override_tests;
 #[cfg(test)]
 mod clip_maximized_tests;
-mod detached_keys;
+pub(crate) mod detached_keys;
 mod detail;
 pub(crate) mod dock;
 pub(crate) mod documentation;
@@ -855,7 +855,7 @@ impl Desktop {
         });
     }
 
-    fn timeline(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+    pub(crate) fn timeline(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         self.browser.prepare_locate_menu(ctx);
         let language = self.settings.preview().ui_language();
         let translation = self.settings.preview().translation();
@@ -887,6 +887,13 @@ impl Desktop {
             language,
             recent: &recent,
         };
+        workspace.arrangement.track_menu_shortcuts = [
+            Shortcut::Rename,
+            Shortcut::GroupTracks,
+            Shortcut::UngroupTracks,
+        ]
+        .map(|shortcut| self.settings.current.label(ctx, shortcut));
+        let mut modular_palette = None;
         egui::CentralPanel::default()
             .frame(panel(
                 worn_surface(CANVAS, self.settings.preview().classic),
@@ -983,6 +990,7 @@ impl Desktop {
                             },
                         )
                     };
+                    modular_palette = input.modular_palette;
                     if kit_drops_allowed && let Some(drop) = input.kit_drop {
                         drop.enqueue(ctx, &workspace.session);
                     }
@@ -1029,6 +1037,22 @@ impl Desktop {
                     }
                     if let Some(add) = input.add_track {
                         actions.push(Action::AddTrack(stamp, add));
+                    }
+                    if let Some((track, action)) = input.track_navigation {
+                        track_header_navigation(
+                            &mut self.view,
+                            &mut self.studio,
+                            track,
+                            action,
+                            actions,
+                        );
+                    }
+                    if let Some(track) = input.delete_track {
+                        actions.push(Action::TrackEdit(
+                            stamp,
+                            crate::arrangement::TrackEdit::Delete,
+                            vec![track],
+                        ));
                     }
                     if let Some(track) = input.select_track {
                         actions.push(Action::SelectTrack(track));
@@ -1150,6 +1174,8 @@ impl Desktop {
                 workspace.arrangement.show_time = self.settings.current.transport_show_time;
                 workspace.arrangement.freeze_availability = freeze_availability;
                 let session_recording = self.recording.session_clips(&workspace.session);
+                let audio_imports = self.browser.arrangement_audio_imports(&workspace.session);
+                let audio_track_pending = audio_imports.placeholder.is_some();
                 let input = workspace.arrangement.show(
                     ui,
                     &workspace.session,
@@ -1160,6 +1186,7 @@ impl Desktop {
                         playing: self.playback.playing,
                         recording: &self.live_midi_takes,
                         session_recording: &session_recording,
+                        pending_audio_track: Some(audio_imports),
                     },
                     track_menu,
                     &mixer::CueOutput::read(&self.playback),
@@ -1185,6 +1212,15 @@ impl Desktop {
                         workspace.session.stamp(),
                         input.commands,
                     ));
+                }
+                if let Some((track, action)) = input.track_navigation {
+                    track_header_navigation(
+                        &mut self.view,
+                        &mut self.studio,
+                        track,
+                        action,
+                        actions,
+                    );
                 }
                 if let Some((edit, tracks)) = input.track_edit {
                     actions.push(Action::TrackEdit(stamp, edit, tracks));
@@ -1212,10 +1248,15 @@ impl Desktop {
                     actions.push(Action::ImportAt {
                         drop,
                         stamp,
-                        target: ndms_session::AudioImportTarget::Arrangement { track, beat },
+                        target: match track {
+                            Some(track) => {
+                                ndms_session::AudioImportTarget::Arrangement { track, beat }
+                            }
+                            None => ndms_session::AudioImportTarget::NewArrangementTrack { beat },
+                        },
                     });
                 }
-                if workspace.song.tracks.is_empty() {
+                if workspace.song.tracks.is_empty() && !audio_track_pending {
                     let canvas = workspace.arrangement.timeline_rect(timeline_bounds);
                     let rect = Rect::from_min_max(
                         canvas.min + vec2(31.0, 92.0),
@@ -1236,6 +1277,11 @@ impl Desktop {
                     });
                 }
             });
+        if let Some(target) = modular_palette
+            && self.detached_palette_available()
+        {
+            self.toggle_palette_modular_window(ctx, target);
+        }
     }
 
     fn browser_panel(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
@@ -3531,6 +3577,24 @@ fn property(ui: &mut Ui, label: &str, value: &str) {
     });
 }
 
+fn track_header_navigation(
+    view: &mut View,
+    studio: &mut crate::studio::StudioState,
+    track: TrackId,
+    action: crate::arrangement::add_track::TrackNavigation,
+    actions: &mut Vec<Action>,
+) {
+    use crate::arrangement::add_track::TrackNavigation;
+    match action {
+        TrackNavigation::Rename => actions.push(Action::RenameTrack(track)),
+        TrackNavigation::ShowInModular => {
+            actions.push(Action::SelectTrack(track));
+            studio.show_track_diagram();
+            *view = View::Modular;
+        }
+    }
+}
+
 fn menu(
     ui: &mut Ui,
     label: &str,
@@ -3646,6 +3710,9 @@ pub(super) fn project_focus(ui: &Ui, response: egui::Response) -> egui::Response
 }
 
 pub(super) fn project_control_focused(ctx: &Context) -> bool {
+    if crate::arrangement::add_track::TrackMenu::active_context(ctx).is_some() {
+        return true;
+    }
     let focused = ctx.memory(|memory| memory.focused());
     focused.is_some_and(|id| {
         ctx.data(|data| data.get_temp::<egui::Id>(egui::Id::new(PROJECT_FOCUS))) == Some(id)

@@ -5,9 +5,11 @@ use ndms_session::{Command, DeviceKind, ProjectSession, TrackId, TrackOutput};
 use serde_json::Value;
 
 use crate::mixer::number;
+use crate::palette::ModularTarget;
 use crate::settings::Language;
 use crate::song::array;
 use crate::theme::{self, PANEL, WARNING};
+use crate::workspace_ui::detached_keys;
 use graph::View;
 
 use super::{StudioInput, index, label, project_tracks, track_name};
@@ -156,7 +158,18 @@ pub(super) fn show(
                 } else if ctx.input(|input| input.viewport().close_requested()) {
                     open = false;
                 } else {
+                    let palette = detached_keys::palette_shortcut(ctx);
                     egui::CentralPanel::default().show(ctx, |ui| content(editor, ui, &mut input));
+                    if palette && editor.detached {
+                        input.modular_palette = Some(ModularTarget {
+                            track: selected_track,
+                            position: editor.palette_position(
+                                ctx.pointer_hover_pos(),
+                                session.stamp(),
+                                selected_track,
+                            ),
+                        });
+                    }
                 }
             },
         );
@@ -167,7 +180,14 @@ pub(super) fn show(
     } else {
         content(editor, ui, &mut input);
     }
-    editor.show_scope_windows(ui.ctx(), session.stamp(), cards.cv_readback, language);
+    if editor.show_scope_windows(ui.ctx(), session.stamp(), cards.cv_readback, language)
+        && input.modular_palette.is_none()
+    {
+        input.modular_palette = Some(ModularTarget {
+            track: selected_track,
+            position: editor.palette_position(None, session.stamp(), selected_track),
+        });
+    }
     input
 }
 

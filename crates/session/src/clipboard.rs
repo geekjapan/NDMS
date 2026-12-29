@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use ndms_project::ProjectDocument;
+use ndms_project::{ProjectDocument, StagedAudioBacking};
 use serde_json::{Value, json};
 
 use crate::edit::{Candidate, list, object, set_number, validate_position, validate_span};
@@ -35,6 +35,7 @@ struct ClipboardData {
 struct Sample {
     root: PathBuf,
     file: PathBuf,
+    import: Option<Arc<StagedAudioBacking>>,
 }
 
 impl ClipSnapshot {
@@ -228,22 +229,37 @@ impl Sample {
                 "clipboard sample has no approved source",
             ))?
             .to_path_buf();
-        Ok(Self { root, file })
+        let import = document.staged_wav(&file).cloned();
+        Ok(Self { root, file, import })
     }
 
     fn restore(&self, edit: &mut Candidate<'_>, node: &mut Value) -> Result<(), SessionError> {
         let reference = sample_reference(node)?;
-        if edit
-            .document
-            .resolve_sample(reference)
-            .is_ok_and(|file| file == self.file)
+        if self
+            .import
+            .as_ref()
+            .is_none_or(|identity| edit.document.staged_wav(&self.file) == Some(identity))
+            && edit
+                .document
+                .resolve_sample(reference)
+                .is_ok_and(|file| file == self.file)
         {
             return Ok(());
         }
         let reference = self.file.to_str().ok_or(SessionError::InvalidEdit(
             "clipboard sample path cannot be stored in the project",
         ))?;
-        let document = edit.document.with_sample_file(&self.root, &self.file)?;
+        let document = if let Some(identity) = &self.import {
+            let (document, current, _) = edit.document.with_staged_wav(&self.root, &self.file)?;
+            if *identity != current {
+                return Err(SessionError::InvalidEdit(
+                    "clipboard audio changed since import",
+                ));
+            }
+            document
+        } else {
+            edit.document.with_sample_file(&self.root, &self.file)?
+        };
         if document.resolve_sample(reference)? != self.file {
             return Err(SessionError::InvalidEdit(
                 "clipboard sample resolved to a different file",

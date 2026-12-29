@@ -1582,15 +1582,16 @@ mod tests {
             );
             hub.render_display(track, 0, page).unwrap()["f"].clone()
         };
-        let neutral = render(0.1, 1.0, 0.5, 0, 0);
+        let unmodulated = render(0.1, 0.0, 0.5, 250, 0);
         let positive = render(0.1, 1.0, 0.5, 250, 0);
         let negative = render(0.1, 1.0, 0.5, 750, 0);
-        assert_ne!(neutral, positive);
-        assert_ne!(neutral, negative);
-        assert_eq!(positive, render(0.2, 0.0, 0.5, 0, 0));
-        assert_eq!(negative, render(0.0, 0.0, 0.5, 0, 0));
-        assert_eq!(neutral, render(0.1, 0.0, 0.5, 250, 0));
-        assert_eq!(neutral, render(0.1, 1.0, 1.0, 250, 0));
+        assert_ne!(positive, unmodulated);
+        assert_ne!(negative, render(0.1, 0.0, 0.5, 750, 0));
+        assert_eq!(positive, render(0.2, 0.0, 0.5, 250, 0));
+        assert_eq!(negative, render(0.0, 0.0, 0.5, 750, 0));
+        assert_eq!(unmodulated, render(0.1, 1.0, 1.0, 250, 0));
+        assert_eq!(render(0.1, 1.0, 0.5, 0, 0), render(0.1, 0.0, 0.5, 0, 0));
+        assert_ne!(unmodulated, render(0.1, 0.0, 0.5, 0, 0));
         assert_eq!(render(0.1, 1.0, 0.5, 0, 1), render(0.1, 1.0, 0.5, 250, 1));
     }
 

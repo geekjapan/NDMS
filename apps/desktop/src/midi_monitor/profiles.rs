@@ -150,7 +150,7 @@ pub(super) struct Profile {
     patterns: Vec<PortPattern>,
     controls: BTreeMap<Control, Declaration>,
     extended: BTreeMap<Address, Declaration>,
-    original_controls: Option<BTreeMap<Control, Declaration>>,
+    original_controls: Option<BTreeMap<Address, Declaration>>,
     assignment_key: Option<ProfileKey>,
     learned_port: Option<Port>,
 }
@@ -158,11 +158,20 @@ pub(super) struct Profile {
 impl Profile {
     pub fn has_editable_assignments(&self) -> bool {
         self.protocol.is_none()
-            && !self
-                .original_controls
-                .as_ref()
-                .unwrap_or(&self.controls)
-                .is_empty()
+            && (self.original_controls.is_some()
+                || !self.controls.is_empty()
+                || !self.extended.is_empty())
+    }
+
+    fn assignments(&self) -> impl Iterator<Item = (Address, Declaration)> + '_ {
+        self.controls
+            .iter()
+            .map(|(&control, &declaration)| (control.into(), declaration))
+            .chain(
+                self.extended
+                    .iter()
+                    .map(|(&address, &declaration)| (address, declaration)),
+            )
     }
 
     pub fn available_on(&self, port: Option<&Port>) -> bool {

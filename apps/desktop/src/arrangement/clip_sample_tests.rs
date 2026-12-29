@@ -918,37 +918,130 @@ fn f1136_sampler_bounces_loops_with_silence_or_an_unsupported_ratio() {
 }
 
 #[test]
-fn f1136_sampler_falls_back_for_reverse_warp() {
-    let ctx = Context::default();
-    let (_temp, mut app) = project_with(&ctx, |manifest| {
-        warp_arrangement_clip(manifest);
-        manifest["tracks"][0]["audioClips"][0]["reversed"] = json!(true);
-    });
-    let before = session(&app).document().manifest().clone();
-    drop_on_sampler(&mut app, &ctx);
-    let s = session(&app);
-    let track = s.track_id(1).unwrap();
-    let (program, _) = s.sampler_editor_program(track).unwrap();
-    assert_eq!(program.playback, SamplerPlayback::Repitch);
-    assert!(program.warp_markers().is_empty());
-    let audio = assigned_sampler_audio(s);
-    assert_eq!(audio.frames.len(), 16_000);
-    assert!(audio.frames.iter().any(|frame| frame[0].abs() > 0.05));
-    assert_eq!(s.document().manifest()["tracks"][0], before["tracks"][0]);
+fn f1136_sampler_imports_the_proportionally_trimmed_reverse_warp_as_raw_pcm() {
+    let pcm: Vec<_> = (0..24_000)
+        .map(|frame| {
+            let tone = 0.5 * (std::f32::consts::TAU * 220. * frame as f32 / 24_000.).sin();
+            if frame < 12_000 {
+                [tone, 0.]
+            } else {
+                [0., tone]
+            }
+        })
+        .collect();
+    for (saved_total, markers, play_end, last_frame) in [
+        (json!(4.), true, 1.375, 14_250),
+        (Value::Null, true, 1.375, 14_250),
+        (json!(2.), true, 0., 18_000),
+        (json!(2.), false, 1.5, 15_000),
+    ] {
+        let ctx = Context::default();
+        let (temp, mut app) = project_with_audio(&ctx, pcm.clone(), |manifest| {
+            warp_arrangement_clip(manifest);
+            let clip = &mut manifest["tracks"][0]["audioClips"][0];
+            if saved_total.is_null() {
+                clip.as_object_mut().unwrap().remove("warpBeats");
+            } else {
+                clip["warpBeats"] = saved_total;
+            }
+            if !markers {
+                clip.as_object_mut().unwrap().remove("warpMarkers");
+            }
+            clip["reversed"] = json!(true);
+            clip["warpPlayEnd"] = json!(play_end);
+            clip["pitchSemitones"] = json!(12);
+            clip["loop"] = json!({"begin": 0.125, "end": 0.75, "offset": 0.25, "duration": 1.5});
+        });
+        let before = session(&app).document().manifest().clone();
+        drop_on_sampler(&mut app, &ctx);
+        let s = session(&app);
+        assert_eq!(s.stamp().revision, 1);
+        assert_eq!(s.document().manifest()["tracks"][0], before["tracks"][0]);
+
+        let path = temp.path().join("Reverse.nota");
+        ndms_storage::save_as(s.document(), &path).unwrap();
+        let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+        let track = reopened.track_id(1).unwrap();
+        let (program, _) = reopened.sampler_editor_program(track).unwrap();
+        assert_eq!(program.playback, SamplerPlayback::Repitch);
+        assert!(program.warp_markers().is_empty());
+        assert_eq!(
+            reopened.document().manifest()["tracks"][1]["instrument"]["sampler"]["rootNote"],
+            60
+        );
+        let audio = assigned_sampler_audio(&reopened);
+        let expected: Vec<_> = pcm[9_000..last_frame].iter().rev().copied().collect();
+        assert_eq!(audio.sample_rate, 24_000);
+        assert_eq!(audio.frames.len(), expected.len());
+        assert!(audio.frames == expected);
+
+        for bpm in [90, 180] {
+            let output = render_sampler_drop(reopened.document(), bpm);
+            let end = expected.len() * 2;
+            for (start, channel) in [(1_000, 1), (end - 2_000, 0)] {
+                let window = &output[start..start + 500];
+                assert!(window.iter().any(|frame| frame[channel].abs() > 0.01));
+                assert!(window.iter().all(|frame| frame[1 - channel].abs() < 0.001));
+            }
+            assert!(
+                output[end + 100..]
+                    .iter()
+                    .flatten()
+                    .all(|v| v.abs() < 0.001)
+            );
+        }
+
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(session(&app).document().manifest(), &before);
+        assert!(!session(&app).can_undo());
+    }
 }
 
 #[test]
 fn f1136_sampler_rejects_nonmonotonic_source_markers() {
-    let ctx = Context::default();
-    let (_temp, app) = project_with(&ctx, |manifest| {
-        warp_arrangement_clip(manifest);
-        let clip = &mut manifest["tracks"][0]["audioClips"][0];
-        clip["warpMarkers"] = json!([
-            {"src": 6_000, "beat": 0.}, {"src": 12_000, "beat": 1.},
-            {"src": 18_000, "beat": 0.75}
-        ]);
-    });
-    let s = session(&app);
+    for reversed in [false, true] {
+        let ctx = Context::default();
+        let (_temp, app) = project_with(&ctx, |manifest| {
+            warp_arrangement_clip(manifest);
+            let clip = &mut manifest["tracks"][0]["audioClips"][0];
+            clip["reversed"] = json!(reversed);
+            clip["warpMarkers"] = json!([
+                {"src": 6_000, "beat": 0.}, {"src": 12_000, "beat": 1.},
+                {"src": 18_000, "beat": 0.75}
+            ]);
+        });
+        assert!(rejects_sampler_clip(&app));
+    }
+}
+
+#[test]
+fn f1136_sampler_rejects_invalid_reverse_clip_metadata() {
+    for (field, value) in [
+        ("warpMode", json!(99)),
+        ("loop", json!({"begin": 0.75, "end": 0.125, "duration": 1.})),
+        (
+            "loop",
+            json!({"begin": 0.125, "end": 0.75, "duration": 1., "offset": "bad"}),
+        ),
+        (
+            "warpSourceWindow",
+            json!({"playStart": "bad", "playEnd": 1., "startBeat": 1.}),
+        ),
+        ("pitchSemitones", json!(144)),
+    ] {
+        let ctx = Context::default();
+        let (_temp, app) = project_with(&ctx, |manifest| {
+            warp_arrangement_clip(manifest);
+            let clip = &mut manifest["tracks"][0]["audioClips"][0];
+            clip["reversed"] = json!(true);
+            clip[field] = value;
+        });
+        assert!(rejects_sampler_clip(&app), "{field}");
+    }
+}
+
+fn rejects_sampler_clip(app: &Desktop) -> bool {
+    let s = session(app);
     let clip = s
         .clip_id(s.track_id(0).unwrap(), ndms_session::ClipKind::Audio, 0)
         .unwrap();
@@ -962,10 +1055,7 @@ fn f1136_sampler_rejects_nonmonotonic_source_markers() {
             },
         )
         .unwrap();
-    assert!(matches!(
-        prepare(),
-        Err(ndms_session::SessionError::InvalidEdit(_))
-    ));
+    matches!(prepare(), Err(ndms_session::SessionError::InvalidEdit(_)))
 }
 
 fn assigned_sampler_audio(session: &ProjectSession) -> Audio {
@@ -977,43 +1067,76 @@ fn assigned_sampler_audio(session: &ProjectSession) -> Audio {
 }
 
 #[test]
-fn f1136_replacing_a_synced_drop_with_bounced_audio_restores_repitch() {
-    let ctx = Context::default();
-    let (_temp, mut app) = project_with(&ctx, warp_arrangement_clip);
-    drop_on_sampler(&mut app, &ctx);
-    let s = session(&app);
-    let track = s.track_id(1).unwrap();
-    let (first, _) = s.sampler_editor_program(track).unwrap();
-    assert_eq!(first.playback, SamplerPlayback::Sync);
-    let clip = s
-        .clip_id(s.track_id(0).unwrap(), ndms_session::ClipKind::Audio, 0)
-        .unwrap();
-    app.dispatch(
-        Action::PanelCommands(
-            s.stamp(),
-            vec![ndms_session::Command::SetClipReversed {
-                clip,
-                reversed: true,
-            }],
-        ),
-        &ctx,
-    );
-    let before = session(&app).stamp();
-    assert_eq!(
-        session(&app).document().manifest()["tracks"][0]["audioClips"][0]["reversed"],
-        true
-    );
-    drop_on_sampler(&mut app, &ctx);
-    let s = session(&app);
-    assert_eq!(s.stamp().revision, before.revision + 1);
-    let (next, _) = s.sampler_editor_program(track).unwrap();
-    assert!(next.warp_markers().is_empty());
-    assert_eq!(next.playback, SamplerPlayback::Repitch);
-    app.dispatch(Action::Undo, &ctx);
-    assert_eq!(
-        session(&app).sampler_editor_program(track).unwrap().0,
-        first
-    );
+fn f1136_replacing_a_synced_drop_clears_timing_for_reverse_audio() {
+    for (retained_loop, playback, frames) in [
+        (false, SamplerPlayback::Stretch, 6_000),
+        (true, SamplerPlayback::Repitch, 16_000),
+    ] {
+        let ctx = Context::default();
+        let (_temp, mut app) = project_with(&ctx, |manifest| {
+            warp_arrangement_clip(manifest);
+            if retained_loop {
+                let clip = &mut manifest["tracks"][0]["audioClips"][0];
+                clip["loop"] = json!({"begin": 0.125, "end": 0.75, "duration": 1.});
+                clip["loopTiming"] = json!({"offset": 0.25, "duration": 1.25, "fades": 0});
+                manifest["tracks"][1]["instrument"]["sampler"]["sample"] =
+                    json!("samples/input.wav");
+            }
+        });
+        let track = session(&app).track_id(1).unwrap();
+        if retained_loop {
+            let s = session(&app);
+            let device = s.device_id(track, DeviceKind::Instrument, 0).unwrap();
+            let (mut program, _) = s.sampler_editor_program(track).unwrap();
+            program.playback = SamplerPlayback::Sync;
+            program.set_warp_markers(vec![[0., 0.], [24_000., 1.]]);
+            app.dispatch(
+                Action::PanelCommands(
+                    s.stamp(),
+                    vec![Command::SetSamplerProgram { device, program }],
+                ),
+                &ctx,
+            );
+        } else {
+            drop_on_sampler(&mut app, &ctx);
+        }
+        let s = session(&app);
+        let (first, _) = s.sampler_editor_program(track).unwrap();
+        assert_eq!(first.playback, SamplerPlayback::Sync);
+        let clip = s
+            .clip_id(s.track_id(0).unwrap(), ndms_session::ClipKind::Audio, 0)
+            .unwrap();
+        app.dispatch(
+            Action::PanelCommands(
+                s.stamp(),
+                vec![ndms_session::Command::SetClipReversed {
+                    clip,
+                    reversed: true,
+                }],
+            ),
+            &ctx,
+        );
+        let before = session(&app).stamp();
+        assert_eq!(
+            session(&app).document().manifest()["tracks"][0]["audioClips"][0]["reversed"],
+            true
+        );
+        drop_on_sampler(&mut app, &ctx);
+        let s = session(&app);
+        assert_eq!(s.stamp().revision, before.revision + 1);
+        let (next, _) = s.sampler_editor_program(track).unwrap();
+        assert!(next.warp_markers().is_empty());
+        assert_eq!(next.source_bpm, 0.);
+        assert_eq!(next.playback, playback);
+        let audio = assigned_sampler_audio(s);
+        assert_eq!(audio.frames.len(), frames);
+        assert!(audio.frames.iter().any(|f| f[0].abs() > 0.05));
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(
+            session(&app).sampler_editor_program(track).unwrap().0,
+            first
+        );
+    }
 }
 
 #[test]

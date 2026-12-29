@@ -64,9 +64,15 @@ impl Editor {
         self.reveal = None;
     }
 
+    pub(in crate::studio) fn show_track_diagram(&mut self) {
+        if self.view != View::Track {
+            self.toggle(View::Track);
+        }
+    }
+
     pub(in crate::studio) fn palette_position(
         &self,
-        ctx: &egui::Context,
+        pointer: Option<Pos2>,
         stamp: Stamp,
         track: Option<TrackId>,
     ) -> Option<Pos2> {
@@ -74,9 +80,7 @@ impl Editor {
         if drawn != stamp || view != self.view || (view == View::Track && scope != track) {
             return None;
         }
-        let point = ctx
-            .pointer_hover_pos()
-            .filter(|point| bounds.contains(*point));
+        let point = pointer.filter(|point| bounds.contains(*point));
         Some((point.unwrap_or_else(|| bounds.center()) - origin).to_pos2())
     }
 
@@ -928,13 +932,14 @@ impl Editor {
         stamp: Stamp,
         cv: Option<crate::playback::cv_monitors::CvReadback<'_>>,
         language: Language,
-    ) {
+    ) -> bool {
         if let Some((current, graph)) = &self.projection
             && *current == stamp
             && let Some(layout) = &mut self.layout
         {
             self.cv_scopes.set_stream(cv);
-            self.cv_scopes
+            let palette = self
+                .cv_scopes
                 .show_windows(ctx, graph, cv, language, stamp.generation);
             if !self.cv_scopes.changed_configs.is_empty() {
                 layout
@@ -942,6 +947,9 @@ impl Editor {
                     .append(&mut self.cv_scopes.changed_configs);
                 layout.changed = true;
             }
+            palette
+        } else {
+            false
         }
     }
 }

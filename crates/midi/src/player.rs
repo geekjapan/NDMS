@@ -185,6 +185,7 @@ pub struct MidiPlayer {
     arrangement_running: bool,
     sources: Vec<Source>,
     launches: Vec<Option<TrackLaunch>>,
+    launch_revision: u64,
     repeats: Vec<Option<Repetition>>,
     return_tracks: Vec<Option<bool>>,
     chase: Vec<bool>,
@@ -228,6 +229,7 @@ impl MidiPlayer {
             arrangement_running: true,
             sources: vec![Source::Arrangement; count],
             launches: vec![None; count],
+            launch_revision: 0,
             repeats: vec![None; count],
             return_tracks: vec![None; count],
             chase: vec![false; count],
@@ -618,7 +620,19 @@ impl MidiPlayer {
         self.pending_scene.map(|launch| launch.scene)
     }
 
-    fn cancellable_scene(&self) -> Option<usize> {
+    /// Includes rescheduling the same row by a follow action before the launch point.
+    pub fn launch_revision(&self) -> u64 {
+        self.launch_revision
+    }
+
+    pub fn queued_slot(&self, track: usize) -> Option<(usize, bool)> {
+        let scene = self.pending_slot(track)?;
+        let direct =
+            self.launches[track].is_some_and(|request| request.origin == LaunchOrigin::Slot);
+        Some((scene, direct))
+    }
+
+    pub fn cancellable_scene(&self) -> Option<usize> {
         self.pending_scene
             .filter(|request| {
                 !self.launches.iter().flatten().any(|launch| {
@@ -927,6 +941,7 @@ impl MidiPlayer {
     }
 
     fn schedule_track(&mut self, track: usize, launch: TrackLaunch) -> u64 {
+        self.launch_revision = self.launch_revision.wrapping_add(1);
         let previous = self.launches[track].replace(launch);
         if previous.is_some_and(|launch| launch.origin == LaunchOrigin::Scene) {
             self.refresh_pending_scene();
@@ -959,6 +974,9 @@ impl MidiPlayer {
         }
         if scene_changed {
             self.refresh_pending_scene();
+        }
+        if cancelled {
+            self.launch_revision = self.launch_revision.wrapping_add(1);
         }
         cancelled
     }
@@ -1015,6 +1033,7 @@ impl MidiPlayer {
         if row.has_audio && !self.audio_enabled {
             return Err(MidiError::SessionAudio(scene));
         }
+        self.launch_revision = self.launch_revision.wrapping_add(1);
         for launch in &mut self.launches {
             if launch.is_some_and(|launch| launch.origin == LaunchOrigin::Scene) {
                 *launch = None;
@@ -1114,6 +1133,9 @@ impl MidiPlayer {
                 cancelled = true;
             }
         }
+        if cancelled {
+            self.launch_revision = self.launch_revision.wrapping_add(1);
+        }
         cancelled
     }
 
@@ -1126,6 +1148,7 @@ impl MidiPlayer {
         self.pending_scene = None;
         self.pending_scene_clock = None;
         self.scene_follow = None;
+        self.launch_revision = self.launch_revision.wrapping_add(1);
         self.launches.fill(None);
         self.repeats.fill(None);
         self.return_tracks.fill(None);
@@ -1520,6 +1543,7 @@ impl MidiPlayer {
                 self.schedule_scene(timeline, follow.scene, follow.beat, follow.beat, None)?;
             }
             if let Some(launch) = self.pending_scene.filter(|launch| self.is_due(launch.beat)) {
+                self.launch_revision = self.launch_revision.wrapping_add(1);
                 self.pending_scene = None;
                 self.active_scene = Some(launch.scene);
                 let origin = self
@@ -1549,6 +1573,7 @@ impl MidiPlayer {
                 if let Some(launch) =
                     self.launches[index].filter(|launch| self.is_due(launch.timing.beat))
                 {
+                    self.launch_revision = self.launch_revision.wrapping_add(1);
                     self.launches[index] = None;
                     let previous = self.sources[index];
                     self.change_source(
@@ -1571,6 +1596,7 @@ impl MidiPlayer {
                     && self.is_due(repeat.beat)
                 {
                     let previous = self.sources[index];
+                    self.launch_revision = self.launch_revision.wrapping_add(1);
                     self.repeats[index] = Some(Repetition {
                         beat: repeat.beat + repeat.quantum,
                         ..repeat
@@ -1798,7 +1824,10 @@ impl MidiPlayer {
             self.scene_bpm,
         );
         for request in self.launches.iter_mut().flatten() {
-            request.committed |= clock.frame(request.timing.beat, 0.0) <= end;
+            if !request.committed && clock.frame(request.timing.beat, 0.0) <= end {
+                self.launch_revision = self.launch_revision.wrapping_add(1);
+                request.committed = true;
+            }
         }
         Ok(())
     }

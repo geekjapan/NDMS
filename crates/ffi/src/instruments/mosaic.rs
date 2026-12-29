@@ -293,3 +293,72 @@ pub unsafe extern "C" fn nota_track_mosaic_program(
         text.len() as i32
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::program_text;
+    use ndms_project::ProjectDocument;
+    use ndms_session::{Command, MosaicEdit, ProjectSession};
+    use serde_json::json;
+
+    #[test]
+    fn mosaic_card_init_clears_legacy_program_and_keeps_opaque_values() {
+        const NATIVE: &str = "mosaic 1\nname Native\n";
+        const LEGACY: &str = "mosaic 1\nname Legacy\n";
+        let folder = tempfile::tempdir().unwrap();
+        let state = ndms_instruments::with_mosaic_program(None, NATIVE).unwrap();
+        let (document, reference) = ProjectDocument::new().with_plugin_state(&state).unwrap();
+
+        for (index, value) in [json!(LEGACY), json!({"vendorData": 1}), json!([1, 2])]
+            .into_iter()
+            .enumerate()
+        {
+            let mut manifest = document.manifest().clone();
+            manifest["tracks"] = json!([{
+                "type": 1,
+                "instrument": {"kind": 17, "state": reference, "mosaicProgramText": value}
+            }]);
+            let original = folder.path().join(format!("Original {index}.nota"));
+            ndms_storage::save_as(&document.with_manifest(manifest).unwrap(), &original).unwrap();
+
+            let source = ProjectDocument::open(&original).unwrap();
+            let mut session = ProjectSession::new(source.clone());
+            let track = session.track_id(0).unwrap();
+            let before = value.as_str().unwrap_or(NATIVE);
+            assert_eq!(program_text(session.document(), 0).unwrap(), before);
+            session
+                .apply(
+                    session.stamp(),
+                    &[Command::EditMosaic {
+                        track,
+                        edit: MosaicEdit::ResetCard,
+                    }],
+                )
+                .unwrap();
+            assert_eq!(program_text(session.document(), 0).unwrap(), "");
+
+            let reset = folder.path().join(format!("Reset {index}.nota"));
+            ndms_storage::save_as(session.document(), &reset).unwrap();
+            let reopened = ProjectDocument::open(&reset).unwrap();
+            assert_eq!(program_text(&reopened, 0).unwrap(), "");
+            let saved = reopened.manifest()["tracks"][0]["instrument"].get("mosaicProgramText");
+            if value.is_string() {
+                assert_eq!(saved, None);
+            } else {
+                assert_eq!(saved, Some(&value));
+                let mut edited = source.manifest().clone();
+                edited["tracks"][0]["instrument"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("mosaicProgramText");
+                assert!(matches!(
+                    ndms_storage::save_as(&source.with_manifest(edited).unwrap(), &folder.path().join(format!("Lost {index}.nota"))),
+                    Err(ndms_storage::SaveError::Metadata(path)) if path.ends_with("/mosaicProgramText")
+                ));
+            }
+
+            session.undo(session.stamp()).unwrap();
+            assert_eq!(program_text(session.document(), 0).unwrap(), before);
+        }
+    }
+}

@@ -3,9 +3,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde::{Deserialize, Serialize};
+
 use crate::midi_monitor::mapping::{Control, Kind, Signal};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub(super) enum Address {
     Plain(Control),
     Cc14 { channel: u8, number: u8 },
@@ -17,6 +19,8 @@ impl From<Control> for Address {
         Self::Plain(control)
     }
 }
+
+const NRPN_CONTROLS: [u8; 6] = [6, 38, 96, 97, 98, 99];
 
 impl Address {
     pub(super) fn fields(self) -> (&'static str, u8, u16) {
@@ -43,7 +47,7 @@ impl Address {
         }
     }
 
-    fn carries(self, control: Control) -> bool {
+    pub(super) fn carries(self, control: Control) -> bool {
         if control.kind != Kind::Cc {
             return false;
         }
@@ -54,6 +58,25 @@ impl Address {
                     && (control.number == number || control.number == number + 32)
             }
             Self::Nrpn { channel, .. } => control.channel == channel && nrpn_packet(control.number),
+        }
+    }
+
+    pub(super) fn has_claimed_component(self, claimed: impl Fn(Control) -> bool) -> bool {
+        let check = |channel, number| {
+            claimed(Control {
+                kind: Kind::Cc,
+                channel,
+                number,
+            })
+        };
+        match self {
+            Self::Plain(_) => false,
+            Self::Cc14 { channel, number } => [number, number + 32]
+                .into_iter()
+                .any(|number| check(channel, number)),
+            Self::Nrpn { channel, .. } => NRPN_CONTROLS
+                .into_iter()
+                .any(|number| check(channel, number)),
         }
     }
 
@@ -73,7 +96,7 @@ impl Address {
 }
 
 pub(super) fn nrpn_packet(number: u8) -> bool {
-    matches!(number, 6 | 38 | 96..=101)
+    NRPN_CONTROLS.contains(&number) || matches!(number, 100 | 101)
 }
 
 fn combine(msb: u8, lsb: u8) -> u16 {

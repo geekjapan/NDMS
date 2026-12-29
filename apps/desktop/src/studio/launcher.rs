@@ -53,6 +53,7 @@ struct Scene {
 
 struct TrackColumn {
     id: TrackId,
+    number: usize,
     name: String,
     kind: TrackKind,
     ancestors: Vec<TrackId>,
@@ -201,6 +202,7 @@ impl SessionGrid {
                     .collect();
                 Some(TrackColumn {
                     id,
+                    number: track_index + 1,
                     name: track_name(track, track_index),
                     kind,
                     ancestors: ancestors(session, source, track_index),
@@ -1971,7 +1973,19 @@ fn show_track(
     if header.clicked() {
         input.select_track = Some(track.id);
     }
-    header.context_menu(|ui| {
+    TrackMenu::context(&header, |ui| {
+        let language = track_menu.language;
+        let kind = language.text(match track.kind {
+            TrackKind::Audio => "Audio",
+            TrackKind::Midi => "Instrument",
+            TrackKind::Return => "Return",
+            TrackKind::Group => "Group",
+        });
+        TrackMenu::caption(
+            ui,
+            format!("{} · {kind} · {}", track.name, track.number),
+            Some(theme::track_color(track.effective_color)),
+        );
         if let Some(color_index) =
             theme::track_palette::pick(ui, track_menu.language, Some(track.color))
         {
@@ -1982,7 +1996,23 @@ fn show_track(
             ui.close();
         }
         ui.separator();
+        input.track_navigation = track_menu
+            .navigation(ui, "")
+            .map(|action| (track.id, action));
+        ui.separator();
         track_menu.button(ui, Some(track.id), &mut input.add_track);
+        ui.separator();
+        let label = if track.kind == TrackKind::Group {
+            "Delete group and its tracks"
+        } else {
+            "Delete tracks"
+        };
+        let label = RichText::new(language.text(label)).color(theme::color(theme::DANGER));
+        if TrackMenu::command(ui, label, "", true).clicked() {
+            input.delete_track = Some(track.id);
+            ui.close();
+        }
+        Some(track.id)
     });
     if linked {
         ui.allocate_ui_with_layout(

@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+use crate::paths::{FileVersion, file_version};
 use crate::staged_state::contents_match;
 use crate::{ProjectDocument, ProjectError, StagedState, is_missing};
 
@@ -29,57 +30,6 @@ struct SidecarRevision {
     path: PathBuf,
     size: u64,
     version: FileVersion,
-}
-
-#[derive(Eq, Ord, PartialEq, PartialOrd)]
-struct FileVersion {
-    identity: (u64, u64),
-    changed: (i64, i64),
-    modified: (i64, i64),
-}
-
-#[cfg(unix)]
-fn file_version(_file: &File, metadata: &Metadata) -> Option<FileVersion> {
-    use std::os::unix::fs::MetadataExt;
-
-    Some(FileVersion {
-        identity: (metadata.dev(), metadata.ino()),
-        changed: (metadata.ctime(), metadata.ctime_nsec()),
-        modified: (metadata.mtime(), metadata.mtime_nsec()),
-    })
-}
-
-#[cfg(windows)]
-fn file_version(file: &File, _metadata: &Metadata) -> Option<FileVersion> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandleEx,
-    };
-
-    let identity = crate::windows_files::file_identity(file).ok()?;
-    let mut info = FILE_BASIC_INFO::default();
-    // SAFETY: the live handle and writable FILE_BASIC_INFO match the information class.
-    if unsafe {
-        GetFileInformationByHandleEx(
-            file.as_raw_handle(),
-            FileBasicInfo,
-            (&mut info as *mut FILE_BASIC_INFO).cast(),
-            size_of::<FILE_BASIC_INFO>() as u32,
-        )
-    } == 0
-    {
-        return None;
-    }
-    Some(FileVersion {
-        identity,
-        changed: (info.ChangeTime, 0),
-        modified: (info.LastWriteTime, 0),
-    })
-}
-
-#[cfg(not(any(unix, windows)))]
-fn file_version(_file: &File, _metadata: &Metadata) -> Option<FileVersion> {
-    None
 }
 
 impl ScriptSidecarRebase {

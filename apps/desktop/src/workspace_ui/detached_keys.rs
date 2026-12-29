@@ -83,6 +83,10 @@ fn ime_id(viewport: egui::ViewportId) -> Id {
     Id::new(("ndms.detached-ime", viewport))
 }
 
+pub(crate) fn palette_shortcut(ctx: &Context) -> bool {
+    !ime_for_frame(ctx) && crate::palette::shortcut(ctx)
+}
+
 pub(super) fn ime_for_frame(ctx: &Context) -> bool {
     let id = ime_id(ctx.viewport_id());
     let (mut composing, _) = ctx

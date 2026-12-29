@@ -9,7 +9,9 @@ use ndms_session::{AutomationTarget, DeviceId, ProjectSession, TrackId};
 use crate::midi_monitor::hosted;
 
 use super::high_resolution::{Address, Decoder, Value};
-use super::{Catalog, Encoder, LAUNCHKEY_ID, MIXER_ID, Mode, Profile, ProfileAction, Role};
+use super::{
+    Catalog, Declaration, Encoder, LAUNCHKEY_ID, MIXER_ID, Mode, Profile, ProfileAction, Role,
+};
 use crate::midi_monitor::mapping::{Control, Edits, Parameter, Port, Signal, current, tracks};
 use crate::midi_monitor::surface::Protocol;
 
@@ -63,6 +65,32 @@ impl Pickup {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(in crate::midi_monitor) struct ProfileInput {
+    address: Address,
+    declaration: Declaration,
+    value: f64,
+    steps: Option<i16>,
+    pressed: bool,
+}
+
+impl ProfileInput {
+    pub fn action(self) -> Option<ProfileAction> {
+        let Role::Action(action) = self.declaration.role else {
+            return None;
+        };
+        match (action, self.steps) {
+            (ProfileAction::Jog(_), Some(steps)) => Some(ProfileAction::Jog(steps)),
+            (ProfileAction::Track(direction), Some(steps)) => {
+                Some(ProfileAction::Track(direction * steps.signum() as i8))
+            }
+            (_, Some(_)) if !matches!(self.address, Address::Plain(_)) => Some(action),
+            (_, None) if self.pressed => Some(action),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(in crate::midi_monitor) struct Runtime {
     pub choice: Option<String>,
@@ -112,19 +140,28 @@ impl Runtime {
             .is_some_and(|profile| profile.id == super::MINILAB_MAIN)
     }
 
-    pub fn minilab_knob(&self, control: Control) -> Option<usize> {
+    pub fn minilab_knob(&self, input: ProfileInput) -> Option<usize> {
         if !self.is_minilab() || self.mode != Mode::Device {
             return None;
         }
-        let declaration = self.active.as_ref()?.controls.get(&control)?;
-        match (declaration.role, declaration.encoder) {
+        match (input.declaration.role, input.declaration.encoder) {
             (Role::Knob(index), Encoder::Absolute) => Some(index),
             _ => None,
         }
     }
 
-    pub fn accepts_pickup(&mut self, signal: Signal, target: Target, current: f64) -> bool {
-        self.accepts_value(signal.control.into(), signal.value, target, current)
+    pub fn knob_position(
+        &mut self,
+        input: ProfileInput,
+        target: Target,
+        current: f64,
+    ) -> Option<f64> {
+        if let Some(steps) = input.steps {
+            Some((current + f64::from(steps) / 128.0).clamp(0.0, 1.0))
+        } else {
+            self.accepts_value(input.address, input.value, target, current)
+                .then_some(input.value)
+        }
     }
 
     fn accepts_value(
@@ -153,8 +190,8 @@ impl Runtime {
         }
     }
 
-    pub fn pickup_readback(&mut self, control: Control, normalized: f64) {
-        if let Some(pickup) = self.pickup.get_mut(&control.into()) {
+    pub fn pickup_readback(&mut self, input: ProfileInput, normalized: f64) {
+        if let Some(pickup) = self.pickup.get_mut(&input.address) {
             pickup.written = Some(normalized);
         }
     }
@@ -179,22 +216,6 @@ impl Runtime {
                     || source.strip_suffix(" out") == destination.strip_suffix(" in")
                         && source.ends_with(" out"))
         })
-    }
-
-    pub fn action(&self, signal: Signal, was_pressed: bool) -> Option<ProfileAction> {
-        let decl = self.active.as_ref()?.controls.get(&signal.control)?;
-        let Role::Action(action) = decl.role else {
-            return None;
-        };
-        let steps = decl.encoder.steps(signal.feedback_value());
-        match (action, steps) {
-            (ProfileAction::Jog(_), Some(steps)) if steps != 0 => Some(ProfileAction::Jog(steps)),
-            (ProfileAction::Track(direction), Some(steps)) if steps != 0 => {
-                Some(ProfileAction::Track(direction * steps.signum() as i8))
-            }
-            (_, None) if signal.pressed() && !was_pressed => Some(action),
-            _ => None,
-        }
     }
 
     pub fn follow_track(&mut self, index: usize) {
@@ -318,14 +339,12 @@ impl Runtime {
         }
     }
 
-    pub fn apply(
+    pub fn decode(
         &mut self,
         signal: Signal,
-        session: &ProjectSession,
         was_pressed: bool,
-        edits: &mut Edits,
-        target_is_learned: impl Fn(TrackId, Parameter) -> bool,
-    ) -> Option<Target> {
+        claimed: impl Fn(Control) -> bool,
+    ) -> Option<ProfileInput> {
         let profile = self.active.as_ref()?;
         let (address, decl, value, steps, pressed) = if let Some(&decl) =
             profile.controls.get(&signal.control)
@@ -341,6 +360,15 @@ impl Runtime {
                 steps.is_some() || (signal.pressed() && !was_pressed),
             )
         } else {
+            let addresses = profile.extended.keys().copied();
+            if addresses
+                .clone()
+                .find(|address| address.carries(signal.control))
+                .is_some_and(|address| address.has_claimed_component(claimed))
+            {
+                self.decoder.discard(signal.control, addresses);
+                return None;
+            }
             let (address, movement) = self.decoder.decode(
                     signal,
                     |address| profile.extended.contains_key(&address),
@@ -360,9 +388,32 @@ impl Runtime {
         if steps == Some(0) {
             return None;
         }
+        Some(ProfileInput {
+            address,
+            declaration: decl,
+            value,
+            steps,
+            pressed,
+        })
+    }
+
+    pub fn apply(
+        &mut self,
+        input: ProfileInput,
+        session: &ProjectSession,
+        edits: &mut Edits,
+        target_is_learned: impl Fn(TrackId, Parameter) -> bool,
+    ) -> Option<Target> {
+        let ProfileInput {
+            address,
+            declaration,
+            value,
+            steps,
+            pressed,
+        } = input;
         let bank = self.bank_origin(session);
         self.bank = bank;
-        let target = match decl.role {
+        let target = match declaration.role {
             Role::Bank(step) if pressed => {
                 let limit = tracks(session).len().saturating_sub(8);
                 let next = bank.saturating_add_signed(step).min(limit);
@@ -485,20 +536,21 @@ mod tests {
         let mut runtime = Runtime::default();
         assert!(runtime.rematch_input(&catalog, &port.name, true, Some(&port)));
         assert_eq!(runtime.mode_label(false), "Volume");
-        runtime.apply(
-            Signal {
-                control: Control {
-                    kind: Kind::Note,
-                    channel: 0,
-                    number: 44,
+        let input = runtime
+            .decode(
+                Signal {
+                    control: Control {
+                        kind: Kind::Note,
+                        channel: 0,
+                        number: 44,
+                    },
+                    value: 1.0,
                 },
-                value: 1.0,
-            },
-            &session,
-            false,
-            &mut Edits::default(),
-            |_, _| false,
-        );
+                false,
+                |_| false,
+            )
+            .unwrap();
+        runtime.apply(input, &session, &mut Edits::default(), |_, _| false);
         assert_eq!(runtime.mode_label(false), "Volume");
     }
 
@@ -567,7 +619,9 @@ mod tests {
             let signal =
                 Signal::decode(ndms_io::MidiEvent::new(1, &[control.word(data).unwrap()]).unwrap())
                     .unwrap();
-            runtime.apply(signal, session, false, &mut edits, |_, _| false);
+            if let Some(input) = runtime.decode(signal, false, |_| false) {
+                runtime.apply(input, session, &mut edits, |_, _| false);
+            }
             let commands = edits.commands_for(Some(session));
             assert_eq!(commands.len(), 1, "beat {beat}");
             app.dispatch(Action::ControllerCommands(commands), &ctx);

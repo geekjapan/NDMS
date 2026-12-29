@@ -2497,8 +2497,14 @@ fn scene_snapshot_tags_only_active_slots_at_one_boundary_without_allocating() {
     assert!(control.poll_session_event().is_none());
 
     let mut full = None;
-    for _ in 0..=ndms_realtime::SESSION_EVENT_CAPACITY / 2 {
-        let queued = control.snapshot_active_scene(FIRST).unwrap();
+    let pairs = ndms_realtime::SESSION_EVENT_CAPACITY / 2;
+    for index in 0..=pairs {
+        let queued = if index + 1 == pairs {
+            // Two events remain for active clips, but no room for the queued slot.
+            control.snapshot_session_launches(FIRST).unwrap()
+        } else {
+            control.snapshot_active_scene(FIRST).unwrap()
+        };
         audio.process(&mut [[0.0; 2]; 1]);
         let receipt = control.poll_session_receipt().unwrap();
         assert_eq!(receipt.id, queued);

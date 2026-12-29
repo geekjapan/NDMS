@@ -2119,7 +2119,8 @@ fn f2269_recording_lists_physical_midi_alongside_gamepad_and_opens_shared_settin
     );
     assert!(app.settings.is_open());
     assert!(nodes.iter().any(|(_, node)| {
-        node.role() == egui::accesskit::Role::CheckBox
+        node.role() == egui::accesskit::Role::Switch
             && node.label() == Some("Test keyboard · Waiting for connection")
+            && node.toggled() == Some(egui::accesskit::Toggled::True)
     }));
 }

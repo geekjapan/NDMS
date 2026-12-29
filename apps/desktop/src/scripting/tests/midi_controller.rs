@@ -18,6 +18,8 @@ fn f2315_midi_controller_scripts_confirm_the_exact_owner_snapshot() {
                 case "disarm": return nota.set_midi_learn({armed:false});
                 case "pause": return nota.set_midi_device_enabled({uid, enabled:false});
                 case "resume": return nota.set_midi_device_enabled({uid, enabled:true});
+                case "range": return nota.set_midi_mapping_range({index:0, rangeMin:0.2, rangeMax:0.7, invert:true});
+                case "one": return nota.remove_midi_mapping({index:0});
                 case "remove": return nota.clear_midi_mappings();
             }
         }});"#,
@@ -48,10 +50,17 @@ fn f2315_midi_controller_scripts_confirm_the_exact_owner_snapshot() {
     monitor.select_script_controller_fixture(&session, 1);
     monitor.seed_script_controller_fixture(&session);
     let uid = monitor.mcp_input(&session).unwrap();
+    let mut server = McpServer::start(0).unwrap();
+    server.set_controller_grants(ndms_mcp::ControllerGrants {
+        share: true,
+        ..Default::default()
+    });
+    server.share_controllers_with_scripts(Some(stamp.generation));
+    let server = std::cell::RefCell::new(server);
     let mut grants = Grants::default();
     let run = |panel: &mut ScriptPanel,
                session: &mut ProjectSession,
-               monitor: &Monitor,
+               monitor: &mut Monitor,
                grants: &Grants,
                operation: &str| {
         panel.review.as_mut().unwrap().arguments =
@@ -65,7 +74,11 @@ fn f2315_midi_controller_scripts_confirm_the_exact_owner_snapshot() {
             &ctx,
             ScriptTransport::default(),
             None,
-            |session| (None, None, grants.controller_run(monitor, session)),
+            |session| {
+                let views = grants.script_snapshot(monitor, session, || json!(null));
+                let live = server.borrow().script_live_with_controllers(session, views);
+                (None, live, grants.controller_run(monitor, session))
+            },
         );
         let deadline = Instant::now() + Duration::from_secs(5);
         while panel.pending.is_some() {
@@ -85,6 +98,19 @@ fn f2315_midi_controller_scripts_confirm_the_exact_owner_snapshot() {
             .as_ref()
             .expect("pending controller review");
         assert_eq!(preview.staged.midi_controller_action(), Some(&expected));
+        if let Some(index) = expected.mapping_index() {
+            let label = preview
+                .run
+                .controller
+                .as_ref()
+                .unwrap()
+                .mapping_label(index)
+                .unwrap();
+            assert!(
+                label.starts_with("CC 12 · Ch 1 → ") && label.contains("Pan"),
+                "{label}"
+            );
+        }
         let action = ScriptAction {
             stamp,
             intent: Intent::ResolveEdits {
@@ -125,17 +151,17 @@ fn f2315_midi_controller_scripts_confirm_the_exact_owner_snapshot() {
         );
     };
 
-    run(&mut panel, &mut session, &monitor, &grants, "clear");
+    run(&mut panel, &mut session, &mut monitor, &grants, "clear");
     assert!(panel.feedback.as_ref().unwrap().is_err());
     assert!(panel.confirmation.is_none());
 
-    grants.set_script_controls_fixture(&monitor, &session, true, false);
+    grants.set_script_controls_fixture(&monitor, &session, false, true, false);
     assert!(
         grants
             .script_snapshot(&mut monitor, &session, || json!(null))
             .is_none()
     );
-    run(&mut panel, &mut session, &monitor, &grants, "remove");
+    run(&mut panel, &mut session, &mut monitor, &grants, "remove");
     assert!(panel.feedback.as_ref().unwrap().is_err());
     assert!(panel.confirmation.is_none());
     assert_eq!(
@@ -146,7 +172,7 @@ fn f2315_midi_controller_scripts_confirm_the_exact_owner_snapshot() {
         1
     );
 
-    run(&mut panel, &mut session, &monitor, &grants, "clear");
+    run(&mut panel, &mut session, &mut monitor, &grants, "clear");
     assert_eq!(
         read(&mut monitor, &session, ControllerAction::Activity)[0]["lastValue"],
         42
@@ -164,7 +190,7 @@ fn f2315_midi_controller_scripts_confirm_the_exact_owner_snapshot() {
         42
     );
 
-    run(&mut panel, &mut session, &monitor, &grants, "clear");
+    run(&mut panel, &mut session, &mut monitor, &grants, "clear");
     confirm(
         &mut panel,
         &mut session,
@@ -179,7 +205,7 @@ fn f2315_midi_controller_scripts_confirm_the_exact_owner_snapshot() {
         json!([])
     );
 
-    run(&mut panel, &mut session, &monitor, &grants, "learn");
+    run(&mut panel, &mut session, &mut monitor, &grants, "learn");
     assert!(!monitor.script_controller_learn_armed());
     monitor.seed_script_controller_fixture(&session);
     confirm(
@@ -194,7 +220,7 @@ fn f2315_midi_controller_scripts_confirm_the_exact_owner_snapshot() {
     assert!(!monitor.script_controller_learn_armed());
 
     for (operation, armed) in [("learn", true), ("disarm", false)] {
-        run(&mut panel, &mut session, &monitor, &grants, operation);
+        run(&mut panel, &mut session, &mut monitor, &grants, operation);
         confirm(
             &mut panel,
             &mut session,
@@ -207,7 +233,7 @@ fn f2315_midi_controller_scripts_confirm_the_exact_owner_snapshot() {
         assert_eq!(monitor.script_controller_learn_armed(), armed);
     }
 
-    run(&mut panel, &mut session, &monitor, &grants, "learn");
+    run(&mut panel, &mut session, &mut monitor, &grants, "learn");
     monitor.select_script_controller_fixture(&session, 1);
     assert_eq!(monitor.mcp_input(&session).as_deref(), Some(uid.as_str()));
     confirm(
@@ -222,9 +248,9 @@ fn f2315_midi_controller_scripts_confirm_the_exact_owner_snapshot() {
     assert!(!monitor.script_controller_learn_armed());
     assert!(grants.controller_run(&monitor, &session).is_none());
 
-    grants.set_script_controls_fixture(&monitor, &session, true, true);
+    grants.set_script_controls_fixture(&monitor, &session, false, true, true);
     for (operation, enabled) in [("pause", false), ("resume", true)] {
-        run(&mut panel, &mut session, &monitor, &grants, operation);
+        run(&mut panel, &mut session, &mut monitor, &grants, operation);
         assert_eq!(
             read(&mut monitor, &session, ControllerAction::Devices)[0]["enabled"],
             !enabled
@@ -247,9 +273,9 @@ fn f2315_midi_controller_scripts_confirm_the_exact_owner_snapshot() {
         );
     }
 
-    run(&mut panel, &mut session, &monitor, &grants, "remove");
-    grants.set_script_controls_fixture(&monitor, &session, true, false);
-    grants.set_script_controls_fixture(&monitor, &session, true, true);
+    run(&mut panel, &mut session, &mut monitor, &grants, "remove");
+    grants.set_script_controls_fixture(&monitor, &session, false, true, false);
+    grants.set_script_controls_fixture(&monitor, &session, false, true, true);
     confirm(
         &mut panel,
         &mut session,
@@ -267,7 +293,135 @@ fn f2315_midi_controller_scripts_confirm_the_exact_owner_snapshot() {
         1
     );
 
-    run(&mut panel, &mut session, &monitor, &grants, "remove");
+    run(&mut panel, &mut session, &mut monitor, &grants, "range");
+    assert!(panel.feedback.as_ref().unwrap().is_err());
+    assert!(panel.confirmation.is_none());
+
+    grants.set_script_controls_fixture(&monitor, &session, true, true, false);
+    run(&mut panel, &mut session, &mut monitor, &grants, "one");
+    assert!(panel.feedback.as_ref().unwrap().is_err());
+    assert!(panel.confirmation.is_none());
+    run(&mut panel, &mut session, &mut monitor, &grants, "range");
+    confirm(
+        &mut panel,
+        &mut session,
+        &mut monitor,
+        &grants,
+        MidiControllerAction::SetMappingRange {
+            index: 0,
+            min: 0.2,
+            max: 0.7,
+            invert: true,
+        },
+        true,
+    );
+    assert_eq!(
+        panel
+            .feedback
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .outcome
+            .result,
+        json!(true)
+    );
+    let rows = read(&mut monitor, &session, ControllerAction::Mappings);
+    assert_eq!(rows[0]["rangeMin"], 0.2);
+    assert_eq!(rows[0]["rangeMax"], 0.7);
+    assert_eq!(rows[0]["invert"], true);
+
+    grants.set_script_controls_fixture(&monitor, &session, true, true, true);
+    run(&mut panel, &mut session, &mut monitor, &grants, "one");
+    server.borrow_mut().share_controllers_with_scripts(None);
+    server
+        .borrow_mut()
+        .share_controllers_with_scripts(Some(stamp.generation));
+    confirm(
+        &mut panel,
+        &mut session,
+        &mut monitor,
+        &grants,
+        MidiControllerAction::RemoveMapping(0),
+        true,
+    );
+    assert!(panel.feedback.as_ref().unwrap().is_err());
+    assert_eq!(
+        read(&mut monitor, &session, ControllerAction::Mappings),
+        rows
+    );
+
+    run(&mut panel, &mut session, &mut monitor, &grants, "one");
+    assert_eq!(
+        read(
+            &mut monitor,
+            &session,
+            ControllerAction::SetRange {
+                index: 0,
+                min: 0.0,
+                max: 1.0,
+                invert: false
+            }
+        ),
+        true
+    );
+    confirm(
+        &mut panel,
+        &mut session,
+        &mut monitor,
+        &grants,
+        MidiControllerAction::RemoveMapping(0),
+        true,
+    );
+    assert!(panel.feedback.as_ref().unwrap().is_err());
+    assert_eq!(
+        read(&mut monitor, &session, ControllerAction::Mappings)[0]["rangeMin"],
+        0.0
+    );
+
+    run(&mut panel, &mut session, &mut monitor, &grants, "one");
+    confirm(
+        &mut panel,
+        &mut session,
+        &mut monitor,
+        &grants,
+        MidiControllerAction::RemoveMapping(0),
+        true,
+    );
+    assert_eq!(
+        panel
+            .feedback
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .outcome
+            .result,
+        json!(true)
+    );
+    assert_eq!(
+        read(&mut monitor, &session, ControllerAction::Mappings),
+        json!([])
+    );
+    monitor.select_script_controller_fixture(&session, 2);
+    assert_eq!(
+        monitor
+            .mcp(
+                &ControllerAction::Mappings,
+                &session,
+                monitor.mcp_input(&session).as_deref()
+            )
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    monitor.select_script_controller_fixture(&session, 1);
+    monitor.seed_script_controller_fixture(&session);
+    grants.set_script_controls_fixture(&monitor, &session, true, true, true);
+
+    run(&mut panel, &mut session, &mut monitor, &grants, "remove");
     confirm(
         &mut panel,
         &mut session,
@@ -317,10 +471,13 @@ fn f2315_desktop_controller_dispatch_rechecks_busy_state_and_active_profile() {
     let stamp = session.stamp();
     app.midi_monitor
         .select_script_controller_fixture(session, 1);
-    app.mcp
-        .host
-        .controllers
-        .set_script_controls_fixture(&app.midi_monitor, session, true, false);
+    app.mcp.host.controllers.set_script_controls_fixture(
+        &app.midi_monitor,
+        session,
+        false,
+        true,
+        false,
+    );
     let dispatch = |app: &mut crate::Desktop, intent| {
         app.dispatch(crate::Action::Script(ScriptAction { stamp, intent }), &ctx);
     };

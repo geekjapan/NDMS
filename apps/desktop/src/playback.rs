@@ -27,7 +27,7 @@ mod remote;
 mod routing_edit;
 mod scene_capture;
 mod status_audio;
-pub(crate) use scene_capture::SceneSnapshotOwner;
+pub(crate) use scene_capture::{LaunchSnapshot, SceneSnapshotOwner};
 mod typing;
 pub(crate) use typing::TypingInput;
 #[cfg(any(all(windows, target_pointer_width = "64"), test))]
@@ -89,6 +89,37 @@ use crate::theme::*;
 pub(crate) use asio::Selection as AsioSelection;
 pub(crate) use routing_edit::RoutingEdit;
 
+pub(crate) type RhythmPreview =
+    mpsc::Receiver<Result<ndms_media::Audio, ndms_instruments::InstrumentError>>;
+
+pub(crate) fn render_rhythm_preview(
+    ctx: &Context,
+    session: &ProjectSession,
+    action: ndms_mcp::RhythmAudition,
+) -> Result<RhythmPreview, String> {
+    let index = action
+        .track_index(session)
+        .ok_or("The Rhythm voice is unavailable.")?;
+    let document = session.document().clone();
+    let (sender, pcm) = mpsc::channel();
+    let ctx = ctx.clone();
+    std::thread::Builder::new()
+        .name("ndms-rhythm-preview".into())
+        .spawn(move || {
+            let track = &document.manifest()["tracks"][index];
+            let result = ndms_instruments::render_rhythm_voice(
+                &document,
+                track,
+                action.voice,
+                action.velocity,
+            );
+            let _ = sender.send(result);
+            ctx.request_repaint();
+        })
+        .map_err(|_| "Could not start the Rhythm preview.")?;
+    Ok(pcm)
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct AsioInput<'a> {
     pub(crate) config: &'a ndms_io::InputConfig,
@@ -106,6 +137,14 @@ type GraphResult = (
     GraphStamp,
     Result<(PreparedGraph, Option<HybridObserver>), String>,
 );
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum GraphReadiness {
+    Preparing,
+    Ready,
+    Disconnected,
+    Failed,
+}
 
 struct PreparedGraph {
     renderer: Renderer,
@@ -803,7 +842,7 @@ pub struct Playback {
     custom_replacement: Option<custom_devices::ApprovedReplacement>,
     custom_replacement_notice: Option<Result<custom_devices::Notice, String>>,
     custom_audio_attach: Vec<Arc<ndms_engine::custom::CustomTelemetry>>,
-    edit_after_custom_audio_attach: Option<GraphChange>,
+    edit_after_custom_audio_attach: Option<(GraphStamp, GraphChange)>,
     custom_audio_attach_error: Option<String>,
     hosted_workers: Vec<HostedWorker>,
     #[cfg(any(
@@ -2502,14 +2541,14 @@ impl Playback {
             } else {
                 let changes_tempo =
                     |edit| matches!(edit, GraphChange::Tempo | GraphChange::StrataTempo { .. });
-                self.edit_after_custom_audio_attach =
-                    Some(match self.edit_after_custom_audio_attach {
-                        Some(prior) if changes_tempo(prior) || changes_tempo(change) => {
-                            GraphChange::Tempo
-                        }
-                        Some(_) => GraphChange::Replace,
-                        None => change,
-                    });
+                let change = match self.edit_after_custom_audio_attach {
+                    Some((_, prior)) if changes_tempo(prior) || changes_tempo(change) => {
+                        GraphChange::Tempo
+                    }
+                    Some(_) => GraphChange::Replace,
+                    None => change,
+                };
+                self.edit_after_custom_audio_attach = Some((stamp(session), change));
                 return false;
             }
         }
@@ -3082,7 +3121,7 @@ impl Playback {
         self.poll_custom_replacement(ctx, session, hold_hosted_attach);
         self.poll_graph(ctx, session, tempo, hold_hosted_attach);
         if self.hosted_install.is_none()
-            && let Some(change) = self.edit_after_custom_audio_attach.take()
+            && let Some((_, change)) = self.edit_after_custom_audio_attach.take()
         {
             self.update_graph_for_change(ctx, session, change);
         }
@@ -3498,6 +3537,38 @@ impl Playback {
         self.studio_ready(session).then_some(())?;
         let control = self.output.as_mut()?.control();
         Some(control.pressed_pitches(stamp(session), index))
+    }
+
+    pub(crate) fn graph_readiness(&self, session: &ProjectSession) -> GraphReadiness {
+        let target = stamp(session);
+        let job = self.pending.as_ref().filter(|job| job.target == target);
+        if job.is_some_and(|job| matches!(job.destination, GraphDestination::Open { .. })) {
+            return GraphReadiness::Preparing;
+        }
+        let Some(output) = &self.output else {
+            return GraphReadiness::Disconnected;
+        };
+        if output.status().needs_reconnect
+            || self.snapshot.is_some_and(|snapshot| {
+                snapshot.closed
+                    || snapshot.stamp == target && (snapshot.faulted || snapshot.render_faulted)
+            })
+        {
+            return GraphReadiness::Failed;
+        }
+        if self.studio_ready(session) {
+            return GraphReadiness::Ready;
+        }
+        if job.is_some()
+            || self.hosted_install.as_ref().is_some_and(|(_, bindings)| bindings.target == target)
+            || self.edit_after_custom_audio_attach.is_some_and(|(stamp, _)| stamp == target)
+            // Publishing succeeds before the callback acknowledges the renderer.
+            || self.render_extent.is_some_and(|(stamp, _)| stamp == target)
+        {
+            GraphReadiness::Preparing
+        } else {
+            GraphReadiness::Failed
+        }
     }
 
     pub fn studio_ready(&self, session: &ProjectSession) -> bool {
@@ -4043,6 +4114,10 @@ fn poll_studio(
             }
             Some(StudioRequest::Script(reply)) => {
                 let result = match receipt.outcome {
+                    SessionOutcome::Canceled { was_pending: false }
+                    | SessionOutcome::SlotCanceled {
+                        was_pending: false, ..
+                    } => Err("The requested Session launch is no longer queued.".into()),
                     SessionOutcome::Rejected(reason) => Err(reason.to_string()),
                     SessionOutcome::Superseded | SessionOutcome::Stale | SessionOutcome::Closed => {
                         Err("Session playback changed before the request could be applied.".into())

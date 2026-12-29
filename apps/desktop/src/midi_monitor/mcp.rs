@@ -75,11 +75,23 @@ pub(crate) struct ScriptInputScope {
 pub(crate) struct ScriptControllerSnapshot {
     pub(crate) scope: ScriptInputScope,
     activity: BTreeMap<Control, (u8, i32, u64)>,
-    bindings: Vec<Value>,
+    bindings: Vec<(Value, String)>,
     listening_paused: bool,
     profile_revision: u64,
     script_learn: Option<Option<(super::rack_learn::Pick, u64)>>,
     learn: (bool, bool, bool, Option<LearnTarget>, u64),
+}
+
+impl ScriptControllerSnapshot {
+    pub(crate) fn mapping_label(&self, index: i32) -> Option<&str> {
+        self.bindings
+            .get(usize::try_from(index).ok()?)
+            .map(|(_, label)| label.as_str())
+    }
+
+    pub(crate) fn mapping_count(&self) -> usize {
+        self.bindings.len()
+    }
 }
 
 impl Monitor {
@@ -91,6 +103,37 @@ impl Monitor {
         })
     }
 
+    fn selected_bindings<'a>(
+        &'a self,
+        session: &'a ProjectSession,
+    ) -> impl Iterator<Item = &'a super::mapping::Binding> {
+        let prefs = &self.controller.preferences;
+        prefs.bindings.iter().filter(move |binding| {
+            prefs
+                .source
+                .as_ref()
+                .is_some_and(|source| binding.belongs_to(source, Some(session)))
+        })
+    }
+
+    pub(crate) fn script_mappings(
+        &mut self,
+        session: &ProjectSession,
+        input: Option<&str>,
+    ) -> Option<Value> {
+        let mut rows = self.mcp(&ControllerAction::Mappings, session, input).ok()?;
+        let selected = if input.is_some() {
+            self.selected_bindings(session).count()
+        } else {
+            0
+        };
+        // MCP appends simulator rows after the selected input. Scripts can inspect both.
+        for (i, row) in rows.as_array_mut()?.iter_mut().enumerate() {
+            row["selectedInput"] = json!(i < selected);
+        }
+        Some(rows)
+    }
+
     pub(crate) fn script_controller_snapshot(
         &self,
         session: &ProjectSession,
@@ -100,18 +143,20 @@ impl Monitor {
         if controller.profile_learning() {
             return None;
         }
-        let source = controller.preferences.source.as_ref()?;
         Some(ScriptControllerSnapshot {
             scope,
             activity: controller.activity.clone(),
-            bindings: controller
-                .preferences
-                .bindings
-                .iter()
-                .filter(|binding| binding.belongs_to(source, Some(session)))
-                .map(serde_json::to_value)
-                .collect::<Result<_, _>>()
-                .ok()?,
+            bindings: self
+                .selected_bindings(session)
+                .map(|binding| {
+                    let label = format!(
+                        "{} → {}",
+                        binding.source_label()?,
+                        binding.label(Some(session))
+                    );
+                    Some((serde_json::to_value(binding).ok()?, label))
+                })
+                .collect::<Option<_>>()?,
             listening_paused: controller.listening_paused,
             profile_revision: controller.profile_revision,
             script_learn: controller.script_learn.as_ref().map(|learn| learn.pending),
@@ -146,6 +191,33 @@ impl Monitor {
         }
         let controller = &mut self.controller;
         match action {
+            MidiControllerAction::RemoveMapping(index)
+            | MidiControllerAction::SetMappingRange { index, .. } => {
+                // Physical bindings come first. Never allow an index into a simulated port.
+                if *index < 0 || *index as usize >= expected.mapping_count() {
+                    return Err(HostRequestError::Unavailable);
+                }
+                let request =
+                    if let MidiControllerAction::SetMappingRange {
+                        min, max, invert, ..
+                    } = action
+                    {
+                        if !(0.0..=1.0).contains(min) || !(0.0..=1.0).contains(max) {
+                            return Err(HostRequestError::Unavailable);
+                        }
+                        ControllerAction::SetRange {
+                            index: *index,
+                            min: *min,
+                            max: *max,
+                            invert: *invert,
+                        }
+                    } else {
+                        ControllerAction::RemoveMapping(*index)
+                    };
+                if self.mcp(&request, session, Some(&expected.scope.uid))? != true {
+                    return Err(HostRequestError::Unavailable);
+                }
+            }
             MidiControllerAction::ClearActivity => controller.activity.clear(),
             MidiControllerAction::SetLearn(armed) => {
                 if !armed {

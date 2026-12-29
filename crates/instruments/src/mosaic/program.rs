@@ -163,10 +163,7 @@ struct Reference {
 
 impl Reference {
     fn name<'a>(&'a self, samples: &'a Value) -> Result<&'a str, InstrumentError> {
-        if let Some(slot) = self.reference.strip_prefix(MOSAIC_SAMPLE_PREFIX) {
-            let slot: usize = slot
-                .parse()
-                .map_err(|_| InstrumentError::Invalid("Mosaic bundle sample index"))?;
+        if let Some(slot) = bundle_sample_index(&self.reference)? {
             samples
                 .get(slot)
                 .and_then(|sample| sample["sample"].as_str())
@@ -216,6 +213,21 @@ impl Reference {
 }
 
 pub const MOSAIC_SAMPLE_PREFIX: &str = "bundleSample:";
+
+fn bundle_sample_index(reference: &str) -> Result<Option<usize>, InstrumentError> {
+    reference
+        .strip_prefix(MOSAIC_SAMPLE_PREFIX)
+        .map(|slot| {
+            slot.parse()
+                .map_err(|_| InstrumentError::Invalid("Mosaic bundle sample index"))
+        })
+        .transpose()
+}
+
+/// Decode an authored Mosaic file token and read its project sample slot, if any.
+pub fn mosaic_bundle_sample_index(token: &str) -> Result<Option<usize>, InstrumentError> {
+    bundle_sample_index(&unescape(token)?)
+}
 
 impl Program {
     fn parse(text: &str) -> Result<(Self, Vec<Reference>), InstrumentError> {

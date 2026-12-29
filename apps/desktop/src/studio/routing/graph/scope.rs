@@ -3,7 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     sync::{Arc, Weak},
     time::Duration,
 };
@@ -13,7 +13,7 @@ use ndms_engine::{SCOPE_CAPACITY, ScopeSample, scope_trace};
 use serde_json::{Value, json};
 
 use super::{Jack, Language, Node, NodeId};
-use crate::{playback::cv_monitors::CvReadback, theme};
+use crate::{playback::cv_monitors::CvReadback, theme, workspace_ui::detached_keys};
 
 const BEATS: [f64; 8] = [0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0];
 const ZOOMS: [u32; 4] = [1, 2, 4, 8];
@@ -87,7 +87,7 @@ struct State {
 pub(super) struct Editor {
     generation: u64,
     nodes: BTreeMap<NodeId, State>,
-    detached: BTreeSet<NodeId>,
+    detached: BTreeMap<NodeId, egui::ViewportId>,
     pub(super) changed_configs: BTreeMap<NodeId, Config>,
     stream: Weak<()>,
     history: Vec<ScopeSample>,
@@ -112,7 +112,7 @@ impl Editor {
                 .iter()
                 .any(|node| node.id == *id && node.scope.is_some())
         });
-        self.detached.retain(|id| self.nodes.contains_key(id));
+        self.detached.retain(|id, _| self.nodes.contains_key(id));
     }
 
     pub(super) fn draw(
@@ -166,9 +166,15 @@ impl Editor {
         cv: Option<CvReadback<'_>>,
         language: Language,
         generation: u64,
-    ) {
+    ) -> bool {
         self.generation = generation;
-        for id in self.detached.iter().copied().collect::<Vec<_>>() {
+        let mut palette = false;
+        let windows = self
+            .detached
+            .iter()
+            .map(|(&id, &owner)| (id, owner))
+            .collect::<Vec<_>>();
+        for (id, owner) in windows {
             let Some(node) = graph.nodes.iter().find(|node| node.id == id) else {
                 continue;
             };
@@ -204,6 +210,8 @@ impl Editor {
                     } else if ctx.input(|input| input.viewport().close_requested()) {
                         false
                     } else {
+                        palette |=
+                            owner == egui::ViewportId::ROOT && detached_keys::palette_shortcut(ctx);
                         egui::CentralPanel::default().show(ctx, show);
                         true
                     }
@@ -213,6 +221,7 @@ impl Editor {
                 self.detached.remove(&id);
             }
         }
+        palette
     }
 
     fn trace_ui(
@@ -397,7 +406,11 @@ impl Editor {
                         Language::Japanese => "スコープを別ウィンドウで開く",
                     };
                     if ui.button(label).clicked() {
-                        if !self.detached.insert(node.id) {
+                        if let std::collections::btree_map::Entry::Vacant(entry) =
+                            self.detached.entry(node.id)
+                        {
+                            entry.insert(ui.ctx().viewport_id());
+                        } else {
                             let id = egui::ViewportId::from_hash_of((
                                 "detached-cv-scope",
                                 self.generation,

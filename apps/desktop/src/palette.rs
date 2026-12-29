@@ -194,9 +194,15 @@ pub(crate) fn browser_usage(commands: &[ndms_session::Command]) -> Option<UsageK
 }
 
 #[derive(Clone, Copy)]
-struct ModularTarget {
-    track: Option<TrackId>,
-    position: Option<egui::Pos2>,
+pub(crate) struct ModularTarget {
+    pub(crate) track: Option<TrackId>,
+    pub(crate) position: Option<egui::Pos2>,
+}
+
+enum PaletteOrigin {
+    Current,
+    Detached(devices::Target),
+    Modular(ModularTarget),
 }
 
 pub(crate) const MODULAR_NODES: [(&str, &str); 7] = [
@@ -436,7 +442,7 @@ impl Desktop {
     }
 
     pub(crate) fn toggle_palette(&mut self, ctx: &Context) {
-        self.toggle_palette_from(ctx, None);
+        self.toggle_palette_from(ctx, PaletteOrigin::Current);
     }
 
     pub(crate) fn toggle_palette_detached(
@@ -447,7 +453,7 @@ impl Desktop {
     ) {
         self.toggle_palette_from(
             ctx,
-            Some(devices::Target {
+            PaletteOrigin::Detached(devices::Target {
                 track,
                 anchor: track.filter(|_| from_chain).and_then(|track| {
                     let workspace = self.workspace.as_ref()?;
@@ -457,7 +463,15 @@ impl Desktop {
         );
     }
 
-    fn toggle_palette_from(&mut self, ctx: &Context, detached_target: Option<devices::Target>) {
+    pub(crate) fn toggle_palette_modular_window(&mut self, ctx: &Context, target: ModularTarget) {
+        let opening = self.palette.is_none();
+        self.toggle_palette_from(ctx, PaletteOrigin::Modular(target));
+        if opening && self.palette.is_some() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+    }
+
+    fn toggle_palette_from(&mut self, ctx: &Context, origin: PaletteOrigin) {
         if self.palette.take().is_some() {
             if self.palette_host == ctx.viewport_id()
                 && let Some(id) = self.palette_return_focus
@@ -469,20 +483,29 @@ impl Desktop {
         {
             self.palette_host = ctx.viewport_id();
             self.palette_return_focus = ctx.memory(|memory| memory.focused());
-            let (target, from_chain) = detached_target.map_or_else(
-                || devices::Target::snapshot(self, ctx, workspace),
-                |target| (target, false),
-            );
-            let modular =
-                (self.view == crate::View::Modular && !from_chain && detached_target.is_none())
-                    .then(|| ModularTarget {
-                        track: workspace.selected_track(),
-                        position: self.studio.palette_canvas_position(
-                            ctx,
-                            workspace.session.stamp(),
-                            workspace.selected_track(),
-                        ),
-                    });
+            let (target, modular) = match origin {
+                PaletteOrigin::Current => {
+                    let (target, from_chain) = devices::Target::snapshot(self, ctx, workspace);
+                    let modular =
+                        (self.view == crate::View::Modular && !from_chain).then(|| ModularTarget {
+                            track: workspace.selected_track(),
+                            position: self.studio.palette_canvas_position(
+                                ctx,
+                                workspace.session.stamp(),
+                                workspace.selected_track(),
+                            ),
+                        });
+                    (target, modular)
+                }
+                PaletteOrigin::Detached(target) => (target, None),
+                PaletteOrigin::Modular(target) => (
+                    devices::Target {
+                        track: target.track,
+                        anchor: None,
+                    },
+                    Some(target),
+                ),
+            };
             let envelope = self.envelope_context().map(|context| context.target);
             self.palette = Some(Palette::new(workspace, target, modular, envelope));
         }
@@ -726,7 +749,7 @@ impl Desktop {
         devices: bool,
         ctx: &Context,
     ) {
-        if !self.palette_available() || !ctx.input(|input| input.focused) {
+        if !self.palette_available() || !ctx.input_for(self.palette_host, input_focused) {
             return;
         }
         let Some(workspace) = &mut self.workspace else {

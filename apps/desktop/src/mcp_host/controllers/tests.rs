@@ -600,3 +600,87 @@ fn mcp_controller_profile_reload_remaps_virtual_inputs_and_reports_failed_files(
     );
     Ok(())
 }
+
+#[test]
+fn f2315_mapping_reads_preserve_learn_and_exclude_simulated_bindings_from_edits() {
+    use ndms_project::ProjectDocument;
+
+    let session = ProjectSession::new(ProjectDocument::new());
+    let mut monitor = Monitor::default();
+    monitor.select_script_controller_fixture(&session, 1);
+    let uid = monitor.mcp_input(&session).unwrap();
+    let mut grants = Grants::default();
+    grants.set_script_controls_fixture(&monitor, &session, false, true, true);
+    let arm = grants.controller_run(&monitor, &session).unwrap();
+    grants
+        .confirm_script_controller(
+            &mut monitor,
+            &session,
+            &arm,
+            &MidiControllerAction::SetLearn(true),
+        )
+        .unwrap();
+    grants.set_script_controls_fixture(&monitor, &session, true, true, true);
+    monitor.sync_script_learn(grants.script_controls.as_ref().map(|grant| &grant.lease));
+    assert!(monitor.script_controller_learn_armed());
+
+    let inject = || ControllerAction::Inject {
+        port: "Test port".into(),
+        packets: vec![[0xb0, 21, 127]],
+    };
+    monitor.mcp(&inject(), &session, Some(&uid)).unwrap();
+    monitor.poll(
+        &Context::default(),
+        Some(&session),
+        None,
+        true,
+        |_, _, _, _| {},
+    );
+    monitor
+        .mcp(&ControllerAction::ArmLearn(true), &session, None)
+        .unwrap();
+    monitor.learn_simulated_pan("Test port");
+    monitor.mcp(&inject(), &session, Some(&uid)).unwrap();
+    monitor.poll(
+        &Context::default(),
+        Some(&session),
+        None,
+        true,
+        |_, _, _, _| {},
+    );
+    let read_all = |monitor: &mut Monitor| {
+        monitor
+            .mcp(&ControllerAction::Mappings, &session, Some(&uid))
+            .unwrap()
+    };
+    let simulated = read_all(&mut monitor);
+    assert_eq!(simulated[0]["number"], 21);
+    let snapshot = grants
+        .script_snapshot(&mut monitor, &session, || json!(null))
+        .unwrap();
+    assert_eq!(snapshot.mappings.as_array().unwrap().len(), 1);
+    assert_eq!(snapshot.mappings[0]["number"], 21);
+    assert_eq!(snapshot.mappings[0]["selectedInput"], false);
+    let run = grants.controller_run(&monitor, &session).unwrap();
+    assert!(
+        grants
+            .confirm_script_controller(
+                &mut monitor,
+                &session,
+                &run,
+                &MidiControllerAction::RemoveMapping(0)
+            )
+            .is_err()
+    );
+    assert_eq!(read_all(&mut monitor), simulated);
+    monitor.seed_script_controller_fixture(&session);
+    let snapshot = grants
+        .script_snapshot(&mut monitor, &session, || json!(null))
+        .unwrap();
+    assert_eq!(snapshot.mappings.as_array().unwrap().len(), 2);
+    assert_eq!(snapshot.mappings[0]["number"], 12);
+    assert_eq!(snapshot.mappings[0]["selectedInput"], true);
+    assert_eq!(snapshot.mappings[1]["number"], 21);
+    assert_eq!(snapshot.mappings[1]["selectedInput"], false);
+    assert_eq!(read_all(&mut monitor).as_array().unwrap().len(), 2);
+}

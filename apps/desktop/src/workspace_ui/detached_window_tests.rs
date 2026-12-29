@@ -1349,6 +1349,126 @@ fn palette_drawn(ui: &DesktopWindows, viewport: ViewportId) -> bool {
 }
 
 #[test]
+fn f1880_detached_modular_forwards_palette_to_main_with_its_canvas_context() {
+    let mut ui = DesktopWindows::new();
+    ui.app.view = View::Modular;
+    ui.idle(ROOT);
+    ui.click(ROOT, "Track diagram");
+    ui.click(ROOT, "Open Modular window");
+    let modular = *ui.children.borrow().output.keys().next().unwrap();
+
+    ui.frame(raw(modular, false, palette_chord()));
+    assert!(!palette_drawn(&ui, ROOT));
+    for phase in [
+        egui::ImeEvent::Preedit("あ".into()),
+        egui::ImeEvent::Commit("あ".into()),
+    ] {
+        let mut events = vec![Event::Ime(phase)];
+        events.extend(palette_chord());
+        ui.frame(raw(modular, true, events));
+        assert!(!palette_drawn(&ui, ROOT));
+    }
+
+    let point = pos2(650.0, 400.0);
+    let mut events = vec![Event::PointerMoved(point)];
+    events.extend(palette_chord());
+    ui.frame(raw(modular, true, events));
+    assert!(
+        ui.root.viewport_output[&ROOT]
+            .commands
+            .contains(&egui::ViewportCommand::Focus)
+    );
+    ui.idle(ROOT);
+    assert!(palette_drawn(&ui, ROOT));
+    assert!(!palette_drawn(&ui, modular));
+    ui.frame(raw(ROOT, true, vec![Event::Text("~lfo".into())]));
+    ui.shortcut(ROOT, Key::Enter, Modifiers::NONE);
+
+    ui.idle(ROOT);
+    let bounds = ui.inspect(modular, |output| {
+        control(output, "LFO 0").1.bounds().unwrap()
+    });
+    assert!(
+        ((bounds.x0 + bounds.x1) * 0.5 - f64::from(point.x)).abs() < 2.0,
+        "{bounds:?}"
+    );
+    assert!(
+        (bounds.y0 + 60.0 - f64::from(point.y)).abs() < 2.0,
+        "{bounds:?}"
+    );
+    let track = &ui
+        .app
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .document()
+        .manifest()["tracks"][0];
+    assert_eq!(
+        track["modulators"],
+        serde_json::json!([{"id": 0, "kind": 0}])
+    );
+    assert!(track["cvLinks"].is_null());
+    ui.click(ROOT, "Undo palette insertion");
+    assert!(
+        ui.app
+            .workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest()["tracks"][0]["modulators"]
+            .is_null()
+    );
+}
+
+#[test]
+fn f1880_scope_only_forwards_palette_when_opened_from_the_main_window() {
+    for docked in [true, false] {
+        let mut ui = DesktopWindows::new();
+        let track = ui.app.workspace.as_ref().unwrap().selected_track().unwrap();
+        ui.app.edit(&ui.ctx, |session| {
+            session.add_modulator(session.stamp(), track, 6)?;
+            Ok(session.stamp())
+        });
+        ui.app.view = View::Modular;
+        ui.idle(ROOT);
+        ui.click(ROOT, "Track diagram");
+        let source = if docked {
+            ROOT
+        } else {
+            ui.click(ROOT, "Open Modular window");
+            *ui.children.borrow().output.keys().next().unwrap()
+        };
+        ui.click(source, "Scope 0 · Scope settings");
+        ui.click(source, "Open Scope window");
+        let scope = *ui
+            .children
+            .borrow()
+            .output
+            .keys()
+            .find(|id| **id != source)
+            .unwrap();
+        ui.frame(raw(scope, true, palette_chord()));
+        assert_eq!(
+            ui.root.viewport_output[&ROOT]
+                .commands
+                .contains(&egui::ViewportCommand::Focus),
+            docked
+        );
+        ui.idle(ROOT);
+        assert_eq!(palette_drawn(&ui, ROOT), docked);
+        assert!(!palette_drawn(&ui, scope));
+        if docked {
+            ui.frame(raw(ROOT, true, vec![Event::Text("~macro".into())]));
+            control(&ui.root, "Macro   ·   Modular");
+            ui.shortcut(ROOT, Key::Escape, Modifiers::NONE);
+            assert!(!palette_drawn(&ui, ROOT));
+        }
+    }
+}
+
+#[test]
 fn f1880_detached_palette_draws_and_dispatches_once_in_its_source_window() {
     let mut ui = DesktopWindows::new();
     ui.open_clip_and_mixer();
@@ -1398,6 +1518,36 @@ fn f1880_detached_palette_draws_and_dispatches_once_in_its_source_window() {
         control(&ui.root, "Automation").1.toggled(),
         Some(Toggled::False)
     );
+}
+
+#[test]
+fn f1880_detached_palette_track_activation_uses_the_focused_window() {
+    let mut ui = DesktopWindows::new();
+    ui.open_clip_and_mixer();
+    ui.app.dispatch(
+        Action::Commands(vec![Command::CreateTrack {
+            kind: ndms_session::TrackKind::Audio,
+            name: "Other".into(),
+        }]),
+        &ui.ctx,
+    );
+    let session = &ui.app.workspace.as_ref().unwrap().session;
+    let keys = session.track_id(0).unwrap();
+    let other = session.track_id(1).unwrap();
+    for source in [mixer_id(), clip_id()] {
+        ui.app.dispatch(Action::SelectTrack(keys), &ui.ctx);
+        ui.frame(raw(source, true, palette_chord()));
+        ui.idle(source);
+        assert!(palette_drawn(&ui, source));
+
+        ui.frame(raw(source, true, vec![Event::Text("@other".into())]));
+        ui.shortcut(source, Key::Enter, Modifiers::NONE);
+        assert!(!palette_drawn(&ui, source));
+        assert_eq!(
+            ui.app.workspace.as_ref().unwrap().selected_track(),
+            Some(other)
+        );
+    }
 }
 
 #[test]
@@ -1573,6 +1723,11 @@ fn f1880_device_popout_palette_uses_main_host_and_original_track() {
     assert!(!palette_drawn(&ui, ROOT));
     assert_eq!(focus(&ui), previous_focus);
 
+    ui.app.view = View::Modular;
+    ui.app.devices_detail_visible = false;
+    ui.app.editor_visible = false;
+    ui.idle(ROOT);
+    assert!(!text_is_painted(&ui.root, "Close dock"));
     ui.frame(raw(device, true, palette_chord()));
     ui.idle(ROOT);
     ui.frame(raw(ROOT, true, vec![Event::Text("+compressor".into())]));
@@ -1591,6 +1746,7 @@ fn f1880_device_popout_palette_uses_main_host_and_original_track() {
     };
     assert_eq!(devices(&ui), [vec![0, 1], vec![]]);
     assert!(!palette_drawn(&ui, ROOT));
+    assert!(text_is_painted(&ui.root, "Close dock"));
     ui.click(ROOT, "Undo palette insertion");
     assert_eq!(devices(&ui), [vec![0], vec![]]);
 

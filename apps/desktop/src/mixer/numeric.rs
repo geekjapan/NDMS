@@ -62,7 +62,7 @@ fn quantity(text: &str) -> Option<f64> {
     value.is_finite().then_some(value)
 }
 
-pub(super) fn parse_parameter_quantity(text: &str, unit: &str) -> Option<f64> {
+pub(crate) fn parse_parameter_quantity(text: &str, unit: &str) -> Option<f64> {
     if unit == "balance" {
         return Some(parse_pan(text, 100.0)? * 100.0);
     }

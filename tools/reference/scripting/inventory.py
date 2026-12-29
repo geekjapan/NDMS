@@ -103,10 +103,10 @@ def ndms_api(root):
             "let can_history = direct && state.borrow().project.history_actions.is_some();",
             'can_history || !matches!(name, "undo" | "redo")',
             '!imports.is_empty() || name != "preview_file"',
-            'can_control || !(matches!( name, "play" | "stop" | "seek" | "preview_file" | "stop_preview" ) || is_session_playback_operation(name))',
+            'can_control || !(crate::playback::is_transport_control(name) || is_session_playback_operation(name))',
             "let edits: Vec<_> = EDIT_OPERATIONS .iter() .filter(|(name, _)| available(name)) "
             ".chain(SESSION_OPERATIONS.iter().filter(|_| can_control)) "
-            ".chain( crate::controller::CHANGE_OPERATIONS .iter() .filter(|_| can_midi_control), ) .chain(local_kits) "
+            ".chain( crate::controller::CHANGE_OPERATIONS .iter() .filter(|(name, _)| midi_available(name)), ) .chain(local_kits) "
             ".chain(local_run.then_some(&crate::mosaic::LOAD_OPERATION)) .chain(imports) "
             ".chain(plugin_edits.iter().copied()) .chain(user_preset_edits.then_some(&crate::factory_presets::APPLY_USER)) "
             ".chain(can_annotate.then_some(&annotation)) .chain(drafts) .collect()",
@@ -126,17 +126,22 @@ def ndms_api(root):
             "local_run && tool_id.is_none() && state.borrow().plugin_catalog.enables(name) }) .collect()",
             'midi_output_edit || !matches!(name, "set_external_midi" | "rebind_midi_output_role")',
             "!available(&name) || (crate::controller::is_control(&name) "
-            "&& !(if name == crate::controller::DESTROY_OPERATION.0 { can_midi_destroy } else { can_midi_control })) "
+            "&& !midi_available(&name)) "
             "|| (!user_preset_edits && name == crate::factory_presets::APPLY_USER.0) "
             "|| (crate::plugin_edits::OPERATIONS .iter() .any(|(operation, _)| *operation == name) "
             "&& !plugin_edits.iter().any(|(operation, _)| *operation == name)) "
             "|| (!local_run && name == crate::mosaic::LOAD_OPERATION.0)",
             "let catalog = state.borrow().user_tools.tools.clone()",
             'commands.set( "callUserTool",', "user_tools::invoke(ctx, &state, name, value, check_number)",
-            "let (can_midi_control, can_midi_destroy) = state .borrow() .project .midi_controller "
-            ".as_ref() .filter(|_| direct) .map_or((false, false), |offer| (true, offer.remove));",
+            "let (can_midi_control, can_midi_destroy, can_index_mappings) = state .borrow() .project .midi_controller "
+            ".as_ref() .filter(|_| direct) .map_or((false, false, false), |offer| { "
+            "(true, offer.remove, offer.mapping_count.is_some()) });",
+            "let midi_available = move |name: &str| { let destructive = crate::controller::DESTROY_OPERATIONS "
+            ".iter() .any(|(op, _)| *op == name); "
+            'let indexed = matches!(name, "set_midi_mapping_range" | "remove_midi_mapping"); '
+            "can_midi_control && (!destructive || can_midi_destroy) && (!indexed || can_index_mappings) };",
             "let destructive: Vec<_> = DESTROY_OPERATIONS .iter() "
-            ".chain(can_midi_destroy.then_some(&crate::controller::DESTROY_OPERATION)) .collect();",
+            ".chain( crate::controller::DESTROY_OPERATIONS .iter() .filter(|(name, _)| midi_available(name)), ) .collect();",
             "serialize(&(edits, reads, destructive, user_operations))", "ctx.json_parse(operations)?",
             "crate::theme::READ_OPERATIONS", '"list_themes" => theme_list_available',
             '"get_theme" => theme_file_available')
@@ -151,9 +156,12 @@ def ndms_api(root):
     )
     controller = (source / "controller.rs").read_text(encoding="utf-8")
     midi_changes = rust_entries(controller, "CHANGE_OPERATIONS")
-    require(" ".join(controller.split()), 'const DESTROY_OPERATION: (&str, &[&str]) = ("clear_midi_mappings", &[]);')
+    midi_destroys = rust_entries(controller, "DESTROY_OPERATIONS")
+    require(" ".join(controller.split()), '("clear_midi_mappings", &[])', '("remove_midi_mapping", &["index"])')
+    if set(midi_destroys) != {"clear_midi_mappings", "remove_midi_mapping"}:
+        raise ValueError("unexpected destructive controller operations")
     changes = unique([*changes, *midi_changes])
-    destroys = unique([*destroys, "clear_midi_mappings"])
+    destroys = unique([*destroys, *midi_destroys])
     kits = rust_entries((source / "factory_kits.rs").read_text(encoding="utf-8"), "OPERATIONS")
     require(wire, ".chain(crate::live::READ_OPERATIONS)")
     live = rust_entries((source / "live.rs").read_text(encoding="utf-8"), "READ_OPERATIONS")
@@ -207,7 +215,10 @@ def ndms_api(root):
     require(" ".join(versions.split()), 'const ANNOTATE_OPERATION: (&str, &[&str]) = ( "annotate_version", '
             '&["versionId", "label", "note", "starred"], );')
     drafts = rust_entries((source / "tool_draft.rs").read_text(encoding="utf-8"), "OPERATIONS")
-    session = rust_entries((source / "playback.rs").read_text(encoding="utf-8"), "SESSION_OPERATIONS")
+    playback = (source / "playback.rs").read_text(encoding="utf-8")
+    require(" ".join(playback.split()),
+            'matches!( name, "play" | "stop" | "seek" | "preview_file" | "stop_preview" | "set_loop_record_mode" | "audition_rhythm_voice" )')
+    session = rust_entries(playback, "SESSION_OPERATIONS")
     edits = unique([*changes, *destroys, *kits, *imports, *plugins, *drafts, *session, "load_mosaic_preset", "apply_user_preset",
                     "annotate_version"])
     direct = list(DIRECT.finditer(prelude))
@@ -229,13 +240,15 @@ def ndms_api(root):
         raise ValueError("Unrecognized list_versions permission guard")
     entries["list_versions"]["requires"] = "local run with shared version history"
     entries["get_session_selection"]["requires"] = "local run with session selection"
-    for name in ("play", "stop", "seek", "preview_file", "stop_preview", *session):
+    for name in ("play", "stop", "seek", "preview_file", "stop_preview", "set_loop_record_mode", "audition_rhythm_voice", *session):
         entries[name]["requires"] = "direct local run with owner confirmation of one playback request"
     entries["preview_file"]["requires"] += " for the selected shared sample"
     for name in session:
         entries[name]["source"] = "crates/scripts/src/playback.rs"
-    for name in (*midi_changes, "clear_midi_mappings"):
+    for name in (*midi_changes, *midi_destroys):
         permission = "separate removal permission" if name in destroys else "controller permission"
+        if name in {"set_midi_mapping_range", "remove_midi_mapping"}:
+            permission += " and mapping read permission"
         entries[name].update(source="crates/scripts/src/controller.rs",
                              requires=f"direct local run with {permission} and owner confirmation for the selected input")
     for name in ("undo", "redo"):

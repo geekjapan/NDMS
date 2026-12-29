@@ -13,7 +13,7 @@ pub use pattern_rows::{
     PATTERN_ROWS_SIDECAR, PatternRow, PatternRowEdit, PatternRowsWrite, PatternScale, PatternTrack,
 };
 mod paths;
-pub use paths::{plugin_state_reference, sample_reference};
+pub use paths::{StagedAudioBacking, plugin_state_reference, sample_reference};
 mod plugin_preview;
 mod prepared_audio;
 pub use prepared_audio::{PreparedAudio, PreparedAudioInfo, StreamedAudio};
@@ -104,6 +104,7 @@ struct SampleFile {
     decoded: Option<(Arc<Audio>, u16)>,
     disk: Option<Arc<DiskAudio>>,
     _staged_disk: Option<StreamedAudio>,
+    import: Option<Arc<StagedAudioBacking>>,
 }
 
 #[derive(Debug, Clone)]
@@ -261,6 +262,10 @@ impl ProjectDocument {
         } else {
             root.resolve(file)?
         };
+        let import = self.staged_wav(&file).cloned();
+        if let Some(identity) = &import {
+            identity.check_backing()?;
+        }
         let mut document = self.clone();
         document.sample_files.retain(|entry| entry.path != file);
         document.sample_files.push(SampleFile {
@@ -269,9 +274,32 @@ impl ProjectDocument {
             decoded: None,
             disk: None,
             _staged_disk: None,
+            import,
         });
         document.validate()?;
         Ok(document)
+    }
+
+    pub fn staged_wav(&self, file: &Path) -> Option<&Arc<StagedAudioBacking>> {
+        self.sample_files
+            .iter()
+            .find(|entry| entry.path == file)?
+            .import
+            .as_ref()
+    }
+
+    /// Bind this import to the same private file at commit and on subsequent opens.
+    pub fn with_staged_wav(
+        &self,
+        root: &Path,
+        file: &Path,
+    ) -> Result<(Self, Arc<StagedAudioBacking>, std::fs::File), ProjectError> {
+        let mut document = self.with_sample_file(root, file)?;
+        let grant = document.sample_files.last_mut().expect("just granted");
+        let (identity, file) = StagedAudioBacking::open(grant.path.clone())?;
+        let identity = Arc::new(identity);
+        grant.import = Some(Arc::clone(&identity));
+        Ok((document, identity, file))
     }
 
     /// Retain a host's decoded sample for playback even if the source is later unlinked.
@@ -573,7 +601,10 @@ impl ProjectDocument {
     /// Absolute references must match an exact grant or be beneath an approved sample root.
     pub fn resolve_sample(&self, reference: &str) -> Result<PathBuf, ProjectError> {
         if let Some(SampleFile {
-            root, path: file, ..
+            root,
+            path: file,
+            import,
+            ..
         }) = self
             .sample_files
             .iter()
@@ -584,6 +615,9 @@ impl ProjectDocument {
                 .ok_or_else(|| ProjectError::UnsafeReference(file.clone()))??;
             if resolved.as_os_str() != file.as_os_str() {
                 return Err(ProjectError::UnsafeReference(file.clone()));
+            }
+            if let Some(import) = import {
+                import.check_backing()?;
             }
             return Ok(resolved);
         }

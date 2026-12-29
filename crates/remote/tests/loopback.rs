@@ -376,6 +376,50 @@ fn assert_off(events: &[RemoteEvent], connection: u64, pitch: u8) {
 }
 
 #[test]
+fn clip_preview_edits_send_only_the_changed_slots() {
+    use ndms_remote::{ClipContent, ClipPreview};
+    use std::collections::BTreeMap;
+
+    let bundle = Bundle::new();
+    let mut session = ProjectSession::new(bundle.open());
+    let mut transport = Transport::from_manifest(session.document().manifest(), 48_000).unwrap();
+    let mut hub = RemoteHub::new();
+    let addr = start(&mut hub, &mut session, &mut transport);
+    let mut phone = Socket::open(addr);
+    phone.pair(&hub);
+    phone.send(json!({"t":"sub","s":"Scenes"}));
+    phone.received();
+
+    let track = session.track_id(0).unwrap();
+    let preview = |peak| {
+        BTreeMap::from([(
+            (track, 0),
+            ClipPreview::new(
+                "Synthetic take",
+                [123, 196, 186],
+                1.0,
+                false,
+                ClipContent::Peaks(vec![peak]),
+            ),
+        )])
+    };
+    hub.set_session_previews(session.stamp(), preview(17));
+    hub.tick(&mut session, &mut transport, |_| {});
+    let initial = phone.until(|packet| packet["t"] == "clips");
+    assert_eq!(initial["all"], true);
+    assert_eq!(initial["s"][0]["p"], json!([17]));
+
+    hub.set_session_previews(session.stamp(), preview(72));
+    hub.tick(&mut session, &mut transport, |_| {});
+    let delta = phone.until(|_| true);
+    assert_eq!(delta["t"], "clips");
+    assert_eq!(delta["all"], false);
+    assert_eq!(delta["s"][0]["p"], json!([72]));
+    phone.send(json!({"t":"ping","c":11.5}));
+    assert_eq!(phone.until(|_| true)["t"], "pong");
+}
+
+#[test]
 fn stale_project_commands_are_discarded_at_owner_thread_dispatch() {
     let bundle = Bundle::new();
     let mut session = ProjectSession::new(bundle.open());
@@ -1075,7 +1119,7 @@ fn wire_macros_and_xy_use_peer_selection_and_one_shared_undo() {
     first.send(json!({"t":"sub","s":"Mixer"}));
     first.received();
     hub.tick(&mut session, &mut transport, |_| {});
-    first.until(|p| p["t"] == "mix");
+    first.received();
     first.send(json!({"t":"sub","s":"Macros","id":track,"i":0}));
     first.received();
     hub.tick(&mut session, &mut transport, |_| {});
@@ -1324,6 +1368,51 @@ fn group_slot_commands_cannot_reach_descendants_beyond_the_remote_track_limit() 
 }
 
 #[test]
+fn xy_state_follows_project_revision_and_same_track_follow_acknowledgement() {
+    let (mut session, mut transport) = presentation_session();
+    let track = session.track_id(0).unwrap();
+    let mut hub = RemoteHub::new();
+    let addr = start(&mut hub, &mut session, &mut transport);
+    hub.set_host_capabilities(HostCapabilities {
+        xy: true,
+        ..Default::default()
+    });
+    present_controls(&hub, &session);
+    hub.set_selected_track(Some(track));
+
+    let mut phone = Socket::open(addr);
+    let welcome = phone.pair(&hub);
+    assert!(hub.set_access(welcome["id"].as_str().unwrap(), Access::Control));
+    phone.send(json!({"t":"sub","s":"XY"}));
+    phone.received();
+    hub.tick(&mut session, &mut transport, |_| {});
+    let initial = phone.until(|packet| packet["t"] == "xy");
+    assert_eq!(initial["ok"], true);
+
+    session
+        .apply(
+            session.stamp(),
+            &[ndms_session::Command::SetVolume { track, value: 0.7 }],
+        )
+        .unwrap();
+    present_controls(&hub, &session);
+    hub.tick(&mut session, &mut transport, |_| {});
+    assert_eq!(
+        phone.until(|packet| packet["t"] == "proj")["rev"],
+        json!(session.stamp().revision)
+    );
+    assert_eq!(phone.until(|packet| packet["t"] == "xy"), initial);
+
+    phone.send(json!({"t":"follow","on":true}));
+    phone.received();
+    hub.tick(&mut session, &mut transport, |_| {});
+    let acknowledged = phone.until(|packet| packet["t"] == "proj");
+    assert_eq!(acknowledged["follow"], true);
+    assert_eq!(acknowledged["you"], json!(track));
+    assert_eq!(phone.until(|packet| packet["t"] == "xy"), initial);
+}
+
+#[test]
 fn pending_device_controls_and_scene_actions_expire_on_owner_changes() {
     let (mut session, mut transport) = presentation_session();
     let track = session.track_id(0).unwrap();
@@ -1473,6 +1562,15 @@ fn mapped_articulation_edits_only_the_owner_selection_and_is_one_undo() {
     );
     assert_eq!(offer["items"][1]["id"], 2);
     assert_eq!(offer["items"].as_array().unwrap().len(), 2);
+
+    hub.set_selected_track(Some(track));
+    phone.send(json!({"t":"follow","on":true}));
+    phone.received();
+    articulation_tick(&mut hub, &mut session, &mut transport, selected);
+    let acknowledged = phone.until(|packet| packet["t"] == "proj");
+    assert_eq!(acknowledged["follow"], true);
+    assert_eq!(acknowledged["you"], json!(track));
+    assert_eq!(phone.until(|packet| packet["t"] == "art"), offer);
 
     let revision = offer["revision"].as_str().unwrap();
     for rejected in [

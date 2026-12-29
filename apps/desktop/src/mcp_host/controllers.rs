@@ -23,15 +23,21 @@ struct ScriptGrant {
 pub(crate) struct ScriptControllerRun {
     lease: Weak<()>,
     remove: bool,
+    mapping_count: Option<usize>,
     snapshot: ScriptControllerSnapshot,
 }
 
 impl ScriptControllerRun {
+    pub(crate) fn mapping_label(&self, index: i32) -> Option<&str> {
+        self.snapshot.mapping_label(index)
+    }
+
     pub(crate) fn attach(&self, run: ScriptRun, stamp: Stamp) -> Result<ScriptRun, ScriptError> {
         run.with_midi_controller_controls(
             stamp,
             self.snapshot.scope.uid.clone(),
             self.remove,
+            self.mapping_count,
             self.lease.clone(),
         )
     }
@@ -77,7 +83,7 @@ impl Grants {
             if change {
                 ui.checkbox(
                     &mut remove,
-                    "Let approved local scripts request clearing its learned mappings",
+                    "Let approved local scripts request removing one or all learned mappings",
                 );
             }
             self.set_script_controls(change, remove);
@@ -134,10 +140,13 @@ impl Grants {
         &mut self,
         monitor: &Monitor,
         session: &ProjectSession,
+        read: bool,
         change: bool,
         remove: bool,
     ) {
         self.share = true;
+        self.scripts = read;
+        self.physical = monitor.mcp_input(session);
         self.sync_script_scope(monitor.script_input_scope(session));
         self.set_script_controls(change, remove);
     }
@@ -155,6 +164,8 @@ impl Grants {
         Some(ScriptControllerRun {
             lease: Arc::downgrade(&grant.lease),
             remove: grant.remove,
+            mapping_count: (self.scripts && self.physical.as_ref() == Some(&snapshot.scope.uid))
+                .then_some(snapshot.mapping_count()),
             snapshot,
         })
     }
@@ -173,7 +184,11 @@ impl Grants {
                 self.share
                     && self.script_scope.as_ref() == Some(&run.snapshot.scope)
                     && Weak::ptr_eq(&run.lease, &Arc::downgrade(&grant.lease))
-                    && (!matches!(action, MidiControllerAction::ClearMappings) || grant.remove)
+                    && (!action.removes_mappings() || grant.remove)
+                    && (action.mapping_index().is_none()
+                        || (run.mapping_count.is_some()
+                            && self.scripts
+                            && self.physical.as_ref() == Some(&run.snapshot.scope.uid)))
             })
             .ok_or(ScriptError::Input("MIDI controller permission changed"))?;
         monitor
@@ -222,6 +237,7 @@ impl Grants {
         if !self.share || !self.scripts || self.physical != monitor.mcp_input(session) {
             return None;
         }
+        let mappings = monitor.script_mappings(session, self.physical.as_deref())?;
         let mut read = |action| monitor.mcp(&action, session, self.physical.as_deref()).ok();
         let mut profiles = read(ControllerAction::Profiles)?;
         // Local profile filenames and load diagnostics stay on the host.
@@ -233,7 +249,7 @@ impl Grants {
             devices: read(ControllerAction::Devices)?,
             controllers: read(ControllerAction::Controllers)?,
             profiles,
-            mappings: read(ControllerAction::Mappings)?,
+            mappings,
             activity: read(ControllerAction::Activity)?,
             focus: focus(),
         })

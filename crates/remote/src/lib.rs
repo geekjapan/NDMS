@@ -673,9 +673,11 @@ impl RemoteHub {
         let catalog = &core.controls;
         let cursor = controls::Cursor { device, page };
         cursor.page(catalog.on_track(Some(track))?)?;
+        let stamp = catalog.stamp?;
+        let level = core.catalog.track_level(stamp, Some(track));
         Some(
             cursor
-                .display(catalog, Some(track), catalog.stamp?.generation, None)
+                .display(catalog, Some(track), stamp.generation, None, level)
                 .packet(0),
         )
     }

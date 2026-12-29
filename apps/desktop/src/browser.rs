@@ -8,6 +8,8 @@ mod devices;
 mod factory_presets;
 mod folders;
 #[cfg(test)]
+mod import_graph_tests;
+#[cfg(test)]
 mod import_progress_tests;
 pub(crate) mod kit_samples;
 mod library;
@@ -28,25 +30,26 @@ mod user_dirs;
 
 pub(crate) use modular::Insert as ModularInsert;
 pub(crate) use projects::{ProjectAction, ProjectTarget};
-pub(crate) use track::Controls as TrackInspectorControls;
+pub(crate) use track::{Controls as TrackInspectorControls, record_input_menu};
 
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use eframe::egui::{self, Context, Sense, Stroke, Ui, vec2};
 #[cfg(test)]
 use eframe::egui::{Rect, pos2};
-use ndms_import::ImportJob;
+use ndms_import::AudioMetadata;
 use ndms_session::{
     AudioImportTarget, ClipId, Command, DeviceKind, PreparedSampleTarget, ProjectSession, Stamp,
     TrackId,
 };
 
 use crate::midi_drop::{BrowserMidi, is_midi};
+use crate::playback::{GraphReadiness, Playback};
 use crate::theme;
 use audition::Audition;
 use library::{Entry, Preferences, Scan, normalize, scan, supported};
@@ -183,7 +186,9 @@ enum Intent {
 }
 
 enum Request {
-    ChooseFile,
+    ChooseFile {
+        new_track: bool,
+    },
     Relink,
     ChooseFolder,
     ChooseProjectsFolder,
@@ -201,11 +206,44 @@ enum Request {
 }
 
 struct Pending {
-    job: ImportJob,
+    job: std::thread::JoinHandle<Result<(ndms_session::EditPreview, TrackId), String>>,
     source: PathBuf,
     original_source: Option<PathBuf>,
-    root: PathBuf,
     destination: Destination,
+    progress: Arc<Mutex<Option<(AudioMetadata, u64)>>>,
+}
+
+pub(crate) struct PendingAudioTrack<'a> {
+    pub name: std::borrow::Cow<'a, str>,
+    pub beat: f64,
+    pub duration_seconds: Option<f64>,
+    pub progress: Option<f32>,
+}
+
+struct ImportGraphNotice {
+    stamp: Stamp,
+    readiness: GraphReadiness,
+    message: Result<String, String>,
+}
+
+struct CommittedAudioImport {
+    generation: u64,
+    clip: ClipId,
+    created_track: Option<TrackId>,
+    name: String,
+}
+
+impl CommittedAudioImport {
+    fn is_current(&self, session: &ProjectSession) -> bool {
+        self.generation == session.stamp().generation
+            && session.active_audio_clip_address(self.clip).is_some()
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ArrangementAudioImports<'a> {
+    pub(crate) placeholder: Option<PendingAudioTrack<'a>>,
+    pub(crate) processing_tracks: Vec<TrackId>,
 }
 
 type ScanResult = Result<Scan, String>;
@@ -312,6 +350,9 @@ pub(crate) struct BrowserState {
     requests: Vec<Request>,
     midi_open: Option<PathBuf>,
     pending: Option<Pending>,
+    imported_track: Option<TrackId>,
+    committed_audio_imports: Vec<CommittedAudioImport>,
+    import_graph_notice: Option<ImportGraphNotice>,
     relink: Option<RelinkJob>,
     notice: Option<Result<String, String>>,
     presets: PresetState,
@@ -458,7 +499,7 @@ impl BrowserState {
     }
 
     pub(crate) fn request_import(&mut self) {
-        self.requests.push(Request::ChooseFile);
+        self.requests.push(Request::ChooseFile { new_track: true });
     }
 
     pub(crate) fn set_pack_roots(&mut self, ctx: &Context, mut roots: Vec<PathBuf>) {
@@ -683,11 +724,115 @@ impl BrowserState {
         self.pending.is_some()
     }
 
+    pub(crate) fn pending_audio_track(&self, stamp: Stamp) -> Option<PendingAudioTrack<'_>> {
+        let pending = self.pending.as_ref()?;
+        let AudioImportTarget::NewArrangementTrack { beat } = pending.destination.target else {
+            return None;
+        };
+        if pending.destination.stamp != stamp {
+            return None;
+        }
+        let (duration_seconds, progress) = pending
+            .progress
+            .lock()
+            .ok()
+            .and_then(|progress| *progress)
+            .and_then(|(metadata, completed)| {
+                let total = metadata.frames?;
+                Some((
+                    Some(total as f64 / f64::from(metadata.sample_rate)),
+                    crate::operation_progress::fraction(completed, total),
+                ))
+            })
+            .unwrap_or_default();
+        Some(PendingAudioTrack {
+            name: pending.source.file_name()?.to_string_lossy(),
+            beat,
+            duration_seconds,
+            progress,
+        })
+    }
+
+    pub(crate) fn arrangement_audio_imports(
+        &self,
+        session: &ProjectSession,
+    ) -> ArrangementAudioImports<'_> {
+        ArrangementAudioImports {
+            placeholder: self.pending_audio_track(session.stamp()),
+            processing_tracks: self
+                .committed_audio_imports
+                .iter()
+                .filter(|import| import.is_current(session))
+                .filter_map(|import| import.created_track)
+                .collect(),
+        }
+    }
+
+    pub(crate) fn processing_audio_import(&self, session: &ProjectSession) -> Option<&str> {
+        self.committed_audio_imports
+            .iter()
+            .rev()
+            .find(|import| import.is_current(session))
+            .map(|import| import.name.as_str())
+    }
+
+    pub(crate) fn poll_import_graph(
+        &mut self,
+        ctx: &Context,
+        session: &ProjectSession,
+        playback: &Playback,
+    ) {
+        if self.import_graph_notice.as_ref().is_some_and(|notice| {
+            notice.stamp != session.stamp() || notice.readiness != playback.graph_readiness(session)
+        }) {
+            self.import_graph_notice = None;
+        }
+        if self.committed_audio_imports.is_empty() {
+            return;
+        }
+        self.committed_audio_imports
+            .retain(|import| import.is_current(session));
+        if let Some(import) = self.committed_audio_imports.last() {
+            let name = &import.name;
+            let readiness = playback.graph_readiness(session);
+            let message = match readiness {
+                GraphReadiness::Preparing => {
+                    ctx.request_repaint_after(Duration::from_millis(25));
+                    return;
+                }
+                GraphReadiness::Ready => Ok(format!("Added {name}")),
+                GraphReadiness::Disconnected => {
+                    Ok(format!("Placed {name}. Playback output is disconnected."))
+                }
+                GraphReadiness::Failed => {
+                    Err(format!("Placed {name}. Playback graph preparation failed."))
+                }
+            };
+            self.import_graph_notice = Some(ImportGraphNotice {
+                stamp: session.stamp(),
+                readiness,
+                message,
+            });
+            self.committed_audio_imports.clear();
+        }
+        ctx.request_repaint();
+    }
+
+    pub(crate) fn take_imported_track(&mut self) -> Option<TrackId> {
+        self.imported_track.take()
+    }
+
     pub(crate) fn cancel_or_reset(&mut self) {
+        self.committed_audio_imports.clear();
+        self.import_graph_notice = None;
+        self.reset_for_saved_copy();
+    }
+
+    pub(crate) fn reset_for_saved_copy(&mut self) {
         self.requests.retain(|request| {
             !matches!(
                 request,
-                Request::ChooseFile
+                Request::ChooseFile { .. }
                     | Request::Relink
                     | Request::ChooseProjectsFolder
                     | Request::SavedDevice(_)
@@ -695,6 +840,7 @@ impl BrowserState {
             )
         });
         self.pending = None;
+        self.imported_track = None;
         self.pending_clip_location = None;
         self.clip_source = None;
         let project_source = self.files.project_source.as_ref().map(|entry| &entry.path);
@@ -896,13 +1042,35 @@ impl BrowserState {
                     if let Some(error) = &self.settings_error {
                         ui.label(theme::secondary(error).color(theme::WARNING));
                     }
-                    if self.audition.is_none()
-                        && let Some(notice) = &self.notice
+                    for notice in self
+                        .notice
+                        .iter()
+                        .filter(|_| self.audition.is_none())
+                        .chain(
+                            self.import_graph_notice
+                                .iter()
+                                .map(|notice| &notice.message),
+                        )
                     {
                         match notice {
                             Ok(status) => ui.label(theme::secondary(status).color(theme::MUTED)),
                             Err(error) => ui.label(theme::secondary(error).color(theme::DANGER)),
                         };
+                    }
+                    if let Some(pending) = self
+                        .pending
+                        .as_ref()
+                        .filter(|pending| pending.destination.stamp == session.stamp())
+                    {
+                        let name = pending
+                            .source
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy();
+                        ui.label(theme::secondary(format!("Preparing {name}…")));
+                    }
+                    if let Some(name) = self.processing_audio_import(session) {
+                        ui.label(theme::secondary(format!("Processing… {name}")));
                     }
                     let show_tab = |ui: &mut Ui| match self.tab {
                         Tab::Files => {
@@ -1004,15 +1172,15 @@ impl BrowserState {
                 files.retain(|path| !is_midi(path));
                 match files.len() {
                     1 => {
-                        if let Some(destination) =
-                            self.destination(session, selected_track, start_beat)
-                        {
-                            self.requests.push(Request::Prepare {
-                                source: files.pop().expect("one dropped file"),
-                                from_library: false,
-                                intent: Intent::Insert(destination),
-                            });
-                        }
+                        self.requests.push(Request::Prepare {
+                            source: files.pop().expect("one dropped file"),
+                            from_library: false,
+                            intent: Intent::Insert(Self::destination(
+                                session,
+                                selected_track,
+                                start_beat,
+                            )),
+                        });
                     }
                     0 => {}
                     _ => self.notice = Some(Err("Drop one audio file at a time.".into())),
@@ -1163,7 +1331,7 @@ impl BrowserState {
             self.show_file_navigation(ui);
             ui.horizontal_wrapped(|ui| {
                 if ui.small_button("Import audio…").clicked() {
-                    self.request_import();
+                    self.requests.push(Request::ChooseFile { new_track: false });
                 }
                 if ui.small_button("Add folder…").clicked() {
                     self.requests.push(Request::ChooseFolder);
@@ -1665,9 +1833,12 @@ impl BrowserState {
         if let Some(path) = insert {
             if is_midi(&path) {
                 self.midi_open = Some(path);
-            } else if let Some(destination) = self.destination(session, selected_track, start_beat)
-            {
-                self.insert_sample(ui.ctx(), path, destination);
+            } else {
+                self.insert_sample(
+                    ui.ctx(),
+                    path,
+                    Self::destination(session, selected_track, start_beat),
+                );
             }
         }
 
@@ -1959,9 +2130,12 @@ impl BrowserState {
                     self.midi_open = Some(path.clone());
                 }
             } else {
-                if ui.add(theme::primary_button("Add to track")).clicked()
-                    && let Some(destination) = self.destination(session, selected_track, start_beat)
-                {
+                let destination = Self::destination(session, selected_track, start_beat);
+                let label = match destination.target {
+                    AudioImportTarget::NewArrangementTrack { .. } => "Add audio track",
+                    _ => "Add to track",
+                };
+                if ui.add(theme::primary_button(label)).clicked() {
                     self.insert_sample(ui.ctx(), path.clone(), destination);
                 }
             }
@@ -2077,20 +2251,16 @@ impl BrowserState {
         }
     }
 
-    fn destination(
-        &mut self,
-        session: &ProjectSession,
-        track: Option<TrackId>,
-        beat: f64,
-    ) -> Option<Destination> {
-        let Some(track) = track.filter(|track| audio_track(session, *track)) else {
-            self.notice = Some(Err("Select an audio track to import a sample.".into()));
-            return None;
+    fn destination(session: &ProjectSession, track: Option<TrackId>, beat: f64) -> Destination {
+        let target = if let Some(track) = track.filter(|track| audio_track(session, *track)) {
+            AudioImportTarget::Arrangement { track, beat }
+        } else {
+            AudioImportTarget::NewArrangementTrack { beat }
         };
-        Some(Destination {
+        Destination {
             stamp: session.stamp(),
-            target: AudioImportTarget::Arrangement { track, beat },
-        })
+            target,
+        }
     }
 
     fn settings_path(&self) -> Option<PathBuf> {
@@ -2412,24 +2582,37 @@ impl BrowserState {
         if changed {
             self.dismiss_device_audition();
         }
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|job| job.destination.stamp != session.stamp())
+        {
+            self.pending = None;
+            let message = "The project changed during audio import. Choose the destination again.";
+            self.notice = Some(Err(message.into()));
+            if self.requests.is_empty() && !changed {
+                return Err(message.into());
+            }
+        }
+        let import_was_pending = self.pending.is_some();
         for request in std::mem::take(&mut self.requests) {
             let result = match request {
-                Request::ChooseFile => {
-                    if let Some(destination) = self.destination(session, selected_track, start_beat)
-                    {
-                        let mut dialog = crate::chooser::FileDialog::new()
-                            .set_title("Import audio")
-                            .add_filter("WAV, AIFF, FLAC and MP3", AUDIO_EXTENSIONS);
-                        if let Some(folder) = self.audio_import_directory() {
-                            dialog = dialog.set_directory(folder);
-                        }
-                        dialog.pick_file().map_or(Ok(()), |source| {
-                            self.last_import_folder = source.parent().map(Path::to_path_buf);
-                            self.prepare(session, source, false, Intent::Insert(destination))
-                        })
+                Request::ChooseFile { new_track } => {
+                    let destination = if new_track {
+                        Self::destination(session, None, 0.0)
                     } else {
-                        Err("Select an audio track to import a sample.".to_owned())
+                        Self::destination(session, selected_track, start_beat)
+                    };
+                    let mut dialog = crate::chooser::FileDialog::new()
+                        .set_title("Import audio")
+                        .add_filter("WAV, AIFF, FLAC and MP3", AUDIO_EXTENSIONS);
+                    if let Some(folder) = self.audio_import_directory() {
+                        dialog = dialog.set_directory(folder);
                     }
+                    dialog.pick_file().map_or(Ok(()), |source| {
+                        self.last_import_folder = source.parent().map(Path::to_path_buf);
+                        self.prepare(session, source, false, Intent::Insert(destination))
+                    })
                 }
                 Request::Relink => {
                     let picked = crate::chooser::FileDialog::new()
@@ -2639,45 +2822,35 @@ impl BrowserState {
                 .pump(ctx, &self.library, self.state_root.as_deref());
         }
 
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|pending| pending.job.is_finished())
+        if import_was_pending
+            && self
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.job.is_finished())
         {
             let pending = self.pending.take().expect("finished import");
             let result = pending
                 .job
                 .join()
-                .map_err(|error| format!("Audio import failed: {error}"))
-                .and_then(|staged| {
-                    let target = pending.destination;
+                .map_err(|_| "Audio import worker stopped.".to_owned())
+                .and_then(|result| result)
+                .and_then(|(preview, track)| {
+                    session
+                        .commit_preview(preview)
+                        .map_err(|error| format!("Could not insert audio: {error}"))?;
+                    let created_track = matches!(
+                        pending.destination.target,
+                        AudioImportTarget::NewArrangementTrack { .. }
+                    )
+                    .then_some(track);
+                    if created_track.is_some() {
+                        self.imported_track = created_track;
+                    }
                     let name = pending
                         .source
                         .file_stem()
                         .unwrap_or_default()
                         .to_string_lossy();
-                    let project_key = session
-                        .document()
-                        .project_key()
-                        .filter(|_| self.preferences.match_key)
-                        .map(|key| (key.tonic(), key.is_minor()));
-                    let (tempo, transpose) = staged
-                        .facts
-                        .adjustments(self.preferences.warp_loops != Some(false), project_key);
-                    session
-                        .import_local_audio(
-                            target.stamp,
-                            target.target,
-                            &pending.root,
-                            &staged.wav_path,
-                            pending.original_source.as_deref(),
-                            ndms_session::AudioImportOptions {
-                                name: Some(&name),
-                                warp_bpm: (tempo > 0.).then_some(tempo),
-                                transpose,
-                            },
-                        )
-                        .map_err(|error| format!("Could not insert audio: {error}"))?;
                     changed = true;
                     let recent = pending.original_source.as_ref().unwrap_or(&pending.source);
                     if recent.to_str().is_some() {
@@ -2686,7 +2859,29 @@ impl BrowserState {
                         self.preferences.recent.truncate(20);
                         self.dirty = true;
                     }
-                    self.notice = Some(Ok(format!("Added {name}")));
+                    if !matches!(
+                        pending.destination.target,
+                        AudioImportTarget::Session { .. }
+                    ) && let Some(index) = session.track_index(track)
+                        && let Some(clips) =
+                            session.document().manifest()["tracks"][index]["audioClips"].as_array()
+                        && let Some(clip) = clips.last()
+                        && (clip["warpEnabled"] == 1
+                            || clip["pitchSemitones"]
+                                .as_i64()
+                                .is_some_and(|pitch| pitch != 0))
+                        && let Some(clip) =
+                            session.clip_id(track, ndms_session::ClipKind::Audio, clips.len() - 1)
+                    {
+                        self.committed_audio_imports.push(CommittedAudioImport {
+                            generation: session.stamp().generation,
+                            clip,
+                            created_track,
+                            name: name.into_owned(),
+                        });
+                    } else {
+                        self.notice = Some(Ok(format!("Added {name}")));
+                    }
                     Ok(())
                 });
             if let Err(error) = result {
@@ -2794,32 +2989,77 @@ impl BrowserState {
         if destination.stamp != session.stamp() {
             return Err("The project changed before import. Choose the destination again.".into());
         }
-        let (track, beat) = match destination.target {
-            AudioImportTarget::Arrangement { track, beat }
-            | AudioImportTarget::Session { track, beat, .. } => (track, beat),
+        let beat = destination.target.beat();
+        let track_exists = match destination.target {
+            AudioImportTarget::Arrangement { track, .. }
+            | AudioImportTarget::Session { track, .. } => audio_track(session, track),
+            AudioImportTarget::NewArrangementTrack { .. } => true,
         };
-        if !audio_track(session, track) || !beat.is_finite() || beat < 0.0 {
+        if !track_exists || !beat.is_finite() || beat < 0.0 {
             return Err("Choose an audio track and a valid position.".into());
         }
         if self.pending.is_some() {
             return Err("An audio file is already being prepared.".into());
         }
         let root = self.staging_root()?;
-        let job = ImportJob::start(&canonical, &root)
-            .map_err(|error| format!("Could not prepare audio: {error}"))?;
         let original_source =
             is_original_source(&canonical, Some(&root), self.state_root.as_deref())
-                .then_some(canonical);
-        self.notice = Some(Ok(format!(
-            "Preparing {}…",
-            source.file_name().unwrap_or_default().to_string_lossy(),
-        )));
+                .then(|| canonical.clone());
+        let snapshot = session.command_snapshot();
+        let name = source
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let project_key = session
+            .document()
+            .project_key()
+            .filter(|_| self.preferences.match_key)
+            .map(|key| (key.tonic(), key.is_minor()));
+        let warp_loops = self.preferences.warp_loops != Some(false);
+        let progress = Arc::new(Mutex::new(None));
+        let worker_progress = Arc::downgrade(&progress);
+        let worker_source = original_source.clone();
+        let job = std::thread::Builder::new()
+            .name("ndms-audio-import".into())
+            .spawn(move || {
+                let staged = ndms_import::stage_import_with_progress(
+                    &canonical,
+                    &root,
+                    |metadata, completed| {
+                        let progress = worker_progress
+                            .upgrade()
+                            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::Interrupted))?;
+                        if let Ok(mut progress) = progress.try_lock() {
+                            *progress = Some((metadata, completed));
+                        }
+                        Ok(())
+                    },
+                )
+                .map_err(|error| format!("Audio import failed: {error}"))?;
+                let (tempo, transpose) = staged.facts.adjustments(warp_loops, project_key);
+                snapshot
+                    .preview_local_audio(
+                        destination.target,
+                        &root,
+                        &staged.wav_path,
+                        worker_source.as_deref(),
+                        ndms_session::AudioImportOptions {
+                            name: Some(&name),
+                            warp_bpm: (tempo > 0.).then_some(tempo),
+                            transpose,
+                        },
+                    )
+                    .map_err(|error| format!("Could not insert audio: {error}"))
+            })
+            .map_err(|error| format!("Could not prepare audio: {error}"))?;
+        self.import_graph_notice = None;
         self.pending = Some(Pending {
             job,
             source,
             original_source,
-            root,
             destination,
+            progress,
         });
         Ok(())
     }

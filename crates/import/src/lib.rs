@@ -18,7 +18,7 @@ pub use facts::{SampleFactSource, SampleFacts, SampleKey, SampleKeyMode, SampleK
 pub use measure::{
     SampleMeasurements, SampleSummary, inspect_sample, measure_sample, sample_analysis_frames,
 };
-pub use stage::{ImportJob, StagedImport, stage_import};
+pub use stage::{ImportJob, StagedImport, stage_import, stage_import_with_progress};
 pub use tempo::{detect_tempo, detect_warp};
 pub use waveform::{PEAK_BLOCK_FRAMES, Peak, PeakLevel, Waveform};
 

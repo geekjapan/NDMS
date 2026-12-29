@@ -19,7 +19,9 @@ use ndms_project::{MAX_STATE_BYTES, PreparedAudio, ProjectDocument, RackGrainAdd
 use ndms_racks::{Child, Payload, RackKind, RackState, links};
 use serde_json::{Value, json};
 
-use crate::{DeviceKind, ProjectSession, SessionError, TrackId, TrackKind};
+use crate::{
+    DeviceId, DeviceKind, EditPreview, ProjectSession, SessionError, Stamp, TrackId, TrackKind,
+};
 use crate::{device, edit::Candidate, identity::DevicePosition, rack_edit};
 
 use super::PresetTarget;
@@ -31,6 +33,7 @@ const EXTERNAL_MOSAIC: SessionError =
     SessionError::InvalidEdit("rack preset needs Mosaic samples imported into the project");
 const LIMIT: SessionError = SessionError::InvalidEdit("rack preset exceeds its size limit");
 const NONPORTABLE: SessionError = SessionError::InvalidEdit("rack contains unsupported devices");
+const PROTECTED: SessionError = SessionError::InvalidEdit("rack contains hosted or Custom devices");
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RackPreset {
@@ -134,11 +137,87 @@ pub(in crate::device) fn apply(
     builtin: i32,
     preset: &RackPreset,
 ) -> Result<(), SessionError> {
+    apply_preset(edit, Placement::Standard(target), kind, builtin, preset)
+}
+
+enum Placement {
+    Standard(PresetTarget),
+    Dormant(DeviceId),
+}
+
+impl ProjectSession {
+    /// Prepare the exact same-kind rack edit for explicit desktop confirmation.
+    pub fn preview_dormant_rack_replacement(
+        &self,
+        expected: Stamp,
+        rack: DeviceId,
+        kind: DeviceKind,
+        builtin: i32,
+        preset: &RackPreset,
+    ) -> Result<EditPreview, SessionError> {
+        self.check_stamp(expected)?;
+        self.build_preview(
+            expected,
+            |edit| apply_preset(edit, Placement::Dormant(rack), kind, builtin, preset),
+            false,
+        )
+    }
+}
+
+fn apply_preset(
+    edit: &mut Candidate<'_>,
+    placement: Placement,
+    kind: DeviceKind,
+    builtin: i32,
+    preset: &RackPreset,
+) -> Result<(), SessionError> {
     let (rack_kind, label) = rack_kind(kind, builtin).ok_or(UNSUPPORTED)?;
+    let (target, reviewed_before) = match placement {
+        Placement::Standard(target) => (target, None),
+        Placement::Dormant(rack) => {
+            let position = device::position(edit, rack)?;
+            let node = device::get(edit, position);
+            if position.kind != kind || device::code(node, kind)? != builtin {
+                return Err(UNSUPPORTED);
+            }
+            let before = rack_edit::read_at(&edit.document, node, position)?;
+            if device::replaceable_rack(&before)
+                || edit.ids.1.contains_key(&rack)
+                || !node["mosaicSamples"].is_null()
+            {
+                return Err(PROTECTED);
+            }
+            validate_known_leaves(&before, true)?;
+            let mut portable = before.clone();
+            let mut sources = BTreeSet::new();
+            let mut remaining = MAX_STATE_BYTES;
+            make_portable(&mut portable, &mut |saved| {
+                let digest = custom::fingerprint(saved);
+                if sources.insert(digest.clone()) {
+                    let source = custom::capture(&edit.document, &digest)?;
+                    remaining = remaining
+                        .checked_sub(digest.len() + source.len())
+                        .ok_or(LIMIT)?;
+                }
+                Ok(())
+            })?;
+            let track = edit.ids.0[position.track].id;
+            (
+                PresetTarget::InPlace {
+                    track,
+                    index: position.index,
+                },
+                Some(before),
+            )
+        }
+    };
     let mut remaining = MAX_STATE_BYTES
         .checked_sub(preset.state.len())
         .ok_or(LIMIT)?;
     let mut state = RackState::decode(rack_kind, &preset.state)?;
+    if reviewed_before.is_some() {
+        validate_known_leaves(&state, false)?;
+    }
     let mut used_sources = BTreeSet::new();
     make_portable(&mut state, &mut |saved| {
         let digest = custom::fingerprint(saved);
@@ -209,12 +288,16 @@ pub(in crate::device) fn apply(
             if device::code(node, kind).ok() != Some(builtin) {
                 return Err(UNSUPPORTED);
             }
-            let before = rack_edit::read_at(&edit.document, node, position)?;
-            if !device::replaceable_rack(&before) {
-                return Err(SessionError::InvalidEdit(
-                    "rack contains hosted or Custom devices",
-                ));
-            }
+            let before = match reviewed_before {
+                Some(before) => before,
+                None => {
+                    let before = rack_edit::read_at(&edit.document, node, position)?;
+                    if !device::replaceable_rack(&before) {
+                        return Err(PROTECTED);
+                    }
+                    before
+                }
+            };
             check_grain_sources(&before, &edit.document, track, None)?;
             if before == state
                 && samples.is_empty()
@@ -260,6 +343,43 @@ pub(in crate::device) fn apply(
         row.remove("mosaicSamples");
     } else {
         row.insert("mosaicSamples".into(), Value::Array(samples));
+    }
+    Ok(())
+}
+
+// Portable presets normalize hosted leaves. A destination must already be dormant,
+// and any native leaf state without a validated format stays outside this path.
+fn validate_known_leaves(rack: &RackState, destination: bool) -> Result<(), SessionError> {
+    let plain = |child: &Child| {
+        child.preview.is_empty()
+            && child.plugin_id.is_empty()
+            && child.payload.bytes().is_some_and(<[u8]>::is_empty)
+    };
+    for chain in &rack.chains {
+        let instrument = &chain.instrument;
+        if rack.kind == RackKind::Audio && instrument.kind != -1 {
+            return Err(NONPORTABLE);
+        }
+        if let Some(nested) = instrument.payload.rack() {
+            if !instrument.preview.is_empty() {
+                return Err(NONPORTABLE);
+            }
+            validate_known_leaves(nested, destination)?;
+        } else if (instrument.kind != -1 || instrument.plugin_id.is_empty()) && !plain(instrument) {
+            return Err(NONPORTABLE);
+        }
+        if !chain.midi.iter().all(plain) {
+            return Err(NONPORTABLE);
+        }
+        for child in &chain.effects {
+            if (child.kind == -1 && !child.plugin_id.is_empty()) || child.kind == 28 {
+                if destination && !child.bypassed {
+                    return Err(PROTECTED);
+                }
+            } else if child.kind == -1 || !plain(child) {
+                return Err(NONPORTABLE);
+            }
+        }
     }
     Ok(())
 }

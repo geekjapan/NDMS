@@ -1299,6 +1299,493 @@ fn compact_header_and_footer_fit_with_a_long_chain_name() {
     );
 }
 
+const MOSAIC_TEST_PROGRAM: &str =
+    "mosaic 1\nname Synthetic\nfile bundleSample:0\ngroup\nzone f=0 root=65 klo=56 khi=70\n";
+
+fn mosaic_card_fixture() -> (ProjectSession, TrackId, ndms_project::PreparedAudio) {
+    let sample = ndms_project::PreparedAudio::stage(
+        std::sync::Arc::new(ndms_media::Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.125; 2]; 32],
+        }),
+        1,
+    )
+    .unwrap();
+    let mut session = ProjectSession::new(project());
+    let (preview, track) = session
+        .preview_mosaic_program(
+            session.stamp(),
+            None,
+            "Synthetic Mosaic",
+            MOSAIC_TEST_PROGRAM,
+            vec![sample.clone()],
+            &[("volume", 0.25), ("view", 1.0)],
+        )
+        .unwrap();
+    session.commit_preview(preview).unwrap();
+    (session, track, sample)
+}
+
+fn assert_mosaic_card_defaults(state: Option<&[u8]>) {
+    assert_eq!(ndms_instruments::mosaic_program_text(state).unwrap(), "");
+    let mut defaults = ndms_instruments::parameter_values(17, None).unwrap();
+    let view = ndms_instruments::REGISTRATIONS
+        .iter()
+        .find(|entry| entry.kind == 17)
+        .unwrap()
+        .parameters
+        .iter()
+        .position(|param| param.id == "view")
+        .unwrap();
+    defaults[view] = 1.0;
+    assert_eq!(
+        ndms_instruments::parameter_values(17, state).unwrap(),
+        defaults
+    );
+}
+
+#[test]
+fn mosaic_card_init_resets_program_in_place_and_catalog_init_keeps_it() {
+    use ndms_session::preset::{PresetTarget, factory_catalog};
+    use std::path::Path;
+
+    assert!(
+        serde_json::from_value::<ndms_session::MosaicEdit>(json!({"kind": "reset_card"})).is_err()
+    );
+    let (mut session, track, sample) = mosaic_card_fixture();
+    let factory = factory_catalog()
+        .iter()
+        .find(|item| item.id == "mosaic/Init")
+        .unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::ApplyDevicePreset {
+                target: PresetTarget::InPlace { track, index: 0 },
+                patch: factory.patch(true).unwrap(),
+                tag: Some((factory.id.clone(), "Init".into())),
+            }],
+        )
+        .unwrap();
+    assert_eq!(session.mosaic_zone_layout(track).unwrap()[0].root, 65);
+    let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::SetDeviceParameter {
+                device,
+                index: 0,
+                value: 0.25,
+            }],
+        )
+        .unwrap();
+
+    let folder = tempfile::tempdir().unwrap();
+    let external = folder.path().join("untouched.wav");
+    std::fs::copy(sample.path(), &external).unwrap();
+    let direct_program =
+        MOSAIC_TEST_PROGRAM.replace("bundleSample:0", sample.path().to_str().unwrap());
+    let direct_state = ndms_instruments::with_mosaic_program(None, &direct_program).unwrap();
+    let (document, direct_ref) = session.document().with_plugin_state(&direct_state).unwrap();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"].as_array_mut().unwrap().push(json!({
+        "type": 1,
+        "instrument": {"kind": 17, "state": direct_ref}
+    }));
+    manifest["tracks"][2]["instrument"]["mosaicSamples"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"sample": external}));
+    manifest["tracks"][2]["instrument"]["bypassed"] = json!(true);
+    let mut test = DesktopTest::with_project(document.with_manifest(manifest).unwrap());
+    test.app.settings.current.language = Language::English;
+    let track = test.session().track_id(2).unwrap();
+    let device = test
+        .session()
+        .device_id(track, DeviceKind::Instrument, 0)
+        .unwrap();
+    let before = test.session().document().manifest()["tracks"][2]["instrument"].clone();
+    let assert_reset = |test: &DesktopTest| {
+        let session = test.session();
+        let instrument = &session.document().manifest()["tracks"][2]["instrument"];
+        assert_eq!(
+            session.device_id(track, DeviceKind::Instrument, 0),
+            Some(device)
+        );
+        assert_eq!(instrument["bypassed"], true);
+        assert!(instrument.get("mosaicSamples").is_none());
+        assert!(instrument.get("preset").is_none());
+        assert!(session.mosaic_zone_layout(track).unwrap().is_empty());
+        assert_mosaic_card_defaults(
+            session
+                .document()
+                .staged_plugin_bytes(instrument["state"].as_str().unwrap()),
+        );
+        assert!(
+            session
+                .command_snapshot()
+                .mosaic_zone_sample(session.track_id(3).unwrap(), 0)
+                .unwrap()
+                .is_some()
+        );
+        assert!(Path::new(&external).is_file());
+    };
+    test.dispatch(vec![Action::SelectTrack(track)]);
+    test.open_control("Mosaic");
+    let stamp = test.session().stamp();
+    test.open_control("Init");
+    assert_eq!(test.session().stamp().revision, stamp.revision + 1);
+    assert_reset(&test);
+    test.dispatch(vec![Action::Undo]);
+    assert_eq!(
+        test.session().document().manifest()["tracks"][2]["instrument"],
+        before
+    );
+    assert_eq!(
+        test.session().mosaic_zone_layout(track).unwrap()[0].root,
+        65
+    );
+    assert!(
+        test.session()
+            .command_snapshot()
+            .mosaic_zone_sample(track, 0)
+            .unwrap()
+            .is_some()
+    );
+
+    test.open_control("Mosaic: Open this device in a separate window");
+    test.until_visible("Dock device editor");
+    test.open_control("Previous preset");
+    assert_reset(&test);
+
+    let bundle = folder.path().join("Reset.nota");
+    ndms_storage::save_as(test.session().document(), &bundle).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&bundle).unwrap());
+    assert!(
+        reopened
+            .mosaic_zone_layout(reopened.track_id(2).unwrap())
+            .unwrap()
+            .is_empty()
+    );
+    let instrument = &reopened.document().manifest()["tracks"][2]["instrument"];
+    let state = std::fs::read(
+        reopened
+            .document()
+            .resolve_bundle_file(instrument["state"].as_str().unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_mosaic_card_defaults(Some(&state));
+    assert!(Path::new(&external).is_file());
+}
+
+#[test]
+fn mosaic_card_init_on_rack_children_preserves_sibling_program_and_pad() {
+    use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
+
+    let folder = tempfile::tempdir().unwrap();
+    let missing = folder.path().join("unavailable.wav");
+    let pad_sample = ndms_project::PreparedAudio::stage(
+        std::sync::Arc::new(ndms_media::Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.375; 2]; 32],
+        }),
+        1,
+    )
+    .unwrap();
+    let (session, _, layer_sample) = mosaic_card_fixture();
+    let document = session.document();
+    let source = &document.manifest()["tracks"][2]["instrument"];
+    let state = document
+        .staged_plugin_bytes(source["state"].as_str().unwrap())
+        .unwrap();
+    let mosaic = |slot: u8| Child {
+        kind: 17,
+        payload: Payload::Bytes(
+            ndms_instruments::with_mosaic_program(
+                Some(state),
+                &MOSAIC_TEST_PROGRAM.replace("bundleSample:0", &format!("bundleSample:{slot}")),
+            )
+            .unwrap(),
+        ),
+        ..Child::default()
+    };
+    let mut drums = RackState::empty(RackKind::Drum);
+    drums.chains.push(Chain {
+        name: "Mosaic pad".into(),
+        trigger: 36,
+        instrument: mosaic(2),
+        ..Chain::default()
+    });
+    let mut rack = RackState::empty(RackKind::Instrument);
+    for (slot, name) in [(1, "Keep layer"), (0, "Reset layer")] {
+        let mut instrument = mosaic(slot);
+        let program = if slot == 0 {
+            format!("{MOSAIC_TEST_PROGRAM}file bundleSample:1\n")
+        } else {
+            let path = pad_sample.path().to_str().unwrap();
+            format!(
+                "{}file {path}\nfile samples:{}\nzone f=1 root=66\nzone f=2 root=67\n",
+                MOSAIC_TEST_PROGRAM.replace("bundleSample:0", "%62undleSample%3A1"),
+                path.replacen('/', "%2F", 1),
+            )
+        };
+        instrument.payload =
+            Payload::Bytes(ndms_instruments::with_mosaic_program(Some(state), &program).unwrap());
+        rack.chains.push(Chain {
+            name: name.into(),
+            instrument,
+            ..Chain::default()
+        });
+    }
+    rack.chains.push(Chain {
+        name: "Nested pads".into(),
+        instrument: Child {
+            kind: 4,
+            payload: Payload::Rack(Box::new(drums)),
+            ..Child::default()
+        },
+        ..Chain::default()
+    });
+    let (document, reference) = document
+        .with_prepared_audio_asset(pad_sample.clone())
+        .unwrap()
+        .with_plugin_state(&rack.encode().unwrap())
+        .unwrap();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"][2]["instrument"] = json!({
+        "kind": 3,
+        "state": reference,
+        "mosaicSamples": [
+            {"sample": missing},
+            {"sample": layer_sample.path()},
+            {"sample": pad_sample.path()}
+        ]
+    });
+    let mut test = DesktopTest::with_project(document.with_manifest(manifest).unwrap());
+    test.app.settings.current.language = Language::English;
+    let track = test.session().track_id(2).unwrap();
+    let rack_id = test
+        .session()
+        .device_id(track, DeviceKind::Instrument, 0)
+        .unwrap();
+    let rows = |test: &DesktopTest| {
+        test.session().document().manifest()["tracks"][2]["instrument"]["mosaicSamples"].clone()
+    };
+    let before_rows = rows(&test);
+    assert!(
+        ndms_storage::save_as(
+            test.session().document(),
+            &folder.path().join("Missing sample.nota")
+        )
+        .is_err()
+    );
+    let rack = test.session().rack_state(rack_id).unwrap();
+    test.dispatch(vec![Action::SelectTrack(track)]);
+    test.open_control("Instrument Rack");
+    test.open_control("Reset layer");
+    test.open_control("Mosaic");
+    test.open_control("Init");
+    assert!(
+        test.session()
+            .rack_mosaic_zone_layout(rack_id, 1)
+            .unwrap()
+            .is_empty()
+    );
+    test.dispatch(vec![Action::Undo]);
+    assert_eq!(test.session().rack_state(rack_id).unwrap(), rack);
+    test.open_control("Mosaic: Dedicated device editor");
+    test.until_visible("Dock device editor");
+    test.open_control("Next preset");
+
+    let after = test.session().rack_state(rack_id).unwrap();
+    assert_eq!(rows(&test), json!([before_rows[1], before_rows[2]]));
+    assert_eq!(after.chains[0].name, rack.chains[0].name);
+    assert_eq!(after.chains[2].name, rack.chains[2].name);
+    assert_mosaic_card_defaults(after.chains[1].instrument.payload.bytes());
+    assert!(
+        test.session()
+            .rack_mosaic_zone_layout(rack_id, 1)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        test.session()
+            .command_snapshot()
+            .rack_mosaic_zone_sample(rack_id, 0, 0)
+            .unwrap()
+            .is_some()
+    );
+    let compacted = folder.path().join("Compacted rack.nota");
+    ndms_storage::save_as(test.session().document(), &compacted).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&compacted).unwrap());
+    let reopened_rack = reopened
+        .device_id(reopened.track_id(2).unwrap(), DeviceKind::Instrument, 0)
+        .unwrap();
+    let assert_sample = |sample: ndms_instruments::MosaicZoneSample, expected: f32| {
+        let audio = match sample.source {
+            ndms_instruments::MosaicWaveformSource::Audio(audio) => audio,
+            ndms_instruments::MosaicWaveformSource::Wav(path) => std::sync::Arc::new(
+                ndms_media::Audio::read_wav_file(&std::fs::File::open(path).unwrap())
+                    .unwrap()
+                    .0,
+            ),
+        };
+        assert_eq!(audio.frames[0][0], expected);
+    };
+    let snapshot = reopened.command_snapshot();
+    assert_sample(
+        snapshot
+            .rack_mosaic_zone_sample(reopened_rack, 0, 0)
+            .unwrap()
+            .unwrap(),
+        0.125,
+    );
+    assert_sample(
+        snapshot
+            .rack_mosaic_zone_sample_at(reopened_rack, Some(2), 0, 0)
+            .unwrap()
+            .unwrap(),
+        0.375,
+    );
+
+    test.dispatch(vec![Action::Undo]);
+    assert_eq!(test.session().rack_state(rack_id).unwrap(), rack);
+    assert_eq!(rows(&test), before_rows);
+    test.dispatch(vec![Action::Redo]);
+    assert_eq!(rows(&test), json!([before_rows[1], before_rows[2]]));
+    let kept_layers = test.session().rack_state(rack_id).unwrap();
+
+    test.open_control("Dock device editor");
+    test.open_control("Nested pads");
+    test.open_control("Drum Rack: Dedicated device editor");
+    test.until_visible("Dock device editor");
+    test.open_control("Chain");
+    test.open_control("Mosaic: Dedicated device editor");
+    test.until_visible("Dock device editor");
+    test.open_control("Next preset");
+    let after = test.session().rack_state(rack_id).unwrap();
+    assert_eq!(&after.chains[..2], &kept_layers.chains[..2]);
+    assert_eq!(rows(&test), json!([before_rows[1]]));
+    let pad = &after.chains[2].instrument.payload.rack().unwrap().chains[0];
+    assert_eq!(pad.trigger, 36);
+    assert_mosaic_card_defaults(pad.instrument.payload.bytes());
+    for zone in [1, 2] {
+        assert_sample(
+            test.session()
+                .command_snapshot()
+                .rack_mosaic_zone_sample(rack_id, 0, zone)
+                .unwrap()
+                .unwrap(),
+            0.375,
+        );
+    }
+
+    test.dispatch(vec![Action::PanelCommands(
+        test.session().stamp(),
+        vec![Command::EditRack {
+            rack: rack_id,
+            edit: RackEdit::EditMosaic {
+                chain: 0,
+                edit: ndms_session::MosaicEdit::ResetCard,
+            },
+        }],
+    )]);
+    assert!(rows(&test).is_null());
+    let bundle = folder.path().join("Reset rack.nota");
+    ndms_storage::save_as(test.session().document(), &bundle).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&bundle).unwrap());
+    let reopened_rack = reopened
+        .device_id(reopened.track_id(2).unwrap(), DeviceKind::Instrument, 0)
+        .unwrap();
+    assert!(
+        reopened
+            .rack_mosaic_zone_layout(reopened_rack, 0)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        reopened
+            .rack_mosaic_zone_layout_at(reopened_rack, Some(2), 0)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(reopened.document().manifest()["tracks"][2]["instrument"]["mosaicSamples"].is_null());
+    test.dispatch(vec![Action::Undo]);
+    assert_eq!(rows(&test), json!([before_rows[1]]));
+}
+
+#[test]
+fn mosaic_card_init_preserves_loaded_slot_metadata_and_resets_oversized_state() {
+    use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
+
+    let (session, _, sample) = mosaic_card_fixture();
+    let folder = tempfile::tempdir().unwrap();
+    for oversized in [false, true] {
+        let mut state = ndms_instruments::with_mosaic_program(None, MOSAIC_TEST_PROGRAM).unwrap();
+        let mut row = json!({"sample": sample.path()});
+        if oversized {
+            let size_at = state.len() - MOSAIC_TEST_PROGRAM.len() - 4;
+            state.truncate(size_at);
+            let size = 8 * 1024 * 1024 + 1;
+            state.extend_from_slice(&(size as u32).to_le_bytes());
+            state.extend_from_slice(MOSAIC_TEST_PROGRAM.as_bytes());
+            state.resize(size_at + 4 + size, b' ');
+        } else {
+            row["vendorData"] = json!({"retained": 1});
+        }
+        let mut rack = RackState::empty(RackKind::Instrument);
+        rack.chains.push(Chain {
+            instrument: Child {
+                kind: 17,
+                payload: Payload::Bytes(state),
+                ..Child::default()
+            },
+            ..Chain::default()
+        });
+        let (document, reference) = session
+            .document()
+            .with_plugin_state(&rack.encode().unwrap())
+            .unwrap();
+        let mut manifest = document.manifest().clone();
+        manifest["tracks"][2]["instrument"] =
+            json!({"kind": 3, "state": reference, "mosaicSamples": [row]});
+        let document = document.with_manifest(manifest).unwrap();
+        let original = folder.path().join(format!("Original {oversized}.nota"));
+        ndms_storage::save_as(&document, &original).unwrap();
+        let mut opened = ProjectSession::new(ProjectDocument::open(&original).unwrap());
+        let rack = opened
+            .device_id(opened.track_id(2).unwrap(), DeviceKind::Instrument, 0)
+            .unwrap();
+        let before =
+            opened.document().manifest()["tracks"][2]["instrument"]["mosaicSamples"].clone();
+        opened
+            .apply(
+                opened.stamp(),
+                &[Command::EditRack {
+                    rack,
+                    edit: RackEdit::EditMosaic {
+                        chain: 0,
+                        edit: ndms_session::MosaicEdit::ResetCard,
+                    },
+                }],
+            )
+            .unwrap();
+        assert!(opened.rack_mosaic_zone_layout(rack, 0).unwrap().is_empty());
+        assert_eq!(
+            opened.document().manifest()["tracks"][2]["instrument"]["mosaicSamples"],
+            before
+        );
+        let new_path = folder.path().join(format!("Reset {oversized}.nota"));
+        ndms_storage::save_as(opened.document(), &new_path).unwrap();
+        let saved = ProjectDocument::open(&new_path).unwrap();
+        assert_eq!(
+            saved.manifest()["tracks"][2]["instrument"]["mosaicSamples"],
+            before
+        );
+    }
+}
+
 #[test]
 fn child_window_edits_only_the_selected_rack_mosaic_and_rejects_a_removed_chain() {
     use std::sync::Arc;

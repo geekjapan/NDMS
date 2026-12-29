@@ -20,10 +20,7 @@ impl OutputMode {
 
 pub(super) fn select_mode(ui: &mut Ui, mode: &mut OutputMode) {
     let mut exclusive = mode.is_exclusive();
-    if ui
-        .checkbox(&mut exclusive, "Use WASAPI exclusive mode")
-        .changed()
-    {
+    if crate::settings::settings_switch(ui, &mut exclusive, "Use WASAPI exclusive mode").changed() {
         *mode = if exclusive {
             OutputMode::WasapiExclusive
         } else {
@@ -281,9 +278,12 @@ mod tests {
         };
         let (action, nodes) = frame(vec![]);
         assert!(action.is_none());
-        let (checkbox, _) = nodes
+        let (switch, _) = nodes
             .iter()
-            .find(|(_, node)| node.label() == Some("Use WASAPI exclusive mode"))
+            .find(|(_, node)| {
+                node.label() == Some("Use WASAPI exclusive mode")
+                    && node.role() == egui::accesskit::Role::Switch
+            })
             .unwrap();
         let (connect, _) = nodes
             .iter()
@@ -292,7 +292,7 @@ mod tests {
 
         let (action, _) = frame(click(*connect));
         assert!(matches!(action, Some(Action::Connect(route)) if !route.mode.is_exclusive()));
-        let (action, nodes) = frame(click(*checkbox));
+        let (action, nodes) = frame(click(*switch));
         assert!(action.is_none());
         assert!(
             nodes

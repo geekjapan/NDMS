@@ -10,7 +10,7 @@ use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, RackEdit, Stam
 use serde_json::json;
 
 use super::{
-    Card, Chain, device_name, kind,
+    Card, Chain, device_name, kind, mosaic,
     parameters::{Parameter, parameter_groups, parameters},
     registered_slug,
     window::{ChildAddress as WindowChild, ChildOpen, DockControls, rack_child_open_controls},
@@ -433,6 +433,18 @@ impl RackDetails {
                     if let Some(plugin) = child.plugin {
                         let slot = (address.kind == DeviceKind::Audio).then_some(address.slot);
                         edit.show_hosted(ui, index, slot, plugin, child.bypassed);
+                    }
+                    if address.kind == DeviceKind::Instrument
+                        && child.editor_builtin == Some(mosaic::KIND)
+                        && mosaic::init_button(
+                            ui,
+                            dock.map_or(crate::settings::Language::English, |dock| dock.language),
+                        )
+                    {
+                        edit.apply(RackEdit::EditMosaic {
+                            chain: index,
+                            edit: ndms_session::MosaicEdit::ResetCard,
+                        });
                     }
                     match &child.parameters {
                         Ok(params) => {

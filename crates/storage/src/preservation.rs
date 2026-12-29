@@ -93,6 +93,7 @@ fn preserve(before: &Value, after: &Value, shape: Shape, path: &str) -> Result<(
 fn contains_opaque(value: &Value, shape: Shape) -> bool {
     match (shape, value) {
         (Shape::Opaque, _) => true,
+        (Shape::String, value) => !value.is_string(),
         (Shape::Object(record), Value::Object(fields)) => fields
             .iter()
             .any(|(key, value)| contains_opaque(value, field(record, key))),

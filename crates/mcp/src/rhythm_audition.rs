@@ -24,6 +24,15 @@ impl RhythmAudition {
         })
     }
 
+    pub fn track_index(&self, session: &ProjectSession) -> Option<usize> {
+        session.track_index(self.track).filter(|&index| {
+            let track = &session.document().manifest()["tracks"][index];
+            ndms_session::can_audition_rhythm(track)
+                && self.voice < 8
+                && (0.0..=1.0).contains(&self.velocity)
+        })
+    }
+
     pub fn voice_name(&self) -> &'static str {
         tools::rhythm::NAMES
             .get(usize::from(self.voice))
@@ -52,15 +61,7 @@ impl HostRequest {
             || published.host.rhythm_audition_generation != Some(stamp.generation)
         {
             Err(HostRequestError::Disconnected)
-        } else if !session.track_index(action.track).is_some_and(|index| {
-            let track = &session.document().manifest()["tracks"][index];
-            track["type"] == 1
-                && track["instrument"]["kind"] == 12
-                && track["instrument"]["bypassed"] != true
-                && track["instrument"]["pluginId"]
-                    .as_str()
-                    .is_none_or(str::is_empty)
-        }) {
+        } else if action.track_index(session).is_none() {
             Err(HostRequestError::Unavailable)
         } else {
             queue_audio(action)

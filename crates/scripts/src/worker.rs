@@ -1085,20 +1085,44 @@ fn install_bridge<'js>(
     let direct = tool_id.is_none() && state.borrow().local_run && !can_annotate;
     let can_history = direct && state.borrow().project.history_actions.is_some();
     let can_control = direct && state.borrow().project.playback_epoch.is_some();
-    let (can_midi_control, can_midi_destroy) = state
+    let mut live_snapshot = state
+        .borrow_mut()
+        .project
+        .shared_live
+        .take()
+        .map(|snapshot| serde_json::from_str::<ndms_mcp::LiveReadSnapshot>(&snapshot))
+        .transpose()
+        .map_err(|_| Exception::throw_type(ctx, "Invalid live engine snapshot"))?;
+    if let Some(offer) = state.borrow_mut().project.midi_controller.as_mut() {
+        let mappings = live_snapshot.as_ref().and_then(|view| {
+            view.query("get_midi_mappings", serde_json::json!({}), |_| false)
+                .ok()
+        });
+        offer.check_mappings(mappings.as_deref());
+    }
+    let (can_midi_control, can_midi_destroy, can_index_mappings) = state
         .borrow()
         .project
         .midi_controller
         .as_ref()
         .filter(|_| direct)
-        .map_or((false, false), |offer| (true, offer.remove));
+        .map_or((false, false, false), |offer| {
+            (true, offer.remove, offer.mapping_count.is_some())
+        });
+    let midi_available = move |name: &str| {
+        let destructive = crate::controller::DESTROY_OPERATIONS
+            .iter()
+            .any(|(op, _)| *op == name);
+        let indexed = matches!(name, "set_midi_mapping_range" | "remove_midi_mapping");
+        can_midi_control && (!destructive || can_midi_destroy) && (!indexed || can_index_mappings)
+    };
     let stage = Function::new(ctx.clone(), {
         let state = state.clone();
         let sources = source_snapshot.clone();
         move |ctx: Ctx<'js>, operation: String, value: Value<'js>, check_number: Function<'js>| {
             let midi_control = crate::controller::is_control(&operation);
-            let audition = matches!(operation.as_str(), "preview_file" | "stop_preview");
-            if !value.is_object() || ((midi_control || audition) && value.is_array()) {
+            let transport_control = crate::playback::is_transport_control(&operation);
+            if !value.is_object() || ((midi_control || transport_control) && value.is_array()) {
                 return Err(state
                     .borrow_mut()
                     .reject(&ctx, "expected an arguments object"));
@@ -1106,8 +1130,6 @@ fn install_bridge<'js>(
             let session_control = SESSION_OPERATIONS
                 .iter()
                 .any(|(name, _)| *name == operation);
-            let transport_control =
-                audition || matches!(operation.as_str(), "play" | "stop" | "seek");
             let mosaic = crate::mosaic::is_edit(&operation);
             if operation == "set_mosaic_zone" {
                 let sample: Value = value
@@ -1175,18 +1197,29 @@ fn install_bridge<'js>(
                 if can_midi_control
                     && state.allow_edits
                     && !state.accepting_declarations
-                    && state.midi_controller.is_none()
                     && arguments.len() <= MAX_OPERATION_BYTES
                     && arguments.starts_with('{')
                     && let Some(action) = crate::controller::parse_control(&operation, &arguments)
                     && let Some(offer) = &state.project.midi_controller
                     && action.permitted(offer, access)
                 {
+                    if !action.in_bounds(offer) {
+                        return Ok(Value::new_bool(ctx, false));
+                    }
+                    if state.midi_controller.is_some() {
+                        return Err(
+                            state.reject(&ctx, "only one MIDI controller request is allowed")
+                        );
+                    }
+                    let result = if action.mapping_index().is_some() {
+                        Value::new_bool(ctx, true)
+                    } else {
+                        Value::new_null(ctx)
+                    };
                     state.midi_controller = Some(action);
-                } else {
-                    return Err(state.reject(&ctx, "invalid or unapproved MIDI controller request"));
+                    return Ok(result);
                 }
-                return Ok(Value::new_null(ctx));
+                return Err(state.reject(&ctx, "invalid or unapproved MIDI controller request"));
             }
             if session_control || transport_control || matches!(operation.as_str(), "undo" | "redo")
             {
@@ -1198,40 +1231,17 @@ fn install_bridge<'js>(
                     )
                     || state.history.is_some()
                     || state.transport_action.is_some()
-                    || (!session_control
-                        && !matches!(operation.as_str(), "seek" | "preview_file")
-                        && arguments != "{}")
+                    || (!session_control && !transport_control && arguments != "{}")
                 {
                     return Err(
                         state.reject(&ctx, "expected a single direct history or playback request")
                     );
                 }
                 if session_control || transport_control {
-                    use ndms_session::TransportCommand;
                     if !can_control {
                         return Err(state.reject(&ctx, "playback controls are unavailable"));
                     }
-                    let action = if operation == "preview_file" {
-                        #[derive(serde::Deserialize)]
-                        #[serde(deny_unknown_fields)]
-                        struct Preview {
-                            path: String,
-                        }
-                        let Some(sample_id) = (arguments.len() <= 512
-                            && arguments.starts_with('{'))
-                        .then(|| serde_json::from_str::<Preview>(&arguments).ok())
-                        .flatten()
-                        .and_then(|args| {
-                            state.project.sample_import.as_ref()?.preview_id(&args.path)
-                        }) else {
-                            return Err(
-                                state.reject(&ctx, "expected the approved sample reference")
-                            );
-                        };
-                        PlaybackAction::PreviewFile { sample_id }
-                    } else if operation == "stop_preview" {
-                        PlaybackAction::StopPreview
-                    } else if session_control {
+                    let action = if session_control {
                         if arguments.len() > MAX_OPERATION_BYTES {
                             return Err(state.reject(
                                 &ctx,
@@ -1243,33 +1253,34 @@ fn install_bridge<'js>(
                                 .map_err(|error| state.reject(&ctx, error))?,
                         )
                     } else {
-                        PlaybackAction::Transport(match operation.as_str() {
-                            "play" => TransportCommand::Play,
-                            "stop" => TransportCommand::Stop,
-                            _ => {
-                                #[derive(serde::Deserialize)]
-                                #[serde(deny_unknown_fields)]
-                                struct Seek {
-                                    beat: f64,
-                                }
-                                let Ok(Seek { beat }) = serde_json::from_str(&arguments) else {
-                                    return Err(state.reject(&ctx, "expected a numeric seek beat"));
-                                };
-                                if !beat.is_finite() || beat > 1e8 {
-                                    return Err(state.reject(&ctx, "invalid seek position"));
-                                }
-                                TransportCommand::Seek {
-                                    beat: beat.max(0.0),
-                                }
-                            }
-                        })
+                        crate::playback::transport_action(&operation, &arguments, &state.project)
+                            .map_err(|error| state.reject(&ctx, error))?
                     };
                     action
                         .validate(&state.arrangement, &state.project, |_, _| true)
                         .map_err(|error| state.reject(&ctx, error))?;
-                    state.transport_action = Some(action);
-                    // Reads describe the snapshot until the owner confirms the request.
-                    return Ok(Value::new_null(ctx));
+                    // The script sees the captured queue. The callback still checks it after approval.
+                    let pending = action.cancellation_pending(&state.project);
+                    if pending != Some(false) {
+                        state.transport_action = Some(action);
+                    }
+                    if let PlaybackAction::AuditionRhythmVoice {
+                        track,
+                        voice,
+                        velocity,
+                    } = action
+                    {
+                        let audition = ndms_mcp::RhythmAudition {
+                            track,
+                            voice,
+                            velocity,
+                        };
+                        return format!("played {}", audition.voice_name()).into_js(&ctx);
+                    }
+                    return Ok(match pending {
+                        Some(queued) => Value::new_bool(ctx, queued),
+                        None => Value::new_null(ctx),
+                    });
                 }
                 if !can_history {
                     return Err(state.reject(&ctx, "history controls are unavailable"));
@@ -1444,14 +1455,6 @@ fn install_bridge<'js>(
             sample_catalog,
         )
     };
-    let mut live_snapshot = state
-        .borrow_mut()
-        .project
-        .shared_live
-        .take()
-        .map(|snapshot| serde_json::from_str::<ndms_mcp::LiveReadSnapshot>(&snapshot))
-        .transpose()
-        .map_err(|_| Exception::throw_type(ctx, "Invalid live engine snapshot"))?;
     let user_preset_edits = if tool_id.is_none() && state.borrow().local_run {
         let presets = live_snapshot
             .as_mut()
@@ -1529,10 +1532,8 @@ fn install_bridge<'js>(
             && (can_history || !matches!(name, "undo" | "redo"))
             && (!imports.is_empty() || name != "preview_file")
             && (can_control
-                || !(matches!(
-                    name,
-                    "play" | "stop" | "seek" | "preview_file" | "stop_preview"
-                ) || is_session_playback_operation(name)))
+                || !(crate::playback::is_transport_control(name)
+                    || is_session_playback_operation(name)))
     };
     let plugin_edits: Vec<_> = crate::plugin_edits::OPERATIONS
         .iter()
@@ -1547,7 +1548,7 @@ fn install_bridge<'js>(
         .chain(
             crate::controller::CHANGE_OPERATIONS
                 .iter()
-                .filter(|_| can_midi_control),
+                .filter(|(name, _)| midi_available(name)),
         )
         .chain(local_kits)
         .chain(local_run.then_some(&crate::mosaic::LOAD_OPERATION))
@@ -1564,7 +1565,11 @@ fn install_bridge<'js>(
         .collect();
     let destructive: Vec<_> = DESTROY_OPERATIONS
         .iter()
-        .chain(can_midi_destroy.then_some(&crate::controller::DESTROY_OPERATION))
+        .chain(
+            crate::controller::DESTROY_OPERATIONS
+                .iter()
+                .filter(|(name, _)| midi_available(name)),
+        )
         .collect();
     let operations = serialize(&(edits, reads, destructive, user_operations))?;
     let read_insert_macros = Function::new(ctx.clone(), {
@@ -2019,12 +2024,7 @@ fn install_bridge<'js>(
             }))?);
         }
         if !available(&name)
-            || (crate::controller::is_control(&name)
-                && !(if name == crate::controller::DESTROY_OPERATION.0 {
-                    can_midi_destroy
-                } else {
-                    can_midi_control
-                }))
+            || (crate::controller::is_control(&name) && !midi_available(&name))
             || (!user_preset_edits && name == crate::factory_presets::APPLY_USER.0)
             || (crate::plugin_edits::OPERATIONS
                 .iter()
@@ -2315,6 +2315,12 @@ fn script_definition(catalog: &ndms_mcp::Toolsets, name: &str) -> Option<serde_j
     if crate::controller::is_control(name) {
         let mut tool = catalog.definition(name)?;
         let description = match name {
+            "remove_midi_mapping" => {
+                "Remove one learned mapping by its index in get_midi_mappings. Requires a direct destroy tool and separate owner permission."
+            }
+            "set_midi_mapping_range" => {
+                "Set normalized endpoints and inversion for a learned mapping by its index in get_midi_mappings."
+            }
             "clear_midi_activity" => "Clear recent activity for the owner-selected MIDI input.",
             "set_midi_learn" => {
                 "Arm or disarm MIDI Learn for the owner-selected input. The owner selects the target in the MIDI monitor."
@@ -2326,27 +2332,45 @@ fn script_definition(catalog: &ndms_mcp::Toolsets, name: &str) -> Option<serde_j
                 "Remove learned mappings for the owner-selected input. Requires a direct destroy tool and separate owner permission."
             }
         };
-        tool["description"] =
-            format!("{description} Requires owner confirmation. Returns null.").into();
+        let result = match name {
+            "remove_midi_mapping" | "set_midi_mapping_range" => {
+                "Only rows marked selectedInput in get_midi_mappings are editable. Returns false for a missing index or a simulated input, and true for a staged change."
+            }
+            _ => "Returns null.",
+        };
+        tool["description"] = format!("{description} Requires owner confirmation. {result}").into();
         return Some(tool);
     }
     if is_session_playback_operation(name) {
         let mut tool = catalog.definition(name)?;
         let description = match name {
+            "cancel_scene_launch" => {
+                "Cancel the queued launch for a scene without stopping its playing clips."
+            }
+            "cancel_slot_launch" => {
+                "Cancel a queued slot launch on the track or its group descendants for the specified scene."
+            }
             "launch_slot" => "Stage a Session slot launch with a velocity clamped to 0–1.",
             "back_to_arrangement" => {
                 "Stage a return to Arrangement playback for one playable track or for all tracks when trackId is omitted or null."
             }
             _ => tool["description"].as_str().unwrap_or_default(),
         };
-        tool["description"] = format!(
-            "{description} Requires a direct change tool and owner confirmation. Returns null."
-        )
-        .into();
+        let result = if matches!(name, "cancel_scene_launch" | "cancel_slot_launch") {
+            "Returns false when no matching launch was queued at capture, or true when staged for confirmation."
+        } else {
+            "Returns null."
+        };
+        tool["description"] =
+            format!("{description} Requires a direct change tool and owner confirmation. {result}")
+                .into();
         return Some(tool);
     }
     crate::wire::operation_fields(name)?;
     let mut tool = catalog.definition(name)?;
+    if name == "audition_rhythm_voice" {
+        tool["description"] = "Request a one-shot preview of a Rhythm voice by name or index (0–7) at velocity 0–1. Requires a direct change tool, active output and owner confirmation. The script receives no audio data.".into();
+    }
     if name == "get_plugin_state" {
         tool["description"] = "Read the project-saved base64 state of the selected top-level audio insert shared for this local run.".into();
         let index = &mut tool["inputSchema"]["properties"]["deviceIndex"];
@@ -2602,7 +2626,7 @@ fn registered_argument_names_match_their_published_contracts() {
         .iter()
         .chain(SESSION_OPERATIONS)
         .chain(crate::controller::CHANGE_OPERATIONS)
-        .chain(std::iter::once(&crate::controller::DESTROY_OPERATION))
+        .chain(crate::controller::DESTROY_OPERATIONS)
         .chain(READ_OPERATIONS)
         .chain(project_samples::READ_OPERATIONS)
         .chain(crate::theme::READ_OPERATIONS)
@@ -2618,7 +2642,7 @@ fn registered_argument_names_match_their_published_contracts() {
             definition["annotations"]["destructiveHint"],
             DESTROY_OPERATIONS
                 .iter()
-                .chain(std::iter::once(&crate::controller::DESTROY_OPERATION))
+                .chain(crate::controller::DESTROY_OPERATIONS)
                 .any(|(operation, _)| *operation == name),
             "{name}"
         );

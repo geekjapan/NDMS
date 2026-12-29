@@ -13,7 +13,7 @@ use ndms_instruments::aurora_authoring::{self, KIND as AURORA, PresetTables};
 
 use eframe::egui::{self, Ui};
 use ndms_session::preset::{self, PresetPatch, PresetTarget, RackPreset};
-use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, Stamp, TrackId};
+use ndms_session::{Command, DeviceId, DeviceKind, EditPreview, ProjectSession, Stamp, TrackId};
 use serde::de::{self, DeserializeSeed, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
@@ -495,9 +495,18 @@ pub(super) enum StorageAction {
     Restore(Arc<()>),
 }
 
-enum StorageDialog {
-    ConfirmTrash { identity: Arc<()>, name: String },
+enum PresetDialog {
+    ConfirmTrash {
+        identity: Arc<()>,
+        name: String,
+    },
     Trash,
+    ReplaceDormantRack {
+        name: String,
+        destination: String,
+        track_name: String,
+        preview: Box<EditPreview>,
+    },
 }
 
 #[derive(Default)]
@@ -507,22 +516,24 @@ pub(super) struct PresetState {
     name: String,
     query: String,
     apply: Option<PendingApply>,
+    confirmed_replacement: Option<Box<EditPreview>>,
     applied_usage: Option<crate::palette::UserPresetId>,
     capture: Option<Capture>,
     reveal: Option<usize>,
     storage_action: Option<StorageAction>,
-    storage_dialog: Option<StorageDialog>,
+    dialog: Option<PresetDialog>,
 }
 
 impl PresetState {
     pub(super) fn reset(&mut self) {
         self.target = None;
         self.apply = None;
+        self.confirmed_replacement = None;
         self.applied_usage = None;
         self.capture = None;
         self.reveal = None;
         self.storage_action = None;
-        self.storage_dialog = None;
+        self.dialog = None;
     }
 
     pub(super) fn take_usage(&mut self) -> Option<crate::palette::UserPresetId> {
@@ -604,7 +615,7 @@ impl PresetState {
                 }
                 let trash = ui.add_enabled(storage_available, theme::quiet_button("Preset Trash"));
                 if project_focus(ui, trash).clicked() {
-                    self.storage_dialog = Some(StorageDialog::Trash);
+                    self.dialog = Some(PresetDialog::Trash);
                 }
             });
         });
@@ -727,7 +738,7 @@ impl PresetState {
                         .add_enabled(commands.is_some(), theme::primary_button("Apply preset"))
                         .on_disabled_hover_text("Select a matching device")
                         .clicked()
-                        && let Some(commands) = commands
+                        && let (Some(commands), Some(device)) = (commands, target)
                     {
                         let usage = (preset.rack.is_none()
                             && preset::valid_preset_name(&preset.name))
@@ -741,11 +752,36 @@ impl PresetState {
                             })
                         })
                         .flatten();
-                        self.apply = Some(PendingApply {
-                            stamp: session.stamp(),
-                            commands,
-                            usage,
-                        });
+                        if let Some(PortableRack(rack)) = &preset.rack
+                            && let Some(track_index) = session.track_index(device.track)
+                            && let Some(rack_type) = device.rack_label()
+                            && let Ok(preview) = session.preview_dormant_rack_replacement(
+                                session.stamp(),
+                                device.id,
+                                device.family.kind(),
+                                device.kind,
+                                rack,
+                            )
+                        {
+                            self.dialog = Some(PresetDialog::ReplaceDormantRack {
+                                name: preset.name.clone(),
+                                destination: format!(
+                                    "Track {} · {rack_type} at position {}",
+                                    track_index + 1,
+                                    device.index + 1,
+                                ),
+                                track_name: confirmation_track_name(
+                                    &session.document().manifest()["tracks"][track_index]["name"],
+                                ),
+                                preview: Box::new(preview),
+                            });
+                        } else {
+                            self.apply = Some(PendingApply {
+                                stamp: session.stamp(),
+                                commands,
+                                usage,
+                            });
+                        }
                     }
                     if preset.rack.is_some() {
                         let placement = match preset.family {
@@ -818,23 +854,59 @@ impl PresetState {
             }
         });
         self.reveal = reveal.filter(|_| !revealed);
-        self.show_storage_dialog(ui.ctx(), &preferences.preset_trash, storage_available);
+        self.show_dialog(ui.ctx(), &preferences.preset_trash, storage_available);
     }
 
     fn confirm_trash(&mut self, preset: &Preset) {
-        self.storage_dialog = Some(StorageDialog::ConfirmTrash {
+        self.dialog = Some(PresetDialog::ConfirmTrash {
             identity: preset.identity.clone(),
             name: preset.name.clone(),
         });
     }
 
-    fn show_storage_dialog(&mut self, ctx: &egui::Context, trash: &[Preset], available: bool) {
-        if !available {
-            self.storage_dialog = None;
+    fn show_dialog(&mut self, ctx: &egui::Context, trash: &[Preset], available: bool) {
+        if !available && !matches!(self.dialog, Some(PresetDialog::ReplaceDormantRack { .. })) {
+            self.dialog = None;
             return;
         }
-        match &self.storage_dialog {
-            Some(StorageDialog::ConfirmTrash { identity, name }) => {
+        match &self.dialog {
+            Some(PresetDialog::ReplaceDormantRack {
+                name,
+                destination,
+                track_name,
+                ..
+            }) => {
+                let modal = egui::Modal::new("confirm-dormant-rack-preset".into()).show(ctx, |ui| {
+                    ui.set_max_width(420.0);
+                    ui.heading("Replace dormant rack contents?");
+                    ui.label(destination);
+                    if !track_name.is_empty() {
+                        ui.label(track_name);
+                    }
+                    ui.label(name);
+                    ui.label("This replaces the rack’s chains, including saved external and Custom device state. Undo restores the previous rack.");
+                    ui.horizontal_wrapped(|ui| {
+                        let cancel = ui.button("Cancel");
+                        let confirm = ui.button("Replace rack contents");
+                        (
+                            project_focus(ui, cancel).clicked(),
+                            project_focus(ui, confirm).clicked(),
+                        )
+                    })
+                    .inner
+                });
+                let (cancel, confirm) = modal.inner;
+                if confirm {
+                    if let Some(PresetDialog::ReplaceDormantRack { preview, .. }) =
+                        self.dialog.take()
+                    {
+                        self.confirmed_replacement = Some(preview);
+                    }
+                } else if cancel || modal.should_close() {
+                    self.dialog = None;
+                }
+            }
+            Some(PresetDialog::ConfirmTrash { identity, name }) => {
                 let modal = egui::Modal::new("confirm-saved-preset-trash".into()).show(ctx, |ui| {
                     ui.set_max_width(420.0);
                     ui.heading("Move saved preset to Preset Trash?");
@@ -855,10 +927,10 @@ impl PresetState {
                     self.storage_action = Some(StorageAction::Trash(identity.clone()));
                 }
                 if confirm || cancel || modal.should_close() {
-                    self.storage_dialog = None;
+                    self.dialog = None;
                 }
             }
-            Some(StorageDialog::Trash) => {
+            Some(PresetDialog::Trash) => {
                 let modal = egui::Modal::new("saved-preset-trash".into()).show(ctx, |ui| {
                     ui.set_max_width(420.0);
                     ui.heading("Preset Trash");
@@ -885,7 +957,7 @@ impl PresetState {
                     (project_focus(ui, close).clicked(), restore)
                 });
                 if modal.inner.0 || modal.should_close() || modal.inner.1.is_some() {
-                    self.storage_dialog = None;
+                    self.dialog = None;
                 }
                 if let Some(restore) = modal.inner.1 {
                     self.storage_action = Some(restore);
@@ -931,6 +1003,14 @@ impl PresetState {
             presets.push(preset);
             self.name.clear();
             saved = true;
+        }
+        if let Some(preview) = self.confirmed_replacement.take() {
+            let stamp = preview.stamp();
+            let now = session
+                .commit_preview(*preview)
+                .map_err(|error| format!("Could not apply preset: {error}"))?;
+            self.applied_usage = None;
+            return Ok((now != stamp, saved));
         }
         let Some(PendingApply {
             stamp,
@@ -1146,6 +1226,24 @@ fn show_branch(
     ui.ctx()
         .accesskit_node_builder(header.id, |node| node.set_expanded(expanded));
     header.on_hover_text(label)
+}
+
+fn confirmation_track_name(name: &Value) -> String {
+    name.as_str()
+        .unwrap_or_default()
+        .trim()
+        .chars()
+        .take(120)
+        .map(|ch| match ch {
+            ch if ch.is_control() => '�',
+            '\u{061c}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}' => '�',
+            ch => ch,
+        })
+        .collect()
 }
 
 fn devices(session: &ProjectSession, track: TrackId) -> Vec<Device<'_>> {

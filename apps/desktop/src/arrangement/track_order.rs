@@ -337,29 +337,41 @@ impl Arrangement {
         &self,
         ui: &mut Ui,
         language: crate::settings::Language,
-        session: &ProjectSession,
-        song: &Song,
+        regular: bool,
         targets: &[TrackId],
         result: &mut ArrangementInput,
     ) {
-        let regular = targets
-            .iter()
-            .all(|&id| song.track(id).is_some_and(|track| track.kind != "Return"));
-        for (edit, label, enabled) in [
-            (TrackEdit::Copy, "Copy tracks", regular),
-            (TrackEdit::Cut, "Cut tracks", regular),
+        for (edit, label, key, enabled) in [
+            (TrackEdit::Copy, "Copy tracks", egui::Key::C, regular),
+            (TrackEdit::Cut, "Cut tracks", egui::Key::X, regular),
             (
                 TrackEdit::Paste,
                 "Paste tracks",
+                egui::Key::V,
                 self.track_clipboard().is_some(),
             ),
-            (TrackEdit::Duplicate, "Duplicate tracks", regular),
-            (TrackEdit::Delete, "Delete tracks", true),
+            (
+                TrackEdit::Duplicate,
+                "Duplicate tracks",
+                egui::Key::D,
+                regular,
+            ),
+            (TrackEdit::Delete, "Delete tracks", egui::Key::Delete, true),
         ] {
-            if ui
-                .add_enabled(enabled, egui::Button::new(language.text(label)))
-                .clicked()
-            {
+            let mut label = egui::RichText::new(language.text(label));
+            if matches!(edit, TrackEdit::Delete) {
+                ui.separator();
+                label = label.color(themed(DANGER));
+            }
+            let modifiers = if matches!(edit, TrackEdit::Delete) {
+                egui::Modifiers::NONE
+            } else {
+                egui::Modifiers::COMMAND
+            };
+            let shortcut = ui
+                .ctx()
+                .format_shortcut(&egui::KeyboardShortcut::new(modifiers, key));
+            if TrackMenu::command(ui, label, &shortcut, enabled).clicked() {
                 let ids = if regular || !matches!(edit, TrackEdit::Paste) {
                     targets.to_vec()
                 } else {
@@ -369,12 +381,16 @@ impl Arrangement {
                 ui.close();
             }
         }
-        if regular && ui.button(language.text("Group tracks")).clicked() {
-            result
-                .commands
-                .extend(self.group_selection(session, song, false));
-            ui.close();
-        }
+    }
+
+    pub(super) fn track_color_menu(
+        &self,
+        ui: &mut Ui,
+        language: crate::settings::Language,
+        session: &ProjectSession,
+        targets: &[TrackId],
+        commands: &mut Vec<Command>,
+    ) {
         let rows = crate::song::array(&session.document().manifest()["tracks"]);
         let mut stored = targets.iter().filter_map(|&id| {
             session
@@ -385,14 +401,13 @@ impl Arrangement {
             .next()
             .filter(|first| stored.all(|color| color == *first));
         if let Some(color_index) = crate::theme::track_palette::pick(ui, language, current) {
-            result.commands.extend(
+            commands.extend(
                 targets
                     .iter()
                     .map(|&track| Command::SetTrackColor { track, color_index }),
             );
             ui.close();
         }
-        ui.separator();
     }
 
     pub(super) fn header_clicked(
@@ -545,54 +560,71 @@ impl Arrangement {
         let Some(selection) = self.selection else {
             return Vec::new();
         };
-        let Some(index) = session.track_index(selection.track) else {
+        let Some(track) = song
+            .track(selection.track)
+            .filter(|track| track.kind != "Return")
+        else {
             return Vec::new();
         };
-        let track = &song.tracks[index];
-        if track.kind == "Return" {
-            return Vec::new();
-        }
         let outline = Outline::new(session, song);
         if ungroup {
-            let parent = outline.parents[index];
-            if track.kind == "Group" {
-                return outline
-                    .parents
-                    .iter()
-                    .enumerate()
-                    .filter(|&(_, &owner)| owner == Some(index))
-                    .map(|(child, _)| Command::SetTrackGroup {
-                        track: song.tracks[child].id,
-                        group: parent.map(|parent| song.tracks[parent].id),
-                    })
-                    .chain([Command::DeleteTrack { track: track.id }])
-                    .collect();
-            }
-            return parent.map_or_else(Vec::new, |group| {
-                let parent = outline.parents[group];
-                let mut before = group + 1;
-                for sibling in group + 1..song.tracks.len() {
-                    if sibling == index || song.tracks[sibling].kind == "Return" {
-                        continue;
-                    }
-                    if outline.parents[sibling] == parent {
-                        break;
-                    }
-                    if outline.ancestors(sibling).any(|ancestor| ancestor == group) {
-                        before = sibling + 1;
-                    }
-                }
-                outline.move_to(song, index, parent, before)
-            });
+            return outline.ungroup_track(song, track);
         }
-
-        let is_selected = |i: usize| {
-            i == index || (selection.clip.is_none() && self.headers.selected(song.tracks[i].id))
+        let targets = if selection.clip.is_some() {
+            vec![track.id]
+        } else {
+            self.header_selection(song, &outline)
         };
-        let tracks = outline.rows[..outline.regular_count]
+        outline.group_tracks(session, song, &targets)
+    }
+}
+
+impl Outline {
+    pub(super) fn ungroup_track(&self, song: &Song, track: &Track) -> Vec<Command> {
+        let index = track.number - 1;
+        let parent = self.parents[index];
+        if track.kind == "Group" {
+            return self
+                .parents
+                .iter()
+                .enumerate()
+                .filter(|&(_, &owner)| owner == Some(index))
+                .map(|(child, _)| Command::SetTrackGroup {
+                    track: song.tracks[child].id,
+                    group: parent.map(|parent| song.tracks[parent].id),
+                })
+                .chain([Command::DeleteTrack { track: track.id }])
+                .collect();
+        }
+        parent.map_or_else(Vec::new, |group| {
+            let parent = self.parents[group];
+            let mut before = group + 1;
+            for sibling in group + 1..song.tracks.len() {
+                if sibling == index || song.tracks[sibling].kind == "Return" {
+                    continue;
+                }
+                if self.parents[sibling] == parent {
+                    break;
+                }
+                if self.ancestors(sibling).any(|ancestor| ancestor == group) {
+                    before = sibling + 1;
+                }
+            }
+            self.move_to(song, index, parent, before)
+        })
+    }
+
+    pub(super) fn group_tracks(
+        &self,
+        session: &ProjectSession,
+        song: &Song,
+        targets: &[TrackId],
+    ) -> Vec<Command> {
+        let is_selected = |index: usize| targets.contains(&song.tracks[index].id);
+        let tracks = self.rows[..self.regular_count]
             .iter()
             .copied()
-            .filter(|&i| is_selected(i) && !outline.ancestors(i).any(is_selected))
+            .filter(|&i| is_selected(i) && !self.ancestors(i).any(is_selected))
             .map(|i| song.tracks[i].id)
             .collect::<Vec<_>>();
         if tracks.is_empty() {

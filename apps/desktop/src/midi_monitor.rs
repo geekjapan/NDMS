@@ -1366,38 +1366,49 @@ fn f1055_bundled_transport_and_jog_respect_edges_and_simulator_scope() {
     let mut runtime = Runtime::default();
     let port = "KL Essential 61 mk3 MIDI";
     assert!(runtime.rematch(&catalog, port, true));
-    let intent = |runtime: &Runtime, cc, value, held| {
+    let intent = |runtime: &mut Runtime, cc, value, held| {
         let word = u32::from_be_bytes([0x20, 0xb0, cc, value]);
         let event = ndms_io::MidiEvent::new(0, &[word]).unwrap();
-        runtime.action(mapping::Signal::decode(event).unwrap(), held)
+        runtime
+            .decode(mapping::Signal::decode(event).unwrap(), held, |_| false)?
+            .action()
     };
-    assert_eq!(intent(&runtime, 20, 127, false), Some(ProfileAction::Stop));
-    assert_eq!(intent(&runtime, 21, 127, false), Some(ProfileAction::Play));
-    assert_eq!(intent(&runtime, 21, 127, true), None);
-    assert_eq!(intent(&runtime, 21, 0, true), None);
     assert_eq!(
-        intent(&runtime, 22, 127, false),
+        intent(&mut runtime, 20, 127, false),
+        Some(ProfileAction::Stop)
+    );
+    assert_eq!(
+        intent(&mut runtime, 21, 127, false),
+        Some(ProfileAction::Play)
+    );
+    assert_eq!(intent(&mut runtime, 21, 127, true), None);
+    assert_eq!(intent(&mut runtime, 21, 0, true), None);
+    assert_eq!(
+        intent(&mut runtime, 22, 127, false),
         Some(ProfileAction::Record)
     );
-    assert_eq!(intent(&runtime, 42, 127, false), Some(ProfileAction::Undo));
     assert_eq!(
-        intent(&runtime, 116, 62, false),
+        intent(&mut runtime, 42, 127, false),
+        Some(ProfileAction::Undo)
+    );
+    assert_eq!(
+        intent(&mut runtime, 116, 62, false),
         Some(ProfileAction::Jog(-2))
     );
-    assert_eq!(intent(&runtime, 116, 64, false), None);
+    assert_eq!(intent(&mut runtime, 116, 64, false), None);
     assert_eq!(
-        intent(&runtime, 117, 127, false),
+        intent(&mut runtime, 117, 127, false),
         Some(ProfileAction::ToggleSlot)
     );
-    assert_eq!(intent(&runtime, 117, 127, true), None);
-    assert_eq!(intent(&runtime, 117, 0, true), None);
+    assert_eq!(intent(&mut runtime, 117, 127, true), None);
+    assert_eq!(intent(&mut runtime, 117, 0, true), None);
     assert!(runtime.rematch(&catalog, "MiniLab 3 MIDI", true));
     assert_eq!(
-        intent(&runtime, 29, 62, false),
+        intent(&mut runtime, 29, 62, false),
         Some(ProfileAction::Track(-1))
     );
     assert_eq!(
-        intent(&runtime, 29, 65, false),
+        intent(&mut runtime, 29, 65, false),
         Some(ProfileAction::Track(1))
     );
 
@@ -3201,6 +3212,9 @@ fn f1055_user_profile_assignments_learn_move_and_survive_restart() {
     let edits = apply(&mut monitor, 8);
     assert!(edits.is_empty(), "learning routed mixer edits: {edits:?}");
     assert_eq!(musical.poll_musical(), Delivery::Midi(MidiInputPoll::Empty));
+    let output = frame(&mut monitor, vec![]);
+    click(&mut monitor, &output, "Use 7-bit CC");
+    frame(&mut monitor, vec![]);
     let press = queue(&monitor, 0x90, 61, 127);
     assert_eq!(
         musical.poll_musical(),

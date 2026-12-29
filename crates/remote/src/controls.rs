@@ -272,6 +272,7 @@ impl Cursor {
         track: Option<TrackId>,
         generation: u64,
         gesture: Option<&Gesture>,
+        track_level: f64,
     ) -> MacroFrame {
         let controls = tracks.on_track(track);
         let current = controls.map_or(Self::default(), |controls| self.valid(controls));
@@ -288,6 +289,7 @@ impl Cursor {
                     current.page,
                     profile.authored_pages,
                     readback,
+                    track_level,
                 )
             });
             let overlay =
@@ -587,7 +589,7 @@ mod tests {
         };
         let packet = |catalog: &Catalog, page| {
             let packet = Cursor { device: 0, page }
-                .display(catalog, Some(track), 41, None)
+                .display(catalog, Some(track), 41, None, 0.0)
                 .packet(12);
             assert_eq!(packet["t"], "led");
             assert_eq!(packet["pg"], page);
@@ -703,7 +705,7 @@ mod tests {
         let frame = |catalog: &Catalog, device, page| {
             decode(
                 Cursor { device, page }
-                    .display(catalog, Some(track), stamp.generation, None)
+                    .display(catalog, Some(track), stamp.generation, None, 0.0)
                     .packet(1),
             )
         };
@@ -741,7 +743,7 @@ mod tests {
         let turning = |gesture: &Gesture| {
             decode(
                 Cursor::default()
-                    .display(&catalog, Some(track), stamp.generation, Some(gesture))
+                    .display(&catalog, Some(track), stamp.generation, Some(gesture), 0.0)
                     .packet(1),
             )
         };
@@ -761,6 +763,7 @@ mod tests {
             Some(track),
             stamp.generation,
             Some(&gesture),
+            0.0,
         );
         assert_eq!(decode(other_page.packet(1)), frame(&catalog, 0, 1));
     }

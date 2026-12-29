@@ -124,6 +124,19 @@ impl WarpRequest {
         self.plan.cache_frames
     }
 
+    /// The full warp length, before cropping to the current play window.
+    pub fn total_beats(&self) -> f64 {
+        self.plan.anchors.last().unwrap().position
+    }
+
+    /// Check the stretch pitch without creating a cache or decoding PCM.
+    pub fn validate_stretch_pitch(&self) -> Result<(), ClipError> {
+        if self.mode.is_some() && self.frames() != 0 {
+            stretch::pitch_factor(self.pitch, f64::from(self.audio.sample_rate()) / self.rate)?;
+        }
+        Ok(())
+    }
+
     /// Compare DSP inputs. The provider must also verify the source asset identity.
     pub fn matches(&self, other: &Self) -> bool {
         self.channels == other.channels

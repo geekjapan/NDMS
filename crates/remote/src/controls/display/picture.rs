@@ -70,6 +70,7 @@ impl Picture {
         page: usize,
         authored_pages: usize,
         readback: Option<&DisplayReadback>,
+        track_level: f64,
     ) -> Option<Self> {
         let param = |names: &[&str]| {
             names.iter().find_map(|name| {
@@ -97,8 +98,14 @@ impl Picture {
             _ => 0.0,
         };
         if page < authored_pages
-            && let Some(preview) =
-                Dedicated::for_device(kind, page, |name, fallback| n(&[name], fallback), raw, time)
+            && let Some(preview) = Dedicated::for_device(
+                kind,
+                page,
+                |name, fallback| n(&[name], fallback),
+                raw,
+                time,
+                track_level,
+            )
         {
             return Some(Self::Dedicated(preview));
         }

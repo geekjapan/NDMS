@@ -58,8 +58,11 @@ impl Desktop {
             .playback
             .take_scene_snapshot(session, SceneSnapshotOwner::Mcp)
         {
-            Some(Ok(active)) => {
-                if request.commit_scene_capture(session, active).is_ok() {
+            Some(Ok(snapshot)) => {
+                if request
+                    .commit_scene_capture(session, snapshot.active)
+                    .is_ok()
+                {
                     self.revision_changed(ctx);
                 }
             }

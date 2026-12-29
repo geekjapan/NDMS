@@ -58,6 +58,15 @@ impl ImportJob {
 
 /// Stage audio synchronously. Reuses a verified canonical file for identical decoded content.
 pub fn stage_import(source: &Path, staging_root: &Path) -> Result<StagedImport, ImportError> {
+    stage_import_with_progress(source, staging_root, |_, _| Ok(()))
+}
+
+/// Report decode progress. A callback error interrupts staging.
+pub fn stage_import_with_progress(
+    source: &Path,
+    staging_root: &Path,
+    mut report: impl FnMut(AudioMetadata, u64) -> Result<(), ImportError>,
+) -> Result<StagedImport, ImportError> {
     let root = staging_directory(staging_root)?;
     let path = source;
     let blocks = AudioBlocks::open(open_file(path)?)?;
@@ -66,6 +75,7 @@ pub fn stage_import(source: &Path, staging_root: &Path) -> Result<StagedImport, 
     if let Some(frames) = source.frames {
         wav_data_size(frames, channels)?;
     }
+    report(source, 0)?;
 
     let temp = tempfile::NamedTempFile::new_in(&root)?;
     let mut digest = content_digest(source.sample_rate, channels);
@@ -87,7 +97,8 @@ pub fn stage_import(source: &Path, staging_root: &Path) -> Result<StagedImport, 
                 file.write_all(bytes)
             })?;
             probe.push(block)?;
-            analysis.push(&block.frames)
+            analysis.push(&block.frames)?;
+            report(source, written)
         })?;
         // The canonical RIFF header can only be finalized after a lengthless MP3 reaches EOF.
         let data_size = wav_data_size(frames, channels)?;
@@ -99,6 +110,7 @@ pub fn stage_import(source: &Path, staging_root: &Path) -> Result<StagedImport, 
         frames
     };
     source.frames = Some(frames);
+    report(source, frames)?;
     let digest = digest.finalize();
     let mut name = String::from("ndms-v1-");
     for byte in digest {

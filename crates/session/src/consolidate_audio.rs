@@ -9,7 +9,7 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
-use ndms_clip::{Clip, ClipError, ClipTempo};
+use ndms_clip::{Clip, ClipError, ClipTempo, WarpCache, WarpRequest};
 use ndms_instruments::{SamplerPlayback, SamplerProgram};
 use ndms_media::{Audio, DiskAudio, WavReader};
 use ndms_project::{PreparedAudio, ProjectDocument};
@@ -409,6 +409,24 @@ impl ProjectSession {
                 placement.end(),
                 geometry.sample_rate,
             )?;
+            if sampler.is_some()
+                && row["reversed"] == true
+                && row["warpEnabled"]
+                    .as_i64()
+                    .is_some_and(|enabled| enabled != 0)
+                && row["loopTiming"].is_null()
+                && row["retainedTiming"].is_null()
+                && let Some(region) = reversed_sampler_region(
+                    &row,
+                    geometry,
+                    input.validated_warp_beats(&row, &bounce.clock)?,
+                )?
+            {
+                let (mut audio, channels) = input.read_regions(std::slice::from_ref(&region))?;
+                audio.frames.reverse();
+                let asset = PreparedAudio::stage(Arc::new(audio), channels)?;
+                return assignment.prepare(asset).map(|(preview, _)| preview);
+            }
             let channels = match &input {
                 Input::Resident(_, channels) => *channels,
                 Input::Disk(audio) => audio.channels,
@@ -487,6 +505,26 @@ fn sampler_clip_root(
         .expect("Sampler registers pitch tracking");
     // Root assignment shifts a C4 trigger without replacing the device's pitch controls.
     Ok((controls[pitch_track] == 1.).then_some((60. - pitch) as u8))
+}
+
+// Nota ea4778c2's ClipAudioExport crops by the play window proportions before reversing PCM.
+fn reversed_sampler_region(
+    row: &Value,
+    geometry: AudioGeometry,
+    beats: f64,
+) -> Result<Option<Range<usize>>, SessionError> {
+    let (offset, frames) = source_region(row, geometry.frames)?;
+    let start = (number(row, "warpPlayStart", 0.)? / beats).clamp(0., 1.);
+    let end = number(row, "warpPlayEnd", 0.)?;
+    let end = if end > 0. {
+        (end / beats).clamp(start, 1.)
+    } else {
+        1.
+    };
+    let frame =
+        |fraction: f64| offset as usize + (frames as f64 * fraction).round_ties_even() as usize;
+    let region = frame(start)..frame(end);
+    Ok((!region.is_empty() && region.len() <= MAX_BOUNCE_FRAMES).then_some(region))
 }
 
 struct SamplerWarp {
@@ -712,6 +750,40 @@ impl Input {
                 sample_rate: audio.sample_rate,
             },
         }
+    }
+
+    fn validated_warp_beats(&self, row: &Value, clock: &ClipTempo) -> Result<f64, SessionError> {
+        let mut beats = None;
+        let mut defer = |request: WarpRequest| {
+            request.validate_stretch_pitch()?;
+            beats = Some(request.total_beats());
+            Ok(Some(WarpCache::new(None, None)))
+        };
+        let rate = self.geometry().sample_rate;
+        match self {
+            Self::Resident(audio, channels) => Clip::prepare_with_warp(
+                row,
+                Arc::clone(audio),
+                *channels,
+                rate,
+                clock,
+                true,
+                &mut defer,
+            ),
+            Self::Disk(audio) => Clip::prepare_streamed(
+                row,
+                (Arc::clone(audio), None),
+                audio.channels,
+                rate,
+                clock,
+                true,
+                Some(&mut defer),
+            ),
+        }
+        .map_err(playback_error)?;
+        beats.ok_or(SessionError::InvalidEdit(
+            "sample export requires an active warp",
+        ))
     }
 
     fn read(&self) -> Result<(Arc<Audio>, u16), SessionError> {

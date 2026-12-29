@@ -282,8 +282,10 @@ impl Editor {
         language: Language,
         input: &mut StudioInput,
     ) {
-        let escape = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-        if escape {
+        if (self.patch.is_some() || self.picker.is_some())
+            && ui.ctx().memory(|m| m.top_modal_layer().is_none())
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
             self.patch = None;
             self.picker = None;
         }

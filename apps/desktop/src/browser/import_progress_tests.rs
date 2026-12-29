@@ -21,10 +21,7 @@ fn audio_insert_shows_background_progress_until_worker_is_committed() {
     .unwrap();
     let workspace = app.workspace.as_ref().unwrap();
     let track = workspace.session.track_id(1).unwrap();
-    let destination = app
-        .browser
-        .destination(&workspace.session, Some(track), 0.0)
-        .unwrap();
+    let destination = BrowserState::destination(&workspace.session, Some(track), 0.0);
     app.browser
         .prepare(&workspace.session, path, false, Intent::Insert(destination))
         .unwrap();
@@ -53,4 +50,275 @@ fn audio_insert_shows_background_progress_until_worker_is_committed() {
     let clip = &session.document().manifest()["tracks"][1]["audioClips"][0];
     assert_eq!(clip["name"], "sample");
     assert!(session.is_dirty());
+}
+
+fn wait_for_audio_import(ctx: &Context, app: &mut Desktop) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.browser.importing_audio() {
+        assert!(Instant::now() < deadline, "audio import did not finish");
+        app.poll_panels(ctx);
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn timeline_frame(ctx: &Context, app: &mut Desktop, input: egui::RawInput) -> egui::FullOutput {
+    ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(930.0, 570.0),
+            )),
+            ..input
+        },
+        |ctx| {
+            let mut actions = Vec::new();
+            app.timeline(ctx, &mut actions);
+            for action in actions {
+                app.dispatch(action, ctx);
+            }
+        },
+    )
+}
+
+fn painted(output: &egui::FullOutput, label: &str) -> bool {
+    output
+        .shapes
+        .iter()
+        .any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == label))
+}
+
+#[test]
+fn f0945_dropped_loop_shows_processing_track_and_commits_in_one_undo() {
+    let ctx = Context::default();
+    let mut app = Desktop::initialize(&ctx, vec![], None, None, Default::default());
+    app.workspace = Some(crate::Workspace::new(
+        ndms_project::ProjectDocument::new(),
+        &ctx,
+        false,
+    ));
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("Loop_120_Am.wav");
+    Audio {
+        sample_rate: 48_000,
+        frames: (0..96_000)
+            .map(|i| [(i as f32 * 0.0576).sin() * 0.2; 2])
+            .collect(),
+    }
+    .write_wav(&path)
+    .unwrap();
+    let original = app.workspace.as_ref().unwrap().session.stamp();
+    let _ = timeline_frame(&ctx, &mut app, Default::default());
+
+    let pos = egui::pos2(318.0, 254.0);
+    let _ = timeline_frame(
+        &ctx,
+        &mut app,
+        egui::RawInput {
+            events: vec![egui::Event::PointerMoved(pos)],
+            dropped_files: vec![egui::DroppedFile {
+                path: Some(path.clone()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    );
+    app.poll_panels(&ctx);
+    let pending = timeline_frame(&ctx, &mut app, Default::default());
+    assert!(painted(&pending, "Processing…"));
+    assert!(painted(&pending, "Loop_120_Am.wav"));
+    let workspace = app.workspace.as_ref().unwrap();
+    assert_eq!(workspace.session.stamp(), original);
+    assert!(workspace.song.tracks.is_empty());
+    assert!(!workspace.session.can_undo());
+
+    wait_for_audio_import(&ctx, &mut app);
+    let finished = timeline_frame(&ctx, &mut app, Default::default());
+    assert!(!painted(&finished, "Processing…"));
+    let workspace = app.workspace.as_mut().unwrap();
+    let added = workspace.session.stamp();
+    assert_eq!(added.revision, original.revision + 1);
+    let track = workspace.session.track_id(0).unwrap();
+    let selection = workspace.arrangement.selection.unwrap();
+    assert_eq!(selection.track, track);
+    assert_eq!(selection.clip, Some(0));
+    let clip = &workspace.session.document().manifest()["tracks"][0]["audioClips"][0];
+    assert_eq!(clip["name"], "Loop_120_Am");
+    assert_eq!(clip["warpEnabled"], 1);
+    assert_eq!(clip["warpBeats"].as_f64(), Some(4.0));
+    assert_eq!(clip["startBeat"].as_f64(), Some(4.0));
+    assert!(clip.get("source").is_none());
+    assert!(
+        workspace
+            .session
+            .document()
+            .resolve_sample(clip["sample"].as_str().unwrap())
+            .is_ok()
+    );
+    workspace.session.undo(added).unwrap();
+    assert!(workspace.session.track_id(0).is_none());
+    assert!(!workspace.session.can_undo());
+    workspace.session.redo(workspace.session.stamp()).unwrap();
+    assert_eq!(workspace.session.track_id(0), Some(track));
+    let document = workspace.session.document();
+    let reference = document.manifest()["tracks"][0]["audioClips"][0]["sample"]
+        .as_str()
+        .unwrap();
+    let staged = document.resolve_sample(reference).unwrap();
+    let other = staged.with_extension("other");
+    Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.5, -0.5]; 1024],
+    }
+    .write_wav(&other)
+    .unwrap();
+    std::fs::remove_file(&staged).unwrap();
+    std::fs::rename(other, &staged).unwrap();
+    assert!(document.resolve_sample(reference).is_err());
+}
+
+#[test]
+fn f0945_failed_and_stale_imports_leave_no_track_and_allow_another_drop() {
+    let ctx = Context::default();
+    let mut app = Desktop::initialize(&ctx, vec![], None, None, Default::default());
+    app.workspace = Some(crate::Workspace::new(
+        ndms_project::ProjectDocument::new(),
+        &ctx,
+        false,
+    ));
+    let scratch = tempfile::tempdir().unwrap();
+    let bad = scratch.path().join("broken.wav");
+    let valid = scratch.path().join("valid.wav");
+    fs::write(&bad, b"a truncated synthetic WAV").unwrap();
+    Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.4, -0.4]; 1024],
+    }
+    .write_wav(&valid)
+    .unwrap();
+    let queue = |app: &mut Desktop, source: &Path| {
+        let stamp = app.workspace.as_ref().unwrap().session.stamp();
+        app.browser.request_drop(
+            AudioDrop::File(source.to_owned()),
+            stamp,
+            AudioImportTarget::NewArrangementTrack { beat: 2.0 },
+        );
+        app.poll_panels(&ctx);
+        assert!(app.browser.importing_audio());
+        stamp
+    };
+
+    let initial = queue(&mut app, &bad);
+    wait_for_audio_import(&ctx, &mut app);
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(session.stamp(), initial);
+    assert!(session.track_id(0).is_none());
+    assert!(!session.can_undo());
+    assert!(app.browser.preferences.recent.is_empty());
+    assert!(app.browser.notice.as_ref().unwrap().is_err());
+    assert!(!painted(
+        &timeline_frame(&ctx, &mut app, Default::default()),
+        "Processing…",
+    ));
+
+    let initial = queue(&mut app, &valid);
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    let newer = session
+        .apply(initial, &[Command::SetTempo { bpm: 96.0 }])
+        .unwrap();
+    wait_for_audio_import(&ctx, &mut app);
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(session.stamp(), newer);
+    assert!(session.track_id(0).is_none());
+    assert!(app.browser.preferences.recent.is_empty());
+    assert!(app.browser.notice.as_ref().unwrap().is_err());
+
+    queue(&mut app, &valid);
+    wait_for_audio_import(&ctx, &mut app);
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    assert_eq!(session.stamp().revision, newer.revision + 1);
+    let clip = &session.document().manifest()["tracks"][0]["audioClips"][0];
+    assert_eq!(clip["name"], "valid");
+    assert_eq!(clip["startBeat"], 2.0);
+    assert!(session.undo(session.stamp()).is_ok());
+    assert!(session.track_id(0).is_none());
+    assert_eq!(session.document().manifest()["transport"]["bpm"], 96.0);
+}
+
+#[test]
+fn f0945_import_rejects_deleted_or_replaced_wav_after_worker_finishes() {
+    let ctx = Context::default();
+    let mut app = Desktop::initialize(&ctx, vec![], None, None, Default::default());
+    app.workspace = Some(crate::Workspace::new(
+        ndms_project::ProjectDocument::new(),
+        &ctx,
+        false,
+    ));
+    let scratch = tempfile::tempdir().unwrap();
+    let source = scratch.path().join("sample.wav");
+    let replacement = scratch.path().join("replacement.wav");
+    let write = |path: &Path, gain| {
+        Audio {
+            sample_rate: 48_000,
+            frames: vec![[gain, -gain]; 1024],
+        }
+        .write_wav(path)
+        .unwrap();
+    };
+    write(&source, 0.4);
+
+    for replace in [false, true] {
+        let session = &app.workspace.as_ref().unwrap().session;
+        let original = session.stamp();
+        let document = session.document().manifest().clone();
+        app.browser.request_drop(
+            AudioDrop::File(source.clone()),
+            original,
+            AudioImportTarget::NewArrangementTrack { beat: 2.0 },
+        );
+        app.poll_panels(&ctx);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !app.browser.pending.as_ref().unwrap().job.is_finished() {
+            assert!(Instant::now() < deadline, "import worker never finished");
+            thread::sleep(Duration::from_millis(2));
+        }
+        let mut pending = app.browser.pending.take().unwrap();
+        let completed = pending
+            .job
+            .join()
+            .unwrap()
+            .expect("validated import preview");
+        pending.job = thread::spawn(move || Ok(completed));
+        app.browser.pending = Some(pending);
+        let root = app.browser.staging_root().unwrap();
+        let staged = fs::read_dir(root)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "wav"))
+            .expect("finished worker wrote canonical WAV");
+        let previous = fs::metadata(&staged).unwrap();
+        if replace {
+            write(&replacement, 0.8);
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .open(&replacement)
+                .unwrap();
+            assert_eq!(file.metadata().unwrap().len(), previous.len());
+            file.set_times(fs::FileTimes::new().set_modified(previous.modified().unwrap()))
+                .unwrap();
+            drop(file);
+        }
+        fs::remove_file(&staged).unwrap();
+        if replace {
+            fs::rename(&replacement, &staged).unwrap();
+        }
+
+        wait_for_audio_import(&ctx, &mut app);
+        assert!(!app.browser.importing_audio());
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(session.stamp(), original);
+        assert_eq!(session.document().manifest(), &document);
+        assert!(!session.can_undo());
+        assert!(app.browser.preferences.recent.is_empty());
+        assert!(app.browser.notice.as_ref().unwrap().is_err());
+    }
 }

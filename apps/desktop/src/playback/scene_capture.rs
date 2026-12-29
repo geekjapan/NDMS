@@ -13,15 +13,61 @@ pub(crate) enum SceneSnapshotOwner {
     Script,
 }
 
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct LaunchSnapshot {
+    pub active: Vec<(TrackId, usize)>,
+    pub queued: Vec<(TrackId, usize, bool)>,
+    pub scene: Option<usize>,
+    pub revision: Option<u64>,
+}
+
 pub(super) struct Pending {
     owner: SceneSnapshotOwner,
     id: SessionRequestId,
     stamp: GraphStamp,
     receipt: Option<SessionOutcome>,
     clips: Vec<(usize, usize)>,
+    queued: Vec<(usize, usize, bool)>,
 }
 
 impl Pending {
+    fn resolve(
+        self,
+        session: &ProjectSession,
+        receipt: SessionOutcome,
+    ) -> Result<LaunchSnapshot, ()> {
+        let (count, scene, revision) = match (self.owner, receipt) {
+            (
+                SceneSnapshotOwner::Script,
+                SessionOutcome::LaunchSnapshot {
+                    count,
+                    scene,
+                    revision,
+                },
+            ) => (count, scene, Some(revision)),
+            (_, SessionOutcome::SceneSnapshot { count, .. }) => (count, None, None),
+            _ => return Err(()),
+        };
+        if count != self.clips.len() + self.queued.len() {
+            return Err(());
+        }
+        let track = |index| session.track_id(index).ok_or(());
+        Ok(LaunchSnapshot {
+            active: self
+                .clips
+                .into_iter()
+                .map(|(index, scene)| Ok((track(index)?, scene)))
+                .collect::<Result<_, ()>>()?,
+            queued: self
+                .queued
+                .into_iter()
+                .map(|(index, scene, direct)| Ok((track(index)?, scene, direct)))
+                .collect::<Result<_, ()>>()?,
+            scene,
+            revision,
+        })
+    }
+
     pub(super) fn accept_receipt(&mut self, receipt: SessionReceipt) -> bool {
         if receipt.id != self.id || receipt.stamp != self.stamp {
             return false;
@@ -32,6 +78,22 @@ impl Pending {
 }
 
 impl Playback {
+    pub(crate) fn has_scene_output(&self) -> bool {
+        self.output.is_some()
+    }
+
+    fn scene_snapshot_stamp(
+        &mut self,
+        session: &ProjectSession,
+        owner: SceneSnapshotOwner,
+    ) -> Option<GraphStamp> {
+        match owner {
+            SceneSnapshotOwner::Mcp => self.slot_recording_clock(session),
+            SceneSnapshotOwner::Script => self.slot_start_clock(session),
+        }
+        .map(|snapshot| snapshot.stamp)
+    }
+
     pub(crate) fn begin_scene_snapshot(
         &mut self,
         session: &ProjectSession,
@@ -40,35 +102,49 @@ impl Playback {
         if self.scene_snapshot.is_some() {
             return Err(());
         }
-        let snapshot = self.slot_recording_clock(session).ok_or(())?;
-        let id = self
-            .output
-            .as_mut()
-            .ok_or(())?
-            .control()
-            .snapshot_active_scene(snapshot.stamp)
-            .map_err(|_| ())?;
+        let stamp = self.scene_snapshot_stamp(session, owner).ok_or(())?;
+        let control = self.output.as_mut().ok_or(())?.control();
+        let id = match owner {
+            SceneSnapshotOwner::Mcp => control.snapshot_active_scene(stamp),
+            SceneSnapshotOwner::Script => control.snapshot_session_launches(stamp),
+        }
+        .map_err(|_| ())?;
         self.scene_snapshot = Some(Pending {
             owner,
             id,
-            stamp: snapshot.stamp,
+            stamp,
             receipt: None,
             clips: Vec::new(),
+            queued: Vec::new(),
         });
         Ok(())
     }
 
     pub(crate) fn accept_scene_snapshot_event(&mut self, event: SessionEvent) {
-        if let Some(pending) = &mut self.scene_snapshot
-            && event.stamp == pending.stamp
-            && let SessionEventKind::SceneClip {
+        let Some(pending) = self
+            .scene_snapshot
+            .as_mut()
+            .filter(|p| p.stamp == event.stamp)
+        else {
+            return;
+        };
+        match event.kind {
+            SessionEventKind::SceneClip {
                 request,
                 track,
                 scene,
-            } = event.kind
-            && request == pending.id
-        {
-            pending.clips.push((track, scene));
+            } if request == pending.id => {
+                pending.clips.push((track, scene));
+            }
+            SessionEventKind::QueuedClip {
+                request,
+                track,
+                scene,
+                direct,
+            } if request == pending.id => {
+                pending.queued.push((track, scene, direct));
+            }
+            _ => {}
         }
     }
 
@@ -76,13 +152,11 @@ impl Playback {
         &mut self,
         session: &ProjectSession,
         owner: SceneSnapshotOwner,
-    ) -> Option<Result<Vec<(TrackId, usize)>, ()>> {
+    ) -> Option<Result<LaunchSnapshot, ()>> {
         if self.scene_snapshot.as_ref()?.owner != owner {
             return Some(Err(()));
         }
-        let current = self
-            .slot_recording_clock(session)
-            .map(|snapshot| snapshot.stamp);
+        let current = self.scene_snapshot_stamp(session, owner);
         let pending = self.scene_snapshot.as_ref()?;
         if current != Some(pending.stamp) {
             self.scene_snapshot = None;
@@ -90,22 +164,7 @@ impl Playback {
         }
         let receipt = pending.receipt?;
         let pending = self.scene_snapshot.take().expect("pending snapshot");
-        if !matches!(receipt, SessionOutcome::SceneSnapshot { count, .. } if count == pending.clips.len())
-        {
-            return Some(Err(()));
-        }
-        Some(
-            pending
-                .clips
-                .into_iter()
-                .map(|(index, scene)| {
-                    session
-                        .track_id(index)
-                        .ok_or(())
-                        .map(|track| (track, scene))
-                })
-                .collect(),
-        )
+        Some(pending.resolve(session, receipt))
     }
 
     pub(crate) fn discard_scene_snapshot(&mut self, owner: SceneSnapshotOwner) {
@@ -139,6 +198,7 @@ mod tests {
                 stamp,
                 receipt: None,
                 clips: vec![],
+                queued: vec![],
             });
             assert!(playback.begin_scene_snapshot(&session, other).is_err());
             assert_eq!(playback.take_scene_snapshot(&session, other), Some(Err(())));

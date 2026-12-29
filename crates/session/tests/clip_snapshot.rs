@@ -406,6 +406,52 @@ fn paste_recovers_only_the_exact_sample_grant_after_undoing_import() {
 }
 
 #[test]
+fn paste_cannot_regrant_a_replaced_import_even_after_undo() {
+    for undo in [false, true] {
+        let root = Scratch::new();
+        let wav = root.0.join("staged.wav");
+        let other = root.0.join("other.wav");
+        for (path, value) in [(&wav, 0.25), (&other, 0.75)] {
+            Audio {
+                sample_rate: 48_000,
+                frames: vec![[value; 2]; 128],
+            }
+            .write_wav(path)
+            .unwrap();
+        }
+        let mut session = fixture(json!([{"type": 0}]));
+        let track = session.track_id(0).unwrap();
+        session
+            .import_audio_named(session.stamp(), track, 1., &root.0, &wav, "Selected")
+            .unwrap();
+        let clip = session.clip_id(track, ClipKind::Audio, 0).unwrap();
+        let paste = Command::PasteClip {
+            track,
+            start_beat: 6.,
+            clip: session.copy_clip(clip).unwrap(),
+        };
+        if undo {
+            session.undo(session.stamp()).unwrap();
+        }
+        let original = session.document().manifest().clone();
+        let stamp = session.stamp();
+        fs::remove_file(&wav).unwrap();
+        fs::rename(other, &wav).unwrap();
+        assert!(session.apply(stamp, &[paste]).is_err(), "undo={undo}");
+        assert_eq!(session.stamp(), stamp);
+        assert_eq!(*session.document().manifest(), original);
+        assert_eq!(session.can_redo(), undo);
+        let canonical = wav.canonicalize().unwrap();
+        assert!(
+            session
+                .document()
+                .resolve_sample(canonical.to_str().unwrap())
+                .is_err()
+        );
+    }
+}
+
+#[test]
 fn paste_remaps_a_copied_audio_take_after_the_source_track_was_deleted() {
     let root = Scratch::new();
     let wav = root.0.join("take.wav");

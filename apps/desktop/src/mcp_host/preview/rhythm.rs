@@ -4,7 +4,6 @@ use std::sync::{Arc, mpsc};
 
 use eframe::egui::{self, Context};
 use ndms_mcp::{HostAction, HostRequest, HostRequestError};
-use ndms_media::Audio;
 use ndms_session::{ProjectSession, Stamp};
 
 use crate::playback::Playback;
@@ -13,7 +12,7 @@ use super::{Playing, Reviews};
 
 pub(super) struct Staging {
     request: HostRequest,
-    pcm: mpsc::Receiver<Result<Audio, ndms_instruments::InstrumentError>>,
+    pcm: crate::playback::RhythmPreview,
 }
 
 impl Staging {
@@ -34,20 +33,11 @@ impl Reviews {
         };
         let action = *action;
         let stamp = session.stamp();
-        let Some(index) = session.track_index(action.track) else {
+        let Some(index) = action.track_index(session) else {
             request.finish(Err(HostRequestError::Unavailable), stamp);
             return false;
         };
         let track = &session.document().manifest()["tracks"][index];
-        if track["instrument"]["kind"] != 12
-            || track["instrument"]["bypassed"] == true
-            || track["instrument"]["pluginId"]
-                .as_str()
-                .is_some_and(|id| !id.is_empty())
-        {
-            request.finish(Err(HostRequestError::Unavailable), stamp);
-            return false;
-        }
         let response = egui::Modal::new("mcp-rhythm-audition".into()).show(ctx, |ui| {
             ui.heading("Audition a Rhythm voice for the local MCP client?");
             ui.label(format!(
@@ -70,23 +60,7 @@ impl Reviews {
         });
         match response.inner {
             Some(true) => {
-                let document = session.document().clone();
-                let (sender, pcm) = mpsc::channel();
-                let ctx = ctx.clone();
-                let spawned = std::thread::Builder::new()
-                    .name("ndms-mcp-rhythm-preview".into())
-                    .spawn(move || {
-                        let track = &document.manifest()["tracks"][index];
-                        let result = ndms_instruments::render_rhythm_voice(
-                            &document,
-                            track,
-                            action.voice,
-                            action.velocity,
-                        );
-                        let _ = sender.send(result);
-                        ctx.request_repaint();
-                    });
-                if spawned.is_ok() {
+                if let Ok(pcm) = crate::playback::render_rhythm_preview(ctx, session, action) {
                     self.rhythm = Some(Staging { request, pcm });
                 } else {
                     request.finish(Err(HostRequestError::Failed), stamp);

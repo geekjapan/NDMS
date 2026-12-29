@@ -32,6 +32,12 @@ TARGETS = {
     "aarch64-unknown-linux-gnu": ("linux", "aarch64"),
 }
 BUNDLE_ID = "io.github.geekjapan.ndms"
+LINUX_LAUNCH_ASSETS = {
+    "AppRun": "packaging/linux/AppRun",
+    f"{BUNDLE_ID}.desktop": f"packaging/linux/{BUNDLE_ID}.desktop",
+    "ndms.png": "packaging/linux/ndms.png",
+    ".DirIcon": "packaging/linux/ndms.png",
+}
 MANIFEST = "package.json"
 ARTIFACT_CONTENT_CHECKS = {
     "macos": "read-only mount with strict signature, payload SHA-256 and mode verification",
@@ -97,12 +103,10 @@ def stage_package(triple, binaries, stage, *, source_build=None):
             raise ValueError("macOS deployment target missing from a Mach-O load command")
         plist["LSMinimumSystemVersion"] = max(minimums, key=version)
         (stage / "Contents/Info.plist").write_bytes(plistlib.dumps(plist))
-    elif kind == "linux":
-        for name in ("AppRun", f"{BUNDLE_ID}.desktop", "ndms.png"):
-            shutil.copyfile(CONFIG / "linux" / name, stage / name)
-        shutil.copyfile(CONFIG / "linux/ndms.png", stage / ".DirIcon")
-        (stage / "AppRun").chmod(0o755)
 
+    launch_assets = LINUX_LAUNCH_ASSETS if kind == "linux" else {}
+    archived = dict.fromkeys(launch_assets.values())
+    build = None
     if source_build is not None:
         archive, record = source_build
         shutil.copyfile(archive, resources / ARCHIVE)
@@ -111,13 +115,20 @@ def stage_package(triple, binaries, stage, *, source_build=None):
             extracted = Path(scratch) / "source"
             hashes = {name: sha256(executable_dir / name) for name in file_names(kind)}
             build = verify_build(ROOT, triple, source_inventory, resources / ARCHIVE, hashes,
-                                 destination=extracted)
+                                 assets=archived, destination=extracted)
             notice_repo, cargo_options = inventory_source(ROOT, build, extracted)
             third_party = collect(notice_repo, triple, resources, **cargo_options)
             bundled_notices = collect_notices(notice_repo, resources)
     else:
         third_party = collect(ROOT, triple, resources)
         bundled_notices = collect_notices(ROOT, resources)
+    if kind == "linux":
+        for name, relative in launch_assets.items():
+            data = archived[relative] if build is not None else (ROOT / relative).read_bytes()
+            if data is None:
+                raise ValueError(f"Missing Linux launch asset in source archive: {relative}")
+            (stage / name).write_bytes(data)
+        (stage / "AppRun").chmod(0o755)
     if sha256(ROOT / "Cargo.lock") != source_inventory["cargo_lock_sha256"]:
         raise ValueError("Cargo.lock changed while collecting dependencies")
     manifest = resources / MANIFEST

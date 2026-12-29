@@ -103,10 +103,11 @@ impl Rows {
         &self,
         scroll: egui::ScrollArea,
         ui: &mut Ui,
+        pending_height: f32,
         paint_rows: impl FnOnce(&mut Ui, std::ops::Range<usize>, f32),
     ) -> egui::scroll_area::ScrollAreaOutput<f32> {
         scroll.show_viewport(ui, |ui, viewport| {
-            ui.set_height(self.bottom());
+            ui.set_height(self.bottom() + pending_height);
             let top = ui.max_rect().top();
             let count = self.edges.len() - 1;
             let first = self.index_at(viewport.top()).min(count);
@@ -351,6 +352,26 @@ impl Arrangement {
         track: Option<TrackId>,
         language: crate::settings::Language,
     ) {
+        self.track_height_row(ui, track.as_slice(), language);
+    }
+
+    pub(super) fn track_height_menu(
+        &mut self,
+        ui: &mut Ui,
+        targets: &[TrackId],
+        language: crate::settings::Language,
+    ) {
+        if self.track_height_row(ui, targets, language) {
+            ui.close();
+        }
+    }
+
+    fn track_height_row(
+        &mut self,
+        ui: &mut Ui,
+        targets: &[TrackId],
+        language: crate::settings::Language,
+    ) -> bool {
         let (label, names) = match language {
             crate::settings::Language::English => {
                 ("Track height", ["Compact", "Standard", "Large"])
@@ -358,10 +379,16 @@ impl Arrangement {
             crate::settings::Language::Japanese => ("トラックの高さ", ["コンパクト", "標準", "大"]),
         };
         ui.label(label);
+        let mut clicked = false;
         ui.horizontal_wrapped(|ui| {
             for (height, name) in ROW_PRESETS.into_iter().zip(names) {
-                let current = track.map_or(self.sizing.master, |id| self.sizing.height(id));
-                let selected = (current - height).abs() < 0.5;
+                let selected = if targets.is_empty() {
+                    (self.sizing.master - height).abs() < 0.5
+                } else {
+                    targets
+                        .iter()
+                        .all(|&id| (self.sizing.height(id) - height).abs() < 0.5)
+                };
                 let response = ui.selectable_label(selected, name);
                 response.widget_info(|| {
                     WidgetInfo::selected(
@@ -372,9 +399,11 @@ impl Arrangement {
                     )
                 });
                 if crate::workspace_ui::project_focus(ui, response).clicked() {
-                    let changed = match track {
-                        Some(id) => self.sizing.set_heights(&[id], height),
-                        None => self.sizing.set_master_height(height),
+                    clicked = true;
+                    let changed = if targets.is_empty() {
+                        self.sizing.set_master_height(height)
+                    } else {
+                        self.sizing.set_heights(targets, height)
                     };
                     if changed {
                         ui.ctx().request_repaint();
@@ -382,6 +411,7 @@ impl Arrangement {
                 }
             }
         });
+        clicked
     }
 
     pub(super) fn columns(&self, bounds: Rect) -> Columns {

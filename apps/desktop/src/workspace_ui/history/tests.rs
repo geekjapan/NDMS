@@ -418,7 +418,7 @@ fn f0100_recording_preference_controls_project_saves_and_keeps_existing_history(
     let _ = run(vec![action(
         &output,
         "Record a version on save",
-        accesskit::Role::CheckBox,
+        accesskit::Role::Switch,
         accesskit::Action::Click,
     )]);
     let output = run(vec![]);

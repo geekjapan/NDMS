@@ -13,7 +13,10 @@ use ndms_session::{
 use ndms_transport::{MeterMap, TempoMap};
 
 use crate::browser::device_drop;
-use crate::browser::{AudioDrop, ClipSample, ClipSampleDrop, kit_samples, take_audio_drop};
+use crate::browser::{
+    ArrangementAudioImports, AudioDrop, ClipSample, ClipSampleDrop, PendingAudioTrack, kit_samples,
+    take_audio_drop,
+};
 use crate::devices_editor::factory_kits::KitDrop;
 use crate::edit_grid::{EditGrid, GridLines, GridSettings, GridTarget, PhraseBars};
 use crate::editor::{audio_tools, audio_view, warp};
@@ -60,6 +63,7 @@ pub(crate) struct ArrangementTransport<'a> {
     pub(crate) playing: bool,
     pub(crate) recording: &'a [MidiTake],
     pub(crate) session_recording: &'a [crate::record::SessionClipPreview],
+    pub(crate) pending_audio_track: Option<ArrangementAudioImports<'a>>,
 }
 
 impl From<(f64, bool)> for ArrangementTransport<'_> {
@@ -69,6 +73,7 @@ impl From<(f64, bool)> for ArrangementTransport<'_> {
             playing,
             recording: &[],
             session_recording: &[],
+            pending_audio_track: None,
         }
     }
 }
@@ -100,6 +105,7 @@ pub struct Arrangement {
     lanes: crate::editor::ArrangementLanes,
     removed_track_selection: Option<TrackId>,
     reveal_track: Option<TrackId>,
+    revealing_pending_audio: bool,
     initial_view: bool,
     selected_clip: Option<ClipId>,
     drag: Option<ClipDrag>,
@@ -111,6 +117,7 @@ pub struct Arrangement {
     time_range: Option<TimeRange>,
     range_drag: Option<(usize, f64, bool, Stamp)>,
     headers: track_order::Headers,
+    pub(crate) track_menu_shortcuts: [String; 3],
     sizing: Sizing,
     takes: takes::Lanes,
     brace_drag: Option<loop_brace::BraceDrag>,
@@ -150,6 +157,7 @@ impl Default for Arrangement {
             lanes: Default::default(),
             removed_track_selection: None,
             reveal_track: None,
+            revealing_pending_audio: false,
             initial_view: true,
             selected_clip: None,
             drag: None,
@@ -161,6 +169,7 @@ impl Default for Arrangement {
             time_range: None,
             range_drag: None,
             headers: track_order::Headers::default(),
+            track_menu_shortcuts: Default::default(),
             sizing: Sizing::default(),
             takes: takes::Lanes::default(),
             brace_drag: None,
@@ -238,10 +247,11 @@ pub struct ArrangementInput {
     pub(crate) selection_detail: Option<SelectionDetail>,
     pub(crate) track_edit: Option<(TrackEdit, Vec<TrackId>)>,
     pub(crate) track_freeze: Option<(crate::freeze::Edit, Vec<TrackId>)>,
+    pub(crate) track_navigation: Option<(TrackId, add_track::TrackNavigation)>,
     pub(crate) add_track: Option<AddTrack>,
     pub(crate) kit_drop: Option<KitDrop>,
     pub midi_drop: Option<(crate::midi_drop::MidiDrop, Option<TrackId>, f64)>,
-    pub audio_drop: Option<(AudioDrop, TrackId, f64)>,
+    pub audio_drop: Option<(AudioDrop, Option<TrackId>, f64)>,
     pub sample_peek: Option<TrackId>,
 }
 
@@ -967,7 +977,12 @@ impl Arrangement {
             playing,
             recording,
             session_recording,
+            pending_audio_track,
         } = transport.into();
+        let ArrangementAudioImports {
+            placeholder: pending_audio_track,
+            processing_tracks,
+        } = pending_audio_track.unwrap_or_default();
         let links = GroupLinks::read(session);
         let show_cue = cue_output
             .show_track_keys(crate::song::array(&session.document().manifest()["tracks"]));
@@ -1249,12 +1264,16 @@ impl Arrangement {
             .map_or(self.first_beat, |point| {
                 self.snap_beat(song, scale.beat(timeline.x_range().clamp(point.x)))
             });
+        let pending_height = pending_audio_track.as_ref().map_or(0.0, |_| ROW);
+        let reveal_pending = pending_audio_track.is_some() && !self.revealing_pending_audio;
+        self.revealing_pending_audio = pending_audio_track.is_some();
         let scroll = rows.show(
             egui::ScrollArea::vertical()
                 .id_salt("arrangement-tracks")
                 .max_height((body.height() - master_height).max(0.0))
                 .auto_shrink([false, false]),
             ui,
+            pending_height,
             |ui, range, top| {
                 self.sizing.scroll_resize(ui);
                 if let Some(track) = self.reveal_track.take().and_then(|id| song.track(id)) {
@@ -1298,6 +1317,7 @@ impl Arrangement {
                         &links,
                         track_menu,
                         show_cue,
+                        processing_tracks.contains(&track.id),
                         &mut result,
                     );
                     self.row_resize_handle(ui, header, track, song, &outline, top);
@@ -1480,11 +1500,15 @@ impl Arrangement {
                             length_beats: meter.beats_per_bar(),
                         });
                     }
-                    if track.kind == "Audio"
+                    if (track.kind == "Audio"
+                        || !egui::DragAndDrop::has_payload_of_type::<kit_samples::Drag>(ui.ctx()))
                         && let Some((drop, pointer)) = take_audio_drop(ui, lane)
                     {
-                        result.audio_drop =
-                            Some((drop, track.id, self.snap_beat(song, scale.beat(pointer.x))));
+                        result.audio_drop = Some((
+                            drop,
+                            (track.kind == "Audio").then_some(track.id),
+                            self.snap_beat(song, canonical_scale.beat(pointer.x)),
+                        ));
                     }
                     if let Some((drop, pointer)) = crate::midi_drop::take(ui, row) {
                         result.midi_drop = Some((
@@ -1572,6 +1596,22 @@ impl Arrangement {
                         }
                     }
                 }
+                if let Some(pending) = &pending_audio_track {
+                    let top = top + rows.bottom();
+                    let row = Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=top + ROW);
+                    if reveal_pending {
+                        ui.scroll_to_rect(row, None);
+                    }
+                    paint_pending_audio_track(
+                        ui,
+                        row,
+                        columns,
+                        canonical_scale,
+                        &song.tempo,
+                        pending,
+                        track_menu.language,
+                    );
+                }
             },
         );
         let sample_target = egui::DragAndDrop::payload::<ClipSample>(ui.ctx())
@@ -1655,7 +1695,7 @@ impl Arrangement {
             &rows,
             &mut result.commands,
         );
-        let last_row = scroll.inner + rows.bottom();
+        let last_row = scroll.inner + rows.bottom() + pending_height;
         let below_tracks = Rect::from_min_max(
             pos2(
                 scroll.inner_rect.left(),
@@ -1683,6 +1723,13 @@ impl Arrangement {
                     drop,
                     None,
                     self.snap_beat(song, scale.beat(timeline.x_range().clamp(pointer.x))),
+                ));
+            }
+            if let Some((drop, pointer)) = take_audio_drop(ui, columns.split(below_tracks).1) {
+                result.audio_drop = Some((
+                    drop,
+                    None,
+                    self.snap_beat(song, canonical_scale.beat(pointer.x)),
                 ));
             }
             ui.interact(below_tracks, ui.id().with("empty-tracks"), Sense::click())
@@ -1972,8 +2019,10 @@ impl Arrangement {
         links: &GroupLinks,
         track_menu: TrackMenu<'_>,
         show_cue: bool,
+        processing_audio: bool,
         result: &mut ArrangementInput,
     ) {
+        let processing = track_menu.language.text("Processing…");
         let selected = self
             .selection
             .is_some_and(|selection| selection.track == track.id)
@@ -2024,6 +2073,10 @@ impl Arrangement {
             if compact_override {
                 label.push_str(" · Automation overridden");
             }
+            if processing_audio {
+                label.push_str(" · ");
+                label.push_str(processing);
+            }
             WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, label)
         });
         let response = if let Some(status) = live_status {
@@ -2032,6 +2085,8 @@ impl Arrangement {
                 node.set_description(description.as_str());
             });
             response.on_hover_text(description)
+        } else if processing_audio {
+            response.on_hover_text(processing)
         } else {
             response
         };
@@ -2040,6 +2095,7 @@ impl Arrangement {
             self.header_clicked(ui, song, outline, track);
             result.selection_detail = Some(SelectionDetail::from_click(&response));
         }
+        let menu_targets = response.id.with("track-menu-targets");
         if response.secondary_clicked() {
             if !selected
                 || self
@@ -2048,6 +2104,13 @@ impl Arrangement {
             {
                 self.select(track.id);
             }
+            let ids = self.header_selection(song, outline);
+            let targets = if ids.contains(&track.id) {
+                ids
+            } else {
+                vec![track.id]
+            };
+            ui.data_mut(|data| data.insert_temp(menu_targets, targets));
             response.request_focus();
         }
         self.headers.register_focus(&response);
@@ -2057,28 +2120,121 @@ impl Arrangement {
                 .is_some_and(|track| track["editLink"] == true)
         });
         let stamp = session.stamp();
-        response.context_menu(|ui| {
-            let ids = self.header_selection(song, outline);
-            let targets = if ids.contains(&track.id) {
-                ids
-            } else {
-                vec![track.id]
+        TrackMenu::context(&response, |ui| {
+            let targets = ui.data(|data| data.get_temp::<Vec<TrackId>>(menu_targets));
+            let Some(targets) =
+                targets.filter(|ids| ids.iter().all(|&id| session.track_index(id).is_some()))
+            else {
+                ui.close();
+                return None;
             };
-            self.track_edit_menu(ui, track_menu.language, session, song, &targets, result);
+            let language = track_menu.language;
+            let single = targets.len() == 1;
+            let regular = track.kind != "Return";
+            let (caption, color) = if single {
+                let kind = language.text(if track.kind == "MIDI" {
+                    "Instrument"
+                } else {
+                    track.kind
+                });
+                let caption = if regular {
+                    format!("{} · {kind} · {}", track.title, outline.position(track) + 1)
+                } else {
+                    format!("{} · {kind}", track.title)
+                };
+                (caption, Some(track_color(track.color)))
+            } else {
+                (
+                    language
+                        .text("{count} tracks")
+                        .replace("{count}", &targets.len().to_string()),
+                    None,
+                )
+            };
+            TrackMenu::caption(ui, caption, color);
+            self.track_color_menu(ui, language, session, &targets, &mut result.commands);
+            self.track_height_menu(ui, &targets, language);
+
+            if single {
+                ui.separator();
+                result.track_navigation = track_menu
+                    .navigation(ui, &self.track_menu_shortcuts[0])
+                    .map(|action| (track.id, action));
+                if track.kind == "Audio" {
+                    crate::browser::record_input_menu(
+                        ui,
+                        session,
+                        (track.id, track.number - 1),
+                        tracks,
+                        language,
+                        &mut result.commands,
+                    );
+                }
+                if track.kind == "MIDI" {
+                    midi_source_picker(ui, track, route, session, song, &mut result.commands);
+                }
+            }
+            ui.separator();
+            let automation = ui.selectable_label(
+                self.automation.shows(self.automation_mode, Some(track.id)),
+                language.text("Automation lane"),
+            );
+            if crate::workspace_ui::project_focus(ui, automation).clicked() {
+                self.toggle_automation_lane(Some(track.id), session);
+                ui.close();
+            }
             crate::freeze::menu(
                 ui,
-                track_menu.language,
+                language,
                 self.freeze_availability,
                 session,
                 &targets,
                 &mut result.track_freeze,
             );
+
+            ui.separator();
+            track_menu.button(ui, Some(track.id), &mut result.add_track);
+            if regular {
+                if TrackMenu::command(
+                    ui,
+                    language.text("Group tracks"),
+                    &self.track_menu_shortcuts[1],
+                    true,
+                )
+                .clicked()
+                {
+                    result
+                        .commands
+                        .extend(outline.group_tracks(session, song, &targets));
+                    ui.close();
+                }
+                let ungroup = if track.kind == "Group" {
+                    Some("Ungroup")
+                } else if outline.depth(track) > 0 {
+                    Some("Remove from group")
+                } else {
+                    None
+                };
+                if single
+                    && let Some(label) = ungroup
+                    && TrackMenu::command(
+                        ui,
+                        language.text(label),
+                        &self.track_menu_shortcuts[2],
+                        true,
+                    )
+                    .clicked()
+                {
+                    result.commands.extend(outline.ungroup_track(song, track));
+                    ui.close();
+                }
+            }
             if let Some(linked) = group_link {
                 let mut on = linked;
                 let changed = ui
                     .push_id((stamp.generation, stamp.revision), |ui| {
-                        ui.checkbox(&mut on, track_menu.language.text("Link tracks"))
-                            .changed()
+                        let link = ui.checkbox(&mut on, language.text("Link tracks"));
+                        crate::workspace_ui::project_focus(ui, link).changed()
                     })
                     .inner;
                 if changed {
@@ -2089,21 +2245,9 @@ impl Arrangement {
                     ui.close();
                 }
             }
-            let id = Some(track.id);
-            if ui
-                .selectable_label(
-                    self.automation.shows(self.automation_mode, id),
-                    "Automation lane",
-                )
-                .clicked()
-            {
-                self.toggle_automation_lane(id, session);
-                ui.close();
-            }
-            if compact && track.kind == "MIDI" {
-                midi_source_picker(ui, track, route, session, song, &mut result.commands);
-            }
-            track_menu.button(ui, Some(track.id), &mut result.add_track);
+            ui.separator();
+            self.track_edit_menu(ui, language, regular, &targets, result);
+            single.then_some(track.id)
         });
         let commands = &mut result.commands;
         let fill = if selected {
@@ -2161,7 +2305,8 @@ impl Arrangement {
             && picker.width() >= 44.
             && self.automation.shows(self.automation_mode, key);
         let link_on_title = group_link.is_some() && (compact || show_picker);
-        let short_title = compact && frozen || link_on_title || target.width() < 66.0;
+        let short_title =
+            processing_audio || compact && frozen || link_on_title || target.width() < 66.0;
         if !short_title {
             painter.text(
                 rect.left_top() + vec2(12.0, title_y),
@@ -2214,10 +2359,20 @@ impl Arrangement {
         title(
             painter.with_clip_rect(target.shrink2(vec2(3.0, 0.0))),
             pos2(name_x + indent, rect.top() + title_y),
-            &track.title,
+            if processing_audio {
+                processing
+            } else {
+                &track.title
+            },
             title_right - name_x - 5.0 - indent,
             if compact { 11.0 } else { 13.0 },
-            themed(if compact_override { AMBER } else { INK }),
+            themed(if processing_audio {
+                MUTED
+            } else if compact_override {
+                AMBER
+            } else {
+                INK
+            }),
         );
         let track_kind = if link_root(tracks, track.number - 1).is_some() {
             format!("{} · Linked", track.kind)
@@ -3406,6 +3561,68 @@ fn paint_session_recording(
             }
         }
     }
+}
+
+// Processing rows follow Nota ArrangementView.Imports.cs at ea4778c2.
+fn paint_pending_audio_track(
+    ui: &mut Ui,
+    row: Rect,
+    columns: Columns,
+    scale: Scale<'_>,
+    clock: &TempoMap,
+    pending: &PendingAudioTrack<'_>,
+    language: crate::settings::Language,
+) {
+    let (header, lane) = columns.split(row);
+    let painter = ui.painter();
+    painter.rect_filled(header, 0.0, themed(LINE).gamma_multiply(0.44));
+    painter.hline(
+        lane.x_range(),
+        lane.bottom() - 0.5,
+        Stroke::new(1.0, themed(LINE)),
+    );
+    ui.scope_builder(
+        egui::UiBuilder::new().max_rect(header.shrink2(vec2(12.0, 0.0))),
+        |ui| {
+            ui.set_clip_rect(ui.clip_rect().intersect(header));
+            ui.horizontal_centered(|ui| {
+                ui.spinner();
+                ui.add(egui::Label::new(secondary(language.text("Processing…"))).truncate());
+            });
+        },
+    );
+    let end = pending
+        .duration_seconds
+        .map_or(pending.beat + 4.0, |seconds| {
+            clock.beat_at_seconds(clock.seconds_at(pending.beat) + seconds)
+        });
+    let clip = clip_rect(
+        scale.x(pending.beat),
+        scale.x(end),
+        lane.top(),
+        lane.height(),
+    );
+    let visible = clip.intersect(lane).intersect(ui.clip_rect());
+    if !visible.is_positive() {
+        return;
+    }
+    let painter = ui.painter().with_clip_rect(visible);
+    let tone = track_color(0);
+    painter.rect_filled(clip, 4.0, tone.gamma_multiply(0.22));
+    if let Some(fraction) = pending.progress {
+        let fill = Rect::from_min_max(
+            clip.min,
+            pos2(egui::lerp(clip.x_range(), fraction), clip.bottom()),
+        );
+        painter.rect_filled(fill, 4.0, tone.gamma_multiply(0.30));
+    }
+    painter.text(
+        pos2(visible.left() + 6.0, visible.top() + 5.0),
+        Align2::LEFT_TOP,
+        &pending.name,
+        egui::FontId::proportional(11.0),
+        themed(MUTED),
+    );
 }
 
 fn clip_rect(left: f32, right: f32, top: f32, height: f32) -> Rect {

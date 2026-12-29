@@ -548,6 +548,146 @@ fn f1952_transport_menu_matches_the_hidden_controls_in_bar_order() {
 }
 
 #[test]
+fn f1952_transport_keeps_the_remote_icon_when_only_its_label_is_shed() {
+    let mut ui = TransportUi::new(ProjectDocument::new());
+    let folder = tempfile::tempdir().unwrap();
+    let pack = folder.path().join("transport.json");
+    let remote_label = "Télécommande de test de la lecture du projet";
+    std::fs::write(
+        &pack,
+        serde_json::json!({
+            "formatVersion": 2,
+            "code": "fr-ca",
+            "name": "Synthetic Remote caption",
+            "plural": "one_is_0_1",
+            "strings": {"main.remote": remote_label},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    ui.app.settings.current.import_test_translation(&pack);
+    let control = |output: &FullOutput, label: &str| {
+        output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find_map(|(id, node)| (node.label() == Some(label)).then_some((*id, node.bounds())))
+    };
+    let mut time = 0.0;
+    let mut resize = |ui: &mut TransportUi, width| {
+        time += 0.1;
+        ui.width = width;
+        ui.frame(time, vec![])
+    };
+    let painted = |output: &FullOutput, label: &str| {
+        output
+            .shapes
+            .iter()
+            .any(|shape| matches!(&shape.shape, Shape::Text(text) if text.galley.text() == label))
+    };
+    let full = resize(&mut ui, 2200.0);
+    assert!(painted(&full, "↗"));
+    assert!(painted(&full, remote_label));
+    // Find the smallest width with all controls still on the bar. The exact width
+    // depends on font metrics, but Inspector is the first complete control to go.
+    let (mut narrow, mut wide) = (780, 2200);
+    while wide - narrow > 1 {
+        let width = (narrow + wide) / 2;
+        let bar = resize(&mut ui, width as f32);
+        if control(&bar, "Inspector").is_some() {
+            wide = width;
+        } else {
+            narrow = width;
+        }
+    }
+    let bar = resize(&mut ui, wide as f32);
+    assert!(control(&bar, "Inspector").is_some());
+    assert!(control(&bar, "Remote Control…").is_some());
+    assert!(painted(&bar, "↗"), "missing compact Remote glyph at {wide}");
+    assert!(!painted(&bar, remote_label));
+    let dot_count = |output: &FullOutput| {
+        let rect = control(output, "More transport controls")
+            .unwrap()
+            .1
+            .unwrap();
+        lit_dots(
+            output,
+            Rect::from_min_max(
+                pos2(rect.x0 as f32, rect.y0 as f32),
+                pos2(rect.x1 as f32, rect.y1 as f32),
+            ),
+        )
+    };
+    assert_eq!(dot_count(&full), 0);
+    assert_eq!(
+        dot_count(&bar),
+        1,
+        "the dot also marks label-only compaction"
+    );
+    let bar = resize(&mut ui, narrow as f32);
+    assert!(control(&bar, "Inspector").is_none());
+    assert_eq!(dot_count(&bar), 1, "the menu now contains a hidden control");
+}
+
+#[test]
+fn f1952_transport_controls_and_keyboard_menu_fit_minimum_japanese_viewport() {
+    let mut ui = TransportUi::new(ProjectDocument::new());
+    ui.app.settings.current.language = Language::Japanese;
+    ui.app.settings.current.appearance.scale = 200;
+    ui.ctx.set_zoom_factor(2.0);
+    ui.width = 470.0;
+    ui.height = 310.0;
+    let control = |output: &FullOutput, label: &str| {
+        output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find_map(|(id, node)| {
+                (node.label() == Some(label) || node.value() == Some(label))
+                    .then(|| (*id, node.bounds().unwrap()))
+            })
+            .unwrap_or_else(|| panic!("Missing control {label}"))
+    };
+    ui.frame(0.0, vec![]);
+    let bar = ui.frame(0.1, vec![]);
+    for label in [
+        "停止",
+        "録音",
+        "小節表示と時間表示を切り替え",
+        "テンポ（BPM）",
+        "クリック",
+    ] {
+        let (_, rect) = control(&bar, label);
+        assert!(
+            rect.x0 >= 0.0 && rect.x1 <= 470.0 && rect.y1 <= 86.0,
+            "{label}: {rect:?}"
+        );
+    }
+    let (more, _) = control(&bar, "その他のトランスポート操作");
+    ui.frame(
+        0.2,
+        vec![Event::AccessKitActionRequest(ActionRequest {
+            action: AccessAction::Focus,
+            target: more,
+            data: None,
+        })],
+    );
+    ui.frame(0.3, vec![key(Key::Space, true, false)]);
+    let menu = ui.frame(0.4, vec![key(Key::Space, false, false)]);
+    let (_, scale) = control(&menu, "表示倍率 200%");
+    assert!(scale.x1 <= 470.0 && scale.y1 <= 310.0, "{scale:?}");
+    let closed = ui.frame(0.5, vec![key(Key::Escape, true, false)]);
+    assert!(!egui::Popup::is_any_open(&ui.ctx));
+    assert_eq!(closed.platform_output.accesskit_update.unwrap().focus, more);
+}
+
+#[test]
 fn f1952_transport_uses_active_translation_pack_in_bar_and_menu() {
     let mut ui = TransportUi::new(ProjectDocument::new());
     let folder = tempfile::tempdir().unwrap();

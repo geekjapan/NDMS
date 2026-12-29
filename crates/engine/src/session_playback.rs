@@ -246,6 +246,20 @@ impl Renderer {
         self.midi.as_ref()?.active_slot_capture(track, frame)
     }
 
+    pub fn launch_revision(&self) -> u64 {
+        self.midi
+            .as_ref()
+            .map_or(0, |midi| midi.player.launch_revision())
+    }
+
+    pub fn queued_slot(&self, track: usize) -> Option<(usize, bool)> {
+        self.midi.as_ref()?.player.queued_slot(track)
+    }
+
+    pub fn cancellable_scene(&self) -> Option<usize> {
+        self.midi.as_ref()?.player.cancellable_scene()
+    }
+
     pub fn pending_scene(&self) -> Option<usize> {
         self.midi.as_ref()?.player.pending_scene()
     }

@@ -131,6 +131,172 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
+    fn f2315_rhythm_preview_prepares_pcm_off_thread_and_discards_stale_requests() {
+        use super::super::{Completion, CompletionEffect};
+        use ndms_scripts::{Fingerprint, RunResult};
+        use serde_json::json;
+
+        let ctx = egui::Context::default();
+        let doc = ndms_project::ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39,"tracks":[{"type":1,"instrument":{"kind":12}}]
+            }))
+            .unwrap();
+        let mut app = crate::Desktop::empty(None, Vec::new());
+        app.scripts_visible = true;
+        app.show_welcome = false;
+        app.workspace = Some(crate::Workspace::new(doc, &ctx, false));
+        let session = &app.workspace.as_ref().unwrap().session;
+        let stamp = session.stamp();
+        let action = ndms_mcp::RhythmAudition {
+            track: session.track_id(0).unwrap(),
+            voice: 0,
+            velocity: 0.8,
+        };
+        let audio = crate::playback::render_rhythm_preview(&ctx, session, action)
+            .unwrap()
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        assert_eq!(audio.sample_rate, 48_000);
+        assert!(audio.frames.iter().any(|frame| frame[0].abs() > 0.001));
+        assert!(
+            crate::playback::render_rhythm_preview(
+                &ctx,
+                session,
+                ndms_mcp::RhythmAudition { voice: 8, ..action }
+            )
+            .is_err()
+        );
+        let source = Fingerprint::of("tool({can:'change',run(){}});").unwrap();
+        app.scripts.sync_project(session);
+        let stage = |app: &mut crate::Desktop| {
+            let (sender, pcm) = std::sync::mpsc::channel();
+            app.scripts.feedback = Some(Ok(Completion {
+                outcome: RunResult {
+                    stamp,
+                    fingerprint: source,
+                    draft: None,
+                    result: json!("played Kick"),
+                    log: vec![],
+                },
+                effect: CompletionEffect::PreparingVoice {
+                    stamp,
+                    epoch: app.playback.transport_epoch,
+                    source,
+                    pcm,
+                },
+            }));
+            sender
+        };
+        let sender = stage(&mut app);
+        app.scripts.suspend_interaction();
+        assert!(
+            !app.scripts.busy()
+                && sender
+                    .send(Ok(ndms_media::Audio {
+                        sample_rate: 48000,
+                        frames: vec![]
+                    }))
+                    .is_err()
+        );
+        let sender = stage(&mut app);
+        app.dispatch(
+            crate::Action::Script(ScriptAction {
+                stamp,
+                intent: Intent::Cancel,
+            }),
+            &ctx,
+        );
+        assert!(
+            !app.scripts.busy()
+                && sender
+                    .send(Ok(ndms_media::Audio {
+                        sample_rate: 48000,
+                        frames: vec![]
+                    }))
+                    .is_err()
+        );
+        let _sender = stage(&mut app);
+        app.clip_maximized = true;
+        app.poll_script_voice(&ctx);
+        assert!(!app.scripts.busy());
+        app.clip_maximized = false;
+        let sender = stage(&mut app);
+        app.poll_script_voice(&ctx);
+        assert!(app.scripts.busy());
+        sender.send(Ok(audio)).unwrap();
+        app.playback.transport_epoch += 1;
+        app.poll_script_voice(&ctx);
+        assert!(
+            matches!(&app.scripts.feedback, Some(Err(error)) if error.contains("project or output changed"))
+        );
+        assert!(!app.scripts.busy());
+    }
+
+    #[test]
+    #[ignore = "requires sibling ndms-script-host and its native sandbox"]
+    fn f2315_rhythm_audition_requires_owner_confirmation_and_an_active_output() {
+        use super::super::playback_prompt;
+        use serde_json::json;
+        let (_root, _, session) = fixture(
+            br#"tool({can:'change',run(){
+            const trackId=nota.get_overview().tracks[0].id;
+            return nota.audition_rhythm_voice({trackId,voice:'bd',velocity:0.75});
+        }});"#,
+        );
+        let mut manifest = session.document().manifest().clone();
+        manifest["tracks"] = json!([{"type":1,"instrument":{"kind":12}}]);
+        let doc = session.document().with_manifest(manifest).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = crate::Desktop::empty(None, Vec::new());
+        app.scripts_visible = true;
+        app.show_welcome = false;
+        let mut ws = crate::Workspace::new(doc, &ctx, false);
+        ws.assets.validation = Some(Ok(0));
+        let stamp = ws.session.stamp();
+        app.workspace = Some(ws);
+        let dispatch = |app: &mut crate::Desktop, intent| {
+            app.dispatch(crate::Action::Script(ScriptAction { stamp, intent }), &ctx);
+        };
+        dispatch(&mut app, Intent::Review(0));
+        dispatch(&mut app, Intent::Approve);
+        wait_for_approval(
+            &mut app.scripts,
+            &mut app.workspace.as_mut().unwrap().session,
+            &ctx,
+        );
+        for confirm in [false, true] {
+            dispatch(&mut app, Intent::Run);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while app.scripts.pending.is_some() {
+                assert!(Instant::now() < deadline);
+                app.scripts
+                    .poll(&mut app.workspace.as_mut().unwrap().session, &ctx);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            if let Some(Err(error)) = &app.scripts.feedback {
+                panic!("{error}")
+            }
+            let pending = app.scripts.confirmation.as_ref().unwrap();
+            let request = pending.staged.transport_action().unwrap();
+            let prompt = playback_prompt(&app.workspace.as_ref().unwrap().session, request).0;
+            assert!(
+                prompt.contains("Kick") && prompt.contains("track 1") && prompt.contains("75%")
+            );
+            let id = pending.id;
+            dispatch(&mut app, Intent::ResolveEdits { id, confirm });
+            assert!(app.scripts.confirmation.is_none());
+            assert!(app.scripts.review.as_ref().unwrap().audition.is_none());
+            assert_eq!(
+                matches!(&app.scripts.feedback, Some(Err(error)) if error.contains("Connect an audio output")),
+                confirm
+            );
+        }
+        assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+    }
+
+    #[test]
     #[ignore = "requires sibling ndms-script-host and its native sandbox"]
     fn f2315_reviewed_sample_preview_needs_confirmation_a_live_share_and_an_active_output() {
         let (_root, _, session) = fixture(

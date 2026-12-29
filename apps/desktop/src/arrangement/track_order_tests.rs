@@ -569,6 +569,421 @@ fn header_copy_cut_paste_keep_focus_and_leave_clip_delete_on_its_own_path() {
     assert_eq!(manifest(&ui)["tracks"][1]["midiClips"], json!([]));
 }
 
+fn right_click(ui: &mut Harness, pos: Pos2) -> FullOutput {
+    for pressed in [true, false] {
+        ui.frame(vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Secondary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+    }
+    ui.frame(vec![])
+}
+
+#[test]
+fn f1933_track_header_menu_orders_actions_and_deletes_the_captioned_selection() {
+    let mut ui = project(json!([
+        {"type":0,"name":"Outside"},
+        {"type":1,"name":"Lead","colorIndex":2},
+        {"type":0,"name":"Vocals"}
+    ]));
+    let initial = ui.frame(vec![]);
+    let before = manifest(&ui).clone();
+    let outside = title(row(&initial, "Outside"));
+    let lead = title(row(&initial, "Lead"));
+    let vocals = title(row(&initial, "Vocals"));
+    click(&mut ui, outside, Modifiers::NONE);
+    let menu = right_click(&mut ui, vocals);
+    let text = |label| {
+        menu.shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                Shape::Text(text) if text.galley.text() == label => Some(text),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing menu text {label}"))
+    };
+    let ordered = [
+        "Vocals · Audio · 3",
+        "Track height",
+        "Rename track…",
+        "Record input · Ext",
+        "Automation lane",
+        "Live freeze",
+        "Add track",
+        "Group tracks",
+        "Copy tracks",
+        "Cut tracks",
+        "Paste tracks",
+        "Duplicate tracks",
+        "Delete tracks",
+    ];
+    for labels in ordered.windows(2) {
+        assert!(text(labels[0]).pos.y < text(labels[1]).pos.y, "{labels:?}");
+    }
+    let group_key = ui
+        .app
+        .settings
+        .current
+        .label(&ui.ctx, crate::settings::Shortcut::GroupTracks);
+    assert!(!group_key.is_empty());
+    assert!((text("Group tracks").pos.y - text(&group_key).pos.y).abs() < 4.0);
+    let danger = text("Delete tracks");
+    assert_eq!(
+        danger
+            .override_text_color
+            .unwrap_or(danger.galley.job.sections[0].format.color),
+        crate::theme::color(crate::theme::DANGER),
+    );
+
+    track_key(&mut ui, egui::Key::Escape, Modifiers::NONE);
+    let menu = right_click(&mut ui, lead);
+    assert!(menu.shapes.iter().any(|shape|
+        matches!(&shape.shape, Shape::Text(text) if text.galley.text() == "Lead · Instrument · 2")));
+    assert!(menu.shapes.iter().any(|shape|
+        matches!(&shape.shape, Shape::Text(text) if text.galley.text() == "MIDI from · None")));
+    track_key(&mut ui, egui::Key::Escape, Modifiers::NONE);
+
+    click(&mut ui, vocals, command());
+    let selection = right_click(&mut ui, vocals);
+    assert!(selection.shapes.iter().any(
+        |shape| matches!(&shape.shape, Shape::Text(text) if text.galley.text() == "2 tracks")
+    ));
+    click(
+        &mut ui,
+        bounds(control(&selection, "Delete tracks").1).center(),
+        Modifiers::NONE,
+    );
+    assert_eq!(names(&ui), ["Outside"]);
+    track_key(&mut ui, egui::Key::Z, command());
+    assert_eq!(manifest(&ui), &before);
+}
+
+#[test]
+fn f1933_show_in_modular_opens_the_clicked_tracks_diagram_from_global() {
+    let mut ui = project(json!([
+        {"type":0,"name":"Outside"},
+        {"type":1,"name":"Lead","devices":[{"name":"Lead Gain","builtinKind":4}]}
+    ]));
+    let initial = ui.frame(vec![]);
+    let before = manifest(&ui).clone();
+    let outside = ui.workspace().session.track_id(0).unwrap();
+    let lead = ui.workspace().session.track_id(1).unwrap();
+    click(
+        &mut ui,
+        bounds(control(&initial, "Modular").1).center(),
+        Modifiers::NONE,
+    );
+    for (view, view_label) in [
+        (crate::View::Arrangement, "Arrangement"),
+        (crate::View::Session, "Session"),
+    ] {
+        ui.app.dispatch(Action::SelectTrack(outside), &ui.ctx);
+        let frame = ui.frame(vec![]);
+        click(
+            &mut ui,
+            bounds(control(&frame, "Routing graph").1).center(),
+            Modifiers::NONE,
+        );
+        let global = ui.frame(vec![]);
+        control(&global, "Outside · Output");
+
+        click(
+            &mut ui,
+            bounds(control(&global, view_label).1).center(),
+            Modifiers::NONE,
+        );
+        assert!(ui.app.view == view);
+        let headers = ui.frame(vec![]);
+        let header = row(&headers, "Lead");
+        let menu = right_click(
+            &mut ui,
+            if view == crate::View::Arrangement {
+                title(header)
+            } else {
+                header.center()
+            },
+        );
+        click(
+            &mut ui,
+            bounds(control(&menu, "Show in Modular").1).center(),
+            Modifiers::NONE,
+        );
+        let track = ui.frame(vec![]);
+        control(&track, "Bypass Lead Gain");
+        assert!(
+            !track
+                .platform_output
+                .accesskit_update
+                .unwrap()
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Outside · Output"),)
+        );
+        assert_eq!(ui.workspace().selected_track(), Some(lead));
+    }
+    assert_eq!(manifest(&ui), &before);
+}
+
+#[test]
+fn f1933_ungroup_keeps_the_open_menus_target_and_consumes_focused_space() {
+    let mut ui = project(json!([
+        {"type":3,"name":"Folder A"},
+        {"type":1,"name":"Lead A","groupId":0},
+        {"type":3,"name":"Folder B"},
+        {"type":1,"name":"Lead B","groupId":2}
+    ]));
+    let initial = ui.frame(vec![]);
+    right_click(&mut ui, title(row(&initial, "Folder A")));
+    let other = ui.workspace().session.track_id(2).unwrap();
+    ui.app.dispatch(Action::SelectTrack(other), &ui.ctx);
+    let menu = ui.frame(vec![]);
+    assert_eq!(ui.workspace().selected_track(), Some(other));
+    assert!(paints(&menu, |shape, _| matches!(
+        shape, Shape::Text(text) if text.galley.text() == "Folder A · Group · 1"
+    )));
+    let ungroup = control(&menu, "Ungroup").0;
+    let focused = ui.frame(vec![Event::AccessKitActionRequest(
+        egui::accesskit::ActionRequest {
+            target: ungroup,
+            action: egui::accesskit::Action::Focus,
+            data: None,
+        },
+    )]);
+    assert_eq!(
+        focused.platform_output.accesskit_update.unwrap().focus,
+        ungroup
+    );
+    assert!(crate::workspace_ui::project_control_focused(&ui.ctx));
+
+    let _ = ui.ctx.run(
+        egui::RawInput {
+            events: vec![key(egui::Key::Space, Modifiers::NONE, false)],
+            screen_rect: Some(ui.screen),
+            ..Default::default()
+        },
+        |ctx| {
+            let mut actions = Vec::new();
+            ui.app.shortcuts(ctx, &mut actions);
+            assert!(
+                !actions
+                    .iter()
+                    .any(|action| matches!(action, Action::PlayStop))
+            );
+            ui.app.draw(ctx, &mut actions);
+            for action in actions {
+                ui.app.dispatch(action, ctx);
+            }
+        },
+    );
+    assert_eq!(names(&ui), ["Lead A", "Folder B", "Lead B"]);
+    assert_eq!(parent(manifest(&ui), "Lead A"), None);
+    assert_eq!(parent(manifest(&ui), "Lead B"), Some("Folder B"));
+}
+
+#[test]
+fn f1933_rename_shortcut_uses_the_open_menus_single_track() {
+    let mut ui = project(json!([
+        {"type":0,"name":"Vocals"},
+        {"type":1,"name":"Lead"}
+    ]));
+    let before = manifest(&ui).clone();
+    let initial = ui.frame(vec![]);
+    let vocals = title(row(&initial, "Vocals"));
+    let lead = title(row(&initial, "Lead"));
+    let vocals_id = ui.workspace().session.track_id(0).unwrap();
+    let lead_id = ui.workspace().session.track_id(1).unwrap();
+
+    click(&mut ui, vocals, Modifiers::NONE);
+    click(&mut ui, lead, command());
+    let menu = right_click(&mut ui, vocals);
+    assert!(paints_text(&menu, "2 tracks", ui.screen));
+    track_key(&mut ui, egui::Key::F2, Modifiers::NONE);
+    assert!(ui.app.modal.is_none());
+    assert!(egui::Popup::is_any_open(&ui.ctx));
+    track_key(&mut ui, egui::Key::Escape, Modifiers::NONE);
+
+    click(&mut ui, vocals, Modifiers::NONE);
+    let menu = right_click(&mut ui, vocals);
+    assert_eq!(
+        control(&menu, "Rename track…").1.keyboard_shortcut(),
+        Some("F2")
+    );
+    ui.app.dispatch(Action::SelectTrack(lead_id), &ui.ctx);
+    assert_eq!(ui.workspace().selected_track(), Some(lead_id));
+    track_key(&mut ui, egui::Key::F2, Modifiers::NONE);
+    assert!(
+        matches!(&ui.app.modal, Some(crate::Modal::Rename {track, value, ..})
+        if *track == vocals_id && value == "Vocals")
+    );
+    assert!(!egui::Popup::is_any_open(&ui.ctx));
+    assert_eq!(manifest(&ui), &before);
+}
+
+#[test]
+fn f1933_undo_and_rename_together_cannot_rename_a_different_track() {
+    let mut ui = project(json!([{"type":0,"name":"Existing"}]));
+    let existing = ui.workspace().session.track_id(0).unwrap();
+    let stamp = ui.workspace().session.stamp();
+    ui.app.dispatch(
+        Action::AddTrack(
+            stamp,
+            AddTrack {
+                kind: add_track::NewTrack::Audio,
+                after: Some(existing),
+            },
+        ),
+        &ui.ctx,
+    );
+    let added = ui.workspace().session.track_id(1).unwrap();
+    let title_text = ui.workspace().song.track(added).unwrap().title.clone();
+    let output = ui.frame(vec![]);
+    right_click(&mut ui, title(row(&output, &title_text)));
+    assert!(egui::Popup::is_any_open(&ui.ctx));
+    ui.app.dispatch(Action::SelectTrack(existing), &ui.ctx);
+
+    ui.frame_with_modifiers(
+        vec![
+            key(egui::Key::Z, command(), false),
+            key(egui::Key::F2, Modifiers::NONE, false),
+        ],
+        command(),
+    );
+    assert_eq!(names(&ui), ["Existing"]);
+    assert!(ui.app.modal.is_none());
+    assert!(!egui::Popup::is_any_open(&ui.ctx));
+
+    ui.frame_with_modifiers(
+        vec![
+            Event::Key {
+                key: egui::Key::Z,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: command(),
+            },
+            Event::Key {
+                key: egui::Key::F2,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        Modifiers::NONE,
+    );
+    track_key(&mut ui, egui::Key::F2, Modifiers::NONE);
+    assert!(
+        matches!(&ui.app.modal, Some(crate::Modal::Rename {track, value, ..})
+        if *track == existing && value == "Existing")
+    );
+}
+
+#[test]
+fn f1933_short_viewport_scrollbar_trough_leaves_delete_reachable() {
+    let mut ui = project(json!([{"type":0,"name":"Vocals"}]));
+    ui.screen = Rect::from_min_size(Pos2::ZERO, vec2(760.0, 310.0));
+    ui.ctx
+        .style_mut(|style| style.spacing.scroll.floating = false);
+    let frame = |ui: &mut Harness, events| {
+        ui.ctx.run(
+            egui::RawInput {
+                events,
+                screen_rect: Some(ui.screen),
+                ..Default::default()
+            },
+            |ctx| {
+                let mut actions = Vec::new();
+                ui.app.timeline(ctx, &mut actions);
+                for action in actions {
+                    ui.app.dispatch(action, ctx);
+                }
+            },
+        )
+    };
+    let initial = frame(&mut ui, vec![]);
+    let anchor = title(row(&initial, "Vocals"));
+    for pressed in [true, false] {
+        frame(
+            &mut ui,
+            vec![
+                Event::PointerMoved(anchor),
+                Event::PointerButton {
+                    pos: anchor,
+                    button: PointerButton::Secondary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+    }
+    let menu = frame(&mut ui, vec![]);
+    assert!(egui::Popup::is_any_open(&ui.ctx));
+    assert!(!paints_text(&menu, "Delete tracks", ui.screen));
+    let trough = menu
+        .shapes
+        .iter()
+        .find_map(|clipped| match &clipped.shape {
+            Shape::Rect(shape)
+                if (shape.rect.height() - 286.0).abs() < 2.0
+                    && shape.rect.width() > 1.0
+                    && shape.rect.width() < 24.0 =>
+            {
+                Some(shape.rect)
+            }
+            _ => None,
+        })
+        .expect("the painted scrollbar trough");
+    let scroll = pos2(trough.center().x, trough.bottom() - 3.0);
+    frame(&mut ui, vec![Event::PointerMoved(scroll)]);
+    for pressed in [true, false] {
+        frame(&mut ui, vec![pointer(scroll, pressed)]);
+    }
+
+    let end = frame(&mut ui, vec![]);
+    assert!(egui::Popup::is_any_open(&ui.ctx));
+    assert!(paints_text(&end, "Delete tracks", ui.screen));
+    let delete = bounds(control(&end, "Delete tracks").1).center();
+    frame(
+        &mut ui,
+        vec![Event::PointerMoved(delete), pointer(delete, true)],
+    );
+    frame(&mut ui, vec![pointer(delete, false)]);
+    assert!(!egui::Popup::is_any_open(&ui.ctx));
+    assert!(names(&ui).is_empty());
+}
+
+#[test]
+fn f1933_session_header_delete_targets_the_group_and_is_undoable() {
+    let mut ui = project(json!([
+        {"type":0,"name":"Outside"},
+        {"type":3,"name":"Folder","colorIndex":2},
+        {"type":1,"name":"Lead","groupId":1}
+    ]));
+    ui.app.view = crate::View::Session;
+    let before = manifest(&ui).clone();
+    let initial = ui.frame(vec![]);
+    let group = row(&initial, "Folder").center();
+    let menu = right_click(&mut ui, group);
+    for label in ["Folder · Group · 2", "Rename track…", "Add track"] {
+        assert!(
+            paints(&menu, |shape, _| matches!(
+                shape, Shape::Text(text) if text.galley.text() == label
+            )),
+            "{label}"
+        );
+    }
+    let delete = bounds(control(&menu, "Delete group and its tracks").1).center();
+    click(&mut ui, delete, Modifiers::NONE);
+    assert_eq!(names(&ui), ["Outside"]);
+    track_key(&mut ui, egui::Key::Z, command());
+    assert_eq!(manifest(&ui), &before);
+}
+
 #[test]
 fn f1933_header_colors_store_shades_for_a_selection_and_undo_together() {
     let mut ui = project(json!([
@@ -581,21 +996,7 @@ fn f1933_header_colors_store_shades_for_a_selection_and_undo_together() {
     click(&mut ui, title(row(&initial, "First")), Modifiers::NONE);
     let second = title(row(&initial, "Second"));
     click(&mut ui, second, command());
-    let context_menu = |ui: &mut Harness| {
-        for pressed in [true, false] {
-            ui.frame(vec![
-                Event::PointerMoved(second),
-                Event::PointerButton {
-                    pos: second,
-                    button: PointerButton::Secondary,
-                    pressed,
-                    modifiers: Modifiers::NONE,
-                },
-            ]);
-        }
-        ui.frame(vec![])
-    };
-    let choices = context_menu(&mut ui);
+    let choices = right_click(&mut ui, second);
     use egui::accesskit::{Action, ActionRequest, Role, Toggled};
     let tree = choices.platform_output.accesskit_update.as_ref().unwrap();
     let palette: Vec<_> = tree
@@ -637,7 +1038,7 @@ fn f1933_header_colors_store_shades_for_a_selection_and_undo_together() {
     assert_eq!(reopened.manifest()["tracks"][0]["colorIndex"], 26);
     assert_eq!(reopened.manifest()["tracks"][1]["colorIndex"], 26);
 
-    let choices = context_menu(&mut ui);
+    let choices = right_click(&mut ui, second);
     let (_, selected) = control(&choices, "Color 9 (Dark)");
     assert_eq!(selected.toggled(), Some(Toggled::True));
     let auto = bounds(control(&choices, "Automatic").1).center();

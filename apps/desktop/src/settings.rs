@@ -702,6 +702,13 @@ impl Language {
             "Duplicate tracks" => "トラックを複製",
             "Delete tracks" => "トラックを削除",
             "Group tracks" => "トラックをグループ化",
+            "Ungroup" => "グループ解除",
+            "Remove from group" => "グループから外す",
+            "{count} tracks" => "{count} トラック",
+            "Show in Modular" => "モジュラーで表示",
+            "Record input" => "録音入力",
+            "Automation lane" => "オートメーションレーン",
+            "Delete group and its tracks" => "グループとそのトラックを削除",
             "Track color" => "トラックの色",
             "Automatic" => "自動",
             "Teal" => "青緑",
@@ -1312,6 +1319,7 @@ impl Language {
             "Exporting stems…" => "ステムを書き出し中…",
             "Could not export audio" => "音声を書き出せませんでした",
             "Retry" => "再試行",
+            "Processing…" => "処理中…",
             "Importing audio…" => "音声を読み込み中…",
             "Audio conversion is in progress" => "音声を変換中です",
             "Converting audio" => "音声を変換中",
@@ -2013,7 +2021,7 @@ impl Page {
             Page::Appearance => appearance_editor.show(ui, draft, catalog_themes),
             Page::Midi => {
                 let mpe = &mut draft.midi_mpe;
-                ui.checkbox(&mut mpe.enabled, tr("Enable MPE input"));
+                settings_switch(ui, &mut mpe.enabled, tr("Enable MPE input"));
                 ui.add_enabled_ui(mpe.enabled, |ui| {
                     let range_label = ui.label(tr("Per-note bend range"));
                     let label =
@@ -2038,7 +2046,7 @@ impl Page {
                 ui.label(tr("Gamepad input is available on macOS."));
             }
             Page::Connection(page @ ConnectionPage::Gamepads) => {
-                ui.checkbox(&mut draft.gamepad_enabled, tr("Enable gamepad input"));
+                settings_switch(ui, &mut draft.gamepad_enabled, tr("Enable gamepad input"));
                 connection_panel(page, ui, draft);
             }
             Page::Connection(page) => connection_panel(page, ui, draft),
@@ -2096,25 +2104,30 @@ impl Page {
                         tr("Single click"),
                     );
                 });
-                ui.checkbox(
+                settings_switch(
+                    ui,
                     &mut draft.piano_roll_label_all_notes,
                     tr("Label every note in the piano roll"),
                 );
-                ui.checkbox(
+                settings_switch(
+                    ui,
                     &mut draft.detached_clip_show_devices,
                     tr("Show devices in the detached clip editor"),
                 );
-                ui.checkbox(
+                settings_switch(
+                    ui,
                     &mut draft.fade_audio_on_split,
                     tr("Fade audio clips when splitting"),
                 );
-                ui.checkbox(
+                settings_switch(
+                    ui,
                     &mut draft.open_detail_on_select,
                     tr("Open the detail panel when you select a track or clip"),
                 );
             }
             Page::Library => {
-                ui.checkbox(
+                settings_switch(
+                    ui,
                     &mut draft.record_version_history,
                     tr("Record a version on save"),
                 );
@@ -2125,6 +2138,65 @@ impl Page {
             Page::Graphics => unreachable!("Graphics uses the active renderer"),
         }
     }
+}
+
+pub(crate) fn settings_switch(ui: &mut egui::Ui, on: &mut bool, label: &str) -> egui::Response {
+    let track = egui::Id::new("settings-switch-track");
+    let mut row = egui::AtomLayout::new((egui::Atom::custom(track, [28.0, 16.0]), label))
+        .gap(10.0)
+        .min_size(egui::vec2(28.0, 24.0))
+        .wrap_mode(egui::TextWrapMode::Wrap)
+        .sense(egui::Sense::click())
+        .allocate(ui);
+    if row.response.clicked() {
+        *on = !*on;
+        row.response.mark_changed();
+    }
+    row.response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *on, label)
+    });
+    ui.ctx().accesskit_node_builder(row.response.id, |node| {
+        node.set_role(egui::accesskit::Role::Switch)
+    });
+
+    if !ui.is_rect_visible(row.response.rect) {
+        return row.response;
+    }
+    let style = ui.style();
+    let visuals = style.interact(&row.response);
+    let palette = ui.visuals();
+    row.fallback_text_color = visuals.text_color();
+    let track_fill = if *on {
+        palette.weak_text_color()
+    } else {
+        palette.extreme_bg_color
+    };
+    let knob_fill = if *on {
+        palette.panel_fill
+    } else {
+        palette.weak_text_color()
+    };
+    let outline = if row.response.has_focus() {
+        palette.selection.stroke
+    } else {
+        visuals.bg_stroke
+    };
+    let row = row.paint(ui);
+    if let Some(track) = row.rect(track) {
+        let knob_x = if *on {
+            track.right() - 8.0
+        } else {
+            track.left() + 8.0
+        };
+        let knob = egui::Rect::from_center_size(
+            egui::pos2(knob_x, track.center().y),
+            egui::Vec2::splat(12.0),
+        );
+        ui.painter()
+            .rect(track, 3, track_fill, outline, egui::StrokeKind::Inside);
+        ui.painter().rect_filled(knob, 2, knob_fill);
+    }
+    row.response
 }
 
 fn settings_page_button(
@@ -2278,10 +2350,10 @@ fn midi_input_choices(
             label.to_owned()
         };
         if ui
-            .add_enabled(
-                available || selected,
-                egui::Checkbox::new(&mut selected, label),
-            )
+            .add_enabled_ui(available || selected, |ui| {
+                settings_switch(ui, &mut selected, &label)
+            })
+            .inner
             .changed()
         {
             draft.set_performance_midi_input(id, selected);
@@ -2731,7 +2803,8 @@ impl Settings {
                                     &mut draft.plugin_visibility,
                                 );
                                 ui.separator();
-                                let setting = ui.checkbox(
+                                let setting = settings_switch(
+                                    ui,
                                     &mut draft.open_plugin_editor_on_insert,
                                     tr("Open plug-in editor on insert"),
                                 );
@@ -3113,6 +3186,98 @@ mod tests {
     }
 
     #[test]
+    fn f1984_large_switch_wraps_and_responds_to_keyboard_and_label_click() {
+        use egui::accesskit::{Role, Toggled};
+
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        theme::install_offscreen(&ctx, false);
+        let label = "Open the detail panel when you select a track or clip";
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(146.0, 160.0));
+        let mut on = false;
+        let mut frame = |events: Vec<Event>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        settings_switch(ui, &mut on, label);
+                    });
+                },
+            )
+        };
+        let output = frame(vec![]);
+        let update = output.platform_output.accesskit_update.as_ref().unwrap();
+        let (id, node) = update
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(label))
+            .unwrap();
+        assert_eq!(node.role(), Role::Switch);
+        assert_eq!(node.toggled(), Some(Toggled::False));
+        let bounds = node.bounds().unwrap();
+        assert!(bounds.x1 <= f64::from(screen.right()));
+        assert!(bounds.y1 - bounds.y0 > 24.0);
+
+        let rect_for_size = |output: &egui::FullOutput, size| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(rect) if rect.rect.size() == size => Some(rect.rect),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let track = rect_for_size(&output, egui::vec2(28.0, 16.0));
+        let left_knob = rect_for_size(&output, egui::vec2(12.0, 12.0));
+        assert!(left_knob.center().x < track.center().x);
+
+        let key = |key| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let focused = frame(vec![key(Key::Tab)])
+            .platform_output
+            .accesskit_update
+            .unwrap();
+        assert_eq!(focused.focus, *id);
+        let output = frame(vec![key(Key::Space)]);
+        let state = |output: &egui::FullOutput| {
+            output
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter()
+                .find(|(node_id, _)| node_id == id)
+                .unwrap()
+                .1
+                .toggled()
+        };
+        assert_eq!(state(&output), Some(Toggled::True));
+        let right_knob = rect_for_size(&output, egui::vec2(12.0, 12.0));
+        assert!(right_knob.center().x > track.center().x);
+
+        let pos = egui::pos2(track.right() + 12.0, track.center().y);
+        let click = |pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(vec![Event::PointerMoved(pos), click(true)]);
+        assert_eq!(state(&frame(vec![click(false)])), Some(Toggled::False));
+    }
+
+    #[test]
     fn f0120_transport_time_preference_defaults_to_bars_and_roundtrips() {
         let mut storage = Store("(classic:true)".into());
         let mut preferences = Preferences::load(Some(&storage));
@@ -3191,6 +3356,17 @@ mod tests {
 
         let first = frame(&mut settings, vec![]);
         let midi = click(&mut settings, &first, "MIDI");
+        let midi_accessibility = midi.platform_output.accesskit_update.as_ref().unwrap();
+        for (label, state) in [
+            ("Enable MPE input", accesskit::Toggled::True),
+            ("Test keyboard", accesskit::Toggled::False),
+        ] {
+            assert!(midi_accessibility.nodes.iter().any(|(_, node)| {
+                node.label() == Some(label)
+                    && node.role() == accesskit::Role::Switch
+                    && node.toggled() == Some(state)
+            }));
+        }
         let ranges = click(&mut settings, &midi, "±48 semitones");
         let selected = click(&mut settings, &ranges, "±96 semitones");
         assert_eq!(

@@ -7,6 +7,77 @@ use super::Encoder;
 use super::arturia::is_minilab_wheel;
 use super::high_resolution::{Address, Nrpn, nrpn_packet};
 
+const GESTURE_IDLE_MS: i64 = 600;
+const MAX_GESTURE_EVENTS: usize = 1024;
+
+pub(super) struct Capture<T> {
+    since: u64,
+    last: Option<u64>,
+    signals: Vec<Signal>,
+    interrupted: bool,
+    pub requested: Option<T>,
+}
+
+impl<T> Capture<T> {
+    pub fn new(since: u64) -> Self {
+        Self {
+            since,
+            last: None,
+            signals: Vec::new(),
+            interrupted: false,
+            requested: None,
+        }
+    }
+
+    pub fn record(&mut self, signal: Signal, timestamp: u64) {
+        if self.interrupted
+            || timestamp < self.since
+            || self.last.is_some_and(|last| timestamp < last)
+            || !signal.learnable()
+        {
+            return;
+        }
+        if self.last.is_some_and(|last| {
+            ndms_io::midi_host_delta_frames(last, timestamp, 1000)
+                .is_ok_and(|elapsed| elapsed >= GESTURE_IDLE_MS)
+        }) {
+            if self.requested.is_some() {
+                self.interrupt();
+                return;
+            }
+            self.signals.clear();
+        }
+        if self.signals.len() == MAX_GESTURE_EVENTS {
+            self.interrupt();
+            return;
+        }
+        self.last = Some(timestamp);
+        self.signals.push(signal);
+    }
+
+    #[cfg(test)]
+    pub fn timestamp(&self) -> u64 {
+        self.last.unwrap_or(self.since)
+    }
+
+    pub fn active(&self) -> bool {
+        !self.interrupted
+    }
+
+    pub fn interrupt(&mut self) {
+        self.interrupted = true;
+        self.requested = None;
+    }
+
+    pub fn candidate(&self, port: &str) -> Candidate {
+        if self.interrupted {
+            Candidate::Interrupted
+        } else {
+            classify(&self.signals, port)
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Candidate {
     Empty,
@@ -50,25 +121,7 @@ pub(super) fn classify(signals: &[Signal], port: &str) -> Candidate {
             .enumerate()
             .all(|(i, &count)| count == 0 || nrpn_packet(i as u8))
     {
-        let mut state = Nrpn::default();
-        let mut parameter = None;
-        for signal in signals {
-            let number = signal.control.number;
-            if !state.select(number, signal.feedback_value())
-                && let Some(selected) = state.parameter()
-            {
-                if parameter.is_some_and(|previous| previous != selected) {
-                    return Candidate::Multiple;
-                }
-                parameter = Some(selected);
-            }
-        }
-        return parameter.map_or(Candidate::Empty, |parameter| {
-            Candidate::Single(
-                Address::Nrpn { channel, parameter },
-                Some(Encoder::Absolute),
-            )
-        });
+        return classify_nrpn(signals, channel);
     }
 
     if unique == 2 && number < 64 {
@@ -94,6 +147,36 @@ pub(super) fn classify(signals: &[Signal], port: &str) -> Candidate {
         first.control.into(),
         encoder(&values, port, channel, number),
     )
+}
+
+fn classify_nrpn(signals: &[Signal], channel: u8) -> Candidate {
+    let mut state = Nrpn::default();
+    let mut awaiting_data = false;
+    let mut parameter = None;
+    for signal in signals {
+        let number = signal.control.number;
+        let value = signal.feedback_value();
+        if state.select(number, value) {
+            awaiting_data = matches!(number, 98 | 99);
+        } else if matches!(number, 6 | 96 | 97)
+            && let Some(selected) = state.parameter()
+        {
+            if parameter.is_some_and(|previous| previous != selected) {
+                return Candidate::Multiple;
+            }
+            parameter = Some(selected);
+            awaiting_data = false;
+        }
+    }
+    if awaiting_data {
+        return Candidate::Empty;
+    }
+    parameter.map_or(Candidate::Empty, |parameter| {
+        Candidate::Single(
+            Address::Nrpn { channel, parameter },
+            Some(Encoder::Absolute),
+        )
+    })
 }
 
 fn encoder(values: &[u8], port: &str, channel: u8, number: u8) -> Option<Encoder> {

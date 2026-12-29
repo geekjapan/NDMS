@@ -24,6 +24,19 @@ fn prepare(host: &ScriptHost, session: &ProjectSession, source: &str) -> ScriptR
     host.prepare(session, source, json!({})).unwrap()
 }
 
+fn share_mappings(run: ScriptRun) -> ScriptRun {
+    run.with_shared_live(
+        json!({"controller":{
+            "devices":[{"uid":UID}],"controllers":[],"profiles":{},"activity":[],"focus":{},
+            "mappings":[{"index":0,"control":"Pan","selectedInput":true},
+                        {"index":1,"control":"Test port","selectedInput":false}]
+        }})
+        .to_string(),
+        |_| true,
+    )
+    .unwrap()
+}
+
 #[test]
 fn isolated_controller_operations_are_typed_standalone_requests() {
     use MidiControllerAction::*;
@@ -79,6 +92,27 @@ fn isolated_controller_operations_are_typed_standalone_requests() {
             json!(["armed"]),
         ),
         (
+            "set_midi_mapping_range",
+            "{index:nota.get_midi_mappings()[0].index,rangeMin:0.125,rangeMax:0.875,invert:true}",
+            SetMappingRange {
+                index: 0,
+                min: 0.125,
+                max: 0.875,
+                invert: true,
+            },
+            "change",
+            "change",
+            json!(["index", "invert", "rangeMax", "rangeMin"]),
+        ),
+        (
+            "remove_midi_mapping",
+            "{index:nota.get_midi_mappings()[0].index}",
+            RemoveMapping(0),
+            "destroy",
+            "destroy",
+            json!(["index"]),
+        ),
+        (
             "clear_midi_mappings",
             "",
             ClearMappings,
@@ -109,9 +143,20 @@ fn isolated_controller_operations_are_typed_standalone_requests() {
         "#
         );
         let run = || {
-            prepare(&host, &session, &source)
-                .with_midi_controller_controls(stamp, UID.into(), true, Arc::downgrade(&lease))
-                .unwrap()
+            let run = prepare(&host, &session, &source);
+            let run = if action.mapping_index().is_some() {
+                share_mappings(run)
+            } else {
+                run
+            };
+            run.with_midi_controller_controls(
+                stamp,
+                UID.into(),
+                true,
+                Some(1),
+                Arc::downgrade(&lease),
+            )
+            .unwrap()
         };
         let first = host.execute(run(), &cancel).unwrap();
         let second = host.execute(run(), &cancel).unwrap();
@@ -124,12 +169,18 @@ fn isolated_controller_operations_are_typed_standalone_requests() {
                 Ok(())
             })
             .unwrap();
+        let expected = action.mapping_index().map(|_| true);
+        let reads = if expected.is_some() {
+            "function"
+        } else {
+            "undefined"
+        };
         assert_eq!(applied, [action]);
         assert_eq!(
             result.result,
             json!({
-                "safety": safety, "fields": fields, "value": null,
-                "reads": "undefined", "simulate": "undefined"
+                "safety": safety, "fields": fields, "value": expected,
+                "reads": reads, "simulate": "undefined"
             })
         );
         assert_eq!(session.stamp(), stamp);
@@ -145,6 +196,26 @@ fn isolated_controller_operations_reject_other_scopes_and_stale_grants() {
     let lease = Arc::new(());
     let cancel = Cancellation::default();
     for (source, remove) in [
+        (
+            r#"tool({can:"change",run(){nota.remove_midi_mapping({index:0});}});"#,
+            true,
+        ),
+        (
+            r#"tool({can:"destroy",run(){nota.remove_midi_mapping({index:0});}});"#,
+            false,
+        ),
+        (
+            r#"tool({can:"change",run(){nota.set_midi_mapping_range({index:0,rangeMin:0,rangeMax:1.01,invert:true});}});"#,
+            true,
+        ),
+        (
+            r#"tool({can:"destroy",run(){nota.remove_midi_mapping({index:0.5});}});"#,
+            true,
+        ),
+        (
+            r#"tool({can:"destroy",run(){nota.remove_midi_mapping({index:0});nota.clear_midi_activity();}});"#,
+            true,
+        ),
         (
             r#"tool({can:"read",run(){try { nota.set_midi_learn({armed:true}); } catch {} }});"#,
             true,
@@ -195,8 +266,14 @@ fn isolated_controller_operations_reject_other_scopes_and_stale_grants() {
             true,
         ),
     ] {
-        let run = prepare(&host, &session, source)
-            .with_midi_controller_controls(stamp, UID.into(), remove, Arc::downgrade(&lease))
+        let run = share_mappings(prepare(&host, &session, source))
+            .with_midi_controller_controls(
+                stamp,
+                UID.into(),
+                remove,
+                Some(1),
+                Arc::downgrade(&lease),
+            )
             .unwrap();
         assert!(host.execute(run, &cancel).is_err(), "{source}");
     }
@@ -204,7 +281,7 @@ fn isolated_controller_operations_reject_other_scopes_and_stale_grants() {
     let source = r#"tool({can:"change",run(){return nota.clear_midi_activity();}});"#;
     let stage = |lease| {
         let run = prepare(&host, &session, source)
-            .with_midi_controller_controls(stamp, UID.into(), false, lease)
+            .with_midi_controller_controls(stamp, UID.into(), false, None, lease)
             .unwrap();
         host.execute(run, &cancel).unwrap()
     };
@@ -225,4 +302,65 @@ fn isolated_controller_operations_reject_other_scopes_and_stale_grants() {
         host.commit_midi_controller_action(&mut session, old_project, &cancel, no_effect)
             .is_err()
     );
+}
+
+#[test]
+fn indexed_mappings_reject_unshared_reads_and_report_missing_indices_without_mutation() {
+    let host = ScriptHost::new(Path::new(env!("CARGO_BIN_EXE_ndms-script-host"))).unwrap();
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let stamp = session.stamp();
+    let lease = Arc::new(());
+    let cancel = Cancellation::default();
+    for (count, shared, source, expected) in [
+        (
+            Some(1),
+            false,
+            r#"tool({can:"destroy",run(){return [typeof nota.remove_midi_mapping,typeof nota.set_midi_mapping_range]}});"#,
+            json!(["undefined", "undefined"]),
+        ),
+        (
+            None,
+            true,
+            r#"tool({can:"destroy",run(){return [typeof nota.remove_midi_mapping,typeof nota.set_midi_mapping_range,nota.list().some(t=>t.name==="remove_midi_mapping")]}});"#,
+            json!(["undefined", "undefined", false]),
+        ),
+        (
+            Some(1),
+            true,
+            r#"tool({can:"destroy",run(){return [nota.remove_midi_mapping({index:-1}),nota.set_midi_mapping_range({index:1,rangeMin:0,rangeMax:1,invert:false}),nota.get_midi_mappings()[1].selectedInput,nota.remove_midi_mapping({index:nota.get_midi_mappings()[1].index})]}});"#,
+            json!([false, false, false, false]),
+        ),
+    ] {
+        let run = prepare(&host, &session, source);
+        let run = if shared {
+            share_mappings(run)
+        } else {
+            run.with_shared_live("{}".into(), |_| true).unwrap()
+        };
+        let run = run
+            .with_midi_controller_controls(stamp, UID.into(), true, count, Arc::downgrade(&lease))
+            .unwrap();
+        let staged = host.execute(run, &cancel).unwrap();
+        assert!(staged.midi_controller_action().is_none());
+        assert_eq!(
+            host.commit(&mut session, staged, &cancel).unwrap().result,
+            expected
+        );
+        assert_eq!(session.stamp(), stamp);
+    }
+    let run = share_mappings(prepare(&host,&session,
+        r#"tool({can:"destroy",run(){return [nota.set_midi_mapping_range({index:0,rangeMin:0,rangeMax:1,invert:false}),nota.remove_midi_mapping({index:-1})]}});"#))
+        .with_midi_controller_controls(stamp, UID.into(), true, Some(1), Arc::downgrade(&lease))
+        .unwrap();
+    let staged = host.execute(run, &cancel).unwrap();
+    let committed = host
+        .commit_midi_controller_action(&mut session, staged, &cancel, &mut |_, action| {
+            assert!(matches!(
+                action,
+                MidiControllerAction::SetMappingRange { index: 0, .. }
+            ));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(committed.result, json!([true, false]));
 }

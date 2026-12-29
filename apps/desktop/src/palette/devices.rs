@@ -773,7 +773,7 @@ impl Desktop {
             self.device_editor
                 .select_palette_device(stamp, track, device);
         }
-        if self.view != View::Modular {
+        if palette.modular.is_none() {
             self.show_devices_detail();
         }
         let message = format!("Applied {}", insert.item.name);

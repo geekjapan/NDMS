@@ -412,6 +412,7 @@ enum Action {
     SelectMixerMaster(u64),
     OpenMixerDevices(u64, TrackId, Option<ndms_session::DeviceId>),
     Rename,
+    RenameTrack(TrackId),
     DeviceWindow,
     OutputBuffer(Option<u32>),
     ResetDropouts,
@@ -1487,7 +1488,7 @@ impl Desktop {
         match adopted {
             Ok(()) => {
                 self.dirty_since = None;
-                self.browser.cancel_or_reset();
+                self.browser.reset_for_saved_copy();
                 self.scripts.reset();
                 workspace.assets.refresh(workspace.session.document(), ctx);
                 workspace.refresh();
@@ -1498,6 +1499,8 @@ impl Desktop {
                     self.studio
                         .keep_held_slot_after_routing(workspace.session.stamp());
                 }
+                self.browser
+                    .poll_import_graph(ctx, &workspace.session, &self.playback);
                 let layout = self.studio.save_routing_layout(&workspace.session);
                 let arrangement_layout = workspace.arrangement.save_layout(&path, &workspace.song);
                 if let Some(before) = &assistant_previous {
@@ -1895,6 +1898,8 @@ impl Desktop {
             self.studio
                 .keep_held_slot_after_routing(workspace.session.stamp());
         }
+        self.browser
+            .poll_import_graph(ctx, &workspace.session, &self.playback);
         self.notice = None;
         if workspace.session.is_dirty() {
             let now = Instant::now();
@@ -3204,12 +3209,7 @@ impl Desktop {
             }
             Action::Script(action) => {
                 use ndms_scripts::ScriptSessionSelection;
-                let confirmation_allowed = self.scripts_visible
-                    && !self.recording.busy()
-                    && self.pending_project_save.is_none()
-                    && self.modal.is_none()
-                    && self.export.is_none()
-                    && !self.exit_approved;
+                let confirmation_allowed = self.script_confirmation_allowed();
                 let confirming_history = self.scripts.confirming_history(&action);
                 if confirming_history {
                     if !confirmation_allowed
@@ -3261,26 +3261,11 @@ impl Desktop {
                 }
                 if let Some(request) = self.scripts.confirming_transport(&action) {
                     let allowed = confirmation_allowed
-                        && self.freeze.is_none()
-                        && !self.settings.is_open()
-                        && !self.parameter_recording_pending()
-                        && !self.tempo_recording.write_armed()
-                        && !self.strata_busy()
-                        && (matches!(
+                        && self.script_playback_allowed(matches!(
                             request,
                             ndms_scripts::PlaybackAction::Transport(TransportCommand::Stop)
-                        ) || (!self.playback.preparing && !self.playback.connecting_output()));
-                    let can_play = self.play_ready();
-                    if let Some(workspace) = &mut self.workspace {
-                        self.scripts.resolve_transport(
-                            &action,
-                            workspace,
-                            ctx,
-                            &mut self.playback,
-                            allowed,
-                            can_play,
-                        );
-                    }
+                        ));
+                    self.resolve_script_transport(&action, ctx, allowed);
                     return;
                 }
                 if let Some(workspace) = &mut self.workspace {
@@ -3818,16 +3803,28 @@ impl Desktop {
                     ctx.request_repaint();
                 }
             }
-            Action::Rename => {
+            Action::Rename | Action::RenameTrack(_) => {
+                let target = match action {
+                    Action::RenameTrack(track) => Some(track),
+                    _ => None,
+                };
                 if let Some(workspace) = &self.workspace
-                    && let Some(track) = workspace
-                        .arrangement
-                        .selection
-                        .and_then(|selection| workspace.song.track(selection.track))
+                    && let Some(id) = target.or_else(|| {
+                        workspace
+                            .arrangement
+                            .selection
+                            .map(|selection| selection.track)
+                    })
+                    && workspace.session.track_index(id).is_some()
+                    && let Some(track) = workspace.song.track(id)
                 {
+                    let value = track.title.clone();
+                    if target.is_some() {
+                        self.dispatch(Action::SelectTrack(id), ctx);
+                    }
                     self.modal = Some(Modal::Rename {
-                        track: track.id,
-                        value: track.title.clone(),
+                        track: id,
+                        value,
                         initial_focus: true,
                     });
                 }
@@ -3987,10 +3984,30 @@ impl Desktop {
         Some((previous, import))
     }
 
+    fn script_confirmation_allowed(&self) -> bool {
+        self.scripts_visible
+            && !self.show_welcome
+            && !self.clip_maximized
+            && !self.recording.busy()
+            && self.pending_project_save.is_none()
+            && self.modal.is_none()
+            && !self.operation_modal_active()
+            && !self.exit_approved
+    }
+
+    fn script_playback_allowed(&self, stopping: bool) -> bool {
+        !self.settings.is_open()
+            && !self.parameter_recording_pending()
+            && !self.tempo_recording.write_armed()
+            && !self.strata_busy()
+            && (stopping || (!self.playback.preparing && !self.playback.connecting_output()))
+    }
+
     fn poll_panels(&mut self, ctx: &Context) {
         let browser = self.poll_browser(ctx);
         // Browser actions can withdraw a preset without changing the project stamp.
         self.sync_script_views();
+        self.poll_script_voice(ctx);
         let (Some((previous, import)), Some(workspace)) = (browser, &mut self.workspace) else {
             return;
         };
@@ -4010,6 +4027,17 @@ impl Desktop {
         );
         if workspace.session.stamp() != previous {
             self.revision_changed(ctx);
+        }
+        if let Some(track) = self.browser.take_imported_track()
+            && let Some(workspace) = &mut self.workspace
+            && let Some(clip) = workspace
+                .session
+                .clip_id(track, ndms_session::ClipKind::Audio, 0)
+        {
+            workspace
+                .arrangement
+                .select_placed(std::iter::once((track, 0, clip)), false);
+            workspace.arrangement.reveal_track(track);
         }
         if let Some(track) = self.browser.take_factory_kit_track()
             && let Some(workspace) = &mut self.workspace
@@ -4256,6 +4284,9 @@ impl Desktop {
                 } else {
                     self.revision_changed(ctx);
                 }
+            } else {
+                self.browser
+                    .poll_import_graph(ctx, &workspace.session, &self.playback);
             }
             if let Some(result) = replacement {
                 self.device_editor.finish_custom_replacement(result);
@@ -4631,6 +4662,8 @@ impl Desktop {
             .and_then(|id| ctx.read_response(id))
             .is_some_and(|response| response.enabled() && response.sense.senses_click());
         let popup_open = egui::Popup::is_any_open(ctx);
+        let track_menu = arrangement::add_track::TrackMenu::active_context(ctx);
+        let mut rename_popup = None;
         let transport_overflow_open = workspace_ui::transport_overflow::is_open(ctx);
         let can_dismiss_welcome = self.show_welcome && !popup_open;
         if !self.show_welcome && browser_visible && self.workspace.is_some() && !popup_open {
@@ -4691,12 +4724,19 @@ impl Desktop {
             if can_toggle_clip && !popup_open && shortcuts.consume(input, MaximizeClip) {
                 actions.push(Action::ToggleClipMaximized);
             }
-            for (id, action) in WINDOW_SHORTCUTS
-                .into_iter()
-                .chain([(Rename, Action::Rename)])
-            {
+            for (id, action) in WINDOW_SHORTCUTS {
                 if shortcuts.consume(input, id) {
                     actions.push(action);
+                }
+            }
+            if shortcuts.consume(input, Rename) {
+                if let Some(menu) = track_menu {
+                    if let Some(track) = menu.rename_target {
+                        actions.push(Action::RenameTrack(track));
+                        rename_popup = Some(menu.popup);
+                    }
+                } else {
+                    actions.push(Action::Rename);
                 }
             }
             if let Some(workspace) = &mut self.workspace {
@@ -4814,6 +4854,9 @@ impl Desktop {
                 }
             }
         });
+        if let Some(popup) = rename_popup {
+            egui::Popup::close_id(ctx, popup);
+        }
         if !popup_open
             && !self.show_welcome
             && text_active.is_none()

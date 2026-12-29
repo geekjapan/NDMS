@@ -98,14 +98,18 @@ impl Desktop {
     }
 
     pub(super) fn show_audio_import_progress(&self, ui: &mut Ui, width: f32) -> bool {
-        if !self.browser.importing_audio() {
+        let label = if self.workspace.as_ref().is_some_and(|workspace| {
+            self.browser
+                .processing_audio_import(&workspace.session)
+                .is_some()
+        }) {
+            "Processing…"
+        } else if self.browser.importing_audio() {
+            "Importing audio…"
+        } else {
             return false;
-        }
-        let label = self
-            .settings
-            .preview()
-            .ui_language()
-            .text("Importing audio…");
+        };
+        let label = self.settings.preview().ui_language().text(label);
         ui.allocate_ui_with_layout(
             egui::vec2(width, 20.0),
             egui::Layout::left_to_right(egui::Align::Center),

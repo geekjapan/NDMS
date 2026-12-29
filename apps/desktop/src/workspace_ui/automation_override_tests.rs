@@ -216,6 +216,28 @@ fn automation_override_indicators_and_release_from_arrangement() {
 }
 
 #[test]
+fn f1952_transport_overflow_reenables_automation_when_its_toggle_is_shed() {
+    let mut harness = Harness::new(document());
+    harness.manual_overrides();
+    let narrow = 470.0;
+    let bar = harness.frame(narrow, vec![]).0;
+    assert!(node(&bar, "Automation").is_none());
+    assert!(node(&bar, "Re-enable automation (2)").is_some());
+    harness.frame(
+        narrow,
+        click(node(&bar, "More transport controls").unwrap()),
+    );
+    let menu = harness.frame(narrow, vec![]).0;
+    let automation = bounds(&menu, node(&menu, "Automation").unwrap());
+    let release = node(&menu, "Re-enable automation").unwrap();
+    assert!(bounds(&menu, release).y0 >= automation.y1);
+    let (_, actions) = harness.frame(narrow, click(release));
+    harness.dispatch_release(actions);
+    assert!(!harness.session().has_automation_overrides());
+    assert!(!egui::Popup::is_any_open(&harness.ctx));
+}
+
+#[test]
 fn automation_override_release_rejects_stale_lane_and_resets_on_replacement() {
     let mut harness = Harness::new(document());
     harness.manual_overrides();

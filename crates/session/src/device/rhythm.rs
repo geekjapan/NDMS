@@ -21,6 +21,14 @@ mod tail;
 use tail::{FX_LIMIT, Tail};
 pub use tail::{RhythmFx, RhythmMacro, RhythmMacroTarget};
 
+pub fn can_audition_rhythm(track: &Value) -> bool {
+    let instrument = &track["instrument"];
+    track["type"] == 1
+        && instrument["kind"] == 12
+        && instrument["bypassed"] != true
+        && (instrument["pluginId"].is_null() || instrument["pluginId"].as_str() == Some(""))
+}
+
 const VOICES: usize = 8;
 const BANKS: usize = 4;
 const STEPS: usize = 16;

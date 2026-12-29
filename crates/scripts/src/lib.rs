@@ -891,6 +891,7 @@ impl ScriptHost {
                     draft_id: None,
                     history_actions: None,
                     playback_epoch: None,
+                    queued_launches: Default::default(),
                     midi_controller: None,
                     shared_appearance: None,
                     shared_live: None,
@@ -956,6 +957,21 @@ impl ScriptHost {
             )
         };
         check()?;
+        if let Some(offer) = &mut run.request.project.midi_controller
+            && offer.mapping_count.is_some()
+        {
+            let live = run
+                .request
+                .project
+                .shared_live
+                .as_deref()
+                .filter(|_| run.live_publication.is_some())
+                .and_then(|raw| serde_json::from_str(raw).ok());
+            offer.check_mappings(
+                live.as_ref()
+                    .and_then(|v: &serde_json::Value| v.pointer("/controller/mappings")),
+            );
+        }
         let sample = if let Some(grant) = run.sample_import.take() {
             let snapshot = run
                 .command_source
@@ -1022,7 +1038,9 @@ impl ScriptHost {
                     .midi_controller
                     .as_ref()
                     .is_some_and(|offer| {
-                        action.permitted(offer, output.declaration.as_ref().map(|tool| tool.can))
+                        action.in_bounds(offer)
+                            && action
+                                .permitted(offer, output.declaration.as_ref().map(|tool| tool.can))
                     })
             {
                 return Err(ScriptError::Input(
@@ -1060,13 +1078,18 @@ impl ScriptHost {
                     run.ids.contains(&(id, track))
                 })
                 .map_err(ScriptError::Input)?;
+            if command.cancellation_pending(project) == Some(false) {
+                return Err(ScriptError::Input("no matching queued Session launch"));
+            }
             Some(PlaybackRequest {
+                queue_revision: project.queued_launches.revision,
                 command,
                 epoch: project
                     .playback_epoch
                     .ok_or(ScriptError::Input("playback was not enabled for this run"))?,
                 playing: project.transport.playing,
                 beat: project.transport.position_beats,
+                loop_record_replace: project.transport.loop_record_replace,
             })
         } else {
             None
@@ -1951,6 +1974,8 @@ impl ScriptHost {
             let live = transport.expect("current transport");
             if staged.stamp != session.stamp()
                 || epoch != request.epoch
+                || (matches!(request.command, PlaybackAction::SetLoopRecordMode { .. })
+                    && live.loop_record_replace != request.loop_record_replace)
                 || live.playing != request.playing
                 || (!live.playing && live.position_beats != request.beat)
             {
@@ -2182,6 +2207,7 @@ impl ScriptRun {
         stamp: Stamp,
         uid: String,
         remove: bool,
+        mapping_count: Option<usize>,
         lease: Weak<()>,
     ) -> Result<Self, ScriptError> {
         if self.stamp != stamp
@@ -2196,7 +2222,11 @@ impl ScriptRun {
                 "MIDI controller controls require a current local grant",
             ));
         }
-        self.request.project.midi_controller = Some(controller::ControlOffer { uid, remove });
+        self.request.project.midi_controller = Some(controller::ControlOffer {
+            uid,
+            remove,
+            mapping_count,
+        });
         self.midi_controller_lease = Some(lease);
         Ok(self)
     }
@@ -2216,6 +2246,26 @@ impl ScriptRun {
             ));
         }
         self.request.project.playback_epoch = Some(epoch);
+        Ok(self)
+    }
+
+    /// Capture pending launches from one callback. Direct slots also count towards their row.
+    pub fn with_queued_launches(
+        mut self,
+        stamp: Stamp,
+        revision: u64,
+        scene: Option<usize>,
+        slots: Vec<(TrackId, usize, bool)>,
+    ) -> Result<Self, ScriptError> {
+        let project = &mut self.request.project;
+        if stamp != self.stamp
+            || !matches!(self.request.mode, RunMode::Run)
+            || slots.len() > self.ids.len()
+        {
+            return Err(ScriptError::Input("invalid pending Session snapshot"));
+        }
+        project.queued_launches =
+            playback::QueuedLaunches::capture(revision, scene, slots, project)?;
         Ok(self)
     }
 
@@ -2265,7 +2315,9 @@ impl ScriptRun {
 }
 
 struct PlaybackRequest {
+    queue_revision: Option<u64>,
     command: PlaybackAction,
+    loop_record_replace: bool,
     epoch: u64,
     playing: bool,
     beat: f64,
@@ -2303,6 +2355,10 @@ pub struct StagedRun {
 impl StagedRun {
     pub fn declaration(&self) -> Option<&ToolDeclaration> {
         self.declaration.as_ref()
+    }
+
+    pub fn queue_revision(&self) -> Option<u64> {
+        self.playback.as_ref()?.queue_revision
     }
 
     pub fn transport_action(&self) -> Option<PlaybackAction> {

@@ -479,7 +479,7 @@ impl Editor {
         let translation = prefs.translation();
         let tr = |s| translation.text(s);
         ui.strong(tr("Keyboard shortcuts"));
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let filter = tr("Filter names or keys");
             ui.add(
                 egui::TextEdit::singleline(&mut self.filter)
@@ -491,7 +491,7 @@ impl Editor {
             if self.filter_focused(ui.ctx()) && matches!(self.edit, Some(Edit::Capture(..))) {
                 self.edit = None;
             }
-            ui.checkbox(&mut self.edited_only, tr("Edited only"));
+            super::settings_switch(ui, &mut self.edited_only, tr("Edited only"));
             if ui
                 .add_enabled(
                     shortcut_commands().any(|(id, _)| prefs.is_edited(id))

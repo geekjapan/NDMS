@@ -254,8 +254,8 @@ async fn connect(service: Service, mut socket: WebSocket) {
     let (send, mut direct) = mpsc::channel(16);
     let (state, mut snapshot) = watch::channel(Arc::new(crate::snapshot::Wire::default()));
     let (close, mut closed) = watch::channel(None);
-    let mut sent_clips = None;
-    let mut sent_macro_frame = None;
+    let mut sent = snapshot.borrow().clone();
+    let mut sent_led = None;
     let mut macro_seq = 0;
     let connection = {
         let mut core = lock(&service.core);
@@ -307,36 +307,38 @@ async fn connect(service: Service, mut socket: WebSocket) {
             update = snapshot.changed() => {
                 if update.is_err() { break; }
                 let packets = snapshot.borrow_and_update().clone();
-                for packet in &packets.packets {
+                for packet in packets.changed_packets(&sent) {
                     if !send_json(&mut socket, packet.clone()).await {
                         close_connection(&service, connection);
                         return;
                     }
                 }
-                if packets.macro_frame != sent_macro_frame {
-                    if let Some(frame) = &packets.macro_frame {
-                        if !send_json(&mut socket, frame.packet(macro_seq)).await {
-                            close_connection(&service, connection);
-                            return;
-                        }
-                        macro_seq += 1;
-                    }
-                    sent_macro_frame.clone_from(&packets.macro_frame);
-                }
-                if packets.clips != sent_clips {
-                    if let Some(clips) = &packets.clips {
-                        for packet in crate::previews::changes(clips, sent_clips.as_ref()) {
-                            if closed.borrow().is_some() {
-                                break;
-                            }
+                if packets.macro_frame != sent.macro_frame {
+                    let led = packets.macro_frame.as_ref().map(|frame| frame.packet(0));
+                    if led != sent_led {
+                        if let Some(mut packet) = led.clone() {
+                            packet["seq"] = json!(macro_seq);
                             if !send_json(&mut socket, packet).await {
                                 close_connection(&service, connection);
                                 return;
                             }
+                            macro_seq += 1;
+                        }
+                        sent_led = led;
+                    }
+                }
+                if packets.clips != sent.clips && let Some(clips) = &packets.clips {
+                    for packet in crate::previews::changes(clips, sent.clips.as_ref()) {
+                        if closed.borrow().is_some() {
+                            break;
+                        }
+                        if !send_json(&mut socket, packet).await {
+                            close_connection(&service, connection);
+                            return;
                         }
                     }
-                    sent_clips.clone_from(&packets.clips);
                 }
+                sent = packets;
             }
             _ = tokio::time::sleep_until(last_input + INPUT_TIMEOUT) => break,
             message = socket.recv() => match message {

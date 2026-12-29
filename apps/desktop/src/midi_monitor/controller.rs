@@ -122,6 +122,20 @@ impl ProfileEditor {
             Self::Setup(wizard) => wizard.capture(signal, timestamp),
         }
     }
+
+    fn interrupt_capture(&mut self) {
+        match self {
+            Self::Assignments(editor) => editor.interrupt_capture(),
+            Self::Setup(wizard) => wizard.interrupt_capture(),
+        }
+    }
+
+    fn finish_capture(&mut self) {
+        match self {
+            Self::Assignments(editor) => editor.finish_capture(),
+            Self::Setup(wizard) => wizard.finish_capture(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1443,7 +1457,7 @@ impl Controller {
         if !listening || !self.was_enabled {
             self.cutoff = midi_host_time();
         }
-        if !mapping {
+        if !listening || (!mapping && !profile_actions) {
             self.profile.clear_decoder();
         }
         if !listening {
@@ -1776,8 +1790,27 @@ impl Controller {
                                 continue;
                             }
                             if protocol.is_none() && self.profile.active.is_some() && !explicit {
+                                let Some(profile_input) =
+                                    self.profile.decode(signal, was_pressed, |control| {
+                                        self.preferences.binding(port, control, session).is_some()
+                                            || control.launch_source().is_some_and(|source| {
+                                                (!self.companion_input
+                                                    && rack_learn::claims(
+                                                        &self.rack_mappings,
+                                                        source,
+                                                    ))
+                                                    || launch_routing.is_some_and(|routing| {
+                                                        routing.mappings.iter().any(
+                                                            |(_, mapping)| mapping.source == source,
+                                                        )
+                                                    })
+                                            })
+                                    })
+                                else {
+                                    continue;
+                                };
                                 if profile_actions
-                                    && let Some(action) = self.profile.action(signal, was_pressed)
+                                    && let Some(action) = profile_input.action()
                                     && (enabled
                                         || matches!(
                                             action,
@@ -1792,20 +1825,24 @@ impl Controller {
                                 if mapping {
                                     let target = if let Some(knob) = self
                                         .profile
-                                        .minilab_knob(signal.control)
+                                        .minilab_knob(profile_input)
                                         .and_then(|index| page.get(index))
                                     {
                                         let key = knob.key();
                                         let requested = knob
                                             .current(&edits)
-                                            .filter(|&current| {
-                                                self.profile.accepts_pickup(signal, key, current)
+                                            .and_then(|current| {
+                                                self.profile.knob_position(
+                                                    profile_input,
+                                                    key,
+                                                    current,
+                                                )
                                             })
-                                            .map(|_| {
+                                            .map(|position| {
                                                 let normalized =
-                                                    knob.move_absolute(signal.value, &mut edits);
+                                                    knob.move_absolute(position, &mut edits);
                                                 self.profile
-                                                    .pickup_readback(signal.control, normalized);
+                                                    .pickup_readback(profile_input, normalized);
                                                 normalized
                                             });
                                         minilab_display.then(|| match key {
@@ -1822,9 +1859,8 @@ impl Controller {
                                     } else {
                                         self.profile
                                             .apply(
-                                                signal,
+                                                profile_input,
                                                 session,
-                                                was_pressed,
                                                 &mut edits,
                                                 |track, parameter| {
                                                     self.preferences.has_target(
@@ -1869,8 +1905,8 @@ impl Controller {
                 }
                 MidiInputPoll::Overrun => {
                     self.profile.clear_decoder();
-                    if let Some(ProfileEditor::Setup(wizard)) = &mut self.profile_editor {
-                        wizard.interrupt_capture();
+                    if let Some(editor) = &mut self.profile_editor {
+                        editor.interrupt_capture();
                     }
                     if let Some(routing) = launch_routing {
                         self.launch_holds
@@ -1955,8 +1991,8 @@ impl Controller {
                 Ok(())
             });
         }
-        if drained && let Some(ProfileEditor::Setup(wizard)) = &mut self.profile_editor {
-            wizard.finish_capture();
+        if drained && let Some(editor) = &mut self.profile_editor {
+            editor.finish_capture();
         }
         self.sync_profile_learning(capturing_profile);
         if let Some(error) = feedback_error {

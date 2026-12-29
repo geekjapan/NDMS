@@ -5,7 +5,7 @@ use std::io::{Seek, SeekFrom, Write};
 
 use ndms_import::{
     ImportError, ImportJob, InputFormat, Preview, Waveform, decode, decode_chamber_ir,
-    decode_mono_wav_prefix, decode_with_metadata, stage_import,
+    decode_mono_wav_prefix, decode_with_metadata, stage_import, stage_import_with_progress,
 };
 use ndms_media::Audio;
 
@@ -218,6 +218,38 @@ fn mono_wav_accepts_compressed_sources_and_bounds_unknown_length_mp3() {
     let (prefix, _) = Audio::read_wav_bytes_with_decoded_limit(&wav, budget as u64).unwrap();
     assert_eq!(prefix.frames.len(), 44_100);
     assert_eq!(prefix.frames, full.audio.frames[..44_100]);
+}
+
+#[test]
+fn cancellation_at_decode_progress_never_publishes_a_staged_file() {
+    let root = tempfile::tempdir().unwrap();
+    let stage = root.path().join("staging");
+    fs::create_dir(&stage).unwrap();
+    let source = root.path().join("input.wav");
+    Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.125, -0.125]; 8192],
+    }
+    .write_wav(&source)
+    .unwrap();
+
+    let mut progress = Vec::new();
+    let error = stage_import_with_progress(&source, &stage, |metadata, decoded| {
+        assert_eq!(metadata.frames, Some(8192));
+        progress.push(decoded);
+        if decoded > 0 {
+            return Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into());
+        }
+        Ok(())
+    })
+    .unwrap_err();
+    assert!(
+        matches!(error, ImportError::Io(error) if error.kind() == std::io::ErrorKind::Interrupted)
+    );
+    assert_eq!(progress.len(), 2);
+    assert_eq!(progress[0], 0);
+    assert!((1..=8192).contains(&progress[1]));
+    assert_eq!(fs::read_dir(stage).unwrap().count(), 0);
 }
 
 #[test]

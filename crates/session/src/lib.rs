@@ -91,7 +91,7 @@ pub use command::{
 };
 pub use device::rhythm::{
     RhythmEdit, RhythmFx, RhythmMacro, RhythmMacroDestination, RhythmMacroTarget, RhythmRow,
-    RhythmState, RhythmStep, ScriptRhythmControls, ScriptRhythmPattern,
+    RhythmState, RhythmStep, ScriptRhythmControls, ScriptRhythmPattern, can_audition_rhythm,
 };
 pub use device::{
     automation_targets_instrument_slot, effect_uses_sidechain, preset, pristine_instrument,
@@ -124,7 +124,7 @@ use std::path::Path;
 use std::sync::{Arc, Weak};
 
 use identity::{Identities, next_id};
-use ndms_project::{NoteStarts, PreparedAudio, ProjectDocument, ProjectError};
+use ndms_project::{NoteStarts, PreparedAudio, ProjectDocument, ProjectError, StagedAudioBacking};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -183,6 +183,9 @@ pub struct AudioImportOptions<'a> {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum AudioImportTarget {
+    NewArrangementTrack {
+        beat: f64,
+    },
     Arrangement {
         track: TrackId,
         beat: f64,
@@ -192,6 +195,28 @@ pub enum AudioImportTarget {
         scene: usize,
         beat: f64,
     },
+}
+
+impl AudioImportTarget {
+    pub fn beat(self) -> f64 {
+        match self {
+            Self::NewArrangementTrack { beat }
+            | Self::Arrangement { beat, .. }
+            | Self::Session { beat, .. } => beat,
+        }
+    }
+
+    fn arrangement_index(self, candidate: &mut edit::Candidate<'_>) -> Result<usize, SessionError> {
+        match self {
+            Self::NewArrangementTrack { .. } => {
+                let index = candidate.ids.0.len();
+                candidate.create_track(TrackKind::Audio, "")?;
+                Ok(index)
+            }
+            Self::Arrangement { track, .. } => candidate.track_index(track),
+            Self::Session { .. } => Err(SessionError::InvalidEdit("expected arrangement audio")),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -329,6 +354,7 @@ pub struct EditPreview {
     record_history: bool,
     automation_resumes: std::collections::HashSet<ManualTarget>,
     prepared_samples: Vec<PreparedAudio>,
+    local_audio_backing: Option<Arc<StagedAudioBacking>>,
 }
 
 /// An immutable sample assignment request to prepare on the import worker.
@@ -1052,77 +1078,13 @@ impl ProjectSession {
         options: AudioImportOptions<'_>,
     ) -> Result<Stamp, SessionError> {
         self.check_stamp(expected)?;
-        let beat = match target {
-            AudioImportTarget::Arrangement { beat, .. }
-            | AudioImportTarget::Session { beat, .. } => beat,
-        };
-        edit::validate_position(beat)?;
-        let AudioImportOptions {
-            name,
-            warp_bpm,
-            transpose,
-        } = options;
-        if warp_bpm.is_some_and(|bpm| !bpm.is_finite() || bpm <= 0.0)
-            || !(-6..=5).contains(&transpose)
-        {
-            return Err(SessionError::InvalidEdit(
-                "invalid automatic tempo or key adjustment",
-            ));
-        }
-        if let Some(name) = name {
-            edit::validate_name(name)?;
-        }
-        let preview = self.build_preview(expected, |candidate| {
-            let approved = candidate.document.with_sample_file(staging_root, wav_path)?;
-            let absolute = if wav_path.is_absolute() { wav_path.to_owned() } else { staging_root.join(wav_path) }.canonicalize()?;
-            let (_, path) = approved.sample_files().find(|(_, file)| *file == absolute)
-                .ok_or(SessionError::InvalidEdit("staged audio grant changed during import"))?;
-            let sample = path.to_str().ok_or(SessionError::InvalidEdit("staged audio path is not UTF-8"))?.to_owned();
-            let file = std::fs::File::open(approved.resolve_sample(&sample)?)?;
-            let mut reader = ndms_media::WavReader::open(file)?;
-            if reader.is_empty() {
-                return Err(SessionError::InvalidEdit("staged audio contains no frames"));
-            }
-            reader.validate_samples()?;
-            candidate.document = std::borrow::Cow::Owned(approved);
-            let mut clip = serde_json::json!({"sample":sample,"lengthFrames":0,"sourceOffsetFrames":0,"gain":1});
-            if let Some(source) = original_source
-                .filter(|path| path.is_absolute() && !path.starts_with(staging_root) && *path != absolute)
-                .and_then(Path::to_str)
-            {
-                clip["source"] = serde_json::json!(source);
-            }
-            let track = match target {
-                AudioImportTarget::Arrangement { track, beat } => {
-                    clip["startBeat"] = serde_json::json!(beat);
-                    clip["active"] = serde_json::json!(true);
-                    candidate.track_index(track)?
-                }
-                AudioImportTarget::Session { track, scene, beat } => {
-                    return session_slots::insert_imported_audio(candidate, track, scene, beat, clip, name, (reader.len() as u64, reader.sample_rate()));
-                }
-            };
-            if let Some(name) = name {
-                clip["name"] = serde_json::json!(name);
-            }
-            if transpose != 0 {
-                clip["pitchSemitones"] = serde_json::json!(transpose);
-            }
-            if let Some(bpm) = warp_bpm {
-                let frames = reader.len() as f64;
-                let beats = (frames / f64::from(reader.sample_rate()) * bpm / 60.0).round().max(1.0);
-                let warp = ClipWarp {
-                    beats,
-                    markers: vec![
-                        WarpMarker { beat: 0.0, source_frame: 0.0 },
-                        WarpMarker { beat: beats, source_frame: frames },
-                    ],
-                };
-                clip["warpMode"] = serde_json::json!(ClipWarpMode::Complex as u8);
-                clip_edit::set_warp(&mut clip, Some(&warp), Some(reader.len() as u64))?;
-            }
-            candidate.insert_clip(track, ClipKind::Audio, clip)
-        }, false)?;
+        let (preview, _) = self.command_snapshot().preview_local_audio(
+            target,
+            staging_root,
+            wav_path,
+            original_source,
+            options,
+        )?;
         self.commit_preview(preview)
     }
 
@@ -1192,6 +1154,9 @@ impl ProjectSession {
             self.materialize_note_history()?;
         }
         self.saved.consolidate(&self.current.document)?;
+        if let Some(backing) = &preview.local_audio_backing {
+            backing.check_backing()?;
+        }
         let previous = std::mem::replace(&mut self.current, preview.snapshot);
         if preview.record_history && !continuing {
             self.undo.push_back(History::Snapshot(previous));
@@ -1376,6 +1341,88 @@ impl CommandSnapshot {
         self.current
             .preview_commands(self.stamp, commands, &self.manual_automation)
     }
+
+    /// Validate a staged desktop import and prepare its edit away from the UI thread.
+    pub fn preview_local_audio(
+        self,
+        target: AudioImportTarget,
+        staging_root: &Path,
+        wav_path: &Path,
+        original_source: Option<&Path>,
+        options: AudioImportOptions<'_>,
+    ) -> Result<(EditPreview, TrackId), SessionError> {
+        let beat = target.beat();
+        edit::validate_position(beat)?;
+        let AudioImportOptions {
+            name,
+            warp_bpm,
+            transpose,
+        } = options;
+        if warp_bpm.is_some_and(|bpm| !bpm.is_finite() || bpm <= 0.0)
+            || !(-6..=5).contains(&transpose)
+        {
+            return Err(SessionError::InvalidEdit(
+                "invalid automatic tempo or key adjustment",
+            ));
+        }
+        if let Some(name) = name {
+            edit::validate_name(name)?;
+        }
+        let mut destination = None;
+        let mut local_audio_backing = None;
+        let mut preview = self.current.build_preview(self.stamp, |candidate| {
+            let (approved, backing, file) = candidate.document.with_staged_wav(staging_root, wav_path)?;
+            let absolute = backing.path();
+            let sample = absolute.to_str().ok_or(SessionError::InvalidEdit("staged audio path is not UTF-8"))?.to_owned();
+            let mut reader = ndms_media::WavReader::open(file)?;
+            if reader.is_empty() {
+                return Err(SessionError::InvalidEdit("staged audio contains no frames"));
+            }
+            reader.validate_samples()?;
+            local_audio_backing = Some(Arc::clone(&backing));
+            candidate.document = std::borrow::Cow::Owned(approved);
+            let mut clip = serde_json::json!({"sample":sample,"lengthFrames":0,"sourceOffsetFrames":0,"gain":1});
+            if let Some(source) = original_source
+                .filter(|path| path.is_absolute() && !path.starts_with(staging_root) && *path != absolute)
+                .and_then(Path::to_str)
+            {
+                clip["source"] = serde_json::json!(source);
+            }
+            if let AudioImportTarget::Session { track, scene, beat } = target {
+                destination = Some(track);
+                return session_slots::insert_imported_audio(candidate, track, scene, beat, clip, name, (reader.len() as u64, reader.sample_rate()));
+            }
+            let track = target.arrangement_index(candidate)?;
+            destination = Some(candidate.ids.0[track].id);
+            clip["startBeat"] = serde_json::json!(beat);
+            clip["active"] = serde_json::json!(true);
+            if let Some(name) = name {
+                clip["name"] = serde_json::json!(name);
+            }
+            if transpose != 0 {
+                clip["pitchSemitones"] = serde_json::json!(transpose);
+            }
+            if let Some(bpm) = warp_bpm {
+                let frames = reader.len() as f64;
+                let beats = (frames / f64::from(reader.sample_rate()) * bpm / 60.0).round().max(1.0);
+                let warp = ClipWarp {
+                    beats,
+                    markers: vec![
+                        WarpMarker { beat: 0.0, source_frame: 0.0 },
+                        WarpMarker { beat: beats, source_frame: frames },
+                    ],
+                };
+                clip["warpMode"] = serde_json::json!(ClipWarpMode::Complex as u8);
+                clip_edit::set_warp(&mut clip, Some(&warp), Some(reader.len() as u64))?;
+            }
+            candidate.insert_clip(track, ClipKind::Audio, clip)
+        }, false)?;
+        preview.local_audio_backing = local_audio_backing;
+        Ok((
+            preview,
+            destination.expect("successful import has a destination"),
+        ))
+    }
 }
 
 impl Snapshot {
@@ -1490,6 +1537,7 @@ impl Snapshot {
             record_history: true,
             automation_resumes,
             prepared_samples,
+            local_audio_backing: None,
         })
     }
 }

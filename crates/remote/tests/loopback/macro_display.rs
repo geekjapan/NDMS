@@ -18,7 +18,7 @@ fn dots(packet: &Value) -> Vec<u8> {
     pixels
 }
 
-fn assert_no_frame(phone: &mut Socket) {
+fn assert_no_packet_matching(phone: &mut Socket, unexpected: impl Fn(&Value) -> bool) {
     let set_timeout = |phone: &mut Socket, timeout| {
         let MaybeTlsStream::Plain(stream) = phone.0.get_mut() else {
             panic!("expected a plaintext loopback test socket");
@@ -30,7 +30,11 @@ fn assert_no_frame(phone: &mut Socket) {
         match phone.0.read() {
             Ok(Message::Text(text)) => {
                 let packet: Value = serde_json::from_str(text.as_str()).unwrap();
-                assert_ne!(packet["t"], "led");
+                assert!(
+                    !unexpected(&packet),
+                    "unexpected packet type {}",
+                    packet["t"]
+                );
             }
             Ok(_) => continue,
             Err(tungstenite::Error::Io(error))
@@ -89,7 +93,7 @@ fn macro_display_uses_selected_page_and_live_knobs_over_websocket() {
         old_mac["devs"],
         json!(["Auto Filter · 1/2", "Auto Filter · 2/2"])
     );
-    assert_no_frame(&mut legacy);
+    assert_no_packet_matching(&mut legacy, |packet| packet["t"] == "led");
 
     phone.send(json!({"t":"nav","s":"pageAt","i":1}));
     phone.received();
@@ -121,15 +125,15 @@ fn macro_display_uses_selected_page_and_live_knobs_over_websocket() {
     );
     hub.tick(&mut session, &mut transport, |_| {});
     phone.until(|packet| packet["t"] == "theme" && packet["on"] == "Synthetic theme change");
-    assert_no_frame(&mut phone);
+    assert_no_packet_matching(&mut phone, |packet| packet["t"] == "led");
 
     phone.send(json!({"t":"sub","s":"Mixer"}));
     phone.received();
     hub.tick(&mut session, &mut transport, |_| {});
-    phone.until(|packet| packet["t"] == "mix");
+    phone.received();
     hub.set_controls(session.stamp(), Vec::new());
     hub.tick(&mut session, &mut transport, |_| {});
-    assert_no_frame(&mut phone);
+    assert_no_packet_matching(&mut phone, |packet| packet["t"] == "led");
 
     phone.send(json!({"t":"sub","s":"Macros","id":track,"i":0}));
     phone.received();
@@ -141,4 +145,176 @@ fn macro_display_uses_selected_page_and_live_knobs_over_websocket() {
     let empty_pixels = dots(&empty);
     assert!(empty_pixels[26 * 128..31 * 128].contains(&10));
     assert!(empty_pixels[..26 * 128].iter().all(|&pixel| pixel == 0));
+}
+
+#[test]
+fn forge_main_scrolls_while_stopped_and_marks_the_selected_tracks_peak() {
+    use ndms_remote::{
+        ControlBinding, ControlDevice, ControlKnob, ControlPage, DisplayDevice, DisplayProfile,
+        DisplayReadback, TrackControls,
+    };
+    use ndms_session::{DeviceKind, Stamp};
+    use std::collections::BTreeMap;
+
+    let doc = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39,
+            "tracks":[{"type":0,"devices":[{"builtinKind":17}]},{"type":0,"devices":[{"builtinKind":17}]}]
+        }))
+        .unwrap();
+    let mut session = ProjectSession::new(doc);
+    let mut transport = Transport::from_manifest(session.document().manifest(), 48_000).unwrap();
+    let stamp = session.stamp();
+    let tracks = [session.track_id(0).unwrap(), session.track_id(1).unwrap()];
+    let devices = tracks.map(|track| session.device_id(track, DeviceKind::Audio, 0).unwrap());
+    let controls = tracks
+        .into_iter()
+        .zip(devices)
+        .map(|(track, device)| TrackControls {
+            track,
+            devices: vec![ControlDevice {
+                name: "Forge".into(),
+                pages: vec![ControlPage {
+                    name: "Main".into(),
+                    knobs: vec![ControlKnob {
+                        name: "Amount".into(),
+                        normalized: 0.0,
+                        text: "0%".into(),
+                        automated: false,
+                        binding: ControlBinding::DeviceParameter {
+                            device,
+                            parameter: 0,
+                            min: 0.0,
+                            max: 1.0,
+                        },
+                    }],
+                }],
+            }],
+            xy: None,
+        })
+        .collect();
+    let mut hub = RemoteHub::new();
+    let addr = start(&mut hub, &mut session, &mut transport);
+    hub.set_host_capabilities(HostCapabilities {
+        macros: true,
+        ..Default::default()
+    });
+    let kind = DisplayDevice::Audio("forge");
+    let profile = DisplayProfile {
+        kind,
+        authored_pages: 1,
+    };
+    hub.set_controls_with_displays(
+        stamp,
+        controls,
+        BTreeMap::from([(devices[0], profile), (devices[1], profile)]),
+    );
+
+    let mut phone = Socket::open(addr);
+    let welcome = phone.pair(&hub);
+    assert!(hub.set_access(welcome["id"].as_str().unwrap(), Access::Control));
+    let subscribe = |phone: &mut Socket, track| {
+        phone.send(json!({"t":"sub","s":"Macros","id":track,"i":0}));
+        phone.received();
+    };
+    let read = |phone: &mut Socket, track| {
+        dots(&phone.until(|packet| packet["t"] == "led" && packet["id"] == json!(track)))
+    };
+    let display_time = |hub: &RemoteHub, time| {
+        hub.set_display_readbacks(
+            stamp,
+            BTreeMap::from([(devices[0], DisplayReadback::ForgeElapsed(time))]),
+        );
+    };
+    subscribe(&mut phone, tracks[0]);
+    display_time(&hub, Duration::from_nanos(1));
+    hub.tick(&mut session, &mut transport, |_| {});
+    let initial = phone.until(|packet| packet["t"] == "led");
+    let still = dots(&initial);
+
+    display_time(&hub, Duration::from_nanos(2));
+    assert!(hub.render_display(tracks[0], 0, 0).unwrap()["f"] == initial["f"]);
+    hub.tick(&mut session, &mut transport, |_| {});
+    assert_no_packet_matching(&mut phone, |_| true);
+
+    let watched = hub.watched_displays(stamp);
+    assert_eq!(watched, [(tracks[0], devices[0], kind)].into());
+    let elapsed = DisplayReadback::ForgeElapsed(Duration::from_secs(5));
+    hub.set_display_readbacks(stamp, BTreeMap::from([(devices[0], elapsed.clone())]));
+    hub.tick(&mut session, &mut transport, |_| {});
+    let changed = phone.until(|_| true);
+    assert_eq!(changed["t"], "led");
+    assert_eq!(changed["id"], json!(tracks[0]));
+    assert_eq!(
+        changed["seq"].as_u64(),
+        initial["seq"].as_u64().map(|seq| seq + 1)
+    );
+    let moving = dots(&changed);
+
+    hub.set_meters(stamp, vec![[0.0; 2], [0.01, 0.001]], [1.0; 2]);
+    hub.tick(&mut session, &mut transport, |_| {});
+    assert_eq!(phone.until(|_| true)["t"], "mix");
+    assert_no_packet_matching(&mut phone, |_| true);
+    assert_eq!(still[9 * 128 + 47], 0);
+    assert_eq!(moving[9 * 128 + 47], 9);
+    for (still, moving) in still.chunks_exact(128).zip(moving.chunks_exact(128)) {
+        assert_eq!(&still[..47], &moving[..47]);
+    }
+    assert_eq!(transport.state(), PlaybackState::Stopped);
+
+    phone.send(json!({"t":"track","id":tracks[1]}));
+    phone.received();
+    hub.set_display_readbacks(stamp, BTreeMap::from([(devices[1], elapsed)]));
+    hub.set_meters(stamp, vec![[0.0; 2], [f32::NAN, 0.01]], [1.0; 2]);
+    hub.tick(&mut session, &mut transport, |_| {});
+    let live = read(&mut phone, tracks[1]);
+    for row in live.chunks_exact(128).skip(19).take(3) {
+        assert_eq!(&row[26..29], &[15; 3]);
+    }
+    for (moving, live) in moving.chunks_exact(128).zip(live.chunks_exact(128)) {
+        assert_eq!(&moving[47..], &live[47..]);
+    }
+
+    hub.set_meters(stamp, vec![[0.0; 2]; 2], [1.0; 2]);
+    hub.tick(&mut session, &mut transport, |_| {});
+    let fading = read(&mut phone, tracks[1]);
+    for row in fading.chunks_exact(128).skip(20).take(3) {
+        assert_eq!(&row[25..28], &[15; 3]);
+    }
+
+    let stale = Stamp {
+        revision: stamp.revision + 1,
+        ..stamp
+    };
+    hub.set_meters(stale, vec![[1.0; 2]; 2], [1.0; 2]);
+    hub.tick(&mut session, &mut transport, |_| {});
+    let unmetered = phone.until(|packet| packet["t"] == "led");
+    assert_eq!(unmetered["id"], json!(tracks[1]));
+    assert!(dots(&unmetered) == moving);
+
+    display_time(&hub, Duration::from_secs(5));
+    phone.send(json!({"t":"track","id":tracks[0]}));
+    phone.received();
+    hub.tick(&mut session, &mut transport, |_| {});
+    let switched = phone.until(|packet| packet["t"] == "led");
+    assert_eq!(switched["id"], json!(tracks[0]));
+    assert!(switched["f"] == unmetered["f"]);
+    assert_eq!(
+        switched["seq"].as_u64().unwrap(),
+        unmetered["seq"].as_u64().unwrap() + 1
+    );
+
+    let mut reconnect = Socket::open(addr);
+    reconnect.send(json!({
+        "t":"hello","v":1,"token":welcome["token"],"track":tracks[0],"screen":"Macros","pg":1,
+    }));
+    reconnect.until(|packet| packet["t"] == "welcome");
+    hub.tick(&mut session, &mut transport, |_| {});
+    assert_eq!(reconnect.until(|_| true)["t"], "proj");
+    reconnect.until(|packet| packet["t"] == "mix");
+    reconnect.until(|packet| packet["t"] == "ses");
+    let replayed = reconnect.until(|packet| packet["t"] == "led");
+    assert_eq!(replayed["id"], switched["id"]);
+    assert_eq!(replayed["seq"], 0);
+    assert!(replayed["f"] == switched["f"]);
 }

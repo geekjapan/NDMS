@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::ops::Range;
 
 use ndms_instruments::{
     Instrument, MOSAIC_SAMPLE_PREFIX, MosaicZoneLayout, MosaicZoneSample, REGISTRATIONS,
@@ -448,6 +449,8 @@ const INVALID_ZONE: SessionError = SessionError::InvalidEdit("unknown Mosaic zon
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MosaicEdit {
+    #[serde(skip)]
+    ResetCard,
     Group {
         index: Option<usize>,
         changes: MosaicGroupEdit,
@@ -471,6 +474,9 @@ pub enum MosaicEdit {
 impl MosaicEdit {
     fn apply(&self, records: &mut ProgramLines) -> Result<(), SessionError> {
         match self {
+            Self::ResetCard => Err(SessionError::InvalidEdit(
+                "Mosaic card reset needs a device",
+            ))?,
             Self::Group { index, changes } => {
                 let count = records.count("group");
                 let group = index.unwrap_or(count);
@@ -575,7 +581,81 @@ pub(crate) fn apply(
     track: TrackId,
     edit: &MosaicEdit,
 ) -> Result<String, SessionError> {
+    if matches!(edit, MosaicEdit::ResetCard) {
+        reset_card(candidate, track)?;
+        return Ok(String::new());
+    }
     edit_program(candidate, track, |_, _, records| edit.apply(records))
+}
+
+fn reset_card(candidate: &mut Candidate<'_>, track: TrackId) -> Result<(), SessionError> {
+    let index = checked_track(candidate, track)?;
+    let instrument = &candidate.manifest["tracks"][index]["instrument"];
+    let old = crate::device::read_native_state_from(&candidate.document, instrument)?;
+    let reset = reset_card_state(old.as_deref())?;
+    let changed = if reset.is_empty() {
+        !instrument["state"].is_null()
+    } else {
+        old.as_deref() != Some(reset.as_slice())
+    };
+    let reference = if changed {
+        candidate
+            .state_prune_candidates
+            .extend(instrument["state"].as_str().map(str::to_owned));
+        (!reset.is_empty())
+            .then(|| candidate.stage_tracked_state(&reset))
+            .transpose()?
+    } else {
+        None
+    };
+    let instrument = crate::edit::object(
+        &mut candidate.manifest["tracks"][index]["instrument"],
+        "instrument",
+    )?;
+    if let Some(reference) = reference {
+        instrument.insert("state".into(), json!(reference));
+    } else if changed {
+        instrument.remove("state");
+    }
+    if instrument
+        .get("mosaicProgramText")
+        .is_some_and(Value::is_string)
+    {
+        instrument.remove("mosaicProgramText");
+    }
+    if let Some(Value::Object(tag)) = instrument.get_mut("preset") {
+        tag.remove("id");
+        tag.remove("name");
+        tag.remove("loaded");
+        if tag.is_empty() {
+            instrument.remove("preset");
+        }
+    }
+    // Existing sample grants can also be used by direct paths inside opaque device state.
+    if instrument
+        .get("mosaicSamples")
+        .and_then(Value::as_array)
+        .is_some_and(|table| plain_sample_table(table))
+    {
+        instrument.remove("mosaicSamples");
+    }
+    Ok(())
+}
+
+fn reset_card_state(old: Option<&[u8]>) -> Result<Vec<u8>, SessionError> {
+    let params = REGISTRATIONS
+        .iter()
+        .find(|entry| entry.kind == MOSAIC)
+        .unwrap()
+        .parameters;
+    let view = params.iter().position(|param| param.id == "view").unwrap();
+    let Ok(values) = ndms_instruments::parameter_values(MOSAIC, old) else {
+        return Ok(Vec::new());
+    };
+    if values[view] == params[view].default {
+        return Ok(Vec::new());
+    }
+    Ok(with_parameter_value(MOSAIC, None, view, values[view])?)
 }
 
 fn mosaic_rack_at(
@@ -610,18 +690,145 @@ fn rack_mosaic_state(rack: &RackState, chain: usize) -> Result<&[u8], SessionErr
         ))
 }
 
+pub(crate) fn rack_reset_slots(
+    rack: &RackState,
+    chain: usize,
+) -> Result<BTreeSet<usize>, SessionError> {
+    let old = rack_mosaic_state(rack, chain)?;
+    Ok(authoring_program(Some(old))
+        .ok()
+        .and_then(bundle_slot_tokens)
+        .into_iter()
+        .flatten()
+        .map(|(_, slot)| slot)
+        .collect())
+}
+
+pub(crate) fn prune_reset_slots(
+    candidate: &mut Candidate<'_>,
+    position: crate::identity::DevicePosition,
+    rack: &mut RackState,
+    mut removed: BTreeSet<usize>,
+) -> Result<(), SessionError> {
+    let node = crate::device::get(candidate, position);
+    let Some(table) = node["mosaicSamples"]
+        .as_array()
+        .filter(|table| !removed.is_empty() && plain_sample_table(table))
+    else {
+        return Ok(());
+    };
+    let mut programs = Vec::new();
+    rack_programs(rack, &mut programs);
+    let Some(tokens) = programs
+        .iter()
+        .map(|state| bundle_slot_tokens(authoring_program(Some(state)).ok()?))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Ok(());
+    };
+    for (_, slot) in tokens.iter().flatten() {
+        if *slot >= table.len() {
+            return Ok(());
+        }
+        removed.remove(slot);
+    }
+    if removed.is_empty() {
+        return Ok(());
+    }
+
+    let mut kept = Vec::with_capacity(table.len());
+    let mut remap = Vec::with_capacity(table.len());
+    for (slot, row) in table.iter().enumerate() {
+        remap.push(kept.len());
+        if !removed.contains(&slot) {
+            kept.push(row.clone());
+        }
+    }
+    if kept.len() == table.len() {
+        return Ok(());
+    }
+    for (state, tokens) in programs.into_iter().zip(tokens) {
+        let mut rewritten = None;
+        for (range, slot) in tokens.into_iter().rev() {
+            if remap[slot] != slot {
+                let program = rewritten.get_or_insert_with(|| {
+                    authoring_program(Some(state))
+                        .expect("validated program")
+                        .to_owned()
+                });
+                program.replace_range(range, &format!("{MOSAIC_SAMPLE_PREFIX}{}", remap[slot]));
+            }
+        }
+        if let Some(program) = rewritten {
+            *state = with_mosaic_program(Some(state), &program)?;
+        }
+    }
+    let node = crate::edit::object(crate::device::get_mut(candidate, position)?, "rack")?;
+    if kept.is_empty() {
+        node.remove("mosaicSamples");
+    } else {
+        node.insert("mosaicSamples".into(), Value::Array(kept));
+    }
+    Ok(())
+}
+
+fn plain_sample_table(table: &[Value]) -> bool {
+    // Opaque per-slot metadata can depend on the original table indices.
+    table.iter().all(|row| {
+        row.as_object()
+            .is_some_and(|fields| fields.len() == 1 && row["sample"].is_string())
+    })
+}
+
+fn rack_programs<'a>(rack: &'a mut RackState, programs: &mut Vec<&'a mut Vec<u8>>) {
+    for chain in &mut rack.chains {
+        let child = &mut chain.instrument;
+        match &mut child.payload {
+            Payload::Rack(nested) => rack_programs(nested, programs),
+            Payload::Bytes(state) if child.kind == MOSAIC && child.plugin_id.is_empty() => {
+                programs.push(state);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn bundle_slot_tokens(text: &str) -> Option<Vec<(Range<usize>, usize)>> {
+    ndms_instruments::mosaic_program_summary(text).ok()?;
+    let mut tokens = Vec::new();
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        let start = offset;
+        offset += line.len();
+        let mut fields = line.split_ascii_whitespace();
+        if fields.next() != Some("file") {
+            continue;
+        }
+        let source = fields.next()?;
+        if let Some(slot) = ndms_instruments::mosaic_bundle_sample_index(source).ok()? {
+            let at = start + line.find(source)?;
+            tokens.push((at..at + source.len(), slot));
+        }
+    }
+    Some(tokens)
+}
+
 pub(crate) fn apply_rack(
     rack: &mut RackState,
     chain: usize,
     edit: &MosaicEdit,
 ) -> Result<bool, SessionError> {
     let old = rack_mosaic_state(rack, chain)?;
-    let text = authoring_program(Some(old))?;
-    let mut records = ProgramLines::read(text);
-    edit.apply(&mut records)?;
-    let text = records.lines.join("\n") + "\n";
-    ndms_instruments::mosaic_program_summary(&text)?;
-    let state = with_mosaic_program(Some(old), &text)?;
+    let state = if matches!(edit, MosaicEdit::ResetCard) {
+        reset_card_state(Some(old))?
+    } else {
+        let text = authoring_program(Some(old))?;
+        let mut records = ProgramLines::read(text);
+        edit.apply(&mut records)?;
+        let text = records.lines.join("\n") + "\n";
+        ndms_instruments::mosaic_program_summary(&text)?;
+        with_mosaic_program(Some(old), &text)?
+    };
     if old == state {
         return Ok(false);
     }

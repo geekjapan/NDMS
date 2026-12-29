@@ -216,6 +216,43 @@ fn audio_input(
     language: Language,
     commands: &mut Vec<Command>,
 ) {
+    if record_input_choices(
+        ui,
+        target.session,
+        (track, index),
+        tracks,
+        layout,
+        language,
+        commands,
+    ) {
+        let mut value = tracks[index]["monitor"].as_bool().unwrap_or(false);
+        if ui.checkbox(&mut value, "Monitor on record").changed() {
+            commands.push(Command::SetInputMonitor { track, value });
+        }
+    }
+}
+
+pub(crate) fn record_input_menu(
+    ui: &mut Ui,
+    session: &ndms_session::ProjectSession,
+    target: (TrackId, usize),
+    tracks: &[Value],
+    language: Language,
+    commands: &mut Vec<Command>,
+) {
+    record_input_choices(ui, session, target, tracks, None, language, commands);
+}
+
+fn record_input_choices(
+    ui: &mut Ui,
+    session: &ndms_session::ProjectSession,
+    (track, index): (TrackId, usize),
+    tracks: &[Value],
+    layout: Option<crate::record::input_setup::InputLayout<'_>>,
+    language: Language,
+    commands: &mut Vec<Command>,
+) -> bool {
+    let menu = egui::containers::menu::is_in_menu(ui);
     let node = &tracks[index];
     let source = node["recordInput"]
         .as_i64()
@@ -239,86 +276,92 @@ fn audio_input(
             .into(),
         _ => "Unavailable input".into(),
     };
-    ui.label("Record input");
-    ComboBox::from_id_salt("browser record input")
-        .selected_text(caption)
-        .truncate()
-        .show_ui(ui, |ui| {
-            if let Some(layout) = layout {
-                egui::ScrollArea::vertical()
-                    .max_height(200.0)
-                    .show(ui, |ui| {
-                        if source == Some(0)
-                            && let Some((first, width)) = hardware
-                            && !layout.is_standard_choice(first, width)
+
+    let choices = |ui: &mut Ui| {
+        let mut pick = None;
+        if let Some(layout) = layout {
+            egui::ScrollArea::vertical()
+                .max_height(200.0)
+                .show(ui, |ui| {
+                    if source == Some(0)
+                        && let Some((first, width)) = hardware
+                        && !layout.is_standard_choice(first, width)
+                    {
+                        ui.add_enabled(
+                            false,
+                            egui::Button::selectable(
+                                true,
+                                layout.track_caption(first, width, language),
+                            ),
+                        );
+                    }
+                    for (first, width) in layout.choices() {
+                        if ui
+                            .selectable_label(
+                                source == Some(0) && hardware == Some((first, width)),
+                                layout.label(first, width),
+                            )
+                            .clicked()
                         {
-                            ui.add_enabled(
-                                false,
-                                egui::Button::selectable(
-                                    true,
-                                    layout.track_caption(first, width, language),
-                                ),
-                            );
+                            pick = Some(RecordInput::Hardware {
+                                first: first + 1,
+                                width,
+                            });
                         }
-                        for (first, width) in layout.choices() {
-                            if ui
-                                .selectable_label(
-                                    source == Some(0) && hardware == Some((first, width)),
-                                    layout.label(first, width),
-                                )
-                                .clicked()
-                            {
-                                commands.push(Command::SetTrackRecordInput {
-                                    track,
-                                    input: RecordInput::Hardware {
-                                        first: first + 1,
-                                        width,
-                                    },
-                                });
-                            }
-                        }
-                    });
-            } else if ui
-                .selectable_label(source == Some(0), "Hardware channels")
-                .clicked()
-            {
-                commands.push(Command::SetTrackRecordInput {
-                    track,
-                    input: RecordInput::SavedHardware,
+                    }
                 });
-            }
-            if ui
-                .selectable_label(source == Some(-1), "Master output")
-                .clicked()
-            {
-                commands.push(Command::SetTrackRecordInput {
-                    track,
-                    input: RecordInput::Master,
-                });
-            }
-            for (row, source_track) in tracks.iter().enumerate().filter(|(row, _)| *row != index) {
-                let fallback = format!("Track {}", row + 1);
-                if ui
-                    .selectable_label(
-                        source == Some(row as i64 + 2),
-                        track_name(source_track, &fallback),
-                    )
-                    .clicked()
-                    && let Some(source) = target.session.track_id(row)
-                {
-                    commands.push(Command::SetTrackRecordInput {
-                        track,
-                        input: RecordInput::Track { track: source },
-                    });
-                }
-            }
-        });
-    if source == Some(0) || source_track.is_some() {
-        let mut value = node["monitor"].as_bool().unwrap_or(false);
-        if ui.checkbox(&mut value, "Monitor on record").changed() {
-            commands.push(Command::SetInputMonitor { track, value });
+        } else if ui
+            .selectable_label(source == Some(0), "Hardware channels")
+            .clicked()
+        {
+            pick = Some(RecordInput::SavedHardware);
         }
+        if ui
+            .selectable_label(source == Some(-1), "Master output")
+            .clicked()
+        {
+            pick = Some(RecordInput::Master);
+        }
+        for (row, source_track) in tracks.iter().enumerate().filter(|(row, _)| *row != index) {
+            let fallback = format!("Track {}", row + 1);
+            if ui
+                .selectable_label(
+                    source == Some(row as i64 + 2),
+                    track_name(source_track, &fallback),
+                )
+                .clicked()
+                && let Some(source) = session.track_id(row)
+            {
+                pick = Some(RecordInput::Track { track: source });
+            }
+        }
+        if let Some(input) = pick {
+            commands.push(Command::SetTrackRecordInput { track, input });
+            if menu {
+                ui.close();
+            }
+        }
+    };
+    if menu {
+        let caption = if source == Some(0) {
+            language.text("Ext")
+        } else {
+            &caption
+        };
+        let heading = format!("{} · {caption}", language.text("Record input"));
+        ui.menu_button(heading, |ui| {
+            egui::ScrollArea::vertical()
+                .max_height(200.0)
+                .show(ui, choices);
+        });
+    } else {
+        ui.label("Record input");
+        ComboBox::from_id_salt("browser record input")
+            .selected_text(caption)
+            .truncate()
+            .show_ui(ui, choices);
     }
+    source == Some(0) || source_track.is_some()
 }
 
 fn midi_input(

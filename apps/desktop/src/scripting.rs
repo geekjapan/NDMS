@@ -234,6 +234,12 @@ struct Completion {
 }
 
 enum CompletionEffect {
+    PreparingVoice {
+        stamp: Stamp,
+        epoch: u64,
+        source: Fingerprint,
+        pcm: crate::playback::RhythmPreview,
+    },
     AwaitingSession(mpsc::Receiver<Result<(), String>>),
     None,
     ProjectEdit,
@@ -767,6 +773,35 @@ fn playback_prompt(session: &ProjectSession, action: PlaybackAction) -> (String,
         )
     };
     match action {
+        PlaybackAction::SetLoopRecordMode { replace } => (
+            if replace {
+                "Replace existing MIDI notes when recording in a loop?"
+            } else {
+                "Keep existing MIDI notes and overdub when recording in a loop?"
+            }
+            .into(),
+            "Change recording mode",
+        ),
+        PlaybackAction::AuditionRhythmVoice {
+            track,
+            voice,
+            velocity,
+        } => {
+            let action = ndms_mcp::RhythmAudition {
+                track,
+                voice,
+                velocity,
+            };
+            (
+                format!(
+                    "Play the Rhythm {} voice on {} at {:.0}% velocity? This replaces the current sample preview.",
+                    action.voice_name(),
+                    label(track),
+                    velocity * 100.
+                ),
+                "Preview voice",
+            )
+        }
         PlaybackAction::PreviewFile { .. } => (
             "Play this sample on the active output? This replaces the current sample preview."
                 .into(),
@@ -820,9 +855,195 @@ fn playback_prompt(session: &ProjectSession, action: PlaybackAction) -> (String,
             ),
             "Return",
         ),
-        Session(S::CancelSlot { .. } | S::CancelScene { .. }) => {
-            unreachable!("not a supported script operation")
+        Session(S::CancelSlot { track, scene }) => (
+            format!(
+                "Cancel the queued launch on {} in scene {}, including any child tracks?",
+                label(track),
+                scene + 1
+            ),
+            "Cancel launch",
+        ),
+        Session(S::CancelScene { scene }) => (
+            format!(
+                "Cancel the queued launches in scene {}, including individually queued slots?",
+                scene + 1
+            ),
+            "Cancel launch",
+        ),
+    }
+}
+
+impl crate::Desktop {
+    pub(crate) fn poll_script_voice(&mut self, ctx: &Context) {
+        let Some(Ok(Completion {
+            effect:
+                CompletionEffect::PreparingVoice {
+                    stamp,
+                    epoch,
+                    source,
+                    pcm,
+                },
+            ..
+        })) = &self.scripts.feedback
+        else {
+            return;
+        };
+        let current = self.script_confirmation_allowed()
+            && self.script_playback_allowed(false)
+            && self.playback.transport_epoch == *epoch
+            && self
+                .workspace
+                .as_ref()
+                .is_some_and(|ws| ws.session.stamp() == *stamp);
+        if !current {
+            self.scripts.feedback = Some(Err(
+                "The project or output changed before the Rhythm preview.".into(),
+            ));
+            return;
         }
+        let audio = match pcm.try_recv() {
+            Ok(Ok(audio)) => audio,
+            Err(mpsc::TryRecvError::Empty) => return,
+            _ => {
+                self.scripts.feedback = Some(Err("Could not prepare the Rhythm voice.".into()));
+                return;
+            }
+        };
+        let source = *source;
+        let session = &self.workspace.as_ref().expect("current project").session;
+        let result = self.scripts.verified_review(session).and_then(|review| {
+            if review.bundle.fingerprint() != source
+                || !review
+                    .approval
+                    .as_ref()
+                    .is_some_and(|host| host.is_approved(source))
+            {
+                return Err("Script approval was revoked.".into());
+            }
+            review.audition = Some(self.playback.start_sample_preview(
+                Arc::new(audio.frames),
+                audio.sample_rate,
+                0,
+                false,
+                1.0,
+            )?);
+            Ok(())
+        });
+        if let Err(error) = result {
+            self.scripts.feedback = Some(Err(error));
+        } else if let Some(Ok(done)) = &mut self.scripts.feedback {
+            done.effect = CompletionEffect::Playback;
+        }
+        ctx.request_repaint();
+    }
+
+    pub(crate) fn resolve_script_transport(
+        &mut self,
+        action: &ScriptAction,
+        ctx: &Context,
+        allowed: bool,
+    ) {
+        use ndms_session::TransportCommand;
+        let Intent::ResolveEdits { id, confirm: true } = action.intent else {
+            return;
+        };
+        let can_play = self.play_ready();
+        let Some(workspace) = &mut self.workspace else {
+            return;
+        };
+        let playback = &mut self.playback;
+        let recording = &mut self.recording;
+        let scripts = &mut self.scripts;
+        scripts.feedback = Some((|| {
+            let RunConfirmation { run, staged, .. } = scripts
+                .confirmation
+                .take_if(|pending| pending.id == id && pending.staged.transport_action().is_some())
+                .ok_or("This playback request is no longer pending.")?;
+            let end = workspace.end_beat();
+            let session = &mut workspace.session;
+            if !allowed || action.stamp != session.stamp() || run.stamp != session.stamp() {
+                return Err(
+                    "Playback request discarded. Review the current project and transport.".into(),
+                );
+            }
+            let review = scripts.verified_review(session)?;
+            let host = review
+                .approval
+                .as_ref()
+                .ok_or("Script approval was revoked.")?;
+            let live = ScriptTransport {
+                playing: playback.playing,
+                position_beats: playback.beat,
+                loop_record_replace: recording.loop_record_replace(),
+                ..Default::default()
+            };
+            let mut effect = CompletionEffect::Playback;
+            let queue_revision = staged.queue_revision();
+            host.commit_transport_action(
+                session,
+                staged,
+                &run.cancel,
+                playback.transport_epoch,
+                live,
+                &mut |session, request| {
+                    match request {
+                        PlaybackAction::SetLoopRecordMode { replace } => {
+                            recording
+                                .set_loop_record_mode(replace)
+                                .map_err(|error| ScriptError::Rejected(error.to_string()))?;
+                        }
+                        PlaybackAction::AuditionRhythmVoice {
+                            track,
+                            voice,
+                            velocity,
+                        } => {
+                            if !playback.browser_preview_output_available() {
+                                return Err(ScriptError::Input(
+                                    "Connect an audio output to hear the Rhythm preview.",
+                                ));
+                            }
+                            let action = ndms_mcp::RhythmAudition {
+                                track,
+                                voice,
+                                velocity,
+                            };
+                            effect = CompletionEffect::PreparingVoice {
+                                stamp: session.stamp(),
+                                epoch: playback.transport_epoch,
+                                source: review.bundle.fingerprint(),
+                                pcm: crate::playback::render_rhythm_preview(ctx, session, action)
+                                    .map_err(ScriptError::Rejected)?,
+                            };
+                        }
+                        PlaybackAction::PreviewFile { .. } => {
+                            let sample = run
+                                .sample
+                                .as_ref()
+                                .ok_or(ScriptError::Input("The selected sample expired."))?;
+                            review.audition = Some(sample.audition(playback)?);
+                        }
+                        PlaybackAction::StopPreview => review.audition = None,
+                        PlaybackAction::Session(action) => {
+                            let reply = playback
+                                .script_session_action(session, action, queue_revision)
+                                .map_err(ScriptError::Rejected)?;
+                            effect = CompletionEffect::AwaitingSession(reply);
+                        }
+                        PlaybackAction::Transport(TransportCommand::Play) => playback
+                            .request_play(ctx, session, &workspace.song.tempo, end, can_play)
+                            .map_err(ScriptError::Rejected)?,
+                        PlaybackAction::Transport(TransportCommand::Stop) => playback.stop(),
+                        PlaybackAction::Transport(TransportCommand::Seek { beat }) => {
+                            playback.seek(beat)
+                        }
+                    }
+                    Ok(())
+                },
+            )
+            .map(|outcome| Completion { outcome, effect })
+            .map_err(|error| error.to_string())
+        })());
+        ctx.request_repaint();
     }
 }
 
@@ -1065,12 +1286,15 @@ impl ScriptPanel {
         self.project_trust.close();
         self.stop_event_watch();
         self.confirmation = None;
-        if let Some(review) = &mut self.review
-            && review.share_samples.take().is_some()
-        {
-            review.sample_import = None;
-            review.audition = None;
+        if self.preparing_voice() {
             self.feedback = None;
+        }
+        if let Some(review) = &mut self.review {
+            review.audition = None;
+            if review.share_samples.take().is_some() {
+                review.sample_import = None;
+                self.feedback = None;
+            }
         }
         if let Some(run) = &mut self.pending {
             if matches!(run.purpose, Purpose::Run) {
@@ -1400,6 +1624,12 @@ impl ScriptPanel {
                 {
                     review.share_versions = share.then(|| Arc::new(()));
                 }
+                if let Some(voice) = &review.audition
+                    && (voice.position_seconds().is_none()
+                        || ui.button("Stop script preview").clicked())
+                {
+                    review.audition = None;
+                }
                 if let Some(publication) = mcp_server.and_then(McpServer::script_sample_publication)
                 {
                     let mut share = review.share_samples.is_some();
@@ -1412,7 +1642,7 @@ impl ScriptPanel {
                         .changed()
                     {
                         review.sample_import = None;
-            review.audition = None;
+                        review.audition = None;
                         review.share_samples = share.then(|| Arc::new(publication));
                         if !share {
                             self.watch = None;
@@ -1421,12 +1651,6 @@ impl ScriptPanel {
                         }
                     }
                     if let Some(scope) = &review.share_samples {
-                        if let Some(voice) = &review.audition
-                            && (voice.position_seconds().is_none()
-                                || ui.button("Stop script preview").clicked())
-                        {
-                            review.audition = None;
-                        }
                         ui.add_enabled_ui(enabled && !busy, |ui| {
                             samples::choose(ui, scope, analysis, &mut review.sample_import);
                         });
@@ -1514,6 +1738,16 @@ impl ScriptPanel {
             } else if let Some(confirmation) = &self.confirmation {
                 let labels = if let Some(action) = confirmation.staged.midi_controller_action() {
                     use ndms_scripts::MidiControllerAction::*;
+                    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+                    if let Some(index) = action.mapping_index()
+                        && let Some(label) = confirmation
+                            .run
+                            .controller
+                            .as_ref()
+                            .and_then(|scope| scope.mapping_label(index))
+                    {
+                        ui.strong(label);
+                    }
                     let (message, label) = match action {
                         ClearActivity => (
                             "Clear recent activity for the selected MIDI input?",
@@ -1527,6 +1761,27 @@ impl ScriptPanel {
                             "Disarm MIDI Learn for the selected input?",
                             "Disarm MIDI Learn",
                         ),
+                        RemoveMapping(index) => {
+                            ui.strong(format!("MIDI mapping index {index}"));
+                            (
+                                "Remove this mapping from the selected input? It may be shared across projects. This cannot be undone.",
+                                "Remove mapping",
+                            )
+                        }
+                        SetMappingRange {
+                            index,
+                            min,
+                            max,
+                            invert,
+                        } => {
+                            ui.strong(format!(
+                                "MIDI mapping index {index} · {min} to {max} · invert {invert}"
+                            ));
+                            (
+                                "Change this mapping's range on the selected input? It may be shared across projects.",
+                                "Change range",
+                            )
+                        }
                         ClearMappings => (
                             "Clear the selected input's learned MIDI mappings, including bindings shared across projects? This cannot be undone.",
                             "Clear mappings",
@@ -1540,7 +1795,7 @@ impl ScriptPanel {
                             "Pause monitoring",
                         ),
                     };
-                    if matches!(action, ClearMappings) {
+                    if action.removes_mappings() {
                         ui.colored_label(theme::DANGER, message);
                     } else {
                         ui.label(message);
@@ -1768,12 +2023,17 @@ impl ScriptPanel {
             }
             Some(Ok(completion)) => {
                 ui.colored_label(
-                    if matches!(completion.effect, CompletionEffect::AwaitingSession(_)) {
+                    if matches!(
+                        completion.effect,
+                        CompletionEffect::AwaitingSession(_)
+                            | CompletionEffect::PreparingVoice { .. }
+                    ) {
                         theme::AMBER
                     } else {
                         theme::GREEN
                     },
                     match completion.effect {
+                        CompletionEffect::PreparingVoice { .. } => "Preparing Rhythm preview…",
                         CompletionEffect::AwaitingSession(_) => {
                             "Waiting for Session playback to respond…"
                         }
@@ -1793,20 +2053,26 @@ impl ScriptPanel {
                         CompletionEffect::None => "Script completed without edits.",
                     },
                 );
-                ui.label("Console");
-                ScrollArea::vertical()
-                    .id_salt("script-console")
-                    .max_height(96.0)
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        let outcome = &completion.outcome;
-                        let text = format!("{}\n{}", outcome.result, outcome.log.join("\n"));
-                        let end = text.floor_char_boundary(text.len().min(OUTPUT_LIMIT));
-                        ui.monospace(display_source(&text[..end]));
-                        if end < text.len() {
-                            ui.label(theme::secondary("Output shortened to 8 KiB."));
-                        }
-                    });
+                if self.preparing_voice() {
+                    if ui.button("Cancel preview").clicked() {
+                        intent = Some(Intent::Cancel);
+                    }
+                } else {
+                    ui.label("Console");
+                    ScrollArea::vertical()
+                        .id_salt("script-console")
+                        .max_height(96.0)
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            let outcome = &completion.outcome;
+                            let text = format!("{}\n{}", outcome.result, outcome.log.join("\n"));
+                            let end = text.floor_char_boundary(text.len().min(OUTPUT_LIMIT));
+                            ui.monospace(display_source(&text[..end]));
+                            if end < text.len() {
+                                ui.label(theme::secondary("Output shortened to 8 KiB."));
+                            }
+                        });
+                }
             }
             None => {}
         }
@@ -2398,10 +2664,15 @@ impl ScriptPanel {
         ctx.request_repaint();
     }
 
+    fn preparing_voice(&self) -> bool {
+        matches!(&self.feedback, Some(Ok(done)) if matches!(done.effect, CompletionEffect::PreparingVoice { .. }))
+    }
+
     fn busy(&self) -> bool {
         self.pending_approval.is_some()
             || self.pending.is_some()
             || self.confirmation.is_some()
+            || self.preparing_voice()
             || self.watch.is_some()
             || self.project_trust.is_verifying()
     }
@@ -2485,81 +2756,6 @@ impl ScriptPanel {
             .filter(|pending| pending.id == id)?
             .staged
             .transport_action()
-    }
-
-    pub(crate) fn resolve_transport(
-        &mut self,
-        action: &ScriptAction,
-        workspace: &mut crate::Workspace,
-        ctx: &Context,
-        playback: &mut crate::playback::Playback,
-        allowed: bool,
-        can_play: bool,
-    ) {
-        use ndms_session::TransportCommand;
-        let Intent::ResolveEdits { id, confirm: true } = action.intent else {
-            return;
-        };
-        self.feedback = Some((|| {
-            let RunConfirmation { run, staged, .. } = self
-                .confirmation
-                .take_if(|pending| pending.id == id && pending.staged.transport_action().is_some())
-                .ok_or("This playback request is no longer pending.")?;
-            let end = workspace.end_beat();
-            let session = &mut workspace.session;
-            if !allowed || action.stamp != session.stamp() || run.stamp != session.stamp() {
-                return Err(
-                    "Playback request discarded. Review the current project and transport.".into(),
-                );
-            }
-            let review = self.verified_review(session)?;
-            let host = review
-                .approval
-                .as_ref()
-                .ok_or("Script approval was revoked.")?;
-            let live = ScriptTransport {
-                playing: playback.playing,
-                position_beats: playback.beat,
-                ..Default::default()
-            };
-            let mut effect = CompletionEffect::Playback;
-            host.commit_transport_action(
-                session,
-                staged,
-                &run.cancel,
-                playback.transport_epoch,
-                live,
-                &mut |session, request| {
-                    match request {
-                        PlaybackAction::PreviewFile { .. } => {
-                            let sample = run
-                                .sample
-                                .as_ref()
-                                .ok_or(ScriptError::Input("The selected sample expired."))?;
-                            review.audition = Some(sample.audition(playback)?);
-                        }
-                        PlaybackAction::StopPreview => review.audition = None,
-                        PlaybackAction::Session(action) => {
-                            let reply = playback
-                                .script_session_action(session, action)
-                                .map_err(ScriptError::Rejected)?;
-                            effect = CompletionEffect::AwaitingSession(reply);
-                        }
-                        PlaybackAction::Transport(TransportCommand::Play) => playback
-                            .request_play(ctx, session, &workspace.song.tempo, end, can_play)
-                            .map_err(ScriptError::Rejected)?,
-                        PlaybackAction::Transport(TransportCommand::Stop) => playback.stop(),
-                        PlaybackAction::Transport(TransportCommand::Seek { beat }) => {
-                            playback.seek(beat)
-                        }
-                    }
-                    Ok(())
-                },
-            )
-            .map(|outcome| Completion { outcome, effect })
-            .map_err(|error| error.to_string())
-        })());
-        ctx.request_repaint();
     }
 
     pub(crate) fn confirming_history(&self, action: &ScriptAction) -> bool {

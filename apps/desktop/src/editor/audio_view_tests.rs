@@ -60,14 +60,27 @@ fn button(pos: Pos2, pressed: bool) -> Event {
 
 #[test]
 fn reversed_warp_mirrors_asymmetric_source_peak_and_edits_the_visible_marker() {
-    let session = session(json!({
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::create_dir(temp.path().join("samples")).unwrap();
+    let mut samples = vec![[0.0; 2]; 9600];
+    samples[2398..2402].fill([0.9, -0.2]);
+    ndms_media::Audio {
+        sample_rate: 48_000,
+        frames: samples.clone(),
+    }
+    .write_wav(&temp.path().join(SAMPLE))
+    .unwrap();
+    let mut manifest = ProjectDocument::new().manifest().clone();
+    manifest["tracks"] = json!([{"type":0,"audioClips":[{
         "sample":SAMPLE, "startBeat":0, "lengthFrames":9600,
         "warpEnabled":1, "warpMode":5, "warpBeats":4,
         "reversed":true, "warpPlayStart":0.25, "warpPlayEnd":3.5,
         "warpMarkers":[{"src":0,"beat":0},{"src":2400,"beat":1},{"src":9600,"beat":4}]
-    }));
-    let mut samples = vec![[0.0; 2]; 9600];
-    samples[2398..2402].fill([0.9, -0.2]);
+    }]}]);
+    std::fs::write(temp.path().join("project.json"), manifest.to_string()).unwrap();
+    let mut session = ProjectSession::new(ProjectDocument::open(temp.path()).unwrap());
+    let initial = session.document().manifest().clone();
+    let stamp = session.stamp();
     let assets = assets(samples);
     let song = Song::read(&session, &assets);
     let track = &song.tracks[0];
@@ -93,38 +106,88 @@ fn reversed_warp_mirrors_asymmetric_source_peak_and_edits_the_visible_marker() {
     };
 
     let (output, _) = draw(vec![]);
-    let marks: Vec<_> = output
-        .shapes
-        .iter()
-        .filter_map(|shape| match shape.shape {
-            Shape::LineSegment {
-                points: [a, b],
-                stroke,
-            } if stroke.color == AMBER && a.x == b.x => Some(a.lerp(b, 0.5)),
-            _ => None,
-        })
-        .collect();
+    let marker_positions = |output: &FullOutput| {
+        output
+            .shapes
+            .iter()
+            .filter_map(|shape| match shape.shape {
+                Shape::LineSegment {
+                    points: [a, b],
+                    stroke,
+                } if stroke.color == AMBER && a.x == b.x => Some(a.lerp(b, 0.5)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let marks = marker_positions(&output);
     let [right, mark, left] = marks.as_slice() else {
         panic!("{marks:?}")
     };
     let expected = left.lerp(*right, 0.75);
     assert!((mark.x - expected.x).abs() < 1.0);
     let peak_ink = track_color(track.color).gamma_multiply(140.0 / 255.0);
-    let peak = output
-        .shapes
-        .iter()
-        .filter_map(|shape| match &shape.shape {
-            Shape::Mesh(mesh) => Some(&mesh.vertices),
-            _ => None,
-        })
-        .flatten()
-        .filter(|vertex| vertex.color == peak_ink)
-        .min_by(|a, b| a.pos.y.total_cmp(&b.pos.y))
-        .expect("source transient must be drawn");
-    assert!((peak.pos.x - expected.x).abs() < 2.0, "{:?}", peak.pos);
-    assert!(peak.pos.y < mark.y - 30.0);
+    let peak = |output: &FullOutput| {
+        output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                Shape::Mesh(mesh) => Some(&mesh.vertices),
+                _ => None,
+            })
+            .flatten()
+            .filter(|vertex| vertex.color == peak_ink)
+            .min_by(|a, b| a.pos.y.total_cmp(&b.pos.y))
+            .expect("source transient must be drawn")
+            .pos
+    };
+    let original_peak = peak(&output);
+    assert!((original_peak.x - expected.x).abs() < 2.0);
+    assert!(original_peak.y < mark.y - 30.0);
 
     let destination = left.lerp(*right, 0.5);
+    let escape = |pressed| Event::Key {
+        key: Key::Escape,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    for release_on_escape in [false, true] {
+        assert!(
+            draw(vec![Event::PointerMoved(*mark), button(*mark, true)])
+                .1
+                .is_empty()
+        );
+        let (preview, commands) = draw(vec![Event::PointerMoved(destination)]);
+        assert!(commands.is_empty());
+        assert!(ctx.dragged_id().is_some());
+        assert!((peak(&preview).x - destination.x).abs() < 2.0);
+
+        let mut events = vec![escape(true)];
+        if release_on_escape {
+            events.push(button(destination, false));
+        }
+        let (restored, commands) = draw(events);
+        assert!(commands.is_empty());
+        assert!(ctx.dragged_id().is_none());
+        assert_eq!(marker_positions(&restored), marks);
+        assert_eq!(peak(&restored), original_peak);
+        if !release_on_escape {
+            let held = destination + vec2(20.0, 0.0);
+            let (still_restored, commands) = draw(vec![escape(false), Event::PointerMoved(held)]);
+            assert!(commands.is_empty());
+            assert!(ctx.dragged_id().is_none());
+            assert_eq!(marker_positions(&still_restored), marks);
+            assert_eq!(peak(&still_restored), original_peak);
+            assert!(draw(vec![button(held, false)]).1.is_empty());
+        } else {
+            assert!(draw(vec![escape(false)]).1.is_empty());
+        }
+        assert_eq!(session.stamp(), stamp);
+        assert_eq!(session.document().manifest(), &initial);
+        assert!(!session.can_undo());
+    }
+
     assert!(
         draw(vec![Event::PointerMoved(*mark), button(*mark, true)])
             .1
@@ -144,6 +207,11 @@ fn reversed_warp_mirrors_asymmetric_source_peak_and_edits_the_visible_marker() {
     assert_eq!(*clip, id);
     assert_eq!(warp.markers[1].source_frame, 2400.0);
     assert!((warp.markers[1].beat - 2.0).abs() < 1e-5);
+    session.apply(stamp, &commands).unwrap();
+    assert!(session.can_undo());
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &initial);
+    assert!(!session.can_undo());
 }
 
 #[test]

@@ -223,7 +223,9 @@ fn edited_only_toggle_filters_the_visible_settings_rows() {
         .unwrap()
         .nodes
         .iter()
-        .find(|(_, node)| node.label() == Some("Edited only"))
+        .find(|(_, node)| {
+            node.label() == Some("Edited only") && node.role() == egui::accesskit::Role::Switch
+        })
         .unwrap()
         .0;
     let draw = |output: &egui::FullOutput, label| {

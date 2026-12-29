@@ -267,6 +267,7 @@ pub(crate) fn apply(
         );
     }
     let mut chain_remap = None;
+    let mut reset_slots = None;
     let changed = match edit {
         RackEdit::SetChainMidiMapping { .. } => unreachable!(),
         RackEdit::ActivateHostedEffect {
@@ -533,6 +534,9 @@ pub(crate) fn apply(
                     "expected a native instrument rack",
                 ));
             }
+            if matches!(edit, crate::MosaicEdit::ResetCard) {
+                reset_slots = Some(crate::mosaic_authoring::rack_reset_slots(rack, *chain)?);
+            }
             crate::mosaic_authoring::apply_rack(rack, *chain, edit)?
         }
         RackEdit::SetMacroCurve { .. }
@@ -541,6 +545,14 @@ pub(crate) fn apply(
         | RackEdit::SetMapping { .. } => mapping::apply(rack, edit)?,
     };
     if changed {
+        if let Some(slots) = reset_slots {
+            crate::mosaic_authoring::prune_reset_slots(batch, position, &mut root, slots)?;
+            batch.state_prune_candidates.extend(
+                device::get(batch, position)["state"]
+                    .as_str()
+                    .map(str::to_owned),
+            );
+        }
         if outer_chain.is_none()
             && let Some(remap) = chain_remap
         {

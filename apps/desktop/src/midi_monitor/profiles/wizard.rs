@@ -5,7 +5,7 @@ use eframe::egui;
 use ndms_custom::ProgramDigest;
 use serde_json::{Value, json};
 
-use super::classifier::{Candidate, classify};
+use super::classifier::{Candidate, Capture};
 use super::high_resolution::Address;
 use super::{Catalog, Encoder, MAX_FILES, Mode, ProfileFiles, Role, parse, text};
 use crate::midi_monitor::mapping::{Control, Kind, Port, Signal};
@@ -44,35 +44,13 @@ impl Step {
     }
 }
 
-const GESTURE_IDLE_MS: i64 = 600;
-const MAX_GESTURE_EVENTS: usize = 1024;
-
-#[derive(Default)]
-struct Capture {
-    since: u64,
-    last: Option<u64>,
-    signals: Vec<Signal>,
-    interrupted: bool,
-    requested: Option<(Address, Encoder)>,
-}
-
-impl Capture {
-    fn candidate(&self, port: &Port) -> Candidate {
-        if self.interrupted {
-            Candidate::Interrupted
-        } else {
-            classify(&self.signals, &port.name)
-        }
-    }
-}
-
 pub(in crate::midi_monitor) struct Wizard {
     pub port: Port,
     steps: Vec<Step>,
     assigned: Vec<Option<(Address, Encoder)>>,
     index: usize,
     last_step: usize,
-    capture: Option<Capture>,
+    capture: Option<Capture<(Address, Encoder)>>,
     encoder_override: Option<Encoder>,
     error: Option<&'static str>,
 }
@@ -108,39 +86,14 @@ impl Wizard {
     }
 
     pub fn capture(&mut self, signal: Signal, timestamp: u64) {
-        let Some(capture) = self
-            .capture
-            .as_mut()
-            .filter(|capture| timestamp >= capture.since)
-        else {
-            return;
-        };
-        if !signal.learnable() || capture.interrupted {
-            return;
+        if let Some(capture) = &mut self.capture {
+            capture.record(signal, timestamp);
         }
-        if let Some(last) = capture.last {
-            if timestamp < last {
-                return;
-            }
-            if capture.requested.is_none()
-                && ndms_io::midi_host_delta_frames(last, timestamp, 1000)
-                    .is_ok_and(|elapsed| elapsed >= GESTURE_IDLE_MS)
-            {
-                capture.signals.clear();
-            }
-        }
-        if capture.signals.len() == MAX_GESTURE_EVENTS {
-            self.interrupt_capture();
-            return;
-        }
-        capture.last = Some(timestamp);
-        capture.signals.push(signal);
     }
 
     pub fn interrupt_capture(&mut self) {
         if let Some(capture) = &mut self.capture {
-            capture.interrupted = true;
-            capture.requested = None;
+            capture.interrupt();
         }
     }
 
@@ -163,7 +116,7 @@ impl Wizard {
         let Some((requested, encoder)) = capture.requested.take() else {
             return;
         };
-        if let Candidate::Single(address, suggestion) = capture.candidate(&self.port)
+        if let Candidate::Single(address, suggestion) = capture.candidate(&self.port.name)
             && requested == address
             && encoder == self.encoder(address, suggestion)
         {
@@ -256,7 +209,7 @@ impl Wizard {
         let candidate =
             self.capture
                 .as_ref()
-                .and_then(|capture| match capture.candidate(&self.port) {
+                .and_then(|capture| match capture.candidate(&self.port.name) {
                     Candidate::Empty => {
                         ui.label(if step.continuous() {
                             "Move one fader or knob. Turn an encoder right, then left."
@@ -338,10 +291,7 @@ impl Wizard {
             };
             if ui.button(listen).clicked() {
                 self.encoder_override = None;
-                self.capture = Some(Capture {
-                    since: ndms_io::midi_host_time(),
-                    ..Capture::default()
-                });
+                self.capture = Some(Capture::new(ndms_io::midi_host_time()));
             } else if ui
                 .add_enabled(candidate.is_some(), egui::Button::new("Use control"))
                 .clicked()
@@ -455,16 +405,17 @@ mod tests {
     }
 
     fn record(wizard: &mut Wizard, packets: &[[u8; 3]]) -> Candidate {
-        let capture = wizard.capture.get_or_insert(Capture {
-            since: 2,
-            ..Capture::default()
-        });
-        let mut at = capture.last.unwrap_or(capture.since);
+        let capture = wizard.capture.get_or_insert_with(|| Capture::new(2));
+        let mut at = capture.timestamp();
         for &packet in packets {
             at += 1;
             wizard.capture(Signal::decode(event(at, packet)).unwrap(), at);
         }
-        wizard.capture.as_ref().unwrap().candidate(&wizard.port)
+        wizard
+            .capture
+            .as_ref()
+            .unwrap()
+            .candidate(&wizard.port.name)
     }
 
     fn use_control(wizard: &mut Wizard, candidate: Candidate) {
@@ -753,8 +704,11 @@ mod tests {
         );
         let later = u64::MAX / 16;
         wizard.capture(Signal::decode(event(later, [0xb0, 6, 60])).unwrap(), later);
-        let Candidate::Single(Address::Plain(Control { number: 6, .. }), _) =
-            wizard.capture.as_ref().unwrap().candidate(&wizard.port)
+        let Candidate::Single(Address::Plain(Control { number: 6, .. }), _) = wizard
+            .capture
+            .as_ref()
+            .unwrap()
+            .candidate(&wizard.port.name)
         else {
             panic!("Data entry reused selectors from an expired gesture");
         };

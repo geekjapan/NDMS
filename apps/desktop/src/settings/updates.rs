@@ -153,7 +153,8 @@ impl Updates {
     pub(super) fn show(&mut self, ui: &mut Ui, draft: &mut Preferences, checked: Option<i64>) {
         let lang = draft.translation();
         let tr = |label: &'static str| lang.text(label);
-        ui.checkbox(
+        super::settings_switch(
+            ui,
             &mut draft.automatic_update_checks,
             tr("Check automatically at startup and daily"),
         );

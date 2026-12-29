@@ -1533,7 +1533,9 @@ impl Capture {
                     }
                 }
             }
-            SessionEventKind::SceneClip { .. } | SessionEventKind::ActiveSlotSnapshot { .. } => {}
+            SessionEventKind::SceneClip { .. }
+            | SessionEventKind::QueuedClip { .. }
+            | SessionEventKind::ActiveSlotSnapshot { .. } => {}
             SessionEventKind::PassStarted { clock, .. } => {
                 let frame = clock.frame;
                 if !session.waiting_for_snapshot || (exclusive && frame < self.span.start) {
@@ -4732,6 +4734,7 @@ mod tests {
                                 playing: true,
                                 recording: &[],
                                 session_recording: &previews,
+                                pending_audio_track: None,
                             },
                             crate::record::live_midi::tests::TRACK_MENU,
                             &crate::mixer::CueOutput::Disabled,

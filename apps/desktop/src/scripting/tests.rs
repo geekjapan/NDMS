@@ -2706,6 +2706,166 @@ fn local_transport_waits_for_consent_and_uses_the_current_output() {
 ))]
 #[test]
 #[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn confirmed_script_cancels_only_the_matching_pending_launch_on_silent_output() {
+    use crate::studio::StudioPlayback;
+    use ndms_session::SessionAction::{CancelScene, CancelSlot};
+
+    let (_root, _, original) = fixture(
+        br#"tool({can:"change",params:{slot:{type:"bool"}},run({slot}){
+            return slot ? nota.cancel_slot_launch({trackId:nota.get_overview().tracks[0].id,scene:1})
+                        : nota.cancel_scene_launch({scene:1});
+        }});"#,
+    );
+    let mut manifest = original.document().manifest().clone();
+    manifest["sceneCount"] = json!(2);
+    manifest["session"] = json!({"launchQuant":16.0});
+    manifest["tracks"] = json!([{"type":1,"instrument":{"kind":0},
+        "sessionSlots":[{"scene":1,"lengthBeats":8.0,"notes":[]}]}]);
+    let ctx = Context::default();
+    let mut app = crate::Desktop::empty(None, Vec::new());
+    app.show_welcome = false;
+    app.scripts_visible = true;
+    let document = original.document().with_manifest(manifest).unwrap();
+    let mut ws = crate::Workspace::new(document, &ctx, false);
+    ws.assets.validation = Some(Ok(0));
+    let stamp = ws.session.stamp();
+    let track = ws.session.track_id(0).unwrap();
+    app.playback
+        .prepare_test_output(&ctx, &ws.session, Some(0.5))
+        .unwrap();
+    app.workspace = Some(ws);
+    let dispatch = |app: &mut crate::Desktop, intent| {
+        app.dispatch(crate::Action::Script(ScriptAction { stamp, intent }), &ctx);
+    };
+    let wait = |app: &mut crate::Desktop, pending: Option<bool>| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let ws = app.workspace.as_mut().unwrap();
+            app.playback.tick(
+                &ctx,
+                &mut ws.session,
+                &ws.song.tempo,
+                64.,
+                Default::default(),
+                |_| {},
+            );
+            while let Some(event) = app.playback.recording_session_event() {
+                app.playback.accept_scene_snapshot_event(event);
+            }
+            SceneCapture::poll(
+                &mut app.script_scene_capture,
+                &mut app.playback,
+                Some(&ws.session),
+                &ctx,
+            );
+            app.scripts.poll(&mut ws.session, &ctx);
+            assert!(app.playback.error.is_none(), "{:?}", app.playback.error);
+            if let Some(Err(error)) = &app.scripts.feedback {
+                panic!("{error}");
+            }
+            if app.playback.playing
+                && app.scripts.pending.is_none()
+                && !matches!(&app.scripts.feedback,Some(Ok(done)) if matches!(done.effect,CompletionEffect::AwaitingSession(_)))
+                && let Ok(state) = app.playback.studio_runtime(&ws.session, false).launch
+                && let Some(slots) = state.slots
+                && slots.active.is_empty()
+                && state.active_scene.is_none()
+                && state.pending_scene == (pending == Some(false)).then_some(1)
+                && slots.pending == pending.map(|_| (track, 1)).as_slice()
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "waiting for queued slot = {pending:?}, playing={}, script running={}",
+                app.playback.playing,
+                app.scripts.pending.is_some(),
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    wait(&mut app, None);
+    dispatch(&mut app, Intent::Review(0));
+    dispatch(&mut app, Intent::Approve);
+    wait_for_approval(
+        &mut app.scripts,
+        &mut app.workspace.as_mut().unwrap().session,
+        &ctx,
+    );
+    // A scene cancellation also covers a direct launch on its row.
+    for (launch_slot, cancel_slot) in [(false, false), (true, true), (true, false)] {
+        let session = &app.workspace.as_ref().unwrap().session;
+        app.playback
+            .studio_action(
+                session,
+                if launch_slot {
+                    StudioPlayback::LaunchSlot { track, scene: 1 }
+                } else {
+                    StudioPlayback::LaunchScene(1)
+                },
+            )
+            .unwrap();
+        wait(&mut app, Some(launch_slot));
+        for confirm in [false, true] {
+            app.scripts.review.as_mut().unwrap().arguments =
+                json!({"slot":cancel_slot}).to_string();
+            dispatch(&mut app, Intent::Run);
+            wait(&mut app, Some(launch_slot));
+            let request = app.scripts.confirmation.as_ref().expect("confirmation");
+            let action = PlaybackAction::Session(if cancel_slot {
+                CancelSlot { track, scene: 1 }
+            } else {
+                CancelScene { scene: 1 }
+            });
+            assert_eq!(request.staged.transport_action(), Some(action));
+            assert!(
+                playback_prompt(&app.workspace.as_ref().unwrap().session, action)
+                    .0
+                    .contains("scene 2")
+            );
+            let id = request.id;
+            dispatch(&mut app, Intent::ResolveEdits { id, confirm });
+            if !confirm {
+                assert!(app.scripts.confirmation.is_none());
+            }
+        }
+        wait(&mut app, None);
+        assert_eq!(
+            app.scripts
+                .feedback
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .outcome
+                .result,
+            json!(true)
+        );
+        dispatch(&mut app, Intent::Run);
+        wait(&mut app, None);
+        assert!(app.scripts.confirmation.is_none());
+        assert_eq!(
+            app.scripts
+                .feedback
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .outcome
+                .result,
+            json!(false)
+        );
+    }
+    assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, target_pointer_width = "64")
+))]
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
 fn confirmed_script_launches_and_returns_a_single_session_slot() {
     use ndms_session::SessionAction::{BackToArrangement, LaunchSlot};
 
@@ -2829,4 +2989,83 @@ fn confirmed_script_launches_and_returns_a_single_session_slot() {
     wait(&mut app, false);
     assert!(app.playback.playing);
     assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, target_pointer_width = "64")
+))]
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn confirmed_loop_record_mode_changes_keep_transport_and_project_untouched() {
+    let (_root, _, session) = fixture(
+        br#"tool({can:'change',run(){
+            return nota.set_loop_record_mode({replace:!nota.get_transport().loopRecordReplace});
+        }});"#,
+    );
+    let ctx = Context::default();
+    let mut desktop = crate::Desktop::empty(None, Vec::new());
+    desktop.scripts_visible = true;
+    desktop.show_welcome = false;
+    desktop.workspace = Some(crate::Workspace::new(
+        session.document().clone(),
+        &ctx,
+        false,
+    ));
+    let stamp = desktop.workspace.as_ref().unwrap().session.stamp();
+    desktop.playback.beat = 3.0;
+    let dispatch = |app: &mut crate::Desktop, intent| {
+        app.dispatch(crate::Action::Script(ScriptAction { stamp, intent }), &ctx);
+    };
+    dispatch(&mut desktop, Intent::Review(0));
+    dispatch(&mut desktop, Intent::Approve);
+    wait_for_approval(
+        &mut desktop.scripts,
+        &mut desktop.workspace.as_mut().unwrap().session,
+        &ctx,
+    );
+    let request = |app: &mut crate::Desktop| {
+        let old = app.recording.loop_record_replace();
+        dispatch(app, Intent::Run);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.scripts.pending.is_some() {
+            assert!(Instant::now() < deadline);
+            app.scripts
+                .poll(&mut app.workspace.as_mut().unwrap().session, &ctx);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if let Some(Err(error)) = &app.scripts.feedback {
+            panic!("{error}");
+        }
+        assert_eq!(app.recording.loop_record_replace(), old);
+        let confirmation = app.scripts.confirmation.as_ref().unwrap();
+        assert_eq!(
+            confirmation.staged.transport_action(),
+            Some(PlaybackAction::SetLoopRecordMode { replace: !old })
+        );
+        confirmation.id
+    };
+    let before = desktop.recording.loop_record_replace();
+    let id = request(&mut desktop);
+    dispatch(&mut desktop, Intent::ResolveEdits { id, confirm: false });
+    assert_eq!(desktop.recording.loop_record_replace(), before);
+    let id = request(&mut desktop);
+    desktop.recording.set_loop_record_mode(!before).unwrap();
+    dispatch(&mut desktop, Intent::ResolveEdits { id, confirm: true });
+    assert!(
+        matches!(desktop.scripts.feedback.as_ref(),Some(Err(message)) if message.contains("changed before confirmation"))
+    );
+    assert_eq!(desktop.recording.loop_record_replace(), !before);
+    for expected in [before, !before] {
+        let id = request(&mut desktop);
+        dispatch(&mut desktop, Intent::ResolveEdits { id, confirm: true });
+        assert!(matches!(desktop.scripts.feedback, Some(Ok(_))));
+        assert_eq!(desktop.recording.loop_record_replace(), expected);
+        assert!(!desktop.playback.playing);
+        assert_eq!(desktop.playback.beat, 3.0);
+        let session = &desktop.workspace.as_ref().unwrap().session;
+        assert_eq!(session.stamp(), stamp);
+        assert!(!session.can_undo());
+    }
 }

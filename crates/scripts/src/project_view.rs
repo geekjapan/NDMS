@@ -51,6 +51,8 @@ pub(crate) struct ProjectView {
     pub(crate) history_actions: Option<Vec<crate::HistoryAction>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) playback_epoch: Option<u64>,
+    #[serde(default)]
+    pub(crate) queued_launches: crate::playback::QueuedLaunches,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) midi_controller: Option<crate::controller::ControlOffer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -93,6 +95,7 @@ pub(crate) struct Track {
     pub(crate) midi_sources: Option<Vec<u32>>,
     pub(crate) instrument_kind: i32,
     pub(crate) instrument_off: bool,
+    pub(crate) can_audition_rhythm: bool,
     pub(crate) editable_instrument: bool,
     pub(crate) parameter_instrument: Option<Device>,
     pub(crate) groupable_instrument: bool,
@@ -197,6 +200,7 @@ impl Track {
                 .and_then(|instrument| instrument["kind"].as_i64())
                 .and_then(|value| i32::try_from(value).ok())
                 .unwrap_or(-1),
+            can_audition_rhythm: ndms_session::can_audition_rhythm(track),
             instrument_off: instrument
                 .and_then(|instrument| instrument["bypassed"].as_bool())
                 .unwrap_or(false),
@@ -447,7 +451,7 @@ pub(crate) struct Transport {
     loop_enabled: bool,
     loop_start: f64,
     loop_end: f64,
-    loop_record_replace: bool,
+    pub loop_record_replace: bool,
 }
 
 impl Default for Transport {

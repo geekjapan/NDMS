@@ -1072,3 +1072,334 @@ fn browser_custom_rack_preset_source_entries_share_one_budget() {
         .unwrap_err();
     assert!(error.to_string().contains(RACK_SIZE_ERROR));
 }
+
+#[test]
+fn f1659_browser_confirms_dormant_rack_replacement_and_restores_exact_bytes() {
+    use egui::{Context, Event, RawInput, Rect, accesskit};
+
+    const SOURCE: &str =
+        "export default device({params:{gain:percent(25)},process(l,r){return [l*gain,r*gain];}});";
+    let program =
+        ndms_custom::inspect_bytes(&ndms_custom::compiler::compile(SOURCE).unwrap()).unwrap();
+    let fingerprint =
+        ndms_custom::ProgramDigest::from_bytes(program.source_fingerprint).to_string();
+    let saved = ndms_custom::SavedState::from_parts(
+        program.source_fingerprint,
+        vec![(program.parameters[0].id, 0.375)],
+        None,
+    )
+    .unwrap();
+    let hosted = Child {
+        plugin_id: ndms_session::PluginId::Vst2(42).to_string(),
+        payload: Payload::Bytes(vec![0xff, 0, 1]),
+        preview: b"old preview".to_vec(),
+        bypassed: true,
+        ..Child::default()
+    };
+    let custom = Child {
+        kind: 28,
+        bypassed: true,
+        payload: Payload::Bytes(saved.to_bytes()),
+        ..Child::default()
+    };
+    let mut old = example_rack(RackKind::Audio);
+    old.chains[0]
+        .effects
+        .extend([hosted.clone(), custom.clone()]);
+    let fixture = fixture(&old, Value::Null);
+    let base = fixture
+        .document()
+        .with_custom_source(&fingerprint, SOURCE)
+        .unwrap();
+    let mut old_manifest = base.manifest().clone();
+    old_manifest["scripting"] = json!({"items": [], "devices": [{
+        "fingerprint": fingerprint, "file": format!("custom/{fingerprint}.js")
+    }]});
+    let old_ref = old_manifest["tracks"][0]["devices"][0]["state"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let alternate = json!({
+        "type": 0, "name": "Other track", "devices": [{"builtinKind": 5, "state": old_ref}]
+    });
+    old_manifest["tracks"]
+        .as_array_mut()
+        .unwrap()
+        .push(alternate);
+    old_manifest["tracks"][0]["name"] = json!("Pinned\nLead\u{202e}");
+    old_manifest["tracks"][0]["devices"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, json!({"builtinKind": 0}));
+    let old_bytes = std::fs::read(base.resolve_bundle_file(&old_ref).unwrap()).unwrap();
+    let mut session = ProjectSession::new(base.with_manifest(old_manifest.clone()).unwrap());
+    let mut incoming = old.clone();
+    incoming.chains[0].name = "Reviewed chain".into();
+    incoming.chains[0].effects[1].bypassed = false;
+    incoming.chains[0].effects[1].payload = Payload::Bytes(vec![0xfe, 0, 2]);
+    incoming.chains[0].effects[2].bypassed = false;
+    let reviewed = Preset {
+        identity: Arc::new(()),
+        trash_position: None,
+        name: "Reviewed rack".into(),
+        family: Family::Audio,
+        kind: 5,
+        params: vec![],
+        aurora: None,
+        rack: Some(PortableRack(Arc::new(RackPreset {
+            state: incoming.encode().unwrap(),
+            samples: vec![],
+            custom_sources: BTreeMap::from([(fingerprint, SOURCE.into())]),
+            bypassed: false,
+        }))),
+    };
+    let folder = tempfile::tempdir().unwrap();
+    let mut prefs = Preferences::load(&folder.path().join("browser.json")).unwrap();
+    prefs.presets.push(reviewed);
+    let track = session.track_id(0).unwrap();
+    let rack = session.device_id(track, DeviceKind::Audio, 1).unwrap();
+    let other_track = session.track_id(1).unwrap();
+    let other_rack = session
+        .device_id(other_track, DeviceKind::Audio, 0)
+        .unwrap();
+    let stamp = session.stamp();
+    assert!(
+        session
+            .apply(
+                stamp,
+                &[prefs.presets[0]
+                    .rack_command(PresetTarget::InPlace { track, index: 1 })
+                    .unwrap()]
+            )
+            .is_err()
+    );
+    let mut browser = PresetState {
+        target: Some(rack),
+        query: "Reviewed rack".into(),
+        active: Some(0),
+        ..Default::default()
+    };
+    let ctx = Context::default();
+    theme::install_offscreen(&ctx, false);
+    ctx.enable_accesskit();
+    let frame = |browser: &mut PresetState,
+                 session: &ProjectSession,
+                 prefs: &Preferences,
+                 selected: TrackId,
+                 events| {
+        ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(370., 600.),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut rows = crate::browser::audition::rows::Rows::new(None);
+                    browser.show(ui, session, Some(selected), prefs, false, &mut rows);
+                });
+            },
+        )
+    };
+    let click = |label: &str,
+                 browser: &mut PresetState,
+                 session: &ProjectSession,
+                 prefs: &Preferences,
+                 selected| {
+        let target = frame(browser, session, prefs, selected, vec![])
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .into_iter()
+            .find_map(|(id, node)| {
+                (node.label() == Some(label) && node.supports_action(accesskit::Action::Click))
+                    .then_some(id)
+            })
+            .unwrap_or_else(|| panic!("Missing enabled button {label}"));
+        frame(
+            browser,
+            session,
+            prefs,
+            selected,
+            vec![Event::AccessKitActionRequest(accesskit::ActionRequest {
+                target,
+                action: accesskit::Action::Click,
+                data: None,
+            })],
+        );
+    };
+    click("Apply preset", &mut browser, &session, &prefs, track);
+    assert_eq!(
+        browser.pump(&mut session, &mut prefs.presets),
+        Ok((false, false))
+    );
+    click("Cancel", &mut browser, &session, &prefs, track);
+    assert_eq!(
+        browser.pump(&mut session, &mut prefs.presets),
+        Ok((false, false))
+    );
+    assert_eq!(session.stamp(), stamp);
+    assert!(!session.can_undo());
+    assert_eq!(session.document().manifest(), &old_manifest);
+
+    click("Apply preset", &mut browser, &session, &prefs, track);
+    // Replacing the library row while the modal is open cannot change the reviewed payload.
+    Arc::make_mut(&mut prefs.presets[0].rack.as_mut().unwrap().0).state = old.encode().unwrap();
+    let modal = frame(&mut browser, &session, &prefs, other_track, vec![])
+        .platform_output
+        .accesskit_update
+        .unwrap();
+    assert_eq!(browser.target, Some(other_rack));
+    for label in ["Track 1 · Audio Effect Rack at position 2", "Pinned�Lead�"] {
+        assert!(
+            modal
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some(label) || node.value() == Some(label)),
+            "Missing pinned destination label {label}",
+        );
+    }
+    click(
+        "Replace rack contents",
+        &mut browser,
+        &session,
+        &prefs,
+        other_track,
+    );
+    assert_eq!(
+        browser.pump(&mut session, &mut prefs.presets),
+        Ok((true, false))
+    );
+    assert_eq!(session.device_id(track, DeviceKind::Audio, 1), Some(rack));
+    assert_eq!(session.rack_state(other_rack).unwrap(), old);
+    assert_eq!(session.rack_effect_id(rack, 0, 1), None);
+    incoming.chains[0].effects[1].bypassed = true;
+    incoming.chains[0].effects[1].preview.clear();
+    incoming.chains[0].effects[2].bypassed = true;
+    assert_eq!(session.rack_state(rack).unwrap(), incoming);
+    let after = session.document().manifest().clone();
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &old_manifest);
+    assert_eq!(
+        std::fs::read(session.document().resolve_bundle_file(&old_ref).unwrap()).unwrap(),
+        old_bytes
+    );
+    assert_eq!(session.rack_state(rack).unwrap(), old);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &after);
+    assert_eq!(session.rack_state(rack).unwrap(), incoming);
+    assert_eq!(session.rack_effect_id(rack, 0, 1), None);
+
+    browser.target = Some(rack);
+    click("Apply preset", &mut browser, &session, &prefs, track);
+    session.undo(session.stamp()).unwrap();
+    click(
+        "Replace rack contents",
+        &mut browser,
+        &session,
+        &prefs,
+        track,
+    );
+    assert!(browser.pump(&mut session, &mut prefs.presets).is_err());
+    assert_eq!(session.document().manifest(), &old_manifest);
+    assert!(session.can_redo());
+}
+
+#[test]
+fn f1659_dormant_rack_replacement_refuses_live_and_unknown_destinations() {
+    let replacement = RackPreset {
+        state: example_rack(RackKind::Audio).encode().unwrap(),
+        samples: vec![],
+        custom_sources: BTreeMap::new(),
+        bypassed: false,
+    };
+    let plugin = ndms_session::PluginId::Vst2(42);
+    let mut dormant = example_rack(RackKind::Audio);
+    dormant.chains[0].effects.push(Child {
+        plugin_id: plugin.to_string(),
+        bypassed: true,
+        ..Child::default()
+    });
+    let preview = |session: &ProjectSession| {
+        let track = session.track_id(0).unwrap();
+        let rack = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+        session.preview_dormant_rack_replacement(
+            session.stamp(),
+            rack,
+            DeviceKind::Audio,
+            5,
+            &replacement,
+        )
+    };
+    assert!(preview(&fixture(&dormant, Value::Null)).is_ok());
+
+    let mut active = dormant.clone();
+    active.chains[0].effects[1].bypassed = false;
+    let mut unsupported = dormant.clone();
+    unsupported.chains[0].effects[0].kind = 999;
+    let mut unsupported_instrument = dormant.clone();
+    unsupported_instrument.chains[0].instrument.kind = 999;
+    let mut opaque = dormant.clone();
+    opaque.chains[0].effects[0].payload = Payload::Bytes(b"unknown native data".to_vec());
+    let mut unsupported_host = dormant.clone();
+    unsupported_host.chains[0].effects[1].plugin_id = "unknown-host".into();
+    let mut invalid_custom = dormant.clone();
+    invalid_custom.chains[0].effects[1] = Child {
+        kind: 28,
+        bypassed: true,
+        payload: Payload::Bytes(vec![0xff, 0, 1]),
+        ..Child::default()
+    };
+    for existing in [
+        active,
+        unsupported,
+        unsupported_instrument,
+        opaque,
+        unsupported_host,
+        invalid_custom,
+    ] {
+        let destination = fixture(&existing, Value::Null);
+        assert!(preview(&destination).is_err());
+        assert!(!destination.can_undo());
+    }
+
+    let mut destination = fixture(&dormant, Value::Null);
+    let track = destination.track_id(0).unwrap();
+    let rack = destination.device_id(track, DeviceKind::Audio, 0).unwrap();
+    destination
+        .apply(
+            destination.stamp(),
+            &[Command::EditRack {
+                rack,
+                edit: RackEdit::ActivateHostedEffect {
+                    chain: 0,
+                    slot: 1,
+                    plugin_id: plugin,
+                },
+            }],
+        )
+        .unwrap();
+    destination
+        .apply(
+            destination.stamp(),
+            &[Command::EditRack {
+                rack,
+                edit: RackEdit::SetChildBypass {
+                    chain: 0,
+                    kind: DeviceKind::Audio,
+                    slot: 1,
+                    bypassed: true,
+                },
+            }],
+        )
+        .unwrap();
+    assert!(destination.rack_state(rack).unwrap().chains[0].effects[1].bypassed);
+    assert!(destination.rack_effect_id(rack, 0, 1).is_some());
+    let stamp = destination.stamp();
+    assert!(preview(&destination).is_err());
+    assert_eq!(destination.stamp(), stamp);
+}

@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 
-use eframe::egui::Ui;
+use eframe::egui::{self, Ui};
 use ndms_session::{
     Command, DeviceId, DeviceKind, PluginId, ProjectSession, SessionError, TrackId, TrackKind,
 };
@@ -116,18 +116,108 @@ pub(crate) struct TrackMenu<'a> {
     pub(crate) recent: &'a [(Instrument, String)],
 }
 
+pub(crate) enum TrackNavigation {
+    Rename,
+    ShowInModular,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct OpenTrackMenu {
+    pub(crate) popup: egui::Id,
+    pub(crate) rename_target: Option<TrackId>,
+}
+
 impl TrackMenu<'_> {
+    const CONTEXT_FOCUS: &'static str = "track-context-menu";
+
+    pub(crate) fn context(
+        response: &egui::Response,
+        contents: impl FnOnce(&mut Ui) -> Option<TrackId>,
+    ) {
+        let popup = egui::Popup::context_menu(response)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        let id = popup.get_id();
+        if let Some(drawn) = popup.show(|ui| {
+            let height = (ui.ctx().content_rect().height() - 24.0).max(32.0);
+            egui::ScrollArea::vertical()
+                .max_height(height)
+                .min_scrolled_height(height)
+                .show(ui, contents)
+                .inner
+        }) {
+            let menu = OpenTrackMenu {
+                popup: id,
+                rename_target: drawn.inner,
+            };
+            response
+                .ctx
+                .data_mut(|data| data.insert_temp(egui::Id::new(Self::CONTEXT_FOCUS), menu));
+        }
+    }
+
+    pub(crate) fn active_context(ctx: &egui::Context) -> Option<OpenTrackMenu> {
+        ctx.data(|data| data.get_temp::<OpenTrackMenu>(egui::Id::new(Self::CONTEXT_FOCUS)))
+            .filter(|menu| egui::Popup::is_id_open(ctx, menu.popup))
+    }
+
+    pub(crate) fn caption(ui: &mut Ui, caption: String, color: Option<egui::Color32>) {
+        ui.horizontal(|ui| {
+            if let Some(color) = color {
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                ui.painter().circle_filled(rect.center(), 4.0, color);
+            }
+            ui.add(egui::Label::new(crate::theme::strong(&caption, 13.0)).truncate())
+                .on_hover_text(caption);
+        });
+        ui.separator();
+    }
+
+    pub(crate) fn command(
+        ui: &mut Ui,
+        label: impl Into<egui::WidgetText>,
+        shortcut: &str,
+        enabled: bool,
+    ) -> egui::Response {
+        let label = label.into();
+        let response = ui.add_enabled(
+            enabled,
+            egui::Button::new(label.clone()).shortcut_text(shortcut),
+        );
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), label.text())
+        });
+        if !shortcut.is_empty() {
+            ui.ctx().accesskit_node_builder(response.id, |node| {
+                node.set_keyboard_shortcut(shortcut);
+            });
+        }
+        crate::workspace_ui::project_focus(ui, response)
+    }
+
+    pub(crate) fn navigation(self, ui: &mut Ui, rename: &str) -> Option<TrackNavigation> {
+        for (label, shortcut, action) in [
+            ("Rename track…", rename, TrackNavigation::Rename),
+            ("Show in Modular", "", TrackNavigation::ShowInModular),
+        ] {
+            if Self::command(ui, self.language.text(label), shortcut, true).clicked() {
+                ui.close();
+                return Some(action);
+            }
+        }
+        None
+    }
+
     pub(crate) fn items(self, ui: &mut Ui, after: Option<TrackId>, output: &mut Option<AddTrack>) {
         for (kind, label, _) in KINDS {
-            if ui.button(self.language.text(label)).clicked() {
+            if Self::command(ui, self.language.text(label), "", true).clicked() {
                 *output = Some(AddTrack { kind, after });
                 ui.close();
             }
         }
         if !self.recent.is_empty() {
-            ui.menu_button(self.language.text("Recent"), |ui| {
+            let recent = ui.menu_button(self.language.text("Recent"), |ui| {
                 for (instrument, label) in self.recent {
-                    if ui.button(label).clicked() {
+                    if Self::command(ui, label, "", true).clicked() {
                         *output = Some(AddTrack {
                             kind: NewTrack::Instrument(*instrument),
                             after,
@@ -136,13 +226,15 @@ impl TrackMenu<'_> {
                     }
                 }
             });
+            crate::workspace_ui::project_focus(ui, recent.response);
         }
     }
 
     pub(crate) fn button(self, ui: &mut Ui, after: Option<TrackId>, output: &mut Option<AddTrack>) {
-        ui.menu_button(self.language.text("Add track"), |ui| {
+        let button = ui.menu_button(self.language.text("Add track"), |ui| {
             self.items(ui, after, output)
         });
+        crate::workspace_ui::project_focus(ui, button.response);
     }
 }
 

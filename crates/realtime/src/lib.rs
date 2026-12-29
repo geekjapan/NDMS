@@ -1480,7 +1480,14 @@ impl Control {
         stamp: GraphStamp,
         scene: usize,
     ) -> Result<SessionRequestId, SessionSubmitError> {
-        self.submit_session(stamp, SessionCommand::CancelSceneIfPending(scene))
+        self.request_session_playback(
+            stamp,
+            SessionPlayback::CancelSceneIfPending {
+                scene,
+                revision: None,
+            },
+            None,
+        )
     }
 
     pub fn return_to_arrangement(
@@ -1538,7 +1545,13 @@ impl Control {
         reviewed_loss: Option<u64>,
     ) -> Result<SessionRequestId, SessionSubmitError> {
         if let Some(loss) = reviewed_loss
-            && (!self.session.events_current(loss) || self.count_in_pending())
+            && (!self.session.events_current(loss)
+                || self.count_in_pending()
+                || matches!(
+                    action,
+                    SessionPlayback::CancelSceneIfPending { revision: None, .. }
+                        | SessionPlayback::CancelSlotIfPending { revision: None, .. }
+                ))
         {
             return Err(SessionSubmitError::Stale);
         }
@@ -1596,7 +1609,15 @@ impl Control {
         track: usize,
         scene: usize,
     ) -> Result<SessionRequestId, SessionSubmitError> {
-        self.submit_session(stamp, SessionCommand::CancelSlotIfPending { track, scene })
+        self.request_session_playback(
+            stamp,
+            SessionPlayback::CancelSlotIfPending {
+                track,
+                scene,
+                revision: None,
+            },
+            None,
+        )
     }
 
     pub fn release_slot(
@@ -1662,6 +1683,14 @@ impl Control {
         stamp: GraphStamp,
     ) -> Result<SessionRequestId, SessionSubmitError> {
         self.submit_session(stamp, SessionCommand::SnapshotActiveScene)
+    }
+
+    /// Capture active and cancellable Session launches at the same callback boundary.
+    pub fn snapshot_session_launches(
+        &mut self,
+        stamp: GraphStamp,
+    ) -> Result<SessionRequestId, SessionSubmitError> {
+        self.submit_session(stamp, SessionCommand::SnapshotLaunches)
     }
 
     /// Request one track's slot state at the callback boundary.
@@ -2873,9 +2902,28 @@ mod tests {
         };
         let renderer = Renderer::prepare(&ndms_project::ProjectDocument::new(), 48_000).unwrap();
         let (mut control, mut audio) = connect(renderer, stamp);
-        for lost in [false, true] {
+        for (action, lost) in [
+            (SessionPlayback::StopSlot(0), false),
+            (SessionPlayback::StopSlot(0), true),
+            (
+                SessionPlayback::CancelSceneIfPending {
+                    scene: 1,
+                    revision: Some(0),
+                },
+                false,
+            ),
+            (
+                SessionPlayback::CancelSlotIfPending {
+                    track: 0,
+                    scene: 1,
+                    revision: Some(0),
+                },
+                true,
+            ),
+        ] {
+            let loss = control.session_event_loss();
             let id = control
-                .request_session_playback(stamp, SessionPlayback::StopSlot(0), Some(0))
+                .request_session_playback(stamp, action, Some(loss))
                 .unwrap();
             if lost {
                 audio.session.note_loss();

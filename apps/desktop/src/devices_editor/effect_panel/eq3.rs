@@ -9,12 +9,26 @@ use eframe::egui::{self, Align2, Mesh, Pos2, Shape, Stroke, Ui};
 use super::{Panel, fraction, frequency};
 use crate::theme::{AMBER, GRID, INK, LINE, MUTED, SOLO, SUBTLE, numeric};
 
+mod entry;
+
+use entry::{GraphFields, Handle};
+
 const CROSSOVERS: [(f64, f64); 2] = [(50.0, 40.0), (500.0, 36.0)];
 const SCOPED_BINS: std::ops::Range<usize> = 16..272;
 
 fn crossover(index: usize, value: f64) -> f64 {
     let (base, ratio) = CROSSOVERS[index];
     base * ratio.powf(value.clamp(0.0, 1.0))
+}
+
+fn crossover_norm(index: usize, hz: f64, authored: [f64; 2]) -> f64 {
+    let (base, ratio) = CROSSOVERS[index];
+    let (minimum, maximum) = if index == 0 {
+        (base, (authored[1] * 0.5).min(base * ratio))
+    } else {
+        ((authored[0] * 2.0).max(base), base * ratio)
+    };
+    (hz.clamp(minimum, maximum) / base).ln() / ratio.ln()
 }
 
 fn effective_cutoffs([low, high]: [f64; 2], rate: f64) -> [f64; 2] {
@@ -36,7 +50,7 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
     let Some(plot) = panel.plot(
         ui,
         124.0,
-        "EQ-3 · Drag crossover handles sideways or drag a band vertically · Double-click to reset",
+        "EQ-3 · Drag crossover handles sideways or drag a band vertically · Option-click to type · Double-click to reset",
     ) else {
         return;
     };
@@ -51,57 +65,70 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
     let rate = panel.rate;
     let mut authored = [0, 1].map(|i| crossover(i, panel.value(6 + i)));
     let mut cutoffs = effective_cutoffs(authored, rate);
-    let edges = cutoffs.map(x);
-    if let Some(g) = plot.gesture {
-        let distance = edges.map(|edge| (g.start.x - edge).abs());
-        let closest = usize::from(distance[1] < distance[0]);
+    let fields = GraphFields {
+        rect,
+        plot: graph,
+        authored,
+        cutoffs,
+        offset,
+    };
+    let typing = entry::option_clicked(ui, &plot.response);
+    // Committing a typed crossover on press can move the line before the drag starts.
+    let target = plot.response.id.with("pressed-handle");
+    if ui.input(|i| i.pointer.primary_pressed()) {
+        let origin = ui.input(|i| i.pointer.press_origin());
+        ui.data_mut(|data| {
+            data.remove::<Option<Handle>>(target);
+            if let Some(at) = origin
+                && plot.response.is_pointer_button_down_on()
+            {
+                data.insert_temp(target, fields.hit(at));
+            }
+        });
+    }
+    if let Some(g) = plot.gesture.filter(|_| !typing) {
         let delta = g.at - g.start;
-        let hit_radius = if g.start.y > graph.bottom() {
-            23.0
-        } else {
-            6.0
-        };
-        if distance[closest] <= hit_radius {
-            if g.reset || delta.x != 0.0 {
-                let (base, ratio) = CROSSOVERS[closest];
-                let (minimum, maximum) = if closest == 0 {
-                    (base, (authored[1] * 0.5).min(base * ratio))
-                } else {
-                    ((authored[0] * 2.0).max(base), base * ratio)
-                };
+        match ui
+            .data(|data| data.get_temp::<Option<Handle>>(target))
+            .unwrap_or_else(|| fields.hit(g.start))
+        {
+            Some(Handle::Crossover(index)) if g.reset || delta.x != 0.0 => {
                 let hz = if g.reset {
-                    [250.0, 2500.0][closest]
+                    [250.0, 2500.0][index]
                 } else {
-                    frequency(fraction(cutoffs[closest]) + f64::from(delta.x / graph.width()))
+                    frequency(fraction(cutoffs[index]) + f64::from(delta.x / graph.width()))
                 };
-                let norm = (hz.clamp(minimum, maximum) / base).ln() / ratio.ln();
-                authored[closest] = crossover(
-                    closest,
-                    panel.edit(super::Gesture { reset: false, ..g }, 6 + closest, norm),
+                let norm = crossover_norm(index, hz, authored);
+                authored[index] = crossover(
+                    index,
+                    panel.edit(super::Gesture { reset: false, ..g }, 6 + index, norm),
                 );
                 cutoffs = effective_cutoffs(authored, rate);
             }
-        } else if g.start.y <= graph.bottom() && (g.reset || delta.y != 0.0) {
-            let band = edges.iter().filter(|&&edge| g.start.x >= edge).count();
-            let fine = ui.input(|i| i.modifiers.shift || i.modifiers.ctrl || i.modifiers.command);
-            let step = if fine { 0.1 } else { 0.5 };
-            let drag = band_db[band] - f64::from(delta.y) / 140.0 * if fine { 6.0 } else { 30.0 };
-            let db = (drag / step).round() * step;
-            let db = if g.reset || (!fine && db.abs() < 0.75) {
-                0.0
-            } else {
-                db
-            };
-            band_db[band] = panel.edit(
-                super::Gesture { reset: false, ..g },
-                band,
-                (db + offset) / 30.0,
-            ) * 30.0
-                - offset;
-            if g.reset {
-                panel.set(3 + band, 0.0);
-                killed[band] = false;
+            Some(Handle::Band(band)) if g.reset || delta.y != 0.0 => {
+                let fine =
+                    ui.input(|i| i.modifiers.shift || i.modifiers.ctrl || i.modifiers.command);
+                let step = if fine { 0.1 } else { 0.5 };
+                let drag =
+                    band_db[band] - f64::from(delta.y) / 140.0 * if fine { 6.0 } else { 30.0 };
+                let db = (drag / step).round() * step;
+                let db = if g.reset || (!fine && db.abs() < 0.75) {
+                    0.0
+                } else {
+                    db
+                };
+                band_db[band] = panel.edit(
+                    super::Gesture { reset: false, ..g },
+                    band,
+                    (db + offset) / 30.0,
+                ) * 30.0
+                    - offset;
+                if g.reset {
+                    panel.set(3 + band, 0.0);
+                    killed[band] = false;
+                }
             }
+            _ => {}
         }
     }
 
@@ -226,6 +253,7 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
         ui.label(if isolated { "Isolator" } else { "Classic" });
         ui.colored_label(INK, format!("Output {output_db:+.1} dB"));
     });
+    fields.show(ui, panel, &plot, typing);
 }
 
 fn shade(mesh: &mut Mesh, points: &[Pos2], base: f32, color: egui::Color32) {
@@ -328,6 +356,324 @@ mod tests {
                 if (*value - 0.6).abs() < 1e-5),
             "{edits:?}"
         );
+    }
+
+    fn key(key: egui::Key, modifiers: egui::Modifiers) -> Vec<Event> {
+        [true, false]
+            .into_iter()
+            .map(|pressed| Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            })
+            .collect()
+    }
+
+    fn click(
+        pos: egui::Pos2,
+        button: egui::PointerButton,
+        modifiers: egui::Modifiers,
+    ) -> Vec<Event> {
+        let mut events = vec![Event::PointerMoved(pos)];
+        events.extend([true, false].map(|pressed| Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers,
+        }));
+        events
+    }
+
+    #[test]
+    fn eq3_entry_stays_visible_in_a_clipped_graph_and_cancels_if_it_no_longer_fits() {
+        use egui::{Key, Modifiers, PointerButton};
+
+        let ctx = editor::test_context();
+        let song = session(16);
+        let (before, _) = frame(&ctx, &song, vec![]);
+        let bounds = plot(&before).shrink(2.0);
+        let at = egui::pos2(
+            egui::lerp(bounds.x_range(), fraction(250.0) as f32),
+            bounds.top() + 12.0,
+        );
+        let render = |height, events| {
+            super::super::tests::frame_in_viewport(
+                &ctx,
+                &song,
+                events,
+                egui::vec2(330.0, bounds.top() + height),
+                None,
+            )
+        };
+        render(50.0, vec![]);
+        render(50.0, click(at, PointerButton::Primary, Modifiers::ALT));
+        let (opened, _, _) = render(50.0, vec![]);
+        let low = editor::text_position(&opened.shapes, "250 Hz");
+        assert!(low.y < bounds.top() + 50.0);
+        assert!(ctx.wants_keyboard_input());
+        render(50.0, key(Key::Tab, Modifiers::NONE));
+        let (tabbed, _, _) = render(50.0, vec![]);
+        let high = editor::text_position(&tabbed.shapes, "2500 Hz");
+        assert!(high.y < bounds.top() + 50.0);
+        render(50.0, vec![Event::Text("6 kHz".into())]);
+        let (_, edits, _) = render(15.0, key(Key::Enter, Modifiers::NONE));
+        assert!(edits.is_empty());
+        assert!(!ctx.wants_keyboard_input());
+    }
+
+    #[test]
+    fn eq3_drag_after_typing_commits_both_edits_separately() {
+        for expected in [0, 6] {
+            let ctx = editor::test_context();
+            let mut song = session(16);
+            let original = song.document().manifest().clone();
+            let (before, _) = frame(&ctx, &song, vec![]);
+            let bounds = plot(&before).shrink(2.0);
+            let at = egui::pos2(
+                egui::lerp(bounds.x_range(), fraction(250.0) as f32),
+                bounds.center().y,
+            );
+            frame(
+                &ctx,
+                &song,
+                click(at, egui::PointerButton::Primary, egui::Modifiers::ALT),
+            );
+            frame(&ctx, &song, vec![]);
+            frame(&ctx, &song, vec![Event::Text("400 Hz".into())]);
+            let start = if expected == 6 {
+                at
+            } else {
+                egui::pos2(bounds.left() + bounds.width() * 0.1, bounds.center().y)
+            };
+            let end = start + egui::vec2(16.0, 28.0);
+            let (_, typed) = frame(
+                &ctx,
+                &song,
+                vec![Event::PointerMoved(start), button(start, true)],
+            );
+            assert!(matches!(
+                &typed[..],
+                [Command::SetDeviceParameter { index: 6, .. }]
+            ));
+            song.apply(song.stamp(), &typed).unwrap();
+            let first = song.document().manifest().clone();
+            frame(&ctx, &song, vec![Event::PointerMoved(end)]);
+            let (_, dragged) = frame(&ctx, &song, vec![button(end, false)]);
+            assert!(
+                matches!(
+                    &dragged[..],
+                    [Command::SetDeviceParameter { index, .. }] if *index == expected
+                ),
+                "{dragged:?}"
+            );
+            song.apply(song.stamp(), &dragged).unwrap();
+            song.undo(song.stamp()).unwrap();
+            assert_eq!(*song.document().manifest(), first);
+            song.undo(song.stamp()).unwrap();
+            assert_eq!(*song.document().manifest(), original);
+        }
+    }
+
+    #[test]
+    fn eq3_graph_types_crossovers_and_walks_the_handle_order_with_undo() {
+        use egui::{Key, Modifiers, PointerButton};
+
+        let ctx = editor::test_context();
+        let mut song = session(16);
+        let render = |song: &ndms_session::ProjectSession, events| {
+            super::super::tests::frame_with_live(&ctx, song, events, 144.0, None)
+        };
+        let start = song.document().manifest().clone();
+        let (before, _) = render(&song, vec![]);
+        let bounds = plot(&before).shrink(2.0);
+        let at = egui::pos2(
+            egui::lerp(bounds.x_range(), fraction(250.0) as f32),
+            bounds.center().y,
+        );
+        assert!(
+            render(&song, click(at, PointerButton::Primary, Modifiers::ALT))
+                .1
+                .is_empty()
+        );
+        let (opened, _) = render(&song, vec![]);
+        let low = editor::text_position(&opened.shapes, "250 Hz");
+        assert!(bounds.contains(low) && low.y > bounds.bottom() - 17.0);
+        assert!(render(&song, key(Key::Tab, Modifiers::SHIFT)).1.is_empty());
+        let (wrapped, _) = render(&song, vec![]);
+        let gain = editor::text_position(&wrapped.shapes, "+9.0 dB");
+        assert!(bounds.contains(gain) && gain.y < bounds.center().y);
+        assert!(render(&song, key(Key::Tab, Modifiers::NONE)).1.is_empty());
+        editor::text_position(&render(&song, vec![]).0.shapes, "250 Hz");
+        assert!(render(&song, key(Key::Tab, Modifiers::NONE)).1.is_empty());
+        editor::text_position(&render(&song, vec![]).0.shapes, "2500 Hz");
+
+        assert!(
+            render(&song, vec![Event::Text("1.5 kHz".into())])
+                .1
+                .is_empty()
+        );
+        let (_, edits) = render(&song, key(Key::Tab, Modifiers::SHIFT));
+        assert!(
+            matches!(&edits[..], [Command::SetDeviceParameter { index: 7, value, .. }]
+                if (crossover(1, *value) - 1500.0).abs() < 1e-9),
+            "{edits:?}"
+        );
+        song.apply(song.stamp(), &edits).unwrap();
+        let (back, _) = render(&song, vec![]);
+        editor::text_position(&back.shapes, "250 Hz");
+        editor::text_position(&back.shapes, "Mid/High 1500 Hz");
+        let high_edited = song.document().manifest().clone();
+
+        assert!(render(&song, vec![Event::Text("1.4k".into())]).1.is_empty());
+        let (_, edits) = render(&song, key(Key::Tab, Modifiers::NONE));
+        assert!(
+            matches!(&edits[..], [Command::SetDeviceParameter { index: 6, value, .. }]
+                if (crossover(0, *value) - 750.0).abs() < 1e-9),
+            "{edits:?}"
+        );
+        song.apply(song.stamp(), &edits).unwrap();
+        let both_edited = song.document().manifest().clone();
+        let (next, _) = render(&song, vec![]);
+        editor::text_position(&next.shapes, "1500 Hz");
+        editor::text_position(&next.shapes, "Low/Mid 750 Hz");
+        assert!(render(&song, vec![Event::Text("2 ms".into())]).1.is_empty());
+        assert!(render(&song, key(Key::Tab, Modifiers::NONE)).1.is_empty());
+        editor::text_position(&render(&song, vec![]).0.shapes, "+9.0 dB");
+        assert!(
+            render(&song, vec![Event::Text("−6 dB".into())])
+                .1
+                .is_empty()
+        );
+        let (_, edits) = render(&song, key(Key::Enter, Modifiers::NONE));
+        assert!(
+            matches!(&edits[..], [Command::SetDeviceParameter { index: 0, value, .. }]
+                if (*value - 0.3).abs() < 1e-9),
+            "{edits:?}"
+        );
+        song.apply(song.stamp(), &edits).unwrap();
+        editor::text_position(&render(&song, vec![]).0.shapes, "Low -6.0 dB");
+        for expected in [both_edited, high_edited, start] {
+            song.undo(song.stamp()).unwrap();
+            assert_eq!(*song.document().manifest(), expected);
+        }
+        assert!(!song.can_undo());
+    }
+
+    #[test]
+    fn eq3_graph_strip_can_type_cancel_and_reset_the_upper_crossover() {
+        use egui::{Key, Modifiers, PointerButton};
+
+        let ctx = editor::test_context();
+        let mut song = session(16);
+        let (before, _) = frame(&ctx, &song, vec![]);
+        let bounds = plot(&before).shrink(2.0);
+        let at = |hz| {
+            egui::pos2(
+                egui::lerp(bounds.x_range(), fraction(hz) as f32),
+                bounds.bottom() - 4.0,
+            )
+        };
+        let option = |song: &ndms_session::ProjectSession, hz| {
+            assert!(
+                frame(
+                    &ctx,
+                    song,
+                    click(at(hz), PointerButton::Primary, Modifiers::ALT)
+                )
+                .1
+                .is_empty()
+            );
+            frame(&ctx, song, vec![]).0
+        };
+        editor::text_position(&option(&song, 2500.0).shapes, "2500 Hz");
+        frame(&ctx, &song, vec![Event::Text("5k".into())]);
+        assert!(
+            frame(&ctx, &song, key(Key::Escape, Modifiers::NONE))
+                .1
+                .is_empty()
+        );
+        assert!(!song.can_undo());
+        editor::text_position(&option(&song, 2500.0).shapes, "2500 Hz");
+        frame(&ctx, &song, vec![Event::Text("5k".into())]);
+        let (_, edits) = frame(&ctx, &song, key(Key::Enter, Modifiers::NONE));
+        assert!(
+            matches!(&edits[..], [Command::SetDeviceParameter { index: 7, value, .. }]
+                if (crossover(1, *value) - 5000.0).abs() < 1e-9),
+            "{edits:?}"
+        );
+        song.apply(song.stamp(), &edits).unwrap();
+        let after_type = song.document().manifest().clone();
+        editor::text_position(&frame(&ctx, &song, vec![]).0.shapes, "Mid/High 5000 Hz");
+
+        editor::text_position(&option(&song, 5000.0).shapes, "5000 Hz");
+        frame(&ctx, &song, vec![Event::Text("6k".into())]);
+        let track = song.track_id(0).unwrap();
+        let device = song
+            .device_id(track, ndms_session::DeviceKind::Audio, 0)
+            .unwrap();
+        song.apply(
+            song.stamp(),
+            &[Command::SetDeviceParameter {
+                device,
+                index: 9,
+                value: 0.25,
+            }],
+        )
+        .unwrap();
+        assert!(
+            frame(&ctx, &song, key(Key::Enter, Modifiers::NONE))
+                .1
+                .is_empty()
+        );
+        editor::text_position(&frame(&ctx, &song, vec![]).0.shapes, "Mid/High 5000 Hz");
+        song.undo(song.stamp()).unwrap();
+        assert_eq!(*song.document().manifest(), after_type);
+
+        let open_menu = |song: &ndms_session::ProjectSession| {
+            let (_, edits) = frame(
+                &ctx,
+                song,
+                click(at(5000.0), PointerButton::Secondary, Modifiers::NONE),
+            );
+            assert!(edits.is_empty());
+            assert!(egui::Popup::is_any_open(&ctx));
+            frame(&ctx, song, vec![]).0
+        };
+        let menu = open_menu(&song);
+        let type_value = editor::text_position(&menu.shapes, "Type value…");
+        assert!(
+            frame(
+                &ctx,
+                &song,
+                click(type_value, PointerButton::Primary, Modifiers::NONE),
+            )
+            .1
+            .is_empty()
+        );
+        editor::text_position(&frame(&ctx, &song, vec![]).0.shapes, "5000 Hz");
+        assert!(
+            frame(&ctx, &song, key(Key::Escape, Modifiers::NONE))
+                .1
+                .is_empty()
+        );
+
+        let menu = open_menu(&song);
+        let reset = editor::text_position(&menu.shapes, "Reset to default");
+        let (_, edits) = frame(
+            &ctx,
+            &song,
+            click(reset, PointerButton::Primary, Modifiers::NONE),
+        );
+        assert!(
+            matches!(&edits[..], [Command::SetDeviceParameter { index: 7, value, .. }]
+                if (crossover(1, *value) - 2500.0).abs() < 1e-9),
+            "{edits:?}"
+        );
+        song.apply(song.stamp(), &edits).unwrap();
+        song.undo(song.stamp()).unwrap();
+        assert_eq!(*song.document().manifest(), after_type);
     }
 
     #[test]

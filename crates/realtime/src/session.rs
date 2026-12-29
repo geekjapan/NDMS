@@ -118,6 +118,11 @@ pub enum SessionOutcome {
         frame: u64,
         count: usize,
     },
+    LaunchSnapshot {
+        count: usize,
+        scene: Option<usize>,
+        revision: u64,
+    },
     SceneSnapshotFull,
     SessionStopped {
         frame: Option<u64>,
@@ -187,6 +192,12 @@ pub enum SessionEventKind {
     ActiveSlotSnapshot {
         frame: u64,
     },
+    QueuedClip {
+        request: SessionRequestId,
+        track: usize,
+        scene: usize,
+        direct: bool,
+    },
     SceneClip {
         request: SessionRequestId,
         track: usize,
@@ -207,6 +218,15 @@ pub enum SessionEventKind {
 #[derive(Clone, Copy)]
 pub enum SessionPlayback {
     QueueScene(usize),
+    CancelSceneIfPending {
+        scene: usize,
+        revision: Option<u64>,
+    },
+    CancelSlotIfPending {
+        revision: Option<u64>,
+        track: usize,
+        scene: usize,
+    },
     QueueSlotWithVelocity {
         track: usize,
         scene: usize,
@@ -240,7 +260,6 @@ pub(crate) enum Command {
         frame: Option<u64>,
     },
     CancelScene,
-    CancelSceneIfPending(usize),
     QueueSlot {
         track: usize,
         scene: usize,
@@ -254,14 +273,11 @@ pub(crate) enum Command {
         scene: usize,
     },
     CancelSlot(usize),
-    CancelSlotIfPending {
-        track: usize,
-        scene: usize,
-    },
     StopSlotGroup(usize),
     CaptureActiveSlots,
     StartPass,
     SnapshotActiveScene,
+    SnapshotLaunches,
     ReadSlot(usize),
     DeviceAction(ndms_engine::BuiltinDeviceAction),
 }
@@ -269,7 +285,12 @@ pub(crate) enum Command {
 impl Command {
     pub(crate) fn interrupts_midi_preview(self) -> bool {
         match self {
-            Self::Playback(action) => !matches!(action, SessionPlayback::ReleaseSlot { .. }),
+            Self::Playback(action) => !matches!(
+                action,
+                SessionPlayback::ReleaseSlot { .. }
+                    | SessionPlayback::CancelSceneIfPending { .. }
+                    | SessionPlayback::CancelSlotIfPending { .. }
+            ),
             Self::QueueLandingScene { .. }
             | Self::QueueSlotImmediate { .. }
             | Self::QueueRecordingBoundary { .. }
@@ -648,15 +669,22 @@ impl SessionAudio {
                     }
                 }
             }
-            Command::SnapshotActiveScene => {
+            Command::SnapshotActiveScene | Command::SnapshotLaunches => {
+                let queued = matches!(request.command, Command::SnapshotLaunches);
                 let tracks = 0..renderer.session_track_count();
-                let count = tracks
-                    .clone()
-                    .filter(|&track| renderer.active_slot(track).is_some())
-                    .count();
-                if count > self.events.slots() {
+                let (active, waiting) = tracks.clone().fold((0, 0), |(active, waiting), track| {
+                    (
+                        active + usize::from(renderer.active_slot(track).is_some()),
+                        waiting + usize::from(queued && renderer.pending_slot(track).is_some()),
+                    )
+                });
+                let capacity = self.events.slots();
+                if active > capacity {
                     return SessionOutcome::SceneSnapshotFull;
                 }
+                // Preserve capture_scene when only the additional queue would overflow.
+                let queued = queued && active + waiting <= capacity;
+                let count = if queued { active + waiting } else { active };
                 for track in tracks {
                     if let Some(scene) = renderer.active_slot(track) {
                         self.event(
@@ -668,10 +696,29 @@ impl SessionAudio {
                             },
                         );
                     }
+                    if queued && let Some((scene, direct)) = renderer.queued_slot(track) {
+                        self.event(
+                            request.stamp,
+                            SessionEventKind::QueuedClip {
+                                request: request.id,
+                                track,
+                                scene,
+                                direct,
+                            },
+                        );
+                    }
                 }
-                SessionOutcome::SceneSnapshot {
-                    frame: renderer.position(),
-                    count,
+                if queued {
+                    SessionOutcome::LaunchSnapshot {
+                        count,
+                        scene: renderer.cancellable_scene(),
+                        revision: renderer.launch_revision(),
+                    }
+                } else {
+                    SessionOutcome::SceneSnapshot {
+                        frame: renderer.position(),
+                        count,
+                    }
                 }
             }
             Command::CaptureActiveSlots => self.capture_slots(renderer, request.stamp, None),
@@ -741,9 +788,18 @@ impl SessionAudio {
             Command::CancelScene => SessionOutcome::Canceled {
                 was_pending: renderer.cancel_scene(),
             },
-            Command::CancelSceneIfPending(scene) => SessionOutcome::Canceled {
-                was_pending: renderer.pending_scene() == Some(scene) && renderer.cancel_scene(),
-            },
+            Command::Playback(SessionPlayback::CancelSceneIfPending { scene, revision }) => {
+                if revision.is_some_and(|expected| expected != renderer.launch_revision()) {
+                    return SessionOutcome::Superseded;
+                }
+                SessionOutcome::Canceled {
+                    was_pending: if revision.is_some() {
+                        renderer.cancel_scene_row(scene)
+                    } else {
+                        renderer.pending_scene() == Some(scene) && renderer.cancel_scene()
+                    },
+                }
+            }
             Command::Playback(SessionPlayback::ReturnToArrangement) => {
                 renderer.return_to_arrangement_with_session_changes(|change| {
                     self.transition(stamp, change)
@@ -807,10 +863,19 @@ impl SessionAudio {
                     was_pending: renderer.cancel_slot(track),
                 }
             }
-            Command::CancelSlotIfPending { track, scene } => SessionOutcome::SlotCanceled {
+            Command::Playback(SessionPlayback::CancelSlotIfPending {
                 track,
-                was_pending: renderer.cancel_slot_if_pending(track, scene),
-            },
+                scene,
+                revision,
+            }) => {
+                if revision.is_some_and(|expected| expected != renderer.launch_revision()) {
+                    return SessionOutcome::Superseded;
+                }
+                SessionOutcome::SlotCanceled {
+                    track,
+                    was_pending: renderer.cancel_slot_if_pending(track, scene),
+                }
+            }
             Command::Playback(SessionPlayback::ReleaseSlot { track, scene }) => {
                 match renderer.release_slot(track, scene) {
                     Ok(frame) => SessionOutcome::SlotReleased {

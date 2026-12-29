@@ -33,12 +33,16 @@ class InventoryTest(unittest.TestCase):
             self.assertEqual(inventory[name]["kind"], "read")
             self.assertIn("requires", inventory[name])
             self.assertNotIn(name, advertised)
-        for name in ("play", "stop", "seek", "preview_file", "stop_preview", "undo", "redo", "launch_scene", "launch_slot", "stop_scene",
-                     "stop_slot", "stop_all_session", "release_slot", "back_to_arrangement"):
+        for name in ("play", "stop", "seek", "preview_file", "stop_preview", "set_loop_record_mode", "audition_rhythm_voice", "undo", "redo", "launch_scene", "launch_slot", "stop_scene",
+                     "stop_slot", "stop_all_session", "release_slot", "back_to_arrangement",
+                     "cancel_scene_launch", "cancel_slot_launch"):
             self.assertEqual(inventory[name]["kind"], "change")
             self.assertIn("owner confirmation", inventory[name]["requires"])
-        for name in ("clear_midi_activity", "set_midi_learn", "set_midi_device_enabled", "clear_midi_mappings"):
-            removal = name == "clear_midi_mappings"
+        for name in ("clear_midi_activity", "set_midi_learn", "set_midi_device_enabled",
+                     "clear_midi_mappings", "set_midi_mapping_range", "remove_midi_mapping"):
+            removal = name in {"clear_midi_mappings", "remove_midi_mapping"}
+            self.assertEqual("mapping read permission" in inventory[name]["requires"],
+                             name in {"set_midi_mapping_range", "remove_midi_mapping"})
             self.assertEqual(inventory[name]["kind"], "destroy" if removal else "change")
             self.assertIn("owner confirmation", inventory[name]["requires"])
             self.assertIn("separate removal permission" if removal else "controller permission", inventory[name]["requires"])
@@ -125,10 +129,12 @@ class InventoryTest(unittest.TestCase):
             ("worker.rs", "samples_shared && state.borrow().project.sample_import.is_some()", "samples_shared"),
             ("worker.rs", '"get_theme" => theme_file_available', '"get_theme" => true'),
             ("worker.rs", "view.provides(name)", "true"),
-            ("worker.rs", ".filter(|_| can_midi_control)", ".filter(|_| true)"),
-            ("worker.rs", "can_midi_destroy.then_some", "can_midi_control.then_some"),
-            ("worker.rs", "(true, offer.remove)", "(true, true)"),
+            ("worker.rs", ".filter(|(name, _)| midi_available(name))", ".filter(|_| true)"),
+            ("worker.rs", "!destructive || can_midi_destroy", "true"),
+            ("worker.rs", "!indexed || can_index_mappings", "true"),
+            ("worker.rs", "(true, offer.remove,", "(true, true,"),
             ("controller.rs", '"clear_midi_mappings"', '"other_operation"'),
+            ("controller.rs", '"remove_midi_mapping"', '"other_operation"'),
             ("wire.rs", ".chain(crate::live::READ_OPERATIONS)", ""),
             ("worker.rs", "live_names.contains(&name.as_str())", "true"),
             ("live.rs", '"get_master_meter"', '"other_meter"'),

@@ -22,7 +22,7 @@ use crate::{InstrumentError, Parameter, Registration, VoiceEngine, decode_params
 use self::program::{LoopMode, Program};
 pub use self::program::{
     MOSAIC_SAMPLE_PREFIX, MosaicReadback, MosaicSourceKey, MosaicWaveformSource, MosaicZoneAsset,
-    MosaicZoneLayout, MosaicZoneSample,
+    MosaicZoneLayout, MosaicZoneSample, mosaic_bundle_sample_index,
 };
 
 pub fn read_mosaic_program(

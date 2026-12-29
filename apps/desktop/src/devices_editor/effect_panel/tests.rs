@@ -45,6 +45,16 @@ pub(super) fn frame_with_request(
     width: f32,
     live: Option<(f64, &EffectObserver)>,
 ) -> (FullOutput, Vec<Command>, Option<Request>) {
+    frame_in_viewport(ctx, session, events, egui::vec2(width, 640.0), live)
+}
+
+pub(super) fn frame_in_viewport(
+    ctx: &Context,
+    session: &ProjectSession,
+    events: Vec<Event>,
+    size: egui::Vec2,
+    live: Option<(f64, &EffectObserver)>,
+) -> (FullOutput, Vec<Command>, Option<Request>) {
     let mut request = None;
     let mut commands = Vec::new();
     let track = session.track_id(0).unwrap();
@@ -59,7 +69,7 @@ pub(super) fn frame_with_request(
     let params = parameters(stage, value, None).unwrap();
     let output = ctx.run(
         RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(width, 640.0))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
             time: Some(ctx.input(|input| input.time) + 0.1),
             events,
             ..Default::default()

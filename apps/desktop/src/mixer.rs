@@ -26,6 +26,7 @@ mod levels;
 mod midi_input;
 mod midi_routes;
 mod numeric;
+pub(crate) use numeric::parse_parameter_quantity;
 mod stereo_map;
 mod track_faders;
 

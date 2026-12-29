@@ -78,7 +78,12 @@ pub(crate) fn show(
     };
     let response = if egui::containers::menu::is_in_menu(ui) {
         let height = ui.spacing().combo_height;
-        ui.menu_button(format!("MIDI from · {summary}"), |ui| {
+        let current = if source_indices.is_empty() {
+            "None"
+        } else {
+            &summary
+        };
+        ui.menu_button(format!("MIDI from · {current}"), |ui| {
             egui::ScrollArea::vertical()
                 .max_height(height)
                 .show(ui, choices);

@@ -166,6 +166,7 @@ impl Playback {
         &mut self,
         session: &ProjectSession,
         action: SessionAction,
+        queue_revision: Option<u64>,
     ) -> Result<mpsc::Receiver<Result<(), String>>, String> {
         let output = self
             .output
@@ -178,12 +179,15 @@ impl Playback {
             || self.playing != current.playing
             || self.snapshot.is_none_or(|last| {
                 last.active_scene != current.active_scene
+                    || (matches!(action, SessionAction::CancelScene { .. })
+                        && (last.pending_scene != current.pending_scene
+                            || last.pending_scene_frame != current.pending_scene_frame))
                     || last.session_event_loss != current.session_event_loss
             })
         {
             return Err("Session playback changed. Review the request again.".into());
         }
-        let id = enqueue_current(control, session, action, current, true)
+        let id = enqueue_current(control, session, action, current, true, queue_revision)
             .map_err(|_| "Session playback changed or is unavailable. Review the request again.")?;
         let (result, reply) = mpsc::sync_channel(1);
         self.studio_requests
@@ -237,7 +241,7 @@ fn enqueue(
     if !current.playing {
         return Err(HostRequestError::Unavailable);
     }
-    enqueue_current(control, session, action, current, false)
+    enqueue_current(control, session, action, current, false, None)
 }
 
 fn enqueue_current(
@@ -246,6 +250,7 @@ fn enqueue_current(
     action: SessionAction,
     current: ndms_realtime::Snapshot,
     reviewed: bool,
+    revision: Option<u64>,
 ) -> Result<SessionRequestId, HostRequestError> {
     let target = stamp(session);
     if !current.session_available
@@ -289,16 +294,12 @@ fn enqueue_current(
             Live::ReturnTrackToArrangement(index(track)?)
         }
         SessionAction::BackToArrangement { track: None } => Live::ReturnToArrangement,
-        SessionAction::CancelScene { scene } => {
-            return control
-                .cancel_scene_if_pending(target, scene)
-                .map_err(|_| HostRequestError::Unavailable);
-        }
-        SessionAction::CancelSlot { track, scene } => {
-            return control
-                .cancel_slot_if_pending(target, index(track)?, scene)
-                .map_err(|_| HostRequestError::Unavailable);
-        }
+        SessionAction::CancelScene { scene } => Live::CancelSceneIfPending { scene, revision },
+        SessionAction::CancelSlot { track, scene } => Live::CancelSlotIfPending {
+            revision,
+            track: index(track)?,
+            scene,
+        },
     };
     control
         .request_session_playback(
@@ -415,7 +416,8 @@ mod tests {
                 &session,
                 SessionAction::LaunchScene { scene: 0 },
                 current,
-                true
+                true,
+                None
             )
             .is_err()
         );
@@ -427,7 +429,7 @@ mod tests {
                 scene,
                 velocity: 1.0,
             };
-            let id = enqueue_current(&mut control, &session, action, current, true).unwrap();
+            let id = enqueue_current(&mut control, &session, action, current, true, None).unwrap();
             let (sender, reply) = mpsc::sync_channel(1);
             requests.insert(id, Some(StudioRequest::Script(sender)));
             replies.push(reply);
@@ -544,6 +546,89 @@ mod tests {
         assert!(poll(&mut control, &mut session, &mut requests).is_empty());
         assert!(requests.is_empty());
         assert!(error.is_some());
+    }
+
+    #[test]
+    fn reviewed_session_cancellations_report_the_actual_callback_outcome() {
+        use super::super::{StudioRequest, poll_studio};
+        let doc = ProjectDocument::new()
+            .with_manifest(serde_json::json!({
+                "formatVersion":39, "transport":{"bpm":120}, "sceneCount":2,
+                "session":{"launchQuant":1.0},
+                "tracks":[{"type":1,"groupId":1,"instrument":{"kind":0},"sessionSlots":[
+                    {"scene":0,"lengthBeats":1,"notes":[]},{"scene":1,"lengthBeats":1,"notes":[]}
+                ]},{"type":3}]
+            }))
+            .unwrap();
+        let mut session = ProjectSession::new(doc);
+        let target = stamp(&session);
+        let group = session.track_id(1).unwrap();
+        let (mut control, mut audio) = ndms_realtime::connect(
+            Renderer::prepare(session.document(), 48000).unwrap(),
+            target,
+        );
+        control.play();
+        audio.process(&mut [[0.; 2]; 1]);
+        for cancel in [
+            SessionAction::CancelScene { scene: 1 },
+            SessionAction::CancelSlot {
+                track: group,
+                scene: 1,
+            },
+        ] {
+            let launch = match cancel {
+                SessionAction::CancelScene { .. } => control.queue_scene(target, 1).unwrap(),
+                _ => control.queue_slot(target, 0, 1).unwrap(),
+            };
+            audio.process(&mut []);
+            let receipt = control.poll_session_receipt().unwrap();
+            assert_eq!(receipt.id, launch);
+            assert!(matches!(
+                receipt.outcome,
+                SessionOutcome::Queued { .. } | SessionOutcome::SlotQueued { .. }
+            ));
+            for queued in [true, false] {
+                control.snapshot_session_launches(target).unwrap();
+                audio.process(&mut []);
+                let SessionOutcome::LaunchSnapshot { revision, .. } =
+                    control.poll_session_receipt().unwrap().outcome
+                else {
+                    panic!("expected queue snapshot")
+                };
+                while control.poll_session_event().is_some() {}
+                let snapshot = control.snapshot();
+                let id = enqueue_current(
+                    &mut control,
+                    &session,
+                    cancel,
+                    snapshot,
+                    true,
+                    Some(revision),
+                )
+                .unwrap();
+                let (reply, result) = mpsc::sync_channel(1);
+                let mut requests =
+                    std::collections::HashMap::from([(id, Some(StudioRequest::Script(reply)))]);
+                audio.process(&mut []);
+                let (launches, _) = poll_studio(
+                    &mut control,
+                    &mut session,
+                    &mut requests,
+                    &mut None,
+                    &mut None,
+                    &mut Default::default(),
+                    &mut None,
+                );
+                assert!(requests.is_empty() && launches.is_empty());
+                let result = result.try_recv().unwrap();
+                if queued {
+                    assert_eq!(result, Ok(()));
+                } else {
+                    assert!(result.unwrap_err().contains("no longer queued"));
+                }
+                assert_eq!(control.snapshot().pending_scene, None);
+            }
+        }
     }
 
     #[test]

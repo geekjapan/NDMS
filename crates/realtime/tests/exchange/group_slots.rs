@@ -404,3 +404,167 @@ fn reviewed_empty_scene_advances_the_clock_unless_withdrawn() {
         }
     }
 }
+
+#[test]
+fn reviewed_cancel_uses_the_complete_queue_and_rejects_replacement_before_the_callback() {
+    let doc = document(json!({"type":2,"returnIndex":0}));
+    let (mut control, mut audio) = connect(Renderer::prepare(&doc, RATE).unwrap(), FIRST);
+    control.play();
+    audio.process(&mut [[0.; 2]; 1]);
+    control.queue_slot_group(FIRST, 0, 1).unwrap();
+    let request = control.snapshot_session_launches(FIRST).unwrap();
+    assert_eq!(memory_operations(|| audio.process(&mut [])), (0, 0));
+    assert!(matches!(
+        control.poll_session_receipt().unwrap().outcome,
+        SessionOutcome::SlotGroupQueued { .. }
+    ));
+    let receipt = control.poll_session_receipt().unwrap();
+    assert_eq!(receipt.id, request);
+    let SessionOutcome::LaunchSnapshot {
+        count: 2,
+        scene: None,
+        revision,
+    } = receipt.outcome
+    else {
+        panic!("missing nested group slots: {:?}", receipt.outcome)
+    };
+    for track in [2, 3] {
+        assert_eq!(
+            control.poll_session_event().unwrap().kind,
+            SessionEventKind::QueuedClip {
+                request,
+                track,
+                scene: 1,
+                direct: true
+            }
+        );
+    }
+    assert!(control.poll_session_event().is_none());
+    // The row and the track still match, but a scene now owns both requests.
+    control.queue_scene(FIRST, 1).unwrap();
+    for cancel in [
+        Live::CancelSlotIfPending {
+            track: 0,
+            scene: 1,
+            revision: Some(revision),
+        },
+        Live::CancelSceneIfPending {
+            scene: 1,
+            revision: Some(revision),
+        },
+    ] {
+        control
+            .request_session_playback(FIRST, cancel, Some(0))
+            .unwrap();
+    }
+    let request = control.snapshot_session_launches(FIRST).unwrap();
+    assert_eq!(memory_operations(|| audio.process(&mut [])), (0, 0));
+    assert!(matches!(
+        control.poll_session_receipt().unwrap().outcome,
+        SessionOutcome::Queued { .. }
+    ));
+    for _ in 0..2 {
+        assert_eq!(
+            control.poll_session_receipt().unwrap().outcome,
+            SessionOutcome::Superseded
+        );
+    }
+    let receipt = control.poll_session_receipt().unwrap();
+    assert_eq!(receipt.id, request);
+    let SessionOutcome::LaunchSnapshot {
+        count: 3,
+        scene: Some(1),
+        revision: next,
+    } = receipt.outcome
+    else {
+        panic!("the replacement launch was lost: {:?}", receipt.outcome)
+    };
+    assert_ne!(revision, next);
+    for track in [2, 3, 4] {
+        assert_eq!(
+            control.poll_session_event().unwrap().kind,
+            SessionEventKind::QueuedClip {
+                request,
+                track,
+                scene: 1,
+                direct: false
+            }
+        );
+    }
+    let cancel = Live::CancelSlotIfPending {
+        track: 0,
+        scene: 1,
+        revision: Some(next),
+    };
+    control
+        .request_session_playback(FIRST, cancel, Some(0))
+        .unwrap();
+    let request = control.snapshot_session_launches(FIRST).unwrap();
+    assert_eq!(memory_operations(|| audio.process(&mut [])), (0, 0));
+    assert_eq!(
+        control.poll_session_receipt().unwrap().outcome,
+        SessionOutcome::SlotCanceled {
+            track: 0,
+            was_pending: true
+        }
+    );
+    assert!(matches!(
+        control.poll_session_receipt().unwrap().outcome,
+        SessionOutcome::LaunchSnapshot {
+            count: 1,
+            scene: Some(1),
+            ..
+        }
+    ));
+    assert_eq!(
+        control.poll_session_event().unwrap().kind,
+        SessionEventKind::QueuedClip {
+            request,
+            track: 4,
+            scene: 1,
+            direct: false
+        }
+    );
+    assert!(control.poll_session_event().is_none());
+}
+
+#[test]
+fn stopped_group_snapshot_keeps_individual_slots_out_of_studio_scene_cancellation() {
+    let doc = document(json!({"type":2,"returnIndex":0}));
+    let (mut control, mut audio) = connect(Renderer::prepare(&doc, RATE).unwrap(), FIRST);
+    control.queue_slot_group(FIRST, 0, 1).unwrap();
+    control.cancel_scene_if_pending(FIRST, 1).unwrap();
+    let request = control.snapshot_session_launches(FIRST).unwrap();
+    assert_eq!(memory_operations(|| audio.process(&mut [])), (0, 0));
+    assert!(!control.snapshot().playing);
+    assert!(matches!(
+        control.poll_session_receipt().unwrap().outcome,
+        SessionOutcome::SlotGroupQueued { .. }
+    ));
+    assert_eq!(
+        control.poll_session_receipt().unwrap().outcome,
+        SessionOutcome::Canceled { was_pending: false }
+    );
+    let receipt = control.poll_session_receipt().unwrap();
+    assert_eq!(receipt.id, request);
+    assert!(matches!(
+        receipt.outcome,
+        SessionOutcome::LaunchSnapshot {
+            count: 2,
+            scene: None,
+            ..
+        }
+    ));
+    for track in [2, 3] {
+        assert_eq!(
+            control.poll_session_event().unwrap().kind,
+            SessionEventKind::QueuedClip {
+                request,
+                track,
+                scene: 1,
+                direct: true
+            }
+        );
+    }
+    assert!(control.play_after_group_launch(FIRST));
+}

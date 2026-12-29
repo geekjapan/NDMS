@@ -10,7 +10,7 @@ use ndms_session::{
 use crate::{settings::Language, theme};
 
 use super::{
-    Card, Chain, DeviceEditor, array, card_name, find_card, kind, stage_values, track_name,
+    Card, Chain, DeviceEditor, array, card_name, find_card, kind, mosaic, stage_values, track_name,
 };
 
 mod child;
@@ -71,7 +71,7 @@ impl EditorLocation {
 
 #[derive(Clone, Copy)]
 pub(super) struct DockControls {
-    language: Language,
+    pub(super) language: Language,
     restore: Option<Target>,
     restore_mode: Option<PageMode>,
 }
@@ -502,7 +502,26 @@ impl DeviceEditor {
                         controls::picker(ui, language, stage, builtin, current, &caption)
                         && let Some(patch) = preset.patch(true)
                     {
-                        if let Some(address) = target.child {
+                        if preset.id == "mosaic/Init" {
+                            let mosaic = match target.child {
+                                None => Some(mosaic::Target::Track {
+                                    track: target.track,
+                                    device: card.id,
+                                }),
+                                Some(ChildAddress::Rack {
+                                    outer_chain, chain, ..
+                                }) => Some(mosaic::Target::Rack {
+                                    rack: card.id,
+                                    outer_chain,
+                                    chain,
+                                }),
+                                Some(ChildAddress::Rhythm { .. }) => None,
+                            };
+                            if let Some(mosaic) = mosaic {
+                                edits.push(mosaic.command(ndms_session::MosaicEdit::ResetCard));
+                                preset_id = None;
+                            }
+                        } else if let Some(address) = target.child {
                             let values = patch
                                 .values
                                 .into_iter()

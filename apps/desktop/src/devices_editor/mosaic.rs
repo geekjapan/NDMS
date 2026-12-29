@@ -10,7 +10,7 @@ use ndms_session::{
 };
 
 use super::parameters::Parameter;
-use crate::{editor::note_name, mixer, theme};
+use crate::{editor::note_name, mixer, settings::Language, theme};
 
 mod map;
 #[cfg(test)]
@@ -45,7 +45,7 @@ impl Target {
         .map_err(|error| error.to_string())
     }
 
-    fn command(self, edit: MosaicEdit) -> Command {
+    pub(super) fn command(self, edit: MosaicEdit) -> Command {
         match self {
             Self::Track { track, .. } => Command::EditMosaic { track, edit },
             Self::Rack {
@@ -67,6 +67,15 @@ impl Target {
             },
         }
     }
+}
+
+pub(super) fn init_button(ui: &mut Ui, language: Language) -> bool {
+    let help = super::window::controls::localized(
+        language,
+        "Reset Mosaic parameters and clear its program",
+        "Mosaic のパラメーターを初期化してプログラムを解除",
+    );
+    ui.button("Init").on_hover_text(help).clicked()
 }
 
 type ZoneCache = ((Stamp, Target), Result<Vec<MosaicZoneLayout>, String>);

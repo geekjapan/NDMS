@@ -4,6 +4,7 @@
 #[derive(Clone, Copy)]
 pub(super) enum Shape {
     Leaf,
+    String,
     Object(&'static str),
     Array(&'static str),
     Opaque,
@@ -161,6 +162,7 @@ pub(super) fn field(record: &str, key: &str) -> Shape {
         "InstrumentDto" => match key {
             "kind" | "pluginId" | "state" | "preview" | "sidechainSource" | "sidechainPart"
             | "folded" | "bypassed" => Leaf,
+            "mosaicProgramText" => String,
             "preset" => Object("PresetTagDto"),
             "sampler" => Object("SamplerDto"),
             "voiceSamples" => Array("VoiceSampleDto"),
