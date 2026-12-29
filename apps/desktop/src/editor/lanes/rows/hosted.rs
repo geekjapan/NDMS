@@ -45,16 +45,12 @@ impl ArrangementLanes {
         use std::collections::HashSet;
         self.card = None;
         let device = surface.device;
-        let Some((slot, node)) = session.hosted_device(device.track, device.id, device.plugin)
-        else {
+        let Some((slot, _)) = session.hosted_device(device.track, device.id, device.plugin) else {
             return;
         };
         if device.generation != session.stamp().generation
             || device.plugin != surface.info.descriptor.id
             || surface.info.instrument != slot.is_none()
-            || node["sidechainSource"]
-                .as_i64()
-                .is_some_and(|source| source >= 0)
             || surface.readings.is_empty()
         {
             return;
@@ -105,13 +101,6 @@ impl Owner<'_> {
     }
 
     pub(super) fn grant(&self, slot: usize) -> Option<&ndms_mcp::ApprovedHostedAutomation> {
-        let device = self.node["devices"].get(slot)?;
-        if device["sidechainSource"]
-            .as_i64()
-            .is_some_and(|source| source >= 0)
-        {
-            return None;
-        }
         let mut matches = self
             .approved
             .iter()

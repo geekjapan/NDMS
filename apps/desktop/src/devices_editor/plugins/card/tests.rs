@@ -7,9 +7,13 @@ use eframe::egui::{
     accesskit::{Action, ActionData, ActionRequest, NodeId, TreeUpdate},
 };
 use ndms_plugins::ParameterTiming;
-use ndms_session::{Command, DeviceKind, ProjectSession};
+#[cfg(target_os = "macos")]
+use ndms_session::Command;
+use ndms_session::{DeviceKind, ProjectSession};
 
-use super::super::{APPROVED, ActiveEditor, Card, HostEvent, Phase, PluginInspector, Target};
+use super::super::APPROVED;
+#[cfg(target_os = "macos")]
+use super::super::{ActiveEditor, Card, HostEvent, Phase, PluginInspector, Target};
 use super::*;
 
 fn action(tree: &TreeUpdate, label: &str, action: Action, data: Option<ActionData>) -> Event {
@@ -32,6 +36,7 @@ fn event(target: NodeId, action: Action, data: Option<ActionData>) -> Event {
     })
 }
 
+#[cfg(target_os = "macos")]
 fn visible(tree: &TreeUpdate, text: &str) -> bool {
     tree.nodes
         .iter()
@@ -39,6 +44,7 @@ fn visible(tree: &TreeUpdate, text: &str) -> bool {
 }
 
 #[test]
+#[cfg(target_os = "macos")]
 fn hosted_card_pages_and_filters_the_same_editor_with_its_window_closed() {
     let ctx = Context::default();
     ctx.enable_accesskit();
@@ -331,6 +337,15 @@ fn hosted_card_pages_and_filters_the_same_editor_with_its_window_closed() {
 
 #[test]
 fn f1016_hosted_parameter_touch_and_menu_use_the_loaded_card_without_opening_a_plugin() {
+    check_parameter_touch(false);
+}
+
+#[test]
+fn f1016_sidechain_effect_still_reports_touch_and_parameter_actions() {
+    check_parameter_touch(true);
+}
+
+fn check_parameter_touch(sidechain: bool) {
     use ndms_project::ProjectDocument;
     use serde_json::json;
 
@@ -344,6 +359,13 @@ fn f1016_hosted_parameter_touch_and_menu_use_the_loaded_card_without_opening_a_p
                 "points": [{"beat": 1, "value": 0.3}]},
         ],
     }]);
+    if sidechain {
+        manifest["tracks"][0]["devices"][0]["sidechainSource"] = json!(1);
+        manifest["tracks"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type":0}));
+    }
     let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
     let track = session.track_id(0).unwrap();
     let id = session.device_id(track, DeviceKind::Audio, 0).unwrap();
@@ -497,6 +519,7 @@ fn f1016_hosted_parameter_touch_and_menu_use_the_loaded_card_without_opening_a_p
 }
 
 #[test]
+#[cfg(target_os = "macos")]
 fn hosted_card_can_extend_skip_and_retry_only_the_loading_device() {
     use super::super::{LOAD_WAIT, Preparation};
     use std::{sync::Arc, time::Instant};

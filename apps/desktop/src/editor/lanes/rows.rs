@@ -182,13 +182,17 @@ impl<'a> Owner<'a> {
             AutomationTarget::Pan { track } if self.id() == Some(track) => Some(PAN),
             AutomationTarget::MasterVolume if self.id().is_none() => Some(VOLUME),
             AutomationTarget::MasterPan if self.id().is_none() => Some(PAN),
-            AutomationTarget::HostedEffect {
-                effect,
+            AutomationTarget::HostedDevice {
+                device,
                 plugin,
                 parameter,
             } => {
-                let (owner, slot, _) = self.session.hosted_effect(effect, plugin)?;
-                (owner == self.id()).then_some(Address(3, slot as i64, i64::from(parameter)))
+                let (owner, slot, _) = self.session.hosted_automation_device(device, plugin)?;
+                (owner == self.id()).then_some(Address(
+                    3,
+                    slot.map_or(-1, |i| i as i64),
+                    i64::from(parameter),
+                ))
             }
             AutomationTarget::MidiController { track, controller } if self.id() == Some(track) => {
                 Some(Address(7, -1, i64::from(controller)))
@@ -223,10 +227,33 @@ impl<'a> Owner<'a> {
     fn base(&self, key: Address) -> Option<Control> {
         let (target, name, range, value, levels) = match key {
             Address(3, slot, number) => {
-                let grant = self.grant(usize::try_from(slot).ok()?)?;
-                let id = u32::try_from(number).ok()?;
-                let (_, name) = grant.parameters().iter().find(|(param, _)| *param == id)?;
-                (grant.target(id)?, name.clone(), [0., 1.], 0., 0)
+                let slot = usize::try_from(slot).ok()?;
+                let grant = self.grant(slot)?;
+                let parameter = u32::try_from(number).ok()?;
+                let (_, name) = grant
+                    .parameters()
+                    .iter()
+                    .find(|(param, _)| *param == parameter)?;
+                let device = self.session.device_id(
+                    self.id().unwrap_or(TrackId::MASTER),
+                    DeviceKind::Audio,
+                    slot,
+                )?;
+                let plugin = self.node["devices"][slot]["pluginId"]
+                    .as_str()?
+                    .parse()
+                    .ok()?;
+                (
+                    AutomationTarget::HostedDevice {
+                        device,
+                        plugin,
+                        parameter,
+                    },
+                    name.clone(),
+                    [0., 1.],
+                    0.,
+                    0,
+                )
             }
             VOLUME => (
                 self.id().map_or(AutomationTarget::MasterVolume, |track| {
@@ -492,11 +519,13 @@ fn device_title(kind: DeviceKind, index: usize) -> String {
 impl Row {
     fn parameter(&mut self, owner: &Owner<'_>) -> Option<Address> {
         if self.hosted.is_some() {
-            return None;
+            let (focus, slot) = self.hosted(owner)?;
+            let key = Address(3, slot, i64::from(focus.parameter));
+            return (owner.base(key)?.name == focus.name).then_some(key);
         }
         if let Some(target) = self.parameter {
             return match target {
-                AutomationTarget::HostedEffect { .. } => owner.address(target),
+                AutomationTarget::HostedDevice { .. } => owner.address(target),
                 _ => Some(owner.address(target).unwrap_or(VOLUME)),
             };
         }
@@ -652,8 +681,16 @@ impl ArrangementLanes {
         }
         self.sync(session);
         let row = self.rows.entry(Some(focus.track)).or_default();
-        row.clear_drag();
-        row.edit.automation_range = None;
+        let target = AutomationTarget::HostedDevice {
+            device: focus.device,
+            plugin: focus.plugin,
+            parameter: focus.parameter,
+        };
+        if row.parameter != Some(target) {
+            row.clear_drag();
+            row.edit.automation_range = None;
+        }
+        row.parameter = Some(target);
         row.hosted = Some(hosted::View::Follow(focus));
         true
     }
@@ -714,7 +751,7 @@ impl ArrangementLanes {
             LaneKind::Parameter => key,
         };
         let hosted = row.hosted(&owner);
-        let selected_key = value.filter(|_| hosted.is_none());
+        let selected_key = value;
         let override_index = owner.override_index(|lane| {
             hosted.map_or_else(
                 || value.is_some() && owner.lane_key(lane) == value,
@@ -791,7 +828,12 @@ impl ArrangementLanes {
         let row = self.rows.entry(owner.id()).or_default();
         row.visible = true;
         let key = row.parameter(&owner);
-        if let Some((focus, slot)) = row.hosted(&owner) {
+        if key.is_none() {
+            row.clear_drag();
+        }
+        if key.is_none()
+            && let Some((focus, slot)) = row.hosted(&owner)
+        {
             let overridden = owner.override_index(|lane| matches_hosted(lane, focus, slot));
             let mut matching = array(&owner.node["automation"])
                 .iter()

@@ -304,12 +304,10 @@ fn parameter_cell(
         let writable = hosted::writable(parameter);
         let mut focus = None;
         let automation = automation.and_then(|(session, device)| {
-            let (slot, node) = session.hosted_device(device.track, device.id, device.plugin)?;
+            let (slot, _) = session.hosted_device(device.track, device.id, device.plugin)?;
             if !writable
                 || !reading.value.is_finite()
-                || node["sidechainSource"]
-                    .as_i64()
-                    .is_some_and(|source| source >= 0)
+                || device.generation != session.stamp().generation
             {
                 return None;
             }
@@ -450,5 +448,5 @@ fn knob(ui: &mut Ui, parameter: &ParameterInfo, original: f32) -> (Option<f32>, 
     (change, response)
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests;

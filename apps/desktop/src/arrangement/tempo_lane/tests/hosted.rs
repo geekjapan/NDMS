@@ -15,12 +15,17 @@ struct Panel {
 
 impl Panel {
     fn new() -> Self {
+        Self::with_manifest(|_| {})
+    }
+
+    fn with_manifest(configure: impl FnOnce(&mut Value)) -> Self {
         let doc = ProjectDocument::new();
         let mut manifest = doc.manifest().clone();
         let effect = json!({"builtinKind":-1,"pluginId":PLUGIN,"bypassed":false});
         manifest["tracks"] = json!([{"name":"Channel","type":1,"devices":[effect.clone()],
             "instrument":{"kind":-1,"pluginId":PLUGIN,"bypassed":true}}]);
         manifest["master"] = json!({"devices":[effect]});
+        configure(&mut manifest);
         let mut ui = Harness::new(doc.with_manifest(manifest).unwrap());
         ui.app
             .workspace
@@ -408,4 +413,54 @@ fn a_long_parameter_list_is_filtered_past_the_viewport_and_escape_keeps_the_targ
     assert!(!visible(&after, "Filter parameters"));
     assert!(visible(&after, "Channel automation · Volume"));
     assert!(!panel.ui.session().can_undo());
+}
+
+#[test]
+fn f1016_followed_effect_uses_the_same_editable_lane_as_the_picker() {
+    for sidechain in [false, true] {
+        let mut panel = Panel::with_manifest(|manifest| {
+            if sidechain {
+                manifest["tracks"][0]["devices"][0]["sidechainSource"] = json!(1);
+                manifest["tracks"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"type":0}));
+            }
+        });
+        let focus = crate::devices_editor::HostedFocus {
+            track: panel.ui.session().track_id(0).unwrap(),
+            stamp: panel.ui.session().stamp(),
+            device: panel.device(),
+            plugin: PLUGIN,
+            parameter: 77,
+            name: "Cutoff".into(),
+            normalized: 0.4,
+        };
+        let workspace = panel.ui.app.workspace.as_mut().unwrap();
+        assert!(
+            workspace
+                .arrangement
+                .follow_hosted_control(&workspace.session, focus)
+        );
+        let at = panel.find("Channel automation · Cutoff");
+        assert!(!panel.ui.session().can_undo());
+        panel.double_click(at);
+        let edited = panel.ui.session().document().manifest().clone();
+        let lane = &edited["tracks"][0]["automation"][0];
+        assert_eq!(lane["pluginParamId"], "vst2-p77", "sidechain {sidechain}");
+        assert_eq!(lane["points"][0]["value"], 0.5);
+        panel.filter("Channel", "cUto");
+        panel.select("Cutoff · 77, automated");
+        panel.double_click(at);
+        let empty = panel.ui.session().document().manifest().clone();
+        assert_eq!(empty["tracks"][0]["automation"][0]["points"], json!([]));
+        assert_eq!(
+            empty["tracks"][0]["devices"],
+            edited["tracks"][0]["devices"]
+        );
+        panel.ui.app.dispatch(Action::Undo, &panel.ui.ctx);
+        assert_eq!(panel.ui.session().document().manifest(), &edited);
+        panel.ui.app.dispatch(Action::Redo, &panel.ui.ctx);
+        assert_eq!(panel.ui.session().document().manifest(), &empty);
+    }
 }
