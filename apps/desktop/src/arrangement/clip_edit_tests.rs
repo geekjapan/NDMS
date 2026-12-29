@@ -557,3 +557,103 @@ fn f0357_audio_editor_split_cuts_a_midi_partner_at_the_same_beat_and_keeps_split
     assert_eq!(spans(&ui, 1), [(0., 1.5), (1.5, 3.)]);
     ui.history_and_save(&before);
 }
+
+#[test]
+fn f0170_midi_trim_hides_notes_to_one_grid_step_and_stretch_scales_them_from_either_edge() {
+    for (left, stretch, start, end) in [
+        (false, false, 1., 1.5),
+        (true, true, 3., 5.),
+        (false, true, 1., 3.),
+    ] {
+        let mut ui = Harness::new(48.);
+        let first = ui.frame(vec![]);
+        let rect = bounds(control(&first, "Phrase").1);
+        let before = ui.manifest().clone();
+        let origin = if left {
+            rect.left_center() + vec2(2., 0.)
+        } else {
+            rect.right_center() - vec2(2., 0.)
+        };
+        let delta = if left {
+            99.
+        } else if stretch {
+            -98.
+        } else {
+            -198.
+        };
+        let modifiers = if stretch {
+            Modifiers::ALT
+        } else {
+            Modifiers::NONE
+        };
+        ui.drag_selection(origin, origin + vec2(delta, 0.), modifiers);
+        assert_eq!(spans(&ui, 0), [(start, end)]);
+        let note = &ui.manifest()["tracks"][0]["midiClips"][0]["notes"][0];
+        if stretch {
+            assert_eq!(note["start"], 0.25);
+            assert_eq!(note["length"], 0.5);
+        } else {
+            assert_eq!(note, &before["tracks"][0]["midiClips"][0]["notes"][0]);
+        }
+        ui.history_and_save(&before);
+    }
+}
+
+#[test]
+fn f0170_loop_corner_then_alt_slip_changes_only_the_phase() {
+    let mut ui = Harness::new(48.);
+    let rect = bounds(control(&ui.frame(vec![]), "Phrase").1);
+    let corner = rect.right_bottom() - vec2(3., 3.);
+    let before = ui.manifest().clone();
+    ui.drag_selection(corner, corner + vec2(96., 0.), Modifiers::NONE);
+    let looped = ui.manifest().clone();
+    let source = &looped["tracks"][0]["midiClips"][0];
+    assert_eq!(source["lengthBeats"], 6.);
+    assert_eq!(source["loop"]["end"], 4.);
+    assert_eq!(source["loop"]["duration"], 6.);
+    assert_eq!(
+        source["notes"],
+        before["tracks"][0]["midiClips"][0]["notes"]
+    );
+    ui.drag_selection(rect.center(), rect.center() + vec2(72., 0.), Modifiers::ALT);
+    let slipped = &ui.manifest()["tracks"][0]["midiClips"][0];
+    assert_eq!(slipped["loop"]["offset"], 2.5);
+    assert_eq!(slipped["notes"], source["notes"]);
+    assert_eq!(spans(&ui, 0), [(1., 7.)]);
+    ui.history_and_save(&looped);
+}
+
+#[test]
+fn f0170_audio_corner_repeats_the_source_and_slips_without_moving_or_trimming_it() {
+    let (_dir, mut ui) = audio_project(|_| {});
+    let rect = bounds(control(&ui.frame(vec![]), "Trimmed").1);
+    let corner = rect.right_bottom() - vec2(3., 3.);
+    let before = ui.manifest().clone();
+    ui.drag_selection(corner, corner + vec2(96., 0.), Modifiers::NONE);
+    let looped = ui.manifest().clone();
+    let source = &looped["tracks"][0]["audioClips"][0];
+    assert_eq!(source["loop"]["end"], 1.);
+    assert_eq!(source["loop"]["duration"], 2.);
+    assert_eq!(source["lengthFrames"], 12000);
+    ui.history_and_save(&before);
+    ui.frame(vec![]);
+    ui.drag_selection(rect.center(), rect.center() + vec2(24., 0.), Modifiers::ALT);
+    let slipped = &ui.manifest()["tracks"][0]["audioClips"][0];
+    assert_eq!(slipped["loop"]["offset"], 0.75);
+    assert_eq!(slipped["sourceOffsetFrames"], 6000);
+    assert_eq!(slipped["startBeat"], 1);
+    ui.history_and_save(&looped);
+}
+
+#[test]
+fn f0357_trim_moves_matching_edges_together_and_leaves_crossing_clips_intact() {
+    let mut ui = linked();
+    let rect = bounds(control(&ui.frame(vec![]), "Source").1);
+    let edge = rect.right_center() - vec2(2., 0.);
+    let before = ui.manifest().clone();
+    ui.drag_selection(edge, edge - vec2(98., 0.), Modifiers::NONE);
+    assert_eq!(spans(&ui, 2), [(1., 3.)]);
+    assert_eq!(spans(&ui, 3), [(1., 3.)]);
+    assert_eq!(spans(&ui, 4), [(0., 6.)]);
+    ui.history_and_save(&before);
+}

@@ -37,6 +37,7 @@ pub(crate) use clip_edits::ClipEdit;
 mod clip_fades;
 mod copy_drag;
 mod move_drag;
+mod resize_drag;
 use copy_drag::{ClipPress, PendingCopy, Placement};
 mod loop_brace;
 mod loop_outline;
@@ -3095,36 +3096,43 @@ impl Arrangement {
         {
             self.collect_drag_edges(session, song);
             let stamp = session.stamp();
-            let edge = edge_at(cursor);
+            let placement = match edge_at(cursor) {
+                Some(edge) if modifiers.alt && midi => Placement::Stretch(edge),
+                Some(TrimEdge::End) if cursor.y >= rect.bottom() - 8. => Placement::Loop,
+                Some(edge) => Placement::Trim(edge),
+                None if !copying && modifiers.alt && midi_loop(authored).is_some() => {
+                    Placement::Slip
+                }
+                None => placement,
+            };
             self.drag = Some(ClipDrag {
                 id,
                 stamp,
-                edge,
                 placement,
                 anchor_beat: scale.beat(cursor.x),
                 sample_only: false,
                 device_track,
             });
-            if !copying && edge.is_none() && matches!(clip.content, ClipContent::Audio { .. }) {
+            if matches!(placement, Placement::Move)
+                && matches!(clip.content, ClipContent::Audio { .. })
+            {
                 egui::DragAndDrop::set_payload(ui.ctx(), ClipSample { stamp, clip: id });
             }
         }
-        if let Some(drag) = self.drag.filter(|drag| {
-            drag.id == id
-                && (drag.edge.is_some() || matches!(drag.placement, Placement::Copy { .. }))
-        }) && let Some(pointer) = ui.input(|input| input.pointer.latest_pos())
+        if let Some(drag) = self
+            .drag
+            .filter(|drag| drag.id == id && !matches!(drag.placement, Placement::Move))
+            && let Some(pointer) = ui.input(|input| input.pointer.latest_pos())
         {
             let delta = scale.beat(pointer.x) - drag.anchor_beat;
-            let original_beat = if drag.edge == Some(TrimEdge::End) {
+            let original_beat = if drag.placement.edge() == Some(TrimEdge::End) {
                 clip.end
             } else {
                 clip.start
             };
-            let target = self.snap_drag(
-                song,
-                original_beat + delta,
-                ui.input(|input| input.modifiers.alt),
-            );
+            let free = ui.input(|input| input.modifiers.alt)
+                && !matches!(drag.placement, Placement::Stretch(_));
+            let target = self.snap_drag(song, original_beat + delta, free);
             let source_row = outline.position(track);
             let rows_top = lane.top() - rows.top(source_row);
             let target_row = rows.index_at(pointer.y - rows_top);
@@ -3134,11 +3142,35 @@ impl Arrangement {
                 let right = scale.x(end).max(left + 1.0);
                 clip_rect(left, right, rows_top + rows.top(row), rows.clip_height(row))
             };
-            let scope = self.selected_scope(session, song);
+            let mut scope = self.selected_scope(session, song);
+            if matches!(
+                drag.placement,
+                Placement::Loop | Placement::Stretch(_) | Placement::Slip
+            ) {
+                scope.retain(|item| item.id == id);
+            }
             let linked = scope.len() > 1;
             let mut edits = Vec::new();
             let mut previews = Vec::new();
-            if let Some(edge) = drag.edge {
+            if matches!(drag.placement, Placement::Slip) {
+                let shift = self.snap_drag(song, scale.beat(pointer.x), free) - drag.anchor_beat;
+                if let Some(command) = resize_drag::slip(id, authored, shift) {
+                    if let Command::SetClipLoop {
+                        loop_region: Some(region),
+                        ..
+                    } = &command
+                    {
+                        painter.text(
+                            pointer + vec2(0., -12.),
+                            Align2::CENTER_BOTTOM,
+                            format!("Offset {:.3}", region.offset),
+                            egui::FontId::monospace(12.),
+                            themed(AMBER),
+                        );
+                    }
+                    edits.push(command);
+                }
+            } else if let Some(edge) = drag.placement.edge() {
                 for item in &scope {
                     let authored = clip_document(session, item.track, item.index);
                     let member_beat = if edge == TrimEdge::End {
@@ -3146,7 +3178,13 @@ impl Arrangement {
                     } else {
                         item.clip.start
                     };
-                    let snapped = (member_beat + target - original_beat).max(0.0);
+                    let snapped = self.clamp_edge(
+                        song,
+                        item.clip,
+                        edge,
+                        member_beat + target - original_beat,
+                        free,
+                    );
                     if matches!(item.clip.content, ClipContent::Audio { .. })
                         && !arrangement_trim_supported(authored)
                     {
@@ -3154,7 +3192,9 @@ impl Arrangement {
                         previews.clear();
                         break;
                     }
-                    let Some(trim) = trim_clip(*item, snapped, edge, song, assets, authored) else {
+                    let Some(trim) =
+                        resize_drag::resize(*item, authored, drag.placement, snapped, song, assets)
+                    else {
                         edits.clear();
                         previews.clear();
                         break;
@@ -3492,7 +3532,6 @@ enum TrimEdge {
 struct ClipDrag {
     id: ClipId,
     stamp: Stamp,
-    edge: Option<TrimEdge>,
     placement: Placement,
     anchor_beat: f64,
     sample_only: bool,
@@ -4038,8 +4077,7 @@ fn trim_clip<'a>(
         return None;
     }
     match &clip.content {
-        ClipContent::Midi(notes) => {
-            let loop_region = midi_loop(authored);
+        ClipContent::Midi(_) => {
             if edge == TrimEdge::Start {
                 let start = target.min((clip.end - 0.0001).max(0.0));
                 return Some(TrimEdit {
@@ -4052,21 +4090,28 @@ fn trim_clip<'a>(
                     audio: None,
                 });
             }
-            let minimum = if loop_region.is_some() {
-                1.0 / 128.0
-            } else {
-                notes
-                    .iter()
-                    .fold(1.0 / 128.0_f64, |minimum, note| minimum.max(note.end))
-            };
-            let length_beats = (target - clip.start).max(minimum);
+            let length_beats = target - clip.start;
+            let mut commands = Vec::new();
+            if let Some(region) = midi_loop(authored)
+                && audio_waveform::clear_loop_after_trim(
+                    region,
+                    clip.end - clip.start,
+                    length_beats,
+                )
+            {
+                commands.push(Command::SetClipLoop {
+                    clip: id,
+                    loop_region: None,
+                });
+            }
+            commands.push(Command::ResizeMidiClip {
+                clip: id,
+                length_beats,
+            });
             Some(TrimEdit {
                 start: clip.start,
-                end: clip.start + length_beats,
-                commands: vec![Command::ResizeMidiClip {
-                    clip: id,
-                    length_beats,
-                }],
+                end: target,
+                commands,
                 audio: None,
             })
         }

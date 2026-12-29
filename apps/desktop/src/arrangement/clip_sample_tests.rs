@@ -1700,7 +1700,7 @@ fn f0897_held_clip_switches_to_session_and_drops_into_its_audio_slot() {
             .unwrap()
             .arrangement
             .drag
-            .map(|drag| (drag.id, drag.edge.is_some())),
+            .map(|drag| (drag.id, drag.placement.edge().is_some())),
     );
     draw(&mut app, 0.10, vec![Event::PointerMoved(session_tab)]);
     assert_eq!(app.view, crate::View::Arrangement);

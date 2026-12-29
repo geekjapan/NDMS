@@ -15,9 +15,21 @@ pub(super) struct ClipPress {
 pub(super) enum Placement {
     Move,
     Copy { linked: bool },
+    Trim(TrimEdge),
+    Stretch(TrimEdge),
+    Loop,
+    Slip,
 }
 
 impl Placement {
+    pub fn edge(self) -> Option<TrimEdge> {
+        match self {
+            Self::Trim(edge) | Self::Stretch(edge) => Some(edge),
+            Self::Loop => Some(TrimEdge::End),
+            Self::Move | Self::Copy { .. } | Self::Slip => None,
+        }
+    }
+
     pub fn from_press(modifiers: egui::Modifiers) -> Self {
         if modifiers.command || modifiers.ctrl {
             Self::Copy {

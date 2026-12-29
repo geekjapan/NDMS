@@ -261,7 +261,7 @@ impl<'a> AudioWaveform<'a> {
 }
 
 // Nota LoopResize.ShouldClear removes a zero-phase repeat when the right edge enters the first pass.
-fn clear_loop_after_trim(region: ClipLoop, previous: f64, length: f64) -> bool {
+pub(super) fn clear_loop_after_trim(region: ClipLoop, previous: f64, length: f64) -> bool {
     let period = region.end - region.begin;
     let phase = region.offset.rem_euclid(period);
     length < previous - 1e-9
