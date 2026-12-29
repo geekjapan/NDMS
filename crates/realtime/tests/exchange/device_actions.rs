@@ -354,9 +354,7 @@ fn strata_tempo_graph_keeps_the_playing_loop_and_retires_the_replacement_off_aud
     assert_eq!(observer.read_scope(&mut scope), scope.len());
     assert_eq!(scope[0], 2.0);
     assert_eq!(scope[2], 48.0 / 128.0);
-    if !mapped {
-        assert_eq!(scope[34], instance);
-    }
+    assert_eq!(scope[34], instance);
     let after = control.snapshot();
     assert_eq!(after.stamp, revision(3));
     assert_eq!(after.session_bpm, 150.0);

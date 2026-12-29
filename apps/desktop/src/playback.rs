@@ -3089,6 +3089,9 @@ impl Playback {
         }
         let previous_release = self.routing_release.take();
         self.withdraw_device_action();
+        if matches!(change, GraphChange::StrataTempo { .. }) && self.unpublished_edit.is_none() {
+            self.follow_live_document(session);
+        }
         // Unpublished revisions are folded into this graph even when their preparation failed.
         if let Some(prior) = self.unpublished_edit {
             change = self.combined_change(session, prior, change);
