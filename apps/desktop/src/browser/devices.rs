@@ -68,7 +68,11 @@ const MIDI: &[(&str, &[&str])] = &[
 ];
 
 fn plugin_category(plugin: &PluginDescriptor) -> &'static str {
-    let reported = plugin.category.as_deref().unwrap_or_default();
+    let reported = match (plugin.id, plugin.category.as_deref()) {
+        // Vst2ScanBackend.cpp calls an instrument without a category "Synth".
+        (PluginId::Vst2(_), None) if plugin.instrument => "Synth",
+        (_, category) => category.unwrap_or_default(),
+    };
     reported
         .split(['/', '|'])
         .find_map(|token| {
@@ -479,6 +483,11 @@ fn catalog(stage: DeviceKind, plugins: &[PluginDescriptor]) -> Vec<Row> {
     rows
 }
 
+fn offers_other(rows: &[Row], visibility: &Visibility) -> bool {
+    rows.iter()
+        .any(|row| row.category == OTHER && row.enabled(visibility))
+}
+
 fn visible_rows(
     rows: &mut Vec<Row>,
     stage: DeviceKind,
@@ -768,10 +777,7 @@ impl State {
             page.plugins.filters(ui, &rows, target.plugin_visibility);
         }
         if options.category_chips {
-            let has_other = rows.iter().any(|row| row.category == OTHER);
-            if page.category == Some(OTHER) && !has_other {
-                page.category = None;
-            }
+            let has_other = offers_other(&rows, target.plugin_visibility);
             ui.horizontal_wrapped(|ui| {
                 for category in categories
                     .iter()
@@ -1270,6 +1276,18 @@ impl State {
         )));
         let trash_action = self.show_trash(ui.ctx(), saved, target.blocked);
         (changed, commands, trash_action.or(saved_action))
+    }
+
+    /// Clears a picked "Other" on every device tab once no enabled device is left under it.
+    pub(super) fn drop_empty_category(&mut self, target: &BrowserTarget<'_>) {
+        let stages = [DeviceKind::Instrument, DeviceKind::Audio, DeviceKind::Midi];
+        for (page, stage) in self.pages.iter_mut().zip(stages) {
+            if page.category == Some(OTHER)
+                && !offers_other(&catalog(stage, target.plugins), target.plugin_visibility)
+            {
+                page.category = None;
+            }
+        }
     }
 
     /// Applies what the view menu of any browser tab opened or switched off.

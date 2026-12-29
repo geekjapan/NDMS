@@ -1093,6 +1093,7 @@ impl BrowserState {
     ) -> Vec<Command> {
         let session = target.session;
         self.sync_preset_preview_generation(session.stamp().generation);
+        self.devices.drop_empty_category(&target);
         let selected_track = target.selected_track;
         let mut commands = Vec::new();
         let scope = theme::panel(theme::PANEL, 10, 9).show(ui, |ui| {

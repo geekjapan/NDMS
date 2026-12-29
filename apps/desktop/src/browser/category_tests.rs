@@ -3,6 +3,9 @@
 use super::*;
 use crate::settings::plugin_visibility::Visibility;
 
+/// The top row of the unfiltered Audio Effects tab.
+const FIRST_EFFECT: &str = "Auto Filter";
+
 /// The browser fed with made-up scan results. No plug-in binary is involved.
 struct Rail {
     context: Context,
@@ -82,16 +85,17 @@ fn f1748_other_is_offered_only_while_an_enabled_plugin_lands_there() {
     ]);
     rail.disable(&[unknown]);
     assert!(!rail.shows("Other"));
-    assert!(rail.shows("Hall Fixture"));
+    assert!(rail.shows(FIRST_EFFECT));
 
     rail.disable(&[]);
     rail.press("Other");
     assert!(rail.shows("Mystery Box"));
     assert!(!rail.shows("Hall Fixture"));
+    assert!(!rail.shows(FIRST_EFFECT));
 
     rail.disable(&[unknown]);
     assert!(!rail.shows("Other"));
-    assert!(rail.shows("Hall Fixture"));
+    assert!(rail.shows(FIRST_EFFECT));
 }
 
 #[test]
@@ -103,7 +107,7 @@ fn f1748_a_pick_whose_chip_went_away_on_another_tab_does_not_come_back() {
             plugin(PluginId::Vst2(2), "Hall Fixture", false, Some("Reverb")),
         ]);
         rail.press("Other");
-        assert!(!rail.shows("Hall Fixture"));
+        assert!(!rail.shows(FIRST_EFFECT));
 
         rail.press(tab);
         rail.disable(&[unknown]);
@@ -111,7 +115,7 @@ fn f1748_a_pick_whose_chip_went_away_on_another_tab_does_not_come_back() {
         rail.disable(&[]);
         rail.press("Audio Effects");
         assert!(rail.shows("Other"));
-        assert!(rail.shows("Hall Fixture"), "left on {tab}");
+        assert!(rail.shows(FIRST_EFFECT), "left on {tab}");
     }
 }
 
