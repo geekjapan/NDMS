@@ -2909,10 +2909,9 @@ impl Arrangement {
             && arrangement_trim_supported(authored);
         let midi = matches!(clip.content, ClipContent::Midi(_));
         let edge_at = |point: Pos2| {
-            // A short clip still needs a title grip for moving it or dragging it onto a sampler.
+            // Keep the existing warp and loop title grip for moves and sampler drops.
             if audio_trim
                 && !audio_trim_supported(authored)
-                && rect.width() <= 16.
                 && point.y < (rect.top() + 17.).min(rect.center().y)
             {
                 return None;
@@ -3986,10 +3985,14 @@ pub(crate) fn clip_document<'a>(
 }
 
 fn arrangement_trim_supported(clip: &Value) -> bool {
-    ndms_session::audio_warp_editable(clip)
-        || (clip["retainedTiming"].is_null()
-            && clip["takeId"].is_null()
-            && midi_loop(clip).is_some_and(|region| region.duration.is_some_and(|d| d > 0.)))
+    if !clip["retainedTiming"].is_null() || !clip["takeId"].is_null() {
+        return false;
+    }
+    if !clip["loop"].is_null() {
+        return midi_loop(clip).is_some_and(|region| region.duration.is_some_and(|d| d > 0.));
+    }
+    clip["loopTiming"].is_null()
+        && (clip["warpSourceWindow"].is_null() || clip["warpEnabled"].as_i64().unwrap_or(0) != 0)
 }
 
 pub(crate) fn audio_trim_supported(clip: &Value) -> bool {
@@ -4076,7 +4079,7 @@ fn trim_clip<'a>(
                     *reverse,
                     *source_start,
                 );
-                return audio.trim_playback(item, edge, target);
+                return audio.trim_playback(item, edge, target, authored);
             }
             let offset = authored["sourceOffsetFrames"].as_f64().unwrap_or(0.0);
             let available = (wave.frames as f64 - offset).floor();

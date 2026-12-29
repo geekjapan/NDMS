@@ -494,6 +494,78 @@ fn audio_edge_drag_trims_warp_and_loop_without_moving_the_source_or_its_markers(
 }
 
 #[test]
+fn warp_edge_respects_a_split_boundary_and_only_clears_an_exhausted_plain_loop() {
+    for (fields, delta, remains_looped) in [
+        (
+            json!({"warpSourceWindow":{"playStart":0.25,"playEnd":1.75,"startBeat":0.75}}),
+            0.75,
+            false,
+        ),
+        (
+            json!({"loop":{"begin":0., "end":0.5, "offset":1., "duration":1.}}),
+            -0.5,
+            false,
+        ),
+        (
+            json!({"loop":{"begin":0., "end":0.5, "offset":0.125, "duration":1.}}),
+            -0.5,
+            true,
+        ),
+        (
+            json!({"loop":{"begin":0., "end":0.5, "offset":0., "duration":1., "extra":true}}),
+            -0.5,
+            true,
+        ),
+        (
+            json!({"loop":{"begin":0., "end":0.5, "offset":0., "duration":1.},"loopTiming":{"offset":0., "duration":2.}}),
+            -0.5,
+            true,
+        ),
+    ] {
+        let ctx = Context::default();
+        let (_temp, mut app) = project_with(&ctx, |manifest| {
+            warp_arrangement_clip(manifest);
+            let clips = manifest["tracks"][0]["audioClips"].as_array_mut().unwrap();
+            clips.truncate(1);
+            clips[0]["warpMode"] = json!(5);
+            clips[0]
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+        });
+        let workspace = app.workspace.as_mut().unwrap();
+        workspace.arrangement.pixels_per_beat = 128.;
+        workspace.arrangement.grid_settings.snap = false;
+        load_trim_waveform(workspace);
+        let before = session(&app).document().manifest().clone();
+        let start = pos2(
+            8. + HEADER + 255.,
+            8. + OVERVIEW + sections::HEIGHT + RULER + ROW / 2.,
+        );
+        let end = start + vec2(128. * delta, 0.);
+        press(&mut app, &ctx, 0., start);
+        frame(&mut app, &ctx, 0.25, vec![Event::PointerMoved(end)]);
+        frame(&mut app, &ctx, 0.5, vec![pointer(end, false)]);
+        let mut expected = before.clone();
+        let clip = &mut expected["tracks"][0]["audioClips"][0];
+        if remains_looped {
+            clip["loop"]["duration"] = json!(0.5);
+        } else if delta < 0. {
+            clip.as_object_mut().unwrap().remove("loop");
+            clip["warpPlayEnd"] = json!(1.);
+        } else {
+            clip["warpPlayEnd"] = json!(1.75);
+        }
+        assert_eq!(session(&app).document().manifest(), &expected);
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(session(&app).document().manifest(), &before);
+        assert!(!session(&app).can_undo());
+        app.dispatch(Action::Redo, &ctx);
+        assert_eq!(session(&app).document().manifest(), &expected);
+    }
+}
+
+#[test]
 fn f2129_narrow_unfaded_mid_edge_still_trims_instead_of_writing_a_release() {
     for height in [ROW, 49.0, 54.0, 30.0, 47.0, 128.0] {
         let ctx = Context::default();

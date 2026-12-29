@@ -85,6 +85,7 @@ impl<'a> AudioWaveform<'a> {
         item: ClipTarget<'_>,
         edge: TrimEdge,
         target: f64,
+        authored: &Value,
     ) -> Option<TrimEdit<'a>> {
         let end = self.start + self.length;
         let (first, last, minimum) = if self.region.is_some() {
@@ -94,15 +95,19 @@ impl<'a> AudioWaveform<'a> {
             window: [low, high],
         } = &self.source
         {
-            let before = if self.reverse {
-                mapping.beats - high
+            let saved = &authored["warpSourceWindow"];
+            let (first, last) = if saved.is_null() {
+                (0., mapping.beats)
             } else {
-                *low
+                (saved["playStart"].as_f64()?, saved["playEnd"].as_f64()?)
             };
-            let after = if self.reverse {
-                *low
+            if first < 0. || first > *low || *high > last || last > mapping.beats {
+                return None;
+            }
+            let (before, after) = if self.reverse {
+                (last - high, low - first)
             } else {
-                mapping.beats - high
+                (low - first, last - high)
             };
             (
                 (self.start - before).max(0.),
@@ -123,6 +128,22 @@ impl<'a> AudioWaveform<'a> {
         let length = end - start;
         if delta.abs() < 1e-9 && (length - self.length).abs() < 1e-9 {
             return None;
+        }
+        let mut commands = Vec::new();
+        if edge == TrimEdge::End
+            && self.loop_timing.is_none()
+            && let Some(region) = self.region
+            && clear_loop_after_trim(region, self.length, length)
+            && authored["loop"]
+                .as_object()?
+                .keys()
+                .all(|key| matches!(key.as_str(), "begin" | "end" | "offset" | "duration"))
+        {
+            commands.push(Command::SetClipLoop {
+                clip: item.id,
+                loop_region: None,
+            });
+            self.region = None;
         }
         if let Some(region) = &mut self.region {
             region.offset += delta;
@@ -147,15 +168,16 @@ impl<'a> AudioWaveform<'a> {
             .rev()
             .take_while(|clip| matches!(clip.content, ClipContent::Midi(_)))
             .count();
+        commands.push(Command::SetArrangementClipPlacement {
+            track: item.track.id,
+            index: midi_count + item.index,
+            start_beat: start,
+            length_beats: Some(length),
+        });
         Some(TrimEdit {
             start,
             end,
-            commands: vec![Command::SetArrangementClipPlacement {
-                track: item.track.id,
-                index: midi_count + item.index,
-                start_beat: start,
-                length_beats: Some(length),
-            }],
+            commands,
             audio: Some(self),
         })
     }
@@ -236,4 +258,14 @@ impl<'a> AudioWaveform<'a> {
             },
         );
     }
+}
+
+// Nota LoopResize.ShouldClear removes a zero-phase repeat when the right edge enters the first pass.
+fn clear_loop_after_trim(region: ClipLoop, previous: f64, length: f64) -> bool {
+    let period = region.end - region.begin;
+    let phase = region.offset.rem_euclid(period);
+    length < previous - 1e-9
+        && region.begin.abs() <= 1e-9
+        && phase.min(period - phase) <= 1e-9
+        && length <= period + 1e-9
 }
