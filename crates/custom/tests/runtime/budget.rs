@@ -23,6 +23,42 @@ fn f2356_effect_runs_both_small_and_large_loops_at_the_mix_block_size() {
 }
 
 #[test]
+fn f2356_partial_chunks_preserve_sidechain_smoothing_clock_and_scope_order() {
+    // Writing device state forces the reference to run one sample at a time.
+    let source = "export default device({
+        inputs:{sidechain:true}, params:{gain:percent(25)},
+        init(){prev=0;},
+        process(l,r,keyL,keyR){
+            const y = lowpass(l + keyL, 3000) * smooth(gain);
+            return [scope(y), r + keyR + beat];
+        }
+    });";
+    let reference = source.replace("const y", "prev=l; const y");
+    let prepare = |source| {
+        let mut dsp = load(&compile(source).unwrap()).prepare(RATE, 128).unwrap();
+        dsp.set_parameter(dsp.parameters()[0].slot, 0.95).unwrap();
+        dsp
+    };
+    let mut chunked = prepare(source);
+    let mut scalar = prepare(&reference);
+    let mut offset = 0;
+    for frames in [1, 31, 32, 33, 97] {
+        let input: Vec<_> = (0..frames).map(|i| [0.5, i as f32 / 64.0]).collect();
+        let key: Vec<_> = (0..frames).map(|i| [i as f32 / 256.0, -0.125]).collect();
+        let mut actual = input.clone();
+        let mut expected = input;
+        realtime(|| chunked.process_audio(&mut actual, Some(&key), context(offset))).unwrap();
+        realtime(|| scalar.process_audio(&mut expected, Some(&key), context(offset))).unwrap();
+        assert_eq!(actual, expected);
+        let mut taps = Vec::new();
+        let cursor = chunked.visit_tap(0, offset as u64, |x| taps.push(x));
+        assert_eq!(taps, expected.iter().map(|f| f[0]).collect::<Vec<_>>());
+        offset += frames;
+        assert_eq!(cursor, offset as u64);
+    }
+}
+
+#[test]
 fn f2392_polyphony_does_not_reduce_the_verified_voice_budget() {
     for voices in [1, 8, 16, 32, 64] {
         let bytes = compile(&format!(
