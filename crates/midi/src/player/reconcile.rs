@@ -261,7 +261,8 @@ impl MidiTimeline {
 impl MidiPlayer {
     /// Compute frame-zero edges against the last rendered notes. More than one
     /// edit (including preview rollback) may arrive before the next sample.
-    /// `track_after` finds a track of the old timeline in the new one.
+    /// `track_after` finds a track of the old timeline in the new one. A track that does not
+    /// pass `starts` keeps silent until its next onset.
     pub fn reconcile_arrangement(
         &mut self,
         timeline: &mut MidiTimeline,
@@ -269,7 +270,7 @@ impl MidiPlayer {
         old: &MidiTimeline,
         window: std::ops::Range<u64>,
         phase: f64,
-        track_after: impl Fn(usize) -> Option<usize>,
+        (track_after, starts): (impl Fn(usize) -> Option<usize>, impl Fn(usize) -> bool),
     ) -> bool {
         let frame = window.start;
         self.clear_note_edit();
@@ -339,7 +340,9 @@ impl MidiPlayer {
                 (Some(_), None) => (before.next().unwrap(), false),
                 _ => (after.next().unwrap(), true),
             };
-            if !down || snap_sample(held.off - phase) >= frame as f64 + 1.0 {
+            let sounds = !down
+                || starts(held.key.track) && snap_sample(held.off - phase) >= frame as f64 + 1.0;
+            if sounds {
                 let mut expressions = if down { held.key.expression } else { [None; 3] };
                 if let Some(route) = previous_route {
                     // Re-send even a constant bend on output edits. Slide resumes

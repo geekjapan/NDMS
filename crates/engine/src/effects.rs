@@ -1039,6 +1039,92 @@ impl Effects {
         });
     }
 
+    /// Move every insert that the map links, with its tail. An edited control is set on the
+    /// running device, as Nota does (devices/EngineDeviceParams.cpp 116, `deviceSetParam`).
+    pub(crate) fn continue_from(&mut self, previous: &mut Self, map: &crate::GraphMap) {
+        self.midi_keys.continue_from(&mut previous.midi_keys, map);
+        for (index, parameter) in self.applied_rack_parameters.iter_mut().enumerate() {
+            let Some((effect, _)) = map.insert_before(parameter.effect) else {
+                continue;
+            };
+            let old = &previous.applied_rack_parameters;
+            let same = |old: &&AppliedRackParameter| {
+                (old.effect, old.child, old.parameter)
+                    == (effect, parameter.child, parameter.parameter)
+            };
+            // An unmoved row is at the same index.
+            let old = old
+                .get(index)
+                .filter(same)
+                .or_else(|| old.iter().find(same));
+            parameter.value = old.and_then(|old| old.value);
+        }
+        let strips = self.tracks.len();
+        for (strip, tails) in self.tails.iter_mut().enumerate() {
+            let node = if strip == strips {
+                NodeId::Master
+            } else {
+                NodeId::Track(strip)
+            };
+            let inserts = match node {
+                NodeId::Track(track) => &mut self.tracks[track],
+                NodeId::Master => &mut self.master,
+            };
+            for (slot, (insert, tail)) in inserts.iter_mut().zip(tails).enumerate() {
+                let id = EffectId {
+                    node,
+                    slot: Some(slot),
+                };
+                let Some((from, controls)) = map.insert_before(id) else {
+                    continue;
+                };
+                let old_slot = from.slot.expect("linked insert");
+                let (old, old_tail) = match from.node {
+                    NodeId::Track(track) => (
+                        &mut previous.tracks[track][old_slot],
+                        &mut previous.tails[track][old_slot],
+                    ),
+                    NodeId::Master => (
+                        &mut previous.master[old_slot],
+                        previous
+                            .tails
+                            .last_mut()
+                            .map(|strip| &mut strip[old_slot])
+                            .expect("Master"),
+                    ),
+                };
+                let kept = match (insert, old) {
+                    (Some(Insert::Leaf(next)), Some(Insert::Leaf(old))) => {
+                        for &(index, value) in controls {
+                            old.set_parameter(index, value);
+                        }
+                        next.continue_with_prepared_observation_from(old);
+                        true
+                    }
+                    (Some(Insert::Rack(next)), Some(Insert::Rack(old)))
+                        if next.is_builtin() && old.is_builtin() =>
+                    {
+                        next.continue_hosted_from(old);
+                        true
+                    }
+                    (Some(Insert::Custom(next)), Some(Insert::Custom(old)))
+                        if next.has_same_grant(old) =>
+                    {
+                        std::mem::swap(next, old);
+                        true
+                    }
+                    _ => false,
+                };
+                if kept {
+                    std::mem::swap(tail, old_tail);
+                    if !controls.is_empty() && matches!(tail, Tail::Ringing(_)) {
+                        *tail = Tail::Fed;
+                    }
+                }
+            }
+        }
+    }
+
     fn continue_matching_inserts(
         &mut self,
         previous: &mut Self,

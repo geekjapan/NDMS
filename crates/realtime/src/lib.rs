@@ -25,7 +25,9 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64};
 pub use ndms_engine::SessionMeter;
 #[cfg(unix)]
 use ndms_engine::workgroup::AudioUnitWorkgroups;
-use ndms_engine::{HardwareMonitorRoute, MonitorSource, NodeId, Renderer, SceneError, TrackMap};
+use ndms_engine::{
+    GraphMap, HardwareMonitorRoute, MonitorSource, NodeId, Renderer, SceneError, TrackMap,
+};
 use rtrb::{Consumer, Producer, RingBuffer};
 use session::{Command as SessionCommand, SessionAudio, SessionControl};
 
@@ -271,11 +273,14 @@ struct Graph {
     effect_previews: Arc<effect_preview::Previews>,
     // The new index of every outgoing track, when the running take continues here.
     take_tracks: Option<TrackMap>,
+    // What this graph takes over from the one published before it.
+    edit: Option<GraphMap>,
 }
 
 #[derive(Clone, Copy)]
 enum GraphPosition {
     Sample,
+    Edit,
     Beat,
     ListenerTempo,
     TakeTempo,
@@ -695,6 +700,7 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
         previews,
         effect_previews,
         take_tracks: None,
+        edit: None,
     };
     let snapshot = graph.snapshot([0.0; 2], false, false, 0);
     let (session_control, session_audio) = session::connect();
@@ -744,6 +750,7 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
             pending_hosted_attach: None,
             listener_applied: None,
             take_tracks: None,
+            edit: None,
             rejected: 0,
             sample_rate: snapshot.sample_rate,
             cached: Cell::new(snapshot),
@@ -798,6 +805,7 @@ pub struct Control {
     listener_applied: Option<Arc<AtomicBool>>,
     // The track order that the next publication gives a running take.
     take_tracks: Option<(GraphStamp, TrackMap)>,
+    edit: Option<GraphMap>,
     rejected: u64,
     sample_rate: f64,
     cached: Cell<Snapshot>,
@@ -970,6 +978,21 @@ impl Control {
     /// dropped here, and the caller can retry the same stamp with a newly prepared renderer.
     pub fn publish(&mut self, stamp: GraphStamp, renderer: Renderer) -> Result<(), PublishError> {
         self.publish_graph(stamp, renderer, GraphPosition::Sample)
+    }
+
+    /// Queue the graph of an edited project. Everything that the edit leaves alone plays on.
+    /// `map` starts from the graph published before it. Use `publish` for another project, or
+    /// when nothing may continue.
+    pub fn publish_edit(
+        &mut self,
+        stamp: GraphStamp,
+        renderer: Renderer,
+        map: GraphMap,
+    ) -> Result<(), PublishError> {
+        self.edit = Some(map);
+        let result = self.publish_graph(stamp, renderer, GraphPosition::Edit);
+        self.edit = None;
+        result
     }
 
     /// Install a different tempo map at the next block without moving the musical playhead.
@@ -1327,6 +1350,7 @@ impl Control {
                 previews,
                 effect_previews,
                 take_tracks,
+                edit: self.edit.take(),
             })]);
             if let Some(receipt) = hosted_attach {
                 self.pending_hosted_attach = Some(PendingHostedAttach {
@@ -2656,6 +2680,16 @@ impl AudioEndpoint {
                             graph
                                 .renderer
                                 .continue_instrument_parameter_from(&mut current.renderer, edit);
+                        }),
+                    )),
+                    GraphPosition::Edit => Some(std::panic::catch_unwind(
+                        std::panic::AssertUnwindSafe(|| {
+                            let continued = graph.edit.as_ref().is_some_and(|map| {
+                                graph.renderer.continue_from(&mut current.renderer, map)
+                            });
+                            if !continued {
+                                graph.renderer.seek_for_graph_install(position);
+                            }
                         }),
                     )),
                     GraphPosition::Sample | GraphPosition::Beat => Some(std::panic::catch_unwind(

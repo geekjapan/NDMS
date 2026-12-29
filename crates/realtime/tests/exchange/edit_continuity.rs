@@ -6,6 +6,9 @@
 //! else stops (core/EngineLifecycle.cpp, `cloneTrack` 166-219). Undo and Redo publish the
 //! restored tracks with the same objects (core/EngineHistory.cpp 88-125).
 
+use std::hash::{Hash, Hasher};
+
+use ndms_engine::{GraphIdentity, GraphMap, StripIds};
 use ndms_project::PreparedAudio;
 use ndms_racks::{Chain, Child, RackKind, RackState};
 use serde_json::Value;
@@ -378,6 +381,50 @@ fn names(tracks: &[Value]) -> Vec<String> {
         .collect()
 }
 
+struct Ids {
+    tracks: Vec<StripIds>,
+    master: Vec<u64>,
+}
+
+impl Ids {
+    fn of<'a>(&'a self, document: &'a ProjectDocument) -> GraphIdentity<'a> {
+        GraphIdentity {
+            document,
+            tracks: &self.tracks,
+            master: &self.master,
+        }
+    }
+}
+
+/// These songs store no IDs. A track is known by its name, and a device by its track and kind.
+fn ids(document: &ProjectDocument) -> Ids {
+    let id = |parts: &[&str]| {
+        let mut hash = std::hash::DefaultHasher::new();
+        parts.hash(&mut hash);
+        hash.finish()
+    };
+    let devices = |strip: &Value, name: &str, row: &str, kind: &str| -> Vec<u64> {
+        let rows = strip[row].as_array().into_iter().flatten();
+        rows.map(|device| id(&[name, row, &device[kind].to_string()]))
+            .collect()
+    };
+    let manifest = document.manifest();
+    Ids {
+        tracks: (manifest["tracks"].as_array().unwrap().iter())
+            .map(|track| {
+                let name = track["name"].as_str().unwrap();
+                StripIds {
+                    id: id(&[name]),
+                    instrument: id(&[name, &track["instrument"]["kind"].to_string()]),
+                    midi: devices(track, name, "midiEffects", "kind"),
+                    effects: devices(track, name, "devices", "builtinKind"),
+                }
+            })
+            .collect(),
+        master: devices(&manifest["master"], "Master", "devices", "builtinKind"),
+    }
+}
+
 fn render(audio: &mut ndms_realtime::AudioEndpoint, frames: usize) -> Vec<[f32; 2]> {
     let mut pcm = vec![[0.0; 2]; frames];
     for block in pcm.chunks_mut(BLOCK) {
@@ -415,15 +462,39 @@ fn outlives_edits_of_another_track(state: &str) {
             first_difference(&render(&mut audio, EDIT_AT), &before),
             None
         );
+        let (old_ids, next_ids) = (ids(&document), ids(&next));
+        let map = GraphMap::new(old_ids.of(&document), next_ids.of(&next));
         control
-            .publish(revision(1), Renderer::prepare(&next, RATE).unwrap())
+            .publish_edit(revision(1), Renderer::prepare(&next, RATE).unwrap(), map)
             .unwrap();
-        let actual = render(&mut audio, AFTER);
+        let mut actual = vec![[0.0; 2]; BLOCK];
+        assert_eq!(
+            memory_operations(|| audio.process(&mut actual)),
+            (0, 0),
+            "{state} | {name}"
+        );
+        actual.extend(render(&mut audio, AFTER - BLOCK));
         assert_eq!(control.snapshot().stamp, revision(1));
-        if let Some(frame) = first_difference(&actual, &expected) {
+        // The first explicit output replaces every delay line in Nota too. Its new plan has
+        // nothing to reuse (routing/EngineRouting.cpp 606-614 and 660-712).
+        let settled = if (state, *name) == ("compensation delay", "main output") {
+            let renderer = Renderer::prepare(&document, RATE).unwrap();
+            renderer.strip_latency(NodeId::Track(3)).unwrap()
+        } else {
+            0
+        };
+        if let Some(frame) = first_difference(&actual[settled..], &expected[settled..]) {
             failures.push(format!("{state} | {name} | frame {frame}"));
         }
     }
+    // A graph that takes nothing over is heard, so the song does measure this state.
+    let (mut control, mut audio) = start();
+    render(&mut audio, EDIT_AT);
+    (control.publish(revision(1), Renderer::prepare(&document, RATE).unwrap())).unwrap();
+    assert_ne!(
+        first_difference(&render(&mut audio, AFTER), &expected),
+        None
+    );
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }
 
