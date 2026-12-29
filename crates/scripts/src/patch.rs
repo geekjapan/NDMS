@@ -824,7 +824,6 @@ impl<'a> Graph<'a> {
                             }
                             "group_devices"
                             | "ungroup_rack"
-                            | "set_macro"
                             | "set_macro_name"
                             | "set_macro_curve"
                             | "add_macro_mapping"
@@ -877,7 +876,8 @@ impl<'a> Graph<'a> {
                             // These edits can be staged by the worker in an event handler.
                             "rename_track" | "set_track_color" | "set_track_volume"
                             | "set_track_pan" | "set_track_mute" | "set_track_solo"
-                            | "set_send" | "set_tempo" | "set_loop" => None,
+                            | "set_send" | "set_tempo" | "set_loop" | "set_master_volume"
+                            | "set_device_params" | "set_device_bypass" | "set_macro" => None,
                             _ if READ_OPERATIONS.iter().any(|(name, _)| *name == operation) => None,
                             _ => Some("this edit requires an On run block"),
                         };

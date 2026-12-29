@@ -1901,6 +1901,9 @@ impl Edit {
         })
     }
 
+    /// What an event may change. Nota keeps these values in a journal and puts them back when the
+    /// listener stops (EditJournal.cs 34-45). Arming, monitoring and the transport stay with the
+    /// owner here.
     pub(crate) fn listener_edit(&self) -> bool {
         matches!(
             self,
@@ -1913,6 +1916,10 @@ impl Edit {
                 | Self::SetLoop { .. }
                 | Self::SetTrackColor { .. }
                 | Self::RenameTrack { .. }
+                | Self::SetMasterVolume { .. }
+                | Self::SetDeviceParams { .. }
+                | Self::SetDeviceBypass { .. }
+                | Self::SetMacro { .. }
         )
     }
 

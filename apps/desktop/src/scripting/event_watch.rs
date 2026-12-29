@@ -724,6 +724,13 @@ fn mix_changes(session: &ProjectSession, preview: &ProjectDocument) -> Vec<(Fade
             }
         }
     }
+    let master = |document: &ProjectDocument| {
+        let volume = &document.manifest()["transport"]["masterVolume"];
+        volume.as_f64().unwrap_or(1.)
+    };
+    if master(preview) != master(session.document()) {
+        changes.push((Fader::MasterVolume, master(preview)));
+    }
     changes
 }
 

@@ -248,7 +248,13 @@ fn invalid_targets_and_arguments_reject_the_run_and_keep_rack_guards() {
         "wires":[{"from":"event.fired","to":"set.run"}]
     });
     assert!(validate_tool_patch(&patch.to_string()).is_ok());
+    // Nota.Scripting/Patches/ToolPatchCompiler.cs 224 and Runtime/EditJournal.cs 34-45: an event
+    // may move a macro, which the stop puts back, but not rename one.
     patch["blocks"][0]["type"] = json!("event.bar");
+    validate_tool_patch(&patch.to_string()).unwrap();
+    patch["blocks"][1] = json!({
+        "id":"set","type":"op.set_macro_name","params":{"trackId":1,"macro":0,"name":"Drive"}
+    });
     assert!(matches!(
         validate_tool_patch(&patch.to_string()),
         Err(ScriptError::Rejected(reason)) if reason.contains("rack edits require an On run block")

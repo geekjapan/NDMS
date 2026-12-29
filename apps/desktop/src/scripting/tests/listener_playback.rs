@@ -36,7 +36,7 @@ fn setup_with(
     (root, app, ctx)
 }
 
-fn wait_for(
+pub(super) fn wait_for(
     app: &mut Desktop,
     ctx: &Context,
     expected: &str,
@@ -139,6 +139,59 @@ fn f2337_mute_and_solo_gate_the_running_renderer() {
         );
     }
     let session = &app.workspace.as_ref().unwrap().session;
+    assert!(!session.can_undo() && !session.is_dirty());
+}
+
+// Nota.Scripting/Runtime/EditJournal.cs 34-45 lets an event change these and puts them back.
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn f2337_events_play_the_master_devices_and_macros_until_the_stop() {
+    let (_root, mut app, ctx) = setup_with(
+        br#"
+        on("midiCc", ({value}) => {
+            const [a,b] = nota.get_overview().tracks;
+            if (value < 3) nota.set_master_volume({volume:value === 1 ? 0 : 1});
+            else if (value < 5) nota.set_device_params({
+                device:{track:a.id,chain:"audio"}, raw:[{index:6,value:value === 3 ? 1 : 0}]});
+            else nota.set_device_bypass({trackId:a.id,deviceIndex:1,bypassed:value === 5});
+        });
+        "#,
+        1.,
+        |data| {
+            // Two Utility devices. The second one is muted, but it is off.
+            data["tracks"][0]["devices"] = json!([
+                {"builtinKind":4},
+                {"builtinKind":4,"params":[0,0,100,0,120,0,1],"bypassed":true}
+            ]);
+        },
+    );
+    app.playback.play_recording_test_clock();
+    wait_for(&mut app, &ctx, "original", audible);
+    let saved = app.workspace.as_ref().unwrap().session.document().clone();
+    for (value, expected) in [
+        (1, "master down"),
+        (2, "master up"),
+        (3, "device down"),
+        (4, "device up"),
+        (6, "second device on"),
+        (5, "second device bypassed"),
+        (6, "second device on again"),
+    ] {
+        app.scripts.midi_event(&ctx, None, false, 0, 1, value);
+        let quiet = matches!(value, 1 | 3 | 6);
+        wait_for(
+            &mut app,
+            &ctx,
+            expected,
+            if quiet { silent } else { audible },
+        );
+    }
+    app.playback.stop();
+    wait_for(&mut app, &ctx, "stopped", |s| !s.playing);
+    app.playback.play_recording_test_clock();
+    wait_for(&mut app, &ctx, "restored", audible);
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(session.document().manifest(), saved.manifest());
     assert!(!session.can_undo() && !session.is_dirty());
 }
 
@@ -345,7 +398,7 @@ fn f2337_manual_unmute_releases_only_the_gate_even_when_already_unmuted_on_disk(
 
 #[test]
 #[ignore = "requires sibling ndms-script-host and its native sandbox"]
-fn f2337_track_header_shows_temporary_controls_and_restores_when_hidden() {
+fn f2337_track_header_shows_temporary_controls_until_the_watch_stops() {
     let (_root, mut app, ctx) = setup(
         br#"
         on("midiCc", () => {
@@ -403,8 +456,14 @@ fn f2337_track_header_shows_temporary_controls_and_restores_when_hidden() {
             .iter()
             .any(|(_, node)| node.label() == Some("Mixer · Watching"))
     );
+    // Hiding the panel leaves the listeners on: Nota.App/MainWindow.Scripts.cs 74-84.
     app.scripts_visible = false;
     wait_for(&mut app, &ctx, "hidden", |s| {
+        !s.playing && s.session_bpm == 150.
+    });
+    assert!(app.workspace.as_ref().unwrap().song.tracks[0].mute);
+    app.scripts.stop_event_watch();
+    wait_for(&mut app, &ctx, "stopped", |s| {
         !s.playing && s.session_bpm == 120.
     });
     let workspace = app.workspace.as_ref().unwrap();
@@ -462,10 +521,11 @@ fn f2337_temporary_faders_and_stop_handler_follow_playback_edges() {
         "#,
         0.,
     );
-    let right =
-        |s: Snapshot| s.playing && s.session_bpm == 120. && s.peak[0] < 1e-5 && s.peak[1] > 1e-3;
+    let right = |s: Snapshot, bpm| {
+        s.playing && s.session_bpm == bpm && s.peak[0] < 1e-5 && s.peak[1] > 1e-3
+    };
     app.playback.play_recording_test_clock();
-    wait_for(&mut app, &ctx, "right only", right);
+    wait_for(&mut app, &ctx, "right only", |s| right(s, 120.));
     app.playback.stop();
     wait_for(&mut app, &ctx, "stop handler", |s| {
         !s.playing && s.session_bpm == 90.
@@ -494,7 +554,8 @@ fn f2337_temporary_faders_and_stop_handler_follow_playback_edges() {
         assert!(Instant::now() < until);
         std::thread::sleep(Duration::from_millis(2));
     }
-    let resumed = wait_for(&mut app, &ctx, "after restart", right);
+    // The start keeps what the stop handler set: Runtime/ScriptHost.Listeners.cs 189.
+    let resumed = wait_for(&mut app, &ctx, "after restart", |s| right(s, 90.));
     assert!((12.0..15.0).contains(&resumed.session_beat));
     app.scripts.stop_event_watch();
     wait_for(&mut app, &ctx, "faders restored", silent);
@@ -549,13 +610,14 @@ fn f2337_failed_restoration_does_not_arm_or_leave_recording_waiting() {
 
 #[test]
 #[ignore = "requires sibling ndms-script-host and its native sandbox"]
-fn f2337_denied_master_write_cannot_publish_a_partial_listener_mix() {
+fn f2337_denied_arming_cannot_publish_a_partial_listener_mix() {
     let (_root, mut app, ctx) = setup(
         br#"
         on("midiCc", () => {
-            nota.set_track_mute({trackId:nota.get_overview().tracks[0].id, mute:true});
+            const trackId = nota.get_overview().tracks[0].id;
+            nota.set_track_mute({trackId, mute:true});
             nota.set_tempo({bpm:180});
-            nota.set_master_volume({volume:0});
+            nota.set_track_arm({trackId, armed:false});
         }, {onStop:"keep"});
         "#,
         1.,

@@ -9,6 +9,17 @@ struct Change {
     command: Command,
 }
 
+/// The controls that the commands move, one by one.
+fn split(commands: &[Command]) -> Option<Vec<(Target, Command)>> {
+    let parts: Option<Vec<_>> = commands.iter().map(Target::split).collect();
+    Some(parts?.concat())
+}
+
+fn targets(commands: &[Command]) -> Vec<Target> {
+    let parts = commands.iter().filter_map(Target::split).flatten();
+    parts.map(|(target, _)| target).collect()
+}
+
 /// What a listener's temporary edits depend on. They end together with any of it.
 #[derive(Clone)]
 struct Owner {
@@ -178,7 +189,7 @@ impl ListenerOverlay {
         if self.document(session).is_none() {
             return false;
         }
-        let targets: Vec<_> = commands.iter().filter_map(Target::of).collect();
+        let targets = targets(commands);
         if !self
             .changes()
             .any(|change| targets.contains(&change.target))
@@ -198,17 +209,14 @@ impl ListenerSession {
         session: &ProjectSession,
         staged: &mut StagedRun,
     ) -> Result<(), ScriptError> {
-        let targets = staged
-            .commands
-            .iter()
-            .map(Target::of)
-            .collect::<Option<Vec<_>>>()
-            .ok_or(ScriptError::Input("unsupported listener edit"))?;
+        let edits =
+            split(&staged.commands).ok_or(ScriptError::Input("unsupported listener edit"))?;
+        let targets: Vec<_> = edits.iter().map(|(target, _)| *target).collect();
         let (retained, mut commands) = overlay.carry(session, &targets);
-        if commands.len() + staged.commands.len() > crate::wire::MAX_EDITS {
+        if commands.len() + edits.len() > crate::wire::MAX_EDITS {
             return Err(ScriptError::Input("too many simultaneous listener edits"));
         }
-        commands.extend_from_slice(&staged.commands);
+        commands.extend(edits.into_iter().map(|(_, command)| command));
         let preview = session.preview(staged.stamp, &commands)?;
         host.verify_staged(staged, &self.cancel)?;
         let changes = targets
@@ -236,7 +244,7 @@ impl ListenerSession {
         session: &mut ProjectSession,
         staged: StagedRun,
     ) -> Result<RunResult, ScriptError> {
-        let targets: Vec<_> = staged.commands.iter().filter_map(Target::of).collect();
+        let targets = targets(&staged.commands);
         let result = host.commit_run(session, staged, &self.cancel, None)?;
         overlay.rebase(session, &targets);
         Ok(result)

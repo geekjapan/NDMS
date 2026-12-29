@@ -663,6 +663,44 @@ fn approved_chain_and_rhythm_samples_share_one_local_undo() {
     assert!(!session.can_undo());
 }
 
+// RhythmMachine.cpp 249-252 plays the voice's sample again when it has one.
+#[test]
+fn f2315_a_rhythm_voice_returns_to_its_loaded_sample() {
+    let host = host();
+    let mut session = ProjectSession::new(document(json!([])));
+    let cancel = Cancellation::default();
+    let load = r#"tool({can:'change',run(){
+        const {path} = nota.search_samples({}).samples[0];
+        nota.load_rhythm_voice_sample({trackId:nota.add_instrument_track({kind:12}), voice:2, path});
+    }});"#;
+    let staged = host
+        .execute(approved_import(&host, &session, load, || true), &cancel)
+        .unwrap();
+    host.commit(&mut session, staged, &cancel).unwrap();
+    let track = session.track_id(0).unwrap();
+    let plays = |session: &ProjectSession| session.rhythm_state(track).unwrap().sample_sources[2];
+    assert!(plays(&session));
+    for (sources, expected) in [("['synth']", false), ("['sample','synth','sample']", true)] {
+        let source = format!(
+            r#"tool({{can:'change',run(){{
+                const trackId = nota.get_overview().tracks[0].id;
+                for (const source of {sources}) nota.set_rhythm_voice_source({{trackId, voice:2, source}});
+            }}}});"#
+        );
+        run(&host, &mut session, &source);
+        assert_eq!(plays(&session), expected, "{sources}");
+    }
+    let empty = "tool({can:'change',run(){
+        const trackId = nota.get_overview().tracks[0].id;
+        try { nota.set_rhythm_voice_source({trackId, voice:3, source:'sample'}); } catch {}
+    }});";
+    let reason = refused(empty, |source| {
+        host.approve(Fingerprint::of(source).unwrap());
+        host.execute(host.prepare(&session, source, json!({})).unwrap(), &cancel)
+    });
+    assert_eq!(reason, "Rhythm voice has no sample");
+}
+
 #[test]
 fn existing_rack_and_rhythm_sample_changes_require_live_approval_at_commit() {
     let host = host();

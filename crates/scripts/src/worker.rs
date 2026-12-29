@@ -714,7 +714,10 @@ fn apply_call<'js>(
 ) -> rquickjs::Result<Value<'js>> {
     let start = state.edits.len();
     let value = stage_operation(ctx, state, call.operation.clone(), &call.arguments)?;
-    if let Some(tool_id) = call.caller.tool {
+    // An event may only change restorable values, whoever does it.
+    if let Some(tool_id) = call.caller.tool
+        && !state.listener
+    {
         let Staging {
             edits,
             granted_edits,
@@ -825,13 +828,12 @@ fn stage_edit<'js>(
     {
         return Err(state.deny(&ctx, "this edit requires a local destroy tool run"));
     }
-    if edit.requires_change_tool()
-        && (state.listener || (state.accepting_declarations && edit.mosaic_import().is_none()))
-    {
-        return Err(state.deny(&ctx, "this edit requires a change tool run"));
-    }
     if state.listener && !edit.listener_edit() {
         return Err(state.deny(&ctx, "listeners can only change restorable values"));
+    }
+    if edit.requires_change_tool() && state.accepting_declarations && edit.mosaic_import().is_none()
+    {
+        return Err(state.deny(&ctx, "this edit requires a change tool run"));
     }
     if let Some(output) = output {
         let serde_json::Value::String(output_uid) = output else {
@@ -3240,8 +3242,10 @@ fn script_definition(catalog: &ndms_mcp::Toolsets, name: &str) -> Option<serde_j
             "Read the selected voice and saved pattern rows for a Rhythm bank.".into();
     }
     if name == "set_rhythm_voice_source" {
-        tool["description"] = "Switch a saved Rhythm voice to its built-in synth source.".into();
-        tool["inputSchema"]["properties"]["source"]["enum"] = serde_json::json!(["synth"]);
+        tool["description"] =
+            "Switch a saved Rhythm voice between its built-in synth and its loaded sample.".into();
+        tool["inputSchema"]["properties"]["source"]["enum"] =
+            serde_json::json!(["synth", "sample"]);
     }
     if name == "list_mosaic_presets" {
         tool["description"] = "List the bundled Mosaic factory presets.".into();

@@ -2439,7 +2439,9 @@ fn validate_edit_access(
             validate_clip_edits = true;
         }
         let operation = edit.destructive_operation();
-        let requires_change = edit.requires_change_tool();
+        // Events were limited to restorable values above.
+        let requires_change =
+            edit.requires_change_tool() && !matches!(request.mode, RunMode::Event { .. });
         let grant = provenance.next_if(|grant| grant.index == index);
         if edit.mosaic_import().is_some() {
             let selected = if matches!(edit, wire::Edit::CreateMultisample { dry_run: false, .. }) {
@@ -2490,7 +2492,7 @@ fn validate_edit_access(
         } else if requires_change && !direct_change {
             return Err(denied());
         }
-        validate_clip_edits |= requires_change || operation.is_some();
+        validate_clip_edits |= edit.requires_change_tool() || operation.is_some();
     }
     if provenance.next().is_some() {
         return Err(denied());

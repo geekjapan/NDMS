@@ -161,11 +161,10 @@ fn eq3_patch_runs_with_named_raw_and_mixed_edits() {
         });
         let source = patch.to_string();
         validate_tool_patch(&source).unwrap();
+        // An event may set parameters, which the stop puts back:
+        // Nota.Scripting/Patches/ToolPatchCompiler.cs 224 and Runtime/EditJournal.cs 34-45.
         patch["blocks"][0]["type"] = json!("event.beat");
-        assert!(matches!(
-            validate_tool_patch(&patch.to_string()),
-            Err(ScriptError::Rejected(reason)) if reason.contains("On run")
-        ));
+        validate_tool_patch(&patch.to_string()).unwrap();
         patch["blocks"][0]["type"] = json!("event.run");
         for params in [
             json!({"device":device}),
