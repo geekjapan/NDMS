@@ -322,6 +322,9 @@ impl<'a> Candidate<'a> {
             | SetTrackColor { .. }
             | SetPianoFold { .. }
             | SetGroupLink { .. } => crate::properties::apply(self, command)?,
+            UpdateSectionMarker { index, section } => {
+                crate::section_edit::update_marker(self, *index, section)?;
+            }
             MoveSectionWithContent { .. }
             | DuplicateSectionWithContent { .. }
             | DeleteSectionWithContent { .. } => crate::section_edit::apply(self, command)?,

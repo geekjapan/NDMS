@@ -511,6 +511,11 @@ pub enum Command {
     SetSections {
         sections: Vec<Section>,
     },
+    #[serde(skip)]
+    UpdateSectionMarker {
+        index: usize,
+        section: Section,
+    },
     SetGridAccents {
         bar: u32,
         count: u8,
