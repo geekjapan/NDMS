@@ -557,6 +557,49 @@ fn interrupt(renderer: &mut Renderer, track: usize) -> Taps {
 }
 
 #[test]
+fn a_pad_inserts_action_reaches_a_kit_that_renders_ahead_at_once() {
+    // A kick through a Reverb of its own, without a pattern.
+    let mut kit = ndms_instruments::with_parameter_value(12, None, 1, 0.0).unwrap();
+    kit[4 + 95 * 4 + 4..].fill(0);
+    kit.extend(b"RFX1");
+    kit.push(1);
+    kit.extend(2_u32.to_le_bytes());
+    kit.extend([0; 5 + 7 + 4]);
+    let (doc, kit) = song(|_| {}).with_plugin_state(&kit).unwrap();
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"][0] = json!({
+        "type":1, "instrument":{"kind":12, "state":kit}, "volume":0.8,
+        "midiClips":[{"startBeat":0, "lengthBeats":8, "notes":[
+            {"pitch":36, "velocity":1, "start":0, "length":0.1}
+        ]}]
+    });
+    let doc = doc.with_manifest(manifest).unwrap();
+    let tail = |mut renderer: Renderer, act: bool| {
+        let pads = renderer.enable_rhythm_observers();
+        assert_eq!(pads.len(), 1);
+        play(&mut renderer, 240, 128);
+        if act {
+            assert!(pads[0].actions.as_ref().unwrap().enqueue(0, 0, 0.0));
+        }
+        // The worker looks at the track again within one of its chunks. What it had
+        // rendered before lasts four of them.
+        play(&mut renderer, 9, 128);
+        let taps = play(&mut renderer, 2, 128);
+        let samples = taps.0[&2].iter().map(|&bits| f32::from_bits(bits).abs());
+        samples.fold(0.0, f32::max)
+    };
+    let live = |act| tail(Renderer::prepare(&doc, RATE).unwrap(), act);
+    let (ringing, killed) = (live(false), live(true));
+    assert!(
+        ringing > 1e-3 && killed < ringing / 10.0,
+        "{ringing} {killed}"
+    );
+    let (parallel, _) = ahead(&doc);
+    let actual = tail(parallel, true);
+    assert!(actual < ringing / 10.0, "{actual} of {ringing}");
+}
+
+#[test]
 fn a_key_before_the_loop_ends_leaves_the_next_pass_complete() {
     let doc = song(looped);
     let keys = |mut renderer: Renderer| {

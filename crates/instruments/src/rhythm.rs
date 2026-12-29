@@ -919,6 +919,13 @@ impl Rhythm {
         }
     }
 
+    pub(crate) fn has_pending_insert_action(&self) -> bool {
+        self.effects
+            .iter()
+            .flatten()
+            .any(|insert| insert.effect.has_pending_action())
+    }
+
     pub(crate) fn continue_pattern_from(&mut self, previous: &Self) {
         self.beat = previous.beat;
         self.play_bank = previous.play_bank;

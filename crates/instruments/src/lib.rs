@@ -969,9 +969,15 @@ impl Instrument {
             })
     }
 
-    /// Whether an editor action waits for the next render.
-    pub fn has_pending_action(&self) -> bool {
+    fn has_pending_action(&self) -> bool {
         self.actions.as_ref().is_some_and(ActionQueue::is_pending)
+    }
+
+    /// Whether an editor action for this instrument, or for an insert on one of its
+    /// pads, waits for the next render.
+    pub fn awaits_action(&self) -> bool {
+        let rhythm = self.device.as_deref().and_then(VoiceEngine::rhythm);
+        self.has_pending_action() || rhythm.is_some_and(rhythm::Rhythm::has_pending_insert_action)
     }
 
     pub fn bind_sleep_inhibition(&mut self, inhibited: Arc<AtomicBool>) {

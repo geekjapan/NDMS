@@ -170,7 +170,7 @@ impl TrackInstrument {
     /// Whether an editor action waits for the next render.
     pub(crate) fn has_pending_action(&self) -> bool {
         match self {
-            Self::Leaf(leaf) => leaf.has_pending_action(),
+            Self::Leaf(leaf) => leaf.awaits_action(),
             Self::Rack(rack, _) => rack.has_pending_action(),
             _ => false,
         }

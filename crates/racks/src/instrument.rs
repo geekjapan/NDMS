@@ -457,7 +457,7 @@ impl InstrumentRack {
     pub fn has_pending_action(&self) -> bool {
         self.branches.iter().any(|branch| {
             let source = match &branch.source {
-                Some(Source::Instrument(instrument)) => instrument.has_pending_action(),
+                Some(Source::Instrument(instrument)) => instrument.awaits_action(),
                 Some(Source::Drum(rack)) => rack.has_pending_action(),
                 Some(Source::Hosted(_)) | None => false,
             };
