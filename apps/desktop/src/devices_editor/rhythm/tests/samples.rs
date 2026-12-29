@@ -484,3 +484,92 @@ fn stale_queued_or_decoding_files_do_not_overwrite_a_new_edit() {
         assert_eq!(state.selected_voice, 0);
     }
 }
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, target_pointer_width = "64")
+))]
+#[test]
+fn pad_audition_on_the_live_master_follows_replacement_undo_and_redo() {
+    let mut panel = Panel::new(248.);
+    panel.edit(RhythmEdit::ClearBank { bank: 0 });
+    let ctx = &panel.ctx;
+    let mut app = desktop(&panel);
+    let dir = tempfile::tempdir().unwrap();
+    let positive = dir.path().join("positive.wav");
+    let negative = dir.path().join("negative.wav");
+    signal(&positive, 0.5);
+    signal(&negative, -0.5);
+    app.playback
+        .prepare_test_output(ctx, &app.workspace.as_ref().unwrap().session, Some(0.))
+        .unwrap();
+    let ready = |app: &mut Desktop| {
+        let until = Instant::now() + Duration::from_secs(5);
+        let workspace = app.workspace.as_mut().unwrap();
+        while !app.playback.studio_ready(&workspace.session) || !app.playback.playing {
+            app.playback.tick(
+                ctx,
+                &mut workspace.session,
+                &workspace.song.tempo,
+                64.,
+                Default::default(),
+                |_| {},
+            );
+            assert_eq!(app.playback.error, None);
+            assert!(
+                Instant::now() < until,
+                "waiting for graph {:?}",
+                workspace.session.stamp()
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    ready(&mut app);
+    let audition = |app: &mut Desktop| {
+        ready(app);
+        let project = &app.workspace.as_ref().unwrap().session;
+        let track = project.track_id(0).unwrap();
+        let mut editor = crate::devices_editor::DeviceEditor {
+            device_meters: app.playback.device_meters(project),
+            ..Default::default()
+        };
+        let mut click = |label| {
+            let mut frame =
+                |at| tests::frame_at_height(ctx, &mut editor, project, track, at, 1050.);
+            let at = tests::text_position(&frame(None).0, label);
+            assert!(frame(Some(at)).1.is_empty());
+        };
+        click("Rhythm");
+        let mut capture = app.playback.capture_test_master(project);
+        click("Sample 1");
+        let mut frames = [[0.; 2]; 8192];
+        let until = Instant::now() + Duration::from_secs(5);
+        while capture.available_frames() < frames.len() {
+            assert_eq!(capture.fault(), None);
+            assert!(
+                Instant::now() < until,
+                "only {} frames rendered",
+                capture.available_frames()
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        capture.seal();
+        assert_eq!(capture.read(&mut frames), frames.len());
+        assert_eq!(capture.fault(), None);
+        frames
+            .iter()
+            .find(|frame| frame[0].abs() > 0.001)
+            .expect("audible master")[0]
+    };
+    drop_files(&panel, &app, "Kick", &[positive]);
+    finish(&mut app, ctx, false);
+    assert!(audition(&mut app) > 0.);
+    drop_files(&panel, &app, "Sample 1", &[negative]);
+    finish(&mut app, ctx, false);
+    assert!(audition(&mut app) < 0.);
+    app.dispatch(crate::Action::Undo, ctx);
+    assert!(audition(&mut app) > 0.);
+    app.dispatch(crate::Action::Redo, ctx);
+    assert!(audition(&mut app) < 0.);
+}
