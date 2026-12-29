@@ -67,10 +67,10 @@ NDMS_FUSION_SWITCH_PCM="$PWD/target/fusion-switch.pcm" cargo test --locked --off
   -p ndms-effects --test spectral compare_pinned_fusion_switches -- --ignored --nocapture
 ```
 
-The two 74,880-frame stereo streams exercise the latency-compensated dry path
-and a synthetic AUX input with transient processing. The test checks all 15
-intervals independently, including cancelled warm-up and a change during the
-fade. Different FFTs can disagree on the sign of zero in an exactly odd first
-window. A second period on the left channel avoids that ambiguity for the
-cross-backend comparison. The regular block-size test also runs the symmetric
-case and checks identical output on the same backend.
+The four 74,880-frame stereo streams exercise the latency-compensated dry
+path and synthetic AUX input with transient processing. Each pair runs the
+same 15 intervals, including cancelled warm-up and a change during the fade.
+The first pair combines periods 73 and 67 on the left channel. The second
+uses period 73 alone, making the first Spectral window after Mosaic odd
+symmetric. This exposes differences in phase tracking near zero. The test
+applies the same error limits to both pairs.

@@ -133,6 +133,61 @@ fn fusion_stopped_graph_drains_the_delayed_input_without_advancing_the_transport
 }
 
 #[test]
+fn paused_echo_displays_scroll_while_audio_waits_for_the_next_callback() {
+    const BEFORE: usize = 192 * 65;
+    let doc = synthetic(|i| {
+        if i < 192 || (BEFORE - 192..BEFORE + 192).contains(&i) {
+            [0.5, 0.25]
+        } else {
+            [0.0; 2]
+        }
+    });
+    for kind in [2, 3] {
+        let mut manifest = doc.manifest().clone();
+        manifest["tracks"][0]["devices"] = json!([{"builtinKind":kind}]);
+        let doc = doc.with_manifest(manifest).unwrap();
+        let expected = Renderer::prepare(&doc, RATE)
+            .unwrap()
+            .render(BEFORE + 192, 128)
+            .unwrap();
+        let mut live = Renderer::prepare(&doc, RATE).unwrap();
+        let reader = live.observe_effects().remove(0).observer.unwrap();
+        let (mut control, mut audio) = connect(live, FIRST);
+        let mut scope = [0.0; 5131];
+        assert_eq!(reader.read_scope(&mut scope), scope.len());
+        control.play();
+        let mut pcm = vec![[0.0; 2]; BEFORE + 192];
+        for block in pcm[..BEFORE].chunks_mut(128) {
+            assert_eq!(memory_operations(|| audio.process(block)), (0, 0));
+        }
+        assert_eq!(reader.read_scope(&mut scope), scope.len());
+        assert!(scope[11 + 1535] > -30.0);
+        assert!(scope[3083..].iter().any(|s| s.abs() > 1e-6), "kind {kind}");
+        control.stop_at(BEFORE as u64);
+        audio.process(&mut []);
+        std::thread::sleep(std::time::Duration::from_millis(85));
+        assert_eq!(reader.read_desktop_scope(&mut scope), scope.len());
+        assert!(scope[11 + 1516..11 + 1536].iter().all(|&db| db == -120.0));
+        assert!(scope[3083..].iter().all(|&s| s == 0.0));
+        assert_eq!(control.snapshot().position, BEFORE as u64);
+        assert!(!control.snapshot().playing);
+
+        control.play();
+        assert_eq!(
+            memory_operations(|| audio.process(&mut pcm[BEFORE..])),
+            (0, 0)
+        );
+        assert_eq!(reader.read_scope(&mut scope), scope.len());
+        assert!(scope[11 + 1535] > -30.0);
+        assert!(scope[11 + 1516..11 + 1534].iter().all(|&db| db == -120.0));
+        assert_eq!(control.snapshot().position, pcm.len() as u64);
+        for (i, (sample, reference)) in pcm.iter().zip(expected.frames).enumerate() {
+            assert_eq!(*sample, reference, "kind {kind} frame {i}");
+        }
+    }
+}
+
+#[test]
 fn chamber_live_graph_keeps_the_old_tail_and_hands_the_impulse_to_the_new_ir() {
     let doc = synthetic(|i| if i == 128 { [0.75, 0.0] } else { [0.0; 2] });
     for master in [false, true] {

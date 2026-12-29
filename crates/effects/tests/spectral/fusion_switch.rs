@@ -31,8 +31,7 @@ fn switches(aux: bool, block: usize, asymmetric: bool) -> Vec<[f32; 2]> {
         *sample *= 0.5;
     }
     if asymmetric {
-        // Avoid signed-zero phase ambiguity across different FFT backends
-        // in the first Spectral analysis window. Test both inputs below.
+        // A second period breaks the odd symmetry of the first Spectral window.
         for (k, frame) in audio.iter_mut().enumerate() {
             frame[0] += ((k * 11 % 67) as f32 - 33.0) / 4096.0;
         }
@@ -92,6 +91,21 @@ fn sustained_switches_survive_retargeting_and_irregular_blocks() {
             let b = switches(aux, 227, asymmetric);
             compare(&a, &b, 0.0);
         }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn symmetric_mosaic_to_spectral_tracks_the_pinned_phase_through_retargeting() {
+    // Fourth stream of fusion_switch.cpp, built with the Linux reference FFT.
+    let audio = switches(true, 64, false);
+    for (frame, expected) in [
+        (66_560, [-0.026_738_258, -0.045_190_252]),
+        (68_608, [0.000_278_820_66, -0.005_136_845_6]),
+        (70_400, [-0.108_344_94, -0.000_873_672_95]),
+        (71_040, [0.100_037_69, -0.038_347_133]),
+    ] {
+        compare(&audio[frame..=frame], &[expected], 2.0e-3);
     }
 }
 
@@ -163,8 +177,8 @@ fn compare_pinned_fusion_switches() {
         .chunks_exact(4)
         .map(|word| f32::from_le_bytes(word.try_into().unwrap()));
     let mut ok = true;
-    for aux in [false, true] {
-        let actual = switches(aux, 64, true);
+    for (aux, asymmetric) in [(false, true), (true, true), (false, false), (true, false)] {
+        let actual = switches(aux, 64, asymmetric);
         let mut start = 0;
         for (algorithm, resolution, blocks) in STEPS {
             let end = start + blocks * 64;
@@ -177,7 +191,7 @@ fn compare_pinned_fusion_switches() {
             }
             let rms = (energy / (2 * (end - start)) as f64).sqrt();
             eprintln!(
-                "aux={aux} mode={algorithm}/{resolution} [{start},{end}) peak={peak:e} rms={rms:e}"
+                "asymmetric={asymmetric} aux={aux} mode={algorithm}/{resolution} [{start},{end}) peak={peak:e} rms={rms:e}"
             );
             ok &= if aux {
                 peak < 2.0e-3 && rms < 4.0e-4

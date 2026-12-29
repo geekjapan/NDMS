@@ -380,6 +380,19 @@ impl Processor for Reverb {
         ((self.control.rt60 * 2.0 + 0.6) * self.rate).ceil() as u64 + 16_384
     }
 
+    fn prepare_offline_span(&mut self, _span: &mut usize) {
+        if let Some(meter) = &mut self.meter {
+            meter.prepare_offline_span();
+        }
+    }
+
+    fn advance_offline_history(&mut self, frames: usize) {
+        if let Some(meter) = &mut self.meter {
+            meter.prepare_offline_span();
+            meter.silence(frames, self.rate);
+        }
+    }
+
     fn process(&mut self, frames: &mut [Frame], _context: ProcessContext<'_>) {
         if frames.is_empty() {
             return;

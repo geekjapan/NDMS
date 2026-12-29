@@ -1150,6 +1150,11 @@ impl Effects {
                 if source.instrument.active_voices() == Some(0))
             && frames.iter().all(|frame| *frame == [0.0; 2])
         {
+            if self.offline
+                && let Some(Insert::Leaf(leaf)) = &mut strip[slot]
+            {
+                leaf.advance_offline_history(frames.len());
+            }
             return false;
         }
         let Some(effect) = strip[slot].as_mut() else {

@@ -123,6 +123,18 @@ pub(super) fn show(
         rate
     };
     let stamp = session.stamp();
+    let count = if matches!(kind, 2 | 3) {
+        delay::graph::retain_history(
+            ui,
+            card,
+            stamp.generation,
+            live.map(|(_, o)| o),
+            &mut samples,
+            count,
+        )
+    } else {
+        count
+    };
     let mut panel = Panel {
         card,
         ctx: ui.ctx().clone(),

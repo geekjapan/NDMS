@@ -218,6 +218,89 @@ fn render_graph(
     )
 }
 
+fn sounding_effect(kind: u32) -> (Effect, EffectObserver) {
+    let mut effect =
+        Effect::prepare(&serde_json::json!({"builtinKind":kind}), 16_000, 128).unwrap();
+    let observer = effect.enable_observation().unwrap();
+    let mut frames = vec![[0.0; 2]; 2496];
+    for (i, frame) in frames[..480].iter_mut().enumerate() {
+        let sample = 0.8 * (i as f32 * std::f32::consts::TAU / 20.0).cos();
+        *frame = [sample; 2];
+    }
+    for (i, block) in frames.chunks_mut(128).enumerate() {
+        effect.process(
+            block,
+            ProcessContext {
+                start_frame: (128 * i) as u64,
+                bpm: 240.0,
+                beat: 0.0,
+                playing: true,
+                beats_per_bar: 4.0,
+                sidechain: None,
+            },
+        );
+    }
+    (effect, observer)
+}
+
+#[test]
+fn bypass_scrolls_the_last_echo_history_until_the_resumed_card_has_a_new_hit() {
+    for (kind, label) in [(2, "8 kHz · Your tail"), (3, "Your echoes")] {
+        let ctx = test_context();
+        let mut song = session(kind);
+        let original = song.document().manifest().clone();
+        let device = song
+            .device_id(song.track_id(0).unwrap(), DeviceKind::Audio, 0)
+            .unwrap();
+        let draw = |song: &ProjectSession, live: Option<&EffectObserver>| {
+            render_graph(&ctx, song, live, None, 280.0, vec![])
+        };
+        let (effect, observer) = sounding_effect(kind);
+        text_position(&draw(&song, Some(&observer)).shapes, label);
+        song.apply(
+            song.stamp(),
+            &[Command::SetDeviceBypass {
+                device,
+                bypassed: true,
+            }],
+        )
+        .unwrap();
+        drop((effect, observer));
+        let bypass = draw(&song, None);
+        text_position(&bypass.shapes, label);
+        text_position(&bypass.shapes, "Wet −∞ dB");
+
+        song.undo(song.stamp()).unwrap();
+        assert_eq!(song.document().manifest(), &original);
+        let mut next = Effect::prepare(&original["tracks"][0]["devices"][0], 16_000, 128).unwrap();
+        let fresh = next.enable_observation().unwrap();
+        text_position(&draw(&song, Some(&fresh)).shapes, label);
+        // The fresh hit precedes its echoes. It must replace the previous trace.
+        let mut pulse = [[0.0; 2]; 64];
+        pulse[0] = [1.0; 2];
+        next.process(
+            &mut pulse,
+            ProcessContext {
+                start_frame: 0,
+                bpm: 240.0,
+                beat: 0.0,
+                playing: true,
+                beats_per_bar: 4.0,
+                sidechain: None,
+            },
+        );
+        assert!(find_text_position(&draw(&song, Some(&fresh)).shapes, label).is_none());
+
+        song.redo(song.stamp()).unwrap();
+        let reopened = super::super::tests::reopen(&song);
+        assert_eq!(
+            reopened.document().manifest()["tracks"][0]["devices"][0]["bypassed"],
+            true
+        );
+        assert!(find_text_position(&draw(&reopened, None).shapes, label).is_none());
+    }
+}
+
 #[test]
 fn synthetic_audio_reaches_both_graphs_and_partial_scopes_leave_them_editable() {
     for (kind, tab, history, spectrum) in [
@@ -225,27 +308,7 @@ fn synthetic_audio_reaches_both_graphs_and_partial_scopes_leave_them_editable() 
         (3, "Filter", "Your echoes", "Echo spectrum"),
     ] {
         let ctx = test_context();
-        let mut effect =
-            Effect::prepare(&serde_json::json!({"builtinKind":kind}), 16_000, 128).unwrap();
-        let observer = effect.enable_observation().unwrap();
-        let mut frames = vec![[0.0; 2]; 2496];
-        for (i, frame) in frames[..480].iter_mut().enumerate() {
-            let sample = 0.8 * (i as f32 * std::f32::consts::TAU / 20.0).cos();
-            *frame = [sample; 2];
-        }
-        for (i, block) in frames.chunks_mut(128).enumerate() {
-            effect.process(
-                block,
-                ProcessContext {
-                    start_frame: (128 * i) as u64,
-                    bpm: 240.0,
-                    beat: 0.0,
-                    playing: true,
-                    beats_per_bar: 4.0,
-                    sidechain: None,
-                },
-            );
-        }
+        let (_effect, observer) = sounding_effect(kind);
         let song = session(kind);
         let time_view = render_graph(&ctx, &song, Some(&observer), None, 280.0, vec![]);
         text_position(&time_view.shapes, history);

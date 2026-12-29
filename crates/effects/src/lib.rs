@@ -201,6 +201,9 @@ pub trait Processor: Send + std::any::Any {
     /// Offline only. May block and allocate.
     fn prepare_offline_span(&mut self, _span: &mut usize) {}
 
+    /// Advance only the display when offline rendering skips a silent strip.
+    fn advance_offline_history(&mut self, _frames: usize) {}
+
     /// Process prepared audio without allocating, dropping heap storage, locking or doing I/O.
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>);
     fn reset(&mut self);
@@ -669,6 +672,14 @@ impl Effect {
     pub fn prepare_offline_span(&mut self, span: &mut usize) {
         if let Some(processor) = self.processor.as_deref_mut() {
             processor.prepare_offline_span(span);
+        }
+    }
+
+    pub fn advance_offline_history(&mut self, frames: usize) {
+        if self.observation.is_some()
+            && let Some(processor) = self.processor.as_deref_mut()
+        {
+            processor.advance_offline_history(frames);
         }
     }
 

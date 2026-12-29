@@ -131,6 +131,134 @@ fn fusion_offline_parameter_edits_keep_history_and_repeat_across_block_sizes() {
 }
 
 #[test]
+fn offline_echo_histories_advance_only_by_rendered_frames() {
+    let mut input = [[0.0; 2]; 768];
+    input[32] = [0.75, -0.25];
+    input[620] = [0.375, -0.125];
+    let (dir, doc) = bundle(
+        json!({
+            "formatVersion":39,
+            "tracks":[{
+                "audioClips":[{"sample":"samples/pulses.wav"}],
+                "devices":[{"builtinKind":3},{"builtinKind":5,"state":"plugin-states/rack.bin"}]
+            }],
+            "master":{"devices":[{"builtinKind":2}]}
+        }),
+        &[("pulses.wav", &input)],
+    );
+    write_rack(
+        &dir,
+        vec![ndms_racks::Child {
+            kind: 2,
+            ..Default::default()
+        }],
+    );
+    let prepare = || {
+        let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+        let mut observers: Vec<_> = renderer
+            .observe_effects()
+            .into_iter()
+            .map(|effect| effect.observer.unwrap())
+            .collect();
+        observers.push(
+            renderer.observe_racks()[0]
+                .readback
+                .effect(0, 0)
+                .unwrap()
+                .clone(),
+        );
+        assert_eq!(observers.len(), 3);
+        (renderer, observers)
+    };
+    let histories = |readers: &[ndms_engine::EffectObserver]| {
+        readers
+            .iter()
+            .map(|reader| {
+                let mut scope = [0.0; 5131];
+                assert_eq!(reader.read_desktop_scope(&mut scope), scope.len());
+                scope[11..].to_vec()
+            })
+            .collect::<Vec<_>>()
+    };
+    let (mut slow, readers) = prepare();
+    let mut audio = slow.render(317, 89).unwrap().frames;
+    let initial = histories(&readers);
+    assert!(initial.iter().all(|trace| trace[1535] > -40.0));
+    // Simulate a slow file sink between contiguous chunks. No upper time bound.
+    std::thread::sleep(std::time::Duration::from_millis(85));
+    let paused = histories(&readers);
+    audio.extend(slow.render(input.len() - 317, 73).unwrap().frames);
+
+    let (mut fast, controls) = prepare();
+    assert_eq!(audio, fast.render(input.len(), 128).unwrap().frames);
+    for (i, (actual, expected)) in histories(&readers)
+        .iter()
+        .zip(histories(&controls))
+        .enumerate()
+    {
+        let hits = |trace: &[f32]| {
+            trace[..1536]
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, &db)| (db > -40.0).then_some(idx))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(hits(actual), [1532, 1535], "observer {i}");
+        assert_eq!(actual, &expected);
+        assert_eq!(hits(&paused[i]), hits(&initial[i]));
+        assert_eq!(initial[i], paused[i]);
+    }
+}
+
+#[test]
+fn sleeping_strips_still_scroll_offline_echo_histories() {
+    for kind in [2, 3] {
+        let doc = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39,
+                "tracks":[{"type":1, "instrument":{"kind":6}, "devices":[{"builtinKind":kind}]}]
+            }))
+            .unwrap();
+        let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+        let observer = renderer.observe_effects().remove(0).observer.unwrap();
+        let mut scope = [0.0; 5131];
+        let mut audio = [[0.0; 2]; 192];
+        let mut cue = audio;
+        // Send a single synthetic monitor pulse, then let the silent strip sleep.
+        renderer
+            .process_offline_with_monitor(
+                &mut audio,
+                &mut cue,
+                |_, _, _| {},
+                |_| {},
+                |_, offset, block| {
+                    block.fill([0.0; 2]);
+                    if offset == 0 {
+                        block[0] = [0.75; 2];
+                    }
+                    true
+                },
+                true,
+            )
+            .unwrap();
+        assert_eq!(observer.read_scope(&mut scope), scope.len());
+        assert!(scope[11 + 1535] > -20.0);
+        let silence = renderer.render(192 * 1536, 128).unwrap();
+        assert!(
+            silence
+                .frames
+                .last()
+                .unwrap()
+                .iter()
+                .all(|x| x.abs() < 1e-5)
+        );
+        assert_eq!(observer.read_scope(&mut scope), scope.len());
+        let hit = scope[11..11 + 1536].iter().position(|&x| x > -20.0);
+        assert_eq!(hit, None, "kind {kind}");
+    }
+}
+
+#[test]
 fn stopped_chamber_finishes_at_the_parked_position_on_audio_tracks_and_master() {
     let strip = json!({
         "devices":[{"builtinKind":20},{"builtinKind":22}],

@@ -495,6 +495,19 @@ impl Processor for Delay {
             .ceil() as u64
     }
 
+    fn prepare_offline_span(&mut self, _span: &mut usize) {
+        if let Some(meter) = &mut self.meter {
+            meter.prepare_offline_span();
+        }
+    }
+
+    fn advance_offline_history(&mut self, frames: usize) {
+        if let Some(meter) = &mut self.meter {
+            meter.prepare_offline_span();
+            meter.silence(frames, self.rate);
+        }
+    }
+
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
         if frames.is_empty() {
             return;
@@ -540,7 +553,7 @@ impl Processor for Delay {
         if in_silent && !freeze && self.sleep.idle {
             self.phase = (self.phase + phase_inc * frames.len() as f64).fract();
             if let Some(meter) = &mut self.meter {
-                meter.push_silence(frames.len(), self.rate);
+                meter.silence(frames.len(), self.rate);
             }
             return;
         }
