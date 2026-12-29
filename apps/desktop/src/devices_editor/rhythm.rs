@@ -197,7 +197,7 @@ pub(super) fn show(
                 for (id, label) in KIT_CONTROLS {
                     if let Some((index, value)) = parameter(id) {
                         let (changed, response, touch) =
-                            normalized_number_with_touch(ui, stamp, label, value);
+                            number_with_touch(ui, stamp, label, value, Scale::Normalized);
                         super::parameters::cv_control(ui, &response, index);
                         super::parameters::record_touch(
                             ui,
@@ -304,28 +304,69 @@ fn normalized_number(
     value: f64,
     change: impl Fn(f32) -> RhythmEdit,
 ) -> Option<RhythmEdit> {
-    let (changed, _, touch) = normalized_number_with_touch(ui, chain.session.stamp(), label, value);
+    number(ui, chain, label, value, Scale::Normalized, change)
+}
+
+#[derive(Clone, Copy)]
+enum Scale {
+    Normalized,
+    Percent,
+    Semitones,
+}
+
+fn number(
+    ui: &mut Ui,
+    chain: Chain<'_>,
+    label: &str,
+    value: f64,
+    scale: Scale,
+    change: impl Fn(f32) -> RhythmEdit,
+) -> Option<RhythmEdit> {
+    let (changed, _, touch) = number_with_touch(ui, chain.session.stamp(), label, value, scale);
     if let Some((value, released)) = touch {
         record_drag(ui, chain, change(value as f32), released);
     }
     changed.map(|value| change(value as f32))
 }
 
-fn normalized_number_with_touch(
+fn number_with_touch(
     ui: &mut Ui,
     stamp: Stamp,
     label: &str,
     value: f64,
+    scale: Scale,
 ) -> (Option<f64>, egui::Response, Option<(f64, bool)>) {
+    let (min, max, decimals, unit) = match scale {
+        Scale::Normalized => (0., 1., 3, None),
+        Scale::Percent => (0., 100., 1, Some("%")),
+        Scale::Semitones => (-12., 12., 2, Some("st")),
+    };
+    let span = max - min;
+    let normalized = |v: f64| ((v - min) / span).clamp(0., 1.);
     ui.horizontal_wrapped(|ui| {
-        let control = ui
+        let (changed, response, touch) = ui
             .push_id(stamp.revision, |ui| {
-                mixer::number_response_with_touch(ui, value, 0.0..=1.0, 0.004, 3, label)
+                mixer::number_response_with_unit(
+                    ui,
+                    min + span * value,
+                    min..=max,
+                    0.004 * span,
+                    decimals,
+                    label,
+                    unit,
+                )
             })
             .inner;
+        if let Some(unit) = unit {
+            ui.label(theme::secondary(unit));
+        }
         ui.add(egui::Label::new(theme::secondary(label)).truncate())
             .on_hover_text(label);
-        control
+        (
+            changed.map(normalized),
+            response,
+            touch.map(|(v, up)| (normalized(v), up)),
+        )
     })
     .inner
 }
@@ -552,17 +593,23 @@ fn sound(
         "Edit hit decay and tune"
     });
     ui.collapsing("Voice controls", |ui| {
-        for (id, label) in VOICE_CONTROLS {
-            if (!sample && matches!(id, "start" | "length"))
-                || (sample && matches!(id, "punch" | "tone"))
-            {
-                continue;
-            }
+        let mut controls = VOICE_CONTROLS;
+        if sample {
+            controls.rotate_right(2);
+        }
+        for (id, label) in controls {
+            let scale = match (sample, id) {
+                (false, "start" | "length") | (true, "punch" | "tone") => continue,
+                (false, _) | (_, "pan") => Scale::Normalized,
+                (true, "tune") => Scale::Semitones,
+                (true, _) => Scale::Percent,
+            };
             if let Some((index, value)) = lookup(id)
-                && let Some(change) =
-                    normalized_number(ui, chain, label, value, |value| RhythmEdit::SetParameters {
+                && let Some(change) = number(ui, chain, label, value, scale, |value| {
+                    RhythmEdit::SetParameters {
                         values: vec![(index, value)],
-                    })
+                    }
+                })
             {
                 edit(change);
             }

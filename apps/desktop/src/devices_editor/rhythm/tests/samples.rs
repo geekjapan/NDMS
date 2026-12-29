@@ -160,6 +160,12 @@ fn sound_tab_offers_a_file_picker_before_the_first_sample() {
     for label in ["Tone", "Punch"] {
         assert!(tests::find_text_position(&shapes, label).is_none());
     }
+    let start = tests::text_position(&shapes, "Start");
+    let length = tests::text_position(&shapes, "Length");
+    let tune = tests::text_position(&shapes, "Tune");
+    assert!(start.y < length.y && length.y < tune.y);
+    tests::text_position(&shapes, "%");
+    tests::text_position(&shapes, "st");
     apply_click(&panel, &mut app, "Reverse");
     let reverse = hit(session(&app), 0);
     assert!(reverse != before);
@@ -167,6 +173,73 @@ fn sound_tab_offers_a_file_picker_before_the_first_sample() {
     assert!(hit(session(&app), 0) != reverse);
     apply_click(&panel, &mut app, "Sample");
     assert!(hit(session(&app), 0) == reverse);
+}
+
+#[test]
+fn sample_units_round_trip_through_the_card_and_region_handles_share_one_edit() {
+    let panel = Panel::new(340.);
+    let mut app = desktop(&panel);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sample.wav");
+    signal(&path, 0.5);
+    drop_files(&panel, &app, "Kick", &[path]);
+    finish(&mut app, &panel.ctx, false);
+    assert!(click(&panel, &app, "Voice controls").is_empty());
+    for (field, text, index, expected) in [("0.00", "6 st", 0, 0.75), ("100.0", "80%", 61, 0.8)] {
+        assert!(click(&panel, &app, field).is_empty());
+        panel.frame_for(session(&app), vec![]);
+        let (_, commands) = panel.frame_for(
+            session(&app),
+            vec![
+                Event::Text(text.into()),
+                Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        assert_eq!(commands.len(), 1, "{text} {commands:?}");
+        let project = &mut app.workspace.as_mut().unwrap().session;
+        project.apply_manual(project.stamp(), &commands).unwrap();
+        let state = project.rhythm_state(project.track_id(0).unwrap()).unwrap();
+        assert_eq!(state.parameters[index], expected, "{text}");
+    }
+    assert!(click(&panel, &app, "Sample region").is_empty());
+    let project = session(&app);
+    let until = Instant::now() + Duration::from_secs(5);
+    while tests::find_text_position(&panel.frame_for(project, vec![]).0, "0.000 – 0.080 s")
+        .is_none()
+    {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let at = graph(&panel, &app);
+    let start = at - egui::vec2(120., 0.);
+    let end = at - egui::vec2(60., 0.);
+    panel.frame_for(
+        project,
+        vec![
+            Event::PointerMoved(start),
+            pointer(start, true, Modifiers::NONE),
+        ],
+    );
+    panel.frame_for(project, vec![Event::PointerMoved(end)]);
+    let (_, commands) = panel.frame_for(project, vec![pointer(end, false, Modifiers::NONE)]);
+    assert_eq!(commands.len(), 1, "{commands:?}");
+    let project = &mut app.workspace.as_mut().unwrap().session;
+    let track = project.track_id(0).unwrap();
+    let before = project.rhythm_state(track).unwrap();
+    project.apply_manual(project.stamp(), &commands).unwrap();
+    let after = project.rhythm_state(track).unwrap();
+    let values = &after.parameters;
+    assert!(values[60] > 0.1 && (values[60] + values[61] - 0.8).abs() < 1e-6);
+    project.undo(project.stamp()).unwrap();
+    assert_eq!(project.rhythm_state(track).unwrap(), before);
+    project.redo(project.stamp()).unwrap();
+    assert_eq!(project.rhythm_state(track).unwrap(), after);
 }
 
 #[test]
