@@ -715,11 +715,11 @@ fn probe_source(mut file: File) -> Result<(File, SourceHeader), ImportError> {
     let mut header = [0; 12];
     file.read_exact(&mut header)?;
     let kind = match (&header[..4], &header[8..]) {
-        (b"RIFF", b"WAVE") => SourceHeader::Wav,
+        (b"RIFF" | b"RF64", b"WAVE") => SourceHeader::Wav,
         (b"FORM", b"AIFF") => SourceHeader::Aiff,
         _ => SourceHeader::Other,
     };
-    if kind == SourceHeader::Wav {
+    if kind == SourceHeader::Wav && &header[..4] == b"RIFF" {
         let declared_size = u32::from_le_bytes(header[4..8].try_into().unwrap());
         if u64::from(declared_size) + 8 != file.metadata()?.len() {
             return Err(ImportError::InvalidAudio("inconsistent RIFF length"));

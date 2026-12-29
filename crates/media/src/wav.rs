@@ -138,6 +138,28 @@ struct WaveLayout {
     frames: usize,
 }
 
+struct Rf64 {
+    riff_size: u64,
+    data_size: u64,
+    frames: u64,
+}
+
+impl Rf64 {
+    fn read(input: &mut impl Read) -> Result<Self, MediaError> {
+        let ds64 = read_bytes::<36>(input)?;
+        if &ds64[..4] != b"ds64" || le_u32(&ds64[4..8]) != 28 || le_u32(&ds64[32..]) != 0 {
+            return Err(MediaError::UnsupportedWav(
+                "expected a single RF64 data extent",
+            ));
+        }
+        Ok(Self {
+            riff_size: u64::from_le_bytes(ds64[8..16].try_into().unwrap()),
+            data_size: u64::from_le_bytes(ds64[16..24].try_into().unwrap()),
+            frames: u64::from_le_bytes(ds64[24..32].try_into().unwrap()),
+        })
+    }
+}
+
 impl WaveLayout {
     fn read(
         input: &mut (impl Read + Seek),
@@ -147,42 +169,58 @@ impl WaveLayout {
     ) -> Result<Self, MediaError> {
         input.seek(SeekFrom::Start(0))?;
         let header = read_bytes::<12>(input)?;
-        if &header[0..4] != b"RIFF" || &header[8..12] != b"WAVE" {
-            return Err(MediaError::UnsupportedWav(
-                "expected little-endian RIFF/WAVE",
-            ));
-        }
-        let riff_end = 8 + u64::from(le_u32(&header[4..8]));
+        let declared = le_u32(&header[4..8]);
+        let rf64 = match (&header[..4], &header[8..]) {
+            (b"RIFF", b"WAVE") => None,
+            (b"RF64", b"WAVE") if declared == u32::MAX => Some(Rf64::read(input)?),
+            _ => {
+                return Err(MediaError::UnsupportedWav(
+                    "expected little-endian RIFF or RF64 WAVE",
+                ));
+            }
+        };
+        let riff_end = rf64
+            .as_ref()
+            .map_or(u64::from(declared), |ds| ds.riff_size)
+            .checked_add(8)
+            .ok_or(MediaError::TooLarge)?;
+        let mut offset = if rf64.is_some() { 48 } else { 12 };
         let length_matches = if has_suffix {
             riff_end < file_size
         } else {
             riff_end == file_size
         };
-        if riff_end < 12 || !length_matches {
+        if riff_end < offset || !length_matches {
             return Err(MediaError::InvalidWav("inconsistent RIFF length"));
         }
 
         let mut format = None;
         let mut data = None;
-        let mut offset = 12;
         while offset < riff_end {
             if riff_end - offset < 8 {
                 return Err(MediaError::InvalidWav("truncated chunk header"));
             }
             let chunk = read_bytes::<8>(input)?;
-            let size = le_u32(&chunk[4..8]);
+            let declared = le_u32(&chunk[4..8]);
+            let size = match (&rf64, &chunk[..4]) {
+                (Some(ds), b"data") if declared == u32::MAX => ds.data_size,
+                (Some(_), b"data" | b"ds64") => {
+                    return Err(MediaError::InvalidWav("invalid RF64 chunk"));
+                }
+                _ => u64::from(declared),
+            };
             let payload = offset + 8;
-            offset = payload + u64::from(size);
+            offset = payload.checked_add(size).ok_or(MediaError::TooLarge)?;
             // Nota's mono PCM24 kit writer omits the pad after the last sample.
             if offset != riff_end || &chunk[..4] != b"data" {
-                offset += u64::from(size % 2);
+                offset = offset.checked_add(size % 2).ok_or(MediaError::TooLarge)?;
             }
             if offset > riff_end {
                 return Err(MediaError::InvalidWav("truncated chunk or padding"));
             }
             match &chunk[0..4] {
                 b"fmt " if format.is_none() => {
-                    format = Some(WaveFormat::read(input, size, chamber)?)
+                    format = Some(WaveFormat::read(input, declared, chamber)?)
                 }
                 b"data" if format.is_some() && data.is_none() => data = Some((payload, size)),
                 b"fmt " | b"data" => {
@@ -198,8 +236,12 @@ impl WaveLayout {
         if bytes % format.frame_size() != 0 {
             return Err(MediaError::InvalidWav("data ends in a partial frame"));
         }
+        let frames = bytes / format.frame_size();
+        if rf64.is_some_and(|ds| ds.frames != 0 && ds.frames != frames as u64) {
+            return Err(MediaError::InvalidWav("inconsistent RF64 sample count"));
+        }
         Ok(Self {
-            frames: bytes / format.frame_size(),
+            frames,
             format,
             data_offset,
         })
@@ -412,7 +454,9 @@ impl Audio {
     ) -> Result<(Self, u16), MediaError> {
         let layout = WaveLayout::read(&mut input, size, false, false)?;
         let channels = layout.format.channels;
-        let decoded_bytes = layout.frames as u64 * u64::from(channels) * size_of::<f32>() as u64;
+        let decoded_bytes = (layout.frames as u64)
+            .checked_mul(u64::from(channels) * size_of::<f32>() as u64)
+            .ok_or(MediaError::TooLarge)?;
         if limit.is_some_and(|limit| decoded_bytes > limit) {
             return Err(MediaError::TooLarge);
         }
