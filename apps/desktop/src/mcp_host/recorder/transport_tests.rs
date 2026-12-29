@@ -15,6 +15,7 @@ use std::{
 };
 
 const UNAVAILABLE: &str = "The requested operation is unavailable in the project owner";
+const BLOCKED: &str = "Only reads and recording controls are available during an active take";
 
 fn start(ctx: &Context, root: &Path, document: ProjectDocument) -> Desktop {
     crate::theme::install_offscreen(ctx, false);
@@ -262,9 +263,17 @@ fn f2195_recording_blocks_every_other_transport_change_until_the_take_ends() {
             ("seek", json!({"beat":6})),
             ("set_tempo", json!({"bpm":90})),
             ("set_metronome", json!({"enabled":true})),
+            (
+                "set_loop",
+                json!({"enabled":true, "startBeat":0, "endBeat":4}),
+            ),
+            (
+                "set_time_signature",
+                json!({"numerator":3, "denominator":4}),
+            ),
         ] {
             let reply = call(app, &ctx, tool, args, |app| assert!(!under_review(app)));
-            assert_eq!(reply["result"]["isError"], true, "{tool}: {reply}");
+            assert_eq!(text(&reply), BLOCKED, "{tool}: {reply}");
         }
         let state = result(&call(app, &ctx, "get_transport", json!({}), |_| {}));
         assert_eq!(state["playing"], false);
