@@ -1084,7 +1084,7 @@ impl crate::VoiceEngine for Sampler {
                             region: voice.start..voice.end,
                             source_step: source_ratio,
                             reverse: voice.direction < 0.0,
-                            ratio: ratio as f32,
+                            ratio,
                             pitch: voice.pitch_step.clamp(0.0625, 16.0) as f32,
                             formant: if self.program.warp_mode == 1 {
                                 (self.program.formant / 12.0).exp2()
