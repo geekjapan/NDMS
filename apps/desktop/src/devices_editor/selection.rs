@@ -561,6 +561,9 @@ impl DeviceEditor {
                     && rack_kind(*rack).is_some()
                 {
                     self.ungroup_card(ui, chain, commands, rack.id);
+                } else {
+                    let reason = "Select a rack to take its devices out.".to_owned();
+                    clipboard::report(ui, chain.session.stamp(), Some(reason));
                 }
             } else {
                 match group_selection(&selected, chain) {

@@ -1672,3 +1672,44 @@ fn a_selection_that_cannot_be_grouped_says_why() {
         assert_eq!(group, expected, "{members:?}");
     }
 }
+
+// Nota DeviceChainView.Clipboard.cs, UngroupSelectedDevice.
+#[test]
+fn ungrouping_a_device_that_is_not_a_rack_says_what_to_select() {
+    let session = fixture();
+    let track = session.track_id(0).unwrap();
+    let mut ui = Inspector::new();
+    ui.click(
+        &session,
+        track,
+        "Utility",
+        PointerButton::Primary,
+        Modifiers::NONE,
+    );
+    let modifiers = Modifiers::COMMAND | Modifiers::SHIFT;
+    let input = RawInput {
+        modifiers,
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(960.0, 1200.0))),
+        events: vec![Event::Key {
+            key: egui::Key::G,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }],
+        ..Default::default()
+    };
+    let mut commands = Vec::new();
+    ui.editor.refresh(&session, Some(track));
+    let _ = ui.ctx.run(input, |ctx| {
+        ui.editor.capture_group_shortcut(ctx, &Default::default());
+        egui::SidePanel::right("device-selection-test")
+            .exact_width(248.0)
+            .show(ctx, |panel| {
+                ui.editor.show(panel, &session, Some(track), &mut commands);
+            });
+    });
+    assert!(commands.is_empty());
+    let (shapes, _) = ui.frame(&session, track, None);
+    text_position(&shapes, "Select a rack to take its devices out.");
+}
