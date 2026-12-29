@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use ndms_engine::{NodeId, RenderError, Renderer, ScopeSample};
+use ndms_engine::{NodeId, Renderer, ScopeSample};
 use ndms_media::Audio;
 use ndms_project::ProjectDocument;
 use serde_json::{Value, json};
@@ -120,10 +120,14 @@ fn audio_parameter_routes_chain_into_master_at_each_segment() {
     let mut manifest = doc.manifest().clone();
     manifest["tracks"][0]["cvLinks"][1]["targetChain"] = json!(0);
     let nested = doc.with_manifest(manifest).unwrap();
-    assert!(matches!(
-        Renderer::prepare(&nested, RATE),
-        Err(RenderError::InvalidSetting(_))
-    ));
+    // RenderRoutingPlan.cpp 162-184: a path into a device that is not a rack is inert.
+    let mut skipped = [[0.0; 2]; 128];
+    let mut renderer = Renderer::prepare(&nested, RATE).unwrap();
+    renderer
+        .process_track_tap(&mut skipped, 0, &mut tap)
+        .unwrap();
+    assert!(tap[100][0] < 0.0);
+    assert_eq!(skipped[100][0], tap[100][0]);
 }
 
 // Nota applies CV where it begins a render segment, with the automation of that beat
@@ -242,4 +246,74 @@ fn cv_reaches_both_group_and_return_inserts_without_changing_sends() {
         wet.frames,
         dry.frames.iter().map(|[l, r]| [-l, *r]).collect::<Vec<_>>()
     );
+}
+
+/// RenderRoutingPlan.cpp 112-207 compiles an unresolved end to an inert entry, and
+/// EngineModulationApply.cpp 91-116 skips that entry alone.
+#[test]
+fn unresolved_cv_links_are_skipped_without_losing_the_song_or_the_saved_link() {
+    let temp = tempfile::tempdir().unwrap();
+    let working = json!({"source":3,"targetTrack":1,"device":0,"param":7});
+    let doc = project(
+        json!({
+            "formatVersion":39,
+            "tracks":[
+                {"type":1,"instrument":{"kind":6},"midiEffects":[{"kind":4}],
+                 "midiClips":[{"startBeat":0,"lengthBeats":1,"notes":[
+                    {"pitch":60,"start":0,"length":0.5,"velocity":0.75}]}],
+                 "modulators":[{"id":3,"kind":0,"waveform":3,"tempoSync":false,"rateHz":281.25}],
+                 "cvLinks":[working]},
+                {"type":0,"pan":-1,"devices":[{"builtinKind":4}],
+                 "audioClips":[{"sample":"source.wav","startBeat":0.0}]}
+            ],
+            "master":{"devices":[{"builtinKind":4}]}
+        }),
+        temp.path(),
+    );
+    let render = |doc: &ProjectDocument| {
+        let mut pcm = vec![[0.0; 2]; 1024];
+        Renderer::prepare(doc, RATE).unwrap().process(&mut pcm);
+        pcm
+    };
+    let expected = render(&doc);
+    let mut unlinked = doc.manifest().clone();
+    unlinked["tracks"][0]["cvLinks"] = json!([]);
+    assert_ne!(render(&doc.with_manifest(unlinked).unwrap()), expected);
+
+    let broken = [
+        // A removed source, track, device, rack chain and rack child.
+        json!({"source":99,"targetTrack":1,"device":0,"param":7}),
+        json!({"source":3,"targetTrack":9,"device":0,"param":7}),
+        json!({"source":3,"targetTrack":1,"device":4,"param":7}),
+        json!({"source":3,"targetTrack":1,"device":-1,"param":7}),
+        json!({"source":3,"targetTrack":1,"device":0,"targetChain":0,"targetSlot":0,"param":7}),
+        json!({"source":3,"targetTrack":-2,"device":0,"targetChain":0,"param":7}),
+        json!({"sourceKind":1,"sourceDevice":2,"sourceParam":0,"targetTrack":1,"device":0,"param":7}),
+        json!({"sourceKind":1,"sourceDevice":-1,"sourceParam":0,"targetTrack":1,"device":0,"param":7}),
+        // Parameters outside the device, including one that was never chosen.
+        json!({"source":3,"targetTrack":1,"device":0,"param":999}),
+        json!({"source":3,"targetTrack":1,"device":0,"param":-1}),
+        json!({"source":3,"targetKind":1,"device":-1,"param":999}),
+        json!({"source":3,"targetKind":2,"device":0,"param":999}),
+        // A latency setting is not a control-rate target.
+        json!({"source":3,"targetTrack":1,"device":0,"param":15}),
+        // Instrument and MIDI targets on a strip that has neither.
+        json!({"source":3,"targetKind":1,"targetTrack":1,"device":-1,"param":0}),
+        json!({"source":3,"targetKind":2,"targetTrack":1,"device":0,"param":0}),
+        json!({"source":3,"targetKind":1,"targetTrack":-2,"device":-1,"param":0}),
+    ];
+    let with = |links: Vec<Value>| {
+        let mut manifest = doc.manifest().clone();
+        manifest["tracks"][0]["cvLinks"] = json!(links);
+        doc.with_manifest(manifest).unwrap()
+    };
+    for link in &broken {
+        let doc = with(vec![link.clone(), working.clone()]);
+        assert!(render(&doc) == expected, "{link}");
+    }
+    let mut links = broken.to_vec();
+    links.push(working.clone());
+    let all = with(links.clone());
+    assert!(render(&all) == expected);
+    assert_eq!(all.manifest()["tracks"][0]["cvLinks"], json!(links));
 }

@@ -73,4 +73,26 @@ same 15 intervals, including cancelled warm-up and a change during the fade.
 The first pair combines periods 73 and 67 on the left channel. The second
 uses period 73 alone, making the first Spectral window after Mosaic odd
 symmetric. This exposes differences in phase tracking near zero. The test
-applies the same error limits to both pairs.
+applies the same error limits to both pairs. On x86-64 the peak limit is
+1e-6 for every interval.
+
+## Bit comparison of Fusion settings on Linux
+
+`fusion_oracle.cpp` renders one synthetic case given on its command line. Build
+it with the command above, replacing the source and the output name.
+
+```sh
+NDMS_FUSION_ORACLE="$PWD/target/fusion-oracle" cargo test --release --locked --offline \
+  -p ndms-effects --test spectral fusion_is_bit_identical_to_the_pinned_sources \
+  -- --ignored --nocapture
+```
+
+The test renders 300 cases with a synthetic AUX signal. 180 cover every algorithm
+and quality at 44.1, 48, 96 and 192 kHz. The other 120 draw all other parameters at
+random and change them while the audio runs. Every sample must have the same bits.
+
+The reference uses Signalsmith's portable FFT in `crates/clip/vendor`, which is
+what `RealFft` selects without a platform backend. Nota's Windows and Linux
+releases select PFFFT instead, and its source is not part of the pinned tree.
+Compile the driver without `-mfma` or `-march=native`. Fused operations move the
+reference itself by up to 0.1.

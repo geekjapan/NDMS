@@ -16,7 +16,7 @@ use crate::{AudioMetadata, ImportError, InputFormat, PEAK_BLOCK_FRAMES, Peak, Pr
 #[derive(Debug)]
 pub struct StagedImport {
     pub wav_path: PathBuf,
-    /// Metadata from the source before it was converted to canonical WAV.
+    /// Metadata from the source before it was converted to canonical WAV, with the frames read.
     pub source: AudioMetadata,
     pub waveform: Waveform,
     pub waveform_cache_hit: bool,
@@ -57,6 +57,7 @@ impl ImportJob {
 }
 
 /// Stage audio synchronously. Reuses a verified canonical file for identical decoded content.
+/// A source that is cut short or damaged yields the frames that can be read.
 pub fn stage_import(source: &Path, staging_root: &Path) -> Result<StagedImport, ImportError> {
     stage_import_with_progress(source, staging_root, |_, _| Ok(()))
 }
@@ -155,7 +156,7 @@ fn stage_blocks(
 ) -> Result<StagedImport, ImportError> {
     let root = staging_directory(staging_root)?;
     let path = source;
-    let blocks = AudioBlocks::open(open_file(path)?)?;
+    let blocks = AudioBlocks::open_import(open_file(path)?)?;
     let mut source = blocks.metadata();
     let channels = source.channels;
     if let Some(frames) = source.frames {
@@ -167,34 +168,14 @@ fn stage_blocks(
     let mut digest = content_digest(source.sample_rate, channels);
     let mut analysis = WaveformBuilder::default();
     let mut probe = crate::measure::SampleProbe::new(source.sample_rate);
-    let frames = {
-        let mut file = BufWriter::with_capacity(64 * 1024, temp.as_file());
-        Audio {
-            sample_rate: source.sample_rate,
-            frames: Vec::new(),
-        }
-        .write_wav_to(&mut file, channels)?;
-        let mut written = 0;
-        let frames = blocks.read(|block| {
-            written += block.frames.len() as u64;
-            wav_data_size(written, channels)?;
-            for_pcm_bytes(block, channels, |bytes| {
-                digest.update(bytes);
-                file.write_all(bytes)
-            })?;
-            probe.push(block)?;
-            analysis.push(&block.frames)?;
-            report(source, written, &block.frames)
-        })?;
-        // The canonical RIFF header can only be finalized after a lengthless MP3 reaches EOF.
-        let data_size = wav_data_size(frames, channels)?;
-        file.seek(SeekFrom::Start(4))?;
-        file.write_all(&(data_size + 36).to_le_bytes())?;
-        file.seek(SeekFrom::Start(40))?;
-        file.write_all(&data_size.to_le_bytes())?;
-        file.flush()?;
-        frames
-    };
+    let mut wav = WavWriter::new(temp.as_file(), source)?;
+    blocks.read(|block| {
+        wav.write(block, |bytes| digest.update(bytes))?;
+        probe.push(block)?;
+        analysis.push(&block.frames)?;
+        report(source, wav.frames, &block.frames)
+    })?;
+    let frames = wav.finish()?;
     source.frames = Some(frames);
     report(source, frames, &[])?;
     let digest = digest.finalize();
@@ -227,6 +208,74 @@ fn stage_blocks(
         waveform,
         waveform_cache_hit,
     })
+}
+
+/// Copy the readable part of a chosen audio file to a float32 WAV with one block in memory.
+/// Returns the source metadata with the frames written.
+pub fn convert_to_wav(
+    source: fs::File,
+    out: &mut fs::File,
+    max_frames: usize,
+    cancelled: impl Fn() -> bool,
+) -> Result<AudioMetadata, ImportError> {
+    let blocks = AudioBlocks::open_import(source)?;
+    let mut metadata = blocks.metadata();
+    let mut wav = WavWriter::new(out, metadata)?;
+    blocks.read(|block| {
+        if cancelled() {
+            return Err(io::Error::from(io::ErrorKind::Interrupted).into());
+        }
+        wav.write(block, |_| ())?;
+        if wav.frames > max_frames as u64 {
+            return Err(ImportError::TooLarge);
+        }
+        Ok(())
+    })?;
+    metadata.frames = Some(wav.finish()?);
+    Ok(metadata)
+}
+
+/// Writes a canonical WAV whose length is known only at the end, as for an MP3 without one.
+struct WavWriter<'a> {
+    file: BufWriter<&'a fs::File>,
+    channels: u16,
+    frames: u64,
+}
+
+impl<'a> WavWriter<'a> {
+    fn new(file: &'a fs::File, source: AudioMetadata) -> Result<Self, ImportError> {
+        let mut file = BufWriter::with_capacity(64 * 1024, file);
+        Audio {
+            sample_rate: source.sample_rate,
+            frames: Vec::new(),
+        }
+        .write_wav_to(&mut file, source.channels)?;
+        Ok(Self {
+            file,
+            channels: source.channels,
+            frames: 0,
+        })
+    }
+
+    fn write(&mut self, block: &Audio, mut written: impl FnMut(&[u8])) -> Result<(), ImportError> {
+        self.frames += block.frames.len() as u64;
+        wav_data_size(self.frames, self.channels)?;
+        for_pcm_bytes(block, self.channels, |bytes| {
+            written(bytes);
+            self.file.write_all(bytes)
+        })?;
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<u64, ImportError> {
+        let data_size = wav_data_size(self.frames, self.channels)?;
+        self.file.seek(SeekFrom::Start(4))?;
+        self.file.write_all(&(data_size + 36).to_le_bytes())?;
+        self.file.seek(SeekFrom::Start(40))?;
+        self.file.write_all(&data_size.to_le_bytes())?;
+        self.file.flush()?;
+        Ok(self.frames)
+    }
 }
 
 fn wav_data_size(frames: u64, channels: u16) -> Result<u32, ImportError> {

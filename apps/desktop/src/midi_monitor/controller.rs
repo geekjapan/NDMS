@@ -43,7 +43,7 @@ pub(super) struct PeerPacket {
 const STORAGE_KEY: &str = "midi-controller-mappings";
 const PROFILE_KEY: &str = "midi-controller-local-profile";
 
-#[derive(Default, PartialEq, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Default, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 struct OwnerProfile {
     source: Option<Port>,
@@ -499,7 +499,7 @@ impl Controller {
                 connection: self.connection_revision,
                 armed: self.learn_armed.is_some(),
                 pending: match &self.pending {
-                    Some(LearnTarget::Device(target)) => target.midi_parameter(),
+                    Some(LearnTarget::Device(target)) => target.card_parameter(),
                     _ => None,
                 },
                 mapped: if self.learn_armed.is_some() {
@@ -510,7 +510,7 @@ impl Controller {
                             binding.visible(self.preferences.source.as_ref(), Some(session))
                         })
                         .filter_map(|binding| {
-                            Some((binding.midi_parameter()?, binding.source_label()?))
+                            Some((binding.card_parameter()?, binding.source_label()?))
                         })
                         .collect()
                 } else {
@@ -544,13 +544,13 @@ impl Controller {
                 card_learn::Intent::Cancel if state.armed => {
                     if let Some(LearnTarget::Device(target)) = &self.pending
                         && state.pending.is_some()
-                        && state.pending == target.midi_parameter()
+                        && state.pending == target.card_parameter()
                     {
                         self.pending = None;
                     }
                 }
                 card_learn::Intent::Pick(track, device, index) if state.armed => {
-                    if let Some(target) = device::Target::for_midi(session, track, device, index) {
+                    if let Some(target) = device::Target::for_card(session, track, device, index) {
                         self.learn_target(LearnTarget::Device(target));
                     }
                 }
@@ -630,6 +630,28 @@ impl Controller {
         self.profile.choice = saved.and_then(|entry| entry.choice.clone());
         self.profile.pickup_choice = saved.and_then(|entry| entry.pickup);
         self.listening_paused = saved.is_some_and(|entry| entry.paused);
+    }
+
+    /// How another connected port would be set up. It is not listening.
+    pub(super) fn unselected(&self, port: Port, catalog: &Catalog) -> Self {
+        let mut controller = Self {
+            preferences: Preferences {
+                source: Some(port.clone()),
+                auto_mixer: self.preferences.auto_mixer,
+                ..Default::default()
+            },
+            owner_profiles: self.owner_profiles.clone(),
+            verified_profile_port: Some(port),
+            ..Self::default()
+        };
+        controller.restore_owner_profile();
+        controller.rematch_profile(catalog);
+        controller.listening_paused = true;
+        controller
+    }
+
+    pub(super) fn feedback_connected(&self) -> bool {
+        self.feedback.is_some()
     }
 
     pub(super) fn remember_profile(&mut self) {
