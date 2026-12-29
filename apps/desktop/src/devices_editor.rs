@@ -1533,10 +1533,17 @@ impl DeviceEditor {
                     self.header_keys(ui, &title, chain, commands);
                     title.context_menu(|ui| {
                         self.selection_menu(ui, card, chain, commands, |editor, ui| {
-                            if !folded {
+                            if folded {
+                                editor.controller_pages_item(
+                                    ui,
+                                    chain.session,
+                                    card,
+                                    chain.language,
+                                );
+                            } else {
                                 details(editor, ui);
-                                ui.separator();
                             }
+                            ui.separator();
                         });
                     });
                 }
