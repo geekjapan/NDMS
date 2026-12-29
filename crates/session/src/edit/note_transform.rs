@@ -133,7 +133,7 @@ fn rewrite(mut note: Value, authored: SessionNote) -> Result<Value, SessionError
         && old > 0.0
         && old != length
     {
-        if stretch_expression(&mut note, old, length)? {
+        if stretch_expression(&mut note, old, length, &super::NOTE_EXPRESSION_TIME_FIELDS)? {
             object(&mut note, "note")?.remove("ndmsAbiExprId");
         }
         validate_note_expression_length(&note, length)?;
@@ -147,12 +147,17 @@ fn rewrite(mut note: Value, authored: SessionNote) -> Result<Value, SessionError
     Ok(note)
 }
 
-fn stretch_expression(note: &mut Value, old: f64, length: f64) -> Result<bool, SessionError> {
+pub(super) fn stretch_expression(
+    note: &mut Value,
+    old: f64,
+    length: f64,
+    fields: &[&str],
+) -> Result<bool, SessionError> {
     let Some(mpe) = note.get_mut("mpe").and_then(Value::as_object_mut) else {
         return Ok(false);
     };
     let mut changed = false;
-    for field in super::NOTE_EXPRESSION_TIME_FIELDS {
+    for &field in fields {
         let Some(value) = mpe.get_mut(field).filter(|value| !value.is_null()) else {
             continue;
         };

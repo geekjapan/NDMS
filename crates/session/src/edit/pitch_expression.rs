@@ -187,11 +187,22 @@ pub(super) fn store(
     for layer in ["liltExpression", "liltRelease", "liltDrift"] {
         mpe.remove(layer);
     }
+    ensure_bend_route(mpe);
     mpe.insert("bend".into(), curve.clone());
     mpe.insert("liltVibrato".into(), curve.clone());
     mpe.insert("liltSettings".into(), settings.fields());
     note.remove("ndmsAbiExprId");
     Ok(())
+}
+
+pub(super) fn ensure_bend_route(mpe: &mut serde_json::Map<String, Value>) {
+    const STANDARD_MIDI: u32 = 1 | (2 << 5);
+    if mpe
+        .get("bendRoute")
+        .is_none_or(|route| route.is_null() || route.as_array().is_some_and(Vec::is_empty))
+    {
+        mpe.insert("bendRoute".into(), json!([0, STANDARD_MIDI]));
+    }
 }
 
 pub(super) fn resize(
@@ -200,14 +211,21 @@ pub(super) fn resize(
     seconds_per_beat: f64,
 ) -> Result<(), SessionError> {
     let mpe = &note["mpe"];
-    if note["length"].as_f64() == Some(length)
-        || mpe["bend"].is_null()
-        || mpe["bend"] != mpe["liltVibrato"]
-    {
+    if mpe["bend"].is_null() || note["length"].as_f64() == Some(length) {
         return Ok(());
     }
-    let Some(settings) = ManualVibrato::read(&mpe["liltSettings"]) else {
-        return Ok(());
-    };
-    store(note, settings, &settings.curve(length, seconds_per_beat))
+    if mpe["bend"] == mpe["liltVibrato"]
+        && let Some(settings) = ManualVibrato::read(&mpe["liltSettings"])
+    {
+        return store(note, settings, &settings.curve(length, seconds_per_beat));
+    }
+    if super::lilt::LAYERS
+        .iter()
+        .all(|field| mpe[*field].is_null())
+        && let Some(old) = note["length"].as_f64().filter(|old| *old > 0.)
+        && super::note_transform::stretch_expression(note, old, length, &["bend"])?
+    {
+        object(note, "note")?.remove("ndmsAbiExprId");
+    }
+    Ok(())
 }

@@ -998,3 +998,33 @@ fn clearing_bend_removes_pitch_metadata_and_takes_only_and_undo_restores_links()
     session.redo(session.stamp()).unwrap();
     assert_eq!(get(&session), &cleared);
 }
+
+#[test]
+fn drawn_bends_keep_routes_and_scale_in_note_time_without_moving_pressure() {
+    let mut session = fixture();
+    let (_, _, note) = targets(&session);
+    let before = get(&session).clone();
+    apply(
+        &mut session,
+        &[
+            Command::SetNoteExpression {
+                note,
+                dimension: ExpressionDimension::Bend,
+                points: vec![[0.125, -1.], [0.5, 2.]],
+            },
+            Command::SetNoteLength { note, length: 0.25 },
+        ],
+    );
+    let shortened = get(&session).clone();
+    for clip in shortened["tracks"][0]["midiClips"].as_array().unwrap() {
+        let mpe = &clip["notes"][0]["mpe"];
+        assert_eq!(mpe["bend"], json!([0.0625, -1., 0.25, 2.]));
+        assert_eq!(mpe["bendRoute"], json!([0, 65]));
+        assert_eq!(mpe["pressure"], json!([0, 0.2]));
+        assert_eq!(mpe["futureCurve"], json!([16, 24]));
+    }
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(get(&session), &before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(get(&session), &shortened);
+}

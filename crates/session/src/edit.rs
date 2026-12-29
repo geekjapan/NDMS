@@ -2170,6 +2170,9 @@ fn set_expression(
             return Ok(());
         }
         mpe.insert(field.into(), json!(flat));
+        if dimension == ExpressionDimension::Bend {
+            pitch_expression::ensure_bend_route(mpe);
+        }
     }
     note.remove("ndmsAbiExprId");
     Ok(())
