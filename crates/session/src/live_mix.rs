@@ -22,6 +22,25 @@ pub(super) enum LiveMix {
     Loop,
 }
 
+/// A control a listener can keep or temporarily override. Mute and solo share state.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ListenerTarget(LiveMix);
+
+impl ListenerTarget {
+    pub fn of(command: &Command) -> Option<Self> {
+        LiveMix::listener(command).map(Self)
+    }
+
+    pub fn unchanged_since(
+        self,
+        before: &crate::CommandSnapshot,
+        session: &ProjectSession,
+    ) -> bool {
+        before.stamp.generation == session.stamp.generation
+            && self.0.unchanged(&before.current, &session.current)
+    }
+}
+
 impl LiveMix {
     pub(super) fn single(commands: &[Command]) -> Option<Self> {
         match *commands {

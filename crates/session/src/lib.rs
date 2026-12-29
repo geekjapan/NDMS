@@ -34,6 +34,7 @@ mod launch_mapping;
 pub mod live_freeze;
 mod live_mix;
 pub use launch_mapping::{LaunchMapping, LaunchSource, LaunchTarget};
+pub use live_mix::ListenerTarget;
 use live_mix::LiveMix;
 mod midi_import;
 pub use midi_import::{MidiImportTarget, MidiImportWork, PreparedMidiImport, read_midi_audition};
