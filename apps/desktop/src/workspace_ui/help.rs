@@ -41,6 +41,15 @@ pub(crate) struct Dialog {
 }
 
 impl Dialog {
+    pub(super) fn from_command(about: bool) -> Self {
+        Self {
+            page: if about { Page::About } else { Page::WhatsNew },
+            source: None,
+            releases: release_notes::Range::Current,
+            initial_focus: true,
+        }
+    }
+
     pub(crate) fn startup(seen: Option<&str>) -> Option<Self> {
         release_notes::Range::unseen(seen).map(|releases| Self {
             page: Page::WhatsNew,

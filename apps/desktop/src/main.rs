@@ -398,13 +398,10 @@ enum Action {
     Studio(studio::StudioPlayback),
     Recording(record::RecordingAction),
     OpenScripts,
-    OpenPaletteSettings(palette::SettingsPage, egui::ViewportId),
+    WindowCommand(settings::Shortcut),
+    OpenPaletteSettings(settings::Page, egui::ViewportId),
     ShowWorkspaceView(View),
-    RunPaletteCommand(
-        palette::StandardCommand,
-        ndms_session::Stamp,
-        egui::ViewportId,
-    ),
+    RunPaletteCommand(settings::Shortcut, ndms_session::Stamp, egui::ViewportId),
     ImportCustomDevice,
     TogglePalette,
     InsertPaletteItem(palette::Insert),
@@ -3397,6 +3394,7 @@ impl Desktop {
                     .sync_manual_search(self.recording.capturing());
             }
             Action::OpenScripts => self.scripts_visible = true,
+            Action::WindowCommand(id) => self.window_command(id, ctx),
             Action::OpenPaletteSettings(page, host) => self.open_palette_settings(page, host, ctx),
             Action::ShowWorkspaceView(view) => self.show_workspace_view(view, ctx),
             Action::MoveSession(step) => self.move_session_selection(step, ctx),
@@ -5134,6 +5132,13 @@ impl Desktop {
         if self.palette.is_some() {
             return;
         }
+        if !ctx.input(|input| {
+            input.focused
+                && input.viewport().minimized != Some(true)
+                && !input.events.contains(&Event::WindowFocused(false))
+        }) {
+            return;
+        }
         self.app_menu_shortcut(ctx);
         use settings::Shortcut::*;
         let text_active = focused_text(ctx);
@@ -5361,6 +5366,31 @@ impl Desktop {
         });
         if let Some(popup) = rename_popup {
             egui::Popup::close_id(ctx, popup);
+        }
+        if !popup_open && !self.show_welcome && text_active.is_none() && !self.exit_approved {
+            let triggered = ctx.input_mut(|input| {
+                if !input.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        Event::Key {
+                            pressed: true,
+                            repeat: false,
+                            ..
+                        }
+                    )
+                }) {
+                    return None;
+                }
+                palette::commands::CATALOG.iter().find_map(|&(id, ..)| {
+                    (id.uses_command_key() && self.settings.current.consume(input, id))
+                        .then_some(id)
+                })
+            });
+            if let Some(id) = triggered
+                && let Ok(action) = self.command_action(id, ctx, ctx.viewport_id())
+            {
+                actions.push(action);
+            }
         }
         if !popup_open
             && !self.show_welcome

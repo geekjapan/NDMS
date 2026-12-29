@@ -15,6 +15,7 @@ use crate::scripting::PaletteTool;
 use crate::settings::Shortcut;
 use crate::{Action, Desktop, View, Workspace, theme};
 
+pub(crate) mod commands;
 mod devices;
 mod search;
 mod semantic;
@@ -245,160 +246,8 @@ pub(crate) enum PaletteCommand {
     ShowScripts,
     ImportCustomDevice,
     Envelope(EnvelopeCommand),
-    Standard(StandardCommand),
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SettingsPage {
-    Audio,
-    Graphics,
-    Shortcuts,
-    Updates,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StandardCommand {
+    Standard(Shortcut),
     Arrangement(crate::arrangement::ArrangementCommand),
-    MoveSession(SessionStep),
-    Undo,
-    Redo,
-    Metronome,
-    ShowPlayhead,
-    ShowView(View),
-    AudioSettings,
-    ShortcutSettings,
-    GraphicsSettings,
-    UpdateSettings,
-}
-
-type StandardItem = (
-    StandardCommand,
-    &'static str,
-    &'static str,
-    &'static str,
-    Option<Shortcut>,
-);
-
-impl StandardCommand {
-    fn opens_settings(self) -> bool {
-        matches!(
-            self,
-            Self::AudioSettings
-                | Self::ShortcutSettings
-                | Self::GraphicsSettings
-                | Self::UpdateSettings
-        )
-    }
-
-    const ALL: [StandardItem; 11] = [
-        (
-            Self::Undo,
-            "Undo",
-            "Edit",
-            "back revert",
-            Some(Shortcut::Undo),
-        ),
-        (Self::Redo, "Redo", "Edit", "forward", Some(Shortcut::Redo)),
-        (
-            Self::Metronome,
-            "Metronome",
-            "Transport",
-            "click",
-            Some(Shortcut::Metronome),
-        ),
-        (
-            Self::ShowPlayhead,
-            "Show playhead",
-            "View",
-            "find locate scroll reveal cursor position",
-            Some(Shortcut::ShowPlayhead),
-        ),
-        (
-            Self::ShowView(View::Arrangement),
-            "Show Arrangement",
-            "View",
-            "timeline linear",
-            None,
-        ),
-        (
-            Self::ShowView(View::Session),
-            "Show Session",
-            "View",
-            "clips grid launch",
-            None,
-        ),
-        (
-            Self::ShowView(View::Modular),
-            "Show Modular",
-            "View",
-            "graph patch cv",
-            None,
-        ),
-        (
-            Self::AudioSettings,
-            "Settings: Audio",
-            "Settings",
-            "preferences driver asio sample rate buffer latency cpu",
-            None,
-        ),
-        (
-            Self::ShortcutSettings,
-            "Settings: Shortcuts",
-            "Settings",
-            "preferences hotkeys keys keyboard",
-            None,
-        ),
-        (
-            Self::GraphicsSettings,
-            "Settings: Graphics",
-            "Settings",
-            "graphics rendering opengl frame presentation vsync fps",
-            None,
-        ),
-        (
-            Self::UpdateSettings,
-            "Settings: Updates",
-            "Settings",
-            "release version github updates",
-            None,
-        ),
-    ];
-
-    fn action(
-        self,
-        desktop: &Desktop,
-        workspace: &Workspace,
-        host: egui::ViewportId,
-    ) -> Result<Action, &'static str> {
-        if desktop.recording.busy() {
-            return Err("Finish recording before running this command.");
-        }
-        if desktop.after_export.is_some() {
-            return Err("Close the export result before running this command.");
-        }
-        Ok(match self {
-            Self::Undo if workspace.session.can_undo() || desktop.parameter_recording_pending() => {
-                Action::Undo
-            }
-            Self::Undo => return Err("Nothing to undo"),
-            Self::Redo if desktop.parameter_recording_pending() => {
-                return Err("Finish the automation recording before redoing a project edit.");
-            }
-            Self::Redo if workspace.session.can_redo() => Action::Redo,
-            Self::Redo => return Err("Nothing to redo"),
-            Self::Arrangement(command) => Action::ArrangementCommand(command),
-            Self::MoveSession(step) if desktop.view == View::Session => Action::MoveSession(step),
-            Self::MoveSession(_) => return Err("Open the Session view first."),
-            Self::Metronome => Action::ToggleMetronome,
-            Self::ShowPlayhead if desktop.arrangement_visible() => Action::ShowPlayhead,
-            Self::ShowPlayhead => return Err("Show Arrangement to find the playhead."),
-            Self::ShowView(view) => Action::ShowWorkspaceView(view),
-            Self::AudioSettings => Action::OpenPaletteSettings(SettingsPage::Audio, host),
-            Self::ShortcutSettings => Action::OpenPaletteSettings(SettingsPage::Shortcuts, host),
-            Self::GraphicsSettings => Action::OpenPaletteSettings(SettingsPage::Graphics, host),
-            Self::UpdateSettings => Action::OpenPaletteSettings(SettingsPage::Updates, host),
-        })
-    }
 }
 
 pub(crate) struct Contents<'a> {
@@ -482,6 +331,18 @@ impl ResultItem<'_> {
         }
         let (name, description, category) = self.text();
         let search = match self {
+            Self::Command {
+                command: PaletteCommand::Standard(id),
+                ..
+            } => {
+                let (english, code) = id.info().map_or((name, ""), |item| (item.1, item.3));
+                if !query.is_empty()
+                    && (query.eq_ignore_ascii_case(code) || query.eq_ignore_ascii_case(english))
+                {
+                    return Some(semantic::Match::lexical(0));
+                }
+                format!("{name} {english} {code} {description} {category}")
+            }
             Self::Tool(tool) => format!(
                 "{name} {description} {category} {} {}",
                 tool.declaration.name,
@@ -628,12 +489,12 @@ impl Desktop {
 
     pub(crate) fn run_palette_command(
         &mut self,
-        command: StandardCommand,
+        command: Shortcut,
         stamp: Stamp,
         host: egui::ViewportId,
         ctx: &Context,
     ) {
-        if self.settings.is_open() && !command.opens_settings()
+        if self.settings.is_open() && command.settings_page().is_none()
             || host != self.palette_host
             || self.palette.is_some()
             || !ctx.input_for(host, |input| {
@@ -644,11 +505,11 @@ impl Desktop {
         {
             return;
         }
-        if let Some(workspace) = self
+        if self
             .workspace
             .as_ref()
-            .filter(|ws| ws.session.stamp() == stamp)
-            && let Ok(action) = command.action(self, workspace, host)
+            .is_some_and(|ws| ws.session.stamp() == stamp)
+            && let Ok(action) = self.command_action(command, ctx, host)
         {
             self.palette_usage
                 .record(UsageKey::Command(PaletteCommand::Standard(command)), true);
@@ -658,25 +519,23 @@ impl Desktop {
 
     pub(crate) fn open_palette_settings(
         &mut self,
-        page: SettingsPage,
+        page: crate::settings::Page,
         host: egui::ViewportId,
         ctx: &Context,
     ) {
         if self.palette.is_some()
-            || host != self.palette_host
+            || host != egui::ViewportId::ROOT && host != self.palette_host
             || !ctx.input_for(host, input_focused)
             || !self.palette_host_available(host)
         {
             return;
         }
         match page {
-            SettingsPage::Audio => self.settings.open_audio(),
-            SettingsPage::Graphics => self.settings.open_graphics(),
-            SettingsPage::Shortcuts => self.settings.open_shortcuts(),
-            SettingsPage::Updates if self.can_open_updates() => {
+            crate::settings::Page::Updates if self.can_open_updates() => {
                 self.settings.open_updates(ctx, false)
             }
-            SettingsPage::Updates => return,
+            crate::settings::Page::Updates => return,
+            _ => self.settings.open_page(page),
         }
         if host != egui::ViewportId::ROOT {
             ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
@@ -1005,9 +864,9 @@ impl Desktop {
                 .and_then(|palette| palette.envelope_target)
                 == Some(context.target)
         });
-        let standard_item = |(command, name, category, aliases, shortcut): StandardItem| {
-            let disabled_reason = command
-                .action(self, workspace, self.palette_host)
+        let standard_item = |(command, name, category, _, aliases): commands::Item| {
+            let disabled_reason = self
+                .command_action(command, ctx, self.palette_host)
                 .err()
                 .map(tr);
             ResultItem::Command {
@@ -1017,30 +876,24 @@ impl Desktop {
                 aliases,
                 enabled: disabled_reason.is_none(),
                 disabled_reason,
-                shortcut: shortcut.map_or_else(String::new, |shortcut| {
-                    self.settings.current.label(ctx, shortcut)
-                }),
+                shortcut: self.settings.current.label(ctx, command),
             }
         };
-        let standard_commands = StandardCommand::ALL.map(standard_item);
-        let session_commands = SessionStep::ALL.map(|(step, shortcut, name, aliases)| {
-            standard_item((
-                StandardCommand::MoveSession(step),
-                name,
-                "Session",
-                aliases,
-                Some(shortcut),
-            ))
+        let standard_commands = commands::CATALOG.iter().copied().map(standard_item);
+        let session_commands = SessionStep::ALL.map(|(_, shortcut, name, aliases)| {
+            standard_item((shortcut, name, "Session", "", aliases))
         });
         let arrangement_commands =
             crate::arrangement::ArrangementCommand::ALL.map(|(command, name, category)| {
-                standard_item((
-                    StandardCommand::Arrangement(command),
-                    name,
-                    category,
-                    "arrangement",
-                    None,
-                ))
+                ResultItem::Command {
+                    command: PaletteCommand::Arrangement(command),
+                    category: tr(category),
+                    name: tr(name),
+                    aliases: "arrangement",
+                    enabled: can_edit,
+                    disabled_reason: None,
+                    shortcut: String::new(),
+                }
             });
         let envelope_commands =
             EnvelopeCommand::ALL.map(|(command, name, aliases)| ResultItem::Command {
@@ -1080,7 +933,7 @@ impl Desktop {
                             ResultItem::Command {
                                 command: PaletteCommand::Standard(command),
                                 ..
-                            } if command.opens_settings()
+                            } if command.settings_page().is_some()
                         )
                 })
                 .collect(),
@@ -1657,7 +1510,7 @@ impl Palette {
             };
             ui.label(text);
         }
-        theme::palette::results(ui).show(ui, |ui| {
+        theme::palette::results(ui, self.settings_only).show(ui, |ui| {
             for (index, (_, hit, _, layout, item)) in hits.iter().enumerate() {
                 if recent_count > 0 && index == 0 {
                     ui.strong("Recent");
@@ -1749,6 +1602,7 @@ impl Palette {
                 usage.record(UsageKey::Command(*command), true);
                 Some(match command {
                     PaletteCommand::Standard(_) => unreachable!(),
+                    PaletteCommand::Arrangement(command) => Action::ArrangementCommand(*command),
                     PaletteCommand::Envelope(command) => {
                         Action::AudioEnvelopeCommand(self.envelope_target?, *command)
                     }

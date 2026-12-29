@@ -4,6 +4,7 @@ use super::*;
 use egui::accesskit::{Action as AccessAction, ActionRequest, Node, NodeId};
 use serde_json::json;
 
+mod commands;
 mod replacement;
 mod session;
 

@@ -609,3 +609,77 @@ impl Desktop {
         }
     }
 }
+
+impl Desktop {
+    pub(crate) fn window_command(&mut self, id: Shortcut, ctx: &Context) {
+        use super::dock::TrackHeadersSide;
+        use Shortcut::*;
+        let docked = self.detail_docked();
+        let prefs = &mut self.settings.current;
+        match id {
+            ShowMixer => {
+                self.show_mixer = !self.show_mixer || !self.detached && self.clip_maximized;
+                if self.show_mixer && !self.detached {
+                    self.clip_maximized = false;
+                }
+            }
+            FloatMixer => {
+                self.detached = !self.detached;
+                self.show_mixer = true;
+                if !self.detached {
+                    self.clip_maximized = false;
+                }
+            }
+            MidiRoutes => {
+                let routes = crate::mixer::routes_id();
+                let visible = self.show_mixer && (self.detached || !self.clip_maximized);
+                ctx.data_mut(|data| {
+                    let showing = visible && data.get_persisted::<bool>(routes).unwrap_or_default();
+                    data.insert_persisted(routes, !showing);
+                });
+                self.show_mixer = true;
+                if !self.detached {
+                    self.clip_maximized = false;
+                }
+            }
+            ArticulationMaps => {
+                if let Some(workspace) = &self.workspace {
+                    self.articulation
+                        .open(&workspace.session, workspace.selected_track());
+                }
+            }
+            ToggleBrowser => {
+                self.browser_visible = !self.browser_visible || self.clip_maximized;
+                self.clip_maximized = false;
+            }
+            ToggleDetail if docked => self.close_detail_dock(ctx),
+            ToggleDetail => {
+                self.show_selection_detail(crate::arrangement::SelectionDetail::Open, ctx);
+                if !self.editor_visible && !self.devices_detail_visible {
+                    self.show_devices_detail();
+                }
+            }
+            ShowDevices => self.show_devices_detail(),
+            ToggleMeterTrack => {
+                prefs.arrangement_show_meter_track = !prefs.arrangement_show_meter_track
+            }
+            MenuBar => prefs.show_menu_bar = !prefs.show_menu_bar,
+            HeadersRight => {
+                prefs.dock_placement.track_headers = match prefs.dock_placement.track_headers {
+                    TrackHeadersSide::Right => TrackHeadersSide::Left,
+                    TrackHeadersSide::Left => TrackHeadersSide::Right,
+                }
+            }
+            ArmOnSelect => prefs.arm_on_select = !prefs.arm_on_select,
+            SettingsOpen => self.settings.open(),
+            Downloads => self.downloads_visible = true,
+            Documentation => super::documentation::Page::Home.open(ctx),
+            About | WhatsNew => self.dispatch(
+                Action::OpenHelp(help::Dialog::from_command(id == About)),
+                ctx,
+            ),
+            _ => return,
+        }
+        ctx.request_repaint();
+    }
+}

@@ -235,6 +235,9 @@ impl Preferences {
         let mut text = self.translation().text(name).to_owned();
         text.push(' ');
         text.push_str(name);
+        if let Some((_, _, _, code, aliases)) = id.info() {
+            text.push_str(&format!(" {code} {aliases}"));
+        }
         for slot in Slot::ALL {
             if let Some(binding) = self.slot_binding(id, slot) {
                 text.push(' ');

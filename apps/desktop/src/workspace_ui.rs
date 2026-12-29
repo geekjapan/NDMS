@@ -128,7 +128,7 @@ impl Desktop {
                     + detail::Tab::MIN_HEIGHT
     }
 
-    fn can_maximize_clip(&self) -> bool {
+    pub(crate) fn can_maximize_clip(&self) -> bool {
         self.view == View::Arrangement
             && self.editor_visible
             && !self.devices_detail_visible

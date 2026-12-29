@@ -25,6 +25,10 @@ pub(crate) mod group_link;
 mod levels;
 mod midi_input;
 mod midi_routes;
+
+pub(crate) fn routes_id() -> Id {
+    Id::new("mixer-midi-routes-visible")
+}
 mod numeric;
 pub(crate) use numeric::parse_parameter_quantity;
 mod stereo_map;
@@ -433,7 +437,7 @@ pub(crate) fn show_with_stereo(
             ui.horizontal_top(|ui| show_strips(ui, input));
         }
     };
-    let routes_id = Id::new("mixer-midi-routes-visible");
+    let routes_id = routes_id();
     let mut show_routes =
         ui.data_mut(|data| data.get_persisted::<bool>(routes_id).unwrap_or_default());
     if show_routes && ui.available_width() >= if map || show_cue { 920.0 } else { 620.0 } {

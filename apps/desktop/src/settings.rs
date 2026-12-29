@@ -122,6 +122,108 @@ pub enum Shortcut {
     SessionSelectLeft,
     #[serde(rename = "session.selectRight")]
     SessionSelectRight,
+    #[serde(rename = "file.saveVersion")]
+    SaveVersion,
+    #[serde(rename = "file.import")]
+    ImportAudio,
+    #[serde(rename = "view.arrangement")]
+    ShowArrangement,
+    #[serde(rename = "view.session")]
+    ShowSession,
+    #[serde(rename = "view.modular")]
+    ShowModular,
+    #[serde(rename = "view.mixer")]
+    ShowMixer,
+    #[serde(rename = "view.mixerFloat")]
+    FloatMixer,
+    #[serde(rename = "view.midiRoutes")]
+    MidiRoutes,
+    #[serde(rename = "view.connectPhone")]
+    ConnectPhone,
+    #[serde(rename = "view.articulationMaps")]
+    ArticulationMaps,
+    #[serde(rename = "view.toggleBrowser")]
+    ToggleBrowser,
+    #[serde(rename = "view.toggleDetail")]
+    ToggleDetail,
+    #[serde(rename = "view.showDevices")]
+    ShowDevices,
+    #[serde(rename = "view.toggleMeterTrack")]
+    ToggleMeterTrack,
+    #[serde(rename = "view.follow")]
+    Follow,
+    #[serde(rename = "view.headersRight")]
+    HeadersRight,
+    #[serde(rename = "view.history")]
+    History,
+    #[serde(rename = "view.menuBar")]
+    MenuBar,
+    #[serde(rename = "transport.armOnSelect")]
+    ArmOnSelect,
+    #[serde(rename = "transport.tempoDown")]
+    TempoDown,
+    #[serde(rename = "transport.tempoUp")]
+    TempoUp,
+    #[serde(rename = "track.newInstrument")]
+    NewInstrument,
+    #[serde(rename = "track.newAudio")]
+    NewAudio,
+    #[serde(rename = "track.newReturn")]
+    NewReturn,
+    #[serde(rename = "session.launchScene")]
+    LaunchScene,
+    #[serde(rename = "session.stopAll")]
+    StopAll,
+    #[serde(rename = "session.insertScene")]
+    InsertScene,
+    #[serde(rename = "session.toggleSlot")]
+    ToggleSlot,
+    #[serde(rename = "session.stopTrack")]
+    StopTrack,
+    #[serde(rename = "prefs.open")]
+    SettingsOpen,
+    #[serde(rename = "prefs.audio")]
+    AudioSettings,
+    #[serde(rename = "prefs.inputs")]
+    InputSettings,
+    #[serde(rename = "prefs.midi")]
+    MidiSettings,
+    #[serde(rename = "prefs.gamepads")]
+    GamepadSettings,
+    #[serde(rename = "prefs.remote")]
+    RemoteSettings,
+    #[serde(rename = "prefs.mcp")]
+    McpSettings,
+    #[serde(rename = "prefs.assistant")]
+    AssistantSettings,
+    #[serde(rename = "prefs.plugins")]
+    PluginSettings,
+    #[serde(rename = "prefs.downloads")]
+    Downloads,
+    #[serde(rename = "prefs.library")]
+    LibrarySettings,
+    #[serde(rename = "prefs.appearance")]
+    AppearanceSettings,
+    #[serde(rename = "prefs.layout")]
+    LayoutSettings,
+    #[serde(rename = "prefs.graphics")]
+    GraphicsSettings,
+    #[serde(rename = "prefs.language")]
+    LanguageSettings,
+    #[serde(rename = "prefs.editing")]
+    EditingSettings,
+    #[serde(rename = "prefs.shortcuts")]
+    ShortcutSettings,
+    #[serde(rename = "prefs.updates")]
+    UpdateSettings,
+    #[serde(rename = "help.docs")]
+    Documentation,
+    #[serde(rename = "help.whatsNew")]
+    WhatsNew,
+    #[serde(rename = "help.checkUpdates")]
+    CheckUpdates,
+    #[serde(rename = "help.about")]
+    About,
     UserTool([u8; 16]),
 }
 
@@ -185,6 +287,15 @@ fn commands() -> impl Iterator<Item = (Shortcut, &'static str, KeyboardShortcut)
 fn shortcut_commands<'a>() -> impl Iterator<Item = (Shortcut, &'a str)> {
     commands()
         .map(|(id, name, _)| (id, name))
+        .chain(
+            crate::palette::commands::CATALOG
+                .iter()
+                .filter_map(|&(id, name, ..)| {
+                    (!COMMANDS.iter().any(|row| row.0 == id)
+                        && (id != MenuBar || crate::workspace_ui::app_menu::PLATFORM_HAS_MENU_KEY))
+                        .then_some((id, name))
+                }),
+        )
         .chain(EnvelopeCommand::ALL.map(|(command, name, _)| (Shortcut::envelope(command), name)))
         .chain(crate::palette::SessionStep::ALL.map(|(_, id, name, _)| (id, name)))
         .map(|(id, name)| (id, name as &'a str))
@@ -236,6 +347,41 @@ const COMMANDS: &[(Shortcut, &str, KeyboardShortcut)] = &[
         CommandPalette,
         "Command palette…",
         KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::P),
+    ),
+    (
+        SaveVersion,
+        "Save version as…",
+        KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::ALT), Key::S),
+    ),
+    (
+        ShowMixer,
+        "Show mixer",
+        KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::M),
+    ),
+    (
+        LaunchScene,
+        "Launch scene",
+        KeyboardShortcut::new(Modifiers::COMMAND, Key::Enter),
+    ),
+    (
+        StopAll,
+        "Stop all clips",
+        KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Enter),
+    ),
+    (
+        InsertScene,
+        "Insert scene",
+        KeyboardShortcut::new(Modifiers::COMMAND, Key::I),
+    ),
+    (
+        StopTrack,
+        "Stop selected track",
+        KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter),
+    ),
+    (
+        SettingsOpen,
+        "Settings…",
+        KeyboardShortcut::new(Modifiers::COMMAND, Key::Comma),
     ),
     (Fullscreen, "Toggle full screen", FULLSCREEN_BINDING),
     (
@@ -490,6 +636,36 @@ impl Language {
             "Graphics" => "グラフィックス",
             "Settings: Audio" => "設定：オーディオ",
             "Settings: Graphics" => "設定：グラフィックス",
+            "Show mixer" => "ミキサーを表示",
+            "Mixer in its own window" => "ミキサーを別ウィンドウで表示",
+            "MIDI routes" => "MIDI経路",
+            "Connect phone…" => "スマートフォンを接続",
+            "Articulation maps…" => "アーティキュレーションマップ",
+            "Toggle browser" => "ブラウザー表示切替",
+            "Play / Stop" => "再生 停止",
+            "Decrease tempo" => "テンポを下げる",
+            "Increase tempo" => "テンポを上げる",
+            "New instrument track" => "楽器トラックを追加",
+            "New audio track" => "オーディオトラックを追加",
+            "New return track" => "リターントラックを追加",
+            "Ungroup tracks" => "トラックのグループ解除",
+            "Launch scene" => "シーンを起動",
+            "Stop all clips" => "すべてのクリップを停止",
+            "Insert scene" => "シーンを挿入",
+            "Toggle selected slot" => "選択スロットの再生を切替",
+            "Stop selected track" => "選択したトラックを停止",
+            "Settings: Inputs" => "設定：入力",
+            "Settings: MIDI" => "設定：MIDI",
+            "Settings: Gamepads" => "設定：ゲームパッド",
+            "Settings: Remote" => "設定：リモート",
+            "Settings: AI control (MCP)" => "設定：AI制御",
+            "Settings: Assistant" => "設定：アシスタント",
+            "Settings: Plug-ins" => "設定：プラグイン",
+            "Settings: Library" => "設定：ライブラリ",
+            "Settings: Appearance" => "設定：外観",
+            "Settings: Layout" => "設定：レイアウト",
+            "Settings: Language" => "設定：言語",
+            "Settings: Editing" => "設定：編集",
             "Command palette…" => "コマンドパレット…",
             "Settings: Shortcuts" => "設定：ショートカット",
             "Finish recording before running this command." => {
@@ -1854,6 +2030,28 @@ impl Preferences {
                     .is_none_or(|binding| shortcuts::valid_capture(id, Slot::Alternative, binding))
         });
         prefs.cleared_shortcuts.retain(|&id| !id.is_fixed());
+        // A new default must not take an existing user assignment on upgrade.
+        for id in [
+            CommandPalette,
+            SaveVersion,
+            ShowMixer,
+            LaunchScene,
+            StopAll,
+            InsertScene,
+            StopTrack,
+            SettingsOpen,
+        ] {
+            if let Some(binding) = prefs.slot_binding(id, Slot::Primary)
+                && !prefs.shortcuts.contains_key(&id)
+                && prefs
+                    .shortcuts
+                    .values()
+                    .chain(prefs.alternate_shortcuts.values().flatten())
+                    .any(|&assigned| assigned == binding)
+            {
+                prefs.cleared_shortcuts.insert(id);
+            }
+        }
         prefs
     }
 
@@ -2051,7 +2249,7 @@ pub(crate) enum ConnectionPage {
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum Page {
+pub(crate) enum Page {
     #[default]
     Appearance,
     Layout,
@@ -2756,7 +2954,7 @@ impl Settings {
         self.shortcut_editor.editing()
     }
 
-    fn open_page(&mut self, page: Page) {
+    pub(crate) fn open_page(&mut self, page: Page) {
         if !self.is_open() {
             self.open();
         }
@@ -2764,10 +2962,12 @@ impl Settings {
         self.reveal_settings_page = true;
     }
 
+    #[cfg(test)]
     pub(crate) fn open_graphics(&mut self) {
         self.open_page(Page::Graphics);
     }
 
+    #[cfg(test)]
     pub(crate) fn open_audio(&mut self) {
         self.open_page(Page::AudioEngine);
     }
@@ -2776,6 +2976,7 @@ impl Settings {
         self.open_page(Page::Plugins);
     }
 
+    #[cfg(test)]
     pub(crate) fn open_shortcuts(&mut self) {
         self.open_page(Page::Shortcuts);
     }
