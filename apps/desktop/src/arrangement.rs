@@ -2479,7 +2479,13 @@ impl Arrangement {
         let lane_key = if group && show_key { pitch } else { 0.0 };
         let keys = 2 + usize::from(recordable || group) + usize::from(show_cue);
         let controls = header_mix::METER_ROOM + lane_key + pitch * keys as f32;
-        let content_bottom = rect.bottom() - sizing::SEAM.max(tray.band());
+        // A slim group has no edge to drag, so its whole height is the title.
+        let seam = if self.sizing.slim(track.id) {
+            0.0
+        } else {
+            sizing::SEAM
+        };
+        let content_bottom = rect.bottom() - tray.band().max(seam);
         let target = Rect::from_min_max(
             rect.min,
             pos2((rect.right() - controls).max(rect.left()), rect.bottom()),
