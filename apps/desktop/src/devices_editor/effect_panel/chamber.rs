@@ -2,7 +2,11 @@
 // Adapted from Nota's Chamber graphs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use super::{Panel, Plot, compact::Controls, fraction, frequency, tabs};
+use super::{
+    Panel, Plot,
+    compact::{Controls, PERCENT, Scale},
+    fraction, frequency, tabs,
+};
 use crate::{
     browser::{BrowserAudio, ClipSample},
     devices_editor::parameters::cv_control_region,
@@ -45,15 +49,28 @@ const IR_NAMES: [&str; 17] = [
 ];
 
 pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
+    let controls = Controls::new(panel);
     match tabs(ui, &["Convolution", "Algorithm", "EQ · Mod", "Mix"]) {
         0 => {
             convolution(ui, panel);
-            convolution_controls(ui, panel);
+            convolution_controls(ui, panel, &controls);
         }
         1 => decay(ui, panel),
         2 => tail_eq(ui, panel),
         _ => mix(ui, panel),
     }
+    ui.horizontal_wrapped(|ui| {
+        controls.number(ui, panel, 4, ("Dry dB", "db"), Scale::ChamberDry, 1);
+        controls.number(ui, panel, 1, ("Dry/wet %", "%"), PERCENT, 0);
+        controls.number(
+            ui,
+            panel,
+            39,
+            ("Output dB", "db"),
+            Scale::Linear(36.0, -24.0),
+            1,
+        );
+    });
 }
 
 fn choice(value: f64, last: usize) -> usize {
@@ -188,8 +205,7 @@ fn wave(ui: &Ui, rect: Rect, ink: Color32, height: impl Fn(f64) -> f32) {
     }
 }
 
-fn convolution_controls(ui: &mut Ui, panel: &mut Panel<'_>) {
-    let controls = Controls::new(panel);
+fn convolution_controls(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
     ui.horizontal_wrapped(|ui| {
         for (index, label) in [
             (2, "Conv on"),

@@ -286,3 +286,51 @@ fn chamber_convolution_switches_use_normalized_params_and_undo() {
         assert_eq!(*song.document().manifest(), before);
     }
 }
+
+#[test]
+fn chamber_output_controls_edit_db_and_percent_on_all_tabs() {
+    use egui::accesskit::{Action, ActionData, ActionRequest};
+    let ctx = test_context();
+    ctx.enable_accesskit();
+    let mut song = session(20);
+    for (tab, label, index, input, expected) in [
+        ("Convolution", "Dry dB", 4, -100.0, 0.0),
+        ("Algorithm", "Dry dB", 4, -6.0206, 0.5),
+        ("EQ · Mod", "Dry/wet %", 1, 73.0, 0.73),
+        ("Mix", "Output dB", 39, -15.0, 0.25),
+    ] {
+        let before = song.document().manifest().clone();
+        let current = |events| frame_with_request(&ctx, &song, events, 212.0, None);
+        let pos = text_position(&current(vec![]).0.shapes, tab);
+        current(click(pos));
+        let out = current(vec![]).0;
+        let tree = out.platform_output.accesskit_update.as_ref().unwrap();
+        let target = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some(label) && n.supports_action(Action::SetValue))
+            .unwrap()
+            .0;
+        let edits = current(vec![Event::AccessKitActionRequest(ActionRequest {
+            action: Action::SetValue,
+            target,
+            data: Some(ActionData::NumericValue(input)),
+        })])
+        .1;
+        assert!(
+            matches!(&edits[..], [Command::SetDeviceParameter { index: p, value, .. }] if *p == index && (*value - expected).abs() < 1e-6),
+            "{label} {edits:?}"
+        );
+        song.apply(song.stamp(), &edits).unwrap();
+        if index == 4 && expected == 0.0 {
+            text_position(
+                &frame_with_request(&ctx, &song, vec![], 212.0, None)
+                    .0
+                    .shapes,
+                "−∞",
+            );
+        }
+        song.undo(song.stamp()).unwrap();
+        assert_eq!(*song.document().manifest(), before);
+    }
+}
