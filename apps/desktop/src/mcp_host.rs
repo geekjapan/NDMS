@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::io;
+use std::path::{Path, PathBuf};
 
 use eframe::egui::{self, Context};
 use ndms_export::{ExportError, ExportFormat, ExportOptions, ExportReport};
@@ -17,6 +18,8 @@ pub(crate) mod appearance;
 pub(crate) use appearance::http_tests::call as test_call;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub(crate) mod controllers;
+#[cfg(test)]
+mod export_tests;
 mod factory_kit;
 pub(crate) mod history;
 mod midi;
@@ -82,6 +85,7 @@ pub(super) struct Grants {
     pending: Option<HostRequest>,
     writing: Option<HostRequest>,
     exports: u64,
+    export_parent: Option<(u64, PathBuf, ndms_scripts::LibraryDirectoryIdentity)>,
 }
 
 impl Grants {
@@ -203,7 +207,7 @@ impl Grants {
         }
         if server.has_toolset("export") {
             ui.checkbox(&mut self.allow_export, "Review export requests");
-            ui.small("You choose the destination for each approved export.");
+            ui.small("Choose each destination. The picker starts in the last approved export folder for this project.");
         }
     }
 
@@ -278,11 +282,29 @@ impl Grants {
         server.set_device_actions_generation(self.device_actions.then_some(stamp.generation));
         self.sync_automation_tools(server, playback, Some(session));
         server.set_session_actions(if self.launch { SESSION_ACTIONS } else { &[] });
+        if !self.allow_export
+            || self
+                .export_parent
+                .as_ref()
+                .is_some_and(|(generation, ..)| *generation != stamp.generation)
+        {
+            self.export_parent = None;
+        }
         server.set_export_requests_enabled(self.allow_export);
         server.set_recorder_requests_enabled(self.allow_recorder);
         server.set_factory_kit_requests_enabled(self.factory_kits.enabled());
         server.set_loop_record_mode_view(recording.loop_record_replace());
         self.history.sync(server, session, history_enabled)
+    }
+
+    pub(super) fn export_parent(&self, request: &HostRequest) -> Option<&Path> {
+        let (generation, path, identity) = self.export_parent.as_ref()?;
+        (*generation == request.expected_stamp().generation
+            && ndms_scripts::LibraryDirectory::open(path, false)
+                .ok()?
+                .identity()
+                == *identity)
+            .then_some(path)
     }
 
     pub(super) fn finish_export(
@@ -293,6 +315,20 @@ impl Grants {
         let Some(request) = self.writing.take() else {
             return;
         };
+        if let (HostAction::Export(spec), Ok(report)) = (request.action(), result)
+            && !request.is_cancelled()
+            && request.expected_stamp() == session.stamp()
+            && let Some(file) = report.files.first()
+        {
+            let parent = match spec.kind {
+                ExportKind::Master => file.parent(),
+                ExportKind::Stems => file.parent().and_then(Path::parent),
+            };
+            self.export_parent = parent.and_then(|path| {
+                let dir = ndms_scripts::LibraryDirectory::open(path, false).ok()?;
+                Some((session.stamp().generation, path.to_owned(), dir.identity()))
+            });
+        }
         let outcome = match (request.action(), result) {
             (HostAction::Export(spec), Ok(_)) if spec.kind == ExportKind::Master => {
                 self.exports += 1;
@@ -310,7 +346,7 @@ impl Grants {
     }
 }
 
-fn export_draft(spec: &ExportRequest) -> ExportDraft {
+fn export_draft(spec: &ExportRequest, rate: Option<u32>) -> ExportDraft {
     let format = match (spec.format, spec.depth) {
         (RequestedFormat::Wav, ExportDepth::Float32) => ExportFormat::WavF32,
         (RequestedFormat::Wav, ExportDepth::Pcm16) => ExportFormat::Wav16,
@@ -322,6 +358,11 @@ fn export_draft(spec: &ExportRequest) -> ExportDraft {
     ExportDraft {
         options: ExportOptions {
             format,
+            sample_rate: match rate {
+                Some(0) | None => 48_000,
+                Some(hz) if format == ExportFormat::Mp3 && !matches!(hz, 44_100 | 48_000) => 48_000,
+                Some(hz) => hz,
+            },
             mp3_bitrate_kbps: spec.bitrate_kbps,
             ..Default::default()
         },
@@ -330,7 +371,7 @@ fn export_draft(spec: &ExportRequest) -> ExportDraft {
             ExportKind::Master => ExportMode::Mix,
             ExportKind::Stems => ExportMode::Stems,
         },
-        stems_folder: "NDMS stems".into(),
+        stems_folder: spec.suggested_name.clone(),
     }
 }
 
@@ -788,12 +829,18 @@ impl Desktop {
         let HostAction::Export(spec) = request.action() else {
             return;
         };
-        let draft = export_draft(spec);
+        let draft = export_draft(spec, self.playback.active_render_sample_rate());
         let modal = egui::Modal::new("mcp-export-approval".into()).show(ctx, |ui| {
             ui.set_width(390.0);
             ui.heading("Review local MCP export");
             ui.label(format!("Project · {}", workspace.title()));
-            ui.label(format!("Requested name · {}", spec.suggested_name));
+            if draft.mode == ExportMode::Mix {
+                ui.label(format!(
+                    "Suggested file · {}.{}",
+                    spec.mix_title(),
+                    draft.options.format.extension()
+                ));
+            }
             ui.label(format!(
                 "{:?} · {:?} · {} Hz",
                 draft.mode, draft.options.format, draft.options.sample_rate

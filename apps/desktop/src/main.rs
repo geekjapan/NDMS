@@ -2109,15 +2109,21 @@ impl Desktop {
         }
         let options = draft.options_at(&workspace.song.tempo);
         let language = self.settings.preview().ui_language();
+        let parent = request
+            .and_then(|r| self.mcp.host.export_parent(r))
+            .or_else(|| self.parent());
         let destination = match draft.mode {
             files::ExportMode::Mix => files::choose_destination(
                 language.text("Export mix"),
-                &workspace.title(),
+                &match request.map(ndms_mcp::HostRequest::action) {
+                    Some(ndms_mcp::HostAction::Export(spec)) => spec.mix_title().to_owned(),
+                    _ => workspace.title(),
+                },
                 options.format.extension(),
-                self.parent(),
+                parent,
             ),
             files::ExportMode::Stems => {
-                files::choose_stems_destination(&draft.stems_folder, self.parent(), language)
+                files::choose_stems_destination(&draft.stems_folder, parent, language)
             }
         };
         let Some(destination) = destination else {
