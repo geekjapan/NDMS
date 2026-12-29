@@ -990,7 +990,8 @@ pub(crate) fn edit_parameters(
     host: &HostPublications,
     apply: impl FnOnce(&mut ProjectSession, DeviceParameterEdit) -> Result<(), String>,
 ) -> Result<Value, String> {
-    let target = resolve(from_args(args, session)?, session)?;
+    let target = resolve(from_args(args, session)?, session)?
+        .observe_midi(session, host.midi_effects.as_ref());
     if !eq8::supports(&target)
         && midi::profile(&target).is_none()
         && (!args["part"].is_null() || !args["partIndex"].is_null())
@@ -1066,7 +1067,12 @@ pub(crate) fn edit_parameters(
     } else {
         &chain[target.address.index as usize]
     };
-    let staged = Resolved { node, ..target };
+    // The active renderer predates this preview and cannot describe its notes.
+    let staged = Resolved {
+        node,
+        midi_observer: None,
+        ..target
+    };
     let raw = !staged.has_eq3_profile()
         && (!eq8::supports(&staged) || args["values"].is_null())
         && (midi::profile(&staged).is_none()

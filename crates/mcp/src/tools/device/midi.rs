@@ -188,6 +188,13 @@ impl Profile {
             beat: transport.position_beats,
         };
         let values = &args["values"];
+        if target.kind == MidiEffectKind::Scale as i32
+            && let Some(observer) = &target.midi_observer
+            && target.node["bypassed"] != true
+            && !values.is_null()
+        {
+            scale::capture(&mut patch, observer, args);
+        }
         if let Some(name) = args["part"].as_str() {
             let part = self
                 .parts

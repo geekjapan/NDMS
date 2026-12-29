@@ -147,6 +147,39 @@ fn custom(p: &mut Patch, bits: u16) {
     p.set(1, CUSTOM as f32);
 }
 
+fn make_custom(p: &mut Patch) {
+    if (p.get(1).round_ties_even() as usize) < CUSTOM {
+        custom(p, mask(|i| p.get(i)));
+    }
+}
+
+// Learn and Follow Key update the renderer's private parameters. Take the current
+// scale before editing it or leaving that mode. Explicit values and raw edits win.
+pub(super) fn capture(
+    p: &mut Patch,
+    observer: &ndms_midi_effects::MidiEffectObserver,
+    args: &Value,
+) {
+    let v = &args["values"];
+    let note = args["part"]
+        .as_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case("note"));
+    let learn = p.get(19) >= 0.5;
+    let mut sc = [0.; 8];
+    if (!learn && p.get(16) < 0.5)
+        || observer.scope(&mut sc) < sc.len()
+        || sc[7] < 1.
+        || learn != (sc[6] >= 0.5)
+    {
+        return;
+    }
+    if learn && (note || v["learn"] == false) {
+        custom(p, sc[3] as u16);
+    } else if !learn && (note || v["followKey"] == false || !v["notes"].is_null()) {
+        p.set(0, sc[2]);
+    }
+}
+
 fn edit(p: &mut Patch, v: &Value) -> Result<(), String> {
     if let Some(name) = v["root"].as_str() {
         p.set(0, pitch_class(name)? as f32);
@@ -155,7 +188,7 @@ fn edit(p: &mut Patch, v: &Value) -> Result<(), String> {
         .as_str()
         .is_some_and(|s| s.trim().eq_ignore_ascii_case("custom"))
     {
-        custom(p, mask(|i| p.get(i)));
+        make_custom(p);
     } else {
         p.choice(v, "scale", 1, SCALES)?;
     }
@@ -182,14 +215,7 @@ fn edit(p: &mut Patch, v: &Value) -> Result<(), String> {
 
 fn note(p: &mut Patch, index: &Value, v: &Value) -> Result<(), String> {
     let degree = (pitch_class(index.as_str().unwrap())? + 12 - root(p.get(0))) % 12;
-    let current = mask(|i| p.get(i));
-    custom(
-        p,
-        if v["on"] == true {
-            current | (1 << degree)
-        } else {
-            current & !(1 << degree)
-        },
-    );
+    make_custom(p);
+    p.toggle(&v["on"], 3 + degree);
     Ok(())
 }

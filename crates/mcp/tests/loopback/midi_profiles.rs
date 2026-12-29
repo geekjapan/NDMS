@@ -438,6 +438,153 @@ fn scale_observer_distinguishes_input_and_folded_pitch_classes() {
     assert_eq!(held(), (0, 0));
 }
 
+fn render_chain(
+    effects: Value,
+    notes: Value,
+    edit: impl FnOnce(&dyn Fn(usize) -> Midi) + Send,
+) -> (McpServer, ProjectSession) {
+    let document = ProjectDocument::new()
+        .with_manifest(json!({"formatVersion":39,"tracks":[{"type":1,"instrument":{"kind":0},
+            "midiEffects":effects,"midiClips":[{"startBeat":0,"lengthBeats":4,"active":true,"notes":notes}]}]}))
+        .unwrap();
+    let mut session = ProjectSession::new(document);
+    let track = session.track_id(0).unwrap();
+    let mut server = McpServer::start(0).unwrap();
+    owner(&mut server, &mut session, |client| {
+        edit(&|index| Midi {
+            client,
+            device: json!({"chain":"midi","track":track,"index":index}),
+        });
+    });
+    let stamp = session.stamp();
+    let mut renderer = ndms_engine::Renderer::prepare(session.document(), 48_000).unwrap();
+    let readers = renderer.observe_midi_effects();
+    renderer.process(&mut [[0.; 2]; 256]);
+    server
+        .set_engine_diagnostics(Some(ndms_mcp::EngineDiagnosticsView {
+            stamp,
+            sample_rate: 48_000,
+            xruns: 0,
+            cpu_load: None,
+        }))
+        .unwrap();
+    server.set_midi_effect_reader(stamp, move |_, id, slot| {
+        readers
+            .iter()
+            .find(|r| id == track && slot == r.slot)
+            .map(|r| r.observer.clone())
+    });
+    (server, session)
+}
+
+#[test]
+fn scale_retains_played_degrees_and_followed_root_when_switched_off() {
+    for (start, stop, expected) in [
+        (
+            json!({"learn":true}),
+            json!({"learn":false}),
+            json!(["C#", "E"]),
+        ),
+        (
+            json!({"followKey":true}),
+            json!({"followKey":false}),
+            json!(["C#", "D#", "F", "F#", "G#", "A#", "C"]),
+        ),
+    ] {
+        let mut notes = vec![json!({"pitch":61,"start":0,"length":1,"velocity":1})];
+        if start["learn"] == true {
+            notes.push(json!({"pitch":64,"start":0,"length":1,"velocity":1}));
+        }
+        let (mut server, mut session) = render_chain(json!([{"kind":2}]), json!(notes), |fx| {
+            fx(0).edit(json!({"values":{"root":"C","scale":"major"}}));
+            fx(0).edit(json!({"values":start}));
+        });
+        let track = session.track_id(0).unwrap();
+        owner(&mut server, &mut session, |client| {
+            let scale = Midi {
+                client,
+                device: json!({"chain":"midi","track":track}),
+            };
+            let live = scale.state();
+            assert_eq!(live["readouts"]["notes"], expected);
+            let done = scale.edit(json!({"values":stop}));
+            assert_eq!(done["readouts"]["notes"], expected);
+            assert_eq!(done["readouts"]["heldPitchClasses"], json!([]));
+            result(&client.tool("undo", json!({}), None));
+            assert_eq!(scale.state()["parameters"], live["parameters"]);
+            result(&client.tool("redo", json!({}), None));
+            assert_eq!(scale.state(), done);
+        });
+    }
+}
+
+#[test]
+fn scale_note_uses_the_learned_mask_only_while_its_diagnostics_are_shared() {
+    for shared in [false, true] {
+        let (mut server, mut session) = render_chain(
+            json!([{"kind":2}]),
+            json!([{"pitch":61,"start":0,"length":1,"velocity":1}]),
+            |fx| {
+                fx(0).edit(json!({"values":{"learn":true,"notes":["F"]}}));
+            },
+        );
+        let track = session.track_id(0).unwrap();
+        if !shared {
+            server.set_engine_diagnostics(None).unwrap();
+        }
+        owner(&mut server, &mut session, |client| {
+            let scale = Midi {
+                client,
+                device: json!({"chain":"midi","track":track}),
+            };
+            let edited = scale.edit(json!({"part":"note","partIndex":"G","values":{"on":true}}));
+            let expected = if shared {
+                json!(["C#", "G"])
+            } else {
+                json!(["F", "G"])
+            };
+            assert_eq!(edited["readouts"]["notes"], expected);
+        });
+    }
+}
+
+#[test]
+fn arp_lane_and_step_feed_chord_slot_and_scale_note_in_the_renderer() {
+    let (mut server, mut session) = render_chain(
+        json!([{"kind":0},{"kind":1},{"kind":2},{"kind":4}]),
+        json!([{"pitch":60,"start":0,"length":1,"velocity":1}]),
+        |fx| {
+            fx(0).edit(json!({"values":{"velAmtPercent":100,"steps":1}}));
+            fx(0).edit(json!({"part":"lane","partIndex":"velocity","values":{"values":[70]}}));
+            fx(0).edit(json!({"part":"step","partIndex":1,"values":{"transpose":12}}));
+            fx(1).edit(json!({"values":{"shifts":[],"keepRoot":true,"strumMs":0}}));
+            fx(1)
+                .edit(json!({"part":"slot","partIndex":6,"values":{"semitones":7,"velocity":-10}}));
+            fx(2).edit(json!({"values":{"scale":"chromatic","fold":"up"}}));
+            fx(2).edit(json!({"part":"note","partIndex":"G","values":{"on":false}}));
+            fx(3).edit(json!({"values":{"fixedValue":101,"randomOn":false}}));
+        },
+    );
+    let track = session.track_id(0).unwrap();
+    owner(&mut server, &mut session, |client| {
+        let read = |i: usize| {
+            Midi {
+                client,
+                device: json!({"chain":"midi","track":track,"index":i}),
+            }
+            .state()["readouts"]
+                .clone()
+        };
+        assert_eq!(read(0)["chord"], json!([60]));
+        assert_eq!(read(1)["lastChord"], json!([72, 79]));
+        assert_eq!(read(2)["lastOut"], 80);
+        assert_eq!(
+            read(3)["lastNotes"],
+            json!([{"in":70,"out":101},{"in":60,"out":101}])
+        );
+    });
+}
+
 #[test]
 fn midi_readings_follow_six_rendered_tracks_and_expire_with_diagnostics_or_revision() {
     use ndms_mcp::EngineDiagnosticsView;
