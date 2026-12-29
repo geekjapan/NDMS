@@ -40,6 +40,12 @@ impl Dock {
             },
             |ctx| {
                 actions.clear();
+                let mut deferred = Vec::new();
+                self.app.shortcuts(ctx, &mut deferred);
+                assert!(
+                    deferred.is_empty(),
+                    "A MIDI dialog key reached a workspace shortcut"
+                );
                 actions.extend(crate::midi_monitor::ports::prepare(
                     ctx,
                     &mut self.app.settings,
@@ -66,6 +72,8 @@ impl Dock {
                     },
                 ));
                 self.app.draw(ctx, &mut actions);
+                self.app.tool_keyboard_shortcuts(ctx, &mut deferred);
+                assert!(deferred.is_empty());
             },
         );
         for action in actions {
@@ -457,7 +465,20 @@ fn f2269_draft_requires_the_selected_uid_and_distinguishes_empty_from_all() {
     }
     let live = &[(1, "Keys"), (17, "Spare")];
     let stamp = dock.session().stamp();
-    let frame = dock.open_ports(live);
+    dock.open_ports(live);
+    let space = || {
+        vec![
+            key(egui::Key::Space),
+            egui::Event::Key {
+                key: egui::Key::Space,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    };
+    let frame = dock.midi_frame(live, space());
     assert!(
         control(&frame, "Spare · Input limit reached · Ch 1")
             .1
@@ -496,6 +517,21 @@ fn f2269_draft_requires_the_selected_uid_and_distinguishes_empty_from_all() {
     let frame = dock.open_ports(live);
     let frame = dock.midi_frame(live, vec![click(&frame, "All inputs")]);
     dock.midi_frame(live, vec![click(&frame, "Apply MIDI inputs")]);
+    assert!(!crate::midi_monitor::ports::editing(&dock.ctx));
+    dock.midi_frame(live, vec![]);
+    let mut shortcuts = Vec::new();
+    let _ = dock.ctx.run(
+        egui::RawInput {
+            events: space(),
+            screen_rect: Some(dock.screen),
+            ..Default::default()
+        },
+        |ctx| {
+            shortcuts.clear();
+            dock.app.shortcuts(ctx, &mut shortcuts);
+        },
+    );
+    assert!(matches!(shortcuts.as_slice(), [crate::Action::PlayStop]));
     assert_eq!(routes(&reopen(&dock)), all);
     dock.app.dispatch(crate::Action::Undo, &dock.ctx);
     assert_eq!(routes(&dock), none);

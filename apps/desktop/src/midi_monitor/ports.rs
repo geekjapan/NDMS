@@ -171,6 +171,10 @@ struct Draft {
     input: MidiInputRouting,
 }
 
+pub(crate) fn editing(ctx: &Context) -> bool {
+    ctx.data(|data| data.get_temp::<Draft>(Id::new(EDITOR)).is_some())
+}
+
 pub(crate) fn open(ctx: &Context, session: &ProjectSession, track: TrackId, saved: &Value) {
     let input = MidiInputRouting::from_track(saved);
     let draft = Draft {
