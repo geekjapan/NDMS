@@ -2496,7 +2496,9 @@ impl Desktop {
             self.mcp.error = Some(error.to_string());
             return;
         }
-        let capturing = self.recording.capturing() || self.strata_busy();
+        let strata = self.strata_busy();
+        let strata_open = self.strata_take().is_some();
+        let capturing = self.recording.capturing() || strata;
         if let Some(workspace) = &mut self.workspace
             && self.analysis.tick_mcp_analysis(
                 ctx,
@@ -2526,7 +2528,7 @@ impl Desktop {
         {
             self.mcp.error = Some(error);
         }
-        if self.modal.is_none() && !capturing && self.after_export.is_none() {
+        if self.modal.is_none() && !self.recording.capturing() && self.after_export.is_none() {
             let end_beat = workspace.end_beat();
             let tempo = &workspace.song.tempo;
             let playback = &mut self.playback;
@@ -2547,98 +2549,108 @@ impl Desktop {
                 && !self.recording.busy()
                 && self.freeze.is_none()
                 && self.script_scene_capture.is_none();
-            server.poll_with_project_owner(
-                &mut workspace.session,
-                TransportView {
-                    playing: playback.playing,
-                    position_beats: playback.beat,
-                },
-                automation_recording,
-                |session, transport, command| {
-                    let command = match command {
-                        ndms_mcp::ProjectOwnerCommand::Transport(command) => command,
-                        ndms_mcp::ProjectOwnerCommand::DeviceParameters(edit) => {
-                            let writing = tempo_recording.write_armed() && playback.playing;
-                            if writing
-                                && !(automation_clock_ready
-                                    && playback.parameter_write_available(session))
-                            {
-                                return Err(
-                                    "The playback clock is unavailable for Auto Rec.".into()
-                                );
-                            }
-                            let stamp = session.stamp();
-                            return edit.commit_with_playback(
-                                session,
-                                writing.then_some(playback.beat),
-                                |target| parameter_recording.owns(stamp, target),
-                                |session, track| {
-                                    let sender =
-                                        playback.continuing_meters(session).and_then(|m| {
-                                            m.instrument_actions(session, track).cloned()
-                                        });
-                                    let end = writing.then(|| {
-                                        let rate = playback
-                                            .active_render_sample_rate()
-                                            .unwrap_or(song::EXPORT_RATE);
-                                        tempo.beat_at_sample(
-                                            tempo.sample_at(playback.beat, rate) + 1.,
-                                            rate,
-                                        )
-                                    });
-                                    (sender, end)
-                                },
-                            );
+            let view = TransportView {
+                playing: playback.playing,
+                position_beats: playback.beat,
+            };
+            let owner = |session: &mut ProjectSession, transport: &mut TransportView, command| {
+                let command = match command {
+                    ndms_mcp::ProjectOwnerCommand::Transport(command) => command,
+                    ndms_mcp::ProjectOwnerCommand::DeviceParameters(edit) => {
+                        let writing = tempo_recording.write_armed() && playback.playing;
+                        if writing
+                            && !(automation_clock_ready
+                                && playback.parameter_write_available(session))
+                        {
+                            return Err("The playback clock is unavailable for Auto Rec.".into());
                         }
-                    };
-                    match command {
-                        TransportCommand::Play => {
-                            playback.request_play(ctx, session, tempo, end_beat, can_play)?
+                        let stamp = session.stamp();
+                        return edit.commit_with_playback(
+                            session,
+                            writing.then_some(playback.beat),
+                            |target| parameter_recording.owns(stamp, target),
+                            |session, track| {
+                                let sender = playback
+                                    .continuing_meters(session)
+                                    .and_then(|m| m.instrument_actions(session, track).cloned());
+                                let end = writing.then(|| {
+                                    let rate = playback
+                                        .active_render_sample_rate()
+                                        .unwrap_or(song::EXPORT_RATE);
+                                    tempo.beat_at_sample(
+                                        tempo.sample_at(playback.beat, rate) + 1.,
+                                        rate,
+                                    )
+                                });
+                                (sender, end)
+                            },
+                        );
+                    }
+                };
+                match command {
+                    TransportCommand::Play => {
+                        playback.request_play(ctx, session, tempo, end_beat, can_play)?
+                    }
+                    TransportCommand::Stop | TransportCommand::Seek { .. } => {
+                        let tempo = tempo_recording.finish_transport_drag(session, playback.beat);
+                        tempo_changed |= matches!(tempo, Ok(true));
+                        match parameter_recording.finish(session, playback.beat) {
+                            Ok((_, reduced)) => reduced_automation |= reduced,
+                            Err(error) if matches!(command, TransportCommand::Stop) => {
+                                automation_error = Some(("Could not record automation", error));
+                            }
+                            Err(error) => return Err(error.to_string()),
                         }
-                        TransportCommand::Stop | TransportCommand::Seek { .. } => {
-                            let tempo =
-                                tempo_recording.finish_transport_drag(session, playback.beat);
-                            tempo_changed |= matches!(tempo, Ok(true));
-                            match parameter_recording.finish(session, playback.beat) {
-                                Ok((_, reduced)) => reduced_automation |= reduced,
-                                Err(error) if matches!(command, TransportCommand::Stop) => {
-                                    automation_error = Some(("Could not record automation", error));
-                                }
-                                Err(error) => return Err(error.to_string()),
+                        if tempo_recording.write_armed() {
+                            self.midi_monitor.end_automation_pass();
+                        }
+                        tempo_recording.cancel();
+                        if let Err(error) = tempo {
+                            let reason = error.to_string();
+                            automation_error = Some(("Could not record tempo", error));
+                            if matches!(command, TransportCommand::Seek { .. }) {
+                                return Err(reason);
                             }
-                            if tempo_recording.write_armed() {
-                                self.midi_monitor.end_automation_pass();
+                        }
+                        match command {
+                            TransportCommand::Stop => {
+                                tempo_recording.stop_transport();
+                                playback.stop();
                             }
-                            tempo_recording.cancel();
-                            if let Err(error) = tempo {
-                                let reason = error.to_string();
-                                automation_error = Some(("Could not record tempo", error));
-                                if matches!(command, TransportCommand::Seek { .. }) {
-                                    return Err(reason);
-                                }
-                            }
-                            match command {
-                                TransportCommand::Stop => {
-                                    tempo_recording.stop_transport();
-                                    playback.stop();
-                                }
-                                TransportCommand::Seek { beat } => playback.seek(beat),
-                                TransportCommand::Play => unreachable!(),
-                            }
+                            TransportCommand::Seek { beat } => playback.seek(beat),
+                            TransportCommand::Play => unreachable!(),
                         }
                     }
-                    *transport = TransportView {
-                        playing: playback.playing,
-                        position_beats: playback.beat,
-                    };
-                    Ok(())
-                },
-                |session, invocation| {
-                    scripts.submit(session, invocation, ctx, &self.scripts);
-                },
-                |_, request| host_requests.push(request),
-            );
-            scripts.finish(&mut workspace.session);
+                }
+                *transport = TransportView {
+                    playing: playback.playing,
+                    position_beats: playback.beat,
+                };
+                Ok(())
+            };
+            let host = |_: &mut ProjectSession, request| host_requests.push(request);
+            if strata {
+                scripts.cancel_run();
+                server.poll_during_loop_recording(
+                    &mut workspace.session,
+                    view,
+                    strata_open,
+                    owner,
+                    host,
+                );
+            } else {
+                server.poll_with_project_owner(
+                    &mut workspace.session,
+                    view,
+                    automation_recording,
+                    owner,
+                    |session, invocation| {
+                        scripts.submit(session, invocation, ctx, &self.scripts);
+                    },
+                    host,
+                );
+                scripts.finish(&mut workspace.session);
+            }
             if workspace.session.stamp() != before {
                 let change = if tempo_changed {
                     GraphChange::Tempo

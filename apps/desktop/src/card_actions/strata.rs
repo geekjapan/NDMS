@@ -26,6 +26,20 @@ impl Desktop {
         self.strata_capture.is_some() || self.card_job.as_ref().is_some_and(|job| job.storing_loop)
     }
 
+    /// The command behind the loop being recorded, or `None` once only storing it remains.
+    pub(crate) fn strata_take(&self) -> Option<ndms_realtime::SessionRequestId> {
+        self.strata_capture
+            .as_ref()
+            .filter(|capture| {
+                self.playback.card_action_pending(capture.request)
+                    || capture
+                        .observer
+                        .strata_status()
+                        .is_none_or(|status| status.recording || status.queued)
+            })
+            .map(|capture| capture.request)
+    }
+
     pub(super) fn strata_action(
         &mut self,
         ctx: &Context,
@@ -146,6 +160,7 @@ impl Desktop {
             && !capture.before.recording
             && !capture.before.queued
         {
+            self.recording.strata_settled();
             return;
         }
         let status = capture.observer.strata_status();

@@ -56,7 +56,9 @@ impl SceneCapture {
         playback: &mut Playback,
         session: &ProjectSession,
     ) -> Snapshot {
-        if !playback.playing && !playback.has_scene_output() {
+        if (!playback.playing && !playback.has_scene_output())
+            || playback.has_nothing_to_launch(session)
+        {
             return Snapshot::Stopped;
         }
         if capture.is_some()
@@ -99,6 +101,37 @@ impl SceneCapture {
                 *capture = Some(pending);
                 ctx.request_repaint_after(Duration::from_millis(10));
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ndms_project::ProjectDocument;
+    use serde_json::json;
+
+    #[test]
+    fn f2228_a_playing_song_with_nothing_to_launch_captures_no_slots() {
+        for (tracks, launchable) in [
+            (json!([{"type":0}]), false),
+            (json!([{"type":1,"instrument":{"kind":0}}]), true),
+        ] {
+            let document = ProjectDocument::new()
+                .with_manifest(json!({
+                    "formatVersion":39,"sceneCount":2,"tracks":tracks,
+                    "transport":{"bpm":120,"loopOn":true,"loopStart":0,"loopEnd":4}
+                }))
+                .unwrap();
+            let session = ProjectSession::new(document);
+            let mut playback = Playback::default();
+            playback.connect_recording_test_clock(&session);
+            playback.play_recording_test_clock();
+            let mut capture = None;
+            let snapshot = SceneCapture::start(&mut capture, &mut playback, &session);
+            assert_eq!(matches!(snapshot, Snapshot::Pending(_)), launchable);
+            assert_eq!(matches!(snapshot, Snapshot::Stopped), !launchable);
+            assert_eq!(capture.is_some(), launchable);
         }
     }
 }
