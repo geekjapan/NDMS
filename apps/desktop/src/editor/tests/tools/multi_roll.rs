@@ -1062,6 +1062,8 @@ fn strip_cycles_overlapping_clips_and_shades_only_uncovered_beats() {
     });
     let (canvas, shapes) = grid(&mut roll);
     let on_roll = |beat| at(canvas, beat, 60);
+    // PianoRollView.cs:404
+    let outside = role("SurfaceAbyss").gamma_multiply_u8(0xC8);
     for (beat, shaded) in [
         (1., true),
         (2.5, false),
@@ -1070,8 +1072,14 @@ fn strip_cycles_overlapping_clips_and_shades_only_uncovered_beats() {
         (7.5, true),
         (8.5, false),
     ] {
-        assert_eq!(shapes.iter().any(|shape| matches!(&shape.shape, Shape::Rect(rect)
-            if rect.fill == egui::Color32::from_black_alpha(76) && rect.rect.contains(on_roll(beat)))),shaded,"beat {beat}");
+        assert_eq!(
+            shapes
+                .iter()
+                .any(|shape| matches!(&shape.shape, Shape::Rect(rect)
+            if rect.fill == outside && rect.rect.contains(on_roll(beat)))),
+            shaded,
+            "beat {beat}"
+        );
     }
     let point = pos2(on_roll(4.0).x, canvas.top() - 30.);
     assert!(

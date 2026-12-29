@@ -383,17 +383,18 @@ impl<'a> ClipSet<'a> {
         }
     }
 
+    // PianoRollView.cs:404,407
     pub(super) fn paint_gaps(&self, painter: &egui::Painter, grid: RollGeometry<'_>, area: Rect) {
         let gap = |left: f64, right: f64| {
             let a = grid.x(left);
             let b = grid.x(right);
             let span = Rect::from_x_y_ranges(a..=b, area.y_range()).intersect(area);
             if span.is_positive() {
-                painter.rect_filled(span, 0., egui::Color32::from_black_alpha(76));
+                painter.rect_filled(span, 0., role("SurfaceAbyss").gamma_multiply_u8(0xC8));
             }
             for x in [a, b] {
                 if area.x_range().contains(x) {
-                    painter.vline(x, area.y_range(), Stroke::new(1., themed(SUBTLE)));
+                    painter.vline(x, area.y_range(), Stroke::new(1., role("TextStrong")));
                 }
             }
         };
