@@ -24,6 +24,7 @@ ndms-mcp = { path = "../../crates/mcp" }
 ndms-media = { path = "../../crates/media" }
 ndms-midi = { path = "../../crates/midi" }
 ndms-midi-effects = { path = "../../crates/midi-effects" }
+ndms-network = { path = "../../crates/network" }
 ndms-plugins = { path = "../../crates/plugins" }
 ndms-project = { path = "../../crates/project" }
 ndms-racks = { path = "../../crates/racks" }

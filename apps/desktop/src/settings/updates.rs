@@ -9,6 +9,7 @@ pub(crate) use managed::Ready;
 #[cfg(windows)]
 pub(crate) use managed::apply_pending;
 use managed::{Asset, Download, Installation};
+use ndms_network::Network;
 use semver::Version;
 use serde::Deserialize;
 use std::{
@@ -79,16 +80,14 @@ fn compare(body: &[u8], installed: &str) -> Check {
     }
 }
 
-fn latest() -> Check {
-    let agent = ureq::Agent::config_builder()
+fn latest(network: &Network) -> Check {
+    let config = ureq::Agent::config_builder()
         .https_only(true)
-        .proxy(None)
         .max_redirects(0)
         .timeout_global(Some(Duration::from_secs(12)))
-        .http_status_as_error(false)
-        .build()
-        .new_agent();
-    let Ok(mut response) = agent
+        .http_status_as_error(false);
+    let Ok(mut response) = network
+        .agent(LATEST, config)
         .get(LATEST)
         .header("User-Agent", "NDMS-release-check")
         .header("Accept", "application/vnd.github+json")
@@ -134,7 +133,7 @@ impl Updates {
     }
 
     fn request(&mut self, ctx: &Context) {
-        let query = latest;
+        let query = || latest(&Network::default());
         #[cfg(test)]
         let query = self.test_query.unwrap_or(query);
         self.request_with(ctx, query);
@@ -459,8 +458,40 @@ impl super::Settings {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// The first line that reaches a proxy on this computer while `work` runs. The proxy turns every
+    /// request away, so nothing leaves the computer.
+    pub(crate) fn asked_of_a_proxy(work: impl FnOnce(&ndms_network::Network)) -> String {
+        use std::io::{BufRead, BufReader, Write};
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = proxy.local_addr().unwrap();
+        let asked = std::thread::spawn(move || {
+            let (mut stream, _) = proxy.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+            line.trim_end().to_owned()
+        });
+        let network = ndms_network::Network::new(move |name| {
+            (name == "https_proxy").then(|| address.to_string().into())
+        });
+        work(&network);
+        // If nobody asked, this connection says nothing in their place.
+        drop(std::net::TcpStream::connect(address));
+        asked.join().unwrap()
+    }
+
+    #[test]
+    fn f1964_release_checks_and_downloads_go_through_the_proxy() {
+        let asked = asked_of_a_proxy(|network| assert_eq!(latest(network), Check::Failed));
+        assert_eq!(asked, "CONNECT api.github.com:443 HTTP/1.1");
+        assert_eq!(
+            asked_of_a_proxy(managed::tests::open_an_asset),
+            "CONNECT github.com:443 HTTP/1.1"
+        );
+    }
 
     impl Updates {
         pub(crate) fn mock_release_for_test(&mut self) {

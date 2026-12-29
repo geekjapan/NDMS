@@ -4,6 +4,7 @@
 use super::{ENGLISH, MAX_FILE_BYTES, Pack, Packs, Translation, valid_code};
 use crate::settings::Preferences;
 use eframe::egui;
+use ndms_network::Network;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -230,16 +231,19 @@ impl Request {
 }
 
 fn fetch(path: &str, limit: u64) -> Result<Vec<u8>, &'static str> {
-    let agent = ureq::Agent::config_builder()
+    fetch_through(&Network::default(), path, limit)
+}
+
+fn fetch_through(network: &Network, path: &str, limit: u64) -> Result<Vec<u8>, &'static str> {
+    let url = format!("{BASE}/{path}");
+    let config = ureq::Agent::config_builder()
         .https_only(true)
-        .proxy(None)
         .max_redirects(0)
         .timeout_global(Some(TIMEOUT))
-        .http_status_as_error(false)
-        .build()
-        .new_agent();
-    let mut response = agent
-        .get(format!("{BASE}/{path}"))
+        .http_status_as_error(false);
+    let mut response = network
+        .agent(&url, config)
+        .get(&url)
         .header("User-Agent", "NDMS-translation-catalog")
         .call()
         .map_err(|_| UNREACHABLE)?;
