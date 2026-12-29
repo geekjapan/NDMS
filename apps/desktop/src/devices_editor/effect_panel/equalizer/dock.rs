@@ -5,7 +5,7 @@
 use super::*;
 use crate::{
     devices_editor::parameters::cv_control,
-    theme::{CONTROL, GREEN, INK, LINE, MUTED, PANEL, SELECTED, SOLO, numeric},
+    theme::{numeric, role},
 };
 use eframe::egui::{Align2, RichText, Sense, Stroke, StrokeKind, WidgetInfo, WidgetType};
 
@@ -49,10 +49,13 @@ pub(super) fn bands(
                 });
                 response
             } else {
-                let color = if band.on {
-                    graph::channel_color(band.channel)
+                // EqDeviceBody.cs:429
+                let color = if !band.on {
+                    role("TextDisabled")
+                } else if picked {
+                    role("AccentBright")
                 } else {
-                    MUTED
+                    role("TextPrimary")
                 };
                 ui.selectable_label(
                     picked,
@@ -86,18 +89,33 @@ fn slot(
     delta: Option<f32>,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 40.), Sense::click());
-    let fill = if selected || response.hovered() {
-        SELECTED
+    // EqBottomDock.cs:149-168
+    let fill = if selected {
+        role("AccentSoft")
+    } else if response.hovered() {
+        role("SurfaceHover")
     } else if band.on {
-        CONTROL
+        role("SurfaceRaised")
     } else {
-        PANEL
+        role("SurfaceCard")
     };
-    let color = graph::channel_color(band.channel);
-    let stroke = Stroke::new(1., if selected { color } else { LINE });
+    let edge = if selected {
+        role("Accent")
+    } else if band.on {
+        role("BorderStrong")
+    } else {
+        role("BorderDefault")
+    };
+    let stroke = Stroke::new(1., edge);
     let p = ui.painter().with_clip_rect(rect);
     p.rect(rect, 3., fill, stroke, StrokeKind::Inside);
-    let text = if band.on { INK } else { MUTED };
+    let [text, glyph] = if !band.on {
+        [role("TextDisabled"); 2]
+    } else if selected {
+        [role("TextStrong"), role("AccentBright")]
+    } else {
+        [role("TextPrimary"), role("TextSecondary")]
+    };
     let center = rect.center();
     let font = numeric(9.);
     let hz = if band.hz < 1_000. {
@@ -117,7 +135,13 @@ fn slot(
         Align2::CENTER_CENTER,
         CHANNELS[band.channel],
         font,
-        if band.on { color } else { MUTED },
+        match graph::channel_ink(band.channel, selected) {
+            Some(ink) if band.on => ink,
+            Some(ink) => ink.gamma_multiply_u8(0xA8),
+            None if !band.on => role("TextDisabled"),
+            None if selected => role("TextSecondary"),
+            None => role("TextTertiary"),
+        },
     );
     let line = match band.shape {
         0 => [3., 3., 0., 0., 0.],
@@ -134,17 +158,22 @@ fn slot(
     let mut point = center + egui::vec2(-8., line[0]);
     for y in &line[1..] {
         let next = egui::pos2(point.x + 4., center.y + y);
-        p.line_segment([point, next], Stroke::new(1., text));
+        p.line_segment([point, next], Stroke::new(1., glyph));
         point = next;
     }
     if let Some(db) = delta {
         let span = (db.abs() / band.range.abs().max(0.1) as f32).min(1.) * (rect.width() - 4.);
         if span > 0. {
             let left = rect.left() + 2.;
+            let tone = if db > 0. {
+                role("TextSecondary")
+            } else {
+                role("TextTertiary")
+            };
             p.hline(
                 left..=left + span,
                 rect.bottom() - 2.,
-                Stroke::new(2., if db > 0. { GREEN } else { SOLO }),
+                Stroke::new(2., tone),
             );
         }
     }

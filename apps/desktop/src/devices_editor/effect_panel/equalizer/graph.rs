@@ -7,22 +7,29 @@ use eframe::egui::{
 use ndms_effects::EqBandResponse;
 
 use super::*;
-use crate::theme::{AMBER, DANGER, GRID, INK, MUTED, SOLO, WELL};
+use crate::theme::role;
 
 const POINTS: usize = 256;
 const GRAB_WINDOW: usize = POINTS / 24;
-const CHANNEL_COLORS: [Color32; 5] = [
-    AMBER,
-    Color32::from_rgb(126, 203, 172),
-    Color32::from_rgb(189, 162, 229),
-    SOLO,
-    Color32::from_rgb(228, 149, 178),
-];
 const PLOT_LABEL: &str = "EQ response · Drag frequency and gain · Ctrl/⌘ drag or wheel for Q · Dynamic EQ: Alt drag for range";
 const EQ_PLOT_LABEL: &str = "EQ response · Drag frequency and gain · Ctrl/⌘ drag or wheel for Q · Spectrum Grab: Left/Right to search, Enter or Space to add a band";
 
-pub(super) fn channel_color(channel: usize) -> Color32 {
-    CHANNEL_COLORS[channel]
+/// The channel's own ink, which stereo does not have (EqProCore.cs:116-123).
+pub(super) fn channel_ink(channel: usize, bright: bool) -> Option<Color32> {
+    Some(match channel {
+        1 if bright => role("TealBright"),
+        1 => role("Teal"),
+        2 => role("Steel"),
+        3 => role("Sage"),
+        4 if bright => role("RoseBright"),
+        4 => role("Rose"),
+        _ => return None,
+    })
+}
+
+// EqProCore.cs:711-718
+fn channel_color(channel: usize) -> Color32 {
+    channel_ink(channel, true).unwrap_or_else(|| role("AccentBright"))
 }
 
 pub(super) fn show(
@@ -155,15 +162,15 @@ pub(super) fn show(
         p.vline(
             x,
             rect.y_range(),
-            Stroke::new(1.0, SOLO.gamma_multiply(0.5)),
+            Stroke::new(1.0, role("AccentBright").gamma_multiply(0.5)),
         );
     }
     if let Some(rect) = marquee {
         p.rect(
             rect,
             2,
-            AMBER.gamma_multiply(0.12),
-            Stroke::new(1.0, AMBER),
+            role("Accent").gamma_multiply_u8(0x16),
+            Stroke::new(1.0, role("Accent")),
             StrokeKind::Inside,
         );
     }
@@ -171,7 +178,7 @@ pub(super) fn show(
         p.vline(
             at.x,
             rect.y_range(),
-            Stroke::new(1.0, MUTED.gamma_multiply(0.25)),
+            Stroke::new(1.0, role("TextMuted").gamma_multiply(0.25)),
         );
         p.text(
             rect.right_bottom() - egui::vec2(3.0, 3.0),
@@ -182,7 +189,7 @@ pub(super) fn show(
                 axis.gain_at(at.y)
             ),
             crate::theme::numeric(9.0),
-            INK,
+            role("TextSecondary"),
         );
     }
     band_fields(ui, panel, layout, &plot, axis, bands, selection);
@@ -552,6 +559,8 @@ fn keyboard_peak(
 fn draw_grid(p: &Painter, axis: Axis, piano: bool) {
     let font = crate::theme::numeric(9.0);
     let rect = axis.rect;
+    let grid = role("TrackOff"); // Eq8Views.cs:71,685
+    let mark = role("TextAxis");
     for db in [
         -axis.range,
         -axis.range * 0.5,
@@ -565,9 +574,9 @@ fn draw_grid(p: &Painter, axis: Axis, piano: bool) {
             Stroke::new(
                 1.0,
                 if db == 0.0 {
-                    MUTED.gamma_multiply(0.4)
+                    role("TextTertiary").gamma_multiply(0.4)
                 } else {
-                    GRID
+                    grid
                 },
             ),
         );
@@ -577,16 +586,17 @@ fn draw_grid(p: &Painter, axis: Axis, piano: bool) {
                 Align2::LEFT_CENTER,
                 format!("{db:+.0}"),
                 font.clone(),
-                MUTED,
+                mark,
             );
         }
     }
     for hz in [
         50.0, 100.0, 200.0, 500.0, 1_000.0, 2_000.0, 5_000.0, 10_000.0,
     ] {
-        p.vline(axis.x(hz), rect.y_range(), Stroke::new(1.0, GRID));
+        p.vline(axis.x(hz), rect.y_range(), Stroke::new(1.0, grid));
     }
     if piano {
+        let [white, black] = [role("MiniKeyWhite"), role("MiniKeyBlack")];
         for note in piano_note(20.0) as i32..=piano_note(20_000.0) as i32 {
             let left = axis.x(note_hz(f64::from(note) - 0.5));
             let right = axis.x(note_hz(f64::from(note) + 0.5));
@@ -598,11 +608,7 @@ fn draw_grid(p: &Painter, axis: Axis, piano: bool) {
                     egui::pos2((right - 0.4).max(left), y + 11.0),
                 ),
                 0.0,
-                if sharp {
-                    GRID
-                } else {
-                    MUTED.gamma_multiply(0.65)
-                },
+                if sharp { black } else { white },
             );
         }
     } else if rect.width() >= 110.0 {
@@ -612,7 +618,7 @@ fn draw_grid(p: &Painter, axis: Axis, piano: bool) {
                 Align2::CENTER_TOP,
                 label,
                 font.clone(),
-                MUTED,
+                mark,
             );
         }
     }
@@ -730,19 +736,23 @@ impl<'a> Analyzer<'a> {
         let hz = peak.hz();
         let y = (-peak.db / self.floor).clamp(0.04, 0.96);
         let at = egui::pos2(axis.x(hz), egui::lerp(axis.rect.y_range(), y));
-        p.circle(at, 4.5, WELL, Stroke::new(1.5, SOLO));
+        // EqProCore.cs:480-483,758-766
+        let card = role("SurfaceCard");
+        let edge = role("AccentBright");
+        let ink = role("TextStrong");
+        p.circle(at, 4.5, role("AccentSubtle"), Stroke::new(1.5, edge));
         let mut caption = hz_text(hz);
         if piano {
             caption += " · ";
             caption += &crate::editor::note_name(piano_note(hz) as u8);
         }
-        let text = p.layout_no_wrap(caption, crate::theme::numeric(9.0), INK);
+        let text = p.layout_no_wrap(caption, crate::theme::numeric(9.0), ink);
         let size = text.size() + egui::vec2(8.0, 4.0);
         let left = (at.x + 7.0).min(axis.rect.right() - size.x);
         let top = (at.y - size.y / 2.0).clamp(axis.rect.top(), axis.rect.bottom() - size.y);
         let label = Rect::from_min_size(egui::pos2(left.max(axis.rect.left()), top), size);
-        p.rect(label, 3.0, WELL, Stroke::new(1.0, SOLO), StrokeKind::Inside);
-        p.galley(label.min + egui::vec2(4.0, 2.0), text, INK);
+        p.rect(label, 3.0, card, Stroke::new(1.0, edge), StrokeKind::Inside);
+        p.galley(label.min + egui::vec2(4.0, 2.0), text, ink);
     }
 
     fn draw(&self, p: &Painter, axis: Axis, reference: Option<&[f32; POINTS]>) {
@@ -762,7 +772,7 @@ impl<'a> Analyzer<'a> {
             .zip(active)
             .filter(|(key, main)| key.len() == main.len())
         {
-            let color = DANGER.gamma_multiply(0.12);
+            let color = role("Rose").gamma_multiply_u8(0x3A);
             let width = area.width() / (key.len() - 1) as f32;
             for (i, (&k, &main)) in key.iter().zip(active).enumerate() {
                 let at = point(i, key.len(), k);
@@ -779,19 +789,30 @@ impl<'a> Analyzer<'a> {
                 }
             }
         }
+        // SpectrumFill.cs:18-22, Eq8Views.cs:72-73
+        let edge = role("TextSecondary").gamma_multiply_u8(0xB2);
         for (bins, color, filled, dashed) in [
             (
                 self.pre,
-                SOLO.gamma_multiply(if self.post.is_some() { 0.35 } else { 0.64 }),
+                if self.post.is_some() {
+                    role("TextAxis").gamma_multiply_u8(0x4E)
+                } else {
+                    edge
+                },
                 self.post.is_none(),
                 false,
             ),
-            (self.post, SOLO.gamma_multiply(0.64), true, false),
-            (self.peak, MUTED.gamma_multiply(0.65), false, false),
-            (self.key, DANGER.gamma_multiply(0.75), false, false),
+            (self.post, edge, true, false),
+            (
+                self.peak,
+                role("TextAxis").gamma_multiply_u8(0xB0),
+                false,
+                false,
+            ),
+            (self.key, role("Rose").gamma_multiply_u8(0xA8), false, false),
             (
                 reference.map(|bins| bins.as_slice()),
-                INK.gamma_multiply(0.75),
+                role("TextSecondary").gamma_multiply_u8(0x99),
                 false,
                 true,
             ),
@@ -803,7 +824,12 @@ impl<'a> Analyzer<'a> {
                     .map(|(i, &db)| point(i, bins.len(), db))
                     .collect::<Vec<_>>();
                 if filled {
-                    fill(p, &points, area.bottom(), color.gamma_multiply(0.24));
+                    fill(
+                        p,
+                        &points,
+                        area.bottom(),
+                        role("TextAxis").gamma_multiply_u8(0x36),
+                    );
                 }
                 if dashed {
                     p.extend(Shape::dashed_line(
@@ -965,12 +991,18 @@ impl Curves {
                 p,
                 &current[c],
                 axis.y(0.0),
-                channel_color(c).gamma_multiply(0.21),
+                role("Accent").gamma_multiply_u8(0x1E),
             );
         }
         if !selection.is_empty() {
-            let color = channel_color(self.channels[selected]);
-            fill(p, &selection, axis.y(0.0), color.gamma_multiply(0.21));
+            // Eq8Views.cs:820-824
+            let ink = channel_ink(self.channels[selected], true);
+            let wash = match ink {
+                Some(ink) => ink.gamma_multiply_u8(0x24),
+                None => role("Accent").gamma_multiply_u8(0x1D),
+            };
+            let color = ink.unwrap_or_else(|| role("TextSecondary"));
+            fill(p, &selection, axis.y(0.0), wash);
             p.extend(Shape::dashed_line(
                 &selection,
                 Stroke::new(1.2, color.gamma_multiply(0.8)),
@@ -984,7 +1016,7 @@ impl Curves {
             if !static_curve.is_empty() {
                 p.extend(Shape::dashed_line(
                     &static_curve,
-                    Stroke::new(1.1, color.gamma_multiply(0.48)),
+                    Stroke::new(1.1, role("TextTertiary").gamma_multiply(0.48)),
                     3.0,
                     3.0,
                 ));
@@ -1022,13 +1054,19 @@ impl Curves {
             let at = band.node(axis);
             let chosen = selection.contains(b);
             let active = solo.map_or(band.on, |solo| solo == b);
-            let color = channel_color(band.channel);
+            let channel = channel_ink(band.channel, chosen);
             if layout.is_dynamic() && active && band.mode != 0 && band.has_gain() {
                 let cap = band.range_handle(axis);
-                p.line_segment([at, cap], Stroke::new(if chosen { 1.8 } else { 1.2 }, SOLO));
-                p.hline(cap.x - 4.0..=cap.x + 4.0, cap.y, Stroke::new(1.5, SOLO));
+                // DynamicEqCurve.cs:950-959
+                let ink = match (band.range >= 0.0, chosen) {
+                    (true, true) => role("TextPrimary"),
+                    (false, false) => role("TextTertiary"),
+                    _ => role("TextSecondary"),
+                };
+                p.line_segment([at, cap], Stroke::new(if chosen { 1.8 } else { 1.2 }, ink));
+                p.hline(cap.x - 4.0..=cap.x + 4.0, cap.y, Stroke::new(1.5, ink));
                 if let Some(delta) = self.delta[b] {
-                    p.circle_filled(axis.point(band.hz, band.gain + delta), 2.5, INK);
+                    p.circle_filled(axis.point(band.hz, band.gain + delta), 2.5, ink);
                 }
             }
             let hot = p
@@ -1038,14 +1076,28 @@ impl Curves {
             p.circle(
                 at,
                 if chosen || hot { 6.5 } else { 5.0 },
-                if active { color } else { WELL },
+                if !active {
+                    role("BorderStrong")
+                } else if chosen {
+                    role("Accent")
+                } else {
+                    channel.unwrap_or_else(|| role("VizInk"))
+                },
                 Stroke::new(
                     if chosen { 2.0 } else { 1.0 },
-                    if chosen { INK } else { color },
+                    match channel {
+                        Some(ring) if active => ring,
+                        _ if chosen && !active => role("Accent"),
+                        _ => role("BgSunken"),
+                    },
                 ),
             );
             if labels && (active || chosen || hot) {
-                label_colors[b] = Some(if active { color } else { MUTED });
+                label_colors[b] = Some(if active {
+                    role("TextPrimary")
+                } else {
+                    role("TextDisabled")
+                });
             }
         }
         // Keep labels in a stable order when selection changes the draw order of the nodes.
