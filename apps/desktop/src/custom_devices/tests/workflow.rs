@@ -975,3 +975,50 @@ fn f2392_stopped_apply_keeps_the_approved_instrument_if_sample_preparation_fails
     assert!(editor.approved(stage, 0));
     assert!((editor.render()[0][0] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
 }
+
+#[test]
+fn f2392_saved_clip_delivers_pressure_and_mpe_at_the_first_sample_of_a_note() {
+    use ndms_session::Command;
+    use serde_json::json;
+
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("Expression.nota");
+    let (mut session, _) = project(&path);
+    let stage = DeviceKind::Instrument;
+    let id = device(&session, stage).id;
+    session
+        .apply(
+            session.stamp(),
+            &[Command::SetCustomDeviceSource {
+                device: id,
+                source: "const s=sample(); export default device({kind:'instrument',voice:{
+            noteOn(){first=s.read(0);},
+            process(){return [first*note.pressure/2, note.slide*note.hz/1760];}
+        }});"
+                    .into(),
+            }],
+        )
+        .unwrap();
+    let mut manifest = session.document().manifest().clone();
+    let clip = &mut manifest["tracks"][0]["midiClips"][0];
+    clip["notes"] = json!([{"pitch":69,"start":0.001,"length":0.25,"velocity":1.0,
+        "mpe":{"bend":[0,12],"slide":[0,0.5]}}]);
+    clip["events"] = json!([{"beat":0.001,"pitch":69,"pressure":127}]);
+    let document = session.document().clone().with_manifest(manifest).unwrap();
+    let saved = folder.path().join("WithExpression.nota");
+    crate::files::save_copy(&document, &saved, false).unwrap();
+    let mut editor = Editor::open(&saved);
+    editor.click("Custom Instrument");
+    editor.click("Inspect saved source");
+    editor.click("Approve this version");
+    editor.frame(vec![]);
+    let frames = editor.render();
+    let gain = std::f32::consts::FRAC_1_SQRT_2;
+    assert_eq!(frames[..24], [[0.0; 2]; 24]);
+    for frame in &frames[24..] {
+        assert!(
+            (frame[0] - 0.5 * gain).abs() < 1e-6 && (frame[1] - 0.25 * gain).abs() < 1e-6,
+            "{frame:?}"
+        );
+    }
+}

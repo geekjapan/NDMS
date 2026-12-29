@@ -801,7 +801,7 @@ impl Instance {
         )?;
         let quiet_frames = (self.rate / 20.0).max(1.0) as usize;
         let release_frames = (self.rate * 10.0).ceil() as usize;
-        let mut events = events.iter().peekable();
+        let mut events = instrument_events(events).peekable();
         for (index, output) in self.scratch[..frames].iter_mut().enumerate() {
             if !self
                 .program
@@ -941,6 +941,25 @@ fn views(slots: &[Option<Sample>; MAX_SAMPLES]) -> [SampleView<'_>; intrinsics::
             },
         )
     })
+}
+
+// Like Nota's playEvents, deliver the opening expression to the new voice. A
+// track panic separates presses even when they share a sample offset.
+fn instrument_events(events: &[MidiEvent]) -> impl Iterator<Item = &MidiEvent> {
+    let per_note = |event: &&MidiEvent| {
+        matches!(
+            event.kind,
+            MidiEventKind::PolyPressure { .. } | MidiEventKind::Expression { .. }
+        )
+    };
+    events
+        .chunk_by(|a, b| a.frame_offset == b.frame_offset && b.kind != MidiEventKind::AllNotesOff)
+        .flat_map(move |group| {
+            group
+                .iter()
+                .filter(move |event| !per_note(event))
+                .chain(group.iter().filter(per_note))
+        })
 }
 
 fn validate_events(input: &[MidiEvent], frames: usize) -> Result<(), Error> {
