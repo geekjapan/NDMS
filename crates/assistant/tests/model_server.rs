@@ -72,8 +72,9 @@ fn piece(stream: &mut TcpStream, text: &str) {
     stream.flush().unwrap();
 }
 
+/// The client may already have closed the connection after the reply's own end marker.
 fn end(stream: &mut TcpStream) {
-    write!(stream, "0\r\n\r\n").unwrap();
+    let _ = write!(stream, "0\r\n\r\n");
 }
 
 fn server(protocol: ModelProtocol, address: SocketAddr, key: Option<&str>) -> ModelServer {
