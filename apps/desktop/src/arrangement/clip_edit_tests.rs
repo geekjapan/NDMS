@@ -896,8 +896,9 @@ fn f0170_stopped_click_seeks_on_grid_and_splits_without_opening_export() {
 fn f0357_alt_after_select_all_narrows_to_one_clip_and_its_duplicate_stays_isolated() {
     let mut ui = linked();
     let first = ui.frame(vec![]);
-    let p = bounds(control(&first, "Source").1).center();
     click_control(&mut ui, &first, "Outside");
+    // The outer group gets slim when another track is selected (ArrangementView.cs:126).
+    let p = bounds(control(&ui.frame(vec![]), "Source").1).center();
     ui.chord(Modifiers::COMMAND, Key::A);
     assert_eq!(ui.selected_titles().len(), 4);
     clip_press(&mut ui, p, Modifiers::ALT);

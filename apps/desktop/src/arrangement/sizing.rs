@@ -2,7 +2,7 @@
 // Resize gestures follow Nota ArrangementView.Sizing.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
 
@@ -10,6 +10,8 @@ mod persistence;
 
 const MIN_ROW: f32 = 30.0;
 const MAX_ROW: f32 = 256.0;
+/// A group that is not the selected track (ArrangementView.cs:99).
+const GROUP_ROW: f32 = 26.0;
 const ROW_PRESETS: [f32; 3] = [MIN_ROW, 54.0, 128.0];
 const MIN_HEADER: f32 = 160.0;
 const MAX_HEADER: f32 = 480.0;
@@ -67,7 +69,11 @@ impl Rows {
         edges.push(0.0);
         for &index in tracks {
             let track = &song.tracks[index];
-            let height = sizing.height(track.id);
+            let height = if sizing.slim(track.id) {
+                GROUP_ROW
+            } else {
+                sizing.height(track.id)
+            };
             clip_heights.push(height);
             edges.push(edges.last().unwrap() + height + extra_height(track));
         }
@@ -129,6 +135,7 @@ pub(super) struct Sizing {
     header: f32,
     master: f32,
     heights: BTreeMap<TrackId, f32>,
+    slim: BTreeSet<TrackId>,
     gesture: Option<Resize>,
     pub(super) changed: bool,
     managed: bool,
@@ -140,6 +147,7 @@ impl Default for Sizing {
             header: HEADER,
             master: ROW,
             heights: BTreeMap::new(),
+            slim: BTreeSet::new(),
             gesture: None,
             changed: false,
             managed: false,
@@ -199,6 +207,27 @@ impl Sizing {
         self.master = height;
         self.changed = true;
         true
+    }
+
+    /// A group is a slim titled bar until it is the selected track (ArrangementView.cs:126).
+    /// Pressing on a clip selects its track, so the rows keep still until the drag is over.
+    pub(super) fn slim_groups(&mut self, ui: &Ui, song: &Song, open: Option<TrackId>) {
+        let (down, released) =
+            ui.input(|input| (input.pointer.any_down(), input.pointer.any_released()));
+        if released {
+            ui.ctx().request_repaint();
+        }
+        if down || released {
+            return;
+        }
+        let groups = song.tracks.iter().filter(|track| track.kind == "Group");
+        self.slim.clear();
+        self.slim
+            .extend(groups.map(|track| track.id).filter(|&id| Some(id) != open));
+    }
+
+    pub(super) fn slim(&self, track: TrackId) -> bool {
+        self.slim.contains(&track)
     }
 
     fn height(&self, track: TrackId) -> f32 {
@@ -487,6 +516,9 @@ impl Arrangement {
         row_top: f32,
         pinned: bool,
     ) {
+        if self.sizing.slim(track.id) {
+            return;
+        }
         let mut grip = header;
         grip.min.y = header.bottom() - SEAM;
         match self.track_headers {
@@ -529,13 +561,18 @@ impl Arrangement {
             self.header_selection(song, outline)
         };
         let all = start_drag && track.kind != "Return" && ui.input(|input| input.modifiers.alt);
+        // The rows down to this one that change with it. Slim groups keep their height.
+        let moving = |tracks: &mut dyn Iterator<Item = TrackId>| {
+            tracks.filter(|&id| !self.sizing.slim(id)).count()
+        };
         let moving_edges = if all {
-            outline.position(track) + 1
+            let rows = &outline.rows[..=outline.position(track)];
+            moving(&mut rows.iter().map(|&index| song.tracks[index].id))
         } else {
             selected
                 .iter()
                 .position(|&id| id == track.id)
-                .map_or(1, |index| index + 1)
+                .map_or(1, |index| moving(&mut selected[..=index].iter().copied()))
         };
         let targets = if all {
             regular_tracks(song)

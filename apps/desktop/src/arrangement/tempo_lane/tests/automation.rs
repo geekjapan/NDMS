@@ -411,6 +411,8 @@ fn f1018_picker_pins_only_the_automated_device_parameter_for_each_channel() {
         "masterVolumeAutomation":[{"beat":0.0,"value":1.0}]
     });
     let mut ui = Harness::new(ProjectDocument::new().with_manifest(manifest).unwrap());
+    // Both Returns fit above Master, which stays at the bottom (ArrangementView.cs:223).
+    ui.app.show_mixer = false;
     ui.app.dispatch(Action::ToggleAutomationMode, &ui.ctx);
     ui.frame(vec![], Modifiers::NONE);
 

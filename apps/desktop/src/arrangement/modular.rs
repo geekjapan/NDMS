@@ -36,6 +36,8 @@ impl ModularHeaders<'_> {
             .frame(egui::Frame::NONE.fill(themed(PANEL)))
             .show_inside(ui, |ui| {
                 arrangement.sync_selection(session, song);
+                let open = arrangement.selection.map(|selection| selection.track);
+                arrangement.sizing.slim_groups(ui, song, open);
                 let outline = Outline::new(session, song);
                 let links = GroupLinks::read(session);
                 let rows = Rows::new(&arrangement.sizing, &outline.rows, song, |_| 0.);

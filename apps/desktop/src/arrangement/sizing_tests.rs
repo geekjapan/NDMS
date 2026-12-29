@@ -669,6 +669,12 @@ fn f1006_compact_lane_keys_toggle_independently_and_survive_reopen() {
     ));
     let before = ui.workspace().session.stamp();
     for (name, height) in [("Lead", 54.), ("Bus", 30.), ("Room", 30.)] {
+        if name == "Bus" {
+            // Only the selected group has a height of its own (ArrangementView.cs:126).
+            let header = widget(&ui.frame(vec![]), "Bus");
+            click(&mut ui, header.left_top() + vec2(60., 12.), Modifiers::NONE);
+            ui.frame(vec![]);
+        }
         let edge = grip(&ui.frame(vec![]), name);
         drag(
             &mut ui,
