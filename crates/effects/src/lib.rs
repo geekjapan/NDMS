@@ -727,11 +727,21 @@ impl Effect {
             .map_or(0, Processor::latency_frames)
     }
 
+    /// Whether the control moves a look-ahead. The device follows it without a restart.
+    pub fn moves_look_ahead(&self, index: u32) -> bool {
+        LOOKAHEAD
+            .iter()
+            .any(|&(id, moving)| self.id == Some(id) && moving.contains(&(index as usize)))
+    }
+
+    /// Adopt the latency that the graph of `next` compensates after an edit of a look-ahead.
+    pub fn adopt_latency_of(&mut self, next: &Self) {
+        self.lookahead = next.lookahead;
+    }
+
     /// What [`Self::playing_latency_frames`] reports once the control holds `value`.
     pub fn latency_frames_with(&mut self, index: u32, value: f32) -> usize {
-        let moves = LOOKAHEAD
-            .iter()
-            .any(|&(id, moving)| self.id == Some(id) && moving.contains(&(index as usize)));
+        let moves = self.moves_look_ahead(index);
         let held = self
             .parameters
             .get(index as usize)

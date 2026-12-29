@@ -6,7 +6,7 @@
 
 use std::path::Path;
 
-use ndms_engine::Renderer;
+use ndms_engine::{EffectId, InsertContinuation, NodeId, Renderer};
 use ndms_media::Audio;
 use ndms_project::ProjectDocument;
 use ndms_racks::{Chain, Child, MacroMapping, RackKind, RackState};
@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 
 type Frame = [f32; 2];
 type Expected = &'static [(usize, Frame)];
+type Changed = &'static [(usize, f32)];
 
 const RATE: u32 = 48_000;
 const CALL: usize = 8192;
@@ -22,7 +23,7 @@ const TOLERANCE: f32 = 2e-6;
 struct Pin {
     name: &'static str,
     kind: u32,
-    params: &'static [(usize, f32)],
+    params: Changed,
     lanes: &'static [(usize, &'static [(f64, f64)])],
     expected: Expected,
 }
@@ -1278,4 +1279,87 @@ fn lanes_on_configuration_settings_do_nothing() {
             "device {kind}, parameter {parameter}"
         );
     }
+}
+
+// EngineDeviceParams.cpp 116-131. Nota keeps a playing device through an edit of its look-ahead.
+#[test]
+fn an_edited_look_ahead_keeps_the_device_like_nota() {
+    let id = EffectId {
+        node: NodeId::Track(0),
+        slot: Some(0),
+    };
+    let cases: [(&str, u32, Changed, usize, f32, Expected); 3] = [
+        (
+            "Compressor",
+            1,
+            &[(0, -30.0), (1, 6.0), (7, 0.0)],
+            7,
+            5.0,
+            &[
+                (2054, [0.05267695, -0.04237059]),
+                (2234, [0.06130458, -0.027865717]),
+                (4062, [0.05423999, -0.025182853]),
+            ],
+        ),
+        (
+            "Ceiling",
+            14,
+            &[(0, -9.0), (1, 6.0), (5, 0.0)],
+            5,
+            9.0,
+            &[
+                (2466, [-0.14846738, 0.026512029]),
+                (2692, [-0.15215696, 0.103249356]),
+                (5404, [-0.2051404, -0.0512851]),
+            ],
+        ),
+        (
+            "Level",
+            18,
+            &[(0, 0.5), (7, 1.0)],
+            7,
+            0.0,
+            &[
+                (2051, [0.019334951, 0.102199025]),
+                (2215, [-0.082864076, 0.096674755]),
+                (4048, [0.15467961, 0.0055242716]),
+            ],
+        ),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("samples")).unwrap();
+    Audio {
+        sample_rate: RATE,
+        frames: clip(98_304),
+    }
+    .write_wav(&dir.path().join("samples/clip.wav"))
+    .unwrap();
+    let mut wrong = Vec::new();
+    for (name, kind, changed, index, value, expected) in cases {
+        let prepare = |changed: &[(usize, f32)]| {
+            let project = song(json!([{
+                "type":0, "volume":1, "pan":0,
+                "audioClips":[{"sample":"samples/clip.wav", "lengthFrames":98_304}],
+                "devices":[{"builtinKind":kind, "params":device_params(kind, changed)}]
+            }]));
+            std::fs::write(dir.path().join("project.json"), project.to_string()).unwrap();
+            Renderer::prepare(&ProjectDocument::open(dir.path()).unwrap(), RATE).unwrap()
+        };
+        let mut engine = prepare(changed);
+        let mut pcm = engine.render(2048, 1024).unwrap().frames;
+        let mut next = prepare(&[changed, &[(index, value)]].concat());
+        let latency = next.main_latency();
+        assert_ne!(latency, engine.main_latency());
+        next.seek(engine.position());
+        let index = index as u32;
+        next.continue_insert_from(
+            &mut engine,
+            id,
+            InsertContinuation::Parameter { index, value },
+        );
+        assert_eq!(next.main_latency(), latency);
+        pcm.extend(next.render(4096, 1024).unwrap().frames);
+        wrong.extend(wrong_frames(name, expected, pcm));
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
