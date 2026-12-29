@@ -807,6 +807,7 @@ impl Editor {
                 self.anchor = clips.active.target.clip.start - clips.origin;
             }
             self.multi_clip.last_pick = None;
+            self.lanes.change_scope();
             self.multi_clip.scope = scope;
             self.multi_clip.shared_axis = clips.multi();
         }
@@ -1817,7 +1818,7 @@ impl Editor {
         clips: &ClipSet<'_>,
         grid: RollGeometry<'_>,
         visible: &[VisibleNote<'_>],
-        preview: Option<&lanes::ExpressionPreview>,
+        previews: &lanes::ExpressionPreviews,
     ) {
         for clip in &clips.clips {
             let target = clip.target;
@@ -1881,9 +1882,9 @@ impl Editor {
                 painter,
                 grid,
                 selected,
-                preview.filter(|draft| {
-                    draft.note == note.id || source.ids.get(note.index) == Some(&draft.note)
-                }),
+                previews
+                    .get(&note.id)
+                    .or_else(|| previews.get(source.ids.get(note.index)?)),
             );
             if !clip.locked && art_id != 0 && entry.is_none() {
                 painter.circle_filled(shown.rect.left_center() + vec2(5.0, 0.0), 2.5, DANGER);

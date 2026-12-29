@@ -729,7 +729,7 @@ impl Editor {
             self.note_copy = None;
             self.cancel_gestures();
             self.pattern = pattern::Pattern::default();
-            self.lanes = lanes::Lanes::default();
+            self.lanes.change_clip();
             if !same_track {
                 self.follow_origin = None;
                 self.clear_notes();
@@ -993,13 +993,7 @@ impl Editor {
                     let note = self
                         .note
                         .map(|id| (id, &target.data["notes"][self.note_index]));
-                    self.lanes.expression(
-                        ui,
-                        target,
-                        note,
-                        lanes::ExpressionView::Panel,
-                        &mut commands,
-                    );
+                    self.lanes.expression(ui, target, note, &mut commands);
                     let controls = lanes::controller::gesture::Controls {
                         grid: self.edit_grid(target),
                         tool: tools::Tool::Select,
@@ -1814,7 +1808,7 @@ impl Editor {
             clips.velocity_lane(ui, grid);
         }
 
-        let mut expression_preview = None;
+        let mut expression_preview = lanes::ExpressionPreviews::new();
         let mut input_taken = scrubbing;
         if show_mpe {
             let bend = if can_resize && !scrubbing && !previewing && response.enabled() {
@@ -1830,22 +1824,10 @@ impl Editor {
                 None
             };
             input_taken |= bend.is_some();
-            let note = bend
-                .as_ref()
-                .map(|draft| draft.note)
-                .or(self.note)
-                .and_then(|id| clips.note(id))
-                .map(|note| (note.id, note.data()));
-            expression_preview = self
-                .lanes
-                .expression(
-                    ui,
-                    target,
-                    note,
-                    lanes::ExpressionView::Roll(bend.as_ref()),
-                    out,
-                )
-                .or(bend);
+            let controls = self
+                .tools
+                .lane_controls(self.edit_grid(target), using_secondary);
+            expression_preview = self.expression_lane(ui, clips, grid, controls, bend, out);
         } else if show_lanes {
             let controls = self
                 .tools
@@ -1899,7 +1881,7 @@ impl Editor {
         });
         if clips.multi() {
             let visible = clips.visible(grid);
-            self.paint_multi_notes(&body, clips, grid, &visible, expression_preview.as_ref());
+            self.paint_multi_notes(&body, clips, grid, &visible, &expression_preview);
             if let Some(point) = handle_hover
                 && let Some(hit) = ClipSet::hit(&visible, point)
             {
@@ -2022,9 +2004,7 @@ impl Editor {
                     &body,
                     grid,
                     selected,
-                    expression_preview
-                        .as_ref()
-                        .filter(|draft| draft.note == note.id),
+                    expression_preview.get(&note.id),
                 );
             }
             if art_id != 0 && articulation.is_none() {

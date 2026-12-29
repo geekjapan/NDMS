@@ -1482,3 +1482,62 @@ fn mpe_in_a_scrolled_loop_follows_each_onset_even_when_the_note_is_clipped() {
         );
     }
 }
+
+fn expression_lane(roll: &mut Roll, name: &str) -> Rect {
+    grid(roll);
+    for label in ["Lanes", "MPE", name] {
+        assert!(roll.control(label).1.is_empty());
+    }
+    let (canvas, shapes) = grid(roll);
+    let lane = shapes
+        .into_iter()
+        .find_map(|s| match s.shape {
+            Shape::Rect(r)
+                if r.fill == WELL && r.rect.top() > canvas.bottom() && r.rect.height() > 15. =>
+            {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .expect("MPE lane below the roll");
+    assert_eq!(lane.x_range(), canvas.x_range());
+    lane.shrink2(vec2(0., 6.))
+}
+
+fn lane_at(lane: Rect, beat: f32, value: f32) -> Pos2 {
+    pos2(at(lane, beat, 60).x, lane.bottom() - lane.height() * value)
+}
+
+#[test]
+fn mpe_lane_follows_the_loop_even_outside_the_visible_pitch_rows() {
+    let mut roll = roll_with_clips(true, false, |manifest| {
+        let note = &mut manifest["tracks"][0]["midiClips"][1]["notes"][0];
+        note["pitch"] = json!(1);
+        note["mpe"] = json!({"pressure": [0.125, 0.25, 0.375, 0.75]});
+        [(0, 1), (1, 0)]
+    });
+    let before = roll.session.document().manifest().clone();
+    let lane = expression_lane(&mut roll, "Pressure");
+    let point = |beat, value| lane_at(lane, beat, value);
+    let frame = roll.frame(vec![]).0;
+    for onset in [7.25, 9.25] {
+        let expected = [
+            point(onset, 0.25),
+            point(onset + 0.125, 0.25),
+            point(onset + 0.375, 0.75),
+            point(onset + 0.5, 0.75),
+        ];
+        assert!(frame.shapes.iter().any(|s| matches!(&s.shape, Shape::Path(p) if p.points.len() == 4 && p.points.iter().zip(expected).all(|(a,b)| a.distance(b) < 0.1))));
+    }
+    assert!(roll.click(point(7.5, 0.5), Modifiers::NONE).is_empty());
+    assert_eq!(roll.editor.selected_notes, BTreeSet::from([roll.ids(1)[0]]));
+    let edits = roll.stroke(&[point(9.375, 0.25), point(9.5, 1.2)]);
+    assert_eq!(edits.len(), 1);
+    roll.apply(&edits);
+    let pressure = &roll.notes(1)[0]["mpe"]["pressure"];
+    assert!((pressure[0].as_f64().unwrap() - 0.25).abs() < 1e-5);
+    assert_eq!(pressure[1], 1.);
+    assert_eq!(pressure[2], 0.375);
+    roll.undo();
+    assert_eq!(roll.session.document().manifest(), &before);
+}
