@@ -1199,6 +1199,14 @@ pub(crate) fn edit(
     let apply = |session: &mut ProjectSession, commands: &[Command]| {
         session.apply(expected, commands).map_err(session_error)
     };
+    if let Some(value) = rack::without_target(name, args, session)? {
+        let current = session.stamp();
+        return if current == expected {
+            Ok(value)
+        } else {
+            Err(session_error(SessionError::Stale { expected, current }))
+        };
+    }
     match name {
         "set_mosaic_group" | "set_mosaic_zone" => kit_tools::edit(name, args, session, expected),
         "select_rhythm_bank"

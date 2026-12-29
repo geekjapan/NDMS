@@ -2510,6 +2510,117 @@ fn rack_authoring_commits_macros_and_mixer_fields_atomically() {
     });
 }
 
+/// EffectRackTools.cs:34-135 and EngineRackControls.cpp:256-284 change nothing then.
+#[test]
+fn f2256_effect_rack_tools_answer_without_a_rack_chain_or_mapping() {
+    let mut rack = ndms_racks::RackState::empty(ndms_racks::RackKind::Audio);
+    rack.chains = vec![Default::default()];
+    let (document, state) = ProjectDocument::new()
+        .with_plugin_state(&rack.encode().unwrap())
+        .unwrap();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"] = json!([{"type":0,"name":"Rack","devices":[
+        {"builtinKind":5,"state":state}, {"builtinKind":0}]}]);
+    let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    let before = session.stamp();
+    let id = session.track_id(0).unwrap();
+    let mut server = McpServer::start(0).unwrap();
+    owner(&mut server, &mut session, |client| {
+        let call = |name, device: i32, extra: Value| {
+            let mut args = json!({"trackId":id,"deviceIndex":device});
+            args.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            result(&client.tool(name, args, None))
+        };
+        // No device, and a device that is no rack.
+        for device in [99, 1, -2] {
+            assert_eq!(
+                call("get_effect_rack", device, json!({})),
+                json!({"mode":0,"modeName":"parallel","dryWet":1.0,"volume":1.0,"chainSelect":0.0,"chains":[]})
+            );
+            let macros = call("get_effect_rack_macros", device, json!({}));
+            assert_eq!(macros.as_array().unwrap().len(), 8);
+            assert_eq!(
+                macros[7],
+                json!({"index":7,"name":"","value":0.0,"curve":"none","targets":0})
+            );
+            assert_eq!(
+                call("list_effect_rack_mappings", device, json!({})),
+                json!([])
+            );
+            for (name, args, expected) in [
+                ("set_effect_rack_mode", json!({"mode":2}), Value::Null),
+                ("set_effect_rack_drywet", json!({"value":0.5}), Value::Null),
+                ("set_effect_rack_volume", json!({"value":0.5}), Value::Null),
+                (
+                    "set_effect_rack_chain_select",
+                    json!({"value":0.5}),
+                    Value::Null,
+                ),
+                (
+                    "set_effect_rack_macro",
+                    json!({"macro":0,"value":0.5}),
+                    Value::Null,
+                ),
+                ("add_effect_rack_chain", json!({}), json!(-1)),
+                ("duplicate_effect_rack_chain", json!({"chain":0}), json!(-1)),
+                ("remove_effect_rack_chain", json!({"chain":0}), json!(false)),
+                (
+                    "remove_effect_rack_mapping",
+                    json!({"index":0}),
+                    json!(false),
+                ),
+            ] {
+                assert_eq!(call(name, device, args), expected, "{name} at {device}");
+            }
+        }
+        for index in [99, -1] {
+            for (name, args, expected) in [
+                (
+                    "set_effect_rack_chain_mix",
+                    json!({"chain":index,"field":"pan","value":0.5}),
+                    Value::Null,
+                ),
+                (
+                    "set_effect_rack_chain_instrument",
+                    json!({"chain":index,"instrumentKind":0}),
+                    json!(false),
+                ),
+                (
+                    "set_effect_rack_macro",
+                    json!({"macro":index,"value":0.5}),
+                    Value::Null,
+                ),
+                (
+                    "add_effect_rack_mapping",
+                    json!({"macro":0,"chain":index,"targetDevice":0,"paramIndex":0}),
+                    json!(-1),
+                ),
+                (
+                    "duplicate_effect_rack_chain",
+                    json!({"chain":index}),
+                    json!(-1),
+                ),
+                (
+                    "remove_effect_rack_chain",
+                    json!({"chain":index}),
+                    json!(false),
+                ),
+                (
+                    "remove_effect_rack_mapping",
+                    json!({"index":index}),
+                    json!(false),
+                ),
+            ] {
+                assert_eq!(call(name, 0, args), expected, "{name} {index}");
+            }
+        }
+        assert_eq!(result(&client.tool("undo", json!({}), None)), false);
+    });
+    assert_eq!(session.stamp(), before);
+}
+
 #[test]
 fn midi_and_instrument_rack_edits_use_their_own_canonical_addresses() {
     use ndms_racks::{Chain, Child, RackKind, RackState};

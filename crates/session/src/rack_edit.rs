@@ -15,6 +15,9 @@ use crate::edit::{Candidate, object, validate_number};
 use crate::identity::{DevicePosition, Identities};
 use crate::{Command, DeviceId, DeviceKind, RackEdit, SessionError, TrackId, rack_transactions};
 
+/// Why a device that is no rack has no rack state.
+pub const NOT_A_RACK: &str = "device is not a supported rack";
+
 pub(crate) fn read(
     document: &ProjectDocument,
     ids: &Identities,
@@ -53,7 +56,7 @@ pub(crate) fn read_bounded(
         (DeviceKind::Midi, Some(6), _) => RackKind::Midi,
         (DeviceKind::Instrument, Some(3), _) => RackKind::Instrument,
         (DeviceKind::Instrument, Some(4), _) => RackKind::Drum,
-        _ => return Err(SessionError::InvalidEdit("device is not a supported rack")),
+        _ => return Err(SessionError::InvalidEdit(NOT_A_RACK)),
     };
     let state = node
         .get("state")
