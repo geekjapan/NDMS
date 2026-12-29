@@ -25,6 +25,7 @@ use std::{
 
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const REFERENCE: &str = include_str!("translation_keys.tsv");
+const SHARED: &str = "interface-translation";
 
 struct Reference {
     key: &'static str,
@@ -158,6 +159,16 @@ impl Translation {
             None if self.builtin == Language::Japanese => "ja",
             None => "en",
         }
+    }
+
+    /// Lets code that only has the egui context read the interface language of this frame.
+    pub(crate) fn share(self, ctx: &egui::Context) {
+        ctx.data_mut(|data| data.insert_temp(egui::Id::new(SHARED), Arc::new(self)));
+    }
+
+    pub(crate) fn shared(ctx: &egui::Context) -> Arc<Self> {
+        ctx.data(|data| data.get_temp(egui::Id::new(SHARED)))
+            .unwrap_or_default()
     }
 
     pub(crate) fn uses_japanese(&self) -> bool {

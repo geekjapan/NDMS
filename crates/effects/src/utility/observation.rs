@@ -2,7 +2,7 @@
 // Adapted from Nota Utility's time and frequency domain meters.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use rustfft::{Fft, FftPlanner, num_complex::Complex32};
+use num_complex::Complex32;
 use std::{
     f64::consts::TAU,
     sync::{
@@ -19,6 +19,7 @@ use crate::{
     Frame, LayerWaves,
     dynamics::ceiling::{TruePeak, TruePeakCoeffs, true_peak_coeffs},
     observation::WaveWriter,
+    spectral::fft::RealFft,
 };
 
 const HEADER: usize = 48;
@@ -94,9 +95,9 @@ struct View {
 }
 
 struct Analysis {
-    fft: Arc<dyn Fft<f32>>,
+    fft: RealFft,
     window: Vec<f32>,
-    scratch: Vec<Complex32>,
+    frame: Vec<f32>,
     time: [Vec<f32>; 2],
     bins: [Vec<Complex32>; 2],
     bands: [(usize, usize); BANDS],
@@ -453,7 +454,6 @@ fn band_center(band: usize) -> f64 {
 
 impl Analysis {
     fn new(rate: f64, size: usize, ring: usize) -> Self {
-        let fft = FftPlanner::new().plan_fft_forward(size);
         let window = (0..size)
             .map(|index| (0.5 - 0.5 * (TAU * index as f64 / size as f64).cos()) as f32)
             .collect::<Vec<_>>();
@@ -474,12 +474,12 @@ impl Analysis {
             }
         });
         Self {
-            scratch: vec![Complex32::default(); fft.get_inplace_scratch_len()],
-            fft,
+            fft: RealFft::new(size),
+            frame: vec![0.0; size],
             reference: (window.iter().map(|&value| f64::from(value)).sum::<f64>() * 0.5).powi(2),
             window,
             time: std::array::from_fn(|_| vec![0.0; ring]),
-            bins: std::array::from_fn(|_| vec![Complex32::default(); size]),
+            bins: std::array::from_fn(|_| vec![Complex32::default(); size / 2]),
             bands,
             history: std::array::from_fn(|_| vec![0.0; HIST]),
             reset: 0,
@@ -504,7 +504,7 @@ impl Analysis {
             return;
         }
         let stale = self.last.is_none() || elapsed > 1.2;
-        let size = self.fft.len();
+        let size = self.frame.len();
         let hop = (rate / 6.0).max(1.0) as usize;
         let frames = if stale {
             1 + (cursor.saturating_sub(size) / hop).min(5)
@@ -515,14 +515,15 @@ impl Analysis {
         for index in 0..frames {
             let end = self.time[0].len() - index * hop;
             for (signal, bins) in self.time.iter().zip(&mut self.bins) {
-                for ((bin, &sample), &window) in bins
+                for ((value, &sample), &window) in self
+                    .frame
                     .iter_mut()
                     .zip(&signal[end - size..end])
                     .zip(&self.window)
                 {
-                    *bin = Complex32::new(sample * window, 0.0);
+                    *value = sample * window;
                 }
-                self.fft.process_with_scratch(bins, &mut self.scratch);
+                self.fft.forward(&self.frame, bins);
             }
             let [left, right] = &self.bins;
             for (&(first, last), sums) in self.bands.iter().zip(&mut sums) {

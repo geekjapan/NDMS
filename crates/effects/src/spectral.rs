@@ -3,7 +3,8 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 #[cfg(target_os = "macos")]
-pub(crate) mod accelerate;
+mod accelerate;
+pub(crate) mod fft;
 mod fusion;
 mod lens;
 mod prism;

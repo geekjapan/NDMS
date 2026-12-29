@@ -69,6 +69,11 @@ fn catalog(root: &Path) -> Catalog {
 }
 
 fn catalog_with(root: &Path, bundles: &[&str]) -> Catalog {
+    catalog_beside(root, bundles, &[])
+}
+
+/// `others` are archive entries that the catalog does not declare.
+fn catalog_beside(root: &Path, bundles: &[&str], others: &[&str]) -> Catalog {
     let (platform, module) = match (std::env::consts::OS, std::env::consts::ARCH) {
         ("macos", _) => ("macos-universal", "MacOS/Test"),
         ("linux", "x86_64") => ("linux-x64", "x86_64-linux/Test.so"),
@@ -77,13 +82,14 @@ fn catalog_with(root: &Path, bundles: &[&str]) -> Catalog {
         ("windows", "aarch64") => ("windows-arm64", "arm64-win/Test.vst3"),
         _ => unreachable!(),
     };
-    let modules: Vec<_> = bundles
+    let mut modules: Vec<_> = bundles
         .iter()
         .map(|bundle| {
             let module = module.replace("Test", bundle.trim_end_matches(".vst3"));
             format!("{bundle}/Contents/{module}")
         })
         .collect();
+    modules.extend(others.iter().map(|name| name.to_string()));
     let bytes = archive(&modules.iter().map(String::as_str).collect::<Vec<_>>());
     let entry = |id: &str, name: &str| {
         json!({
@@ -301,6 +307,35 @@ fn dismissing_or_switching_projects_discards_the_review() {
     assert!(!session(&app).can_undo());
 }
 
+/// Nota copies only the declared bundles. See `PluginStore.Place`.
+#[test]
+fn f1687_items_left_out_of_an_installation_are_named() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = fixture(tmp.path());
+    app.downloads_visible = true;
+    app.downloads.view = View::ProjectPlugins;
+    let others = ["Third.vst3/module", "Fourth.vst3/module", "README.txt"];
+    app.downloads.catalog = Some(catalog_beside(tmp.path(), &["Test.vst3"], &others));
+    click(&mut app, &ctx, PLAN);
+    settle(&mut app, &ctx);
+    app.downloads.typed = "INSTALL".into();
+    click(&mut app, &ctx, "Install");
+    settle(&mut app, &ctx);
+    let line = "Fixture 1.0: Items outside the plug-in that were not installed (2): \
+                Third.vst3, Fourth.vst3";
+    let shown = app.downloads.notice.as_ref().unwrap().as_ref().unwrap();
+    assert_eq!(shown, &format!("Installation complete.\n{line}"));
+    let log = fs::read_to_string(tmp.path().join("logs/plugin-install.log")).unwrap();
+    assert_eq!(log, format!("{line}\n"));
+    // The receipt keeps the names after a restart.
+    let store = app.downloads.store.as_ref().unwrap();
+    let kept = store.installed().unwrap();
+    assert_eq!(
+        crate::downloads::skipped_items(&kept[0], crate::settings::Language::Japanese).unwrap(),
+        "導入しなかったプラグイン以外の項目（2 件）: Third.vst3, Fourth.vst3"
+    );
+}
+
 #[test]
 fn changed_bundle_blocks_scan_review_and_relink() {
     let tmp = tempfile::tempdir().unwrap();
@@ -452,14 +487,34 @@ fn f1687_package_is_scanned_restored_played_and_reviewed_again_after_reopening()
     worker.close().unwrap();
 
     let bundle = source.file_name().unwrap();
+    let package = tmp.path().join("package");
+    fs::create_dir(&package).unwrap();
+    let run = |program: &str, args: &[&std::ffi::OsStr]| {
+        let status = std::process::Command::new(program).args(args).status();
+        assert!(status.unwrap().success(), "{program}");
+    };
+    run("cp", &["-R".as_ref(), source.as_ref(), package.as_ref()]);
+    fs::write(package.join("Applications"), b"").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        // A link inside the bundle is installed. The one beside it is not.
+        symlink("Contents", package.join(bundle).join("Alias")).unwrap();
+        fs::remove_file(package.join("Applications")).unwrap();
+        symlink("/", package.join("Applications")).unwrap();
+    }
     let archive = tmp.path().join("fixture.tar.xz");
-    let status = std::process::Command::new("tar")
-        .arg("-cJf")
-        .arg(&archive)
-        .arg("-C")
-        .args([source.parent().unwrap().as_os_str(), bundle])
-        .status();
-    assert!(status.unwrap().success());
+    run(
+        "tar",
+        &[
+            "-cJf".as_ref(),
+            archive.as_ref(),
+            "-C".as_ref(),
+            package.as_ref(),
+            bundle,
+            "Applications".as_ref(),
+        ],
+    );
     let archive = fs::read(archive).unwrap();
     catalog(tmp.path());
     let file = tmp.path().join("index.json");
@@ -564,6 +619,15 @@ fn f1687_package_is_scanned_restored_played_and_reviewed_again_after_reopening()
         "{:?}",
         app.downloads.notice
     );
+    #[cfg(unix)]
+    {
+        let item = &app.downloads.installed[0];
+        assert_eq!(item.skipped.names, ["Applications"]);
+        let store = app.downloads.store.as_ref().unwrap();
+        let installed = store.installed_plugin_path(&item.key).unwrap().unwrap();
+        let target = fs::read_link(installed.join("Alias")).unwrap();
+        assert_eq!(target, Path::new("Contents"));
+    }
     scan(&mut app);
     click(&mut app, &ctx, &format!("Restore {NAME}"));
     settle(&mut app, &ctx);
