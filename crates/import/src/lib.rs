@@ -12,7 +12,8 @@ use std::{fmt, io};
 
 pub use codec::{
     AudioMetadata, DecodedAudio, DecodedChamberIr, ImportReader, InputFormat, Preview, decode,
-    decode_chamber_ir, decode_file, decode_mono_wav_prefix, decode_preview, decode_with_metadata,
+    decode_chamber_ir, decode_file, decode_import, decode_mono_wav_prefix, decode_preview,
+    decode_with_metadata,
 };
 pub use facts::{SampleFactSource, SampleFacts, SampleKey, SampleKeyMode, SampleKind};
 pub use measure::{

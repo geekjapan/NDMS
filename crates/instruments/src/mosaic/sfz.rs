@@ -27,8 +27,6 @@ pub enum SfzError {
     IncludeCycle,
     #[error("malformed SFZ include directive")]
     InvalidInclude,
-    #[error("SFZ gain or tuning is outside Mosaic's supported range")]
-    PlaybackRange,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -54,6 +52,21 @@ pub struct SfzImport {
     pub sample_paths: Vec<String>,
     pub parameter_overrides: Vec<(&'static str, f32)>,
     pub summary: SfzSummary,
+}
+
+/// The text of an SFZ file as .NET's File.ReadAllText gives it to Nota: a byte order mark selects
+/// UTF-16, and a byte that is not text becomes U+FFFD. Many instruments have such a byte in a comment.
+pub fn sfz_text(bytes: &[u8]) -> String {
+    let wide = |bytes: &[u8], unit: fn([u8; 2]) -> u16| {
+        let units: Vec<_> = bytes.chunks_exact(2).map(|b| unit([b[0], b[1]])).collect();
+        String::from_utf16_lossy(&units)
+    };
+    match bytes {
+        [0xff, 0xfe, rest @ ..] => wide(rest, u16::from_le_bytes),
+        [0xfe, 0xff, rest @ ..] => wide(rest, u16::from_be_bytes),
+        [0xef, 0xbb, 0xbf, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    }
 }
 
 /// Converts an SFZ whose entry and dependencies are named relative to a virtual corpus.
@@ -714,9 +727,9 @@ fn write_zone<'a>(
         } else {
             -96.0
         };
-    if !(-200.0..=96.0).contains(&gain) || !(-25_600.0..=25_600.0).contains(&tune) {
-        return Err(SfzError::PlaybackRange);
-    }
+    // Playback stays within these ranges too, so one odd region does not cost the instrument.
+    let gain = gain.clamp(-200.0, 96.0);
+    let tune = tune.clamp(-25_600.0, 25_600.0);
     write!(
         zones,
         "zone f={file} g={group} root={root} klo={} khi={} vlo={} vhi={}",

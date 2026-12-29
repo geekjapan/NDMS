@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use ndms_instruments::mosaic_sfz::{SfzError, convert_sfz};
+use ndms_instruments::mosaic_sfz::{SfzError, convert_sfz, sfz_text};
 use ndms_instruments::{Instrument, REGISTRATIONS, read_mosaic_program};
 use serde_json::json;
 
@@ -24,6 +24,40 @@ fn sfz_requires_complete_numbers_and_valid_note_names() {
     assert_eq!(zone.root, 60);
     assert_eq!(zone.velocities, [25, 127]);
     assert_eq!([zone.tune_cents, zone.gain_db, zone.pan], [0.0; 3]);
+}
+
+// Nota reads the file with File.ReadAllText and has no limit on a region's gain (SfzImporter.cs 219, 404).
+#[test]
+fn sfz_with_other_text_encodings_and_one_extreme_region_still_imports() {
+    let text = "// Größe\n<region> sample=a.wav key=60 volume=900 tune=1e9\n\
+                <region> sample=a.wav key=61 volume=-3\n";
+    let latin: Vec<_> = text.chars().map(|c| c as u8).collect();
+    let wide = |order: fn(u16) -> [u8; 2]| {
+        "\u{feff}"
+            .encode_utf16()
+            .chain(text.encode_utf16())
+            .flat_map(order)
+            .collect::<Vec<_>>()
+    };
+    assert!(String::from_utf8(latin.clone()).is_err());
+    for bytes in [
+        latin,
+        ["\u{feff}", text].concat().into_bytes(),
+        wide(u16::to_le_bytes),
+        wide(u16::to_be_bytes),
+    ] {
+        let import = convert_sfz(
+            "main.sfz",
+            &sfz_text(&bytes),
+            &BTreeMap::new(),
+            |_| None,
+            |name| Some(name.into()),
+        )
+        .unwrap();
+        let zones = ndms_instruments::mosaic_zone_layout(&import.program).unwrap();
+        assert_eq!(zones.iter().map(|z| z.root).collect::<Vec<_>>(), [60, 61]);
+        assert_eq!(zones[1].gain_db, -3.0);
+    }
 }
 
 #[test]

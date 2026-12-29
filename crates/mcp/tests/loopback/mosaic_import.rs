@@ -613,10 +613,10 @@ fn sfz_import_plays_flac_and_mp3_and_counts_what_it_cannot_read() {
     fs::write(root.join("broken.wav"), b"not audio").unwrap();
     fs::write(
         &sfz,
-        "#include \"absent.inc\"\n<region> sample=lost.wav key=59\n\
+        b"#include \"absent.inc\"\n<region> sample=lost.wav key=59\n\
          <region> sample=a.flac key=61\n<region> sample=broken.wav key=62\n\
          <region> sample=b.mp3 key=63\n<region> sample=lost.wav key=64\n\
-         <region> sample=cut.wav key=60\n",
+         <region> sample=cut.wav key=60\n// Gr\xf6\xdfe",
     )
     .unwrap();
     let mut asked = Vec::new();

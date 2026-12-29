@@ -24,7 +24,7 @@ use self::program::{LoopMode, Program};
 pub use self::program::{
     MAX_MOSAIC_PCM_FRAMES, MOSAIC_SAMPLE_PREFIX, MosaicGroupLayout, MosaicLayout, MosaicReadback,
     MosaicSourceKey, MosaicWaveformSource, MosaicZoneAsset, MosaicZoneLayout, MosaicZoneSample,
-    mosaic_bundle_sample_index, mosaic_program_lines, mosaic_zone_file,
+    mosaic_bundle_sample_index, mosaic_program_lines, mosaic_program_with_samples,
 };
 pub use loading::{MosaicAddress, MosaicLoader, MosaicProgress};
 

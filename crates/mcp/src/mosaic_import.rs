@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use ndms_import::{ImportError, convert_to_wav};
 use ndms_instruments::MAX_MOSAIC_PCM_FRAMES;
-use ndms_instruments::mosaic_sfz::convert_sfz;
+use ndms_instruments::mosaic_sfz::{convert_sfz, sfz_text};
 use ndms_instruments::soundfont::{
     MAX_SF2_INPUT_BYTES, Sf2Preset, Sf2PresetSelector, prepare_mosaic_soundfont,
 };
@@ -570,7 +570,7 @@ fn prepare_sfz(
     let error = Cell::new(None);
     let mut samples = SfzSamples::default();
     let text = read_text(source, MAX_SFZ_TEXT_BYTES)?;
-    let mut bytes_left = MAX_SFZ_TEXT_BYTES - text.len();
+    let mut bytes_left = MAX_SFZ_TEXT_BYTES.saturating_sub(text.len());
     let import = convert_sfz(
         "Instrument.sfz",
         &text,
@@ -584,7 +584,7 @@ fn prepare_sfz(
                     return Ok(None);
                 };
                 let body = read_text(file, bytes_left)?;
-                bytes_left -= body.len();
+                bytes_left = bytes_left.saturating_sub(body.len());
                 Ok(Some(body))
             }) {
                 Ok(body) => body,
@@ -679,12 +679,7 @@ fn read_bytes(file: File, limit: usize) -> Result<Vec<u8>, &'static str> {
 }
 
 fn read_text(file: File, limit: usize) -> Result<String, &'static str> {
-    let bytes = read_bytes(file, limit)?;
-    let mut text = String::from_utf8(bytes).map_err(|_| "SFZ source must use UTF-8 text")?;
-    if text.starts_with('\u{feff}') {
-        text.drain(..3);
-    }
-    Ok(text)
+    Ok(sfz_text(&read_bytes(file, limit)?))
 }
 
 fn preset_selector(preset: &str) -> Result<Sf2PresetSelector<'_>, &'static str> {

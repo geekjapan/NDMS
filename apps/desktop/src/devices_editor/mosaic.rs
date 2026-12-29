@@ -27,6 +27,13 @@ mod waveform;
 
 pub(super) const KIND: i32 = 17;
 
+/// What the player reports for one Mosaic.
+#[derive(Default)]
+pub(super) struct Live<'a> {
+    pub scope: &'a [f32],
+    pub loaded: Option<&'a MosaicReadback>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Target {
     Track {
@@ -170,8 +177,7 @@ impl Editor {
         target: Target,
         params: &[Parameter],
         commands: &mut Vec<Command>,
-        scope: &[f32],
-        loaded: Option<&MosaicReadback>,
+        Live { scope, loaded }: Live<'_>,
     ) {
         let stamp = session.stamp();
         let key = (stamp, target);

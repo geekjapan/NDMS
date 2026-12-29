@@ -18,7 +18,7 @@ use ndms_project::StagedWav;
 use rustix::fs::FileType;
 use serde::Deserialize;
 
-use super::directory::{Directory, SCAN_BUDGET, invalid, text};
+use super::directory::{Directory, SCAN_BUDGET, bytes, invalid, text};
 
 const EXTENSION: &str = ".notapreset";
 const MAX_TEXT: u64 = 4 * 1024 * 1024;
@@ -395,9 +395,9 @@ fn sfz_presets(
             return Err(invalid());
         }
         let limit = MAX_TEXT.min(*text_budget);
-        let contents = text(pack.file(path, limit)?, limit)?;
+        let contents = bytes(pack.file(path, limit)?, limit)?;
         *text_budget -= contents.len() as u64;
-        text_files.insert(path.as_str(), contents);
+        text_files.insert(path.as_str(), mosaic_sfz::sfz_text(&contents));
     }
     let mut included = BTreeSet::new();
     let mut top = Vec::new();

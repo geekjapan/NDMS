@@ -7,7 +7,7 @@ use std::fmt::Write;
 use std::hash::{BuildHasher, RandomState};
 use std::io::Read;
 
-use ndms_instruments::mosaic_sfz::{SfzSummary, convert_sfz};
+use ndms_instruments::mosaic_sfz::{SfzSummary, convert_sfz, sfz_text};
 use ndms_instruments::soundfont::{
     MAX_SF2_INPUT_BYTES, Sf2Preset, Sf2PresetSelector, prepare_mosaic_soundfont, soundfont_presets,
 };
@@ -448,8 +448,7 @@ pub(super) fn prepare(
     let mut read_text = |file| -> Result<String, String> {
         let data = read_file(file, remaining)?;
         remaining -= data.len();
-        let text = String::from_utf8(data).map_err(|_| "SFZ source must use UTF-8 text.")?;
-        Ok(text.trim_start_matches('\u{feff}').to_owned())
+        Ok(sfz_text(&data))
     };
     let text = read_text(file)?;
     update(Update::Read(1, text.len() as u64));

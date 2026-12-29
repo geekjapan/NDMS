@@ -1219,7 +1219,7 @@ fn check_rack_import(kind: ndms_racks::RackKind, outer_chain: Option<usize>) {
             },
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    editor.show(ui, &session, target, &[], &mut commands, &[], None);
+                    editor.show(ui, &session, target, &[], &mut commands, Live::default());
                 });
             },
         )

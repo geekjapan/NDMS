@@ -224,9 +224,9 @@ impl MosaicLayout {
                     });
                 }
                 Some("report") => {
-                    layout.missing_on_import = fields
+                    layout.missing_on_import += fields
                         .find_map(|field| field.strip_prefix("miss=")?.parse().ok())
-                        .unwrap_or_default();
+                        .unwrap_or(0usize);
                 }
                 Some("group") => {
                     names.push(label(fields.find_map(|field| field.strip_prefix("name="))))
@@ -528,12 +528,6 @@ fn zone_file<'a>(fields: impl Iterator<Item = &'a str>) -> Option<usize> {
     usize::try_from(number_field(fields, "f", -1.0) as i32).ok()
 }
 
-/// The file that a `zone` line plays, counted from the first `file` line.
-pub fn mosaic_zone_file(line: &str) -> Option<usize> {
-    let mut fields = line.split_ascii_whitespace();
-    (fields.next() == Some("zone")).then(|| zone_file(fields))?
-}
-
 /// The lines that Nota keeps. It leaves out a file without a path and a zone whose file is not
 /// in the program (MosaicProgram.cpp 71-116), so the n-th `zone` line here is the n-th zone.
 pub fn mosaic_program_lines(text: &str) -> impl Iterator<Item = &str> {
@@ -550,6 +544,62 @@ pub fn mosaic_program_lines(text: &str) -> impl Iterator<Item = &str> {
             _ => true,
         }
     })
+}
+
+/// Point each `file` record at its project sample, in order. A file without one could not be read:
+/// leave it out with its zones and count them, as an import does. The others still play, as in Nota
+/// (MosaicProgram.cpp 163-233).
+pub fn mosaic_program_with_samples(text: &str, samples: &[Option<usize>]) -> String {
+    use std::fmt::Write;
+
+    let mut kept = 0;
+    let files: Vec<_> = samples
+        .iter()
+        .map(|sample| {
+            sample.map(|_| {
+                kept += 1;
+                kept - 1
+            })
+        })
+        .collect();
+    let mut program = String::with_capacity(text.len());
+    let mut samples = samples.iter();
+    let mut missing = 0;
+    for line in mosaic_program_lines(text) {
+        let mut fields = line.split_ascii_whitespace();
+        match fields.next() {
+            Some("file") => {
+                if let Some(Some(sample)) = samples.next() {
+                    writeln!(program, "file {MOSAIC_SAMPLE_PREFIX}{sample}").unwrap();
+                }
+            }
+            Some("zone") => {
+                let old = zone_file(fields.clone());
+                let Some(file) = old.and_then(|file| *files.get(file)?) else {
+                    missing += 1;
+                    continue;
+                };
+                if old == Some(file) {
+                    writeln!(program, "{line}").unwrap();
+                    continue;
+                }
+                program.push_str("zone");
+                for field in fields {
+                    if field.starts_with("f=") {
+                        write!(program, " f={file}").unwrap();
+                    } else {
+                        write!(program, " {field}").unwrap();
+                    }
+                }
+                program.push('\n');
+            }
+            _ => writeln!(program, "{line}").unwrap(),
+        }
+    }
+    if missing > 0 {
+        writeln!(program, "report miss={missing}").unwrap();
+    }
+    program
 }
 
 impl Program {

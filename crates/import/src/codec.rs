@@ -155,6 +155,13 @@ pub fn decode_file(file: File) -> Result<(Audio, u16), ImportError> {
     Ok((decoded.audio, decoded.metadata.channels))
 }
 
+/// Decode an opened file that the user chose, with an in-memory frame budget.
+/// A damaged file yields the frames that can be read.
+pub fn decode_import(file: File, max_frames: usize) -> Result<(Audio, u16), ImportError> {
+    let decoded = decode_blocks(AudioBlocks::open_import(file)?, max_frames, || false)?;
+    Ok((decoded.audio, decoded.metadata.channels))
+}
+
 /// Decode the first `max_seconds` of mono or stereo WAV, AIFF, FLAC or MP3 as mono float32 WAV.
 /// Reject a prefix whose PCM payload exceeds `max_pcm_bytes` (excluding the RIFF header).
 /// A damaged file yields the frames that can be read.

@@ -136,7 +136,22 @@ impl Dependencies<'_> {
         let open = |path: &PathBuf| ndms_project::windows_files::open_dependency(&self.root, path);
         #[cfg(not(windows))]
         let open = |path: &PathBuf| open_file(path);
-        self.selected.get(name).map(open).transpose()
+        // Nota finds a name in another case (SfzImporter.cs FindFile). Take it from the selected
+        // files only when one of them matches.
+        let folded = || {
+            let name = name.to_lowercase();
+            let mut matches = self
+                .selected
+                .iter()
+                .filter(|(selected, _)| selected.to_lowercase() == name);
+            let (_, path) = matches.next()?;
+            matches.next().is_none().then_some(path)
+        };
+        self.selected
+            .get(name)
+            .or_else(folded)
+            .map(open)
+            .transpose()
     }
 }
 

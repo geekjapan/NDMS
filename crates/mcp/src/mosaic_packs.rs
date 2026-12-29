@@ -113,55 +113,21 @@ pub struct MosaicPresetPlan {
 }
 
 impl MosaicPresetPlan {
-    /// Leave out the zones of the samples that could not be read, and count them as an import
-    /// does. The rest of the preset still plays, as in Nota (MosaicProgram.cpp 163-233).
+    /// Keep the samples that could be read. The program counts the zones of the others.
     pub fn with_readable<T>(mut self, samples: Vec<Option<T>>) -> (Self, Vec<T>) {
-        if samples.iter().all(Option::is_some) {
-            return (self, samples.into_iter().flatten().collect());
+        if samples.iter().any(Option::is_none) {
+            let mut left = 0..;
+            let slots: Vec<_> = samples
+                .iter()
+                .map(|sample| sample.as_ref().and_then(|_| left.next()))
+                .collect();
+            self.program = self
+                .program
+                .map(|program| ndms_instruments::mosaic_program_with_samples(&program, &slots));
+            let mut slots = slots.iter();
+            self.sample_paths
+                .retain(|_| slots.next().is_some_and(Option::is_some));
         }
-        let mut left = 0;
-        let slots: Vec<_> = samples
-            .iter()
-            .map(|sample| {
-                sample.as_ref()?;
-                left += 1;
-                Some(left - 1)
-            })
-            .collect();
-        let slot = |file: usize| slots.get(file).copied().flatten();
-        if let Some(program) = self.program.take() {
-            let mut text = String::new();
-            let mut files = 0;
-            let mut missing = 0;
-            for line in program.lines() {
-                if line.starts_with("file ") {
-                    if let Some(slot) = slot(files) {
-                        writeln!(text, "file {MOSAIC_SAMPLE_PREFIX}{slot}").unwrap();
-                    }
-                    files += 1;
-                } else if let Some(file) = ndms_instruments::mosaic_zone_file(line) {
-                    let Some(slot) = slot(file) else {
-                        missing += 1;
-                        continue;
-                    };
-                    text.push_str("zone");
-                    for field in line.split_ascii_whitespace().skip(1) {
-                        if field.starts_with("f=") {
-                            write!(text, " f={slot}").unwrap();
-                        } else {
-                            write!(text, " {field}").unwrap();
-                        }
-                    }
-                    text.push('\n');
-                } else {
-                    writeln!(text, "{line}").unwrap();
-                }
-            }
-            writeln!(text, "report miss={missing}").unwrap();
-            self.program = Some(text);
-        }
-        let mut kept = samples.iter().map(Option::is_some);
-        self.sample_paths.retain(|_| kept.next().unwrap_or(false));
         (self, samples.into_iter().flatten().collect())
     }
 }

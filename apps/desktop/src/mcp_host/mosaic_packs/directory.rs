@@ -338,8 +338,12 @@ fn regular_file(directory: &File, name: &str, max_bytes: u64) -> io::Result<File
 }
 
 pub(super) fn text(file: File, max_bytes: u64) -> io::Result<String> {
-    let mut content = String::new();
-    file.take(max_bytes + 1).read_to_string(&mut content)?;
+    String::from_utf8(bytes(file, max_bytes)?).map_err(|_| invalid())
+}
+
+pub(super) fn bytes(file: File, max_bytes: u64) -> io::Result<Vec<u8>> {
+    let mut content = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut content)?;
     if content.len() as u64 > max_bytes {
         return Err(invalid());
     }
