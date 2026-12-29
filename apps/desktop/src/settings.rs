@@ -1269,6 +1269,7 @@ impl Language {
             "Settings: Audio output and MIDI ports" => "設定：音声出力と MIDI ポート",
             "Command palette…" => "コマンドパレット…",
             "Settings: Shortcuts" => "設定：ショートカット",
+            "Tool finished" => "ツールを実行しました",
             crate::FINISH_RECORDING => {
                 "録音を終了してから、プロジェクトや再生位置を変更してください。"
             }
