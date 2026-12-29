@@ -1543,6 +1543,9 @@ impl Language {
             "This colour is too close to a record, mute, solo or meter colour." => {
                 "録音、ミュート、ソロ、メーターの色と似すぎています。"
             }
+            "This colour is too dark or too light to read in every theme." => {
+                "暗すぎるか明るすぎるため、一部のテーマで読みにくくなります。"
+            }
 
             "General" => "一般",
             "Phrase lines" => "フレーズ区切り線",
