@@ -51,7 +51,7 @@ fn every_shipped_parameter_preset_is_listed_under_its_device() {
                 ("bass", 7, 25),
                 ("pendulum", 8, 28),
                 ("operator", 9, 25),
-                ("grain", 10, 6),
+                ("grain", 10, 27),
                 ("flux", 11, 25),
                 ("monolith", 13, 20),
                 ("pentad", 14, 40),

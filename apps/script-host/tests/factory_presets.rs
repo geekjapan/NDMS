@@ -146,7 +146,7 @@ fn factory_warnings_have_no_edits_or_identity_changes() {
             const trackId = nota.get_overview().tracks[0].id;
             return [
                 nota.apply_factory_preset({id: '/tmp/foreign-preset.json'}),
-                nota.apply_factory_preset({id: 'grain/Warm Ensemble'}),
+                nota.apply_factory_preset({id: 'grain/Unknown Source'}),
                 nota.apply_factory_preset({id: 'util/Init', targetTrackId: 0}),
                 nota.apply_factory_preset({id: 'util/Init'}),
                 nota.apply_factory_preset_in_place({id: 'synth/Glass Pad', trackId, deviceIndex: 0}),

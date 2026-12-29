@@ -112,3 +112,64 @@ fn digital_bits_has_discrete_stereo_bursts_and_silent_gaps() {
     assert!(audio.frames.iter().any(|[l, r]| (l - r).abs() > 0.02));
     assert!(audio.frames.iter().flatten().all(|v| v.abs() <= 0.89));
 }
+
+#[test]
+fn every_source_renders_distinct_bounded_pcm_and_switches_in_place() {
+    let mut seen = Vec::new();
+    let mut ids = std::collections::BTreeSet::new();
+    let mut session = session();
+    let track = session.track_id(0).unwrap();
+    for preset in factory_catalog() {
+        let Some(source) = preset.grain_source else {
+            continue;
+        };
+        if seen.contains(&source) {
+            continue;
+        }
+        seen.push(source);
+        apply(&mut session, &preset.id);
+        let sampler = &session.document().manifest()["tracks"][0]["instrument"]["sampler"];
+        assert_eq!(GrainSource::from_sampler(sampler), Some(source));
+        let info = session
+            .sample_instrument_info(track, SampleInstrumentKind::Grain)
+            .unwrap()
+            .unwrap();
+        assert!(
+            ids.insert(info.sample_id),
+            "duplicate PCM for {}",
+            source.name()
+        );
+        let (asset, root) = source.prepare().unwrap();
+        assert_eq!((info.root, info.frames), (root, asset.audio().frames.len()));
+        assert_eq!((info.channels, info.sample_rate), (2, 48000));
+        let frames = &asset.audio().frames;
+        assert!((120_000..=384_000).contains(&frames.len()));
+        assert!(
+            frames.iter().flatten().all(|v| v.abs() <= 0.89),
+            "{}",
+            source.name()
+        );
+        assert!(
+            frames.iter().flatten().any(|v| v.abs() > 0.1),
+            "{}",
+            source.name()
+        );
+    }
+    assert_eq!(seen.len(), 14);
+}
+
+#[test]
+fn source_replacement_restores_asset_pitch_controls_and_rendered_audio_on_undo() {
+    let mut session = session();
+    apply(&mut session, "grain/Warm Ensemble");
+    let ensemble = audition(&session);
+    let before = session.document().manifest().clone();
+    apply(&mut session, "grain/Bit Rain");
+    let after = audition(&session);
+    assert_ne!(ensemble, after);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    assert_eq!(audition(&session), ensemble);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(audition(&session), after);
+}
