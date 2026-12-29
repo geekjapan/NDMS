@@ -2815,3 +2815,54 @@ fn f0495_auto_expand_keeps_multiple_clips_on_their_own_tracks_and_cancels_cleanl
     roll.session.redo(roll.session.stamp()).unwrap();
     assert_eq!(roll.session.document().manifest(), &after);
 }
+
+#[test]
+fn f0495_auto_expand_draw_targets_the_active_clip_and_preserves_the_preference() {
+    let mut roll = selected_roll(false, false);
+    let before = roll.session.document().manifest().clone();
+    let (canvas, _) = grid(&mut roll);
+    assert!(roll.control("Clip").1.is_empty());
+    assert!(roll.control("Auto expand").1.is_empty());
+    let saved = serde_json::to_string(&roll.editor.clip_panel).unwrap();
+    roll.editor.clip_panel = serde_json::from_str(&saved).unwrap();
+    let start = at(canvas, 6.5, 61);
+    roll.click(start, Modifiers::NONE);
+    let edits = roll.click(start, Modifiers::NONE);
+    roll.apply(&edits);
+    close(&roll.notes(0)[2]["start"], 4.5);
+    let after = roll.session.document().manifest().clone();
+    let clips = &after["tracks"][0]["midiClips"];
+    close(
+        &clips[0]["lengthBeats"],
+        4.5 + roll.notes(0)[2]["length"].as_f64().unwrap(),
+    );
+    assert_eq!(clips[1], before["tracks"][0]["midiClips"][1]);
+    roll.undo();
+    assert_eq!(roll.session.document().manifest(), &before);
+    roll.session.redo(roll.session.stamp()).unwrap();
+    assert_eq!(roll.session.document().manifest(), &after);
+}
+
+#[test]
+fn f0138_triplet_q_falls_back_inside_the_clip_and_skips_a_trimmed_note() {
+    let mut roll = Roll::with_note_fixture(false, |notes| {
+        notes[1]["start"] = json!(3.85);
+        notes[1]["length"] = json!(0.5);
+        notes[2]["start"] = json!(3.45);
+        notes[2]["length"] = json!(0.4);
+    });
+    let before = roll.session.document().manifest().clone();
+    roll.editor.clip_panel.quantize_step = 4;
+    roll.editor.clip_panel.quantize_triplet = true;
+    roll.click(roll.at(3.65, 62), Modifiers::NONE);
+    roll.click(roll.at(3.95, 58), Modifiers::SHIFT);
+    let edits = key(&mut roll, Key::Q, Modifiers::NONE);
+    roll.apply(&edits);
+    close(&roll.notes(0)[2]["start"], 8. / 3.);
+    assert_eq!(
+        roll.notes(0)[1],
+        before["tracks"][0]["midiClips"][0]["notes"][1]
+    );
+    roll.undo();
+    assert_eq!(roll.session.document().manifest(), &before);
+}

@@ -112,7 +112,9 @@ impl Handle {
             // Keep every release beat fixed. The first member reaching a boundary stops the group.
             for member in &selected {
                 let note = member.note;
-                let first = if clips.multi() {
+                let first = if clips.expand {
+                    -member.clip.target.clip.start
+                } else if clips.multi() {
                     member.clip.source_bounds().start
                 } else {
                     0.
@@ -133,11 +135,11 @@ impl Handle {
             let note = member.note;
             let length = note.end - note.start;
             let (start, next) = if left {
-                let start = (note.start + delta).max(0.);
+                let start = note.start + delta;
                 (start, note.end - start)
             } else {
                 let change = delta.max((min_length - length).min(0.));
-                let next = if editor.expanding(clips) {
+                let next = if clips.expand {
                     length + change
                 } else if let Some(next) = clip_set::resized_length(member, change) {
                     next
@@ -192,7 +194,6 @@ impl Handle {
                     additions: Vec::new(),
                 }),
         );
-        editor.grow_for_notes(clips, &mut edits);
         edits
     }
 }

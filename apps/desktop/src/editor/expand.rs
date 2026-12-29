@@ -1,93 +1,108 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Arrangement MIDI auto expansion follows Nota PianoRollView.cs at ea4778c2.
+// Arrangement MIDI auto expansion follows Nota PianoRollView.cs and MainWindow.Detail.cs at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 use super::*;
+use std::collections::BTreeMap;
 
-impl Editor {
-    pub(super) fn can_expand(clips: &ClipSet<'_>) -> bool {
-        let c = clips.active;
-        !clips.multi()
-            && !c.locked
-            && c.target.session_slot.is_none()
-            && c.source.is_none()
-            && c.target.data["loop"].is_null()
-    }
-
-    pub(super) fn expanding(&self, clips: &ClipSet<'_>) -> bool {
-        self.clip_panel.expand_notes && Self::can_expand(clips)
-    }
-
-    // Work on the original local beat axis until the gesture is complete.
-    // Trimming the left edge shifts all existing notes, controllers and envelopes
-    // together. Only the newly authored positions need the same correction here.
-    pub(super) fn grow_for_notes(&self, clips: &ClipSet<'_>, edits: &mut Vec<Command>) {
-        if edits.is_empty() || !self.expanding(clips) {
+impl ClipSet<'_> {
+    // Trim first so retained notes, controllers and envelopes stay on the
+    // arrangement timeline. Rebase authored starts only in their own clip.
+    pub(super) fn grow_for_notes(&self, edits: &mut Vec<Command>) {
+        if edits.is_empty() || !self.expand {
             return;
         }
-        let active = clips.active;
-        let clip = active.target.id;
-        let mut left = 0_f64;
-        let mut right = clips.length;
+        let active = self.active.target.id;
+        let mut spans = BTreeMap::new();
+        let mut include = |clip: ClipId, start: f64, length: f64| {
+            let span = spans.entry(clip).or_insert(0.0_f64..0.0_f64);
+            span.start = span.start.min(start);
+            span.end = span.end.max(start + length);
+        };
+        let mut changed = BTreeMap::new();
         for edit in edits.iter() {
             match edit {
                 Command::CreateNote {
-                    clip: id,
+                    clip,
                     start,
                     length,
                     ..
-                } if *id == clip => {
-                    left = left.min(*start);
-                    right = right.max(*start + length);
-                }
+                } => include(*clip, *start, *length),
                 Command::AppendMidiNotes { notes, .. } => {
                     for note in notes {
-                        left = left.min(note.start);
-                        right = right.max(note.start + note.length);
+                        include(active, note.start, note.length);
                     }
                 }
-                Command::PasteNotes { notes, .. } => {
+                Command::PasteNotes { clip, notes, .. } => {
                     for note in notes {
-                        right = right.max(note.start + note.length);
+                        include(*clip, note.start, note.length);
                     }
+                }
+                Command::MoveNote { note, start } | Command::DuplicateNote { note, start } => {
+                    changed.entry(*note).or_insert((None, None)).0 = Some(*start);
                 }
                 Command::SetNoteLength { note, length } => {
-                    if let Some(n) = clips.note(*note) {
-                        right = right.max(n.note.start + length);
-                    }
+                    changed.entry(*note).or_insert((None, None)).1 = Some(*length);
                 }
                 Command::TrimMidiClipStart { .. } | Command::ResizeMidiClip { .. } => return,
                 _ => {}
             }
         }
-        if left < 0. {
-            for edit in edits.iter_mut() {
-                match edit {
-                    Command::CreateNote { start, .. } => *start -= left,
-                    Command::AppendMidiNotes { notes, .. } => {
-                        for note in notes {
-                            note.start -= left;
-                        }
-                    }
-                    _ => {}
-                }
+        // Dragging the left handle changes both fields. Only the final span counts.
+        for (id, (start, length)) in changed {
+            if let Some(n) = self.note(id) {
+                include(
+                    n.clip.target.id,
+                    start.unwrap_or(n.note.start),
+                    length.unwrap_or(n.note.end - n.note.start),
+                );
             }
-            edits.insert(
-                0,
-                Command::TrimMidiClipStart {
-                    clip,
-                    start_beat: (active.target.clip.start + left).max(0.),
-                },
-            );
         }
-        if right > clips.length + 1e-9 {
-            edits.insert(
-                usize::from(left < 0.),
-                Command::ResizeMidiClip {
+        let mut edges = Vec::new();
+        for owner in &self.clips {
+            let clip = owner.target.id;
+            let Some(span) = spans.get_mut(&clip) else {
+                continue;
+            };
+            let original = owner.target.clip;
+            span.start = span.start.max(-original.start);
+            if span.start < 0. {
+                edges.push(Command::TrimMidiClipStart {
                     clip,
-                    length_beats: right - left,
-                },
-            );
+                    start_beat: original.start + span.start,
+                });
+            }
+            if span.end > original.end - original.start + 1e-9 {
+                edges.push(Command::ResizeMidiClip {
+                    clip,
+                    length_beats: span.end - span.start,
+                });
+            }
         }
+        if edges.is_empty() {
+            return;
+        }
+        for edit in edits.iter_mut() {
+            match edit {
+                Command::CreateNote { clip, start, .. } => *start -= spans[clip].start,
+                Command::AppendMidiNotes { notes, .. } => {
+                    for note in notes {
+                        note.start -= spans[&active].start;
+                    }
+                }
+                Command::PasteNotes { clip, notes, .. } => {
+                    for note in notes {
+                        note.start -= spans[clip].start;
+                    }
+                }
+                Command::MoveNote { note, start } | Command::DuplicateNote { note, start } => {
+                    if let Some(n) = self.note(*note) {
+                        *start -= spans[&n.clip.target.id].start;
+                    }
+                }
+                _ => {}
+            }
+        }
+        edits.splice(..0, edges);
     }
 }

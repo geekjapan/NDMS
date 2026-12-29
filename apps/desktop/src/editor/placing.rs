@@ -130,7 +130,7 @@ impl Editor {
         let delta = pos - held.pos;
         let a = held.anchor;
         let n = &mut held.current;
-        let bounds = if self.expanding(clips) {
+        let bounds = if clips.expand {
             -owner.target.clip.start..f64::INFINITY
         } else {
             owner.source_bounds()
@@ -192,7 +192,7 @@ impl Editor {
                 self.roll_sound = Some((owner.target.track.number - 1, n.pitch, n.velocity as f32));
             }
             let mut edits = vec![command];
-            self.grow_for_notes(clips, &mut edits);
+            clips.grow_for_notes(&mut edits);
             self.multi_clip.set_preview(stamp, edits);
             self.held = Some(held);
         }

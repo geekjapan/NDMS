@@ -825,7 +825,7 @@ impl Editor {
         self.multi_clip.track = track_scope;
         if let Some(clips) = &clips {
             if let Some(origin) = self.follow_origin.replace(clips.origin)
-                && (self.follow_end > 0.0 || (self.expanding(clips) && !changed_target))
+                && (self.follow_end > 0.0 || (clips.expand && !changed_target))
                 && clips.multi() == self.multi_clip.shared_axis
             {
                 self.first += origin - clips.origin;
@@ -1112,7 +1112,7 @@ impl Editor {
             {
                 self.tools.select_created(*dest);
             }
-            self.grow_for_notes(clips, &mut commands);
+            clips.grow_for_notes(&mut commands);
         }
         self.finish_placement(
             session.stamp(),
@@ -2222,13 +2222,14 @@ impl Editor {
         if !cancelled {
             self.capture_note_press(&response, canvas, target.session.stamp());
         }
-        // Copies follow the same linked-source and clip boundary rules on either axis.
+        // Copying and growing a clip use the same drag rules on both axes.
         if self.multi_clip.dragging()
             || (drag_started
                 && hit.is_some()
-                && self
-                    .note_press
-                    .is_some_and(|(_, m)| m.command || m.ctrl || m.mac_cmd))
+                && (clips.expand
+                    || self
+                        .note_press
+                        .is_some_and(|(_, m)| m.command || m.ctrl || m.mac_cmd)))
         {
             self.multi_note_input(
                 ui,
@@ -2441,6 +2442,8 @@ impl Editor {
                 Some(DUPLICATE_STALE)
             } else if gesture || !out.is_empty() {
                 Some("Finish the current note edit before duplicating.")
+            } else if clips.expand {
+                self.duplicate_roll_notes(clips, out).err()
             } else {
                 self.duplicate_notes(target, ids, out).err()
             };
@@ -2472,6 +2475,10 @@ impl Editor {
                         self.first = event.start.max(0.0);
                     }
                 }
+            }
+            if clips.expand && self.note.is_some() {
+                self.multi_keys(ui, clips, grid, out);
+                return;
             }
             if let Some(note) = self.note {
                 let original = &notes[self.note_index];
@@ -2657,7 +2664,7 @@ impl Editor {
                 *end = previous_end;
             }
         }
-        let original_ids = overwrite::duplicate(target, ids, &destinations, &mut commands)?;
+        let original_ids = overwrite::duplicate(target, ids, &destinations, false, &mut commands)?;
         self.note_copy = Some(PendingNoteCopy {
             before: target.session.stamp(),
             original_ids,
@@ -2743,20 +2750,7 @@ impl Editor {
     ) -> Option<Command> {
         let beat = grid.beat(pointer.x);
         let pitch = grid.pitch(pointer.y);
-        if self.expanding(clips) {
-            let target = clips.active.target;
-            let start = self.snap(target, beat).max(-target.clip.start);
-            let (length, velocity) = self
-                .draw_defaults
-                .unwrap_or_else(|| (self.edit_grid(target).step(target.clip.start + start), 0.8));
-            Some(Command::CreateNote {
-                clip: target.id,
-                pitch,
-                start,
-                length,
-                velocity,
-            })
-        } else if clips.multi() {
+        if clips.expand || clips.multi() {
             self.create_multi_note(clips, beat, pitch)
         } else {
             let local = clips.local_in_clip(clips.active, beat)?;
@@ -2955,9 +2949,9 @@ impl Editor {
             |ui, section, _| match section {
                 Section::Clip => {
                     self.midi_properties(ui, target, out, true);
-                    if Self::can_expand(clips) {
-                        ui.checkbox(&mut self.clip_panel.expand_notes,"Auto expand")
-                        .on_hover_text("Grow this MIDI clip when a note is drawn or stretched past an edge");
+                    if ClipSet::can_expand(&clips.clips) {
+                        ui.checkbox(&mut self.clip_panel.expand_notes, "Auto expand")
+                        .on_hover_text("Grow MIDI clips when notes are drawn, moved, copied or stretched past an edge");
                     }
                 }
                 Section::Notes => {

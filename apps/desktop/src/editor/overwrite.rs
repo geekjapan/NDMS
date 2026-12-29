@@ -62,9 +62,10 @@ fn resolve(
     target: SelectedClip<'_>,
     spans: &Spans,
     placed: &BTreeSet<usize>,
+    expand: bool,
 ) -> Result<Vec<(usize, f64)>, &'static str> {
     let check = |clip: &Value| {
-        if placed.is_empty() {
+        if placed.is_empty() && !expand {
             let length = midi_loop(clip)
                 .map_or_else(|| number(&clip["lengthBeats"], 0.), |region| region.end);
             if spans
@@ -133,12 +134,13 @@ pub(super) fn duplicate(
     target: SelectedClip<'_>,
     ids: &[NoteId],
     spans: &Spans,
+    expand: bool,
     edits: &mut Vec<Command>,
 ) -> Result<Vec<NoteId>, &'static str> {
     if ids.len() != array(&target.data["notes"]).len() {
         return Err(DUPLICATE_STALE);
     }
-    let cuts = resolve(target, spans, &BTreeSet::new())?;
+    let cuts = resolve(target, spans, &BTreeSet::new(), expand)?;
     apply_cuts(target, ids, &cuts, edits);
     let removed: BTreeSet<_> = cuts
         .iter()
@@ -198,7 +200,7 @@ impl Editor {
                     span.1 = end;
                 }
             }
-            let Ok(cuts) = resolve(clip.target, &spans, &placed) else {
+            let Ok(cuts) = resolve(clip.target, &spans, &placed, false) else {
                 self.duplicate_feedback =
                     Some("Cannot resolve overlapping notes. Check linked clip timing.");
                 continue;

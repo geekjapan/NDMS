@@ -109,6 +109,7 @@ pub(super) struct ClipSet<'a> {
     track_mode: bool,
     pub(super) origin: f64,
     pub(super) bar_beats: f64,
+    pub(super) expand: bool,
     pub(super) length: f64,
 }
 
@@ -127,6 +128,7 @@ impl<'a> ClipSet<'a> {
                 active,
                 references: Vec::new(),
                 track_mode: false,
+                expand: false,
                 origin: primary.clip.start,
                 bar_beats,
                 length: primary.clip.end - primary.clip.start,
@@ -229,6 +231,7 @@ impl<'a> ClipSet<'a> {
             (primary.clip.start, source_length(primary))
         };
         Some(Self {
+            expand: editor.clip_panel.expand_notes && Self::can_expand(&clips),
             clips,
             active,
             references,
@@ -237,6 +240,13 @@ impl<'a> ClipSet<'a> {
             bar_beats,
             length,
         })
+    }
+
+    // A left trim would detach a linked source or alter loop phase.
+    pub(super) fn can_expand(clips: &[OpenClip<'_>]) -> bool {
+        clips
+            .iter()
+            .all(|c| c.locked || c.target.session_slot.is_none() && c.accepts_transfer())
     }
 
     pub(super) fn multi(&self) -> bool {
@@ -438,6 +448,14 @@ impl<'a> ClipSet<'a> {
 
     pub(super) fn placement(&self, editor_beat: f64) -> Option<Placement<'a>> {
         let active = self.active;
+        if self.expand {
+            let beat = self.origin + editor_beat;
+            return (beat >= 0.).then_some(Placement {
+                clip: active,
+                source_start: beat - active.target.clip.start,
+                remaining: f64::INFINITY,
+            });
+        }
         if !self.multi() {
             return self
                 .local_in_clip(active, editor_beat)
@@ -530,6 +548,9 @@ impl<'a> ClipSet<'a> {
         let from = member.clip;
         let note = member.note;
         let start = note.start + delta;
+        if self.expand {
+            return Some((from, start.max(-from.target.clip.start)));
+        }
         let length = note.end - note.start;
         let source = from.source_bounds();
         if (source.start - EPS..source.end - EPS).contains(&start) {
@@ -559,6 +580,9 @@ impl<'a> ClipSet<'a> {
 
     fn move_range(&self, member: RollNote<'a>) -> Range<f64> {
         let clip = member.clip;
+        if self.expand {
+            return (-clip.target.clip.start - member.note.start).min(0.)..f64::INFINITY;
+        }
         let mut source = clip.source_bounds();
         if clip.accepts_transfer() {
             let reach = self.reach(clip);
@@ -1395,6 +1419,7 @@ impl Editor {
             if stopped {
                 out.extend(edits);
             } else {
+                clips.grow_for_notes(&mut edits);
                 self.multi_clip.set_preview(stamp, edits);
             }
         }
@@ -1442,7 +1467,7 @@ impl Editor {
         }
     }
 
-    fn multi_keys(
+    pub(super) fn multi_keys(
         &mut self,
         ui: &Ui,
         clips: &ClipSet<'_>,
@@ -1509,11 +1534,17 @@ impl Editor {
                 out.extend(members.iter().filter_map(|&member| {
                     Some(Command::SetNoteLength {
                         note: member.id,
-                        length: resized_length(member, step * direction)?,
+                        length: if clips.expand && direction > 0. {
+                            member.note.end - member.note.start + step
+                        } else {
+                            resized_length(member, step * direction)?
+                        },
                     })
                 }));
             } else if roll_arrow(ui, Modifiers::NONE, key) {
-                let delta = if self.grid_settings.snap {
+                let delta = if clips.expand && self.grid_settings.snap {
+                    edit.step(absolute) * direction
+                } else if self.grid_settings.snap {
                     edit.nudge(absolute, direction) - absolute
                 } else {
                     0.125 * direction
@@ -1614,7 +1645,7 @@ impl Editor {
         }
     }
 
-    fn duplicate_roll_notes(
+    pub(super) fn duplicate_roll_notes(
         &mut self,
         clips: &ClipSet<'_>,
         out: &mut Vec<Command>,
@@ -1686,7 +1717,8 @@ impl Editor {
                     return Err(DUPLICATE_OVERLAP);
                 }
             }
-            let original_ids = overwrite::duplicate(clip.target, clip.ids, &spans, &mut commands)?;
+            let original_ids =
+                overwrite::duplicate(clip.target, clip.ids, &spans, clips.expand, &mut commands)?;
             pending.push((id, original_ids, values));
         }
         self.multi_clip.copy = Some(PendingCopies {
@@ -1750,6 +1782,13 @@ pub(super) fn paint_pitch(
     end: f64,
     pitch: u8,
 ) {
+    if clips.expand {
+        let offset = clip.target.clip.start - clips.origin;
+        if grid.visible_pitch(pitch) {
+            paint_note_preview(painter, grid.note_rect(start + offset, end + offset, pitch));
+        }
+        return;
+    }
     for (offset, range) in clips.slices(clip, grid) {
         if let Some(rect) = note_rect(grid, start, end, pitch, offset, &range) {
             paint_note_preview(painter, rect);
