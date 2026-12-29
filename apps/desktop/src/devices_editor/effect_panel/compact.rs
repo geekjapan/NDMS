@@ -28,6 +28,7 @@ pub(super) fn layout(kind: u32) -> Option<Draw> {
         9 => orbit::small,
         11 => beat_repeat::small,
         26 => super::vocoder::small,
+        29 => super::fusion::small,
         _ => return None,
     })
 }
@@ -59,6 +60,7 @@ pub(super) enum Scale {
     Linear(f64, f64),
     Log(f64, f64),
     ChamberDry,
+    FusionLevel,
 }
 
 pub(super) const PERCENT: Scale = Scale::Linear(100.0, 0.0);
@@ -67,6 +69,7 @@ impl Scale {
     fn display(self, raw: f64) -> f64 {
         match self {
             Self::Native => raw,
+            Self::FusionLevel => raw * 72. - 60.,
             Self::ChamberDry => 20.0 * (2.0 * raw * raw).max(1e-5).log10(),
             Self::Linear(factor, offset) => raw * factor + offset,
             Self::Log(min, max) => min * (max / min).powf(raw),
@@ -76,6 +79,7 @@ impl Scale {
     fn raw(self, value: f64) -> f64 {
         match self {
             Self::Native => value,
+            Self::FusionLevel => (value + 60.) / 72.,
             Self::ChamberDry if value <= -100.0 => 0.0,
             Self::ChamberDry => (0.5 * 10_f64.powf(value / 20.0)).sqrt(),
             Self::Linear(factor, offset) => (value - offset) / factor,
@@ -150,14 +154,20 @@ impl Controls {
             let scope = Scope::new(ui, panel.card.id, panel.stamp);
             let nav = scope.before_number(ui, ui.id().with(("compact-number", index)));
             ui.push_id((index, panel.stamp.revision), |ui| {
-                if matches!(scale, Scale::ChamberDry) {
-                    ui.style_mut().number_formatter = egui::style::NumberFormatter::new(|db, _| {
-                        if db <= -99.0 {
-                            "−∞".into()
-                        } else {
-                            format!("{db:.1}")
-                        }
-                    });
+                if matches!(scale, Scale::ChamberDry | Scale::FusionLevel) {
+                    let floor = if matches!(scale, Scale::FusionLevel) {
+                        -60. + 0.001 * 72.
+                    } else {
+                        -99.
+                    };
+                    ui.style_mut().number_formatter =
+                        egui::style::NumberFormatter::new(move |db, _| {
+                            if db <= floor {
+                                "−∞".into()
+                            } else {
+                                format!("{db:.1}")
+                            }
+                        });
                 }
                 let (commit, response, touch) = mixer::number_response_with_unit(
                     ui,

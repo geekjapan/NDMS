@@ -45,6 +45,7 @@ fn compact_cards_switch_via_header_and_edit_their_sound_control() {
         (9, 8, "Phase °", 4, 90.0, 0.25),
         (11, 20, "Gate /16", 5, 7.0, 0.4375),
         (26, 15, "Formant st", 4, 6.0, 0.75),
+        (29, 38, "Dry/wet %", 37, 37.0, 0.37),
     ] {
         let ctx = editor::test_context();
         ctx.enable_accesskit();
