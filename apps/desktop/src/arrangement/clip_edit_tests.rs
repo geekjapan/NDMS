@@ -108,7 +108,7 @@ impl Harness {
     }
 
     fn history_and_save(&mut self, before: &Value) {
-        let after = self.manifest().clone();
+        let mut after = self.manifest().clone();
         assert_ne!(&after, before);
         self.app.dispatch(Action::Undo, &self.ctx);
         assert_eq!(self.manifest(), before);
@@ -118,6 +118,33 @@ impl Harness {
         let path = dir.path().join("arranged.nota");
         ndms_storage::save_as(self.workspace().session.document(), &path).unwrap();
         let reopened = ProjectDocument::open(&path).unwrap();
+        // Save As content-addresses the generated WAV. Verify the payload and
+        // require every reference in both views to resolve to that same file.
+        if after["tracks"][0]["audioClips"][0]["sample"] == "samples/input.wav" {
+            let saved = &reopened.manifest()["tracks"][0]["audioClips"][0]["sample"];
+            assert_eq!(
+                std::fs::read(reopened.resolve_sample(saved.as_str().unwrap()).unwrap()).unwrap(),
+                std::fs::read(
+                    self.workspace()
+                        .session
+                        .document()
+                        .resolve_sample("samples/input.wav")
+                        .unwrap()
+                )
+                .unwrap()
+            );
+            for clip in after["tracks"][0]["audioClips"].as_array_mut().unwrap() {
+                clip["sample"] = saved.clone();
+            }
+            if let Some(slots) = after["tracks"][0]
+                .get_mut("sessionSlots")
+                .and_then(Value::as_array_mut)
+            {
+                for slot in slots {
+                    slot["audio"]["sample"] = saved.clone();
+                }
+            }
+        }
         assert_eq!(reopened.manifest()["tracks"], after["tracks"]);
     }
 }
@@ -333,6 +360,68 @@ fn f0283_copy_to_session_finds_common_free_run_sorts_each_track_and_appends_scen
     ui.history_and_save(&before);
 }
 
+fn context_menu(ui: &mut Harness, point: Pos2) -> FullOutput {
+    let button = |pressed| Event::PointerButton {
+        pos: point,
+        button: PointerButton::Secondary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    ui.frame(vec![Event::PointerMoved(point), button(true)]);
+    ui.frame(vec![button(false)]);
+    ui.frame(vec![])
+}
+
+#[test]
+fn f0357_split_here_uses_the_grid_and_scope_of_the_clicked_clip() {
+    let mut ui = linked();
+    let before = ui.manifest().clone();
+    let p = bounds(control(&ui.frame(vec![]), "Source").1).center() + vec2(4., 0.);
+    let menu = context_menu(&mut ui, p);
+    click_control(&mut ui, &menu, "Split here");
+    for row in [2, 3] {
+        assert_eq!(spans(&ui, row), [(1., 3.), (3., 5.)]);
+    }
+    assert_eq!(spans(&ui, 4), [(0., 3.), (3., 6.)]);
+    assert_eq!(spans(&ui, 5), [(0., 6.)]);
+    ui.history_and_save(&before);
+}
+
+#[test]
+fn f0283_copy_to_scene_menu_targets_the_chosen_row_and_preserves_the_other_slots() {
+    let mut ui = Harness::new(48.);
+    let p = bounds(control(&ui.frame(vec![]), "Phrase").1).center();
+    let before = ui.manifest().clone();
+    let menu = context_menu(&mut ui, p);
+    assert!(!control(&menu, "Copy to Session").1.is_disabled());
+    let target = bounds(control(&menu, "Copy to scene").1).center();
+    ui.frame(vec![Event::PointerMoved(target)]);
+    let submenu = ui.frame(vec![]);
+    click_control(&mut ui, &submenu, "Scene 3");
+    let slots = &ui.manifest()["tracks"][0]["sessionSlots"];
+    assert_eq!(slots.as_array().unwrap().len(), 1);
+    assert_eq!(slots[0]["scene"], 2);
+    assert_eq!(
+        slots[0]["notes"],
+        before["tracks"][0]["midiClips"][0]["notes"]
+    );
+    ui.history_and_save(&before);
+}
+
+#[test]
+fn f0170_range_context_opens_silence_without_selecting_the_clip_underneath() {
+    let mut ui = Harness::new(48.);
+    let p = bounds(control(&ui.frame(vec![]), "Phrase").1).center();
+    let before = ui.manifest().clone();
+    ui.drag_selection(p - vec2(48., 0.), p + vec2(48., 0.), Modifiers::SHIFT);
+    let menu = context_menu(&mut ui, p);
+    assert!(!control(&menu, "Duplicate time").1.is_disabled());
+    click_control(&mut ui, &menu, "Insert silence");
+    assert_eq!(spans(&ui, 0), [(1., 2.), (4., 7.)]);
+    assert_eq!(spans(&ui, 2), [(1., 2.), (4., 7.)]);
+    ui.history_and_save(&before);
+}
+
 #[test]
 fn f0357_linked_toggle_and_delete_share_one_history_step_each() {
     let mut ui = linked();
@@ -369,5 +458,102 @@ fn f0170_delete_a_time_range_through_two_clips_preserves_their_outside_material(
     ui.chord(Modifiers::NONE, Key::Backspace);
     assert_eq!(spans(&ui, 0), [(1., 2.), (4., 5.)]);
     assert_eq!(spans(&ui, 2), [(1., 2.), (4., 5.)]);
+    ui.history_and_save(&before);
+}
+
+fn audio_project(configure: impl FnOnce(&mut Value)) -> (tempfile::TempDir, Harness) {
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let (dir, mut app) = clip_sample_tests::project_with(&ctx, |data| {
+        data["tracks"][0]["audioClips"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(1);
+        configure(data);
+    });
+    let workspace = app.workspace.as_mut().unwrap();
+    clip_sample_tests::load_trim_waveform(workspace);
+    workspace.arrangement.pixels_per_beat = 96.;
+    (
+        dir,
+        Harness {
+            app,
+            ctx,
+            screen: SCREEN,
+        },
+    )
+}
+
+#[test]
+fn f0283_audio_menu_sends_gain_pitch_warp_and_envelope_in_one_saved_edit() {
+    let (_dir, mut ui) = audio_project(|data| {
+        clip_sample_tests::warp_arrangement_clip(data);
+        let source = &mut data["tracks"][0]["audioClips"][0];
+        source["pitchSemitones"] = json!(3.);
+        source["volumeEnvelope"] = json!([{"beat":0.,"value":0.7},{"beat":0.5,"value":0.3}]);
+    });
+    let p = bounds(control(&ui.frame(vec![]), "Trimmed").1).center();
+    let before = ui.manifest().clone();
+    let menu = context_menu(&mut ui, p);
+    click_control(&mut ui, &menu, "Copy to Session");
+    let slot = &ui.manifest()["tracks"][0]["sessionSlots"][0];
+    assert_eq!(slot["scene"], 0);
+    assert_eq!(slot["name"], "Trimmed");
+    let source = &before["tracks"][0]["audioClips"][0];
+    for field in [
+        "gain",
+        "pitchSemitones",
+        "volumeEnvelope",
+        "warpEnabled",
+        "warpMarkers",
+        "warpPlayStart",
+        "warpPlayEnd",
+        "lengthFrames",
+        "sourceOffsetFrames",
+        "sample",
+    ] {
+        assert_eq!(slot["audio"][field], source[field], "{field}");
+    }
+    ui.history_and_save(&before);
+}
+
+#[test]
+fn f0357_audio_editor_split_cuts_a_midi_partner_at_the_same_beat_and_keeps_split_fades() {
+    let (_dir, mut ui) = audio_project(|data| {
+        data["tracks"][0]["groupId"] = json!(3);
+        data["tracks"][1]["groupId"] = json!(3);
+        data["tracks"][1]["midiClips"] =
+            json!([{"name":"Crossing","startBeat":0.,"lengthBeats":3.}]);
+        data["tracks"][3] = json!({"type":3,"editLink":true,"name":"Linked"});
+    });
+    ui.app.settings.current.classic = true;
+    ui.app.settings.current.fade_audio_on_split = true;
+    ui.app.editor_visible = true;
+    ui.app
+        .workspace
+        .as_mut()
+        .unwrap()
+        .arrangement
+        .selection
+        .as_mut()
+        .unwrap()
+        .clip = Some(0);
+    ui.app.playback.beat = 1.5;
+    let before = ui.manifest().clone();
+    let tree = ui.frame(vec![]);
+    let target = control(&tree, "Split").0;
+    ui.frame(vec![Event::AccessKitActionRequest(
+        egui::accesskit::ActionRequest {
+            target,
+            action: egui::accesskit::Action::Click,
+            data: None,
+        },
+    )]);
+    let audio = &ui.manifest()["tracks"][0]["audioClips"];
+    assert_eq!(audio[0]["lengthFrames"], 6000);
+    assert_eq!(audio[1]["lengthFrames"], 6000);
+    assert_eq!(audio[0]["sourceOffsetFrames"], 12000.);
+    assert!(audio[0]["adsr"]["release"].as_f64().unwrap() > 0.);
+    assert_eq!(spans(&ui, 1), [(0., 1.5), (1.5, 3.)]);
     ui.history_and_save(&before);
 }

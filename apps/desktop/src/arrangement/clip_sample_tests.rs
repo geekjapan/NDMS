@@ -16,7 +16,10 @@ fn project(ctx: &Context) -> (tempfile::TempDir, Desktop) {
     project_with(ctx, |_| {})
 }
 
-fn project_with(ctx: &Context, configure: impl FnOnce(&mut Value)) -> (tempfile::TempDir, Desktop) {
+pub(super) fn project_with(
+    ctx: &Context,
+    configure: impl FnOnce(&mut Value),
+) -> (tempfile::TempDir, Desktop) {
     let mut frames = vec![[0.125, 0.125]; 24_000];
     frames[6_000..12_000].fill([0.5, -0.125]);
     frames[12_000..18_000].fill([-0.25, 0.375]);
@@ -259,7 +262,7 @@ fn f0897_arrangement_drag_peeks_and_assigns_the_reversed_trim_in_one_undo() {
     assert!(!self::session(&app).can_undo());
 }
 
-fn warp_arrangement_clip(manifest: &mut Value) {
+pub(super) fn warp_arrangement_clip(manifest: &mut Value) {
     manifest["transport"]["bpm"] = json!(90);
     let clip = &mut manifest["tracks"][0]["audioClips"][0];
     clip["reversed"] = json!(false);
@@ -372,7 +375,7 @@ fn f1136_sampler_keeps_trimmed_warp_pcm_markers_and_tempo_in_one_undo() {
     assert!(!session(&app).can_undo());
 }
 
-fn load_trim_waveform(workspace: &mut Workspace) {
+pub(super) fn load_trim_waveform(workspace: &mut Workspace) {
     let sample = "samples/input.wav";
     let audio = Audio::read(&workspace.session.document().resolve_sample(sample).unwrap()).unwrap();
     workspace.assets.waveforms.insert(

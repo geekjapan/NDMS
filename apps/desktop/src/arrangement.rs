@@ -604,6 +604,9 @@ impl Arrangement {
     ) {
         let range = self.time_range.clone();
         let whole_clip = on_clip && range.is_none();
+        if whole_clip || range.is_some() {
+            self.selection_menu(ui, session, song, commands);
+        }
         let object = if whole_clip {
             menu::Object::Clip
         } else {
@@ -2928,6 +2931,26 @@ impl Arrangement {
         self.clip_keys(ui, &response, session, song, commands);
         response.context_menu(|ui| {
             menu::header(ui, &clip.title, track.kind);
+            let at = self.snap_beat(song, self.paste_cursor);
+            let split = self.split_linked(
+                session,
+                song,
+                &[ClipTarget {
+                    id,
+                    track,
+                    index,
+                    clip,
+                    partner: false,
+                }],
+                at,
+            );
+            if ui
+                .add_enabled(!split.is_empty(), Button::new("Split here"))
+                .clicked()
+            {
+                commands.extend(split);
+                ui.close();
+            }
             if let ClipContent::Audio { reverse, .. } = clip.content {
                 let mut targets = self.selected_scope(session, song);
                 if self.time_range.is_some() || !targets.iter().any(|target| target.id == id) {

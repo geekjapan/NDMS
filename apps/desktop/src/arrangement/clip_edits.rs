@@ -410,3 +410,126 @@ fn clip_shortcut(input: &mut egui::InputState) -> Option<ClipEdit> {
     });
     result
 }
+
+impl Arrangement {
+    pub(super) fn selection_menu(
+        &mut self,
+        ui: &mut Ui,
+        session: &ProjectSession,
+        song: &Song,
+        commands: &mut Vec<Command>,
+    ) {
+        use egui::{Key, Modifiers};
+        let ctx = ui.ctx().clone();
+        let chord = |key| {
+            ctx.format_shortcut(&egui::KeyboardShortcut::new(
+                Modifiers::COMMAND | Modifiers::SHIFT,
+                key,
+            ))
+        };
+        let mut requested = None;
+        if self.has_time_selection() {
+            for (label, key, edit) in [
+                ("Duplicate time", Key::D, ClipEdit::DuplicateTime),
+                ("Insert silence", Key::I, ClipEdit::InsertSilence),
+            ] {
+                if TrackMenu::command(ui, label, &chord(key), true).clicked() {
+                    requested = Some(edit);
+                }
+            }
+        } else {
+            if TrackMenu::command(ui, "Copy to Session", &chord(Key::C), true).clicked() {
+                requested = Some(ClipEdit::CopyToSession(None));
+            }
+            let menu = ui.menu_button("Copy to scene", |ui| {
+                let count = crate::studio::scene_count(session);
+                let scenes =
+                    crate::song::array(&session.document().manifest()["session"]["scenes"]);
+                let height = ui.spacing().interact_size.y;
+                egui::ScrollArea::vertical().max_height(320.).show_rows(
+                    ui,
+                    height,
+                    count,
+                    |ui, range| {
+                        for scene in range {
+                            let name = scenes
+                                .iter()
+                                .find(|row| row["index"].as_u64().unwrap_or(0) == scene as u64)
+                                .and_then(|row| row["name"].as_str())
+                                .filter(|s| !s.is_empty());
+                            let label = name.map_or_else(
+                                || format!("Scene {}", scene + 1),
+                                |s| format!("{} · {s}", scene + 1),
+                            );
+                            if ui.button(label).clicked() {
+                                requested = Some(ClipEdit::CopyToSession(Some(scene)));
+                                ui.close();
+                            }
+                        }
+                    },
+                );
+            });
+            menu.response
+                .widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Copy to scene"));
+        }
+        if let Some(edit) = requested {
+            self.apply_clip_edit(session, song, edit, commands);
+            ui.close();
+        }
+    }
+}
+
+impl Arrangement {
+    pub(crate) fn extend_editor_split(
+        &self,
+        session: &ProjectSession,
+        song: &Song,
+        assets: &Assets,
+        commands: &mut Vec<Command>,
+    ) {
+        if self.time_range.is_some() {
+            return;
+        }
+        let (id, at) = match commands.as_slice() {
+            [Command::SplitAudioClipAtBeat { clip, beat, .. }] => (*clip, *beat),
+            [Command::SplitAudioClip { clip, split_frame }] => {
+                let Some((track, index)) = find_clip(session, song, *clip) else {
+                    return;
+                };
+                let source = &track.clips[index];
+                let ClipContent::Audio { reference, .. } = &source.content else {
+                    return;
+                };
+                let Some(Ok(wave)) = assets.waveforms.get(reference) else {
+                    return;
+                };
+                let speed = (clip_document(session, track, index)["pitchSemitones"]
+                    .as_f64()
+                    .unwrap_or(0.)
+                    / 12.)
+                    .exp2();
+                let elapsed = *split_frame as f64 / f64::from(wave.sample_rate) / speed;
+                (
+                    *clip,
+                    song.tempo
+                        .beat_at_seconds(song.tempo.seconds_at(source.start) + elapsed),
+                )
+            }
+            _ => return,
+        };
+        let Some((track, index)) = find_clip(session, song, id) else {
+            return;
+        };
+        let target = ClipTarget {
+            id,
+            track,
+            index,
+            clip: &track.clips[index],
+            partner: false,
+        };
+        let linked = self.split_linked(session, song, &[target], at);
+        commands.extend(linked.into_iter().filter(
+            |command| !matches!(command, Command::SplitAudioClipAtBeat { clip, .. } if *clip == id),
+        ));
+    }
+}

@@ -3911,6 +3911,16 @@ impl Desktop {
             Action::CommitArticulation(pending) => self.commit_articulation(ctx, pending),
             Action::PanelCommands(stamp, mut commands) => {
                 if !commands.is_empty() {
+                    if let Some(workspace) = &self.workspace
+                        && workspace.session.stamp() == stamp
+                    {
+                        workspace.arrangement.extend_editor_split(
+                            &workspace.session,
+                            &workspace.song,
+                            &workspace.assets,
+                            &mut commands,
+                        );
+                    }
                     for command in &mut commands {
                         if let Command::SplitAudioClip { clip, split_frame } = *command {
                             *command = Command::SplitAudioClipInEditor {
