@@ -12,6 +12,7 @@ use super::{
     Card, Chain, device_name,
     factory_kits::{self, Target},
     parameters::Parameter,
+    sampler::source,
     window::{ChildAddress, DockControls},
 };
 use crate::{mixer, theme};
@@ -68,6 +69,7 @@ enum Tab {
 }
 
 pub(super) struct Live<'a> {
+    pub waveform: &'a mut source::Source,
     pub scope: &'a [f32],
     pub actions: Option<&'a ndms_effects::ActionSender>,
 }
@@ -176,7 +178,7 @@ pub(super) fn show(
         ui.data_mut(|d| d.insert_temp(tab_id, tab));
 
         ui.push_id(("voice-controls", voice), |ui| match tab {
-            Tab::Sound => sound(ui, card, &state, stamp, scope, parameter, &mut edit),
+            Tab::Sound => sound(ui, card, &state, chain, live, parameter, &mut edit),
             Tab::Fx => open = voice_fx(ui, chain, voice, &mut edit, dock),
             Tab::Macros => macros::show(ui, chain, &state, registration.parameters, &mut edit),
         });
@@ -318,11 +320,12 @@ fn sound(
     ui: &mut Ui,
     card: Card<'_>,
     state: &RhythmState,
-    stamp: Stamp,
-    scope: Option<&[f32]>,
+    chain: Chain<'_>,
+    live: Live<'_>,
     parameter: impl Fn(&str) -> Option<(usize, f64)>,
     edit: &mut impl FnMut(RhythmEdit),
 ) {
+    let stamp = chain.session.stamp();
     let voice = state.selected_voice;
     let asset = voice_sample(card, voice);
     let sample = asset.is_some() && state.sample_sources[usize::from(voice)];
@@ -356,10 +359,29 @@ fn sound(
             "Hit contour"
         },
         |ui| {
+            let waveform = asset.filter(|_| sample).and_then(|(_, path)| {
+                match live.waveform.get(
+                    ui.ctx(),
+                    stamp.generation,
+                    source::Input::Project(chain.session.document(), path),
+                ) {
+                    Some(Ok(wave)) => Some(wave),
+                    Some(Err(error)) => {
+                        ui.label(theme::secondary("Waveform unavailable"))
+                            .on_hover_text(error);
+                        None
+                    }
+                    None => {
+                        ui.spinner();
+                        None
+                    }
+                }
+            });
             sound_graph(
                 ui,
                 sample,
-                scope.and_then(|s| s.get(13 + usize::from(voice)).copied()),
+                waveform,
+                live.scope.get(13 + usize::from(voice)).copied(),
                 stamp,
                 lookup,
                 edit,
@@ -409,6 +431,7 @@ struct GraphGesture {
 fn sound_graph(
     ui: &mut Ui,
     sample: bool,
+    waveform: Option<&source::Sample>,
     position: Option<f32>,
     stamp: Stamp,
     parameter: impl Fn(&str) -> Option<(usize, f64)>,
@@ -504,6 +527,23 @@ fn sound_graph(
             2,
             theme::color(theme::SELECTED),
         );
+        if let Some(wave) = waveform {
+            let mid = rect.center().y;
+            let amplitude = rect.height() * 0.45;
+            let columns = rect.width().ceil().max(1.) as usize;
+            let line = Stroke::new(1., theme::color(theme::INK).gamma_multiply(0.72));
+            for i in 0..columns {
+                let [lo, hi] = wave.peaks(
+                    wave.frames() * i / columns,
+                    wave.frames() * (i + 1) / columns,
+                );
+                painter.vline(
+                    rect.left() + i as f32,
+                    mid - amplitude * hi.min(1.)..=mid - amplitude * lo.max(-1.),
+                    line,
+                );
+            }
+        }
         for fraction in [
             Some(values[0]),
             Some(end(values)),
@@ -517,6 +557,14 @@ fn sound_graph(
                 rect.y_range(),
                 Stroke::new(1.0, ink),
             );
+        }
+        if let Some(wave) = waveform {
+            let duration = wave.frames() as f64 / wave.rate();
+            ui.label(theme::secondary(format!(
+                "{:.3} – {:.3} s",
+                f64::from(values[0]) * duration,
+                f64::from(end(values)) * duration
+            )));
         }
     } else {
         let line = (0..=64)

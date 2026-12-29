@@ -11,7 +11,7 @@ use ndms_session::{Command, DeviceId, SampleInstrumentKind, SessionNote, Stamp};
 
 use super::{Card, Chain, envelope, filter_graph, parameters::Parameter, sample_selector};
 
-mod source;
+pub(super) mod source;
 #[cfg(test)]
 mod tests;
 mod wave;

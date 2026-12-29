@@ -16,6 +16,7 @@ struct Panel {
     session: ProjectSession,
     width: f32,
     scope: Option<[f32; 21]>,
+    waveform: std::cell::RefCell<super::source::Source>,
 }
 
 impl Panel {
@@ -31,6 +32,7 @@ impl Panel {
             session: ProjectSession::new(document),
             width,
             scope: None,
+            waveform: Default::default(),
         }
     }
 
@@ -75,6 +77,7 @@ impl Panel {
                         &params,
                         &mut commands,
                         super::Live {
+                            waveform: &mut self.waveform.borrow_mut(),
                             scope: self.scope.as_ref().map_or(&[], |s| &s[..]),
                             actions: None,
                         },

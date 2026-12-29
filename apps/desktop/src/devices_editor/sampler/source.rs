@@ -23,7 +23,7 @@ enum SourceId {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum Input<'a> {
+pub(in crate::devices_editor) enum Input<'a> {
     Project(&'a ProjectDocument, &'a str),
     Embedded(&'a Arc<EmbeddedSample>),
 }
@@ -45,13 +45,13 @@ impl SourceId {
 type ResultSample = Result<Sample, String>;
 
 #[derive(Default)]
-pub(super) struct Source {
+pub(in crate::devices_editor) struct Source {
     current: Option<(Key, ResultSample)>,
     pending: Option<(Key, mpsc::Receiver<ResultSample>)>,
 }
 
 impl Source {
-    pub(super) fn get(
+    pub(in crate::devices_editor) fn get(
         &mut self,
         ctx: &Context,
         generation: u64,
@@ -122,7 +122,7 @@ impl Source {
     }
 }
 
-pub(super) struct Sample {
+pub(in crate::devices_editor) struct Sample {
     audio: Arc<Audio>,
     peaks: Vec<Vec<[f32; 2]>>,
     zeros: Vec<u32>,
@@ -225,11 +225,11 @@ impl Sample {
         })
     }
 
-    pub(super) fn frames(&self) -> usize {
+    pub(in crate::devices_editor) fn frames(&self) -> usize {
         self.audio.frames.len()
     }
 
-    pub(super) fn rate(&self) -> f64 {
+    pub(in crate::devices_editor) fn rate(&self) -> f64 {
         self.audio.sample_rate.into()
     }
 
@@ -261,7 +261,7 @@ impl Sample {
             .collect()
     }
 
-    pub(super) fn peaks(&self, start: usize, end: usize) -> [f32; 2] {
+    pub(in crate::devices_editor) fn peaks(&self, start: usize, end: usize) -> [f32; 2] {
         let start = start.min(self.frames() - 1);
         let end = end.clamp(start + 1, self.frames());
         let first = start.div_ceil(BLOCK);
