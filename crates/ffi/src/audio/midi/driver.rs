@@ -17,6 +17,24 @@ thread_local! {
     static PORTS: RefCell<BTreeMap<i32, Weak<Queue>>> = const { RefCell::new(BTreeMap::new()) };
 }
 
+pub(super) fn inventory() -> Result<ndms_io::MidiInventory, IoError> {
+    let inputs = PORTS.with_borrow(|ports| {
+        ports
+            .keys()
+            .map(|&id| ndms_io::MidiPortInfo {
+                id,
+                name: id.to_string(),
+            })
+            .collect()
+    });
+    Ok(ndms_io::MidiInventory {
+        backend: Some("Virtual"),
+        inputs,
+        outputs: Vec::new(),
+        error: None,
+    })
+}
+
 pub(super) struct MidiInput(Arc<Queue>);
 
 impl MidiInput {
@@ -74,6 +92,11 @@ impl Session {
         session
     }
 
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        all(windows, target_pointer_width = "64")
+    ))]
     fn start(&self) {
         assert_eq!(
             change(self.0, |engine| engine
@@ -97,6 +120,11 @@ impl Drop for Session {
     }
 }
 
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, target_pointer_width = "64")
+))]
 #[test]
 fn transport_keeps_the_input_and_device_stop_closes_it() {
     let session = Session::new();
