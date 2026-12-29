@@ -59,6 +59,7 @@ pub(super) enum Target<'a> {
     },
     Rack {
         sample: &'a RackSample,
+        scope: &'a [f32],
         lfo: Option<ndms_instruments::LfoPlayback>,
         position: Option<f32>,
         destination: &'a ndms_session::PreparedSampleTarget,
@@ -245,14 +246,11 @@ impl Editor {
                     );
                 }
                 Tab::Envelope => {
-                    envelope::show(
-                        ui,
-                        card,
-                        chain,
-                        params,
-                        commands,
-                        target.live().map_or(&[][..], |(scope, ..)| scope),
-                    );
+                    let scope = match target {
+                        Target::Track { live, .. } => live.map_or(&[][..], |(scope, ..)| scope),
+                        Target::Rack { scope, .. } => scope,
+                    };
+                    envelope::show(ui, card, chain, params, commands, scope);
                     controls.sliders(
                         ui,
                         commands,

@@ -217,6 +217,12 @@ pub(super) struct Context<'a> {
     pub(super) rack: Option<(&'a ndms_racks::RackReadback, usize)>,
 }
 
+pub(super) struct Editors<'a> {
+    pub(super) aurora: &'a mut aurora::Editor,
+    pub(super) sampler: &'a mut sampler::Editor,
+    pub(super) mosaic: &'a mut mosaic::Editor,
+}
+
 pub(super) struct Page {
     pub(super) name: String,
     pub(super) location: String,
@@ -238,28 +244,20 @@ impl Page {
                 && (self.panel.is_some() || has_dedicated_panel(self.stage, self.builtin))
     }
 
-    pub(super) fn mosaic(&self) -> Option<(Option<usize>, usize, &[Parameter])> {
-        let Some(NativePanel::Mosaic(outer_chain, chain)) = self.panel else {
-            return None;
-        };
-        Some((outer_chain, chain, self.params.as_ref().ok()?))
-    }
-
     pub(super) fn show(
         &self,
         ui: &mut Ui,
         mode: PageMode,
         context: Context<'_>,
         commands: &mut Vec<Command>,
-        aurora: &mut aurora::Editor,
-        sampler: &mut sampler::Editor,
+        editors: Editors<'_>,
     ) {
         if self.bypass.is_some_and(|(bypassed, _)| bypassed) {
             ui.label(theme::secondary("Bypassed"));
         }
         match &self.params {
             Ok(params) if mode == PageMode::Gui && self.has_gui() => {
-                self.show_gui(ui, context, params, commands, aurora, sampler);
+                self.show_gui(ui, context, params, commands, editors);
             }
             Ok(params) => {
                 let Context {
@@ -300,8 +298,7 @@ impl Page {
         }: Context<'_>,
         params: &[Parameter],
         commands: &mut Vec<Command>,
-        aurora: &mut aurora::Editor,
-        sampler: &mut sampler::Editor,
+        editors: Editors<'_>,
     ) {
         use crate::devices_editor::{
             bass, consort, effect_panel, envelope, filter_graph, keys, midi_kind, midi_panel,
@@ -326,85 +323,106 @@ impl Page {
                     midi_panel::show(ui, card, chain, kind, None, (true, None), &mut edits);
                 }
             }
-            DeviceKind::Instrument => match self.builtin {
-                0 => synth::show(ui, card, chain, params, &mut edits, None, false),
-                sampler::KIND => {
-                    if let (
-                        Some(NativePanel::Sampler(sample)),
-                        ChildAddress::Rack {
-                            outer_chain,
-                            chain: index,
-                            ..
-                        },
-                    ) = (&self.panel, address)
-                    {
-                        let destination = ndms_session::PreparedSampleTarget::RackSamplerPopup {
-                            rack: parent.id,
-                            outer_chain,
-                            chain: index,
-                        };
-                        sampler.show(
-                            ui,
-                            card,
-                            chain,
-                            params,
-                            &mut edits,
-                            sampler::Target::Rack {
-                                sample,
-                                lfo: rack.and_then(|(rack, chain)| rack.sampler_lfo(chain)),
-                                position: rack
-                                    .and_then(|(rack, chain)| rack.sampler_position(chain)),
-                                destination: &destination,
+            DeviceKind::Instrument => {
+                // Use one scope read per card. Reading a second time would consume the peak latch.
+                let mut values = [0.; ndms_instruments::GRAIN_SCOPE_VALUES];
+                let count = rack.map_or(0, |(rack, i)| rack.instrument_scope(i, &mut values));
+                let scope = &values[..count];
+                match self.builtin {
+                    0 => synth::show(ui, card, chain, params, &mut edits, None, false),
+                    sampler::KIND => {
+                        if let (
+                            Some(NativePanel::Sampler(sample)),
+                            ChildAddress::Rack {
+                                outer_chain,
+                                chain: index,
+                                ..
                             },
-                        );
+                        ) = (&self.panel, address)
+                        {
+                            let destination =
+                                ndms_session::PreparedSampleTarget::RackSamplerPopup {
+                                    rack: parent.id,
+                                    outer_chain,
+                                    chain: index,
+                                };
+                            editors.sampler.show(
+                                ui,
+                                card,
+                                chain,
+                                params,
+                                &mut edits,
+                                sampler::Target::Rack {
+                                    sample,
+                                    scope,
+                                    lfo: rack.and_then(|(rack, chain)| rack.sampler_lfo(chain)),
+                                    position: rack
+                                        .and_then(|(rack, chain)| rack.sampler_position(chain)),
+                                    destination: &destination,
+                                },
+                            );
+                        }
                     }
-                }
-                2 => physical::show(ui, card, chain, params, &mut edits, None),
-                aurora::KIND => {
-                    if let Some(NativePanel::Aurora(bytes)) = &self.panel {
-                        aurora.show(
-                            ui,
-                            card,
-                            chain,
-                            params,
-                            &mut edits,
-                            aurora::Source::Rack(bytes),
-                        );
+                    2 => physical::show(ui, card, chain, params, &mut edits, None),
+                    aurora::KIND => {
+                        if let Some(NativePanel::Aurora(bytes)) = &self.panel {
+                            editors.aurora.show(
+                                ui,
+                                card,
+                                chain,
+                                params,
+                                &mut edits,
+                                aurora::Source::Rack(bytes, scope),
+                            );
+                        }
                     }
-                }
-                volt::KIND => {
-                    let mut scope = [0.0; 4];
-                    let n = rack.map_or(0, |(rack, i)| rack.instrument_scope(i, &mut scope));
-                    let live = volt::Live {
-                        scope: &scope[..n],
-                        spectrum: None,
-                        pitch_wheel: rack
+                    volt::KIND => {
+                        let live = volt::Live {
+                            scope,
+                            spectrum: None,
+                            pitch_wheel: rack
+                                .and_then(|(rack, i)| rack.pitch_wheel(i))
+                                .map(volt::wheel::Route::Rack),
+                        };
+                        volt::show(ui, card, chain, params, &mut edits, live, self.view);
+                    }
+                    bass::KIND => {
+                        let wheel = rack
                             .and_then(|(rack, i)| rack.pitch_wheel(i))
-                            .map(volt::wheel::Route::Rack),
-                    };
-                    volt::show(ui, card, chain, params, &mut edits, live, self.view);
+                            .map(volt::wheel::Route::Rack);
+                        bass::show(ui, card, chain, params, &mut edits, scope, wheel);
+                        envelope::show(ui, card, chain, params, &mut edits, scope);
+                        filter_graph::show(ui, card, chain, params, &mut edits, None);
+                    }
+                    8 => pendulum::show(ui, card, chain, params, &mut edits, None, None),
+                    9 => operator::show(ui, card, chain, params, &mut edits, None),
+                    consort::KIND => consort::show(ui, card, chain, params, &mut edits, scope),
+                    16 => keys::show(ui, card, chain, params, &mut edits, None),
+                    mosaic::KIND => {
+                        if let Some(NativePanel::Mosaic(outer_chain, index)) = self.panel {
+                            editors.mosaic.show(
+                                ui,
+                                chain.session,
+                                mosaic::Target::Rack {
+                                    rack: parent.id,
+                                    outer_chain,
+                                    chain: index,
+                                },
+                                params,
+                                commands,
+                                scope,
+                            );
+                        }
+                    }
+                    _ => {}
                 }
-                bass::KIND => {
-                    let mut scope = [0.0; 6];
-                    let n = rack.map_or(0, |(rack, i)| rack.instrument_scope(i, &mut scope));
-                    let wheel = rack
-                        .and_then(|(rack, i)| rack.pitch_wheel(i))
-                        .map(volt::wheel::Route::Rack);
-                    bass::show(ui, card, chain, params, &mut edits, &scope[..n], wheel);
-                    envelope::show(ui, card, chain, params, &mut edits, &scope[..n]);
-                    filter_graph::show(ui, card, chain, params, &mut edits, None);
+                if matches!(
+                    self.builtin,
+                    2 | 9 | 13 | 14 | consort::KIND | mosaic::KIND | 18
+                ) {
+                    envelope::show(ui, card, chain, params, &mut edits, scope);
                 }
-                8 => pendulum::show(ui, card, chain, params, &mut edits, None, None),
-                9 => operator::show(ui, card, chain, params, &mut edits, None),
-                consort::KIND => {
-                    let mut scope = [0.0; 29];
-                    let n = rack.map_or(0, |(rack, i)| rack.instrument_scope(i, &mut scope));
-                    consort::show(ui, card, chain, params, &mut edits, &scope[..n]);
-                    envelope::show(ui, card, chain, params, &mut edits, &scope[..n]);
-                }
-                16 => keys::show(ui, card, chain, params, &mut edits, None),
-                _ => {}
-            },
+            }
         });
         let mut values: Vec<(usize, f32)> = Vec::new();
         let mut root = None;
@@ -822,7 +840,7 @@ fn has_dedicated_panel(stage: DeviceKind, builtin: i32) -> bool {
     match stage {
         DeviceKind::Audio => crate::devices_editor::effect_panel::has_panel(builtin),
         DeviceKind::Midi => crate::devices_editor::midi_kind(builtin).is_some(),
-        DeviceKind::Instrument => matches!(builtin, 0 | 2 | 6 | 7 | 8 | 9 | 15 | 16),
+        DeviceKind::Instrument => matches!(builtin, 0 | 2 | 6 | 7 | 8 | 9 | 13 | 14 | 15 | 16 | 18),
     }
 }
 

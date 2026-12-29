@@ -40,7 +40,7 @@ struct Target {
 
 pub(super) enum Source<'a> {
     Track(Option<(&'a [f32], f64, &'a [f32])>),
-    Rack(&'a [u8]),
+    Rack(&'a [u8], &'a [f32]),
 }
 
 type Import = mpsc::Receiver<Result<Arc<ImportedTable>, String>>;
@@ -86,7 +86,7 @@ impl Editor {
             *self = Self::default();
             self.target = Some(target);
             let previews = match source {
-                Source::Rack(bytes) => read_embedded_previews(bytes),
+                Source::Rack(bytes, _) => read_embedded_previews(bytes),
                 Source::Track(_) => read_previews(chain.session.document(), card.value),
             };
             match previews {
@@ -94,12 +94,11 @@ impl Editor {
                 Err(error) => self.preview_error = Some(error.to_string()),
             }
         }
-        let live = match source {
-            Source::Track(live) => live,
-            Source::Rack(_) => None,
+        let (scope, live) = match source {
+            Source::Track(live) => (live.map_or(&[][..], |(values, _, _)| values), live),
+            Source::Rack(_, scope) => (scope, None),
         };
         let importing = self.jobs.iter().any(Option::is_some);
-        let scope = live.map_or(&[][..], |(values, _, _)| values);
         ui.push_id(("aurora", target.stamp.generation, target.device), |ui| {
             let tab_id = ui.id().with("tab");
             let mut tab = ui.data(|data| data.get_temp::<usize>(tab_id).unwrap_or_default());

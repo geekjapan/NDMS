@@ -2791,25 +2791,72 @@ fn f2013_rack_sampler_replacement_keeps_the_activated_fx_identity() {
 }
 
 #[test]
-fn rack_children_show_live_consort_notes_and_volt_and_bass_envelopes() {
+fn f1121_rack_children_show_live_envelopes_consort_notes_and_pitch_wheels() {
     use crate::devices_editor::{DeviceEditor, tests::text_position};
     let mut rack = ndms_racks::RackState::empty(ndms_racks::RackKind::Instrument);
-    for kind in [15, 6, 7] {
+    let kinds = [15, 6, 7, 9, 14, 13, 18, 5, 1, 17, 2];
+    let noise_index = |id: &str| {
+        ndms_instruments::REGISTRATIONS
+            .iter()
+            .find(|r| r.kind == 2)
+            .unwrap()
+            .parameters
+            .iter()
+            .position(|p| p.id == id)
+            .unwrap()
+    };
+    for kind in kinds {
+        let bytes = match kind {
+            2 => {
+                // Hold the noise burst through the whole trip around the rack.
+                let loud =
+                    ndms_instruments::with_parameter_value(2, None, noise_index("noisevol"), 0.75)
+                        .unwrap();
+                ndms_instruments::with_parameter_value(2, Some(&loud), noise_index("noisea"), 1.)
+                    .unwrap()
+            }
+            17 => ndms_instruments::with_mosaic_program(
+                None,
+                "mosaic 1\nfile bundleSample:0\ngroup\nzone f=0 root=61 klo=0 khi=127\n",
+            )
+            .unwrap(),
+            _ => vec![],
+        };
         rack.chains.push(ndms_racks::Chain {
             instrument: ndms_racks::Child {
                 kind,
+                payload: ndms_racks::Payload::Bytes(bytes),
                 ..Default::default()
             },
+            sampler: (kind == 1).then(|| ndms_racks::EmbeddedSample {
+                root: 61,
+                loop_enabled: true,
+                channels: 1,
+                frames: 1024,
+                sample_rate: 48000.,
+                samples: vec![0.1; 1024],
+            }),
             ..Default::default()
         });
     }
+    let sample = ndms_project::PreparedAudio::stage(
+        std::sync::Arc::new(ndms_media::Audio {
+            sample_rate: 48000,
+            frames: vec![[0.1; 2]; 48000],
+        }),
+        1,
+    )
+    .unwrap();
+    let row = json!({"sample":sample.path()});
     let (doc, state) = ProjectDocument::new()
+        .with_prepared_audio_asset(sample)
+        .unwrap()
         .with_plugin_state(&rack.encode().unwrap())
         .unwrap();
-    let session = ProjectSession::new(
+    let mut session = ProjectSession::new(
         doc.with_manifest(json!({
             "formatVersion": 39, "tracks": [{
-                "type": 1, "instrument": {"kind": 3, "state": state},
+                "type": 1, "instrument": {"kind": 3, "state": state, "mosaicSamples":[row]},
                 "midiClips": [{"startBeat": 0, "lengthBeats": 2, "active": true,
                     "notes": [{"pitch": 61, "start": 0, "length": 1, "velocity": 0.8}]}]
             }]
@@ -2844,7 +2891,8 @@ fn rack_children_show_live_consort_notes_and_volt_and_bass_envelopes() {
     for _ in 0..12 {
         audio.process(&mut [[0.0; 2]; 128]);
     }
-    for chain in [0, 1, 2] {
+    let mut submitted = Vec::new();
+    for (chain, kind) in kinds.into_iter().enumerate() {
         editor.open_child(
             &ctx,
             parent,
@@ -2871,7 +2919,7 @@ fn rack_children_show_live_consort_notes_and_volt_and_bass_envelopes() {
                 RawInput {
                     screen_rect: Some(Rect::from_min_size(
                         egui::Pos2::ZERO,
-                        egui::vec2(1280.0, 850.0),
+                        egui::vec2(1280.0, 2100.0),
                     )),
                     events,
                     ..Default::default()
@@ -2886,7 +2934,7 @@ fn rack_children_show_live_consort_notes_and_volt_and_bass_envelopes() {
                         &mut actions,
                         |_, _| {},
                     );
-                    assert!(actions.is_empty());
+                    submitted.extend(actions);
                     preview.update(ctx, Some(&mut control), Some(&session), true);
                 },
             );
@@ -2896,7 +2944,23 @@ fn rack_children_show_live_consort_notes_and_volt_and_bass_envelopes() {
         };
         draw(vec![]);
         draw(vec![]);
-        let out = draw(vec![]);
+        let mut out = draw(vec![]);
+        if kind == 17 {
+            let mut scope = [0.; 138];
+            assert_eq!(meters.instrument_scope(chain, &mut scope), 138);
+            assert_ne!(scope[136], 4., "Mosaic idle {scope:?}");
+            // The map and zone tools fill the initial viewport.
+            let zones = text_position(&out.shapes, "Zones");
+            draw(vec![
+                Event::PointerMoved(zones),
+                Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0., -800.),
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+            out = draw(vec![]);
+        }
         if chain == 0 {
             text_position(&out.shapes, &crate::editor::note_name(61));
             assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Circle(c) if (c.radius - 3.2).abs() < 0.01)).count(), 2);
@@ -2936,7 +3000,7 @@ fn rack_children_show_live_consort_notes_and_volt_and_bass_envelopes() {
             draw(vec![button(false)]);
             assert_eq!(pitch(), 0.5);
             assert_eq!(session.stamp(), stamp);
-        } else {
+        } else if matches!(kind, 1 | 5 | 6) {
             let at = text_position(&out.shapes, "Env");
             let click = |pressed| Event::PointerButton {
                 pos: at,
@@ -2946,9 +3010,42 @@ fn rack_children_show_live_consort_notes_and_volt_and_bass_envelopes() {
             };
             draw(vec![Event::PointerMoved(at), click(true), click(false)]);
             let env = draw(vec![]);
-            assert_eq!(env.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Circle(c) if (c.radius - 3.2).abs() < 0.01)).count(), 2);
+            text_position(&env.shapes, "Exp");
+            assert_eq!(env.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Circle(c) if (c.radius - 3.2).abs() < 0.01)).count(), if kind==1 {1} else {2},"kind {kind}");
+        } else {
+            let expected = match kind {
+                2 | 9 | 17 => 1,
+                18 => 3,
+                _ => 2,
+            };
+            assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Circle(c) if (c.radius - 3.2).abs() < 0.01)).count(),expected,"kind {kind}");
+            let at = text_position(&out.shapes, "Exp");
+            if kind == 2 {
+                let click = |pressed| Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                };
+                draw(vec![Event::PointerMoved(at), click(true), click(false)]);
+            }
         }
     }
+    assert_eq!(submitted.len(), 1, "{submitted:?}");
+    let before = session.rack_state(device).unwrap();
+    session.apply(session.stamp(), &submitted).unwrap();
+    let after = session.rack_state(device).unwrap();
+    let noise = kinds.len() - 1;
+    assert_eq!(before.chains[..noise], after.chains[..noise]);
+    let physical =
+        ndms_instruments::parameter_values(2, after.chains[noise].instrument.payload.bytes())
+            .unwrap();
+    assert_eq!(physical[noise_index("noiseenvexp")], 1.);
+    assert_eq!(physical[noise_index("noisea")], 1.);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(device).unwrap(), before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(device).unwrap(), after);
 }
 
 #[test]
