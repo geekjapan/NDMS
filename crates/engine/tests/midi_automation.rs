@@ -225,7 +225,7 @@ fn nested_midi_rack_automation_applies_the_outgoing_value_to_the_note_at_the_ste
 }
 
 #[test]
-fn arpeggiator_automation_bounds_extend_the_offline_tail_without_enabling_hold() {
+fn arpeggiator_automation_bounds_extend_the_offline_tail_and_hold_has_no_end() {
     let doc = ProjectDocument::new();
     let arp = json!([{"kind":0}]);
     let dry = fixture(&doc, arp.clone(), json!([]), 57);
@@ -239,7 +239,12 @@ fn arpeggiator_automation_bounds_extend_the_offline_tail_without_enabling_hold()
         Renderer::prepare(&long, 48_000).unwrap().duration_frames()
             > Renderer::prepare(&dry, 48_000).unwrap().duration_frames()
     );
-    assert!(Renderer::prepare(&fixture(&doc, arp, automation(8, 1.0, false), 57), 48_000).is_err());
+    // Arpeggiator.cpp:158,184 keeps a latched chord playing and Nota sets no end for the song.
+    let held = fixture(&doc, arp, automation(8, 1.0, false), 57);
+    assert_eq!(
+        Renderer::prepare(&held, 48_000).unwrap().duration_frames(),
+        u64::MAX
+    );
 }
 
 // Nota ea4778c2 hands a Session note's own beats to the chain (RenderSessionAndMonitor.cpp 98-101),

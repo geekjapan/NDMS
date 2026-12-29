@@ -1642,38 +1642,77 @@ fn shutter_output_reads_audio_and_instrument_rack_children() {
     }
 }
 
+/// EngineModulationApply.cpp 23-45 and 91-116 reads the last published output for each link,
+/// so feedback settles over control segments. RenderRoutingPlan.cpp 112-207 leaves missing
+/// ends inert. Neither stops the song.
 #[test]
-fn shutter_output_rejects_invalid_targets_and_feedback_during_prepare() {
+fn shutter_output_feedback_reads_the_previous_segment_and_missing_ends_are_inert() {
     let link = |src, from, dst, to| {
         json!({
             "sourceKind":1,"sourceDevice":src,"sourceParam":from,"device":dst,"param":to
         })
     };
     let doc = ProjectDocument::new();
-    let prepare = |links: Vec<Value>| {
+    let prepare_with = |shutter: Value, links: Vec<Value>| {
         let input = doc
             .with_manifest(json!({"formatVersion":39,"tracks":[{
-                "devices":[shutter_map(),{"builtinKind":4},shutter_map()],"cvLinks":links
+                "devices":[shutter,{"builtinKind":4},shutter],"cvLinks":links
             }]}))
             .unwrap();
-        Renderer::prepare(&input, RATE)
+        Renderer::prepare(&input, RATE).unwrap()
     };
+    let prepare = |links| prepare_with(shutter_map(), links);
+    let read = |engine: &Renderer, slot, param| {
+        let node = ndms_engine::NodeId::Track(0);
+        engine.cv_audio_parameter(
+            ndms_engine::EffectId {
+                node,
+                slot: Some(slot),
+            },
+            None,
+            param,
+        )
+    };
+    let mut block = [[0.0; 2]; 64];
+    // At full depth the output is the smoothed pattern itself.
+    let mut full = shutter_map();
+    full["params"][18] = json!(1.0);
+    let mut pattern = prepare_with(full, vec![link(0, 27, 1, 0)]);
+    let pattern: Vec<_> = std::iter::repeat_with(|| {
+        pattern.process(&mut block);
+        read(&pattern, 0, 27).unwrap()
+    })
+    .take(6)
+    .collect();
+    let mut direct = prepare(vec![link(0, 27, 0, 18)]);
+    // Starting from its minimum, the gain passes the normalized value through.
+    let mut gain = link(0, 27, 1, 0);
+    gain["base"] = json!(ndms_effects::builtin_parameters(4).unwrap()[0].minimum);
+    let mut around = prepare(vec![gain, link(1, 0, 2, 18), link(2, 27, 0, 18)]);
+    let mut depth = 1.0;
+    for value in pattern {
+        direct.process(&mut block);
+        around.process(&mut block);
+        for (engine, slot) in [(&direct, 0), (&around, 2), (&around, 0)] {
+            let actual = read(engine, slot, 18).unwrap();
+            assert!((actual - depth).abs() < 1e-6, "{actual} != {depth}");
+        }
+        depth = 1.0 - depth * (1.0 - value);
+    }
     for links in [
-        vec![link(0, 27, 0, 18)],
-        vec![link(0, 27, 1, 0), link(1, 0, 2, 59), link(2, 27, 0, 17)],
-        vec![link(0, 27, 1, 0), link(1, 0, 0, 27)],
-        vec![link(1, 0, 0, 27)],
         vec![link(0, 61, 1, 0)],
         vec![link(3, 27, 1, 0)],
+        vec![link(0, 27, 1, 99)],
     ] {
-        assert!(prepare(links).is_err());
+        let mut engine = prepare(links);
+        engine.process(&mut block);
+        assert_eq!(engine.cv_parameter_observers().count(), 0);
     }
     prepare(vec![
         link(0, 27, 0, 0),
         link(0, 27, 2, 18),
         link(2, 27, 0, 25),
-    ])
-    .unwrap();
+    ]);
 }
 
 #[test]

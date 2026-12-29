@@ -2,6 +2,8 @@
 // CV routing edits adapted from Nota's EngineModulation.cpp.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
+use ndms_project::ProjectDocument;
+
 use super::*;
 
 impl NotaCvRoute {
@@ -43,7 +45,7 @@ impl Address {
         }
     }
 
-    fn current(self, engine: &Engine) -> Option<f32> {
+    fn current(self, engine: &mut Engine) -> Option<f32> {
         if self.chain < 0 {
             if let Some(slots) = self.custom_slots(engine) {
                 return *slots.get(self.param as usize)?;
@@ -59,9 +61,7 @@ impl Address {
                         .get(self.param as usize)
                         .copied()
                 }
-                1 => row["instrument"]["params"][self.param as usize]
-                    .as_f64()
-                    .map(|v| v as f32),
+                1 => crate::plugin_host::device::authored_value(engine, self.track, -1, self.param),
                 2 => {
                     let device = row["midiEffects"].get(self.device as usize)?;
                     let kind = signed(&device["kind"], 0);
@@ -319,15 +319,18 @@ fn restore_direct(
             );
             values[param] = json!(base.clamp(meta.min, meta.max));
         }
-        1 => {
-            let params = &mut row["instrument"]["params"];
-            if let Some(value) = params.get_mut(param) {
-                *value = json!(base.clamp(0.0, 1.0));
-            }
-        }
+        // An instrument keeps its controls outside the manifest: see `restored`.
         _ => {}
     }
     Ok(())
+}
+
+/// The song with a built-in instrument's control back at the base of the cable that leaves it.
+fn restored(engine: &Engine, target: Address, base: f32) -> Result<ProjectDocument, NotaResult> {
+    if target.kind != 1 || target.chain >= 0 || target.custom_slots(engine).is_some() {
+        return Ok(engine.document().clone());
+    }
+    crate::plugin_host::device::with_instrument_value(engine, target.track, target.param, base)
 }
 
 fn remove(engine: &mut Engine, track: i32, index: i32) -> Result<(), NotaResult> {
@@ -412,13 +415,17 @@ fn remove(engine: &mut Engine, track: i32, index: i32) -> Result<(), NotaResult>
     }
     let destination = Owner::resolve(engine, target.track);
     let custom = target.custom_slots(engine);
-    engine.edit_manifest(|manifest| {
+    let document = restored(engine, target, base)?;
+    engine.edit_document(true, |_| {
+        let mut manifest = document.manifest().clone();
         if target.chain < 0
             && let Some(destination) = destination
         {
-            restore_direct(target, destination, manifest, base, custom.as_deref())?;
+            restore_direct(target, destination, &mut manifest, base, custom.as_deref())?;
         }
-        remove_row(manifest)
+        remove_row(&mut manifest)?;
+        let document = document.with_manifest(manifest);
+        Ok((document.map_err(|_| NotaResult::InvalidArg)?, ()))
     })
 }
 
@@ -503,6 +510,9 @@ pub(super) fn set_route(
     if route.output_feedback(engine, track, index) {
         return Err(RouteEdit::Invalid);
     }
+    let value = target.current(engine).unwrap_or(0.0);
+    let manifest = engine.document().manifest();
+    let links = list(&owner.view(manifest)["cvLinks"]);
     let base = |row: &Value| row["base"].as_f64().unwrap_or_default() as f32;
     let existing_base = |owner_track, owner_row: &Value| {
         list(&owner_row["cvLinks"]).iter().find_map(|row| {
@@ -517,8 +527,7 @@ pub(super) fn set_route(
                 .enumerate()
                 .find_map(|(index, row)| existing_base(engine.track_id(index)?, row))
         })
-        .or_else(|| target.current(engine))
-        .unwrap_or(0.0);
+        .unwrap_or(value);
     let Some(index) = index else {
         let index = i32::try_from(links.len()).map_err(|_| RouteEdit::Invalid)?;
         engine.edit_manifest(|manifest| {
@@ -542,7 +551,12 @@ pub(super) fn set_route(
     }
     let old_owner = Owner::resolve(engine, old_target.track);
     let custom = old_target.custom_slots(engine);
-    engine.edit_cv_route_preserving_id(track, index, |manifest| {
+    let document = if retargeted {
+        restored(engine, old_target, old_base)?
+    } else {
+        engine.document().clone()
+    };
+    engine.edit_cv_route_preserving_id(document, track, index, |manifest| {
         if retargeted
             && old_target.chain < 0
             && let Some(old_owner) = old_owner
