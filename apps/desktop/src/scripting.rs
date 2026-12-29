@@ -790,16 +790,7 @@ impl Review {
 }
 
 pub(crate) fn installed_worker() -> Result<PathBuf, String> {
-    let executable = std::env::current_exe()
-        .map_err(|error| error.to_string())?
-        .with_file_name(format!("ndms-script-host{}", std::env::consts::EXE_SUFFIX));
-    if !executable
-        .symlink_metadata()
-        .is_ok_and(|metadata| metadata.is_file())
-    {
-        return Err("Install ndms-script-host alongside the desktop executable.".into());
-    }
-    Ok(executable)
+    crate::playback::installed_worker("ndms-script-host")
 }
 
 fn spawn_check<T: Send + 'static>(

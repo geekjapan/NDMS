@@ -832,18 +832,19 @@ fn f0109_welcome_single_click_selects_and_double_click_opens()
 -> Result<(), Box<dyn std::error::Error>> {
     let root = tempfile::tempdir()?;
     let source = project_at(root.path())?;
-    let missing = root.path().join("Missing.nota");
+    let newest = root.path().join("Newest.nota");
+    fs::create_dir(&newest)?;
     let ctx = desktop_context();
     let mut app = Desktop::initialize(
         &ctx,
-        vec![missing, source.clone()],
+        vec![newest, source.clone()],
         None,
         None,
         Default::default(),
     );
     let frame = desktop_frame(&ctx, &mut app, Default::default());
     assert_eq!(
-        control(&frame, "Missing").1.toggled(),
+        control(&frame, "Newest").1.toggled(),
         Some(egui::accesskit::Toggled::True)
     );
     let current = painted_text_rect(&frame, |text| text == "Current")
@@ -877,21 +878,20 @@ fn f0109_welcome_arrows_and_return_open_the_selected_project()
 -> Result<(), Box<dyn std::error::Error>> {
     let root = tempfile::tempdir()?;
     let source = project_at(root.path())?;
+    let [first, last] = ["First", "Last"].map(|name| root.path().join(format!("{name}.nota")));
+    fs::create_dir(&first)?;
+    fs::create_dir(&last)?;
     let ctx = desktop_context();
     let mut app = Desktop::initialize(
         &ctx,
-        vec![
-            root.path().join("Missing first.nota"),
-            source.clone(),
-            root.path().join("Missing last.nota"),
-        ],
+        vec![first, source.clone(), last],
         None,
         None,
         Default::default(),
     );
     let welcome = desktop_frame(&ctx, &mut app, Default::default());
     assert_eq!(
-        control(&welcome, "Missing first").1.toggled(),
+        control(&welcome, "First").1.toggled(),
         Some(egui::accesskit::Toggled::True)
     );
     for key in [

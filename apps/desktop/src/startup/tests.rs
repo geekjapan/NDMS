@@ -30,6 +30,7 @@ fn f1926_startup_paints_progress_only_while_preparation_is_pending() {
     let (send, prepared) = mpsc::channel();
     app.startup = Some(Launch {
         prepared,
+        recent: Vec::new(),
         state_root: None,
         art: OnceCell::new(),
     });
@@ -79,6 +80,7 @@ fn f2138_startup_progress_uses_the_requested_builtin_language() {
         let (_send, prepared) = mpsc::channel();
         app.startup = Some(Launch {
             prepared,
+            recent: Vec::new(),
             state_root: None,
             art: OnceCell::new(),
         });
@@ -91,12 +93,42 @@ fn f2138_startup_progress_uses_the_requested_builtin_language() {
 }
 
 #[test]
+fn f0109_interrupted_startup_keeps_the_saved_projects_and_lists_the_remaining_one() {
+    let root = tempfile::tempdir().unwrap();
+    let recent = ["Unplugged", "Current"].map(|name| root.path().join(format!("{name}.nota")));
+    std::fs::create_dir(&recent[1]).unwrap();
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let mut app = Desktop::initialize_preferences(&ctx, None, Preferences::default(), None);
+    app.startup = Some(Launch {
+        prepared: mpsc::channel().1,
+        recent: recent.to_vec(),
+        state_root: None,
+        art: OnceCell::new(),
+    });
+
+    let mut output = frame(&ctx, &mut app, RawInput::default());
+    assert!(app.startup.is_none());
+    assert!(app.notice.as_ref().unwrap().error);
+    assert!(app.recent.paths().eq(&recent));
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !has_label(&output, "Current") {
+        assert!(std::time::Instant::now() < limit, "missing Current");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        output = frame(&ctx, &mut app, RawInput::default());
+    }
+    assert!(!has_label(&output, "Unplugged"));
+    assert!(app.recent.paths().eq(&recent));
+}
+
+#[test]
 fn startup_accepts_the_quit_shortcut_before_the_workspace_is_ready() {
     let ctx = Context::default();
     let mut app = Desktop::initialize_preferences(&ctx, None, Preferences::default(), None);
     let (_send, prepared) = mpsc::channel();
     app.startup = Some(Launch {
         prepared,
+        recent: Vec::new(),
         state_root: None,
         art: OnceCell::new(),
     });
@@ -126,6 +158,7 @@ fn startup_keeps_window_controls_and_honors_quit_while_preparing() {
     let (send, prepared) = mpsc::channel();
     app.startup = Some(Launch {
         prepared,
+        recent: Vec::new(),
         state_root: None,
         art: OnceCell::new(),
     });

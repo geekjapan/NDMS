@@ -1231,7 +1231,7 @@ fn assert_detached_pad_approval(
         test.app
             .device_editor
             .plugins
-            .seed_reviewed_test_instrument(generation, plugin, binary);
+            .seed_reviewed_test_plugin(generation, plugin, true, binary);
     }
     test.app.settings.current.language = Language::English;
     let track = test.session().track_id(2).unwrap();
@@ -3517,4 +3517,116 @@ fn f1547_rack_vocoder_keeps_its_internal_carrier_across_size_changes() {
             0.5
         );
     }
+}
+
+#[test]
+fn f1659_master_rack_plugin_is_approved_from_its_card_and_again_after_reopening() {
+    use ndms_plugins::{BinaryFormat, PluginId, StagedBinary};
+    use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
+
+    const ALLOW: &str = "Allow this plug-in to process audio";
+    let directory = tempfile::tempdir().unwrap();
+    let fixture = directory
+        .path()
+        .join(if cfg!(windows) { "Gain.dll" } else { "Gain.so" });
+    std::fs::write(&fixture, b"synthetic binary identity").unwrap();
+    let binary = StagedBinary::stage(BinaryFormat::Vst2, &fixture)
+        .unwrap()
+        .approve();
+    let plugin = PluginId::Vst2(42);
+    let mut state = RackState::empty(RackKind::Audio);
+    state.chains.push(Chain {
+        effects: vec![Child {
+            plugin_id: plugin.to_string(),
+            bypassed: true,
+            payload: Payload::Bytes(b"saved gain".to_vec()),
+            ..Child::default()
+        }],
+        ..Chain::default()
+    });
+    let (document, reference) = project()
+        .with_plugin_state(&state.encode().unwrap())
+        .unwrap();
+    let mut manifest = document.manifest().clone();
+    manifest["master"]["devices"] =
+        json!([{"builtinKind": 1}, {"builtinKind": 5, "state": reference}]);
+    let mut test = DesktopTest::with_project(document.with_manifest(manifest).unwrap());
+    test.app.settings.current.language = Language::English;
+    let open = |test: &mut DesktopTest, suffix: &str| {
+        let generation = test.session().stamp().generation;
+        test.app.device_editor.plugins.seed_reviewed_test_plugin(
+            generation,
+            plugin,
+            false,
+            binary.clone(),
+        );
+        test.app
+            .workspace
+            .as_mut()
+            .unwrap()
+            .arrangement
+            .select_master();
+        test.app.show_devices_detail();
+        let rack = test
+            .session()
+            .device_id(TrackId::MASTER, DeviceKind::Audio, 1)
+            .unwrap();
+        test.open_control("Audio Effect Rack");
+        test.open_control("Chain 1");
+        test.open_control(&format!("{plugin}{suffix}"));
+        rack
+    };
+    let approve = |test: &mut DesktopTest| {
+        let (_, allow) = test.until_visible(ALLOW);
+        assert!(test.press(allow).is_empty());
+        let (request, binary) = test
+            .app
+            .device_editor
+            .take_rack_hosted_request(true)
+            .unwrap();
+        test.dispatch(vec![Action::RackHosted(request, binary)]);
+    };
+    let active = |test: &DesktopTest| {
+        test.app
+            .playback
+            .hosted_plan(test.session())
+            .unwrap()
+            .is_active()
+    };
+
+    let rack = open(&mut test, " · Bypassed");
+    assert!(!active(&test));
+    approve(&mut test);
+    assert!(active(&test));
+    let device = test.session().rack_effect_id(rack, 0, 0).unwrap();
+    assert!(
+        test.app
+            .playback
+            .rack_hosted_approvals(test.session())
+            .contains_key(&device)
+    );
+    test.dispatch(vec![Action::Undo]);
+    assert!(!active(&test));
+    assert_eq!(test.session().rack_state(rack).unwrap(), state);
+    test.dispatch(vec![Action::Redo]);
+    assert_eq!(test.session().rack_effect_id(rack, 0, 0), Some(device));
+    assert!(!active(&test), "Redo must not restore an approval");
+    approve(&mut test);
+    assert!(active(&test));
+
+    let path = directory.path().join("Master.nota");
+    ndms_storage::save_as(test.session().document(), &path).unwrap();
+    test.app
+        .replace(ProjectDocument::open(&path).unwrap(), &test.ctx);
+    test.app.inspector = Inspector::Devices;
+    let rack = open(&mut test, "");
+    let saved = test.session().rack_state(rack).unwrap();
+    assert!(!saved.chains[0].effects[0].bypassed);
+    assert_eq!(
+        saved.chains[0].effects[0].payload,
+        state.chains[0].effects[0].payload
+    );
+    assert!(!active(&test));
+    approve(&mut test);
+    assert!(active(&test));
 }

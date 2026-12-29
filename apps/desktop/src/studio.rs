@@ -10,6 +10,7 @@ use crate::song::array;
 use crate::workspace_ui::dock::TrackHeadersSide;
 
 mod authoring;
+mod cell_edit;
 mod cv;
 mod launcher;
 mod routing;
@@ -611,6 +612,12 @@ impl StudioState {
             }
             [Command::DuplicateSessionScene { scene }] => {
                 self.select_target(session, authoring::Target::Scene(scene + 1));
+                return None;
+            }
+            [Command::SessionSlotToArrangement { .. }, ..] => {
+                if let Some(selection) = self.selection.filter(|kept| kept.stamp == previous) {
+                    self.select_target(session, selection.target);
+                }
                 return None;
             }
             [Command::EditSessionClip { track, scene, .. }] => authoring::Target::Slot {

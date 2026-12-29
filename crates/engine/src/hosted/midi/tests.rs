@@ -2,6 +2,7 @@
 
 use crate::hosted::{HostedOfflineRenderer, diagnostics};
 use crate::{Renderer, StreamingPolicy};
+use ndms_midi::{MidiEvent, MidiEventKind};
 use ndms_plugins::BLOCK_FRAMES;
 use ndms_project::ProjectDocument;
 use serde_json::{Value, json};
@@ -574,4 +575,33 @@ fn moving_a_held_bend_off_cc74_restores_slide_and_keeps_the_note_after_reindexin
             (180, [0xb1, 74, 64], None),
         ]
     );
+}
+
+#[test]
+fn hosted_midi_quantizes_curves_at_the_event_offset_and_forwards_wire_values() {
+    let mut block = super::MidiBlock::new();
+    for (offset, (kind, data)) in [
+        (MidiEventKind::controller(128, 0.5), [0xe2, 127, 95]),
+        (MidiEventKind::PitchBend { value: 12288 }, [0xe2, 0, 96]),
+        (MidiEventKind::controller(129, 0.75), [0xd2, 95, 0]),
+        (MidiEventKind::controller(64, 0.5), [0xb2, 64, 64]),
+        (MidiEventKind::controller(64, 0.25), [0xb2, 64, 32]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let event = MidiEvent {
+            frame_offset: 0,
+            track: 0,
+            role: 0,
+            channel: 2,
+            kind,
+        };
+        assert!(block.push(&event, offset, None));
+        let message = block.messages()[offset];
+        assert_eq!(
+            (message.frame_offset as usize, message.data),
+            (offset, data)
+        );
+    }
 }

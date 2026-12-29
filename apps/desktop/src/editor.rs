@@ -158,6 +158,7 @@ pub(crate) struct Editor {
     pub(crate) clip_panel: ClipPanelPreferences,
     fold_pads: FoldPads,
     warp_drag: Option<warp::MarkerDrag>,
+    warp_detector: warp::Detector,
     audio_tools: audio_tools::AudioTools,
     adsr_drag: Option<audio_view::AdsrDrag>,
     adsr_value_preview: Option<(ClipId, Stamp, ClipAdsr)>,
@@ -768,6 +769,7 @@ impl Editor {
             self.clip_mode_target = None;
             self.multi_clip = MultiClip::default();
             self.pattern = pattern::Pattern::default();
+            self.warp_detector = Default::default();
             self.follow_end = 0.0;
             self.follow_origin = None;
         }
@@ -1344,7 +1346,7 @@ impl Editor {
                 },
                 target
                     .song
-                    .meter
+                    .bars
                     .at_beat(clips.origin + editor.first)
                     .marker
                     .beats_per_bar(),
@@ -2727,7 +2729,7 @@ impl Editor {
 
     fn edit_grid<'a>(&self, target: SelectedClip<'a>) -> EditGrid<'a> {
         EditGrid {
-            meter: &target.song.meter,
+            meter: &target.song.bars,
             settings: self.grid_settings,
             zoom: self.zoom.max(4.0),
         }
@@ -3265,6 +3267,13 @@ impl Editor {
                 .map_or_else(|| source_length(length as f64), warp::Timing::length),
             retained.as_ref(),
         );
+        self.warp_detector.poll(
+            target,
+            source.clone(),
+            wave.map_or(0, |wave| wave.sample_rate),
+            material.length,
+            out,
+        );
         let split_frame = if self.anchor > 0.0 {
             self.anchor as u64
         } else {
@@ -3352,8 +3361,15 @@ impl Editor {
                     Section::Playback => playback(ui, out),
                     Section::Warp => {
                         if let Some((source, wave)) = source.clone().zip(wave) {
-                            mapping =
-                                warp::controls(ui, target, wave, source, material.length, out);
+                            mapping = warp::controls(
+                                ui,
+                                target,
+                                wave,
+                                source,
+                                material.length,
+                                &mut self.warp_detector,
+                                out,
+                            );
                         } else {
                             ui.label(secondary("Source audio required for warp."));
                         }
@@ -3382,7 +3398,15 @@ impl Editor {
             clip_controls(ui, out, false);
             inline_adsr = adsr_control(ui, target, adsr_length, out, false, &mut value_preview);
             if let Some((source, wave)) = source.zip(wave) {
-                mapping = warp::controls(ui, target, wave, source, material.length, out);
+                mapping = warp::controls(
+                    ui,
+                    target,
+                    wave,
+                    source,
+                    material.length,
+                    &mut self.warp_detector,
+                    out,
+                );
             }
             ui.available_rect_before_wrap()
         };
@@ -3665,12 +3689,12 @@ fn paint_audio_ruler(
         );
         return;
     }
-    let from = song.meter.bar_at_beat(start);
-    let to = song.meter.bar_at_beat(end);
+    let from = song.bars.bar_at_beat(start);
+    let to = song.bars.bar_at_beat(end);
     let labels = (ruler.width() / 38.0).max(1.0) as u32;
     let every = to.saturating_sub(from).div_ceil(labels).max(1);
     for bar in (from..=to).step_by(every as usize) {
-        let x = x_at_beat(song.meter.beat_at_bar(bar));
+        let x = x_at_beat(song.bars.beat_at_bar(bar));
         if !ruler.x_range().contains(x) {
             continue;
         }
@@ -4123,7 +4147,7 @@ fn draw_time_grid(
     let target = clips.active.target;
     let origin = clips.origin;
     let lines = EditGrid {
-        meter: &target.song.meter,
+        meter: &target.song.bars,
         settings,
         zoom: grid.zoom,
     }

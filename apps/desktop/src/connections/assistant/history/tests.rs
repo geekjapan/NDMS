@@ -680,3 +680,14 @@ fn f2024_search_history_keeps_three_citations_per_question_and_saves_only_on_req
     assert_eq!(reopened.history.draft.turns[0].question, "tempo metronome");
     assert!(!session.can_undo());
 }
+
+#[cfg(unix)]
+#[test]
+fn a_finished_chat_save_releases_the_folder_while_another_process_inherits_it() {
+    let scratch = tempfile::tempdir().unwrap();
+    let lock = lock_for(scratch.path()).unwrap();
+    let _inherited = lock.try_clone().unwrap();
+    assert!(lock_for(scratch.path()).is_err());
+    drop(lock);
+    lock_for(scratch.path()).unwrap();
+}

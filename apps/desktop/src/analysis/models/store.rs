@@ -13,6 +13,7 @@ use ndms_analysis::{
     AssetStatus, E5_MODEL, E5_TOKENIZER, Job, Model, Pin, Progress, RUNTIME_NOTICES, Stage,
     availability, lilt::DecoderPair, runtime_pin,
 };
+use ndms_project::LockedFile;
 use serde::{Deserialize, Serialize};
 use tempfile::{NamedTempFile, TempPath};
 
@@ -177,7 +178,7 @@ impl Store {
         package.files(pair).ok_or_else(|| INVALID.to_owned())
     }
 
-    fn lock(&self) -> Result<File, String> {
+    fn lock(&self) -> Result<LockedFile, String> {
         fs::create_dir_all(&self.folder).map_err(io_error)?;
         if !self.folder.symlink_metadata().is_ok_and(|m| m.is_dir()) {
             return Err("Managed models require a regular directory.".into());
@@ -193,9 +194,8 @@ impl Store {
             .truncate(false)
             .open(path)
             .map_err(io_error)?;
-        file.try_lock()
-            .map_err(|_| "Another model operation is in progress.")?;
-        Ok(file)
+        LockedFile::try_exclusive(file)
+            .map_err(|_| "Another model operation is in progress.".to_owned())
     }
 
     fn record(&self) -> Result<Inventory, String> {

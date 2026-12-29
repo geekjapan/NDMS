@@ -8,6 +8,8 @@ use eframe::egui::{Button, Ui};
 use ndms_project::ProjectDocument;
 use serde_json::Value;
 
+use crate::theme::menu::{self, Glyph};
+
 pub(crate) enum ClipLocation {
     Browser(String),
     FileManager(String),
@@ -47,7 +49,7 @@ pub(crate) fn clip_menu(
     clip: &Value,
     location: &mut Option<ClipLocation>,
 ) {
-    ui.menu_button("Locate", |ui| {
+    menu::submenu(ui, Glyph::Search, "Locate", |ui| {
         let original = source(document, clip, |reference| {
             crate::browser::OriginPaths::menu_source(ui.ctx(), reference)
         })

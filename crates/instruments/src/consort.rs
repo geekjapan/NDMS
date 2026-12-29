@@ -14,7 +14,7 @@ use ndms_midi::{MidiEvent, MidiEventKind};
 use ndms_project::ProjectDocument;
 use serde_json::Value;
 
-use crate::dsp::{exp_map, exp2_fast, steps, velocity, wheel};
+use crate::dsp::{exp_map, exp2_fast, steps};
 use crate::{InstrumentError, Parameter, Registration, VoiceEngine, decode_params};
 use analog::{Decimator, Noise};
 use delay::Delay;
@@ -1299,7 +1299,7 @@ impl VoiceEngine for Consort {
 
     fn event(&mut self, event: &MidiEvent) {
         self.sync_controls();
-        match event.kind {
+        match event.kind.with_normalized_controller() {
             MidiEventKind::NoteOn {
                 pitch, velocity: v, ..
             } if pitch < 128 && v > 0.0 => {
@@ -1323,12 +1323,13 @@ impl VoiceEngine for Consort {
                     self.key_off(pitch);
                 }
             }
-            MidiEventKind::ControlChange {
+            MidiEventKind::Controller {
                 controller: 64,
                 value,
+                ..
             } => {
                 let mask = 1 << event.channel.min(15);
-                if value >= 64 {
+                if value >= 0.5 {
                     self.pedal_channels |= mask;
                 } else {
                     self.pedal_channels &= !mask;
@@ -1347,12 +1348,21 @@ impl VoiceEngine for Consort {
                 }
                 self.clear_playback();
             }
-            MidiEventKind::PitchBend { value } => self.params.bend = 0.5 + wheel(value) * 0.5,
-            MidiEventKind::ControlChange {
+            MidiEventKind::Controller {
+                controller: 128,
+                value,
+                ..
+            } => self.params.bend = 0.5 + value * 0.5,
+            MidiEventKind::Controller {
                 controller: 1,
                 value,
-            } => self.params.modwheel = velocity(value),
-            MidiEventKind::ChannelPressure { value } => self.params.aftertouch = velocity(value),
+                ..
+            } => self.params.modwheel = value,
+            MidiEventKind::Controller {
+                controller: 129,
+                value,
+                ..
+            } => self.params.aftertouch = value,
             _ => {}
         }
     }

@@ -7,7 +7,7 @@ use std::{
 };
 
 use eframe::egui::{self, Ui};
-use ndms_project::ProjectDocument;
+use ndms_project::{LockedFile, ProjectDocument};
 use serde::{Deserialize, Serialize};
 
 use crate::theme;
@@ -613,7 +613,7 @@ fn read_file(path: &Path) -> io::Result<Saved> {
     Ok(saved)
 }
 
-fn lock_for(root: &Path) -> io::Result<File> {
+fn lock_for(root: &Path) -> io::Result<LockedFile> {
     let path = root.join("write.lock");
     if fs::symlink_metadata(&path).is_ok_and(|m| !m.is_file() || redirected(&m)) {
         return Err(io::ErrorKind::InvalidData.into());
@@ -623,8 +623,7 @@ fn lock_for(root: &Path) -> io::Result<File> {
         .create(true)
         .truncate(false)
         .open(path)?;
-    lock.try_lock().map_err(io::Error::from)?;
-    Ok(lock)
+    Ok(LockedFile::try_exclusive(lock)?)
 }
 
 fn write(path: &Path, previous: &Saved, encoded: &[u8]) -> io::Result<()> {
