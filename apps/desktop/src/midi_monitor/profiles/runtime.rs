@@ -184,6 +184,8 @@ impl Runtime {
     }
 
     pub fn discard_extended_packet(&mut self, control: Control) {
+        self.pickup
+            .retain(|address, _| *address != Address::Plain(control) && !address.carries(control));
         if let Some(profile) = &self.active {
             self.decoder
                 .discard(control, profile.extended.keys().copied());
@@ -370,7 +372,7 @@ impl Runtime {
                 .find(|address| address.carries(signal.control))
                 .is_some_and(|address| address.has_claimed_component(claimed))
             {
-                self.decoder.discard(signal.control, addresses);
+                self.discard_extended_packet(signal.control);
                 return None;
             }
             let (address, movement) = self.decoder.decode(

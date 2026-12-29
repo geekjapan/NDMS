@@ -1521,6 +1521,8 @@ impl Controller {
         let mut disconnected = false;
         let mut drained = false;
         let source = self.preferences.source.clone();
+        // Rack and Session edits become visible to routing only after this poll.
+        let mut learned_source = None;
         while *budget > 0 {
             if let Some(peer) = peer {
                 match Self::peek_input(&mut self.input, &mut self.input_head) {
@@ -1750,6 +1752,9 @@ impl Controller {
                         };
                         let captured = target.is_some();
                         if let Some(target) = target {
+                            if matches!(target, LearnTarget::Rack(_) | LearnTarget::Session(_)) {
+                                learned_source = Some(signal.control);
+                            }
                             self.profile.discard_extended_packet(signal.control);
                             let result = match target {
                                 LearnTarget::Rack(pick) => signal.control.launch_source()
@@ -1814,13 +1819,19 @@ impl Controller {
                             if matched || rack_matched || explicit {
                                 self.profile.discard_extended_packet(signal.control);
                             }
-                            if (matched || rack_matched) && !explicit {
+                            if (matched || rack_matched || learned_source == Some(signal.control))
+                                && !explicit
+                            {
                                 continue;
                             }
                             if protocol.is_none() && self.profile.active.is_some() && !explicit {
                                 let Some(profile_input) =
                                     self.profile.decode(signal, was_pressed, |control| {
-                                        self.preferences.binding(port, control, session).is_some()
+                                        learned_source == Some(control)
+                                            || self
+                                                .preferences
+                                                .binding(port, control, session)
+                                                .is_some()
                                             || control.launch_source().is_some_and(|source| {
                                                 (!self.companion_input
                                                     && rack_learn::claims(

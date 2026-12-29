@@ -358,3 +358,77 @@ fn rack_midi_learn_map_can_edit_buttons_while_listening_is_paused() {
         );
     }
 }
+
+#[test]
+fn f1055_rack_learn_claims_whole_cc14_and_nrpn_before_the_project_edit_lands() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("synthetic.json");
+    std::fs::write(
+        &path,
+        serde_json::json!({
+            "format":1,"id":"synthetic","name":"Synthetic","pickup":false,
+            "match":{"portNames":[source().name]},
+            "controls":[
+                {"role":"fader","index":1,"message":"cc14","number":7,"channel":1},
+                {"role":"fader","index":1,"message":"nrpn","number":300,"channel":1}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut files = ProfileFiles::default();
+    files.select(vec![path]);
+    let catalog = Catalog::load(&files);
+    let ctx = Context::default();
+    let mut project = session(&temp.path().join("source.nota"), "Mixer");
+    let (_, rack) = rack(&mut project, DeviceKind::Audio, 5);
+    change(
+        &mut project,
+        rack,
+        RackEdit::AddChain {
+            instrument_kind: None,
+        },
+    );
+    let mut controller = controller(&project);
+    controller.rematch_profile(&catalog);
+    let cc14 = [[0xb0, 39, 21], [0xb0, 7, 2]];
+    let nrpn = [[0xb0, 96, 1], [0xb0, 99, 2], [0xb0, 98, 44], [0xb0, 6, 10]];
+    for (solo, packets) in [(false, cc14.as_slice()), (true, nrpn.as_slice())] {
+        let target = Target {
+            rack,
+            chain: 0,
+            solo,
+        };
+        assert!(matches!(
+            midi(&mut controller, &ctx, &project, packets).as_slice(),
+            [Command::SetVolume { .. }]
+        ));
+        pick(
+            &ctx,
+            &project,
+            target,
+            if solo { "Solo chain" } else { "Mute chain" },
+        );
+        assert!(midi(&mut controller, &ctx, &project, &[]).is_empty());
+        let edit = midi(&mut controller, &ctx, &project, packets);
+        assert!(
+            matches!(
+                edit.as_slice(),
+                [Command::EditRack {
+                    edit: RackEdit::SetChainMidiMapping { .. },
+                    ..
+                }]
+            ),
+            "{edit:?}"
+        );
+        project.apply_manual(project.stamp(), &edit).unwrap();
+        assert!(midi(&mut controller, &ctx, &project, &packets[1..]).is_empty());
+        project.undo(project.stamp()).unwrap();
+        assert!(matches!(
+            midi(&mut controller, &ctx, &project, packets).as_slice(),
+            [Command::SetVolume { .. }]
+        ));
+        project.redo(project.stamp()).unwrap();
+        assert!(midi(&mut controller, &ctx, &project, &packets[1..]).is_empty());
+    }
+}
