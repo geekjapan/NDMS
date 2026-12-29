@@ -5,8 +5,8 @@
 use super::*;
 use ndms_session::TrackSnapshot;
 
-pub(super) struct Outline {
-    pub(super) rows: Vec<usize>,
+pub(crate) struct Outline {
+    pub(crate) rows: Vec<usize>,
     positions: Vec<usize>,
     parents: Vec<Option<usize>>,
     depths: Vec<usize>,
@@ -14,7 +14,7 @@ pub(super) struct Outline {
 }
 
 impl Outline {
-    pub(super) fn new(session: &ProjectSession, song: &Song) -> Self {
+    pub(crate) fn new(session: &ProjectSession, song: &Song) -> Self {
         let tracks = crate::song::array(&session.document().manifest()["tracks"]);
         let count = song.tracks.len();
         let mut parents = vec![None; count];

@@ -220,3 +220,61 @@ fn scrolling_devices_on_a_return_keeps_its_add_slot_and_fader_fixed() {
     );
     assert_eq!(point(&toggled, gain), original_gain);
 }
+
+fn scattered() -> ProjectDocument {
+    let project = ProjectDocument::new();
+    let mut manifest = project.manifest().clone();
+    manifest["tracks"] = json!([
+        {"type":1, "name":"Lead", "groupId":4},
+        {"type":2, "name":"Echo", "returnIndex":1},
+        {"type":3, "name":"Outer"},
+        {"type":0, "name":"Dry"},
+        {"type":3, "name":"Inner", "groupId":2},
+        {"type":2, "name":"Room", "returnIndex":0},
+        {"type":0, "name":"Perc", "groupId":2}
+    ]);
+    project.with_manifest(manifest).unwrap()
+}
+
+#[test]
+fn f0383_scattered_tracks_keep_hierarchy_and_bus_targets() {
+    let mut dock = Dock::new(scattered(), vec2(1780., 990.));
+    let frame = dock.frame(vec![]);
+    let x = ["Outer", "Inner", "Lead", "Perc", "Dry", "Echo", "Room"]
+        .map(|name| point(&frame, &format!("Mixer · {name}")).x);
+    assert!(x.windows(2).all(|pair| pair[0] < pair[1]), "{x:?}");
+    assert!(x[6] < point(&frame, "Master gain").x);
+    dock.frame(vec![click(&frame, "Sends for Lead")]);
+    let popup = dock.frame(vec![]);
+    let send = control(&popup, "Lead to Echo send gain").0;
+    assert!(named(&popup, "Lead to Room send gain"));
+    dock.frame(vec![action(
+        send,
+        Action::SetValue,
+        Some(ActionData::NumericValue(0.75)),
+    )]);
+    let tracks = &dock.session().document().manifest()["tracks"];
+    assert_eq!(tracks[0]["sends"][1], 0.75);
+    assert_eq!(tracks[0]["sends"][0], 0.);
+    assert_eq!(tracks[2]["sends"], Value::Null);
+    assert!(!dock.session().can_undo());
+    let routed = dock.session().document().manifest().clone();
+    dock.frame(vec![key(egui::Key::Escape)]);
+    let frame = dock.frame(vec![]);
+    dock.frame(vec![click(&frame, "Arm Lead")]);
+    assert_eq!(
+        dock.session().document().manifest()["tracks"][0]["armed"],
+        true
+    );
+    dock.app.dispatch(crate::Action::Undo, &dock.ctx);
+    assert_eq!(dock.session().document().manifest(), &routed);
+    dock.app.dispatch(crate::Action::Redo, &dock.ctx);
+    assert_eq!(
+        dock.session().document().manifest()["tracks"][0]["armed"],
+        true
+    );
+    assert_eq!(
+        dock.session().document().manifest()["tracks"][0]["sends"][1],
+        0.75
+    );
+}

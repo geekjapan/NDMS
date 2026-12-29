@@ -323,10 +323,8 @@ pub(crate) fn show_with_stereo(
                 }
                 let result = scroll.show(ui, |ui| {
                     ui.horizontal_top(|ui| {
-                        for track in &song.tracks {
-                            let Some(index) = session.track_index(track.id) else {
-                                continue;
-                            };
+                        for index in crate::arrangement::Outline::new(session, song).rows {
+                            let track = &song.tracks[index];
                             let Some(route) = routing.get(index) else {
                                 continue;
                             };

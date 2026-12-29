@@ -53,7 +53,7 @@ mod tempo_mapping;
 mod track_order;
 
 use sizing::{Columns, Rows, Sizing};
-use track_order::Outline;
+pub(crate) use track_order::Outline;
 pub(crate) use track_order::TrackEdit;
 
 use add_track::{AddTrack, TrackMenu};
