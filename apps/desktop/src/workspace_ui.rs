@@ -1194,6 +1194,7 @@ impl Desktop {
                     self.settings.preview().dock_placement.track_headers;
                 workspace.arrangement.show_time = self.settings.current.transport_show_time;
                 workspace.arrangement.freeze_availability = freeze_availability;
+                workspace.arrangement.can_transcribe = self.analysis.can_transcribe();
                 let session_recording = self.recording.session_clips(&workspace.session);
                 let audio_imports = self.browser.arrangement_audio_imports(&workspace.session);
                 let audio_track_pending = audio_imports.placeholder.is_some();
@@ -1262,6 +1263,11 @@ impl Desktop {
                 }
                 if let Some((track, index, kind)) = input.clip_analysis {
                     actions.push(Action::AnalyzeAudioClip(stamp, track, index, kind));
+                }
+                if input.setup_transcription {
+                    self.analysis.show_model_manager();
+                    self.analysis_visible = true;
+                    ctx.request_repaint();
                 }
                 if let Some((drop, track, beat)) = input.midi_drop {
                     actions.push(Action::ImportMidi(
