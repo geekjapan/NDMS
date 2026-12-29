@@ -53,6 +53,17 @@ fn via(route: Route, parameter: i32, initial: f32, lane: Option<Value>, rate: u3
     if lane.is_none() {
         state = with_parameter_value(12, Some(&state), parameter as usize, initial).unwrap();
     }
+    route_kit(state, route, parameter, initial, lane, rate)
+}
+
+fn route_kit(
+    state: Vec<u8>,
+    route: Route,
+    parameter: i32,
+    initial: f32,
+    lane: Option<Value>,
+    rate: u32,
+) -> Renderer {
     let mut lanes: Vec<_> = lane.into_iter().collect();
     if matches!(route, Route::Track) {
         return song(12, &state, lanes, rate);
@@ -250,5 +261,51 @@ fn swung_bank_lane_uses_the_sixteenth_grid_even_when_seeking_into_the_delay() {
                 "{start} {before}"
             );
         }
+    }
+}
+
+#[test]
+fn a_macro_can_release_frozen_reverb_after_the_clip_has_ended() {
+    let mut bytes = with_parameter_value(12, None, 1, 0.).unwrap();
+    bytes[4 + 95 * 4 + 4..].fill(0);
+    bytes.extend(b"RFX1");
+    bytes.push(1);
+    bytes.extend(2_u32.to_le_bytes()); // Reverb
+    bytes.extend([0; 5 + 7 + 4]);
+    bytes.extend(b"RMC1");
+    bytes.extend(
+        [1, 0, 0, 0, 11, 0, 1_f32.to_bits(), 0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes),
+    );
+    bytes.extend([0; 32]);
+    let dry = song(12, &bytes, vec![], 48000).duration_frames();
+    let mut freeze = lane("macro1", 0.);
+    freeze["points"] = json!([{"beat":0.,"value":0.},{"beat":0.125,"value":0.},
+        {"beat":0.125,"value":1.},{"beat":16.,"value":1.},{"beat":16.,"value":0.}]);
+    let release = 16 * 24_000;
+    for saved in [0., 1.] {
+        let kit = with_parameter_value(12, Some(&bytes), 85, saved).unwrap();
+        for route in [Route::Chain, Route::Macro, Route::Nested] {
+            let playback = route_kit(kit.clone(), route, 85, saved, Some(freeze.clone()), 48000);
+            assert_eq!(
+                playback.duration_frames(),
+                release + dry - 6000,
+                "{route:?}"
+            );
+        }
+        let mut playback = song(12, &kit, vec![freeze.clone()], 48000);
+        assert_eq!(playback.duration_frames(), release + dry - 6000);
+        let mut block = [[0.; 2]; 256];
+        let mut level = 0_f32;
+        allocator::assert_no_heap(|| {
+            for frame in (0..release + 4096).step_by(256) {
+                playback.process(&mut block);
+                if frame >= release {
+                    level = block.iter().flatten().fold(level, |p, v| p.max(v.abs()));
+                }
+            }
+        });
+        assert!(level > 1e-6, "{level}");
     }
 }

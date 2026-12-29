@@ -83,6 +83,11 @@ impl VoiceInsert {
         ) else {
             return tail;
         };
+        // A saved Freeze can be released by the lane at the first sample.
+        // Unmapped freezes still report MAX at both ends of the probe.
+        if tail == u64::MAX {
+            tail = 0;
+        }
         for side in [0, 1] {
             for (&parameter, range) in ranges {
                 probe.set_parameter(parameter as u32, range[side]);
