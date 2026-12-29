@@ -1702,7 +1702,11 @@ impl BrowserState {
                         }
                         let title = row.file.map_or_else(
                             || folders::label(&self.preferences, row.path),
-                            |entry| entry.name.as_str(),
+                            |entry| {
+                                kit_sound
+                                    .and_then(kit_samples::Sound::file_name)
+                                    .unwrap_or(&entry.name)
+                            },
                         );
                         let mut name = if row.file.is_none() && !tree {
                             egui::RichText::new(format!("▸ {title}"))
@@ -1824,7 +1828,9 @@ impl BrowserState {
                                 folder_action = Some(action);
                                 ui.close();
                             }
+                            let kit_folder = kit_samples::is_folder(row.path);
                             if row.file.is_none()
+                                && !kit_folder
                                 && !self.preferences.roots.iter().any(|root| root == row.path)
                                 && ui.button("Show in file manager").clicked()
                             {
@@ -1841,7 +1847,8 @@ impl BrowserState {
                             file_location_menu(
                                 ui,
                                 row.path,
-                                row.file.is_some() && Some(row.path) != project_file,
+                                kit_folder
+                                    || (row.file.is_some() && Some(row.path) != project_file),
                                 &mut reveal_file,
                             );
                         });
@@ -1871,7 +1878,8 @@ impl BrowserState {
                             if self.files.mode == Mode::Tree && response.double_clicked() {
                                 toggle = Some(row.path.to_owned());
                             }
-                            response.on_hover_text(row.path.display().to_string());
+                            response
+                                .on_hover_text(file_path.unwrap_or(row.path).display().to_string());
                         }
                     });
                 });
@@ -2292,20 +2300,20 @@ impl BrowserState {
         start_beat: f64,
         path: PathBuf,
     ) {
+        let display_path = kit_samples::Sound::find(&path)
+            .and_then(kit_samples::Sound::path)
+            .unwrap_or(&path);
         ui.add(
             egui::Label::new(theme::strong(
-                path.file_name().unwrap_or_default().to_string_lossy(),
+                display_path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy(),
                 13.0,
             ))
             .truncate(),
         )
-        .on_hover_text(
-            kit_samples::Sound::find(&path)
-                .and_then(kit_samples::Sound::path)
-                .unwrap_or(&path)
-                .display()
-                .to_string(),
-        );
+        .on_hover_text(display_path.display().to_string());
         self.dirty |= self.sample_player.show(
             ui,
             &mut self.preferences.sample_player,
@@ -2967,7 +2975,9 @@ impl BrowserState {
                 }
                 Request::Folder(action) => self.folder_action(ctx, action),
                 Request::RevealFile(path) => {
-                    if let Some(file) =
+                    if let Some(folder) = kit_samples::published_folder(&path) {
+                        crate::file_reveal::reveal_folder(folder)
+                    } else if let Some(file) =
                         kit_samples::Sound::find(&path).and_then(kit_samples::Sound::path)
                     {
                         crate::file_reveal::reveal(file)
@@ -3435,7 +3445,7 @@ const FILE_METADATA_WIDTH: f32 = 98.0;
 
 fn browser_file_path(path: &Path, kit: Option<kit_samples::Sound>) -> Option<&Path> {
     if kit_samples::is_folder(path) {
-        return None;
+        return kit_samples::published_folder(path);
     }
     match kit {
         Some(sound) => sound.path(),
