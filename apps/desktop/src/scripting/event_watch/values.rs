@@ -2,8 +2,9 @@
 // Watch keys and change threshold follow Nota DAW Team and contributors (2026).
 
 use super::*;
+use ndms_engine::MixerAutomation;
 use ndms_racks::{RackKind, RackReadBudget};
-use ndms_session::{DeviceId, DeviceKind, TrackId};
+use ndms_session::{AutomationLaneKey, DeviceId, DeviceKind, TrackId};
 use std::collections::HashMap;
 
 const VALUE_DELTA: f32 = 1e-6;
@@ -64,7 +65,14 @@ struct Watch {
     key: Key,
     slots: Vec<usize>,
     track_index: Option<usize>,
+    source: Option<Source>,
     baseline: Option<(DeviceId, f32)>,
+}
+
+struct Source {
+    device: DeviceId,
+    base: f32,
+    automation: Option<MixerAutomation>,
 }
 
 impl Watches {
@@ -84,11 +92,12 @@ impl Watches {
                     key,
                     slots: vec![slot],
                     track_index: None,
+                    source: None,
                     baseline: None,
                 });
             }
         }
-        watches.observe(session, |_, _| {});
+        watches.observe(session, None, |_, _| {});
         watches
     }
 
@@ -102,16 +111,29 @@ impl Watches {
     pub(super) fn observe(
         &mut self,
         session: &ProjectSession,
+        beat: Option<f64>,
         mut changed: impl FnMut(Key, Option<f32>),
     ) {
         let stamp = session.stamp();
-        if self.entries.is_empty() || self.stamp.replace(stamp) == Some(stamp) {
-            return;
-        }
-
+        let refresh = self.stamp.replace(stamp) != Some(stamp);
         let mut samples = Samples::default();
         for watch in &mut self.entries {
-            let next = samples.read(session, watch);
+            if refresh {
+                watch.source = samples.read(session, watch);
+            }
+            let next = watch.source.as_ref().map(|source| {
+                let value = match (&source.automation, beat) {
+                    (Some(curve), Some(beat)) => {
+                        let value = curve.value_at(beat);
+                        match watch.key.kind {
+                            Kind::Macro(_) => value.clamp(0., 1.),
+                            Kind::Param(_) => value,
+                        }
+                    }
+                    _ => source.base,
+                };
+                (source.device, value)
+            });
             match (watch.baseline, next) {
                 (Some((old, last)), Some((device, value))) if old == device => {
                     if (value - last).abs() >= VALUE_DELTA {
@@ -138,7 +160,7 @@ struct Samples {
 }
 
 impl Samples {
-    fn read(&mut self, session: &ProjectSession, watch: &mut Watch) -> Option<(DeviceId, f32)> {
+    fn read(&mut self, session: &ProjectSession, watch: &mut Watch) -> Option<Source> {
         let Key { track, kind, param } = watch.key;
         watch.track_index = *self.tracks.entry(track).or_insert_with(|| {
             watch
@@ -166,7 +188,47 @@ impl Samples {
                 (device, *values.get(param)? as f32)
             }
         };
-        value.is_finite().then_some((device, value))
+        value.is_finite().then(|| Source {
+            device,
+            base: value,
+            automation: watch.key.automation(session, row),
+        })
+    }
+}
+
+impl Key {
+    fn automation(self, session: &ProjectSession, row: &Value) -> Option<MixerAutomation> {
+        let lanes = row["automation"].as_array()?;
+        let (index, lane) = lanes.iter().enumerate().rev().find(|(_, lane)| {
+            if lane["suppressRead"] == true
+                || !lane["points"].as_array().is_some_and(|p| !p.is_empty())
+            {
+                return false;
+            }
+            match self.kind {
+                Kind::Macro(_) => {
+                    lane["target"] == 3
+                        && lane["deviceIndex"].as_i64().unwrap_or(-1) == -1
+                        && lane["chain"].as_u64().is_none()
+                        && lane["slot"].as_i64().unwrap_or(-1) == -1
+                        && lane["pluginParamId"]
+                            .as_str()
+                            .and_then(|id| id.strip_prefix("macro")?.parse::<usize>().ok())
+                            == Some(self.param + 1)
+                }
+                Kind::Param(slot) => {
+                    AutomationLaneKey::from_lane(lane)
+                        == Some(AutomationLaneKey(2, slot as i64, self.param as i64))
+                }
+            }
+        })?;
+        if session
+            .overridden_automation(Some(self.track))
+            .any(|i| i == index)
+        {
+            return None;
+        }
+        MixerAutomation::new(serde_json::from_value(lane["points"].clone()).ok()?).ok()
     }
 }
 

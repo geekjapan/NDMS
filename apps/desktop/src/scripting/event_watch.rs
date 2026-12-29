@@ -208,13 +208,17 @@ impl EventWatch {
         Ok(())
     }
 
-    fn observe(
+    pub(super) fn observe(
         &mut self,
         ctx: &Context,
         playing: bool,
         beat: f64,
         session_clock: Option<&Snapshot>,
     ) {
+        if self.status.iter().all(ListenerStatus::disabled) {
+            return;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(16));
         if self.playback.playing != playing {
             self.listener.clear_preview();
             // An accepted launch can start playback before its handler is dispatched.
@@ -295,8 +299,8 @@ impl EventWatch {
         );
     }
 
-    fn observe_values(&mut self, session: &ProjectSession, ctx: &Context) {
-        self.values.observe(session, |key, value| {
+    fn observe_values(&mut self, session: &ProjectSession, ctx: &Context, beat: Option<f64>) {
+        self.values.observe(session, beat, |key, value| {
             if let Some(value) = value {
                 Self::enqueue(
                     &self.listener,
@@ -530,18 +534,14 @@ impl ScriptPanel {
         server: Option<&ndms_mcp::McpServer>,
         devices: &mut crate::devices_editor::DeviceEditor,
     ) {
-        if let Some(watch) = &mut self.watch {
-            watch.observe(
-                ctx,
-                transport.playing,
-                transport.position_beats,
-                session_clock,
-            );
-        }
-        self.poll_run(session, ctx, transport, devices);
+        self.poll_run(session, ctx, transport, session_clock, devices);
         self.poll_midi_tools(session, ctx, transport, server);
         if let Some(watch) = &mut self.watch {
-            watch.observe_values(session, ctx);
+            watch.observe_values(
+                session,
+                ctx,
+                transport.playing.then_some(transport.position_beats),
+            );
         }
         if self.pending.is_none()
             && let Some(watch) = &mut self.watch
@@ -626,11 +626,17 @@ impl ScriptPanel {
                     .clone()
                     .ok_or("Script approval was revoked.")?;
                 let watch = self.watch.as_mut().ok_or("Event watch has stopped.")?;
+                let tempo = session.document().manifest()["transport"]["bpm"].as_f64();
                 let outcome = watch
                     .listener
                     .apply_event(&host, session, staged)
                     .map_err(|error| error.to_string())?;
                 watch.refresh(session)?;
+                let next = session.document().manifest()["transport"]["bpm"].as_f64();
+                if watch.listener.listeners()[slot].event == "tempo" && tempo != next {
+                    // A Keep handler's own tempo write is already accounted for.
+                    watch.playback.bpm = next;
+                }
                 Ok(Completion::run(outcome, session.stamp() != before))
             });
         if result.is_err() {

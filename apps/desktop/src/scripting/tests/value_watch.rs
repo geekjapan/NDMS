@@ -92,6 +92,77 @@ fn approved_macro_watch_uses_stable_track_and_explicit_keys() {
 
 #[test]
 #[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn watch_samples_automated_values_each_frame_and_coalesces_while_busy() {
+    for (event, lane) in [
+        (
+            "macro",
+            json!({"target":3,"deviceIndex":-1,"pluginParamId":"macro1"}),
+        ),
+        ("param", json!({"target":2,"deviceIndex":0,"paramIndex":0})),
+    ] {
+        let (_root, source, mut session) = project();
+        let mut manifest = session.document().manifest().clone();
+        let mut lane = lane;
+        lane["points"] = json!([{"beat":0,"value":0.0},{"beat":4,"value":1.0}]);
+        manifest["tracks"][TRACK]["automation"] = json!([lane]);
+        session.replace(session.document().clone().with_manifest(manifest).unwrap());
+        let track = u64::from(session.track_id(TRACK).unwrap());
+        fs::write(
+            &source,
+            format!(
+                r#"
+            on("{event}", ({{value}})=>log(value), {{track:{track},device:0,param:0}});
+        "#
+            ),
+        )
+        .unwrap();
+        let (mut panel, ctx) = start(&mut session);
+        let stamp = session.stamp();
+        assert!(
+            poll(&mut panel, &mut session, &ctx, true, 0.)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            poll(&mut panel, &mut session, &ctx, true, 1.).unwrap(),
+            ["0.25"],
+            "{event}"
+        );
+        assert!(
+            poll(&mut panel, &mut session, &ctx, true, 1.)
+                .unwrap()
+                .is_empty()
+        );
+        for beat in [2., 2.5, 3.] {
+            panel.poll_with_transport(
+                &mut session,
+                &ctx,
+                ScriptTransport {
+                    playing: true,
+                    position_beats: beat,
+                    ..Default::default()
+                },
+                None,
+                None,
+                &mut Default::default(),
+            );
+            assert!(panel.pending.is_some());
+        }
+        assert_eq!(
+            poll(&mut panel, &mut session, &ctx, true, 3.).unwrap(),
+            ["0.75"]
+        );
+        assert_eq!(
+            poll(&mut panel, &mut session, &ctx, false, 3.).unwrap(),
+            ["0"]
+        );
+        assert_eq!(session.stamp(), stamp);
+        assert!(!session.can_undo());
+    }
+}
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
 fn approved_param_watch_tracks_audio_slots_and_drops_stale_results() {
     let (_root, source, mut session) = project();
     let track = session.track_id(TRACK).unwrap();

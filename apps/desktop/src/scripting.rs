@@ -3227,6 +3227,7 @@ impl ScriptPanel {
             session,
             ctx,
             ScriptTransport::default(),
+            None,
             &mut Default::default(),
         )
     }
@@ -3236,6 +3237,7 @@ impl ScriptPanel {
         session: &mut ProjectSession,
         ctx: &Context,
         transport: ScriptTransport,
+        session_clock: Option<&ndms_realtime::Snapshot>,
         devices: &mut crate::devices_editor::DeviceEditor,
     ) -> bool {
         self.sync_project(session);
@@ -3274,6 +3276,14 @@ impl ScriptPanel {
             self.stop_event_watch();
             self.feedback = Some(Err(error));
             ctx.request_repaint();
+        }
+        if let Some(watch) = &mut self.watch {
+            watch.observe(
+                ctx,
+                transport.playing,
+                transport.position_beats,
+                session_clock,
+            );
         }
         if let Some(confirmation) = &self.confirmation {
             let stale = if confirmation.run.stamp != stamp {

@@ -128,6 +128,45 @@ fn approved_event_watch_disables_only_the_repeatedly_failing_listener() {
 
 #[test]
 #[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn tempo_watch_dispatches_in_the_edit_frame_without_triggering_itself() {
+    let (_root, _, mut session) = fixture(
+        br#"
+        on("tempo", ({bpm}) => {
+            log(bpm);
+            if (bpm < 140) nota.set_tempo({bpm:bpm+1});
+        }, {onStop:"keep"});
+    "#,
+    );
+    let (mut panel, ctx) = start(&mut session);
+    poll(&mut panel, &mut session, &ctx, false, 0.).unwrap();
+    for bpm in [126., 132.] {
+        session
+            .apply(session.stamp(), &[Command::SetTempo { bpm }])
+            .unwrap();
+        panel.poll_with_transport(
+            &mut session,
+            &ctx,
+            ScriptTransport::default(),
+            None,
+            None,
+            &mut Default::default(),
+        );
+        assert!(panel.pending.is_some());
+        assert_eq!(
+            poll(&mut panel, &mut session, &ctx, false, 0.).unwrap(),
+            [bpm.to_string()]
+        );
+        assert!(
+            poll(&mut panel, &mut session, &ctx, false, 0.)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(session.document().manifest()["transport"]["bpm"], bpm + 1.);
+    }
+}
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
 fn approved_event_watch_handles_tempo_and_separate_stop_modes() {
     let (_root, _, mut session) = fixture(
         br#"
