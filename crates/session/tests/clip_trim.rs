@@ -211,3 +211,99 @@ fn a_window_trim_preserves_active_markers_and_source_trim_refuses_unknown_marker
     assert!(session.apply(session.stamp(), &[trim]).is_err());
     assert_eq!(session.document().manifest(), &off);
 }
+
+#[test]
+fn trimming_a_split_warp_keeps_its_source_grid_and_handles_boundary_roundoff() {
+    for (reversed, mode) in [(false, 5), (true, 5), (false, 4), (true, 4)] {
+        let (root, mut session, clip) =
+            fixture(json!({"warpEnabled":1,"reversed":reversed,"warpMode":mode}));
+        session
+            .apply(
+                session.stamp(),
+                &[Command::SplitAudioClipAtBeat {
+                    clip,
+                    beat: 1.5,
+                    fade_at_cut: false,
+                }],
+            )
+            .unwrap();
+        let split = session.document().manifest().clone();
+        let audio = render(session.document());
+        let track = session.track_id(0).unwrap();
+        let trim = |start_beat, length| Command::SetArrangementClipPlacement {
+            track,
+            index: 0,
+            start_beat,
+            length_beats: Some(length),
+        };
+        let stamp = session.stamp();
+        session.apply(stamp, &[trim(0.25, 1.25)]).unwrap();
+        let after = session.document().manifest().clone();
+        let source = &split["tracks"][0]["audioClips"][0];
+        let edited = &after["tracks"][0]["audioClips"][0];
+        assert!(source["warpSourceWindow"].is_object());
+        assert_eq!(edited["warpSourceWindow"], source["warpSourceWindow"]);
+        assert_eq!(edited["warpMarkers"], source["warpMarkers"]);
+        let trimmed = render(session.document());
+        assert!(trimmed[..6000].iter().all(|frame| *frame == [0.; 2]));
+        assert!(trimmed[6100..].iter().any(|frame| frame[0].abs() > 0.01));
+        assert!(trimmed[6100..] == audio[6100..]);
+        let saved = root.path().join("split-trim.nota");
+        ndms_storage::save_as(session.document(), &saved).unwrap();
+        let reopened = ProjectDocument::open(&saved).unwrap();
+        assert!(render(&reopened) == trimmed);
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &split);
+        assert!(render(session.document()) == audio);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &after);
+        assert!(render(session.document()) == trimmed);
+        assert!(session.apply(session.stamp(), &[trim(0.25, 3.5)]).is_err());
+        assert_eq!(session.document().manifest(), &after);
+        session
+            .apply(session.stamp(), &[trim(1.5 - 1e-4, 1.5 - (1.5 - 1e-4))])
+            .unwrap();
+    }
+}
+
+#[test]
+fn window_only_edits_keep_marker_extensions_but_replacing_a_marker_still_fails() {
+    use ndms_session::{ClipWarp, WarpMarker};
+    let mut extra = shaped();
+    extra["warpEnabled"] = json!(1);
+    extra["warpMarkers"] = json!([{"src":0.,"beat":0.},{"src":20_000.,"beat":1.,"extension":9},{"src":48_000.,"beat":4.}]);
+    let (_root, mut session, clip) = fixture(extra);
+    let before = session.document().manifest().clone();
+    let trim = |beat| Command::SetAudioClipWarpWindow {
+        clip,
+        warp: ClipWarp {
+            beats: 4.,
+            markers: vec![
+                WarpMarker {
+                    source_frame: 0.,
+                    beat: 0.,
+                },
+                WarpMarker {
+                    source_frame: 20_000.,
+                    beat,
+                },
+                WarpMarker {
+                    source_frame: 48_000.,
+                    beat: 4.,
+                },
+            ],
+        },
+        play_window: [0.75, 2.5],
+    };
+    session.apply(session.stamp(), &[trim(1.)]).unwrap();
+    let mut expected = before.clone();
+    expected["tracks"][0]["audioClips"][0]["warpPlayStart"] = json!(0.75);
+    expected["tracks"][0]["audioClips"][0]["warpPlayEnd"] = json!(2.5);
+    assert_eq!(session.document().manifest(), &expected);
+    assert!(session.apply(session.stamp(), &[trim(2.)]).is_err());
+    assert_eq!(session.document().manifest(), &expected);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &expected);
+}

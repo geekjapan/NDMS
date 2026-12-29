@@ -336,7 +336,7 @@ fn trim_audio(
         }
         set_number(&mut clip["loop"], "duration", length, 0.)?;
     } else {
-        ensure_simple(clip, &["loopTiming", "warpSourceWindow"])?;
+        ensure_simple(clip, &["loopTiming"])?;
         let geometry = audio_geometry(&edit.document, clip)?;
         let (offset, frames) = source_region(clip, geometry.frames)?;
         let reversed = match &clip["reversed"] {
@@ -359,16 +359,37 @@ fn trim_audio(
                 let begin = begin + delta;
                 (begin, begin + length)
             };
-            validate_span(begin, end - begin)?;
-            if end > total || end - begin < total.min(1e-4) {
+            let retained = &clip["warpSourceWindow"];
+            let (first, last) = if retained.is_null() {
+                (0., total)
+            } else {
+                let first = beat(retained, "playStart", -1.)?;
+                let last = beat(retained, "playEnd", -1.)?;
+                validate_span(first, last - first)?;
+                if last > total || beat(retained, "startBeat", -1.)? < 0. {
+                    return Err(SessionError::MalformedField("warpSourceWindow"));
+                }
+                (first, last)
+            };
+            let minimum = total.min(1e-4);
+            let rounding = 8. * f64::EPSILON * previous_start.max(start).max(total).max(1.);
+            if begin < first - rounding
+                || end > last + rounding
+                || end - begin < minimum - rounding
+                || last - first < minimum
+            {
                 return Err(SessionError::InvalidEdit(
                     "trim must stay within the warp span",
                 ));
             }
+            let begin = begin.clamp(first, (last - minimum).max(first));
+            let end = end.clamp((begin + minimum).min(last), last);
+            validate_span(begin, end - begin)?;
             let clip = edit.clip_mut(pos)?;
             set_number(clip, "warpPlayStart", begin, 0.)?;
             set_number(clip, "warpPlayEnd", end, 0.)?;
         } else {
+            ensure_simple(clip, &["warpSourceWindow"])?;
             let tempo = TempoMap::from_manifest(&edit.manifest)?;
             let rate =
                 f64::from(geometry.sample_rate) * (beat(clip, "pitchSemitones", 0.)? / 12.).exp2();
@@ -900,12 +921,34 @@ pub(super) fn set_warp(
             "warp markers must strictly increase within the clip and sample",
         ));
     }
-    ensure_known_markers(clip)?;
+    let same_markers = !warp.markers.is_empty()
+        && clip["warpMarkers"].as_array().is_some_and(|previous| {
+            previous.len() == warp.markers.len()
+                && previous.iter().zip(&warp.markers).all(|(old, mark)| {
+                    old["src"].as_f64() == Some(mark.source_frame)
+                        && old["beat"].as_f64() == Some(mark.beat)
+                })
+        });
+    if clip
+        .get("warpPlayEnd")
+        .and_then(Value::as_f64)
+        .is_some_and(|end| end > warp.beats)
+    {
+        return Err(SessionError::InvalidEdit(
+            "warp length would invalidate its retained trim",
+        ));
+    }
+    if enabled && same_markers {
+        return Ok(());
+    }
+    if !same_markers {
+        ensure_known_markers(clip)?;
+    }
     let data = object(clip, "audio clip")?;
     data.insert("warpEnabled".into(), json!(1));
     data.insert("warpMode".into(), json!(mode));
     data.insert("warpBeats".into(), json!(warp.beats));
-    if !warp.markers.is_empty() || data.contains_key("warpMarkers") {
+    if !same_markers && (!warp.markers.is_empty() || data.contains_key("warpMarkers")) {
         data.insert(
             "warpMarkers".into(),
             Value::Array(
@@ -915,15 +958,6 @@ pub(super) fn set_warp(
                     .collect(),
             ),
         );
-    }
-    if data
-        .get("warpPlayEnd")
-        .and_then(Value::as_f64)
-        .is_some_and(|end| end > warp.beats)
-    {
-        return Err(SessionError::InvalidEdit(
-            "warp length would invalidate its retained trim",
-        ));
     }
     Ok(())
 }
