@@ -1069,15 +1069,16 @@ impl Editor {
         stamp: Stamp,
         cv: Option<crate::playback::cv_monitors::CvReadback<'_>>,
         language: Language,
+        keys: &mut super::detached_keys::ModularKeys<'_>,
     ) -> bool {
         if let Some((current, graph)) = &self.projection
             && *current == stamp
             && let Some(layout) = &mut self.layout
         {
             self.cv_scopes.set_stream(cv);
-            let palette = self
-                .cv_scopes
-                .show_windows(ctx, graph, cv, language, stamp.generation);
+            let palette =
+                self.cv_scopes
+                    .show_windows(ctx, graph, cv, language, stamp.generation, keys);
             if !self.cv_scopes.changed_configs.is_empty() {
                 layout
                     .scope_configs

@@ -161,6 +161,7 @@ fn frame(
                     None,
                     Language::English,
                     crate::studio::ModularCards {
+                        shortcuts: None,
                         editor: &mut Default::default(),
                         editable,
                         cv_readback: cv,

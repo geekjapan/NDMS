@@ -49,6 +49,11 @@ pub(super) fn show(
 ) -> StudioInput {
     let tr = |s: &'static str| language.text(s);
     let mut input = StudioInput::default();
+    let mut keys = detached_keys::ModularKeys {
+        shortcuts: cards.shortcuts,
+        editable: cards.editable,
+        actions: Vec::new(),
+    };
     let strips = strips(session);
     let selected = selected_track.and_then(|id| strips.iter().find(|strip| strip.id == id));
     let mut content = |editor: &mut RoutingEditor, ui: &mut Ui, input: &mut StudioInput| {
@@ -159,8 +164,10 @@ pub(super) fn show(
                 } else if ctx.input(|input| input.viewport().close_requested()) {
                     open = false;
                 } else {
-                    let palette = detached_keys::palette_shortcut(ctx);
-                    egui::CentralPanel::default().show(ctx, |ui| content(editor, ui, &mut input));
+                    let palette = keys.show(ctx, || {
+                        egui::CentralPanel::default()
+                            .show(ctx, |ui| content(editor, ui, &mut input));
+                    });
                     if focus_detached && editor.detached {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     }
@@ -184,14 +191,20 @@ pub(super) fn show(
     } else {
         content(editor, ui, &mut input);
     }
-    if editor.show_scope_windows(ui.ctx(), session.stamp(), cards.cv_readback, language)
-        && input.modular_palette.is_none()
+    if editor.show_scope_windows(
+        ui.ctx(),
+        session.stamp(),
+        cards.cv_readback,
+        language,
+        &mut keys,
+    ) && input.modular_palette.is_none()
     {
         input.modular_palette = Some(ModularTarget {
             track: selected_track,
             position: editor.palette_position(None, session.stamp(), selected_track),
         });
     }
+    input.window_actions = keys.actions;
     input
 }
 

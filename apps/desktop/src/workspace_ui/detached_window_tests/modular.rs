@@ -153,3 +153,81 @@ fn f0157_modular_and_scope_clipboard_and_history_use_one_parent_edit() {
     ui.shortcut(ROOT, Key::Z, Modifiers::COMMAND);
     assert_eq!(count(&ui), 1);
 }
+
+fn editing_keys() -> Vec<Event> {
+    let mut events = transport_keys();
+    events.extend([
+        key(Key::Z, Modifiers::COMMAND),
+        key(Key::S, Modifiers::NONE),
+        Event::Paste("test".into()),
+    ]);
+    events
+}
+
+#[test]
+fn f0157_modular_search_keeps_text_and_enter_local() {
+    let mut ui = DesktopWindows::new();
+    let (modular, _) = open(&mut ui, false);
+    let target = ui.inspect(modular, |out| {
+        out.platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .find(|(_, node)| node.role() == egui::accesskit::Role::TextInput)
+            .unwrap()
+            .0
+    });
+    ui.frame(raw(
+        modular,
+        true,
+        vec![Event::AccessKitActionRequest(ActionRequest {
+            action: AccessAction::Focus,
+            target,
+            data: None,
+        })],
+    ));
+    ui.frame(raw(modular, true, vec![Event::Text("Keys".into())]));
+    ui.inspect(modular, |out| {
+        assert_eq!(
+            out.platform_output.accesskit_update.as_ref().unwrap().focus,
+            target
+        );
+        control(out, "Keys");
+    });
+    assert!(observe(&mut ui, raw(modular, true, editing_keys())).is_empty());
+    assert_eq!(ui.app.playback.keyboard_pitches(), 0);
+}
+
+#[test]
+fn f0157_modular_and_scope_ignore_ime_focus_loss_minimize_and_settings() {
+    let mut ui = DesktopWindows::new();
+    let (modular, scope) = open(&mut ui, false);
+    for id in [modular, scope] {
+        for ime in [
+            Some(egui::ImeEvent::Preedit("あ".into())),
+            None,
+            Some(egui::ImeEvent::Commit("あ".into())),
+        ] {
+            let events = ime
+                .into_iter()
+                .map(Event::Ime)
+                .chain(editing_keys())
+                .collect();
+            assert!(observe(&mut ui, raw(id, true, events)).is_empty());
+            assert_eq!(ui.app.playback.keyboard_pitches(), 0);
+        }
+        let mut minimized = raw(id, true, editing_keys());
+        minimized.viewports.get_mut(&id).unwrap().minimized = Some(true);
+        assert!(observe(&mut ui, minimized).is_empty());
+        let mut blurred = raw(id, true, editing_keys());
+        blurred.events.push(Event::WindowFocused(false));
+        assert!(observe(&mut ui, blurred).is_empty());
+        assert!(observe(&mut ui, raw(id, false, editing_keys())).is_empty());
+    }
+    ui.app.settings.open();
+    for id in [modular, scope] {
+        assert!(observe(&mut ui, raw(id, true, editing_keys())).is_empty());
+    }
+}

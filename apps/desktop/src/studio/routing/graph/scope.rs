@@ -166,6 +166,7 @@ impl Editor {
         cv: Option<CvReadback<'_>>,
         language: Language,
         generation: u64,
+        keys: &mut detached_keys::ModularKeys<'_>,
     ) -> bool {
         self.generation = generation;
         let mut palette = false;
@@ -210,9 +211,14 @@ impl Editor {
                     } else if ctx.input(|input| input.viewport().close_requested()) {
                         false
                     } else {
-                        palette |=
-                            owner == egui::ViewportId::ROOT && detached_keys::palette_shortcut(ctx);
-                        egui::CentralPanel::default().show(ctx, show);
+                        let content = || {
+                            egui::CentralPanel::default().show(ctx, show);
+                        };
+                        if owner == egui::ViewportId::ROOT {
+                            palette |= keys.show(ctx, content);
+                        } else {
+                            content();
+                        }
                         true
                     }
                 },

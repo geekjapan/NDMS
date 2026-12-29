@@ -917,6 +917,7 @@ impl Desktop {
         let language = self.settings.preview().ui_language();
         let translation = self.settings.preview().translation();
         let tr = |s: &'static str| translation.text(s);
+        let modular_shortcuts = self.detached_keys_available();
         let session_can_start =
             self.view == View::Session && !self.playback.playing && self.play_ready();
         let freeze_availability = self.freeze_availability();
@@ -1054,6 +1055,7 @@ impl Desktop {
                             self.playback.cue_output().as_deref(),
                             language,
                             crate::studio::ModularCards {
+                                shortcuts: modular_shortcuts.then_some(&self.settings.current),
                                 editor: &mut self.device_editor,
                                 editable: kit_drops_allowed,
                                 cv_readback: self
@@ -1063,6 +1065,7 @@ impl Desktop {
                         )
                     };
                     modular_palette = input.modular_palette;
+                    actions.extend(input.window_actions);
                     if kit_drops_allowed && let Some(drop) = input.kit_drop {
                         drop.enqueue(ctx, &workspace.session);
                     }
