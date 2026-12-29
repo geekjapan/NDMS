@@ -82,7 +82,7 @@ impl Fixture {
         )
     }
 
-    fn click(&mut self, text: &str) {
+    fn click(&mut self, text: &str) -> egui::FullOutput {
         let frame = self.frame(vec![]);
         let nodes = &frame
             .platform_output
@@ -99,7 +99,7 @@ impl Fixture {
             action: Action::Click,
             target,
             data: None,
-        })]);
+        })])
     }
 
     fn settle(&mut self) {
@@ -239,7 +239,45 @@ fn assistant_uses_only_enabled_current_publications_and_rechecks_running_tools()
     fixture.propose("tempo", "user_check_tempo", json!({}));
     fixture.click("Run tool");
     fixture.settle();
+    fixture.click("User check tempo");
+    let copy = fixture.click("Copy tool call");
+    assert!(
+        copy.platform_output.commands.iter().any(|c| matches!(
+            c, egui::OutputCommand::CopyText(text)
+            if text.contains("**Result**") && text.contains("120")
+        )),
+        "{:?}",
+        copy.platform_output.commands
+    );
     assert!(!fixture.session.can_undo());
+    let disabled = ndms_session::Command::PutScript {
+        asset: ndms_session::ScriptAsset {
+            id: "00000000-0000-4000-8000-000000000000".into(),
+            kind: ndms_session::ScriptAssetKind::Tool,
+            name: "Fixture 0".into(),
+            source: sources[0].into(),
+            version: 1,
+            enabled: false,
+            author: None,
+            description: None,
+        },
+    };
+    fixture
+        .session
+        .apply(fixture.session.stamp(), &[disabled])
+        .unwrap();
+    assert!(user_names(&fixture).is_empty());
+    assert!(
+        fixture
+            .scripts
+            .verify_publications(&fixture.session)
+            .is_err()
+    );
+    fixture.session.undo(fixture.session.stamp()).unwrap();
+    assert!(
+        user_names(&fixture).is_empty(),
+        "Undo must not reapprove a tool"
+    );
     fixture.panel.mode = Mode::Act;
     let edit =
         |f: &mut Fixture, bpm| f.propose("tempo", "user_adjust_tempo", json!({"target":bpm}));
