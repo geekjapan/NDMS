@@ -20,6 +20,9 @@ use serde::{Deserialize, Serialize};
 
 use super::Language;
 
+mod catalog;
+pub(crate) use catalog::Store;
+
 const FORMAT_COUNT: usize = if cfg!(target_os = "macos") { 3 } else { 2 };
 const FORMATS: [BinaryFormat; FORMAT_COUNT] = [
     BinaryFormat::Vst3,
@@ -286,13 +289,27 @@ impl Drop for Discovery {
 #[derive(Default)]
 pub(super) struct Editor {
     selected: usize,
+    history: catalog::View,
+    rescan: bool,
     scan: Option<Discovery>,
     results: Option<Results>,
     error: Option<String>,
 }
 
 impl Editor {
-    pub(super) fn search(&mut self, roots: Roots, lang: Language) {
+    pub(super) fn check_history(
+        &mut self,
+        ui: &mut egui::Ui,
+        store: &Arc<Store>,
+        roots: impl FnOnce() -> Roots,
+        lang: Language,
+    ) {
+        self.history.poll(ui, store, roots, lang, self.rescan);
+    }
+
+    pub(super) fn search(&mut self, roots: Roots, lang: Language, rescan: bool) {
+        self.history = catalog::View::default();
+        self.rescan = rescan;
         self.scan = None;
         let (sender, receiver) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -417,7 +434,7 @@ impl Editor {
             )
             .clicked()
         {
-            self.search(paths.roots(state_root), lang);
+            self.search(paths.roots(state_root), lang, false);
             ui.ctx().request_repaint_after(Duration::from_millis(50));
         }
         if let Some(scan) = &self.scan {
@@ -450,8 +467,27 @@ impl Editor {
         } else {
             ui.weak(tr("Review each binary before scanning it."));
         }
+        if !self.history.ready() {
+            return None;
+        }
+        let held = |path: &Path| {
+            !self.rescan
+                && self
+                    .history
+                    .history
+                    .records
+                    .get(path)
+                    .is_some_and(|entry| entry.failed)
+        };
+        let skipped = found.iter().filter(|path| held(path)).count();
+        if skipped > 0 {
+            ui.weak(format!(
+                "{} {skipped}",
+                tr("Previous failures skipped. Rescan to retry.")
+            ));
+        }
         let mut selected = None;
-        let found: Vec<_> = found.iter().collect();
+        let found: Vec<_> = found.iter().filter(|path| !held(path)).collect();
         let row_height = ui.spacing().interact_size.y;
         egui::ScrollArea::vertical()
             .id_salt("discovered-plugins")

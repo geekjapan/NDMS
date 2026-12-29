@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use eframe::egui::{self, Context, Ui};
@@ -12,7 +13,10 @@ use ndms_session::{Command, ProjectSession, TrackId};
 
 use super::{POLL, WORKER_TIMEOUT, worker};
 use crate::devices_editor::BinarySelection;
-use crate::settings::{Language, plugin_scan::Roots};
+use crate::settings::{
+    Language,
+    plugin_scan::{Roots, Store},
+};
 use crate::theme;
 
 mod inventory;
@@ -33,6 +37,7 @@ type ScanResult = Result<Vec<PluginDescriptor>, String>;
 
 #[derive(Default)]
 pub(super) struct BinaryInspector {
+    pub(super) store: Arc<Store>,
     generation: Option<u64>,
     request: Option<(BinarySelection, Option<PathBuf>)>,
     awaiting: Option<BinarySelection>,
@@ -173,6 +178,7 @@ impl BinaryInspector {
         let generation = session.map(|session| session.stamp().generation);
         if self.generation != generation {
             *self = Self {
+                store: Arc::clone(&self.store),
                 generation,
                 ..Self::default()
             };
@@ -191,7 +197,15 @@ impl BinaryInspector {
             && let Some((request, candidate)) = self.candidate.take()
         {
             let binary = candidate.approve();
-            match resolve_worker().and_then(|path| scan(path, binary.clone(), request.expected)) {
+            match resolve_worker().and_then(|path| {
+                scan(
+                    path,
+                    binary.clone(),
+                    request.expected,
+                    request.from_settings,
+                    Arc::clone(&self.store),
+                )
+            }) {
                 Ok(receiver) => self.scanner = Some((request, binary, receiver)),
                 Err(error) => self.finish_scan(request, binary, Err(error)),
             }
@@ -293,7 +307,7 @@ impl BinaryInspector {
             let jobs = self.inventory_jobs();
             self.inventory_report = None;
             let roots = roots();
-            match Scan::start(jobs, roots.clone(), log_dir) {
+            match Scan::start(jobs, roots.clone(), log_dir, Arc::clone(&self.store)) {
                 Ok(scan) => {
                     self.inventory = Some(scan);
                     search = Some(roots);
@@ -634,6 +648,8 @@ fn scan(
     path: PathBuf,
     binary: ApprovedBinary,
     expected: Option<PluginId>,
+    from_settings: bool,
+    store: Arc<Store>,
 ) -> Result<Receiver<ScanResult>, String> {
     let (sender, receiver) = mpsc::sync_channel(1);
     std::thread::Builder::new()
@@ -658,6 +674,7 @@ fn scan(
                 }
                 Ok(descriptors)
             })();
+            store.record(&binary, from_settings, result.as_deref().ok());
             let _ = sender.send(result);
         })
         .map_err(|error| error.to_string())?;
@@ -708,11 +725,17 @@ impl crate::devices_editor::DeviceEditor {
         let path = PathBuf::from(std::env::var_os(variable).expect("self-built fixture"));
         let staged = StagedBinary::stage(format, &path).unwrap();
         let binary = staged.approve();
-        let descriptors = scan(worker("ndms-plugin-scan").unwrap(), binary.clone(), None)
-            .unwrap()
-            .recv_timeout(WORKER_TIMEOUT)
-            .unwrap()
-            .unwrap();
+        let descriptors = scan(
+            worker("ndms-plugin-scan").unwrap(),
+            binary.clone(),
+            None,
+            false,
+            Arc::default(),
+        )
+        .unwrap()
+        .recv_timeout(WORKER_TIMEOUT)
+        .unwrap()
+        .unwrap();
         let inspector = &mut self.plugins.binaries;
         inspector.generation = Some(session.stamp().generation);
         inspector.approval_revision += 1;

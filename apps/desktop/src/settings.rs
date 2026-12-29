@@ -1079,6 +1079,10 @@ impl Language {
             "Remove scan folder" => "検索フォルダーを削除",
             "Choose a plug-in scan folder" => "プラグインの検索フォルダーを選択",
             "Restore scan defaults" => "既定の検索フォルダーを復元",
+            "Checking previous plug-in scans…" => "過去の検査結果を照合中…",
+            "Some previous plug-in scans could not be verified." => "一部の検査結果を照合できませんでした。",
+            "Some plug-in scan results could not be saved." => "一部の検査結果を保存できませんでした。",
+            "Previous failures skipped. Rescan to retry." => "前回失敗した候補を除外しました。再スキャンで再試行できます。除外数",
             "Find plug-in candidates" => "プラグインの候補を探す",
             "Cancel folder search" => "フォルダー検索をキャンセル",
             "The folder search was cancelled." => "フォルダー検索をキャンセルしました。",
@@ -2431,6 +2435,7 @@ pub struct Settings {
     plugin_visibility_editor: plugin_visibility::Editor,
     plugin_scan_editor: plugin_scan::Editor,
     plugin_scan_root: Option<PathBuf>,
+    pub(crate) plugin_catalog: std::sync::Arc<plugin_scan::Store>,
     midi_inventory: Option<Result<ndms_io::MidiInventory, String>>,
     performance_midi_connections: Vec<(i32, PerformanceMidiConnection)>,
     mcp_preview: Option<theme::SkinPreview>,
@@ -2617,6 +2622,7 @@ impl Settings {
         let root = root.and_then(|root| std::path::absolute(root).ok());
         Self {
             plugin_scan_root: root.clone(),
+            plugin_catalog: std::sync::Arc::new(plugin_scan::Store::new(root.as_deref())),
             themes_root: root.as_ref().map(|root| root.join("Themes")),
             catalog_themes: theme::user::CatalogThemes::new(root.as_deref()),
             ..Self::default()
@@ -3041,6 +3047,12 @@ impl Settings {
                             ui.small(tr(description));
                             ui.separator();
                             if self.page == Page::Plugins {
+                                self.plugin_scan_editor.check_history(
+                                    ui,
+                                    &self.plugin_catalog,
+                                    || self.current.plugin_scan_paths.roots(self.plugin_scan_root.as_deref()),
+                                    lang,
+                                );
                                 self.plugin_visibility_editor.show(
                                     ui,
                                     lang,
@@ -3082,7 +3094,7 @@ impl Settings {
                                         || self.current.plugin_scan_paths.roots(self.plugin_scan_root.as_deref()),
                                         self.plugin_scan_root.as_ref().map(|root| root.join("logs")),
                                     ) {
-                                        self.plugin_scan_editor.search(roots, lang);
+                                        self.plugin_scan_editor.search(roots, lang, true);
                                     }
                                 }
                             } else if self.page == Page::Updates {

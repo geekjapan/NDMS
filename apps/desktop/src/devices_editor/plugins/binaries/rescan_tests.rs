@@ -67,7 +67,8 @@ fn f2076_explicit_rescan_retries_the_first_failure_and_preserves_class_scope() {
         assert!(inspector.mcp_catalog(generation).is_empty());
         let jobs = inspector.inventory_jobs();
         assert_eq!(jobs.len(), 1, "the failed approval must be retryable");
-        inspector.inventory = Some(Scan::start(jobs, Roots::default(), None).unwrap());
+        inspector.inventory =
+            Some(Scan::start(jobs, Roots::default(), None, Arc::clone(&inspector.store)).unwrap());
         wait(&mut inspector, &ctx, &session);
         assert_eq!(
             inspector.browser_catalog(generation).count(),
@@ -101,7 +102,8 @@ fn f2076_a_changed_failed_selection_needs_fresh_confirmation() {
     let jobs = inspector.inventory_jobs();
     assert_eq!(jobs.len(), 1);
     fs::write(&source, b"replacement").unwrap();
-    inspector.inventory = Some(Scan::start(jobs, Roots::default(), None).unwrap());
+    inspector.inventory =
+        Some(Scan::start(jobs, Roots::default(), None, Arc::clone(&inspector.store)).unwrap());
     wait(&mut inspector, &ctx, &session);
     assert_eq!(inspector.inventory_report.as_ref().unwrap().0.removed, 1);
     assert!(inspector.inventory_jobs().is_empty());

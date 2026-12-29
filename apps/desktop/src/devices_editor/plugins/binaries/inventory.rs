@@ -15,7 +15,7 @@ use std::{
 use ndms_plugins::{ApprovedBinary, OpenCancellation, PluginDescriptor, PluginError, PluginId};
 
 use super::{WORKER_TIMEOUT, worker};
-use crate::settings::plugin_scan::Roots;
+use crate::settings::plugin_scan::{Roots, Store};
 
 const MAX_WORKERS: usize = 4;
 
@@ -119,14 +119,16 @@ impl Scan {
         jobs: Vec<Job>,
         roots: Roots,
         log_dir: Option<PathBuf>,
+        store: Arc<Store>,
     ) -> io::Result<Self> {
-        Self::start_with(jobs, roots, log_dir, || worker("ndms-plugin-scan"))
+        Self::start_with(jobs, roots, log_dir, store, || worker("ndms-plugin-scan"))
     }
 
     fn start_with(
         jobs: Vec<Job>,
         roots: Roots,
         log_dir: Option<PathBuf>,
+        store: Arc<Store>,
         scanner: impl FnOnce() -> Result<PathBuf, String> + Send + 'static,
     ) -> io::Result<Self> {
         let total = jobs.len();
@@ -181,6 +183,15 @@ impl Scan {
                     }
                 };
                 let report = |job: &Job, outcome: Outcome| {
+                    match &outcome {
+                        Outcome::Found(items) => {
+                            store.record(&job.approval, job.from_settings, Some(items))
+                        }
+                        Outcome::Timeout | Outcome::Failed if scanner.is_ok() => {
+                            store.record(&job.approval, job.from_settings, None)
+                        }
+                        _ => {}
+                    }
                     counts_for_log.lock().unwrap().record(&outcome);
                     let _ = tx.send(Event::Completed(job.clone(), outcome));
                 };
@@ -398,9 +409,13 @@ mod tests {
             classes: Classes::Retry(Some(PluginId::Vst2(10))),
         };
         let log_dir = scratch.path().join("logs");
-        let scan = Scan::start_with(vec![job], Roots::default(), Some(log_dir.clone()), || {
-            Err("sensitive worker diagnostic".into())
-        })
+        let scan = Scan::start_with(
+            vec![job],
+            Roots::default(),
+            Some(log_dir.clone()),
+            Arc::default(),
+            || Err("sensitive worker diagnostic".into()),
+        )
         .unwrap();
         assert!(matches!(
             scan.events.recv_timeout(Duration::from_secs(3)).unwrap(),
@@ -437,6 +452,7 @@ mod tests {
             }],
             Roots::default(),
             None,
+            Arc::default(),
             move || Ok(scanner),
         )
         .unwrap();

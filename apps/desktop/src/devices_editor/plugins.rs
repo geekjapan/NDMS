@@ -277,7 +277,9 @@ impl ActiveEditor {
 }
 
 impl super::DeviceEditor {
-    pub(crate) fn set_plugin_picture_preference(&mut self, enabled: bool) {
+    pub(crate) fn set_plugin_preferences(&mut self, settings: &crate::settings::Settings) {
+        self.plugins.binaries.store = Arc::clone(&settings.plugin_catalog);
+        let enabled = settings.current.save_plugin_card_pictures;
         if self.plugins.save_card_pictures
             && !enabled
             && let Some(editor) = &self.plugins.editor
