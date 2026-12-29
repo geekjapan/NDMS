@@ -504,8 +504,13 @@ fn f1933_the_session_master_menu_names_it_and_adds_a_track() {
     assert_rows(&menu, &["Master", "Add track"]);
     grid.click("Add track");
     grid.output(vec![], Modifiers::NONE);
-    grid.output(vec![], Modifiers::NONE);
-    grid.click("Audio");
+    let submenu = grid.output(vec![], Modifiers::NONE);
+    let tree = submenu.platform_output.accesskit_update.as_ref().unwrap();
+    // The song has a track called "Audio", so the row to press must be the only one of its name.
+    let row = Some("Instrument");
+    let rows = tree.nodes.iter().filter(|(_, node)| node.label() == row);
+    assert_eq!(rows.count(), 1);
+    grid.click("Instrument");
     grid.output(vec![], Modifiers::NONE);
     let tracks = |grid: &Grid| {
         array(&grid.session().document().manifest()["tracks"])
@@ -514,7 +519,7 @@ fn f1933_the_session_master_menu_names_it_and_adds_a_track() {
             .collect::<Vec<_>>()
     };
     assert_eq!(tracks(&grid).len(), array(&before["tracks"]).len() + 1);
-    assert_eq!(tracks(&grid).last(), Some(&Some(0)));
+    assert_eq!(tracks(&grid).last(), Some(&Some(1)));
     grid.undo();
     assert_eq!(grid.session().document().manifest(), &before);
 }

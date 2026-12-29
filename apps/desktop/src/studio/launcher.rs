@@ -1095,7 +1095,7 @@ impl SessionGrid {
         if queued {
             response.context_menu(|ui| {
                 menu::dense(ui);
-                let label = self.track_menu.language.text("Cancel launch");
+                let label = controls.track_menu.language.text("Cancel launch");
                 cancel |= menu::item(ui, Glyph::Close, label, true, "");
             });
         }
