@@ -683,6 +683,8 @@ impl Desktop {
             app.mcp.port = listener.port;
             app.mcp.toolsets.clone_from(&listener.toolsets);
         }
+        app.show_mixer = !preferences.dock_sizes.mixer_hidden;
+        app.detached = preferences.dock_sizes.mixer_floating;
         app.settings.current = preferences;
         app.settings.remember_startup_translation();
         app.playback.set_streaming(app.settings.current.stream_wav);
@@ -5547,6 +5549,8 @@ impl eframe::App for Desktop {
             let recent: Vec<_> = self.recent.iter().map(|project| &project.path).collect();
             eframe::set_value(storage, "recent", &recent);
         }
+        self.settings.current.dock_sizes.mixer_hidden = !self.show_mixer;
+        self.settings.current.dock_sizes.mixer_floating = self.detached;
         eframe::set_value(storage, "preferences", &self.settings.current);
         eframe::set_value(
             storage,

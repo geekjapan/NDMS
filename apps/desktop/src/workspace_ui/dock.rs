@@ -45,6 +45,8 @@ pub(crate) struct Placement {
 pub(crate) struct Sizes {
     pub(super) browser: Option<f32>,
     pub(super) mixer: Option<f32>,
+    pub(crate) mixer_hidden: bool,
+    pub(crate) mixer_floating: bool,
     pub(super) clip: Option<f32>,
     pub(super) devices_xl: Option<f32>,
     pub(super) scripts_split: Option<f32>,

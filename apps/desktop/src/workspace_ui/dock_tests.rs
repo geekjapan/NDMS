@@ -941,3 +941,63 @@ fn f1992_slot_properties_stay_editable_after_their_track_is_auto_armed() {
     );
     assert!(!save_is_enabled(&mut app));
 }
+
+#[test]
+fn mixer_toolbar_closes_and_restores_the_same_dock_without_a_project_edit() {
+    let mut view = Harness::new(Preferences::default());
+    view.app.settings.current.dock_sizes.mixer = Some(331.);
+    view.size.x = 465.;
+    view.app.browser_visible = false;
+    let frame = view.frame(vec![]);
+    let close = rect(&frame, "Hide mixer").unwrap();
+    let pop = rect(&frame, "Pop out").unwrap();
+    let edge = view.edge(MIXER);
+    assert!(pop.right() < close.left() && close.right() < view.size.x);
+    assert!(frame.shapes.iter().any(|s| matches!(s.shape,
+        eframe::egui::Shape::LineSegment { points: [a, b], stroke }
+        if a.y == b.y && a.y > close.bottom() && a.y < close.bottom() + 12.
+        && b.x - a.x >= view.size.x - 30. && stroke.width == 1.)));
+    let pos = close.center();
+    view.frame(vec![Event::PointerMoved(pos), pointer(pos, true)]);
+    view.frame(vec![pointer(pos, false)]);
+    assert!(rect(&view.frame(vec![]), MIXER).is_none());
+    let mut storage = Storage::default();
+    eframe::App::save(&mut view.app, &mut storage);
+    let restored = Desktop::initialize_preferences(
+        &view.context,
+        None,
+        Preferences::load(Some(&storage)),
+        Some(&storage),
+    );
+    assert!(!restored.show_mixer && !restored.detached);
+    view.size.x = 1440.;
+    view.activate("Mixer");
+    assert_eq!(view.edge(MIXER).center().y, edge.center().y);
+    assert!(!view.app.workspace.as_ref().unwrap().session.can_undo());
+}
+
+#[test]
+fn a_hidden_floating_mixer_reopens_floating_after_preferences_are_reloaded() {
+    let mut view = Harness::new(Preferences::default());
+    view.activate("Pop out");
+    let mut storage = Storage::default();
+    for shown in [true, false, true] {
+        if view.app.show_mixer != shown {
+            view.activate("Mixer");
+        }
+        eframe::App::save(&mut view.app, &mut storage);
+        let mut restored = Desktop::initialize_preferences(
+            &view.context,
+            None,
+            Preferences::load(Some(&storage)),
+            Some(&storage),
+        );
+        restored.workspace = view.app.workspace.take();
+        view.app = restored;
+        let output = view.frame(vec![]);
+        assert!(rect(&output, MIXER).is_none());
+        assert_eq!(rect(&output, "Dock mixer").is_some(), shown);
+    }
+    view.activate("Dock mixer");
+    assert!(rect(&view.frame(vec![]), MIXER).is_some());
+}
