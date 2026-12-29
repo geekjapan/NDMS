@@ -432,10 +432,9 @@ pub(crate) fn apply(
             expected_state,
             bytes,
         } => {
-            if outer_chain.is_some() || rack.kind != RackKind::Audio {
-                return Err(SessionError::InvalidEdit(
-                    "expected a direct audio effect rack",
-                ));
+            // The activated child's identity already includes its full path from the root.
+            if outer_chain.is_some() {
+                return Err(SessionError::InvalidEdit("expected the root rack"));
             }
             rack_edit::hosted::set_state(
                 batch,

@@ -33,6 +33,15 @@ pub enum RackMixParameter {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RackMappingTarget {
     Selector,
+    /// Ordinal checked against the parameter list of an approved worker.
+    #[serde(skip)]
+    Hosted {
+        chain: usize,
+        slot: Option<usize>,
+        plugin_id: crate::PluginId,
+        parameter: usize,
+        parameter_count: usize,
+    },
     ChainMix {
         chain: usize,
         parameter: RackMixParameter,
@@ -155,6 +164,32 @@ impl RackMappingTarget {
     fn address(self, rack: &RackState) -> Result<(i32, i32, i32), SessionError> {
         let (chain, device, parameter) = match self {
             Self::Selector => return Ok((-1, -3, 0)),
+            Self::Hosted {
+                chain,
+                slot,
+                plugin_id,
+                parameter,
+                parameter_count,
+            } => {
+                let address = crate::RackHostedAddress {
+                    drum: None,
+                    chain,
+                    slot,
+                };
+                let child = address.child(rack).ok_or_else(bad_mapping)?;
+                if !child.is_hosted_effect()
+                    || child.plugin_id != plugin_id.to_string()
+                    || parameter >= parameter_count
+                {
+                    return Err(bad_mapping());
+                }
+                let device = slot
+                    .map(i32::try_from)
+                    .transpose()
+                    .map_err(|_| bad_mapping())?
+                    .unwrap_or(-1);
+                (chain, device, parameter)
+            }
             Self::ChainMix { chain, parameter } => {
                 chain_at(rack, chain)?;
                 if rack.kind == RackKind::Midi

@@ -82,7 +82,8 @@ pub use server::McpServer;
 pub use theme_validation::{ThemeDraft, theme_template};
 pub use tools::device::{
     DeviceActionReadback, DeviceActionRequest, DeviceActionTarget, DeviceParameterEdit,
-    RackLayoutView, ScriptDeviceParameters, name_for as builtin_device_name,
+    PluginParameterHost, PluginParameterRequest, PreparedPluginParameters, RackLayoutView,
+    ScriptDeviceParameters, name_for as builtin_device_name,
 };
 pub use tools::midi_routes::{
     MidiRouteView, ScriptMidiAccess, SelectedMidiInput, SelectedMidiOutput,

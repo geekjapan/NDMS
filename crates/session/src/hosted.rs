@@ -43,7 +43,7 @@ pub(crate) fn insert_instrument(
     device::insert_instrument(edit, index, instrument)
 }
 
-fn supports(node: &Value, kind: DeviceKind, plugin: PluginId) -> bool {
+pub(crate) fn supports(node: &Value, kind: DeviceKind, plugin: PluginId) -> bool {
     match kind {
         DeviceKind::Audio => {
             node["builtinKind"].as_i64() == Some(-1) && plugin.supports_role(false)

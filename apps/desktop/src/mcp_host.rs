@@ -411,6 +411,7 @@ impl Desktop {
             self.mcp.scripts = Default::default();
         }
         self.device_editor.revoke_mcp_device_draft();
+        self.device_editor.cancel_mcp_parameters();
         self.revoke_mcp_recording();
         self.revoke_mcp_scene_capture();
         self.browser.clear_mcp_sample_folders();
@@ -608,10 +609,13 @@ impl Desktop {
                 .javascript_checks
                 .sync(drafts, &mut self.scripts, session);
         }
-        self.mcp
-            .host
-            .plugins
-            .sync(server, &self.device_editor, session.stamp());
+        self.mcp.host.plugins.sync(
+            server,
+            &self.device_editor,
+            session,
+            &self.playback,
+            &self.settings.current.plugin_visibility,
+        );
         if let Some(request) = &self.mcp.host.writing
             && (request.is_cancelled() || request.expected_stamp() != session.stamp())
             && let Some(job) = &self.export
@@ -721,6 +725,14 @@ impl Desktop {
                 }
                 request.finish(Err(HostRequestError::Denied), stamp);
             }
+            HostAction::PluginParameters(_) => {
+                if self.mcp_plugin_busy(stamp) {
+                    request.finish(Err(HostRequestError::Unavailable), stamp);
+                } else {
+                    self.device_editor
+                        .start_mcp_parameters(request, &workspace.session);
+                }
+            }
             HostAction::PluginEditor(_) => self.mcp.host.plugins.submit(request, stamp),
             HostAction::Export(_) if self.mcp.host.pending.is_none() && self.export.is_none() => {
                 self.mcp.host.pending = Some(request);
@@ -729,7 +741,41 @@ impl Desktop {
         }
     }
 
+    fn mcp_plugin_busy(&self, stamp: ndms_session::Stamp) -> bool {
+        self.recording.busy()
+            || self.modal.is_some()
+            || self.after_export.is_some()
+            || self.export.is_some()
+            || self.freeze.is_some()
+            || self.pending_project_save.is_some()
+            || self.parameter_recording.pending(stamp)
+            || self.tempo_recording.transport_drag_pending()
+            || self.playback.playing && self.tempo_recording.write_armed()
+    }
+
     pub(super) fn mcp_reviews(&mut self, ctx: &Context) {
+        if self.device_editor.pending_mcp_parameters()
+            && let Some(workspace) = self.workspace.as_ref()
+        {
+            // Sharing and processing consent can change in the UI after this frame's MCP tick.
+            let busy = self.mcp_plugin_busy(workspace.session.stamp());
+            if let Some(server) = &mut self.mcp.server {
+                self.mcp.host.plugins.sync(
+                    server,
+                    &self.device_editor,
+                    &workspace.session,
+                    &self.playback,
+                    &self.settings.current.plugin_visibility,
+                );
+            }
+            if let Some(workspace) = &mut self.workspace
+                && self
+                    .device_editor
+                    .poll_mcp_parameters(&mut workspace.session, busy || self.mcp.server.is_none())
+            {
+                self.revision_changed(ctx);
+            }
+        }
         #[cfg(unix)]
         if self.scripts.take_generated_multisample() {
             self.mcp.host.mosaic.refresh_generated(ctx);

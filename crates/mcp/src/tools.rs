@@ -772,9 +772,9 @@ static TOOLS: &[Tool] = &[
     tool!("open_plugin_editor", ["plugins"], HostChange, "Ask the owner to open the approved device's native editor (-1 selects the instrument).", "trackId":"integer","deviceIndex":"integer"),
     tool!("close_plugin_editor", ["plugins"], HostChange, "Ask the owner to close the approved device's native editor (-1 selects the instrument).", "trackId":"integer","deviceIndex":"integer"),
     tool!("run_device_action", ["devices", "instruments", "plugins"], HostChange, "Run a built-in device command. Supply action from describe_device actions or id from numberedActions, with its optional arguments. Returns the action result or device state after the graph acknowledges the command.", "device":"device", "action":"string?", "id":"integer?", "intArg":"integer?" = 0, "floatArg":"number?" = 0),
-    tool!("describe_device", ["devices", "instruments", "plugins"], Read, "Describe a built-in device or rack child, its raw parameters, and any supported profile values.", "device":"device", "group":"string?", "offset":"integer?" = 0, "limit":"integer?"),
-    tool!("get_device_state", ["devices", "instruments", "plugins"], Read, "Read a built-in device. Top-level built-in audio effects report a summary (text ID 0) and a reading (ID 1). Pass text as an array of IDs to return them in texts, keyed by ID. See the device skill in get_skill for supported IDs. Use raw=true to include parameter values.", "device":"device", "raw":"boolean?" = false, "text":"text_indices?", "options":"object?"),
-    tool!("set_device_params", ["devices", "instruments", "plugins"], Change, "Apply built-in profile values or raw parameter edits atomically and read back the state.", "device":"device", "values":"object?", "part":"string?", "partIndex":"any?", "raw":"raw?"),
+    tool!("describe_device", ["devices", "instruments", "plugins"], Read, "Describe a device or rack child. Shared plug-ins expose stable IDs and values. Use offset and limit (1 to 256, default 64) to page.", "device":"device", "group":"string?", "offset":"integer?" = 0, "limit":"integer?"),
+    tool!("get_device_state", ["devices", "instruments", "plugins"], Read, "Read a device or rack child, including a shared plug-in. Top-level built-in audio effects report a summary (text ID 0) and a reading (ID 1). Pass text as an array of IDs to return them in texts, keyed by ID. See the device skill in get_skill for supported IDs. Use raw=true to include parameter values.", "device":"device", "raw":"boolean?" = false, "text":"text_indices?", "options":"object?"),
+    tool!("set_device_params", ["devices", "instruments", "plugins"], Change, "Apply profile values or raw parameter edits atomically and read back the state. For shared plug-ins use raw with index or stable id.", "device":"device", "values":"object?", "part":"string?", "partIndex":"any?", "raw":"raw?"),
     tool!(
         "list_device_kinds",
         ["devices"],
@@ -1064,6 +1064,7 @@ pub(crate) fn query(
             "loopRecordReplace": loop_record_replace
         })),
         "get_overview" => {
+            let catalog = host.plugin_catalog(session);
             let tracks = items(&manifest["tracks"]).iter().enumerate().map(|(index, track)| {
                 let track_clips = clips(track).enumerate().map(|(index, (kind, _, clip))| json!({
                     "index": index,
@@ -1073,8 +1074,8 @@ pub(crate) fn query(
                     "isMidi": kind == ClipKind::Midi,
                     "name": clip["name"].as_str().unwrap_or_default()
                 })).collect::<Vec<_>>();
-                let midi_fx = devices(&track["midiEffects"], DeviceKind::Midi);
-                let audio_fx = devices(&track["devices"], DeviceKind::Audio);
+                let midi_fx = devices(&track["midiEffects"], DeviceKind::Midi, None);
+                let audio_fx = devices(&track["devices"], DeviceKind::Audio, catalog);
                 let kind = track["type"].as_u64().and_then(|kind| usize::try_from(kind).ok())
                     .and_then(|kind| ["audio", "instrument", "return", "group"].get(kind))
                     .copied().unwrap_or("unknown");
@@ -1129,7 +1130,11 @@ pub(crate) fn query(
     }
 }
 
-fn devices(chain: &Value, family: DeviceKind) -> Vec<Value> {
+fn devices(
+    chain: &Value,
+    family: DeviceKind,
+    catalog: Option<&crate::plugin_tools::PluginPublication>,
+) -> Vec<Value> {
     let kind = if family == DeviceKind::Audio {
         "builtinKind"
     } else {
@@ -1146,6 +1151,16 @@ fn devices(chain: &Value, family: DeviceKind) -> Vec<Value> {
             let name = device["name"]
                 .as_str()
                 .filter(|name| !name.is_empty())
+                .or_else(|| {
+                    device["pluginName"]
+                        .as_str()
+                        .filter(|name| code == -1 && !name.is_empty())
+                })
+                .or_else(|| {
+                    let catalog = catalog.filter(|_| family == DeviceKind::Audio && code == -1)?;
+                    let plugin = device["pluginId"].as_str()?.parse().ok()?;
+                    Some(catalog.entry_for(plugin, false)?.name())
+                })
                 .or_else(|| device::name_for(family, code))
                 .unwrap_or_default();
             let mut result = json!({

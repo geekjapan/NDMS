@@ -88,6 +88,7 @@ enum Recording {
 struct Pending {
     analysis: AnalysisStart,
     call: Call,
+    host_version: u64,
     observed: Option<Stamp>,
     claimed: Arc<AtomicBool>,
     reply: oneshot::Sender<Value>,
@@ -1399,7 +1400,7 @@ impl McpServer {
             });
         *self.stamp.lock().expect("MCP stamp lock") = Some(before);
         for _ in 0..QUEUE_CAPACITY {
-            let Ok(pending) = self.queue.try_recv() else {
+            let Ok(mut pending) = self.queue.try_recv() else {
                 break;
             };
             if !pending.claimed.swap(true, Ordering::AcqRel) && !pending.reply.is_closed() {
@@ -1415,6 +1416,42 @@ impl McpServer {
                         Some(session.stamp()),
                     ));
                     continue;
+                }
+                // Only the owner can resolve the device. Carry the publication observed at
+                // dispatch so requests queued before a grant change cannot use its replacement.
+                if let Target::Builtin(tool) | Target::Automation(tool, _) = &pending.call.target
+                    && matches!(
+                        tool.name,
+                        "describe_device"
+                            | "get_device_state"
+                            | "set_device_params"
+                            | "add_macro_mapping"
+                            | "add_effect_rack_mapping"
+                    )
+                    && recording == Recording::Idle
+                {
+                    let catalog = self
+                        .catalogs
+                        .lock()
+                        .expect("MCP catalog lock")
+                        .host
+                        .plugins
+                        .clone();
+                    if let Some(action) = catalog.as_ref().and_then(|catalog| {
+                        crate::PluginParameterRequest::resolve(
+                            tool.name,
+                            &pending.call.arguments,
+                            session,
+                            catalog,
+                            transport.playing,
+                        )
+                    }) {
+                        pending.call.target = Target::Host {
+                            tool,
+                            action: HostAction::PluginParameters(Box::new(action)),
+                            version: pending.host_version,
+                        };
+                    }
                 }
                 match pending.call.target {
                     Target::Builtin(_) | Target::Automation(_, _) | Target::Sidechain(_, _) => {
@@ -1868,7 +1905,9 @@ async fn handle_request(request: Request<Incoming>, state: HttpState) -> Reply {
                 None,
             )
         }
-        protocol::Dispatch::Project(call) => queue_call(state, call, observed).await,
+        protocol::Dispatch::Project(call) => {
+            queue_call(state, call, observed, catalogs.host.version).await
+        }
     };
     let payload = outcome.to_string();
     if payload.len() > MAX_RESPONSE {
@@ -1889,7 +1928,12 @@ async fn handle_request(request: Request<Incoming>, state: HttpState) -> Reply {
         .expect("valid HTTP headers")
 }
 
-async fn queue_call(state: HttpState, call: Call, observed: Option<Stamp>) -> Value {
+async fn queue_call(
+    state: HttpState,
+    call: Call,
+    observed: Option<Stamp>,
+    host_version: u64,
+) -> Value {
     let id = call.id.clone();
     let host = match &call.target {
         Target::Host {
@@ -1940,6 +1984,7 @@ async fn queue_call(state: HttpState, call: Call, observed: Option<Stamp>) -> Va
         .try_send(Pending {
             analysis: state.analysis.clone(),
             call,
+            host_version,
             observed,
             claimed: claimed.clone(),
             reply,

@@ -431,3 +431,368 @@ fn f2249_vst_sidechains_need_a_current_shared_bus_and_project_edit_grant() {
     assert_eq!(manifest["master"]["devices"][0]["bypassed"], true);
     assert_eq!(manifest["tracks"][1]["devices"][0]["bypassed"], true);
 }
+
+#[test]
+fn f2204_replace_hosted_instrument_preserves_the_track_and_undo_restores_state() {
+    let mut server = McpServer::start_with_toolsets(
+        0,
+        Toolsets::parse("core,devices,instruments,plugins").unwrap(),
+    )
+    .unwrap();
+    let mut session = session();
+    let track = session.track_id(0).unwrap();
+    server.set_plugin_catalog(session.stamp().generation, Some(catalog(1)), permissions());
+    owner(&mut server, &mut session, |client| {
+        let added = client.tool(
+            "set_track_instrument_plugin",
+            json!({"trackId":track,"catalogIndex":1}),
+            None,
+        );
+        assert!(result(&added).is_null());
+        let enabled = client.tool(
+            "set_device_bypass",
+            json!({"trackId":track,"deviceIndex":-1,"bypassed":false}),
+            Some(recent(&added)),
+        );
+        assert!(result(&enabled).is_null());
+        assert_eq!(
+            result(&client.tool("get_overview", json!({}), None))["tracks"][0]["instrumentOff"],
+            false
+        );
+    });
+    let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    session
+        .set_plugin_state(session.stamp(), device, b"synth state")
+        .unwrap();
+    let before = session.document().manifest().clone();
+    server.set_plugin_catalog(
+        session.stamp().generation,
+        None,
+        PluginPermissions::default(),
+    );
+    for kind in [3, 4, 2] {
+        owner(&mut server, &mut session, |client| {
+            assert_eq!(
+                result(&client.tool(
+                    "set_track_instrument",
+                    json!({"trackId":track,"kind":kind}),
+                    None
+                )),
+                true
+            );
+        });
+        let mut after = before.clone();
+        after["tracks"][0]["instrument"] = json!({"kind":kind});
+        assert_eq!(session.document().manifest(), &after);
+        assert_ne!(
+            session.device_id(track, DeviceKind::Instrument, 0),
+            Some(device)
+        );
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &before);
+        let (_, node) = session.hosted_device(track, device, SYNTH).unwrap();
+        assert_eq!(
+            ndms_session::read_hosted_plugin_state(
+                session.document(),
+                SYNTH,
+                node["state"].as_str().unwrap()
+            )
+            .unwrap()
+            .as_bytes(),
+            b"synth state"
+        );
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &after);
+        session.undo(session.stamp()).unwrap();
+    }
+}
+
+#[test]
+fn f2252_approved_formats_and_insert_names_are_visible_to_mcp() {
+    let mut server =
+        McpServer::start_with_toolsets(0, Toolsets::parse("plugins,devices").unwrap()).unwrap();
+    let mut session = session();
+    let track = session.track_id(0).unwrap();
+    let au = PluginId::AuInstrument {
+        subtype: *b"test",
+        manufacturer: *b"NDMS",
+    };
+    let vst2 = PluginId::Vst2(0x314159);
+    assert!(ApprovedPlugin::new(PluginId::AppleLowPass, "Lowpass".into(), true, 2).is_none());
+    assert!(ApprovedPlugin::new(au, "Instrument".into(), false, 2).is_none());
+    let mut entries = catalog(2);
+    entries.push(ApprovedPlugin::new(au, "AU synth".into(), true, 2).unwrap());
+    entries.push(
+        ApprovedPlugin::new(vst2, "VST2 synth".into(), true, 2)
+            .unwrap()
+            .with_metadata(Some("NDMS"), Some("Synth|Keys")),
+    );
+    server.set_plugin_catalog(session.stamp().generation, Some(entries), permissions());
+    owner(&mut server, &mut session, |client| {
+        let listed = result(&client.tool("list_plugins", json!({}), None));
+        for (id, format) in [(au, "AU"), (vst2, "VST2"), (SYNTH, "VST3")] {
+            let index = result(&client.tool("find_plugin", json!({"identifier":id}), None));
+            let row = &listed[index.as_u64().unwrap() as usize];
+            assert_eq!(row["id"], json!(id));
+            if id == vst2 {
+                assert_eq!(
+                    row["description"],
+                    "VST2 synth | VST2 | inst | NDMS | Synth/Keys"
+                );
+            }
+            assert!(
+                row["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!(" | {format} | inst | "))
+            );
+            assert!(
+                result(&client.tool("add_plugin_instrument", json!({"catalogIndex":index}), None))
+                    .as_u64()
+                    .unwrap()
+                    > 0
+            );
+        }
+        let fx = result(&client.tool("find_plugin", json!({"identifier":EFFECT}), None));
+        assert_eq!(
+            result(&client.tool(
+                "add_plugin_effect",
+                json!({"trackId":track,"catalogIndex":fx}),
+                None
+            )),
+            1
+        );
+        assert_eq!(
+            result(&client.tool("list_devices", json!({"trackId":track}), None))[1]["name"],
+            "Fixture FX"
+        );
+    });
+    for (i, id) in [au, vst2, SYNTH].into_iter().enumerate() {
+        let row = &session.document().manifest()["tracks"][i + 1]["instrument"];
+        assert_eq!(row["pluginId"], json!(id));
+        assert_eq!(row["bypassed"], true);
+    }
+}
+
+#[test]
+fn f2237_rack_names_use_only_the_shared_instrument_catalog() {
+    use ndms_session::RackEdit;
+    let mut server =
+        McpServer::start_with_toolsets(0, Toolsets::parse("plugins,instruments").unwrap()).unwrap();
+    let mut session = session();
+    let track = session.track_id(0).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::ReplaceBuiltinInstrument { track, kind: 3 }],
+        )
+        .unwrap();
+    let rack = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::EditRack {
+                rack,
+                edit: RackEdit::AddHostedInstrumentChain { plugin_id: SYNTH },
+            }],
+        )
+        .unwrap();
+    for (published, expected) in [(Some(catalog(1)), "Fixture Synth"), (None, "")] {
+        server.set_plugin_catalog(session.stamp().generation, published, permissions());
+        owner(&mut server, &mut session, |client| {
+            let view = result(&client.tool("get_rack", json!({"trackId":track}), None));
+            assert_eq!(view["chains"][0]["instrumentName"], expected);
+        });
+    }
+}
+
+#[derive(Default)]
+struct Gain {
+    values: [f32; 2],
+    writes: Vec<u32>,
+}
+
+impl ndms_mcp::PluginParameterHost for Gain {
+    fn parameters(&self) -> impl Iterator<Item = (u32, &str, f32, f32)> {
+        [(19, "Level", 0., 1.), (8, "Mix", 0., 1.)].into_iter()
+    }
+    fn set(&mut self, id: u32, value: f32) -> Result<(), HostRequestError> {
+        self.writes.push(id);
+        if id == 8 && value == 1.0 {
+            return Err(HostRequestError::Failed);
+        }
+        self.values[usize::from(id == 8)] = value;
+        Ok(())
+    }
+    fn read(&mut self, id: u32) -> Result<(f32, String), HostRequestError> {
+        let value = self.values[usize::from(id == 8)];
+        Ok((value, format!("{}%", value * 100.0)))
+    }
+    fn save(&mut self) -> Result<Vec<u8>, HostRequestError> {
+        Ok(self.values.into_iter().flat_map(f32::to_le_bytes).collect())
+    }
+}
+
+#[test]
+fn f2252_raw_parameters_reject_an_unshared_instance_bad_edits_worker_failure_and_revocation() {
+    let mut server =
+        McpServer::start_with_toolsets(0, Toolsets::parse("plugins").unwrap()).unwrap();
+    let mut session = session();
+    let track = session.track_id(0).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[1, 2].map(|index| Command::InsertHostedPlugin {
+                track,
+                index,
+                plugin_id: EFFECT,
+            }),
+        )
+        .unwrap();
+    let device = session.device_id(track, DeviceKind::Audio, 1).unwrap();
+    let mut approved = catalog(1);
+    approved[0].share_parameters(device);
+    server.set_plugin_catalog(session.stamp().generation, Some(approved), permissions());
+    let before = session.document().manifest().clone();
+    let addr = json!({"track":track,"chain":"audio","index":1});
+    let client = Client(server.local_addr());
+    let mut writes = vec![];
+    let mut revoke = false;
+    thread::scope(|scope| {
+        let caller = scope.spawn(|| {
+            let denied = client.tool(
+                "get_device_state",
+                json!({"device":{"index":2,"track":track,"chain":"audio"},"raw":true}),
+                None,
+            );
+            assert_eq!(denied["result"]["isError"], true);
+            let describe = |mut args: Value| {
+                args["device"] = addr.clone();
+                result(&client.tool("describe_device", args, None))
+            };
+            let first = describe(json!({"limit":1}));
+            assert!(first["notes"][0].as_str().unwrap().contains("offset 1"));
+            let page = describe(json!({"offset":1,"limit":1,"group":"OTHER"}));
+            assert_eq!(page["parameterCount"], 2);
+            assert_eq!(page["parameters"].as_array().unwrap().len(), 1);
+            assert_eq!(page["parameters"][0]["id"], "vst2-p8");
+            assert_eq!(page["parameters"][0]["details"]["display"], "0%");
+            assert_eq!(
+                describe(json!({"group":"missing"}))["parameters"],
+                json!([])
+            );
+            let send =
+                |raw| client.tool("set_device_params", json!({"device":addr,"raw":raw}), None);
+            for raw in [
+                json!([{"id":"vst2-p19","value":0.25},{"index":2,"value":0.5}]),
+                json!([{"index":0,"value":0.5},{"index":1,"value":1.0}]),
+            ] {
+                assert_eq!(send(raw)["result"]["isError"], true);
+            }
+            let good = result(&send(json!([
+                {"id":"vst2-p8","value":0.25},{"index":0,"value":0.75}
+            ])));
+            assert_eq!(good["parameters"][0]["value"], 0.75);
+            assert_eq!(good["parameters"][1]["value"], 0.25);
+            for _ in 0..2 {
+                let reply = send(json!([{"index":0,"value":0.1}]));
+                assert_eq!(reply["result"]["isError"], true);
+            }
+        });
+        let deadline = Instant::now() + TIMEOUT;
+        while !caller.is_finished() && Instant::now() < deadline {
+            let mut held = None;
+            server.poll_with_host_requests(
+                &mut session,
+                TransportView::default(),
+                |_, _| unreachable!(),
+                |_, _| unreachable!(),
+                |session, request| {
+                    let HostAction::PluginParameters(action) = request.action() else {
+                        unreachable!()
+                    };
+                    assert_eq!(action.device, device);
+                    let mut host = Gain::default();
+                    let response = action.prepare(&mut host);
+                    writes.push(host.writes);
+                    if revoke {
+                        held = Some((request, response));
+                    } else {
+                        revoke = action.changes_project() && response.is_ok();
+                        request.finish_plugin_parameters(session, response);
+                    }
+                },
+            );
+            if let Some((request, result)) = held {
+                server.set_plugin_catalog(
+                    session.stamp().generation,
+                    None,
+                    PluginPermissions::default(),
+                );
+                request.finish_plugin_parameters(&mut session, result);
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        caller.join().unwrap();
+    });
+    assert_eq!(
+        writes,
+        [
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![19, 8],
+            vec![8, 19],
+            vec![19]
+        ]
+    );
+    let after = session.document().manifest().clone();
+    let bytes = ndms_session::read_hosted_plugin_state(
+        session.document(),
+        EFFECT,
+        after["tracks"][0]["devices"][1]["state"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        bytes.as_bytes(),
+        [0.75f32.to_le_bytes(), 0.25f32.to_le_bytes()].concat()
+    );
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &after);
+}
+
+#[test]
+fn f2252_imported_effect_name_requires_a_matching_shared_catalog() {
+    let mut server =
+        McpServer::start_with_toolsets(0, Toolsets::parse("core,devices,plugins").unwrap())
+            .unwrap();
+    let mut session = ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39,
+                "tracks":[{"type":0,"devices":[
+                    {"builtinKind":-1,"pluginId":EFFECT},
+                    {"builtinKind":-1,"pluginId":EFFECT,"name":"Custom"},
+                    {"builtinKind":-1,"pluginId":SYNTH}
+                ]}]
+            }))
+            .unwrap(),
+    );
+    let track = session.track_id(0).unwrap();
+    let before = session.stamp();
+    for (published, expected) in [(Some(catalog(1)), "Fixture FX"), (None, "")] {
+        server.set_plugin_catalog(before.generation, published, PluginPermissions::default());
+        owner(&mut server, &mut session, |client| {
+            let rows = result(&client.tool("list_devices", json!({"trackId":track}), None));
+            assert_eq!(rows[0]["name"], expected);
+            assert_eq!(rows[1]["name"], "Custom");
+            assert_eq!(rows[2]["name"], "");
+            let overview = result(&client.tool("get_overview", json!({}), None));
+            assert_eq!(overview["tracks"][0]["devices"], rows);
+        });
+    }
+    assert_eq!(session.stamp(), before);
+}

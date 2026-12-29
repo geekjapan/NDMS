@@ -438,9 +438,6 @@ pub(super) fn edit(
                 min: number(min).unwrap_or(0.),
                 max: number(max).unwrap_or(1.),
             });
-            let preview = session.preview(stamp, &[command]).map_err(session_error)?;
-            let root = preview.rack_state(rack.root).map_err(session_error)?;
-            let after = rack.select(&root)?;
             let stored_device = if kind == DeviceKind::Midi && device >= 0 {
                 (-1000_i32)
                     .checked_sub(device)
@@ -448,21 +445,44 @@ pub(super) fn edit(
             } else {
                 device
             };
-            let mapping_index = after
-                .mappings
-                .iter()
-                .position(|mapping| {
-                    mapping.device == stored_device
-                        && mapping.parameter == parameter
-                        && (device == -3 || mapping.chain == chain)
-                })
-                .ok_or("Rack mapping was not inserted")?;
-            session.commit_preview(preview).map_err(session_error)?;
-            return Ok(json!(mapping_index));
+            return commit_mapping(
+                session,
+                stamp,
+                rack,
+                command,
+                chain,
+                stored_device,
+                parameter,
+            );
         }
         _ => return Err("Unknown rack edit".into()),
     };
     commands.push(wrap(edit));
     session.apply(stamp, &commands).map_err(session_error)?;
     Ok(result)
+}
+
+pub(super) fn commit_mapping(
+    session: &mut ProjectSession,
+    stamp: Stamp,
+    rack: Target,
+    command: Command,
+    chain: i32,
+    device: i32,
+    parameter: i32,
+) -> Result<Value, String> {
+    let preview = session.preview(stamp, &[command]).map_err(session_error)?;
+    let root = preview.rack_state(rack.root).map_err(session_error)?;
+    let after = rack.select(&root)?;
+    let mapping_index = after
+        .mappings
+        .iter()
+        .position(|mapping| {
+            mapping.device == device
+                && mapping.parameter == parameter
+                && (device == -3 || mapping.chain == chain)
+        })
+        .ok_or("Rack mapping was not inserted")?;
+    session.commit_preview(preview).map_err(session_error)?;
+    Ok(json!(mapping_index))
 }

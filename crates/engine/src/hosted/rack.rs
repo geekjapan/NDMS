@@ -419,6 +419,58 @@ struct RackPlugin {
 }
 
 impl RackPlugin {
+    fn bind_macro_parameter(&mut self, index: u32) -> bool {
+        let Some(info) = self.processor.host.info() else {
+            return false;
+        };
+        // The rack saves an ordinal. The worker consumes the corresponding native ID.
+        let Some(parameter) = info.parameters.get(index as usize).filter(|parameter| {
+            parameter.min.is_finite() && parameter.max.is_finite() && parameter.min <= parameter.max
+        }) else {
+            return false;
+        };
+        if self.processor.automation.controls(parameter.id) {
+            return true;
+        }
+        let mapped = &mut self.processor.mapped_parameters;
+        if mapped.iter().any(|mapped| mapped.id == parameter.id) {
+            return true;
+        }
+        if mapped.len() >= self.processor.automation.spare_block_start_events() {
+            return false;
+        }
+        mapped.push(MappedParameter {
+            id: parameter.id,
+            min: parameter.min,
+            max: parameter.max,
+            value: None,
+            dirty: false,
+        });
+        true
+    }
+
+    fn set_macro_parameter(&mut self, index: u32, value: f32) {
+        if value.is_finite()
+            && let Some(id) = self
+                .processor
+                .host
+                .info()
+                .and_then(|info| info.parameters.get(index as usize))
+                .map(|info| info.id)
+            && let Some(parameter) = self
+                .processor
+                .mapped_parameters
+                .iter_mut()
+                .find(|parameter| parameter.id == id)
+        {
+            let value = value.clamp(parameter.min, parameter.max);
+            if parameter.value != Some(value) {
+                parameter.value = Some(value);
+                parameter.dirty = true;
+            }
+        }
+    }
+
     fn capture_error(&mut self) {
         if let Some(error) = &self.error
             && let Some(fault) = self.processor.take_error()
@@ -453,55 +505,11 @@ impl HostedEffect for RackPlugin {
     }
 
     fn bind_macro_parameter(&mut self, index: u32) -> bool {
-        let Some(info) = self.processor.host.info() else {
-            return false;
-        };
-        // Nota saves an ordinal. Only VST2 exposes that same ordinal as the wire ID.
-        if !matches!(info.descriptor.id, PluginId::Vst2(_)) {
-            return false;
-        }
-        let Some(parameter) = info.parameters.get(index as usize).filter(|parameter| {
-            parameter.id == index
-                && parameter.min.is_finite()
-                && parameter.max.is_finite()
-                && parameter.min <= parameter.max
-        }) else {
-            return false;
-        };
-        if self.processor.automation.controls(index) {
-            return true;
-        }
-        let mapped = &mut self.processor.mapped_parameters;
-        if mapped.iter().any(|parameter| parameter.id == index) {
-            return true;
-        }
-        if mapped.len() >= self.processor.automation.spare_block_start_events() {
-            return false;
-        }
-        mapped.push(MappedParameter {
-            id: index,
-            min: parameter.min,
-            max: parameter.max,
-            value: None,
-            dirty: false,
-        });
-        true
+        RackPlugin::bind_macro_parameter(self, index)
     }
 
     fn set_macro_parameter(&mut self, index: u32, value: f32) {
-        if value.is_finite()
-            && let Some(parameter) = self
-                .processor
-                .mapped_parameters
-                .iter_mut()
-                .find(|parameter| parameter.id == index)
-        {
-            let value = value.clamp(parameter.min, parameter.max);
-            if parameter.value != Some(value) {
-                parameter.value = Some(value);
-                parameter.dirty = true;
-            }
-        }
+        RackPlugin::set_macro_parameter(self, index, value);
     }
 
     fn process(&mut self, frames: &mut [Frame], context: ProcessContext<'_>) {
@@ -525,6 +533,14 @@ impl HostedEffect for RackPlugin {
 }
 
 impl HostedInstrument for RackPlugin {
+    fn bind_macro_parameter(&mut self, index: u32) -> bool {
+        RackPlugin::bind_macro_parameter(self, index)
+    }
+
+    fn set_macro_parameter(&mut self, index: u32, value: f32) {
+        RackPlugin::set_macro_parameter(self, index, value);
+    }
+
     fn can_continue_from(&self, previous: &dyn HostedInstrument) -> bool {
         (previous as &dyn std::any::Any)
             .downcast_ref::<Self>()
@@ -584,6 +600,129 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn f2237_rack_instrument_and_effect_macros_use_the_workers_parameter_ids() {
+        const RATE: f64 = 48_000.0;
+        let mut state = RackState::empty(RackKind::Instrument);
+        state.chains.push(Chain::default());
+        let doc = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39, "tracks":[{"type":1,"instrument":{"kind":3}}]
+            }))
+            .unwrap();
+        let owner = EffectId {
+            node: NodeId::Track(0),
+            slot: None,
+        };
+        let clock = Arc::new(HostedClock::prepare(&doc, RATE).unwrap());
+        let mut inserts = HostedInserts::default();
+        let mut sinks = vec![];
+        for (device, id, param) in [
+            (-1, PluginId::Vst3([10; 16]), 987),
+            (0, PluginId::Vst3([11; 16]), 43),
+        ] {
+            let instrument = device == -1;
+            let child = Child {
+                plugin_id: id.to_string(),
+                ..Default::default()
+            };
+            let target = if instrument {
+                state.chains[0].instrument = child;
+                Target::Instrument(HostedInstrumentAddress {
+                    drum: None,
+                    chain: 0,
+                })
+            } else {
+                state.chains[0].effects.push(child);
+                Target::Effect(HostedEffectAddress {
+                    drum: None,
+                    chain: 0,
+                    slot: 0,
+                })
+            };
+            state.mappings.push(MacroMapping {
+                macro_index: 0,
+                chain: 0,
+                device,
+                parameter: 0,
+                min: 0.0,
+                max: 1.0,
+                curve: 1,
+            });
+            let mut sink = diagnostics::TraceSink::default();
+            sink.plugin_info = Some(PluginInfo {
+                descriptor: PluginDescriptor {
+                    id,
+                    name: "Synthetic".into(),
+                    instrument,
+                    vendor: None,
+                    category: None,
+                    version: 1,
+                    sidechain: None,
+                },
+                instrument,
+                sample_rate: RATE,
+                latency_frames: 0,
+                parameter_timing: ParameterTiming::BlockStart,
+                supports_offline_info: false,
+                parameters: vec![ParameterInfo {
+                    id: param,
+                    name: "Level".into(),
+                    min: 0.0,
+                    max: 1.0,
+                    default: 1.0,
+                }],
+            });
+            bind_realtime(
+                &mut inserts,
+                &doc,
+                &clock,
+                Binding {
+                    insert: owner,
+                    plugin: id,
+                    rate: RATE,
+                    latency: BLOCK_FRAMES,
+                },
+                target,
+                Host::Trace(sink.clone()),
+                None,
+            )
+            .unwrap();
+            sinks.push((sink, param));
+        }
+        state.macro_values[0] = 0.5;
+        let state = RackState::decode(RackKind::Instrument, &state.encode().unwrap()).unwrap();
+        let mut rack = ndms_racks::InstrumentRack::prepare_with_hosted(
+            &doc,
+            &state,
+            PrepareSpec {
+                sample_rate: RATE,
+                max_block: BLOCK_FRAMES,
+            },
+            &clock.tempo,
+            Some(0),
+            inserts.racks.remove(&owner).unwrap(),
+        )
+        .unwrap();
+        let context = ProcessContext {
+            start_frame: 0,
+            beat: 0.0,
+            bpm: 120.0,
+            playing: true,
+            beats_per_bar: 4.0,
+            sidechain: None,
+        };
+        let mut output = [[0.0; 2]; BLOCK_FRAMES];
+        rack.process(&mut output, &[], context);
+        rack.set_macro(0, 0.75);
+        rack.process(&mut output, &[], context);
+        for (sink, id) in sinks {
+            let blocks = sink.parameters.lock().unwrap();
+            let events: Vec<_> = blocks.iter().flatten().map(|e| (e.id, e.value)).collect();
+            assert_eq!(events, [(id, 0.25), (id, 0.5625)]);
+        }
+    }
 
     #[test]
     fn hosted_rack_macro_submits_saved_and_live_values_at_tile_boundaries() {

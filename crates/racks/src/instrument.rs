@@ -73,6 +73,7 @@ enum MacroTarget {
     Audio(usize, usize, u32),
     Midi(usize, usize, usize, f32, f32),
     Leaf(usize, usize),
+    Hosted(usize, u32),
     Drum(usize, usize),
 }
 
@@ -88,7 +89,13 @@ fn macro_target(
         (-2, 1) => Some(MacroTarget::Pan(chain)),
         (-2, 2) if branch.pad.is_some() => Some(MacroTarget::Tune(chain)),
         (-2, 3) if branch.pad.is_some() => Some(MacroTarget::Decay(chain)),
-        (-1, parameter) if parameter >= 0 => match branch.source.as_ref()? {
+        (-1, parameter) if parameter >= 0 => match branch.source.as_mut()? {
+            Source::Hosted(host) => {
+                let parameter = parameter as u32;
+                host.bind_macro_parameter(parameter).then_some(())?;
+                host.set_macro_parameter(parameter, mapping.value(initial));
+                Some(MacroTarget::Hosted(chain, parameter))
+            }
             Source::Instrument(_) => Some(MacroTarget::Leaf(chain, parameter as usize)),
             Source::Drum(rack) if rack.supports_macro(parameter as usize) => {
                 Some(MacroTarget::Drum(chain, parameter as usize))
@@ -1027,6 +1034,11 @@ impl InstrumentRack {
                         host.set_macro_parameter(parameter, value);
                     } else {
                         effect.set_parameter(parameter, value);
+                    }
+                }
+                MacroTarget::Hosted(chain, index) => {
+                    if let Some(Source::Hosted(host)) = &mut self.branches[chain].source {
+                        host.set_macro_parameter(index, value);
                     }
                 }
                 MacroTarget::Leaf(chain, index) => {

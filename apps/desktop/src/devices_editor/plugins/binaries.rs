@@ -149,6 +149,7 @@ impl BinaryInspector {
                     self.approval_revision,
                 )
                 .map(|plugin| plugin.with_sidechain(item.sidechain.is_some()))
+                .map(|entry| entry.with_metadata(item.vendor.as_deref(), item.category.as_deref()))
             })
             .collect()
     }

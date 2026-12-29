@@ -169,6 +169,23 @@ impl ProjectSession {
         Some(identities.children.get(&address)?.id)
     }
 
+    /// Activated children only. A class in the same binary is a different plug-in.
+    pub fn activated_rack_plugins(&self) -> impl Iterator<Item = (DeviceId, PluginId)> {
+        self.current
+            .ids
+            .1
+            .keys()
+            .filter_map(|&rack| {
+                hosted_rack_identities(self.document().manifest(), &self.current.ids, rack)
+            })
+            .flat_map(|(_, identities)| {
+                identities
+                    .children
+                    .values()
+                    .map(|leaf| (leaf.id, leaf.plugin))
+            })
+    }
+
     pub fn hosted_rack_child(
         &self,
         track: TrackId,

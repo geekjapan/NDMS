@@ -362,6 +362,38 @@ impl DeviceEditor {
         Vec::new()
     }
 
+    pub(crate) fn share_mcp_parameters(
+        &self,
+        _session: &ProjectSession,
+        _playback: &crate::playback::Playback,
+        _catalog: &mut [ndms_mcp::ApprovedPlugin],
+    ) {
+    }
+
+    pub(crate) fn pending_mcp_parameters(&self) -> bool {
+        false
+    }
+
+    pub(crate) fn cancel_mcp_parameters(&mut self) {}
+
+    pub(crate) fn poll_mcp_parameters(
+        &mut self,
+        _session: &mut ProjectSession,
+        _busy: bool,
+    ) -> bool {
+        false
+    }
+    pub(crate) fn start_mcp_parameters(
+        &mut self,
+        request: ndms_mcp::HostRequest,
+        session: &ProjectSession,
+    ) {
+        request.finish(
+            Err(ndms_mcp::HostRequestError::Unavailable),
+            session.stamp(),
+        );
+    }
+
     pub(crate) fn mcp_plugin_editor(
         &mut self,
         request: ndms_mcp::HostRequest,

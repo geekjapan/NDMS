@@ -20,8 +20,10 @@ mod actions;
 mod eq3;
 mod eq8;
 mod eq_meters;
+mod hosted;
 mod keys;
 mod midi;
+pub use hosted::{PluginParameterHost, PluginParameterRequest, PreparedPluginParameters};
 mod raw;
 mod sampler;
 mod text;
@@ -200,10 +202,13 @@ fn builtin_kind(value: &Value, kind: DeviceKind) -> Option<i32> {
         .and_then(|value| i32::try_from(value).ok())
 }
 
+fn device_ref(args: &Value) -> Result<DeviceRef, String> {
+    serde_json::from_value(args["device"].clone())
+        .map_err(|_| "device requires track, chain and an optional index or rack".into())
+}
+
 fn resolve_arg<'a>(args: &Value, session: &'a ProjectSession) -> Result<Resolved<'a>, String> {
-    let address: DeviceRef = serde_json::from_value(args["device"].clone())
-        .map_err(|_| "device requires track, chain and an optional index or rack")?;
-    resolve(address, session)
+    resolve(device_ref(args)?, session)
 }
 
 fn resolve(address: DeviceRef, session: &ProjectSession) -> Result<Resolved<'_>, String> {
@@ -223,7 +228,9 @@ fn resolve(address: DeviceRef, session: &ProjectSession) -> Result<Resolved<'_>,
         &node[index]
     };
     if !node["pluginId"].is_null() {
-        return Err("Hosted plug-in parameters are unavailable through MCP".into());
+        return Err(
+            "This plug-in operation requires shared parameters and processing approval".into(),
+        );
     }
     let kind = builtin_kind(node, address.chain).ok_or("Invalid built-in device kind")?;
     Ok(Resolved {
@@ -565,10 +572,14 @@ fn rack_child(rack: &RackState, address: RackRef) -> Result<&Child, String> {
         DeviceKind::Midi => chain.midi.get(slot),
         DeviceKind::Instrument => Some(&chain.instrument),
     }
-    .filter(|child| child.kind >= 0)
     .ok_or("Unknown device.rack slot")?;
-    if !child.plugin_id.is_empty() || child.payload.rack().is_some() {
-        return Err("Hosted or deeper nested rack parameters are unavailable".into());
+    if !child.plugin_id.is_empty() {
+        return Err(
+            "This plug-in operation requires shared parameters and processing approval".into(),
+        );
+    }
+    if child.kind < 0 || child.payload.rack().is_some() {
+        return Err("Unknown or nested device.rack slot".into());
     }
     Ok(child)
 }
@@ -676,16 +687,35 @@ fn rack_edit(
     Ok(result)
 }
 
-fn rack_queries(name: &str, args: &Value, session: &ProjectSession) -> Result<Value, String> {
+fn rack_queries(
+    name: &str,
+    args: &Value,
+    session: &ProjectSession,
+    host: &HostPublications,
+) -> Result<Value, String> {
     let target = rack_target(session, args)?;
     let root = session.rack_state(target.root).map_err(session_error)?;
-    let layout = RackLayout::from(target.select(&root)?);
+    let rack = target.select(&root)?;
+    let layout = RackLayout::from(rack);
     let view = match name {
         "get_effect_rack" => RackLayoutView::Effect,
         "get_midi_rack" => RackLayoutView::Midi,
         _ => RackLayoutView::Instrument,
     };
-    Ok(view.format(Some(&layout)))
+    let mut result = view.format(Some(&layout));
+    if matches!(view, RackLayoutView::Instrument)
+        && let Some(catalog) = host.plugin_catalog(session)
+    {
+        for (index, chain) in rack.chains.iter().enumerate() {
+            if chain.instrument.kind == -1
+                && let Ok(id) = chain.instrument.plugin_id.parse()
+                && let Some(entry) = catalog.entry_for(id, true)
+            {
+                result["chains"][index]["instrumentName"] = json!(entry.name());
+            }
+        }
+    }
+    Ok(result)
 }
 
 #[derive(Clone, Copy)]
@@ -824,7 +854,7 @@ pub(super) fn query(
         "get_device_sidechain" => sidechain_read(args, session, None),
         "get_instrument_sidechain" => instrument_sidechain_read(args, session),
         "list_sidechain_sources" => list_sidechain_sources(session),
-        "get_effect_rack" | "get_midi_rack" | "get_rack" => rack_queries(name, args, session),
+        "get_effect_rack" | "get_midi_rack" | "get_rack" => rack_queries(name, args, session, host),
         "list_device_kinds" | "list_midi_fx_kinds" | "list_instrument_kinds" => kinds(name),
         "list_devices" | "list_midi_fx" => {
             let kind = if name == "list_devices" {
@@ -837,7 +867,12 @@ pub(super) fn query(
                 return Ok(json!([]));
             }
             let owner = device_owner(session, session.document(), track)?;
-            Ok(json!(super::devices(&owner[chain(kind)], kind)))
+            let catalog = if track == TrackId::MASTER {
+                None
+            } else {
+                host.plugin_catalog(session)
+            };
+            Ok(json!(super::devices(&owner[chain(kind)], kind, catalog)))
         }
         "describe_device" => {
             if !args["group"].is_null() {
@@ -1214,9 +1249,6 @@ pub(super) fn edit(
                     json!(items(&node["devices"]).len()),
                 )
             } else if kind == DeviceKind::Instrument {
-                if !node["instrument"]["pluginId"].is_null() {
-                    return Err("Use the desktop to replace a hosted instrument".into());
-                }
                 (
                     Command::ReplaceBuiltinInstrument {
                         track,
