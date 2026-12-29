@@ -11,7 +11,9 @@ use crate::browser::device_drop::{self, RackPlacement, RackTarget};
 use crate::settings::plugin_visibility::{Format, Visibility};
 use crate::{mixer, theme};
 
-use super::super::{Card, array, available_devices, device_name, sidechain};
+use super::super::{
+    Card, array, available_devices, device_name, parameters::rack_child::RackChild, sidechain,
+};
 use super::ChainDetails;
 
 mod custom;
@@ -206,6 +208,28 @@ impl<'a> RackEditor<'a> {
 
     pub(super) fn device(&self) -> DeviceId {
         self.rack
+    }
+
+    pub(super) fn session(&self) -> &'a ProjectSession {
+        self.session
+    }
+
+    /// Names one of this rack's children for the controls drawn inside its scope.
+    pub(super) fn child(
+        &self,
+        chain: usize,
+        address: super::ChildAddress,
+        value: std::sync::Arc<serde_json::Value>,
+    ) -> RackChild {
+        RackChild {
+            track: self.track,
+            rack: self.rack,
+            host: self.host_index(),
+            chain,
+            stage: address.kind,
+            slot: address.slot,
+            value,
+        }
     }
 
     pub(super) fn clipboard_context(

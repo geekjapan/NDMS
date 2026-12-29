@@ -5,7 +5,7 @@
 use std::{
     collections::VecDeque,
     hash::{Hash, Hasher},
-    sync::Weak,
+    sync::{Arc, Weak},
 };
 
 use eframe::egui::{self, Ui};
@@ -18,7 +18,7 @@ use super::{Card, Chain, Target, controls};
 use crate::{
     devices_editor::{
         aurora, device_name, mosaic,
-        parameters::{Parameter, parameter_groups, parameters},
+        parameters::{Parameter, parameters, rack_child::RackChild, rack_parameter_groups},
         registered_slug, sampler,
     },
     settings::Language,
@@ -146,6 +146,46 @@ impl ChildWindow {
         }
     }
 
+    /// Follow an edit of lanes or parameter values made outside this window. Neither can
+    /// move a rack child to another slot.
+    pub(super) fn keep_document(
+        &mut self,
+        session: &ProjectSession,
+        previous: &Weak<ProjectDocument>,
+        commands: &[Command],
+    ) {
+        let lane = |command: &Command| {
+            matches!(
+                command,
+                Command::AddAutomationLane { .. }
+                    | Command::ClearMasterVolumeAutomation
+                    | Command::EditAutomationPointAt { .. }
+                    | Command::EditBuiltinAutomation { .. }
+                    | Command::ReenableBuiltinAutomation { .. }
+                    | Command::RemoveAutomationLane { .. }
+                    | Command::ReplaceAutomationPoints { .. }
+                    | Command::SetAutomationPoint { .. }
+            )
+        };
+        let value = |command: &Command| {
+            matches!(
+                command,
+                Command::EditRack {
+                    edit: RackEdit::SetDeviceParameter { .. },
+                    ..
+                }
+            )
+        };
+        if commands.is_empty() || !commands.iter().all(|c| lane(c) || value(c)) {
+            return;
+        }
+        let known = self.states.iter().find(|(known, _)| known.ptr_eq(previous));
+        if let Some(&(_, preset)) = known {
+            let preset = preset.filter(|_| commands.iter().all(lane));
+            self.remember_document(session, preset);
+        }
+    }
+
     fn remember_document(&mut self, session: &ProjectSession, preset: PresetId) {
         if self.target.resolve(session).is_none() {
             return;
@@ -236,7 +276,7 @@ pub(super) struct Page {
     panel: Option<NativePanel>,
     params: Result<Vec<Parameter>, String>,
     generic: Option<Vec<Parameter>>,
-    value: Value,
+    value: Arc<Value>,
 }
 
 impl Page {
@@ -247,6 +287,22 @@ impl Page {
     }
 
     pub(super) fn show(
+        &self,
+        ui: &mut Ui,
+        mode: PageMode,
+        context: Context<'_>,
+        commands: &mut Vec<Command>,
+        editors: Editors<'_>,
+    ) {
+        let child = context.address.rack_child(&context, self);
+        let draw = |ui: &mut Ui| self.show_page(ui, mode, context, commands, editors);
+        match child {
+            Some(child) => child.scope(ui, draw),
+            None => draw(ui),
+        }
+    }
+
+    fn show_page(
         &self,
         ui: &mut Ui,
         mode: PageMode,
@@ -270,7 +326,7 @@ impl Page {
                 } = context;
                 let params = self.generic.as_deref().unwrap_or(params);
                 ui.push_id(chain.session.stamp().revision, |ui| {
-                    parameter_groups(ui, params, None, |index, value| {
+                    rack_parameter_groups(ui, chain.session, params, |index, value| {
                         let values = vec![(index, value as f32)];
                         if matches!(self.panel, Some(NativePanel::Sampler(_))) {
                             address.write_sampler(parent, None, None, values, commands);
@@ -583,6 +639,34 @@ impl Page {
 }
 
 impl ChildAddress {
+    fn rack_child(self, context: &Context<'_>, page: &Page) -> Option<RackChild> {
+        use ndms_racks::grouping::{DRUM_BASE, MIDI_BASE};
+        let Self::Rack {
+            outer_chain,
+            chain,
+            stage,
+            slot,
+        } = self
+        else {
+            return None;
+        };
+        let host = match (context.parent.stage, outer_chain) {
+            (DeviceKind::Instrument, None) => -1,
+            (DeviceKind::Instrument, Some(outer)) => DRUM_BASE - outer as i32,
+            (DeviceKind::Audio, _) => context.parent.slot as i32,
+            (DeviceKind::Midi, _) => MIDI_BASE - context.parent.slot as i32,
+        };
+        Some(RackChild {
+            track: context.chain.track,
+            rack: context.parent.id,
+            host,
+            chain,
+            stage,
+            slot,
+            value: page.value.clone(),
+        })
+    }
+
     fn instrument_chain(self, parent: RackKind) -> Option<(Option<usize>, usize)> {
         match self {
             Self::Rack {
@@ -811,7 +895,7 @@ impl ChildAddress {
             panel,
             params,
             generic,
-            value,
+            value: Arc::new(value),
         })
     }
 

@@ -16,11 +16,22 @@ use crate::{mixer, theme};
 pub(super) mod focus;
 pub(super) mod graph_entry;
 pub(super) mod numbers;
+pub(super) mod rack_child;
 pub(super) mod units;
 use focus::Scope;
+use rack_child::RackChild;
 use units::Quantity;
 
 type CvControl = (usize, egui::Rect);
+
+/// What the generic parameter rows edit, and so which menus they have.
+#[derive(Clone, Copy)]
+enum Host<'a> {
+    Local,
+    Card(Card<'a>, Chain<'a>, &'a [usize]),
+    /// The child named by the enclosing [`RackChild`] scope.
+    Rack(&'a ndms_session::ProjectSession),
+}
 
 pub(super) fn capture_cv_control(ui: &mut Ui, draw: impl FnOnce(&mut Ui)) -> Option<CvControl> {
     let key = egui::Id::new("modular-cv-control");
@@ -135,13 +146,7 @@ impl Parameter {
         }
     }
 
-    fn show(
-        &self,
-        ui: &mut Ui,
-        automation: Option<(Card<'_>, Chain<'_>, &[usize])>,
-        numbers: &Scope,
-        changed: impl FnOnce(usize, f64),
-    ) {
+    fn show(&self, ui: &mut Ui, host: Host<'_>, numbers: &Scope, changed: impl FnOnce(usize, f64)) {
         let label = if self.unit.is_empty() {
             Cow::Borrowed(self.name.as_ref())
         } else {
@@ -231,32 +236,33 @@ impl Parameter {
                 if let Some(label) = &label_response {
                     cv_control(ui, label, self.index);
                 }
-                if let Some((card, chain, eligible)) = automation
-                    && self.snapshot
-                {
-                    record_touch(ui, card, chain, self.index, touch);
-                    match card.stage {
-                        DeviceKind::Audio if eligible.contains(&self.index) => {
-                            if let Some(default) = builtin_kind(card.stage, card.value)
-                                .and_then(|kind| u32::try_from(kind).ok())
-                                .and_then(ndms_effects::builtin_parameters)
-                                .and_then(|info| info.get(self.index))
-                                .map(|info| f64::from(info.default))
-                                && let Some(control) =
-                                    automation_control(card, chain, self.index, default)
-                            {
-                                if matches!(self.control, Control::Physical(..)) {
-                                    control.show_with_entry(ui, &response, response.id);
-                                } else {
-                                    control.show(ui, &response);
-                                }
+                let entry = matches!(self.control, Control::Physical(..)).then_some(response.id);
+                match host {
+                    Host::Card(card, chain, eligible) if self.snapshot => {
+                        record_touch(ui, card, chain, self.index, touch);
+                        match card.stage {
+                            DeviceKind::Audio if eligible.contains(&self.index) => {
+                                show_effect_automation(
+                                    ui,
+                                    &response,
+                                    chain.session,
+                                    card,
+                                    self.index,
+                                    entry,
+                                );
                             }
+                            DeviceKind::Instrument => {
+                                instrument_control(ui, &response, card, chain, self.index)
+                            }
+                            _ => {}
                         }
-                        DeviceKind::Instrument => {
-                            instrument_control(ui, &response, card, chain, self.index)
-                        }
-                        _ => {}
                     }
+                    Host::Rack(session) => {
+                        if let Some(child) = RackChild::current(ui) {
+                            child.show(ui, &response, session, self.index, entry);
+                        }
+                    }
+                    _ => {}
                 }
                 if let Some(value) = value {
                     changed(self.index, value);
@@ -291,16 +297,40 @@ pub(super) fn parameter_groups(
     ui: &mut Ui,
     params: &[Parameter],
     automation: Option<(Card<'_>, Chain<'_>, &[usize])>,
+    changed: impl FnMut(usize, f64),
+) {
+    let (host, numbers) = match automation {
+        Some((card, chain, eligible)) => (
+            Host::Card(card, chain, eligible),
+            Scope::new(ui, card.id, chain.session.stamp()),
+        ),
+        None => (Host::Local, Scope::local(ui)),
+    };
+    show_groups(ui, params, host, &numbers, changed);
+}
+
+/// The same rows for the child of the enclosing [`RackChild`] scope.
+pub(super) fn rack_parameter_groups(
+    ui: &mut Ui,
+    session: &ndms_session::ProjectSession,
+    params: &[Parameter],
+    changed: impl FnMut(usize, f64),
+) {
+    let numbers = Scope::local(ui);
+    show_groups(ui, params, Host::Rack(session), &numbers, changed);
+}
+
+fn show_groups(
+    ui: &mut Ui,
+    params: &[Parameter],
+    host: Host<'_>,
+    numbers: &Scope,
     mut changed: impl FnMut(usize, f64),
 ) {
-    let numbers = automation.map_or_else(
-        || Scope::local(ui),
-        |(card, chain, _)| Scope::new(ui, card.id, chain.session.stamp()),
-    );
     for (group, items) in params.chunks(12).enumerate() {
         let mut draw = |ui: &mut Ui| {
             for param in items {
-                param.show(ui, automation, &numbers, &mut changed);
+                param.show(ui, host, numbers, &mut changed);
             }
         };
         if group == 0 {
@@ -336,6 +366,9 @@ pub(super) fn instrument_control(
     index: usize,
 ) {
     if chain.session.device_id(chain.track, card.stage, card.slot) != Some(card.id) {
+        if let Some(child) = RackChild::current(ui) {
+            child.show(ui, response, chain.session, index, None);
+        }
         return;
     }
     cv_control(ui, response, index);
@@ -373,36 +406,50 @@ fn instrument_automation<'a>(
     Some((control, name))
 }
 
-pub(super) fn show_control_automation(
+/// The menu and marker of a built-in effect control on a track or in a rack.
+pub(super) fn show_effect_automation(
     ui: &Ui,
     response: &egui::Response,
+    session: &ndms_session::ProjectSession,
     card: Card<'_>,
-    chain: Chain<'_>,
     index: usize,
-    default: f64,
+    entry: Option<egui::Id>,
 ) {
-    if let Some(control) = automation_control(card, chain, index, default) {
-        control.show(ui, response);
+    if let Some(child) = RackChild::current(ui) {
+        child.show(ui, response, session, index, entry);
+    } else if let Some(control) = effect_automation(session, card, index) {
+        if let Some(entry) = entry {
+            control.show_with_entry(ui, response, entry);
+        } else {
+            control.show(ui, response);
+        }
     }
 }
 
-fn automation_control<'a>(
+fn effect_automation<'a>(
+    session: &'a ndms_session::ProjectSession,
     card: Card<'_>,
-    chain: Chain<'a>,
     index: usize,
-    default: f64,
 ) -> Option<crate::control_automation::Control<'a>> {
-    if chain.session.device_id(chain.track, card.stage, card.slot) != Some(card.id) {
-        return None;
-    }
-    let kind = match card.stage {
-        DeviceKind::Audio => 2,
-        DeviceKind::Midi => 4,
+    let (kind, default) = match card.stage {
+        DeviceKind::Audio => {
+            let kind = u32::try_from(builtin_kind(card.stage, card.value)?).ok()?;
+            let info = ndms_effects::builtin_parameters(kind)?.get(index)?;
+            (2, info.default)
+        }
+        DeviceKind::Midi => {
+            let kind = midi_kind(builtin_kind(card.stage, card.value)?)?;
+            (4, kind.param(index)?.default)
+        }
         DeviceKind::Instrument => return None,
     };
+    let (track, ..) = session.song_midi_device(card.id)?;
+    if session.device_id(track, card.stage, card.slot) != Some(card.id) {
+        return None;
+    }
     Some(crate::control_automation::Control {
-        session: chain.session,
-        track: Some(chain.track),
+        session,
+        track: Some(track),
         key: AutomationLaneKey(kind, card.slot as i64, index as i64),
         target: AutomationTarget::Device {
             device: card.id,
@@ -411,7 +458,7 @@ fn automation_control<'a>(
         reset: Command::SetDeviceParameter {
             device: card.id,
             index,
-            value: default,
+            value: default.into(),
         },
     })
 }
@@ -653,6 +700,20 @@ pub(crate) fn automation_parameters(
     })
 }
 
+/// The lane choices of a built-in effect in a rack chain.
+pub(crate) fn rack_effect_parameters(
+    child: &ndms_racks::Child,
+) -> impl Iterator<Item = (usize, String, f64, u16)> + use<> {
+    let node = serde_json::json!({"builtinKind": child.kind, "params": child.params});
+    let support = if child.plugin_id.is_empty() {
+        effect_automation_support(&node, None).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    supported_controls(DeviceKind::Audio, &node, support, None)
+        .map(|p| (p.index, p.name.to_string(), p.value, p.levels()))
+}
+
 pub(super) fn automatable_controls(
     document: &ProjectDocument,
     stage: DeviceKind,
@@ -683,13 +744,21 @@ pub(super) fn automatable_controls(
             })
             .unwrap_or_default(),
     };
+    let native = (stage == DeviceKind::Instrument && !support.is_empty()).then(|| {
+        ndms_instruments::read_parameter_values(document, node).map_err(|error| error.to_string())
+    });
+    supported_controls(stage, node, support, native)
+}
+
+fn supported_controls(
+    stage: DeviceKind,
+    node: &Value,
+    support: Vec<usize>,
+    native: Option<Result<Vec<f32>, String>>,
+) -> impl Iterator<Item = Parameter> + use<> {
     let params = if support.is_empty() {
         Vec::new()
     } else {
-        let native = (stage == DeviceKind::Instrument).then(|| {
-            ndms_instruments::read_parameter_values(document, node)
-                .map_err(|error| error.to_string())
-        });
         parameters(stage, node, native.as_ref()).unwrap_or_default()
     };
     params.into_iter().filter(move |p| {
@@ -711,24 +780,31 @@ fn audio_automation_support(
     document: &ProjectDocument,
     node: &Value,
 ) -> Result<Vec<usize>, String> {
-    let Some(kind) =
-        builtin_kind(DeviceKind::Audio, node).and_then(|kind| u32::try_from(kind).ok())
-    else {
-        return Ok(Vec::new());
-    };
-    if !ndms_effects::builtin_is_supported(kind) {
-        return Ok(Vec::new());
-    }
     let bytes = if node["state"].is_null() {
         None
-    } else if matches!(kind, 0 | 13) {
+    } else if matches!(builtin_kind(DeviceKind::Audio, node), Some(0 | 13)) {
         ndms_session::read_eq_annotation_state(document, node).map_err(|error| error.to_string())?
-    } else {
+    } else if supported_effect(node).is_some() {
         return Err("Automation editing is unavailable for this saved effect state.".into());
+    } else {
+        None
+    };
+    effect_automation_support(node, bytes.as_deref())
+}
+
+fn supported_effect(node: &Value) -> Option<u32> {
+    builtin_kind(DeviceKind::Audio, node)
+        .and_then(|kind| u32::try_from(kind).ok())
+        .filter(|&kind| ndms_effects::builtin_is_supported(kind))
+}
+
+fn effect_automation_support(node: &Value, bytes: Option<&[u8]>) -> Result<Vec<usize>, String> {
+    let Some(kind) = supported_effect(node) else {
+        return Ok(Vec::new());
     };
     let mut device = node.clone();
     device["bypassed"] = false.into();
-    let prepared = ndms_effects::Effect::prepare_with_state(&device, bytes.as_deref(), 48_000, 128)
+    let prepared = ndms_effects::Effect::prepare_with_state(&device, bytes, 48_000, 128)
         .map_err(|error| error.to_string())?;
     let hidden = ParameterInfo::EDITOR_VIEW | ParameterInfo::DISPLAY_STATE | ParameterInfo::CONFIG;
     Ok(ndms_effects::builtin_parameters(kind)

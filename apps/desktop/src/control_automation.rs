@@ -11,6 +11,7 @@ use serde_json::Value;
 
 use crate::{
     devices_editor::HostedFocus,
+    midi_monitor::PageParameter,
     theme::{AMBER, DANGER, MUTED, color as themed},
 };
 
@@ -49,11 +50,23 @@ enum ValueEntry<'a> {
 
 impl Control<'_> {
     pub(crate) fn show(self, ui: &Ui, response: &Response) {
-        self.show_inner(ui, response, None, None);
+        self.show_inner(ui, response, None, None, None);
+    }
+
+    /// A rack child: its controller page comes from the child's own device type.
+    pub(crate) fn show_with_page(
+        self,
+        ui: &Ui,
+        response: &Response,
+        field: Option<Id>,
+        page: &PageParameter<'_>,
+    ) {
+        let entry = field.map(ValueEntry::Field);
+        self.show_inner(ui, response, None, entry, Some(page));
     }
 
     pub(crate) fn named(self, ui: &Ui, response: &Response, name: &str) {
-        self.show_inner(ui, response, Some(name), None);
+        self.show_inner(ui, response, Some(name), None, None);
     }
 
     pub(crate) fn named_graph(
@@ -63,11 +76,17 @@ impl Control<'_> {
         name: &str,
         edit: &mut dyn FnMut(&mut Ui),
     ) {
-        self.show_inner(ui, response, Some(name), Some(ValueEntry::Graph(edit)));
+        self.show_inner(
+            ui,
+            response,
+            Some(name),
+            Some(ValueEntry::Graph(edit)),
+            None,
+        );
     }
 
     pub(crate) fn show_with_entry(self, ui: &Ui, response: &Response, field: Id) {
-        self.show_inner(ui, response, None, Some(ValueEntry::Field(field)));
+        self.show_inner(ui, response, None, Some(ValueEntry::Field(field)), None);
     }
 
     fn show_inner(
@@ -76,6 +95,7 @@ impl Control<'_> {
         response: &Response,
         name: Option<&str>,
         entry: Option<ValueEntry<'_>>,
+        page: Option<&PageParameter<'_>>,
     ) {
         let manifest = self.session.document().manifest();
         let (resume, delete) = if self.target == AutomationTarget::MasterVolume {
@@ -86,8 +106,17 @@ impl Control<'_> {
             )
         } else {
             let Some((lane, resume)) = lane_status(self.session, self.track, |lane| {
-                if matches!(self.target, AutomationTarget::RackCustom { .. }) {
+                if matches!(
+                    self.target,
+                    AutomationTarget::RackCustom { .. } | AutomationTarget::RackAudio { .. }
+                ) {
                     crate::custom_devices::rack_lane(lane) == Some(self.key)
+                } else if let AutomationTarget::RackMidi { chain, slot, .. } = self.target {
+                    lane["target"] == self.key.0
+                        && lane["deviceIndex"] == self.key.1
+                        && lane["paramIndex"] == self.key.2
+                        && lane["chain"] == chain
+                        && lane["slot"] == i64::from(ndms_racks::grouping::MIDI_BASE) - slot as i64
                 } else if let Some(name) = name {
                     named_slot(lane, -1) && lane["pluginParamId"] == name
                 } else {
@@ -98,7 +127,14 @@ impl Control<'_> {
                 return;
             };
             let delete = lane.map(|index| {
-                if name.is_some() || matches!(self.target, AutomationTarget::RackCustom { .. }) {
+                if name.is_some()
+                    || matches!(
+                        self.target,
+                        AutomationTarget::RackCustom { .. }
+                            | AutomationTarget::RackAudio { .. }
+                            | AutomationTarget::RackMidi { .. }
+                    )
+                {
                     Command::RemoveAutomationLane {
                         track: self.track,
                         index,
@@ -114,7 +150,12 @@ impl Control<'_> {
             (resume, delete)
         };
         let stamp = self.session.stamp();
-        if touched(ui, response) {
+        // Touching a rack child starts no automation write, so the shown lane stays put.
+        let child = matches!(
+            self.target,
+            AutomationTarget::RackAudio { .. } | AutomationTarget::RackMidi { .. }
+        );
+        if !child && touched(ui, response) {
             post(ui.ctx(), stamp, Request::Follow(self.target));
         }
         if let Some(action) = menu_inner(
@@ -122,7 +163,10 @@ impl Control<'_> {
             response,
             Menu {
                 stamp,
-                control: Some(&self),
+                controller: Some(&|ui| match page {
+                    Some(page) => crate::midi_monitor::page_menu(ui, page),
+                    None => crate::midi_monitor::controller_menu(ui, &self),
+                }),
                 overridden: resume.is_some(),
                 automated: delete.is_some(),
                 resettable: !matches!(entry, Some(ValueEntry::Graph(_))),
@@ -212,7 +256,7 @@ pub(crate) fn menu(
         response,
         Menu {
             stamp,
-            control: None,
+            controller: None,
             overridden,
             automated,
             resettable,
@@ -223,7 +267,7 @@ pub(crate) fn menu(
 
 struct Menu<'a> {
     stamp: Stamp,
-    control: Option<&'a Control<'a>>,
+    controller: Option<&'a dyn Fn(&mut Ui)>,
     overridden: bool,
     automated: bool,
     resettable: bool,
@@ -234,7 +278,7 @@ fn menu_inner(
     response: &Response,
     Menu {
         stamp,
-        control,
+        controller,
         overridden,
         automated,
         resettable,
@@ -253,30 +297,7 @@ fn menu_inner(
         ui.ctx()
             .accesskit_node_builder(response.id, |node| node.set_description("Automated"));
     }
-    if !response.enabled() {
-        return None;
-    }
-
-    let secondary =
-        response.contains_pointer() && ui.input(|input| input.pointer.secondary_clicked());
-    let keyboard = response.has_focus()
-        && ui.input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, egui::Key::F10));
-    let id = response
-        .id
-        .with(("control-automation", stamp.generation, stamp.revision));
-    let mut popup = Popup::menu(response)
-        .id(id)
-        .open_memory(if secondary || keyboard {
-            Some(SetOpenCommand::Bool(true))
-        } else if response.clicked() {
-            Some(SetOpenCommand::Bool(false))
-        } else {
-            None
-        });
-    if secondary || !keyboard && Popup::position_of_id(ui.ctx(), id).is_some() {
-        popup = popup.at_pointer_fixed();
-    }
-    popup
+    popup(ui, response, stamp)?
         .show(|ui| {
             let mut selected = None;
             match entry {
@@ -303,8 +324,8 @@ fn menu_inner(
             {
                 selected = Some(Choice::Delete);
             }
-            if let Some(control) = control {
-                crate::midi_monitor::controller_menu(ui, control);
+            if let Some(controller) = controller {
+                controller(ui);
             }
             if selected.is_some() {
                 ui.close();
@@ -312,6 +333,42 @@ fn menu_inner(
             selected
         })
         .and_then(|menu| menu.inner)
+}
+
+/// The menu of a control without a lane: only its place on the controller's knobs.
+pub(crate) fn show_page(ui: &Ui, response: &Response, page: &PageParameter<'_>) {
+    if crate::midi_monitor::has_page_menu(ui, page)
+        && let Some(popup) = popup(ui, response, page.session.stamp())
+    {
+        popup.show(|ui| crate::midi_monitor::page_menu(ui, page));
+    }
+}
+
+fn popup<'a>(ui: &Ui, response: &'a Response, stamp: Stamp) -> Option<Popup<'a>> {
+    if !response.enabled() {
+        return None;
+    }
+
+    let secondary =
+        response.contains_pointer() && ui.input(|input| input.pointer.secondary_clicked());
+    let keyboard = response.has_focus()
+        && ui.input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, egui::Key::F10));
+    let id = response
+        .id
+        .with(("control-automation", stamp.generation, stamp.revision));
+    let mut popup = Popup::menu(response)
+        .id(id)
+        .open_memory(if secondary || keyboard {
+            Some(SetOpenCommand::Bool(true))
+        } else if response.clicked() {
+            Some(SetOpenCommand::Bool(false))
+        } else {
+            None
+        });
+    if secondary || !keyboard && Popup::position_of_id(ui.ctx(), id).is_some() {
+        popup = popup.at_pointer_fixed();
+    }
+    Some(popup)
 }
 
 fn has_points(points: &Value) -> bool {

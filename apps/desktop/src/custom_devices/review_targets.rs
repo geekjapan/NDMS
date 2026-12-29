@@ -92,7 +92,7 @@ impl ReviewLocation {
     }
 }
 
-pub(super) fn rack_input(stage: DeviceKind, row: &Value) -> Option<(RackKind, &str)> {
+pub(crate) fn rack_input(stage: DeviceKind, row: &Value) -> Option<(RackKind, &str)> {
     if !row["pluginId"].is_null() {
         return None;
     }

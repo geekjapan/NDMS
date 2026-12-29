@@ -248,6 +248,17 @@ impl DeviceEditor {
         }
     }
 
+    pub(crate) fn keep_child_window(
+        &mut self,
+        session: &ProjectSession,
+        previous: &std::sync::Weak<ndms_project::ProjectDocument>,
+        commands: &[Command],
+    ) {
+        if let Some(child) = &mut self.child_window {
+            child.keep_document(session, previous, commands);
+        }
+    }
+
     pub(crate) fn matches_rack_sample_popup(
         &self,
         session: &ProjectSession,

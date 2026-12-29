@@ -22,6 +22,28 @@ use controller::*;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 mod controller;
 
+/// One parameter of a built-in device type, for its place on the controller's knob pages.
+pub(crate) struct PageParameter<'a> {
+    pub session: &'a ProjectSession,
+    /// The device whose pages the knobs may show now. Rack children have none.
+    pub device: Option<ndms_session::DeviceId>,
+    pub stage: ndms_session::DeviceKind,
+    pub node: &'a serde_json::Value,
+    pub index: usize,
+}
+
+pub(crate) fn has_page_menu(_ui: &eframe::egui::Ui, _parameter: &PageParameter<'_>) -> bool {
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    return controller::has_page_menu(_ui, _parameter);
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    false
+}
+
+pub(crate) fn page_menu(_ui: &mut eframe::egui::Ui, _parameter: &PageParameter<'_>) {
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    controller::page_menu(_ui, _parameter);
+}
+
 pub(crate) fn controller_menu(
     _ui: &mut eframe::egui::Ui,
     _control: &crate::control_automation::Control<'_>,

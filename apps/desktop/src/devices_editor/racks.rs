@@ -1,17 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{
+    Arc,
+    mpsc::{self, Receiver, TryRecvError},
+};
 use std::time::Duration;
 
 use eframe::egui::{self, Ui};
 use ndms_project::ProjectDocument;
 use ndms_racks::{Child, EmbeddedSample, RackKind, RackState};
 use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, RackEdit, Stamp, TrackId};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::{
     Card, Chain, device_name, kind, mosaic,
-    parameters::{Parameter, parameter_groups, parameters},
+    parameters::{Parameter, parameters, rack_parameter_groups},
     registered_slug, sampler,
     window::{ChildAddress as WindowChild, ChildOpen, DockControls, rack_child_open_controls},
 };
@@ -341,6 +344,8 @@ struct ChildDetails {
     rack: Option<RackDetails>,
     address: Option<ChildAddress>,
     parameters: Result<Vec<Parameter>, String>,
+    /// Kind and parameters in the form a track device has them.
+    value: Arc<Value>,
     bypassed: bool,
     may_activate: bool,
     custom: bool,
@@ -528,13 +533,17 @@ impl RackDetails {
                     }
                     match &child.parameters {
                         Ok(params) => {
-                            parameter_groups(ui, params, None, |parameter, value| {
-                                edit.apply(RackEdit::SetDeviceParameter {
-                                    chain: index,
-                                    kind: address.kind,
-                                    slot: address.slot,
-                                    index: parameter,
-                                    value,
+                            let session = edit.session();
+                            let scope = edit.child(index, address, child.value.clone());
+                            scope.scope(ui, |ui| {
+                                rack_parameter_groups(ui, session, params, |parameter, value| {
+                                    edit.apply(RackEdit::SetDeviceParameter {
+                                        chain: index,
+                                        kind: address.kind,
+                                        slot: address.slot,
+                                        index: parameter,
+                                        value,
+                                    });
                                 });
                             });
                         }
@@ -779,8 +788,17 @@ fn child_device(
         can_copy: ndms_session::DeviceSnapshot::supports_rack_child(stage, child),
         rack: rack.map(RackDetails::from_state),
         address,
+        value: Arc::new(child_node(child, stage)),
         parameters,
     }
+}
+
+fn child_node(child: &Child, stage: DeviceKind) -> Value {
+    let values = (stage == DeviceKind::Midi)
+        .then(|| child_midi_values(child).ok())
+        .flatten();
+    let params = values.as_deref().unwrap_or(&child.params);
+    json!({"kind": child.kind, "builtinKind": child.kind, "params": params})
 }
 
 pub(super) fn child_midi_values(child: &Child) -> Result<Vec<f32>, String> {

@@ -1919,6 +1919,10 @@ impl Desktop {
         let mut inserted = None;
         let mut accepted = false;
         let mut drops_arp_link = false;
+        let before = self
+            .workspace
+            .as_ref()
+            .map(|workspace| workspace.session.document_identity());
         self.edit(ctx, |session| {
             let previous = destination.map(|_| session.device_order().collect::<std::collections::BTreeSet<_>>());
             drops_arp_link = commands
@@ -1952,6 +1956,13 @@ impl Desktop {
             && let Some(workspace) = &self.workspace
         {
             self.scripts.manual_controls(&workspace.session, commands);
+        }
+        if accepted
+            && let Some(before) = &before
+            && let Some(workspace) = &self.workspace
+        {
+            self.device_editor
+                .keep_child_window(&workspace.session, before, commands);
         }
         if let Some((track, device, plugin)) = inserted
             && let Some(workspace) = self.workspace.as_mut()

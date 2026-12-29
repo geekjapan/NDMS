@@ -46,10 +46,33 @@ fn f1004_rack_first_lane_uses_child_range_and_cannot_edit_the_parent() {
             )
         );
     }
-    let stamp = ui.session().stamp();
-    ui.double_click(at(canvas, 3., 0.));
-    ui.drag(at(canvas, 2., -0.5), at(canvas, 3., 0.), Modifiers::NONE);
-    assert_eq!(ui.session().stamp(), stamp);
+    // ArrangementView.Automation.cs:495-500 writes the points of the nested lane itself.
+    let before = ui.session().document().manifest().clone();
+    for add in [true, false] {
+        let points = if add {
+            ui.double_click(at(canvas, 3., 0.));
+            json!([[2., -12.], [3., 0.], [4., 12.]])
+        } else {
+            ui.drag(at(canvas, 2., -0.5), at(canvas, 3., 0.), Modifiers::NONE);
+            json!([[3., 0.], [4., 12.]])
+        };
+        let mut edited = ui.session().document().manifest().clone();
+        let child = &mut edited["tracks"][0]["automation"][1]["points"];
+        let written = child.as_array().unwrap().iter();
+        assert_eq!(
+            json!(
+                written
+                    .map(|p| [p["beat"].as_f64(), p["value"].as_f64()])
+                    .collect::<Vec<_>>()
+            ),
+            points
+        );
+        *child = lane["points"].clone();
+        assert_eq!(edited, before);
+        ui.app.dispatch(Action::Undo, &ui.ctx);
+        ui.frame(vec![], Modifiers::NONE);
+    }
+    assert!(!ui.session().can_undo());
     assert_eq!(
         ui.session().document().manifest()["tracks"][0]["automation"][1],
         lane

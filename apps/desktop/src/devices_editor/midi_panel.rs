@@ -168,16 +168,10 @@ impl Panel<'_> {
 
     fn automation(&self, ui: &Ui, response: &egui::Response, index: usize) {
         super::parameters::cv_control(ui, response, index);
-        if self.kind.automation_parameter_supported(index)
-            && let Some(parameter) = self.kind.param(index)
-        {
-            super::parameters::show_control_automation(
-                ui,
-                response,
-                self.card,
-                self.chain,
-                index,
-                f64::from(parameter.default),
+        if self.kind.automation_parameter_supported(index) {
+            let session = self.chain.session;
+            super::parameters::show_effect_automation(
+                ui, response, session, self.card, index, None,
             );
         }
     }

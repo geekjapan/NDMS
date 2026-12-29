@@ -31,9 +31,9 @@ pub(crate) mod filter_graph;
 mod flux;
 mod grain;
 mod parameters;
-pub(crate) use parameters::automation_parameters;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub(crate) use parameters::learnable_effect_parameters;
+pub(crate) use parameters::{automation_parameters, rack_effect_parameters};
 mod consort;
 mod keys;
 mod midi_panel;

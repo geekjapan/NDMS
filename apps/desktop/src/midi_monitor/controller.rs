@@ -3,7 +3,7 @@
 
 mod pages;
 mod song;
-pub(super) use song::controller_menu;
+pub(super) use song::{controller_menu, has_page_menu, page_menu};
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};

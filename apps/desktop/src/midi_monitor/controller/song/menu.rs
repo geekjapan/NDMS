@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 use super::*;
+use crate::midi_monitor::PageParameter;
 use ndms_session::AutomationTarget;
 
 const MENU: &str = "control-controller-menu";
@@ -172,44 +173,63 @@ impl Controller {
     }
 }
 
+fn current_menu(ui: &Ui, session: &ProjectSession) -> Option<Arc<Menu>> {
+    ui.data(|data| data.get_temp::<Option<Arc<Menu>>>(egui::Id::new(MENU)))
+        .flatten()
+        .filter(|menu| menu.stamp == session.stamp())
+}
+
+fn submenu(ui: &mut Ui, menu: &Arc<Menu>, contents: impl FnOnce(&mut Ui) -> Option<Action>) {
+    ui.separator();
+    let selected = ui
+        .menu_button("Controller", |ui| {
+            ui.weak(&menu.name);
+            let action = contents(ui);
+            if action.is_some() {
+                ui.close();
+            }
+            action
+        })
+        .inner
+        .flatten();
+    if let Some(action) = selected {
+        ui.data_mut(|data| {
+            data.insert_temp(
+                egui::Id::new(MENU),
+                Some(Edit {
+                    menu: menu.clone(),
+                    action,
+                }),
+            )
+        });
+        ui.close();
+    }
+}
+
+fn page_parameter(menu: &Menu, parameter: &PageParameter<'_>) -> Option<pages::Parameter> {
+    pages::Parameter::new(parameter, menu.layout.as_ref()?, menu.focus)
+}
+
+pub(in crate::midi_monitor) fn has_page_menu(ui: &Ui, parameter: &PageParameter<'_>) -> bool {
+    current_menu(ui, parameter.session).is_some_and(|m| page_parameter(&m, parameter).is_some())
+}
+
+pub(in crate::midi_monitor) fn page_menu(ui: &mut Ui, parameter: &PageParameter<'_>) {
+    if let Some(menu) = current_menu(ui, parameter.session)
+        && let Some(parameter) = page_parameter(&menu, parameter)
+    {
+        submenu(ui, &menu, |ui| {
+            parameter.menu(ui, menu.available).map(Action::Page)
+        });
+    }
+}
+
 pub(in crate::midi_monitor) fn controller_menu(
     ui: &mut Ui,
     control: &crate::control_automation::Control<'_>,
 ) {
-    let stamp = control.session.stamp();
-    let id = egui::Id::new(MENU);
-    let Some(menu) = ui
-        .data(|data| data.get_temp::<Option<Arc<Menu>>>(id))
-        .flatten()
-        .filter(|m| m.stamp == stamp)
-    else {
+    let Some(menu) = current_menu(ui, control.session) else {
         return;
-    };
-    let mut show = |contents: &mut dyn FnMut(&mut Ui) -> Option<Action>| {
-        ui.separator();
-        let selected = ui
-            .menu_button("Controller", |ui| {
-                ui.weak(&menu.name);
-                let action = contents(ui);
-                if action.is_some() {
-                    ui.close();
-                }
-                action
-            })
-            .inner
-            .flatten();
-        if let Some(action) = selected {
-            ui.data_mut(|data| {
-                data.insert_temp(
-                    id,
-                    Some(Edit {
-                        menu: menu.clone(),
-                        action,
-                    }),
-                )
-            });
-            ui.close();
-        }
     };
     let target = match control.target {
         AutomationTarget::Volume { track } => Target::Gain(track),
@@ -217,16 +237,14 @@ pub(in crate::midi_monitor) fn controller_menu(
         AutomationTarget::MasterVolume => Target::Master,
         AutomationTarget::Send { track, bus } => Target::Send(track, bus),
         AutomationTarget::Device { .. } => {
-            if let Some(layout) = &menu.layout
-                && let Some(parameter) = pages::Parameter::new(control, layout, menu.focus)
-            {
-                show(&mut |ui| parameter.menu(ui, menu.available).map(Action::Page));
+            if let Some(parameter) = pages::device_parameter(control) {
+                page_menu(ui, &parameter);
             }
             return;
         }
         _ => return,
     };
-    show(&mut |ui| {
+    submenu(ui, &menu, |ui| {
         let mut change = None;
         let mut bound = false;
         for &(address, current, pinned) in &menu.controls {

@@ -21,6 +21,8 @@ const POP_OUT: &str = "Audio Effect Rack: このデバイスを別ウィンド�
 const DOCK: &str = "デバイスエディターをドックに戻す";
 const ADD_CHAIN: &str = "Add chain";
 
+mod rack_menu;
+
 struct DesktopTest {
     ctx: Context,
     app: Desktop,

@@ -7,7 +7,8 @@ use ndms_plugins::PluginId;
 use ndms_racks::{MacroMapping, RackKind, RackState};
 use ndms_session::{DeviceKind, RackEdit, RackMappingCurve, RackMappingTarget, RackMixParameter};
 
-use super::super::{ChainDetails, ChildAddress, ChildDetails, collapse_title, parameter_groups};
+use super::super::super::parameters::parameter_groups;
+use super::super::{ChainDetails, ChildAddress, ChildDetails, collapse_title};
 use super::zones::{Bar, bar};
 use super::{ChainControls, RackControls, RackEditor, edit_name, scalar};
 use crate::{mixer, theme};

@@ -3,7 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use eframe::egui::{self, Pos2, Rect, Shape, Stroke, Ui};
-use ndms_session::{AutomationLaneKey, AutomationTarget, Command, Stamp, TrackId};
+use ndms_session::{Command, Stamp, TrackId};
 
 mod graphs;
 
@@ -321,24 +321,9 @@ impl Controls {
     }
 
     fn automation(&self, ui: &Ui, panel: &Panel<'_>, index: usize, response: &egui::Response) {
-        super::super::parameters::cv_control(ui, response, index);
-        if let Some(track) = self.track {
-            crate::control_automation::Control {
-                session: panel.session,
-                track: Some(track),
-                key: AutomationLaneKey(2, panel.card.slot as i64, index as i64),
-                target: AutomationTarget::Device {
-                    device: panel.card.id,
-                    param: index,
-                },
-                reset: Command::SetDeviceParameter {
-                    device: panel.card.id,
-                    index,
-                    value: f64::from(panel.info[index].default),
-                },
-            }
-            .show(ui, response);
-        }
+        use super::super::parameters::{cv_control, show_effect_automation};
+        cv_control(ui, response, index);
+        show_effect_automation(ui, response, panel.session, panel.card, index, None);
     }
 
     fn key(&self, ui: &mut Ui, panel: &mut Panel<'_>) {

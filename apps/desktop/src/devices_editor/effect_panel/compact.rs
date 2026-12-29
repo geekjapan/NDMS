@@ -3,7 +3,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use eframe::egui::{self, Ui};
-use ndms_session::{AutomationLaneKey, AutomationTarget, Command, TrackId};
+use ndms_session::{Command, TrackId};
 
 use super::{
     Panel, auto_filter, auto_shift, beat_repeat, chamber, color, compressor, crush, delay, eq3,
@@ -11,9 +11,9 @@ use super::{
 };
 use crate::devices_editor::{
     Card, is_plugin, kind,
-    parameters::{cv_control, focus::Scope},
+    parameters::{cv_control, focus::Scope, show_effect_automation},
 };
-use crate::{control_automation, mixer};
+use crate::mixer;
 
 type Draw = fn(&mut Ui, &mut Panel<'_>, &Controls);
 
@@ -162,27 +162,7 @@ impl Controls {
         entry: Option<egui::Id>,
     ) {
         cv_control(ui, response, index);
-        if let Some(track) = self.track {
-            let control = control_automation::Control {
-                session: panel.session,
-                track: Some(track),
-                key: AutomationLaneKey(2, panel.card.slot as i64, index as i64),
-                target: AutomationTarget::Device {
-                    device: panel.card.id,
-                    param: index,
-                },
-                reset: Command::SetDeviceParameter {
-                    device: panel.card.id,
-                    index,
-                    value: f64::from(panel.info[index].default),
-                },
-            };
-            if let Some(entry) = entry {
-                control.show_with_entry(ui, response, entry);
-            } else {
-                control.show(ui, response);
-            }
-        }
+        show_effect_automation(ui, response, panel.session, panel.card, index, entry);
     }
 
     pub(super) fn number(
