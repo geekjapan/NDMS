@@ -22,6 +22,8 @@ use super::{
 mod grain;
 pub(crate) use grain::GrainInput;
 pub use grain::{GrainSample, GrainSource};
+mod sampler;
+pub use sampler::{MAX_SAMPLER_STATE_BYTES, SamplerPreset, SamplerSource};
 mod rack;
 pub(super) use rack::apply as apply_rack;
 pub use rack::{RackGrainSample, RackPreset, capture_rack, rack_preset_label};
@@ -47,6 +49,8 @@ pub struct PresetPatch {
     pub grain_source: Option<GrainSource>,
     #[serde(skip)]
     pub grain_sample: Option<GrainSample>,
+    #[serde(skip)]
+    sampler: Option<SamplerPreset>,
     #[serde(skip)]
     aurora_tables: Option<PresetTables>,
 }
@@ -256,6 +260,7 @@ impl PresetPatch {
             values,
             grain_source: None,
             grain_sample: None,
+            sampler: None,
             aurora_tables: None,
         })
     }
@@ -320,6 +325,7 @@ impl PresetPatch {
             values,
             grain_source: None,
             grain_sample: None,
+            sampler: None,
             aurora_tables: None,
         })
     }
@@ -480,6 +486,10 @@ pub fn state(
 }
 
 impl PresetPatch {
+    pub fn sampler(&self) -> Option<&SamplerPreset> {
+        self.sampler.as_ref()
+    }
+
     fn grain_input(&self) -> Option<GrainInput<'_>> {
         match &self.grain_sample {
             Some(sample) => Some(GrainInput::Embedded(sample, self.grain_source)),
@@ -491,6 +501,8 @@ impl PresetPatch {
         let controls = controls(self.kind, self.builtin_kind).ok_or(UNSUPPORTED)?;
         if self.grain_input().is_some()
             && (self.kind != DeviceKind::Instrument || self.builtin_kind != 10)
+            || self.sampler.is_some()
+                && (self.kind != DeviceKind::Instrument || self.builtin_kind != 1)
             || controls.len() != self.values.len()
             || controls
                 .iter()
@@ -504,13 +516,14 @@ impl PresetPatch {
 
     pub fn rack_parameters(&self) -> Option<Vec<(usize, f32)>> {
         self.validate().ok()?;
-        (self.aurora_tables.is_none() && self.grain_input().is_none()).then(|| {
-            self.values
-                .iter()
-                .enumerate()
-                .filter_map(|(index, value)| value.map(|value| (index, value)))
-                .collect()
-        })
+        (self.aurora_tables.is_none() && self.grain_input().is_none() && self.sampler.is_none())
+            .then(|| {
+                self.values
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, value)| value.map(|value| (index, value)))
+                    .collect()
+            })
     }
 }
 
@@ -599,7 +612,9 @@ pub(super) fn apply(
             sampler.remove("ndmsGrainSource");
         }
     }
-    if let Some(tables) = &patch.aurora_tables {
+    if let Some(sampler) = &patch.sampler {
+        sampler.apply(edit, pos)?;
+    } else if let Some(tables) = &patch.aurora_tables {
         if kind != DeviceKind::Instrument || builtin != AURORA {
             return Err(UNSUPPORTED);
         }

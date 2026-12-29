@@ -146,6 +146,17 @@ fn f1136_sampler_preset_replaces_audio_and_program_after_the_original_disappears
         assert!(info.loop_enabled);
         let pcm = play(&original);
         let saved = capture(&mut original, &path).unwrap();
+        // SamplerSliceProgram.Encode at ea4778c2, before the native parameter suffix.
+        let encoded = if sliced {
+            "U0xDMtMAAAArAAAAAgAAAAAAAAAAAF5AAwAAAAMAAAAK1yM8j8L1PAAAYMAAAAAAQB8AAAAAAAAg0f///////wAAAAAAAAAAAAAAAAAAAAARKwAAAAAAAJqZmZmZmeE/IlYAAAAAAAAAAAAAAADwPw=="
+        } else {
+            "U0xDMtIAAAArAAAAAgAAAAAAAAAAAF5AAwAAAAMAAAAK1yM8j8L1PAAAYMAAAAAAQB8AAAAAAAAg0f///////wAAAAAAAAAAAAAAAAAAAAARKwAAAAAAAJqZmZmZmeE/IlYAAAAAAAAAAAAAAADwPw=="
+        };
+        let state = &saved.sampler.as_ref().unwrap().state;
+        assert_eq!(
+            &state[..state.len() - 62 * 4],
+            STANDARD.decode(encoded).unwrap()
+        );
         drop(original);
         assert!(!staged.exists());
         assert!(
@@ -158,7 +169,7 @@ fn f1136_sampler_preset_replaces_audio_and_program_after_the_original_disappears
         source(&mut other, -0.5, 51);
         let previous = play(&other);
         assert!(previous != pcm);
-        let before = other.document().manifest().clone();
+        let before = other.document().manifest()["tracks"].clone();
         apply(&mut other, &saved);
         let check = |session: &ProjectSession| {
             let track = session.track_id(0).unwrap();
@@ -177,7 +188,7 @@ fn f1136_sampler_preset_replaces_audio_and_program_after_the_original_disappears
         let saved_as = ndms_storage::save_as(other.document(), &bundle).unwrap();
         other.mark_saved_as(saved_as).unwrap();
         other.undo(other.stamp()).unwrap();
-        assert_eq!(other.document().manifest(), &before);
+        assert_eq!(other.document().manifest()["tracks"], before);
         assert!(play(&other) == previous);
         other.redo(other.stamp()).unwrap();
         check(&other);
@@ -203,4 +214,108 @@ fn f1136_sampler_preset_embeds_audio_even_without_program_edits() {
     source(&mut other, -1., 43);
     apply(&mut other, &saved);
     assert!(play(&other) == expected);
+}
+
+#[test]
+fn f1136_sampler_program_without_audio_keeps_the_destination_source_and_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut original = session();
+    program(&mut original, true);
+    let expected = original
+        .sampler_editor_program(original.track_id(0).unwrap())
+        .unwrap();
+    let preset = capture(&mut original, &dir.path().join("settings.json")).unwrap();
+    let mut other = session();
+    let path = source(&mut other, 0.7, 47);
+    let track = other.track_id(0).unwrap();
+    apply(&mut other, &preset);
+    let sampler = &other.document().manifest()["tracks"][0]["instrument"]["sampler"];
+    assert_eq!(sampler["sample"], path.to_str().unwrap());
+    assert_eq!(sampler["rootNote"], 47);
+    assert_eq!(other.sampler_editor_program(track).unwrap(), expected);
+    play(&other);
+}
+
+#[test]
+fn f1136_sampler_bad_audio_and_oversize_state_cannot_replace_a_sound() {
+    let mut original = session();
+    source(&mut original, 1., 43);
+    let track = original.track_id(0).unwrap();
+    let saved = preset::SamplerPreset::capture(&original, track).unwrap();
+    let mut other = session();
+    source(&mut other, 0.5, 44);
+    let stamp = other.stamp();
+    let before = other.document().manifest().clone();
+    for corrupt in 0..4 {
+        let mut invalid = saved.clone();
+        let sample = invalid.source.as_mut().unwrap();
+        match corrupt {
+            0 => sample.root_note = 128,
+            1 => sample.wav = Arc::from(&sample.wav[..40]),
+            2 => sample.name = "../not-a-label".into(),
+            _ => Arc::make_mut(&mut sample.wav)[24..28].copy_from_slice(&768001u32.to_le_bytes()),
+        }
+        let command = Command::ApplyDevicePreset {
+            target: PresetTarget::NewTrack,
+            patch: invalid.patch().unwrap(),
+            tag: None,
+        };
+        assert!(other.apply(stamp, &[command]).is_err());
+        assert_eq!(other.stamp(), stamp);
+        assert_eq!(other.document().manifest(), &before);
+    }
+    let mut truncated = saved;
+    truncated.state = Arc::from(&truncated.state[..48]);
+    assert!(truncated.patch().is_none());
+    let encoded = STANDARD.encode(vec![0; preset::MAX_SAMPLER_STATE_BYTES + 1]);
+    let too_big = json!({"name":"Invalid","family":"Sampler","kind":1,"params":[],
+        "sampler":{"state":encoded}});
+    assert!(serde_json::from_value::<Preset>(too_big).is_err());
+}
+
+#[test]
+fn f1136_sampler_palette_creates_a_playable_track_with_default_controls() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut original = ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39,"tracks":[{"type":1,"instrument":{"kind":1}}]
+            }))
+            .unwrap(),
+    );
+    source(&mut original, 1., 43);
+    let preset = capture(&mut original, &folder.path().join("settings.json")).unwrap();
+    let patch = preset.palette_patch().unwrap();
+    assert_eq!(preset.audition_patch().as_ref(), Some(&patch));
+    drop(original);
+    let mut fresh = ProjectSession::new(ProjectDocument::new());
+    fresh
+        .apply(
+            fresh.stamp(),
+            &[Command::ApplyDevicePreset {
+                target: PresetTarget::NewTrack,
+                patch,
+                tag: Some((String::new(), preset.name().into())),
+            }],
+        )
+        .unwrap();
+    let track = fresh.track_id(0).unwrap();
+    let info = fresh
+        .sample_instrument_info(track, SampleInstrumentKind::Sampler)
+        .unwrap()
+        .unwrap();
+    assert_eq!((info.root, info.frames, info.channels), (43, 22_050, 2));
+    assert_eq!(
+        preset::state(&fresh, track, DeviceKind::Instrument, 0).name,
+        preset.name()
+    );
+    fresh.undo(fresh.stamp()).unwrap();
+    assert!(fresh.track_id(0).is_none());
+    fresh.redo(fresh.stamp()).unwrap();
+    assert_eq!(
+        fresh
+            .sample_instrument_info(track, SampleInstrumentKind::Sampler)
+            .unwrap(),
+        Some(info)
+    );
 }

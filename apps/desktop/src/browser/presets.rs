@@ -68,6 +68,8 @@ pub(super) struct Preset {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     grain: Option<PortableGrain>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    sampler: Option<PortableSampler>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     rack: Option<PortableRack>,
 }
 
@@ -87,25 +89,61 @@ enum PortableGrain {
 #[serde(remote = "GrainSample", rename_all = "camelCase")]
 struct GrainFile {
     root_note: u8,
-    #[serde(serialize_with = "encode_grain", deserialize_with = "decode_grain")]
+    #[serde(serialize_with = "encode_bytes", deserialize_with = "decode_wav")]
     wav: Arc<[u8]>,
 }
 
-fn encode_grain<S: Serializer>(wav: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+fn encode_bytes<S: Serializer>(wav: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
     serializer.serialize_str(&STANDARD.encode(wav))
 }
 
-fn decode_grain<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Arc<[u8]>, D::Error> {
+fn decode_bytes<'de, D: Deserializer<'de>, const LIMIT: usize>(
+    deserializer: D,
+) -> Result<Arc<[u8]>, D::Error> {
     let encoded = String::deserialize(deserializer)?;
-    let limit = ndms_project::MAX_STATE_BYTES;
-    if encoded.len() > limit.div_ceil(3) * 4 {
-        return Err(de::Error::custom("Grain preset exceeds its size limit"));
+    if encoded.len() > LIMIT.div_ceil(3) * 4 {
+        return Err(de::Error::custom("Preset data exceeds its size limit"));
     }
-    let wav = STANDARD.decode(encoded).map_err(de::Error::custom)?;
-    if wav.len() > limit {
-        return Err(de::Error::custom("Grain preset exceeds its size limit"));
+    let bytes = STANDARD.decode(encoded).map_err(de::Error::custom)?;
+    if bytes.len() > LIMIT {
+        return Err(de::Error::custom("Preset data exceeds its size limit"));
     }
-    Ok(wav.into())
+    Ok(bytes.into())
+}
+
+fn decode_wav<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Arc<[u8]>, D::Error> {
+    decode_bytes::<D, { ndms_project::MAX_STATE_BYTES }>(deserializer)
+}
+
+fn decode_sampler_state<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Arc<[u8]>, D::Error> {
+    decode_bytes::<D, { preset::MAX_SAMPLER_STATE_BYTES }>(deserializer)
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PortableSampler {
+    #[serde(
+        serialize_with = "encode_bytes",
+        deserialize_with = "decode_sampler_state"
+    )]
+    state: Arc<[u8]>,
+    source: Option<PortableSource>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct PortableSource(#[serde(with = "SamplerFile")] preset::SamplerSource);
+
+#[derive(Deserialize, Serialize)]
+#[serde(
+    remote = "preset::SamplerSource",
+    rename_all = "camelCase",
+    deny_unknown_fields
+)]
+struct SamplerFile {
+    name: String,
+    root_note: u8,
+    #[serde(serialize_with = "encode_bytes", deserialize_with = "decode_wav")]
+    wav: Arc<[u8]>,
 }
 
 #[derive(Clone)]
@@ -291,6 +329,7 @@ impl Preset {
     pub(super) fn mcp_publication(&self) -> Option<ndms_mcp::UserPreset> {
         if self.rack.is_some()
             || self.grain.is_some()
+            || self.sampler.is_some()
             || (self.family == Family::Instrument
                 && (self.kind == i64::from(AURORA) || self.kind == 10))
         {
@@ -324,6 +363,7 @@ impl Preset {
             params: values.into_iter().map(f64::from).collect(),
             aurora: None,
             grain: None,
+            sampler: None,
             rack: None,
         };
         preset.mcp_publication()?;
@@ -383,6 +423,20 @@ impl Preset {
         }
         preset::valid_preset_name(&self.name).then_some(())?;
         let builtin = i32::try_from(self.kind).ok()?;
+        if let Some(sampler) = &self.sampler {
+            if self.family != Family::Sampler
+                || builtin != 1
+                || self.grain.is_some()
+                || self.aurora.is_some()
+            {
+                return None;
+            }
+            return preset::SamplerPreset {
+                state: sampler.state.clone(),
+                source: sampler.source.as_ref().map(|source| source.0.clone()),
+            }
+            .patch();
+        }
         let mut patch = PresetPatch::from_values(self.family.kind(), builtin, &self.params)?;
         if let Some(grain) = &self.grain {
             if self.family != Family::Instrument || builtin != 10 || self.aurora.is_some() {
@@ -461,10 +515,23 @@ impl Device<'_> {
                 params: Vec::new(),
                 aurora: None,
                 grain: None,
+                sampler: None,
                 rack: Some(PortableRack(Arc::new(rack))),
             });
         }
-        let params = if self.shared_count.is_some() {
+        let sampler = if self.family == Family::Sampler {
+            let captured = preset::SamplerPreset::capture(session, self.track)
+                .map_err(|error| format!("Could not save Sampler preset: {error}"))?;
+            Some(PortableSampler {
+                state: captured.state,
+                source: captured.source.map(PortableSource),
+            })
+        } else {
+            None
+        };
+        let params = if sampler.is_some() {
+            Vec::new()
+        } else if self.shared_count.is_some() {
             preset::capture(session, self.track, self.family.kind(), self.index)
                 .map_err(|error| error.to_string())?
                 .1
@@ -508,6 +575,7 @@ impl Device<'_> {
             params,
             aurora,
             grain,
+            sampler,
             rack: None,
         })
     }
@@ -522,7 +590,7 @@ impl Device<'_> {
                 index: self.index,
             })?]);
         }
-        if self.shared_count == Some(preset.params.len()) {
+        if preset.sampler.is_some() || self.shared_count == Some(preset.params.len()) {
             let patch = preset.audition_patch()?;
             return Some(vec![Command::ApplyDevicePreset {
                 target: PresetTarget::InPlace {
@@ -1393,7 +1461,7 @@ fn devices(session: &ProjectSession, track: TrackId) -> Vec<Device<'_>> {
         ) {
             devices.push(device);
         }
-    } else if kind == Some(1) && instrument["state"].is_null() {
+    } else if kind == Some(1) && instrument["pluginId"].is_null() {
         if let Some(device) = device(
             session,
             track,
@@ -1443,7 +1511,8 @@ fn device<'a>(
     let shared_count = preset::capture_target(session, track, family.kind(), index)
         .ok()
         .map(|(_, count)| count);
-    if preset::rack_preset_label(family.kind(), kind).is_none()
+    if family != Family::Sampler
+        && preset::rack_preset_label(family.kind(), kind).is_none()
         && inline.is_none()
         && shared_count.is_none()
     {
