@@ -1100,6 +1100,21 @@ impl Engine {
             }
             return Ok(());
         }
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        if self.recording.active()
+            || self
+                .runtime
+                .asio()
+                .is_some_and(ndms_io::asio::Active::panel_open)
+        {
+            return Err(NotaResult::AudioDevice);
+        }
+        if self.runtime.has_output() && !self.runtime.running() {
+            self.stop_runtime();
+        }
+        if !self.recording.active() && self.freeze.capture_track().is_none() {
+            self.close_midi_inputs()?;
+        }
         let settings = self.audio.output_settings()?;
         #[cfg(all(windows, target_pointer_width = "64"))]
         let started = self.start_windows_output(settings);
