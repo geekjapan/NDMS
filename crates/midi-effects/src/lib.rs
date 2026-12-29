@@ -767,6 +767,16 @@ impl MidiChain {
         }
     }
 
+    /// Count a chain inside an instrument rack from its first playback.
+    pub fn nested(mut self) -> Self {
+        for device in &mut self.devices {
+            if let Effect::Random(random) = &mut device.effect {
+                random.play_first_pass();
+            }
+        }
+        self
+    }
+
     pub fn set_sample_phase(&mut self, phase: f64) {
         self.tempo.set_sample_phase(phase);
     }

@@ -659,7 +659,7 @@ impl InstrumentRack {
                         "MIDI device placement in instrument rack",
                     ));
                 }
-                Some(prepare_chain(chain, sample_rate, tempo)?)
+                Some(prepare_chain(chain, sample_rate, tempo)?.nested())
             };
             let effects = chain
                 .effects

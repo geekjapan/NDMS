@@ -102,7 +102,14 @@ impl History {
 
 struct Held {
     original: Note,
-    changed: Option<(u8, u64)>,
+    changed: Option<Changed>,
+}
+
+struct Changed {
+    pitch: u8,
+    delay: u64,
+    /// The note that this one sounds and ends with.
+    id: u64,
 }
 
 struct Pending {
@@ -116,6 +123,7 @@ pub(crate) struct Random {
     previous: Option<(u32, u32, u32, u32, i32)>,
     previous_beat: f64,
     pass: u32,
+    rolled: bool,
     walk: [f32; 4],
     bar_draws: [f32; 4],
     observation: Option<Box<History>>,
@@ -129,6 +137,7 @@ impl Default for Random {
             previous: None,
             previous_beat: -1.0,
             pass: 0,
+            rolled: true,
             walk: [0.0; 4],
             bar_draws: [0.0; 4],
             observation: None,
@@ -165,11 +174,22 @@ impl Random {
         }
     }
 
+    /// The pinned engine resets a track's devices on their first block
+    /// (RenderMidiAndSynth.cpp:604-611), but not those inside an instrument rack, so a rack's
+    /// first roll is pass 0.
+    pub(crate) fn play_first_pass(&mut self) {
+        self.rolled = false;
+    }
+
+    /// Stopping and then seeking reset the device twice here and once in the pinned engine
+    /// (RenderBlockLoop.cpp:429-444), so only a reset after a roll starts the next pass.
     pub(crate) fn reset(&mut self) {
         self.queue.clear();
         self.held.clear();
         self.previous = None;
-        self.pass = self.pass.wrapping_add(1);
+        self.pass = self
+            .pass
+            .wrapping_add(u32::from(std::mem::take(&mut self.rolled)));
     }
 
     pub(crate) fn process(
@@ -179,6 +199,7 @@ impl Random {
         input: impl Iterator<Item = Note>,
         out: &mut Output<'_>,
     ) {
+        self.rolled = true;
         let p = &settings.params;
         let chance = p[0].clamp(0.0, 1.0);
         let range = p[1].round().clamp(0.0, 12.0);
@@ -192,10 +213,11 @@ impl Random {
             if !note.on {
                 if let Some(index) = previous {
                     let held = self.held.swap_remove(index);
-                    if let Some((pitch, delay)) = held.changed {
+                    if let Some(Changed { pitch, delay, id }) = held.changed {
                         let off = Note {
                             offset: note.offset,
                             pitch,
+                            id,
                             ..held.original.off(note.offset, note.velocity)
                         };
                         self.delay(off, delay, block, out);
@@ -291,10 +313,19 @@ impl Random {
                 });
                 continue;
             }
+            // The pinned engine ends notes by pitch, so held notes that this device puts on one
+            // pitch end together, at the first key-up (MidiRandom.cpp:151-156).
+            let id = self
+                .held
+                .iter()
+                .filter(|held| held.original.destination(note))
+                .find_map(|held| held.changed.as_ref().filter(|to| to.pitch == pitch))
+                .map_or(note.id, |to| to.id);
             let queued = self.delay(
                 Note {
                     pitch,
                     velocity,
+                    id,
                     ..note
                 },
                 delay,
@@ -303,7 +334,7 @@ impl Random {
             );
             self.held.push(Held {
                 original: note,
-                changed: queued.then_some((pitch, delay)),
+                changed: queued.then_some(Changed { pitch, delay, id }),
             });
         }
 
