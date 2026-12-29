@@ -189,6 +189,10 @@ fn install(app: &mut Desktop, ctx: &Context, root: &Path) {
 fn review(app: &mut Desktop, ctx: &Context) {
     click(app, ctx, INSPECT);
     settle(app, ctx);
+    check_review(app, ctx);
+}
+
+fn check_review(app: &mut Desktop, ctx: &Context) {
     assert!(app.settings.is_open());
     let until = Instant::now() + Duration::from_secs(5);
     loop {
@@ -331,4 +335,34 @@ fn conflicting_scanned_classes_do_not_offer_restore() {
     assert!(button(&mut app, &ctx, PLAN).is_none());
     assert!(!session(&app).can_undo());
     assert!(app.device_editor.poll_runtime_approval().is_none());
+}
+
+#[test]
+fn changes_between_receipt_check_and_scan_confirmation_do_not_receive_approval() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, ctx) = fixture(tmp.path());
+    install(&mut app, &ctx, tmp.path());
+    let store = app.downloads.store.as_ref().unwrap();
+    let bundle = store
+        .installed_plugin_path(&app.downloads.installed[0].key)
+        .unwrap()
+        .unwrap();
+    click(&mut app, &ctx, INSPECT);
+    settle(&mut app, &ctx);
+    fs::write(bundle.join("other.bin"), b"changed after review").unwrap();
+    check_review(&mut app, &ctx);
+    click(&mut app, &ctx, "Approve and scan");
+    app.device_editor.complete_test_vst3_scan(
+        &ctx,
+        &app.workspace.as_ref().unwrap().session,
+        vec![gain()],
+    );
+    click(&mut app, &ctx, "Cancel");
+    assert!(
+        app.device_editor
+            .browser_plugin_catalog(session(&app).stamp().generation)
+            .is_empty()
+    );
+    assert!(button(&mut app, &ctx, "Restore Test-Gain").is_none());
+    assert!(!session(&app).is_dirty());
 }

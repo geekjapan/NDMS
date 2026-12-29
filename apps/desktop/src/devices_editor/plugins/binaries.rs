@@ -610,7 +610,12 @@ impl crate::devices_editor::DeviceEditor {
         assert!(request.from_settings && request.format == BinaryFormat::Vst3);
         assert!(inspector.scanner.is_none());
         let (tx, rx) = mpsc::channel();
-        tx.send(Ok((candidate.approve(), descriptors))).unwrap();
+        let binary = candidate.approve();
+        let result = binary
+            .validate_for_launch()
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+        tx.send(result.map(|()| (binary, descriptors))).unwrap();
         inspector.scanner = Some((request, "Fixture".into(), rx));
         inspector.poll_with_worker(ctx, Some(session), || panic!("unexpected scan"));
     }

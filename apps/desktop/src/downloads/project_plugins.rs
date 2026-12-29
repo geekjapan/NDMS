@@ -3,9 +3,9 @@
 use super::{Downloads, Error, Kind, Outcome, Source, Store, View, load_catalog};
 use crate::{Desktop, devices_editor::DeviceEditor};
 use eframe::egui::{self, Context, Ui};
-use ndms_plugins::{ApprovedBinary, BinaryFormat, PluginId};
+use ndms_plugins::{ApprovedBinary, BinaryFormat, PluginId, StagedBinary};
 use ndms_session::{ProjectSession, Stamp};
-use std::{collections::BTreeSet, path::PathBuf};
+use std::collections::BTreeSet;
 
 #[cfg(test)]
 mod tests;
@@ -19,7 +19,7 @@ pub(super) struct Panel {
 }
 
 pub(super) enum Ready {
-    Inspect(Stamp, PathBuf),
+    Inspect(Stamp, Box<StagedBinary>),
     Restore {
         stamp: Stamp,
         identifier: String,
@@ -93,14 +93,23 @@ impl Desktop {
         }
         let session = &self.workspace.as_ref().ok_or(stale)?.session;
         match ready {
-            Ready::Inspect(stamp, path) => {
+            Ready::Inspect(stamp, candidate) => {
                 if session.stamp() != stamp
                     || !self.device_editor.can_review_discovered_plugins(session)
                 {
                     return Err(stale);
                 }
+                self.device_editor.select_discovered_plugin(
+                    session,
+                    BinaryFormat::Vst3,
+                    candidate.source_path().to_owned(),
+                );
+                let (request, _) = self
+                    .device_editor
+                    .take_binary_selection_request()
+                    .ok_or(stale)?;
                 self.device_editor
-                    .select_discovered_plugin(session, BinaryFormat::Vst3, path);
+                    .set_binary_candidate(request, Ok(*candidate), Some(session));
                 self.settings.open_plugins();
             }
             Ready::Restore {
@@ -254,12 +263,15 @@ impl Downloads {
                 if let Some((key, directory)) = inspect {
                     self.project_plugins.review = Some(stamp);
                     self.start(ctx, move |cancel, _| {
-                        let path = store
-                            .installed_plugin_path(&key)?
-                            .filter(|path| path.parent() == Some(&directory))
-                            .ok_or(Error::Changed)?;
                         cancel.check()?;
-                        Ok(Outcome::Plugin(Ready::Inspect(stamp, path)))
+                        let staged = super::plugin::stage_installed(
+                            &store,
+                            &key,
+                            Some(&directory),
+                            BinaryFormat::Vst3,
+                        )?;
+                        cancel.check()?;
+                        Ok(Outcome::Plugin(Ready::Inspect(stamp, Box::new(staged))))
                     });
                     return;
                 }
