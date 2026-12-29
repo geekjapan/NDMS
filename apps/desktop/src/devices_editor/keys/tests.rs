@@ -45,6 +45,11 @@ impl Harness {
                 }],
             )
             .unwrap();
+        Self::from_session(session)
+    }
+
+    fn from_session(session: ProjectSession) -> Self {
+        let track = session.track_id(0).unwrap();
         let mut harness = Self {
             ctx: editor::test_context(),
             editor: DeviceEditor::default(),

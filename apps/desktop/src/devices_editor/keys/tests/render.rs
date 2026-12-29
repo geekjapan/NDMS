@@ -41,6 +41,77 @@ fn strike(session: &ProjectSession) -> [[f32; 2]; 1024] {
 }
 
 #[test]
+fn f1264_mcp_keys_edit_survives_desktop_history_save_and_playback() {
+    use crate::{Desktop, Workspace, mcp_host};
+
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = editor::test_context();
+    let mut app = Desktop::empty(Some(dir.path()), vec![]);
+    let initial = Harness::new("keys/Mk I Stage");
+    let before = strike(&initial.session);
+    app.workspace = Some(Workspace::new(
+        initial.session.document().clone(),
+        &ctx,
+        false,
+    ));
+    app.mcp.toolsets = "instruments".into();
+    app.mcp.port = 0;
+    app.start_mcp(&ctx);
+    let call = |app: &mut Desktop, name, mut args: Value| {
+        if name == "set_device_params" || name == "get_device_state" {
+            let track = app.workspace.as_ref().unwrap().session.track_id(0).unwrap();
+            args["device"] = json!({"track":track, "chain":"instrument"});
+        }
+        let reply = mcp_host::test_call(app, &ctx, name, args, |_| {});
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        serde_json::from_str::<Value>(reply["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap()
+    };
+    let read = |app: &mut Desktop| call(app, "get_device_state", json!({"raw":true}));
+    let original = read(&mut app);
+    let edited = call(
+        &mut app,
+        "set_device_params",
+        json!({
+            "values":{"model":"Reed","symmetryPercent":-40,"hardnessPercent":77,"voices":16,
+                "cabinet":"Suitcase","tremolo":"stereo","tremoloRate":"1/8T","pedal":true},
+            "raw":[{"id":"noise","value":0.125}]
+        }),
+    );
+    let saved = read(&mut app);
+    assert_eq!(edited["readouts"], saved["readouts"]);
+    let pcm = strike(&app.workspace.as_ref().unwrap().session);
+    assert!(pcm != before && pcm.iter().flatten().any(|s| s.abs() > 0.01));
+    assert_eq!(call(&mut app, "undo", json!({})), true);
+    assert_eq!(read(&mut app), original);
+    assert!(strike(&app.workspace.as_ref().unwrap().session) == before);
+    assert_eq!(call(&mut app, "redo", json!({})), true);
+    assert_eq!(read(&mut app), saved);
+    let path = dir.path().join("Keys.nota");
+    let session = &app.workspace.as_ref().unwrap().session;
+    assert!(strike(session) == pcm);
+    ndms_storage::save_as(session.document(), &path).unwrap();
+    app.workspace = Some(Workspace::new(
+        ProjectDocument::open(&path).unwrap(),
+        &ctx,
+        false,
+    ));
+    assert_eq!(read(&mut app), saved);
+    app.stop_mcp();
+    let mut ui = Harness::from_session(app.workspace.take().unwrap().session);
+    assert!(strike(&ui.session) == pcm);
+    ui.height = 940.;
+    let sound = ui.frame(vec![]).0;
+    for label in ["Pickup · Reed", "77%", "Pedal ↓", "Voices 0/16"] {
+        editor::text_position(&sound, label);
+    }
+    ui.pick("FX");
+    let fx = ui.frame(vec![]).0;
+    editor::text_position(&fx, "2×12″ wood");
+    editor::text_position(&fx, "preamp → trem → — → — → Suitcase");
+}
+
+#[test]
 fn f1264_saved_model_strikes_match_native_keys_before_and_after_release() {
     let mut ui = Harness::new("keys/Mk I Stage");
     let dir = tempfile::tempdir().unwrap();

@@ -4488,6 +4488,8 @@ mod library_presets;
 mod device_contract;
 #[path = "loopback/device_ops.rs"]
 mod device_ops;
+#[path = "loopback/keys.rs"]
+mod keys;
 
 #[path = "loopback/script_tools.rs"]
 mod script_tools;

@@ -20,6 +20,7 @@ mod actions;
 mod eq3;
 mod eq8;
 mod eq_meters;
+mod keys;
 mod raw;
 mod sampler;
 mod text;
@@ -233,6 +234,10 @@ impl Resolved<'_> {
             identity["profileVersion"] = json!(1);
         } else if sampler::supports(self) {
             sampler::identify(&mut identity);
+        } else if keys::supports(self) {
+            identity["name"] = json!(keys::SLUG);
+            identity["profile"] = json!(keys::SLUG);
+            identity["profileVersion"] = json!(1);
         }
         identity
     }
@@ -288,7 +293,10 @@ impl Resolved<'_> {
         host: &HostPublications,
     ) -> Result<Value, String> {
         let document = preview.unwrap_or_else(|| session.document());
-        let profiled = self.has_eq3_profile() || eq8::supports(self) || sampler::supports(self);
+        let profiled = self.has_eq3_profile()
+            || eq8::supports(self)
+            || sampler::supports(self)
+            || keys::supports(self);
         let parameters = (raw || profiled)
             .then(|| self.parameters(document))
             .transpose()?;
@@ -313,6 +321,8 @@ impl Resolved<'_> {
                     parameters,
                     sampler::sample(self, session, host),
                 );
+            } else if keys::supports(self) {
+                view["readouts"] = keys::readouts(parameters, None);
             }
             if let Some((_, observer)) = observed {
                 eq_meters::read(&mut view["readouts"], self.kind, observer);
@@ -840,6 +850,8 @@ pub(super) fn query(
                     eq8::profile()
                 } else if sampler::supports(&resolved) {
                     sampler::profile()
+                } else if keys::supports(&resolved) {
+                    keys::profile()
                 } else {
                     actions::profile(&mut identity, resolved.address.chain, resolved.kind)
                 };
@@ -849,6 +861,10 @@ pub(super) fn query(
             }
             let mut result = json!({"identity":identity,"profile":profile,"parameterCount":count,
                 "parameters":parameters,"skill":null,"notes":notes});
+            if keys::supports(&resolved) {
+                result["skill"] = json!(keys::SLUG);
+                result["notes"] = json!([]);
+            }
             if !numbered.is_empty() {
                 result["numberedActions"] = json!(numbered);
             }
@@ -1000,12 +1016,16 @@ pub(crate) fn edit_parameters(
     } else if sampler::supports(&target) {
         sampler::changes(&target, &parameters, &args["values"], &args["raw"], sample)?
     } else {
-        parameter_changes(
-            target.has_eq3_profile(),
-            &parameters,
-            &args["values"],
-            &args["raw"],
-        )?
+        if keys::supports(&target) && !args["values"].is_null() {
+            keys::changes(&parameters, &args["values"], &args["raw"])?
+        } else {
+            parameter_changes(
+                target.has_eq3_profile(),
+                &parameters,
+                &args["values"],
+                &args["raw"],
+            )?
+        }
         .into_iter()
         .map(|(index, value)| match target.address.rack {
             Some(address) => Command::SetRackDeviceParameter {
@@ -1052,7 +1072,8 @@ pub(crate) fn edit_parameters(
     let staged = Resolved { node, ..target };
     let raw = !staged.has_eq3_profile()
         && (!eq8::supports(&staged) || args["values"].is_null())
-        && (!sampler::supports(&staged) || args["values"].is_null());
+        && (!sampler::supports(&staged) || args["values"].is_null())
+        && (!keys::supports(&staged) || args["values"].is_null());
     let state = staged.state(
         raw,
         transport.playing,

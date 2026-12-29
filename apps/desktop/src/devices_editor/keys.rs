@@ -5,6 +5,7 @@
 use eframe::egui::{
     self, Align2, FontId, Painter, PointerButton, Rect, Sense, Shape, Stroke, StrokeKind, Ui,
 };
+use ndms_instruments::keys_authoring::{MODELS, POSITIONS, Pickup};
 use ndms_session::{Command, Stamp};
 
 use super::{
@@ -15,40 +16,6 @@ use crate::{mixer, theme};
 
 pub(super) const KIND: i32 = 16;
 
-struct Model {
-    name: &'static str,
-    symmetry: f64,
-    distance: f64,
-    cabinet: f64,
-}
-
-const MODELS: [Model; 4] = [
-    Model {
-        name: "Tine",
-        symmetry: 0.6,
-        distance: 0.4,
-        cabinet: 1.0,
-    },
-    Model {
-        name: "Suitcase",
-        symmetry: 0.64,
-        distance: 0.46,
-        cabinet: 1.0 / 3.0,
-    },
-    Model {
-        name: "Reed",
-        symmetry: 0.5,
-        distance: 0.28,
-        cabinet: 2.0 / 3.0,
-    },
-    Model {
-        name: "Clav",
-        symmetry: 0.5,
-        distance: 0.5,
-        cabinet: 1.0,
-    },
-];
-const POSITIONS: [&str; 3] = ["Upper", "Both", "Lower"];
 const PADDING: f32 = 8.0;
 const HEIGHT: f32 = 104.0;
 
@@ -315,50 +282,6 @@ impl Panel<'_> {
                 });
             }
         });
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Pickup {
-    values: [f64; 2],
-    compression: f64,
-    distortion: f64,
-    asymmetry: f64,
-}
-
-impl Pickup {
-    fn new(model: usize, values: [f64; 2]) -> Self {
-        let [symmetry, distance] = values;
-        let reed = model == 2;
-        let compression = 0.3 + (1.0 - distance) * 3.2;
-        Self {
-            values,
-            compression: if reed { compression * 0.6 } else { compression },
-            distortion: if reed { (1.0 - distance) * 0.8 } else { 0.0 },
-            asymmetry: (2.0 * symmetry - 1.0) * (if reed { 0.35 } else { 0.55 }) * (2.0 - distance),
-        }
-    }
-
-    fn sample(self, x: f64) -> f64 {
-        let square = x * x;
-        x / (1.0 + self.compression * x.abs()) * (1.0 + self.distortion * square)
-            / (1.0 + self.distortion)
-            + self.asymmetry * square
-    }
-
-    fn harmonics(self) -> [f64; 8] {
-        let phase = |n| std::f64::consts::TAU * n as f64 / 128.0;
-        let samples: [f64; 128] = std::array::from_fn(|n| self.sample(0.72 * phase(n).sin()));
-        std::array::from_fn(|k| {
-            let (re, im) = samples
-                .iter()
-                .enumerate()
-                .fold((0.0, 0.0), |(re, im), (n, sample)| {
-                    let (sin, cos) = (phase(n) * (k + 1) as f64).sin_cos();
-                    (re + sample * cos, im + sample * sin)
-                });
-            re.hypot(im)
-        })
     }
 }
 
