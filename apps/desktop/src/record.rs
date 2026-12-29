@@ -782,8 +782,22 @@ impl Desktop {
                         .any(|track| track["armed"] == true)
             });
         let follow_session = session_clock.is_some();
-        if performance_only && !self.playback.playing {
-            return Err("Start playback before recording Session launches.".into());
+        if performance_only {
+            if !self.playback.playing {
+                return Err("Start playback before recording Session launches.".into());
+            }
+            if !follow_session {
+                return Err(
+                    "Wait for the Session playback clock before recording launches.".into(),
+                );
+            }
+            // Leave room for the pass boundary and every slot already playing at that sample.
+            for _ in 0..1024 {
+                let Some(event) = self.playback.recording_session_event() else {
+                    break;
+                };
+                self.playback.accept_scene_snapshot_event(event);
+            }
         }
         let capture = if self.playback.playing {
             let plan = self

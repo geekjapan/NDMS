@@ -238,6 +238,15 @@ fn f0152_palette_shortcut_and_transport_menu_restart_only_an_active_take() {
 
 #[test]
 fn f0876_retry_discards_only_the_first_unarmed_performance_and_rewinds_playback() {
+    retry_performance(false);
+}
+
+#[test]
+fn f0876_explicit_performance_retry_skips_armed_hardware_without_an_input_grant() {
+    retry_performance(true);
+}
+
+fn retry_performance(explicit: bool) {
     use crate::studio::StudioPlayback;
     use std::time::Instant;
     let ctx = Context::default();
@@ -250,8 +259,9 @@ fn f0876_retry_discards_only_the_first_unarmed_performance_and_rewinds_playback(
         "tracks":[{"type":1,"instrument":{"kind":0},"sessionSlots":[
             {"scene":0,"lengthBeats":1,"notes":[{"pitch":50,"start":0.0,"length":0.5,"velocity":0.8}]},
             {"scene":1,"lengthBeats":1,"notes":[{"pitch":71,"start":0.0,"length":0.5,"velocity":0.8}]}
-        ]}]
+        ]},{"type":0,"armed":explicit,"inputFirst":1,"inputWidth":1}]
     })).unwrap();
+    app.recording.settings.session_slots = explicit;
     app.workspace = Some(Workspace::new(project, &ctx, false));
     app.show_welcome = false;
     app.recording.recovery_root = Some(scratch.path().to_owned());
@@ -312,6 +322,9 @@ fn f0876_retry_discards_only_the_first_unarmed_performance_and_rewinds_playback(
     }
     let session = &mut app.workspace.as_mut().unwrap().session;
     let landed = session.document().manifest().clone();
+    assert_eq!(app.recording.permission_attempt, 0);
+    assert_eq!(landed["tracks"][1]["armed"], explicit);
+    assert!(landed["tracks"][1]["audioClips"].is_null());
     let clips = landed["tracks"][0]["midiClips"].as_array().unwrap();
     assert_eq!(clips.len(), 1);
     assert_eq!(clips[0]["startBeat"], 0.0);
