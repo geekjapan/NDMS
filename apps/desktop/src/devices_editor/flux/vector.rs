@@ -200,10 +200,7 @@ fn draw(
             .collect();
         painter.extend(Shape::dashed_line(&ring, ink, 2.5, 1.5));
     }
-    let fill = if active {
-        ui.visuals().selection.stroke.color
-    } else {
-        theme::color(theme::AMBER)
-    };
+    // FluxVectorPad.cs:127
+    let fill = theme::role(if active { "AccentBright" } else { "Accent" });
     painter.circle_filled(base_at, 5.0, fill);
 }
