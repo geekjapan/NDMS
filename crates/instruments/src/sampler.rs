@@ -1312,3 +1312,38 @@ fn read_slice(frames: &[[f32; 2]], position: f64, end: f64) -> [f32; 2] {
     let fraction = (position - index as f64) as f32;
     std::array::from_fn(|channel| a[channel] + (b[channel] - a[channel]) * fraction)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::VoiceEngine;
+
+    #[test]
+    fn sampler_sync_keeps_the_beat_when_the_first_segment_hits_the_speed_limit() {
+        let mut program = Program::default();
+        program.playback = Playback::Sync;
+        program.source_bpm = 120.;
+        program.set_warp_markers(vec![[0., 0.], [240., 0.5], [36_240., 2.]]);
+        let audio = Arc::new(Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.5, -0.25]; 48_000],
+        });
+        let mut sampler =
+            Sampler::with_sample(&Value::Null, Some(audio), Some(&program.encode()), 48_000.)
+                .unwrap();
+        sampler.note_on(
+            Key {
+                pitch: 60,
+                ..Key::default()
+            },
+            1.,
+            false,
+        );
+        let mut output = vec![[0.; 2]; 24_000];
+        sampler.render(&mut output);
+        assert!(output.iter().flatten().any(|v| v.abs() > 0.01));
+        // The first half beat advances at 0.1x and the next at 1x.
+        let frame = sampler.sample_playheads().unwrap()[0] * 48_000.;
+        assert!((frame - 13_200.).abs() < 0.01, "{frame}");
+    }
+}
