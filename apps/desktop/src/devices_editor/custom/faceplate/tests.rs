@@ -1,0 +1,238 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use super::*;
+use crate::devices_editor::{
+    DeviceEditor,
+    tests::{frame_with_events_at_height, test_context, text_position},
+};
+use egui::{Event, Pos2};
+use ndms_project::ProjectDocument;
+use ndms_session::DeviceKind;
+
+fn button(pos: Pos2, pressed: bool) -> Event {
+    Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    }
+}
+
+struct Card {
+    ctx: egui::Context,
+    editor: DeviceEditor,
+    session: ProjectSession,
+    target: Device,
+}
+
+fn device(session: &ProjectSession) -> Device {
+    let track = session.track_id(0).unwrap();
+    let stage = DeviceKind::Audio;
+    Device {
+        track,
+        stage,
+        id: session.device_id(track, stage, 0).unwrap(),
+    }
+}
+
+fn source(session: &ProjectSession) -> Value {
+    let review = Review::read(session, device(session)).unwrap();
+    serde_json::from_str(&review.source).unwrap()
+}
+
+impl Card {
+    fn new(controls: Value) -> Self {
+        let ctx = test_context();
+        ctx.enable_accesskit();
+        let mut session = ProjectSession::new(
+            ProjectDocument::new()
+                .with_manifest(json!({
+                    "formatVersion":39, "tracks":[{"type":0,"devices":[{"builtinKind":28}]}]
+                }))
+                .unwrap(),
+        );
+        let target = device(&session);
+        let original = json!({
+            "format":"nota.patch", "formatVersion":1, "kind":"audioEffect",
+            "blocks":[{"id":"in","type":"audio.in"},{"id":"out","type":"audio.out"}],
+            "wires":[{"from":"in.out","to":"out.in"}],
+            "params":[{"id":"armed","unit":"toggle"},{"id":"gain","min":0,"max":1}],
+            "card":{"customKey":3,"controls":controls}
+        });
+        session
+            .apply(
+                session.stamp(),
+                &[Command::SetCustomDeviceSource {
+                    device: target.id,
+                    source: original.to_string(),
+                }],
+            )
+            .unwrap();
+        let mut card = Self {
+            ctx,
+            editor: DeviceEditor::default(),
+            session,
+            target,
+        };
+        card.click("Custom Audio Effect");
+        card
+    }
+
+    fn frame(&mut self, events: Vec<Event>) -> egui::FullOutput {
+        let (output, commands) = frame_with_events_at_height(
+            &self.ctx,
+            &mut self.editor,
+            &self.session,
+            self.target.track,
+            events,
+            1200.0,
+        );
+        assert!(commands.len() <= 1);
+        if !commands.is_empty() {
+            self.session.apply(self.session.stamp(), &commands).unwrap();
+        }
+        output
+    }
+
+    fn click(&mut self, label: &str) {
+        let pos = text_position(&self.frame(vec![]).shapes, label);
+        self.frame(vec![
+            Event::PointerMoved(pos),
+            button(pos, true),
+            button(pos, false),
+        ]);
+    }
+
+    fn bounds(&mut self, label: &str) -> Rect {
+        let nodes = self
+            .frame(vec![])
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes;
+        let b = nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some(label))
+            .unwrap_or_else(|| panic!("missing control {label}"))
+            .1
+            .bounds()
+            .unwrap();
+        Rect::from_min_max(
+            pos2(b.x0 as f32, b.y0 as f32),
+            pos2(b.x1 as f32, b.y1 as f32),
+        )
+    }
+
+    fn drag(&mut self, start: Pos2, delta: egui::Vec2) {
+        let stamp = self.session.stamp();
+        let end = start + delta;
+        self.frame(vec![Event::PointerMoved(start), button(start, true)]);
+        self.frame(vec![Event::PointerMoved(end)]);
+        assert_eq!(self.session.stamp(), stamp, "dragging stays in the preview");
+        self.frame(vec![button(end, false), Event::PointerMoved(start)]);
+    }
+
+    fn resize(&mut self, label: &str, delta: egui::Vec2) {
+        let grip = self.bounds(label).right_bottom() + vec2(3.0, 3.0);
+        self.drag(grip, delta);
+    }
+
+    fn check_history(&mut self, original: &Value, expected: &Value) {
+        assert_eq!(&source(&self.session), expected);
+        self.session.undo(self.session.stamp()).unwrap();
+        assert_eq!(&source(&self.session), original);
+        self.session.redo(self.session.stamp()).unwrap();
+        assert_eq!(&source(&self.session), expected);
+    }
+}
+
+#[test]
+fn custom_faceplate_drag_on_device_card_snaps_and_persists_with_undo() {
+    let mut card = Card::new(json!([
+        {"type":"label","text":"Signal path","x":8,"y":8,"w":112,"h":24,"future":true},
+        {"type":"switch","param":"armed","x":8,"y":80,"w":100}
+    ]));
+    let original = source(&card.session);
+    card.click("armed");
+    card.click("Edit card");
+    let start = card.bounds("Signal path").center();
+    card.drag(start, vec2(39.0, 19.0));
+    let mut moved = original.clone();
+    moved["card"]["controls"][0]["x"] = 48.0.into();
+    moved["card"]["controls"][0]["y"] = 24.0.into();
+    card.check_history(&original, &moved);
+
+    let mut invalid = moved;
+    invalid["card"]["controls"][1]["param"] = "unknown".into();
+    let stamp = card.session.stamp();
+    assert!(
+        card.session
+            .apply(
+                stamp,
+                &[Command::SetCustomDeviceSource {
+                    device: card.target.id,
+                    source: invalid.to_string(),
+                }]
+            )
+            .is_err()
+    );
+    assert_eq!(card.session.stamp(), stamp);
+    let review = Review::read(&card.session, card.target).unwrap();
+    assert_eq!(
+        review.normalized(&review.validation.as_ref().unwrap().parameters[0]),
+        1.0
+    );
+}
+
+#[test]
+fn custom_faceplate_corner_resizes_without_rewriting_other_fields_and_reopens() {
+    let mut card = Card::new(json!([
+        {"type":"label","text":"Signal path","x":8,"y":8,"w":112,"h":24,"future":true},
+        {"type":"switch","param":"armed","x":8,"y":80,"w":100}
+    ]));
+    let original = source(&card.session);
+    card.click("armed");
+    card.click("Edit card");
+    card.click("Signal path");
+    card.resize("Signal path", vec2(39.0, 19.0));
+    let mut resized = original.clone();
+    resized["card"]["controls"][0]["w"] = 152.0.into();
+    resized["card"]["controls"][0]["h"] = 40.0.into();
+    card.check_history(&original, &resized);
+    assert_eq!(card.bounds("Signal path").size(), vec2(152.0, 40.0));
+
+    let tmp = tempfile::tempdir().unwrap();
+    let destination = tmp.path().canonicalize().unwrap().join("Card.nota");
+    ndms_storage::save_as(card.session.document(), &destination).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&destination).unwrap());
+    assert_eq!(source(&reopened), resized);
+    let review = Review::read(&reopened, device(&reopened)).unwrap();
+    assert_eq!(
+        review.normalized(&review.validation.as_ref().unwrap().parameters[0]),
+        1.0
+    );
+}
+
+#[test]
+fn custom_faceplate_corner_steps_knobs_and_respects_fixed_heights_and_limits() {
+    let mut card = Card::new(json!([
+        {"type":"knob","param":"gain","x":8,"y":8,"size":34,"showValue":false},
+        {"type":"switch","param":"armed","x":8,"y":80,"w":100,"h":77},
+        {"type":"scope","x":8,"y":120,"tap":1}
+    ]));
+    card.click("Edit card");
+    card.click("gain");
+    card.resize("gain", vec2(3.0, 18.0));
+    assert_eq!(card.bounds("gain").size(), vec2(60.0, 62.0));
+    card.resize("gain", vec2(-30.0, -24.0));
+    assert_eq!(card.bounds("gain").size(), vec2(52.0, 42.0));
+    card.click("armed");
+    card.resize("armed", vec2(-150.0, 60.0));
+    assert_eq!(card.bounds("armed").size(), vec2(16.0, 30.0));
+    assert_eq!(source(&card.session)["card"]["controls"][1]["h"], 77);
+    card.click("Scope");
+    card.resize("Scope", vec2(1000.0, 500.0));
+    let scope = &source(&card.session)["card"]["controls"][2];
+    assert_eq!(scope["w"], 680.0);
+    assert_eq!(scope["h"], 104.0);
+}

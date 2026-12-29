@@ -29,6 +29,13 @@ pub enum ControlKind {
 }
 
 impl ControlKind {
+    pub fn resizable_height(self) -> bool {
+        matches!(
+            self,
+            Self::Slider | Self::Label | Self::Section | Self::Meter | Self::Scope
+        )
+    }
+
     pub fn uses_parameter(self) -> bool {
         matches!(
             self,
@@ -37,7 +44,7 @@ impl ControlKind {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Control {
     #[serde(rename = "type")]
@@ -96,21 +103,26 @@ impl Control {
         };
         [
             if self.w > 0.0 { self.w } else { w },
-            if self.h > 0.0
-                && matches!(
-                    self.kind,
-                    ControlKind::Slider
-                        | ControlKind::Label
-                        | ControlKind::Section
-                        | ControlKind::Meter
-                        | ControlKind::Scope
-                )
-            {
+            if self.h > 0.0 && self.kind.resizable_height() {
                 self.h
             } else {
                 h
             },
         ]
+    }
+
+    pub fn place(&mut self, x: f32, y: f32) {
+        let [w, h] = self.extent();
+        self.x = x.clamp(0.0, WIDTH - w);
+        self.y = y.clamp(0.0, HEIGHT - h);
+    }
+
+    pub fn size_to(&mut self, width: f32, height: f32) {
+        self.w = width.clamp(GRID, WIDTH);
+        if self.kind.resizable_height() {
+            self.h = height.clamp(GRID, HEIGHT);
+        }
+        self.place(self.x, self.y);
     }
 
     pub fn caption(&self) -> &str {

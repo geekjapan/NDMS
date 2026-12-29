@@ -65,7 +65,6 @@ impl Snapshot {
 impl Editor {
     pub(super) fn refresh(&mut self) {
         self.snapshot = None;
-        self.selected = None;
     }
 
     pub(super) fn show(
@@ -110,12 +109,13 @@ impl Editor {
                     .unwrap_or_default();
                 &arranged
             };
+            self.selected.take_if(|i| *i >= controls.len());
             let change = design(ui, controls, session.stamp().revision, &mut self.selected);
             let values = card["controls"]
                 .as_array_mut()
                 .expect("loaded card controls");
             let changed = if let Some(change) = change {
-                change.apply(values)
+                change.apply(controls, values)
             } else {
                 add(ui, controls, &snapshot.program().parameters, values)
             };
@@ -193,16 +193,40 @@ fn initial_layout(card: &Value, parameters: &[Parameter]) -> Vec<Value> {
 }
 
 enum Change {
-    Move(usize, [f32; 2]),
+    Update(usize, Control),
     Remove(usize),
 }
 
 impl Change {
-    fn apply(self, values: &mut Vec<Value>) -> bool {
+    fn apply(self, controls: &[Control], values: &mut Vec<Value>) -> bool {
         match self {
-            Self::Move(i, [x, y]) => {
-                values[i]["x"] = x.into();
-                values[i]["y"] = y.into();
+            Self::Update(i, next) => {
+                let old = &controls[i];
+                let value = &mut values[i];
+                let mut changed = false;
+                if [old.x, old.y] != [next.x, next.y] {
+                    value["x"] = next.x.into();
+                    value["y"] = next.y.into();
+                    changed = true;
+                }
+                if old.kind == ControlKind::Knob {
+                    if old.size != next.size {
+                        value["size"] = next.size.into();
+                        changed = true;
+                    }
+                } else {
+                    let [w, h] = next.extent();
+                    let [ow, oh] = old.extent();
+                    if ow != w {
+                        value["w"] = w.into();
+                        changed = true;
+                    }
+                    if oh != h {
+                        value["h"] = h.into();
+                        changed = true;
+                    }
+                }
+                return changed;
             }
             Self::Remove(i) => {
                 values.remove(i);
@@ -210,6 +234,32 @@ impl Change {
         }
         true
     }
+}
+
+const KNOB_SIZES: [u8; 4] = [24, 34, 36, 44];
+
+fn resized(control: &Control, delta: egui::Vec2) -> Control {
+    let mut next = control.clone();
+    if control.kind == ControlKind::Knob {
+        let want = f32::from(control.size) + delta.x.max(delta.y);
+        next.size = KNOB_SIZES
+            .into_iter()
+            .min_by(|a, b| {
+                (f32::from(*a) - want)
+                    .abs()
+                    .total_cmp(&(f32::from(*b) - want).abs())
+            })
+            .unwrap();
+        next.place(control.x, control.y);
+    } else {
+        let [w, h] = control.extent();
+        let snap = |n: f32| (n / GRID).round_ties_even() * GRID;
+        next.size_to(
+            snap(w + delta.x).max(GRID * 2.0).min(WIDTH - control.x),
+            snap(h + delta.y).min(HEIGHT - control.y),
+        );
+    }
+    next
 }
 
 fn board<R>(ui: &mut Ui, draws: impl FnOnce(&mut Ui, Rect) -> R) -> R {
@@ -252,7 +302,8 @@ fn design(
         for y in (0..HEIGHT as usize).step_by(GRID as usize) {
             painter.hline(canvas.x_range(), canvas.top() + y as f32, stroke);
         }
-        let mut change = None;
+        let mut preview = None;
+        let mut commit = false;
         for (i, control) in control_order(controls) {
             let original = [control.x, control.y];
             let rect = control_rect(canvas, control, original);
@@ -265,22 +316,44 @@ fn design(
                 *selected = Some(i);
                 response.request_focus();
             }
-            let pos = drag_displacement(&response).map_or(original, |delta| {
-                control.snapped(control.x + delta.x, control.y + delta.y)
-            });
-            if response.drag_stopped() && pos != original {
-                change = Some(Change::Move(i, pos));
+            if let Some(delta) = drag_displacement(&response) {
+                let mut next = control.clone();
+                [next.x, next.y] = control.snapped(control.x + delta.x, control.y + delta.y);
+                preview = Some((i, next));
+                commit = response.drag_stopped();
             }
-            let rect = control_rect(canvas, control, pos);
+        }
+        let grip = |rect: Rect| rect.right_bottom() + vec2(3.0, 3.0);
+        if let Some(i) = *selected {
+            let control = &controls[i];
+            let rect = control_rect(canvas, control, [control.x, control.y]);
+            let response = ui
+                .interact(
+                    Rect::from_center_size(grip(rect), vec2(16.0, 16.0)),
+                    ui.make_persistent_id(("faceplate-grip", revision, i)),
+                    Sense::drag(),
+                )
+                .on_hover_and_drag_cursor(egui::CursorIcon::ResizeNwSe);
+            if let Some(delta) = drag_displacement(&response) {
+                preview = Some((i, resized(control, delta)));
+                commit = response.drag_stopped();
+            }
+        }
+        let mut selection = None;
+        for (i, control) in control_order(controls) {
+            let control = preview
+                .as_ref()
+                .filter(|(j, _)| *j == i)
+                .map_or(control, |(_, c)| c);
+            let rect = control_rect(canvas, control, [control.x, control.y]);
+            if *selected == Some(i) {
+                selection = Some(rect);
+            }
             painter.rect(
                 rect,
                 3.0,
                 ui.visuals().widgets.inactive.bg_fill,
-                if *selected == Some(i) {
-                    ui.visuals().selection.stroke
-                } else {
-                    ui.visuals().widgets.inactive.bg_stroke
-                },
+                ui.visuals().widgets.inactive.bg_stroke,
                 StrokeKind::Inside,
             );
             painter.with_clip_rect(rect).text(
@@ -291,7 +364,18 @@ fn design(
                 ui.visuals().text_color(),
             );
         }
-        change
+        if let Some(rect) = selection {
+            let accent = ui.visuals().selection.stroke;
+            painter.rect_stroke(rect.expand(3.0), 3.0, accent, StrokeKind::Inside);
+            painter.rect_filled(
+                Rect::from_center_size(grip(rect), vec2(8.0, 8.0)),
+                1.0,
+                accent.color,
+            );
+        }
+        preview
+            .filter(|_| commit)
+            .map(|(i, next)| Change::Update(i, next))
     });
     change.or_else(|| {
         let i = (*selected)?;
@@ -308,7 +392,9 @@ fn design(
                 let response =
                     ui.add_enabled(pos != [control.x, control.y], egui::Button::new(label));
                 if project_focus(ui, response).clicked() {
-                    return Some(Change::Move(i, pos));
+                    let mut next = control.clone();
+                    [next.x, next.y] = pos;
+                    return Some(Change::Update(i, next));
                 }
             }
             let response = ui.button("Remove control");
@@ -623,139 +709,4 @@ fn tap(ui: &mut Ui, rect: Rect, control: &Control, telemetry: Option<&CustomTele
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::devices_editor::{
-        DeviceEditor,
-        tests::{frame, frame_with_events, test_context, text_position},
-    };
-    use ndms_project::ProjectDocument;
-    use ndms_session::DeviceKind;
-
-    fn button(pos: egui::Pos2, pressed: bool) -> egui::Event {
-        egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        }
-    }
-
-    #[test]
-    fn custom_faceplate_drag_on_device_card_snaps_and_persists_with_undo() {
-        let context = test_context();
-        let mut editor = DeviceEditor::default();
-        let mut session = ProjectSession::new(
-            ProjectDocument::new()
-                .with_manifest(json!({
-                    "formatVersion":39, "tracks":[{"type":0,"devices":[{"builtinKind":28}]}]
-                }))
-                .unwrap(),
-        );
-        let track = session.track_id(0).unwrap();
-        let stage = DeviceKind::Audio;
-        let device = session.device_id(track, stage, 0).unwrap();
-        let target = Device {
-            id: device,
-            stage,
-            track,
-        };
-        let original = json!({
-            "format":"nota.patch", "formatVersion":1, "kind":"audioEffect",
-            "blocks":[{"id":"in","type":"audio.in"},{"id":"out","type":"audio.out"}],
-            "wires":[{"from":"in.out","to":"out.in"}],
-            "params":[{"id":"armed","unit":"toggle"}],
-            "card":{"customKey":3,"controls":[
-                {"type":"label","text":"Signal path","x":8,"y":8,"w":112,"h":24,"future":true},
-                {"type":"switch","param":"armed","x":8,"y":80,"w":100}
-            ]}
-        });
-        session
-            .apply(
-                session.stamp(),
-                &[Command::SetCustomDeviceSource {
-                    device,
-                    source: original.to_string(),
-                }],
-            )
-            .unwrap();
-        let click = |editor: &mut DeviceEditor, session: &ProjectSession, label| {
-            let (shapes, _) = frame(&context, editor, session, track, None);
-            let at = text_position(&shapes, label);
-            frame(&context, editor, session, track, Some(at)).1
-        };
-        assert!(click(&mut editor, &session, "Custom Audio Effect").is_empty());
-        let param = click(&mut editor, &session, "armed");
-        assert!(
-            matches!(param.as_slice(), [Command::SetCustomDeviceParameter {device: id, normalized: 1.0, ..}] if *id == device)
-        );
-        session.apply(session.stamp(), &param).unwrap();
-        assert!(click(&mut editor, &session, "Edit card").is_empty());
-
-        let (shapes, _) = frame(&context, &mut editor, &session, track, None);
-        let start = text_position(&shapes, "Signal path");
-        let end = start + vec2(39.0, 19.0);
-        for events in [
-            vec![egui::Event::PointerMoved(start), button(start, true)],
-            vec![egui::Event::PointerMoved(end)],
-        ] {
-            let (_, commands) = frame_with_events(&context, &mut editor, &session, track, events);
-            assert!(commands.is_empty(), "dragging stays in the preview");
-        }
-        let (_, commands) = frame_with_events(
-            &context,
-            &mut editor,
-            &session,
-            track,
-            vec![button(end, false), egui::Event::PointerMoved(start)],
-        );
-        assert!(
-            matches!(commands.as_slice(), [Command::SetCustomDeviceSource {device: id, ..}] if *id == device)
-        );
-        session.apply(session.stamp(), &commands).unwrap();
-        let mut moved = original.clone();
-        moved["card"]["controls"][0]["x"] = 48.0.into();
-        moved["card"]["controls"][0]["y"] = 24.0.into();
-        let source = |session: &ProjectSession, target| {
-            let review = Review::read(session, target).unwrap();
-            assert_eq!(
-                review.normalized(&review.validation.as_ref().unwrap().parameters[0]),
-                1.0
-            );
-            serde_json::from_str::<Value>(&review.source).unwrap()
-        };
-        assert_eq!(source(&session, target), moved);
-        session.undo(session.stamp()).unwrap();
-        assert_eq!(source(&session, target), original);
-        session.redo(session.stamp()).unwrap();
-        assert_eq!(source(&session, target), moved);
-
-        let tmp = tempfile::tempdir().unwrap();
-        let destination = tmp.path().canonicalize().unwrap().join("Card.nota");
-        let saved = ndms_storage::save_as(session.document(), &destination).unwrap();
-        let reopened = ProjectSession::new(saved);
-        let track = reopened.track_id(0).unwrap();
-        let target = Device {
-            track,
-            stage,
-            id: reopened.device_id(track, stage, 0).unwrap(),
-        };
-        assert_eq!(source(&reopened, target), moved);
-
-        let mut invalid = moved;
-        invalid["card"]["controls"][1]["param"] = "unknown".into();
-        let stamp = session.stamp();
-        assert!(
-            session
-                .apply(
-                    stamp,
-                    &[Command::SetCustomDeviceSource {
-                        device,
-                        source: invalid.to_string(),
-                    }]
-                )
-                .is_err()
-        );
-        assert_eq!(session.stamp(), stamp);
-    }
-}
+mod tests;
