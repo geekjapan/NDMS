@@ -467,3 +467,32 @@ fn f1958_welcome_opens_current_notes_with_changes_credits_and_commit_links() {
     view.frame(vec![]);
     assert_eq!(tree(&view.frame(vec![])).focus, open);
 }
+
+#[test]
+fn f1964_later_hides_the_notice_until_a_manual_check() {
+    let mut view = DesktopView::new(Language::English, vec2(1024.0, 780.0));
+    view.app.show_welcome = true;
+    let settings = &mut view.app.settings;
+    settings.updates.mock_release_for_test();
+    settings.open_updates(&view.ctx, true);
+    settings
+        .updates
+        .finish_check(&view.ctx, &mut settings.current);
+    view.frame(vec![]);
+    view.frame(vec![press(Key::Escape)]);
+    view.frame(vec![]);
+    let visible = view.frame(vec![]);
+    let later = control(&visible, "Later");
+    view.frame(vec![access(later, AccessAction::Click)]);
+    assert!(text(&view.frame(vec![]), "Update available v2.1.0").is_none());
+    let settings = &mut view.app.settings;
+    settings.open_updates(&view.ctx, true);
+    settings
+        .updates
+        .finish_check(&view.ctx, &mut settings.current);
+    view.frame(vec![]);
+    view.frame(vec![press(Key::Escape)]);
+    view.frame(vec![]);
+    control(&view.frame(vec![]), "Update available v2.1.0");
+    assert!(!view.app.settings.current.automatic_update_checks);
+}

@@ -11,6 +11,7 @@ use std::{
 };
 
 const LATEST: &str = "https://api.github.com/repos/geekjapan/NDMS/releases/latest";
+const RETRY: Duration = Duration::from_secs(30 * 60);
 const INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Debug, PartialEq)]
@@ -87,12 +88,19 @@ fn latest() -> Check {
 pub(crate) struct Updates {
     pending: Option<Receiver<Check>>,
     outcome: Option<Check>,
+    last_check_failed: bool,
+    dismissed: bool,
     next: Option<Instant>,
     #[cfg(test)]
     test_query: Option<fn() -> Check>,
 }
 
 impl Updates {
+    fn manual_check(&mut self, ctx: &Context) {
+        self.dismissed = false;
+        self.request(ctx);
+    }
+
     fn request(&mut self, ctx: &Context) {
         let query = latest;
         #[cfg(test)]
@@ -104,7 +112,7 @@ impl Updates {
         if self.pending.is_some() {
             return;
         }
-        self.next = Some(Instant::now() + INTERVAL);
+        self.next = Some(Instant::now() + RETRY);
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         match std::thread::Builder::new()
@@ -114,21 +122,29 @@ impl Updates {
                 ctx.request_repaint();
             }) {
             Ok(_) => self.pending = Some(rx),
-            Err(_) => self.outcome = Some(Check::Failed),
+            Err(_) => self.last_check_failed = true,
         }
     }
 
     pub(crate) fn poll(&mut self, ctx: &Context, prefs: &mut Preferences) {
         if let Some(rx) = &self.pending {
-            match rx.try_recv() {
-                Ok(result) => self.outcome = Some(result),
-                Err(TryRecvError::Disconnected) => self.outcome = Some(Check::Failed),
+            let result = match rx.try_recv() {
+                Ok(result) => result,
+                Err(TryRecvError::Disconnected) => Check::Failed,
                 Err(TryRecvError::Empty) => {
                     ctx.request_repaint_after(Duration::from_secs(1));
                     return;
                 }
+            };
+            self.last_check_failed = result == Check::Failed;
+            if !self.last_check_failed {
+                self.next = Some(Instant::now() + INTERVAL);
+                if self.outcome.as_ref() != Some(&result) {
+                    self.dismissed = false;
+                }
+                prefs.last_update_check = Some(Utc::now().timestamp());
+                self.outcome = Some(result);
             }
-            prefs.last_update_check = Some(Utc::now().timestamp());
             self.pending = None;
         }
         if prefs.automatic_update_checks {
@@ -141,7 +157,17 @@ impl Updates {
         }
     }
 
-    pub(crate) fn link(&self, ui: &mut Ui, lang: &Translation) {
+    pub(crate) fn notice(&mut self, ui: &mut Ui, lang: &Translation) {
+        if self.dismissed || !matches!(self.outcome, Some(Check::New(_))) {
+            return;
+        }
+        self.link(ui, lang);
+        if ui.small_button(lang.text("Later")).clicked() {
+            self.dismissed = true;
+        }
+    }
+
+    fn link(&self, ui: &mut Ui, lang: &Translation) {
         if let Some(Check::New(tag)) = &self.outcome {
             ui.hyperlink_to(
                 format!("{} {tag}", lang.text("Update available")),
@@ -171,16 +197,18 @@ impl Updates {
             })
             .unwrap_or_else(|| tr("Never").to_owned());
         ui.label(format!("{}  {time}", tr("Last check")));
+        ui.label(format!("NDMS v{}", env!("CARGO_PKG_VERSION")));
         let pending = self.pending.is_some();
         let status = if pending {
             tr("Checking for updates…")
+        } else if self.last_check_failed {
+            tr("Could not check for updates. Try again later.")
         } else {
             match self.outcome {
                 Some(Check::Empty) => tr("No public NDMS release was found."),
                 Some(Check::Current) => tr("NDMS is up to date."),
-                Some(Check::Failed) => tr("Could not check for updates. Try again later."),
                 Some(Check::New(_)) => tr("Update available"),
-                None => "",
+                None | Some(Check::Failed) => "",
             }
         };
         let status = ui.label(status);
@@ -191,7 +219,7 @@ impl Updates {
             .add_enabled(!pending, eframe::egui::Button::new(tr("Check now")))
             .clicked()
         {
-            self.request(ui.ctx());
+            self.manual_check(ui.ctx());
         }
         if !pending {
             self.link(ui, &lang);
@@ -207,7 +235,7 @@ impl super::Settings {
         self.page = super::Page::Updates;
         self.reveal_settings_page = true;
         if check {
-            self.updates.request(ctx);
+            self.updates.manual_check(ctx);
         }
     }
 }
@@ -254,6 +282,25 @@ mod tests {
         assert_eq!(result("1.0.0", true, false), Check::Failed);
         assert_eq!(result("1.0.0", false, true), Check::Failed);
         assert_eq!(compare(b"{}", "0.9.0"), Check::Failed);
+    }
+
+    #[test]
+    fn f2079_failed_checks_preserve_the_last_success_and_the_available_release() {
+        let ctx = Context::default();
+        let mut prefs = Preferences::default();
+        let mut updates = Updates::default();
+        updates.mock_release_for_test();
+        updates.request(&ctx);
+        updates.finish_check(&ctx, &mut prefs);
+        prefs.last_update_check = Some(123);
+        updates.request_with(&ctx, || Check::Failed);
+        updates.finish_check(&ctx, &mut prefs);
+        assert_eq!(prefs.last_update_check, Some(123));
+        assert!(matches!(updates.outcome, Some(Check::New(_))));
+        updates.request_with(&ctx, || Check::Current);
+        updates.finish_check(&ctx, &mut prefs);
+        assert_eq!(updates.outcome, Some(Check::Current));
+        assert!(prefs.last_update_check.unwrap() > 123);
     }
 
     #[test]
