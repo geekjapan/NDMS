@@ -474,6 +474,44 @@ fn pattern_switching_solo_restores_even_an_empty_set_of_previous_mutes() {
 }
 
 #[test]
+fn pattern_unsolo_recognizes_a_repainted_muted_hit_at_the_same_pitch_and_beat() {
+    let mut editor = PatternUi::new();
+    for (text, row) in [
+        ("01", "D4"),
+        ("M", "D4"),
+        ("S", "E4"),
+        ("01", "D4"),
+        ("01", "D4"),
+        ("S", "E4"),
+    ] {
+        let position = editor.text(text, Some(row));
+        let edits = editor.click(position, Modifiers::NONE);
+        editor.apply(&edits);
+    }
+    assert_eq!(editor.notes()[3]["pitch"], 62);
+    assert_eq!(editor.notes()[3]["muted"], true);
+    assert!(
+        array(editor.notes())[..3]
+            .iter()
+            .all(|n| n["muted"] != true)
+    );
+}
+
+#[test]
+fn pattern_solo_can_unmute_the_only_row_with_notes() {
+    let mut editor = PatternUi::new();
+    for (text, row) in [("×", "C4"), ("M", "E4"), ("S", "E4")] {
+        let position = editor.text(text, Some(row));
+        let edits = editor.click(position, Modifiers::NONE);
+        editor.apply(&edits);
+    }
+    assert_eq!(array(editor.notes()).len(), 1);
+    assert_ne!(editor.notes()[0]["muted"], true);
+    editor.session.undo(editor.session.stamp()).unwrap();
+    assert_eq!(editor.notes()[0]["muted"], true);
+}
+
+#[test]
 fn pattern_partly_muted_pitch_is_not_a_solo() {
     let mut editor = PatternUi::new();
     let clip = editor
@@ -983,6 +1021,15 @@ fn pattern_scale_folds_without_removing_notes_and_new_rows_follow_the_key() {
     assert_eq!(
         expected.scale,
         Some(ndms_session::PatternScale { root: 2, mode: 1 })
+    );
+    for _ in 0..2 {
+        let toggle = editor.text("Scale", None);
+        let commands = editor.click(toggle, Modifiers::NONE);
+        editor.apply(&commands);
+    }
+    assert_eq!(
+        editor.session.pattern_rows(track).unwrap().scale,
+        expected.scale
     );
     editor.reopen();
     assert_eq!(
