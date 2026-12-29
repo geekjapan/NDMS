@@ -114,6 +114,7 @@ pub(super) enum SavedAction {
 #[derive(Default)]
 pub(super) struct State {
     pages: [Page; 3],
+    filter: tags::Filter,
     notice: Option<String>,
     tag_editor: tags::Editor,
     last_row_click: Option<(egui::Id, f64)>,
@@ -125,7 +126,6 @@ pub(super) struct State {
 struct Page {
     query: String,
     category: Option<&'static str>,
-    filter: tags::Filter,
     plugins: PluginView,
 }
 
@@ -325,6 +325,7 @@ impl Row {
         &self,
         stage: DeviceKind,
         page: &Page,
+        filter: &tags::Filter,
         options: &Preferences,
         query: &[&str],
     ) -> bool {
@@ -341,7 +342,7 @@ impl Row {
             && page
                 .category
                 .is_none_or(|category| category == self.category)
-            && page.filter.matches(
+            && filter.matches(
                 &options.tags,
                 &self.key,
                 options.favorites.contains(&self.key),
@@ -482,6 +483,7 @@ fn visible_rows(
     rows: &mut Vec<Row>,
     stage: DeviceKind,
     page: &Page,
+    filter: &tags::Filter,
     options: &Preferences,
     terms: &[&str],
     visibility: &Visibility,
@@ -500,7 +502,7 @@ fn visible_rows(
         });
     }
 
-    rows.retain(|row| row.enabled(visibility) && row.matches(stage, page, options, terms));
+    rows.retain(|row| row.enabled(visibility) && row.matches(stage, page, filter, options, terms));
     if !groups.is_empty() {
         rows.sort_by_key(|row| {
             page.plugins
@@ -655,6 +657,7 @@ impl State {
     pub(super) fn theme_preview(&self) -> Self {
         Self {
             pages: self.pages.clone(),
+            filter: self.filter.clone(),
             ..Self::default()
         }
     }
@@ -780,7 +783,7 @@ impl State {
             page.category = None;
         }
 
-        page.filter.show(ui, &options.tags);
+        self.filter.show(ui, &options.tags);
 
         if let Some(recovery) = saved.recovery() {
             ui.label("Library over capacity. Move saved patches to Library Trash. If unrecognized files are taking up space, inspect the library folder, move those files aside, then refresh the device library.");
@@ -822,6 +825,7 @@ impl State {
             &mut rows,
             stage,
             page,
+            &self.filter,
             options,
             &terms,
             target.plugin_visibility,
@@ -838,7 +842,7 @@ impl State {
                     entry.name, entry.description
                 ));
                 page.category.is_none_or(|category| category == "Custom")
-                    && page
+                    && self
                         .filter
                         .matches(&options.tags, &key, options.favorites.contains(&key))
                     && terms.iter().all(|term| {
@@ -876,7 +880,7 @@ impl State {
         let empty = if rows.is_empty() && saved_rows.is_empty() {
             let filtered = !terms.is_empty()
                 || page.category.is_some()
-                || page.filter != tags::Filter::All
+                || self.filter != tags::Filter::All
                 || page.plugins.format.is_some()
                 || page.plugins.vendor.is_some();
             let (label, hint) = match (filtered, stage) {
@@ -1265,9 +1269,7 @@ impl State {
             }
         }
         if self.tag_editor.show(ui.ctx(), &mut options.tags) {
-            for page in &mut self.pages {
-                page.filter.retain_known(&options.tags);
-            }
+            self.filter.retain_known(&options.tags);
             changed = true;
         }
         let trash_action = self.show_trash(ui.ctx(), saved, target.blocked);
@@ -1560,6 +1562,7 @@ mod tests {
                 &mut rows,
                 DeviceKind::Audio,
                 page,
+                &tags::Filter::All,
                 &options,
                 terms,
                 &Visibility::default(),

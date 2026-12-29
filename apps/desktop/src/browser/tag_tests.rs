@@ -189,6 +189,71 @@ fn shows_color(output: &egui::FullOutput, color: egui::Color32) -> bool {
 }
 
 #[test]
+fn f1836_one_filter_follows_the_device_tabs_and_clears_on_delete() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut app = BrowserTest::new(temp.path(), 600.0);
+    let stamp = app.session.stamp();
+    app.browser.preferences.devices = serde_json::from_value(json!({
+        "favorites": ["instrument:aurora", "audio:utility", "midi:scale"],
+        "tags": {"instrument:volt": ["Lead"], "audio:amp": ["Lead"], "midi:chord": ["Lead"]}
+    }))
+    .unwrap();
+    app.press("Generate");
+    let output = app.press("Favorites");
+    assert!(text_position(&output, "No matches").is_some());
+    for (tab, expected) in [("Instruments", "★ Aurora"), ("Audio Effects", "★ Utility")] {
+        let output = app.press(tab);
+        assert!(text_position(&output, "1 built-in · 0 plug-ins").is_some());
+        assert!(text_position(&output, expected).is_some());
+    }
+    app.press("Lead");
+    app.press("Files");
+    for (tab, expected) in [
+        ("Instruments", "Volt"),
+        ("MIDI Effects", "Chord"),
+        ("Audio Effects", "Valve"),
+    ] {
+        let output = app.press(tab);
+        assert!(text_position(&output, "1 built-in · 0 plug-ins").is_some());
+        assert!(text_position(&output, expected).is_some());
+    }
+    app.press("Device view options");
+    app.press("Edit Tags");
+    app.press_lower("Lead");
+    app.press("Delete tag…");
+    app.press("Delete tag");
+    app.press("Close");
+    let output = app.press("MIDI Effects");
+    assert!(text_position(&output, "Lead").is_none());
+    assert!(text_position(&output, "Arp").is_some());
+    assert!(text_position(&output, "★ Scale").is_none());
+    assert_eq!(app.session.stamp(), stamp);
+}
+
+#[test]
+fn f1836_a_seventeenth_long_tag_persists_and_filters_the_assigned_device() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut app = BrowserTest::new(temp.path(), 900.0);
+    let tags: Vec<_> = (0..16).map(|index| format!("Tag {index}")).collect();
+    app.browser.preferences.devices = serde_json::from_value(json!({
+        "tags": {"midi:arpeggiator": tags}
+    }))
+    .unwrap();
+    let title = "Arpeggiators for expressive chords";
+    app.open_row_tags("Arp");
+    app.press("New tag…");
+    app.edit_title(title);
+    app.press("Save tag");
+    app.press("Close");
+    app.persist();
+    let mut restarted = BrowserTest::new(temp.path(), 900.0);
+    let output = restarted.press(title);
+    assert!(text_position(&output, "Arp").is_some());
+    assert!(text_position(&output, "Scale").is_none());
+    assert!(text_position(&output, "Tag 0").is_some());
+}
+
+#[test]
 fn tag_editor_renames_recolors_and_rejects_duplicate_without_losing_assignments() {
     let temp = tempfile::tempdir().unwrap();
     let mut app = BrowserTest::new(temp.path(), 900.0);

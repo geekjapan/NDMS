@@ -1337,11 +1337,14 @@ fn f1748_category_chips_combine_with_search_favorites_and_tags_per_tab() {
     assert!(text_position(&output, "Soft Echo").is_none());
 
     let output = press("Instruments");
+    assert!(text_position(&output, "No matches").is_some());
+    let output = press("Favorites");
     assert!(text_position(&output, "Soft Piano").is_some());
     assert!(text_position(&output, "Volt").is_none());
     let output = press("MIDI Effects");
     assert!(text_position(&output, "Arp").is_some());
     assert!(text_position(&output, "Scale").is_none());
+    press("Favorites");
     let output = press("Audio Effects");
     assert!(text_position(&output, "★ Soft Reverb").is_some());
     let placeholder = text_position(&output, "Search devices").unwrap();
