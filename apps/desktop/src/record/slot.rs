@@ -16,14 +16,15 @@ use super::{
     capture::{Settings, Target},
 };
 
-pub(super) type OpenSlotCapture = fn(
-    &Path,
-    Origin,
-    &ndms_session::ProjectSession,
-    &Settings,
-    Option<u32>,
-    Target,
-) -> Result<(Capture, Option<ndms_io::OutputMonitor>), String>;
+pub(super) type OpenSlotCapture =
+    fn(
+        &Path,
+        Origin,
+        &ndms_session::ProjectSession,
+        &Settings,
+        Option<u32>,
+        Target,
+    ) -> Result<(Capture, Option<Vec<ndms_io::OutputMonitor>>), String>;
 use crate::{
     Desktop,
     playback::{Playback, SlotCountIn},

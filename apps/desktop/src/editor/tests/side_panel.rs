@@ -817,3 +817,39 @@ fn envelope_panels_prioritize_the_primary_rows_at_intermediate_heights() {
     assert!(painted(&view.idle(), "Leave selected points"));
     assert!(!view.session.can_undo());
 }
+
+#[test]
+fn f0961_points_read_and_write_song_time_on_a_retained_clip() {
+    let mut view = ClipView::new();
+    let doc = ProjectDocument::new();
+    let mut manifest = doc.manifest().clone();
+    manifest["tracks"] = json!([{"type":0,"audioClips":[{
+        "sample":SAMPLE,"startBeat":4.,"lengthFrames":48000,"reversed":true,
+        "retainedTiming":{"originalStartBeat":8,"flatBpm":240,"startSeconds":2.,"endSeconds":3.},
+        "volumeEnvelope":[{"beat":1.,"value":0.5},{"beat":2.,"value":0.25}]
+    }]}]);
+    view.session = ProjectSession::new(doc.with_manifest(manifest).unwrap());
+    let before = view.session.document().manifest().clone();
+    view.selection.track = view.session.track_id(0).unwrap();
+    assert!(view.click("Envelope").is_empty());
+    view.idle();
+    select_all_points(&mut view);
+    assert!(painted(&view.idle(), "2.1.3 – 2.2.1"));
+    view.editor.show_time = true;
+    assert!(painted(&view.idle(), "0:02.250 – 0:02.500"));
+    let commands = typed_readout(&mut view, "Position", "0:02.500", Key::Enter);
+    let points = apply_points(&mut view, commands);
+    assert_eq!([points[0].beat, points[1].beat], [2., 3.]);
+    let commands = typed_readout(&mut view, "Position", "+0:00.125", Key::Enter);
+    let points = apply_points(&mut view, commands);
+    assert_eq!([points[0].beat, points[1].beat], [2.5, 3.5]);
+    let after = view.session.document().manifest().clone();
+    for _ in 0..2 {
+        view.session.undo(view.session.stamp()).unwrap();
+    }
+    assert_eq!(view.session.document().manifest(), &before);
+    for _ in 0..2 {
+        view.session.redo(view.session.stamp()).unwrap();
+    }
+    assert_eq!(view.session.document().manifest(), &after);
+}

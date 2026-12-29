@@ -391,6 +391,90 @@ fn highlighted_detail(app: &mut Harness) -> Rect {
         .expect("highlighted detail block in the layout schematic")
 }
 
+fn layout_card(frame: &FullOutput, group: &str, title: &str) -> accesskit::NodeId {
+    let tree = frame.platform_output.accesskit_update.as_ref().unwrap();
+    let label = tree
+        .nodes
+        .iter()
+        .find(|(_, node)| node.role() == accesskit::Role::Label && node.value() == Some(group))
+        .unwrap()
+        .0;
+    tree.nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some(title) && node.labelled_by().contains(&label))
+        .unwrap_or_else(|| panic!("missing {group} {title}"))
+        .0
+}
+
+#[test]
+fn f2112_tab_and_arrows_move_the_highlight_and_commit_the_four_choices() {
+    use eframe::egui::Key;
+    let mut app = Harness::new(Preferences::default());
+    app.app.settings.open();
+    app.activate("Layout");
+    let page = app.frame(vec![]);
+    let preview = rect(&page, "Layout preview").unwrap();
+    let first = layout_card(&page, "Browser", "Left");
+    let parked = rect(&page, "Bottom").unwrap().center();
+    app.frame(vec![Event::PointerMoved(parked)]);
+    app.frame(vec![Event::AccessKitActionRequest(
+        accesskit::ActionRequest {
+            action: accesskit::Action::Focus,
+            target: first,
+            data: None,
+        },
+    )]);
+    let press = |key| Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    for (row, before, after) in [
+        ("Browser", "Left", "Right"),
+        ("Detail panel", "Bottom", "Center"),
+        ("Track headers", "Left", "Right"),
+        ("Clip editor panel", "Left", "Right"),
+    ] {
+        let frame = app.frame(vec![]);
+        let tree = frame.platform_output.accesskit_update.as_ref().unwrap();
+        assert_eq!(tree.focus, layout_card(&frame, row, before), "{row}");
+        let lit = highlighted_detail(&mut app);
+        match row {
+            "Browser" => assert!(
+                lit.right() < preview.center().x
+                    && lit.contains(pos2(preview.left() + 12., preview.top() + 12.)),
+                "{lit:?}"
+            ),
+            "Track headers" => {
+                assert!(lit.top() < preview.center().y && lit.left() < preview.center().x)
+            }
+            _ => assert!(lit.top() > preview.center().y && lit.width() > preview.width() * 0.5),
+        }
+        app.frame(vec![press(Key::ArrowRight)]);
+        let frame = app.frame(vec![]);
+        let tree = frame.platform_output.accesskit_update.as_ref().unwrap();
+        let picked = layout_card(&frame, row, after);
+        assert_eq!(tree.focus, picked, "{row}");
+        let card = &tree.nodes.iter().find(|(id, _)| *id == picked).unwrap().1;
+        assert_eq!(card.toggled(), Some(accesskit::Toggled::True), "{row}");
+        assert_eq!(card.role(), accesskit::Role::RadioButton);
+        if row == "Browser" {
+            assert!(highlighted_detail(&mut app).left() > preview.center().x);
+        }
+        app.frame(vec![press(Key::Tab)]);
+    }
+    app.activate("Apply");
+    let mut storage = Storage::default();
+    eframe::App::save(&mut app.app, &mut storage);
+    let placement = Preferences::load(Some(&storage)).dock_placement;
+    assert!(placement.browser == BrowserSide::Right);
+    assert!(placement.detail == DetailPlacement::Center);
+    assert!(placement.track_headers == super::TrackHeadersSide::Right);
+    assert!(placement.clip_panel == crate::editor::ClipPanelSide::Right);
+}
+
 #[test]
 fn f2112_settings_preview_and_apply_restore_an_explicit_legacy_center_layout() {
     let mut storage = Storage::default();

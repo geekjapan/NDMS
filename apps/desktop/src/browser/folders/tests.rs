@@ -170,12 +170,13 @@ fn child_names_and_browse_files_use_secondary_ink_except_for_the_located_source(
     };
     let tree = browser.frame(vec![]);
     assert!(!has_label(&tree, "SamplesRoot"));
-    assert_eq!(ink(&tree, "Subfolder"), theme::color(theme::MUTED));
-    assert_eq!(ink(&tree, "Signal.wav"), theme::color(theme::MUTED));
+    let secondary = theme::role_color("TextSecondary", egui::Color32::PLACEHOLDER);
+    assert_eq!(ink(&tree, "Subfolder"), secondary);
+    assert_eq!(ink(&tree, "Signal.wav"), secondary);
     browser.click(&tree, "Browse", 0);
     let browse = browser.frame(vec![]);
     assert_eq!(ink(&browse, "▸ Subfolder"), theme::color(theme::INK));
-    assert_eq!(ink(&browse, "Signal.wav"), theme::color(theme::MUTED));
+    assert_eq!(ink(&browse, "Signal.wav"), secondary);
     browser.state.mark_clip_source(Some(source));
     assert_eq!(
         ink(&browser.frame(vec![]), "Signal.wav"),

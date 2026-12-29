@@ -271,10 +271,10 @@ fn f0061_f0073_hidden_meter_updates_transport_clicks_and_both_roundtripped_grids
         Some(8.)
     );
 
-    let accent_at = |x: f32, y: f32| {
+    let accent_at = |role, x: f32, y: f32| {
         paints(&grids, |shape, clip| {
             matches!(shape, Shape::LineSegment { points: [top, bottom], stroke }
-                if stroke.width == 2.0 && stroke.color == GRID
+                if stroke.width == 2.0 && stroke.color == grid_ink(role)
                     && (top.x - x).abs() < 0.05 && (bottom.x - x).abs() < 0.05
                     && top.y < y && bottom.y > y && clip.contains(pos2(x, y)))
         })
@@ -282,8 +282,13 @@ fn f0061_f0073_hidden_meter_updates_transport_clicks_and_both_roundtripped_grids
     let ruler = bounds(control(&grids, "Seek using time ruler").1);
     let x = |beat: f32| ruler.left() + beat * 48.;
     let track_y = at(&grids, "Bus").y;
-    assert!(accent_at(x(8.5), track_y) && accent_at(x(10.), track_y));
-    assert!(!accent_at(x(7.5), track_y) && !accent_at(x(9.), track_y));
+    for (beat, accented) in [(7.5, false), (8.5, true), (9., false), (10., true)] {
+        assert_eq!(
+            accent_at("GridBar", x(beat), track_y),
+            accented,
+            "beat {beat}"
+        );
+    }
 
     let roll = grids
         .platform_output
@@ -315,7 +320,12 @@ fn f0061_f0073_hidden_meter_updates_transport_clicks_and_both_roundtripped_grids
     let bar4 = bar_x("4");
     let beat_width = (bar3 - bar2) / 4.;
     assert!((bar4 - bar3 - 1.5 * beat_width).abs() < 0.05);
-    assert!(accent_at(bar3 + 0.5 * beat_width, roll.center().y));
-    assert!(accent_at(bar4 + 0.5 * beat_width, roll.center().y));
-    assert!(!accent_at(bar3 + beat_width, roll.center().y));
+    // Nota draws accents with GridBar in the arrangement and BorderStrong in the roll.
+    for (x, accented) in [
+        (bar3 + 0.5 * beat_width, true),
+        (bar4 + 0.5 * beat_width, true),
+        (bar3 + beat_width, false),
+    ] {
+        assert_eq!(accent_at("BorderStrong", x, roll.center().y), accented);
+    }
 }

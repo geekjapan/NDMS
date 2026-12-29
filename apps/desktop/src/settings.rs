@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 mod appearance;
@@ -2228,8 +2229,14 @@ pub struct Preferences {
     performance_midi_inputs: BTreeSet<i32>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     performance_midi_input_priority: Vec<i32>,
+    // Live inventory is shared with the draft and never restored from saved preferences.
+    #[serde(skip)]
+    midi_inventory: Option<Arc<MidiSnapshot>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) audio_input_setups: BTreeMap<String, input_setup::InputSetup>,
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) synthetic_gamepads: bool,
     pub(crate) gamepad_enabled: bool,
     pub(crate) gamepad_octave: i8,
     pub(crate) session_grid: SessionGridOrientation,
@@ -2294,7 +2301,10 @@ impl Default for Preferences {
             midi_mpe: Default::default(),
             performance_midi_inputs: BTreeSet::new(),
             performance_midi_input_priority: Vec::new(),
+            midi_inventory: None,
             audio_input_setups: BTreeMap::new(),
+            #[cfg(test)]
+            synthetic_gamepads: false,
             gamepad_enabled: false,
             gamepad_octave: 0,
             session_grid: SessionGridOrientation::default(),
@@ -2352,8 +2362,26 @@ impl Preferences {
         self.performance_midi_input_priority.iter().copied()
     }
 
+    pub(crate) fn midi_devices(&self) -> Option<&ndms_io::MidiInventory> {
+        self.midi_inventory.as_ref()?.devices()
+    }
+
+    pub(crate) fn midi_input(&self, id: i32) -> Option<&Arc<ndms_io::MidiPortInfo>> {
+        self.midi_inventory.as_ref()?.inputs.get(&id)
+    }
+
+    pub(crate) fn midi_output(&self, id: i32) -> Option<&Arc<ndms_io::MidiPortInfo>> {
+        self.midi_inventory.as_ref()?.outputs.get(&id)
+    }
+
+    fn connected_midi_ports(&self) -> impl Iterator<Item = i32> + '_ {
+        self.selected_midi_ports()
+            .filter(|&id| self.midi_inventory.is_none() || self.midi_input(id).is_some())
+    }
+
     pub(crate) fn approved_midi_ports(&self) -> impl Iterator<Item = i32> + '_ {
-        self.selected_midi_ports().take(MAX_PERFORMANCE_MIDI_INPUTS)
+        self.connected_midi_ports()
+            .take(MAX_PERFORMANCE_MIDI_INPUTS)
     }
 
     pub(crate) fn set_performance_midi_input(&mut self, id: i32, enabled: bool) {
@@ -2376,15 +2404,27 @@ impl Preferences {
     }
 
     pub(crate) fn midi_input_limit_warning(&self) -> Option<String> {
-        (self.performance_midi_inputs.len() > MAX_PERFORMANCE_MIDI_INPUTS).then(|| {
-            self.ui_language()
-                .text("Up to {limit} MIDI inputs can connect. Change the selection in Settings.")
-                .replace("{limit}", &MAX_PERFORMANCE_MIDI_INPUTS.to_string())
-        })
+        self.connected_midi_ports()
+            .nth(MAX_PERFORMANCE_MIDI_INPUTS)
+            .map(|_| {
+                self.ui_language()
+                    .text(
+                        "Up to {limit} MIDI inputs can connect. Change the selection in Settings.",
+                    )
+                    .replace("{limit}", &MAX_PERFORMANCE_MIDI_INPUTS.to_string())
+            })
+    }
+
+    fn gamepad_supported(&self) -> bool {
+        #[cfg(test)]
+        if self.synthetic_gamepads {
+            return true;
+        }
+        cfg!(target_os = "macos")
     }
 
     pub(crate) fn gamepad_input_enabled(&self) -> bool {
-        cfg!(target_os = "macos") && self.gamepad_enabled
+        self.gamepad_supported() && self.gamepad_enabled
     }
 
     pub(crate) fn grid_mut(
@@ -2897,7 +2937,7 @@ impl Page {
                         .labelled_by(range_label.id);
                 });
             }
-            Page::Connection(ConnectionPage::Gamepads) if !cfg!(target_os = "macos") => {
+            Page::Connection(ConnectionPage::Gamepads) if !draft.gamepad_supported() => {
                 ui.label(tr("Gamepad input is available on macOS."));
             }
             Page::Connection(page @ ConnectionPage::Gamepads) => {
@@ -3176,7 +3216,7 @@ pub struct Settings {
     plugin_scan_editor: plugin_scan::Editor,
     plugin_scan_root: Option<PathBuf>,
     pub(crate) plugin_catalog: std::sync::Arc<plugin_scan::Store>,
-    midi_inventory: Option<Result<ndms_io::MidiInventory, String>>,
+    midi_refreshed: Option<std::time::Instant>,
     performance_midi_connections: Vec<(i32, PerformanceMidiConnection)>,
     mcp_preview: Option<theme::SkinPreview>,
     script_preview: Option<(std::sync::Weak<()>, theme::SkinPreview)>,
@@ -3192,27 +3232,72 @@ pub(crate) enum PerformanceMidiConnection {
     ReservedByController,
 }
 
-fn unique_midi_input(ports: &[ndms_io::MidiPortInfo], id: i32) -> Option<&str> {
-    let mut matching = ports.iter().filter(|port| port.id == id);
-    let port = matching.next()?;
-    matching.next().is_none().then_some(port.name.as_str())
+type MidiConnections = BTreeMap<i32, Arc<ndms_io::MidiPortInfo>>;
+
+struct MidiSnapshot {
+    inventory: Result<ndms_io::MidiInventory, String>,
+    inputs: MidiConnections,
+    outputs: MidiConnections,
+}
+
+impl MidiSnapshot {
+    fn devices(&self) -> Option<&ndms_io::MidiInventory> {
+        self.inventory.as_ref().ok().filter(|i| i.error.is_none())
+    }
+
+    fn refresh(inventory: Result<ndms_io::MidiInventory, String>, previous: Option<&Self>) -> Self {
+        // An Arc identifies a continuous connection, even across several scans
+        // between two MCP requests. Ambiguous IDs never have a connection.
+        fn connections(
+            ports: &[ndms_io::MidiPortInfo],
+            previous: Option<&MidiConnections>,
+        ) -> MidiConnections {
+            let mut connected = BTreeMap::new();
+            let mut seen = BTreeSet::new();
+            for port in ports {
+                if !seen.insert(port.id) {
+                    connected.remove(&port.id);
+                    continue;
+                }
+                let connection = previous
+                    .and_then(|map| map.get(&port.id))
+                    .filter(|old| old.name == port.name)
+                    .cloned()
+                    .unwrap_or_else(|| Arc::new(port.clone()));
+                connected.insert(port.id, connection);
+            }
+            connected
+        }
+        let mut next = Self {
+            inventory,
+            inputs: BTreeMap::new(),
+            outputs: BTreeMap::new(),
+        };
+        if let Some(devices) = next.devices() {
+            let previous = previous
+                .filter(|last| last.devices().is_some_and(|d| d.backend == devices.backend));
+            let inputs = connections(&devices.inputs, previous.map(|last| &last.inputs));
+            next.outputs = connections(&devices.outputs, previous.map(|last| &last.outputs));
+            next.inputs = inputs;
+        }
+        next
+    }
 }
 
 fn midi_input_choices(
     ui: &mut egui::Ui,
     draft: &mut Preferences,
-    inventory: &mut Option<Result<ndms_io::MidiInventory, String>>,
     connections: &[(i32, PerformanceMidiConnection)],
-) {
+) -> bool {
     let language = draft.ui_language();
     let tr = |s| language.text(s);
     ui.separator();
     ui.strong(tr("Performance MIDI inputs"));
     ui.small(tr("Connect audio output to play armed instrument tracks."));
     ui.small(tr("Connection status shows live playback."));
-    if ui.button(tr("Refresh MIDI inputs")).clicked() {
-        *inventory = Some(ndms_io::inventory().map_err(|error| error.to_string()));
-    }
+    let refresh = ui.button(tr("Refresh MIDI inputs")).clicked();
+    let snapshot = draft.midi_inventory.clone();
+    let inventory = snapshot.as_ref().map(|s| &s.inventory);
     let missing_label = tr(if matches!(inventory, Some(Ok(_))) {
         "Unavailable MIDI input"
     } else {
@@ -3222,10 +3307,13 @@ fn midi_input_choices(
         Some(Ok(inventory)) => {
             if let Some(error) = &inventory.error {
                 ui.label(error);
-            } else if inventory.inputs.is_empty() {
-                ui.label(tr("No MIDI inputs found."));
+                &[][..]
+            } else {
+                if inventory.inputs.is_empty() {
+                    ui.label(tr("No MIDI inputs found."));
+                }
+                inventory.inputs.as_slice()
             }
-            inventory.inputs.as_slice()
         }
         Some(Err(error)) => {
             ui.label(error.as_str());
@@ -3235,12 +3323,13 @@ fn midi_input_choices(
     };
     let missing: Vec<_> = draft
         .selected_midi_ports()
-        .filter(|id| unique_midi_input(ports, *id).is_none())
+        .filter(|id| draft.midi_input(*id).is_none())
         .collect();
     let mut choose = |ui: &mut egui::Ui, id, label: &str, available| {
         let mut selected = draft.performance_midi_inputs.contains(&id);
-        let over_limit = selected && !draft.approved_midi_ports().any(|approved| approved == id);
-        let label = if selected && (available || over_limit) {
+        let over_limit =
+            available && selected && !draft.approved_midi_ports().any(|approved| approved == id);
+        let label = if selected && available {
             let status = if over_limit {
                 tr("Not connected ({limit} MIDI input limit)")
                     .replace("{limit}", &MAX_PERFORMANCE_MIDI_INPUTS.to_string())
@@ -3274,9 +3363,25 @@ fn midi_input_choices(
         ui.push_id(id, |ui| choose(ui, id, &label, false));
     }
     for port in ports {
-        if unique_midi_input(ports, port.id).is_some() {
-            ui.push_id(port.id, |ui| choose(ui, port.id, &port.name, true));
+        if snapshot
+            .as_ref()
+            .is_some_and(|s| s.inputs.contains_key(&port.id))
+        {
+            let name = midi_port_label(ports, port);
+            ui.push_id(port.id, |ui| choose(ui, port.id, &name, true));
         }
+    }
+    refresh
+}
+
+pub(crate) fn midi_port_label(
+    ports: &[ndms_io::MidiPortInfo],
+    port: &ndms_io::MidiPortInfo,
+) -> String {
+    if port.name.trim().is_empty() || ports.iter().any(|p| p.id != port.id && p.name == port.name) {
+        format!("{} ({})", port.name, port.id)
+    } else {
+        port.name.clone()
     }
 }
 
@@ -3290,44 +3395,73 @@ impl Settings {
     }
 
     pub(crate) fn set_midi_inventory(&mut self, inventory: Result<ndms_io::MidiInventory, String>) {
-        self.midi_inventory = Some(inventory);
+        self.midi_refreshed = Some(std::time::Instant::now());
+        self.current.midi_inventory = Some(Arc::new(MidiSnapshot::refresh(
+            inventory,
+            self.current.midi_inventory.as_deref(),
+        )));
+        if let Some(draft) = &mut self.draft {
+            draft
+                .midi_inventory
+                .clone_from(&self.current.midi_inventory);
+        }
+    }
+
+    pub(crate) fn poll_midi_inventory(&mut self, ctx: &Context, sharing: bool) {
+        if !sharing
+            && self.current.performance_midi_inputs.is_empty()
+            && !(self.is_open() && self.page == Page::Midi)
+        {
+            return;
+        }
+        let interval = std::time::Duration::from_secs(1);
+        if self
+            .midi_refreshed
+            .is_none_or(|last| last.elapsed() >= interval)
+        {
+            self.set_midi_inventory(ndms_io::inventory().map_err(|e| e.to_string()));
+        }
+        ctx.request_repaint_after(interval);
     }
 
     pub(crate) fn midi_inventory(&self) -> Option<&ndms_io::MidiInventory> {
-        self.midi_inventory.as_ref()?.as_ref().ok()
+        self.current
+            .midi_inventory
+            .as_ref()?
+            .inventory
+            .as_ref()
+            .ok()
     }
 
     pub(crate) fn midi_inventory_error(&self) -> Option<&str> {
-        match self.midi_inventory.as_ref()? {
+        match &self.current.midi_inventory.as_ref()?.inventory {
             Ok(inventory) => inventory.error.as_deref(),
             Err(error) => Some(error),
         }
     }
 
-    fn midi_input_name(&self, id: i32) -> Option<&str> {
-        let inventory = self.midi_inventory.as_ref()?.as_ref().ok()?;
-        unique_midi_input(&inventory.inputs, id)
-    }
-
     pub(crate) fn midi_input_label(&self, id: i32) -> String {
-        let language = self.current.ui_language();
-        self.midi_input_name(id).map_or_else(
-            || {
-                let status = if matches!(self.midi_inventory, Some(Ok(_))) {
-                    "Unavailable MIDI input"
-                } else {
-                    "Selected MIDI input"
-                };
-                format!("{} ({id})", language.text(status))
-            },
-            str::to_owned,
-        )
+        if let Some(devices) = self.current.midi_devices()
+            && let Some(port) = self.current.midi_input(id)
+        {
+            return midi_port_label(&devices.inputs, port);
+        }
+        let status = if self.midi_inventory().is_some() {
+            "Unavailable MIDI input"
+        } else {
+            "Selected MIDI input"
+        };
+        format!("{} ({id})", self.current.ui_language().text(status))
     }
 
     pub(crate) fn selected_midi_sources(&self) -> Vec<(i32, bool)> {
+        let mut approved = self.current.approved_midi_ports().peekable();
         self.current
-            .approved_midi_ports()
-            .map(|id| (id, self.midi_input_name(id).is_some()))
+            .selected_midi_ports()
+            .map(|id| {
+                let selected = approved.next_if_eq(&id).is_some();
+                (id, selected && self.current.midi_input(id).is_some())
+            })
             .collect()
     }
 
@@ -3394,7 +3528,7 @@ impl Settings {
         self.system_theme = ctx.system_theme();
         self.user_skin = None;
         let prefs = self.draft.as_ref().unwrap_or(&self.current);
-        theme::apply_appearance(ctx, prefs.classic, prefs.appearance);
+        theme::apply_appearance(ctx, prefs.classic, prefs.base_appearance());
         let light = prefs
             .appearance
             .active(self.system_theme)
@@ -3568,8 +3702,17 @@ impl Settings {
         self.is_open() && self.page == Page::Shortcuts
     }
 
+    pub(crate) fn set_gamepad_octave(&mut self, octave: i8) {
+        if octave != self.current.gamepad_octave {
+            self.current.gamepad_octave = octave;
+            if let Some(draft) = &mut self.draft {
+                draft.gamepad_octave = octave;
+            }
+        }
+    }
+
     pub(crate) fn showing_gamepads(&self) -> bool {
-        cfg!(target_os = "macos")
+        self.current.gamepad_supported()
             && self.is_open()
             && self.page == Page::Connection(ConnectionPage::Gamepads)
     }
@@ -3749,6 +3892,7 @@ impl Settings {
             draft.user_light_theme.clone(),
         );
         let mut apply = false;
+        let mut refresh_midi = false;
         let mut restart = None;
         let mut cancel = false;
         let modal = egui::Modal::new("ndms.settings".into()).show(ctx, |ui| {
@@ -3895,10 +4039,9 @@ impl Settings {
                                     &mut connection_panel,
                                 );
                                 if self.page == Page::Midi {
-                                    midi_input_choices(
+                                    refresh_midi = midi_input_choices(
                                         ui,
                                         draft,
-                                        &mut self.midi_inventory,
                                         &self.performance_midi_connections,
                                     );
                                 }
@@ -3921,7 +4064,10 @@ impl Settings {
                 if ui.button(tr("Restore defaults")).clicked() {
                     let translations = std::mem::take(&mut draft.translations);
                     let startup_language_override = draft.startup_language_override.take();
-                    *draft = Preferences::default();
+                    *draft = Preferences {
+                        midi_inventory: draft.midi_inventory.take(),
+                        ..Preferences::default()
+                    };
                     draft.translations = translations;
                     draft.startup_language_override = startup_language_override;
                     draft.translations.use_builtin();
@@ -4030,6 +4176,9 @@ impl Settings {
             self.render_appearance(ctx);
         } else if changed || refreshed {
             self.render_appearance(ctx);
+        }
+        if refresh_midi {
+            self.set_midi_inventory(ndms_io::inventory().map_err(|e| e.to_string()));
         }
     }
 }
@@ -4509,17 +4658,17 @@ mod tests {
         theme::install_offscreen(&ctx, current.classic);
         let mut settings = Settings {
             current,
-            midi_inventory: Some(Ok(ndms_io::MidiInventory {
-                backend: Some("synthetic"),
-                inputs: vec![ndms_io::MidiPortInfo {
-                    id: -35,
-                    name: "Test keyboard".into(),
-                }],
-                outputs: Vec::new(),
-                error: None,
-            })),
             ..Settings::default()
         };
+        settings.set_midi_inventory(Ok(ndms_io::MidiInventory {
+            backend: Some("synthetic"),
+            inputs: vec![ndms_io::MidiPortInfo {
+                id: -35,
+                name: "Test keyboard".into(),
+            }],
+            outputs: Vec::new(),
+            error: None,
+        }));
         settings.open();
         let frame = |settings: &mut Settings, events| {
             ctx.run(
@@ -4702,8 +4851,11 @@ mod tests {
         );
         click(&mut settings, &nodes, "Apply");
 
+        let inventory = settings.midi_inventory().unwrap().clone();
         eframe::set_value(&mut storage, "preferences", &settings.current);
         settings.current = Preferences::load(Some(&storage));
+        assert!(settings.midi_inventory().is_none());
+        settings.set_midi_inventory(Ok(inventory));
         assert_eq!(
             settings.current.selected_midi_ports().collect::<Vec<_>>(),
             (2..=17).chain([1]).collect::<Vec<_>>()

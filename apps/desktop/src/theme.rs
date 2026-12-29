@@ -111,6 +111,34 @@ pub fn quiet_button(label: impl Into<String>) -> Button<'static> {
     Button::new(secondary(label)).min_size(Vec2::new(0.0, 28.0))
 }
 
+pub(crate) fn move_card_focus(cards: &[egui::Response], radio_group: bool) -> Option<usize> {
+    use egui::Key::*;
+    let index = cards.iter().position(egui::Response::has_focus)?;
+    let ctx = &cards[index].ctx;
+    let forward = ctx.input_mut(|input| {
+        let mut pressed = |key| input.consume_key(egui::Modifiers::NONE, key);
+        if pressed(ArrowRight) || radio_group && pressed(ArrowDown) {
+            Some(true)
+        } else if pressed(ArrowLeft) || radio_group && pressed(ArrowUp) {
+            Some(false)
+        } else {
+            None
+        }
+    })?;
+    ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+    let next = if forward {
+        (index + 1 < cards.len()).then_some(index + 1)
+    } else {
+        index.checked_sub(1)
+    };
+    let next = next.or_else(|| radio_group.then_some(if forward { 0 } else { cards.len() - 1 }))?;
+    let card = &cards[next];
+    card.request_focus();
+    card.scroll_to_me(None);
+    ctx.request_repaint();
+    Some(next)
+}
+
 pub fn primary_button(label: impl Into<String>) -> Button<'static> {
     let fill = color(AMBER);
     let ink = role_color("TextOnAccent", contrast_ink(fill));
@@ -268,6 +296,7 @@ pub(crate) fn apply_appearance(ctx: &egui::Context, classic: bool, appearance: A
     let palette = appearance.active(ctx.system_theme());
     let light = palette.is_some_and(Palette::is_light);
     builtin::wear(classic, appearance, palette);
+    preview::set_builtin_roles(palette, classic, appearance.accent == Accent::Orange);
     typography::wear(ctx, typography::Typography::stock(classic));
     ctx.set_theme(if light {
         egui::Theme::Light

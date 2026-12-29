@@ -145,7 +145,7 @@ impl<'a> Lane<'a> {
 
     fn paint(&self, ui: &Ui, editor: &Editor, clips: &ClipSet<'_>, previews: &ExpressionPreviews) {
         let painter = ui.painter().with_clip_rect(self.area);
-        painter.rect_filled(self.area, 2., WELL);
+        painter.rect_filled(self.area, 2., themed(WELL));
         let grid = self.grid;
         let lines = editor.edit_grid(clips.active.target).lines(
             clips.origin + grid.first,
@@ -156,14 +156,14 @@ impl<'a> Lane<'a> {
             painter.vline(
                 grid.x(beat - clips.origin),
                 self.area.y_range(),
-                Stroke::new(1., GRID),
+                Stroke::new(1., themed(GRID)),
             );
         }
         for (_, beat) in lines.bars {
             painter.vline(
                 grid.x(beat - clips.origin),
                 self.area.y_range(),
-                Stroke::new(1., LINE),
+                Stroke::new(1., themed(LINE)),
             );
         }
         let neutral = self.y(if self.dimension == ExpressionDimension::Slide {
@@ -172,7 +172,11 @@ impl<'a> Lane<'a> {
             0.
         });
         if self.dimension != ExpressionDimension::Pressure {
-            painter.hline(self.area.x_range(), neutral, Stroke::new(1., SUBTLE));
+            painter.hline(
+                self.area.x_range(),
+                neutral,
+                Stroke::new(1., themed(SUBTLE)),
+            );
         }
         let hover = ui
             .input(|i| i.pointer.hover_pos())
@@ -188,7 +192,7 @@ impl<'a> Lane<'a> {
                 let right = grid.x(span.last).max(left + 1.);
                 let bounds = Rect::from_x_y_ranges(left..=right, self.area.y_range());
                 if selected {
-                    painter.rect_filled(bounds, 0., INK.gamma_multiply(0.08));
+                    painter.rect_filled(bounds, 0., themed(INK).gamma_multiply(0.08));
                 }
                 let data;
                 let points = if let Some(draft) =
@@ -205,7 +209,12 @@ impl<'a> Lane<'a> {
                             pos2(left.max(self.area.left()), neutral),
                             pos2(right.min(self.area.right()), neutral),
                         ];
-                        painter.extend(Shape::dashed_line(&line, Stroke::new(1., MUTED), 3., 3.));
+                        painter.extend(Shape::dashed_line(
+                            &line,
+                            Stroke::new(1., themed(MUTED)),
+                            3.,
+                            3.,
+                        ));
                     }
                     continue;
                 }
@@ -228,7 +237,7 @@ impl<'a> Lane<'a> {
                         painter.rect_filled(
                             Rect::from_center_size(p, vec2(side, side)),
                             1.,
-                            if hot { AMBER } else { INK },
+                            if hot { themed(AMBER) } else { themed(INK) },
                         );
                     }
                 }
@@ -237,7 +246,7 @@ impl<'a> Lane<'a> {
                     self.y(lane_value(points, span.last - span.onset)),
                 ));
                 let stroke = if selected {
-                    Stroke::new(1.5, INK)
+                    Stroke::new(1.5, themed(INK))
                 } else {
                     Stroke::new(
                         1.25,
@@ -254,11 +263,11 @@ impl<'a> Lane<'a> {
         }) = &editor.lanes.mpe.drag
         {
             let rect = Rect::from_two_pos(*from, *last);
-            painter.rect_filled(rect, 0., AMBER.gamma_multiply(0.14));
+            painter.rect_filled(rect, 0., themed(AMBER).gamma_multiply(0.14));
             painter.rect_stroke(
                 rect,
                 0.,
-                Stroke::new(1., AMBER),
+                Stroke::new(1., themed(AMBER)),
                 eframe::egui::StrokeKind::Inside,
             );
         }

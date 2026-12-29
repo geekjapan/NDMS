@@ -222,20 +222,21 @@ fn export_form_submits_loop_full_and_custom_ranges_to_the_offline_encoder() {
     let tree = edit(&ctx, &mut form, "1", "2.3");
     click(&ctx, &mut form, &tree, "Add a one-bar tail");
     let tree = frame(&ctx, &mut form, vec![]).0;
-    control(&tree, "Estimated output · 4.2 s · ≈ 1.63 MB · one file");
+    // The tail stays at the transport's four beats across the 6/8 marker.
+    control(&tree, "Estimated output · 5.2 s · ≈ 2.02 MB · one file");
     assert_eq!(
         click(&ctx, &mut form, &tree, "Choose destination…"),
         Some(true)
     );
-    let custom = write(&form, Some(84_002..288_000), 203_998);
+    let custom = write(&form, Some(84_002..336_000), 251_998);
     assert_eq!(custom[..155_998], full_pcm[84_002..]);
-    assert_eq!(custom[155_998..], [[0.0; 2]; 48_000]);
+    assert!(custom[155_998..].iter().all(|&frame| frame == [0.0; 2]));
 
     click(&ctx, &mut form, &tree, "Track stems");
     let tree = frame(&ctx, &mut form, vec![]).0;
     control(
         &tree,
-        "Estimated output · 4.2 s · ≈ 1.63 MB · one file per track",
+        "Estimated output · 5.2 s · ≈ 2.02 MB · one file per track",
     );
     control(&tree, "Selected folder");
     assert!(!has(&tree, "New folder name"));
@@ -244,12 +245,12 @@ fn export_form_submits_loop_full_and_custom_ranges_to_the_offline_encoder() {
     let tree = frame(&ctx, &mut form, vec![]).0;
     control(&tree, "New folder name");
     for (format, rate, kbps, estimate) in [
-        (ExportFormat::Wav24, 96_000, 320, "2.45"),
-        (ExportFormat::Wav16, 44_100, 320, "0.75"),
-        (ExportFormat::Flac24, 96_000, 320, "1.59"),
-        (ExportFormat::Flac16, 48_000, 320, "0.53"),
-        (ExportFormat::Mp3, 96_000, 128, "0.07"),
-        (ExportFormat::Mp3, 48_000, 320, "0.17"),
+        (ExportFormat::Wav24, 96_000, 320, "3.02"),
+        (ExportFormat::Wav16, 44_100, 320, "0.93"),
+        (ExportFormat::Flac24, 96_000, 320, "1.97"),
+        (ExportFormat::Flac16, 48_000, 320, "0.66"),
+        (ExportFormat::Mp3, 96_000, 128, "0.08"),
+        (ExportFormat::Mp3, 48_000, 320, "0.21"),
     ] {
         form.draft.options.format = format;
         form.draft.options.sample_rate = rate;
@@ -257,7 +258,7 @@ fn export_form_submits_loop_full_and_custom_ranges_to_the_offline_encoder() {
         let tree = frame(&ctx, &mut form, vec![]).0;
         control(
             &tree,
-            &format!("Estimated output · 4.2 s · ≈ {estimate} MB · one file per track"),
+            &format!("Estimated output · 5.2 s · ≈ {estimate} MB · one file per track"),
         );
     }
 }
@@ -349,7 +350,7 @@ fn export_format_menu_gates_dither_rates_and_mp3_quality() {
 }
 
 #[test]
-fn export_loop_defaults_to_four_bars_in_the_project_meter() {
+fn export_without_a_loop_uses_sixteen_beats_then_the_transport_tail() {
     let document = ProjectDocument::new();
     let mut manifest = document.manifest().clone();
     manifest["transport"]["timeSigNumerator"] = json!(3);
@@ -360,14 +361,14 @@ fn export_loop_defaults_to_four_bars_in_the_project_meter() {
     let workspace = Workspace::new(document, &ctx, false);
     let mut form = ExportForm::new(&workspace);
     let tree = frame(&ctx, &mut form, vec![]).0;
-    control(&tree, "1.1.1 → 5.1.1 · 6.0 s");
+    control(&tree, "1.1.1 → 6.2.1 · 8.0 s");
     assert_eq!(
         click(&ctx, &mut form, &tree, "Choose destination…"),
         Some(true)
     );
     assert_eq!(
         form.draft.options_at(&workspace.song.tempo).range,
-        Some(0..360_000)
+        Some(0..456_000)
     );
 }
 
@@ -394,6 +395,11 @@ fn export_positions_preserve_fractional_beats_across_meter_changes() {
 
 #[test]
 fn export_defaults_write_24_bit_pcm_with_the_actual_release_after_the_song() {
+    check_default_release(4, 4, 102_000, "2.1 s · ≈ 0.61 MB");
+    check_default_release(6, 8, 150_000, "3.1 s · ≈ 0.90 MB");
+}
+
+fn check_default_release(numerator: u8, denominator: u8, frames: usize, estimate: &str) {
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("Pulse.nota");
     fs::create_dir(&source).unwrap();
@@ -404,10 +410,12 @@ fn export_defaults_write_24_bit_pcm_with_the_actual_release_after_the_song() {
     audio.frames[5900] = [0.5, -0.25];
     audio.write_wav(&source.join("input.wav")).unwrap();
     let mut manifest = ProjectDocument::new().manifest().clone();
+    manifest["transport"]["timeSigNumerator"] = json!(numerator);
+    manifest["transport"]["timeSigDenominator"] = json!(denominator);
     manifest["transport"]["loopStart"] = json!(0.0);
     manifest["transport"]["loopEnd"] = json!(0.25);
     manifest["tracks"] = json!([{
-        "type":0, "audioClips":[{"sample":"input.wav", "lengthFrames":6000}],
+        "id":1, "type":0, "audioClips":[{"sample":"input.wav", "lengthFrames":6000}],
         "devices":[{"builtinKind":3}]
     }]);
     fs::write(source.join("project.json"), manifest.to_string()).unwrap();
@@ -421,12 +429,14 @@ fn export_defaults_write_24_bit_pcm_with_the_actual_release_after_the_song() {
     let tree = frame(&ctx, &mut form, vec![]).0;
     control(&tree, "WAV 24-bit PCM");
     control(&tree, "48000 Hz");
-    control(&tree, "Estimated output · 2.1 s · ≈ 0.61 MB · one file");
+    control(&tree, &format!("Estimated output · {estimate} · one file"));
     let mut reference: Option<Vec<[f32; 2]>> = None;
     for (name, n) in [
-        ("Loop", 102_000),
-        ("Full song", 102_000),
+        ("Loop", frames),
+        ("Full song", frames),
+        ("Track stems", frames),
         ("Add a one-bar tail", 6000),
+        ("Stereo mix", 6000),
     ] {
         let tree = frame(&ctx, &mut form, vec![]).0;
         click(&ctx, &mut form, &tree, name);
@@ -435,7 +445,17 @@ fn export_defaults_write_24_bit_pcm_with_the_actual_release_after_the_song() {
             click(&ctx, &mut form, &tree, "Choose destination…"),
             Some(true)
         );
-        let target = root.path().join(format!("{name}.wav"));
+        let mut target = root.path().join(name);
+        let file = match form.draft.mode {
+            files::ExportMode::Mix => {
+                target.set_extension("wav");
+                target.clone()
+            }
+            files::ExportMode::Stems => {
+                fs::create_dir(&target).unwrap();
+                target.join("01 Audio 1.wav")
+            }
+        };
         let options = form.draft.options_at(&workspace.song.tempo);
         let report = form
             .draft
@@ -447,7 +467,7 @@ fn export_defaults_write_24_bit_pcm_with_the_actual_release_after_the_song() {
                 &AtomicBool::new(false),
             )
             .unwrap();
-        let actual = ndms_import::decode_with_metadata(&target).unwrap();
+        let actual = ndms_import::decode_with_metadata(&file).unwrap();
         assert_eq!(actual.wav_encoding, Some(ndms_media::WavEncoding::Pcm24));
         assert_eq!(actual.metadata.sample_rate, RATE);
         assert_eq!(actual.audio.frames.len(), n, "{name}");
