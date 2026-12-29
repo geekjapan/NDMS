@@ -185,6 +185,7 @@ impl Editor {
         let device_edits = cards.editable;
         let cv_readback = cards.cv_readback;
         let scope = selected.filter(|_| self.view == View::Track);
+        let view_changed = self.scope.is_some() != scope.is_some();
         let scope_changed = self.scope != scope;
         if scope_changed {
             self.scope = scope;
@@ -192,10 +193,11 @@ impl Editor {
             self.cv = cv::Editor::default();
             self.focused = None;
         }
-        let graph_changed = self
-            .projection
-            .as_ref()
-            .is_none_or(|(old, _)| *old != stamp);
+        let graph_changed = view_changed
+            || self
+                .projection
+                .as_ref()
+                .is_none_or(|(old, _)| *old != stamp);
         if graph_changed {
             if self
                 .projection
@@ -212,7 +214,7 @@ impl Editor {
             }
             self.patch = None;
             self.cv = cv::Editor::default();
-            let graph = Graph::read(session, strips);
+            let graph = Graph::project(session, strips, scope.is_none());
             self.cv_scopes.retain(&graph.nodes);
             self.projection = Some((stamp, graph));
         }
@@ -522,6 +524,18 @@ impl Editor {
                         theme::readable(13.0),
                         theme::INK,
                     );
+                    if let Some(detail) = graph.rack_details.get(&node.id) {
+                        header_response
+                            .clone()
+                            .on_hover_text(format!("{} · {detail}", node.title));
+                        painter.with_clip_rect(rect.shrink(5.)).text(
+                            rect.left_bottom() + egui::vec2(9., -13.),
+                            Align2::LEFT_CENTER,
+                            detail,
+                            theme::readable(11.0),
+                            theme::MUTED,
+                        );
+                    }
                     for step in [5.0, 9.0, 13.0] {
                         painter.line_segment(
                             [
