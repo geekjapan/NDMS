@@ -500,6 +500,11 @@ impl Processor for Chorus {
                 self.hp_state = [[0.; 2]; 2];
                 self.lp_state = [0.; 2];
             }
+            2 => {
+                if let Some(meter) = &mut self.meter {
+                    meter.peaks = [0.; 3];
+                }
+            }
             _ => return false,
         }
         self.sleep = Sleep::default();

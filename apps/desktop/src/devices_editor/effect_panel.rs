@@ -209,6 +209,7 @@ fn live_actions(ui: &mut Ui, kind: u32, panel: &mut Panel<'_>, compact: bool) {
                 (14, 0) => "Peaks",
                 (14, 1) => "Loudness",
                 (23..=25, 1) => "Clear",
+                (9, 1) | (23..=25, 2) => "Reset meters",
                 _ => "Reset",
             };
             if ui.button(label).on_hover_text(*description).clicked() {

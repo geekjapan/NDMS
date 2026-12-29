@@ -561,6 +561,11 @@ impl<const PHASER: bool> Processor for Sweep<PHASER> {
                 Kernel::Comb(line) => line.reset(),
                 Kernel::AllPass { memory, .. } => *memory = [[0.; 12]; 2],
             },
+            2 => {
+                if let Some(meter) = &mut self.meter {
+                    meter.peaks = [0.; 3];
+                }
+            }
             _ => return false,
         }
         self.sleep = Sleep::default();

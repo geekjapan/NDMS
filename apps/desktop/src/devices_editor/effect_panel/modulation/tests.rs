@@ -240,3 +240,72 @@ fn narrow_two_cycle_graphs_publish_live_markers_from_the_dsp() {
         );
     }
 }
+
+#[test]
+fn meter_buttons_clear_only_the_four_modulation_peak_holds() {
+    use crate::devices_editor::effect_panel::{
+        Request,
+        tests::{click, frame_with_request},
+    };
+    for (kind, reset) in [(9, 1), (23, 2), (24, 2), (25, 2)] {
+        let song = session(kind);
+        let card = &song.document().manifest()["tracks"][0]["devices"][0];
+        let mut effect = Effect::prepare(card, 48_000, 128).unwrap();
+        let mut reference = Effect::prepare(card, 48_000, 128).unwrap();
+        let observer = effect.enable_observation().unwrap();
+        let sender = effect.enable_actions().unwrap();
+        let ctx = test_context();
+        let draw =
+            |events| frame_with_request(&ctx, &song, events, 700.0, Some((48_000.0, &observer)));
+        let process = |effect: &mut Effect, block: u64| {
+            let mut pcm = [[0.; 2]; 128];
+            if block == 0 {
+                pcm[0] = [1.0, -1.0];
+            }
+            effect.process(
+                &mut pcm,
+                ProcessContext {
+                    start_frame: block * 128,
+                    beat: block as f64 * 128. / 24000.,
+                    bpm: 120.,
+                    playing: true,
+                    beats_per_bar: 4.,
+                    sidechain: None,
+                },
+            );
+            pcm
+        };
+        assert_eq!(process(&mut effect, 0), process(&mut reference, 0));
+        let mut scope = [0.; 32];
+        assert_eq!(observer.read_scope(&mut scope), 32);
+        assert_eq!(scope[0], 0.);
+        let pos = text_position(&draw(vec![]).0.shapes, "Reset meters");
+        let (_, edits, request) = draw(click(
+            pos,
+            egui::PointerButton::Primary,
+            egui::Modifiers::NONE,
+        ));
+        assert!(edits.is_empty());
+        let Some(Request::DeviceAction(action)) = request else {
+            panic!("missing reset on {kind}");
+        };
+        assert_eq!(action.id, reset);
+        assert!(ndms_effects::accepts_live_action(kind, action));
+        assert!(sender.enqueue(action.id as i32, action.index, action.value));
+        assert!(!sender.enqueue(reset as i32 + 1, 0, 0.));
+        for block in 1..12 {
+            assert_eq!(process(&mut effect, block), process(&mut reference, block));
+            observer.read_scope(&mut scope);
+            assert_eq!(scope[0], -120.);
+            if block == 1 && kind == 9 {
+                assert_eq!(&scope[1..3], &[-120.; 2]);
+            }
+        }
+    }
+    for kind in [2, 3, 7, 11] {
+        let mut fx =
+            Effect::prepare(&serde_json::json!({"builtinKind": kind}), 48_000, 128).unwrap();
+        assert!(!fx.enable_actions().unwrap().enqueue(2, 0, 0.));
+        assert_eq!(ndms_effects::builtin_actions(kind).len(), 2);
+    }
+}

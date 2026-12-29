@@ -12,7 +12,7 @@ pub fn builtin_actions(kind: u32) -> &'static [&'static str] {
         3 => &["Clear the delay loop", "Reset the delay"],
         4 => &["", "Reset meters"],
         7 => &["Restart the LFO", "Reset the envelope"],
-        9 => &["Restart the LFO"],
+        9 => &["Restart the LFO", "Reset meters"],
         10 => &["Reset analysis", "Start or cancel learning (intArg 1 or 2)"],
         11 => &["Reset the repeat", "Trigger a repeat"],
         14 => &["Reset peaks", "Reset loudness"],
@@ -20,7 +20,7 @@ pub fn builtin_actions(kind: u32) -> &'static [&'static str] {
             "Restart the loudness measurement",
             "Match the input to the target in Manual mode",
         ],
-        23..=25 => &["Restart the LFO", "Clear feedback"],
+        23..=25 => &["Restart the LFO", "Clear feedback", "Reset meters"],
         _ => &[],
     }
 }

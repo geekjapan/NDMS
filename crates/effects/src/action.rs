@@ -106,11 +106,9 @@ impl ActionQueue {
 
 pub(crate) fn effect_filter(effect: &str) -> Option<fn(u32, i32) -> bool> {
     Some(match effect {
-        "auto-pan" => |id, _| id == 0,
+        "chorus" | "flanger" | "phaser" => |id, _| id <= 2,
         "utility" => |id, _| id == 1,
-        "delay" | "reverb" | "auto-filter" | "chorus" | "flanger" | "phaser" | "beat-repeat" => {
-            |id, _| id <= 1
-        }
+        "delay" | "reverb" | "auto-filter" | "auto-pan" | "beat-repeat" => |id, _| id <= 1,
         "shutter" => |id, index| matches!((id, index), (0, 0) | (1, 0..=2)),
         "auto-shift" => |id, index| id == 0 || (id == 1 && matches!(index, 1 | 2)),
         _ => return None,
