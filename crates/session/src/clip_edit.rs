@@ -116,23 +116,7 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
             if points.is_empty() {
                 data.remove(field);
             } else {
-                let previous = data
-                    .get(field)
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|row| {
-                        let point = ClipEnvelopePoint {
-                            beat: row["beat"].as_f64().unwrap_or(0.0),
-                            value: row["value"].as_f64()?,
-                            curve: row["curve"].as_f64().unwrap_or(0.0),
-                        };
-                        Some((point, row))
-                    });
-                let values = ClipEnvelopePoint::match_occurrences(points, previous)
-                    .zip(points)
-                    .map(|(row, point)| row.cloned().unwrap_or_else(|| json!(point)))
-                    .collect();
+                let values = saved_envelope(data.get(field), points)?;
                 data.insert(field.into(), Value::Array(values));
             }
         }
@@ -218,6 +202,102 @@ pub(crate) fn trim_arrangement(
         ClipKind::Midi => trim_midi(edit.clip_mut(pos)?, start, Some(length)),
         ClipKind::Audio => trim_audio(edit, pos, start, length),
     }
+}
+
+// The command carries only the three editable numbers. Keep the original
+// row when editing levels or bends in place, including either side of a jump.
+// For a move, unchanged neighbours may fall between the moved points.
+fn saved_envelope(
+    previous: Option<&Value>,
+    points: &[ClipEnvelopePoint],
+) -> Result<Vec<Value>, SessionError> {
+    let previous: Vec<_> = previous
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            let point = ClipEnvelopePoint {
+                beat: row["beat"].as_f64().unwrap_or(0.0),
+                value: row["value"].as_f64()?,
+                curve: row["curve"].as_f64().unwrap_or(0.0),
+            };
+            Some((point, row))
+        })
+        .collect();
+    let mut rows = vec![None; points.len()];
+    if previous.len() == points.len()
+        && previous
+            .iter()
+            .zip(points)
+            .all(|((old, _), next)| old.beat == next.beat)
+    {
+        for (slot, (_, row)) in rows.iter_mut().zip(&previous) {
+            *slot = Some(*row);
+        }
+    } else {
+        let mut used = vec![false; previous.len()];
+        let originals = previous.iter().enumerate().map(|(i, (p, _))| (*p, i));
+        for (slot, found) in rows
+            .iter_mut()
+            .zip(ClipEnvelopePoint::match_occurrences(points, originals))
+        {
+            if let Some(i) = found {
+                *slot = Some(previous[i].1);
+                used[i] = true;
+            }
+        }
+        let remaining = previous
+            .iter()
+            .zip(used)
+            .filter_map(|(row, used)| (!used).then_some(row));
+        let indices = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, row)| row.is_none().then_some(i))
+            .collect::<Vec<_>>();
+        // A group moves together and its relative order is stable. Do not
+        // attach a deleted point's extensions to a newly inserted copy.
+        if previous.len() == points.len()
+            && indices
+                .iter()
+                .zip(remaining.clone())
+                .all(|(&i, (p, _))| points[i].value == p.value && points[i].curve == p.curve)
+        {
+            for (i, (_, row)) in indices.into_iter().zip(remaining) {
+                rows[i] = Some(*row);
+            }
+        } else {
+            // Adding a step can also straighten the preceding bend.
+            let at = |beat| ClipEnvelopePoint {
+                beat,
+                value: 0.,
+                curve: 0.,
+            };
+            let beats = indices
+                .iter()
+                .map(|&i| at(points[i].beat))
+                .collect::<Vec<_>>();
+            let original = remaining.map(|(p, row)| (at(p.beat), *row));
+            for (i, row) in indices
+                .into_iter()
+                .zip(ClipEnvelopePoint::match_occurrences(&beats, original))
+            {
+                rows[i] = row;
+            }
+        }
+    }
+    rows.into_iter()
+        .zip(points)
+        .map(|(row, point)| {
+            let Some(mut row) = row.cloned() else {
+                return Ok(json!(point));
+            };
+            set_number(&mut row, "beat", point.beat, 0.)?;
+            set_number(&mut row, "value", point.value, 0.)?;
+            set_number(&mut row, "curve", point.curve, 0.)?;
+            Ok(row)
+        })
+        .collect()
 }
 
 fn validate_midi_right_edge(clip: &Value, length: f64) -> Result<(), SessionError> {
