@@ -87,10 +87,9 @@ fn point_x(rect: Rect, i: usize, count: usize) -> f32 {
 }
 
 fn plot_label(p: &Painter, rect: Rect, anchor: Align2, value: &str) {
-    // NotaGraph.cs:39-40, ShutterViews.cs:190
+    // NotaGraph.cs:39-40
     let ink = role(match anchor {
         Align2::LEFT_TOP => "TextMuted",
-        Align2::RIGHT_TOP => "TextTertiary",
         _ => "TextAxis",
     });
     p.text(
@@ -203,7 +202,16 @@ pub(super) fn signal(ui: &mut Ui, panel: &mut Panel<'_>, height: f32) {
     };
     plot_label(&p, plot.rect, Align2::LEFT_TOP, name);
     if rect.width() >= 148.0 {
-        plot_label(&p, plot.rect, Align2::RIGHT_TOP, "In · Out");
+        // ShutterViews.cs:190
+        let mut legend = egui::text::LayoutJob::default();
+        for (text, token) in [("In · ", "TextTertiary"), ("Out", "VizInk")] {
+            let format = egui::TextFormat::simple(FontId::monospace(9.0), role(token));
+            legend.append(text, 0.0, format);
+        }
+        let legend = p.layout_job(legend);
+        let corner = plot.rect.shrink(4.0).right_top();
+        let at = Align2::RIGHT_TOP.anchor_size(corner, legend.size()).min;
+        p.galley(at, legend, role("TextTertiary"));
     }
     let window = format!("−{}", WINDOW_NAMES[window_index(scope)]);
     plot_label(&p, plot.rect, Align2::LEFT_BOTTOM, &window);
@@ -257,8 +265,8 @@ pub(super) fn meters(ui: &mut Ui, panel: &Panel<'_>) {
     ui.group(|ui| {
         ui.horizontal_wrapped(|ui| {
             ui.colored_label(
-                // ShutterDeviceBody.cs:624
-                role(if data[4] >= 0.5 {
+                // ShutterDeviceBody.cs:619-624
+                role(if matches!(data[5] as usize, 1 | 3 | 4) {
                     "AccentBright"
                 } else {
                     "TextPrimary"
