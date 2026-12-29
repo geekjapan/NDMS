@@ -4,7 +4,7 @@
 mod voices;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering::*},
@@ -37,11 +37,12 @@ struct Gate {
     enabled: AtomicBool,
     stop: AtomicBool,
     failed: AtomicBool,
-    replacement: Mutex<Option<Vec<Route>>>,
+    replacements: Mutex<VecDeque<Vec<Route>>>,
 }
 
 #[derive(Default)]
 struct Status {
+    channel: u8,
     epoch: AtomicU64,
     dropped: AtomicU64,
 }
@@ -102,6 +103,10 @@ impl ExternalMidiOutput for Source {
         }
     }
 
+    fn route_identity(&self) -> Option<*const ()> {
+        Some(Arc::as_ptr(&self.status).cast())
+    }
+
     fn flush_at_loop_boundary(&mut self) {
         let due = self.clock.wall_boundary();
         self.enqueue(
@@ -122,7 +127,9 @@ impl ExternalMidiOutput for Source {
 }
 
 struct Route {
-    queue: Consumer<Timed>,
+    // Each graph owns a separate SPSC producer. Finish the preceding callback's
+    // queue before reading events published by the new graph on the same route.
+    queues: Vec<Consumer<Timed>>,
     status: Arc<Status>,
     seen: u64,
     pending: Option<Timed>,
@@ -131,9 +138,13 @@ struct Route {
 }
 
 impl Route {
+    fn pop(&mut self) -> Option<Timed> {
+        self.queues.iter_mut().find_map(|q| q.pop().ok())
+    }
+
     fn next(&mut self, now: Instant) -> Option<(Instant, u8)> {
         for _ in 0..256 {
-            let message = self.pending.take().or_else(|| self.queue.pop().ok())?;
+            let message = self.pending.take().or_else(|| self.pop())?;
             if self.seen != message.epoch {
                 if self.status.epoch.load(Acquire) == message.epoch {
                     self.pending = Some(message);
@@ -208,13 +219,32 @@ impl ExternalMidiSink {
         routes: impl IntoIterator<Item = (usize, u8)>,
     ) {
         self.tracks.clear();
+        self.continue_routes(renderer, clock, routes);
+    }
+
+    /// For a routing edit with unchanged track identities and the same render clock.
+    pub fn continue_routes(
+        &mut self,
+        renderer: &mut Renderer,
+        clock: Arc<ExternalMidiClock>,
+        routes: impl IntoIterator<Item = (usize, u8)>,
+    ) {
+        let mut previous = std::mem::take(&mut self.tracks);
         let mut ready = Vec::new();
         for (track, channel) in routes
             .into_iter()
             .filter(|(_, channel)| *channel <= 16)
             .take(32)
         {
-            let status = Arc::new(Status::default());
+            let status = previous
+                .remove(&track)
+                .filter(|s| s.channel == channel)
+                .unwrap_or_else(|| {
+                    Arc::new(Status {
+                        channel,
+                        ..Default::default()
+                    })
+                });
             let (queue, consumer) = RingBuffer::new(4096);
             let source = Source {
                 queue,
@@ -225,7 +255,7 @@ impl ExternalMidiSink {
             if renderer.connect_external_midi(track, Box::new(source)) {
                 self.tracks.insert(track, status.clone());
                 ready.push(Route {
-                    queue: consumer,
+                    queues: vec![consumer],
                     status,
                     seen: 0,
                     pending: None,
@@ -237,7 +267,7 @@ impl ExternalMidiSink {
         if !ready.is_empty() {
             renderer.bind_external_midi_clock(clock, true);
         }
-        *self.gate.replacement.lock().unwrap() = Some(ready);
+        self.gate.replacements.lock().unwrap().push_back(ready);
         self.worker.as_ref().unwrap().thread().unpark();
     }
 
@@ -355,10 +385,10 @@ impl<P: ExternalMidiPort> Device<P> {
         }
     }
 
-    fn flush(&mut self, gate: &Gate, routes: &mut [Route], all: bool) {
+    fn flush(&mut self, gate: &Gate, routes: &mut [Route], retire: impl Fn(&Route) -> bool) {
         for route in &mut *routes {
             let epoch = route.status.epoch.load(Acquire);
-            if all || epoch != route.seen {
+            if retire(route) || epoch != route.seen {
                 route.pending = route.pending.filter(|message| message.epoch == epoch);
                 route.seen = epoch;
                 if let Some(port) = &mut self.output
@@ -436,9 +466,23 @@ fn dispatch<P: ExternalMidiPort>(gate: &Gate, mut open: impl FnMut() -> Option<P
     let mut routes = Vec::new();
     let mut fixed = 1;
     while !gate.stop.load(Acquire) {
-        let next = gate.replacement.lock().unwrap().take();
-        device.flush(gate, &mut routes, next.is_some());
-        if let Some(next) = next {
+        let next = gate.replacements.lock().unwrap().pop_front();
+        device.flush(gate, &mut routes, |old| {
+            next.as_ref()
+                .is_some_and(|new| !new.iter().any(|r| Arc::ptr_eq(&old.status, &r.status)))
+        });
+        if let Some(mut next) = next {
+            for new in &mut next {
+                if let Some(i) = routes
+                    .iter()
+                    .position(|r| Arc::ptr_eq(&r.status, &new.status))
+                {
+                    let mut old = routes.swap_remove(i);
+                    old.queues.retain(|q| !q.is_abandoned() || !q.is_empty());
+                    old.queues.append(&mut new.queues);
+                    *new = old;
+                }
+            }
             routes = next;
             fixed = routes
                 .iter()
@@ -449,7 +493,7 @@ fn dispatch<P: ExternalMidiPort>(gate: &Gate, mut open: impl FnMut() -> Option<P
         device.drain(gate, &mut routes, fixed, &mut open);
         thread::park_timeout(IDLE);
     }
-    device.flush(gate, &mut routes, true);
+    device.flush(gate, &mut routes, |_| true);
 }
 
 #[cfg(test)]

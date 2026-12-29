@@ -177,7 +177,7 @@ fn switching_and_undo_release_only_on_the_previous_port_and_saved_routes_require
     let log = playback.capture_external_midi();
     let route = |p: &mut Playback, s: &ProjectSession| {
         let mut graph = Renderer::prepare(s.document(), 48_000).unwrap();
-        p.external_midi.attach(s, &mut graph).unwrap();
+        p.external_midi.attach(s, &mut graph, false).unwrap();
         p.external_midi.playing(true);
         graph.process(&mut [[0.; 2]; 128]);
         graph
@@ -318,7 +318,10 @@ fn hosted_attachment_keeps_sending_after_the_previous_audio_span() {
     let log = playback.capture_external_midi();
     playback.set_midi_output_enabled(&session, Some(&inventory()), 2, true);
     let mut first = Renderer::prepare(session.document(), 48_000).unwrap();
-    playback.external_midi.attach(&session, &mut first).unwrap();
+    playback
+        .external_midi
+        .attach(&session, &mut first, false)
+        .unwrap();
     playback.external_midi.playing(true);
     first.process(&mut [[0.; 2]; 128]);
     until(|| !log.lock().unwrap().is_empty());
@@ -352,4 +355,36 @@ fn hosted_attachment_keeps_sending_after_the_previous_audio_span() {
             (2, 0x2082_4600)
         ]
     );
+}
+
+#[test]
+fn routing_mute_keeps_the_other_port_playing_without_retriggering() {
+    let ctx = Context::default();
+    let mut session = session();
+    let mut playback = Playback::default();
+    let log = playback.capture_external_midi();
+    for id in [2, -7] {
+        playback.set_midi_output_enabled(&session, Some(&inventory()), id, true);
+    }
+    playback
+        .prepare_test_output(&ctx, &session, Some(0.))
+        .unwrap();
+    wait_for_graph(&mut playback, &ctx, &mut session);
+    until(|| log.lock().unwrap().len() == 2);
+    let track = session.track_id(0).unwrap();
+    session
+        .apply_manual(session.stamp(), &[Command::SetMute { track, value: true }])
+        .unwrap();
+    playback.update_graph_for_change(&ctx, &session, super::super::GraphChange::Routing);
+    wait_for_graph(&mut playback, &ctx, &mut session);
+    until(|| log.lock().unwrap().contains(&(2, 0x2082_3c00)));
+    let mut words = log.lock().unwrap().clone();
+    words.sort_unstable();
+    assert_eq!(
+        words,
+        [(-7, 0x209f_3e7f), (2, 0x2082_3c00), (2, 0x2092_3c7f)]
+    );
+    playback.stop();
+    until(|| log.lock().unwrap().contains(&(-7, 0x208f_3e00)));
+    assert_eq!(log.lock().unwrap().len(), 4);
 }

@@ -2601,7 +2601,6 @@ impl Playback {
         }
         let previous_release = self.routing_release.take();
         self.withdraw_device_action();
-        self.external_midi.playing(false);
         // Unpublished revisions are folded into this graph even when their preparation failed.
         let routing_pending = self.pending.as_ref().is_some_and(|job| {
             job.hosted_attach.is_none()
@@ -2644,6 +2643,9 @@ impl Playback {
             } else {
                 GraphChange::Replace
             };
+        }
+        if !change.continues_midi_routes() {
+            self.external_midi.playing(false);
         }
         self.unpublished_non_routing_edit = (change != GraphChange::Routing).then_some(change);
         self.hosted_permissions
@@ -2909,9 +2911,15 @@ impl Playback {
         // A hosted attach inherits the live MIDI route at the callback boundary.
         if hosted_attach.is_some() {
             self.external_midi.inherit_clock(&mut renderer);
-        } else if let Err(error) = self.external_midi.attach(session, &mut renderer) {
-            self.setup_failed(format!("External MIDI output could not start: {error}"));
-            return;
+        } else {
+            let continuing = matches!(destination, GraphDestination::Publish { change, .. } if change.continues_midi_routes());
+            if let Err(error) = self
+                .external_midi
+                .attach(session, &mut renderer, continuing)
+            {
+                self.setup_failed(format!("External MIDI output could not start: {error}"));
+                return;
+            }
         }
         let hybrid_observer = observer.map(|observer| (target, observer));
         let track_peaks = Some((target, renderer.observe_track_peaks()));

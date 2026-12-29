@@ -8,7 +8,16 @@ use ndms_io::{ExternalMidiSink, MidiInventory, MidiPortInfo};
 use ndms_session::{ProjectSession, external_midi_route};
 use serde_json::Value;
 
-use super::Playback;
+use super::{GraphChange, Playback};
+
+impl GraphChange {
+    pub(super) fn continues_midi_routes(self) -> bool {
+        matches!(
+            self,
+            Self::Routing | Self::SessionGates | Self::SessionSlotLength(_)
+        )
+    }
+}
 
 type Permission = (u64, i32);
 
@@ -136,6 +145,7 @@ impl Output {
         &mut self,
         session: &ProjectSession,
         renderer: &mut Renderer,
+        continue_routes: bool,
     ) -> std::io::Result<()> {
         self.graph_dirty = false;
         let current = session.stamp().generation;
@@ -145,7 +155,9 @@ impl Output {
         if !self.enabled() {
             return Ok(());
         }
-        self.clock = Arc::default();
+        if !continue_routes {
+            self.clock = Arc::default();
+        }
         let mut approved = self.local.clone();
         approved.extend(self.mcp.filter(|(generation, _)| *generation == current));
         for key @ (_, id) in approved {
@@ -166,7 +178,11 @@ impl Output {
                     entry.insert(sink)
                 }
             };
-            sink.attach(renderer, self.clock.clone(), routes);
+            if continue_routes {
+                sink.continue_routes(renderer, self.clock.clone(), routes);
+            } else {
+                sink.attach(renderer, self.clock.clone(), routes);
+            }
         }
         Ok(())
     }
