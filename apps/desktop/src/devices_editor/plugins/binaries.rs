@@ -238,7 +238,7 @@ impl BinaryInspector {
             if session.is_some_and(|session| matches_selection(session, request)) {
                 self.finish_scan(request, binary, result);
             } else if let Err(error) = result
-                && session.is_some_and(|session| session.track_index(request.track).is_some())
+                && session.is_some_and(|session| owner_exists(session, request.track))
             {
                 self.scan_error(request, &binary, error);
             }
@@ -691,7 +691,11 @@ impl BinaryInspector {
 }
 
 fn matches_selection(session: &ProjectSession, request: BinarySelection) -> bool {
-    session.stamp() == request.stamp && session.track_index(request.track).is_some()
+    session.stamp() == request.stamp && owner_exists(session, request.track)
+}
+
+fn owner_exists(session: &ProjectSession, track: TrackId) -> bool {
+    track == TrackId::MASTER || session.track_index(track).is_some()
 }
 
 fn scan(
@@ -846,12 +850,13 @@ impl crate::devices_editor::DeviceEditor {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 impl super::PluginInspector {
-    pub(in crate::devices_editor) fn seed_reviewed_test_instrument(
+    pub(in crate::devices_editor) fn seed_reviewed_test_plugin(
         &mut self,
         generation: u64,
         plugin: PluginId,
+        instrument: bool,
         binary: ApprovedBinary,
     ) {
         self.binaries.generation = Some(generation);
@@ -865,7 +870,7 @@ impl super::PluginInspector {
                     vendor: None,
                     category: None,
                     version: 1,
-                    instrument: true,
+                    instrument,
                 },
                 binary,
             ),

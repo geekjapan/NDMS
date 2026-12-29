@@ -7,7 +7,8 @@ use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, RackEdit, Stam
 use crate::{settings::Language, theme};
 
 use super::{
-    Card, Chain, DeviceEditor, array, card_name, find_card, kind, mosaic, stage_values, track_name,
+    Card, Chain, DeviceEditor, array, card_name, device_owner, find_card, kind, mosaic,
+    stage_values,
 };
 
 mod child;
@@ -39,15 +40,14 @@ impl Target {
         }
     }
 
-    fn resolve(self, session: &ProjectSession) -> Option<(Card<'_>, usize, &serde_json::Value)> {
+    fn resolve(self, session: &ProjectSession) -> Option<(Card<'_>, String, &serde_json::Value)> {
         if self.generation != session.stamp().generation {
             return None;
         }
-        let index = session.track_index(self.track)?;
-        let node = array(&session.document().manifest()["tracks"]).get(index)?;
+        let (node, name) = device_owner(session, self.track)?;
         Some((
             find_card(session, self.track, node, self.device)?,
-            index,
+            name,
             node,
         ))
     }
@@ -318,7 +318,7 @@ impl DeviceEditor {
             EditorLocation::Detached { target, focus_dock } => (target, focus_dock),
         };
         let tracks = array(&session.document().manifest()["tracks"]);
-        let Some((card, index, node)) = target.resolve(session) else {
+        let Some((card, track_name, node)) = target.resolve(session) else {
             self.close_window();
             ctx.request_repaint();
             return;
@@ -346,7 +346,6 @@ impl DeviceEditor {
             ctx.request_repaint();
             return;
         }
-        let track_name = track_name(node, index);
         let (name, location, stage, builtin) = match child_page {
             Some((page, _)) => (
                 &page.name,

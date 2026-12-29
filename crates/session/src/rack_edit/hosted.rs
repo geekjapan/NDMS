@@ -7,9 +7,8 @@ use ndms_racks::{Child, Payload, RackKind, RackState};
 use serde_json::Value;
 
 use crate::{
-    DeviceId, DeviceKind, ProjectSession, RackEdit, SessionError, TrackId, device,
-    edit::Candidate,
-    identity::{DevicePosition, Identities as SessionIdentities},
+    DeviceId, DeviceKind, ProjectSession, RackEdit, SessionError, TrackId, device::Location,
+    edit::Candidate, identity::Identities as SessionIdentities,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -116,7 +115,8 @@ pub(crate) fn activate(
 
 #[derive(Clone)]
 pub struct RackHostedPosition {
-    pub track: usize,
+    /// `None` is Master.
+    pub track: Option<usize>,
     pub rack_slot: Option<usize>,
     pub address: RackHostedAddress,
     pub bypassed: bool,
@@ -125,7 +125,8 @@ pub struct RackHostedPosition {
 
 #[derive(Clone)]
 pub struct RackEffectPosition {
-    pub track: usize,
+    /// `None` is Master.
+    pub track: Option<usize>,
     pub rack_slot: usize,
     pub chain: usize,
     pub slot: usize,
@@ -147,6 +148,10 @@ impl RackEffectPosition {
 }
 
 impl ProjectSession {
+    fn rack_owner(&self, track: Option<usize>) -> Option<TrackId> {
+        track.map_or(Some(TrackId::MASTER), |track| self.track_id(track))
+    }
+
     /// Identical children can trade places without changing any serialized bytes.
     pub fn custom_rack_layout(&self, rack: DeviceId) -> u64 {
         self.current
@@ -159,7 +164,7 @@ impl ProjectSession {
     pub fn rack_effect_id(&self, rack: DeviceId, chain: usize, slot: usize) -> Option<DeviceId> {
         let (position, _) =
             hosted_rack_identities(self.document().manifest(), &self.current.ids, rack)?;
-        (position.kind == DeviceKind::Audio).then_some(())?;
+        (position.kind() == DeviceKind::Audio).then_some(())?;
         self.rack_hosted_id(rack, RackHostedAddress::direct_effect(chain, slot))
     }
 
@@ -200,7 +205,7 @@ impl ProjectSession {
             device,
             plugin,
         )?;
-        (self.track_id(leaf.track) == Some(track)).then_some(leaf)
+        (self.rack_owner(leaf.track) == Some(track)).then_some(leaf)
     }
 
     pub fn hosted_rack_effect(
@@ -217,7 +222,7 @@ impl ProjectSession {
             effect,
             plugin,
         )?;
-        (self.track_id(leaf.track) == Some(track)).then_some(leaf)
+        (self.rack_owner(leaf.track) == Some(track)).then_some(leaf)
     }
 }
 
@@ -254,10 +259,10 @@ fn hosted_position(
         .children
         .iter()
         .find(|(_, leaf)| leaf.id == device && leaf.plugin == plugin)?;
-    let node = device::node(manifest, position);
+    let node = position.node(manifest);
     Some(RackHostedPosition {
-        track: position.track,
-        rack_slot: (position.kind == DeviceKind::Audio).then_some(position.index),
+        track: position.track().ok().map(|position| position.track),
+        rack_slot: (position.kind() == DeviceKind::Audio).then_some(position.index()),
         address,
         bypassed: leaf.bypassed || node["bypassed"] == true,
         state: leaf.state.clone(),
@@ -268,16 +273,16 @@ fn hosted_rack_identities<'a>(
     manifest: &Value,
     ids: &'a SessionIdentities,
     rack: DeviceId,
-) -> Option<(DevicePosition, &'a Identities)> {
-    let position = ids.device_position(rack)?;
-    let node = device::node(manifest, position);
+) -> Option<(Location, &'a Identities)> {
+    let position = Location::resolve(ids, rack).ok()?;
+    let node = position.node(manifest);
     let identities = ids.1.get(&rack)?;
-    (is_rack(position, node) && node["state"].as_str() == identities.reference.as_deref())
+    (is_rack(position.kind(), node) && node["state"].as_str() == identities.reference.as_deref())
         .then_some((position, identities))
 }
 
-fn is_rack(position: DevicePosition, node: &Value) -> bool {
-    match position.kind {
+fn is_rack(kind: DeviceKind, node: &Value) -> bool {
+    match kind {
         DeviceKind::Audio => node["builtinKind"] == 5,
         DeviceKind::Instrument => matches!(node["kind"].as_i64(), Some(3 | 4)),
         DeviceKind::Midi => false,
@@ -295,8 +300,8 @@ pub(crate) fn set_state(
 ) -> Result<bool, SessionError> {
     let stale = || SessionError::InvalidEdit("rack plug-in state changed since it was captured");
     let identities = batch.ids.1.get(&rack).ok_or_else(stale)?;
-    let position = device::position(batch, rack)?;
-    if device::get(batch, position)["state"].as_str() != identities.reference.as_deref() {
+    let position = Location::resolve(&batch.ids, rack)?;
+    if position.node(&batch.manifest)["state"].as_str() != identities.reference.as_deref() {
         return Err(stale());
     }
     let (&address, _) = identities
@@ -322,7 +327,7 @@ pub(crate) fn set_state(
 pub(crate) fn update(
     batch: &mut Candidate<'_>,
     rack: DeviceId,
-    position: device::Location,
+    position: Location,
     previous: Option<&str>,
     root: &RackState,
     change: Option<(Option<usize>, &RackEdit)>,
@@ -549,9 +554,10 @@ pub(crate) fn prune(batch: &mut Candidate<'_>) {
         .1
         .iter()
         .filter_map(|(id, identities)| {
-            let current = batch.ids.device_position(*id).is_some_and(|position| {
-                let node = device::get(batch, position);
-                is_rack(position, node) && node["state"].as_str() == identities.reference.as_deref()
+            let current = Location::resolve(&batch.ids, *id).is_ok_and(|position| {
+                let node = position.node(&batch.manifest);
+                is_rack(position.kind(), node)
+                    && node["state"].as_str() == identities.reference.as_deref()
             });
             (!current).then_some(*id)
         })

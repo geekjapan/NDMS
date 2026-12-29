@@ -1850,3 +1850,66 @@ fn f1613_drops_fill_the_first_sixteen_drum_pads_then_need_a_named_pad() {
         assert_eq!(pads(&app), (36..52).collect::<Vec<_>>());
     }
 }
+
+#[test]
+fn f1659_master_rack_chains_accept_effect_drops_and_keep_master_selected() {
+    use device_drop::{RackPlacement, RackTarget, Request, Source, Target};
+    use ndms_racks::RackKind;
+    let ctx = context();
+    let mut app = desktop(
+        &ctx,
+        json!({"formatVersion":39,"tracks":[{"type":0}],"master":{"devices":[{"builtinKind":5}]}}),
+        Tab::AudioEffects,
+    );
+    let plugin = PluginId::Vst3([77; 16]);
+    app.device_editor.palette_catalog_fixture = vec![PluginDescriptor {
+        id: plugin,
+        name: "Fixture FX".into(),
+        instrument: false,
+        sidechain: None,
+        vendor: None,
+        category: None,
+        version: 1,
+    }];
+    let rack = session(&app)
+        .device_id(TrackId::MASTER, DeviceKind::Audio, 0)
+        .unwrap();
+    let before = session(&app).rack_state(rack).unwrap();
+    for (source, placement) in [
+        (
+            Source::Plugin(DeviceKind::Audio, plugin, "Fixture FX".into()),
+            RackPlacement::NewChain { pad: None },
+        ),
+        (
+            Source::Builtin(DeviceKind::Audio, 1),
+            RackPlacement::Chain(0),
+        ),
+    ] {
+        source.queue(
+            &ctx,
+            session(&app).stamp(),
+            Target::Rack {
+                track: TrackId::MASTER,
+                rack: RackTarget {
+                    device: rack,
+                    outer_chain: None,
+                    kind: RackKind::Audio,
+                    placement,
+                },
+            },
+        );
+        app.browser_device_drop(&ctx, Request::take(&ctx).unwrap(), false);
+        assert!(app.workspace.as_ref().unwrap().arrangement.master_selected);
+    }
+    let after = session(&app).rack_state(rack).unwrap();
+    let effects = &after.chains[0].effects;
+    assert_eq!(effects[0].plugin_id, plugin.to_string());
+    assert!(effects[0].bypassed);
+    assert_eq!((effects[1].kind, effects.len()), (1, 2));
+    app.dispatch(Action::Undo, &ctx);
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(session(&app).rack_state(rack).unwrap(), before);
+    app.dispatch(Action::Redo, &ctx);
+    app.dispatch(Action::Redo, &ctx);
+    assert_eq!(session(&app).rack_state(rack).unwrap(), after);
+}

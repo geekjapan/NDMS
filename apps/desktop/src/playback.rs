@@ -551,7 +551,11 @@ impl DeviceMeters {
         if self.graph != stamp(session) {
             return None;
         }
-        let node = ndms_engine::NodeId::Track(session.track_index(track)?);
+        let node = if track == TrackId::MASTER {
+            ndms_engine::NodeId::Master
+        } else {
+            ndms_engine::NodeId::Track(session.track_index(track)?)
+        };
         self.racks
             .iter()
             .find(|rack| rack.node == node && rack.address == address)
@@ -1795,7 +1799,7 @@ impl Playback {
                         if leaf.bypassed {
                             return None;
                         }
-                        (Some(leaf.track), leaf.rack_slot, None, Some(leaf))
+                        (leaf.track, leaf.rack_slot, None, Some(leaf))
                     }
                     HostedTarget::Insert {
                         track,
@@ -5711,6 +5715,152 @@ mod hosted_tests {
     fn f0442_selected_binary_receives_the_key_in_live_playback_and_wav_export()
     -> Result<(), Box<dyn std::error::Error>> {
         exercise_selected_binary(true)
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            any(windows, target_os = "linux"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
+    #[test]
+    #[ignore = "requires the self-built NDMS VST3 gain fixture and sibling ndms-plugin-host"]
+    fn f1659_master_rack_effect_processes_the_mix_only_while_approved()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use ndms_plugins::{BinaryFormat, StagedBinary};
+        use ndms_racks::{Chain, Child, Payload, RackKind, RackState};
+        use ndms_session::{RackEdit, RackHostedAddress};
+        use serde_json::json;
+
+        let source = std::env::var_os("NDMS_TEST_VST3_FIXTURE").expect("self-built VST3");
+        let binary =
+            StagedBinary::stage(BinaryFormat::Vst3, std::path::Path::new(&source))?.approve();
+        let plugin = PluginId::Vst3(*b"NDMSTESTGAINV3T1");
+        let mut host = PluginHost::open_binary(
+            &installed_worker("ndms-plugin-host")?,
+            plugin,
+            &binary,
+            48_000,
+            HOST_WAIT,
+        )?;
+        host.set_parameter(0, 0.25)?;
+        let saved = host.save_state()?.as_bytes().to_vec();
+        host.close()?;
+
+        let scratch = tempfile::tempdir()?;
+        let bundle = scratch.path().join("Input.nota");
+        std::fs::create_dir_all(bundle.join("samples"))?;
+        ndms_media::Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.4, -0.2]; 4096],
+        }
+        .write_wav(&bundle.join("samples/input.wav"))?;
+        std::fs::write(
+            bundle.join("project.json"),
+            json!({"formatVersion":39,"tracks":[{
+                "type":0,"audioClips":[{"sample":"samples/input.wav","startBeat":0}]
+            }]})
+            .to_string(),
+        )?;
+        let document = ProjectDocument::open(&bundle)?;
+        let dry = Renderer::prepare(&document, 48_000)?.render(1024, 128)?;
+        let mut rack = RackState::empty(RackKind::Audio);
+        rack.chains.push(Chain {
+            effects: vec![Child {
+                plugin_id: plugin.to_string(),
+                bypassed: true,
+                payload: Payload::Bytes(saved),
+                ..Child::default()
+            }],
+            ..Chain::default()
+        });
+        let (document, reference) = document.with_plugin_state(&rack.encode()?)?;
+        let mut manifest = document.manifest().clone();
+        manifest["master"]["devices"] =
+            json!([{"builtinKind":1,"bypassed":true},{"builtinKind":5,"state":reference}]);
+        let mut session = ProjectSession::new(document.with_manifest(manifest)?);
+        let mut playback = Playback::default();
+        let approve = |session: &mut ProjectSession, playback: &mut Playback| {
+            let rack = session.master_audio_device_id(1).unwrap();
+            session
+                .apply(
+                    session.stamp(),
+                    &[Command::EditRack {
+                        rack,
+                        edit: RackEdit::ActivateHostedEffect {
+                            chain: 0,
+                            slot: 0,
+                            plugin_id: plugin,
+                        },
+                    }],
+                )
+                .unwrap();
+            let request = crate::devices_editor::RackHostedRequest {
+                stamp: session.stamp(),
+                track: TrackId::MASTER,
+                rack,
+                rack_slot: Some(1),
+                address: RackHostedAddress {
+                    drum: None,
+                    chain: 0,
+                    slot: Some(0),
+                },
+                plugin,
+                enabled: true,
+            };
+            playback.set_rack_hosted(session, request, Some(binary.clone()))
+        };
+        let cancel = AtomicBool::new(false);
+        let render = |session: &ProjectSession, playback: &Playback| {
+            let plan = playback.hosted_plan(session).unwrap();
+            if !plan.is_active() {
+                return Renderer::prepare(session.document(), 48_000)
+                    .unwrap()
+                    .render(1024, 128)
+                    .unwrap()
+                    .frames;
+            }
+            let mut offline = plan
+                .prepare_offline(session.document(), 48_000, &cancel)
+                .unwrap();
+            let mut frames = vec![[0.0; 2]; 1024];
+            offline.process(&mut frames).unwrap();
+            frames
+        };
+        let level = |frames: &[[f32; 2]]| frames[512][0] / dry.frames[512][0];
+
+        assert_eq!(level(&render(&session, &playback)), 1.0);
+        approve(&mut session, &mut playback)?;
+        assert!((level(&render(&session, &playback)) - 0.25).abs() < 1.0e-6);
+        let mut graph = playback.hosted_plan(&session)?.prepare_live(
+            session.document(),
+            48_000,
+            Some(128),
+            Vec::new(),
+            &cancel,
+        )?;
+        assert_eq!(graph.renderer.hosted_telemetry().inserts, 1);
+        let mut live = vec![[0.0; 2]; 1024];
+        for block in live.chunks_mut(128) {
+            graph.renderer.process(block);
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(graph.renderer.hosted_telemetry().underruns, 0);
+        assert!((level(&live) - 0.25).abs() < 1.0e-6);
+        drop(graph);
+
+        session.undo(session.stamp())?;
+        assert_eq!(level(&render(&session, &playback)), 1.0);
+        session.redo(session.stamp())?;
+        let path = scratch.path().join("Saved.nota");
+        ndms_storage::save_as(session.document(), &path)?;
+        let mut reopened = ProjectSession::new(ProjectDocument::open(&path)?);
+        let mut playback = Playback::default();
+        assert_eq!(level(&render(&reopened, &playback)), 1.0);
+        approve(&mut reopened, &mut playback)?;
+        assert!((level(&render(&reopened, &playback)) - 0.25).abs() < 1.0e-6);
+        Ok(())
     }
 
     #[cfg(any(

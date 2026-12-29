@@ -256,7 +256,8 @@ impl Target {
             Self::Track { track, .. } => unfrozen_track_node(session, track)
                 .is_some_and(|node| stage == DeviceKind::Audio || node["type"] == 1),
             Self::Rack { track, rack } => {
-                unfrozen_track_node(session, track).is_some() && rack.accepts(source)
+                (track == TrackId::MASTER || unfrozen_track_node(session, track).is_some())
+                    && rack.accepts(source)
             }
             Self::Master => {
                 stage == DeviceKind::Audio

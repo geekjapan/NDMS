@@ -1875,7 +1875,7 @@ impl Desktop {
                 workspace.arrangement.select(track);
                 Some((track, scene))
             }
-            Target::Rack { track, .. } => {
+            Target::Rack { track, .. } if track != TrackId::MASTER => {
                 workspace.arrangement.select(track);
                 Some((track, 0))
             }
@@ -1883,7 +1883,7 @@ impl Desktop {
                 workspace.arrangement.select_added_track(track);
                 (track, 0)
             }),
-            Target::Master => {
+            Target::Master | Target::Rack { .. } => {
                 workspace.arrangement.select_master();
                 None
             }
