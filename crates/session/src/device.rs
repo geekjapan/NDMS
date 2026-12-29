@@ -479,7 +479,9 @@ impl Location {
     pub(crate) fn track(self) -> Result<DevicePosition, SessionError> {
         match self {
             Self::Track(pos) => Ok(pos),
-            Self::Master(_) => Err(SessionError::InvalidEdit("operation requires a track rack")),
+            Self::Master(_) => Err(SessionError::InvalidEdit(
+                "operation requires a project track",
+            )),
         }
     }
 
@@ -1076,54 +1078,61 @@ fn write_parameter(
             "MIDI sidechain keys require a whole track",
         ));
     }
-    if let Location::Track(pos) = location {
-        if kind == DeviceKind::Instrument && code != 1 {
-            let old_state = read_native_state(edit, pos)?;
-            let values = ndms_instruments::parameter_values(code, old_state.as_deref())?;
-            if values[index] == value as f32 {
-                return Ok(false);
-            }
-            let bytes = ndms_instruments::with_parameter_value(
-                code,
-                old_state.as_deref(),
-                index,
-                value as f32,
-            )?;
-            set_native_state(edit, pos, &bytes)?;
-            return Ok(true);
-        }
-        if kind == DeviceKind::Midi {
-            let mut params = ndms_midi_effects::parameter_values(node)?;
-            if params[index] == value as f32 {
-                return Ok(false);
-            }
-            params[index] = value as f32;
-            object(get_mut(edit, pos)?, "MIDI effect")?.insert("params".into(), json!(params));
-            return Ok(true);
-        }
-        if kind == DeviceKind::Instrument {
-            if let Some(state) = read_sampler_state(edit, node)?
-                && !state.is_empty()
-            {
-                let sampler = &node["sampler"];
-                let controls = ndms_instruments::sampler_controls(sampler, Some(&state))?;
-                if controls[index] == value as f32 {
-                    return Ok(false);
-                }
-                let bytes =
-                    ndms_instruments::sampler_control_state(sampler, &state, index, value as f32)?;
-                store_sampler_state(edit, pos, &bytes)?;
-                return Ok(true);
-            }
-            return set_sampler_parameter(edit, pos, index, value);
-        }
+    if kind == DeviceKind::Audio {
+        return write_audio_parameter(location.get_mut(edit)?, code, index, value);
     }
+    let pos = location.track()?;
+    if pos.kind == DeviceKind::Instrument && code != 1 {
+        let old_state = read_native_state(edit, pos)?;
+        let values = ndms_instruments::parameter_values(code, old_state.as_deref())?;
+        if values[index] == value as f32 {
+            return Ok(false);
+        }
+        let bytes = ndms_instruments::with_parameter_value(
+            code,
+            old_state.as_deref(),
+            index,
+            value as f32,
+        )?;
+        set_native_state(edit, pos, &bytes)?;
+        return Ok(true);
+    }
+    if pos.kind == DeviceKind::Midi {
+        let mut params = ndms_midi_effects::parameter_values(node)?;
+        if params[index] == value as f32 {
+            return Ok(false);
+        }
+        params[index] = value as f32;
+        object(get_mut(edit, pos)?, "MIDI effect")?.insert("params".into(), json!(params));
+        return Ok(true);
+    }
+    if let Some(state) = read_sampler_state(edit, node)?
+        && !state.is_empty()
+    {
+        let sampler = &node["sampler"];
+        let controls = ndms_instruments::sampler_controls(sampler, Some(&state))?;
+        if controls[index] == value as f32 {
+            return Ok(false);
+        }
+        let bytes = ndms_instruments::sampler_control_state(sampler, &state, index, value as f32)?;
+        store_sampler_state(edit, pos, &bytes)?;
+        return Ok(true);
+    }
+    set_sampler_parameter(edit, pos, index, value)
+}
+
+fn write_audio_parameter(
+    node: &mut Value,
+    code: i32,
+    index: usize,
+    value: f64,
+) -> Result<bool, SessionError> {
     let params = &node["params"];
     let current = params.as_array().map(Vec::as_slice).unwrap_or_default();
-    let mut defaults = defaults(kind, code).ok_or(SessionError::InvalidEdit(
+    let mut defaults = defaults(DeviceKind::Audio, code).ok_or(SessionError::InvalidEdit(
         "device parameters are unavailable",
     ))?;
-    if kind == DeviceKind::Audio && code == 16 && current.len() <= 10 && defaults.len() > 10 {
+    if code == 16 && current.len() <= 10 && defaults.len() > 10 {
         defaults[10] = 0.;
     }
     let current_value = current
@@ -1133,7 +1142,6 @@ fn write_parameter(
     if current_value == value {
         return Ok(false);
     }
-    let node = location.get_mut(edit)?;
     let params = list(node, "params")?;
     for &default in &defaults[params.len().min(index + 1)..index + 1] {
         params.push(json!(default));
