@@ -447,3 +447,37 @@ fn shutter_map_preserves_gate_audio() {
         assert!((scope[408] - i as f32 * 1024.0 / 16_000.0).abs() < 1e-6);
     }
 }
+
+#[test]
+fn shutter_follows_external_tempo_and_runs_when_transport_stops() {
+    let mut params = PATTERN;
+    params[6] = 0.0;
+    params[17] = 0.0;
+    let mut shutter = prepare(19, &params, 8_000);
+    let observer = shutter.enable_observation().unwrap();
+    let mut scope = [0.0; 416];
+    let mut block = |beat, bpm, playing, value, expected: f32, tempo| {
+        let ctx = ProcessContext {
+            beat,
+            bpm,
+            playing,
+            ..context(0, 8_000, None)
+        };
+        let mut frames = [[value; 2]; 500];
+        process(&mut shutter, &mut frames, ctx);
+        assert!(frames.iter().flatten().all(|sample| sample.is_finite()));
+        assert_eq!(observer.read_scope(&mut scope), 416);
+        assert!((scope[408] - expected).abs() < 1e-6, "{}", scope[408]);
+        assert_eq!(scope[19], tempo);
+        assert_eq!(scope[414], 1.0);
+    };
+    block(1.25, 120.0, true, 0.25, 0.25 + 499.0 / 4000.0, 120.0);
+    block(1.375, 240.0, true, 0.25, 0.375 + 499.0 / 2000.0, 240.0);
+    let mut phase = 0.375 + 499.0 / 2000.0;
+    for i in 0..48 {
+        phase = (phase + 0.25) % 1.0;
+        let bpm = [0.0, f64::NAN, f64::INFINITY, 1.0][i % 4];
+        block(1.625, bpm, false, 0.0, phase, 240.0);
+    }
+    block(2.0, 60.0, true, 0.25, 499.0 / 8000.0, 60.0);
+}
