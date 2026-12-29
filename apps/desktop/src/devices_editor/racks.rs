@@ -528,8 +528,7 @@ impl RackDetails {
                     }
                     match &child.parameters {
                         Ok(params) => {
-                            let audition = (address.kind == DeviceKind::Audio)
-                                .then(|| edit.audition(index, address.slot));
+                            let audition = Some(edit.audition(index, address.kind, address.slot));
                             parameter_groups(ui, params, None, audition, |parameter, value| {
                                 edit.apply(RackEdit::SetDeviceParameter {
                                     chain: index,

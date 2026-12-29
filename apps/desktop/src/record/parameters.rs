@@ -176,6 +176,30 @@ pub(crate) fn touch(ctx: &Context, stamp: Stamp, command: Command, released: boo
     });
 }
 
+/// Take back what panels reported for a card that stands in for a rack child.
+/// Its parameters have no automation lane of their own.
+pub(crate) fn take_touches_of(
+    ctx: &Context,
+    device: ndms_session::DeviceId,
+) -> Vec<(usize, f64, bool)> {
+    let mut taken = Vec::new();
+    ctx.data_mut(|data| {
+        let touches = data.get_temp_mut_or_default::<Vec<(Stamp, Command, bool)>>(Id::new(TOUCHES));
+        touches.retain(|(_, command, released)| match *command {
+            Command::SetDeviceParameter {
+                device: owner,
+                index,
+                value,
+            } if owner == device => {
+                taken.push((index, value, *released));
+                false
+            }
+            _ => true,
+        });
+    });
+    taken
+}
+
 impl ParameterRecording {
     fn advance_take(&mut self, capture: &mut Capture, position: ParameterPosition) -> bool {
         let mut simplified = false;

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use eframe::egui::{Context, Id, Key, Response};
-use ndms_engine::{EffectId, EffectTarget, EffectTouch, NodeId};
+use ndms_engine::{EffectId, EffectTarget, EffectTouch, NodeId, RackAddress, RackControl};
 use ndms_racks::HostedEffectAddress;
 use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, Stamp, TrackId};
 
@@ -87,6 +87,41 @@ impl Audition {
         }
     }
 
+    /// A rack's own control, or a chain's instrument or MIDI device.
+    pub(in crate::devices_editor) fn rack_control(
+        session: &ProjectSession,
+        track: TrackId,
+        rack: RackAddress,
+        control: RackControl,
+    ) -> Self {
+        Self {
+            target: node_id(session, track).map(|node| EffectTarget::RackControl {
+                node,
+                rack,
+                control,
+            }),
+            ..Self::silent(session)
+        }
+    }
+
+    pub(in crate::devices_editor) fn rhythm_voice(
+        session: &ProjectSession,
+        track: TrackId,
+        voice: u8,
+        index: u8,
+    ) -> Self {
+        Self {
+            target: session
+                .track_index(track)
+                .map(|track| EffectTarget::RhythmVoice {
+                    track,
+                    voice: usize::from(voice),
+                    slot: usize::from(index),
+                }),
+            ..Self::silent(session)
+        }
+    }
+
     /// Cancel and stale-release rules still apply where the playing graph has no address.
     pub(in crate::devices_editor) fn silent(session: &ProjectSession) -> Self {
         Self {
@@ -98,6 +133,22 @@ impl Audition {
 
     pub(in crate::devices_editor) fn accepts(self, response: &Response) -> bool {
         valid_number_drag(response, self.stamp)
+    }
+
+    /// Follow a number field through its drag. False means that its edit must not be saved.
+    pub(in crate::devices_editor) fn follow(
+        self,
+        response: &Response,
+        index: usize,
+        touch: Option<(f64, bool)>,
+    ) -> bool {
+        if !self.accepts(response) {
+            return false;
+        }
+        if let Some((value, released)) = touch {
+            self.number_touch(&response.ctx, index, value, released);
+        }
+        true
     }
 
     pub(in crate::devices_editor) fn number_touch(
@@ -141,6 +192,13 @@ impl Audition {
             values.push((target, index as u32, value as f32));
         });
     }
+}
+
+fn node_id(session: &ProjectSession, track: TrackId) -> Option<NodeId> {
+    if track == TrackId::MASTER {
+        return Some(NodeId::Master);
+    }
+    session.track_index(track).map(NodeId::Track)
 }
 
 fn insert_id(session: &ProjectSession, device: DeviceId) -> Option<EffectId> {

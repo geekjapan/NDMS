@@ -13,8 +13,8 @@ use super::{
 mod child;
 pub(super) mod controls;
 pub(super) use child::{
-    ChildAddress, ChildOpen, ChildWindow, PageMode, child_pop_out, rack_child_open_controls,
-    rack_command,
+    ChildAddress, ChildOpen, ChildWindow, PageMode, child_pop_out, rack_child_device,
+    rack_child_open_controls, rack_command,
 };
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

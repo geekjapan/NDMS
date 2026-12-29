@@ -14,6 +14,7 @@ use crate::{Action, Desktop, Inspector, Modal, Transition, settings::Language};
 
 mod audition;
 mod grain;
+mod held;
 mod keys;
 mod sampler;
 

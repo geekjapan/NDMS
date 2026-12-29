@@ -6,7 +6,7 @@ use eframe::egui::{self, ComboBox, DragValue, ScrollArea, Ui};
 use ndms_effects::ParameterInfo;
 use ndms_project::ProjectDocument;
 use ndms_session::{
-    AutomationLaneKey, AutomationPoint, AutomationTarget, Command, DeviceId, DeviceKind,
+    AutomationLaneKey, AutomationPoint, AutomationTarget, Command, DeviceId, DeviceKind, Stamp,
 };
 use serde_json::Value;
 
@@ -215,13 +215,8 @@ impl Parameter {
                 if let Some(label) = &label_response {
                     cv_control(ui, label, self.index);
                 }
-                if let Some(audition) = audition {
-                    if !audition.accepts(&response) {
-                        return;
-                    }
-                    if let Some((value, released)) = touch {
-                        audition.number_touch(ui.ctx(), self.index, value, released);
-                    }
+                if audition.is_some_and(|held| !held.follow(&response, self.index, touch)) {
+                    return;
                 }
                 if let Some((card, chain, eligible)) = automation
                     && self.snapshot
@@ -279,6 +274,46 @@ pub(super) fn record_touch(
             released,
         );
     }
+}
+
+/// A graph held on a rack child. On a track, the same drag is heard when it is saved.
+pub(super) fn child_touch(ui: &Ui, card: Card<'_>, chain: Chain<'_>, index: usize, value: f64) {
+    if chain.session.device_id(chain.track, card.stage, card.slot) != Some(card.id) {
+        record_touch(ui, card, chain, index, Some((value, false)));
+    }
+}
+
+/// Keep a slider's value to itself until the pointer lets go, so that one drag is one edit.
+pub(super) fn held_slider(
+    ui: &mut Ui,
+    stamp: Stamp,
+    original: f64,
+    add: impl FnOnce(&mut Ui, &mut f64) -> egui::Response,
+) -> (Option<f64>, egui::Response, Option<(f64, bool)>) {
+    let key = ui.next_auto_id().with("held-slider");
+    let drag = ui
+        .data_mut(|data| data.remove_temp::<Option<(Stamp, f64)>>(key))
+        .flatten()
+        .filter(|(started, _)| *started == stamp);
+    let mut value = drag.map_or(original, |(_, value)| value);
+    let response = add(ui, &mut value);
+    let stale = (response.dragged() || response.drag_stopped())
+        && !response.drag_started()
+        && drag.is_none();
+    if stale || ui.input(|input| !input.focused || input.key_pressed(egui::Key::Escape)) {
+        return (None, response, None);
+    }
+    let touch = mixer::pointer_touch(ui, &response, value, original);
+    if response.dragged() {
+        ui.data_mut(|data| data.insert_temp(key, Some((stamp, value))));
+        return (None, response, touch);
+    }
+    let edited = response.changed() || response.drag_stopped();
+    (
+        (edited && value != original).then_some(value),
+        response,
+        touch,
+    )
 }
 
 pub(super) fn parameter_groups(

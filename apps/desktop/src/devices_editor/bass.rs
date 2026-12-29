@@ -7,10 +7,10 @@ use ndms_session::{Command, Stamp};
 
 use super::{
     Card, Chain,
-    parameters::{Parameter, instrument_control},
+    parameters::{Parameter, held_slider, instrument_control, record_touch},
     volt::wheel,
 };
-use crate::theme;
+use crate::{mixer::pointer_touch, theme};
 
 pub(super) const KIND: i32 = 7;
 
@@ -37,7 +37,7 @@ pub(super) fn show(
             });
         }
     };
-    let mut semitones = (1.0 + range.value() * 11.0).round() as u8;
+    let semitones = (1.0 + range.value() * 11.0).round() as u8;
     let (pitch, amount) = if let Some([pitch, amount]) = scope.get(4..6) {
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(32));
@@ -88,6 +88,10 @@ pub(super) fn show(
                 );
                 let focused = ui.input(|i| i.focused && !i.key_pressed(egui::Key::Escape));
                 let response = wheel.union(field);
+                if focused {
+                    let touch = pointer_touch(ui, &response, value, amount);
+                    record_touch(ui, card, chain, modulation.index, touch);
+                }
                 if focused && response.dragged() && (response.drag_started() || preview.is_some()) {
                     ui.data_mut(|data| data.insert_temp(key, (stamp, value)));
                 } else {
@@ -105,21 +109,29 @@ pub(super) fn show(
         });
         ui.horizontal_wrapped(|ui| {
             let label = ui.label(theme::secondary("Bend range"));
-            let response = ui
-                .add(
-                    egui::DragValue::new(&mut semitones)
-                        .range(1..=12)
-                        .suffix(" st"),
-                )
-                .labelled_by(label.id);
-            response.widget_info(|| {
-                let mut info = egui::WidgetInfo::drag_value(ui.is_enabled(), f64::from(semitones));
-                info.label = Some("Bend range".into());
-                info
+            let normalize = |semitones: f64| (semitones.round() - 1.0) / 11.0;
+            let (next, response, touch) = held_slider(ui, stamp, f64::from(semitones), |ui, st| {
+                let response = ui
+                    .add(
+                        egui::DragValue::new(st)
+                            .range(1..=12)
+                            .max_decimals(0)
+                            .speed(0.25)
+                            .suffix(" st"),
+                    )
+                    .labelled_by(label.id);
+                response.widget_info(|| {
+                    let mut info = egui::WidgetInfo::drag_value(ui.is_enabled(), *st);
+                    info.label = Some("Bend range".into());
+                    info
+                });
+                response
             });
             instrument_control(ui, &response, card, chain, range.index);
-            if response.changed() {
-                set(range, f64::from(semitones - 1) / 11.0);
+            let touch = touch.map(|(semitones, end)| (normalize(semitones), end));
+            record_touch(ui, card, chain, range.index, touch);
+            if let Some(next) = next {
+                set(range, normalize(next));
             }
             for stop in [2, 5, 12] {
                 if ui

@@ -4,7 +4,7 @@
 use eframe::egui::{self, ComboBox, Grid, ScrollArea, Sense, Stroke, Ui, Vec2, pos2};
 
 use super::{Chain, Controls, theme};
-use crate::mixer;
+use crate::{devices_editor::parameters::record_touch, mixer};
 
 const SHAPES: &[&str] = &["Sine", "Triangle", "Square", "Sample & hold"];
 const SYNC: &[&str] = &["Free", "1 bar", "1/2", "1/4", "1/8", "1/16", "1/32", "1/64"];
@@ -217,15 +217,26 @@ pub(super) fn matrix(ui: &mut Ui, controls: &mut Controls<'_>) {
                         let id = format!("mtx{source}_{destination}");
                         let value = controls.value(&id) * 200.0 - 100.0;
                         ui.push_id((source, destination), |ui| {
-                            if let Some(next) = mixer::number(
+                            let normalize = |percent: f64| (percent + 100.0) / 200.0;
+                            let (next, _, touch) = mixer::number_response_with_touch(
                                 ui,
                                 value,
                                 -100.0..=100.0,
                                 1.0,
                                 0,
                                 &format!("{name} to {target}"),
-                            ) {
-                                controls.set(&id, (next + 100.0) / 200.0);
+                            );
+                            if let Some(param) = controls.parameter(&id) {
+                                record_touch(
+                                    ui,
+                                    controls.card,
+                                    controls.chain,
+                                    param.index,
+                                    touch.map(|(next, released)| (normalize(next), released)),
+                                );
+                            }
+                            if let Some(next) = next {
+                                controls.set(&id, normalize(next));
                             }
                         });
                     }

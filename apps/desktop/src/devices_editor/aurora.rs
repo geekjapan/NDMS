@@ -565,13 +565,7 @@ impl Controls<'_> {
                     0,
                     &label,
                 );
-                if let Some(param) = self.parameter(id)
-                    && self.chain.session.device_id(
-                        self.chain.track,
-                        self.card.stage,
-                        self.card.slot,
-                    ) == Some(self.card.id)
-                {
+                if let Some(param) = self.parameter(id) {
                     super::parameters::record_touch(
                         ui,
                         self.card,

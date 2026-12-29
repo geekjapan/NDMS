@@ -3,12 +3,14 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 use eframe::egui::{self, Stroke, Ui};
+use ndms_engine::RackControl;
 use ndms_racks::{MacroMapping, RackKind, RackState};
 use ndms_session::{DeviceKind, RackEdit, RackMappingCurve, RackMappingTarget, RackMixParameter};
 
 use super::super::{ChainDetails, ChildAddress, ChildDetails, collapse_title, parameter_groups};
 use super::zones::{Bar, bar};
-use super::{ChainControls, RackControls, RackEditor, edit_name, scalar};
+use super::{ChainControls, RackControls, RackEditor, edit_name, indexed_scalar, scalar};
+use crate::devices_editor::Audition;
 use crate::{mixer, theme};
 
 const MAPPING_LIMIT: usize = 8192;
@@ -314,6 +316,7 @@ impl Macros {
                             0.001,
                             theme::AMBER,
                         );
+                        level.hold(edit.held(RackControl::Macro), index);
                         level.response.labelled_by(label.id);
                         if let Some(value) = level.committed {
                             edit.apply(RackEdit::SetMacro {
@@ -334,7 +337,9 @@ impl Macros {
                             name: Some(name),
                         });
                     }
-                    scalar(ui, "Macro value", self.values[index], 0.0..=1.0, |value| {
+                    let held = (edit.held(RackControl::Macro), index);
+                    let value = self.values[index];
+                    indexed_scalar(ui, "Macro value", value, 0.0..=1.0, held, |value| {
                         edit.apply(RackEdit::SetMacro {
                             index,
                             value: Some(value),
@@ -459,12 +464,14 @@ impl Macros {
             .iter()
             .find(|target| target.edit == destination)
         {
+            let unheard = Audition::silent(edit.session);
             self.pick_control(ui, edit, target, current, |ui| {
                 scalar(
                     ui,
                     label,
                     current,
                     f64::from(target.min)..=f64::from(target.max),
+                    unheard,
                     |_| {},
                 );
             });

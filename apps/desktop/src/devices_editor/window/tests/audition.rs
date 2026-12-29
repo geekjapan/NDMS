@@ -303,7 +303,7 @@ fn stamp(session: &ndms_session::ProjectSession) -> ndms_realtime::GraphStamp {
     }
 }
 
-fn button(pos: egui::Pos2, pressed: bool) -> Event {
+pub(super) fn button(pos: egui::Pos2, pressed: bool) -> Event {
     Event::PointerButton {
         pos,
         button: egui::PointerButton::Primary,
@@ -312,7 +312,7 @@ fn button(pos: egui::Pos2, pressed: bool) -> Event {
     }
 }
 
-fn escape() -> Vec<Event> {
+pub(super) fn escape() -> Vec<Event> {
     vec![Event::Key {
         key: Key::Escape,
         physical_key: Some(Key::Escape),

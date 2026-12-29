@@ -8,7 +8,10 @@ use ndms_session::{Command, Stamp};
 
 use crate::{mixer, theme};
 
-use super::{Card, Chain, parameters::Parameter};
+use super::{
+    Card, Chain,
+    parameters::{Parameter, child_touch, record_touch},
+};
 
 #[cfg(test)]
 mod tests;
@@ -180,6 +183,9 @@ pub(super) fn show(
             if released {
                 edit(ratio, ratio_value);
                 edit(bright, bright_value);
+            } else {
+                child_touch(ui, card, chain, ratio.0, ratio_value);
+                child_touch(ui, card, chain, bright.0, bright_value);
             }
         }
         ui.data_mut(|data| {
@@ -269,20 +275,25 @@ pub(super) fn show(
                             size,
                             egui::Layout::left_to_right(egui::Align::Center),
                             |ui| {
-                                if let Some(value) = mixer::number(
+                                let (changed, _, touch) = mixer::number_response_with_touch(
                                     ui,
                                     display,
                                     min..=max,
                                     0.004 * range,
                                     decimals,
                                     &label,
-                                ) {
-                                    let value = if param == decay {
+                                );
+                                let normalize = |value: f64| {
+                                    if param == decay {
                                         (value / min).log(max / min)
                                     } else {
                                         (value - min) / range
-                                    };
-                                    edit(param, value);
+                                    }
+                                };
+                                let touch = touch.map(|(value, end)| (normalize(value), end));
+                                record_touch(ui, card, chain, param.0, touch);
+                                if let Some(value) = changed {
+                                    edit(param, normalize(value));
                                 }
                                 ui.add(egui::Label::new(label).truncate());
                             },
