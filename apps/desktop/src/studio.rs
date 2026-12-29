@@ -561,6 +561,8 @@ impl StudioState {
             ]
             | [Command::ClearSessionSlot { track, scene }]
             | [Command::SetSessionSlotStopButton { track, scene, .. }]
+            | [Command::SetSessionSlotTakeLength { track, scene, .. }]
+            | [.., Command::SetSessionSlotLandingRule { track, scene, .. }]
             | [Command::CreateSessionMidiClip { track, scene, .. }] => {
                 self.select_target(
                     session,

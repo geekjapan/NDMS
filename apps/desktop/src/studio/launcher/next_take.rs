@@ -19,13 +19,13 @@ const TAKE_BARS: [u8; 6] = [1, 2, 3, 4, 8, 16];
 const GLOBAL_QUANT: f64 = -1.;
 
 /// What an empty slot prepares for the next take recorded into it.
-pub(super) struct NextTake {
-    pub(super) length: SessionTakeLength,
-    pub(super) landing: SessionLandingRule,
+pub(in crate::studio) struct NextTake {
+    pub(in crate::studio) length: SessionTakeLength,
+    pub(in crate::studio) landing: SessionLandingRule,
 }
 
 impl NextTake {
-    pub(super) fn read(track: &Value, scene: usize) -> Self {
+    pub(in crate::studio) fn read(track: &Value, scene: usize) -> Self {
         let row = |field: &str| {
             array(&track[field])
                 .iter()

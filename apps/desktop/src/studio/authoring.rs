@@ -4,8 +4,8 @@ use std::collections::HashSet;
 
 use eframe::egui::{self, Ui};
 use ndms_session::{
-    Command, ProjectSession, SessionScenePatch, SessionSlotPatch, SessionTimeSignature, Stamp,
-    TrackId,
+    Command, ProjectSession, SessionLandingRule, SessionScenePatch, SessionSlotPatch,
+    SessionTakeLength, SessionTimeSignature, Stamp, TrackId,
 };
 use serde_json::Value;
 
@@ -13,10 +13,13 @@ use crate::settings::Language;
 use crate::song::array;
 use crate::theme::{self, WARNING};
 
+use super::launcher::next_take::NextTake;
 use super::{MAX_SCENES, index, project_tracks, scene_count, track_name};
 
 const MAX_BEATS: f64 = 100_000_000.;
 const LAUNCH_MODES: &[&str] = &["Trigger", "Gate", "Toggle", "Repeat"];
+const TAKE_LENGTHS: &[&str] = &["Global", "Open", "Bars and beats"];
+const TAKE_LANDINGS: &[&str] = &["Off", "Launch the next scene", "Launch a scene"];
 const FOLLOW_ACTIONS: &[&str] = &[
     "None", "Stop", "Again", "Previous", "Next", "First", "Last", "Any", "Other", "Jump",
 ];
@@ -102,8 +105,19 @@ enum SlotFields {
         can_create_midi: bool,
         length: String,
         stop: bool,
+        take: TakeFields,
     },
     Clip(Box<ClipFields>),
+}
+
+/// How long the next take recorded into an empty slot runs, and what it launches when it lands.
+struct TakeFields {
+    length: usize,
+    bars: String,
+    beats: String,
+    landing: usize,
+    target: String,
+    quant: String,
 }
 
 struct ClipFields {
@@ -363,6 +377,7 @@ impl Draft {
                         stop: !array(&row["sessionNoStop"])
                             .iter()
                             .any(|value| index(value) == Some(scene)),
+                        take: TakeFields::read(row, scene),
                     }
                 };
                 (
@@ -468,6 +483,7 @@ impl Fields {
                     can_create_midi,
                     length,
                     stop,
+                    take,
                 } => {
                     let (track, scene) = (*track, *scene);
                     let stop_action = ui.checkbox(stop, "Show stop button").changed().then(|| {
@@ -493,11 +509,107 @@ impl Fields {
                             "Record Session audio or copy an Arrangement clip here.",
                         ));
                     }
-                    stop_action
+                    let take = take.show(ui, track, scene, scene_count(session));
+                    stop_action.or(take)
                 }
                 SlotFields::Clip(clip) => clip.show(ui, *track, *scene, session, focus),
             },
         }
+    }
+}
+
+impl TakeFields {
+    fn read(track: &Value, scene: usize) -> Self {
+        let NextTake { length, landing } = NextTake::read(track, scene);
+        let (length, bars, beats) = match length {
+            SessionTakeLength::Global => (0, 1, 0),
+            SessionTakeLength::Open => (1, 1, 0),
+            SessionTakeLength::Fixed { bars, beats } => (2, bars, beats),
+        };
+        let (landing, target, quant) = match landing {
+            SessionLandingRule::Off => (0, 0, -1.),
+            SessionLandingRule::NextScene { quant_beats } => (1, 0, quant_beats),
+            SessionLandingRule::Scene {
+                target,
+                quant_beats,
+            } => (2, target, quant_beats),
+        };
+        Self {
+            length,
+            bars: bars.to_string(),
+            beats: beats.to_string(),
+            landing,
+            target: (target + 1).to_string(),
+            quant: if quant < 0. {
+                String::new()
+            } else {
+                quant.to_string()
+            },
+        }
+    }
+
+    fn show(&mut self, ui: &mut Ui, track: TrackId, scene: usize, scenes: usize) -> Changes {
+        select(ui, "Take length", &mut self.length, TAKE_LENGTHS);
+        if self.length == 2 {
+            field(ui, "Take bars", &mut self.bars, "0–64", false);
+            field(ui, "Take beats", &mut self.beats, "0", false);
+        }
+        select(ui, "When the take lands", &mut self.landing, TAKE_LANDINGS);
+        if self.landing == 2 {
+            field(ui, "Scene to launch", &mut self.target, "1", false);
+        }
+        if self.landing > 0 {
+            let hint = "Blank = use Session";
+            let label = "Landing quantization (beats)";
+            field(ui, label, &mut self.quant, hint, false);
+        }
+        ui.button("Save take settings").clicked().then(|| {
+            Ok(vec![
+                Command::SetSessionSlotTakeLength {
+                    track,
+                    scene,
+                    length: self.length()?,
+                },
+                Command::SetSessionSlotLandingRule {
+                    track,
+                    scene,
+                    rule: self.landing(scenes)?,
+                },
+            ])
+        })
+    }
+
+    fn length(&self) -> Result<SessionTakeLength, String> {
+        let whole = |value: &str, limit| {
+            let value = value.trim().parse::<u8>().ok();
+            value.filter(|value| *value <= limit)
+        };
+        Ok(match self.length {
+            0 => SessionTakeLength::Global,
+            1 => SessionTakeLength::Open,
+            _ => whole(&self.bars, 64)
+                .zip(whole(&self.beats, 31))
+                .filter(|&(bars, beats)| (bars, beats) != (0, 0) && (bars < 64 || beats == 0))
+                .map(|(bars, beats)| SessionTakeLength::Fixed { bars, beats })
+                .ok_or("Take length must be from 1 beat to 64 bars.")?,
+        })
+    }
+
+    fn landing(&self, scenes: usize) -> Result<SessionLandingRule, String> {
+        let quant_beats = || match self.quant.trim() {
+            "" => Ok(-1.),
+            quant => beats(quant, "Landing quantization", 0.),
+        };
+        Ok(match self.landing {
+            0 => SessionLandingRule::Off,
+            1 => SessionLandingRule::NextScene {
+                quant_beats: quant_beats()?,
+            },
+            _ => SessionLandingRule::Scene {
+                target: scene_number(&self.target, scenes)?,
+                quant_beats: quant_beats()?,
+            },
+        })
     }
 }
 

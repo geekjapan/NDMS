@@ -23,7 +23,7 @@ use super::{
 
 use super::authoring::{SlotAddress, Target};
 
-mod next_take;
+pub(super) mod next_take;
 mod slot_length;
 
 const SESSION_KEY_FOCUS: &str = "session-key-focus";

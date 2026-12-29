@@ -456,6 +456,9 @@ fn f1933_an_empty_slot_sets_its_take_length_and_where_its_take_goes_next() {
         json!([{"scene": 2, "mode": 2, "bars": 2, "beats": 0}])
     );
     text(&cell, "2 bars");
+    let track = grid.session().track_id(0).unwrap();
+    let picked = Some(SessionSelection::Slot { track, scene: 2 });
+    assert_eq!(grid.app.studio.session_selection(grid.session()), picked);
     let cell = pick(&mut grid, "When the take lands", "Launch Opening");
     assert_eq!(
         saved(&grid, "sessionLandingRules"),
