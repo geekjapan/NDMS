@@ -2755,6 +2755,11 @@ impl BrowserState {
                                 .move_to_trash(&entry)
                                 .map(|()| "Saved device moved to Library Trash."),
                         ),
+                        devices::SavedAction::SystemTrash(entry) => Some(
+                            self.saved_devices
+                                .move_to_system_trash(&entry)
+                                .map(|()| "Saved device moved to System Trash. Restore there first, then restore from Library Trash."),
+                        ),
                         devices::SavedAction::OpenTrash(from) => {
                             Some(self.saved_devices.trash_page(from.as_deref()).map(|page| {
                                 self.devices.open_trash(page);

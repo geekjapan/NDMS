@@ -24,6 +24,8 @@ pub(crate) struct Library {
     path: Option<PathBuf>,
     entries: Vec<Entry>,
     recovery: Option<RecoveryPage>,
+    #[cfg(test)]
+    pub(crate) mock_system_trash: Option<fn(&std::process::Command) -> bool>,
 }
 
 pub(crate) struct RecoveryPage {
