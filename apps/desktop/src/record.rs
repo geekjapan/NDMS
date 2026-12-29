@@ -55,6 +55,8 @@ mod loop_mode_tests;
 #[cfg(test)]
 mod retry_shortcut_tests;
 #[cfg(test)]
+mod slot_tempo_tests;
+#[cfg(test)]
 mod tapped_tempo_tests;
 #[cfg(test)]
 pub(crate) mod tempo_follow_tests;
@@ -1183,13 +1185,29 @@ impl Desktop {
         Ok(())
     }
 
+    /// Read the Session events that no take needs. A take without a Session pass still learns
+    /// from them where a new tempo started to play.
+    pub(crate) fn drain_session_events(&mut self) {
+        if self.recording.session_capture() || self.recording.awaits_tempo() {
+            return;
+        }
+        while let Some(event) = self.playback.recording_session_event() {
+            self.playback.accept_scene_snapshot_event(event);
+        }
+    }
+
     fn poll_session_capture(&mut self) {
+        if self.recording.slot_take_in_progress() {
+            self.poll_slot_tempo();
+            return;
+        }
         let Phase::Capturing(capture) = &mut self.recording.phase else {
             return;
         };
         let Some(request) = capture.session_request() else {
             if capture.awaits_tempo() && capture.follows_graph() {
                 while let Some(event) = self.playback.recording_session_event() {
+                    self.playback.accept_scene_snapshot_event(event);
                     capture.session_event(event);
                 }
                 capture.session_loss(self.playback.recording_session_loss());

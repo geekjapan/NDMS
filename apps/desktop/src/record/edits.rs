@@ -92,12 +92,15 @@ impl Desktop {
     /// Continue the running take on the tempo that was just committed. `before` led until now.
     /// Returns how the graph follows, unless the take does not play through the output.
     pub(crate) fn carry_take_tempo(&mut self, before: TempoMap) -> Option<GraphChange> {
-        let (Phase::Capturing(capture), Some(workspace)) =
-            (&mut self.recording.phase, &self.workspace)
-        else {
+        let workspace = self.workspace.as_ref()?;
+        let loss = self.playback.recording_session_loss();
+        if self.recording.slot_take_in_progress() {
+            (self.recording).slots_follow_tempo(&workspace.session, &before, loss);
+            return Some(GraphChange::TakeTempo);
+        }
+        let Phase::Capturing(capture) = &mut self.recording.phase else {
             return None;
         };
-        let loss = self.playback.recording_session_loss();
         capture.follow_tempo(&workspace.session, before, loss);
         capture.follows_graph().then_some(GraphChange::TakeTempo)
     }

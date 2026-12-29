@@ -180,18 +180,10 @@ impl RecordingState {
                     return None;
                 }
                 let (preview, now) = take.preview()?;
-                let elapsed = now.saturating_sub(plan.count_in_frames);
-                let relative = |sample: i128| {
-                    let frame = (sample - i128::from(plan.count_in_frames))
-                        .max(i128::from(plan.start_frame));
-                    (tempo.beat_at_sample(frame as f64, plan.rate) - plan.start_beat).max(0.0)
-                };
+                let relative = |sample: i128| take.beats(&tempo, sample);
                 let notes = MidiTake::notes(&preview, now.into(), plan.rate, relative);
                 let position = relative(now.into());
-                let length = plan
-                    .clip_length(&tempo, elapsed)
-                    .unwrap_or(4.0)
-                    .max(position);
+                let length = (take.length(&tempo, now)).unwrap_or(4.0).max(position);
                 Some(MidiTake {
                     track: plan.track,
                     scene: Some(plan.scene),

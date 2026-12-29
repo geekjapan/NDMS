@@ -29,7 +29,6 @@ pub struct RecordingSpan {
 
 struct RollingBounds {
     begin: u64,
-    end: u64,
     midi_passes: Option<crate::passes::Passes>,
 }
 
@@ -38,7 +37,8 @@ type ResolveSpan = dyn Fn() -> Option<Result<RecordingSpan, RecordingError>> + S
 struct Shared {
     generation: u64,
     begin: u64,
-    end: u64,
+    /// The exclusive end of the accepted frames. A tempo edit can move the end of a take.
+    end: AtomicU64,
     arrangement_pickups: bool,
     rolling: OnceLock<RollingBounds>,
     active: AtomicU64,
@@ -57,7 +57,7 @@ impl Shared {
         Self {
             generation: config.generation,
             begin: config.begin(),
-            end: config.punch_out.unwrap_or(u64::MAX),
+            end: AtomicU64::new(config.punch_out.unwrap_or(u64::MAX)),
             arrangement_pickups: config.arrangement_pickups(),
             rolling: OnceLock::new(),
             active: AtomicU64::new(0),
@@ -98,9 +98,15 @@ impl Shared {
     }
 
     fn bounds(&self) -> std::ops::Range<u64> {
-        self.rolling
+        let begin = self
+            .rolling
             .get()
-            .map_or(self.begin..self.end, |rolling| rolling.begin..rolling.end)
+            .map_or(self.begin, |rolling| rolling.begin);
+        begin..self.end()
+    }
+
+    fn end(&self) -> u64 {
+        self.end.load(Ordering::Acquire)
     }
 
     fn accepts(&self, frame: u64) -> bool {
@@ -321,7 +327,7 @@ impl SessionInput {
         let Some(_callback) = self.shared.enter(generation) else {
             return false;
         };
-        if !self.enabled || frame >= self.shared.end {
+        if !self.enabled || frame >= self.shared.end() {
             return false;
         }
         Self::push(
@@ -341,7 +347,7 @@ impl SessionInput {
         let Some(_callback) = self.shared.enter(generation) else {
             return false;
         };
-        if !self.enabled || wrap.frame >= self.shared.end || wrap.landing >= wrap.frame {
+        if !self.enabled || wrap.frame >= self.shared.end() || wrap.landing >= wrap.frame {
             return false;
         }
         Self::push(&mut self.producer, &self.shared, Event::SessionWrap(wrap))
@@ -360,7 +366,7 @@ impl SessionInput {
         let Some(_callback) = self.shared.enter(generation) else {
             return false;
         };
-        if !self.enabled || frame >= self.shared.end {
+        if !self.enabled || frame >= self.shared.end() {
             return false;
         }
         if !crate::spool::valid_session_tempo(beat, bpm) {
@@ -384,7 +390,7 @@ impl SessionInput {
         let Some(_callback) = self.shared.enter(generation) else {
             return false;
         };
-        if !self.enabled || change.frame >= self.shared.end || !change.valid() {
+        if !self.enabled || change.frame >= self.shared.end() || !change.valid() {
             return false;
         }
         Self::push(
@@ -524,6 +530,21 @@ impl Recorder {
             .map_err(|_| RecordingError::Worker)?;
         self.preview_modes.insert(frame, replace);
         Ok(())
+    }
+
+    /// Accept frames past the end that the take started with. `finish` cuts it at its stop frame.
+    pub fn open_end(&self) {
+        self.shared.end.store(u64::MAX, Ordering::Release);
+    }
+
+    /// Journal a project tempo edit that a take without a Session pass continues through.
+    pub fn project_tempo(&mut self, change: crate::ProjectTempo) -> Result<(), RecordingError> {
+        if !change.valid() {
+            return Err(RecordingError::Data("project tempo event"));
+        }
+        self.control_events
+            .push(Event::ProjectTempo(change))
+            .map_err(|_| RecordingError::Worker)
     }
 
     pub fn rolling_ready(&self) -> bool {
@@ -780,9 +801,10 @@ fn open_with_span(
                             config.project_loop = span.project_loop;
                             config.validate()?;
                             spool.anchor(&config, manual_bpm)?;
+                            let end = config.punch_out.unwrap_or(u64::MAX);
+                            writer_state.end.store(end, Ordering::Release);
                             let _ = writer_state.rolling.set(RollingBounds {
                                 begin: config.begin(),
-                                end: config.punch_out.unwrap_or(u64::MAX),
                                 midi_passes: config
                                     .loop_frames
                                     .filter(|_| !config.midi.is_empty())
@@ -803,10 +825,7 @@ fn open_with_span(
                             &mut slot_consumer,
                             &mut control_consumer,
                         ],
-                        writer_state
-                            .rolling
-                            .get()
-                            .map(|rolling| rolling.begin..rolling.end),
+                        writer_state.rolling.get().map(|_| writer_state.bounds()),
                         &mut previews,
                     )?;
                     if let Some(done) = flush {

@@ -2292,6 +2292,9 @@ impl Renderer {
         } else {
             TempoLead::Project
         };
+        if let Some(midi) = &mut self.midi {
+            midi.player.hold_tempo(held);
+        }
     }
 
     /// Say that this graph's Tempo lane takes over from a tempo that was held until now.
@@ -2319,8 +2322,10 @@ impl Renderer {
     }
 
     /// A tempo change can put a rolling playhead past the loop end it was heading for. It wraps
-    /// there, while one that already played on past the loop stays outside.
+    /// there, while one that already played on past the loop stays outside. A fade from the last
+    /// seam goes on.
     pub fn wrap_passed_loop(&mut self, previous: &Self) {
+        self.loop_fade.continue_from(&previous.loop_fade);
         if previous.loop_armed
             && !self.loop_armed
             && let (Some(window), Some(old)) = (&self.loop_window, &previous.loop_window)

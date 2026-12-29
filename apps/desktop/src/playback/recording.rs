@@ -301,13 +301,15 @@ impl Playback {
     }
 
     /// Whether the callback reports playback, or `None` once this take's transport is gone.
-    /// `edited` is the newest revision that the take continues on, by tempo or by history.
+    /// `take` is the newest project revision that the take belongs to. A take that has `followed`
+    /// an edit plays on through the older graphs until that revision is ready.
     pub(crate) fn arrangement_rolling_playing(
         &mut self,
         plan: &ArrangementRolling,
-        edited: Option<ndms_realtime::GraphStamp>,
+        take: ndms_session::Stamp,
+        followed: bool,
     ) -> Option<bool> {
-        let snapshot = self.arrangement_take_snapshot(plan.stamp, edited)?;
+        let snapshot = self.arrangement_take_snapshot(plan.stamp, take, followed)?;
         self.playing.then_some(snapshot.playing)
     }
 
@@ -315,11 +317,20 @@ impl Playback {
     fn arrangement_take_snapshot(
         &mut self,
         first: ndms_realtime::GraphStamp,
-        edited: Option<ndms_realtime::GraphStamp>,
+        ndms_session::Stamp {
+            generation,
+            revision,
+        }: ndms_session::Stamp,
+        followed: bool,
     ) -> Option<ndms_realtime::Snapshot> {
-        match edited {
-            Some(edited) => self.take_clock(first.revision, edited),
-            None => self.arrangement_count_in_snapshot(first),
+        let take = ndms_realtime::GraphStamp {
+            generation,
+            revision,
+        };
+        if followed {
+            self.take_clock(first.revision, take)
+        } else {
+            self.arrangement_count_in_snapshot(take)
         }
     }
 
@@ -519,10 +530,11 @@ impl Playback {
     pub(crate) fn arrangement_count_in_playing(
         &mut self,
         plan: &ArrangementCountIn,
-        edited: Option<ndms_realtime::GraphStamp>,
+        take: ndms_session::Stamp,
+        followed: bool,
     ) -> Option<bool> {
         let pending = self.slot_count_pending();
-        let snapshot = self.arrangement_take_snapshot(plan.stamp, edited)?;
+        let snapshot = self.arrangement_take_snapshot(plan.stamp, take, followed)?;
         if pending {
             return Some(false);
         }

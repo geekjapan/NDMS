@@ -5,6 +5,7 @@ use ndms_recording::{ProjectTempo, SessionTempoAnchor};
 use ndms_session::ProjectSession;
 use ndms_transport::TempoMap;
 
+use super::slot_tempo::SlotClock;
 use super::{Capture, GraphStamp};
 
 /// A project revision whose tempo the take has not reached yet.
@@ -20,10 +21,12 @@ pub(super) struct LiveTempo {
     edits: Vec<Edit>,
     /// The tempo map that led until the first edit.
     opening: Option<TempoMap>,
-    /// The newest edited revision. The outgoing graph plays until this one is ready.
-    pub(super) graph: Option<GraphStamp>,
+    /// The output may still play an older graph than the project's newest revision.
+    pub(super) followed: bool,
     /// The tempo of the graph that plays since the last edit was reached.
     pub(super) played: Option<f64>,
+    /// The clock of a Session slot take, which opens no Session pass.
+    pub(super) slot: Option<SlotClock>,
 }
 
 fn stamp(session: &ProjectSession) -> GraphStamp {
@@ -36,17 +39,10 @@ fn stamp(session: &ProjectSession) -> GraphStamp {
 
 impl Capture {
     /// Whether the take can continue through a project tempo edit. Punch and loop lengths are
-    /// fixed in samples when a take starts, and a scene's own tempo overrides the project's.
+    /// fixed in samples when a take starts.
     pub(in crate::record) fn takes_tempo(&self, project: &ProjectSession) -> bool {
         let Some(session) = &self.session else {
             return false;
-        };
-        let Ok(tempo) = project.playback_tempo() else {
-            return false;
-        };
-        let playing = match self.tempo.edits.first() {
-            Some(edit) => edit.previous,
-            None => (!tempo.has_tempo_lane()).then(|| tempo.bpm_at(0.0)),
         };
         !self.stopping()
             && self.report.problem.is_none()
@@ -55,7 +51,6 @@ impl Capture {
             && session.wraps.is_empty()
             && self.linear()
             && project.document().manifest()["transport"]["loopOn"] != true
-            && playing.is_none_or(|bpm| session.clock.last().is_none_or(|clock| clock.bpm == bpm))
     }
 
     fn starting(&self) -> bool {
@@ -81,7 +76,11 @@ impl Capture {
 
     /// Whether the output plays this take, so that a tempo starts with its graph.
     pub(in crate::record) fn follows_graph(&self) -> bool {
-        self.is_session() || self.rolling() || self.owns_count_in_transport() || self.bus.is_some()
+        self.is_session()
+            || self.rolling()
+            || self.owns_count_in_transport()
+            || self.bus.is_some()
+            || self.tempo.slot.is_some()
     }
 
     /// Whether the take records what the project plays, and not an input.
@@ -130,7 +129,17 @@ impl Capture {
     /// The revisions the output may play while this take follows a tempo edit.
     pub(in crate::record) fn tempo_graphs(&self) -> Option<(u64, GraphStamp)> {
         let first = self.session.as_ref()?.stamp.revision;
-        Some((first, self.tempo.graph?))
+        self.tempo.followed.then(|| {
+            let ndms_session::Stamp {
+                generation,
+                revision,
+            } = self.origin.stamp;
+            let newest = GraphStamp {
+                generation,
+                revision,
+            };
+            (first, newest)
+        })
     }
 
     pub(in crate::record) fn awaits_tempo(&self) -> bool {
@@ -218,7 +227,10 @@ impl Capture {
     pub(super) fn finish_tempo(&mut self, end: u64) {
         let edits = std::mem::take(&mut self.tempo.edits);
         if let Some(last) = edits.last() {
-            let beat = self.beat_at(end);
+            let beat = match &self.tempo.slot {
+                Some(slot) => slot.beat(end),
+                None => self.beat_at(end),
+            };
             self.write_tempo(&edits, end, beat, last.bpm);
         }
     }
@@ -227,16 +239,20 @@ impl Capture {
         let (Some(first), Some(last)) = (edits.first(), edits.last()) else {
             return;
         };
-        let exclusive = self.performance_only();
-        let Some(session) = &mut self.session else {
-            return;
-        };
         let change = ProjectTempo {
             frame,
             beat,
             bpm,
             previous: first.previous,
             held: last.held,
+        };
+        if self.tempo.slot.is_some() {
+            self.write_slot_tempo(change);
+            return;
+        }
+        let exclusive = self.performance_only();
+        let Some(session) = &mut self.session else {
+            return;
         };
         if !session.sink.project_tempo(session.stamp.generation, change) {
             session.invalidate();

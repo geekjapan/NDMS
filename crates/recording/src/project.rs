@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::spool::{Event, Recording, Take};
-use crate::{MidiMode, RecordingError, SessionSpan, SessionWrap};
+use crate::{MidiMode, RecordingError, SessionSpan, SessionWrap, SlotTempo};
 
 /// The length of a note that ends before the beat it started on, as Nota's foldMidiLane gives it.
 pub const RETURNED_NOTE_BEATS: f64 = 0.1;
@@ -67,11 +67,9 @@ impl Recording {
         {
             return Err(RecordingError::Data("Session take timing"));
         }
-        let timeline = Timeline::new(self.take_tempo(session.document())?, plan.rate);
+        let tempo = SlotTempo::recorded(self.take_tempo(session.document())?, &self.events, plan)?;
         let stop = plan.start_frame.saturating_add(selected.frame_count);
-        let length = plan
-            .clip_length(&timeline.map, stop)
-            .ok_or(RecordingError::Empty)?;
+        let length = tempo.length(plan, stop).ok_or(RecordingError::Empty)?;
         let mut pass = RecordedPass::default();
         let (material, audible) = match plan.kind {
             SessionTakeKind::Audio => {
@@ -96,12 +94,10 @@ impl Recording {
                 if route.track != plan.track_index || !selected.audio.is_empty() {
                     return Err(RecordingError::Data("Session MIDI target"));
                 }
-                let frame_count = selected.frame_count.min(
-                    timeline
-                        .map
-                        .beat_to_frame(plan.start_beat + length, plan.rate)
-                        .saturating_sub(plan.start_frame),
-                );
+                let end = tempo.played_frame(plan.start_beat + length);
+                let frame_count = (selected.frame_count).min(end.saturating_sub(plan.start_frame));
+                // Automation follows the playhead. The slot's notes keep its own beats.
+                let (playhead, slot) = Timeline::slot(tempo, plan.rate);
                 let span = Take {
                     start_frame: plan.start_frame,
                     frame_count,
@@ -116,7 +112,7 @@ impl Recording {
                     plan.track_index,
                     automation,
                     std::slice::from_ref(&span),
-                    &timeline,
+                    &playhead,
                 )?;
                 let first = span.capture_start;
                 let events = event_range(&self.events, first, first + frame_count)
@@ -136,14 +132,14 @@ impl Recording {
                     &mut MidiFold::default(),
                     events,
                     &span,
-                    &timeline,
+                    &slot,
                     PassEnd::Stop,
                 );
                 placement
                     .controllers
                     .retain(|&(_, controller), _| !written.contains(&controller));
                 let audible = !placement.notes.is_empty();
-                placement.add_to_clip(&mut clip, 0.0, &timeline, None)?;
+                placement.add_to_clip(&mut clip, 0.0, &slot, None)?;
                 (SessionTakeMaterial::Midi { clip }, audible)
             }
         };
@@ -892,11 +888,14 @@ pub struct SessionTempoAnchor {
 impl SessionTempoAnchor {
     /// Map a frame using the most recent anchor in ascending frame order.
     pub fn beat_at_frame(anchors: &[Self], frame: u64, rate: u32, fallback: &TempoMap) -> f64 {
+        Self::anchored_beat(anchors, frame, rate)
+            .unwrap_or_else(|| fallback.frame_to_beat(frame, rate))
+    }
+
+    /// The beat of a frame that an anchor precedes.
+    pub fn anchored_beat(anchors: &[Self], frame: u64, rate: u32) -> Option<f64> {
         let index = anchors.partition_point(|anchor| anchor.frame <= frame);
-        match anchors[..index].last() {
-            Some(anchor) => anchor.beat_at(frame, rate),
-            None => fallback.frame_to_beat(frame, rate),
-        }
+        Some(anchors[..index].last()?.beat_at(frame, rate))
     }
 
     fn beat_at(self, frame: u64, rate: u32) -> f64 {
@@ -1003,6 +1002,21 @@ impl Timeline {
         }
     }
 
+    /// The clocks of the playhead and of the slot's own counter.
+    fn slot(tempo: SlotTempo, rate: u32) -> (Self, Self) {
+        let SlotTempo {
+            opening,
+            playhead,
+            slot,
+            ..
+        } = tempo;
+        let clock = |map, anchors| Self {
+            anchors,
+            ..Self::new(map, rate)
+        };
+        (clock(opening.clone(), playhead), clock(opening, slot))
+    }
+
     fn beat(&self, frame: u64) -> f64 {
         SessionTempoAnchor::beat_at_frame(&self.anchors, frame, self.rate, &self.map)
     }
@@ -1068,6 +1082,15 @@ impl Timeline {
         let mut opening = None;
         let lane = self.map.has_tempo_lane();
         let mut last_edit = None;
+        // The fixed project tempo that played until the first edit.
+        let before = (events.iter())
+            .find_map(|event| match event {
+                Event::ProjectTempo(change) => Some(change.previous),
+                _ => None,
+            })
+            .flatten();
+        // The latest clock that a project tempo set. Scene steps after it continue its beats.
+        let mut project = None;
         for event in events {
             let (frame, beat, bpm, initial, edit) = match *event {
                 Event::Tempo { .. } if lane && last_edit.is_none() => continue,
@@ -1082,22 +1105,21 @@ impl Timeline {
                 }
                 _ => continue,
             };
-            if let Some(change) = edit {
-                last_edit = Some(change);
-                if let Some(bpm) = change.previous.filter(|_| self.anchors.is_empty()) {
-                    // No callback reported the clock of the opening frame.
-                    let frame = start.min(frame);
-                    self.anchors.push(SessionTempoAnchor {
-                        frame,
-                        beat: frame as f64 * bpm / (60.0 * f64::from(self.rate)),
-                        bpm,
-                    });
-                }
+            last_edit = edit.or(last_edit);
+            if let Some(bpm) = before.filter(|_| self.anchors.is_empty() && !initial) {
+                // No callback reported the clock of the opening frame.
+                let frame = start.min(frame);
+                self.anchors.push(SessionTempoAnchor {
+                    frame,
+                    beat: frame as f64 * bpm / (60.0 * f64::from(self.rate)),
+                    bpm,
+                });
+                project = self.anchors.last().copied();
             }
             let anchor = SessionTempoAnchor { frame, beat, bpm };
             let moved = edit.is_some_and(|edit| !edit.held)
-                && (self.anchors.last())
-                    .is_some_and(|last| frame > last.frame && last.keeps_time(anchor, self.rate));
+                && (self.anchors.last()).is_some_and(|last| frame > last.frame)
+                && project.is_some_and(|clock| clock.keeps_time(anchor, self.rate));
             let inconsistency = match self.anchors.last() {
                 Some(_) if moved => None,
                 Some(_) if initial => Some("unexpected Session clock snapshot"),
@@ -1126,6 +1148,9 @@ impl Timeline {
             }
             if initial || frame < start {
                 opening = Some(bpm);
+            }
+            if initial || edit.is_some() {
+                project = Some(anchor);
             }
             if let Some(previous) = self.anchors.last_mut() {
                 if frame == previous.frame && beat == previous.beat {

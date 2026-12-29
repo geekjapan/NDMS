@@ -44,6 +44,7 @@ mod live_edit;
 mod live_tempo;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 mod midi;
+mod slot_tempo;
 #[cfg(all(
     test,
     any(target_os = "macos", target_os = "windows", target_os = "linux")
@@ -1294,15 +1295,15 @@ impl Capture {
         self.now = now;
     }
 
+    /// A slot take whose input the test pushes itself.
     #[cfg(test)]
-    pub(super) fn synthetic_slot(
+    pub(super) fn open_synthetic_slot(
         root: &Path,
         origin: Origin,
         session: &ProjectSession,
         settings: &Settings,
-        _: Option<u32>,
         target: Target,
-    ) -> Result<(Self, Option<Vec<OutputMonitor>>), String> {
+    ) -> Result<(Self, ndms_recording::CaptureStream), String> {
         let Target::Slot(plan, _) = target else {
             unreachable!("synthetic Session slot");
         };
@@ -1317,9 +1318,7 @@ impl Capture {
         let source = audio
             .then(|| hardware_channels(&session.document().manifest()["tracks"][plan.track_index]))
             .transpose()?;
-        let frame_count = if audio { 2_048 } else { 1_024 };
-        let end = plan.start_frame + frame_count;
-        let (mut stream, recorder) = open(
+        let (stream, recorder) = ndms_recording::open_with_take_preview(
             root,
             RecordingConfig {
                 generation: origin.stamp.generation,
@@ -1329,8 +1328,8 @@ impl Capture {
                 punch_out: span.punch_out,
                 loop_frames: None,
                 project_loop: None,
-                audio_queue_frames: if audio { 4_096 } else { 0 },
-                event_queue_capacity: 8,
+                audio_queue_frames: if audio { 262_144 } else { 0 },
+                event_queue_capacity: 64,
                 audio: source
                     .map(|(first, width)| {
                         AudioSource::Physical(first, width).route(plan.track_index, settings)
@@ -1347,22 +1346,70 @@ impl Capture {
                 session_slots: false,
             },
             origin.manual_bpm,
-        )?;
+        )
+        .map_err(|error| error.to_string())?;
+        let capture = Self {
+            origin,
+            recorder,
+            input: None,
+            bus: None,
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+            midi: None,
+            rate: plan.rate,
+            now: plan.capture_frame,
+            span,
+            parameter_tempo: None,
+            parameter_writes: BTreeMap::new(),
+            automation_history: None,
+            parameter_lap: None,
+            arrangement_beat: None,
+            count_in: None,
+            count_in_waiting: false,
+            rolling: None,
+            delay: 0,
+            stop: None,
+            report: CaptureReport::default(),
+            session: None,
+            monitoring: false,
+            tempo: Default::default(),
+            edits: Default::default(),
+        };
+        Ok((capture, stream))
+    }
+
+    #[cfg(test)]
+    pub(super) fn synthetic_slot(
+        root: &Path,
+        origin: Origin,
+        session: &ProjectSession,
+        settings: &Settings,
+        _: Option<u32>,
+        target: Target,
+    ) -> Result<(Self, Option<Vec<OutputMonitor>>), String> {
+        let Target::Slot(plan, _) = target else {
+            unreachable!("synthetic Session slot");
+        };
+        let audio = plan.kind == ndms_session::SessionTakeKind::Audio;
+        let frame_count = if audio { 2_048 } else { 1_024 };
+        let end = plan.start_frame + frame_count;
+        let stamp = origin.stamp;
+        let (mut capture, mut stream) =
+            Self::open_synthetic_slot(root, origin, session, settings, target)?;
+        capture.now = end;
+        let source = audio
+            .then(|| hardware_channels(&session.document().manifest()["tracks"][plan.track_index]))
+            .transpose()?;
         if let Some((first, _)) = source {
             if plan.capture_frame < plan.start_frame {
                 assert_eq!(
-                    stream.audio[0].push(
-                        origin.stamp.generation,
-                        plan.start_frame - 1,
-                        &[[0.9; 2]]
-                    ),
+                    stream.audio[0].push(stamp.generation, plan.start_frame - 1, &[[0.9; 2]]),
                     0
                 );
             }
             let sample = if first == 0 { 0.25 } else { -0.5 };
             let frames = vec![[sample; 2]; frame_count as usize];
             assert_eq!(
-                stream.audio[0].push(origin.stamp.generation, plan.start_frame, &frames),
+                stream.audio[0].push(stamp.generation, plan.start_frame, &frames),
                 frames.len()
             );
         } else {
@@ -1382,7 +1429,7 @@ impl Capture {
                 assert_eq!(
                     stream
                         .midi
-                        .push(origin.stamp.generation, plan.start_frame - 1, &[event]),
+                        .push(stamp.generation, plan.start_frame - 1, &[event]),
                     0
                 );
             }
@@ -1409,39 +1456,11 @@ impl Capture {
             assert_eq!(
                 stream
                     .midi
-                    .push(origin.stamp.generation, plan.start_frame + 120, &events),
+                    .push(stamp.generation, plan.start_frame + 120, &events),
                 events.len()
             );
         }
-        Ok((
-            Self {
-                origin,
-                recorder,
-                input: None,
-                bus: None,
-                #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-                midi: None,
-                rate: plan.rate,
-                now: end,
-                span,
-                parameter_tempo: None,
-                parameter_writes: BTreeMap::new(),
-                automation_history: None,
-                parameter_lap: None,
-                arrangement_beat: None,
-                count_in: None,
-                count_in_waiting: false,
-                rolling: None,
-                delay: 0,
-                stop: None,
-                report: CaptureReport::default(),
-                session: None,
-                monitoring: false,
-                tempo: Default::default(),
-                edits: Default::default(),
-            },
-            None,
-        ))
+        Ok((capture, None))
     }
 
     pub(super) fn expect_session_snapshot(&mut self, pass: ndms_realtime::SessionPass) {
@@ -1680,24 +1699,26 @@ impl Capture {
                     }
                 }
             }
-            SessionEventKind::Tempo(mut tempo) => {
-                tempo.frame = tempo.frame.wrapping_add(shift);
-                if (!exclusive || tempo.frame >= self.span.start)
-                    && self.stop.is_none_or(|(frame, _)| tempo.frame < frame)
-                    && self.span.punch_out.is_none_or(|end| tempo.frame < end)
+            SessionEventKind::Tempo(tempo) => {
+                let frame = tempo.frame.wrapping_add(shift);
+                if (!exclusive || frame >= self.span.start)
+                    && self.stop.is_none_or(|(stop, _)| frame < stop)
+                    && self.span.punch_out.is_none_or(|end| frame < end)
                 {
-                    if session.sink.tempo(
-                        session.stamp.generation,
-                        tempo.frame,
-                        tempo.beat(),
-                        tempo.bpm(),
-                        false,
-                    ) {
-                        session.clock.push(SessionTempoAnchor {
-                            frame: tempo.frame,
-                            beat: tempo.beat(),
-                            bpm: tempo.bpm(),
-                        });
+                    // The step goes to the Tempo lane, which plays the take on one unbroken clock.
+                    // The playhead of a fixed tempo jumps instead (Transport.h 47-59).
+                    let beat = SessionTempoAnchor::anchored_beat(&session.clock, frame, self.rate)
+                        .or_else(|| {
+                            let project = self.parameter_tempo.as_ref()?;
+                            Some(project.frame_to_beat(frame, self.rate))
+                        })
+                        .unwrap_or_else(|| tempo.beat());
+                    let bpm = tempo.bpm();
+                    if session
+                        .sink
+                        .tempo(session.stamp.generation, frame, beat, bpm, false)
+                    {
+                        session.clock.push(SessionTempoAnchor { frame, beat, bpm });
                     } else {
                         session.invalidate();
                         if exclusive {
@@ -2166,7 +2187,9 @@ impl Capture {
             return;
         }
         let Some(plan) = &self.count_in else { return };
-        match playback.arrangement_count_in_playing(plan, self.tempo.graph) {
+        let playing =
+            playback.arrangement_count_in_playing(plan, self.origin.stamp, self.tempo.followed);
+        match playing {
             Some(false) => {}
             Some(true) => self.complete_arrangement_count_in(),
             None => {
@@ -2269,7 +2292,11 @@ impl Capture {
         let Some(rolling) = &mut self.rolling else {
             return;
         };
-        let playing = playback.arrangement_rolling_playing(&rolling.timing.plan, self.tempo.graph);
+        let playing = playback.arrangement_rolling_playing(
+            &rolling.timing.plan,
+            self.origin.stamp,
+            self.tempo.followed,
+        );
         rolling.heard |= playing == Some(true);
         if self.stop.is_none()
             && (rolling.timing.plan.clock.rolling_cancelled()
@@ -2327,10 +2354,7 @@ impl Capture {
         } else {
             self.current_frame()
         };
-        let frame = self
-            .span
-            .punch_out
-            .map_or(frame, |punch_out| frame.min(punch_out));
+        let frame = self.fixed_end().map_or(frame, |end| frame.min(end));
         self.stop_at(frame);
     }
 
@@ -2804,7 +2828,9 @@ mod tests {
             control.queue_scene(graph_stamp, 0).unwrap();
             audio.process(&mut vec![[0.; 2]; 72_000]);
             assert_eq!(control.snapshot().position, 96_000);
-            assert!((control.snapshot().session_beat - 3.).abs() < 1e-8);
+            // Transport.h 47-59: two seconds at the scene's 60 BPM. The lane written below plays the
+            // opening second at 120 BPM.
+            assert!((control.snapshot().session_beat - 2.).abs() < 1e-8);
             while let Some(event) = control.poll_session_event() {
                 capture.session_event(event);
             }
@@ -5675,6 +5701,9 @@ mod tests {
                 capture.session_event(event);
             }
             assert_eq!(capture.span.start, 16_000);
+            // The scene's 90 BPM puts sample 16,000 on beat 0.5 (Transport.h 47-59), which is a
+            // launch boundary. Play on, so that the first scene is heard in the pass.
+            audio.process(&mut vec![[0.; 2]; 4_000]);
             control.queue_scene(stamp, 1).unwrap();
             audio.process(&mut vec![[0.; 2]; 24_000]);
             assert_eq!(control.snapshot().session_bpm, 100.);
@@ -5709,7 +5738,7 @@ mod tests {
                 let [take] = pass.takes() else {
                     panic!("one complete pass")
                 };
-                assert_eq!((take.start_frame, take.frame_count), (16_000, 24_000));
+                assert_eq!((take.start_frame, take.frame_count), (16_000, 28_000));
             }
             let (saved, opening) = recovered
                 .commit_with_opening_tempo(
@@ -5727,7 +5756,7 @@ mod tests {
             for track in tracks {
                 let clips = track["midiClips"].as_array().unwrap();
                 assert_eq!(clips.len(), 2);
-                assert_eq!(clips[0]["startBeat"], 0.625);
+                assert_eq!(clips[0]["startBeat"], 0.5);
                 assert_eq!(clips[1]["startBeat"], 1.);
                 assert_eq!(clips[1]["notes"][0]["pitch"], 64);
             }

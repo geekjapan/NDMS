@@ -710,40 +710,109 @@ fn f0140_takes_with_fixed_sample_lengths_still_change_tempo_after_landing() {
 }
 
 #[test]
-fn f0140_a_tap_waits_while_a_scene_plays_the_take_at_its_own_tempo() {
-    let ctx = Context::default();
-    let tmp = tempfile::tempdir().unwrap();
-    let document = ProjectDocument::new()
-        .with_manifest(json!({
-            "formatVersion":39, "transport":{"bpm":120}, "sceneCount":1,
-            "session":{"launchQuant":0,"scenes":[{"index":0,"tempo":60}]},
-            "tracks":[{"type":1,"instrument":{"kind":0},"sessionSlots":[
-                {"scene":0,"lengthBeats":4,"loop":true,"notes":[
-                    {"pitch":60,"start":0,"length":4,"velocity":0.8}
-                ]}
-            ]}]
-        }))
-        .unwrap();
-    let mut app = open(document, &ctx, tmp.path());
-    start_performance(&mut app, &ctx);
-    app.playback.launch_test_scene(0);
-    let deadline = Instant::now() + Duration::from_secs(8);
-    while app.playback.recording_test_snapshot().session_bpm != 60.0 {
-        tick(&mut app, &ctx);
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(1));
+fn f0140_a_tap_replaces_the_tempo_that_a_scene_set_during_the_take() {
+    // A scene's tempo goes through setBpm too: reference EngineSessionScenes.cpp 371-380.
+    for tapped in [false, true] {
+        let ctx = Context::default();
+        let tmp = tempfile::tempdir().unwrap();
+        let document = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39, "transport":{"bpm":120}, "sceneCount":1,
+                "session":{"launchQuant":0,"scenes":[{"index":0,"tempo":60}]},
+                "tracks":[{"type":1,"instrument":{"kind":0},"sessionSlots":[
+                    {"scene":0,"lengthBeats":4,"loop":true,"notes":[
+                        {"pitch":60,"start":0,"length":4,"velocity":0.8}
+                    ]}
+                ]}]
+            }))
+            .unwrap();
+        let mut app = open(document, &ctx, tmp.path());
+        let original = manifest(&app).clone();
+        start_performance(&mut app, &ctx);
+        let directory = capture(&app).directory().to_owned();
+        play_to(&mut app, &ctx, 1.0);
+        app.playback.launch_test_scene(0);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while app.playback.recording_test_snapshot().session_bpm != 60.0 {
+            tick(&mut app, &ctx);
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let clock = app.playback.recording_test_snapshot();
+        close(clock.session_beat, clock.position as f64 / 48_000.0);
+        play_on(&mut app, &ctx);
+        if tapped {
+            tap(&mut app, &ctx, 150.0);
+            assert_eq!(bpm(&app), 150.0);
+            assert_eq!(app.notice.as_ref().unwrap().message, "Tap tempo · 150 BPM");
+            assert_eq!(play_on(&mut app, &ctx), 150.0);
+            let clock = app.playback.recording_test_snapshot();
+            close(
+                clock.session_beat,
+                clock.position as f64 * 150.0 / 2_880_000.0,
+            );
+        }
+        stop_take(&mut app, &ctx);
+        let review = review(&app);
+        assert!(review.report.problem.is_none());
+        let take = &review.recording.takes()[0];
+        let end = take.start_frame + take.frame_count;
+        let step = |kind: &str| -> Vec<(u64, f64, f64)> {
+            std::fs::read_to_string(directory.join("events.jsonl"))
+                .unwrap()
+                .lines()
+                .filter_map(|line| {
+                    let event = serde_json::from_str::<Value>(line).unwrap();
+                    let event = event.get(kind)?.clone();
+                    (event["initial"] != true).then(|| {
+                        (
+                            event["frame"].as_u64().unwrap(),
+                            event["beat"].as_f64().unwrap(),
+                            event["bpm"].as_f64().unwrap(),
+                        )
+                    })
+                })
+                .collect()
+        };
+        // The step is written on the beat that the scene started on (sceneTempoAt_).
+        let [(launch, at, 60.0)] = step("Tempo")[..] else {
+            panic!("{:?}", step("Tempo"));
+        };
+        close(at, launch as f64 / 24_000.0);
+        let landed = manifest(&app);
+        let clips = landed["tracks"][0]["midiClips"].as_array().unwrap();
+        close(clips[0]["startBeat"].as_f64().unwrap(), at);
+        let length: f64 = (clips.iter())
+            .map(|clip| clip["lengthBeats"].as_f64().unwrap())
+            .sum();
+        let lane = &landed["master"]["automation"];
+        if tapped {
+            let [(edit, beat, 150.0)] = step("ProjectTempo")[..] else {
+                panic!("{:?}", step("ProjectTempo"));
+            };
+            close(beat, edit as f64 * 150.0 / 2_880_000.0);
+            // The tapped tempo is the project's, so the scene leaves no step behind.
+            assert_eq!(landed["transport"]["bpm"], 150.0);
+            assert_eq!(lane, &original["master"]["automation"]);
+            close(at + length, end as f64 * 150.0 / 2_880_000.0);
+            app.dispatch(Action::Undo, &ctx);
+            assert_eq!(bpm(&app), 150.0);
+        } else {
+            close(length, (end - launch) as f64 / 48_000.0);
+            let points = lane[0]["points"].as_array().unwrap();
+            let points: Vec<_> = (points.iter())
+                .map(|point| {
+                    (
+                        point["beat"].as_f64().unwrap(),
+                        point["value"].as_f64().unwrap(),
+                    )
+                })
+                .collect();
+            assert_eq!(points, [(0.0, 120.0), (at, 120.0), (at, 60.0)]);
+        }
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(manifest(&app), &original);
     }
-    let beat = app.playback.recording_test_snapshot().session_beat;
-    play_to(&mut app, &ctx, beat + 0.1);
-    let stamp = session(&app).stamp();
-    tap(&mut app, &ctx, 150.0);
-    assert_eq!(session(&app).stamp(), stamp);
-    assert_eq!(
-        app.notice.as_ref().unwrap().message,
-        "Tap tempo · 150 BPM · Applies after recording"
-    );
-    stop_take(&mut app, &ctx);
-    assert!(review(&app).report.problem.is_none());
 }
 
 fn start_performance(app: &mut Desktop, ctx: &Context) {
