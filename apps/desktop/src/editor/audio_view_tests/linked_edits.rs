@@ -189,3 +189,72 @@ fn f0915_volume_point_shapes_both_waveforms_during_drag_and_reverts_on_escape() 
         assert!(render(&reopened) == edited);
     }
 }
+
+#[test]
+fn f0915_pick_adsr_with_a_tool_active_keep_handles_and_reset_all_in_one_step() {
+    let mut session = session(json!({
+        "sample": SAMPLE, "startBeat": 0, "lengthFrames":96_000,
+        "adsr": {"attack":1, "release":0.5},
+        "volumeEnvelope":[{"beat":1, "value":0.75}],
+        "panEnvelope":[{"beat":1, "value":-0.5}]
+    }));
+    let original = session.document().manifest().clone();
+    let mut view = EnvelopeView::new();
+    let (mut output, _) = view.draw(&session, 0, 0., vec![]);
+    for label in ["Envelope", "Draw", "Volume", "ADSR"] {
+        let (next, edits) = view.click(&session, 0, 0., &output, label);
+        assert!(edits.is_empty());
+        output = next;
+    }
+    let attack = |output: &FullOutput| {
+        output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Rect(r)
+                    if [color(SUBTLE), color(AMBER)].contains(&r.fill)
+                        && r.rect.size() == vec2(7., 7.) =>
+                {
+                    Some(r.rect.center())
+                }
+                _ => None,
+            })
+            .min_by(|a, b| a.x.total_cmp(&b.x))
+            .expect("attack handle")
+    };
+    let from = attack(&output);
+    let end = from + vec2(47., 0.);
+    view.draw(
+        &session,
+        0,
+        0.,
+        vec![Event::PointerMoved(from), button(from, true)],
+    );
+    let (held, edits) = view.draw(&session, 0, 0., vec![Event::PointerMoved(end)]);
+    assert!(edits.is_empty());
+    assert!((attack(&held).x - end.x).abs() < 1.);
+    let (_, edits) = view.draw(&session, 0, 0., vec![button(end, false)]);
+    assert!(matches!(edits.as_slice(),[Command::SetAudioClipAdsr{adsr,..}] if adsr.attack>1.));
+    session.apply(session.stamp(), &edits).unwrap();
+    let changed = session.document().manifest().clone();
+    let (mut output, _) = view.draw(&session, 0, 0., vec![]);
+    for label in ["Sample", "Envelope"] {
+        (output, _) = view.click(&session, 0, 0., &output, label);
+    }
+    assert!((attack(&output).x - end.x).abs() < 1.);
+    let (menu, _) = view.click(&session, 0, 0., &output, "Reset");
+    let (_, edits) = view.click(&session, 0, 0., &menu, "Reset all envelopes");
+    assert_eq!(edits.len(), 3);
+    session.apply(session.stamp(), &edits).unwrap();
+    let reset = session.document().manifest().clone();
+    for key in ["volumeEnvelope", "panEnvelope", "adsr"] {
+        assert!(reset["tracks"][0]["audioClips"][0][key].is_null(), "{key}");
+    }
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &changed);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &original);
+    session.redo(session.stamp()).unwrap();
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &reset);
+}

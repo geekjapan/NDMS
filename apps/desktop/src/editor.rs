@@ -2996,15 +2996,15 @@ impl Editor {
             (Section::EnvelopeShapes, 7.0),
             (Section::EnvelopeCleanUp, 6.0),
         ];
-        let keep_envelope_section = self.audio_tools.envelope();
-        let mut adsr_handles = false;
+        let show_point_sections = self.audio_tools.envelope();
+        let mut inline_adsr = false;
         let mut value_preview = None;
         let bounds = if panel.shown {
             side_panel::show(
                 ui,
                 self.clip_panel_side,
                 &mut panel,
-                if keep_envelope_section {
+                if show_point_sections {
                     &sample_sections
                 } else {
                     &sample_sections[..4]
@@ -3022,7 +3022,6 @@ impl Editor {
                         }
                     }
                     Section::Adsr => {
-                        adsr_handles = picked;
                         adsr_control(ui, target, out, true, &mut value_preview);
                     }
                     Section::EnvelopePoints
@@ -3044,7 +3043,7 @@ impl Editor {
         } else {
             playback(ui, out);
             clip_controls(ui, out, false);
-            adsr_handles = adsr_control(ui, target, out, false, &mut value_preview);
+            inline_adsr = adsr_control(ui, target, out, false, &mut value_preview);
             if let Some((source, wave)) = source.zip(wave) {
                 mapping = warp::controls(ui, target, wave, source, material.length, out);
             }
@@ -3054,11 +3053,9 @@ impl Editor {
         self.adsr_value_preview =
             value_preview.map(|shape| (target.id, target.session.stamp(), shape));
         let ui = &mut side_panel::canvas(ui, bounds);
-        self.audio_tools.bar(ui, target, material, out);
-        if keep_envelope_section != self.audio_tools.envelope() {
-            self.clip_panel.audio.envelope(self.audio_tools.envelope());
-        }
-        let adsr_handles = adsr_handles && !self.audio_tools.envelope();
+        self.audio_tools
+            .bar(ui, target, material, &mut self.clip_panel.audio, out);
+        let adsr_handles = self.audio_tools.adsr() || inline_adsr && !self.audio_tools.envelope();
         if !adsr_handles {
             self.adsr_drag = None;
         }

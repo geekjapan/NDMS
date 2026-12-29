@@ -12,6 +12,7 @@ mod controls;
 mod detail;
 mod edits;
 mod material;
+mod picker;
 mod points;
 mod trim;
 mod view;
@@ -22,6 +23,7 @@ pub(super) use trim::Window;
 pub(crate) use commands::{EnvelopeCommand, EnvelopeContext, EnvelopeTarget};
 use controls::{Action, Controls, Handle};
 use edits::{Bounds, Item, TimeRange, Transform};
+use picker::Kind;
 
 const TOOLS: [(Tool, Key, &str); 5] = [
     (Tool::Select, Key::Num1, "Select"),
@@ -46,8 +48,8 @@ pub(super) struct AudioTools {
     pub(super) detail: detail::Detail,
     pub(super) view: view::WaveView,
     primary: Tool,
-    lane: Option<Lane>,
-    last_lane: Option<Lane>,
+    kind: Option<Kind>,
+    last_kind: Option<Kind>,
     selected: BTreeSet<usize>,
     selection_points: Vec<Point>,
     target: Option<(ClipId, u64)>,
@@ -172,7 +174,7 @@ impl AudioTools {
         if let Some((address, section)) = self.panel_request.take()
             && address.clip == target.id
             && address.stamp == owner.1
-            && Some(address.lane) == self.lane
+            && Some(address.lane) == self.lane()
         {
             panel.shown = true;
             panel.pick(section);
@@ -188,7 +190,7 @@ impl AudioTools {
         show_time: bool,
         picked: bool,
     ) {
-        if let Some(lane) = self.lane {
+        if let Some(lane) = self.lane() {
             let bounds = Bounds {
                 lane,
                 length: material.length,
@@ -240,6 +242,7 @@ impl AudioTools {
         ui: &mut Ui,
         target: SelectedClip<'_>,
         material: Material,
+        panel: &mut side_panel::Panel,
         out: &mut Vec<Command>,
     ) {
         let owner = (target.id, target.session.stamp());
@@ -247,44 +250,8 @@ impl AudioTools {
             self.primary = Tool::Select;
         }
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .selectable_value(&mut self.lane, None, "Sample")
-                .changed()
-            {
-                self.clear_target();
-            }
-            if ui
-                .selectable_label(self.lane.is_some(), "Envelope")
-                .clicked()
-            {
-                self.lane = Some(self.last_lane.unwrap_or(Lane::Volume));
-                self.clear_target();
-            }
-            if let Some(lane) = &mut self.lane {
-                egui::ComboBox::from_id_salt("clip-envelope-kind")
-                    .selected_text(lane_label(*lane))
-                    .show_ui(ui, |ui| {
-                        for option in [Lane::Volume, Lane::Pan] {
-                            ui.selectable_value(lane, option, lane_label(option));
-                        }
-                    });
-                let lane = *lane;
-                if self.last_lane != Some(lane) {
-                    self.last_lane = Some(lane);
-                    self.clear_target();
-                }
-                if ui
-                    .add_enabled(
-                        !target.data[lane.field()].is_null(),
-                        egui::Button::new("Reset envelope"),
-                    )
-                    .clicked()
-                {
-                    self.clear_target();
-                    out.push(command(target.id, lane, Vec::new()));
-                }
-            }
-            if let Some(lane) = self.lane {
+            self.picker(ui, target, panel, out);
+            if let Some(lane) = self.lane() {
                 let bounds = Bounds {
                     lane,
                     length: material.length,
@@ -308,18 +275,21 @@ impl AudioTools {
                     if target.session_slot.is_some() && tool == Tool::Split {
                         continue;
                     }
+                    let active = self.active_tool();
+                    let enabled = !self.adsr() || tool == Tool::Select;
                     let response = ui
-                        .selectable_value(&mut self.primary, tool, label)
+                        .add_enabled(enabled, egui::Button::selectable(active == tool, label))
                         .on_hover_text(format!("{label} ({})", key.name()));
                     response.widget_info(|| {
                         WidgetInfo::selected(
                             WidgetType::SelectableLabel,
-                            true,
-                            self.primary == tool,
+                            enabled,
+                            active == tool,
                             format!("{label} tool"),
                         )
                     });
-                    if response.changed() {
+                    if response.clicked() && active != tool {
+                        self.primary = tool;
                         self.cancel();
                         if egui::containers::menu::is_in_menu(ui) {
                             ui.close();
@@ -332,7 +302,7 @@ impl AudioTools {
             } else {
                 palette(ui);
             }
-            if self.primary == Tool::Line && self.lane.is_some() {
+            if self.primary == Tool::Line && self.lane().is_some() {
                 egui::ComboBox::from_id_salt("clip-envelope-line-shape")
                     .selected_text(match self.line {
                         Line::Straight => "Straight",
@@ -348,8 +318,16 @@ impl AudioTools {
         });
     }
 
+    fn active_tool(&self) -> Tool {
+        if self.adsr() {
+            Tool::Select
+        } else {
+            self.primary
+        }
+    }
+
     pub(super) fn tool(&mut self, ui: &Ui, response: &Response) -> Tool {
-        if response.has_focus() {
+        if response.has_focus() && !self.adsr() {
             for (tool, key, _) in TOOLS {
                 if shortcut_pressed(ui, Modifiers::NONE, key) {
                     self.primary = tool;
@@ -357,11 +335,11 @@ impl AudioTools {
                 }
             }
         }
-        self.primary
+        self.active_tool()
     }
 
     pub(super) fn envelope(&self) -> bool {
-        self.lane.is_some()
+        self.lane().is_some()
     }
 
     pub(super) fn scrubbing(&self) -> bool {
@@ -414,7 +392,7 @@ impl AudioTools {
                 if (pointer.x - frame.x(local)).abs() > 4.0 {
                     return None;
                 }
-                if let Some(lane) = self.lane {
+                if let Some(lane) = self.lane() {
                     if self.primary == Tool::Line && frame.fade_edge(pointer.x).is_some() {
                         return None;
                     }
@@ -468,7 +446,9 @@ impl AudioTools {
             pan: Vec::new(),
             guide: None,
         };
-        let Some(lane) = self.lane else { return shown };
+        let Some(lane) = self.lane() else {
+            return shown;
+        };
         if !frame.rect.is_positive() || frame.material.length <= 0.0 {
             self.cancel();
             return shown;
@@ -1001,27 +981,10 @@ impl AudioTools {
                 None
             }
             Reset | ResetAll => {
-                self.clear_target();
-                let mut edits = [
-                    context.target.lane,
-                    if context.target.lane == Lane::Volume {
-                        Lane::Pan
-                    } else {
-                        Lane::Volume
-                    },
-                ]
-                .into_iter()
-                .take(if action == Reset { 1 } else { 2 })
-                .filter(|lane| !target.data[lane.field()].is_null())
-                .map(|lane| command(target.id, lane, Vec::new()))
-                .collect::<Vec<_>>();
-                if action == ResetAll && !target.data["adsr"].is_null() {
-                    edits.push(Command::SetAudioClipAdsr {
-                        clip: target.id,
-                        adsr: ClipAdsr::default(),
-                    });
-                }
-                return edits;
+                return self.reset(
+                    target,
+                    (action == Reset).then_some(Kind::Points(context.target.lane)),
+                );
             }
         };
         Vec::new()
@@ -1087,7 +1050,7 @@ impl AudioTools {
     }
 
     pub(super) fn paint(&self, response: &Response, frame: Frame<'_>, shown: &Envelopes) {
-        let Some(lane) = self.lane else { return };
+        let Some(lane) = self.lane() else { return };
         let points = self
             .held
             .as_ref()
