@@ -190,10 +190,7 @@ fn apply_preset(
                 return Err(UNSUPPORTED);
             }
             let before = rack_edit::read_at(&edit.document, node, position)?;
-            if device::replaceable_rack(&before)
-                || !node["mosaicSamples"].is_null()
-                || !node["rackGrainSamples"].is_null()
-            {
+            if device::replaceable_rack(&before) {
                 return Err(PROTECTED);
             }
             validate_known_leaves(&before)?;
@@ -210,6 +207,26 @@ fn apply_preset(
                 }
                 Ok(())
             })?;
+            // Undo owns the original document and its assets. Check the referenced
+            // slots without decoding or duplicating their PCM for the dialog.
+            let check_sample = |reference: &str| {
+                if edit
+                    .document
+                    .resident_sample(Path::new(reference))
+                    .is_none()
+                {
+                    edit.document.resolve_sample(reference)?;
+                }
+                Ok(0)
+            };
+            visit_mosaic(&mut portable, &mut |slot| {
+                let reference = node["mosaicSamples"][slot]["sample"]
+                    .as_str()
+                    .ok_or(EXTERNAL_MOSAIC)?;
+                check_sample(reference)?;
+                Ok(slot)
+            })?;
+            grain::capture(&portable, &node["rackGrainSamples"], check_sample)?;
             // The same plug-in in the same slot, even with identical saved bytes,
             // belongs to a new instance. Only Undo may recover the old identity.
             edit.ids.1.remove(&rack);
@@ -414,7 +431,15 @@ fn validate_known_leaves(rack: &RackState) -> Result<(), SessionError> {
                 return Err(NONPORTABLE);
             }
             validate_known_leaves(nested)?;
-        } else if (instrument.kind != -1 || instrument.plugin_id.is_empty()) && !plain(instrument) {
+        } else if instrument.kind >= 0 {
+            let state = instrument.payload.bytes().ok_or(NONPORTABLE)?;
+            if !instrument.preview.is_empty() || !instrument.plugin_id.is_empty() {
+                return Err(NONPORTABLE);
+            }
+            if !state.is_empty() {
+                ndms_instruments::parameter_values(instrument.kind, Some(state))?;
+            }
+        } else if instrument.plugin_id.is_empty() && !plain(instrument) {
             return Err(NONPORTABLE);
         }
         if !chain.midi.iter().all(plain) {

@@ -233,6 +233,11 @@ fn browser_rack_preset_reopens_with_transient_mosaic_sample_and_no_original_gran
         },
         ..Chain::default()
     });
+    drum.chains[0].effects.push(Child {
+        plugin_id: ndms_session::PluginId::Vst2(42).to_string(),
+        payload: Payload::Bytes(vec![1, 255, 2]),
+        ..Child::default()
+    });
     let audio = Arc::new(Audio {
         sample_rate: 48_000,
         frames: vec![[0.25; 2], [-0.5; 2]],
@@ -277,6 +282,37 @@ fn browser_rack_preset_reopens_with_transient_mosaic_sample_and_no_original_gran
         DeviceKind::Instrument,
         &root.path().join("browser.json"),
     );
+    let old = session.rack_state(id).unwrap();
+    let original = session.document().manifest().clone();
+    let mut replacement = preset.rack.as_ref().unwrap().0.as_ref().clone();
+    let stamp = session.stamp();
+    let preview = |preset: &RackPreset| {
+        session.preview_rack_replacement(stamp, id, DeviceKind::Instrument, 3, preset)
+    };
+    let valid_grain = std::mem::take(&mut replacement.samples[1]);
+    assert!(preview(&replacement).is_err());
+    assert_eq!(session.stamp(), stamp);
+    assert_eq!(session.document().manifest(), &original);
+    replacement.samples[1] = valid_grain;
+    session
+        .commit_preview(preview(&replacement).unwrap())
+        .unwrap();
+    let applied = session.rack_state(id).unwrap();
+    let pad = &applied.chains[0].instrument.payload.rack().unwrap().chains[0];
+    assert!(pad.effects[1].bypassed);
+    assert_eq!(pad.effects[1].payload.bytes(), Some(&[1, 255, 2][..]));
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(id).unwrap(), old);
+    assert_eq!(session.document().manifest(), &original);
+    assert!(
+        session
+            .document()
+            .resolve_sample(&grain_path)
+            .unwrap()
+            .exists()
+    );
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(id).unwrap(), applied);
     drop(session);
     drop(temporary);
     assert!(!source.exists());
@@ -1348,6 +1384,58 @@ fn f1659_browser_confirms_rack_replacement_and_restores_exact_bytes() {
     incoming.chains[0].effects[2].bypassed = true;
     assert_eq!(session.rack_state(rack).unwrap(), incoming);
     let after = session.document().manifest().clone();
+    let saved_path = folder.path().join("reviewed.nota");
+    ndms_storage::save_as(session.document(), &saved_path).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&saved_path).unwrap());
+    let restored = reopened
+        .device_id(reopened.track_id(0).unwrap(), DeviceKind::Audio, 1)
+        .unwrap();
+    let restored_state = reopened.rack_state(restored).unwrap();
+    assert_eq!(restored_state, incoming);
+    let mut approvals = crate::custom_devices::Approvals::default();
+    let pending = approvals.reviews(&reopened);
+    let target = pending
+        .pending
+        .iter()
+        .find(|target| {
+            target
+                .location
+                .track_card()
+                .is_some_and(|card| card.id == restored)
+        })
+        .unwrap();
+    assert!(target.location.approvable().is_none());
+    assert_eq!(target.location.saved_source(&reopened).unwrap(), SOURCE);
+    let render = |state: &RackState| {
+        use ndms_effects::{PrepareSpec, ProcessContext, Processor};
+        let mut rack = ndms_racks::AudioRack::prepare(
+            state,
+            PrepareSpec {
+                sample_rate: 48_000,
+                max_block: 64,
+            },
+        )
+        .unwrap();
+        let mut frames = [[0.625, -0.375]; 64];
+        rack.process(
+            &mut frames,
+            ProcessContext {
+                start_frame: 0,
+                beat: 0.,
+                bpm: 120.,
+                playing: true,
+                beats_per_bar: 4.,
+                sidechain: None,
+            },
+        );
+        frames
+    };
+    let mut dry = restored_state.clone();
+    dry.chains[0].effects.truncate(1);
+    let output = render(&restored_state);
+    assert!(output[0][0] > 0.);
+    assert_eq!(output, render(&dry));
+
     session.undo(session.stamp()).unwrap();
     assert_eq!(session.document().manifest(), &old_manifest);
     assert_eq!(
