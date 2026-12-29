@@ -732,7 +732,8 @@ impl Arrangement {
         {
             self.select(track);
         }
-        self.apply_clipboard(session, song, self.paste_cursor, action, commands);
+        let beat = self.snap_beat(song, self.paste_cursor);
+        self.apply_clipboard(session, song, beat, action, commands);
     }
 
     pub(crate) fn has_clip_or_range_selection(&self) -> bool {
@@ -865,7 +866,7 @@ impl Arrangement {
         if !self.clipboard.holds_block() {
             return Err("Copy a clip before pasting.");
         }
-        let start = self.snap_beat(song, beat);
+        let start = beat.max(0.0);
         let selected = self
             .selection
             .and_then(|selection| song.track(selection.track))
@@ -968,7 +969,7 @@ impl Arrangement {
         if track.kind != source.kind {
             return Err(PASTE_MISMATCH);
         }
-        let start_beat = self.snap_beat(song, beat);
+        let start_beat = beat.max(0.0);
         self.pending_copy = Some(PendingCopy {
             before: session.stamp(),
             destinations: vec![(track.id, start_beat)],
@@ -5004,7 +5005,7 @@ mod tests {
     }
 
     #[test]
-    fn copied_clip_pastes_after_source_deletion_at_the_selected_track_and_snapped_beat() {
+    fn copied_clip_pastes_after_source_deletion_at_the_selected_track_and_playhead() {
         let (mut session, ctx) = linked_fixture();
         let assets = Assets::load(session.document(), &ctx);
         let song = Song::read(&session, &assets);
@@ -5029,7 +5030,8 @@ mod tests {
             .unwrap();
         session.apply(session.stamp(), &paste).unwrap();
         let copied = &session.document().manifest()["tracks"][1]["midiClips"][0];
-        assert_eq!(copied["startBeat"], 4.0);
+        // The keys paste at the playhead itself (ArrangementView.cs 1477).
+        assert_eq!(copied["startBeat"], 4.2);
         assert_eq!(copied["notes"][0]["pitch"], 60);
         assert_eq!(copied["loop"]["end"].as_f64(), Some(2.0));
         assert!(copied["clipSourceId"].is_null());

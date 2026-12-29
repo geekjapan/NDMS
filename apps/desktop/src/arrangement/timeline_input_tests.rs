@@ -1008,6 +1008,43 @@ fn f1933_clip_menu_orders_edits_before_clipboard_then_delete_and_duplicates_once
 }
 
 #[test]
+fn f1933_the_menu_pastes_on_the_grid_and_the_keys_at_the_playhead() {
+    let mut ui = Harness::new(28.0);
+    let initial = ui.frame(vec![]);
+    let clip = bounds(control(&initial, "Phrase").1);
+    let secondary = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Secondary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let open = |ui: &mut Harness, at| {
+        ui.frame(vec![Event::PointerMoved(at), secondary(at, true)]);
+        ui.frame(vec![secondary(at, false)]);
+        ui.frame(vec![])
+    };
+    let start = |ui: &Harness| {
+        let tracks = &ui.workspace().session.document().manifest()["tracks"];
+        let clips = tracks[0]["midiClips"].as_array().unwrap();
+        assert_eq!(clips.len(), 2);
+        clips[1]["startBeat"].as_f64().unwrap()
+    };
+    let menu = open(&mut ui, clip.center());
+    click_control(&mut ui, &menu, "Copy clip");
+
+    let past_the_line = clip.right_center() + vec2(28.0 * 4.0 + 10.0, 0.0);
+    let menu = open(&mut ui, past_the_line);
+    click_control(&mut ui, &menu, "Paste");
+    assert_eq!((start(&ui) * 4.0).fract(), 0.0);
+    ui.app.dispatch(Action::Undo, &ui.ctx);
+
+    ui.app.playback.beat = 12.3;
+    let paste = Action::ClipClipboard(ClipClipboardAction::Paste);
+    ui.app.dispatch(paste, &ui.ctx);
+    assert_eq!(start(&ui), 12.3);
+}
+
+#[test]
 fn f1933_clip_menu_header_has_the_track_colour_first_and_the_kind_at_the_right() {
     use crate::theme::{DANGER, color, track_color};
     use egui::Shape;
