@@ -50,9 +50,15 @@ impl Fixture {
     }
 
     fn propose(&mut self, query: &str, name: &str, arguments: Value) {
-        self.panel.tool = Some(Box::new(
-            self.offer(query).proposal(name, arguments).unwrap(),
-        ));
+        self.panel.local.continuation = None;
+        let run = Run {
+            offer: self.offer(query),
+            chat: LocalModel::openai_compatible("127.0.0.1:1".parse().unwrap(), "fixture")
+                .unwrap()
+                .conversation(query)
+                .unwrap(),
+        };
+        self.panel.tool = Some(Box::new(run.proposal(None, name, arguments).unwrap()));
     }
 
     fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
@@ -307,4 +313,209 @@ fn assistant_uses_only_enabled_current_publications_and_rechecks_running_tools()
         fixture.session.document().manifest()["transport"]["bpm"],
         131.
     );
+}
+
+use super::retry_tests::{assert_no_request, control, read_model_request};
+use std::{
+    io::Write,
+    net::{TcpListener, TcpStream},
+};
+
+fn reply(mut stream: TcpStream, message: Value) {
+    let body = json!({"choices":[{"message":message}]}).to_string();
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    )
+    .unwrap();
+}
+
+fn suggest(stream: TcpStream, id: &str, name: &str, args: Value) {
+    reply(
+        stream,
+        json!({"tool_calls":[{"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}}]}),
+    );
+}
+
+impl Fixture {
+    fn start(&mut self, question: &str) -> (TcpListener, TcpStream, Value) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        self.panel.local.address = listener.local_addr().unwrap().to_string();
+        self.panel.local.name = "fixture".into();
+        self.panel.local.enable();
+        self.panel.local.question = question.into();
+        self.click("Local model");
+        self.click("Offer tools");
+        self.click("Send to local model");
+        let (stream, request) = read_model_request(&listener);
+        (listener, stream, request)
+    }
+
+    fn wait_for(&mut self, name: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while control(&self.frame(vec![]), name).is_none() {
+            assert!(Instant::now() < deadline, "Missing {name}");
+            std::thread::sleep(Duration::from_millis(3));
+        }
+    }
+}
+
+#[test]
+fn reviewed_act_steps_continue_only_on_click_and_reopen_in_one_inert_chat() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("Synthetic.nota");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(
+        dir.join("project.json"),
+        json!({
+            "formatVersion":39, "transport":{"bpm":120}, "tracks":[{"type":0,"name":"Target"}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let doc = ProjectDocument::open(&dir).unwrap();
+    let mut f = Fixture::new(doc.clone());
+    f.panel.history = super::super::history::History::new(Some(root.path()));
+    f.panel.history.open_project(&doc);
+    let (listener, stream, first) = f.start("Check overview and set tempo");
+    suggest(stream, "first", "get_overview", json!({}));
+    f.wait_for("Run tool");
+    assert_no_request(&listener);
+    f.click("Run tool");
+    f.settle();
+    f.wait_for("Continue with result");
+    assert_no_request(&listener);
+    f.click("Continue with result");
+    let (stream, next) = read_model_request(&listener);
+    assert_eq!(next["messages"][0], first["messages"][0]);
+    assert_eq!(next["messages"][2]["tool_call_id"], "first");
+    assert!(
+        next["messages"][2]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Target")
+    );
+    suggest(stream, "second", "set_tempo", json!({"bpm":142}));
+    f.wait_for("Preview tool edit");
+    f.click("Preview tool edit");
+    f.wait_for("Apply as one edit");
+    assert!(!f.session.can_undo());
+    assert_no_request(&listener);
+    f.click("Apply as one edit");
+    f.settle();
+    assert_eq!(f.session.document().manifest()["transport"]["bpm"], 142.);
+    assert_no_request(&listener);
+    f.click("Continue with result");
+    let (stream, last) = read_model_request(&listener);
+    assert_eq!(last["messages"][4]["tool_call_id"], "second");
+    assert_eq!(last["messages"].as_array().unwrap().len(), 5);
+    reply(stream, json!({"content":"Tempo confirmed"}));
+    f.wait_for("Tempo confirmed");
+    assert!(control(&f.frame(vec![]), "Continue with result").is_none());
+    f.click("Save chat");
+    f.session.undo(f.session.stamp()).unwrap();
+    assert_eq!(f.session.document().manifest()["transport"]["bpm"], 120);
+    f.session.redo(f.session.stamp()).unwrap();
+    assert_eq!(f.session.document().manifest()["transport"]["bpm"], 142.);
+    let mut reopened = Fixture::new(doc.clone());
+    reopened.panel = AssistantPanel::new(Some(root.path()));
+    reopened.panel.project_opened(&doc);
+    let view = reopened.frame(vec![]);
+    for text in ["Get overview", "Set tempo", "Tempo confirmed"] {
+        assert!(control(&view, text).is_some(), "Missing {text}");
+    }
+    assert!(control(&view, "Continue with result").is_none());
+    assert_no_request(&listener);
+    assert!(!reopened.session.can_undo());
+}
+
+fn start_overview() -> (Fixture, TcpListener) {
+    let doc = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39, "transport":{"bpm":120}, "tracks":[{"type":0},{"type":0}]
+        }))
+        .unwrap();
+    let mut f = Fixture::new(doc);
+    let (listener, stream, _) = f.start("Check overview and set tempo");
+    suggest(stream, "overview", "get_overview", json!({}));
+    f.wait_for("Run tool");
+    f.click("Run tool");
+    f.settle();
+    f.wait_for("Continue with result");
+    (f, listener)
+}
+
+#[test]
+fn stop_expiry_recording_and_target_changes_retire_the_result_without_sending() {
+    for event in ["stop", "expiry", "recording", "switch", "disconnect"] {
+        let (mut f, listener) = start_overview();
+        match event {
+            "stop" => {
+                f.click("Stop here");
+            }
+            "expiry" => f.panel.local.continuation.as_mut().unwrap().offer.expires = Instant::now(),
+            "recording" => f.panel.sync_manual_search(true),
+            "switch" => f.panel.draft.track = f.session.track_id(1),
+            "disconnect" => {
+                f.click("Disconnect");
+            }
+            _ => unreachable!(),
+        }
+        let view = f.frame(vec![]);
+        assert!(control(&view, "Continue with result").is_none(), "{event}");
+        assert!(control(&view, "Get overview").is_some());
+        assert!(!f.session.can_undo());
+        assert_no_request(&listener);
+    }
+}
+
+#[test]
+fn delayed_tool_reply_cannot_cross_cancel_edit_or_expiry() {
+    for event in ["cancel", "edit", "expiry"] {
+        let (mut f, listener) = start_overview();
+        f.click("Continue with result");
+        let (stream, _) = read_model_request(&listener);
+        match event {
+            "cancel" => {
+                f.click("Cancel request");
+            }
+            "edit" => {
+                f.session
+                    .apply(
+                        f.session.stamp(),
+                        &[ndms_session::Command::SetTempo { bpm: 130. }],
+                    )
+                    .unwrap();
+            }
+            "expiry" => {
+                f.panel
+                    .local
+                    .pending
+                    .as_mut()
+                    .unwrap()
+                    .run
+                    .as_mut()
+                    .unwrap()
+                    .offer
+                    .expires = Instant::now()
+            }
+            _ => unreachable!(),
+        }
+        let stamp = f.session.stamp();
+        suggest(stream, "late", "set_tempo", json!({"bpm":175}));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while f.panel.local.model.as_ref().unwrap().is_busy() || f.panel.local.pending.is_some() {
+            f.frame(vec![]);
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let view = f.frame(vec![]);
+        assert!(control(&view, "Preview tool edit").is_none(), "{event}");
+        assert!(control(&view, "Continue with result").is_none());
+        assert_eq!(stamp, f.session.stamp());
+        assert_no_request(&listener);
+    }
 }

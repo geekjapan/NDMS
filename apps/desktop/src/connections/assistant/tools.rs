@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Ui};
 use ndms_assistant::{
-    ActProposal, Cancellation, Decision, Mode, ToolDescriptor, ToolSelector, propose_act,
+    ActProposal, Cancellation, Decision, LocalConversation, Mode, ToolDescriptor, ToolSelector,
+    propose_act,
 };
 use ndms_mcp::{Toolsets, TransportView, UserTool};
 use ndms_scripts::{ApprovalLease, ScriptTransport, StagedRun};
@@ -103,7 +104,13 @@ pub(super) struct Offer {
     grants: HashMap<String, Grant>,
     stamp: Stamp,
     track: Option<TrackId>,
-    question: String,
+    pub question: String,
+    pub expires: Instant,
+}
+
+pub(super) struct Run {
+    pub offer: Offer,
+    pub chat: LocalConversation,
 }
 
 impl Offer {
@@ -151,27 +158,79 @@ impl Offer {
             stamp: session.stamp(),
             track,
             question: question.into(),
+            expires: Instant::now() + Duration::from_secs(300),
         }
     }
 
-    pub fn proposal(mut self, name: &str, arguments: Value) -> Option<Call> {
-        let tool = self.tools.into_iter().find(|tool| tool.name == name)?;
-        let grant = self.grants.remove(name);
-        if !arguments.is_object() || (tool.group == "User" && grant.is_none()) {
+    pub fn current(
+        &self,
+        session: Option<&ProjectSession>,
+        track: Option<TrackId>,
+        scripts: Option<&ScriptPanel>,
+    ) -> Result<(), &'static str> {
+        if Instant::now() >= self.expires {
+            return Err("Tool request expired. Send a fresh request.");
+        }
+        let session = session
+            .filter(|session| session.stamp() == self.stamp && track == self.track)
+            .ok_or("The project or target changed. Send a fresh request.")?;
+        if self
+            .grants
+            .values()
+            .any(|grant| scripts.is_none_or(|scripts| grant.current(scripts, session).is_err()))
+        {
+            return Err("Tool approval or publication ended.");
+        }
+        Ok(())
+    }
+
+    pub fn definitions(&self, ui: &mut Ui) {
+        ui.label("Tool definitions shared with this request");
+        for tool in &self.tools {
+            ui.monospace(tool.function().to_string());
+        }
+    }
+}
+
+impl Run {
+    pub fn progress(&self, ui: &mut Ui) {
+        ui.ctx().request_repaint_after(Duration::from_secs(1));
+        let left = self
+            .offer
+            .expires
+            .saturating_duration_since(Instant::now())
+            .as_secs();
+        ui.label(theme::secondary(format!(
+            "{} of {} steps complete · expires in {}:{:02}",
+            self.chat.steps(),
+            LocalConversation::MAX_STEPS,
+            left / 60,
+            left % 60,
+        )));
+    }
+
+    pub fn proposal(self, id: Option<String>, name: &str, arguments: Value) -> Option<Call> {
+        let tool = self
+            .offer
+            .tools
+            .iter()
+            .find(|tool| tool.name == name)?
+            .clone();
+        if !arguments.is_object() || (tool.group == "User" && !self.offer.grants.contains_key(name))
+        {
             return None;
         }
         Some(Call {
             turn: Turn::tool(
-                self.question,
+                self.offer.question.clone(),
                 tool.name.clone(),
                 arguments.clone(),
                 tool.read_only,
             ),
-            stamp: self.stamp,
-            track: self.track,
+            run: self,
+            id,
             tool,
             arguments,
-            grant,
             phase: Phase::Review,
         })
     }
@@ -203,11 +262,10 @@ enum Phase {
 
 pub(super) struct Call {
     turn: Turn,
-    stamp: Stamp,
-    track: Option<TrackId>,
+    run: Run,
+    id: Option<String>,
     tool: ToolDescriptor,
     arguments: Value,
-    grant: Option<Grant>,
     phase: Phase,
 }
 
@@ -224,7 +282,7 @@ impl Call {
     }
 
     fn mode(&self) -> Mode {
-        if self.track.is_some() {
+        if self.run.offer.track.is_some() {
             Mode::Act
         } else {
             Mode::Ask
@@ -238,7 +296,7 @@ impl Call {
         transport: ScriptTransport,
         pinned: &mut Vec<String>,
     ) -> Result<Option<Value>, String> {
-        if session.stamp() != self.stamp || !self.tool.allowed(self.mode()) {
+        if !self.tool.allowed(self.mode()) {
             return Err("The project changed. Send a fresh request.".into());
         }
         let Phase::Running {
@@ -248,14 +306,16 @@ impl Call {
             return Err("Review the tool call first.".into());
         };
         if let Some(edit) = approved.take() {
-            if edit.stamp() != self.stamp {
+            if edit.stamp() != self.run.offer.stamp {
                 return Err("The preview expired.".into());
             }
             edit.resolve(session, Decision::Confirm, &Cancellation::default())
                 .map_err(|e| e.to_string())?;
-            return Ok(Some(json!({"changed":session.stamp()!=self.stamp})));
+            return Ok(Some(
+                json!({"changed":session.stamp()!=self.run.offer.stamp}),
+            ));
         }
-        if let Some(grant) = &self.grant {
+        if let Some(grant) = self.run.offer.grants.get(&self.tool.name) {
             let p = grant.current(scripts, session)?;
             if let Some(worker) = worker {
                 return match worker.result.try_recv() {
@@ -296,12 +356,12 @@ impl Call {
         let args = self.arguments.clone();
         let name = self.tool.name.as_str();
         if !self.tool.read_only {
-            let track = self.track.ok_or("Select a track first.")?;
+            let track = self.run.offer.track.ok_or("Select a track first.")?;
             let command = tools.assistant_control(name, args, track)?;
             let edit = propose_act(
                 Mode::Act,
                 session,
-                self.stamp,
+                self.run.offer.stamp,
                 &[command],
                 &Cancellation::default(),
             )
@@ -342,6 +402,18 @@ impl Call {
                 let published = Published::collect(Some(scripts), session);
                 let hits = SELECTOR.rank(&find.query, self.mode(), limit, &published.tools);
                 *pinned = hits.iter().map(|tool| tool.name.clone()).collect();
+                for hit in &hits {
+                    if hit.group != "User"
+                        && !self
+                            .run
+                            .offer
+                            .tools
+                            .iter()
+                            .any(|tool| tool.name == hit.name)
+                    {
+                        self.run.offer.tools.push((*hit).clone());
+                    }
+                }
                 Value::Array(
                     hits.into_iter()
                         .map(|t| json!({"name":t.name,"description":t.description}))
@@ -359,12 +431,15 @@ impl AssistantPanel {
         &mut self,
         ui: &mut Ui,
         session: Option<&ProjectSession>,
+        scripts: Option<&ScriptPanel>,
     ) -> Option<AssistantAction> {
         let call = self.tool.as_mut()?;
-        if session.is_none_or(|s| s.stamp() != call.stamp) || call.mode() != self.mode {
-            self.finish_tool(Err("The project changed. Send a fresh request.".into()));
+        let track = self.draft.track.filter(|_| self.mode == Mode::Act);
+        if let Err(reason) = call.run.offer.current(session, track, scripts) {
+            self.finish_tool(Err(reason.into()));
             return None;
         }
+        call.run.progress(ui);
         if call.running().is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(40));
             if ui.add(theme::quiet_button("Stop tool")).clicked() {
@@ -396,7 +471,7 @@ impl AssistantPanel {
                 "Apply as one edit"
             }
             _ if call.tool.read_only => "Run tool",
-            _ if call.grant.is_some() => "Run and apply approved tool",
+            _ if call.tool.group == "User" => "Run and apply approved tool",
             _ => "Preview tool edit",
         };
         if ui.add(theme::primary_button(label)).clicked() {
@@ -416,16 +491,39 @@ impl AssistantPanel {
         None
     }
 
-    fn finish_tool(&mut self, result: Result<Value, String>) {
+    pub(super) fn finish_tool(&mut self, result: Result<Value, String>) {
         let Some(mut call) = self.tool.take() else {
             return;
         };
+        let resume = result.as_ref().ok().map(|value| {
+            call.run
+                .chat
+                .push_result(call.id.take(), &call.tool.name, &call.arguments, value)
+        });
         call.turn.finish_tool(result, call.elapsed());
         if self.history.record(call.turn).is_err() {
             self.status = Some(Status {
                 text: "The tool step could not be added to this chat.".into(),
                 error: true,
             });
+        } else if let Some(resume) = resume {
+            let stop = if resume.is_err() {
+                Some("Result too large to send. Start a new request.")
+            } else if self.history.full() {
+                Some("Chat full. Start a new chat to continue.")
+            } else if call.run.chat.steps() >= LocalConversation::MAX_STEPS {
+                Some("Tool step limit reached. Start a new request.")
+            } else {
+                None
+            };
+            if let Some(reason) = stop {
+                self.status = Some(Status {
+                    text: reason.into(),
+                    error: false,
+                });
+            } else {
+                self.local.continuation = Some(call.run);
+            }
         }
     }
 
@@ -443,13 +541,21 @@ impl AssistantPanel {
             self.finish_tool(Err("Stopped".into()));
             return false;
         }
+        let track = self.draft.track.filter(|_| self.mode == Mode::Act);
+        if let Err(reason) = call.run.offer.current(Some(session), track, Some(scripts)) {
+            self.finish_tool(Err(reason.into()));
+            return false;
+        }
         if call.running().is_none() {
             return false;
         }
         let stamp = session.stamp();
         match call.execute(session, scripts, transport, &mut self.local.pinned) {
             Ok(None) => return false,
-            Ok(Some(result)) => self.finish_tool(Ok(result)),
+            Ok(Some(result)) => {
+                call.run.offer.stamp = session.stamp();
+                self.finish_tool(Ok(result));
+            }
             Err(error) => self.finish_tool(Err(error)),
         }
         session.stamp() != stamp
