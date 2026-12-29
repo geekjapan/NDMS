@@ -80,7 +80,7 @@ pub(crate) fn wait_for_result<T>(receiver: &mut mpsc::Receiver<T>) {
 }
 
 impl Desktop {
-    /// Tick until the stopped take is sealed. A stopped take ends by itself, and its writer
+    /// Tick until the stopped take is sealed, or a save has ended. A stopped take ends by itself, and its writer
     /// always answers, so this does not need a time limit.
     pub(crate) fn finish_take(&mut self, ctx: &Context) {
         while self.recording.capturing() {
@@ -107,13 +107,15 @@ impl Desktop {
 }
 
 impl RecordingState {
-    /// Block until the writers have placed a started take and sealed every stopped one.
+    /// Block until the writers have placed a started take, sealed every stopped one and saved.
     pub(super) fn wait_for_writers(&mut self) {
         if let Phase::Capturing(capture) = &self.phase {
             capture.wait_for_placement();
         }
-        if let Phase::Finishing(receiver, _) = &mut self.phase {
-            wait_for_result(receiver);
+        match &mut self.phase {
+            Phase::Finishing(receiver, _) => wait_for_result(receiver),
+            Phase::Saving(receiver, _) => wait_for_result(receiver),
+            _ => {}
         }
         for receiver in self
             .joined_slots

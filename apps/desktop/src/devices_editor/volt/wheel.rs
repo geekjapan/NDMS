@@ -65,8 +65,13 @@ struct Request {
 
 #[derive(Clone, Copy)]
 pub(in crate::devices_editor) enum Pitch {
-    Volt { inline: bool },
-    Bass(f64),
+    Volt {
+        inline: bool,
+    },
+    /// Rests where the patch stores its bend.
+    Stored(f64),
+    /// Rests there too, on an instrument that adds MIDI bend to the stored one.
+    Added(f64),
 }
 
 pub(in crate::devices_editor) fn show(
@@ -78,7 +83,9 @@ pub(in crate::devices_editor) fn show(
 ) -> egui::Response {
     let (inline, resting) = match pitch {
         Pitch::Volt { inline } => (inline, CENTER),
-        Pitch::Bass(bend) => (true, (bend * 16_384.0).round().clamp(0.0, 16_383.0) as u16),
+        Pitch::Stored(bend) | Pitch::Added(bend) => {
+            (true, (bend * 16_384.0).round().clamp(0.0, 16_383.0) as u16)
+        }
     };
     let key = ui.id().with("volt-pitch-wheel");
     let stamp = session.stamp();
@@ -139,7 +146,12 @@ pub(in crate::devices_editor) fn show(
             stamp,
             destination: route.destination(stamp.generation),
             frame: ui.ctx().cumulative_frame_nr_for(ViewportId::ROOT),
-            value,
+            value: match (pitch, route) {
+                (Pitch::Added(_), Route::Track(..)) => {
+                    (value + CENTER).saturating_sub(resting).min(16_383)
+                }
+                _ => value,
+            },
         };
         ui.data_mut(|data| {
             data.insert_temp(key, (stamp, value));
@@ -150,7 +162,7 @@ pub(in crate::devices_editor) fn show(
         value = resting;
     }
     let semitones = (f64::from(value) / f64::from(CENTER) - 1.0) * range;
-    let readout = if matches!(pitch, Pitch::Bass(_)) && semitones.abs() < 0.05 {
+    let readout = if !matches!(pitch, Pitch::Volt { .. }) && semitones.abs() < 0.05 {
         format!("±{range:.0} st")
     } else {
         format!("{semitones:+.1} st")

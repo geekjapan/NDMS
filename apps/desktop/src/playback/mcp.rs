@@ -164,7 +164,7 @@ impl Playback {
     }
 
     pub(crate) fn diagnostics(&self, session: &ProjectSession) -> Option<EngineDiagnosticsView> {
-        if !self.studio_ready(session) {
+        if !self.studio_ready(session) && self.continuing_meters(session).is_none() {
             return None;
         }
         let output = self.output.as_ref()?;

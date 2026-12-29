@@ -2694,6 +2694,9 @@ impl AudioEndpoint {
         }
 
         if let Some(graph) = &mut self.active {
+            if !self.playing {
+                graph.renderer.end_loop_fade();
+            }
             graph.effect_previews.apply(&mut graph.renderer);
         }
         self.bus.refresh(render_stamp, intent, self.playing);

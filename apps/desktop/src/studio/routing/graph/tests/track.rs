@@ -347,3 +347,110 @@ fn modular_node_actions_duplicate_and_remove_through_session_history() {
     assert_eq!(session.device_id(track, DeviceKind::Audio, 0), Some(id));
     assert_eq!(session.document().manifest(), &original);
 }
+
+#[test]
+fn f2154_main_modular_fit_and_bypass_alternate_keys_respect_focus_and_undo() {
+    use crate::{Action, Desktop, View, Workspace};
+    use eframe::egui::{self, Event, Key, Modifiers};
+    let ctx = egui::Context::default();
+    let mut app = Desktop::empty(None, vec![]);
+    app.show_welcome = false;
+    app.view = View::Modular;
+    app.workspace = Some(Workspace::new(
+        project(
+            json!([{"type":0,"name":"Test","devices":[{"builtinKind":4,"name":"Gain"},{"builtinKind":4,"name":"Other"}]}]),
+        ),
+        &ctx,
+        false,
+    ));
+    let ws = app.workspace.as_ref().unwrap();
+    let before = ws.session.document().manifest().clone();
+    let mut surface = Surface::new(&ws.session);
+    surface.click(&ws.session, "Track diagram");
+    surface.frame(&ws.session, vec![]);
+    surface.click(&ws.session, "Gain");
+    let chord = |key| egui::KeyboardShortcut::new(Modifiers::NONE, key);
+    app.settings.current = serde_json::from_value(
+        json!({"shortcuts":{"modular.fit":chord(Key::F6),"modular.bypass":chord(Key::F7)}}),
+    )
+    .unwrap();
+    let press = |app: &mut Desktop, surface: &mut Surface, key| {
+        std::mem::swap(&mut app.studio, &mut surface.studio);
+        let mut actions = vec![];
+        let _ = surface.ctx.run(
+            egui::RawInput {
+                events: [true, false]
+                    .map(|pressed| Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    })
+                    .into(),
+                ..Default::default()
+            },
+            |ctx| app.shortcuts(ctx, &mut actions),
+        );
+        for action in actions {
+            app.dispatch(action, &surface.ctx);
+        }
+        std::mem::swap(&mut app.studio, &mut surface.studio);
+        surface.frame(&app.workspace.as_ref().unwrap().session, vec![]);
+    };
+    for key in [Key::B, Key::F] {
+        press(&mut app, &mut surface, key);
+    }
+    assert!(!surface.studio.routing.fit);
+    app.ime_active = true;
+    press(&mut app, &mut surface, Key::F7);
+    app.ime_active = false;
+    press(&mut app, &mut surface, Key::F6);
+    assert!(surface.studio.routing.fit);
+    assert!(surface.studio.routing.canvas_transform.scaling > 0.);
+    assert_eq!(
+        app.workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest(),
+        &before
+    );
+    press(&mut app, &mut surface, Key::F7);
+    let after = app
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .document()
+        .manifest()
+        .clone();
+    assert_eq!(after["tracks"][0]["devices"][0]["bypassed"], true);
+    assert_eq!(
+        after["tracks"][0]["devices"][1],
+        before["tracks"][0]["devices"][1]
+    );
+    app.dispatch(Action::Undo, &surface.ctx);
+    assert_eq!(
+        app.workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest(),
+        &before
+    );
+    app.dispatch(Action::Redo, &surface.ctx);
+    assert_eq!(
+        app.workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest(),
+        &after
+    );
+    surface.click(&app.workspace.as_ref().unwrap().session, "Fit");
+    assert!(!surface.studio.routing.fit);
+}
