@@ -462,7 +462,7 @@ fn a_mapping_drag_shows_the_written_bars_of_an_unmarked_song() {
     let bar_line = |output: &FullOutput| {
         output.shapes.iter().any(|shape| {
             matches!(&shape.shape, Shape::LineSegment { points, stroke }
-                if stroke.color == GRID && (points[0].x - boundary.x).abs() < 0.2
+                if stroke.color == role_color("GridBar", Color32::PLACEHOLDER) && (points[0].x - boundary.x).abs() < 0.2
                     && points[1].y - points[0].y > ROW)
         })
     };
@@ -477,7 +477,7 @@ fn a_mapping_drag_shows_the_written_bars_of_an_unmarked_song() {
     let moved = boundary.x + 12.0;
     assert!(held.shapes.iter().any(|shape| {
         matches!(&shape.shape, Shape::LineSegment { points, stroke }
-            if stroke.color == GRID && (points[0].x - moved).abs() < 0.2
+            if stroke.color == role_color("GridBar", Color32::PLACEHOLDER) && (points[0].x - moved).abs() < 0.2
                 && points[1].y - points[0].y > ROW)
     }));
     let escaped = ui.frame(
