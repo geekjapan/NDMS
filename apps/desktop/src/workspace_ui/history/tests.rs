@@ -944,3 +944,99 @@ fn f0100_noted_versions_keep_retimed_repeated_samples_through_undo_and_checkout(
     let output = history_dialog(&mut app, &ctx, vec![]);
     assert!(has(&output, "Repeat  ·  Current version"));
 }
+
+#[test]
+fn f0100_a_versions_menu_acts_on_the_row_under_the_pointer() {
+    let temp = tempfile::tempdir().unwrap();
+    let document = branch(temp.path());
+    let root = document.root().to_owned();
+    let ctx = context();
+    let mut app = Desktop::empty(None, vec![]);
+    let working = WorkingCopy::from_saved(&document).unwrap();
+    app.replace(document, &ctx);
+    app.workspace.as_mut().unwrap().working_copy = Some(working);
+    app.update_save_location(false);
+    app.dispatch(Action::History, &ctx);
+    let mut run = |events, modifiers| {
+        frame_with_modifiers(&ctx, events, modifiers, |ctx| {
+            let mut actions = vec![];
+            app.dialog(ctx, &mut actions);
+            assert!(actions.is_empty());
+        })
+    };
+    const NONE: egui::Modifiers = egui::Modifiers::NONE;
+    let row = |output: &FullOutput, label: &str| {
+        let node = nodes(output)
+            .iter()
+            .find(|(_, node)| node.label() == Some(label))
+            .unwrap_or_else(|| panic!("missing row {label}"));
+        let bounds = node.1.bounds().unwrap();
+        pos2(
+            ((bounds.x0 + bounds.x1) / 2.0) as f32,
+            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+        )
+    };
+    let right_click = |pos| {
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: NONE,
+        };
+        vec![Event::PointerMoved(pos), button(true), button(false)]
+    };
+    let off = |output: &FullOutput, label: &str| {
+        let mut rows = nodes(output)
+            .iter()
+            .filter(|(_, node)| node.label() == Some(label));
+        rows.next()
+            .unwrap_or_else(|| panic!("missing {label}"))
+            .1
+            .is_disabled()
+    };
+
+    let _ = run(vec![], NONE);
+    let output = run(vec![], NONE);
+
+    // The current version can be renamed and copied, but neither switched to nor removed.
+    let _ = run(right_click(row(&output, "C  ·  Current version")), NONE);
+    let _ = run(vec![], NONE);
+    let output = run(vec![], NONE);
+    assert!(has(&output, "C · Current version"));
+    assert!(off(&output, "Switch to this version…"));
+    assert!(off(&output, "Remove version…"));
+    let output = run(vec![note_key(Key::Escape, NONE)], NONE);
+
+    // A right-click picks the row under the pointer first.
+    let _ = run(right_click(row(&output, "B")), NONE);
+    let _ = run(vec![], NONE);
+    let output = run(vec![], NONE);
+    assert!(has(&output, "B · Version"));
+    assert!(!off(&output, "Remove version…"));
+    let _ = run(vec![click(&output, "Remove note")], NONE);
+    let _ = run(vec![], NONE);
+    let after = read_history(&root).unwrap();
+    assert_eq!(after.versions.len(), 3);
+    assert_eq!(after.versions[1].note, None);
+
+    // Removing one still asks first.
+    let output = run(vec![], NONE);
+    let _ = run(right_click(row(&output, "A")), NONE);
+    let _ = run(vec![], NONE);
+    let output = run(vec![], NONE);
+    let _ = run(vec![click(&output, "Remove version…")], NONE);
+    let output = run(vec![], NONE);
+    assert_eq!(read_history(&root).unwrap(), after);
+    let _ = run(vec![click(&output, "Cancel")], NONE);
+
+    // Inside a multiple selection the menu speaks for all of it.
+    let output = run(vec![], NONE);
+    let output = run(vec![click(&output, "A")], NONE);
+    let current = click(&output, "C  ·  Current version");
+    let output = run(vec![current], egui::Modifiers::SHIFT);
+    let _ = run(right_click(row(&output, "A")), NONE);
+    let _ = run(vec![], NONE);
+    let output = run(vec![], NONE);
+    assert!(has(&output, "3 versions"));
+    assert!(!has(&output, "Remove version…"));
+}

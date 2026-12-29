@@ -2125,6 +2125,9 @@ impl Language {
             "History options" => "版履歴のオプション",
             "Remove unnamed versions…" => "名前のない版を削除…",
             "Remove selected versions…" => "選択した版を削除…",
+            "Remove version…" => "版を削除…",
+            "Remove name" => "名前を消す",
+            "Remove note" => "メモを消す",
             "The current version will be kept." => "現在の版は保持されます。",
             "Remove these versions from the history? The current version and audio will be kept." => {
                 "これらの版を履歴から削除しますか？ 現在の版と音声素材は保持されます。"

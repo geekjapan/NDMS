@@ -8,10 +8,11 @@ use std::path::PathBuf;
 use eframe::egui::{
     self, Button, Context, Label, RichText, Sense, Stroke, TextEdit, Ui, pos2, vec2,
 };
-use ndms_history::{HistoryIndex, VersionAnnotation};
+use ndms_history::{HistoryIndex, Version, VersionAnnotation};
 use ndms_session::{ProjectSession, Stamp};
 
 use crate::settings::Translation;
+use crate::theme::menu::{self, Glyph};
 use crate::theme::{AMBER, DANGER, SUBTLE, quiet_button, secondary, strong};
 use crate::{Action, Desktop, Modal, Transition, files};
 
@@ -36,6 +37,28 @@ pub(crate) struct HistoryBrowser {
 struct Draft {
     label: String,
     note: String,
+}
+
+impl Draft {
+    fn of(version: &Version) -> Self {
+        Self {
+            label: version.label.clone().unwrap_or_default(),
+            note: version.note.clone().unwrap_or_default(),
+        }
+    }
+}
+
+/// What the menu of a row asked for.
+enum Pick {
+    Switch,
+    Copy,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    CopyToFolder,
+    Annotate,
+    RemoveName,
+    RemoveNote,
+    Star,
+    Remove(Vec<String>),
 }
 
 pub(crate) enum Removal {
@@ -242,6 +265,7 @@ impl HistoryBrowser {
         } else {
             self.confirm_switch &= can_switch;
             let browsing = self.draft.is_none() && !self.confirm_switch;
+            let mut chosen = None;
             ui.add_enabled_ui(browsing, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     if ui
@@ -277,7 +301,7 @@ impl HistoryBrowser {
                         });
                     }
                 });
-                self.rows(ui, language, can_remove && browsing);
+                chosen = self.rows(ui, language, can_switch, can_remove, browsing);
                 if can_remove && !self.selected.is_empty() {
                     let ids = self.deletable(self.selected.iter().copied());
                     if ids.len() < self.selected.len() {
@@ -295,6 +319,9 @@ impl HistoryBrowser {
                     }
                 }
             });
+            if chosen.is_some() {
+                return chosen;
+            }
         }
 
         if self.remove.is_some() {
@@ -309,7 +336,14 @@ impl HistoryBrowser {
         (modal && ui.add(quiet_button(tr("Close"))).clicked()).then_some(Choice::Close)
     }
 
-    fn rows(&mut self, ui: &mut Ui, language: &Translation, can_remove: bool) {
+    fn rows(
+        &mut self,
+        ui: &mut Ui,
+        language: &Translation,
+        can_switch: bool,
+        can_remove: bool,
+        browsing: bool,
+    ) -> Option<Choice> {
         const HEIGHT: f32 = 24.0;
         let tr = |s: &'static str| language.text(s);
         let shown: Vec<_> = if self.starred_only {
@@ -324,7 +358,7 @@ impl HistoryBrowser {
         };
         if shown.is_empty() {
             ui.label(secondary(tr("No starred versions.")));
-            return;
+            return None;
         }
         let lane_width = if self.starred_only {
             12.0
@@ -337,7 +371,8 @@ impl HistoryBrowser {
             lane_width * self.graph.lanes as f32
         };
         let mut clicked = None;
-        let mut remove = None;
+        let mut pressed = None;
+        let mut picked = None;
         let stride = HEIGHT + ui.spacing().item_spacing.y;
         let mut list = egui::ScrollArea::vertical()
             .id_salt(if self.starred_only { "starred" } else { "tree" })
@@ -406,25 +441,21 @@ impl HistoryBrowser {
                         clicked = Some(display_row);
                     }
                     let response = response.on_hover_text(&version.created_at);
-                    if can_remove {
-                        response.context_menu(|ui| {
-                            let ids = if self.selected.contains(&row) {
-                                self.deletable(self.selected.iter().copied())
-                            } else {
-                                self.deletable([row])
-                            };
-                            if ui
-                                .add_enabled(
-                                    !ids.is_empty(),
-                                    Button::new(tr("Remove selected versions…")),
-                                )
-                                .clicked()
-                            {
-                                remove = Some(ids);
-                                ui.close();
-                            }
-                        });
+                    if !browsing {
+                        return;
                     }
+                    if response.secondary_clicked() {
+                        pressed = Some(row);
+                    }
+                    response.context_menu(|ui| {
+                        let many = self.selected.len() > 1 && self.selected.contains(&row);
+                        picked = if many {
+                            self.selection_menu(ui, language, can_remove)
+                        } else {
+                            self.version_menu(ui, language, row, can_switch, can_remove)
+                        }
+                        .map(|pick| (row, pick));
+                    });
                 });
             }
         });
@@ -453,10 +484,120 @@ impl HistoryBrowser {
             }
             self.error = None;
         }
-        if let Some(ids) = remove {
-            self.remove = Some(Removal::Selected(ids));
-            self.error = None;
+        if let Some(row) = pressed.filter(|row| !self.selected.contains(row)) {
+            self.select(Some(row));
         }
+        let (row, pick) = picked?;
+        let version = &self.index.versions[self.graph.rows[row].version];
+        let annotate = |annotation| Some(Choice::Annotate(version.id.clone(), annotation));
+        let mut annotation = VersionAnnotation::default();
+        match pick {
+            Pick::Copy => return Some(Choice::Copy(version.id.clone())),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            Pick::CopyToFolder => return Some(Choice::CopyToFolder(version.id.clone())),
+            Pick::Star => {
+                annotation.starred = Some(!version.starred);
+                return annotate(annotation);
+            }
+            Pick::RemoveName => {
+                annotation.label = Some(String::new());
+                return annotate(annotation);
+            }
+            Pick::RemoveNote => {
+                annotation.note = Some(String::new());
+                return annotate(annotation);
+            }
+            Pick::Annotate => {
+                let draft = Draft::of(version);
+                self.select(Some(row));
+                self.draft = Some(draft);
+            }
+            Pick::Switch => {
+                self.select(Some(row));
+                self.confirm_switch = true;
+            }
+            Pick::Remove(ids) => {
+                self.remove = Some(Removal::Selected(ids));
+                self.error = None;
+            }
+        }
+        None
+    }
+
+    /// Everything one version offers, for the row under the pointer.
+    fn version_menu(
+        &self,
+        ui: &mut Ui,
+        language: &Translation,
+        row: usize,
+        can_switch: bool,
+        can_remove: bool,
+    ) -> Option<Pick> {
+        let item = &self.graph.rows[row];
+        let version = &self.index.versions[item.version];
+        let head = self.index.head.as_ref() == Some(&version.id);
+        let tr = |label: &'static str| language.text(label);
+        let kind = if head { "Current version" } else { "Version" };
+        menu::header(ui, &self.title(item.version, language), None, tr(kind));
+
+        let mut pick = None;
+        let mut offer = |ui: &mut Ui, icon, label: &str, enabled, choice| {
+            if menu::item(ui, icon, label, enabled, "") {
+                pick = Some(choice);
+            }
+        };
+        let switch = tr("Switch to this version…");
+        offer(ui, Glyph::Arrow, switch, can_switch && !head, Pick::Switch);
+        offer(ui, Glyph::Duplicate, tr("Open copy…"), true, Pick::Copy);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        offer(
+            ui,
+            Glyph::Folder,
+            copy_folder_label(language),
+            true,
+            Pick::CopyToFolder,
+        );
+        ui.separator();
+        let editable = cfg!(any(target_os = "macos", target_os = "linux"));
+        let edit = tr("Edit annotations…");
+        offer(ui, Glyph::Edit, edit, editable, Pick::Annotate);
+        if version.label.is_some() {
+            let label = tr("Remove name");
+            offer(ui, Glyph::Close, label, editable, Pick::RemoveName);
+        }
+        if version.note.is_some() {
+            let label = tr("Remove note");
+            offer(ui, Glyph::Close, label, editable, Pick::RemoveNote);
+        }
+        let star = if version.starred {
+            "Unstar version"
+        } else {
+            "Star version"
+        };
+        offer(ui, Glyph::Star, tr(star), editable, Pick::Star);
+        ui.separator();
+        if menu::danger(ui, tr("Remove version…"), can_remove && !head) {
+            pick = Some(Pick::Remove(vec![version.id.clone()]));
+        }
+        pick
+    }
+
+    fn selection_menu(
+        &self,
+        ui: &mut Ui,
+        language: &Translation,
+        can_remove: bool,
+    ) -> Option<Pick> {
+        let count = self.selected.len();
+        let name = if language.uses_japanese() {
+            format!("{count} 件の版")
+        } else {
+            format!("{count} versions")
+        };
+        menu::header(ui, &name, None, "");
+        let ids = self.deletable(self.selected.iter().copied());
+        let label = language.text("Remove selected versions…");
+        menu::danger(ui, label, can_remove && !ids.is_empty()).then_some(Pick::Remove(ids))
     }
 
     fn details(&mut self, ui: &mut Ui, language: &Translation, can_switch: bool) -> Option<Choice> {
@@ -582,10 +723,7 @@ impl HistoryBrowser {
             }
             ui.add_enabled_ui(cfg!(any(target_os = "macos", target_os = "linux")), |ui| {
                 if ui.add(quiet_button(tr("Edit annotations…"))).clicked() {
-                    self.draft = Some(Draft {
-                        label: version.label.clone().unwrap_or_default(),
-                        note: version.note.clone().unwrap_or_default(),
-                    });
+                    self.draft = Some(Draft::of(version));
                 }
                 let star = if version.starred {
                     "Unstar version"
