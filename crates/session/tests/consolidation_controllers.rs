@@ -1,0 +1,180 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use ndms_project::ProjectDocument;
+use ndms_session::{ClipKind, Command, ProjectSession};
+use serde_json::{Value, json};
+
+fn fixture(clips: Value) -> ProjectSession {
+    let document = ProjectDocument::new();
+    let mut manifest = document.manifest().clone();
+    manifest["tracks"] = json!([
+        {"type":1,"midiClips":clips},
+        {"type":1,"midiClips":[{"startBeat":2,"lengthBeats":4,"notes":[],
+           "controllers":[{"ctl":64,"beats":[0],"values":[1]}]}]}
+    ]);
+    ProjectSession::new(document.with_manifest(manifest).unwrap())
+}
+
+fn consolidate(session: &mut ProjectSession, start_beat: f64, end_beat: f64) {
+    let track = session.track_id(0).unwrap();
+    session
+        .apply(
+            session.stamp(),
+            &[Command::ConsolidateMidiClips {
+                tracks: vec![track],
+                start_beat,
+                end_beat,
+            }],
+        )
+        .unwrap();
+}
+
+fn clips(session: &ProjectSession) -> &[Value] {
+    session.document().manifest()["tracks"][0]["midiClips"]
+        .as_array()
+        .unwrap()
+}
+
+fn performance() -> Value {
+    json!({
+        "startBeat":2,"lengthBeats":4,
+        "notes":[{"pitch":60,"start":1.5,"length":0.25,"velocity":0.75}],
+        "controllers":[
+            {"ctl":64,"beats":[0.5,3.5],"values":[0.625,0]},
+            {"ctl":1,"beats":[0,4],"values":[0,1],"curves":[0.5,0],"extra":"preserved"},
+            {"ctl":128,"beats":[0.5,2],"values":[-0.75,0.5]},
+            {"ctl":129,"beats":[1.5,3.5],"values":[0.2,0.8],"curves":[-0.5,0]},
+            {"ctl":74,"beats":[3.75],"values":[0.8]}
+        ]
+    })
+}
+
+fn assert_values(actual: &Value, expected: &[f64]) {
+    let actual = actual.as_array().unwrap();
+    assert_eq!(actual.len(), expected.len(), "{actual:?}");
+    for (value, expected) in actual.iter().zip(expected) {
+        assert!(
+            (value.as_f64().unwrap() - expected).abs() < 1e-7,
+            "{value} != {expected}"
+        );
+    }
+}
+
+fn assert_lane(clip: &Value, ctl: u64, beats: &[f64], values: &[f64], curves: &[f64]) {
+    let lane = clip["controllers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|lane| lane["ctl"] == ctl)
+        .unwrap();
+    assert_values(&lane["beats"], beats);
+    assert_values(&lane["values"], values);
+    if !curves.is_empty() {
+        assert_values(&lane["curves"], curves);
+    }
+}
+
+#[test]
+fn one_clip_chases_only_started_lanes_and_cuts_both_remainders() {
+    let mut session = fixture(json!([performance()]));
+    let peer = session.track_id(1).unwrap();
+    let peer_id = session.clip_id(peer, ClipKind::Midi, 0);
+    let before = session.document().manifest().clone();
+    consolidate(&mut session, 3., 5.);
+    let [left, right, merged] = clips(&session) else {
+        panic!()
+    };
+    assert_eq!(merged["controllers"].as_array().unwrap().len(), 4);
+    assert_eq!(merged["controllers"][0]["extra"], "preserved");
+    assert_lane(
+        merged,
+        1,
+        &[0., 2.],
+        &[0.643914282, 0.967941403],
+        &[0.25, 0.],
+    );
+    assert_lane(merged, 64, &[0., 2.], &[0.625, 0.], &[]);
+    assert_lane(merged, 128, &[0., 1., 2.], &[-1. / 3., 0.5, 0.], &[]);
+    assert_lane(merged, 129, &[0.5, 2.], &[0.2, 0.413651466], &[-0.375, 0.]);
+    assert_lane(left, 1, &[0., 1.], &[0., 0.643914282], &[0.125, 0.]);
+    assert_lane(left, 64, &[0.5], &[0.625], &[]);
+    assert_lane(right, 1, &[0., 1.], &[0.967941403, 1.], &[0.125, 0.]);
+    assert_lane(right, 64, &[0., 0.5], &[0.625, 0.], &[]);
+    assert_lane(right, 74, &[0.75], &[0.8], &[]);
+    assert_lane(
+        right,
+        129,
+        &[0., 0.5, 1.],
+        &[0.413651466, 0.8, 0.8],
+        &[-0.125, 0., 0.],
+    );
+    let after = session.document().manifest().clone();
+    assert_eq!(after["tracks"][1], before["tracks"][1]);
+    assert_eq!(session.clip_id(peer, ClipKind::Midi, 0), peer_id);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &after);
+}
+
+#[test]
+fn overlapping_clips_sort_points_and_the_next_clip_wins_at_the_join() {
+    let later = json!({"startBeat":5,"lengthBeats":2,"notes":[],
+        "controllers":[
+            {"ctl":64,"beats":[0,1],"values":[0.75,0.25]},
+            {"ctl":1,"beats":[0,1],"values":[0.25,0.375],"extra":"preserved"}
+        ]
+    });
+    let mut session = fixture(json!([later, performance()]));
+    consolidate(&mut session, 1., 8.);
+    let [merged] = clips(&session) else { panic!() };
+    assert_lane(
+        merged,
+        64,
+        &[1.5, 4., 4.5, 5., 6.],
+        &[0.625, 0.75, 0., 0.25, 0.],
+        &[],
+    );
+    assert_lane(
+        merged,
+        1,
+        &[1., 4., 5., 6.],
+        &[0., 0.25, 0.375, 0.375],
+        &[0.5, 0., 0., 0.],
+    );
+    assert_lane(merged, 128, &[1.5, 3., 5.], &[-0.75, 0.5, 0.], &[]);
+    assert_lane(
+        merged,
+        129,
+        &[2.5, 4.5, 5.],
+        &[0.2, 0.8, 0.8],
+        &[-0.5, 0., 0.],
+    );
+}
+
+#[test]
+fn all_six_switches_reset_and_simultaneous_controller_channels_stay_independent() {
+    let mut lanes: Vec<_> = (64..=69)
+        .map(|ctl| json!({"ctl":ctl,"beats":[0],"values":[0.375]}))
+        .collect();
+    lanes.push(json!({"ctl":64,"channel":4,"beats":[0.125],"values":[0.75]}));
+    let mut session = fixture(json!([
+        {"startBeat":2,"lengthBeats":1,"notes":[],"controllers":lanes},
+        {"startBeat":3,"lengthBeats":1,"notes":[],"controllers":[
+            {"ctl":64,"channel":1,"beats":[0],"values":[1]},
+            {"ctl":68,"beats":[0.0000000005],"values":[0.75]}
+        ]}
+    ]));
+    consolidate(&mut session, 2., 5.);
+    let [merged] = clips(&session) else { panic!() };
+    let lanes = merged["controllers"].as_array().unwrap();
+    assert_eq!(lanes.len(), 7);
+    assert_lane(merged, 64, &[0., 1., 2.], &[0.375, 1., 0.], &[]);
+    assert_eq!(lanes[1]["channel"], 4);
+    assert_values(&lanes[1]["beats"], &[0.125, 1.]);
+    assert_values(&lanes[1]["values"], &[0.75, 0.]);
+    for ctl in [65, 66, 67, 69] {
+        assert_lane(merged, ctl, &[0., 1.], &[0.375, 0.], &[]);
+    }
+    assert_lane(merged, 68, &[0., 1.0000000005, 2.], &[0.375, 0.75, 0.], &[]);
+}
