@@ -23,6 +23,8 @@ mod kit_tools;
 mod device_actions;
 #[path = "loopback/mosaic_import.rs"]
 mod mosaic_import;
+#[path = "loopback/prepared_samples.rs"]
+mod prepared_samples;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 

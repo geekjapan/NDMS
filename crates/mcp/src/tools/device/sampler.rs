@@ -12,7 +12,7 @@ use crate::sample_load::SharedSample;
 use super::{Command, DeviceKind, Resolved, Value, json};
 
 const SLUG: &str = "nota-sampler";
-const GUIDE: &str = "Sample readouts, positions in seconds, and waveform tools require owner-shared metadata for a sample loaded with an approved load_sampler_sample or add_sampler_track request. Raw controls are normalized from 0 to 1.";
+const GUIDE: &str = "Sample readouts, positions in seconds, and waveform tools require owner-shared metadata for this prepared sample. The owner can share it on the desktop or approve an MCP sample load. Raw controls are normalized from 0 to 1.";
 const SET_GUIDE: &str = "Numbers clamp to the supported range. Sustain and volume at or below -99 dB mute. Setting envOctaves enables envToCutoff unless explicitly set. detectRoot requires a note detected on the owner-approved sample and shared metadata. An explicit root wins.";
 
 const LOOPS: [&str; 4] = ["Off", "Fwd", "Ping", "Rev"];
