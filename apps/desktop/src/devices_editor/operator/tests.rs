@@ -232,12 +232,10 @@ fn filter_amp_draws_measured_harmonics_and_clears_when_silent() {
         *sample = 0.5 * phase.sin() + 0.25 * (phase * 2.0).sin();
     }
     let sounding = spectrum_frame(&ctx, &session, &audio, vec![]);
+    let ink = theme::role("TextAxis").gamma_multiply_u8(0x8C); // FilterGraphBase.cs:30
     let spectrum = |output: &egui::FullOutput| {
         output.shapes.iter().find_map(|shape| match &shape.shape {
-            Shape::Path(path)
-                if path.stroke.color
-                    == egui::epaint::ColorMode::Solid(theme::SOLO.gamma_multiply(0.7)) =>
-            {
+            Shape::Path(path) if path.stroke.color == egui::epaint::ColorMode::Solid(ink) => {
                 Some(path.points.clone())
             }
             _ => None,
