@@ -331,3 +331,29 @@ fn failed_final_autosave_preserves_the_last_readable_snapshot() {
     let document = ProjectDocument::open(offer.bundle_path()).unwrap();
     assert_eq!(document.manifest()["transport"]["bpm"], 135.);
 }
+
+/// A slow disk, or work that used up the wait, must not cost the last edits.
+#[test]
+fn the_final_snapshot_outlasts_the_wait_for_other_work() {
+    let root = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let state = root.path().join("state");
+    let mut app = Desktop::initialize(&ctx, vec![], None, Some(state.clone()), Default::default());
+    app.dispatch(
+        Action::Commands(vec![Command::SetTempo { bpm: 145. }]),
+        &ctx,
+    );
+    app.shutdown.watch("audio export", || None);
+    app.shutdown.deadline = Some(Instant::now());
+    eframe::App::on_exit(&mut app, None);
+    drop(app);
+    let report = log(&state);
+    assert!(report.contains("audio export: timed out"));
+    assert!(!report.contains("final autosave"), "{report}");
+    let offer = RecoveryStore::new(&state.join("recovery"))
+        .discover()
+        .unwrap()
+        .unwrap();
+    let document = ProjectDocument::open(offer.bundle_path()).unwrap();
+    assert_eq!(document.manifest()["transport"]["bpm"], 145.);
+}

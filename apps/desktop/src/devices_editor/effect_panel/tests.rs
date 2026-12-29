@@ -695,6 +695,7 @@ fn crush_and_shifter_general_fields_type_units_tab_and_preserve_raw_values() {
                             ui,
                             &params,
                             Some((card, chain, &[0, 1, 2])),
+                            Some(super::preview::Audition::insert(chain.session, card.id)),
                             |index, value| {
                                 edits.push(Command::SetDeviceParameter {
                                     device,
@@ -836,6 +837,9 @@ pub(super) fn scope_frame(
             egui::CentralPanel::default().show(ctx, |ui| {
                 commands.clear();
                 let mut panel = Panel {
+                    audition: crate::devices_editor::effect_panel::preview::Audition::insert(
+                        song, card.id,
+                    ),
                     ctx: ui.ctx().clone(),
                     card,
                     stamp: song.stamp(),

@@ -16,7 +16,9 @@ fn project() -> ProjectSession {
         json!({"Kind":4,"TrackIndex":0,"Number":9,"Future":{"name":"opaque"}}),
         json!({"Kind":4,"TrackIndex":0,"Number":72,"ScopeTrackIndex":0,"SourceKind":3}),
         json!({"Kind":30,"Key":"tool","Number":11}),
-        json!({"Kind":10,"SourceKind":1,"Number":60}),
+        // Kind 17 is Loop (MidiLearn.cs:87), which MIDI Learn cannot target here, so this row
+        // stays as it is. Record (kind 10) is a target now.
+        json!({"Kind":17,"SourceKind":1,"Number":60}),
     ]);
     ProjectSession::new(doc)
 }
@@ -365,5 +367,81 @@ fn a_built_in_instrument_control_keeps_its_nota_id_and_refuses_an_unknown_one() 
                 _ => panic!("an instrument control"),
             });
         assert_eq!(read, expected, "{id:?} at {index}");
+    }
+}
+
+#[test]
+fn f1037_gamepad_controls_and_transport_buttons_travel_with_the_song() {
+    let mut document = project().document().clone();
+    let record = json!({"Kind":10,"SourceKind":1,"Number":60});
+    document.edit_midi_map().unwrap().push(record);
+    let mut song = ProjectSession::new(document);
+    let untouched = song.document().midi_map_rows().to_vec();
+    let pan = SongMidiTarget::Mixer(ControllerTarget::Pan(song.track_id(1).unwrap()));
+    let learn = |target, source| Command::SetSongMidiMapping {
+        target,
+        mapping: Some(LaunchMapping::new(source)),
+        name: "Learned".into(),
+    };
+    let learned = [
+        (pan, LaunchSource::Gamepad(-2003)),
+        (
+            SongMidiTarget::Mixer(ControllerTarget::Play),
+            LaunchSource::Gamepad(9),
+        ),
+        (
+            SongMidiTarget::Mixer(ControllerTarget::Stop),
+            LaunchSource::Note {
+                channel: 9,
+                number: 37,
+            },
+        ),
+    ];
+    song.apply_manual(
+        song.stamp(),
+        &learned.map(|(target, source)| learn(target, source)),
+    )
+    .unwrap();
+    let rows = song.document().midi_map_rows();
+    assert_eq!(rows[..untouched.len()], untouched);
+    // The field values MidiLearnService.cs reads: gamepad source 2, Play 8 and Stop 9.
+    let fields = ["Kind", "TrackIndex", "SourceKind", "Channel", "Number"];
+    let written: Vec<_> = rows[untouched.len()..]
+        .iter()
+        .map(|row| fields.map(|field| row[field].as_i64().unwrap()))
+        .collect();
+    assert_eq!(
+        written,
+        [[4, 1, 2, 0, -2003], [8, -1, 2, 0, 9], [9, -1, 1, 9, 37]]
+    );
+
+    let temp = tempfile::tempdir().unwrap();
+    let saved = save_as(song.document(), &temp.path().join("pads.nota")).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(saved.root()).unwrap());
+    let read = |session: &ProjectSession| {
+        session
+            .song_midi_mappings()
+            .map(|row| (row.target, row.mapping.source))
+            .collect::<Vec<_>>()
+    };
+    let copy = SongMidiTarget::Mixer(ControllerTarget::Pan(reopened.track_id(1).unwrap()));
+    assert_eq!(
+        read(&reopened)[2..],
+        [(copy, learned[0].1), learned[1], learned[2]]
+    );
+    assert_eq!(
+        read(&reopened)[1].0,
+        SongMidiTarget::Mixer(ControllerTarget::Record)
+    );
+
+    song.undo(song.stamp()).unwrap();
+    assert_eq!(song.document().midi_map_rows(), untouched);
+    song.redo(song.stamp()).unwrap();
+    assert_eq!(read(&song)[2..], learned);
+    let mut bad = song.stamp();
+    for number in [0, -2006, 65536] {
+        let command = learn(pan, LaunchSource::Gamepad(number));
+        assert!(song.apply_manual(bad, &[command]).is_err());
+        bad = song.stamp();
     }
 }

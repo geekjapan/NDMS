@@ -940,10 +940,10 @@ impl Desktop {
         if self.palette.as_ref().is_none_or(|palette| {
             palette.generation != insert.stamp.generation || palette.device_target != insert.target
         }) || !self.palette_available()
-            || self.recording.busy()
-            || self.device_editing_blocked()
             || !ctx.input_for(self.palette_host, super::input_focused)
             || self.palette_host == egui::ViewportId::ROOT && (self.ime_active || self.ime_input)
+            || self.palette_edit_waits_for_recording()
+            || self.device_editing_blocked()
         {
             return;
         }

@@ -60,7 +60,7 @@ fn normalized(event: MidiEventKind) -> Option<(u8, f64)> {
         MidiEventKind::Controller {
             controller, value, ..
         } if !matches!(controller, 6 | 38 | 96..=101 | 120..=127) => (controller, f64::from(value)),
-        MidiEventKind::PitchBend { value } => (128, (f64::from(value) - 8192.0) / 8192.0),
+        MidiEventKind::PitchBend { value } => (128, f64::from(ndms_midi::normalized_wheel(value))),
         MidiEventKind::ChannelPressure { value } => (129, f64::from(value) / 127.0),
         _ => return None,
     })
