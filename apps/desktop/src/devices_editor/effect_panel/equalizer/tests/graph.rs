@@ -332,3 +332,66 @@ fn f1330_f1433_band_cards_show_frequency_route_and_listen_in_two_rows() {
         song.undo(song.stamp()).unwrap();
     }
 }
+
+#[test]
+fn f1330_f1433_wide_inspector_reads_meter_levels_and_auto_gain_or_lookahead() {
+    for (kind, layout, control, count) in [(0, EQ, 58, 1040), (13, DYNAMIC, 135, 1056)] {
+        let ctx = editor::test_context();
+        let mut song = session(kind);
+        set(
+            &mut song,
+            &[
+                (layout.view, 2.),
+                (control, 1.),
+                (layout.stride * 2 + 3, 6.),
+            ],
+        );
+        let mut effect = Effect::prepare(
+            &song.document().manifest()["tracks"][0]["devices"][0],
+            48000,
+            128,
+        )
+        .unwrap();
+        let observer = effect.enable_observation().unwrap();
+        for block in 0..80 {
+            let mut tone = std::array::from_fn::<_, 128, _>(|i| {
+                [(std::f32::consts::TAU * i as f32 / 32.).sin() * 0.25; 2]
+            });
+            effect.process(
+                &mut tone,
+                ProcessContext {
+                    start_frame: block * 128,
+                    beat: 0.,
+                    bpm: 120.,
+                    playing: true,
+                    beats_per_bar: 4.,
+                    sidechain: None,
+                },
+            );
+        }
+        let mut scope = [0.; 1056];
+        assert_eq!(observer.read_desktop_scope(&mut scope), count);
+        let input = scope[layout.scope.input_db];
+        let output = scope[layout.scope.output_db];
+        assert!((input + 12.0412).abs() < 0.01 && output.is_finite());
+        let detail = if kind == 0 {
+            assert!(scope[2] < 0.);
+            format!("Auto {:+.1} dB", scope[2])
+        } else {
+            assert_eq!(scope[23], 144.);
+            "144 samples".to_owned()
+        };
+        let text = format!("In {input:.1} / Out {output:.1} dBFS · {detail}");
+        let (out, edits) = custom_frame(
+            &ctx,
+            &song,
+            900.,
+            vec![],
+            Modifiers::NONE,
+            Scope::Observer(&observer),
+        );
+        assert!(edits.is_empty());
+        eprintln!("EQ {kind} meter {text}");
+        assert!(editor::text_position(&out.shapes, &text).x > plot(&out).right());
+    }
+}

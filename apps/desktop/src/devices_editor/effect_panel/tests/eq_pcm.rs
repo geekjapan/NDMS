@@ -29,12 +29,24 @@ pub(in crate::devices_editor::effect_panel) fn render(
     song: &ProjectSession,
     hz: f64,
 ) -> Vec<Frame> {
+    render_tone(song, hz, 1.)
+}
+
+pub(in crate::devices_editor::effect_panel) fn render_side(
+    song: &ProjectSession,
+    hz: f64,
+) -> Vec<Frame> {
+    render_tone(song, hz, -1.)
+}
+
+fn render_tone(song: &ProjectSession, hz: f64, right_polarity: f32) -> Vec<Frame> {
     let device = &song.document().manifest()["tracks"][0]["devices"][0];
     let mut effect = Effect::prepare(device, 48_000, 128).unwrap();
     let mut pcm: Vec<_> = (0..12_000)
         .map(|i| {
             let phase = std::f64::consts::TAU * hz * f64::from(i) / 48_000.;
-            [(phase.sin() * 0.25) as f32; 2]
+            let x = (phase.sin() * 0.25) as f32;
+            [x, x * right_polarity]
         })
         .collect();
     for (i, samples) in pcm.chunks_mut(128).enumerate() {

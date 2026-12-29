@@ -253,3 +253,38 @@ fn f1433_range_whisker_opens_the_band_menu_and_alt_wheel_uses_signed_range() {
     song.undo(song.stamp()).unwrap();
     assert_eq!(render(&song, 800.), render(&session(13), 800.));
 }
+
+#[test]
+fn f1330_f1433_mid_side_split_processes_anti_phase_audio_only_through_side() {
+    for (kind, hz, base, other) in [(0, 300., 10, 0), (13, 800., 20, 40)] {
+        let ctx = editor::test_context();
+        let mut song = session(kind);
+        set(&mut song, &[(base + 3, 6.)]);
+        if kind == 13 {
+            set(
+                &mut song,
+                &[(25, 1.), (26, -45.), (27, -12.), (28, 1.), (119, 0.)],
+            );
+        }
+        let menu = open(&ctx, &song, hz, 6.);
+        let edits = choose(&ctx, &song, &menu, "Split mid / side");
+        song.apply(song.stamp(), &edits).unwrap();
+        let both = render_side(&song, hz);
+        let expected = if kind == 13 { -6. } else { 6. };
+        assert!((gain(&both, 0) - expected).abs() < 0.1);
+        set(&mut song, &[(base, 0.)]);
+        assert_eq!(render_side(&song, hz), both);
+        song.undo(song.stamp()).unwrap();
+        set(&mut song, &[(other, 0.)]);
+        let mid = render_side(&song, hz);
+        eprintln!(
+            "EQ {kind} opposite polarity {hz} Hz, side {:.4} dB / mid {:.4} dB",
+            gain(&both, 0),
+            gain(&mid, 0)
+        );
+        assert!(gain(&mid, 0).abs() < 0.1);
+        for frame in both {
+            assert!((frame[0] + frame[1]).abs() < 0.00001);
+        }
+    }
+}
