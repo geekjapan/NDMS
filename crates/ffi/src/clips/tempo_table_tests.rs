@@ -165,7 +165,7 @@ impl Rig {
         );
     }
 
-    fn record(&self, at: f64, frames: usize) {
+    pub(super) fn record(&self, at: f64, frames: usize) {
         let input = vec![[0.25_f32; 2]; frames];
         assert_eq!(
             unsafe {

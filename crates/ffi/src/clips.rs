@@ -11,6 +11,8 @@ mod occurrence;
 #[cfg(test)]
 mod range_copy_tests;
 mod ranges;
+#[cfg(test)]
+mod record_over_tests;
 mod takes;
 #[cfg(test)]
 pub(crate) mod tempo_table_tests;
@@ -205,6 +207,16 @@ impl ClipAddress {
     }
 }
 
+/// The clips of an audio track without what plays between two beats.
+pub(crate) fn overwrite_audio(
+    engine: &crate::state::Engine,
+    clips: &[Value],
+    from: f64,
+    to: f64,
+) -> Result<Vec<Value>, NotaResult> {
+    arrangement::overwrite(engine, AUDIO, clips, from, to)
+}
+
 pub(crate) fn snapshot_info(engine: &Engine, track: i32, clip: i32) -> Option<NotaClipInfo> {
     let address = ClipAddress::resolve(engine, track, clip).ok()?;
     let clip = address.get(engine);
@@ -216,8 +228,16 @@ pub(crate) fn snapshot_info(engine: &Engine, track: i32, clip: i32) -> Option<No
         engine.sample_by_path(path)?;
     }
     let start_beat = field(clip, "startBeat", 0.);
+    // Kept timing measures a warped clip. The length of any other is the frames that it plays
+    // (clipInfo, TrackLifecycle.cpp:146).
+    let mut clip = Cow::Borrowed(clip);
+    if clip["warpEnabled"].as_i64().unwrap_or(0) == 0 && clip["loop"].is_null() {
+        clip.to_mut()
+            .as_object_mut()
+            .map(|fields| fields.remove("retainedTiming"));
+    }
     let length_beats =
-        arrangement::clip_end(engine, address.kind, clip).map_or(0., |end| end - start_beat);
+        arrangement::clip_end(engine, address.kind, &clip).map_or(0., |end| end - start_beat);
     Some(NotaClipInfo {
         start_beat,
         length_beats,

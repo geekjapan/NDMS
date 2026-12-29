@@ -2,7 +2,7 @@
 // Take placement adapted from Nota's EngineRecordingAudio.cpp.
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
-use std::{collections::BTreeMap, path::Path};
+use std::collections::BTreeMap;
 
 use ndms_media::Audio;
 use ndms_session::SessionMedia;
@@ -10,7 +10,7 @@ use ndms_transport::TempoMap;
 use serde_json::{Value, json};
 
 use super::{AudioLane, LoopWindow, MidiLane, Take};
-use crate::{NotaResult, state::Engine};
+use crate::{NotaResult, clips::overwrite_audio, state::Engine};
 
 struct FilePlacement {
     track: usize,
@@ -131,7 +131,7 @@ pub(super) fn place(
                     });
                 }
                 let end = take.beat_after_frames(window.beat, window.frames);
-                carves.push(make_carve(engine, take, track, window.beat, end)?);
+                carves.push(make_carve(engine, track, window.beat, end)?);
                 continue;
             }
             let Some(&(_, offset, len)) = parts.first() else {
@@ -148,7 +148,7 @@ pub(super) fn place(
             let clip_offset = if wrapped { 0 } else { offset };
             let clip_len = if wrapped { window.frames } else { len };
             let end = take.beat_after_frames(window.beat, clip_offset + clip_len);
-            carves.push(make_carve(engine, take, track, start, end)?);
+            carves.push(make_carve(engine, track, start, end)?);
             files.push(FilePlacement {
                 track,
                 audio: Audio {
@@ -187,7 +187,6 @@ pub(super) fn place(
             let start = tempo.beat_at_seconds(seconds);
             carves.push(make_carve(
                 engine,
-                take,
                 track,
                 start,
                 tempo.beat_at_seconds(seconds + len as f64 / rate),
@@ -286,19 +285,24 @@ pub(super) fn place(
         for carve in &carves {
             manifest["tracks"][carve.track]["audioClips"] = Value::Array(carve.clips.clone());
         }
-        for (index, (track, clips, record)) in rows.iter().enumerate() {
+        for (index, (track, _, record)) in rows.iter().enumerate() {
+            let Some(record) = record else { continue };
+            let path = samples[index].path.to_str().ok_or(NotaResult::InvalidArg)?;
+            array(&mut manifest["tracks"][*track]["takes"])?.push(json!({
+                "sample": path, "id": record.id, "number": record.number, "group": record.group,
+                "originBeat": record.origin, "sourceOffsetFrames": record.offset, "lengthFrames": record.len,
+            }));
+        }
+        // The newest pass lays its clips first (materialiseLoopTakes, EngineRecordingAudio.cpp:381).
+        for (index, (track, clips, record)) in rows.iter().enumerate().rev() {
             let path = samples[index].path.to_str().ok_or(NotaResult::InvalidArg)?;
             let track = &mut manifest["tracks"][*track];
-            if let Some(record) = record {
-                array(&mut track["takes"])?.push(json!({
-                    "sample": path, "id": record.id, "number": record.number, "group": record.group,
-                    "originBeat": record.origin, "sourceOffsetFrames": record.offset, "lengthFrames": record.len,
-                }));
-            }
             for clip in clips {
+                // A clip of the whole file has no length of its own (finalizeAudioTake, line 292).
+                let whole = clip.offset == 0 && clip.len == audio[index].0.frames.len();
                 let mut row = json!({
-                    "sample": path, "active": true, "startBeat": clip.beat,
-                    "sourceOffsetFrames": clip.offset, "lengthFrames": clip.len, "gain": 1.0,
+                    "sample": path, "active": true, "startBeat": clip.beat, "gain": 1.0,
+                    "sourceOffsetFrames": clip.offset, "lengthFrames": if whole { 0 } else { clip.len },
                 });
                 if let Some(record) = record {
                     row["takeId"] = json!(record.id);
@@ -546,69 +550,12 @@ fn passes(lane: &AudioLane, window: LoopWindow) -> Vec<(usize, usize, usize)> {
     output
 }
 
-fn make_carve(
-    engine: &Engine,
-    take: &Take,
-    track: usize,
-    from: f64,
-    to: f64,
-) -> Result<Carve, NotaResult> {
-    let mut clips = Vec::new();
+/// The track's clips without what the recording covers, cut as every other edit cuts them
+/// (overwriteAudioClipsInRange, EngineRecordingAudio.cpp:336 and 378).
+fn make_carve(engine: &Engine, track: usize, from: f64, to: f64) -> Result<Carve, NotaResult> {
     let row = &engine.document().manifest()["tracks"][track];
-    for original in row["audioClips"].as_array().into_iter().flatten() {
-        let begin = original["startBeat"].as_f64().unwrap_or(0.0);
-        if begin >= to {
-            clips.push(original.clone());
-            continue;
-        }
-
-        let sample = original["sample"]
-            .as_str()
-            .and_then(|p| engine.sample_by_path(Path::new(p)));
-        let source_rate = sample.map_or(take.rate, |asset| asset.sample_rate());
-        let source_offset = original["sourceOffsetFrames"].as_f64().unwrap_or(0.0);
-        let frames = original["lengthFrames"]
-            .as_f64()
-            .filter(|len| *len > 0.0)
-            .or_else(|| sample.map(|asset| (asset.frame_count() as f64 - source_offset).max(0.0)));
-        let Some(frames) = frames else {
-            return Err(NotaResult::InvalidArg);
-        };
-        let start_seconds = engine.seconds_at_beat(begin);
-        let speed = 2.0_f64.powf(original["pitchSemitones"].as_f64().unwrap_or(0.0) / 12.0);
-        let frames_per_second = f64::from(source_rate) * speed;
-        let warped = original["warpEnabled"].as_i64().unwrap_or(0) != 0;
-        let end = if warped {
-            begin
-                + original["warpBeats"]
-                    .as_f64()
-                    .ok_or(NotaResult::InvalidArg)?
-        } else {
-            engine.beat_at_seconds(start_seconds + frames / frames_per_second)
-        };
-        if end <= from {
-            clips.push(original.clone());
-            continue;
-        }
-        if (begin < from || end > to) && (warped || original["reversed"] == true) {
-            return Err(NotaResult::InvalidArg);
-        }
-        let source_at =
-            |beat: f64| (engine.seconds_at_beat(beat) - start_seconds) * frames_per_second;
-        if begin < from {
-            let mut left = original.clone();
-            left["lengthFrames"] = json!(source_at(from).round().max(1.0) as i64);
-            clips.push(left);
-        }
-        if end > to {
-            let mut right = original.clone();
-            let offset = source_at(to);
-            right["startBeat"] = json!(to);
-            right["sourceOffsetFrames"] = json!(source_offset + offset);
-            right["lengthFrames"] = json!((frames - offset).round().max(1.0) as i64);
-            clips.push(right);
-        }
-    }
+    let clips = row["audioClips"].as_array().map_or(&[][..], Vec::as_slice);
+    let clips = overwrite_audio(engine, clips, from, to)?;
     Ok(Carve { track, clips })
 }
 
