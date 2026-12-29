@@ -210,7 +210,7 @@ fn f1547_carrier_picker_routes_audio_and_switches_mode_in_one_undo() {
         path.join("project.json"),
         json!({
             "formatVersion":39, "tracks":[
-                {"type":0,"name":"Voice","devices":[{"builtinKind":26}],
+                {"type":0,"name":"Voice","devices":[{"builtinKind":26,"sidechainTapPre":true}],
                  "audioClips":[{"sample":"samples/voice.wav","startBeat":0}]},
                 {"type":0,"name":"Timbre","mute":true,"colorIndex":3,
                  "audioClips":[{"sample":"samples/source.wav","startBeat":0}]},
