@@ -117,6 +117,10 @@ pub(crate) fn trigger(ctx: &Context, stamp: Stamp, device: ndms_session::DeviceI
     ctx.data_mut(|data| data.insert_temp(Id::new(TRIGGER), Some((stamp, command))));
 }
 
+fn trigger_return(tempo: &ndms_transport::TempoMap, beat: f64, rate: u32) -> f64 {
+    tempo.beat_at_sample(tempo.sample_at(beat, rate) + 1., rate)
+}
+
 const TOUCHES: &str = "ndms-automation-record-touches";
 const LATCHES: &str = "ndms-automation-record-latches";
 
@@ -550,7 +554,7 @@ impl Desktop {
                 .playback
                 .active_render_sample_rate()
                 .unwrap_or(crate::song::EXPORT_RATE);
-            tempo.beat_at_sample(tempo.sample_at(beat, rate) + 1., rate)
+            trigger_return(tempo, beat, rate)
         };
         let samples = vec![
             Point {
@@ -1456,5 +1460,86 @@ mod tests {
             assert_eq!(points[2]["value"], 0.);
         }
         assert_eq!(session(&app).stamp(), stamp);
+    }
+
+    #[test]
+    fn pendulum_reset_spans_one_frame_at_the_render_rate() {
+        use ndms_transport::{TempoMap, TempoPoint};
+
+        let tempo = TempoMap::from_points(&[
+            TempoPoint {
+                beat: 0.,
+                bpm: 72.,
+                curve: 0.2,
+            },
+            TempoPoint {
+                beat: 4.,
+                bpm: 172.,
+                curve: 0.,
+            },
+        ])
+        .unwrap();
+        for rate in [44_100, 48_000, 96_000] {
+            for beat in [0., 1.456, 3.9999999, 8.] {
+                let end = super::trigger_return(&tempo, beat, rate);
+                let span = tempo.sample_at(end, rate) - tempo.sample_at(beat, rate);
+                assert!(
+                    (span - 1.).abs() < 1e-6,
+                    "{beat} at {rate} Hz, {span} frames"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pendulum_trigger_ignores_stale_panels_and_preserves_other_numeric_controls() {
+        let ctx = Context::default();
+        let doc = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39, "tracks":[
+                    {"type":1,"instrument":{"kind":8}},
+                    {"type":1,"instrument":{"kind":15}}
+                ]
+            }))
+            .unwrap();
+        let mut app = Desktop::empty(None, vec![]);
+        app.workspace = Some(Workspace::new(doc, &ctx, false));
+        app.dispatch(Action::ToggleTempoRecording, &ctx);
+        app.playback.playing = true;
+        app.playback.beat = 1.;
+        let stamp = session(&app).stamp();
+        let device = |i| {
+            session(&app)
+                .device_id_at_track_index(i, DeviceKind::Instrument, 0)
+                .unwrap()
+        };
+        let pendulum = device(0);
+        let consort = device(1);
+        super::trigger(&ctx, stamp, pendulum, 25);
+        app.dispatch(
+            Action::PanelCommands(
+                stamp,
+                vec![Command::SetDeviceParameter {
+                    device: consort,
+                    index: 25,
+                    value: 0.625,
+                }],
+            ),
+            &ctx,
+        );
+        assert_ne!(session(&app).stamp(), stamp);
+        let before = session(&app).document().manifest().clone();
+        app.record_parameter_drags(&ctx);
+        assert_eq!(session(&app).document().manifest(), &before);
+        assert!(before["tracks"][0]["automation"].is_null());
+        let lane = &before["tracks"][1]["automation"][0];
+        assert_ne!(lane["pluginParamId"], "reset");
+        let points = lane["points"].as_array().unwrap();
+        assert_eq!(points.last().unwrap()["value"], 0.625);
+        assert!(points.iter().all(|p| p["beat"] == 1.));
+        app.playback.playing = false;
+        super::trigger(&ctx, session(&app).stamp(), pendulum, 25);
+        app.record_parameter_drags(&ctx);
+        assert_eq!(session(&app).document().manifest(), &before);
     }
 }
