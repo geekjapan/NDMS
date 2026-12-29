@@ -828,6 +828,7 @@ fn spool_write_limit_preserves_an_already_committed_bundle() {
         stream.audio[0].push_frames(7, 0, 16_384, |_| [0.25, -0.25]),
         16_384
     );
+    assert!(!recorder.flush());
     assert!(matches!(
         recorder.finish(16_384),
         Err(RecordingError::Io { .. })
@@ -1135,17 +1136,20 @@ fn process_exit_before_finish_recovers_the_flushed_pcm() {
                 .unwrap()
                 .starts_with("ndms-exit-")
         );
-        let (mut stream, recorder) = open(&root, config()).unwrap();
+        let mut plan = config();
+        plan.audio_queue_frames = 3;
+        plan.midi.push(MidiRoute {
+            track: 1,
+            mode: MidiMode::Overdub,
+        });
+        let (mut stream, recorder) = open(&root, plan).unwrap();
         assert_eq!(stream.audio[0].push(7, 0, &[[0.125; 2]; 3]), 3);
-        assert_eq!(stream.audio[0].push(7, 9, &[[0.75; 2]; 2]), 2);
-        let wave = recorder.directory().join("audio/0-0.wav");
-        for _ in 0..100 {
-            if std::fs::metadata(&wave).is_ok_and(|info| info.len() == 44 + 11 * 8) {
-                std::process::exit(86);
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-        panic!("capture writer never flushed synthetic PCM")
+        assert!(recorder.flush());
+        assert_eq!(stream.audio[0].push(7, 9, &[[0.75; 2]; 5]), 3);
+        let notes = [midi(3, 1, on(1, 50)), midi(10, 1, off(1, 50))];
+        assert_eq!(stream.midi.push(7, 0, &notes), 2);
+        assert!(recorder.flush());
+        std::process::exit(86);
     }
     let scratch = tempfile::Builder::new()
         .prefix("ndms-exit-")
@@ -1173,13 +1177,23 @@ fn process_exit_before_finish_recovers_the_flushed_pcm() {
         .path();
     let recovered = recover(&directory).unwrap();
     assert!(recovered.interrupted());
-    assert_eq!(recovered.takes()[0].audio[0].missing_frames, 6);
+    assert_eq!(recovered.stats().dropped_audio_frames, 2);
+    assert_eq!(recovered.takes()[0].audio[0].missing_frames, 8);
     let samples = Audio::read(&recovered.takes()[0].audio[0].path)
         .unwrap()
         .frames;
     assert_eq!(&samples[..3], &[[0.125; 2]; 3]);
     assert_eq!(&samples[3..9], &[[0.; 2]; 6]);
-    assert_eq!(&samples[9..], &[[0.75; 2]; 2]);
+    assert_eq!(&samples[9..12], &[[0.75; 2]; 3]);
+    assert_eq!(&samples[12..], &[[0.; 2]; 2]);
+    let source = session(&[TrackKind::Audio, TrackKind::Instrument]);
+    let (project, _) = recovered
+        .prepare_for_adoption(&source, source.stamp())
+        .unwrap();
+    assert_eq!(
+        project.manifest()["tracks"][1]["midiClips"][0]["notes"][0]["pitch"],
+        50
+    );
 }
 
 #[test]
@@ -1434,6 +1448,7 @@ fn rolling_loop_journal_places_audio_and_overdub_from_the_acknowledged_frame() {
         midi(430, 1, off(1, 64)),
     ];
     assert_eq!(stream.midi.push(7, 0, &events), events.len());
+    assert!(!recorder.flush());
     acknowledged.store(true, Ordering::Release);
     let journal = recorder.directory().to_owned();
     recorder.finish(450).unwrap();

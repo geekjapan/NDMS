@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -389,6 +389,7 @@ pub struct Recorder {
     directory: PathBuf,
     shared: Arc<Shared>,
     worker: Option<JoinHandle<Result<LockedJournal, RecordingError>>>,
+    flush_requests: mpsc::Sender<mpsc::Sender<()>>,
     previews: Option<Arc<Mutex<Vec<TakePreview>>>>,
 }
 
@@ -469,6 +470,16 @@ impl Recorder {
                 .audio_end
                 .iter()
                 .all(|end| end.load(Ordering::Acquire) >= stop)
+    }
+
+    /// Wait on a control thread for completed pushes to reach the journal without
+    /// stopping capture. This flushes user-space buffers and leaves disk sync to finish.
+    /// Returns false for a pending rolling placement or a failed writer. Call
+    /// `finish` to retrieve the writer error.
+    #[must_use]
+    pub fn flush(&self) -> bool {
+        let (done, completion) = mpsc::channel();
+        self.flush_requests.send(done).is_ok() && completion.recv().is_ok()
     }
 
     /// Record the parameter lanes before sealing the associated media take.
@@ -644,6 +655,7 @@ fn open_with_span(
     let preview_state = (!previews.is_empty()).then(|| Arc::new(Mutex::new(previews.clone())));
     let refresh_preview = Duration::from_millis(if config.midi.is_empty() { 250 } else { 16 });
     let writer_preview = preview_state.clone();
+    let (flush_requests, requests) = mpsc::channel::<mpsc::Sender<()>>();
     let worker = thread::Builder::new()
         .name("ndms-recording".into())
         .spawn(move || {
@@ -653,6 +665,8 @@ fn open_with_span(
                 let mut preview_dirty = false;
                 let mut preview_at = Instant::now();
                 loop {
+                    // Take the request before inspecting losses or draining any queue.
+                    let flush = requests.try_recv().ok().filter(|_| resolve.is_none());
                     let stopped = writer_state.active.load(Ordering::Acquire) == STOPPED;
                     let stats = writer_state.stats();
                     let loss = (
@@ -710,6 +724,9 @@ fn open_with_span(
                             .map(|rolling| rolling.begin..rolling.end),
                         &mut previews,
                     )?;
+                    if let Some(done) = flush {
+                        let _ = done.send(());
+                    }
                     preview_dirty |= preview_changed;
                     if preview_dirty
                         && preview_at.elapsed() >= refresh_preview
@@ -744,6 +761,7 @@ fn open_with_span(
         directory,
         shared,
         worker: Some(worker),
+        flush_requests,
         previews: preview_state,
     };
     Ok((stream, recorder))

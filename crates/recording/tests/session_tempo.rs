@@ -383,10 +383,6 @@ fn mixed_session_loss_does_not_create_a_take_from_tempo_alone() {
 fn interrupted_mixed_recording_journals_midi_overflow_after_session_loss() {
     use ndms_midi::{MidiEvent, MidiEventKind};
     use ndms_recording::{MidiMode, MidiRoute};
-    use std::{
-        fs, thread,
-        time::{Duration, Instant},
-    };
 
     let scratch = tempfile::tempdir().unwrap();
     let mut plan = config(0);
@@ -399,26 +395,17 @@ fn interrupted_mixed_recording_journals_midi_overflow_after_session_loss() {
     let directory = recorder.directory().to_owned();
     let journal = directory.join("events.jsonl");
     let loss_written = |category: &str| {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            let contents = fs::read_to_string(&journal).unwrap();
-            if contents.lines().any(|line| {
-                serde_json::from_str::<Value>(line).is_ok_and(|event| {
-                    event["EventLoss"][category]
-                        .as_u64()
-                        .is_some_and(|loss| loss > 0)
-                })
-            }) {
-                return true;
-            }
-            if Instant::now() >= deadline {
-                return false;
-            }
-            thread::sleep(Duration::from_millis(1));
-        }
+        let contents = std::fs::read_to_string(&journal).unwrap();
+        contents.lines().any(|line| {
+            let event = serde_json::from_str::<Value>(line).unwrap();
+            event["EventLoss"][category]
+                .as_u64()
+                .is_some_and(|loss| loss > 0)
+        })
     };
 
     stream.session.invalidate();
+    assert!(recorder.flush());
     assert!(loss_written("dropped_session_events"));
     let note = MidiEvent {
         frame_offset: 0,
@@ -433,13 +420,13 @@ fn interrupted_mixed_recording_journals_midi_overflow_after_session_loss() {
     };
     stream.midi.push(GENERATION, 24_000, &[note; 1024]);
     assert!(recorder.stats().dropped_midi_events > 0);
-    let midi_loss_written_while_recording = loss_written("dropped_midi_events");
+    assert!(recorder.flush());
+    assert!(loss_written("dropped_midi_events"));
     drop(recorder);
     let result = journal::recover_after_drop(&directory);
     assert!(!directory.join("stop.json").exists());
     assert!(matches!(result, Err(RecordingError::EventLoss(stats))
             if stats.dropped_session_events == 1 && stats.dropped_midi_events > 0));
-    assert!(midi_loss_written_while_recording);
 }
 
 #[test]
