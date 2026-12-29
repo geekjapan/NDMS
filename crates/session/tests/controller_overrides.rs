@@ -167,3 +167,46 @@ fn unreadable_future_and_concurrently_edited_overrides_are_not_overwritten() {
         Err(SaveError::InputChanged(_))
     ));
 }
+
+#[test]
+fn arm_select_and_send_pins_keep_distinct_track_and_bus_addresses_through_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = json!({"format":1,"global":true,"pin":[
+        {"profile":"test","control":"note:1:2","target":{"kind":20,"track":0}},
+        {"profile":"test","control":"note:1:3","target":{"kind":21,"track":0}},
+        {"profile":"test","control":"cc14:1:7","target":{"kind":22,"track":0,"param":0}},
+        {"profile":"test","control":"nrpn:1:300","target":{"kind":22,"track":0,"param":1}},
+        {"profile":"test","control":"cc:1:8","target":{"kind":22,"track":0,"param":4}}
+    ]});
+    let mut project = seed(
+        &dir.path().join("edited.nota"),
+        &serde_json::to_vec(&data).unwrap(),
+    );
+    let targets = project.controller_overrides();
+    assert_eq!(targets.len(), 4);
+    let first = project.track_id(0).unwrap();
+    let bus_a = targets[2].0;
+    project
+        .apply_manual(
+            project.stamp(),
+            &[
+                change(bus_a, Edit::Unbind),
+                Command::MoveTrack {
+                    track: first,
+                    index: 1,
+                },
+            ],
+        )
+        .unwrap();
+    let saved = save_as(project.document(), &dir.path().join("copy.nota")).unwrap();
+    let rows = saved.controller_overrides().unwrap();
+    assert_eq!(rows["unbind"][0]["kind"], 22);
+    assert_eq!(rows["unbind"][0]["track"], 1);
+    assert_eq!(rows["unbind"][0]["param"], 0);
+    assert_eq!(rows["pin"][2]["target"]["param"], 1);
+    assert_eq!(rows["pin"][3]["target"]["param"], 4);
+    project.undo(project.stamp()).unwrap();
+    assert_eq!(project.document().controller_overrides(), Some(&data));
+    project.redo(project.stamp()).unwrap();
+    assert_eq!(project.document().controller_overrides(), Some(rows));
+}
