@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Output selection and role edits follow Nota DAW. Copyright (c) 2026 Nota DAW Team and contributors.
 
+mod roles;
+
 use super::*;
 use crate::playback::{
     Playback,
@@ -11,6 +13,7 @@ use ndms_session::{
     ExternalMidiDestination as Destination, MidiOutputRoleEdit as RoleEdit, external_midi_role,
     external_midi_route,
 };
+use roles::{Roles, unique_roles};
 
 #[derive(Default)]
 pub(super) struct Editor {
@@ -131,10 +134,7 @@ impl Editor {
             .width(width)
             .truncate()
             .show_ui(ui, |ui| {
-                for entry in array(&manifest["midiOutputRoles"]) {
-                    let Some(id) = entry["id"].as_str().filter(|id| !id.is_empty()) else {
-                        continue;
-                    };
+                for (id, entry) in unique_roles(array(&manifest["midiOutputRoles"])) {
                     let selected = role.is_some_and(|r| std::ptr::eq(r, entry));
                     let title = if uid(entry).is_empty() {
                         name(entry).to_owned()
@@ -150,6 +150,12 @@ impl Editor {
                     ui.close();
                 }
                 ui.separator();
+                if role.is_none()
+                    && !output.is_empty()
+                    && !self.ports.iter().any(|p| p.id.to_string() == output)
+                {
+                    ui.add_enabled(false, egui::Button::selectable(true, &label));
+                }
                 if self.ports.is_empty() {
                     ui.weak("No outputs connected");
                 }
@@ -238,6 +244,10 @@ impl Editor {
             "Not connected"
         } else if !status.enabled && !status.shared {
             "Output disabled"
+        } else if chain.node["instrument"]["bypassed"] == true {
+            "Bypassed"
+        } else if chain.node["mute"] == true {
+            "Muted"
         } else if !status.attached {
             "Waiting for audio route"
         } else if self.playing {
@@ -252,190 +262,6 @@ impl Editor {
         if status.dropped > 0 {
             ui.colored_label(WARNING, format!("Dropped events · {}", status.dropped));
         }
-    }
-}
-
-#[derive(Default)]
-struct Roles {
-    rename: Option<(String, String)>,
-    pending: Option<(Stamp, RoleEdit)>,
-}
-
-impl Roles {
-    fn show(
-        &mut self,
-        ctx: &egui::Context,
-        chain: Chain<'_>,
-        ports: &[MidiPortInfo],
-        busy: bool,
-        commands: &mut Vec<Command>,
-    ) -> bool {
-        let manifest = chain.session.document().manifest();
-        let roles = array(&manifest["midiOutputRoles"]);
-        let stamp = chain.session.stamp();
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|(before, _)| *before != stamp)
-        {
-            self.pending = None;
-        }
-        let push =
-            |commands: &mut Vec<Command>, edit| commands.push(Command::EditMidiOutputRole { edit });
-        let dialog = egui::Modal::new(egui::Id::new("external-midi-roles")).show(ctx, |ui| {
-            ui.set_width((ctx.content_rect().width() - 50.).clamp(250., 480.));
-            ui.heading("MIDI output roles");
-            if busy {
-                ui.label("Stop playback and recording to rebind a role.");
-            }
-            if roles.is_empty() {
-                ui.weak("No project output roles");
-            }
-            ScrollArea::vertical()
-                .max_height((ctx.content_rect().height() - 180.).clamp(125., 360.))
-                .show(ui, |ui| {
-                    for role in roles {
-                        let Some(id) = role["id"].as_str().filter(|id| !id.is_empty()) else {
-                            continue;
-                        };
-                        let followers: Vec<_> = chain
-                            .tracks
-                            .iter()
-                            .filter(|t| {
-                                t["instrument"]["kind"] == 19
-                                    && t["instrument"]["externalMidi"]["roleId"]
-                                        .as_str()
-                                        .is_some_and(|r| r.eq_ignore_ascii_case(id))
-                            })
-                            .map(|t| t["name"].as_str().unwrap_or("Untitled"))
-                            .collect();
-                        ui.push_id(id, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                if let Some((_, text)) =
-                                    self.rename.as_mut().filter(|(role, _)| role == id)
-                                {
-                                    ui.add(
-                                        egui::TextEdit::singleline(text)
-                                            .char_limit(40)
-                                            .desired_width(160.),
-                                    );
-                                    if ui.button("Save name").clicked() {
-                                        push(
-                                            commands,
-                                            RoleEdit::Rename {
-                                                id: id.into(),
-                                                name: text.clone(),
-                                            },
-                                        );
-                                        self.rename = None;
-                                    }
-                                    if ui.button("Cancel").clicked() {
-                                        self.rename = None;
-                                    }
-                                } else {
-                                    ui.strong(name(role));
-                                    if ui.button("Rename").clicked() {
-                                        self.rename = Some((id.into(), name(role).into()));
-                                    }
-                                    if ui
-                                        .add_enabled(followers.is_empty(), Button::new("Delete"))
-                                        .clicked()
-                                    {
-                                        push(commands, RoleEdit::Delete { id: id.into() });
-                                    }
-                                }
-                            });
-                            ui.add_enabled_ui(!busy, |ui| {
-                                ComboBox::from_id_salt("role-port")
-                                    .width(215.)
-                                    .truncate()
-                                    .selected_text(output_name(ports, role))
-                                    .show_ui(ui, |ui| {
-                                        let mut choose =
-                                            |label: String, target: String, display: String| {
-                                                let selected = target == uid(role);
-                                                if ui.selectable_label(selected, label).clicked()
-                                                    && !selected
-                                                {
-                                                    let edit = RoleEdit::Rebind {
-                                                        id: id.into(),
-                                                        uid: target,
-                                                        name: display,
-                                                    };
-                                                    if followers.is_empty() {
-                                                        push(commands, edit);
-                                                    } else {
-                                                        self.pending = Some((stamp, edit));
-                                                    }
-                                                }
-                                            };
-                                        choose("Unbound".into(), String::new(), String::new());
-                                        for port in ports {
-                                            choose(
-                                                port_label(port),
-                                                port.id.to_string(),
-                                                port.name.clone(),
-                                            );
-                                        }
-                                    });
-                            });
-                            if followers.is_empty() {
-                                ui.weak("Unused");
-                            } else {
-                                ui.label(format!("Used by {}", followers.join(", ")));
-                            }
-                            if let Some((
-                                _,
-                                RoleEdit::Rebind {
-                                    id: target,
-                                    uid,
-                                    name,
-                                },
-                            )) = &self.pending
-                                && target == id
-                            {
-                                let connected = uid.is_empty()
-                                    || ports
-                                        .iter()
-                                        .any(|p| p.id.to_string() == *uid && p.name == *name);
-                                let to = if uid.is_empty() {
-                                    "Unbound".to_owned()
-                                } else {
-                                    format!("{name} ({uid})")
-                                };
-                                ui.label(format!("Move {} to {to}?", followers.join(", ")));
-                                ui.horizontal(|ui| {
-                                    if ui
-                                        .add_enabled(!busy && connected, Button::new("Rebind"))
-                                        .clicked()
-                                        && let Some((_, edit)) = self.pending.take()
-                                    {
-                                        push(commands, edit);
-                                    }
-                                    if ui.button("Cancel").clicked() {
-                                        self.pending = None;
-                                    }
-                                });
-                            }
-                            ui.separator();
-                        });
-                    }
-                });
-            ui.horizontal(|ui| {
-                if ui.button("Add role").clicked()
-                    && let Ok(id) = chain.session.new_midi_output_role_id()
-                {
-                    let name = (1..)
-                        .map(|i| format!("Role {i}"))
-                        .find(|n| !roles.iter().any(|r| name(r).eq_ignore_ascii_case(n)))
-                        .unwrap();
-                    push(commands, RoleEdit::Create { id, name });
-                }
-                ui.button("Close").clicked()
-            })
-            .inner
-        });
-        dialog.inner || dialog.should_close()
     }
 }
 

@@ -201,3 +201,54 @@ fn role_manager_previews_followers_and_rebinds_once_while_stopped() {
     assert_eq!(test.settings()["roleId"], "");
     assert_eq!(test.settings()["channel"], 0);
 }
+
+#[test]
+fn unused_role_rename_and_delete_are_reversible_from_the_card() {
+    use super::super::tests::frame_with_events_at_height;
+    let mut test = CardTest::new(json!([{"type":1,"name":"First","instrument":{"kind":19}}]));
+    test.click("Choose output");
+    test.click("Manage roles…");
+    test.click("Add role");
+    let created = test.session.document().manifest().clone();
+    test.click("Rename");
+    test.click("Role 1");
+    let (_, edits) = frame_with_events_at_height(
+        &test.ctx,
+        &mut test.editor,
+        &test.session,
+        test.session.track_id(0).unwrap(),
+        vec![
+            egui::Event::Key {
+                key: egui::Key::A,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            },
+            egui::Event::Text("Stage Synth".into()),
+        ],
+        1000.,
+    );
+    assert!(edits.is_empty());
+    test.click("Save name");
+    test.find("Stage Synth");
+    let renamed = test.session.document().manifest().clone();
+    assert_eq!(renamed["midiOutputRoles"][0]["name"], "Stage Synth");
+    test.click("Delete");
+    test.find("No project output roles");
+    test.session.undo(test.session.stamp()).unwrap();
+    assert_eq!(test.session.document().manifest(), &renamed);
+    test.session.undo(test.session.stamp()).unwrap();
+    assert_eq!(test.session.document().manifest(), &created);
+    test.session.redo(test.session.stamp()).unwrap();
+    assert_eq!(test.session.document().manifest(), &renamed);
+}
+
+#[test]
+fn role_menus_skip_ambiguous_ids_in_imported_projects() {
+    let roles = json!([{"id":"A"},{"id":"a"},{"id":"B"},{"id":""},{}]);
+    let ids = unique_roles(array(&roles))
+        .map(|(id, _)| id)
+        .collect::<Vec<_>>();
+    assert_eq!(ids, ["B"]);
+}

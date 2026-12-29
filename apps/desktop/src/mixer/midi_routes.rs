@@ -252,7 +252,7 @@ fn external_destination(
     endpoints: &ports::Ports,
 ) -> (String, String) {
     let role = settings["roleId"].as_str().filter(|id| !id.is_empty());
-    let channel = match settings["channel"].as_u64().unwrap_or(0) {
+    let channel = match settings["channel"].as_u64().unwrap_or(1) {
         0 => "Keep channels".into(),
         ch @ 1..=16 => format!("Ch {ch}"),
         _ => "Invalid channel".into(),
