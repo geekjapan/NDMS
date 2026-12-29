@@ -4870,11 +4870,21 @@ impl Desktop {
                 .scripts
                 .show_listener_controls(workspace, self.listener_controls_visible);
             let session = &workspace.session;
+            let preview = self.scripts.listener_graph(session);
+            // A running take keeps the tempo that it has learned from the callback.
+            let dragged = (self.tempo_recording.heard())
+                .filter(|_| !self.recording.busy())
+                .map(|(bpm, written)| {
+                    preview
+                        .cloned()
+                        .unwrap_or_default()
+                        .with_tempo(bpm, written)
+                });
             self.playback.sync_listener_graph(
                 ctx,
                 session,
                 &workspace.song.tempo,
-                self.scripts.listener_graph(session),
+                dragged.as_ref().or(preview),
             );
         }
     }

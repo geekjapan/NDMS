@@ -902,7 +902,7 @@ impl Desktop {
         if workspace.session.stamp() != before {
             let change = if matches!(tempo, Ok(true)) {
                 self.playback.release_recorded_tempo();
-                crate::playback::GraphChange::Tempo
+                crate::playback::GraphChange::ListenerTempo
             } else {
                 crate::playback::GraphChange::Replace
             };

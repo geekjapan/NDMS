@@ -36,6 +36,8 @@ pub(crate) struct TempoRecording {
 enum DragPass {
     #[default]
     Idle,
+    /// Not recorded: the tempo is only heard until its release sets it.
+    Moving(f64),
     Writing(Pass),
     Cancelled,
 }
@@ -296,9 +298,21 @@ impl TempoRecording {
         !matches!(self.drag, DragPass::Idle)
     }
 
+    /// The tempo of the drag so far, and whether it is being written into the Tempo lane.
+    pub(crate) fn heard(&self) -> Option<(f64, bool)> {
+        match &self.drag {
+            DragPass::Moving(bpm) => Some((*bpm, false)),
+            DragPass::Writing(pass) => Some((pass.values.last()?.value, true)),
+            DragPass::Idle | DragPass::Cancelled => None,
+        }
+    }
+
     pub(crate) fn cancel(&mut self) {
-        if self.in_progress() {
-            self.drag = DragPass::Cancelled;
+        match self.drag {
+            // The release of an unrecorded drag still sets its tempo.
+            DragPass::Moving(_) => self.drag = DragPass::Idle,
+            DragPass::Writing(_) => self.drag = DragPass::Cancelled,
+            DragPass::Idle | DragPass::Cancelled => {}
         }
     }
 }
@@ -504,14 +518,20 @@ impl Desktop {
         let active = self.tempo_recording.write_armed() && self.playback.playing;
         if !active {
             let bpm = match (drag, gesture) {
-                (DragPass::Idle, Gesture::Set(bpm) | Gesture::Release { bpm, changed: true }) => {
-                    bpm
-                }
                 (DragPass::Writing(_), Gesture::Drag { .. }) => {
                     self.tempo_recording.drag = DragPass::Cancelled;
                     return false;
                 }
-                _ => return false,
+                (DragPass::Writing(_), _) => return false,
+                (_, Gesture::Drag { bpm, changed }) => {
+                    if changed {
+                        self.tempo_recording.drag = DragPass::Moving(bpm);
+                        ctx.request_repaint();
+                    }
+                    return false;
+                }
+                (_, Gesture::Set(bpm) | Gesture::Release { bpm, changed: true }) => bpm,
+                (_, Gesture::Release { changed: false, .. }) => return false,
             };
             return self.apply_manual_tempo(stamp, bpm, ctx);
         }
@@ -533,10 +553,11 @@ impl Desktop {
             || self.script_scene_capture.is_some()
             || !self.playback.tempo_write_available(&workspace.session)
         {
-            let message =
-                self.settings.preview().ui_language().text(
-                    "Tempo automation recording needs Arrangement playback without count-in.",
-                );
+            let message = self
+                .settings
+                .preview()
+                .ui_language()
+                .text("Tempo automation recording needs playback without count-in.");
             self.status(message);
             if !finished {
                 self.tempo_recording.drag = DragPass::Cancelled;
@@ -555,7 +576,10 @@ impl Desktop {
         }
         if !finished {
             match pass.sample(beat, bpm) {
-                Ok(()) => self.tempo_recording.drag = DragPass::Writing(pass),
+                Ok(()) => {
+                    self.tempo_recording.drag = DragPass::Writing(pass);
+                    ctx.request_repaint();
+                }
                 Err(error) => {
                     self.tempo_recording.drag = DragPass::Cancelled;
                     self.error("Could not record tempo", error);
@@ -567,7 +591,7 @@ impl Desktop {
             Ok(after) => {
                 if after != stamp {
                     self.playback.release_recorded_tempo();
-                    self.revision_changed_for_graph(ctx, GraphChange::Tempo);
+                    self.revision_changed_for_graph(ctx, GraphChange::ListenerTempo);
                 }
                 true
             }

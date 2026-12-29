@@ -56,6 +56,8 @@ mod slot_tempo_tests;
 #[cfg(test)]
 mod tapped_tempo_tests;
 #[cfg(test)]
+mod tempo_drag_tests;
+#[cfg(test)]
 pub(crate) mod tempo_follow_tests;
 #[cfg(test)]
 mod transport_tests;

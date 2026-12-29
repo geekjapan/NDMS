@@ -3852,9 +3852,17 @@ impl Playback {
         ctx.request_repaint_after(Duration::from_millis(refresh_ms));
     }
 
+    /// The pin only asks for a rolling transport (EngineAutomationWrite.cpp 187-189).
     pub(crate) fn tempo_write_available(&self, session: &ProjectSession) -> bool {
-        self.parameter_write_available(session)
-            && !self.preparing
+        let dragging = matches!(
+            &self.pending,
+            Some(GraphRequest {
+                destination: GraphDestination::Listener { .. },
+                ..
+            })
+        );
+        self.write_clock_running(session)
+            && (!self.preparing || dragging)
             && self
                 .snapshot
                 .as_ref()
@@ -3862,6 +3870,12 @@ impl Playback {
     }
 
     pub(crate) fn parameter_write_available(&self, session: &ProjectSession) -> bool {
+        self.write_clock_running(session)
+            && (self.snapshot.as_ref())
+                .is_none_or(|snapshot| !self.session_transport_active(snapshot))
+    }
+
+    fn write_clock_running(&self, session: &ProjectSession) -> bool {
         (session.document().manifest()["transport"]["loopOn"] != true
             || crate::record::automation_loop::bounds(session).is_some())
             && !self.connecting_output()
@@ -3875,7 +3889,6 @@ impl Playback {
                     && !snapshot.closed
                     && !snapshot.faulted
                     && !snapshot.render_faulted
-                    && !self.session_transport_active(snapshot)
             })
     }
 

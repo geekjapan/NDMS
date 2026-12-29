@@ -9,6 +9,8 @@ use serde_json::Value;
 pub(crate) struct ListenerGraph {
     tracks: Vec<(usize, &'static str, Value)>,
     pub(super) transport: Vec<(&'static str, Value)>,
+    /// A drag that is written into the Tempo lane leads over it from its first point.
+    written: bool,
 }
 
 impl ListenerGraph {
@@ -38,13 +40,25 @@ impl ListenerGraph {
         graph
     }
 
+    /// These controls with the tempo of a BPM drag.
+    pub(crate) fn with_tempo(mut self, bpm: f64, written: bool) -> Self {
+        self.transport.retain(|(key, _)| *key != "bpm");
+        self.transport.push(("bpm", Value::from(bpm)));
+        self.written = written;
+        self
+    }
+
+    fn has_tempo(&self) -> bool {
+        self.transport.iter().any(|(key, _)| *key == "bpm")
+    }
+
     /// The previewed tempo, and whether it leads over a Tempo lane.
     pub(super) fn tempo(&self, session: &ProjectSession) -> Option<(TempoMap, bool)> {
         let (_, bpm) = self.transport.iter().find(|(key, _)| *key == "bpm")?;
         let tempo = TempoMap::constant(bpm.as_f64()?).ok()?;
         Some((
             tempo,
-            session.tempo_automated() || session.tempo_overridden(),
+            self.written || session.tempo_automated() || session.tempo_overridden(),
         ))
     }
 
@@ -107,7 +121,9 @@ impl Playback {
             let GraphDestination::Listener { preview, .. } = &job.destination else {
                 return;
             };
-            if job.target == stamp(session) && preview == desired {
+            // A drag moves faster than graphs are prepared. Let each one be heard.
+            let dragged = preview.has_tempo() && desired.has_tempo();
+            if job.target == stamp(session) && (preview == desired || dragged) {
                 self.poll_graph(ctx, session, tempo, false);
                 return;
             }
