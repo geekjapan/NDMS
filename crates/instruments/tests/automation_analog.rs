@@ -368,6 +368,39 @@ fn operator_reroutes_and_retunes_a_held_voice_without_resetting_its_envelopes() 
 }
 
 #[test]
+fn operator_matches_nota_during_shaped_release_in_serial_fm() {
+    // OperatorSynth ea4778c2, 48 kHz. Serial FM amplifies rounding in A's release.
+    for (id, value, frame, expected) in [
+        ("arcurve", 0.17, 1764, -0.20770274),
+        ("aenvexp", 0.83, 1763, -0.19226812),
+    ] {
+        let mut synth = prepared(
+            9,
+            &[
+                ("alevel", 0.18),
+                ("blevel", 0.22),
+                ("bend", 0.57),
+                ("glide", 0.12),
+            ],
+        );
+        let mut pcm = [[0.; 2]; 1792];
+        no_allocations(|| {
+            synth.process(&mut pcm[..509], &[note(0, 69, 127)]);
+            synth.set_automated_parameter(index(9, id), value);
+            synth.process(&mut pcm[509..1183], &[]);
+            synth.process(&mut pcm[1183..1688], &[note(0, 74, 127)]);
+            synth.process(&mut pcm[1688..], &[note(0, 74, 0)]);
+        });
+        for sample in pcm[frame] {
+            assert!(
+                (sample - expected).abs() < 2e-6,
+                "{id} frame {frame}: {sample} vs {expected}"
+            );
+        }
+    }
+}
+
+#[test]
 fn operator_pitch_and_curves_compose_in_either_order_and_follow_an_existing_wheel() {
     use ndms_midi::MidiEventKind;
     let patch = [
