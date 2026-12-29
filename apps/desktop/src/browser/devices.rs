@@ -373,6 +373,8 @@ fn catalog(stage: DeviceKind, plugins: &[PluginDescriptor]) -> Vec<Row> {
         .chain((stage == DeviceKind::Instrument).then_some((19, "external-midi")))
         .map(|(kind, slug)| {
             let (name, alias) = match slug {
+                // BuiltinDeviceCatalog folds the old Bass instrument into Volt.
+                "volt" => (device_name(slug), "Nota Bass"),
                 "eq" => ("EQ-8".into(), "Nota EQ"),
                 "eq3" => ("EQ-3".into(), "Nota EQ Three"),
                 "dynamic-eq" => ("Dynamic EQ-8".into(), "Nota Dynamic EQ"),

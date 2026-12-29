@@ -275,7 +275,7 @@ fn instrument_rail_search_hides_legacy_devices_and_inserts_volt() {
             .all(|(_, node)| node.label() != Some("Collapse Bass presets"))
     );
 
-    let output = frame(vec![select_all, Event::Text("volt".into())]);
+    let output = frame(vec![select_all.clone(), Event::Text("volt".into())]);
     // Volt and its 11 presets, plus Volta beneath each of the two drum instruments.
     assert!(text_position(&output, "16").is_some());
     assert_eq!(
@@ -291,7 +291,10 @@ fn instrument_rail_search_hides_legacy_devices_and_inserts_volt() {
             .count(),
         2
     );
-    let volt = text_position(&output, "Volt").unwrap();
+    // New Bass sounds use Volt. Keep the legacy kind for loading old projects.
+    let output = frame(vec![select_all, Event::Text("bass volt".into())]);
+    let volt = text_position(&output, "Volt").expect("Volt is a bass instrument");
+    assert!(super::palette_builtins(DeviceKind::Instrument).all(|(kind, _, _, _)| kind != 7));
     for _ in 0..2 {
         frame(pointer(volt, egui::PointerButton::Primary, true));
         frame(pointer(volt, egui::PointerButton::Primary, false));
@@ -302,6 +305,20 @@ fn instrument_rail_search_hides_legacy_devices_and_inserts_volt() {
         session.document().manifest()["tracks"][0]["instrument"]["kind"],
         6
     );
+    desktop.dispatch(Action::Undo, &ctx);
+    let instrument = |desktop: &Desktop| {
+        desktop
+            .workspace
+            .as_ref()
+            .unwrap()
+            .session
+            .document()
+            .manifest()["tracks"][0]["instrument"]["kind"]
+            .as_i64()
+    };
+    assert_eq!(instrument(&desktop), Some(-2));
+    desktop.dispatch(Action::Redo, &ctx);
+    assert_eq!(instrument(&desktop), Some(6));
 }
 
 #[test]
