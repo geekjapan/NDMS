@@ -30,7 +30,8 @@ fn caps(ui: &Ui, shortcut: KeyboardShortcut) -> Vec<String> {
         (modifiers.shift, Modifiers::SHIFT),
     ]
     .into_iter()
-    .filter_map(|(held, modifier)| held.then(|| ctx.format_modifiers(modifier)))
+    .filter(|(held, _)| *held)
+    .map(|(_, modifier)| ctx.format_modifiers(modifier))
     .chain([ctx.format_shortcut(&KeyboardShortcut::new(Modifiers::NONE, logical_key))])
     .collect()
 }

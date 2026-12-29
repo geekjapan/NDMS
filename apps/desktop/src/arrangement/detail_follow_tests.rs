@@ -10,6 +10,8 @@ const HINT: &str = "Select a clip in the arrangement.";
 
 fn project(tracks: Value) -> Harness {
     let mut ui = Harness::new(48.);
+    // Tall enough for three tracks above the open panel.
+    ui.screen.max.y = 1400.;
     ui.app.browser_visible = false;
     ui.app.show_inspector = false;
     ui.app.show_mixer = false;
@@ -62,7 +64,8 @@ impl Harness {
     }
 
     fn shows(&mut self, text: &str) -> bool {
-        paints_text(&self.frame(vec![]), text, SCREEN)
+        let screen = self.screen;
+        paints_text(&self.frame(vec![]), text, screen)
     }
 
     /// The track and the clip in the editor.
@@ -261,12 +264,12 @@ fn f1992_track_mode_opens_the_first_midi_clip_of_another_track() {
         assert!(!ui.shows(HINT));
         ui.heading("Other");
         assert_eq!(ui.selected_clip(), None);
-        assert_eq!(ui.tab(), Some("Clip"));
         assert_eq!(
             ui.open_clip().as_deref(),
             Some("Other / Later"),
             "the first clip by index"
         );
+        assert_eq!(ui.tab(), Some("Clip"));
         ui.heading("Bus");
         assert!(ui.shows(HINT));
         ui.heading("Lead");

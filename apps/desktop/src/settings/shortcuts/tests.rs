@@ -373,7 +373,7 @@ fn f1984_each_key_of_a_shortcut_has_its_own_cap() {
     assert_eq!(painted(&pane, empty), ["+"]);
 
     pane.click(empty);
-    let new = KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::ALT, Key::F8);
+    let new = KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::ALT, Key::J);
     pane.press(new.logical_key, new.modifiers);
     pane.frame(vec![]);
     let expected = caps(
@@ -382,7 +382,7 @@ fn f1984_each_key_of_a_shortcut_has_its_own_cap() {
         } else {
             &[Modifiers::COMMAND, Modifiers::ALT]
         },
-        "F8",
+        "J",
     );
     let text = ctx.format_shortcut(&new);
     assert_eq!(painted(&pane, &text), expected, "the proposed key");

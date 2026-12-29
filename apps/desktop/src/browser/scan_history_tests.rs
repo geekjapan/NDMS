@@ -192,7 +192,7 @@ fn f1748_earlier_scans_fill_the_categories_but_a_review_comes_before_use() {
 
     studio.press(REVERB);
     studio.wait("the earlier scan", |studio| studio.shows("Suite Hall"));
-    assert!(studio.shows("Review required"));
+    assert!(studio.shows("VST3 · Studio Fixture · Review required"));
     assert!(!studio.shows("Suite Network"));
     studio.press("Other");
     assert!(studio.shows("Suite Network"));
