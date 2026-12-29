@@ -6,6 +6,7 @@ pub(crate) mod articulation;
 pub(crate) mod audio_tools;
 pub(crate) use audio_tools::{EnvelopeCommand, EnvelopeContext, EnvelopeTarget};
 pub(crate) mod audio_view;
+mod audition;
 mod clip_set;
 mod field;
 mod fold;
@@ -106,6 +107,11 @@ pub(crate) struct Editor {
     pitch_fraction: f32,
     pitch_row: Option<f32>,
     key_zoom: Option<KeyZoom>,
+    audition: Option<audition::Audition>,
+    roll_sound: Option<(usize, u8, f32)>,
+    touched: Option<NoteId>,
+    draw_defaults: Option<(f64, f64)>,
+    just_drawn: Option<NoteId>,
     scrub: Option<(Stamp, playhead::Scrub)>,
     seek: Option<f64>,
     velocity_wheel: Option<velocity_wheel::VelocityWheel>,
@@ -325,6 +331,8 @@ impl Editor {
         self.pitch_expression.lilt.cancel();
         self.note_press = None;
         self.key_zoom = None;
+        self.audition = None;
+        self.roll_sound = None;
         self.scrub = None;
         self.seek = None;
         self.velocity_wheel = None;
@@ -643,6 +651,7 @@ impl Editor {
         transport: &mut EditorTransport<'_>,
     ) -> (Vec<Command>, Option<TrackId>) {
         let position = transport.beat;
+        self.roll_sound = None;
         self.seek = None;
         self.grid_available = false;
         self.audio_tools.context = None;
@@ -661,6 +670,8 @@ impl Editor {
             .replace(generation)
             .is_some_and(|old| old != generation)
         {
+            self.touched = None;
+            self.draw_defaults = None;
             self.note_clipboard = Default::default();
             self.target = None;
             self.clip_mode_target = None;
@@ -828,6 +839,11 @@ impl Editor {
             && let Some(selected) = self.tools.committed_selection(clips)
         {
             self.clear_notes();
+            self.just_drawn = if self.single_click_adds_note && selected.len() == 1 {
+                selected.first().copied()
+            } else {
+                None
+            };
             self.selected_notes.extend(selected);
             self.update_note_index(target);
         }
@@ -1038,6 +1054,16 @@ impl Editor {
         } else {
             self.pitch_expression.lilt.cancel();
         }
+        if let Some(clips) = &clips
+            && self.page == Page::Clip
+        {
+            self.remember_touch(clips, &commands);
+            if let [Command::CreateNote { clip, .. }] = commands.as_slice()
+                && let Some(dest) = clips.clips.iter().find(|c| c.target.id == *clip)
+            {
+                self.tools.select_created(*dest);
+            }
+        }
         (commands, Some(track.id))
     }
 
@@ -1204,6 +1230,8 @@ impl Editor {
                     "Show scale pitches or drum pads and keep every pitch used in the clip",
                 );
             });
+            ui.toggle_value(&mut editor.clip_panel.hear, "Hear")
+                .on_hover_text("Audition notes while editing");
             if ui.button("Fit").clicked() {
                 editor.zoom = 0.0;
                 editor.first = view.start;
@@ -1811,6 +1839,17 @@ impl Editor {
             self.clip_strip(ui, clips, grid);
             clips.paint_references(&body, grid);
         }
+        if !cancelled && !scrubbing && !previewing && response.enabled() {
+            self.play_roll(
+                &response,
+                clips,
+                grid,
+                keys,
+                self.tools.current(using_secondary),
+            );
+        } else {
+            self.audition = None;
+        }
         if show_velocity {
             clips.velocity_lane(ui, grid);
         }
@@ -2241,6 +2280,9 @@ impl Editor {
             }
             if let Some((index, _)) = hit {
                 self.pick_note(target, index, shift);
+                if let Some(&id) = ids.get(index) {
+                    self.delete_double_click(&response, id, shift, out);
+                }
             } else if !shift {
                 self.clear_notes();
                 out.extend(self.select_grid_note(&response, clips, grid, pointer));
@@ -2515,6 +2557,28 @@ impl Editor {
         }
     }
 
+    pub(super) fn delete_double_click(
+        &mut self,
+        response: &egui::Response,
+        hit: NoteId,
+        shift: bool,
+        out: &mut Vec<Command>,
+    ) {
+        if self.tools.current(false) == tools::Tool::Select
+            && crate::workspace_ui::pointer_double_click(response)
+            && !shift
+            && self.just_drawn.take() != Some(hit)
+        {
+            out.push(Command::DeleteNote { note: hit });
+            self.selected_notes.remove(&hit);
+            if self.note == Some(hit) {
+                self.note = None;
+            }
+        } else {
+            self.just_drawn = None;
+        }
+    }
+
     fn select_grid_note(
         &self,
         response: &egui::Response,
@@ -2560,12 +2624,13 @@ impl Editor {
             .edit_grid(target)
             .step(target.clip.start + start)
             .min(end - start);
+        let (length, velocity) = self.draw_defaults.unwrap_or((length, 0.8));
         Command::CreateNote {
             clip: target.id,
             pitch,
             start,
-            length: length.max(MIN_LENGTH),
-            velocity: 0.8,
+            length: length.max(MIN_LENGTH).min(end - start),
+            velocity,
         }
     }
 

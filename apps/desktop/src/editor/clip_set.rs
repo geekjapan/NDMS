@@ -1274,14 +1274,15 @@ impl Editor {
             source_start: start,
             remaining,
         } = clips.placement_near(beat, snapped)?;
+        let (length, velocity) = self
+            .draw_defaults
+            .unwrap_or_else(|| (edit.step(clips.origin + snapped), 0.8));
         Some(Command::CreateNote {
             clip: clip.target.id,
             pitch,
             start,
-            length: edit
-                .step(clips.origin + snapped)
-                .clamp(MIN_LENGTH, remaining),
-            velocity: 0.8,
+            length: length.clamp(MIN_LENGTH, remaining),
+            velocity,
         })
     }
 
@@ -1409,6 +1410,7 @@ impl Editor {
             self.anchor = grid.beat(pointer.x);
             if let Some(hit) = ClipSet::hit(visible, pointer) {
                 self.pick_roll_note(clips, hit.note, shift);
+                self.delete_double_click(response, hit.note.id, shift, out);
                 if !shift && self.selected_notes.len() == 1 {
                     self.activate_roll_clip(hit.note.clip, None, clips.origin);
                 }

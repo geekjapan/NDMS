@@ -317,6 +317,14 @@ impl Tools {
         });
     }
 
+    pub(super) fn select_created(&mut self, clip: OpenClip<'_>) {
+        let mut batch = AppendedNotes::new(clip);
+        batch.count = 1;
+        self.pending = Some(PendingSelection {
+            stamp: clip.target.session.stamp(),
+            clips: BTreeMap::from([(clip.target.id, batch)]),
+        });
+    }
     pub(super) fn committed_selection(&mut self, clips: &ClipSet<'_>) -> Option<Vec<NoteId>> {
         let pending = self.pending.take()?;
         let stamp = clips.active.target.session.stamp();

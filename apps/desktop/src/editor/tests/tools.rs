@@ -929,3 +929,58 @@ fn transform_batch_rejects_invalid_note_with_no_partial_delete_or_history() {
     assert_eq!(roll.ids(0), ids);
     assert_eq!(roll.ids(1), peer_ids);
 }
+
+#[test]
+fn f0495_hear_glides_releases_and_selects_all_notes_at_one_pitch() {
+    let mut roll = Roll::with_note_fixture(false, |notes| notes[2]["pitch"] = json!(60));
+    let key = roll.at(-0.08, 60);
+    roll.button(key, PointerButton::Primary, true, Modifiers::SHIFT);
+    assert_eq!(roll.editor.take_roll_audition(), Some((0, 60, 0.8)));
+    let higher = key - vec2(0., PITCH_ROW);
+    roll.frame(vec![Event::PointerMoved(higher)]);
+    assert_eq!(roll.editor.take_roll_audition(), Some((0, 61, 0.8)));
+    roll.button(higher, PointerButton::Primary, false, Modifiers::SHIFT);
+    assert!(roll.editor.take_roll_audition().is_none());
+    roll.click(key, Modifiers::COMMAND);
+    assert_eq!(
+        roll.editor.selected_notes,
+        BTreeSet::from([roll.ids(0)[0], roll.ids(0)[2]])
+    );
+    assert!(roll.editor.take_roll_audition().is_none());
+    let point = roll.at(1., 58);
+    roll.button(point, PointerButton::Primary, true, Modifiers::NONE);
+    assert_eq!(roll.editor.take_roll_audition(), Some((0, 58, 0.6)));
+    roll.frame(vec![Event::PointerMoved(point - vec2(0., PITCH_ROW))]);
+    assert_eq!(roll.editor.take_roll_audition(), Some((0, 59, 0.6)));
+    roll.choose(Key::Escape);
+    assert!(roll.editor.take_roll_audition().is_none());
+    roll.button(point, PointerButton::Primary, false, Modifiers::NONE);
+    roll.control("Hear");
+    roll.button(point, PointerButton::Primary, true, Modifiers::NONE);
+    assert!(roll.editor.take_roll_audition().is_none());
+    roll.button(point, PointerButton::Primary, false, Modifiers::NONE);
+    roll.button(key, PointerButton::Primary, true, Modifiers::NONE);
+    assert_eq!(roll.editor.take_roll_audition(), Some((0, 60, 0.8)));
+    roll.button(key, PointerButton::Primary, false, Modifiers::NONE);
+    assert!(!roll.session.can_undo());
+}
+
+#[test]
+fn f0495_double_click_uses_last_note_and_removes_an_existing_note() {
+    let mut roll = Roll::new();
+    roll.click(roll.at(1., 58), Modifiers::NONE);
+    let place = roll.at(1.75, 61);
+    roll.click(place, Modifiers::NONE);
+    let edits = roll.click(place, Modifiers::NONE);
+    roll.apply(&edits);
+    assert_eq!(roll.notes(0)[3]["velocity"], 0.6);
+    assert_eq!(roll.notes(0)[3]["length"], 1.5);
+    roll.undo();
+    let hit = roll.at(1., 60);
+    roll.click(hit, Modifiers::NONE);
+    let edits = roll.click(hit, Modifiers::NONE);
+    roll.apply(&edits);
+    assert_eq!(roll.notes(0).len(), 2);
+    assert_eq!(roll.notes(1).len(), 2);
+    roll.undo();
+}
