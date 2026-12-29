@@ -23,7 +23,7 @@ const PEDALS: [u8; 3] = [64, 66, 67];
 #[derive(Default)]
 pub(super) struct Inputs {
     ports: BTreeMap<i32, (Subscription, Port)>,
-    retry_at: Option<Instant>,
+    retry_at: BTreeMap<i32, Instant>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -59,6 +59,7 @@ impl Inputs {
     ) -> Option<String> {
         let Some(control) = control else {
             self.ports.clear();
+            self.retry_at.clear();
             return None;
         };
         let mut desired = ready.map_or_else(BTreeMap::new, |session| {
@@ -77,22 +78,28 @@ impl Inputs {
             }
         });
 
-        if desired.is_empty() {
-            self.retry_at = None;
-        } else {
-            let now = Instant::now();
-            if self.retry_at.is_none_or(|next| now >= next) {
-                self.retry_at = Some(now + Duration::from_secs(1));
-                for (id, binding) in desired {
-                    if let Ok(subscription) = open(id) {
-                        self.ports
-                            .insert(id, (subscription, Port::new(id, binding)));
-                    }
+        self.retry_at.retain(|id, _| desired.contains_key(id));
+        let now = Instant::now();
+        for (id, binding) in desired {
+            if self.retry_at.get(&id).is_some_and(|next| now < *next) {
+                continue;
+            }
+            match open(id) {
+                Ok(subscription) => {
+                    self.retry_at.remove(&id);
+                    self.ports
+                        .insert(id, (subscription, Port::new(id, binding)));
+                }
+                Err(_) => {
+                    self.retry_at.insert(id, now + Duration::from_secs(1));
                 }
             }
-            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+        if let Some(next) = self.retry_at.values().min() {
+            ctx.request_repaint_after(next.saturating_duration_since(now));
         }
 
+        let had_ports = !self.ports.is_empty();
         let packets_per_port = 1024 / self.ports.len().max(1);
         self.ports.retain(|_, (source, port)| {
             for _ in 0..packets_per_port {
@@ -121,6 +128,8 @@ impl Inputs {
         });
         if !self.ports.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(8));
+        } else if had_ports {
+            ctx.request_repaint_after(Duration::from_secs(1));
         }
         error
     }
