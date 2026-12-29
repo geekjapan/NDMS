@@ -457,6 +457,7 @@ pub(crate) fn assign_sample(
     track: TrackId,
     voice: u8,
     asset: PreparedAudio,
+    name: &str,
 ) -> Result<(), SessionError> {
     let index = edit.track_index(track)?;
     edit.clip_track(index, crate::ClipKind::Midi)?;
@@ -467,7 +468,7 @@ pub(crate) fn assign_sample(
     let path = asset.path().to_str().ok_or(SessionError::InvalidEdit(
         "prepared sample has non-UTF-8 reference",
     ))?;
-    let sample = json!({"voice": voice, "sample": path, "synth": false});
+    let sample = json!({"voice": voice, "sample": path, "synth": false, "name": name});
     edit.document = Cow::Owned(edit.document.with_prepared_audio_asset(asset)?);
     let field = &mut edit.manifest["tracks"][index]["instrument"]["voiceSamples"];
     if field.is_null() {

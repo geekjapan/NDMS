@@ -378,7 +378,7 @@ pub(crate) fn assign(
             Ok(track)
         }
         PreparedSampleTarget::RhythmVoice { track, voice } => {
-            device::rhythm::assign_sample(candidate, track, voice, asset)?;
+            device::rhythm::assign_sample(candidate, track, voice, asset, name)?;
             Ok(track)
         }
         PreparedSampleTarget::RackChain { rack, .. }
