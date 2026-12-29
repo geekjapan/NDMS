@@ -481,7 +481,15 @@ fn cables_into_a_synth_and_midi_effects_export_as_they_play_with_a_held_arpeggio
     };
     export_mix(&doc, &out, &options, &cancel).unwrap();
     let mixed = Audio::read(&out).unwrap().frames;
-    assert_pcm(&mixed, &main[range.clone()], ExportFormat::WavF32, "mix");
+    // A range export and a bounce seek to their start (AudioExporter.cs 173-175,
+    // TrackFreezer.cs 107-112).
+    playback.seek(range.start as u64);
+    let mut sought = vec![[0.0; 2]; range.len()];
+    let mut sought_tap = sought.clone();
+    for (out, pre_fader) in sought.chunks_mut(193).zip(sought_tap.chunks_mut(193)) {
+        playback.process_track_tap(out, 0, pre_fader).unwrap();
+    }
+    assert_pcm(&mixed, &sought, ExportFormat::WavF32, "mix");
     let frozen = freeze_track(&doc, 0, range.end as u64, RATE, &cancel).unwrap();
     assert_pcm(
         &frozen.audio().frames[..range.end],
@@ -491,7 +499,7 @@ fn cables_into_a_synth_and_midi_effects_export_as_they_play_with_a_held_arpeggio
     );
     let bounce =
         bounce_range(&doc, 0, range.start as u64..range.end as u64, RATE, &cancel).unwrap();
-    assert_pcm(&bounce.frames, &tap[range], ExportFormat::WavF32, "bounce");
+    assert_pcm(&bounce.frames, &sought_tap, ExportFormat::WavF32, "bounce");
 }
 
 #[test]

@@ -92,6 +92,23 @@ fn check_render(rack_arp: bool) {
             "inaudible lane {i}"
         );
     }
+    // Starting in the middle chases the held note, as in Nota RenderBlockLoop.
+    // It is a new attack, so compare two jumps to the same position.
+    let seek = |block| {
+        let mut seeked = Renderer::prepare(&doc, RATE).unwrap();
+        seeked.seek(range.start as u64);
+        let mut pcm = vec![[0.; 2]; range.len()];
+        let mut tap = pcm.clone();
+        for (chunk, pre) in pcm.chunks_mut(block).zip(tap.chunks_mut(block)) {
+            seeked.process_track_tap(chunk, 0, pre).unwrap();
+        }
+        assert!(pcm.iter().any(|f| f[0].abs() > 0.01));
+        (pcm, tap)
+    };
+    let sought = seek(193);
+    let other = seek(47);
+    same(&sought.0, &other.0, "note chase");
+    same(&sought.1, &other.1, "note chase before the fader");
     let cancel = AtomicBool::new(false);
     let selection = range.start as u64..range.end as u64;
     for block_size in [113, 32768] {
@@ -107,30 +124,13 @@ fn check_render(rack_arp: bool) {
             &cancel,
         )
         .unwrap();
-        same(
-            &Audio::read(&wav).unwrap().frames,
-            &main[range.clone()],
-            "WAV",
-        );
+        // A range export and a bounce seek to their start (AudioExporter.cs 173-175, TrackFreezer.cs 107-112).
+        same(&Audio::read(&wav).unwrap().frames, &sought.0, "WAV");
     }
     let frozen = freeze_track(&doc, 0, selection.end, RATE, &cancel).unwrap();
     same(&frozen.audio().frames[..range.end], &tap, "freeze");
     let bounce = bounce_range(&doc, 0, selection, RATE, &cancel).unwrap();
-    same(&bounce.frames, &tap[range.clone()], "bounce");
-    // Starting in the middle chases the held note, as in Nota RenderBlockLoop.
-    // It is a new attack, so compare two jumps to the same position.
-    let seek = |block| {
-        let mut seeked = Renderer::prepare(&doc, RATE).unwrap();
-        seeked.seek(range.start as u64);
-        let mut pcm = vec![[0.; 2]; range.len()];
-        for chunk in pcm.chunks_mut(block) {
-            seeked.process(chunk);
-        }
-        assert!(!seeked.faulted());
-        assert!(pcm.iter().any(|f| f[0].abs() > 0.01));
-        pcm
-    };
-    same(&seek(193), &seek(47), "note chase");
+    same(&bounce.frames, &sought.1, "bounce");
 }
 
 #[test]
