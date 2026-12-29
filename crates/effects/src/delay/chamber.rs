@@ -426,7 +426,8 @@ fn shelf(hz: f64, db: f64, rate: f64, high: bool) -> [f64; 6] {
         [
             gain * (x - y * cos + z),
             2.0 * gain * (y - x * cos),
-            gain * (x - y * cos - z),
+            // Nota's sign for `y * cos`, not the textbook shelf's. It lifts the lows far beyond `db`.
+            gain * (x + y * cos - z),
             x + y * cos + z,
             -2.0 * (y + x * cos),
             x + y * cos - z,

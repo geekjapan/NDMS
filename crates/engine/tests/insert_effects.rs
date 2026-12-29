@@ -1553,3 +1553,74 @@ fn shutter_output_rejects_invalid_targets_and_feedback_during_prepare() {
     ])
     .unwrap();
 }
+
+#[test]
+fn chamber_low_shelf_matches_nota_pcm() {
+    // Rendered by Nota at ea4778c2. The dry path is open and the EQ is last, so a 40 Hz tone on
+    // the left and a 90 Hz tone on the right meet only the low shelf.
+    let tone = |hz: f64, i: usize| {
+        (0.004 * (std::f64::consts::TAU * hz * i as f64 / f64::from(RATE)).sin()) as f32
+    };
+    let tones: Vec<Frame> = (0..9600).map(|i| [tone(40.0, i), tone(90.0, i)]).collect();
+    for (gain, expected) in [
+        (
+            0.25,
+            [
+                [-0.6246871, -0.0147115],
+                [0.114408, -0.255508],
+                [0.1111348, -0.2486667],
+            ],
+        ),
+        (
+            0.45,
+            [
+                [-0.227, -0.03032384],
+                [0.05155595, -0.114254],
+                [0.05037098, -0.1118841],
+            ],
+        ),
+        (
+            0.52,
+            [
+                [0.1167659, 0.01838812],
+                [-0.02750106, 0.06067181],
+                [-0.02689231, 0.05947415],
+            ],
+        ),
+        (
+            0.6,
+            [
+                [0.7317444, 0.1626388],
+                [-0.1915001, 0.4195327],
+                [-0.1876908, 0.4122921],
+            ],
+        ),
+    ] {
+        let mut params: Vec<_> = ndms_effects::builtin_parameters(20)
+            .unwrap()
+            .iter()
+            .map(|parameter| parameter.default)
+            .collect();
+        (params[1], params[33], params[36]) = (0.0, gain, 1.0);
+        let (_dir, doc) = bundle(
+            json!({"formatVersion":39, "mixer":{"panLaw":"balance"}, "tracks":[{
+                "volume":1, "pan":0, "audioClips":[{"sample":"samples/tones.wav", "startBeat":0}],
+                "devices":[{"builtinKind":20, "params":params}]
+            }]}),
+            &[("tones.wav", &tones)],
+        );
+        let pcm = Renderer::prepare(&doc, RATE)
+            .unwrap()
+            .render(9600, 256)
+            .unwrap()
+            .frames;
+        for (frame, expected) in [300, 2400, 7201].into_iter().zip(expected) {
+            for (sample, expected) in pcm[frame].into_iter().zip(expected) {
+                assert!(
+                    (sample - expected).abs() < 5e-6,
+                    "gain {gain}, frame {frame}: {sample} != {expected}"
+                );
+            }
+        }
+    }
+}
