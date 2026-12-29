@@ -108,6 +108,11 @@ fn kind_label(kind: &ScriptAssetKind) -> &'static str {
 }
 
 impl Draft {
+    pub(super) fn clear_error(&mut self) {
+        self.check = None;
+        self.error_line = None;
+    }
+
     pub(super) fn mark_error(&mut self, line: usize) {
         self.error_line = Some(line);
         self.check = None;
@@ -487,7 +492,7 @@ impl Draft {
         asset.source = tool.source().to_owned();
         self.patch_graph = patch_graph::Editor::default();
         self.confirming_removal = false;
-        self.error_line = None;
+        self.clear_error();
         self.updating_project_from_library = true;
         Ok(())
     }

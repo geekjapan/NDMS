@@ -74,10 +74,12 @@ impl Headless {
                 ..Default::default()
             },
             |ctx| {
+                let shortcut = self.panel.source_shortcut(ctx, session);
                 egui::CentralPanel::default().show(ctx, |ui| {
                     action = self
                         .panel
-                        .show(ui, session, false, None, &self.analysis, None);
+                        .show(ui, session, false, None, &self.analysis, None)
+                        .or(shortcut);
                 });
             },
         );
@@ -1207,4 +1209,64 @@ fn f2310_check_save_continue_and_run_keep_the_exact_owner_review() {
         saved.source()
     );
     assert_eq!(restored.playback_tempo().unwrap().bpm_at(0.), 142.);
+}
+
+#[test]
+#[ignore = "requires sibling ndms-script-host"]
+fn f2310_editor_shortcuts_keep_failed_run_logs_and_clear_console() {
+    let mut app = Headless::new();
+    app.click("New script or tool");
+    app.panel.draft.as_mut().unwrap().asset.name = "Console".into();
+    let source = "log('stage '+11);\r\nnota.set_tempo({bpm:167});\r\nthrow Error('end '+22);";
+    app.type_into("JavaScript source", source);
+    let key = |key| {
+        [true, false]
+            .into_iter()
+            .map(|pressed| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            })
+            .collect()
+    };
+    app.frame(key(egui::Key::S));
+    assert_eq!(
+        review_session_script(&app.session, 0).unwrap().source(),
+        source
+    );
+    let before = app.session.stamp();
+    app.frame(key(egui::Key::Enter));
+    assert!(app.panel.pending.is_none());
+    assert!(app.panel.review.as_ref().unwrap().approval.is_none());
+    app.click("Approve these bytes");
+    app.wait_for("Run script");
+    for count in 1..=2 {
+        app.type_into("JavaScript source", "");
+        app.frame(key(egui::Key::Enter));
+        assert!(app.panel.pending.is_some());
+        app.wait_for("stage 11");
+        assert!(app.sees("end 22"));
+        assert_eq!(app.panel.draft.as_ref().unwrap().error_line, Some(3));
+        let rows = app
+            .frame(vec![])
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes;
+        assert_eq!(
+            rows.iter()
+                .filter(|(_, node)| node.role() == egui::accesskit::Role::Label
+                    && node
+                        .value()
+                        .is_some_and(|value| value.contains("UTC  stage 11")))
+                .count(),
+            count
+        );
+        assert_eq!(app.session.stamp(), before);
+        assert_eq!(app.session.playback_tempo().unwrap().bpm_at(0.), 120.);
+    }
+    app.click("Clear console");
+    assert!(!app.sees("stage 11"));
 }

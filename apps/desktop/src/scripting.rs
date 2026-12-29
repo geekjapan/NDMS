@@ -22,6 +22,7 @@ use crate::theme;
 mod appearance;
 mod authoring;
 mod code_editor;
+mod console;
 mod event_watch;
 pub(crate) use event_watch::ListenerPlayback;
 mod host_tools;
@@ -60,6 +61,7 @@ pub(crate) struct ScriptPanel {
     host_job: Option<host_tools::Running>,
     watch: Option<event_watch::EventWatch>,
     feedback: Option<Result<Completion, String>>,
+    console: console::Console,
     draft: Option<authoring::Draft>,
     source_editor: Option<egui::Id>,
     library: library::Library,
@@ -1886,6 +1888,7 @@ impl ScriptPanel {
                 ui.colored_label(theme::GREEN, notice);
             }
             if !self.reviewing_editor() {
+                self.console.show(ui);
                 if let Some(Err(error)) = &self.feedback {
                     ui.colored_label(theme::DANGER, display_source(error));
                 }
@@ -2498,25 +2501,15 @@ impl ScriptPanel {
                 } else {
                     let result = &completion.outcome.result;
                     samples::show_multisample_proposal(ui, result);
-                    ui.label("Console");
-                    ScrollArea::vertical()
-                        .id_salt("script-console")
-                        .max_height(96.0)
-                        .stick_to_bottom(true)
-                        .show(ui, |ui| {
-                            let outcome = &completion.outcome;
-                            let logs = outcome.log.join("\n");
-                            let text = format!("{result}\n{logs}");
-                            let end = text.floor_char_boundary(text.len().min(OUTPUT_LIMIT));
-                            ui.monospace(display_source(&text[..end]));
-                            if end < text.len() {
-                                ui.label(theme::secondary("Output shortened to 8 KiB."));
-                            }
-                        });
+                    if !self.console.displayed {
+                        self.console
+                            .record(&completion.outcome.log, &result.to_string(), false);
+                    }
                 }
             }
             None => {}
         }
+        self.console.show(ui);
         intent.map(|intent| ScriptAction {
             stamp: session.stamp(),
             intent,
@@ -2604,6 +2597,7 @@ impl ScriptPanel {
             return false;
         }
         let previous = session.stamp();
+        self.console.displayed = false;
         self.feedback = None;
         self.authoring_notice = None;
         let grant_count = self.script_calls.len();
@@ -2911,6 +2905,9 @@ impl ScriptPanel {
                 let can_draft = matches!(intent, Intent::Run | Intent::RunWithSources(_));
                 if let Some(review) = &mut self.review {
                     review.source_error = None;
+                }
+                if let Some(draft) = &mut self.draft {
+                    draft.clear_error();
                 }
                 let state_device = if let Intent::RunWithPluginState(device) = intent {
                     Some(device)
@@ -3494,10 +3491,17 @@ impl ScriptPanel {
             Purpose::Midi(active) => Some(active.clone()),
             _ => None,
         };
+        self.console.displayed = false;
         let outcome = result
             .map_err(|error| {
                 let ScriptError::Source(diagnostic) = error else {
-                    return error.to_string();
+                    let message = error.to_string();
+                    if matches!(pending.purpose, Purpose::Run | Purpose::Inspect)
+                        && !pending.cancel.is_cancelled()
+                    {
+                        self.console.record(&[], &message, true);
+                    }
+                    return message;
                 };
                 if pending.cancel.is_cancelled() {
                     return "Script run cancelled.".into();
@@ -3509,6 +3513,8 @@ impl ScriptPanel {
                     && review.bundle.kind() == BundleScriptKind::JavaScript
                     && review.mark_source_error(diagnostic.line.get() as usize)
                 {
+                    self.console
+                        .record(&diagnostic.log, &diagnostic.to_string(), true);
                     if let Some(draft) = &mut self.draft {
                         draft.mark_error(diagnostic.line.get() as usize);
                     }
