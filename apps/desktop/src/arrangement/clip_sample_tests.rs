@@ -966,10 +966,10 @@ fn f1136_sampler_preserves_loop_phase_repeats_and_partial_tail() {
 }
 
 #[test]
-fn f1136_sampler_bounces_loops_with_silence_or_an_unsupported_ratio() {
+fn f1136_sampler_keeps_loop_silence_and_extreme_ratios_editable() {
     for outside_warp in [true, false] {
         let ctx = Context::default();
-        let (_temp, mut app) = project_with(&ctx, |manifest| {
+        let (temp, mut app) = project_with(&ctx, |manifest| {
             warp_arrangement_clip(manifest);
             let clip = &mut manifest["tracks"][0]["audioClips"][0];
             if outside_warp {
@@ -983,17 +983,35 @@ fn f1136_sampler_bounces_loops_with_silence_or_an_unsupported_ratio() {
                 ]);
             }
         });
+        let before = session(&app).document().manifest().clone();
         drop_on_sampler(&mut app, &ctx);
         let s = session(&app);
-        let (program, _) = s.sampler_editor_program(s.track_id(1).unwrap()).unwrap();
-        assert_eq!(program.playback, SamplerPlayback::Repitch);
-        assert!(program.warp_markers().is_empty());
-        let audio = assigned_sampler_audio(s);
-        assert_eq!(audio.frames.len(), 8_000);
-        assert!(audio.frames[..4_000].iter().any(|f| f[0].abs() > 0.01));
+        assert_eq!(s.document().manifest()["tracks"][0], before["tracks"][0]);
+        let path = temp.path().join("Loop.nota");
+        ndms_storage::save_as(s.document(), &path).unwrap();
+        let saved = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+        let (program, _) = saved
+            .sampler_editor_program(saved.track_id(1).unwrap())
+            .unwrap();
+        assert_eq!(program.playback, SamplerPlayback::Sync);
+        assert_eq!(program.warp_mode, 1);
+        let audio = assigned_sampler_audio(&saved);
         if outside_warp {
-            assert!(audio.frames[4_100..].iter().all(|f| *f == [0.; 2]));
+            assert_eq!(
+                program.warp_markers(),
+                &[[0., 0.], [1500., 0.25], [4500., 0.5]]
+            );
+            assert_eq!(audio.frames.len(), 4500);
+            assert!(audio.frames[..1500].iter().all(|f| *f == [-0.25, 0.375]));
+            assert!(audio.frames[1500..].iter().all(|f| *f == [0.; 2]));
+        } else {
+            assert_eq!(program.warp_markers(), &[[0., 0.], [200., 0.5]]);
+            assert_eq!(audio.frames, vec![[0.5, -0.125]; 200]);
         }
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(session(&app).document().manifest(), &before);
+        app.dispatch(Action::Redo, &ctx);
+        assert_eq!(assigned_sampler_audio(session(&app)).frames, audio.frames);
     }
 }
 
