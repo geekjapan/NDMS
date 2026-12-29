@@ -24,7 +24,10 @@ pub(in crate::devices_editor) fn crush_rate(rate: f64) -> f64 {
 pub(in crate::devices_editor) enum Quantity {
     Native(&'static str, usize),
     Linear(f64, f64, &'static str, usize),
+    Whole(f64, f64, &'static str),
     Log(f64, f64, &'static str, usize),
+    ChorusHpf,
+    PhaserDepth,
     Square(f64, &'static str),
     SignedHz,
     GateFloor,
@@ -72,16 +75,25 @@ impl Quantity {
             (7, 6) => Log(0.1, 500., "ms", 1),
             (7, 7) => Log(1., 2000., "ms", 1),
             (7, 24) => Linear(0., 360., "°", 0),
-            (8, 1 | 3 | 4) | (9, 1) | (25, 6) | (29, 2 | 3) => Linear(0., 100., "%", 0),
+            (8, 1 | 3 | 4) | (9, 1 | 3 | 5) | (29, 2 | 3) => Linear(0., 100., "%", 0),
             (8, 16) => Log(0.1, 4., "Hz", 2),
             (8, 17) => Log(2., 20., "Hz", 2),
-            (9, 4) => Linear(0., 360., "°", 0),
+            (9, 0) => Log(0.01, 40., "Hz", 2),
+            (9, 4) => Whole(0., 360., "°"),
             (11, 1 | 5) => Sixteenths { wrap: index == 1 },
             (11, 11) => Log(50., 18000., "Hz", 0),
             (11, 12) => Linear(0.5, 3.5, "oct", 1),
+            (23..=25, 0) => Log(0.02, 8., "Hz", 2),
             (23, 1) => Log(0.1, 8., "ms", 2),
+            (23, 2) | (23 | 24, 4) => Linear(0., 100., "%", 0),
             (24, 1) => Log(50., 5000., "Hz", 0),
-            (23 | 24, 3) => Linear(-95., 95., "%", 1),
+            (24, 2) => PhaserDepth,
+            (23 | 24, 3) => Whole(-95., 95., "%"),
+            (23 | 24, 8) | (25, 4) => Whole(0., 180., "°"),
+            (25, 5) => ChorusHpf,
+            (25, 6 | 9 | 10) => Whole(0., 100., "%"),
+            (25, 7) => Whole(-90., 90., "%"),
+            (25, 8) => Whole(0., 200., "%"),
             (10, 2 | 5 | 10 | 15) | (12, 3..=5 | 7) | (30, 23 | 32) => Linear(0., 100., "%", 0),
             (10, 3) => Log(2., 300., "ms", 1),
             (10, 4) => Linear(-12., 12., "st", 0),
@@ -133,6 +145,10 @@ impl Quantity {
             Self::Native("ratio", p) => return format!("{raw:.p$}:1"),
             Self::Native(u, p) => (raw, u, p),
             Self::Linear(lo, hi, u, p) => (lo + raw * (hi - lo), u, p),
+            Self::Whole(lo, hi, u) => (lo + raw * (hi - lo), u, 0),
+            Self::PhaserDepth => return format!("±{:.1} oct", raw * 3.),
+            Self::ChorusHpf if (raw as f32) < 0.01 => return "Off".into(),
+            Self::ChorusHpf => (20. * 100_f64.powf(raw), "Hz", 0),
             Self::Log(lo, hi, u, p) => (lo * (hi / lo).powf(raw), u, p),
             Self::Square(max, u) => (max * raw * raw, u, 2),
             Self::AboveRatio if raw >= 0.999 => return "∞ : 1".into(),
@@ -183,8 +199,24 @@ impl Quantity {
         let unit = match self {
             Self::Native(u, _)
             | Self::Linear(_, _, u, _)
+            | Self::Whole(_, _, u)
             | Self::Log(_, _, u, _)
             | Self::Square(_, u) => u,
+            Self::ChorusHpf => {
+                if text.trim().eq_ignore_ascii_case("off") {
+                    return Some(0.);
+                }
+                let hz = parse_parameter_quantity(text, "hz")?;
+                return Some(if hz <= 0. {
+                    0.
+                } else {
+                    (hz / 20.).log(100.).clamp(0.01, 1.)
+                });
+            }
+            Self::PhaserDepth => {
+                let depth = parse_parameter_quantity(text.trim().trim_start_matches('±'), "oct")?;
+                return Some((depth / 3.).clamp(0., 1.));
+            }
             Self::AboveRatio | Self::BelowRatio => {
                 let text = text.split_whitespace().collect::<String>();
                 if matches!(self, Self::AboveRatio) && matches!(text.as_str(), "∞:1" | "∞") {
@@ -253,11 +285,13 @@ impl Quantity {
             Self::GateFloor => (value + 70.) / 70.,
             Self::Native(..) => return Some(value),
             Self::Linear(lo, hi, "st", 0) => (value.round() - lo) / (hi - lo),
-            Self::Linear(lo, hi, _, _) => (value - lo) / (hi - lo),
+            Self::Linear(lo, hi, _, _) | Self::Whole(lo, hi, _) => (value - lo) / (hi - lo),
             Self::Log(lo, hi, _, _) => (value.max(lo) / lo).ln() / (hi / lo).ln(),
             Self::Square(max, _) => (value.max(0.) / max).sqrt(),
             Self::SignedHz => 0.5 + 0.5 * value.signum() * (value.abs() / 10_000.).sqrt(),
             Self::VelocityCurve
+            | Self::PhaserDepth
+            | Self::ChorusHpf
             | Self::AboveRatio
             | Self::BelowRatio
             | Self::Choices(_)
@@ -275,6 +309,8 @@ impl Quantity {
                 (value * n).round() / n
             }
             Self::Sixteenths { .. } => (value * 16.).round() / 16.,
+            Self::ChorusHpf => (value * 200.).round_ties_even() / 200.,
+            Self::Whole(lo, hi, _) => ((lo + value * (hi - lo)).round_ties_even() - lo) / (hi - lo),
             Self::Linear(lo, hi, "st", 0) => (value * (hi - lo)).round() / (hi - lo),
             _ => value,
         }
@@ -310,5 +346,40 @@ mod tests {
                 assert_eq!(unit.parse(invalid), None);
             }
         }
+    }
+
+    #[test]
+    fn modulation_units_match_the_free_clocks_and_voice_ranges() {
+        for (kind, index, raw, label) in [
+            (9, 0, 0., "0.01 Hz"),
+            (9, 0, 1., "40 Hz"),
+            (9, 3, 0.31, "31%"),
+            (9, 4, 0.75, "270°"),
+            (23, 0, 0., "0.02 Hz"),
+            (23, 2, 0.8, "80%"),
+            (24, 0, 1., "8 Hz"),
+            (24, 2, 0.5, "±1.5 oct"),
+            (24, 8, 0.5, "90°"),
+            (25, 0, 0.5, "0.40 Hz"),
+            (25, 4, 0.75, "135°"),
+            (25, 5, 0., "Off"),
+            (25, 5, 0.5, "200 Hz"),
+            (25, 5, 1., "2000 Hz"),
+            (25, 7, 0.25, "-45%"),
+            (25, 8, 0.75, "150%"),
+            (25, 9, 0.85, "85%"),
+        ] {
+            let unit = Quantity::effect(kind, index, 48_000.).unwrap();
+            assert_eq!(unit.format(raw), label);
+            assert!((unit.parse(label).unwrap() - raw).abs() < 1e-6, "{label}");
+            assert_eq!(unit.parse("12 dB"), None);
+        }
+        let hp = Quantity::effect(25, 5, 48_000.).unwrap();
+        assert_eq!(hp.format(0.009), "Off");
+        assert_eq!(hp.format(f64::from(0.01_f32)), "21 Hz");
+        assert_eq!(hp.parse("0 Hz"), Some(0.));
+        assert_eq!(hp.parse("20 Hz"), Some(0.01));
+        assert_eq!(hp.parse("2 kHz"), Some(1.));
+        assert_eq!(hp.snap(0.508), 0.51);
     }
 }
