@@ -2,7 +2,10 @@
 // Theme cards and actions follow Nota DAW at ea4778c2.
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
-use std::path::{Path, PathBuf};
+use std::{
+    ffi::OsStr,
+    path::{Path, PathBuf},
+};
 
 use eframe::egui::{self, Rect, Stroke, StrokeKind, pos2, vec2};
 
@@ -61,6 +64,34 @@ impl Editor {
         self.picker = None;
     }
 
+    /// The custom colour is worn while its picker is open, and kept when it closes.
+    pub(super) fn picking(&self) -> bool {
+        self.picker.is_some()
+    }
+
+    /// The colours of the theme on screen.
+    fn worn<'a>(
+        &'a self,
+        draft: &Preferences,
+        installed: &'a theme::user::CatalogThemes,
+        system: Option<egui::Theme>,
+    ) -> &'a serde_json::Value {
+        let active = draft.base_appearance().active(system);
+        let light = active.is_some_and(Palette::is_light);
+        draft
+            .user_theme_id(light)
+            .zip(self.catalog())
+            .and_then(|(id, manual)| {
+                manual
+                    .find(id, light)
+                    .or_else(|| installed.find(manual, id, light))
+            })
+            .map_or_else(
+                || active.unwrap_or(Palette::StudioDark).data(draft.classic),
+                |theme| theme.data(),
+            )
+    }
+
     pub(super) fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -71,7 +102,7 @@ impl Editor {
         let tr = |s: &'static str| translation.text(s);
         ui.horizontal_wrapped(|ui| {
             ui.label(tr("Look"));
-            for (classic, label) in [(false, tr("Current")), (true, tr("Classic"))] {
+            for (classic, label) in [(false, new_look(&translation)), (true, tr("Classic"))] {
                 let selected = draft.classic == classic;
                 let choice = ui.selectable_value(&mut draft.classic, classic, label);
                 choice.widget_info(|| {
@@ -132,14 +163,48 @@ impl Editor {
             }
         });
         self.theme_cards(ui, draft, &translation, installed);
+        let wear = |appearance| {
+            let colors = self.worn(draft, installed, ui.ctx().system_theme());
+            theme::CardPreview::new(colors, appearance, draft.classic).accent
+        };
+        let base = draft.appearance;
+        let fills = Accent::PRESETS.map(|(accent, _)| wear(Appearance { accent, ..base }));
+        let chip = base.has_custom_accent.then(|| {
+            wear(Appearance {
+                accent: Accent::Custom,
+                ..base
+            })
+        });
         let appearance = &mut draft.appearance;
         ui.horizontal_wrapped(|ui| {
             ui.label(tr("Accent"));
-            let presets = Accent::PRESETS
-                .map(|(value, name)| ui.selectable_value(&mut appearance.accent, value, tr(name)));
+            ui.spacing_mut().item_spacing.x = 4.;
+            let mut index = 0;
+            let presets = Accent::PRESETS.map(|(value, name)| {
+                let chosen = appearance.accent == value;
+                let swatch = swatch(ui, tr(name), fills[index], chosen);
+                index += 1;
+                if swatch.clicked() {
+                    appearance.accent = value;
+                }
+                swatch
+            });
             theme::move_card_focus(&presets, false);
-            let custom =
-                ui.selectable_label(appearance.accent == Accent::Custom, tr("Custom colour"));
+            ui.add_space(6.);
+            let custom = custom_button(ui, &translation, chip, appearance.accent == Accent::Custom);
+            ui.add_space(6.);
+            // The name of the accent, or the custom colour itself.
+            let name = Accent::PRESETS
+                .into_iter()
+                .find_map(|(value, name)| (value == appearance.accent).then_some(name));
+            let readout = name.map_or_else(
+                || {
+                    let [r, g, b] = appearance.custom_accent;
+                    format!("{} · #{r:02X}{g:02X}{b:02X}", custom_accent(&translation))
+                },
+                |name| tr(name).to_owned(),
+            );
+            ui.label(theme::secondary(readout).size(12.));
             let popup = egui::Popup::from_toggle_button_response(&custom)
                 .width(282.)
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -204,6 +269,15 @@ impl Editor {
         let appearance = draft.base_appearance();
         let can_duplicate = self.themes.is_some();
         let catalog = self.catalog();
+        let mut reveal = None;
+        theme::list_card_fonts(
+            ui.ctx(),
+            catalog.into_iter().flat_map(|catalog| {
+                let downloaded = installed.visible(catalog).map(|theme| &theme.draft);
+                let themes = catalog.choices.iter().chain(downloaded);
+                themes.filter_map(card_family)
+            }),
+        );
         for (mode, palettes) in [
             (ColorMode::Dark, Palette::DARK),
             (ColorMode::Light, Palette::LIGHT),
@@ -239,10 +313,11 @@ impl Editor {
                         sample,
                         active && pick == palette && selected_user.is_none(),
                         None,
+                        None,
                     );
                     if can_duplicate
                         && matches!(
-                            card_menu(&card, translation, false),
+                            card_menu(&card, translation, CardKind::BuiltIn),
                             Some(CardAction::Duplicate)
                         )
                     {
@@ -252,16 +327,17 @@ impl Editor {
                 }
                 let manual = catalog
                     .into_iter()
-                    .flat_map(|catalog| catalog.choices.iter())
-                    .map(|user| (user.id(), user, None));
+                    .flat_map(|catalog| catalog.choices.iter().zip(catalog.files.iter()))
+                    .map(|(user, file)| (user.id(), user, Err(file.as_os_str())));
                 let downloaded = catalog
                     .into_iter()
                     .flat_map(|catalog| installed.visible(catalog))
-                    .map(|theme| (theme.selector.as_str(), &theme.draft, Some(&theme.receipt)));
-                for (id, user, receipt) in manual
+                    .map(|theme| (theme.selector.as_str(), &theme.draft, Ok(&theme.receipt)));
+                for (id, user, origin) in manual
                     .chain(downloaded)
                     .filter(|(_, user, _)| theme::user::is_light(user) == light)
                 {
+                    let receipt: Option<_> = origin.ok();
                     let data = user.data();
                     let name = theme::user::label(data["name"].as_str().unwrap_or(user.id()));
                     let sample = theme::CardPreview::new(data, appearance, draft.classic);
@@ -293,7 +369,8 @@ impl Editor {
                     let selected = active && selected_user == Some(id);
                     let card = ui
                         .push_id(id, |ui| {
-                            theme_card(ui, &name, sample, selected, Some(&caption))
+                            let font = card_family(user);
+                            theme_card(ui, &name, sample, selected, Some(&caption), font)
                         })
                         .inner;
                     if receipt.is_some() || !warnings.is_empty() {
@@ -322,8 +399,13 @@ impl Editor {
                             card.clone().on_hover_text(tip.join("\n"));
                         }
                     }
-                    match card_menu(&card, translation, receipt.is_none()) {
+                    let kind = match origin {
+                        Ok(_) => CardKind::Installed,
+                        Err(file) => CardKind::File(file),
+                    };
+                    match card_menu(&card, translation, kind) {
                         Some(CardAction::Duplicate) => copy = Some((mode, data)),
+                        Some(CardAction::Reveal) => reveal = origin.err().map(OsStr::to_owned),
                         Some(CardAction::Submit) => submission = Some(user.clone()),
                         None => {}
                     }
@@ -354,6 +436,9 @@ impl Editor {
         let Some((path, catalog)) = &mut self.themes else {
             return;
         };
+        if let Some(file) = reveal {
+            self.theme_status = crate::file_reveal::reveal(&path.join(file)).err();
+        }
         if let Some((mode, data)) = copy {
             let source_name = data["name"].as_str().expect("validated theme name");
             let name = if !translation.uses_japanese() {
@@ -439,11 +524,156 @@ impl Editor {
     }
 }
 
+/// A short name whose English also labels something else has its own entry in the tables.
+fn named<'a>(translation: &'a Translation, entry: &'static str, english: &'static str) -> &'a str {
+    let text = translation.text(entry);
+    if text == entry { english } else { text }
+}
+
+fn new_look(translation: &Translation) -> &str {
+    named(translation, "New look", "New")
+}
+
+fn custom_accent(translation: &Translation) -> &str {
+    named(translation, "Custom accent", "Custom")
+}
+
+fn card_family(theme: &ndms_mcp::ThemeDraft) -> Option<&str> {
+    theme.data()["font"]["family"].as_str()
+}
+
+/// A 14 px chip in a 22 px slot. Its ring says that it is chosen, or under the pointer.
+fn swatch(ui: &mut egui::Ui, name: &str, fill: egui::Color32, chosen: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(22., 22.), egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            response.enabled(),
+            chosen,
+            name,
+        )
+    });
+    let chip = Rect::from_center_size(rect.center(), vec2(14., 14.));
+    ui.painter().rect_filled(chip, 2., fill);
+    ring(ui, rect, &response, chosen);
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(name)
+}
+
+fn ring(ui: &egui::Ui, rect: Rect, response: &egui::Response, chosen: bool) {
+    let ink = if chosen {
+        theme::INK
+    } else if response.hovered() || response.has_focus() {
+        theme::LINE
+    } else {
+        return;
+    };
+    let stroke = Stroke::new(2., theme::color(ink));
+    ui.painter()
+        .rect_stroke(rect, 4., stroke, StrokeKind::Inside);
+}
+
+fn custom_button(
+    ui: &mut egui::Ui,
+    translation: &Translation,
+    chip: Option<egui::Color32>,
+    chosen: bool,
+) -> egui::Response {
+    let galley = ui.painter().layout_no_wrap(
+        custom_accent(translation).to_owned(),
+        theme::readable(12.),
+        theme::color(theme::INK),
+    );
+    let size = vec2(galley.size().x + 54., 28.);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let name = translation.text("Custom colour");
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            response.enabled(),
+            chosen,
+            name,
+        )
+    });
+    let button = rect.shrink(3.);
+    let fill = ui.style().interact(&response).weak_bg_fill;
+    ui.painter().rect_filled(button, 4., fill);
+    let square = Rect::from_min_size(button.min + vec2(4., 4.), vec2(14., 14.));
+    let chip = chip.unwrap_or_else(|| theme::color(theme::SELECTED));
+    ui.painter().rect_filled(square, 2., chip);
+    let text = pos2(
+        square.right() + 6.,
+        button.center().y - galley.size().y / 2.,
+    );
+    let edit = pos2(text.x + galley.size().x + 6., button.center().y - 5.);
+    ui.painter().galley(text, galley, theme::color(theme::INK));
+    theme::glyph::paint(
+        ui.painter(),
+        Rect::from_min_size(edit, vec2(10., 10.)),
+        theme::glyph::Glyph::Edit,
+        theme::color(theme::MUTED),
+    );
+    ring(ui, rect, &response, chosen);
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(name)
+}
+
+/// What the picker says about a colour (PreferencesWindow.Accent.cs:306-345).
+pub(super) fn accent_note(color: [u8; 3], translation: &Translation) -> (String, bool) {
+    let results = theme::custom_accent(color);
+    let names = |keep: &dyn Fn(&Result<(egui::Color32, bool), theme::Refusal>) -> bool| {
+        let named = results.iter().filter(|(_, result)| keep(result));
+        named
+            .map(|(palette, _)| palette.label())
+            .collect::<Vec<_>>()
+    };
+    let refused = names(&|result| result.is_err()).join(", ");
+    let note = match results.iter().find_map(|(_, result)| result.err()) {
+        None => {
+            let moved = names(&|result| result.is_ok_and(|(_, moved)| moved));
+            return if moved.is_empty() {
+                (translation.text("Worn as is in every theme.").to_owned(), true)
+            } else if moved.len() == results.len() {
+                let all = "Lightness adjusted slightly in every theme so it stays readable.";
+                (translation.text(all).to_owned(), true)
+            } else {
+                let some = "Lightness adjusted in {0} to stay readable.";
+                let note = translation.text(some).replace("{0}", &moved.join(", "));
+                (note, true)
+            };
+        }
+        Some(theme::Refusal::Grey) => translation
+            .text("Pick a colour, not a grey — the accent has to read as a colour.")
+            .to_owned(),
+        Some(theme::Refusal::Clash(state)) => {
+            let state = match state {
+                "Record" => "the record red",
+                "Mute" => "mute",
+                "Solo" => "solo",
+                _ => "the meter green",
+            };
+            translation
+                .text("Too close to {0} in {1} — pick another colour. The accent stays as it was.")
+                .replace("{0}", translation.text(state))
+                .replace("{1}", &refused)
+        }
+        Some(theme::Refusal::Unreadable) => translation
+            .text(
+                "No lightness keeps this readable in {0} — pick another colour. The accent stays as it was.",
+            )
+            .replace("{0}", &refused),
+    };
+    (note, false)
+}
+
 struct AccentPicker {
     before: (Accent, [u8; 3], bool),
     original: egui::Color32,
     hex: String,
-    error: Option<&'static str>,
+    /// What is said under the colour, and whether it can be worn.
+    note: Option<(String, bool)>,
 }
 
 impl AccentPicker {
@@ -462,7 +692,7 @@ impl AccentPicker {
             ),
             original,
             hex: format!("#{r:02X}{g:02X}{b:02X}"),
-            error: None,
+            note: None,
         }
     }
 
@@ -481,7 +711,7 @@ impl AccentPicker {
         if color_picker_color32(ui, &mut color, Alpha::Opaque) {
             let [r, g, b, _] = color.to_array();
             self.hex = format!("#{r:02X}{g:02X}{b:02X}");
-            self.apply_color(appearance, [r, g, b]);
+            self.apply_color(appearance, [r, g, b], translation);
         }
         let field = ui
             .horizontal(|ui| {
@@ -512,27 +742,21 @@ impl AccentPicker {
         let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         if field.changed() || enter {
             if let Some(rgb) = parse_hex(&self.hex) {
-                self.apply_color(appearance, rgb);
+                self.apply_color(appearance, rgb, translation);
             } else {
-                self.error = Some("Use three or six hexadecimal digits.");
+                let note = translation.text("Use three or six hexadecimal digits.");
+                self.note = Some((note.to_owned(), false));
             }
         }
-        if let Some(error) = self.error {
-            ui.colored_label(theme::color(theme::DANGER), translation.text(error));
-        }
-        let candidate = Appearance {
-            accent: Accent::Custom,
-            custom_accent: parse_hex(&self.hex).unwrap_or(appearance.custom_accent),
-            ..*appearance
-        };
+        let shown = parse_hex(&self.hex).unwrap_or(appearance.custom_accent);
         ui.horizontal(|ui| {
-            for palette in Palette::DARK.into_iter().chain(Palette::LIGHT) {
-                let sample = theme::CardPreview::new(palette.data(classic), candidate, classic);
+            for (palette, worn) in theme::custom_accent(shown) {
+                let sample = theme::CardPreview::new(palette.data(classic), *appearance, classic);
                 let (rect, response) = ui.allocate_exact_size(vec2(60., 24.), egui::Sense::hover());
                 ui.painter().rect_filled(rect, 3., sample.panel);
-                if self.error.is_none() {
-                    ui.painter().rect_filled(rect.shrink(5.), 2., sample.accent);
-                    if sample.accent != color {
+                if let Ok((accent, moved)) = worn {
+                    ui.painter().rect_filled(rect.shrink(5.), 2., accent);
+                    if moved {
                         ui.painter().circle_filled(
                             rect.right_top() + vec2(-4., 4.),
                             2.,
@@ -543,16 +767,33 @@ impl AccentPicker {
                 response.on_hover_text(palette.label());
             }
         });
+        let (note, worn) = self.note.clone().unwrap_or_else(|| {
+            // Nothing new is worn yet.
+            if self.before.0 == Accent::Custom {
+                accent_note(shown, translation)
+            } else {
+                let pick = translation.text("Drag in the spectrum or type a colour.");
+                (pick.to_owned(), true)
+            }
+        });
+        let ink = if worn { theme::MUTED } else { theme::DANGER };
+        ui.colored_label(theme::color(ink), note);
         enter
     }
 
-    fn apply_color(&mut self, appearance: &mut Appearance, color: [u8; 3]) {
-        self.error = theme::invalid_custom_accent(color);
-        if self.error.is_none() {
+    fn apply_color(
+        &mut self,
+        appearance: &mut Appearance,
+        color: [u8; 3],
+        translation: &Translation,
+    ) {
+        let note = accent_note(color, translation);
+        if note.1 {
             appearance.accent = Accent::Custom;
             appearance.custom_accent = color;
             appearance.has_custom_accent = true;
         }
+        self.note = Some(note);
     }
 }
 
@@ -576,13 +817,22 @@ fn parse_hex(text: &str) -> Option<[u8; 3]> {
 
 enum CardAction {
     Duplicate,
+    Reveal,
     Submit,
+}
+
+#[derive(Clone, Copy)]
+enum CardKind<'a> {
+    BuiltIn,
+    /// A file in the Themes folder.
+    File(&'a OsStr),
+    Installed,
 }
 
 fn card_menu(
     card: &egui::Response,
     translation: &Translation,
-    user_theme: bool,
+    kind: CardKind<'_>,
 ) -> Option<CardAction> {
     use egui::SetOpenCommand;
 
@@ -610,9 +860,19 @@ fn card_menu(
             action = Some(CardAction::Duplicate);
             ui.close();
         }
-        if user_theme && ui.button(translation.text("Submit theme…")).clicked() {
-            action = Some(CardAction::Submit);
-            ui.close();
+        if let CardKind::File(file) = kind {
+            let show = translation
+                .text("Show in {manager}")
+                .replace("{manager}", crate::file_reveal::manager_name());
+            let reveal = ui.button(show).on_hover_text(file.to_string_lossy());
+            if reveal.clicked() {
+                action = Some(CardAction::Reveal);
+                ui.close();
+            }
+            if ui.button(translation.text("Submit theme…")).clicked() {
+                action = Some(CardAction::Submit);
+                ui.close();
+            }
         }
     });
     action
@@ -624,6 +884,7 @@ fn theme_card(
     sample: theme::CardPreview,
     selected: bool,
     caption: Option<&str>,
+    font: Option<&str>,
 ) -> egui::Response {
     let width = ui.max_rect().width().min(142.);
     let height = if caption.is_some() { 75. } else { 60. };
@@ -640,7 +901,8 @@ fn theme_card(
         ui.ctx()
             .accesskit_node_builder(response.id, |node| node.set_description(caption));
     }
-    paint_theme_card(ui, response.rect, name, sample, caption);
+    let font = font.and_then(|family| theme::card_font(ui.ctx(), family));
+    paint_theme_card(ui, response.rect, (name, font), sample, caption);
     if response.gained_focus() {
         response.scroll_to_me(None);
     }
@@ -666,13 +928,13 @@ pub(crate) fn catalog_theme_card(ui: &mut egui::Ui, draft: &ndms_mcp::ThemeDraft
     let data = draft.data();
     let name = theme::user::label(data["name"].as_str().expect("validated theme name"));
     let sample = theme::CardPreview::new(data, Appearance::default(), false);
-    paint_theme_card(ui, rect, &name, sample, None);
+    paint_theme_card(ui, rect, (&name, None), sample, None);
 }
 
 fn paint_theme_card(
     ui: &egui::Ui,
     rect: Rect,
-    name: &str,
+    (name, font): (&str, Option<egui::FontFamily>),
     sample: theme::CardPreview,
     caption: Option<&str>,
 ) {
@@ -704,21 +966,24 @@ fn paint_theme_card(
     for x in [0.03, 0.51] {
         painter.rect_filled(at(x, 35., 0.46, 4.), sample.card_radius, sample.card);
     }
-    let text = |label: &str, height, size| {
-        let galley = egui::WidgetText::from(egui::RichText::new(label).font(theme::readable(size)))
-            .into_galley(
-                ui,
-                Some(egui::TextWrapMode::Truncate),
-                art.width() - 4.,
-                egui::TextStyle::Body,
-            );
+    let text = |label: &str, height, font: egui::FontId| {
+        let galley = egui::WidgetText::from(egui::RichText::new(label).font(font)).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Truncate),
+            art.width() - 4.,
+            egui::TextStyle::Body,
+        );
         let origin = pos2(art.center().x, art.min.y + height) - galley.size() / 2.;
         painter.galley(origin, galley, sample.text);
     };
-    text(name, 45., 11.);
+    let mut own = theme::readable(11.);
+    if let Some(family) = font {
+        own.family = family;
+    }
+    text(name, 45., own);
 
     if let Some(caption) = caption {
-        text(caption, 59., 10.);
+        text(caption, 59., theme::readable(10.));
     }
 }
 

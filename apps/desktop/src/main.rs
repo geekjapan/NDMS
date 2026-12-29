@@ -6482,7 +6482,7 @@ impl WindowApp for Desktop {
         }
         self.settings.observe_graphics_startup_frame(ctx, previous);
         self.settings.sync_os_appearance(ctx);
-        let interface_scale = self.settings.current.appearance.scale;
+        let appearance = self.settings.current.appearance_choices();
         let seen_version = self.settings.current.last_seen_version.clone();
         let last_check = self.settings.current.last_update_check;
         let automatic_checks = self.settings.current.automatic_update_checks;
@@ -6670,7 +6670,7 @@ impl WindowApp for Desktop {
         }
         if let Some(storage) = storage {
             let changed_preferences = self.settings.take_language_change()
-                || self.settings.current.appearance.scale != interface_scale
+                || self.settings.current.appearance_choices() != appearance
                 || self.settings.current.last_seen_version != seen_version
                 || self.settings.current.last_update_check != last_check
                 || self.settings.current.automatic_update_checks != automatic_checks
