@@ -90,7 +90,7 @@ impl SynthScope {
             }
             Self::Pentad { values, .. } => {
                 pentad = *values;
-                pentad[1..4].copy_from_slice(&[active, left, right]);
+                pentad[1] = active;
                 &pentad
             }
             Self::Sampler(values) => {
@@ -330,11 +330,13 @@ impl ScopeTiming {
             } else {
                 0.0
             };
-            let peaks = if self.timer.is_some()
-                || matches!(
-                    scope,
-                    SynthScope::Mosaic | SynthScope::Twin(_) | SynthScope::Sampler(_)
-                ) {
+            let peaks = if matches!(
+                scope,
+                SynthScope::Consort { .. }
+                    | SynthScope::Mosaic
+                    | SynthScope::Twin(_)
+                    | SynthScope::Sampler(_)
+            ) {
                 output.iter().fold([0.0_f32; 2], |[left, right], frame| {
                     [left.max(frame[0].abs()), right.max(frame[1].abs())]
                 })

@@ -12,6 +12,10 @@ const IDLE: [f32; 4] = [4.0, 0.0, 4.0, 0.0];
 const HELD: [f32; 4] = [2.0, 0.0, 2.0, 0.0];
 
 fn instrument(kind: i32, values: &[(&str, f32)]) -> Instrument {
+    instrument_at_rate(kind, values, 48_000)
+}
+
+fn instrument_at_rate(kind: i32, values: &[(&str, f32)], rate: u32) -> Instrument {
     let registry = REGISTRATIONS
         .iter()
         .find(|entry| entry.kind == kind)
@@ -29,7 +33,7 @@ fn instrument(kind: i32, values: &[(&str, f32)]) -> Instrument {
         &ProjectDocument::new(),
         &json!({"kind": kind}),
         state.as_deref(),
-        48_000,
+        rate,
     )
     .unwrap()
 }
@@ -596,4 +600,45 @@ fn f1121_seek_clears_live_envelopes_before_the_next_render() {
         scope.read(&mut values);
         assert_eq!(values[offset..offset + 2], [4., 0.], "{kind}");
     }
+}
+
+#[test]
+fn f1121_pentad_meters_follow_the_pre_saturation_mix_and_decay_by_chunk() {
+    let mut synth = instrument_at_rate(
+        14,
+        &[
+            ("drift", 0.),
+            ("aattack", 0.4),
+            ("fdecay", 0.),
+            ("arelease", 0.),
+            ("frelease", 0.),
+        ],
+        192000,
+    );
+    let scope = synth.observe_synth_scope().unwrap();
+    let mut block = vec![[0.; 2]; 16384];
+    let mut values = [0.; 28];
+    let mut render = |frames, events: &[MidiEvent]| {
+        synth.process(&mut block[..frames], events);
+        scope.read(&mut values);
+        values
+    };
+    // Same sequence as the pinned, single-rate Pentad at 192 kHz.
+    render(512, &[]);
+    let first = render(48, &[note(1, 69, true)]);
+    assert!((first[4] - 0.78279406).abs() < 1e-5, "{first:?}");
+    render(48, &[]);
+    render(256, &[]);
+    let sustained = render(16384, &[]);
+    let next = render(48, &[note(2, 57, true)]);
+    let decay = (-48.0f32 / (0.3 * 192000.)).exp();
+    for i in 2..=4 {
+        assert!(
+            (next[i] - sustained[i] * decay).abs() < 1e-6,
+            "slot {i}: {next:?}"
+        );
+    }
+    synth.reset();
+    scope.read(&mut values);
+    assert_eq!(values[2..5], [0.; 3]);
 }

@@ -559,8 +559,9 @@ impl Voice {
             let sync = if control.hard_sync { wrapped } else { None };
             let (a, _) = self.osc[0].tick(step_a, c.width[0] + pwm * b, control.waves[0], sync);
             let [mix_a, mix_b, mix_noise] = frame.mix;
-            let mix = self.mixer.tick(mix_a * a + mix_b * b + mix_noise * noise);
+            let mix = mix_a * a + mix_b * b + mix_noise * noise;
             *mix_peak = mix_peak.max(mix.abs());
+            let mix = self.mixer.tick(mix);
             let filter = if audio_cutoff {
                 filter_for(c.cutoff + cutoff_mod * b)
             } else {
