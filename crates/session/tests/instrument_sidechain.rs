@@ -168,7 +168,7 @@ fn flux_respects_unique_sidechain_route_capacity() {
 }
 
 #[test]
-fn a_configured_flux_key_protects_the_source_part_until_cleared() {
+fn a_flux_key_outlives_its_source_part_without_one() {
     let mut session = fixture(json!([
         {"type":1,"instrument":{"kind":11}},
         {"type":1,"instrument":{"kind":12}},
@@ -189,32 +189,28 @@ fn a_configured_flux_key_protects_the_source_part_until_cleared() {
             }],
         )
         .unwrap();
-    let stamp = session.stamp();
     let before = session.document().manifest().clone();
-    for command in [
-        Command::RemoveDevice { device: rhythm },
-        Command::SetDeviceBypass {
-            device: rhythm,
-            bypassed: true,
-        },
-    ] {
-        assert!(session.apply(stamp, &[command]).is_err());
-        assert_eq!(session.stamp(), stamp);
-        assert_eq!(session.document().manifest(), &before);
-    }
-    session
-        .apply(
-            stamp,
-            &[
-                Command::SetInstrumentSidechain {
-                    device: flux,
-                    source: None,
-                    part: None,
-                },
-                Command::RemoveDevice { device: rhythm },
-            ],
+    // The pinned engine edits the source freely, and a key whose part is gone reads silence
+    // (EngineRouting.cpp:73-83, RenderSessionAndMonitor.cpp:452-470).
+    let bypass = Command::SetDeviceBypass {
+        device: rhythm,
+        bypassed: true,
+    };
+    session.apply(session.stamp(), &[bypass]).unwrap();
+    let key = |session: &ProjectSession| {
+        let flux = &session.document().manifest()["tracks"][0]["instrument"];
+        (
+            flux["sidechainSource"].clone(),
+            flux["sidechainPart"].clone(),
         )
+    };
+    assert_eq!(key(&session), (json!(1), json!(0)));
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    session
+        .apply(session.stamp(), &[Command::RemoveDevice { device: rhythm }])
         .unwrap();
+    assert_eq!(key(&session), (json!(1), json!(-2)));
     assert!(
         session
             .device_id(source, DeviceKind::Instrument, 0)

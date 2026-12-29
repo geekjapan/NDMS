@@ -691,3 +691,87 @@ fn hosted_and_builtin_effects_share_the_sixteen_source_limit() {
         .unwrap();
     assert_eq!(session.sidechain_routes().len(), 16);
 }
+
+#[test]
+fn f0463_an_instrument_whose_part_is_a_key_can_be_bypassed_and_removed() {
+    use ndms_session::DeviceKind;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("keyed.nota");
+    fs::create_dir_all(root.join("samples")).unwrap();
+    Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.05; 2]; 9600],
+    }
+    .write_wav(&root.join("samples/program.wav"))
+    .unwrap();
+    fs::write(
+        root.join("project.json"),
+        json!({
+            "formatVersion":39,
+            "tracks":[
+                {"audioClips":[{"sample":"samples/program.wav","startBeat":0}],
+                    "devices":[{"builtinKind":1,"params":[-35,8,0.1,20,0,0,100,1],
+                        "sidechainSource":1,"sidechainPart":0,"sidechainTapPre":true,
+                        "sidechainGain":12.0}]},
+                {"type":1,"mainOutput":-1,"instrument":{"kind":12},
+                    "midiClips":[{"startBeat":0,"lengthBeats":0.25,
+                        "notes":[{"pitch":36,"velocity":1.0,"start":0.0,"length":0.15}]}]},
+                {"type":1,"mainOutput":-1,
+                    "instrument":{"kind":11,"sidechainSource":1,"sidechainPart":0}}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut session = ProjectSession::new(ProjectDocument::open(&root).unwrap());
+    let rhythm = session
+        .device_id(session.track_id(1).unwrap(), DeviceKind::Instrument, 0)
+        .unwrap();
+    let render = |session: &ProjectSession| {
+        Renderer::prepare(session.document(), 48_000)
+            .unwrap()
+            .render(4096, 256)
+            .unwrap()
+            .frames
+    };
+    // A detector with a silent key leaves the program alone (RenderSessionAndMonitor.cpp:452-470).
+    let open = 0.05 * std::f32::consts::FRAC_1_SQRT_2;
+    let before = session.document().manifest().clone();
+    let keyed = render(&session);
+    assert!(keyed[2048][0] < open / 2., "{:?}", keyed[2048]);
+
+    let bypass = |bypassed| Command::SetDeviceBypass {
+        device: rhythm,
+        bypassed,
+    };
+    session.apply(session.stamp(), &[bypass(true)]).unwrap();
+    let tracks = &session.document().manifest()["tracks"];
+    assert_eq!(tracks[0]["devices"][0]["sidechainPart"], 0);
+    let bypassed = render(&session);
+    assert!(
+        (bypassed[2048][0] - open).abs() < 1e-6,
+        "{:?} {open}",
+        bypassed[2048]
+    );
+    session.apply(session.stamp(), &[bypass(false)]).unwrap();
+    assert_eq!(render(&session), keyed);
+
+    let removal = Command::RemoveDevice { device: rhythm };
+    session.apply(session.stamp(), &[removal]).unwrap();
+    let tracks = &session.document().manifest()["tracks"];
+    assert_eq!(tracks[1]["instrument"]["kind"], -2);
+    // The keys keep their source and stay without a part, even for the next instrument.
+    for key in [&tracks[0]["devices"][0], &tracks[2]["instrument"]] {
+        assert_eq!(
+            (&key["sidechainSource"], &key["sidechainPart"]),
+            (&json!(1), &json!(-2))
+        );
+    }
+    assert!((render(&session)[2048][0] - open).abs() < 1e-6);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(render(&session), keyed);
+    session.undo(session.stamp()).unwrap();
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+}
