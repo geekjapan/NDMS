@@ -103,11 +103,15 @@ impl Active {
         }
     }
 
+    fn pending(&self, capture: &Capture) -> bool {
+        self.frame < self.plan.start_frame || capture.before_start()
+    }
+
     pub(super) fn cancel_waiting(&mut self, playback: &mut Playback, capture: &Capture) {
         if self.count_in_clock.is_some() && playback.slot_count_pending() {
             self.cancelled = true;
             playback.cancel_slot_count_in(self.plan);
-        } else if capture.before_start() || self.retry_boundary.is_some() {
+        } else if self.pending(capture) || self.retry_boundary.is_some() {
             self.cancelled = true;
             if let Some(queued) = self.boundary_stamp {
                 playback.cancel_recording_boundary(self.plan, queued);
@@ -208,9 +212,7 @@ impl RecordingState {
             .filter(|(active, capture)| !active.cancelled && !capture.stopping())
             .map(|(active, capture)| RemoteSlotTake {
                 plan: active.plan,
-                pending: active.count_in_clock.is_some()
-                    || active.frame < active.plan.start_frame
-                    || capture.before_start(),
+                pending: active.count_in_clock.is_some() || active.pending(capture),
                 capture,
             })
     }
@@ -903,6 +905,21 @@ impl Desktop {
 
     fn stop_slot_inputs(&mut self, target: Option<TrackId>, suppress_landing: bool) {
         let matches_track = |track| target.is_none_or(|target| target == track);
+        // Input may lead the transport. Use the same output snapshot for every lane,
+        // even when Stop arrives between the callback and the next UI tick.
+        if let Some(clock) = self.workspace.as_ref().and_then(|workspace| {
+            self.playback
+                .live_slot_take_clock(&workspace.session, self.recording.slot_take_start?)
+        }) {
+            for lane in self.recording.active_slot.iter_mut().chain(
+                self.recording
+                    .joined_slots
+                    .iter_mut()
+                    .map(|slot| &mut slot.active),
+            ) {
+                lane.frame = lane.frame.max(clock.position);
+            }
+        }
         if target.is_none()
             && !self.recording.joined_slots.is_empty()
             && let Some(active) = self.recording.active_slot.as_mut()
@@ -1210,17 +1227,29 @@ mod tests {
 
     #[test]
     fn f0152_retry_restarts_all_live_slots_at_one_quantum_and_lands_only_the_new_take() {
+        retry_mixed_slots(false);
+    }
+
+    #[test]
+    fn f0152_stop_while_retry_waits_for_the_quantum_discards_every_pending_lane() {
+        retry_mixed_slots(true);
+    }
+
+    fn retry_mixed_slots(stop_waiting: bool) {
         let ctx = Context::default();
+        crate::theme::install_offscreen(&ctx, false);
         let root = tempfile::tempdir().unwrap();
         let document = ProjectDocument::new().with_manifest(json!({
-            "formatVersion":39,"transport":{"bpm":120},"sceneCount":2,"session":{"launchQuant":1},
+            "formatVersion":39,"transport":{"bpm":120},"sceneCount":2,"session":{"launchQuant":2},
             "tracks":[
-                {"type":1,"armed":true,"instrument":{"kind":0}},
+                {"type":1,"armed":true,"instrument":{"kind":0},
+                 "automation":[{"target":7,"paramIndex":1,"points":[]}]},
                 {"type":0,"armed":true,"inputFirst":1,"inputWidth":1},
                 {"type":1,"armed":true,"instrument":{"kind":0}}
             ]
         })).unwrap();
         let mut app = Desktop::empty(None, vec![]);
+        app.show_welcome = false;
         app.workspace = Some(Workspace::new(document.clone(), &ctx, false));
         app.recording.recovery_root = Some(root.path().to_owned());
         let session = &app.workspace.as_ref().unwrap().session;
@@ -1257,7 +1286,7 @@ mod tests {
             .map(|take| take.directory().to_owned())
             .collect();
         assert!(app.recording.can_retry_take());
-        app.dispatch(Action::Recording(RecordingAction::RetryTake), &ctx);
+        crate::record::retry_shortcut_tests::press_retry(&mut app, &ctx);
         let mut retired = Vec::new();
         app.recording_tick_with(&ctx, Capture::synthetic_slot, |finalize, _| {
             let (send, receive) = mpsc::channel();
@@ -1265,11 +1294,13 @@ mod tests {
             receive
         });
         assert_eq!(retired.len(), 3);
+        let start = app.recording.active_slot.as_ref().unwrap().plan.start_frame;
         let new: Vec<_> = app
             .recording
             .live_slot_takes()
             .map(|take| {
-                assert_eq!(take.plan.start_frame, 24_000);
+                assert_eq!(take.plan.start_frame, start);
+                assert_eq!(start, take.plan.capture_frame.div_ceil(48_000) * 48_000);
                 assert!(!old.contains(&take.directory().to_owned()));
                 take.directory().to_owned()
             })
@@ -1294,6 +1325,20 @@ mod tests {
         );
         for (send, finalize) in retired {
             assert!(send.send(finalize.finish()).is_ok());
+        }
+        if stop_waiting {
+            app.stop_slot_capture(None);
+            while app.recording.capturing() {
+                assert!(Instant::now() < until);
+                app.playback.poll_recording_test_receipts();
+                app.recording_tick(&ctx);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let session = &app.workspace.as_ref().unwrap().session;
+            assert_eq!(session.stamp(), stamp);
+            assert!(!session.can_undo());
+            assert_eq!(session.document().manifest(), document.manifest());
+            return;
         }
         while !app.recording.can_retry_take()
             || app
@@ -1326,7 +1371,24 @@ mod tests {
             let notes = &recorded["tracks"][index]["sessionSlots"][0]["notes"];
             assert_eq!(notes.as_array().unwrap().len(), 1);
             assert_eq!(notes[0]["pitch"], 73);
+            let pressure = &notes[0]["mpe"]["pressure"];
+            assert_eq!(pressure.as_array().unwrap().len(), 2);
+            assert_eq!(pressure[1], 0.75);
+            let controllers = recorded["tracks"][index]["sessionSlots"][0]["controllers"]
+                .as_array()
+                .unwrap();
+            let cc = controllers.iter().find(|c| c["ctl"] == 11).unwrap();
+            assert_eq!(cc["values"], json!([1.0]));
+            assert_eq!(controllers.len(), if index == 0 { 1 } else { 2 });
         }
+        let lane = &recorded["tracks"][0]["automation"][0];
+        assert!(
+            lane["points"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["value"] == 1.0)
+        );
         let slot = &recorded["tracks"][1]["sessionSlots"][0];
         assert_eq!(slot["scene"], 1);
         let sample = Path::new(slot["audio"]["sample"].as_str().unwrap());
@@ -1338,6 +1400,17 @@ mod tests {
                 .frames,
             vec![[0.25; 2]; 2_048]
         );
+        let saved = root.path().join("retry.nota");
+        ndms_storage::save_as(session.document(), &saved).unwrap();
+        let reopened = ProjectDocument::open(&saved).unwrap();
+        for index in [0, 2] {
+            let track = &reopened.manifest()["tracks"][index];
+            assert_eq!(
+                track["sessionSlots"],
+                recorded["tracks"][index]["sessionSlots"]
+            );
+            assert_eq!(track["automation"], recorded["tracks"][index]["automation"]);
+        }
         session.undo(session.stamp()).unwrap();
         assert_eq!(session.document().manifest(), document.manifest());
         assert!(!session.can_undo());
