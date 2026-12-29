@@ -179,6 +179,83 @@ impl Controls<'_, '_> {
         });
     }
 
+    pub(super) fn filters(
+        &mut self,
+        ui: &mut Ui,
+        params: &[Parameter],
+        patch: &Patch,
+        spectrum: Option<(f64, &[f32])>,
+    ) {
+        let Some(
+            [
+                mode,
+                cutoff,
+                resonance,
+                spacing,
+                amount,
+                tracking,
+                compensate,
+            ],
+        ) = params.get(39..46)
+        else {
+            return;
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("Dual ladder · 24 dB/oct");
+            self.options(ui, mode);
+            patch.indicator(ui, &[I(10)]);
+            patch.indicator(ui, &[I(11)]);
+        });
+        crate::devices_editor::filter_graph::show(
+            ui,
+            self.card,
+            self.chain,
+            params,
+            self.commands,
+            spectrum,
+        );
+        ui.horizontal_wrapped(|ui| {
+            self.field(ui, cutoff, "Cutoff");
+            self.field(ui, resonance, "Reso");
+            self.field(ui, spacing, "Spacing");
+            self.field(ui, amount, "Envelope");
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(theme::secondary("Keytrack"));
+            self.options(ui, tracking);
+            self.toggle(ui, compensate, "Bass comp");
+        });
+    }
+
+    pub(super) fn envelopes(&mut self, ui: &mut Ui, params: &[Parameter], scope: &[f32]) {
+        for (title, start, curve) in [("Filter", 46, 145), ("Amplitude", 50, 148)] {
+            let (Some(adsr), Some([decay, release, shape])) =
+                (params.get(start..start + 4), params.get(curve..curve + 3))
+            else {
+                return;
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(title);
+                self.options(ui, shape);
+                for (label, p) in ["A", "D", "S", "R"].into_iter().zip(adsr) {
+                    self.field(ui, p, label);
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                self.field(ui, decay, "Decay curve");
+                self.field(ui, release, "Release curve");
+            });
+        }
+        crate::devices_editor::envelope::show(
+            ui,
+            self.card,
+            self.chain.session.stamp(),
+            params,
+            self.commands,
+            scope,
+        );
+    }
+
     pub(super) fn set(&mut self, p: &Parameter, value: f64) {
         if (p.value() - value).abs() > 1e-7 {
             self.commands.push(Command::SetDeviceParameter {

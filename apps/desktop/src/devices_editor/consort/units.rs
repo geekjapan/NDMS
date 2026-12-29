@@ -29,7 +29,7 @@ impl Scale {
             Self::Feet => FEET[(raw * 4.).round() as usize].into(),
             Self::Signed(max, unit, precision) => {
                 let v = (raw * 2. - 1.) * max;
-                let space = if unit.is_empty() { "" } else { " " };
+                let space = if matches!(unit, "" | "%") { "" } else { " " };
                 if v.abs() < 0.005 {
                     format!("{:.precision$}{space}{unit}", 0.)
                 } else {

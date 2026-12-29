@@ -426,6 +426,8 @@ impl Default for State {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Panel {
     Oscillators,
+    Filters,
+    Envelopes,
     Sequencer,
 }
 
@@ -496,6 +498,7 @@ pub(super) fn show(
     params: &[Parameter],
     commands: &mut Vec<Command>,
     scope: &[f32],
+    spectrum: Option<(f64, &[f32])>,
 ) {
     let Some(patch) = Patch::read(params) else {
         return;
@@ -523,6 +526,8 @@ pub(super) fn show(
         voices(ui, scope);
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut state.panel, Panel::Oscillators, "Osc · Mix");
+            ui.selectable_value(&mut state.panel, Panel::Filters, "Filters");
+            ui.selectable_value(&mut state.panel, Panel::Envelopes, "Env");
             ui.selectable_value(&mut state.panel, Panel::Sequencer, "Sequencer");
             ui.toggle_value(&mut state.voicing, "Voice / Output");
         });
@@ -534,12 +539,15 @@ pub(super) fn show(
         if state.voicing {
             ui.push_id(stamp.revision, |ui| controls.voicing(ui, params, scope));
         }
-        if state.panel == Panel::Sequencer {
-            sequence::show(ui, &mut controls, params, &mut state, scope);
-        } else {
+        if state.panel != Panel::Sequencer {
             state.interaction.paint = None;
             state.interaction.pitch = None;
-            controls.oscillators(ui, params, &patch);
+        }
+        match state.panel {
+            Panel::Oscillators => controls.oscillators(ui, params, &patch),
+            Panel::Filters => controls.filters(ui, params, &patch, spectrum),
+            Panel::Envelopes => controls.envelopes(ui, params, scope),
+            Panel::Sequencer => sequence::show(ui, &mut controls, params, &mut state, scope),
         }
         let previous = state.view;
         ui.horizontal_wrapped(|ui| {

@@ -225,6 +225,83 @@ fn f1257_narrow_oscillator_drag_commits_once_and_cancels_after_revision() {
     );
 }
 
+#[test]
+fn f1257_dual_ladder_uses_tenths_for_resonance_and_octaves_for_spacing() {
+    use crate::devices_editor::effect_panel::tests::key;
+    let mut h = Harness::new(780.);
+    assert!(h.press("Filters").is_empty());
+    h.edit("HP/LP ser", "filtmode", 0.);
+    h.edit("HP/LP st", "filtmode", 1.);
+    h.edit("LP/LP st", "filtmode", 0.5);
+    h.edit("Bass comp", "basscomp", 1.);
+    h.edit("0", "kbdtrk", 0.);
+    h.type_edit("+0.5 oct", "-1.5 oct", "spacing", 0.25);
+    h.type_edit("+3.2", "-5", "fenvamt", 0.25);
+    let (frame, _) = h.frame(vec![]);
+    let plot = frame
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Rect(r)
+                if r.fill == theme::WELL && (r.rect.height() - 104.).abs() < 0.1 =>
+            {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert!(h.frame(alt_click(plot.center())).1.is_empty());
+    for (id, text, expected) in [("cutoff", "2 kHz", 2. / 3.), ("reso", "6.5", 0.65)] {
+        h.frame(vec![]);
+        assert!(h.ctx.wants_keyboard_input());
+        assert!(h.frame(vec![Event::Text(text.into())]).1.is_empty());
+        let edits = h.frame(key(egui::Key::Tab, Modifiers::NONE)).1;
+        h.check_edit(edits, id, expected);
+    }
+    h.frame(vec![]);
+    h.frame(key(egui::Key::Escape, Modifiers::NONE));
+    let (frame, _) = h.frame(vec![]);
+    position(&frame, "2.0 kHz");
+    position(&frame, "6.5");
+    let before = instrument_values(&h.session);
+    let edits = h.drag(
+        plot.center(),
+        plot.center() + egui::vec2(plot.width() / 4., plot.height() / 4.),
+    );
+    assert_eq!(edits.len(), 2);
+    h.apply(&edits);
+    let after = instrument_values(&h.session);
+    assert!((after[parameter_index("cutoff")] - 0.75).abs() < 1e-5);
+    assert!((after[parameter_index("reso")] - 0.25).abs() < 1e-5);
+    h.session.undo(h.session.stamp()).unwrap();
+    assert_eq!(instrument_values(&h.session), before);
+    h.session.redo(h.session.stamp()).unwrap();
+    assert_eq!(instrument_values(&h.session), after);
+}
+
+#[test]
+fn f1257_contours_keep_separate_shape_times_levels_and_live_handles() {
+    let mut h = Harness::new(780.);
+    assert!(h.press("Env").is_empty());
+    h.edit("Lin", "fenvexp", 0.);
+    h.type_edit("1.0 ms", "100 ms", "fattack", 0.5);
+    h.type_edit("1.0 ms", "10 s", "aattack", 1.);
+    h.type_edit("40%", "25%", "fsustain", 0.25);
+    h.type_edit("85%", "60%", "asustain", 0.6);
+    h.type_edit("0%", "−50%", "fdcurve", 0.25);
+    let (frame, _) = h.frame(vec![]);
+    position(&frame, "Filter envelope");
+    position(&frame, "Amplitude envelope");
+    assert_eq!(
+        frame
+            .shapes
+            .iter()
+            .filter(|s| matches!(&s.shape, egui::Shape::Circle(c) if (c.radius - 3.5).abs() < 0.01))
+            .count(),
+        6
+    );
+}
+
 struct Harness {
     session: ProjectSession,
     editor: DeviceEditor,
