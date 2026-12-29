@@ -267,6 +267,7 @@ pub(crate) fn remap_tracks(
         .ok_or(SessionError::InvalidEdit(
             "cannot remap controller overrides",
         ))?;
+    let mut removed = false;
     for key in ["pin", "unbind"] {
         if let Some(rows) = file.get_mut(key).and_then(Value::as_array_mut) {
             rows.retain_mut(|row| {
@@ -279,6 +280,7 @@ pub(crate) fn remap_tracks(
                     return true;
                 };
                 let Some(Some(new)) = positions.get(old as usize) else {
+                    removed = true;
                     return false;
                 };
                 target["track"] = json!(new);
@@ -286,6 +288,8 @@ pub(crate) fn remap_tracks(
             });
         }
     }
-    document.prune_empty_controller_overrides();
+    if removed {
+        document.prune_empty_controller_overrides();
+    }
     Ok(())
 }
