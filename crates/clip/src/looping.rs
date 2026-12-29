@@ -13,7 +13,7 @@ use crate::{
     retained::Retained, setting, validate_frame, warp::WarpPlayback,
 };
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct LoopPlayback {
     timing: Clock,
     source_clock: SourceClock,
@@ -28,14 +28,14 @@ pub(crate) struct LoopPlayback {
     pub(crate) beat_extent: Option<Range<f64>>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Clock {
     tempo: ClipTempo,
     sample_rate: f64,
     flat_spb: Option<f64>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum SourceClock {
     Project {
         anchor_beat: f64,
@@ -49,7 +49,7 @@ enum SourceClock {
     },
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Region {
     begin: f64,
     period: f64,
@@ -64,7 +64,7 @@ struct Occurrence {
     source_begin: f64,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum Source {
     Varispeed {
         frames: Range<f64>,

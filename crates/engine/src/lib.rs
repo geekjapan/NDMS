@@ -1149,6 +1149,13 @@ impl Renderer {
                                 }
                             }
                             source if !preview && *arrangement_running => {
+                                if matches!(source, TrackSource::Clips(_))
+                                    && tempo.sample_phase() == 0.0
+                                    && let Some(hybrid) = hybrid
+                                    && hybrid.read_clips(index, start, frames)
+                                {
+                                    return;
+                                }
                                 source.process_audio(start, tempo.sample_phase(), frames)
                             }
                             _ => {}
@@ -1983,7 +1990,6 @@ impl Renderer {
             .iter()
             .filter_map(|track| match track {
                 TrackSource::Clips(clips) => Some(clips.as_slice()),
-                TrackSource::HybridClip(track) => Some(track.clips()),
                 _ => None,
             })
             .flatten()
@@ -2412,7 +2418,6 @@ impl Renderer {
 enum TrackSource {
     Clips(Vec<Clip>),
     ParallelAudio(parallel::Block),
-    HybridClip(parallel::HybridClip),
     Frozen {
         audio: prepare::FrozenAudio,
         latency: usize,
@@ -2430,7 +2435,6 @@ impl TrackSource {
                 }
             }
             Self::ParallelAudio(block) => block.copy_to(start, frames),
-            Self::HybridClip(source) => source.render(start, frames),
             Self::Frozen { audio, .. } => {
                 if let Ok(start) = usize::try_from(start)
                     && let Some(source) = audio.frames().get(start..)

@@ -22,7 +22,7 @@ use crate::{
     validate_frame,
 };
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum WarpPlayback {
     RePitch(WarpPlan),
     Deferred {
@@ -31,7 +31,7 @@ pub(crate) enum WarpPlayback {
         reversed: bool,
     },
     Cached {
-        samples: Vec<[f32; 2]>,
+        samples: Arc<Vec<[f32; 2]>>,
         start_frame: i64,
         reverse: bool,
     },
@@ -563,7 +563,7 @@ impl WarpPlayback {
                 reversed,
             },
             (None, Some(mode), source) => Self::Cached {
-                samples: stretch::render(source, channels, rate, pitch, mode, &plan)?,
+                samples: Arc::new(stretch::render(source, channels, rate, pitch, mode, &plan)?),
                 start_frame,
                 reverse: plan.cache_reversed(),
             },

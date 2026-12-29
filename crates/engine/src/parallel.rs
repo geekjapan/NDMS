@@ -22,7 +22,7 @@ pub use render_workers::RenderWorkers;
 
 #[path = "parallel_rt.rs"]
 pub(crate) mod realtime;
-pub(crate) use realtime::attached::{HybridClip, HybridLease};
+pub(crate) use realtime::attached::HybridLease;
 pub use realtime::attached::{HybridCounters, HybridObserver, HybridStatistics};
 pub use realtime::{
     AnticipativeControl, AnticipativeMissPolicy, AnticipativeRenderStatus, AnticipativeRenderer,

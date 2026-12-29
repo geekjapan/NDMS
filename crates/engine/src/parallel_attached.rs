@@ -102,7 +102,12 @@ impl HybridObserver {
 pub(crate) struct HybridLease {
     control: AnticipativeControl,
     counters: HybridCounters,
-    instrument_pages: Vec<Option<HybridClip>>,
+    sources: Vec<Option<CachedSource>>,
+}
+
+struct CachedSource {
+    slot: usize,
+    preview: bool,
 }
 
 impl HybridLease {
@@ -111,20 +116,29 @@ impl HybridLease {
             self.counters.invalidate();
         }
     }
+
+    pub(crate) fn swap_clip_preview(&mut self, index: usize, preview: &mut bool) {
+        if let Some(source) = &mut self.sources[index] {
+            std::mem::swap(&mut source.preview, preview);
+        }
+    }
+
+    fn source(&self, index: usize) -> Option<&PreparedTrack> {
+        let source = self.sources[index].as_ref()?;
+        (!source.preview && !self.control.shared.stopped.load(Ordering::Acquire))
+            .then(|| self.control.tracks[source.slot].as_ref())
+    }
+
     pub(crate) fn read_instrument(&self, index: usize, frame: u64, output: &mut [Frame]) {
-        let Some(Some(source)) = self.instrument_pages.get(index) else {
+        let Some(source) = self.source(index) else {
             return;
         };
-        source.shared.request.store(frame, Ordering::Release);
+        let shared = &self.control.shared;
+        shared.request.store(frame, Ordering::Release);
         let mut scratch = [[0.0; 2]; MIX_FRAMES];
         let scratch = &mut scratch[..output.len()];
         if matches!(
-            source.track.read_span(
-                frame,
-                scratch,
-                AnticipativeMissPolicy::Silence,
-                &source.shared
-            ),
+            source.read_span(frame, scratch, AnticipativeMissPolicy::Silence, shared),
             Readiness::Cached
         ) && output
             .iter()
@@ -132,29 +146,21 @@ impl HybridLease {
             .all(|(live, ahead)| live.map(f32::to_bits) == ahead.map(f32::to_bits))
         {
             output.copy_from_slice(scratch);
-            source.counters.0.hits.fetch_add(1, Ordering::Relaxed);
+            self.counters.0.hits.fetch_add(1, Ordering::Relaxed);
         } else {
-            source.counters.0.misses.fetch_add(1, Ordering::Relaxed);
+            self.counters.0.misses.fetch_add(1, Ordering::Relaxed);
         }
     }
-}
 
-pub(crate) struct HybridClip {
-    track: Arc<PreparedTrack>,
-    shared: Arc<Shared>,
-    counters: HybridCounters,
-}
-
-impl HybridClip {
-    pub(crate) fn clips(&self) -> &[ndms_clip::Clip] {
-        &self.track.clips
-    }
-
-    pub(crate) fn render(&self, frame: u64, output: &mut [Frame]) {
-        self.shared.request.store(frame, Ordering::Release);
-        let policy = if self.track.disk {
+    pub(crate) fn read_clips(&self, index: usize, frame: u64, output: &mut [Frame]) -> bool {
+        let Some(track) = self.source(index) else {
+            return false;
+        };
+        let shared = &self.control.shared;
+        shared.request.store(frame, Ordering::Release);
+        let policy = if track.disk {
             let end = frame.saturating_add(output.len() as u64);
-            for clip in &self.track.clips {
+            for clip in &track.clips {
                 if let Some((pages, window)) = clip.stream_window(frame..end) {
                     pages.request(window, false);
                 }
@@ -163,7 +169,7 @@ impl HybridClip {
         } else {
             AnticipativeMissPolicy::RenderAvailable
         };
-        let result = self.track.read_span(frame, output, policy, &self.shared);
+        let result = track.read_span(frame, output, policy, shared);
         match result {
             Readiness::Cached => {
                 self.counters.0.hits.fetch_add(1, Ordering::Relaxed);
@@ -173,10 +179,11 @@ impl HybridClip {
             }
             Readiness::Missing => {
                 output.fill([0.0; 2]);
-                super::mix_clips(&self.track.clips, frame, output);
                 self.counters.0.misses.fetch_add(1, Ordering::Relaxed);
+                return false;
             }
         }
+        true
     }
 }
 
@@ -224,15 +231,16 @@ impl Renderer {
             || self.session_audio.is_some()
             || self.session_clock_conflict
             || self.tempo.has_tempo_lane()
-            || self.modulation.is_some()
-            || tracks
-                .iter()
-                .any(|track| track["monitor"].as_bool() == Some(true))
         {
             return Ok(None);
         }
 
         let mut receives = vec![false; tracks.len()];
+        for &(_, index) in &self.hardware_monitor_routes {
+            if let Some(live) = receives.get_mut(index) {
+                *live = true;
+            }
+        }
         for track in tracks {
             if let Some(target) = track["mainOutput"]
                 .as_u64()
@@ -250,10 +258,12 @@ impl Renderer {
             .filter(|&(index, (source, track))| {
                 !receives[index]
                     && track["armed"].as_bool() != Some(true)
+                    && track["monitor"].as_bool() != Some(true)
+                    && self.silent_monitor_inputs.binary_search(&index).is_err()
                     && (matches!(source, TrackSource::Clips(clips) if !clips.is_empty()
                         && clips.iter().all(ndms_clip::Clip::supports_lookahead))
                         // Keep MIDI route sources live so the receiver follows current events.
-                        || (instrument_eligible(source, track)
+                        || (self.modulation.is_none() && instrument_eligible(source, track)
                             && !self
                                 .midi
                                 .as_ref()
@@ -271,8 +281,8 @@ impl Renderer {
         let workers = preferred.min(eligible.len());
         let mut lanes = (0..workers).map(|_| Vec::new()).collect::<Vec<_>>();
         for (selected, &index) in eligible.iter().enumerate() {
-            let source = match &mut self.tracks[index] {
-                TrackSource::Clips(clips) => CacheSource::Clips(index, std::mem::take(clips)),
+            let source = match &self.tracks[index] {
+                TrackSource::Clips(clips) => CacheSource::Clips(index, clips.clone()),
                 TrackSource::Instrument(_) => {
                     let Ok(renderer) = Renderer::prepare(project, self.sample_rate) else {
                         continue;
@@ -292,18 +302,12 @@ impl Renderer {
             let ready_frames = LOOKAHEAD - (frame % MIX_FRAMES as u64) as usize;
             control.wait_until_ready(frame, ready_frames, Duration::from_secs(5))?;
         }
-        let mut instrument_pages = (0..tracks.len()).map(|_| None).collect::<Vec<_>>();
-        for track in &control.tracks {
-            let pages = HybridClip {
-                track: Arc::clone(track),
-                shared: Arc::clone(&control.shared),
-                counters: counters.clone(),
-            };
-            if matches!(self.tracks[track.index], TrackSource::Instrument(_)) {
-                instrument_pages[track.index] = Some(pages);
-            } else {
-                self.tracks[track.index] = TrackSource::HybridClip(pages);
-            }
+        let mut sources = (0..tracks.len()).map(|_| None).collect::<Vec<_>>();
+        for (slot, track) in control.tracks.iter().enumerate() {
+            sources[track.index] = Some(CachedSource {
+                slot,
+                preview: false,
+            });
         }
         let observer = HybridObserver {
             shared: Arc::clone(&control.shared),
@@ -314,7 +318,7 @@ impl Renderer {
         self.hybrid = Some(HybridLease {
             control,
             counters,
-            instrument_pages,
+            sources,
         });
         Ok(Some(observer))
     }
@@ -391,22 +395,7 @@ impl Renderer {
     }
 
     pub fn disable_device_hybrid(&mut self) {
-        let Some(lease) = self.hybrid.take() else {
-            return;
-        };
-        drop(lease);
-        for track in &mut self.tracks {
-            if matches!(track, TrackSource::HybridClip(_)) {
-                let TrackSource::HybridClip(audio) = std::mem::replace(track, TrackSource::Silent)
-                else {
-                    unreachable!("attached audio source");
-                };
-                let Ok(prepared) = Arc::try_unwrap(audio.track) else {
-                    unreachable!("the retired workers no longer own the audio source");
-                };
-                *track = TrackSource::Clips(prepared.clips);
-            }
-        }
+        self.hybrid = None;
     }
 
     pub(super) fn render_hybrid_instrument(
