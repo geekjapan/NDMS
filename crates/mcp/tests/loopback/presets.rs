@@ -126,6 +126,34 @@ fn library_presets_edit_real_devices_and_undo_tag_and_sound() {
     assert_eq!(patch[1], 0.55);
 }
 
+/// PresetService.cs:191-200 loads the notes and motion of a sequence with its controls.
+#[test]
+fn a_twin_sequence_preset_brings_its_notes_and_motion() {
+    let mut server =
+        McpServer::start_with_toolsets(0, Toolsets::parse("library,instruments").unwrap()).unwrap();
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    owner(&mut server, &mut session, |client| {
+        let initial = client.tool("get_overview", json!({}), None);
+        let created = client.tool(
+            "apply_factory_preset",
+            json!({"id":"twin/Morph Sequence","targetTrackId":0}),
+            Some(recent(&initial)),
+        );
+        assert_eq!(result(&created), "");
+        let track =
+            result(&client.tool("get_overview", json!({}), None))["tracks"][0]["id"].clone();
+        let pattern = result(&client.tool("get_twin_pattern", json!({"trackId":track}), None));
+        assert_eq!(pattern["sequencerOn"], true, "{pattern}");
+        assert_eq!(pattern["length"], 8, "{pattern}");
+        assert_eq!(pattern["rows"][2], "G3:100:70%", "{pattern}");
+        assert_eq!(
+            pattern["motionLanes"].as_array().unwrap().len(),
+            1,
+            "{pattern}"
+        );
+    });
+}
+
 #[test]
 fn library_presets_use_only_published_references_and_owner_approved_writes() {
     let mut session = ProjectSession::new(ProjectDocument::new());

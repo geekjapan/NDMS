@@ -1649,6 +1649,45 @@ fn f1613_external_instrument_drag_layers_over_empty_and_populated_racks_without_
     }
 }
 
+/// PresetService.cs:191-200 loads the notes and motion of a sequence in a chain too.
+#[test]
+fn a_twin_sequence_dropped_on_a_rack_brings_its_notes() {
+    use ndms_instruments::twin_authoring::TwinProgram;
+    let ctx = context();
+    let mut app = desktop(
+        &ctx,
+        json!({"formatVersion":39,"tracks":[{"type":1,"name":"Layers","instrument":{"kind":3}}]}),
+        Tab::Instruments,
+    );
+    app.view = View::Session;
+    let track = session(&app).track_id(0).unwrap();
+    let rack = session(&app)
+        .device_id(track, DeviceKind::Instrument, 0)
+        .unwrap();
+    let before = session(&app).document().manifest().clone();
+    search(&ctx, &mut app, "Morph Seq");
+    let output = desktop_draw(&ctx, &mut app, Vec::new());
+    let source = text_position(&output, "Morph Sequence").unwrap();
+    let slot = bounds(&output, "Edit slot on Layers in scene 1").center();
+    drop(&ctx, &mut app, source, slot);
+    let state = session(&app).rack_state(rack).unwrap();
+    let chain = &state.chains.last().unwrap().instrument;
+    assert_eq!(chain.kind, 18);
+    let program = TwinProgram::read(chain.payload.bytes()).unwrap();
+    let preset = ndms_session::preset::factory_catalog()
+        .iter()
+        .find(|preset| preset.id == "twin/Morph Sequence")
+        .unwrap();
+    assert_eq!(
+        Some(&program.preset_patterns().unwrap()),
+        preset.patch(true).unwrap().twin_patterns()
+    );
+    let pattern = program.pattern(0).unwrap();
+    assert!(pattern.sequencer_on && !pattern.motion.is_empty());
+    app.dispatch(Action::Undo, &ctx);
+    assert_eq!(session(&app).document().manifest(), &before);
+}
+
 #[test]
 fn f1613_external_instrument_dropped_on_a_rack_lane_starts_an_unapproved_track() {
     for kind in [3, 4] {
