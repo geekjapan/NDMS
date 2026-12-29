@@ -2163,6 +2163,21 @@ impl AudioEndpoint {
                     peak = [0.0; 2];
                     break;
                 }
+                if routes.cue.is_some() {
+                    let bus = &mut cue[..frames.len()];
+                    for sample in bus.as_flattened_mut() {
+                        *sample = if sample.is_finite() {
+                            sample.clamp(-1.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                    }
+                    self.active
+                        .as_mut()
+                        .expect("active graph")
+                        .renderer
+                        .observe_device_cue(bus);
+                }
                 let mut interleaved = chunk.chunks_exact_mut(channels);
                 for (i, (&frame, device_frame)) in frames.iter().zip(&mut interleaved).enumerate() {
                     device_frame.fill(silence);
@@ -2699,12 +2714,13 @@ impl AudioEndpoint {
             }
             if let Some((destination, gain)) = click_output {
                 use ndms_engine::ClickDestination;
+                let cue_gain = graph.renderer.cue_gain();
                 for (index, frame) in prefix.iter_mut().enumerate() {
                     *frame = frame.map(|sample| sample * gain);
                     if destination != ClickDestination::Main
                         && let Some(cue) = &mut cue_prefix
                     {
-                        cue[index] = *frame;
+                        cue[index] = frame.map(|sample| sample * cue_gain);
                     }
                     if destination == ClickDestination::Cue {
                         *frame = [0.0; 2];
@@ -2721,9 +2737,6 @@ impl AudioEndpoint {
                 self.mix_count_in_preview(prefix, cue_prefix.as_deref_mut(), source.as_deref_mut());
             }
             sanitize_and_measure(prefix, peak);
-            if let Some(cue) = cue_prefix {
-                sanitize_and_measure(cue, &mut [0.0; 2]);
-            }
             if let Some(hook) = monitor.as_deref_mut() {
                 hook(stamp, position, false, prefix);
                 sanitize_and_measure(prefix, &mut [0.0; 2]);
@@ -2884,9 +2897,6 @@ impl AudioEndpoint {
                 .render(&graph.renderer, frames, cue.as_deref_mut());
         }
         sanitize_and_measure(frames, peak);
-        if let Some(cue) = cue {
-            sanitize_and_measure(cue, &mut [0.0; 2]);
-        }
     }
 
     fn run_renderer(

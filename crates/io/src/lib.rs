@@ -1088,6 +1088,9 @@ fn callback_cpu_clock_is_monotonic_and_reports_real_work() {
 }
 
 #[cfg(test)]
+mod cue_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
