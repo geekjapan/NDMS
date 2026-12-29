@@ -360,3 +360,62 @@ fn f0142_saved_loop_keeps_held_midi_and_arp_phase_across_render_blocks() {
         }
     }
 }
+
+// Nota paints a live loop in AccentBright and a switched-off brace in TextTertiary
+// (ArrangementView.cs:3681-3688, themes/studio-dark.json and studio-light.json).
+#[test]
+fn f0142_the_loop_wears_the_bright_accent_and_a_switched_off_brace_the_tertiary_text() {
+    use crate::theme::{Accent, Appearance, ColorMode, apply_appearance};
+    let dark = [
+        Color32::from_rgb(0xFF, 0xB5, 0x47),
+        Color32::from_rgb(0x92, 0x96, 0x9D),
+    ];
+    let light = [
+        Color32::from_rgb(0xC4, 0x6A, 0x00),
+        Color32::from_rgb(0x65, 0x69, 0x6F),
+    ];
+    // A chosen accent has no bright shade of its own here.
+    let sky = [Color32::from_rgb(0x43, 0xA8, 0xDE), dark[1]];
+    for (color_mode, accent, [live, off]) in [
+        (ColorMode::Dark, Accent::Orange, dark),
+        (ColorMode::Light, Accent::Orange, light),
+        (ColorMode::Dark, Accent::Sky, sky),
+    ] {
+        let mut ui = Harness::new(fixture(), 4);
+        ui.app.settings.current.appearance = Appearance {
+            color_mode,
+            accent,
+            ..Default::default()
+        };
+        apply_appearance(&ui.ctx, false, ui.app.settings.current.appearance);
+        for enabled in [true, false] {
+            let command = Command::SetLoop {
+                enabled,
+                start_beat: 1.,
+                end_beat: 3.,
+            };
+            let session = &mut ui.app.workspace.as_mut().unwrap().session;
+            session.apply(session.stamp(), &[command]).unwrap();
+            let output = ui.frame(vec![], Modifiers::NONE);
+            let fills = |ink: Color32| {
+                output
+                    .shapes
+                    .iter()
+                    .filter(|s| matches!(&s.shape, Shape::Rect(r) if r.fill == ink && r.rect.width() == 96.))
+                    .count()
+            };
+            let edges = |ink: Color32| {
+                output
+                    .shapes
+                    .iter()
+                    .filter(|s| matches!(&s.shape, Shape::LineSegment { stroke, .. } if stroke.color == ink))
+                    .count()
+            };
+            let ink = if enabled { live } else { off };
+            assert_eq!(fills(ink.linear_multiply(0.26)), 1);
+            assert_eq!(fills(ink.linear_multiply(0.10)), usize::from(enabled));
+            assert_eq!(edges(ink.linear_multiply(0.8)), 2);
+            assert_eq!(edges(ink.linear_multiply(0.32)), 2 * usize::from(enabled));
+        }
+    }
+}
