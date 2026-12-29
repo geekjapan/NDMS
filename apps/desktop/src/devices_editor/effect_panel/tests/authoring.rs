@@ -631,7 +631,7 @@ fn prism_holds_each_peak_for_one_and_a_half_seconds_and_clears_missing_data() {
     assert!(lines(2.8, &silence).is_empty());
 }
 
-fn field(ui: &Editor, name: &str) -> String {
+fn area(ui: &Editor, name: &str) -> Rect {
     let nodes = ui
         .frame(vec![])
         .0
@@ -644,10 +644,14 @@ fn field(ui: &Editor, name: &str) -> String {
         .find(|(_, node)| node.label() == Some(name) && node.supports_action(Action::SetValue))
         .unwrap_or_else(|| panic!("missing {name}"));
     let bounds = node.bounds().unwrap();
-    let area = egui::Rect::from_min_max(
+    Rect::from_min_max(
         egui::pos2(bounds.x0 as f32, bounds.y0 as f32),
         egui::pos2(bounds.x1 as f32, bounds.y1 as f32),
-    );
+    )
+}
+
+fn field(ui: &Editor, name: &str) -> String {
+    let area = area(ui, name);
     let shapes = ui.frame(vec![]).0.shapes;
     shapes
         .iter()
@@ -903,5 +907,131 @@ fn panels_fit_from_the_inspector_to_a_wide_window() {
                 assert!(graph.right() <= width, "{kind} {label} {width}: {graph:?}");
             }
         }
+    }
+}
+
+/// Nota's cards write each step of a drag to the engine (EffectCardEditing.cs:36-39), so a held
+/// control is heard before its release. A release keeps the value that was heard as one edit,
+/// and Escape on a graph brings the saved sound back.
+#[test]
+fn dragging_filter_forge_and_prism_controls_changes_rolling_audio_until_release_or_escape() {
+    // Graphs by tab, numbers by name.
+    for (kind, tab, number) in [
+        (7, Some("Filter"), None),
+        (7, None, Some("Gain")),
+        (17, None, None),
+        (17, None, Some("Out dB")),
+        (21, Some("Band detail"), None),
+        (21, None, Some("Output dB")),
+    ] {
+        let name = format!("{kind} {tab:?} {number:?}");
+        let mut ui = Editor::new(kind);
+        // One tone feeds the insert and the key track that Auto Filter and Prism listen to.
+        let tone: Vec<_> = (0..120_000)
+            .map(|i| {
+                let phase = std::f32::consts::TAU * 1517. * i as f32 / 48_000.;
+                [phase.sin() * 0.5; 2]
+            })
+            .collect();
+        for sample in ["in", "key"] {
+            let fresh = ui._dir.path().join("tone.wav");
+            ndms_media::Audio {
+                sample_rate: 48_000,
+                frames: tone.clone(),
+            }
+            .write_wav(&fresh)
+            .unwrap();
+            let used = format!("test.nota/samples/{sample}.wav");
+            fs::rename(fresh, ui._dir.path().join(used)).unwrap();
+        }
+        let stamp = ndms_realtime::GraphStamp {
+            generation: ui.song.stamp().generation,
+            revision: ui.song.stamp().revision,
+        };
+        let renderer = ndms_engine::Renderer::prepare(ui.song.document(), 48_000).unwrap();
+        let (mut control, mut audio) = ndms_realtime::connect(renderer, stamp);
+        control.play();
+        // Half a second lets every detector settle. The level is read over its last 4,096 frames.
+        let mut play = || {
+            let mut block = [[0.; 2]; 128];
+            let mut energy = 0.;
+            for i in 0..188 {
+                audio.process(&mut block);
+                if i >= 156 {
+                    energy += block
+                        .iter()
+                        .map(|frame| f64::from(frame[0]).powi(2))
+                        .sum::<f64>();
+                }
+            }
+            (energy / 4096.).sqrt()
+        };
+        if let Some(tab) = tab {
+            ui.tab(tab);
+        }
+        let start = match number {
+            Some(number) => area(&ui, number).center(),
+            None => {
+                let output = ui.frame(vec![]).0;
+                let graph = plot(&output);
+                // Prism's upper threshold is its filled handle. The others take any point.
+                let handle = output.shapes.iter().find_map(|entry| match &entry.shape {
+                    Shape::Circle(circle)
+                        if graph.contains(circle.center)
+                            && circle.fill != egui::Color32::TRANSPARENT =>
+                    {
+                        Some(circle.center)
+                    }
+                    _ => None,
+                });
+                handle.filter(|_| kind == 21).unwrap_or(graph.center())
+            }
+        };
+        let end = start + egui::vec2(-70., 60.);
+        let baseline = play();
+        let mut heard = Vec::new();
+        for events in [
+            vec![Event::PointerMoved(start), button(start, true)],
+            vec![Event::PointerMoved(start + (end - start) * 0.5)],
+            vec![Event::PointerMoved(end)],
+        ] {
+            assert!(ui.frame(events).1.is_empty(), "{name}");
+            heard = take_effect_previews(&ui.ctx, &ui.song);
+            assert!(control.preview_effect_parameters(stamp, &heard));
+        }
+        let held = play();
+        assert!(baseline > 0.05, "{name}: {baseline}");
+        assert!(
+            (held / baseline - 1.).abs() > 0.05,
+            "{name}: {baseline} stays {held} with {heard:?}"
+        );
+        if number.is_some() {
+            let before = ui.song.document().manifest().clone();
+            let edits = ui.frame(vec![button(end, false)]).1;
+            let [(_, index, value)] = heard[..] else {
+                panic!("{name}: {heard:?}");
+            };
+            assert!(take_effect_previews(&ui.ctx, &ui.song).is_empty());
+            ui.apply(edits, index as usize, f64::from(value));
+            assert_ne!(ui.song.document().manifest(), &before, "{name}");
+            ui.song.undo(ui.song.stamp()).unwrap();
+            assert_eq!(ui.song.document().manifest(), &before, "{name}");
+            continue;
+        }
+        assert!(
+            ui.frame(key(egui::Key::Escape, Modifiers::NONE))
+                .1
+                .is_empty(),
+            "{name}"
+        );
+        let touches = take_effect_previews(&ui.ctx, &ui.song);
+        assert!(control.preview_effect_parameters(stamp, &touches));
+        let restored = play();
+        assert!(
+            (restored / baseline - 1.).abs() < 0.01,
+            "{name}: {baseline} comes back as {restored}"
+        );
+        assert!(ui.frame(vec![button(end, false)]).1.is_empty(), "{name}");
+        assert!(!ui.song.can_undo(), "{name}");
     }
 }

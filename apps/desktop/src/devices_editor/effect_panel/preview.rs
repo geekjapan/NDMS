@@ -19,7 +19,7 @@ pub(crate) fn take_effect_previews(ctx: &Context, session: &ProjectSession) -> V
 
 impl Panel<'_> {
     pub(super) fn preview(&self, index: usize, value: f64) {
-        if !matches!(super::kind(self.card), Some(1 | 3 | 11))
+        if !matches!(super::kind(self.card), Some(1 | 3 | 7 | 11 | 17 | 21))
             || self.card.value["bypassed"] == true
             || crate::record::parameters::graph_recording(&self.ctx, self.stamp)
         {
