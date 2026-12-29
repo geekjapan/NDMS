@@ -270,7 +270,7 @@ fn a_card_size_change_keeps_the_note_and_the_sound() {
         let [changed, plain] = [true, false].map(|change| {
             let e = nota_engine_create();
             let track = crate::track_instrument::nota_engine_add_empty_instrument_track(e);
-            let set = nota_track_set_builtin_instrument(e, track, kind as i32);
+            let set = nota_track_set_builtin_instrument(e, track, kind);
             assert_eq!(set, NotaResult::Ok, "{kind}");
             assert_eq!(nota_track_note_on(e, track, 60, 0.9), NotaResult::Ok);
             let mut pcm = vec![0.0; 1024 * 16];

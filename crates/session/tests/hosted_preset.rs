@@ -43,11 +43,9 @@ fn f1706_hosted_preset_inserts_dormant_and_reloads_only_the_exact_card() {
             ]
         };
         let stamp = session.stamp();
-        for invalid in [vec![]] {
-            assert!(session.apply(stamp, &create(&invalid)).is_err());
-            assert_eq!(session.stamp(), stamp);
-            assert_eq!(session.document().manifest(), &before);
-        }
+        assert!(session.apply(stamp, &create(&[])).is_err());
+        assert_eq!(session.stamp(), stamp);
+        assert_eq!(session.document().manifest(), &before);
         let first = [0, 128, 254];
         let second = [255, 1, 0, 127];
         session.apply(stamp, &create(&first)).unwrap();

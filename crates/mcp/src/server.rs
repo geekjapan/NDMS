@@ -2143,7 +2143,7 @@ async fn handle_request(request: Request<Incoming>, state: HttpState) -> Reply {
         }
         protocol::Dispatch::Project(mut call) => {
             if let Some(preset) = call.factory_mosaic() {
-                call.mosaic = render_mosaic(preset).await;
+                call.mosaic = render_mosaic(preset).await.map(Box::new);
                 if call.mosaic.is_none() {
                     return empty(StatusCode::INTERNAL_SERVER_ERROR);
                 }

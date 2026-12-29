@@ -62,7 +62,7 @@ pub(crate) struct Call {
     pub expected: Option<Stamp>,
     transfer_catalog: Option<std::sync::Arc<crate::plugin_tools::PluginPublication>>,
     /// The samples of the factory Mosaic sound in `factory_mosaic`, rendered before queueing.
-    pub mosaic: Option<PreparedFactoryMosaicPreset>,
+    pub mosaic: Option<Box<PreparedFactoryMosaicPreset>>,
     toolsets: Toolsets,
 }
 
@@ -654,7 +654,7 @@ impl Call {
                             &self.arguments,
                             session,
                             stamp,
-                            self.mosaic,
+                            self.mosaic.map(|sound| *sound),
                         )
                     }
                     Some(stamp) if stamp == session.stamp() => tools::edit(

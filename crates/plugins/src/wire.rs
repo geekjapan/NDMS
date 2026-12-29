@@ -338,7 +338,7 @@ mod tests {
     #[test]
     fn f2252_only_plugin_states_may_exceed_the_message_size() {
         let id = PluginId::Vst2(42);
-        let bytes: Vec<u8> = (0..1_000_000u32).map(|i| (i * 31 >> 3) as u8).collect();
+        let bytes: Vec<u8> = (0..1_000_000u32).map(|i| ((i * 31) >> 3) as u8).collect();
         let state = PluginState::from_bytes(id, bytes.clone()).unwrap();
         let mut frame = Vec::new();
         write(&mut frame, &Request::RestoreState(state.clone())).unwrap();
