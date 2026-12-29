@@ -538,6 +538,8 @@ fn f1748_a_long_list_lays_out_only_the_rows_in_view() {
                 data: None,
             },
         )]);
+        // The row takes the arrow keys from the frame after it gains the focus.
+        studio.frame(Vec::new());
         node
     };
     let output = studio.frame(Vec::new());

@@ -1426,8 +1426,10 @@ fn device_row(
     let size = egui::vec2(width.max(0.0), 20.0);
     if !ui.is_rect_visible(egui::Rect::from_min_size(ui.cursor().min, size)) {
         // Like the virtual list of Nota, a row outside the view costs no text layout. It still
-        // takes the focus, so that the keys and a screen reader reach every row.
-        let response = ui.allocate_response(size, egui::Sense::click_and_drag());
+        // takes the focus, so that the keys and a screen reader reach every row. It is placed as
+        // the button below is, so its id, and with it the focus, stays when it comes into view.
+        let sense = egui::Sense::click_and_drag();
+        let response = ui.add_sized(size, |ui: &mut Ui| ui.allocate_response(size, sense));
         response.widget_info(|| {
             // The words that the row shows in the view.
             let label = match stage {
