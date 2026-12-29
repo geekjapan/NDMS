@@ -1617,6 +1617,37 @@ impl Language {
             "Switch between bars and time" => "小節表示と時間表示を切り替え",
             "bars" => "小節",
             "time" => "時間",
+            "count-in" => "カウントイン",
+            "Master" => "マスター",
+            "Master volume" => "マスター音量",
+            "Piano roll" => "ピアノロール",
+            "Audio playback from disk or memory" => "ディスクまたはメモリからのオーディオ再生",
+            "Project version history" => "プロジェクトの版履歴",
+            "Command palette" => "コマンドパレット",
+            "Options" => "オプション",
+            "Choose…" => "選択…",
+            "Snap" => "スナップ",
+            "Playhead beat" => "再生位置の拍",
+            "Hide mixer" => "ミキサーを隠す",
+            "Slot settings" => "スロットの設定",
+            "Reset XL editor height" => "XL エディターの高さをリセット",
+            "Routing graph" => "ルーティング図",
+            "Link tracks" => "トラックをリンク",
+            "Group" => "グループ",
+            "None" => "なし",
+            "Clear input" => "入力を解除",
+            "Selected device unavailable" => "選択したデバイスは利用できません",
+            "Move project to Trash?" => "プロジェクトをゴミ箱に移動しますか？",
+            "You can restore the project from Project Trash in the Projects tab." => {
+                "プロジェクトタブのプロジェクトのゴミ箱から復元できます。"
+            }
+            "Move to Trash" => "ゴミ箱に移動",
+            "The project's time-signature markers could not be loaded." => {
+                "プロジェクトの拍子マーカーを読み込めませんでした。"
+            }
+            "the project's time-signature markers could not be loaded and stay as saved" => {
+                "プロジェクトの拍子マーカーを読み込めないため、保存された内容を保ちます。編集はできません。"
+            }
             "Click" => "クリック",
             "Transport" => "トランスポート",
             "Auto-arm selected track" => "選択トラックを自動で録音待機",

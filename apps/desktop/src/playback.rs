@@ -939,6 +939,7 @@ pub struct Playback {
     pub(crate) superseded_strata: Option<SessionRequestId>,
     scene_snapshot: Option<scene_capture::Pending>,
     scene_clock: Option<scene_clock::Pending>,
+    count_in: Option<recording::SlotCountIn>,
     device_action: Option<device_actions::Pending>,
     slots: BTreeMap<usize, SlotState>,
     slot_cursor: usize,

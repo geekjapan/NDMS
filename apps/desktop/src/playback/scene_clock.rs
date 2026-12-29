@@ -318,6 +318,37 @@ mod tests {
     }
 
     #[test]
+    fn the_signature_outlasts_its_scene_until_a_hand_edit() {
+        let mut stage = Stage::playing(json!({"bpm": 120}));
+        stage.launch(1);
+        stage.scene_runs(1);
+        let heard = |stage: &Stage| {
+            let meter = stage.heard().session_meter;
+            meter.map_or(stage.saved().1, |meter| u64::from(meter.numerator))
+        };
+        assert_eq!((stage.saved().1, heard(&stage)), (3, 3));
+        stage.act(Action::Studio(StudioPlayback::ReturnToArrangement));
+        stage.run("the Arrangement", |app| {
+            app.playback
+                .snapshot
+                .is_some_and(|snapshot| !snapshot.session_slots_active)
+        });
+        assert_eq!((stage.saved().1, heard(&stage)), (3, 3));
+
+        stage.launch(1);
+        stage.scene_runs(1);
+        stage.act(Action::Commands(vec![Command::SetTimeSignature {
+            numerator: 5,
+            denominator: 4,
+        }]));
+        stage.settle();
+        assert_eq!((stage.saved().1, heard(&stage)), (5, 5));
+        stage.act(Action::Undo);
+        stage.settle();
+        assert_eq!((stage.saved().1, heard(&stage)), (3, 3));
+    }
+
+    #[test]
     fn markers_keep_the_bars_and_only_the_base_changes() {
         let markers = json!([
             {"bar": 0, "numerator": 6, "denominator": 8},
