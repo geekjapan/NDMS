@@ -214,12 +214,16 @@ pub extern "C" fn nota_rackdev_chain_instrument_param_set(
 ) {
     access(e, (), (), |engine| {
         if super::plugin::set_instrument_parameter(engine, t, host, chain, param, value).is_none() {
-            let _ = edit_rack(engine, t, host, false, |rack| {
-                set_instrument_param(
-                    &mut at_mut(&mut rack.chains, chain)?.instrument,
-                    param,
-                    value,
-                )
+            let _ = edit_rack_with_manifest(engine, t, host, false, |rack, manifest, owner| {
+                let child = &mut at_mut(&mut rack.chains, chain)?.instrument;
+                set_instrument_param(child, param, value)?;
+                links::CvTarget::Child {
+                    host,
+                    chain: chain as usize,
+                    slot: -1,
+                }
+                .set_base(manifest, owner, param as usize, value.clamp(0.0, 1.0));
+                Ok(())
             });
         }
     });

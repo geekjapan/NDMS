@@ -12,7 +12,7 @@ use super::{Node, empty_text, node_index, row_list, text};
 use crate::state::Engine;
 use crate::tracks::identity::{Edit, List};
 use crate::{NotaEngine, NotaResult, access, change};
-use ndms_racks::grouping::Family;
+use ndms_racks::{grouping::Family, links::CvTarget};
 
 fn kind(row: &Value) -> Option<i32> {
     i32::try_from(row["kind"].as_i64()?).ok()
@@ -326,8 +326,17 @@ pub extern "C" fn nota_midi_effect_set_param(
                 value.clamp(param.min, param.max),
             );
         }
-        edit_row(engine, track, index, |row| {
-            put_parameter(row, parameter, value)
+        let node = node(engine, track).ok_or(NotaResult::InvalidArg)?;
+        engine.edit_live_manifest(|manifest| {
+            let row = &mut node.get_mut(manifest)["midiEffects"][index as usize];
+            put_parameter(row, parameter, value)?;
+            CvTarget::Midi(index as usize).set_base(
+                manifest,
+                node.into(),
+                parameter as usize,
+                value.clamp(param.min, param.max),
+            );
+            Ok(())
         })
     })
 }

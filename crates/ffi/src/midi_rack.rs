@@ -57,9 +57,12 @@ pub(crate) fn rack_macro_set(
     value: f32,
 ) -> Result<(), NotaResult> {
     let host = midi_host(index).ok_or(INVALID)?;
-    edit_rack(engine, track, host, false, |rack| {
-        *rack.macro_values.get_mut(param as usize).ok_or(INVALID)? = bounded(value, 0.0, 1.0)?;
-        rack.apply_initial_macros().map_err(|_| INVALID)
+    edit_rack_with_manifest(engine, track, host, false, |rack, manifest, owner| {
+        let value = bounded(value, 0.0, 1.0)?;
+        *rack.macro_values.get_mut(param as usize).ok_or(INVALID)? = value;
+        rack.apply_initial_macros().map_err(|_| INVALID)?;
+        links::CvTarget::Midi(index as usize).set_base(manifest, owner, param as usize, value);
+        Ok(())
     })
 }
 
@@ -354,9 +357,15 @@ macro_rules! child_abi {
 
         #[unsafe(no_mangle)]
         pub extern "C" fn $param_set(engine: *mut NotaEngine, track: i32, $($midi: i32,)? c: i32, index: i32, p: i32, value: f32) {
-            edit(engine, track, $resolve, (), false, |rack| {
-                let child = chain_mut(rack, c)?.midi.get_mut(index as usize).ok_or(INVALID)?;
-                child_param_set(child, p, value)
+            let Some(host) = $resolve else { return };
+            access(engine, (), (), |engine| {
+                let _ = edit_rack_with_manifest(engine, track, host, false, |rack, manifest, owner| {
+                    let child = chain_mut(rack, c)?.midi.get_mut(index as usize).ok_or(INVALID)?;
+                    child_param_set(child, p, value)?;
+                    links::CvTarget::Child { host, chain: c as usize, slot: MIDI_BASE - index }
+                        .set_base(manifest, owner, p as usize, child.params[p as usize]);
+                    Ok(())
+                });
             });
         }
 

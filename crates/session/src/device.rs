@@ -893,6 +893,29 @@ fn set_parameter(
     index: usize,
     value: f64,
 ) -> Result<(), SessionError> {
+    use ndms_racks::links::{CvTarget, LinkOwner};
+
+    write_parameter(edit, pos, index, value)?;
+    let target = match pos.kind {
+        DeviceKind::Instrument => CvTarget::Instrument,
+        DeviceKind::Audio => CvTarget::Audio(pos.index),
+        DeviceKind::Midi => CvTarget::Midi(pos.index),
+    };
+    target.set_base(
+        &mut edit.manifest,
+        LinkOwner::Track(pos.track),
+        index,
+        value as f32,
+    );
+    Ok(())
+}
+
+fn write_parameter(
+    edit: &mut Candidate<'_>,
+    pos: DevicePosition,
+    index: usize,
+    value: f64,
+) -> Result<(), SessionError> {
     let node = get(edit, pos);
     let code = code(node, pos.kind)?;
     let (min, max) = parameter_range(node, pos.kind, index)?;

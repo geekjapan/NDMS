@@ -15,7 +15,7 @@ use std::ffi::{CString, c_char};
 
 use ndms_racks::{
     grouping::{Family, paths},
-    links::LinkOwner,
+    links::{CvTarget, LinkOwner},
 };
 use serde_json::{Value, json};
 
@@ -35,6 +35,15 @@ pub(crate) fn node_index(engine: &Engine, track: i32) -> Option<Node> {
         Some(Node::Master)
     } else {
         engine.track_index(track).map(Node::Track)
+    }
+}
+
+impl From<Node> for LinkOwner {
+    fn from(node: Node) -> Self {
+        match node {
+            Node::Track(index) => Self::Track(index),
+            Node::Master => Self::Master,
+        }
     }
 }
 
@@ -180,10 +189,7 @@ fn remap_devices(
     family: Family,
     edit: Edit,
 ) -> Result<(), NotaResult> {
-    let owner = match node {
-        Node::Track(index) => LinkOwner::Track(index),
-        Node::Master => LinkOwner::Master,
-    };
+    let owner = LinkOwner::from(node);
     if family == Family::Effect
         && let Edit::Remove(index) = edit
         && let Some(effects) = node
@@ -490,8 +496,11 @@ pub extern "C" fn nota_device_set_param(
             engine.edit_live_manifest(|manifest| {
                 put_audio_parameter(node.get_mut(manifest), index, parameter, value)?;
                 if let Some(value) = audio_parameter_from(node.read(manifest), index, parameter) {
-                    crate::automation::cv::update_audio_base(
-                        manifest, node, index, parameter, value,
+                    CvTarget::Audio(index as usize).set_base(
+                        manifest,
+                        node.into(),
+                        parameter as usize,
+                        value,
                     );
                 }
                 Ok(())

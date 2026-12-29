@@ -100,6 +100,70 @@ fn cc_route(value: &Value) -> Result<NestedCcRoute, RackError> {
     Ok(route)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CvTarget {
+    Audio(usize),
+    Midi(usize),
+    Instrument,
+    Child { host: i32, chain: usize, slot: i32 },
+}
+
+impl CvTarget {
+    pub fn rack_macro(host: i32) -> Self {
+        match host {
+            INSTRUMENT => Self::Instrument,
+            ..=DRUM_BASE => Self::Child {
+                host: INSTRUMENT,
+                chain: (DRUM_BASE - host) as usize,
+                slot: INSTRUMENT,
+            },
+            ..=MIDI_BASE => Self::Midi((MIDI_BASE - host) as usize),
+            _ => Self::Audio(host as usize),
+        }
+    }
+
+    fn matches(self, link: &CvLink) -> bool {
+        let target = link.target;
+        match self {
+            Self::Child { host, chain, slot } => {
+                target.device == host && target.chain == Some(chain) && target.slot == slot
+            }
+            Self::Audio(index) => {
+                target.chain.is_none() && link.target_kind == 0 && target.device as usize == index
+            }
+            Self::Midi(index) => {
+                target.chain.is_none() && link.target_kind == 2 && target.device as usize == index
+            }
+            Self::Instrument => target.chain.is_none() && link.target_kind == 1,
+        }
+    }
+
+    /// Update every cable that shares the edited control, including links owned by other tracks.
+    pub fn set_base(self, manifest: &mut Value, target: LinkOwner, parameter: usize, value: f32) {
+        let update = |owner, bus: &mut Value| {
+            if let Some(routes) = bus.get_mut("cvLinks").and_then(Value::as_array_mut) {
+                for row in routes {
+                    if let Ok(link) = cv_link(row)
+                        && link.target_param == parameter
+                        && target_owner(owner, link.track) == target
+                        && self.matches(&link)
+                    {
+                        row["base"] = json!(value);
+                    }
+                }
+            }
+        };
+        if let Some(tracks) = manifest.get_mut("tracks").and_then(Value::as_array_mut) {
+            for (index, track) in tracks.iter_mut().enumerate() {
+                update(LinkOwner::Track(index), track);
+            }
+        }
+        if let Some(master) = manifest.get_mut("master") {
+            update(LinkOwner::Master, master);
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct CvPath {
     device: i32,
