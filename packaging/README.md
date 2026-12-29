@@ -124,6 +124,17 @@ python3 -B tools/package/package.py verify "$triple" "$stage" --glibc-2-28
 
 GNU readelf で実行ファイル 5 本の CPU、ローダー、動的依存と要求シンボル版を読み直す。GLIBC の要求が 2.28 を超える場合、数値以外の要求がある場合、要求版を確認できない場合はファイル名を表示し、終了コード 1 を返す。実行ファイルは起動しない。`check_distribution.py` も `verified.glibc_symbols` に判定を記録する。`--check-local` の合否は同梱物の検査に限る。AppImage ランタイム、GLIBCXX、CXXABI、動的ロードと実機起動は別に確認する。
 
+### Linux x86_64 のビルドに使ったライブラリで再生結果を確認する
+
+信頼済みの AppDir と先ほどの bionic sysroot を使う。音声機器と外部通信を切り離し、試験用 HOME で実行する。
+
+```sh
+LD_BIND_NOW=1 python3 -B tools/package/check_project.py "$triple" "$stage" "$digest" \
+  "$scratch/project-bionic" --linux-sysroot "$SYSROOT" > "$scratch/project-bionic.json"
+```
+
+sysroot のローダーの `--list` で 5 本の依存を照合する。解決先がルート外にある場合や libc の SHA-256 がビルド記録と異なる場合は中止する。同じローダーでデスクトップと CLI の版、CLI の別名保存、履歴復元、合成インパルスの PCM を検査する。`linux_sysroot_libraries` に各ライブラリの SHA-256 が残る。カーネルはホストのものを使う。X11 と実行時に追加で読み込むライブラリはこの検査に含めない。ホスト上の AppRun と編集操作は別の出力先で `--linux-x11` を使って確認する。
+
 ### 6 対象を集計する
 
 `--distribution` に対象ごとの記録と作成時に控えた SHA-256 を指定する。次は 1 件の例。6 件なら同じオプションを 6 回指定する。
