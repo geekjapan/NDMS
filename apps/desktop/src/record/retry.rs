@@ -426,11 +426,10 @@ mod tests {
     fn session_retake_crosses_the_first_quantum_while_the_old_journal_is_finalizing() {
         use crate::{
             Action, Workspace,
-            record::{Capture, RecordingAction},
+            record::{Capture, RecordingAction, stepped::SteppedClock},
         };
         use ndms_project::ProjectDocument;
         use serde_json::json;
-        use std::time::Duration;
 
         let ctx = Context::default();
         let root = tempfile::tempdir().unwrap();
@@ -455,27 +454,9 @@ mod tests {
             let stamp = session.stamp();
             let track = session.track_id(0).unwrap();
             let plan = SessionTakePlan::new(session, track, 0, 48_000, 0).unwrap();
-            app.playback.connect_recording_test_clock(session);
+            let mut clock = SteppedClock::connect(&mut app);
             app.playback.play_recording_test_clock();
-            let until = Instant::now() + Duration::from_secs(2);
-            let wait_for_callback = |app: &mut Desktop, frame| {
-                loop {
-                    let session = &app.workspace.as_ref().unwrap().session;
-                    if app
-                        .playback
-                        .slot_recording_clock(session)
-                        .is_some_and(|clock| clock.position > frame)
-                    {
-                        break;
-                    }
-                    assert!(
-                        Instant::now() < until,
-                        "software callback did not reach {frame}"
-                    );
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-            };
-            wait_for_callback(&mut app, 0);
+            clock.step(&mut app);
             app.start_slot_plan(stamp, plan, None, None, Capture::synthetic_slot)
                 .unwrap();
             let old_journal = app.recording.active_take_journal().unwrap().to_owned();
@@ -505,7 +486,9 @@ mod tests {
                     app.recording.active_take_journal(),
                     Some(old_journal.as_path())
                 );
-                wait_for_callback(&mut app, 24_000);
+                clock.run_until(&mut app, "the first quantum", |app| {
+                    app.playback.input_clock().unwrap().1 > 24_000
+                });
                 app.playback.poll_recording_test_receipts();
                 app.recording_tick(&ctx);
                 assert!(app.recording.can_retry_take());
@@ -516,11 +499,10 @@ mod tests {
                 assert!(!old_journal.join("stop.json").exists());
 
                 app.stop_slot_capture(Some(track));
-                while app.recording.capturing() && Instant::now() < until {
+                clock.run_until(&mut app, "the finished take", |app| {
                     app.recording_tick(&ctx);
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                assert!(!app.recording.capturing());
+                    !app.recording.capturing()
+                });
             } else {
                 assert!(!app.recording.capturing());
                 assert!(

@@ -135,9 +135,12 @@ struct WireSlotCapture {
 
 #[derive(Deserialize, Serialize)]
 enum WireKind {
+    /// Read from journals written before note velocity was kept as a float.
     On(u64, u8, u8),
+    NoteOn(u64, u8, f32),
     Off(u64, u8, u8),
     Cc(u8, u8),
+    Controller(u8, f32),
     PolyPressure(u8, u8),
     Pressure(u8),
     Bend(u16),
@@ -181,12 +184,15 @@ impl TryFrom<Event> for WireEvent {
                         note_id,
                         pitch,
                         velocity,
-                    } => WireKind::On(note_id, pitch, ndms_midi::velocity_byte(velocity)),
+                    } => WireKind::NoteOn(note_id, pitch, velocity),
                     NoteOff {
                         note_id,
                         pitch,
                         velocity,
                     } => WireKind::Off(note_id, pitch, velocity),
+                    Controller {
+                        controller, value, ..
+                    } => WireKind::Controller(controller, value),
                     ControlChange { controller, value } | AddressedPedal { controller, value } => {
                         WireKind::Cc(controller, value)
                     }
@@ -286,11 +292,19 @@ impl TryFrom<WireEvent> for Event {
                         pitch,
                         velocity: ndms_midi::normalized_velocity(velocity),
                     },
+                    WireKind::NoteOn(note_id, pitch, velocity) => MidiEventKind::NoteOn {
+                        note_id,
+                        pitch,
+                        velocity,
+                    },
                     WireKind::Off(note_id, pitch, velocity) => MidiEventKind::NoteOff {
                         note_id,
                         pitch,
                         velocity,
                     },
+                    WireKind::Controller(controller, value) => {
+                        MidiEventKind::controller(controller, value)
+                    }
                     WireKind::Cc(controller, value) => {
                         MidiEventKind::ControlChange { controller, value }
                     }
@@ -363,6 +377,9 @@ pub(crate) fn valid_midi(event: MidiEvent) -> bool {
             NoteOff {
                 pitch, velocity, ..
             } => pitch < 128 && velocity < 128,
+            Controller {
+                controller, value, ..
+            } => ndms_midi::valid_controller_value(controller, value),
             ControlChange { controller, value } | AddressedPedal { controller, value } => {
                 controller < 128 && value < 128
             }
@@ -1198,6 +1215,47 @@ pub(crate) fn at<T>(path: &Path, result: io::Result<T>) -> Result<T, RecordingEr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn note_velocity_round_trips_and_older_journals_still_open() {
+        let velocity = |line: &str| {
+            let Event::Midi { event, .. } =
+                Event::try_from(serde_json::from_str::<WireEvent>(line).unwrap()).unwrap()
+            else {
+                panic!("{line}");
+            };
+            let MidiEventKind::NoteOn { velocity, .. } = event.kind else {
+                panic!("{line}");
+            };
+            velocity
+        };
+        for byte in [1, 64, 100, 127] {
+            let line = format!(
+                r#"{{"Midi":{{"frame":9,"track":0,"role":0,"channel":2,"kind":{{"On":[1,60,{byte}]}}}}}}"#
+            );
+            assert_eq!(velocity(&line), ndms_midi::normalized_velocity(byte));
+        }
+        let steps = (1..=20_000).map(|step| step as f32 / 20_000.0);
+        for value in steps.chain([f32::MIN_POSITIVE, f32::EPSILON, 1.0 - f32::EPSILON / 2.0]) {
+            let event = Event::Midi {
+                frame: 9,
+                pickup_frames: None,
+                event: MidiEvent {
+                    frame_offset: 0,
+                    track: 0,
+                    role: 0,
+                    channel: 2,
+                    kind: MidiEventKind::NoteOn {
+                        note_id: 1,
+                        pitch: 60,
+                        velocity: value,
+                    },
+                },
+            };
+            let line = serde_json::to_string(&WireEvent::try_from(event).unwrap()).unwrap();
+            assert_eq!(velocity(&line).to_bits(), value.to_bits(), "{line}");
+        }
+    }
 
     #[test]
     fn drained_journal_stays_exclusive_until_the_control_thread_finishes() {

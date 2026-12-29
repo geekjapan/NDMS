@@ -76,6 +76,7 @@ fn key(scope: Scope, binding: KeyboardShortcut) -> egui::Id {
 }
 
 pub(crate) fn install(ctx: &Context, prefs: &Preferences) {
+    clip_keys::install_menu_keys(ctx, prefs);
     ctx.data_mut(|data| {
         for (id, scope, default) in ROWS
             .iter()

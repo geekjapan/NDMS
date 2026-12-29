@@ -1530,10 +1530,8 @@ impl MidiRender {
                 if capture_controllers {
                     for &event in events.iter().filter(|event| {
                         matches!(
-                            event.kind,
-                            MidiEventKind::ControlChange { .. }
-                                | MidiEventKind::PitchBend { .. }
-                                | MidiEventKind::ChannelPressure { .. }
+                            event.kind.with_normalized_controller(),
+                            MidiEventKind::Controller { .. }
                         )
                     }) {
                         if !push_bounded(

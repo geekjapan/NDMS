@@ -122,7 +122,7 @@ impl<'a> Sink<'a> {
             return Ok(());
         }
         let frame = sample.floor() as u64;
-        self.push(frame, sample, event, articulation::Event::None, false)
+        self.push(frame, sample, event, articulation::Event::None)
     }
 
     pub fn put_articulation(
@@ -131,22 +131,7 @@ impl<'a> Sink<'a> {
         event: MidiEvent,
         articulation: articulation::Event,
     ) -> Result<(), MidiError> {
-        self.push(frame, f64::NAN, event, articulation, false)
-    }
-
-    fn put_clip_control(
-        &mut self,
-        frame: u64,
-        sample: f64,
-        event: MidiEvent,
-    ) -> Result<(), MidiError> {
-        self.push(
-            frame,
-            sample,
-            event,
-            articulation::Event::None,
-            event.channel == 0 && event.role == 0,
-        )
+        self.push(frame, f64::NAN, event, articulation)
     }
 
     fn push(
@@ -155,7 +140,6 @@ impl<'a> Sink<'a> {
         sample: f64,
         event: MidiEvent,
         articulation: articulation::Event,
-        clip_control: bool,
     ) -> Result<(), MidiError> {
         if self.window.contains(&frame) {
             let order = self.output.len();
@@ -167,7 +151,6 @@ impl<'a> Sink<'a> {
                 sample,
                 event,
                 order,
-                clip_control,
                 articulation,
             });
         }
@@ -262,9 +245,7 @@ impl Controller {
             end: u64::MAX,
             chase,
         };
-        curve.emit(&self.points, self.switch(), CurveSource::Track, |value| {
-            dest.event(self.channel, self.kind(value))
-        })
+        curve.emit(self, dest, CurveSource::Track)
     }
 
     fn switch(&self) -> bool {
@@ -275,24 +256,21 @@ impl Controller {
         (matches!(self.number, 64..=69 | 128)
             && self.points[0].beat <= length
             && value_at(&self.points, length, self.switch()) != 0.0)
-            .then(|| dest.event(self.channel, self.kind(0.0)))
+            .then(|| self.event(dest, CurveSource::Arrangement, 0.0))
     }
 
-    fn kind(&self, value: f32) -> MidiEventKind {
-        match self.number {
-            128 => MidiEventKind::PitchBend {
-                value: (8192.0 + 8192.0 * value.clamp(-1.0, 1.0))
-                    .round()
-                    .min(16383.0) as u16,
+    fn event(&self, dest: Destination, source: CurveSource, value: f32) -> MidiEvent {
+        let after_notes = source != CurveSource::OtherClip
+            && dest.role == 0
+            && dest.channel.unwrap_or(self.channel) == 0;
+        dest.event(
+            self.channel,
+            MidiEventKind::Controller {
+                controller: self.number,
+                value,
+                after_notes,
             },
-            129 => MidiEventKind::ChannelPressure {
-                value: velocity(value),
-            },
-            controller => MidiEventKind::ControlChange {
-                controller,
-                value: velocity(value),
-            },
-        }
+        )
     }
 }
 
@@ -354,7 +332,7 @@ impl crate::Track {
             if sample >= sink.window.end as f64 {
                 break;
             }
-            sink.put_clip_control(sample as u64, sample, event)?;
+            sink.put_at_sample(sample, event)?;
         }
         Ok(())
     }
@@ -554,8 +532,8 @@ impl Clip {
                 } else {
                     value_at(&self.velocity_points, note.start, false)
                 };
-                let note_vel = velocity(note.velocity * scale * launch_gain);
-                if note_vel == 0 {
+                let velocity = (note.velocity * scale * launch_gain).clamp(0.0, 1.0);
+                if velocity == 0.0 {
                     continue;
                 }
                 if let Some(art) = art {
@@ -591,7 +569,7 @@ impl Clip {
                         MidiEventKind::NoteOn {
                             note_id,
                             pitch: note.pitch,
-                            velocity: crate::normalized_velocity(note_vel),
+                            velocity,
                         },
                     ),
                 )?;
@@ -659,9 +637,7 @@ impl Clip {
                 } else {
                     CurveSource::Arrangement
                 };
-                curve.emit(&controller.points, controller.switch(), source, |value| {
-                    dest.event(controller.channel, controller.kind(value))
-                })?;
+                curve.emit(controller, dest, source)?;
                 // Explicit channel lanes beyond channel one are an NDMS extension.
                 if !session && controller.channel == 0 {
                     let end = clock.sample(self.start + self.length, 0.0);
@@ -669,7 +645,7 @@ impl Clip {
                         && sink.window.contains(&(end as u64))
                         && let Some(event) = controller.end_reset(dest, self.length)
                     {
-                        sink.put_clip_control(end as u64, end, event)?;
+                        sink.put_at_sample(end, event)?;
                     }
                 } else if controller.switch() || controller.number == 128 {
                     let before_end = controller.points.partition_point(|point| {
@@ -680,7 +656,7 @@ impl Clip {
                             || (controller.number == 128
                                 && value_at(&controller.points, occurrence.end, false) != 0.0));
                     if active {
-                        sink.put(end, dest.event(controller.channel, controller.kind(0.0)))?;
+                        sink.put(end, controller.event(dest, source, 0.0))?;
                     }
                 }
             }
@@ -751,11 +727,12 @@ impl CurveWindow<'_, '_, '_> {
 
     fn emit(
         &mut self,
-        points: &[Point],
-        switch: bool,
+        controller: &Controller,
+        dest: Destination,
         source: CurveSource,
-        event: impl Fn(f32) -> MidiEvent,
     ) -> Result<(), MidiError> {
+        let points = &controller.points;
+        let switch = controller.switch();
         let start = self.start.max(self.sink.window.start);
         let end = self.end.min(self.sink.window.end);
         if start >= end {
@@ -771,10 +748,7 @@ impl CurveWindow<'_, '_, '_> {
         let entry = (start == self.start || self.chase)
             && (source == CurveSource::Track || start >= first_frame);
         let entry_frame = start;
-        let mut put = |frame, value| match source {
-            CurveSource::Arrangement => self.sink.put_clip_control(frame, f64::NAN, event(value)),
-            _ => self.sink.put(frame, event(value)),
-        };
+        let mut put = |frame, value| self.sink.put(frame, controller.event(dest, source, value));
         if entry {
             put(start, value_at(points, beat_at(start), switch))?;
         }

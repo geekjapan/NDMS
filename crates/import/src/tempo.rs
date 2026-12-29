@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Adapted from Nota TempoDetect.cpp, Copyright (c) 2026 Nota DAW Team and contributors.
+// Adapted from Nota TempoDetect.cpp and ClipWarpOps.cpp, Copyright (c) 2026 Nota DAW Team and contributors.
 
 /// Accumulates the same complete 10 ms windows across decoder packet boundaries.
-pub(crate) struct TempoDetector {
+pub struct TempoDetector {
     rate: u32,
     hop: usize,
     count: usize,
@@ -12,7 +12,7 @@ pub(crate) struct TempoDetector {
 }
 
 impl TempoDetector {
-    pub(crate) fn new(rate: u32) -> Self {
+    pub fn new(rate: u32) -> Self {
         Self {
             rate,
             hop: (f64::from(rate) * 0.01).round().max(1.0) as usize,
@@ -23,7 +23,7 @@ impl TempoDetector {
         }
     }
 
-    pub(crate) fn push(&mut self, mut frames: &[[f32; 2]]) {
+    pub fn push(&mut self, mut frames: &[[f32; 2]]) {
         while !frames.is_empty() {
             let take = (self.hop - self.count).min(frames.len());
             let (chunk, rest) = frames.split_at(take);
@@ -47,7 +47,7 @@ impl TempoDetector {
         }
     }
 
-    pub(crate) fn finish(self, beats_mode: bool) -> (f64, Vec<usize>) {
+    pub fn finish(self, beats_mode: bool) -> (f64, Vec<usize>) {
         let Self {
             rate,
             hop,
@@ -136,6 +136,36 @@ pub fn detect_warp(frames: &[[f32; 2]], rate: u32, beats_mode: bool) -> (f64, Ve
     let mut detector = TempoDetector::new(rate);
     detector.push(frames);
     detector.finish(beats_mode)
+}
+
+/// Lay `length` source frames from `offset` over whole beats at `bpm`, with each onset pinned
+/// to its nearest quarter beat. Returns the beats and the `(source frame, beat)` markers.
+pub fn beat_markers(
+    offset: f64,
+    length: f64,
+    rate: u32,
+    bpm: f64,
+    onsets: &[usize],
+) -> Option<(f64, Vec<(f64, f64)>)> {
+    if !bpm.is_finite() || bpm <= 0.0 {
+        return None;
+    }
+    let beats = (length / f64::from(rate) * bpm / 60.0).round().max(1.0);
+    if !beats.is_finite() {
+        return None;
+    }
+    let mut markers = vec![(offset, 0.0)];
+    let mut previous = 0.0;
+    for &onset in onsets {
+        let source = offset.trunc() + onset as f64;
+        let beat = ((source - offset) / length * beats * 4.0).round() / 4.0;
+        if beat > previous + 1e-6 && beat < beats - 1e-6 {
+            markers.push((source, beat));
+            previous = beat;
+        }
+    }
+    markers.push((offset + length, beats));
+    Some((beats, markers))
 }
 
 #[cfg(test)]

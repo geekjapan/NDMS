@@ -852,7 +852,7 @@ fn rack_cases() -> Result<(), i32> {
                         .ok_or(40)?
                         .into_iter()
                         .filter_map(|event| match event {
-                            Delivery::Event(event) => Some(event.kind),
+                            Delivery::Event(event) => Some(event.kind.with_wire_controller()),
                             _ => None,
                         })
                         .eq([

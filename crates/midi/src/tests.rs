@@ -109,8 +109,22 @@ fn loop_with_controllers(count: usize, carry: bool) -> MidiTimeline {
     prepare_fixture(json!([{"type":1,"midiClips":clips}]), Value::Null, 48_000)
 }
 
-fn control_value(event: MidiEventKind) -> Option<(u8, u16)> {
+/// Rounds curve values to the integer units used by the expectations below.
+fn in_midi_units(event: MidiEventKind) -> MidiEventKind {
     match event {
+        MidiEventKind::Controller {
+            controller: 128,
+            value,
+            ..
+        } => MidiEventKind::PitchBend {
+            value: (8192.0 + value * 8192.0).round() as u16,
+        },
+        _ => event.with_wire_controller(),
+    }
+}
+
+fn control_value(event: MidiEventKind) -> Option<(u8, u16)> {
+    match in_midi_units(event) {
         MidiEventKind::ControlChange { controller, value } => Some((controller, value.into())),
         MidiEventKind::PitchBend { value } => Some((128, value)),
         MidiEventKind::ChannelPressure { value } => Some((129, value.into())),
@@ -146,7 +160,7 @@ fn seeking_back_into_a_loop_chases_only_the_overlapping_clip_controls() {
         let mut events = Vec::new();
         player
             .process(&midi, 16000, |event| {
-                events.push((event.frame_offset, event.kind))
+                events.push((event.frame_offset, in_midi_units(event.kind)))
             })
             .unwrap();
         assert!(
@@ -223,7 +237,7 @@ fn clip_curves_follow_same_sample_notes_without_reordering_discrete_midi() {
     );
     let kinds: Vec<_> = arrangement(&midi, 64)
         .into_iter()
-        .filter_map(|(frame, event)| (frame == 250).then_some(event.kind))
+        .filter_map(|(frame, event)| (frame == 250).then_some(in_midi_units(event.kind)))
         .collect();
     assert!(
         matches!(
@@ -239,6 +253,79 @@ fn clip_curves_follow_same_sample_notes_without_reordering_discrete_midi() {
         ),
         "{kinds:?}"
     );
+}
+
+#[test]
+fn clip_notes_keep_velocity_between_midi_steps() {
+    let velocities = |clip: Value| -> Vec<f32> {
+        arrangement(
+            &timeline(json!([{"type":1,"midiClips":[clip]}]), Value::Null),
+            64,
+        )
+        .into_iter()
+        .filter_map(|(_, event)| match event.kind {
+            MidiEventKind::NoteOn { velocity, .. } => Some(velocity),
+            _ => None,
+        })
+        .collect()
+    };
+    let notes = json!([
+        {"pitch":60,"start":0.0,"length":0.25,"velocity":0.0},
+        {"pitch":61,"start":0.25,"length":0.25,"velocity":0.001},
+        {"pitch":62,"start":0.5,"length":0.25,"velocity":0.8}
+    ]);
+    assert_eq!(
+        velocities(json!({"lengthBeats":1,"notes":notes.clone()})),
+        [0.001, 0.8]
+    );
+    assert_eq!(
+        velocities(json!({"lengthBeats":1,"notes":notes,
+            "velocityEnvelope":[{"beat":0,"value":0.503}]})),
+        [0.001 * 0.503, 0.8 * 0.503]
+    );
+}
+
+#[test]
+fn track_lanes_follow_same_sample_notes() {
+    let midi = timeline(
+        json!([{"type":1,
+            "automation":[{"target":7,"paramIndex":128,"points":[
+                {"beat":0,"value":-0.5},{"beat":0.5,"value":-0.5},{"beat":0.5,"value":0.5}
+            ]}],
+            "midiClips":[{"lengthBeats":1,"notes":[
+                {"pitch":60,"start":0,"length":0.5},{"pitch":62,"start":0.5,"length":0.25}
+            ]}]
+        }]),
+        Value::Null,
+    );
+    let at = |frame| -> Vec<_> {
+        arrangement(&midi, 64)
+            .into_iter()
+            .filter_map(|(at, event)| (at == frame).then_some(event.kind))
+            .collect()
+    };
+    for (frame, pitch, value) in [(0, 60, -0.5), (250, 62, 0.5)] {
+        let kinds = at(frame);
+        let note = kinds
+            .iter()
+            .position(
+                |kind| matches!(kind, MidiEventKind::NoteOn { pitch: on, .. } if *on == pitch),
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                kinds[note + 1..],
+                [.., MidiEventKind::Controller { controller: 128, value: wheel, .. }] if wheel == value
+            ),
+            "{kinds:?}"
+        );
+        assert!(
+            !kinds[..note]
+                .iter()
+                .any(|kind| matches!(kind, MidiEventKind::Controller { .. })),
+            "{kinds:?}"
+        );
+    }
 }
 
 #[test]
@@ -401,7 +488,7 @@ fn controller_pickup_role_articulation_and_polyphonic_expression() {
     assert_eq!((onsets[0].1, onsets[1].1), (2, 3));
     assert_ne!(onsets[0].0, onsets[1].0);
     assert!(matches!(
-        events.iter().find(|event| event.0 == 500).unwrap().1.kind,
+        in_midi_units(events.iter().find(|event| event.0 == 500).unwrap().1.kind),
         MidiEventKind::ControlChange {
             controller: 64,
             value: 127
@@ -421,14 +508,17 @@ fn controller_pickup_role_articulation_and_polyphonic_expression() {
         )));
     assert!(events.iter().any(|(frame, event)| *frame == 1500
         && matches!(
-            event.kind,
+            in_midi_units(event.kind),
             MidiEventKind::ControlChange {
                 controller: 64,
                 value: 0
             }
         )));
     assert!(events.iter().any(|(frame, event)| *frame == 1500
-        && matches!(event.kind, MidiEventKind::PitchBend { value: 8192 })));
+        && matches!(
+            in_midi_units(event.kind),
+            MidiEventKind::PitchBend { value: 8192 }
+        )));
 }
 
 fn scene_fixture() -> MidiTimeline {
@@ -632,7 +722,7 @@ fn tempo_map_and_track_automation_share_the_same_clock() {
     let events = arrangement(&midi, 31);
     let sustain: Vec<_> = events
         .iter()
-        .filter_map(|(frame, event)| match event.kind {
+        .filter_map(|(frame, event)| match in_midi_units(event.kind) {
             MidiEventKind::ControlChange {
                 controller: 64,
                 value,
@@ -1289,6 +1379,18 @@ fn weighted_slot_gain_follows_clip_and_stops_quantized_without_resuming_arrangem
             }
         })
         .unwrap();
+    // The slot gain is no longer rounded to a MIDI step before the note reaches the instrument.
+    assert_eq!(
+        onsets.iter().map(|on| on.2).collect::<Vec<_>>(),
+        [0.25, 1.0, 0.25]
+    );
+    let onsets: Vec<_> = onsets
+        .into_iter()
+        .map(|(frame, pitch, velocity)| {
+            let byte = crate::velocity_byte(velocity);
+            (frame, pitch, crate::normalized_velocity(byte))
+        })
+        .collect();
     assert_eq!(
         onsets,
         [
