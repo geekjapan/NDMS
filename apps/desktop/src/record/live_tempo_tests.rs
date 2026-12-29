@@ -63,6 +63,16 @@ fn play_to(app: &mut Desktop, ctx: &Context, beat: f64) -> f64 {
     }
 }
 
+/// Tick until the recorder has seen the take start.
+fn run(app: &mut Desktop, ctx: &Context) {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !capture(app).takes_tempo(session(app)) {
+        tick(app, ctx);
+        assert!(Instant::now() < deadline, "the take never started");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 fn start_rolling(app: &mut Desktop, ctx: &Context, beat: f64) {
     app.playback
         .connect_recording_test_clock(&app.workspace.as_ref().unwrap().session);
@@ -262,36 +272,83 @@ fn f0140_a_tap_during_an_audio_take_changes_the_tempo_at_once_without_losing_a_f
     }
 }
 
-#[test]
-fn f0140_stopping_before_the_new_tempo_plays_still_keeps_the_take_at_its_time() {
-    let ctx = Context::default();
-    let tmp = tempfile::tempdir().unwrap();
-    let source = noise(tmp.path());
-    let document = bus_project(tmp.path(), source.len(), 240.0, json!([]));
-    let mut app = open(document, &ctx, tmp.path());
-    start_rolling(&mut app, &ctx, 4.0);
-    play_to(&mut app, &ctx, 5.0);
-    tap(&mut app, &ctx, 150.0);
-    assert_eq!(bpm(&app), 150.0);
-    // No tick adopts the new graph between the tap and the stop.
-    app.recording_action(RecordingAction::Stop, &ctx);
+/// Stop before any tick can adopt the tempo that was just tapped.
+fn stop_at_once(app: &mut Desktop, ctx: &Context) {
+    app.recording_action(RecordingAction::Stop, ctx);
+    let deadline = Instant::now() + Duration::from_secs(8);
     while app.recording.capturing() || matches!(app.recording.phase, Phase::Finishing(..)) {
-        app.recording_tick(&ctx);
+        app.recording_tick(ctx);
+        assert!(Instant::now() < deadline);
         std::thread::yield_now();
     }
+}
 
-    let take = &review(&app).recording.takes()[0];
-    let recorded = Audio::read(&take.audio[0].path).unwrap().frames;
-    let start = take.start_frame;
-    for (index, frame) in recorded.iter().enumerate() {
-        let expected = source[start as usize + index][0] * CENTRE;
-        assert!((frame[0] - expected).abs() < 1e-4, "frame {index}");
+#[test]
+fn f0140_stopping_before_the_new_tempo_plays_still_keeps_the_take_at_its_time() {
+    for played in [false, true] {
+        let ctx = Context::default();
+        let tmp = tempfile::tempdir().unwrap();
+        let source = noise(tmp.path());
+        let document = bus_project(tmp.path(), source.len(), 240.0, json!([]));
+        let mut app = open(document, &ctx, tmp.path());
+        start_rolling(&mut app, &ctx, 4.0);
+        let directory = capture(&app).directory().to_owned();
+        play_to(&mut app, &ctx, 5.0);
+        if played {
+            tap(&mut app, &ctx, 200.0);
+            play_to(&mut app, &ctx, 6.0);
+        }
+        tap(&mut app, &ctx, 150.0);
+        assert_eq!(bpm(&app), 150.0);
+        stop_at_once(&mut app, &ctx);
+
+        let edits = journal(&directory);
+        assert_eq!(edits.len(), 1 + usize::from(played));
+        let take = &review(&app).recording.takes()[0];
+        let start = take.start_frame;
+        assert_eq!(edits.last().unwrap().0, start + take.frame_count);
+        let recorded = Audio::read(&take.audio[0].path).unwrap().frames;
+        if !played {
+            for (index, frame) in recorded.iter().enumerate() {
+                let expected = source[start as usize + index][0] * CENTRE;
+                assert!((frame[0] - expected).abs() < 1e-4, "frame {index}");
+            }
+        }
+        let clip = &manifest(&app)["tracks"][1]["audioClips"][0];
+        assert_eq!(clip["lengthFrames"], recorded.len());
+        close(
+            clip["startBeat"].as_f64().unwrap() * 60.0 / 150.0,
+            start as f64 / f64::from(RATE),
+        );
     }
-    let clip = &manifest(&app)["tracks"][1]["audioClips"][0];
-    assert_eq!(clip["lengthFrames"], recorded.len());
+}
+
+#[test]
+fn f0140_stopping_before_the_new_tempo_plays_keeps_a_slot_on_its_beats() {
+    let ctx = Context::default();
+    let tmp = tempfile::tempdir().unwrap();
+    let document = tempo_follow_tests::slot_project(json!({"bpm":120}), json!({}));
+    let mut app = open(document, &ctx, tmp.path());
+    tempo_follow_tests::play_slot(&mut app, &ctx);
+    app.recording.settings.session_slots = true;
+    app.recording_action(RecordingAction::Start, &ctx);
+    run(&mut app, &ctx);
+    tap(&mut app, &ctx, 180.0);
+    assert_eq!(bpm(&app), 180.0);
+    stop_at_once(&mut app, &ctx);
+    let review = review(&app);
+    assert!(review.report.problem.is_none());
+    let take = &review.recording.takes()[0];
+    let clips = manifest(&app)["tracks"][0]["midiClips"].as_array().unwrap();
+    assert_eq!(clips.len(), 1, "{clips:?}");
+    // Every frame of the take was played at 120 BPM.
     close(
-        clip["startBeat"].as_f64().unwrap() * 60.0 / 150.0,
-        start as f64 / f64::from(RATE),
+        clips[0]["startBeat"].as_f64().unwrap(),
+        take.start_frame as f64 / 24_000.0,
+    );
+    close(
+        clips[0]["lengthBeats"].as_f64().unwrap(),
+        take.frame_count as f64 / 24_000.0,
     );
 }
 
@@ -451,58 +508,75 @@ fn f0140_a_retry_right_after_a_tap_restarts_on_its_beat_at_the_new_tempo() {
 
 #[test]
 fn f0140_a_performance_take_keeps_its_playing_slot_through_a_tap() {
-    let ctx = Context::default();
-    let tmp = tempfile::tempdir().unwrap();
-    let document = tempo_follow_tests::slot_project(json!({"bpm":120}), json!({}));
-    let mut app = open(document, &ctx, tmp.path());
-    let original = manifest(&app).clone();
-    tempo_follow_tests::play_slot(&mut app, &ctx);
-    app.recording.settings.session_slots = true;
-    app.recording_action(RecordingAction::Start, &ctx);
-    let directory = capture(&app).directory().to_owned();
-    play_to(&mut app, &ctx, 33.0);
-    tap(&mut app, &ctx, 180.0);
-    assert_eq!(bpm(&app), 180.0);
-    // The outgoing graph still plays until the new one is published.
-    app.recording_tick(&ctx);
-    assert!(!capture(&app).stopping());
-    assert_eq!(
-        app.recording.session_clips(session(&app)).len(),
-        1,
-        "the take lost its playing slot"
-    );
-    assert_eq!(play_to(&mut app, &ctx, 34.5), 180.0);
-    assert!(app.playback.recording_test_snapshot().session_slots_active);
+    for early in [false, true] {
+        let ctx = Context::default();
+        let tmp = tempfile::tempdir().unwrap();
+        let document = tempo_follow_tests::slot_project(json!({"bpm":120}), json!({}));
+        let mut app = open(document, &ctx, tmp.path());
+        let original = manifest(&app).clone();
+        tempo_follow_tests::play_slot(&mut app, &ctx);
+        app.recording.settings.session_slots = true;
+        app.recording_action(RecordingAction::Start, &ctx);
+        let directory = capture(&app).directory().to_owned();
+        if early {
+            // The callback has not started the take yet.
+            tap(&mut app, &ctx, 180.0);
+            assert_eq!(bpm(&app), 120.0);
+            assert_eq!(
+                app.notice.as_ref().unwrap().message,
+                "Tap tempo · 180 BPM · Applies when recording starts"
+            );
+        } else {
+            run(&mut app, &ctx);
+            tap(&mut app, &ctx, 180.0);
+            assert_eq!(bpm(&app), 180.0);
+            // The outgoing graph still plays until the new one is published.
+            app.recording_tick(&ctx);
+            assert!(!capture(&app).stopping());
+            assert_eq!(
+                app.recording.session_clips(session(&app)).len(),
+                1,
+                "the take lost its playing slot"
+            );
+        }
+        while bpm(&app) != 180.0 {
+            tick(&mut app, &ctx);
+            assert!(capture(&app).session_request().is_some());
+        }
+        let beat = app.playback.recording_test_snapshot().session_beat;
+        assert_eq!(play_to(&mut app, &ctx, beat + 1.0), 180.0);
+        assert!(app.playback.recording_test_snapshot().session_slots_active);
 
-    let preview = app.recording.session_clips(session(&app));
-    let [preview] = preview.as_slice() else {
-        panic!("{} previews", preview.len());
-    };
-    let heard = app.playback.recording_test_snapshot().session_beat;
-    assert!((heard - preview.span.end_beat).abs() < 0.5, "{heard}");
-    stop_take(&mut app, &ctx);
-    let review = review(&app);
-    assert!(review.report.problem.is_none());
-    let take = &review.recording.takes()[0];
-    let (start, end) = (take.start_frame, take.start_frame + take.frame_count);
-    let [(frame, beat, tempo)] = journal(&directory)[..] else {
-        panic!("{:?}", journal(&directory));
-    };
-    assert_eq!(tempo, 180.0);
-    close(beat, frame as f64 / 24_000.0);
-    let clips = manifest(&app)["tracks"][0]["midiClips"].as_array().unwrap();
-    assert_eq!(clips.len(), 1, "{clips:?}");
-    close(
-        clips[0]["startBeat"].as_f64().unwrap(),
-        start as f64 / 24_000.0,
-    );
-    let length = beat - start as f64 / 24_000.0 + (end - frame) as f64 / 16_000.0;
-    close(clips[0]["lengthBeats"].as_f64().unwrap(), length);
-    assert_eq!(manifest(&app)["master"], original["master"]);
-    app.dispatch(Action::Undo, &ctx);
-    assert_eq!(bpm(&app), 180.0);
-    app.dispatch(Action::Undo, &ctx);
-    assert_eq!(manifest(&app), &original);
+        let preview = app.recording.session_clips(session(&app));
+        let [preview] = preview.as_slice() else {
+            panic!("{} previews", preview.len());
+        };
+        let heard = app.playback.recording_test_snapshot().session_beat;
+        assert!((heard - preview.span.end_beat).abs() < 0.5, "{heard}");
+        stop_take(&mut app, &ctx);
+        let review = review(&app);
+        assert!(review.report.problem.is_none());
+        let take = &review.recording.takes()[0];
+        let (start, end) = (take.start_frame, take.start_frame + take.frame_count);
+        let [(frame, beat, tempo)] = journal(&directory)[..] else {
+            panic!("{:?}", journal(&directory));
+        };
+        assert_eq!(tempo, 180.0);
+        close(beat, frame as f64 / 24_000.0);
+        let clips = manifest(&app)["tracks"][0]["midiClips"].as_array().unwrap();
+        assert_eq!(clips.len(), 1, "{clips:?}");
+        close(
+            clips[0]["startBeat"].as_f64().unwrap(),
+            start as f64 / 24_000.0,
+        );
+        let length = beat - start as f64 / 24_000.0 + (end - frame) as f64 / 16_000.0;
+        close(clips[0]["lengthBeats"].as_f64().unwrap(), length);
+        assert_eq!(manifest(&app)["master"], original["master"]);
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(bpm(&app), 180.0);
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(manifest(&app), &original);
+    }
 }
 
 #[test]
@@ -647,5 +721,5 @@ fn start_performance(app: &mut Desktop, ctx: &Context) {
     play_to(app, ctx, 0.1);
     app.recording.settings.session_slots = true;
     app.recording_action(RecordingAction::Start, ctx);
-    capture(app);
+    run(app, ctx);
 }

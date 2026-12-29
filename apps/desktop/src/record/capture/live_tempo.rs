@@ -132,11 +132,11 @@ impl Capture {
         !self.tempo.edits.is_empty()
     }
 
+    /// End the take, as any recorded problem does.
     pub(in crate::record) fn tempo_failed(&mut self) {
         self.report.problem.get_or_insert_with(|| {
             "The new tempo could not start playing. Recorded data was retained.".into()
         });
-        self.request_stop();
     }
 
     /// The map before the first tempo edit, and the clocks that replaced it.
