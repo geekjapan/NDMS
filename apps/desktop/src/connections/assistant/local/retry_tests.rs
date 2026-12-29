@@ -46,7 +46,7 @@ fn explicit_model_discovery_lists_metadata_and_discards_stale_responses() {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     assert!(
                         panel
-                            .show(ui, Mode::Ask, None, false, false, None)
+                            .show(ui, Mode::Ask, None, false, Access::default())
                             .is_none()
                     );
                 });
@@ -254,7 +254,7 @@ fn a_ready_act_reply_is_discarded_after_the_project_revision_changes() {
             };
             assert!(
                 panel
-                    .show(ui, Mode::Act, Some(context), false, false, None)
+                    .show(ui, Mode::Act, Some(context), false, Access::default())
                     .is_none()
             );
         });
@@ -383,7 +383,16 @@ fn local_ask_previews_focused_script_metadata_before_send() {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     assert!(
                         panel
-                            .show(ui, Mode::Ask, None, false, false, script_context)
+                            .show(
+                                ui,
+                                Mode::Ask,
+                                None,
+                                false,
+                                Access {
+                                    script_context,
+                                    ..Default::default()
+                                }
+                            )
                             .is_none()
                     );
                 });
@@ -669,4 +678,97 @@ fn read_model_request(listener: &TcpListener) -> (TcpStream, serde_json::Value) 
     let mut body = vec![0; length.unwrap()];
     reader.read_exact(&mut body).unwrap();
     (stream, serde_json::from_slice(&body).unwrap())
+}
+
+#[test]
+fn opted_in_tool_reply_runs_only_after_review_and_never_sends_the_result() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut panel = AssistantPanel::default();
+    panel.local.address = listener.local_addr().unwrap().to_string();
+    panel.local.name = "fixture".into();
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let stamp = session.stamp();
+    let ctx = egui::Context::default();
+    crate::theme::install_offscreen(&ctx, false);
+    ctx.enable_accesskit();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let scripts = crate::scripting::ScriptPanel::default();
+    let mut frame = |events| {
+        ctx.run(
+            egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(840., 1200.),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    if let Some(action) = panel.show(ui, Some(&session), false, None) {
+                        assert!(matches!(action, AssistantAction::PollTool));
+                        assert!(!panel.poll_tool(
+                            &mut session,
+                            &scripts,
+                            false,
+                            Default::default()
+                        ));
+                    }
+                });
+            },
+        )
+    };
+    let first = frame(vec![]);
+    let open = frame(vec![activate(&first, "Local model", Action::Click)]);
+    frame(vec![activate(&open, "Enable local model", Action::Click)]);
+    let enabled = frame(vec![]);
+    let typed = frame(vec![
+        activate(&enabled, "Your request", Action::Focus),
+        egui::Event::Text("Search skills for filters".into()),
+    ]);
+    let preview = frame(vec![activate(&typed, "Offer tools", Action::Click)]);
+    assert_no_request(&listener);
+    frame(vec![activate(
+        &preview,
+        "Send to local model",
+        Action::Click,
+    )]);
+    let (mut stream, request) = read_model_request(&listener);
+    let prompt = request["tools"].to_string();
+    assert!(
+        prompt.contains("search_skills")
+            && prompt.contains("get_overview")
+            && prompt.contains("find_tools")
+    );
+    assert!(!prompt.contains("set_tempo"));
+    let answer = json!({"type":"function","function":{"name":"search_skills","arguments":json!({"deviceKind":0,"deviceFamily":"audio","limit":1}).to_string()}});
+    let body = json!({"choices":[{"message":{"content":null,"tool_calls":[answer]}}]}).to_string();
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    )
+    .unwrap();
+    let review = wait_for(&mut frame, "Run tool");
+    assert!(control(&review, "Running").is_none());
+    frame(vec![activate(&review, "Run tool", Action::Click)]);
+    let running = wait_for(&mut frame, "Running");
+    assert!(control(&running, "Search skills").is_some());
+    let finished = frame(vec![]);
+    assert!(control(&finished, "Running").is_none());
+    let details = frame(vec![activate(&finished, "Search skills", Action::Click)]);
+    assert!(control(&details, "Result").is_some());
+    let copy = frame(vec![activate(&details, "Copy tool call", Action::Click)]);
+    assert!(
+        copy.platform_output
+            .commands
+            .iter()
+            .any(|c| matches!(c,egui::OutputCommand::CopyText(text) if text.contains("nota-eq-8"))),
+        "{:?}",
+        copy.platform_output.commands
+    );
+    assert_no_request(&listener);
+    assert_eq!(stamp, session.stamp());
 }

@@ -227,6 +227,17 @@ impl History {
         }
     }
 
+    pub(super) fn previous_question(&self) -> Option<&str> {
+        self.draft.turns.last().map(|turn| turn.question.as_str())
+    }
+
+    pub(super) fn last_is_tool(&self) -> bool {
+        self.draft
+            .turns
+            .last()
+            .is_some_and(|turn| turn.step.is_some())
+    }
+
     pub(super) fn full(&self) -> bool {
         self.draft.turns.len() >= MAX_TURNS
     }
@@ -406,7 +417,7 @@ impl History {
             if ui.add_enabled(
                 ask && self.root.is_some() && !self.unavailable && !self.draft.turns.is_empty() && changed,
                 theme::quiet_button("Save chat"),
-            ).on_hover_text("Keep this Ask transcript on this device. Review it for private text before saving.").clicked() {
+            ).on_hover_text("Keep messages, tool arguments and results on this device. Review them for private text before saving.").clicked() {
                 self.save_chat();
             }
             if ui.add_enabled(self.current.is_some(), theme::quiet_button("Rename chat")).clicked() {
@@ -423,7 +434,7 @@ impl History {
         });
         if ask && self.root.is_some() && !self.draft.turns.is_empty() && self.current.is_none() {
             ui.label(theme::secondary(
-                "Save chat keeps these Ask messages on this device.",
+                "Save chat keeps these messages and tool results on this device.",
             ));
         }
         self.show_rename(ui, focus_rename);
@@ -489,7 +500,7 @@ impl History {
             .stick_to_bottom(true)
             .show(ui, |ui| {
                 for (index, turn) in self.draft.turns.iter().chain(running).enumerate() {
-                    ui.push_id(index, |ui| {
+                    ui.push_id((index, &turn.question), |ui| {
                         ui.label(theme::secondary("You"));
                         ui.label(&turn.question);
                         ui.label(theme::secondary("Assistant"));

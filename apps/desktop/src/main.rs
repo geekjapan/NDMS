@@ -2937,6 +2937,23 @@ impl Desktop {
             Action::Assistant(connections::AssistantAction::Guide(anchor)) => {
                 self.reveal_manual_anchor(ctx, anchor);
             }
+            Action::Assistant(connections::AssistantAction::PollTool) => {
+                if let Some(workspace) = &mut self.workspace
+                    && self.assistant.poll_tool(
+                        &mut workspace.session,
+                        &self.scripts,
+                        self.recording.capturing(),
+                        ScriptTransport {
+                            playing: self.playback.playing,
+                            position_beats: self.playback.beat,
+                            loop_record_replace: self.recording.loop_record_replace(),
+                            session_selection: None,
+                        },
+                    )
+                {
+                    self.revision_changed(ctx);
+                }
+            }
             Action::Assistant(action) => {
                 let session = self
                     .workspace
