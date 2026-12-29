@@ -46,6 +46,8 @@ enum Completed {
     Wave(PathBuf),
 }
 
+const DEVICE_FILE_BUSY: &str = "Another device file is still being processed.";
+
 impl EffectTarget {
     /// The project track, or none for the Master, and the built-in device kind.
     fn resolve(&self, session: &ProjectSession) -> Option<(Option<usize>, u32)> {
@@ -297,7 +299,7 @@ impl Desktop {
     ) -> Result<(), String> {
         self.check_card_file_edit()?;
         if self.card_job.is_some() || self.strata_capture.is_some() {
-            return Err("Another device file is still being processed.".into());
+            return Err(DEVICE_FILE_BUSY.into());
         }
         let session = &self
             .workspace
@@ -388,7 +390,7 @@ impl Desktop {
         path: Option<PathBuf>,
     ) -> Result<(), String> {
         if self.card_job.is_some() || self.strata_capture.is_some() {
-            return Err("Another device file is still being processed.".into());
+            return Err(DEVICE_FILE_BUSY.into());
         }
         let session = &self
             .workspace
@@ -488,6 +490,18 @@ impl Desktop {
                 .ok_or("The rack changed. Select it again.")?;
             return self.strata_request(ctx, place, target.request);
         }
+        // The samples are already captured, on a channel or in a rack.
+        if let EffectRequest::ExportMono(name, sample_rate, samples) = target.request {
+            if self.card_job.is_some() || self.strata_capture.is_some() {
+                return Err(DEVICE_FILE_BUSY.into());
+            }
+            return self.export_card_wave(ctx, name, 1, move || {
+                Some(Audio {
+                    sample_rate,
+                    frames: samples.into_iter().map(|sample| [sample; 2]).collect(),
+                })
+            });
+        }
         let (track, kind) = target
             .resolve(session)
             .ok_or("The device changed. Select it again.")?;
@@ -522,7 +536,7 @@ impl Desktop {
             return Ok(());
         }
         if self.card_job.is_some() || self.strata_capture.is_some() {
-            return Err("Another device file is still being processed.".into());
+            return Err(DEVICE_FILE_BUSY.into());
         }
         match (kind, target.request) {
             (10, EffectRequest::LoadGrain(path)) => {
@@ -564,14 +578,6 @@ impl Desktop {
                 path,
             ),
             (15, request) => self.export_strata(ctx, request),
-            (22, EffectRequest::ExportMono(name, sample_rate, samples)) => {
-                self.export_card_wave(ctx, name, 1, move || {
-                    Some(Audio {
-                        sample_rate,
-                        frames: samples.into_iter().map(|sample| [sample; 2]).collect(),
-                    })
-                })
-            }
             _ => Err("The action is unavailable for this device.".into()),
         }
     }

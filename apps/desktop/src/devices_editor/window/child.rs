@@ -354,7 +354,7 @@ impl Page {
                     None => None,
                 };
                 let live = meters
-                    .filter(|_| matches!(self.builtin, 4 | 15) && parent.value["bypassed"] != true)
+                    .filter(|_| parent.value["bypassed"] != true)
                     .and_then(|m| {
                         let (rack, index, slot) = address.rack_audio(parent)?;
                         m.rack_effect(chain.session, chain.track, rack, index, slot)
@@ -368,16 +368,20 @@ impl Page {
                     live.map(|(rate, observer, _)| (rate, observer)),
                     view,
                 );
-                if let (Some(destination), Some(effect_panel::Request::LoadIr(path))) =
-                    (destination, &request)
-                {
-                    *effect_request = Some(crate::devices_editor::EffectTarget {
+                let on_rack = |request| {
+                    Some(crate::devices_editor::EffectTarget {
                         stamp: chain.session.stamp(),
                         track: chain.track,
                         device: parent.id,
                         slot: parent.slot,
-                        request: effect_panel::Request::LoadRackIr(destination, path.clone()),
-                    });
+                        request,
+                    })
+                };
+                if let (Some(destination), Some(effect_panel::Request::LoadIr(path))) =
+                    (destination, &request)
+                {
+                    *effect_request =
+                        on_rack(effect_panel::Request::LoadRackIr(destination, path.clone()));
                 }
                 if self.builtin == 15 {
                     if let (
@@ -396,24 +400,22 @@ impl Page {
                             slot,
                             bypassed: self.value["bypassed"] == true,
                         };
-                        *effect_request = Some(crate::devices_editor::EffectTarget {
-                            stamp: chain.session.stamp(),
-                            track: chain.track,
-                            device: parent.id,
-                            slot: parent.slot,
-                            request: effect_panel::Request::RackStrata(child, Box::new(request)),
-                        });
+                        *effect_request =
+                            on_rack(effect_panel::Request::RackStrata(child, Box::new(request)));
                     }
+                } else if let Some(effect_panel::Request::ExportMono(..)) = request {
+                    *effect_request = request.and_then(on_rack);
                 } else if let Some(effect_panel::Request::DeviceAction(action)) = request
-                    && action.id == 1
-                    && let Some((_, _, actions)) = live
+                    && let Some(actions) = live.and_then(|(_, _, actions)| actions)
                 {
-                    if !actions.enqueue(1, 0, 0.0) {
+                    if !actions.enqueue(action.id as i32, action.index, action.value) {
                         ui.label(
-                            egui::RichText::new("Meter reset queue full")
+                            egui::RichText::new("The device did not take the command. Try again.")
                                 .color(theme::color(theme::WARNING)),
                         );
-                    } else if card.value["params"][0].as_f64().unwrap_or_default() != 0.0 {
+                    } else if (self.builtin, action.id) == (4, 1)
+                        && card.value["params"][0].as_f64().unwrap_or_default() != 0.0
+                    {
                         edits.push(Command::SetDeviceParameter {
                             device: id,
                             index: 0,

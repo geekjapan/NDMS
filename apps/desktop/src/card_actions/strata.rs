@@ -104,7 +104,7 @@ impl Place {
         match self.rack {
             Some((rack, chain, slot)) => meters
                 .rack_effect(session, self.track, rack, chain, slot)
-                .map(|(_, observer, actions)| (observer, Some(actions))),
+                .map(|(_, observer, actions)| (observer, actions)),
             None => meters
                 .effect(session, self.track, self.effect.slot?)
                 .map(|(_, observer)| (observer, None)),
@@ -142,7 +142,7 @@ impl Desktop {
             return self.strata_action(ctx, place, action);
         }
         if self.card_job.is_some() || self.strata_capture.is_some() {
-            return Err("Another device file is still being processed.".into());
+            return Err(super::DEVICE_FILE_BUSY.into());
         }
         self.export_strata(ctx, request)
     }

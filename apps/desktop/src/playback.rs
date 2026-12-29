@@ -587,13 +587,13 @@ impl DeviceMeters {
     ) -> Option<(
         f64,
         &ndms_engine::EffectObserver,
-        &ndms_effects::ActionSender,
+        Option<&ndms_effects::ActionSender>,
     )> {
         let rack = self.rack(session, track, address)?;
         Some((
             self.rate,
             rack.effect(chain, slot)?,
-            rack.effect_actions(chain, slot)?,
+            rack.effect_actions(chain, slot),
         ))
     }
 
