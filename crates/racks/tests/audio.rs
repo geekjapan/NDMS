@@ -493,3 +493,78 @@ fn observed_chain_peaks_follow_the_mixed_stereo_samples_and_return_to_silence() 
         }
     }
 }
+
+#[test]
+fn meter_and_transport_actions_reach_only_the_addressed_child() {
+    // Nota sends these through RackOps::chainDeviceAction to the opened chain device.
+    // The last number is the wall-clock CPU slot, which differs between identical devices.
+    for (kind, action, cpu) in [
+        (0, 0, Some(4)),
+        (8, 0, Some(2)),
+        (12, 0, Some(14)),
+        (14, 0, Some(21)),
+        (14, 1, Some(21)),
+        (15, 0, None),
+        (16, 0, Some(6)),
+        (18, 0, None),
+    ] {
+        let mut state = RackState::empty(RackKind::Audio);
+        state.chains = vec![
+            Chain {
+                effects: vec![Child {
+                    kind,
+                    ..Child::default()
+                }],
+                ..Chain::default()
+            };
+            2
+        ];
+        let render = |act: bool| {
+            let mut rack = AudioRack::prepare(&state, SPEC).unwrap();
+            let readback = rack.observe();
+            for block in 0..400 {
+                // End on a quieter passage so that held and gated values stay above the live ones.
+                let level = if block < 200 { 0.8 } else { 0.1 };
+                let mut frames: [Frame; 128] = std::array::from_fn(|i| {
+                    let at = (block * 128 + i) as f32;
+                    [(at * 0.06).sin() * level; 2]
+                });
+                if act && block == 399 {
+                    let actions = readback
+                        .effect_actions(0, 0)
+                        .unwrap_or_else(|| panic!("kind {kind} takes no action in a rack"));
+                    assert!(
+                        actions.enqueue(action, 0, 0.),
+                        "kind {kind} action {action}"
+                    );
+                }
+                rack.process(&mut frames, context(block * 128));
+            }
+            [0, 1].map(|chain| {
+                let mut scope = [0.; ndms_effects::EFFECT_SCOPE_CAPACITY];
+                let observer = readback.effect(chain, 0).unwrap();
+                let count = observer.read_scope(&mut scope);
+                assert!(count > 0, "kind {kind}");
+                if let Some(cpu) = cpu {
+                    scope[cpu] = 0.;
+                }
+                if kind == 15 {
+                    // Strata tags each processor with its own number.
+                    scope[34] = 0.;
+                }
+                (scope, observer.strata_status().map(|s| s.recording))
+            })
+        };
+        let untouched = render(false);
+        let acted = render(true);
+        assert!(untouched[0] == untouched[1], "kind {kind} starts out equal");
+        assert!(
+            acted[0] != untouched[0],
+            "kind {kind} ignored action {action}"
+        );
+        assert!(
+            acted[1] == untouched[1],
+            "kind {kind} action {action} reached its sibling"
+        );
+    }
+}

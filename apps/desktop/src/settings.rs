@@ -9,6 +9,7 @@ use std::{
 };
 
 mod appearance;
+mod browser_text;
 mod clip_keys;
 pub(crate) use appearance::catalog_theme_card;
 pub(crate) use clip_keys::{default_key, shown_key};
@@ -1558,6 +1559,9 @@ impl Language {
             "This colour is too close to a record, mute, solo or meter colour." => {
                 "録音、ミュート、ソロ、メーターの色と似すぎています。"
             }
+            "This colour is too dark or too light to read in every theme." => {
+                "暗すぎるか明るすぎるため、一部のテーマで読みにくくなります。"
+            }
 
             "General" => "一般",
             "Phrase lines" => "フレーズ区切り線",
@@ -2321,6 +2325,13 @@ impl Language {
             }
             "Remote Control · Running" => "リモート操作 · 実行中",
             "Remote Control…" => "リモート操作…",
+            "Undone from a phone" => "スマートフォンから元に戻しました",
+            "Remote is on. Open it to pair a phone." => {
+                "リモートは有効です。開いてスマートフォンを登録してください。"
+            }
+            "1 phone connected" => "スマートフォン 1 台が接続中",
+            "{count} phones connected" => "スマートフォン {count} 台が接続中",
+            "Played from a phone by {names}" => "スマートフォンで演奏中: {names}",
             "Cancelling…" => "キャンセル中…",
             "Freeze track" => "トラックをフリーズ",
             "Freeze {count} tracks" => "{count} トラックをフリーズ",
@@ -2506,7 +2517,7 @@ impl Language {
             "Save project as" => "プロジェクトを別名で保存",
             "Export mix" => "ミックスを書き出す",
             "Choose a parent folder for the stems" => "ステムの保存先フォルダーを選択",
-            _ => english,
+            _ => browser_text::japanese(english).unwrap_or(english),
         }
     }
 }
@@ -2521,14 +2532,39 @@ pub(crate) struct McpListenerPreferences {
     pub(crate) keep_on: Option<u16>,
 }
 
+impl Default for McpListenerPreferences {
+    /// The port and the closed state of Nota `Settings.McpPort`.
+    fn default() -> Self {
+        Self {
+            port: 3900,
+            toolsets: "core".into(),
+            keep_on: None,
+        }
+    }
+}
+
 /// Remote on this computer. Private network access is approved for each start, so it is not kept.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct RemoteListenerPreferences {
     pub(crate) port: u16,
     pub(crate) keep_on: Option<u16>,
     /// The port in use at the last start, tried first when `port` is zero.
     pub(crate) last: Option<u16>,
+    /// Whether phones with Control may start a take. Settings without it say no.
+    pub(crate) phones_record: bool,
+}
+
+impl Default for RemoteListenerPreferences {
+    /// The port and the closed state of Nota `Settings.RemotePort`.
+    fn default() -> Self {
+        Self {
+            port: 7788,
+            keep_on: None,
+            last: None,
+            phones_record: false,
+        }
+    }
 }
 
 impl RemoteListenerPreferences {
@@ -2538,6 +2574,7 @@ impl RemoteListenerPreferences {
             port,
             keep_on: address.ip().is_loopback().then_some(address.port()),
             last: Some(address.port()),
+            ..Self::default()
         }
     }
 }
@@ -3757,6 +3794,7 @@ pub struct Settings {
     shortcut_editor: shortcuts::Editor,
     plugin_visibility_editor: plugin_visibility::Editor,
     plugin_scan_editor: plugin_scan::Editor,
+    browser_scans: plugin_scan::Editor,
     plugin_scan_root: Option<PathBuf>,
     pub(crate) plugin_catalog: std::sync::Arc<plugin_scan::Store>,
     /// Catalog plug-ins that this computer can install. The Downloads page shows it as a badge.
@@ -4201,6 +4239,34 @@ impl Settings {
         self.open_page(Page::Plugins);
     }
 
+    /// Lists plug-ins from earlier scans whose file is unchanged and not yet approved.
+    /// The list is display metadata. It never allows a plug-in to load.
+    pub(crate) fn unreviewed_plugins(
+        &mut self,
+        ctx: &Context,
+        approved: &[ndms_plugins::PluginDescriptor],
+    ) -> Vec<ndms_plugins::PluginDescriptor> {
+        self.browser_scans
+            .refresh_history(ctx, &self.plugin_catalog, || {
+                self.current
+                    .plugin_scan_paths
+                    .roots(self.plugin_scan_root.as_deref())
+            });
+        let mut known: std::collections::HashSet<_> =
+            approved.iter().map(|plugin| plugin.id).collect();
+        self.browser_scans
+            .previous()
+            .filter(|(plugin, _)| known.insert(plugin.id))
+            .map(|(plugin, _)| plugin.clone())
+            .collect()
+    }
+
+    pub(crate) fn unreviewed_file(&self, id: ndms_plugins::PluginId) -> Option<&Path> {
+        self.browser_scans
+            .previous()
+            .find_map(|(plugin, path)| (plugin.id == id).then_some(path))
+    }
+
     #[cfg(test)]
     pub(crate) fn open_shortcuts(&mut self) {
         self.open_page(Page::Shortcuts);
@@ -4566,7 +4632,7 @@ impl Settings {
                                     ui,
                                     lang,
                                     &mut draft.plugin_scan_paths,
-                                    plugin_target.as_ref().is_some_and(|(editor, session)| editor.can_review_discovered_plugins(session)),
+                                    plugin_target.as_ref().is_some_and(|(editor, _)| editor.can_review_discovered_plugins()),
                                     self.plugin_scan_root.as_deref(),
                                 );
                                 if let Some((editor, session)) = plugin_target.as_mut() {
@@ -4576,7 +4642,6 @@ impl Settings {
                                     }
                                     if let Some(roots) = editor.review_discovered_plugins(
                                         ui,
-                                        session,
                                         lang,
                                         || self.current.plugin_scan_paths.roots(self.plugin_scan_root.as_deref()),
                                         self.plugin_scan_root.as_ref().map(|root| root.join(storage::LOGS)),
@@ -4748,6 +4813,9 @@ impl Settings {
             });
             let mut clip_panel = self.current.clip_panel;
             clip_panel.wheel_quarters = draft.clip_panel.wheel_quarters;
+            if draft.plugin_scan_paths != self.current.plugin_scan_paths {
+                self.browser_scans = plugin_scan::Editor::default();
+            }
             self.current = Preferences {
                 mcp_listener: self.current.mcp_listener.take(),
                 remote_listener: self.current.remote_listener,

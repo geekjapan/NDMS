@@ -225,3 +225,42 @@ fn set_session_notes_can_shorten_or_clear_expressive_notes_in_one_undo() {
         session.undo(session.stamp()).unwrap();
     }
 }
+
+// The owner's playhead is at beat 2.5, where Nota's lane plays at 97.23 BPM
+// (EngineSessionSlots.cpp:384, TempoMap.h:195).
+#[test]
+fn a_copied_clip_lasts_as_long_as_it_plays_at_the_playhead() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("synthetic.wav");
+    ndms_media::Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.125; 2]; 96_000],
+    }
+    .write_wav_with_channels(&path, 1)
+    .unwrap();
+    let path = path.canonicalize().unwrap();
+    let document = ProjectDocument::new()
+        .with_sample_file(directory.path(), &path)
+        .unwrap()
+        .with_manifest(
+            json!({"formatVersion":39,"sceneCount":2,"transport":{"bpm":120},
+            "master":{"automation":[{"target":6,"points":[{"beat":0,"value":90},
+                {"beat":1,"value":90,"curve":-0.4_f32},{"beat":5,"value":163}]}]},
+            "tracks":[{"type":0,"audioClips":[{"sample":path,"startBeat":0.25}]}]}),
+        )
+        .unwrap();
+    let mut session = ProjectSession::new(document);
+    let track = session.track_id(0).unwrap();
+    let mut server =
+        McpServer::start_with_toolsets(0, Toolsets::parse("session").unwrap()).unwrap();
+    owner(&mut server, &mut session, |client| {
+        let copy = json!({"trackId":track,"clipIndex":0,"scene":0});
+        assert_eq!(
+            result(&client.tool("arrangement_clip_to_session", copy, None)),
+            true
+        );
+    });
+    let slot = &session.document().manifest()["tracks"][0]["sessionSlots"][0];
+    let length = slot["lengthBeats"].as_f64().unwrap();
+    assert!((length - 3.240_981_919_923_0).abs() < 1e-9, "{length}");
+}

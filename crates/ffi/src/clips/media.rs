@@ -11,6 +11,7 @@ use crate::{NotaEngine, NotaResult, access, change};
 use ndms_session::AudioRegion;
 use serde_json::{Value, json};
 
+use super::warp::keep_marked_region;
 use super::{
     AUDIO, ClipAddress, INVALID, array_mut, field, finite, kind, valid_output, valid_slice,
 };
@@ -277,7 +278,10 @@ pub extern "C" fn nota_clip_set_source_region(
         let offset = offset.clamp(0.0, (total - 256).max(0) as f64);
         let available = total - offset as i64;
         let length = length.clamp(available.min(256), available);
+        let mut edited = clip.clone();
+        keep_marked_region(clip, &mut edited, sample);
         address.edit_warp(e, |clip| {
+            *clip = edited;
             clip["sourceOffsetFrames"] = json!(offset);
             clip["lengthFrames"] = json!(length);
             Ok(())
