@@ -126,7 +126,7 @@ fn target_menu(ui: &mut Ui, panel: &mut Panel<'_>, mode: Target, target: f32) {
             }
         })
         .response;
-    super::super::parameters::cv_control(ui, &response, index);
+    panel.automation(ui, index, &response);
 }
 
 fn ceiling_scope<'a>(panel: &Panel<'a>) -> &'a [f32] {
@@ -662,13 +662,17 @@ fn level_action(ui: &mut Ui, panel: &mut Panel<'_>, scope: &[f32]) {
 fn gain_mode(ui: &mut Ui, panel: &mut Panel<'_>, level: Option<f64>) {
     let manual = panel.value(2) < 0.5;
     ui.horizontal_wrapped(|ui| {
-        if ui.selectable_label(manual, "Manual").clicked() && !manual {
+        let button = ui.selectable_label(manual, "Manual");
+        panel.automation(ui, 2, &button);
+        if button.clicked() && !manual {
             if let Some(level) = level {
                 panel.set(9, manual_value(level, panel.value(6) * 24.));
             }
             panel.set(2, 0.0);
         }
-        if ui.selectable_label(!manual, "Auto").clicked() && manual {
+        let button = ui.selectable_label(!manual, "Auto");
+        panel.automation(ui, 2, &button);
+        if button.clicked() && manual {
             panel.set(2, 1.0);
         }
     });
@@ -904,13 +908,14 @@ fn correction(ui: &mut Ui, panel: &mut Panel<'_>, scope: &[f32], bypassed: bool)
                 center: bounds.center(),
                 initial: format!("{gain:+.1} dB"),
             };
-            let changed = graph_entry::show(
+            let lanes = [Controls::new(panel).lane(panel, 9)];
+            let changed = graph_entry::show_automated(
                 ui,
                 &plot.response,
                 (panel.card.id, stamp),
                 bounds,
                 &[field],
-                Some(0),
+                (Some(0), &lanes),
                 |_, edit| {
                     let value = match edit {
                         Edit::Reset => Some(f64::from(panel.info[9].default)),

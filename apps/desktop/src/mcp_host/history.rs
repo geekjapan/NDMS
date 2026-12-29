@@ -184,16 +184,16 @@ fn public_changes(changes: ndms_history::VersionChanges) -> ndms_mcp::VersionCha
     ndms_mcp::VersionChanges {
         first: changes.first,
         track_count: changes.track_count,
-        tracks_added: changes.tracks_added,
-        tracks_removed: changes.tracks_removed,
-        tracks_renamed: changes.tracks_renamed,
+        tracks_added: changes.tracks_added.len(),
+        tracks_removed: changes.tracks_removed.len(),
+        tracks_renamed: changes.tracks_renamed.len(),
         tempo_from: changes.tempo_from,
         tempo_to: changes.tempo_to,
         meter_from: changes.meter_from,
         meter_to: changes.meter_to,
-        edited: changes.edited,
-        sound: changes.sound,
-        mix: changes.mix,
+        edited: changes.edited.len(),
+        sound: changes.sound.len(),
+        mix: changes.mix.len(),
         new_audio: changes.new_audio,
         other,
     }
@@ -349,7 +349,9 @@ impl Desktop {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             if in_place.is_some() {
                 ui.label(workspace.session.document().root().display().to_string());
-                ui.small("Updating this project keeps its previous files in a backup beside it.");
+                ui.small(
+                    "The version history or a copy beside this project keeps its previous files.",
+                );
             }
             if !matches!(action, ProjectHistoryAction::Annotate { .. }) {
                 ui.small("Choose destination… opens a new copy and continues editing there.");
@@ -529,8 +531,11 @@ impl Desktop {
                 Destination::WorkingCopy => {
                     let copy = workspace
                         .working_copy
-                        .as_ref()
+                        .as_mut()
                         .ok_or(HostRequestError::Unavailable)?;
+                    if matches!(action, ProjectHistoryAction::Switch { .. }) {
+                        copy.make_private().map_err(|_| HostRequestError::Failed)?;
+                    }
                     match action {
                         ProjectHistoryAction::Save { note: None } => {
                             copy.save(workspace.session.document())
