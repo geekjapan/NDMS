@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use crate::{
     Workspace, custom_devices,
     devices_editor::device_label,
-    devices_editor::filter_graph::{SPECTRUM_SAMPLES, spectrum_bands},
+    devices_editor::filter_graph::{SPECTRUM_SAMPLES, display_bands},
     playback::{DeviceMeters, Playback},
     record::RemoteSlotTake,
     settings::{SessionGridOrientation, Settings},
@@ -70,7 +70,7 @@ impl Spectrum {
         let (heard, fall) = if samples.len() < SPECTRUM_SAMPLES {
             ([Self::FLOOR; 64], 3.0)
         } else {
-            let bands = spectrum_bands(rate, samples, |x| 20.0 * 1000_f64.powf(x));
+            let bands = display_bands(rate, samples);
             (bands.unwrap_or([Self::FLOOR; 64]), 2.5)
         };
         for (band, heard) in self.bands.iter_mut().zip(heard) {
@@ -1896,7 +1896,8 @@ mod tests {
             let picture = f0808_display_with(&session, page, BTreeMap::from([(device, live)]));
             let added = |x: usize| {
                 (9..48)
-                    .filter(|y| silent[y * 128 + x] == 0 && picture[y * 128 + x] == 3)
+                    // The curve is filled at level 2 (Widgets.cs, `Fill`).
+                    .filter(|y| silent[y * 128 + x] < 3 && picture[y * 128 + x] == 3)
                     .count()
             };
             let bars: Vec<_> = (0..end).map(added).collect();

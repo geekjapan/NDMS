@@ -46,12 +46,18 @@ impl Response {
         }
     }
 
-    /// The response from +18 dB at the top of the graph to -42 dB at the bottom.
+    /// The response from +18 dB at the top of the graph to -42 dB at the bottom, over a fill.
     fn draw(self, dots: &mut Dots, start: usize, end: usize, level: u8, gain: f64) {
         let gain = 20.0 * gain.log10();
-        curve(dots, start, end, level, |x| {
-            (42.0 + self.db(x) + gain) / 60.0
-        });
+        let height = |x| (42.0 + self.db(x) + gain) / 60.0;
+        for x in start..end {
+            shade(
+                dots,
+                x,
+                row(height((x - start) as f64 / (end - start - 1) as f64)),
+            );
+        }
+        curve(dots, start, end, level, height);
     }
 }
 
@@ -722,7 +728,18 @@ fn adsr(dots: &mut Dots, start: usize, end: usize, [attack, decay, sustain, rele
         [end, BOTTOM],
     ];
     for pair in points.windows(2) {
+        let [[x0, y0], [x1, y1]] = [pair[0], pair[1]];
+        for x in x0..x1 {
+            shade(dots, x, (y0 * (x1 - x) + y1 * (x - x0)) / (x1 - x0));
+        }
         line(dots, pair[0], pair[1], 13);
+    }
+}
+
+/// Fill a column under a curve (Widgets.cs, `Fill`). Brighter marks and live bars stay.
+fn shade(dots: &mut Dots, x: usize, y: usize) {
+    for y in y + 1..=BOTTOM {
+        dots[y * WIDTH + x] = dots[y * WIDTH + x].max(2);
     }
 }
 
@@ -732,5 +749,40 @@ fn line(dots: &mut Dots, [x0, y0]: [usize; 2], [x1, y1]: [usize; 2], level: u8) 
         let x = (x0 * (steps - step) + x1 * step + steps / 2) / steps;
         let y = (y0 * (steps - step) + y1 * step + steps / 2) / steps;
         dots[y * WIDTH + x] = dots[y * WIDTH + x].max(level);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_filter_and_its_envelope_are_filled_under_their_lines() {
+        // Widgets.FilterResponse and Widgets.Adsr light level 2 below each column's line.
+        let filter = Response {
+            cutoff: 0.6,
+            resonance: 0.2,
+            mode: 0,
+            steep: false,
+        };
+        let envelope = [0.2, 0.3, 0.5, 0.4];
+        for (picture, dimmest) in [
+            (Picture::Voice { filter, envelope }, 13),
+            (Picture::VoltFilter { filter, envelope }, 9),
+            (Picture::Tone { filter, gain: 1.0 }, 13),
+            (Picture::Envelope(envelope), 13),
+        ] {
+            let mut dots = [0; WIDTH * HEIGHT];
+            picture.draw(&mut dots);
+            for x in 0..WIDTH {
+                let column: Vec<_> = (TOP..=BOTTOM).map(|y| dots[y * WIDTH + x]).collect();
+                // The divider and the gaps around it hold no curve.
+                let Some(line) = column.iter().rposition(|&level| level >= dimmest) else {
+                    assert!((HALF + 1..81).contains(&x), "column {x} has no line");
+                    continue;
+                };
+                assert!(column[line..].iter().all(|&level| level >= 2), "column {x}");
+            }
+        }
     }
 }
