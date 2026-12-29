@@ -661,7 +661,6 @@ struct Desktop {
     export: Option<files::ExportJob>,
     freeze: Option<freeze::Job>,
     bounce_key_down: bool,
-    /// A paste, or a press of its key, arrived before the key's release.
     paste_key: PasteKey,
     export_form: Option<workspace_ui::ExportForm>,
     after_export: Option<Transition>,
