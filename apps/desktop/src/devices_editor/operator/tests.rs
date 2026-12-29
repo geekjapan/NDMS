@@ -310,3 +310,26 @@ fn filter_plot_can_show_a_named_lane_and_picker_excludes_routing() {
         matches!(take(&ctx),Some((stamp,Request::Show(Some(t),ndms_session::AutomationTarget::Device{device:id,param}))) if stamp == session.stamp() && t == track && id == device && param == index("filfreq"))
     );
 }
+
+#[test]
+fn instrument_lane_picker_and_engine_agree_on_every_continuous_control() {
+    let session = project();
+    for kind in [0, 1, 2, 5, 6, 7, 8, 9, 11, 13, 14, 15, 16, 17] {
+        let row = ndms_instruments::REGISTRATIONS
+            .iter()
+            .find(|row| row.kind == kind)
+            .unwrap();
+        let mut available = parameters::automation_parameters(
+            session.document(),
+            DeviceKind::Instrument,
+            &json!({"kind":kind}),
+        )
+        .map(|(i, ..)| i)
+        .collect::<Vec<_>>();
+        available.sort_unstable();
+        let named = (0..row.parameters.len())
+            .filter(|&i| ndms_instruments::named_automation_parameter(kind, i).is_some())
+            .collect::<Vec<_>>();
+        assert_eq!(available, named, "{}", row.slug);
+    }
+}

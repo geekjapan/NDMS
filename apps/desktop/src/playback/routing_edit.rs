@@ -7,6 +7,7 @@ use serde_json::Value;
 pub(crate) struct RoutingEdit {
     generation: u64,
     overrides: usize,
+    instrument_overrides: usize,
     document: ProjectDocument,
     tracks: Vec<TrackId>,
     devices: Vec<DeviceId>,
@@ -21,6 +22,7 @@ impl RoutingEdit {
         Self {
             generation: session.stamp().generation,
             overrides: session.automation_override_count(),
+            instrument_overrides: instrument_overrides(session),
             document,
             tracks,
             devices: session.device_order().collect(),
@@ -113,14 +115,27 @@ impl RoutingEdit {
     pub(crate) fn instrument_controls(&self, session: &ProjectSession) -> bool {
         let before = self.document.manifest();
         let after = session.document().manifest();
-        before != after
-            && self.same_tracks(session)
-            && same_except(before, after, &["tracks"])
+        if !self.same_tracks(session) {
+            return false;
+        }
+        if before == after {
+            // Manual takeover and resume can change only runtime state.
+            let current = session.automation_override_count();
+            return current != self.overrides
+                && self.instrument_overrides == self.overrides
+                && instrument_overrides(session) == current
+                && self.document.same_pattern_rows(session.document())
+                && self.document.midi_map_rows() == session.document().midi_map_rows();
+        }
+        same_except(before, after, &["tracks"])
             && same_rows(&before["tracks"], &after["tracks"], |old, next| {
                 if old == next {
                     return true;
                 }
-                if !same_except(old, next, &["instrument"]) || old["type"] != 1 {
+                if !same_except(old, next, &["instrument", "automation"])
+                    || old["type"] != 1
+                    || !other_lanes(old).eq(other_lanes(next))
+                {
                     return false;
                 }
                 let (old, next) = (&old["instrument"], &next["instrument"]);
@@ -222,6 +237,39 @@ fn midi_presentation(old: &Value, next: &Value) -> bool {
         .zip(next_params)
         .enumerate()
         .all(|(i, (a, b))| *a == b || Some(i) == view)
+}
+
+fn other_lanes(owner: &Value) -> impl Iterator<Item = &Value> {
+    rows(&owner["automation"])
+        .iter()
+        .filter(|lane| ndms_session::AutomationLaneKey::named_instrument(owner, lane).is_none())
+}
+
+fn instrument_overrides(session: &ProjectSession) -> usize {
+    if !session.has_automation_overrides() {
+        return 0;
+    }
+    rows(&session.document().manifest()["tracks"])
+        .iter()
+        .enumerate()
+        .map(|(i, owner)| {
+            if !crate::devices_editor::builtin_kind(DeviceKind::Instrument, &owner["instrument"])
+                .is_some_and(ndms_instruments::supports_control_edits)
+            {
+                return 0;
+            }
+            session
+                .overridden_automation(session.track_id(i))
+                .filter(|&index| {
+                    ndms_session::AutomationLaneKey::named_instrument(
+                        owner,
+                        &owner["automation"][index],
+                    )
+                    .is_some()
+                })
+                .count()
+        })
+        .sum()
 }
 
 fn compatible_params(old: &Value, next: &Value, stage: DeviceKind) -> bool {

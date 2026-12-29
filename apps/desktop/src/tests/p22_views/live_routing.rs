@@ -618,4 +618,48 @@ fn operator_gestures_preserve_the_running_session_and_follow_undo() {
         assert!(peak > 0.00001);
         assert_eq!(peak < before * 0.2, closed, "peak {peak}, initial {before}");
     }
+
+    // Splicing a recorded gesture also changes the automation list. Keep the launch
+    // through recording, takeover, resume, lane deletion and both history directions.
+    ui.app.edit(&ui.ctx, |session| {
+        let sample = |beat, value| ndms_session::AutomationBreakpoint {
+            beat,
+            value,
+            curve: 0.,
+        };
+        let (stamp, _) = session.apply_recorded_parameters(
+            session.stamp(),
+            &[(set(35, 0.5), vec![sample(0., 0.2), sample(1., 0.5)])],
+        )?;
+        Ok(stamp)
+    });
+    let check = |ui: &mut Harness| {
+        ui.await_frame("edited instrument lane", |ui| {
+            ui.app.playback.studio_ready(ui.session())
+        });
+        assert!(playing(ui));
+    };
+    check(&mut ui);
+    ui.app.edit(&ui.ctx, |session| {
+        session.apply_manual(session.stamp(), &[set(35, 0.875)])
+    });
+    check(&mut ui);
+    assert!(ui.session().has_automation_overrides());
+    ui.app.edit(&ui.ctx, |session| {
+        session.reenable_automation(session.stamp(), Some(track), Some(0))?;
+        Ok(session.stamp())
+    });
+    check(&mut ui);
+    assert!(!ui.session().has_automation_overrides());
+    for action in [
+        Action::Commands(vec![Command::RemoveAutomationLane {
+            track: Some(track),
+            index: 0,
+        }]),
+        Action::Undo,
+        Action::Redo,
+    ] {
+        ui.app.dispatch(action, &ui.ctx);
+        check(&mut ui);
+    }
 }

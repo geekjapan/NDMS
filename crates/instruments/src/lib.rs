@@ -357,7 +357,9 @@ register_instruments! {
 
 pub struct Instrument {
     device: Option<Box<dyn VoiceEngine>>,
-    saved_controls: Box<[f32]>,
+    // Initially authored values, then the last values applied by the timeline. A graph
+    // arriving without a former lane must restore its authored value on the held voice.
+    control_values: Box<[f32]>,
     actions: Option<ActionQueue>,
     pitch_wheel: Option<PitchWheel>,
     sleep_inhibition: Option<Arc<AtomicBool>>,
@@ -391,7 +393,7 @@ impl Instrument {
             .cloned();
         Self {
             device,
-            saved_controls: Box::default(),
+            control_values: Box::default(),
             actions: None,
             pitch_wheel: None,
             sleep_inhibition: None,
@@ -511,7 +513,7 @@ impl Instrument {
         let mut instrument = Self::with_device(Some(device));
         if matches!(state_source, StateSource::Bundle) && supports_control_edits(registration.kind)
         {
-            instrument.saved_controls = if registration.kind == sampler::REGISTRATION.kind {
+            instrument.control_values = if registration.kind == sampler::REGISTRATION.kind {
                 sampler::read_parameter_values(&node["sampler"], state)?
             } else {
                 parameter_values(registration.kind, state)?
@@ -681,9 +683,9 @@ impl Instrument {
         // Compare against the graph actually playing and leave MIDI-driven values alone.
         if let Some(device) = &mut previous.device {
             for (index, (&next, &old)) in self
-                .saved_controls
+                .control_values
                 .iter()
-                .zip(&previous.saved_controls)
+                .zip(&previous.control_values)
                 .enumerate()
             {
                 if next != old {
@@ -700,7 +702,11 @@ impl Instrument {
         if value.is_finite()
             && let Some(device) = &mut self.device
         {
-            device.set_automated_parameter(index, value.clamp(0.0, 1.0));
+            let value = value.clamp(0., 1.);
+            if let Some(current) = self.control_values.get_mut(index) {
+                *current = value;
+            }
+            device.set_automated_parameter(index, value);
         }
     }
 
@@ -1065,8 +1071,8 @@ pub fn instrument_mod_fx_preview(
     twin::mod_fx_preview(state, part, side, output)
 }
 
-// Only instruments whose voice state can move without moving observer writers.
-fn supports_control_edits(kind: i32) -> bool {
+/// True if prepared graphs can transfer held voices for compatible control edits.
+pub fn supports_control_edits(kind: i32) -> bool {
     matches!(kind, 0..=2 | 5..=9 | 11 | 13..=17)
 }
 

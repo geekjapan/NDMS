@@ -930,3 +930,40 @@ fn named_instrument_level_lanes_change_song_audio_without_allocations() {
         );
     }
 }
+
+#[test]
+fn removing_a_named_lane_restores_the_saved_value_on_the_same_voice() {
+    let make =
+        |lanes: Value| {
+            let doc=ProjectDocument::new().with_manifest(json!({
+            "formatVersion":39,"tracks":[{"type":1,"instrument":{"kind":9},"automation":lanes,
+            "midiClips":[{"startBeat":0,"lengthBeats":1,"notes":[note(69,115,0,16000)]}]}]
+        })).unwrap();
+            Renderer::prepare(&doc, RATE).unwrap()
+        };
+    let mut muted = make(
+        json!([{"target":3,"pluginParamId":"volume","deviceIndex":-1,"points":[{"beat":0,"value":0.0}]}]),
+    );
+    let mut restored = make(json!([]));
+    let mut reference = make(json!([]));
+    let mut initial = [[0.; 2]; 1024];
+    let mut a = initial;
+    let mut b = a;
+    reference.process(&mut b);
+    reference.process(&mut b);
+    assert!(b.iter().flatten().any(|x| x.abs() > 0.001));
+    HEAP_OPS.set(Some(0));
+    muted.process(&mut initial);
+    assert!(restored.continue_routing_from(&mut muted));
+    restored.continue_session_wires(&mut muted, true);
+    restored.process(&mut a);
+    assert_eq!(HEAP_OPS.replace(None), Some(0));
+    assert!(initial.iter().flatten().all(|x| *x == 0.));
+    let peak = a
+        .iter()
+        .flatten()
+        .zip(b.iter().flatten())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0_f32, f32::max);
+    assert!(peak < 2e-6, "error after lane removal: {peak}");
+}
