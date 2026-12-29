@@ -1032,7 +1032,7 @@ impl Capture {
                     span.start,
                     slot.and(span.punch_in),
                     clock.clone(),
-                    count_in.as_ref().map(|plan| plan.frames),
+                    count_in.as_ref().map(|plan| plan.count_in().clone()),
                 )
             })
             .transpose()
@@ -1048,7 +1048,7 @@ impl Capture {
             .map(|(channels, sink)| InputRoute { channels, sink })
             .collect();
         let audio_clock = match (&count_in, clock) {
-            (Some(plan), Some(clock)) => Some(clock.after_count_in(plan.frames as u64)),
+            (Some(plan), Some(clock)) => Some(clock.after_count_in(plan.count_in().clone())),
             (_, clock) => clock,
         };
         let mut output_monitor = None;
@@ -1597,11 +1597,14 @@ impl Capture {
         let Some(session) = &mut self.session else {
             return;
         };
-        if session.pass.is_none()
+        if (session.pass.is_none() || session.waiting_for_snapshot && self.count_in.is_some())
             && let SessionEventKind::TakeTempo { next, frame, clock } = event.kind
         {
-            // Without a Session pass, the outgoing graph reports its own revision.
-            self.take_tempo_event(next, frame, clock);
+            // Without a Session pass, or before it opens, the outgoing graph reports its own
+            // revision. One that an earlier take left behind is not newer than this take.
+            if next.generation == session.stamp.generation && next > session.stamp {
+                self.take_tempo_event(next, frame, clock);
+            }
             return;
         }
         if event.stamp != session.stamp || session.incomplete {
@@ -1719,7 +1722,7 @@ impl Capture {
             | SessionEventKind::QueuedClip { .. }
             | SessionEventKind::ActiveSlotSnapshot { .. } => {}
             SessionEventKind::PassStarted { clock, .. } => {
-                let frame = clock.frame;
+                let frame = clock.frame.wrapping_add(offset);
                 if !session.waiting_for_snapshot || (exclusive && frame < self.span.start) {
                     self.report.problem = Some("Unexpected Session recording boundary.".into());
                     return;
@@ -1775,10 +1778,11 @@ impl Capture {
         frame: u64,
         clock: ndms_realtime::SessionTempo,
     ) {
+        let count_in = self.count_in_change();
         if let Some(session) = &mut self.session {
             let frame = frame.wrapping_add(session.offset);
             session.offset = frame.wrapping_sub(clock.frame);
-            self.reach_tempo(next, frame, clock.beat(), clock.bpm());
+            self.reach_tempo(next, frame, clock.beat(), clock.bpm(), count_in);
         }
     }
 
@@ -1890,7 +1894,7 @@ impl Capture {
                     None => self.span.take_frame(frame, false),
                 };
                 let begin = self.span.punch_in.unwrap_or(self.span.start);
-                let part = (begin, part);
+                let part = (begin, self.cue(begin, tempo), part);
                 MidiTake::arrangement(session, &preview, part, now, self.rate, beat, replace)
             })
             .collect()
@@ -2187,7 +2191,8 @@ impl Capture {
             self.report.count_in_cancelled = true;
             self.count_in_waiting = false;
             playback.stop_arrangement_bus(frame, beat);
-            self.stop_at(frame);
+            // A tempo changed in the count-in moves the beat, not the take's first frame.
+            self.stop_at(self.span.start);
         }
     }
 
@@ -2196,7 +2201,7 @@ impl Capture {
             return;
         }
         let Some(plan) = &self.count_in else { return };
-        match playback.arrangement_count_in_playing(plan, self.origin.stamp) {
+        match playback.arrangement_count_in_playing(plan, self.origin.stamp, self.tempo.followed) {
             Some(false) => {}
             Some(true) => self.complete_arrangement_count_in(),
             None => {

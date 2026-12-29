@@ -714,7 +714,7 @@ impl Desktop {
                 self.recording.settings.count_in_bars,
             )?)
         };
-        let plan = if let Some(count) = count {
+        let plan = if let Some(count) = &count {
             SessionTakePlan::from_stop(session, track, scene, rate, clock.position, count.frames)
         } else {
             SessionTakePlan::while_playing(session, track, scene, rate, clock.position)
@@ -873,7 +873,7 @@ impl Desktop {
             .recovery_root
             .clone()
             .unwrap_or_else(|| std::env::temp_dir().join("ndms-recordings"));
-        let clock = count_in.map(|_| ndms_io::RecordingClock::default());
+        let clock = (count_in.as_ref()).map(|_| ndms_io::RecordingClock::default());
         let input_clock = if retry.is_some() {
             let shared = ndms_io::RecordingClock::default();
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]

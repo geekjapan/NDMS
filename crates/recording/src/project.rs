@@ -1009,6 +1009,11 @@ impl LeadIn {
         }
     }
 
+    /// The beat of the take's first sample when recording was requested.
+    pub fn cue(&self) -> f64 {
+        self.beat
+    }
+
     /// The beat of a key played `left` frames before the take, at the count-in's first tempo.
     pub fn beat_at(&self, left: f64) -> f64 {
         let passed = self

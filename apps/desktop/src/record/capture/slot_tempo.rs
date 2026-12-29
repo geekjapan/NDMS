@@ -85,7 +85,7 @@ impl Capture {
             // The take had its length before the new tempo played.
             self.stop_at(end);
         }
-        self.reach_tempo(next, frame, clock.beat(), clock.bpm());
+        self.reach_tempo(next, frame, clock.beat(), clock.bpm(), None);
         if self.stopping() {
             return;
         }

@@ -46,6 +46,8 @@ use crate::{Action, Desktop, Workspace, files};
 #[cfg(test)]
 mod arrangement_tests;
 #[cfg(test)]
+mod count_in_tempo_tests;
+#[cfg(test)]
 mod live_tempo_tests;
 #[cfg(test)]
 mod loop_mode_tests;

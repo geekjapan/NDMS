@@ -1558,7 +1558,7 @@ impl Control {
             Some(count_in::Boundary {
                 stamp: self.intent.render_stamp(),
                 frame,
-                start: count_in::Start::Arrangement(session.map(|id| (stamp, id))),
+                start: count_in::Start::Arrangement(session.map(|id| ((stamp, id), frame))),
             }),
         )?;
         Ok(session.map(|id| self.session.pass(id)))
@@ -2734,6 +2734,12 @@ impl AudioEndpoint {
                 None
             };
             if carries_take && matches!(continued_sound, Some(Ok(()))) {
+                // Whoever reads the event finds the count-in's change in its clock.
+                self.count_in.carry_tempo(
+                    graph.renderer.session_bpm() / current.renderer.session_bpm(),
+                    graph.render_stamp,
+                    graph.renderer.position(),
+                );
                 self.session.carry_tempo(
                     current.stamp,
                     &current.renderer,
@@ -2742,11 +2748,6 @@ impl AudioEndpoint {
                     &graph.renderer,
                 );
                 self.bus.carry(current.render_stamp, graph.render_stamp);
-                self.count_in.carry_tempo(
-                    graph.renderer.session_bpm() / current.renderer.session_bpm(),
-                    graph.render_stamp,
-                    graph.renderer.position(),
-                );
             }
             graph
                 .renderer
@@ -2983,9 +2984,9 @@ impl AudioEndpoint {
                 && let Some(boundary) = boundary
             {
                 match boundary.start {
-                    count_in::Start::Arrangement(Some((stamp, id))) => {
+                    count_in::Start::Arrangement(Some((pass, armed))) => {
                         self.run_renderer(|renderer, session, _, _| {
-                            session.capture_slots(renderer, stamp, Some(id));
+                            session.open_take(renderer, pass, armed);
                         });
                     }
                     count_in::Start::Arrangement(None) => {}
