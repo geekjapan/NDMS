@@ -84,6 +84,8 @@ impl Joined {
 
 pub(super) struct RetryBoundary {
     request: SessionRequestId,
+    // How many reserved quanta the callback has already refused for this retake.
+    missed: usize,
     pub(super) host: Option<super::mcp::Request>,
 }
 
@@ -346,7 +348,7 @@ impl RecordingState {
     }
 }
 
-/// How often a retake reopens its inputs when they take longer than the time left to the quantum.
+/// How often a retake reserves a quantum before it reports that playback keeps passing them.
 const RETAKE_ATTEMPTS: usize = 4;
 
 impl Desktop {
@@ -728,6 +730,7 @@ impl Desktop {
                     .and_then(|active| active.retry_boundary.as_mut())
                 {
                     boundary.host = missed.host;
+                    boundary.missed = missed.missed + 1;
                 }
             }
             Err(error) => {
@@ -817,6 +820,7 @@ impl Desktop {
                             true,
                             Some(RetryBoundary {
                                 request,
+                                missed: 0,
                                 host: None,
                             }),
                         )
@@ -933,6 +937,7 @@ impl Desktop {
                                 && slot.capture().is_some_and(|capture| !capture.stopping())
                         });
                     if live
+                        && boundary.missed + 1 < RETAKE_ATTEMPTS
                         && outcome == SessionOutcome::Rejected(SceneError::RecordingBoundaryMissed)
                     {
                         self.reserve_retry_again(boundary, open);
@@ -1702,30 +1707,74 @@ mod tests {
     #[test]
     fn f0152_retake_missed_by_the_callback_is_reserved_again() {
         retake_two_slots(vec![], |app, ctx, mut clock, _| {
-            // A block can pass the quantum after the UI read the transport and before the
-            // request arrives. The callback then refuses the frame.
-            let missed = app
-                .playback
-                .reserve_passed_test_boundary(&[(0, 0), (1, 0)], 512);
-            let journals: Vec<_> = app
-                .recording
-                .live_slot_takes()
-                .map(|take| take.directory().to_owned())
-                .collect();
-            let active = app.recording.active_slot.as_mut().unwrap();
-            active.retry_boundary.as_mut().unwrap().request = missed;
-            clock.step(app);
-            app.playback.poll_recording_test_receipts();
-            OPENING.set(Some((clock, vec![])));
-            app.recording_tick_with(ctx, slow_slot, |_, _| panic!("no take has finished"));
-            let (clock, _) = OPENING.take().unwrap();
-            assert!(
-                app.recording
-                    .live_slot_takes()
-                    .all(|take| !journals.contains(&take.directory().to_owned()))
-            );
+            clock = miss_quantum(app, ctx, clock);
             land_both_retakes(app, ctx, clock, 24_000);
         });
+    }
+
+    #[test]
+    fn f0152_retake_gives_up_when_the_callback_never_accepts_a_quantum() {
+        retake_two_slots(vec![], |app, ctx, mut clock, _| {
+            for _ in 1..RETAKE_ATTEMPTS {
+                clock = miss_quantum(app, ctx, clock);
+            }
+            refuse_quantum(app, &mut clock);
+            let mut discarded = Vec::new();
+            app.recording_tick_with(ctx, slow_slot, |finalize, _| {
+                let (send, receive) = mpsc::channel();
+                discarded.push((send, finalize));
+                receive
+            });
+            assert!(
+                app.recording
+                    .active_slot
+                    .as_ref()
+                    .is_none_or(|a| a.cancelled)
+            );
+            assert_eq!(
+                app.recording.message.as_deref(),
+                Some("Playback did not accept the Session recording boundary.")
+            );
+            for (send, finalize) in discarded {
+                send.send(finalize.finish()).unwrap();
+            }
+            clock.run_until(app, "the discarded lanes", |app| {
+                app.recording_tick(ctx);
+                !app.recording.capturing()
+            });
+            assert!(!app.workspace.as_ref().unwrap().session.can_undo());
+        });
+    }
+
+    /// A block can pass the quantum after the UI read the transport and before the request
+    /// arrives. The callback then refuses the frame.
+    fn refuse_quantum(app: &mut Desktop, clock: &mut SteppedClock) {
+        let missed = app
+            .playback
+            .reserve_passed_test_boundary(&[(0, 0), (1, 0)], 512);
+        let active = app.recording.active_slot.as_mut().unwrap();
+        active.retry_boundary.as_mut().unwrap().request = missed;
+        clock.step(app);
+        app.playback.poll_recording_test_receipts();
+    }
+
+    fn miss_quantum(app: &mut Desktop, ctx: &Context, mut clock: SteppedClock) -> SteppedClock {
+        let journals: Vec<_> = app
+            .recording
+            .live_slot_takes()
+            .map(|take| take.directory().to_owned())
+            .collect();
+        refuse_quantum(app, &mut clock);
+        OPENING.set(Some((clock, vec![])));
+        app.recording_tick_with(ctx, slow_slot, |_, _| panic!("no take has finished"));
+        let (clock, _) = OPENING.take().unwrap();
+        assert_eq!(app.recording.live_slot_takes().count(), 2);
+        assert!(
+            app.recording
+                .live_slot_takes()
+                .all(|take| !journals.contains(&take.directory().to_owned()))
+        );
+        clock
     }
 
     #[test]
