@@ -699,7 +699,7 @@ impl Recording {
         }
         for route in &self.config.midi {
             let track = track_as(tracks, route.track, 1)?;
-            let cue = timeline.beat(if self.config.project_loop.is_some() {
+            let cue = timeline.cue(if self.config.project_loop.is_some() {
                 self.config.begin()
             } else {
                 selected.start_frame
@@ -1003,13 +1003,67 @@ pub struct ProjectTempo {
     /// Where a take over the song loop goes on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub region: Option<crate::LoopRegion>,
+    /// The frames of the count-in that were left, at the tempo that it started with. An edit
+    /// before the take's first sample has them, and `frame` is that sample.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count_in: Option<u64>,
 }
 
 impl ProjectTempo {
+    fn anchor(&self) -> SessionTempoAnchor {
+        let Self {
+            frame, beat, bpm, ..
+        } = *self;
+        SessionTempoAnchor { frame, beat, bpm }
+    }
+
     pub(crate) fn valid(&self) -> bool {
         crate::spool::valid_session_tempo(self.beat, self.bpm)
             && self.previous.is_none_or(|bpm| (1.0..=999.0).contains(&bpm))
             && self.region.is_none_or(|region| region.valid())
+    }
+}
+
+/// The beats before the first sample of a take whose tempo was edited during its count-in. A key
+/// keeps the beat that the playhead waited on when it was played, less the beats that were left.
+#[derive(Clone, Debug)]
+pub struct LeadIn {
+    frame: u64,
+    /// The beat of `frame` when recording was requested.
+    beat: f64,
+    bpm: f64,
+    rate: u32,
+    /// Each edit's remaining frames at `bpm`, and the beat that it gave `frame`.
+    edits: Vec<(u64, f64)>,
+}
+
+impl LeadIn {
+    /// `opening` is the map before the first edit, and `frame` the take's first sample.
+    pub fn new(opening: &TempoMap, frame: u64, rate: u32) -> Self {
+        let beat = opening.frame_to_beat(frame, rate);
+        Self {
+            frame,
+            beat,
+            bpm: opening.bpm_at(beat),
+            rate,
+            edits: Vec::new(),
+        }
+    }
+
+    pub fn edit(&mut self, change: &ProjectTempo) {
+        if let Some(left) = change.count_in {
+            self.edits.push((left, change.beat));
+        }
+    }
+
+    /// The beat of a key played `left` frames before the take, at the count-in's first tempo.
+    pub fn beat_at(&self, left: f64) -> f64 {
+        let passed = self
+            .edits
+            .iter()
+            .rfind(|(edited, _)| left <= *edited as f64);
+        let beat = passed.map_or(self.beat, |(_, beat)| *beat);
+        beat - left * self.bpm / (60.0 * f64::from(self.rate))
     }
 }
 
@@ -1026,6 +1080,7 @@ struct Timeline {
     rate: u32,
     anchors: Vec<SessionTempoAnchor>,
     session_tempo: Option<TempoMap>,
+    lead_in: Option<LeadIn>,
     retimed: Option<Retimed>,
     laps: Option<Laps>,
 }
@@ -1044,6 +1099,7 @@ impl Timeline {
             rate,
             anchors: Vec::new(),
             session_tempo: None,
+            lead_in: None,
             retimed: None,
             laps: None,
         }
@@ -1069,6 +1125,12 @@ impl Timeline {
             Some(laps) => laps.clock.unrolled_beat(&self.map, frame),
             None => SessionTempoAnchor::beat_at_frame(&self.anchors, frame, self.rate, &self.map),
         }
+    }
+
+    /// The beat of a take's first frame when recording was requested.
+    fn cue(&self, frame: u64) -> f64 {
+        let lead_in = self.lead_in.as_ref().filter(|lead| lead.frame == frame);
+        lead_in.map_or_else(|| self.beat(frame), |lead| lead.beat)
     }
 
     fn returns(&self, frames: RangeInclusive<u64>) -> impl Iterator<Item = (u64, f64, f64)> + '_ {
@@ -1137,7 +1199,7 @@ impl Timeline {
                 held,
             }) => {
                 let ratio = if *held { 1.0 } else { bpm / opening_bpm };
-                self.beat(start) * ratio + frames as f64 * bpm / (60.0 * f64::from(self.rate))
+                self.cue(start) * ratio + frames as f64 * bpm / (60.0 * f64::from(self.rate))
             }
         }
     }
@@ -1145,6 +1207,8 @@ impl Timeline {
     fn midi_beat(&self, start: u64, offset: i128) -> f64 {
         if offset >= 0 {
             self.beat(start + offset as u64)
+        } else if let Some(lead) = self.lead_in.as_ref().filter(|lead| lead.frame == start) {
+            lead.beat_at(-offset as f64)
         } else {
             let beat = self.beat(start);
             let bpm = match &self.retimed {
@@ -1197,6 +1261,30 @@ impl Timeline {
         Ok(())
     }
 
+    /// The beats of an edited count-in, and the last edit in it.
+    fn edited_count_in(
+        &self,
+        events: &[Event],
+    ) -> Result<Option<(LeadIn, ProjectTempo)>, RecordingError> {
+        let mut edits = events.iter().filter_map(|event| match event {
+            Event::ProjectTempo(change) if change.count_in.is_some() => Some(change),
+            _ => None,
+        });
+        let Some(first) = edits.next() else {
+            return Ok(None);
+        };
+        let fixed = first.previous.map(TempoMap::constant).transpose()?;
+        let opening = fixed.as_ref().unwrap_or(&self.map);
+        let mut lead_in = LeadIn::new(opening, first.frame, self.rate);
+        lead_in.edit(first);
+        let mut last = first;
+        for change in edits {
+            lead_in.edit(change);
+            last = change;
+        }
+        Ok(Some((lead_in, *last)))
+    }
+
     fn capture_tempo(
         &mut self,
         events: &[Event],
@@ -1216,8 +1304,16 @@ impl Timeline {
             .flatten();
         // The latest clock that a project tempo set. Scene steps after it continue its beats.
         let mut project = None;
+        if let Some((lead_in, change)) = self.edited_count_in(events)? {
+            // The take plays from its first sample at the last tempo of the count-in.
+            self.anchors.push(change.anchor());
+            project = self.anchors.last().copied();
+            last_edit = Some(change);
+            self.lead_in = Some(lead_in);
+        }
         for event in events {
             let (frame, beat, bpm, initial, edit) = match *event {
+                Event::ProjectTempo(change) if change.count_in.is_some() => continue,
                 Event::Tempo { .. } if lane && last_edit.is_none() => continue,
                 Event::Tempo {
                     frame,
@@ -1247,7 +1343,9 @@ impl Timeline {
                 && project.is_some_and(|clock| clock.keeps_time(anchor, self.rate));
             let inconsistency = match self.anchors.last() {
                 Some(_) if moved => None,
-                Some(_) if initial => Some("unexpected Session clock snapshot"),
+                Some(_) if initial && (self.lead_in.is_none() || self.anchors.len() > 1) => {
+                    Some("unexpected Session clock snapshot")
+                }
                 Some(previous)
                     if (frame, beat) != (previous.frame, previous.beat)
                         && (frame <= previous.frame
@@ -1302,7 +1400,9 @@ impl Timeline {
             };
             let first = self.anchors.first().expect("anchored project tempo edit");
             self.retimed = Some(Retimed {
-                opening_bpm: if lane {
+                opening_bpm: if let Some(lead) = &self.lead_in {
+                    lead.bpm
+                } else if lane {
                     self.map.bpm_at(self.map.frame_to_beat(start, self.rate))
                 } else {
                     first.bpm
@@ -1660,10 +1760,12 @@ impl MidiPlacement {
         let controllers = controllers.map(|frame| {
             timeline.midi_beat(self.start_frame, frame) - timeline.beat(self.start_frame)
         });
+        // A tempo edited in the count-in moved the take's start from where the clip opens.
+        let opened = timeline.cue(self.start_frame) - timeline.beat(self.start_frame);
         (first_note.into_iter())
             .chain(events)
             .chain(controllers)
-            .fold(0.0, f64::min)
+            .fold(opened, f64::min)
     }
 
     fn add_to_clip(

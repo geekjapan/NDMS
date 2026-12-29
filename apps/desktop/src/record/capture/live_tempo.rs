@@ -29,8 +29,6 @@ pub(super) struct LiveTempo {
     pub(super) slot: Option<SlotClock>,
     /// The song loop of an edited take that records over it.
     laps: Option<Laps>,
-    /// A scene changed the tempo of this take.
-    pub(super) scene: bool,
 }
 
 struct Laps {
@@ -61,7 +59,7 @@ impl Capture {
     }
 
     /// Whether the laps of the song loop, if any, can take another tempo. The output reports
-    /// every wrap to a Session pass. A scene's own tempo in a loop waits for the take to land.
+    /// every wrap to a Session pass. The engine starts no scene tempo beside a loop.
     fn follows_laps(&self, project: &ProjectSession) -> bool {
         let transport = &project.document().manifest()["transport"];
         let looped = transport["loopOn"] == true;
@@ -71,7 +69,6 @@ impl Capture {
                     && self.span.punch_in.is_none()
                     && self.span.punch_out.is_none()
                     && (self.is_session() || !self.follows_graph())
-                    && !self.tempo.scene
             }
             None => self.linear() && !looped,
         }
@@ -318,6 +315,7 @@ impl Capture {
             previous: first.previous,
             held: last.held,
             region,
+            count_in: None,
         };
         if self.tempo.slot.is_some() {
             self.write_slot_tempo(change);

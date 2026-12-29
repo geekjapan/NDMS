@@ -70,6 +70,7 @@ fn flat(frame: u64, previous: f64, bpm: f64) -> ProjectTempo {
         previous: Some(previous),
         held: false,
         region: None,
+        count_in: None,
     }
 }
 

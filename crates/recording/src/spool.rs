@@ -884,6 +884,12 @@ fn recover_locked(directory: &Path, stop: Option<Stop>) -> Result<Recording, Rec
     }) {
         return Err(RecordingError::Data("MIDI count-in timing"));
     }
+    if events.iter().any(|event| {
+        matches!(event, Event::ProjectTempo(change)
+            if change.count_in.is_some() && change.frame != begin)
+    }) {
+        return Err(RecordingError::Data("count-in tempo timing"));
+    }
     let audio_dir = stream::audio_dir(directory);
     let streaming = match fs::symlink_metadata(&audio_dir) {
         Ok(info) if info.is_dir() => true,
