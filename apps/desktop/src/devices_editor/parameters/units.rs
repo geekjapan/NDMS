@@ -28,6 +28,7 @@ pub(in crate::devices_editor) enum Quantity {
     Native(&'static str, usize),
     Operator(super::super::operator::units::Scale),
     Linear(f64, f64, &'static str, usize),
+    PercentOr(&'static str, f64),
     Whole(f64, f64, &'static str),
     Log(f64, f64, &'static str, usize),
     ChorusHpf,
@@ -46,6 +47,12 @@ pub(in crate::devices_editor) enum Quantity {
     Choices(&'static [&'static str]),
     Sixteenths { wrap: bool },
 }
+
+// Percentages that read as a word up to a small raw value.
+/// AutoFilterDeviceBody.cs:566 and 583.
+pub(in crate::devices_editor) const FILTER_DRIVE: Quantity = Quantity::PercentOr("off", 0.001);
+/// ForgeDeviceBody.cs:99.
+pub(in crate::devices_editor) const FORGE_FEEDBACK: Quantity = Quantity::PercentOr("—", 0.005);
 
 impl Quantity {
     // Compressor parameters are stored in engineering units. Its knobs and edit
@@ -153,7 +160,8 @@ impl Quantity {
             (6, 18) => Log(2000., 20_000., "Hz", 0),
             (8, 19) => Log(20., 2000., "Hz", 0),
             (7, 0) => Log(30., 18000., "Hz", 0),
-            (7, 1 | 4 | 9 | 12..=14) => Linear(0., 100., "%", 0),
+            (7, 1 | 4 | 9 | 12 | 14) => Linear(0., 100., "%", 0),
+            (7, 13) => FILTER_DRIVE,
             (7, 5) => Linear(-100., 100., "%", 0),
             (7, 6) => Log(0.1, 500., "ms", 2),
             (7, 7) => Log(1., 2000., "ms", 1),
@@ -264,6 +272,8 @@ impl Quantity {
             Self::Native(u, p) => (raw, u, p),
             Self::Operator(scale) => return scale.format(raw),
             Self::Linear(lo, hi, u, p) => (lo + raw * (hi - lo), u, p),
+            Self::PercentOr(word, zero) if raw <= zero => return word.into(),
+            Self::PercentOr(..) => (raw * 100., "%", 0),
             Self::Whole(lo, hi, u) => (lo + raw * (hi - lo), u, 0),
             Self::PhaserDepth => return format!("±{:.1} oct", raw * 3.),
             Self::ChorusHpf if (raw as f32) < 0.01 => return "Off".into(),
@@ -365,6 +375,8 @@ impl Quantity {
             | Self::Whole(_, _, u)
             | Self::Log(_, _, u, _)
             | Self::Square(_, u) => u,
+            Self::PercentOr(word, _) if text.trim().eq_ignore_ascii_case(word) => return Some(0.),
+            Self::PercentOr(..) => return Self::Linear(0., 100., "%", 0).parse(text),
             Self::ChorusHpf => {
                 if text.trim().eq_ignore_ascii_case("off") {
                     return Some(0.);
@@ -458,6 +470,7 @@ impl Quantity {
             | Self::Keys(_)
             | Self::DelayCut(..)
             | Self::DelayHold
+            | Self::PercentOr(..)
             | Self::Compressor(_)
             | Self::VelocityCurve
             | Self::PhaserDepth

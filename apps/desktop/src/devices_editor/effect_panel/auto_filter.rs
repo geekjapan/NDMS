@@ -8,6 +8,7 @@ use ndms_effects::{LfoReadback, auto_filter_lfo_value, auto_filter_sample_hold};
 use super::compact::{Controls, LFO_DIVISIONS, PERCENT, Scale, number_row};
 use super::{Panel, physical::Dial, tabs};
 use crate::devices_editor::filter_graph::{SPECTRUM_SAMPLES, spectrum_bands};
+use crate::devices_editor::parameters::units::FILTER_DRIVE;
 use crate::theme::{AMBER, GRID, LINE, MUTED, SOLO, color as themed, numeric};
 
 const HEADER: usize = 16;
@@ -31,7 +32,14 @@ pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
             0,
         );
         controls.number(ui, panel, 1, ("Res %", "%"), PERCENT, 0);
-        controls.number(ui, panel, 13, ("Drive %", "%"), PERCENT, 0);
+        controls.number(
+            ui,
+            panel,
+            13,
+            ("Drive %", "%"),
+            Scale::Percent(FILTER_DRIVE),
+            0,
+        );
         controls.number(ui, panel, 14, ("Dry/wet %", "%"), PERCENT, 0);
     });
 }

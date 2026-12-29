@@ -11,7 +11,7 @@ use super::{
 };
 use crate::devices_editor::{
     Card, is_plugin, kind,
-    parameters::{cv_control, focus::Scope},
+    parameters::{cv_control, focus::Scope, units::Quantity},
 };
 use crate::{control_automation, mixer};
 
@@ -101,6 +101,8 @@ pub(super) enum Scale {
     HighOff(f64, f64),
     Square(f64),
     FusionLevel,
+    /// A percentage shown the way its shared unit writes it, without the sign.
+    Percent(Quantity),
 }
 
 pub(super) const PERCENT: Scale = Scale::Linear(100.0, 0.0);
@@ -114,6 +116,7 @@ impl Scale {
             Self::ReverbOut => 20. * (raw * 2.).log10(),
             Self::FusionLevel => raw * 72. - 60.,
             Self::ChamberDry => 20.0 * (2.0 * raw * raw).max(1e-5).log10(),
+            Self::Percent(_) => raw * 100.,
             Self::Linear(factor, offset) => raw * factor + offset,
             Self::Log(min, max) | Self::LowOff(min, max) | Self::HighOff(min, max) => {
                 min * (max / min).powf(raw)
@@ -129,6 +132,7 @@ impl Scale {
             Self::ChamberDry | Self::ReverbOut if value <= -100.0 => 0.0,
             Self::ReverbOut => 0.5 * 10_f64.powf(value / 20.0),
             Self::ChamberDry => (0.5 * 10_f64.powf(value / 20.0)).sqrt(),
+            Self::Percent(_) => value / 100.,
             Self::Linear(factor, offset) => (value - offset) / factor,
             Self::Log(min, max) | Self::LowOff(min, max) | Self::HighOff(min, max) => {
                 (value / min).ln() / (max / min).ln()
@@ -231,6 +235,10 @@ impl Controls {
                         _ => scale.raw(v) >= 0.999,
                     };
                     if off { "off".into() } else { format!("{v:.0}") }
+                });
+            } else if let Scale::Percent(unit) = scale {
+                ui.style_mut().number_formatter = egui::style::NumberFormatter::new(move |v, _| {
+                    unit.format(scale.raw(v)).trim_end_matches('%').to_owned()
                 });
             } else if matches!(
                 scale,

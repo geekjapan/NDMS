@@ -9,6 +9,7 @@ use ndms_effects::{Effect, ProcessContext};
 
 use super::Panel;
 use super::compact::{Controls, LFO_DIVISIONS, PERCENT, Scale, number_row};
+use crate::devices_editor::parameters::units::FORGE_FEEDBACK;
 use crate::theme::{AMBER, GRID, LINE, MUTED, SOLO, WELL};
 
 const AMOUNT: usize = 0;
@@ -82,7 +83,7 @@ fn stage_levels(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, stage: 
             panel,
             base + 3,
             (&format!("{prefix} feedback %"), "%"),
-            PERCENT,
+            Scale::Percent(FORGE_FEEDBACK),
             0,
         );
         controls.number(

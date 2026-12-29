@@ -615,3 +615,83 @@ fn prism_holds_each_peak_for_one_and_a_half_seconds_and_clears_missing_data() {
     assert!(lines(2.7, &[]).is_empty());
     assert!(lines(2.8, &silence).is_empty());
 }
+
+fn field(ui: &Editor, name: &str) -> String {
+    let nodes = ui
+        .frame(vec![])
+        .0
+        .platform_output
+        .accesskit_update
+        .unwrap()
+        .nodes;
+    let (_, node) = nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some(name) && node.supports_action(Action::SetValue))
+        .unwrap_or_else(|| panic!("missing {name}"));
+    let bounds = node.bounds().unwrap();
+    let area = egui::Rect::from_min_max(
+        egui::pos2(bounds.x0 as f32, bounds.y0 as f32),
+        egui::pos2(bounds.x1 as f32, bounds.y1 as f32),
+    );
+    let shapes = ui.frame(vec![]).0.shapes;
+    shapes
+        .iter()
+        .find_map(|entry| match &entry.shape {
+            Shape::Text(text) if area.contains(text.visual_bounding_rect().center()) => {
+                Some(text.galley.text().to_owned())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no text in {name}"))
+}
+
+/// AutoFilterDeviceBody.cs:566 and 583 read a drive up to 0.1 % as "off".
+#[test]
+fn auto_filter_drive_reads_off_at_zero_and_takes_off_as_a_value() {
+    let mut ui = Editor::new(7);
+    ui.tab("Envelope");
+    ui.type_value("off", "25%", 13, 0.25);
+    ui.type_value("25%", "off", 13, 0.);
+    editor::text_position(&ui.frame(vec![]).0.shapes, "off");
+    ui.type_value("off", "0.2%", 13, 0.002);
+    assert!(editor::find_text_position(&ui.frame(vec![]).0.shapes, "off").is_none());
+    ui.song.undo(ui.song.stamp()).unwrap();
+    ui.type_value("off", "3%", 13, 0.03);
+    ui.type_value("3%", "0", 13, 0.);
+
+    let resize = Command::SetDeviceParameter {
+        device: ui
+            .song
+            .device_id(ui.song.track_id(0).unwrap(), DeviceKind::Audio, 0)
+            .unwrap(),
+        index: 26,
+        value: 1.,
+    };
+    ui.apply(vec![resize], 26, 1.);
+    assert_eq!(field(&ui, "Drive %"), "off");
+    ui.type_value("off", "40", 13, 0.4);
+    assert_eq!(field(&ui, "Drive %"), "40");
+    ui.type_value("40", "Off", 13, 0.);
+    assert_eq!(field(&ui, "Drive %"), "off");
+}
+
+/// ForgeDeviceBody.cs:99 reads a feedback under 0.5 % as a dash.
+#[test]
+fn forge_feedback_reads_a_dash_at_zero_and_takes_it_as_a_value() {
+    let mut ui = Editor::new(17);
+    for stage in 0..3 {
+        let name = format!("S{} feedback %", stage + 1);
+        let index = 14 + stage * 5;
+        assert_eq!(field(&ui, &name), "—");
+        ui.apply(ui.set_value(&name, 18.), index, 0.18);
+        assert_eq!(field(&ui, &name), "18");
+        ui.type_value("18", "—", index, 0.);
+        assert_eq!(field(&ui, &name), "—");
+        ui.apply(ui.set_value(&name, 1.), index, 0.01);
+        assert_eq!(field(&ui, &name), "1");
+        // The drive beside it keeps its number at zero.
+        let drive = format!("S{} drive %", stage + 1);
+        ui.apply(ui.set_value(&drive, 0.), index - 2, 0.);
+        assert_eq!(field(&ui, &drive), "0");
+    }
+}
