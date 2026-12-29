@@ -288,14 +288,20 @@ impl Editor {
     }
 
     pub(crate) fn piano_preview(&self, stamp: Stamp) -> Option<(u64, &[Command])> {
+        if self.page == Page::Pattern {
+            return self
+                .pattern
+                .preview(stamp)
+                .map(|(edit, commands)| (edit.wrapping_mul(3).wrapping_add(2), commands));
+        }
         self.multi_clip.preview(stamp).map_or_else(
             || {
                 self.tools
                     .generate
                     .audition(stamp)
-                    .map(|(edit, commands)| (edit.wrapping_mul(2), commands))
+                    .map(|(edit, commands)| (edit.wrapping_mul(3), commands))
             },
-            |(edit, commands)| Some((edit.wrapping_mul(2).wrapping_add(1), commands)),
+            |(edit, commands)| Some((edit.wrapping_mul(3).wrapping_add(1), commands)),
         )
     }
 
@@ -502,6 +508,7 @@ impl Editor {
         song: &Song,
         assets: &Assets,
         (track, scene, clip, row): (ndms_session::TrackId, usize, &Clip, &Value),
+        pattern_position: Option<f64>,
     ) -> Vec<Command> {
         let Some(id) = session.session_clip_id(track, scene) else {
             return Vec::new();
@@ -523,13 +530,18 @@ impl Editor {
             song,
             session,
         };
+        let beat = if self.page == Page::Pattern {
+            pattern_position.unwrap_or(-1.)
+        } else {
+            -1.
+        };
         let (commands, _) = self.content(
             ui,
             session,
             song,
             assets,
             DetailSelection::Session(target),
-            &mut (-1.0).into(),
+            &mut beat.into(),
         );
         if !ui.is_enabled() {
             self.cancel_gestures();
@@ -707,6 +719,7 @@ impl Editor {
             self.target = None;
             self.clip_mode_target = None;
             self.multi_clip = MultiClip::default();
+            self.pattern = pattern::Pattern::default();
             self.follow_end = 0.0;
             self.follow_origin = None;
         }
@@ -788,7 +801,7 @@ impl Editor {
             self.tools.reset_target();
             self.note_copy = None;
             self.cancel_gestures();
-            self.pattern = pattern::Pattern::default();
+            self.pattern.change_clip();
             self.lanes.change_clip();
             if !same_track {
                 self.follow_origin = None;
@@ -1059,7 +1072,7 @@ impl Editor {
                     self.pattern.show(
                         ui,
                         target,
-                        (self.pattern_playing && !session_slot).then_some(position),
+                        self.pattern_playing.then_some(position),
                         self.anchor,
                         pads.as_deref().map(Vec::as_slice),
                         &mut commands,

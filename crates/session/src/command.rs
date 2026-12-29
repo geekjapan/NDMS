@@ -859,6 +859,15 @@ pub enum Command {
         length: f64,
         velocity: f64,
     },
+    /// Pattern rows inherit mute at insertion, before the note has an ID.
+    #[serde(skip)]
+    CreateMutedNote {
+        clip: ClipId,
+        pitch: u8,
+        start: f64,
+        length: f64,
+        velocity: f64,
+    },
     /// Append authored notes to an arrangement MIDI clip in the current candidate.
     AppendMidiNotes {
         track: TrackId,

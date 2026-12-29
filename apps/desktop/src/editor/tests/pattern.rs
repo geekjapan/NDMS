@@ -271,6 +271,53 @@ fn pattern_rows_edit_straight_and_triplet_notes_through_undo_and_reload() {
 }
 
 #[test]
+fn pattern_paint_and_velocity_reach_playback_before_release_or_cancel() {
+    let mut editor = PatternUi::new();
+    let before = editor.notes().clone();
+    let stamp = editor.session.stamp();
+    let start = editor.text("02", Some("C4"));
+    let end = editor.text("04", Some("C4"));
+    let preview = |editor: &PatternUi| {
+        let (_, commands) = editor
+            .editor
+            .piano_preview(stamp)
+            .expect("live Pattern stroke");
+        let candidate = editor.session.preview(stamp, commands).unwrap();
+        candidate.document().manifest()["tracks"][0]["midiClips"][0]["notes"].clone()
+    };
+    assert!(editor.pointer(start, true, Modifiers::NONE).is_empty());
+    assert_eq!(array(&preview(&editor)).len(), 4);
+    editor.draw(vec![Event::PointerMoved(end)], Modifiers::NONE);
+    let painted = preview(&editor);
+    assert_eq!(array(&painted).len(), 6);
+    assert!(!editor.session.can_undo());
+    editor.draw(vec![press(Key::Escape)], Modifiers::NONE);
+    assert!(editor.editor.piano_preview(stamp).is_none());
+    assert!(editor.pointer(end, false, Modifiers::NONE).is_empty());
+    assert_eq!(editor.notes(), &before);
+    let note = editor.text("01", Some("C4"));
+    let high = note - vec2(0., 10.);
+    assert!(editor.pointer(note, true, Modifiers::SHIFT).is_empty());
+    assert!(editor.editor.piano_preview(stamp).is_none());
+    let frame = editor
+        .draw(vec![Event::PointerMoved(high)], Modifiers::SHIFT)
+        .0;
+    let changed = preview(&editor);
+    let velocity = changed[0]["velocity"].as_f64().unwrap();
+    assert!((0.72..0.85).contains(&velocity));
+    assert_eq!(changed[0]["mpe"], before[0]["mpe"]);
+    let value = format!("Velocity {:.0}", (velocity * 127.).round_ties_even());
+    assert!(labels(&frame, &value).next().is_some());
+    let commands = editor.pointer(high, false, Modifiers::SHIFT);
+    assert!(editor.editor.piano_preview(stamp).is_none());
+    editor.apply(&commands);
+    assert_eq!(editor.notes(), &changed);
+    editor.session.undo(editor.session.stamp()).unwrap();
+    assert_eq!(editor.notes(), &before);
+    assert!(!editor.session.can_undo());
+}
+
+#[test]
 fn pattern_drag_paints_crossed_steps_on_one_pitch_and_erases_in_one_undo_each() {
     let mut editor = PatternUi::new();
     let original = editor.notes().clone();
@@ -372,6 +419,416 @@ fn pattern_row_mute_solo_and_clear_change_the_clip_notes() {
     assert_eq!(editor.notes(), &json!([original[2]]));
     editor.session.undo(editor.session.stamp()).unwrap();
     assert_eq!(editor.notes(), &original);
+}
+
+#[test]
+fn pattern_paint_inherits_mute_and_solo_without_copying_expression() {
+    let mut editor = PatternUi::new();
+    let mute = editor.text("M", Some("C4"));
+    let commands = editor.click(mute, Modifiers::NONE);
+    editor.apply(&commands);
+    let before = editor.notes().clone();
+    let first = editor.text("02", Some("C4"));
+    let last = editor.text("04", Some("C4"));
+    assert!(editor.pointer(first, true, Modifiers::NONE).is_empty());
+    let commands = editor.pointer(last, false, Modifiers::NONE);
+    editor.apply(&commands);
+    let painted = editor.notes().clone();
+    assert_eq!(array(&painted).len(), 6);
+    for note in &array(&painted)[3..] {
+        assert_eq!(note["muted"], true);
+        assert!(note.get("mpe").is_none());
+    }
+    editor.session.undo(editor.session.stamp()).unwrap();
+    assert_eq!(editor.notes(), &before);
+    editor.session.redo(editor.session.stamp()).unwrap();
+    assert_eq!(editor.notes(), &painted);
+
+    // Only E4 plays. A Shift-click in an empty row must respect that solo.
+    let empty = editor.text("01", Some("D4"));
+    let commands = editor.click(empty, Modifiers::SHIFT);
+    editor.apply(&commands);
+    assert_eq!(editor.notes()[6]["muted"], true);
+    let audible = editor.text("02", Some("E4"));
+    let commands = editor.click(audible, Modifiers::NONE);
+    editor.apply(&commands);
+    assert_ne!(editor.notes()[7]["muted"], true);
+    let after = editor.notes().clone();
+    editor.reopen();
+    assert_eq!(editor.notes(), &after);
+}
+
+#[test]
+fn pattern_muted_input_is_silent_in_the_reopened_arrangement_export() {
+    use ndms_export::{ExportFormat, ExportOptions, export_mix};
+    use std::sync::atomic::AtomicBool;
+
+    let mut editor = PatternUi::new();
+    let mut manifest = editor.session.document().manifest().clone();
+    manifest["tracks"][0]["instrument"] = json!({"kind":0});
+    manifest["tracks"][0]["midiClips"][0]["startBeat"] = json!(0.);
+    editor.session =
+        ProjectSession::new(editor.session.document().with_manifest(manifest).unwrap());
+    editor.selection.track = editor.session.track_id(0).unwrap();
+    // E4, the sole audible row, begins after the exported first beat.
+    for (label, row) in [("M", "C4"), ("02", "C4"), ("01", "D4")] {
+        let point = editor.text(label, Some(row));
+        let edits = editor.click(point, Modifiers::NONE);
+        editor.apply(&edits);
+    }
+    editor.reopen();
+    let root = tempfile::tempdir().unwrap();
+    let audible = |editor: &PatternUi, name: &str| {
+        let path = root.path().join(name);
+        let options = ExportOptions {
+            format: ExportFormat::F32le,
+            range: Some(0..24_000),
+            ..ExportOptions::default()
+        };
+        let report = export_mix(
+            editor.session.document(),
+            &path,
+            &options,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(report.frames, 24_000);
+        let bytes = std::fs::read(path).unwrap();
+        assert_eq!(bytes.len(), 24_000 * 2 * 4);
+        bytes
+            .chunks_exact(4)
+            .any(|sample| f32::from_le_bytes(sample.try_into().unwrap()).abs() > 1e-5)
+    };
+    assert!(!audible(&editor, "solo.f32le"));
+    let unmute = editor.text("M", Some("D4"));
+    let edits = editor.click(unmute, Modifiers::NONE);
+    editor.apply(&edits);
+    assert!(audible(&editor, "unmuted.f32le"));
+    editor.session.undo(editor.session.stamp()).unwrap();
+    assert!(!audible(&editor, "undo.f32le"));
+}
+
+#[test]
+fn pattern_switching_solo_restores_even_an_empty_set_of_previous_mutes() {
+    let mut editor = PatternUi::new();
+    for name in ["E4", "C4", "C4"] {
+        let solo = editor.text("S", Some(name));
+        let commands = editor.click(solo, Modifiers::NONE);
+        editor.apply(&commands);
+    }
+    assert!(array(editor.notes()).iter().all(|n| n["muted"] != true));
+    editor.session.undo(editor.session.stamp()).unwrap();
+    assert_eq!(editor.notes()[2]["muted"], true);
+    editor.session.redo(editor.session.stamp()).unwrap();
+    assert!(array(editor.notes()).iter().all(|n| n["muted"] != true));
+}
+
+#[test]
+fn pattern_unsolo_recognizes_a_repainted_muted_hit_at_the_same_pitch_and_beat() {
+    let mut editor = PatternUi::new();
+    for (text, row) in [
+        ("01", "D4"),
+        ("M", "D4"),
+        ("S", "E4"),
+        ("01", "D4"),
+        ("01", "D4"),
+        ("S", "E4"),
+    ] {
+        let position = editor.text(text, Some(row));
+        let edits = editor.click(position, Modifiers::NONE);
+        editor.apply(&edits);
+    }
+    assert_eq!(editor.notes()[3]["pitch"], 62);
+    assert_eq!(editor.notes()[3]["muted"], true);
+    assert!(
+        array(editor.notes())[..3]
+            .iter()
+            .all(|n| n["muted"] != true)
+    );
+}
+
+#[test]
+fn pattern_solo_can_unmute_the_only_row_with_notes() {
+    let mut editor = PatternUi::new();
+    for (text, row) in [("×", "C4"), ("M", "E4"), ("S", "E4")] {
+        let position = editor.text(text, Some(row));
+        let edits = editor.click(position, Modifiers::NONE);
+        editor.apply(&edits);
+    }
+    assert_eq!(array(editor.notes()).len(), 1);
+    assert_ne!(editor.notes()[0]["muted"], true);
+    editor.session.undo(editor.session.stamp()).unwrap();
+    assert_eq!(editor.notes()[0]["muted"], true);
+}
+
+#[test]
+fn pattern_partly_muted_pitch_is_not_a_solo() {
+    let mut editor = PatternUi::new();
+    let clip = editor
+        .session
+        .clip_id(editor.selection.track, ndms_session::ClipKind::Midi, 0)
+        .unwrap();
+    let ids = editor.session.note_ids(clip).unwrap();
+    let mute = [ids[0], ids[2]].map(|note| Command::SetNoteMute { note, muted: true });
+    editor.apply(&mute);
+    for row in ["C4", "D4"] {
+        let cell = editor.text("02", Some(row));
+        let commands = editor.click(cell, Modifiers::NONE);
+        editor.apply(&commands);
+        assert_ne!(array(editor.notes()).last().unwrap()["muted"], true);
+    }
+}
+
+#[test]
+fn pattern_detects_steps_again_from_current_notes_and_saves_the_pick() {
+    let mut editor = PatternUi::new();
+    let row = editor.text("E4", None);
+    editor.text("1/4", Some("E4"));
+    let track = editor.selection.track;
+    let clip = editor
+        .session
+        .clip_id(track, ndms_session::ClipKind::Midi, 0)
+        .unwrap();
+    editor.apply(&[Command::CreateNote {
+        clip,
+        pitch: 64,
+        start: 1.0 / 3.0,
+        length: 0.125,
+        velocity: 0.9,
+    }]);
+    let notes = editor.notes().clone();
+    editor.text("1/4", Some("E4"));
+    editor.row_menu(row);
+    let detect = editor.text("Detect from notes", None);
+    let commands = editor.click(detect, Modifiers::NONE);
+    editor.apply(&commands);
+    editor.text("1/8T", Some("E4"));
+    assert_eq!(editor.notes(), &notes);
+    editor.session.undo(editor.session.stamp()).unwrap();
+    assert!(
+        editor
+            .session
+            .pattern_rows(track)
+            .unwrap()
+            .resolutions
+            .is_empty()
+    );
+    editor.session.redo(editor.session.stamp()).unwrap();
+    editor.reopen();
+    editor.text("1/8T", Some("E4"));
+    assert_eq!(editor.session.pattern_last_picked(), Some("1/8T"));
+    assert_eq!(editor.notes(), &notes);
+}
+
+#[test]
+fn pattern_clear_preserves_automatic_rows_until_the_project_reopens() {
+    let mut editor = PatternUi::new();
+    editor.text("C4", None);
+    let clear = editor.text("Clear pattern", None);
+    let commands = editor.click(clear, Modifiers::NONE);
+    editor.apply(&commands);
+    assert_eq!(editor.notes(), &json!([]));
+    editor.text("C4", None);
+    assert!(!editor.session.document().has_pattern_rows_sidecar());
+    editor.session.undo(editor.session.stamp()).unwrap();
+    editor.text("C4", None);
+    editor.session.redo(editor.session.stamp()).unwrap();
+    editor.text("C4", None);
+    editor.reopen();
+    editor.text("C2", None);
+}
+
+#[test]
+fn pattern_row_menu_applies_a_coarser_step_even_when_notes_are_off_grid() {
+    let mut editor = PatternUi::new();
+    let row = editor.text("E4", None);
+    editor.text("1/4", Some("E4"));
+    editor.text("1/16", Some("C4"));
+    let notes = editor.notes().clone();
+    editor.row_menu(row);
+    let apply = editor.text("Apply step size to all rows", None);
+    let commands = editor.click(apply, Modifiers::NONE);
+    editor.apply(&commands);
+    editor.text("1/4", Some("C4"));
+    let track = editor.selection.track;
+    let rows = editor.session.pattern_rows(track).unwrap();
+    assert_eq!(rows.resolutions.len(), 12);
+    assert!(rows.resolutions.values().all(|r| r == "1/4"));
+    assert_eq!(editor.notes(), &notes);
+    editor.reopen();
+    editor.text("1/16", Some("C4"));
+    assert_eq!(editor.notes(), &notes);
+}
+
+#[test]
+fn pattern_clear_keeps_folded_and_unmapped_notes_and_undo_restores_expression() {
+    let mut editor = PatternUi::new();
+    let track = editor.selection.track;
+    let edit = |edit| Command::EditPatternRows { track, edit };
+    let clip = editor
+        .session
+        .clip_id(track, ndms_session::ClipKind::Midi, 0)
+        .unwrap();
+    editor.apply(&[
+        Command::CreateNote {
+            clip,
+            pitch: 61,
+            start: 0.2,
+            length: 0.1,
+            velocity: 0.9,
+        },
+        edit(PatternRowEdit::SeedRows(vec![
+            ndms_session::PatternRow {
+                pitch: 60,
+                name: None,
+            },
+            ndms_session::PatternRow {
+                pitch: 61,
+                name: None,
+            },
+        ])),
+        edit(PatternRowEdit::SetScale(Some(ndms_session::PatternScale {
+            root: 0,
+            mode: 0,
+        }))),
+    ]);
+    let before = editor.notes().clone();
+    let clear = editor.text("Clear pattern", None);
+    let commands = editor.click(clear, Modifiers::NONE);
+    editor.apply(&commands);
+    assert_eq!(array(editor.notes()), &array(&before)[2..]);
+    editor.session.undo(editor.session.stamp()).unwrap();
+    assert_eq!(editor.notes(), &before);
+    editor.session.redo(editor.session.stamp()).unwrap();
+    editor.reopen();
+    assert_eq!(array(editor.notes()), &array(&before)[2..]);
+}
+
+#[test]
+fn pattern_off_grid_only_shows_a_mark_until_a_hit_is_painted() {
+    let mut editor = PatternUi::new();
+    let mut manifest = editor.session.document().manifest().clone();
+    manifest["tracks"][0]["midiClips"][0]["notes"] = json!([
+        {"pitch":60, "start":0.1, "length":0.125, "velocity":0.88, "mpe":{"pressure":[0.0,0.5]}}
+    ]);
+    editor.session =
+        ProjectSession::new(editor.session.document().with_manifest(manifest).unwrap());
+    editor.selection.track = editor.session.track_id(0).unwrap();
+    let original = editor.notes()[0].clone();
+    let cell = editor.text("01", Some("C4"));
+    let output = editor.draw(Vec::new(), Modifiers::NONE).0;
+    assert!(output.shapes.iter().any(|s| matches!(&s.shape, Shape::Circle(c)
+        if c.fill == AMBER && (c.center.x - cell.x).abs() < 10. && c.center.y > cell.y && c.center.y < cell.y + 18.)));
+    let filled = |output: &egui::FullOutput| {
+        output.shapes.iter().any(|s| matches!(&s.shape,
+        Shape::Rect(r) if r.fill == crate::theme::MUTED.gamma_multiply(0.28) && r.rect.contains(cell)))
+    };
+    assert!(!filled(&output));
+    let commands = editor.click(cell, Modifiers::NONE);
+    editor.apply(&commands);
+    assert!(filled(&editor.draw(Vec::new(), Modifiers::NONE).0));
+    assert_eq!(editor.notes()[0], original);
+    assert_eq!(editor.notes()[1]["start"], 0.0);
+}
+
+#[test]
+fn pattern_wheel_groups_notches_for_400_ms_and_preserves_pressure() {
+    let mut editor = PatternUi::new();
+    let mut manifest = editor.session.document().manifest().clone();
+    let note = &mut manifest["tracks"][0]["midiClips"][0]["notes"][0];
+    note["mpe"]["pressure"] = json!([0.0, 0.2, 0.125, 0.8]);
+    note["releaseVelocity"] = json!(0.7);
+    editor.session =
+        ProjectSession::new(editor.session.document().with_manifest(manifest).unwrap());
+    editor.selection.track = editor.session.track_id(0).unwrap();
+    let before = editor.notes().clone();
+    let point = editor.text("01", Some("C4"));
+    let nudge = |editor: &mut PatternUi| {
+        let commands = editor
+            .draw(
+                vec![
+                    Event::PointerMoved(point),
+                    Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Line,
+                        delta: vec2(0., 1.),
+                        modifiers: Modifiers::CTRL,
+                    },
+                ],
+                Modifiers::CTRL,
+            )
+            .1;
+        editor.apply(&commands);
+    };
+    nudge(&mut editor);
+    editor.frame += 20;
+    nudge(&mut editor);
+    let pair = editor.notes().clone();
+    assert!((pair[0]["velocity"].as_f64().unwrap() - (0.4 + 8.0 / 127.0)).abs() < 1e-9);
+    assert_eq!(pair[0]["mpe"], before[0]["mpe"]);
+    assert_eq!(pair[0]["releaseVelocity"], before[0]["releaseVelocity"]);
+    editor.frame += 25;
+    nudge(&mut editor);
+    editor.session.undo(editor.session.stamp()).unwrap();
+    assert_eq!(editor.notes(), &pair);
+    editor.session.undo(editor.session.stamp()).unwrap();
+    assert_eq!(editor.notes(), &before);
+    editor.session.redo(editor.session.stamp()).unwrap();
+    editor.reopen();
+    assert_eq!(editor.notes(), &pair);
+}
+
+#[test]
+fn pattern_drag_keeps_turns_between_frames() {
+    let mut editor = PatternUi::new();
+    let start = editor.text("02", Some("C4"));
+    let mut turn = editor.text("06", Some("C4"));
+    turn.y -= 12.;
+    assert!(editor.pointer(start, true, Modifiers::NONE).is_empty());
+    let (_, commands) = editor.draw(
+        vec![Event::PointerMoved(turn), Event::PointerMoved(start)],
+        Modifiers::NONE,
+    );
+    assert!(commands.is_empty());
+    let commands = editor.pointer(start, false, Modifiers::NONE);
+    editor.apply(&commands);
+    let added = &array(editor.notes())[3..];
+    assert_eq!(added.len(), 5);
+    assert!(added[4]["velocity"].as_f64().unwrap() > 0.75);
+    editor.session.undo(editor.session.stamp()).unwrap();
+    assert_eq!(array(editor.notes()).len(), 3);
+}
+
+#[test]
+fn pattern_diagonal_paint_samples_the_first_position_inside_each_crossed_step() {
+    for reverse in [false, true] {
+        let mut editor = PatternUi::new();
+        let mut start = editor.text("02", Some("C4"));
+        let mut end = editor.text("05", Some("C4"));
+        if reverse {
+            std::mem::swap(&mut start, &mut end);
+        }
+        start.y += 12.;
+        end.y -= 12.;
+        assert!(editor.pointer(start, true, Modifiers::NONE).is_empty());
+        let commands = editor.pointer(end, false, Modifiers::NONE);
+        editor.apply(&commands);
+        let mut velocities: Vec<_> = array(editor.notes())[3..]
+            .iter()
+            .map(|n| n["velocity"].as_f64().unwrap())
+            .collect();
+        if reverse {
+            velocities.reverse();
+        }
+        assert_eq!(velocities.len(), 4);
+        let initial = velocities[0];
+        // The pointer enters steps two, three and four at 1/6, 1/2 and 5/6 of the line.
+        for (velocity, rise) in velocities[1..].iter().zip([4., 12., 20.]) {
+            assert!(
+                (velocity - initial - rise / 34.).abs() < 0.025,
+                "{velocities:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -492,11 +949,19 @@ fn pattern_ruler_follows_the_visible_page_and_source_playhead_without_editing_no
     let position = head(&output).expect("the beat ruler points at the sounding step");
     assert!((position.x - second.x).abs() < 2.);
     assert!(position.y < second.y && position.y > label.y);
+    let line = |output: &egui::FullOutput| {
+        output.shapes.iter().any(|s| matches!(&s.shape,
+        Shape::LineSegment {points: [a,b], stroke} if stroke.color == AMBER
+            && (a.x - position.x).abs() < 1. && a.x == b.x && a.y < second.y && b.y > second.y
+    ))
+    };
+    assert!(line(&output));
     let next = editor.text("Next", None);
     assert!(editor.click(next, Modifiers::NONE).is_empty());
     let (output, edits) = editor.draw(Vec::new(), Modifiers::NONE);
     assert!(edits.is_empty());
     assert!(head(&output).is_none());
+    assert!(!line(&output));
     assert!(labels(&output, "1.2").next().is_none());
     assert!(labels(&output, "2").next().is_some());
     assert!(labels(&output, "2.2").next().is_none());
@@ -606,6 +1071,15 @@ fn pattern_scale_folds_without_removing_notes_and_new_rows_follow_the_key() {
     assert_eq!(
         expected.scale,
         Some(ndms_session::PatternScale { root: 2, mode: 1 })
+    );
+    for _ in 0..2 {
+        let toggle = editor.text("Scale", None);
+        let commands = editor.click(toggle, Modifiers::NONE);
+        editor.apply(&commands);
+    }
+    assert_eq!(
+        editor.session.pattern_rows(track).unwrap().scale,
+        expected.scale
     );
     editor.reopen();
     assert_eq!(

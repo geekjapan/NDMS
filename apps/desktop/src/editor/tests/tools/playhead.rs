@@ -394,6 +394,7 @@ fn f0495_session_ruler_has_only_a_loop_end_and_never_seeks() {
                         &song,
                         &roll.assets,
                         (track, 0, &clip, row),
+                        None,
                     );
                 });
             },
