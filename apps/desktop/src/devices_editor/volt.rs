@@ -654,7 +654,7 @@ impl Controls<'_> {
                     self.chain.track,
                     self.card.id,
                     range,
-                    inline,
+                    wheel::Pitch::Volt { inline },
                 );
             });
             self.field(ui, "modwheel", "Mod wheel", "Mod wheel", PERCENT);

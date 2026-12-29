@@ -13,6 +13,7 @@ use crate::theme::{self, LINE, PANEL, SELECTED, WARNING};
 use crate::workspace_ui::documentation;
 
 mod aurora;
+mod bass;
 #[cfg(test)]
 mod card_tests;
 mod clipboard;
@@ -1790,6 +1791,14 @@ impl DeviceEditor {
                         Some(volt::KIND) => {
                             volt::show(ui, card, chain, &params, commands, live, volt_view);
                         }
+                        Some(bass::KIND) => bass::show(
+                            ui,
+                            card,
+                            chain,
+                            &params,
+                            commands,
+                            live.map_or(&[][..], |(scope, _, _)| scope),
+                        ),
                         Some(2) => physical::show(ui, card, chain, &params, commands, live),
                         Some(9) => operator::show(ui, card, chain, &params, commands, live),
                         Some(rhythm::KIND) => {
