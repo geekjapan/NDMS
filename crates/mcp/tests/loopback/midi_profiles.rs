@@ -437,3 +437,138 @@ fn scale_observer_distinguishes_input_and_folded_pitch_classes() {
     }
     assert_eq!(held(), (0, 0));
 }
+
+#[test]
+fn midi_readings_follow_six_rendered_tracks_and_expire_with_diagnostics_or_revision() {
+    use ndms_mcp::EngineDiagnosticsView;
+    let tracks=(0..6).map(|kind|{
+        let notes=if kind==4 {
+            (0..13).map(|i|json!({"pitch":48+i,"velocity":(40.+i as f64)/127.,"start":i as f64/100.,"length":0.25})).collect::<Vec<_>>()
+        }else{
+            vec![json!({"pitch":61,"start":0,"length":0.5,"velocity":0.5})]
+        };
+        json!({"type":1,"instrument":{"kind":0},"midiEffects":[{"kind":kind}],
+            "midiClips":[{"startBeat":0,"lengthBeats":4,"active":true,"notes":notes}]})
+    }).collect::<Vec<_>>();
+    let document = ProjectDocument::new()
+        .with_manifest(json!({"formatVersion":39,"transport":{"bpm":120},"tracks":tracks}))
+        .unwrap();
+    let mut session = ProjectSession::new(document);
+    let tracks: [_; 6] = std::array::from_fn(|i| session.track_id(i).unwrap());
+    let mut server = McpServer::start(0).unwrap();
+    let fx = |client, i: usize| Midi {
+        client,
+        device: json!({"track":tracks[i],"chain":"midi"}),
+    };
+    owner(&mut server, &mut session, |client| {
+        fx(client, 0).edit(json!({"values":{"rate":"1/16","steps":2}}));
+        fx(client, 1).edit(json!({"values":{"type":"5th","strumMs":20}}));
+        fx(client, 2).edit(json!({"values":{"scale":"major","transpose":12}}));
+        fx(client, 3).edit(json!({"values":{"ms":125}}));
+        fx(client, 4).edit(json!({"values":{"fixedValue":127,"randomOn":false}}));
+        fx(client, 5).edit(json!({"values":{"chancePercent":0,"skipPercent":100}}));
+    });
+    let stamp = session.stamp();
+    let mut renderer = ndms_engine::Renderer::prepare(session.document(), 48_000).unwrap();
+    let observed = renderer.observe_midi_effects();
+    assert_eq!(observed.len(), 6);
+    let share = |server: &mut McpServer| {
+        let readers = observed
+            .iter()
+            .map(|r| (r.track, r.observer.clone()))
+            .collect::<Vec<_>>();
+        server.set_midi_effect_reader(stamp, move |session, track, slot| {
+            let i = session.track_index(track)?;
+            readers
+                .iter()
+                .find(|(index, _)| *index == i && slot == 0)
+                .map(|(_, r)| r.clone())
+        });
+    };
+    let diagnostics = EngineDiagnosticsView {
+        stamp,
+        sample_rate: 48_000,
+        xruns: 0,
+        cpu_load: None,
+    };
+    let read = |client, i| fx(client, i).state()["readouts"].clone();
+    let hidden = |client| {
+        assert_eq!(read(client, 0)["currentStep"], -1);
+        assert_eq!(read(client, 1)["lastChord"], json!([]));
+        assert_eq!(read(client, 2)["lastIn"], -1);
+        assert!(read(client, 3)["lastNote"].is_null());
+        assert_eq!(read(client, 4)["lastNotes"], json!([]));
+        assert!(read(client, 5)["lastNote"].is_null());
+    };
+    let check_last = |mut reading: Value, expected: Value| {
+        let mut last = reading["lastNote"].take();
+        let velocity = last.as_object_mut().unwrap().remove("inVelocity").unwrap();
+        assert_eq!(velocity.as_f64().unwrap() as f32, 64. / 127.);
+        assert_eq!(last, expected);
+    };
+    renderer.process(&mut [[0.; 2]; 256]);
+    share(&mut server);
+    owner(&mut server, &mut session, hidden);
+    server.set_engine_diagnostics(Some(diagnostics)).unwrap();
+    owner(&mut server, &mut session, hidden);
+    share(&mut server);
+    owner(&mut server, &mut session, |client| {
+        let arp = read(client, 0);
+        assert_eq!(arp["chord"], json!([61]));
+        assert_eq!(arp["currentStep"], 0);
+        assert_eq!(arp["running"], true);
+        let chord = read(client, 1);
+        assert_eq!(chord["lastChord"], json!([61, 68]));
+        assert_eq!(chord["heldKeys"], 1);
+        assert_eq!(chord["lastRoot"], 61);
+        assert_eq!(chord["soundedNotes"], 1);
+        let scale = read(client, 2);
+        assert_eq!(scale["heldPitchClasses"], json!([1]));
+        assert_eq!(scale["lastIn"], 61);
+        assert_eq!(scale["lastOut"], 74);
+        let length = read(client, 3);
+        assert_eq!(length["lastNote"]["heldMs"], -1.0);
+        assert_eq!(length["sounding"], 1);
+        let random = read(client, 5);
+        assert_eq!(random["notesIn"], 1);
+        assert_eq!(random["skipped"], 1);
+        check_last(
+            random,
+            json!({"inPitch":61,"outPitch":-1,"outVelocity":0.0,"delayMs":0.0,"skipped":true}),
+        );
+    });
+    for _ in 0..25 {
+        renderer.process(&mut [[0.; 2]; 256]);
+    }
+    owner(&mut server, &mut session, |client| {
+        assert_eq!(read(client, 0)["currentStep"], 1);
+        assert_eq!(read(client, 1)["soundedNotes"], 2);
+        assert_eq!(read(client, 3)["finished"], 1);
+        let velocity = read(client, 4);
+        assert_eq!(velocity["notesShaped"], 13);
+        let last = (41..=52)
+            .map(|input| json!({"in":input,"out":127}))
+            .collect::<Vec<_>>();
+        assert_eq!(velocity["lastNotes"], json!(last));
+    });
+    for _ in 0..25 {
+        renderer.process(&mut [[0.; 2]; 256]);
+    }
+    owner(&mut server, &mut session, |client| {
+        assert_eq!(read(client, 2)["heldPitchClasses"], json!([]));
+        check_last(
+            read(client, 3),
+            json!({"inPitch":61,"heldMs":250.0,"outPitch":61,"outMs":125.0}),
+        );
+    });
+    server.set_engine_diagnostics(None).unwrap();
+    owner(&mut server, &mut session, hidden);
+    server.set_engine_diagnostics(Some(diagnostics)).unwrap();
+    owner(&mut server, &mut session, hidden);
+    share(&mut server);
+    owner(&mut server, &mut session, |client| {
+        assert_eq!(read(client, 4)["notesShaped"], 13);
+        fx(client, 4).edit(json!({"values":{"fixedValue":80}}));
+        hidden(client);
+    });
+}

@@ -93,9 +93,21 @@ fn mask(get: impl Fn(usize) -> f32) -> u16 {
         .unwrap_or_else(|| (0..12).fold(0, |m, i| m | (u16::from(get(3 + i) >= 0.5) << i)))
 }
 
-fn read(p: &[f32], _: &Reading) -> Value {
-    let root = root(p[0]);
-    let mask = mask(|i| p[i]);
+fn read(p: &[f32], live: &Reading) -> Value {
+    let mut root = root(p[0]);
+    let mut mask = mask(|i| p[i]);
+    let mut scale = label(SCALES, p[1]);
+    if live.scope.len() >= 8 && (p[16] >= 0.5 || p[19] >= 0.5) {
+        root = live.integer(2, 0).rem_euclid(12) as usize;
+        mask = live.integer(3, 0) as u16;
+        if p[19] >= 0.5 && live.integer(7, 0) > 0 {
+            scale = "custom";
+        }
+    }
+    let held = live.integer(4, 0);
+    let classes = (0..12)
+        .filter(|pc| held & (1 << pc) != 0)
+        .collect::<Vec<_>>();
     let fold = label(FOLDS, p[15]);
     let degrees = (0..12)
         .filter(|&i| mask & (1 << i) != 0)
@@ -123,9 +135,9 @@ fn read(p: &[f32], _: &Reading) -> Value {
             format!("{}→{}", PITCH_CLASSES[pc], PITCH_CLASSES[target])
         })
         .collect::<Vec<_>>();
-    json!({"root":PITCH_CLASSES[root],"scale":label(SCALES,p[1]),"degrees":degrees,"notes":notes,"fold":fold,
+    json!({"root":PITCH_CLASSES[root],"scale":scale,"degrees":degrees,"notes":notes,"fold":fold,
         "transpose":p[2].round_ties_even() as i32,"rangeLow":p[17].round_ties_even() as i32,"rangeHigh":p[18].round_ties_even() as i32,
-        "followKey":p[16]>=0.5,"learning":p[19]>=0.5,"foldMap":map,"lastIn":-1,"lastOut":-1,"heldPitchClasses":[]})
+        "followKey":p[16]>=0.5,"learning":p[19]>=0.5,"foldMap":map,"lastIn":live.integer(0,-1),"lastOut":live.integer(1,-1),"heldPitchClasses":classes})
 }
 
 fn custom(p: &mut Patch, bits: u16) {

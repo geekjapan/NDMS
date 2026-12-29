@@ -70,7 +70,7 @@ pub(super) const PROFILE: Profile = Profile {
     edit,
 };
 
-fn read(p: &[f32], _: &Reading) -> Value {
+fn read(p: &[f32], live: &Reading) -> Value {
     let mut active = Vec::new();
     let shifts=(0..6).map(|i|{
         let on=p[16+i]>=0.5;
@@ -85,7 +85,7 @@ fn read(p: &[f32], _: &Reading) -> Value {
         .map_or("custom", |(name, _)| name);
     json!({"type":name,"shifts":shifts,"strumMs":p[6],"spreadPercent":p[8],"keepRoot":p[7]>=0.5,"fold":p[9]>=0.5,
         "foldKey":PITCH_CLASSES[(p[22].round_ties_even() as i32).rem_euclid(12) as usize],"foldMode":if p[23]>=0.5 {"minor"} else {"major"},
-        "lastRoot":-1,"heldKeys":0,"lastChord":[],"soundedNotes":0})
+        "lastRoot":live.integer(0,-1),"heldKeys":live.integer(1,0),"lastChord":live.pitches(),"soundedNotes":live.integer(2,0)})
 }
 
 fn edit(p: &mut Patch, v: &Value) -> Result<(), String> {

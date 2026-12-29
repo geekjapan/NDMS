@@ -52,13 +52,17 @@ pub(super) const PROFILE: Profile = Profile {
     edit,
 };
 
-fn read(p: &[f32], _: &Reading) -> Value {
+fn read(p: &[f32], live: &Reading) -> Value {
+    let last=live.scope.get(..9).filter(|sc|sc[4]>=0.).map(|sc|{
+        json!({"inPitch":sc[4] as i32,"outPitch":sc[5] as i32,"inVelocity":sc[6],"outVelocity":sc[7],
+            "delayMs":f64::from((sc[8]*10.).round_ties_even())/10.,"skipped":sc[5]<0.})
+    });
     json!({"chancePercent":(p[0]*100.).round_ties_even(),"noteRangeSemitones":p[1].round() as i32,
         "velocityRange":(p[2]*64.).round() as i32,"timingMaxMs":(p[3]*100.).round_ties_even(),
         "skipPercent":(p[4]*100.).round_ties_even(),"octaveRange":(p[5]*2.).round() as i32,
         "distribution":label(DISTRIBUTIONS,p[6].round()),"rate":if p[7]>=0.5 {"per-bar"} else {"per-note"},
         "stayInScale":p[8]>=0.5,"seed":p[10].round() as i32,"locked":p[9]>=0.5,"lockBar":p[12].round() as i32,
-        "bar":0,"notesIn":0,"changed":0,"skipped":0,"queued":0,"lastNote":null})
+        "bar":live.integer(0,0),"notesIn":live.integer(1,0),"changed":live.integer(2,0),"skipped":live.integer(3,0),"queued":live.integer(9,0),"lastNote":last})
 }
 
 fn edit(p: &mut Patch, v: &Value) -> Result<(), String> {

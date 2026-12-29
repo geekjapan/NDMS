@@ -46,7 +46,7 @@ fn velocity(n: f32) -> i32 {
     (n * 127.).round_ties_even().clamp(1., 127.) as i32
 }
 
-fn read(p: &[f32], _: &Reading) -> Value {
+fn read(p: &[f32], live: &Reading) -> Value {
     let mode = label(MODES, p[4]);
     let drive = p[0].clamp(0.05, 4.);
     let lo = p[2].min(p[5]).clamp(1. / 127., 1.);
@@ -64,10 +64,15 @@ fn read(p: &[f32], _: &Reading) -> Value {
         };
         velocity((f64::from(lo) + shaped * f64::from(hi - lo)) as f32)
     });
+    let total = live.integer(24, 0);
+    let first = 12 - total.clamp(0, 12) as usize;
+    let last=live.scope.chunks_exact(2).take(12).skip(first).map(|pair|
+        json!({"in":(pair[0]*127.).round_ties_even() as i32,"out":(pair[1]*127.).round_ties_even() as i32})
+    ).collect::<Vec<_>>();
     json!({"mode":mode,"drive":(f64::from(drive)*100.).round_ties_even()/100.,
         "fixedValue":velocity(p[1]),"outLow":velocity(lo),"outHigh":velocity(hi),
         "randomOn":p[7]>=0.5,"randomAmount":(p[3].clamp(0.,1.)*64.).round_ties_even() as i32,
-        "randomDirection":label(DIRECTIONS,p[6]),"curve":curve,"lastNotes":[],"notesShaped":0})
+        "randomDirection":label(DIRECTIONS,p[6]),"curve":curve,"lastNotes":last,"notesShaped":total})
 }
 
 fn edit(p: &mut Patch, v: &Value) -> Result<(), String> {

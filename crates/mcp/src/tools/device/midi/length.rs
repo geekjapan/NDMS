@@ -62,11 +62,16 @@ fn read(p: &[f32], live: &Reading) -> Value {
         "gate" => beat_ms * f64::from(p[4]) / 100.,
         _ => BEATS[div] * f64::from(p[1].clamp(0.05, 2.)) * beat_ms,
     };
+    let last = live.scope.get(..5).filter(|sc| sc[0] >= 0.).map(|sc| {
+        let ms = |beats: f32| (f64::from(beats) * beat_ms).round_ties_even();
+        json!({"inPitch":sc[0] as i32,"inVelocity":sc[1],"heldMs":if sc[2]<0. {-1.}else{ms(sc[2])},
+            "outPitch":sc[3] as i32,"outMs":ms(sc[4])})
+    });
     json!({"mode":mode,"division":DIVISIONS[div],"ms":p[3],"gatePercent":p[4],
         "baseLengthMs":(base*10.).round_ties_even()/10.,"startFrom":if p[5]>=0.5 {"note-off"} else {"note-on"},
         "velToLenPercent":(p[6]*100.).round_ties_even(),"keyToLenPercent":(p[7]*100.).round_ties_even(),
         "randomPercent":(p[8]*100.).round_ties_even(),"legato":p[9]>=0.5,"clipLimit":p[10]>=0.5,
-        "lastNote":null,"sounding":0,"finished":0})
+        "lastNote":last,"sounding":live.integer(5,0),"finished":live.integer(6,0)})
 }
 
 fn edit(p: &mut Patch, v: &Value) -> Result<(), String> {

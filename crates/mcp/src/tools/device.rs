@@ -136,6 +136,7 @@ fn deserialize_kind<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Device
 }
 
 struct Resolved<'a> {
+    midi_observer: Option<ndms_midi_effects::MidiEffectObserver>,
     address: DeviceRef,
     id: DeviceId,
     node: &'a Value,
@@ -202,6 +203,7 @@ fn resolve<'a>(address: DeviceRef, session: &'a ProjectSession) -> Result<Resolv
     }
     let kind = builtin_kind(node, address.chain).ok_or("Invalid built-in device kind")?;
     Ok(Resolved {
+        midi_observer: None,
         address,
         id,
         node,
@@ -219,6 +221,20 @@ fn from_args(args: &Value, session: &ProjectSession) -> Result<DeviceRef, String
 }
 
 impl Resolved<'_> {
+    fn observe_midi(
+        mut self,
+        session: &ProjectSession,
+        view: Option<&crate::host_request::MidiEffectView>,
+    ) -> Self {
+        if midi::profile(&self).is_some()
+            && let Some((stamp, reader)) = view
+            && *stamp == session.stamp()
+        {
+            self.midi_observer = reader(session, self.address.track, self.address.index as usize);
+        }
+        self
+    }
+
     fn identity(&self) -> Value {
         let mut identity = identity(self.address.chain, self.kind, self.node["name"].as_str());
         if self.has_eq3_profile() {
@@ -290,7 +306,7 @@ impl Resolved<'_> {
             .transpose()?;
         let mut view = state(self.identity(), None, transport.playing);
         if let Some(profile) = midi::profile(self) {
-            view["readouts"] = profile.readouts(self.node, session, transport)?;
+            view["readouts"] = profile.readouts(self, session, transport)?;
         }
         if self.address.chain == DeviceKind::Audio {
             text::read(&mut view, self.node, document, text_ids);
@@ -898,6 +914,7 @@ pub(super) fn query(
                     transport.playing,
                 ));
             }
+            let resolved = resolved.observe_midi(session, host.midi_effects.as_ref());
             resolved.state(
                 raw,
                 transport,

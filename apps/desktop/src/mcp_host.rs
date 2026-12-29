@@ -20,6 +20,8 @@ pub(crate) mod controllers;
 mod factory_kit;
 pub(crate) mod history;
 mod midi;
+#[cfg(test)]
+mod midi_effects_tests;
 mod mixer;
 pub(crate) mod mosaic_import;
 #[cfg(unix)]
@@ -195,9 +197,9 @@ impl Grants {
         if server.has_toolset("settings") {
             ui.checkbox(
                 &mut self.diagnostics,
-                "Share output rate, dropouts and DSP load",
+                "Share output rate, dropouts, DSP load and MIDI effect activity",
             );
-            ui.small("Approved local scripts can also read these diagnostics.");
+            ui.small("Approved local scripts can also read output rate, dropouts and DSP load.");
             self.appearance.controls(ui, server);
             self.preview.controls(ui, server);
         }
@@ -267,6 +269,13 @@ impl Grants {
             None
         })?;
         let stamp = session.stamp();
+        if self.diagnostics
+            && let Some(meters) = playback.device_meters(session)
+        {
+            server.set_midi_effect_reader(stamp, move |session, track, slot| {
+                meters.midi_effect(session, track, slot).cloned()
+            });
+        }
         server
             .set_consolidation_sample_rate(stamp.generation, playback.active_render_sample_rate());
         if self.controls_project.replace(stamp.generation) != Some(stamp.generation) {

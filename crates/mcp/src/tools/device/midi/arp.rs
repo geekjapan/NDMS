@@ -107,7 +107,7 @@ fn base(lane: usize) -> usize {
     13 + lane * STEPS
 }
 
-fn read(p: &[f32], _: &Reading) -> Value {
+fn read(p: &[f32], live: &Reading) -> Value {
     let mut lanes = json!({});
     for (i, name) in LANES.iter().enumerate() {
         let values = &p[base(i)..base(i + 1)];
@@ -128,7 +128,7 @@ fn read(p: &[f32], _: &Reading) -> Value {
         "swingPercent":(p[7]*50.).round_ties_even(),"velAmtPercent":(p[125]*100.).round_ties_even(),
         "octaves":p[4].round_ties_even() as i32,"octaveMode":label(OCTAVES,p[5]),"retrig":label(RETRIG,p[9]),
         "hold":p[8]>0.5,"transpose":p[10].round_ties_even() as i32,"steps":p[11].round_ties_even() as i32,
-        "loopMode":label(LOOPS,p[12]),"lanes":lanes,"currentStep":-1,"chord":[],"running":false})
+        "loopMode":label(LOOPS,p[12]),"lanes":lanes,"currentStep":live.integer(0,-1),"chord":live.pitches(),"running":live.integer(2,0)>0})
 }
 
 fn edit(p: &mut Patch, v: &Value) -> Result<(), String> {

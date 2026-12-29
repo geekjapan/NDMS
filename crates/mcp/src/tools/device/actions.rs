@@ -154,6 +154,7 @@ impl DeviceActionRequest {
         self,
         session: &mut ProjectSession,
         readback: DeviceActionReadback,
+        request: &crate::HostRequest,
     ) -> Result<Value, String> {
         let (target, node) = self.resolve(session)?;
         let (family, kind) = match target {
@@ -162,17 +163,26 @@ impl DeviceActionRequest {
                 let DeviceActionReadback::State { live } = readback else {
                     return Err("Expected an Arp restart receipt".into());
                 };
-                return super::resolve(self.device, session)?.state(
-                    false,
-                    crate::TransportView {
-                        playing: live,
-                        ..Default::default()
-                    },
-                    &[],
-                    session.document(),
-                    session,
-                    None,
-                );
+                let view = request
+                    .publications
+                    .lock()
+                    .expect("MCP catalog lock")
+                    .host
+                    .midi_effects
+                    .clone();
+                return super::resolve(self.device, session)?
+                    .observe_midi(session, view.as_ref())
+                    .state(
+                        false,
+                        crate::TransportView {
+                            playing: live,
+                            ..Default::default()
+                        },
+                        &[],
+                        session.document(),
+                        session,
+                        None,
+                    );
             }
             DeviceActionTarget::MatchLevel { .. } => (DeviceKind::Audio, 18),
         };
@@ -256,7 +266,7 @@ impl crate::HostRequest {
         } else if let crate::HostAction::DeviceAction(action) = self.action() {
             outcome
                 .map_err(|error| error.message().to_owned())
-                .and_then(|readback| action.finish(session, readback))
+                .and_then(|readback| action.finish(session, readback, &self))
         } else {
             Err(crate::HostRequestError::Denied.message().into())
         };

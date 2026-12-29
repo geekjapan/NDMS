@@ -105,8 +105,24 @@ pub(super) struct Profile {
 }
 
 struct Reading<'a> {
+    scope: &'a [f32],
     session: &'a super::ProjectSession,
     beat: f64,
+}
+
+impl Reading<'_> {
+    fn integer(&self, index: usize, empty: i32) -> i32 {
+        self.scope.get(index).map_or(empty, |value| *value as i32)
+    }
+
+    fn pitches(&self) -> Vec<i32> {
+        self.scope
+            .iter()
+            .skip(4)
+            .take(self.integer(3, 0) as usize)
+            .map(|v| *v as i32)
+            .collect()
+    }
 }
 
 impl Profile {
@@ -136,15 +152,21 @@ impl Profile {
 
     pub(super) fn readouts(
         &self,
-        node: &Value,
+        target: &Resolved<'_>,
         session: &super::ProjectSession,
         transport: crate::TransportView,
     ) -> Result<Value, String> {
-        let params = ndms_midi_effects::parameter_values(node)
+        let mut scope = [0.; 40];
+        let count = target
+            .midi_observer
+            .as_ref()
+            .map_or(0, |observer| observer.scope(&mut scope));
+        let params = ndms_midi_effects::parameter_values(target.node)
             .map_err(|_| "MIDI effect parameter state could not be read")?;
         let mut state = (self.read)(
             &params,
             &Reading {
+                scope: &scope[..count],
                 session,
                 beat: transport.position_beats,
             },
