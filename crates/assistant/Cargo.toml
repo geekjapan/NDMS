@@ -7,11 +7,14 @@ license = "AGPL-3.0-only"
 
 [dependencies]
 flate2 = "1"
+idna = "1"
 ndms-session = { path = "../session" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-ureq = { version = "3.6", default-features = false, features = ["json", "rustls"] }
+ureq = { version = "3.6", default-features = false, features = ["json", "rustls", "socks-proxy"] }
 
 [dev-dependencies]
 ndms-project = { path = "../project" }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std"] }
+tempfile = "3"

@@ -92,7 +92,16 @@ impl Toolsets {
     }
 
     /// Query bundled data only. No live project or owner permissions are available here.
-    pub fn bundled_reference(&self, name: &str, mut args: Value) -> Result<Value, String> {
+    pub fn bundled_reference(&self, name: &str, args: Value) -> Result<Value, String> {
+        self.reference(name, args, &skills::BUNDLED)
+    }
+
+    fn reference(
+        &self,
+        name: &str,
+        mut args: Value,
+        skills: &skills::SkillLibrary,
+    ) -> Result<Value, String> {
         let tool = catalog(self)
             .find(|tool| tool.name == name)
             .ok_or("Unknown reference operation")?;
@@ -105,7 +114,7 @@ impl Toolsets {
             "list_mosaic_presets" => Ok(json!(
                 crate::mosaic_packs::factory_rows().collect::<Vec<_>>()
             )),
-            _ if tool.access == Access::Reference => reference(name, &args, &skills::BUNDLED),
+            _ if tool.access == Access::Reference => reference(name, &args, skills),
             _ => Err("Expected a bundled reference operation".into()),
         }
     }

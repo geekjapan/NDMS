@@ -173,7 +173,8 @@ impl AssistantPanel {
             self.status = None;
         }
         let running = self.tool.as_ref().and_then(|call| call.running());
-        self.history.show_transcript(ui, running);
+        let guide = self.history.show_transcript(ui, running);
+        let guide = guide.map(|topic| self.manual_reader.begin(topic));
         ui.add_enabled_ui(!recording, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut mode, Mode::Ask, "Ask");
@@ -204,12 +205,13 @@ impl AssistantPanel {
             None
         };
         if self.tool.is_some() {
-            return self.show_tool(
+            let action = self.show_tool(
                 ui,
                 session,
                 scripts.map(|(panel, _)| panel),
                 script_context.as_deref(),
             );
+            return guide.or(action);
         }
         if !recording && mode == Mode::Ask {
             self.manual_model_controls(ui);
@@ -255,9 +257,12 @@ impl AssistantPanel {
             },
         ) {
             match reply {
-                local::Reply::Tool(call) => {
-                    self.tool = Some(call);
+                local::Reply::Tool(words, call) => {
                     self.status = None;
+                    if let Some(Err(words)) = words.map(|words| self.history.record(words)) {
+                        self.local.show_unsaved_answer(words);
+                    }
+                    self.tool = Some(call);
                 }
                 local::Reply::Act(target, reply) => {
                     if let Some(session) = session {
@@ -269,8 +274,15 @@ impl AssistantPanel {
                         self.local.show_unsaved_answer(answer);
                     }
                 }
+                local::Reply::Summary(before, text) => {
+                    self.history.insert_summary(before, text);
+                }
             }
             ui.ctx().request_repaint();
+        }
+        for skill in self.local.take_attached() {
+            // The chat shows what it can. The request is already on its way.
+            let _ = self.history.record(skill);
         }
         if !self.local.enabled()
             && self
@@ -295,7 +307,7 @@ impl AssistantPanel {
                 &status.text,
             );
         }
-        action
+        guide.or(action)
     }
 
     fn receive_model_proposal(&mut self, session: &ProjectSession, target: Target, reply: &str) {
