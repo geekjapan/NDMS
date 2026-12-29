@@ -283,16 +283,13 @@ impl Desktop {
             && workspace.session.is_dirty()
             && let Some(mut recovery) = self.recovery.take()
         {
-            let document = workspace.session.document().clone();
-            let origin = workspace.path().map(Path::to_owned);
-            let write = thread::Builder::new()
-                .name("ndms-final-snapshot".into())
-                .spawn(move || recovery.autosave(&document, origin.as_deref()));
-            match write {
-                Ok(handle) => self.shutdown.join("final autosave", handle, |result| {
-                    result.map(|_| ()).map_err(|_| "failed")
-                }),
-                Err(_) => self.shutdown.failed("final autosave"),
+            // The limit ends work whose result can be lost. This copy is the only one of the
+            // unsaved edits, so a slow disk or a busy machine must not cut it short.
+            if recovery
+                .autosave(workspace.session.document(), workspace.path())
+                .is_err()
+            {
+                self.shutdown.failed("final autosave");
             }
         }
         while !self.shutdown.poll(Instant::now()) {

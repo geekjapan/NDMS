@@ -300,6 +300,31 @@ fn unexpected_shutdown_records_a_stall_without_losing_the_final_edit() {
     assert_eq!(document.manifest()["transport"]["bpm"], 145.);
 }
 
+/// On a slow disk or a busy computer the snapshot outlasts the limit that the other work shares.
+#[test]
+fn unexpected_shutdown_saves_the_final_edit_after_the_time_for_other_work_has_run_out() {
+    let root = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let state = root.path().join("state");
+    let mut app = Desktop::initialize(&ctx, vec![], None, Some(state.clone()), Default::default());
+    app.dispatch(
+        Action::Commands(vec![Command::SetTempo { bpm: 145. }]),
+        &ctx,
+    );
+    app.shutdown.watch("audio export", || None);
+    app.shutdown.deadline = Some(Instant::now());
+    eframe::App::on_exit(&mut app, None);
+    drop(app);
+    assert!(log(&state).contains("audio export: timed out"));
+    assert!(!log(&state).contains("final autosave"));
+    let offer = RecoveryStore::new(&state.join("recovery"))
+        .discover()
+        .unwrap()
+        .expect("unsaved work snapshot");
+    let document = ProjectDocument::open(offer.bundle_path()).unwrap();
+    assert_eq!(document.manifest()["transport"]["bpm"], 145.);
+}
+
 #[test]
 fn failed_final_autosave_preserves_the_last_readable_snapshot() {
     let root = tempfile::tempdir().unwrap();
