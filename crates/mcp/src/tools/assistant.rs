@@ -483,8 +483,16 @@ mod tests {
 
             let (name, args) = steps(by_mcp.track_id(1).unwrap_or(other))[step].clone();
             let stamp = by_mcp.stamp();
-            super::super::edit(name, &args, &mut by_mcp, stamp, Toolsets::default(), 48_000)
-                .unwrap();
+            super::super::edit(
+                name,
+                &args,
+                &mut by_mcp,
+                stamp,
+                Toolsets::default(),
+                48_000,
+                0.0,
+            )
+            .unwrap();
         }
         let strip = |session: &ProjectSession| session.document().manifest()["tracks"].clone();
         assert_eq!(strip(&session), strip(&by_mcp));

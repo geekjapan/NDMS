@@ -23,7 +23,6 @@ pub(crate) fn prepare(
     state: &DeviceState<'_>,
     spec: DspPrepareSpec,
 ) -> Result<Box<dyn Processor>, EffectError> {
-    state.reject_bytes()?;
     let mut params = state
         .parameters(DEFAULTS)?
         .map(|value| value.clamp(0.0, 1.0));
@@ -226,6 +225,10 @@ impl Processor for Eq3 {
 
     fn scope_cpu_index(&self) -> Option<usize> {
         Some(6)
+    }
+
+    fn swap_prepared_observation(&mut self, previous: &mut dyn Processor) -> bool {
+        crate::swap_meter(self, previous, |effect| &mut effect.meter).is_some()
     }
 
     fn enable_scope_sampling(&mut self) {

@@ -627,9 +627,9 @@ impl Desktop {
         ctx: &Context,
         session: &ProjectSession,
     ) -> Vec<EffectTouch> {
-        let recording = &self.parameter_recording;
         // The last touch of a control counts, so a drag replaces the value its press caught.
-        let mut touches: Vec<_> = recording
+        let mut touches: Vec<_> = self
+            .parameter_recording
             .held
             .iter()
             .filter(|(stamp, ..)| *stamp == session.stamp())
@@ -642,7 +642,6 @@ impl Desktop {
         if self.device_editing_blocked() {
             touches.clear();
         }
-        touches.extend(recording.effect_previews(session));
         touches
     }
 
@@ -1015,6 +1014,7 @@ impl Desktop {
 
     pub(crate) fn hold_parameter_latches(&mut self) {
         let take_beat = self.advance_parameter_lap();
+        let phone = self.held_phone_commands();
         if let Some(workspace) = &self.workspace {
             let stamp = workspace.session.stamp();
             let recording = &self.parameter_recording;
@@ -1030,7 +1030,7 @@ impl Desktop {
                 .filter(|(start, _)| *start == stamp && self.playback.playing)
                 .map(|(_, command)| command);
             self.playback
-                .preview_custom_parameters(stamp, active.chain(drag));
+                .preview_custom_parameters(stamp, active.chain(drag).chain(&phone));
         }
         let Some(beat) = take_beat.or_else(|| self.parameter_write_position()) else {
             return;

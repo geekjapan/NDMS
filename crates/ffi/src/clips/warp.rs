@@ -3,10 +3,16 @@
 
 use std::{ops::Range, slice};
 
-use crate::{NotaEngine, NotaResult, access, change, state::Engine, transport::placement::warped};
+use crate::{
+    NotaEngine, NotaResult, access, change,
+    state::{Engine, SampleAsset},
+    transport::placement::warped,
+    warp_auto::{Fit, Warp},
+};
 use serde_json::{Value, json};
 
-use super::media::{region, source_sample};
+use super::arrangement::source_rate;
+use super::media::source_sample;
 use super::{ClipAddress, INVALID, field, finite, items, valid_slice};
 
 impl ClipAddress {
@@ -23,7 +29,9 @@ impl ClipAddress {
         };
         engine.edit_manifest(|manifest| {
             let clip = self.content_mut(manifest)?;
+            let before = clip.clone();
             edit(clip)?;
+            ndms_session::end_moved_timing(&before, clip);
             if self.slot {
                 clip["startBeat"] = json!(0.0);
                 let width = field(clip, "warpBeats", 0.0);
@@ -33,7 +41,7 @@ impl ClipAddress {
                 } else {
                     source.and_then(|(total, rate, bpm)| {
                         let (_, frames) = super::effective_region(clip, total)?;
-                        Some(frames as f64 / f64::from(rate) * bpm / 60.0)
+                        Some(frames as f64 / source_rate(clip, rate.into()) * bpm / 60.0)
                     })
                 };
                 if let Some(beats) = length.filter(|n| n.is_finite() && *n > 0.0) {
@@ -42,7 +50,35 @@ impl ClipAddress {
                 }
             }
             Ok(())
-        })
+        })?;
+        super::takes::leave_joins(engine, self.track)
+    }
+}
+
+/// The source region that the markers of an unwarped clip fit. The project never carries it.
+const MARKED_REGION: &str = "ndmsAbiWarpRegion";
+
+fn marked_region(clip: &Value, sample: &SampleAsset) -> Option<(f64, usize)> {
+    super::effective_region(clip, sample.frame_count())
+}
+
+/// Whether the markers kept while warp is off still fit: a cut or trim since then moved the
+/// region they were placed on (warpMarkersRestorable, ClipWarpOps.cpp:190).
+fn markers_fit(engine: &Engine, clip: &Value) -> bool {
+    items(&clip["warpMarkers"]).len() >= 2
+        && field(clip, "warpBeats", 0.0) > 0.0
+        && (clip[MARKED_REGION].is_null()
+            || source_sample(engine, clip)
+                .is_some_and(|sample| clip[MARKED_REGION] == json!(marked_region(clip, sample))))
+}
+
+/// Remember the region the markers fit before `edited` plays another one.
+pub(super) fn keep_marked_region(original: &Value, edited: &mut Value, sample: &SampleAsset) {
+    if !warped(original)
+        && !items(&original["warpMarkers"]).is_empty()
+        && original[MARKED_REGION].is_null()
+    {
+        edited[MARKED_REGION] = json!(marked_region(original, sample));
     }
 }
 
@@ -107,17 +143,13 @@ pub unsafe extern "C" fn nota_clip_set_warp_markers(
     }
     change(engine, |e| {
         let a = ClipAddress::resolve(e, track, clip)?.audio()?;
-        let sample = source_sample(e, a.get(e)).ok_or(INVALID)?;
         let source = unsafe { slice::from_raw_parts(source, count as usize) };
         let beats = unsafe { slice::from_raw_parts(beats, count as usize) };
         let mut points: Vec<_> = source.iter().copied().zip(beats.iter().copied()).collect();
-        if points.iter().any(|&(src, beat)| {
-            !src.is_finite()
-                || src < 0.0
-                || src > sample.frame_count() as f64
-                || !beat.is_finite()
-                || beat < 0.0
-        }) {
+        if points
+            .iter()
+            .any(|&(src, beat)| !src.is_finite() || src < 0.0 || !beat.is_finite() || beat < 0.0)
+        {
             return Err(INVALID);
         }
         points.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -130,9 +162,9 @@ pub unsafe extern "C" fn nota_clip_set_warp_markers(
         }
         let length = points.last().ok_or(INVALID)?.1;
         a.edit_warp(e, |clip| {
-            clip.as_object_mut()
-                .ok_or(INVALID)?
-                .remove("warpSourceWindow");
+            let fields = clip.as_object_mut().ok_or(INVALID)?;
+            fields.remove("warpSourceWindow");
+            fields.remove(MARKED_REGION);
             clip["warpMarkers"] = Value::Array(
                 points
                     .into_iter()
@@ -161,7 +193,11 @@ pub unsafe extern "C" fn nota_clip_get_warp_markers(
         let Ok(a) = ClipAddress::resolve(e, track, clip).and_then(ClipAddress::audio) else {
             return 0;
         };
-        let markers = items(&a.get(e)["warpMarkers"]);
+        let clip = a.get(e);
+        if !warped(clip) && !markers_fit(e, clip) {
+            return 0;
+        }
+        let markers = items(&clip["warpMarkers"]);
         let cap = cap.max(0) as usize;
         let write_source = valid_slice(source, cap);
         let write_beats = valid_slice(beats, cap);
@@ -193,27 +229,28 @@ pub extern "C" fn nota_clip_set_warp(
         }
         let a = ClipAddress::resolve(e, track, clip)?.audio()?;
         let clip = a.get(e);
-        let no_markers = items(&clip["warpMarkers"]).is_empty();
-        let seed = if enabled != 0 && no_markers {
+        // Off is a bypass that keeps the markers. On seeds new ones only when none fit: at the
+        // detected tempo, or without a pulse at the playhead's, which leaves the audio in place
+        // (ClipWarpOps.cpp:781-790).
+        let seed = if enabled != 0 && !warped(clip) && !markers_fit(e, clip) {
             let sample = source_sample(e, clip).ok_or(INVALID)?;
-            let (offset, frames) = region(clip, sample).ok_or(INVALID)?;
-            // Nota measures the seed with samplesPerBeat, the tempo at the playhead.
-            let duration = frames / f64::from(sample.sample_rate());
-            let width = duration * e.bpm() / 60.0;
-            let last = (offset + frames).min(sample.frame_count() as f64);
-            (width.is_finite() && width > 0.0).then_some((offset, last, width))
+            let region = super::effective_region(clip, sample.frame_count()).ok_or(INVALID)?;
+            Some(
+                Fit::measure(sample, region, Warp::Uniform(0.0))
+                    .unwrap_or_else(|| Fit::neutral(sample.sample_rate(), region, e.bpm())),
+            )
         } else {
             None
         };
+        let region = source_sample(e, clip).and_then(|sample| marked_region(clip, sample));
         a.edit_warp(e, |clip| {
-            if let Some((offset, last, width)) = seed {
-                clip.as_object_mut()
-                    .ok_or(INVALID)?
-                    .remove("warpSourceWindow");
-                clip["warpMarkers"] = json!([{"src":offset,"beat":0.0},{"src":last,"beat":width}]);
-                clip["warpBeats"] = json!(width);
-                clip["warpPlayStart"] = json!(0);
-                clip["warpPlayEnd"] = json!(0);
+            if let Some(fit) = seed {
+                fit.install(clip)?;
+            }
+            if enabled != 0 {
+                clip.as_object_mut().ok_or(INVALID)?.remove(MARKED_REGION);
+            } else if warped(clip) {
+                clip[MARKED_REGION] = json!(region);
             }
             clip["warpEnabled"] = json!((enabled != 0) as i32);
             if mode >= 0 {
@@ -268,7 +305,7 @@ pub extern "C" fn nota_clip_set_warp_trim(
         let a = ClipAddress::resolve(e, track, clip)?.audio()?;
         let original = a.get(e);
         let width = field(original, "warpBeats", 0.0);
-        if width <= 0.0 || !warped(original) && items(&original["warpMarkers"]).len() < 2 {
+        if width <= 0.0 || !warped(original) && !markers_fit(e, original) {
             return Err(INVALID);
         }
         let minimum = width.min(0.0001);
