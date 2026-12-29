@@ -12,7 +12,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use ndms_instruments::aurora_authoring::{self, KIND as AURORA, PresetTables};
 
 use eframe::egui::{self, Ui};
-use ndms_session::preset::{self, PresetPatch, PresetTarget, RackPreset};
+use ndms_session::preset::{self, GrainSource, PresetPatch, PresetTarget, RackPreset};
 use ndms_session::{Command, DeviceId, DeviceKind, EditPreview, ProjectSession, Stamp, TrackId};
 use serde::de::{self, DeserializeSeed, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -65,6 +65,8 @@ pub(super) struct Preset {
     params: Vec<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     aurora: Option<PortableAuroraTables>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    grain: Option<GrainSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rack: Option<PortableRack>,
 }
@@ -243,7 +245,9 @@ impl<'de> Deserialize<'de> for PortableAuroraTables {
 impl Preset {
     pub(super) fn mcp_publication(&self) -> Option<ndms_mcp::UserPreset> {
         if self.rack.is_some()
-            || (self.family == Family::Instrument && self.kind == i64::from(AURORA))
+            || self.grain.is_some()
+            || (self.family == Family::Instrument
+                && (self.kind == i64::from(AURORA) || self.kind == 10))
         {
             return None;
         }
@@ -274,6 +278,7 @@ impl Preset {
             kind: i64::from(kind),
             params: values.into_iter().map(f64::from).collect(),
             aurora: None,
+            grain: None,
             rack: None,
         };
         preset.mcp_publication()?;
@@ -333,7 +338,14 @@ impl Preset {
         }
         preset::valid_preset_name(&self.name).then_some(())?;
         let builtin = i32::try_from(self.kind).ok()?;
-        PresetPatch::from_values(self.family.kind(), builtin, &self.params)
+        let mut patch = PresetPatch::from_values(self.family.kind(), builtin, &self.params)?;
+        if self.grain.is_some()
+            && (self.family != Family::Instrument || builtin != 10 || self.aurora.is_some())
+        {
+            return None;
+        }
+        patch.grain_source = self.grain;
+        Some(patch)
     }
 
     pub(super) fn audition_patch(&self) -> Option<PresetPatch> {
@@ -346,15 +358,7 @@ impl Preset {
     }
 
     fn load_patch(&self) -> Option<PresetPatch> {
-        if self.rack.is_some() {
-            return None;
-        }
-        preset::valid_preset_name(&self.name).then_some(())?;
-        let patch = PresetPatch::from_values(
-            self.family.kind(),
-            i32::try_from(self.kind).ok()?,
-            &self.params,
-        )?;
+        let patch = self.palette_patch()?;
         match &self.aurora {
             Some(tables) => patch.with_aurora_tables(tables.0.clone()),
             None => Some(patch),
@@ -405,6 +409,7 @@ impl Device<'_> {
                 kind: i64::from(self.kind),
                 params: Vec::new(),
                 aurora: None,
+                grain: None,
                 rack: Some(PortableRack(Arc::new(rack))),
             });
         }
@@ -436,6 +441,28 @@ impl Device<'_> {
         } else {
             None
         };
+        let grain = if self.family == Family::Instrument && self.kind == 10 {
+            let doc = session.document();
+            let index = session
+                .track_index(self.track)
+                .ok_or("Grain track is unavailable.")?;
+            let sampler = &doc.manifest()["tracks"][index]["instrument"]["sampler"];
+            let source =
+                GrainSource::from_sampler(sampler).ok_or("Grain source is unavailable.")?;
+            let info = session
+                .sample_instrument_info(self.track, ndms_session::SampleInstrumentKind::Grain)
+                .map_err(|error| error.to_string())?
+                .ok_or("Grain sample is unavailable.")?;
+            let (asset, root) = source.prepare().map_err(|error| error.to_string())?;
+            if info.sample_id != ndms_session::PreparedSampleInfo::id_for(asset.info())
+                || info.root != root
+            {
+                return Err("Grain sample or root note has changed.".into());
+            }
+            Some(source)
+        } else {
+            None
+        };
         Ok(Preset {
             identity: Arc::new(()),
             trash_position: None,
@@ -444,6 +471,7 @@ impl Device<'_> {
             kind: i64::from(self.kind),
             params,
             aurora,
+            grain,
             rack: None,
         })
     }
@@ -1392,6 +1420,96 @@ mod tests {
     use super::*;
     use ndms_project::ProjectDocument;
     use ndms_session::TrackKind;
+
+    #[test]
+    fn grain_browser_preset_recalls_the_source_and_controls_in_one_edit() {
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        let patch = |name: &str| {
+            preset::factory_catalog()
+                .iter()
+                .find(|p| p.id == name)
+                .unwrap()
+                .patch(true)
+                .unwrap()
+        };
+        session
+            .apply(
+                session.stamp(),
+                &[Command::ApplyDevicePreset {
+                    target: PresetTarget::NewTrack,
+                    patch: patch("grain/Bit Rain"),
+                    tag: None,
+                }],
+            )
+            .unwrap();
+        let track = session.track_id(0).unwrap();
+        let device = session.device_id(track, DeviceKind::Instrument, 0).unwrap();
+        session
+            .apply(
+                session.stamp(),
+                &[Command::SetDeviceParameter {
+                    device,
+                    index: 0,
+                    value: 0.666,
+                }],
+            )
+            .unwrap();
+        let saved = devices(&session, track)
+            .pop()
+            .unwrap()
+            .capture(&session, "Custom Bits".into())
+            .unwrap();
+        let bytes = serde_json::to_vec(&saved).unwrap();
+        let saved = serde_json::from_slice::<Preset>(&bytes).unwrap();
+        assert!(saved.mcp_publication().is_none());
+        assert_eq!(
+            saved.audition_patch().unwrap().grain_source,
+            Some(GrainSource::Bits)
+        );
+        assert_eq!(
+            saved.palette_patch().unwrap(),
+            saved.audition_patch().unwrap()
+        );
+        let read = |session: &ProjectSession| {
+            (
+                session
+                    .sample_instrument_info(track, ndms_session::SampleInstrumentKind::Grain)
+                    .unwrap()
+                    .unwrap(),
+                preset::capture(session, track, DeviceKind::Instrument, 0)
+                    .unwrap()
+                    .1,
+            )
+        };
+        let before = read(&session);
+        assert_eq!(before.1[0], 0.666);
+        session
+            .apply(
+                session.stamp(),
+                &[Command::ApplyDevicePreset {
+                    target: PresetTarget::InPlace { track, index: 0 },
+                    patch: patch("grain/Warm Ensemble"),
+                    tag: None,
+                }],
+            )
+            .unwrap();
+        let replaced = read(&session);
+        assert_ne!(before.0.sample_id, replaced.0.sample_id);
+        let commands = devices(&session, track)
+            .pop()
+            .unwrap()
+            .commands(&saved)
+            .unwrap();
+        session.apply(session.stamp(), &commands).unwrap();
+        assert_eq!(read(&session), before);
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(read(&session), replaced);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(read(&session), before);
+        let mut invalid = saved;
+        invalid.kind = i64::from(AURORA);
+        assert!(invalid.audition_patch().is_none());
+    }
 
     #[test]
     fn aurora_browser_preset_restores_both_waveforms_and_parameters_in_one_edit() {

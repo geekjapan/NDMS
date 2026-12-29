@@ -372,8 +372,11 @@ fn read_node(
 
 fn capture_controls(device: &Value, kind: DeviceKind) -> Result<(i32, usize), SessionError> {
     let builtin = code(device, kind)?;
-    // Aurora's browser preset captures the table trailer alongside these controls.
-    if (kind == DeviceKind::Instrument && !matches!(builtin, 0 | 2 | 5..=9 | 11 | 13..=16))
+    // The browser also captures Aurora tables and verified built-in Grain sources.
+    let grain = builtin == 10 && GrainSource::from_sampler(&device["sampler"]).is_some();
+    if (kind == DeviceKind::Instrument
+        && !grain
+        && !matches!(builtin, 0 | 2 | 5..=9 | 11 | 13..=16))
         || (kind == DeviceKind::Audio && (builtin == 15 || !device["state"].is_null()))
     {
         return Err(UNSUPPORTED);
