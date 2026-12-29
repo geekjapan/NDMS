@@ -5,6 +5,7 @@ mod capture;
 pub(crate) mod input_setup;
 pub(crate) mod live_midi;
 mod mcp;
+mod monitor;
 pub(crate) use mcp::{ScriptRecorderRequest, ScriptRecorderSnapshot};
 mod retry;
 pub(crate) use capture::{hardware_channels, midi_source_uid};
@@ -54,6 +55,7 @@ pub(crate) struct RecordingState {
     open: bool,
     devices: Option<Vec<AudioDeviceInfo>>,
     settings: Settings,
+    monitor: monitor::Monitoring,
     phase: Phase,
     loop_preview: live_midi::LoopPreview,
     message: Option<String>,
@@ -178,6 +180,7 @@ pub(crate) enum RecordingAction {
     RecordSlot { track: TrackId, scene: usize },
     Refresh,
     OpenMidiSettings,
+    SetMonitoring(bool),
     Start,
     Stop,
     StopSlot(TrackId),
@@ -247,6 +250,7 @@ impl RecordingState {
 
     fn input_settings(&self, preferences: &Preferences) -> Settings {
         Settings {
+            input_port: self.monitor.port(),
             // Headless recording tests can feed synthetic notes without a platform gamepad driver.
             gamepad: preferences.gamepad_input_enabled() || (cfg!(test) && self.settings.gamepad),
             disabled_inputs: self
@@ -545,6 +549,10 @@ impl Desktop {
                 );
             }
             RecordingAction::OpenMidiSettings => self.settings.open_midi(),
+            RecordingAction::SetMonitoring(enable) => {
+                self.recording.message = self.set_monitoring(enable, ctx).err();
+                ctx.request_repaint();
+            }
             RecordingAction::RecordSlot { track, scene } => {
                 self.recording.open = true;
                 self.recording.message = self.authorize_slot(ctx, track, scene).err();
@@ -701,15 +709,29 @@ impl Desktop {
         &mut self,
         ctx: &Context,
     ) -> Result<mpsc::Receiver<Result<(), ndms_io::IoError>>, String> {
-        let id = self
-            .recording
-            .settings
-            .audio_device
-            .as_deref()
-            .ok_or("Select an audio input device.")?;
-        ndms_io::InputDevice::select(id).map_err(|error| error.to_string())?;
+        if self.recording.monitor.pending() {
+            return Err(
+                "Wait for input monitoring permission or cancel it before recording.".into(),
+            );
+        }
+        let receive = self.request_input_permission(ctx)?;
         self.recording.permission_attempt = self.recording.permission_attempt.wrapping_add(1);
+        Ok(receive)
+    }
+
+    fn request_input_permission(
+        &self,
+        ctx: &Context,
+    ) -> Result<mpsc::Receiver<Result<(), ndms_io::IoError>>, String> {
+        self.recording
+            .input_settings(&self.settings.current)
+            .input_device()?;
         let (send, receive) = mpsc::channel();
+        #[cfg(test)]
+        if self.recording.settings.test_device.is_some() {
+            let _ = send.send(Ok(()));
+            return Ok(receive);
+        }
         let ctx = ctx.clone();
         ndms_io::InputDevice::request_permission(move |result| {
             let _ = send.send(result);
@@ -897,6 +919,7 @@ impl Desktop {
     }
 
     pub(crate) fn recording_tick(&mut self, ctx: &Context) {
+        self.sync_live_monitor(ctx);
         self.recording_tick_with(ctx, Capture::start, |finalize, ctx| {
             let (send, receive) = mpsc::channel();
             let ctx = ctx.clone();
@@ -1301,6 +1324,7 @@ impl RecordingState {
             ui.label(message);
             ui.separator();
         }
+        self.draw_monitoring(ui, workspace, playback, &settings.current, actions);
         match &self.phase {
             Phase::Idle | Phase::Finishing(..) if !self.joined_slots.is_empty() => {
                 if self.slot_indicator().is_some() {
@@ -1475,9 +1499,9 @@ impl RecordingState {
                         if physical || matches!(source, Some(AudioSource::Bus(ndms_engine::NodeId::Track(_)))) {
                             let mut monitor = data["monitor"].as_bool().unwrap_or(false);
                             if ui
-                                .checkbox(&mut monitor, "Monitor on record")
+                                .checkbox(&mut monitor, "Input monitoring")
                                 .on_hover_text(if physical {
-                                    "Monitor this input through the connected output while recording"
+                                    "Listen while recording, or allow live input monitoring to listen at any time."
                                 } else {
                                     "Monitor the source through this track during playback"
                                 })

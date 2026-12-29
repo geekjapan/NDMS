@@ -1930,6 +1930,11 @@ impl Capture {
         self.count_in.is_some()
     }
 
+    #[cfg(test)]
+    pub(super) fn test_take_host_time(&self) -> Option<u64> {
+        self.count_in.as_ref()?.clock.host_time()
+    }
+
     pub(super) fn count_in_waiting(&self) -> bool {
         self.count_in_waiting
     }

@@ -23,6 +23,7 @@ pub(crate) struct Track {
 }
 
 pub(crate) struct MonitorControl {
+    pub(crate) connection: u64,
     pending: Producer<Option<Monitors>>,
     retired: Consumer<Monitors>,
 }
@@ -37,6 +38,8 @@ pub(crate) struct MonitorEndpoint {
 }
 
 pub(crate) fn connect() -> (MonitorControl, crate::audition::Control, MonitorEndpoint) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static CONNECTION: AtomicU64 = AtomicU64::new(1);
     const PENDING: usize = 4;
     let (audition_control, audition) = crate::audition::connect();
     let (pending_tx, pending_rx) = RingBuffer::new(PENDING);
@@ -44,6 +47,7 @@ pub(crate) fn connect() -> (MonitorControl, crate::audition::Control, MonitorEnd
     let (retired_tx, retired_rx) = RingBuffer::new(2 * PENDING);
     (
         MonitorControl {
+            connection: CONNECTION.fetch_add(1, Ordering::Relaxed),
             pending: pending_tx,
             retired: retired_rx,
         },
@@ -60,6 +64,10 @@ pub(crate) fn connect() -> (MonitorControl, crate::audition::Control, MonitorEnd
 }
 
 impl MonitorControl {
+    pub(crate) fn ready(&self) -> bool {
+        !self.pending.is_full()
+    }
+
     pub(crate) fn set(&mut self, monitor: Option<OutputMonitor>) -> Result<(), IoError> {
         self.replace(monitor.into_iter().collect())
     }

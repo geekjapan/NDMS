@@ -620,6 +620,16 @@ impl Output {
         }
     }
 
+    /// A reopened device needs fresh permission, even when its name and sample rate match.
+    pub fn monitor_connection(&self) -> u64 {
+        self.monitor.connection
+    }
+
+    /// The control thread may defer rapid route edits until the next audio block.
+    pub fn monitor_ready(&self) -> bool {
+        self.monitor.ready()
+    }
+
     /// Attach a monitor only after explicit user opt-in. Detaching takes effect at the next callback.
     pub fn set_monitor(&mut self, monitor: Option<OutputMonitor>) -> Result<(), IoError> {
         if self.stream.is_none() {

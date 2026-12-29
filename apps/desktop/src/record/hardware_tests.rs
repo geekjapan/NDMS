@@ -201,3 +201,223 @@ fn f0859_armed_recording_monitors_all_available_lanes_but_keeps_raw_channels() {
             .mix_live(session.stamp().generation, &mut [[0.0; 2]], 1.0)
     );
 }
+
+impl RecordingState {
+    pub(crate) fn use_synthetic_audio(&mut self, id: &str, channels: u16) -> ndms_io::InputWriter {
+        self.set_test_audio_inputs(Some(id), &[(id, channels)]);
+        let (writer, source) = port(id, &vec![true; usize::from(channels)]);
+        self.settings.test_device = Some(source);
+        writer
+    }
+}
+
+fn monitor_fixture(ctx: &Context) -> (Desktop, ndms_io::InputWriter) {
+    crate::theme::install_offscreen(ctx, false);
+    let mut app = Desktop::empty(None, Vec::new());
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39, "transport":{"bpm":120},
+            "tracks":[
+                {"type":0,"monitor":true,"inputFirst":1,"inputWidth":1},
+                {"type":0,"armed":true,"monitor":true,"inputFirst":2,"inputWidth":2},
+                {"type":0,"monitor":true,"recordInput":-1},
+                {"type":0,"monitor":true,"inputFirst":3,"inputWidth":2}
+            ]
+        }))
+        .unwrap();
+    app.workspace = Some(Workspace::new(document, ctx, false));
+    let writer = app.recording.use_synthetic_audio("three", 3);
+    app.playback
+        .connect_recording_test_clock(&app.workspace.as_ref().unwrap().session);
+    (app, writer)
+}
+
+fn click_monitor(app: &mut Desktop, ctx: &Context) {
+    use egui::{
+        CentralPanel, Event, RawInput,
+        accesskit::{Action as Click, ActionRequest},
+    };
+    ctx.enable_accesskit();
+    let mut frame = |events| {
+        let mut actions = vec![];
+        let output = ctx.run(
+            RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    app.recording.draw_content(
+                        ui,
+                        app.workspace.as_ref(),
+                        &app.playback,
+                        &app.settings,
+                        &mut actions,
+                    );
+                });
+            },
+        );
+        for action in actions {
+            app.dispatch(action, ctx);
+        }
+        output
+    };
+    let target = frame(vec![])
+        .platform_output
+        .accesskit_update
+        .unwrap()
+        .nodes
+        .into_iter()
+        .find_map(|(id, node)| (node.label() == Some("Allow live input monitoring")).then_some(id))
+        .unwrap();
+    frame(vec![Event::AccessKitActionRequest(ActionRequest {
+        action: Click::Click,
+        target,
+        data: None,
+    })]);
+}
+
+#[test]
+fn f0859_monitor_permission_cancels_before_open_and_expires_with_either_connection_or_project() {
+    let ctx = Context::default();
+    let (mut app, writer) = monitor_fixture(&ctx);
+    app.recording_tick(&ctx);
+    assert!(app.recording.monitor.port().is_none());
+    click_monitor(&mut app, &ctx);
+    assert!(app.recording.monitor.pending());
+    click_monitor(&mut app, &ctx);
+    app.recording_tick(&ctx);
+    assert!(app.recording.monitor.port().is_none());
+    let enable = |app: &mut Desktop| {
+        app.dispatch(
+            Action::Recording(RecordingAction::SetMonitoring(true)),
+            &ctx,
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while app.recording.monitor.port().is_none() {
+            app.recording_tick(&ctx);
+            assert!(Instant::now() < deadline, "{:?}", app.recording.message);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let revoked = |app: &mut Desktop| {
+        app.recording_tick(&ctx);
+        assert!(app.recording.monitor.port().is_none());
+        assert!(!app.recording.monitor.pending());
+    };
+    enable(&mut app);
+    app.playback
+        .connect_recording_test_clock(&app.workspace.as_ref().unwrap().session);
+    revoked(&mut app);
+    enable(&mut app);
+    app.recording
+        .set_test_audio_inputs(Some("other"), &[("other", 3)]);
+    revoked(&mut app);
+    app.recording
+        .set_test_audio_inputs(Some("three"), &[("three", 3)]);
+    revoked(&mut app);
+    enable(&mut app);
+    app.settings
+        .current
+        .audio_input_setups
+        .entry("three".into())
+        .or_default()
+        .disabled
+        .insert(2);
+    revoked(&mut app);
+    enable(&mut app);
+    let doc = app.workspace.as_ref().unwrap().session.document().clone();
+    app.workspace = Some(Workspace::new(doc, &ctx, false));
+    revoked(&mut app);
+    app.playback
+        .connect_recording_test_clock(&app.workspace.as_ref().unwrap().session);
+    enable(&mut app);
+    drop(writer);
+    revoked(&mut app);
+}
+
+#[test]
+fn f0859_live_monitor_survives_take_stop_and_revoke_keeps_the_recording() {
+    for revoke in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let (mut app, mut writer) = monitor_fixture(&ctx);
+        app.recording.recovery_root = Some(root.path().to_owned());
+        click_monitor(&mut app, &ctx);
+        app.recording_tick(&ctx);
+        let port = app.recording.monitor.port().unwrap();
+        let signal = [0.125, 0.5, -0.25].repeat(1024);
+        let mut frame = 0;
+        let mut push = |host| {
+            writer.push(frame, host, &signal);
+            frame += 1024;
+        };
+        let expect_mixed = |app: &mut Desktop, send: &mut dyn FnMut()| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                send();
+                std::thread::sleep(Duration::from_millis(8));
+                let peak = app
+                    .playback
+                    .recording_preview_control()
+                    .unwrap()
+                    .snapshot()
+                    .peak;
+                if peak[0] > 0.0 && (peak[0] / peak[1] - 5.0).abs() < 0.001 {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "unarmed mono + armed stereo, got {peak:?}"
+                );
+            }
+        };
+        expect_mixed(&mut app, &mut || push(ndms_io::midi_host_time()));
+        app.dispatch(Action::Recording(RecordingAction::Start), &ctx);
+        app.recording_tick(&ctx);
+        assert!(
+            matches!(app.recording.phase, Phase::Capturing(_)),
+            "{:?}",
+            app.recording.message
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let host = loop {
+            app.recording_tick(&ctx);
+            if let Phase::Capturing(capture) = &app.recording.phase
+                && !capture.count_in_waiting()
+            {
+                break capture.test_take_host_time().unwrap();
+            }
+            assert!(Instant::now() < deadline, "{:?}", app.recording.message);
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        push(host);
+        app.recording_tick(&ctx);
+        if revoke {
+            click_monitor(&mut app, &ctx);
+        }
+        push(ndms_io::midi_host_time());
+        app.recording_tick(&ctx);
+        arrangement_tests::stop_take(&mut app, &ctx);
+        app.recording_tick(&ctx);
+        let Phase::Review(review) = &app.recording.phase else {
+            panic!("{:?}", app.recording.message)
+        };
+        let take = &review.recording.takes()[0];
+        assert_eq!(take.audio.len(), 1);
+        assert_eq!(take.audio[0].track, 1);
+        assert_eq!(
+            Audio::read(&take.audio[0].path).unwrap().frames,
+            vec![[0.5, -0.25]; 2048]
+        );
+        if revoke {
+            assert!(app.recording.monitor.port().is_none());
+        } else {
+            assert!(app.recording.monitor.port() == Some(port));
+            app.playback.play_recording_test_clock();
+            expect_mixed(&mut app, &mut || push(ndms_io::midi_host_time()));
+            click_monitor(&mut app, &ctx);
+        }
+        assert!(app.recording.monitor.port().is_none());
+    }
+}
