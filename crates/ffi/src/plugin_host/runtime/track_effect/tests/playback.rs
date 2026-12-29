@@ -65,9 +65,11 @@ fn f1666_au_effect_requires_approval_after_reopen_and_restores_live_gain() {
         NotaResult::Ok
     );
     assert_eq!(nota_engine_plugin_loads_wait(e, 5_000), 0);
-    let wet = output(e, 64);
-    for (actual, original) in wet.iter().flatten().zip(dry.iter().flatten()) {
-        assert!((actual - 0.25 * original).abs() < 1e-6);
+    for frames in [128, 512] {
+        let wet = output_with_buffer(e, 64, frames);
+        for (actual, original) in wet.iter().flatten().zip(dry.iter().flatten()) {
+            assert!((actual - 0.25 * original).abs() < 1e-6);
+        }
     }
     assert!((peak(e) / dry_peak - 0.25).abs() < 0.01);
     assert_eq!(nota_transport_stop(e), NotaResult::Ok);
@@ -76,6 +78,10 @@ fn f1666_au_effect_requires_approval_after_reopen_and_restores_live_gain() {
 }
 
 fn output(e: *mut NotaEngine, latency: usize) -> Vec<[f32; 2]> {
+    output_with_buffer(e, latency, 128)
+}
+
+fn output_with_buffer(e: *mut NotaEngine, latency: usize, frames: u32) -> Vec<[f32; 2]> {
     let mut graph = None;
     access(e, (), (), |engine| {
         let document = engine.document().clone();
@@ -86,7 +92,7 @@ fn output(e: *mut NotaEngine, latency: usize) -> Vec<[f32; 2]> {
             channels: 2,
             pair: Default::default(),
             cue_pair: None,
-            buffer_frames: Some(128),
+            buffer_frames: Some(frames),
             latency_frames: None,
             sample_format: "f32".into(),
         };
@@ -106,7 +112,7 @@ fn output(e: *mut NotaEngine, latency: usize) -> Vec<[f32; 2]> {
     );
     control.play();
     let mut out = vec![[0.0; 2]; 512 + latency];
-    for block in out.chunks_mut(128) {
+    for block in out.chunks_mut(frames as usize) {
         endpoint.process(block);
         endpoint
             .wait_for_pending_hosted_insert_wet(Instant::now() + Duration::from_secs(2))
