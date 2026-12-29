@@ -13,10 +13,34 @@ use crate::devices_editor::parameters::{
 };
 use crate::theme::{AMBER, GRID, INK, MUTED, SOLO};
 
+impl Plot {
+    pub(super) fn drag(&self, ui: &Ui) -> Option<super::Gesture> {
+        self.gesture
+            .filter(|_| !graph_entry::option_clicked(ui, &self.response))
+    }
+}
+
 impl Panel<'_> {
+    pub(super) fn pad_fields<const N: usize>(
+        &mut self,
+        ui: &mut Ui,
+        plot: &Plot,
+        indices: [usize; N],
+    ) {
+        self.graph_fields(
+            ui,
+            plot,
+            indices.map(|index| (index, plot.rect.center())),
+            Some(0),
+        );
+    }
+
     fn quantity(&self, index: usize) -> Quantity {
-        Quantity::effect(kind(self.card).unwrap(), index, self.rate)
-            .expect("physical control must have a unit")
+        let kind = kind(self.card).unwrap();
+        if kind == 8 && index == 16 && self.value(18) >= 0.5 {
+            return Quantity::Choices(&crate::devices_editor::parameters::units::WOW_SYNC_NAMES);
+        }
+        Quantity::effect(kind, index, self.rate).expect("physical control must have a unit")
     }
 
     pub(super) fn graph_fields<const N: usize>(
@@ -41,11 +65,19 @@ impl Panel<'_> {
             hit,
             |slot, edit| {
                 let index = fields[slot].0;
+                let before = self.commands.len();
                 let value = match edit {
                     Edit::Type(text) => self.quantity(index).parse(text),
-                    Edit::Reset => Some(f64::from(self.info[index].default)),
+                    Edit::Reset => {
+                        // All axes attached to a single handle reset in one edit.
+                        for (other, center) in fields {
+                            if center == fields[slot].1 {
+                                self.set(other, f64::from(self.info[other].default));
+                            }
+                        }
+                        None
+                    }
                 };
-                let before = self.commands.len();
                 if let Some(value) = value {
                     self.set(index, value);
                 }

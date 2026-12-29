@@ -219,7 +219,7 @@ fn sweep(ui: &mut Ui, panel: &mut Panel<'_>, phaser: bool, on: bool) {
     };
     let mut base = normalized(panel, 1);
     let mut feedback = normalized(panel, 3);
-    if let Some(g) = plot.gesture {
+    if let Some(g) = plot.drag(ui) {
         let delta = drag_delta(ui, g);
         let dx = f64::from(delta.x / plot.rect.width().max(120.0));
         let dy = f64::from(delta.y / plot.rect.height());
@@ -346,6 +346,7 @@ fn sweep(ui: &mut Ui, panel: &mut Panel<'_>, phaser: bool, on: bool) {
             ui.label("Bypassed");
         }
     });
+    panel.pad_fields(ui, &plot, [1, 3]);
 }
 
 fn timeline(
@@ -439,7 +440,7 @@ fn chorus(ui: &mut Ui, panel: &mut Panel<'_>, on: bool) {
         return;
     };
     let mut amount = normalized(panel, 6);
-    if let Some(g) = plot.gesture {
+    if let Some(g) = plot.drag(ui) {
         let dy = drag_delta(ui, g).y;
         amount = panel.edit(g, 6, amount - f64::from(dy / plot.rect.height()));
     }
@@ -549,6 +550,7 @@ fn chorus(ui: &mut Ui, panel: &mut Panel<'_>, on: bool) {
             ui.label("Bypassed");
         }
     });
+    panel.pad_fields(ui, &plot, [6]);
 }
 
 #[cfg(test)]

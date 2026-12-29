@@ -410,6 +410,10 @@ pub(super) fn parameters(
                     _ => "",
                 },
                 control: match (kind, index) {
+                    (8, 16) if params[18].as_f64().is_some_and(|v| v >= 0.5) => Control::Physical(
+                        Quantity::Choices(&units::WOW_SYNC_NAMES),
+                        f64::from(p.default),
+                    ),
                     (4, 3) => Control::Choice(&["Stereo", "Left", "Right", "Swap"]),
                     (4, 5..=8 | 11 | 15) | (15, 5) => Control::Toggle,
                     (4, 9) => Control::Choice(&["L/R", "M/S"]),

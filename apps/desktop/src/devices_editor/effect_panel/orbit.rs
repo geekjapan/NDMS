@@ -64,7 +64,7 @@ fn motion(ui: &mut Ui, panel: &mut Panel<'_>, small: bool) {
         let rect = plot
             .rect
             .shrink2(egui::vec2(2.0, plot.rect.height() * 0.06));
-        if let Some(g) = plot.gesture {
+        if let Some(g) = plot.drag(ui) {
             let fine = ui.input(|i| i.modifiers.shift || i.modifiers.ctrl || i.modifiers.mac_cmd);
             let delta = (g.at - g.start) * if fine { 0.2 } else { 1.0 };
             amount = panel.edit(
@@ -139,6 +139,7 @@ fn motion(ui: &mut Ui, panel: &mut Panel<'_>, small: bool) {
         } else {
             format!("{:.1}", 20.0 * floor.log10())
         };
+        panel.pad_fields(ui, &plot, [AMOUNT, PHASE]);
         ui.label(format!("Depth {:.0}% · Floor {floor} dB", amount * 100.0));
     }
     if !small {

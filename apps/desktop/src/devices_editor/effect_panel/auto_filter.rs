@@ -128,9 +128,7 @@ fn response_graph(ui: &mut Ui, panel: &mut Panel<'_>, height: f32) {
             resonance: panel.value(1),
         };
         let rect = plot.rect.shrink(4.0);
-        if let Some(g) = plot.gesture
-            && !crate::devices_editor::parameters::graph_entry::option_clicked(ui, &plot.response)
-        {
+        if let Some(g) = plot.drag(ui) {
             let delta = g.at - g.start;
             base.cutoff = panel.edit(g, 0, base.cutoff + f64::from(delta.x / rect.width()));
             base.resonance = panel.edit(
@@ -276,9 +274,7 @@ fn envelope(ui: &mut Ui, panel: &mut Panel<'_>, height: f32) {
         return;
     };
     let mut amount = panel.value(ENV_AMOUNT);
-    if let Some(g) = plot.gesture
-        && !crate::devices_editor::parameters::graph_entry::option_clicked(ui, &plot.response)
-    {
+    if let Some(g) = plot.drag(ui) {
         amount = panel.edit(
             g,
             ENV_AMOUNT,
@@ -435,9 +431,7 @@ fn lfo(ui: &mut Ui, panel: &mut Panel<'_>, height: f32) {
     };
     let mut amount = panel.value(LFO_AMOUNT);
     let mut offset = panel.value(LFO_OFFSET);
-    if let Some(g) = plot.gesture
-        && !crate::devices_editor::parameters::graph_entry::option_clicked(ui, &plot.response)
-    {
+    if let Some(g) = plot.drag(ui) {
         let delta = g.at - g.start;
         amount = panel.edit(
             g,

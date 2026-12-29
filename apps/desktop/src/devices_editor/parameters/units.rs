@@ -8,13 +8,16 @@ pub(in crate::devices_editor) const BEATS: [&str; 13] = [
     "1/32", "1/16T", "1/16", "1/8T", "3/32", "1/8", "1/4", "3/8", "1/2", "5/8", "3/4", "7/8", "1/1",
 ];
 
+pub(in crate::devices_editor) const WOW_SYNC_NAMES: [&str; 6] =
+    ["4 bars", "2 bars", "1 bar", "1/2", "1/4", "1/8"];
 #[derive(Clone, Copy)]
 pub(in crate::devices_editor) enum Quantity {
     Linear(f64, f64, &'static str, usize),
     Log(f64, f64, &'static str, usize),
     Square(f64, &'static str),
     SignedHz,
-    Division,
+    Choices(&'static [&'static str]),
+    Sixteenths { wrap: bool },
 }
 
 impl Quantity {
@@ -27,6 +30,16 @@ impl Quantity {
             (7, 6) => Log(0.1, 500., "ms", 1),
             (7, 7) => Log(1., 2000., "ms", 1),
             (7, 24) => Linear(0., 360., "°", 0),
+            (8, 1 | 3 | 4) | (9, 1) | (25, 6) | (29, 2 | 3) => Linear(0., 100., "%", 0),
+            (8, 16) => Log(0.1, 4., "Hz", 2),
+            (8, 17) => Log(2., 20., "Hz", 2),
+            (9, 4) => Linear(0., 360., "°", 0),
+            (11, 1 | 5) => Sixteenths { wrap: index == 1 },
+            (11, 11) => Log(50., 18000., "Hz", 0),
+            (11, 12) => Linear(0.5, 3.5, "oct", 1),
+            (23, 1) => Log(0.1, 8., "ms", 2),
+            (24, 1) => Log(50., 5000., "Hz", 0),
+            (23 | 24, 3) => Linear(-95., 95., "%", 1),
             (10, 2 | 5 | 10 | 15) | (12, 3..=5 | 7) | (30, 23 | 32) => Linear(0., 100., "%", 0),
             (10, 3) => Log(2., 300., "ms", 1),
             (10, 4) => Linear(-12., 12., "st", 0),
@@ -50,7 +63,7 @@ impl Quantity {
             (30, 4) => Linear(-10., 10., "Hz", 2),
             (30, 6) => Linear(10., 110., "ms", 1),
             (30, 9) => Log(1., 2000., "ms", 1),
-            (30, 10 | 16) => Division,
+            (30, 10 | 16) => Choices(&BEATS),
             (30, 11) => Linear(0., 98., "%", 0),
             (30, 12) => Log(100., 22_000., "Hz", 0),
             (30, 15) => Log(0.01, 40., "Hz", 2),
@@ -78,7 +91,13 @@ impl Quantity {
                 let signed = raw * 2. - 1.;
                 (10_000. * signed * signed.abs(), "Hz", 2)
             }
-            Self::Division => return BEATS[(12. * raw).round() as usize].to_owned(),
+            Self::Choices(items) => {
+                return items[((items.len() - 1) as f64 * raw).round() as usize].to_owned();
+            }
+            Self::Sixteenths { wrap } => {
+                let n = (16. * raw).round() as usize;
+                return format!("{}/16", if wrap { n % 16 } else { n });
+            }
         };
         let space = if matches!(unit, "" | "%" | "°") {
             ""
@@ -97,11 +116,14 @@ impl Quantity {
         let unit = match self {
             Self::Linear(_, _, u, _) | Self::Log(_, _, u, _) | Self::Square(_, u) => u,
             Self::SignedHz => "Hz",
-            Self::Division => {
-                return BEATS
+            Self::Sixteenths { .. } => {
+                return Some((parse_parameter_quantity(text, "/16")?.round() / 16.).clamp(0., 1.));
+            }
+            Self::Choices(items) => {
+                return items
                     .iter()
                     .position(|b| b.eq_ignore_ascii_case(text.trim()))
-                    .map(|i| i as f64 / 12.0);
+                    .map(|i| i as f64 / (items.len() - 1) as f64);
             }
         };
         let text = text
@@ -117,14 +139,18 @@ impl Quantity {
             Self::Log(lo, hi, _, _) => (value.max(lo) / lo).ln() / (hi / lo).ln(),
             Self::Square(max, _) => (value.max(0.) / max).sqrt(),
             Self::SignedHz => 0.5 + 0.5 * value.signum() * (value.abs() / 10_000.).sqrt(),
-            Self::Division => unreachable!(),
+            Self::Choices(_) | Self::Sixteenths { .. } => unreachable!(),
         };
         raw.is_finite().then(|| raw.clamp(0., 1.))
     }
 
     pub(in crate::devices_editor) fn snap(self, value: f64) -> f64 {
         match self {
-            Self::Division => (value * 12.).round() / 12.,
+            Self::Choices(items) => {
+                let n = (items.len() - 1) as f64;
+                (value * n).round() / n
+            }
+            Self::Sixteenths { .. } => (value * 16.).round() / 16.,
             Self::Linear(lo, hi, "st", 0) => (value * (hi - lo)).round() / (hi - lo),
             _ => value,
         }

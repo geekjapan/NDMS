@@ -195,7 +195,7 @@ fn slices(ui: &mut Ui, panel: &mut Panel<'_>, interval: f32, grid: f32) {
         .filter(|beats| *beats > 0.0);
     let slice = live_slice.unwrap_or(grid) / interval;
     let gate_end = |off: f32, gate: f32| (off + gate.max(slice)).min(1.0);
-    if let Some(g) = plot.gesture {
+    if let Some(g) = plot.drag(ui) {
         let d_off = (g.start.x - x(off)).abs();
         let d_gate = (g.start.x - x(gate_end(off, gate))).abs();
         let f = (g.at.x - rect.left()) / rect.width();
@@ -253,6 +253,19 @@ fn slices(ui: &mut Ui, panel: &mut Panel<'_>, interval: f32, grid: f32) {
         off * 16.0,
         gate * 16.0
     ));
+    let hit = ui.input(|i| i.pointer.interact_pos()).map(|p| {
+        let gate = (p.x - x(end)).abs();
+        usize::from(gate <= 8.0 && gate < (p.x - x(off)).abs())
+    });
+    panel.graph_fields(
+        ui,
+        &plot,
+        [
+            (OFFSET, egui::pos2(x(off), rect.center().y)),
+            (GATE, egui::pos2(x(end), rect.center().y)),
+        ],
+        hit,
+    );
 }
 
 fn hz(f: f64) -> f64 {
@@ -283,7 +296,7 @@ fn filter(ui: &mut Ui, panel: &mut Panel<'_>, interval: f32, grid: f32) {
     let enabled = panel.value(FILTER_ON) >= 0.5;
     let mut f = panel.value(FILTER_FREQ);
     let mut w = panel.value(FILTER_WIDTH);
-    if enabled && let Some(g) = plot.gesture {
+    if enabled && let Some(g) = plot.drag(ui) {
         let delta = g.at - g.start;
         f = panel.edit(g, FILTER_FREQ, f + f64::from(delta.x / rect.width()));
         w = panel.edit(
@@ -350,6 +363,7 @@ fn filter(ui: &mut Ui, panel: &mut Panel<'_>, interval: f32, grid: f32) {
         cutoff,
         width
     ));
+    panel.pad_fields(ui, &plot, [FILTER_FREQ, FILTER_WIDTH]);
 }
 
 #[cfg(test)]

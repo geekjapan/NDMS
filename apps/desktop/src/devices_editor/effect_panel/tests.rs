@@ -923,3 +923,99 @@ fn f2014_auto_filter_types_all_graphs_with_units_and_skips_closed_tabs() {
         song.document().manifest()["tracks"]
     );
 }
+
+fn type_graph(
+    kind: u32,
+    tab: Option<&str>,
+    at: impl FnOnce(Rect) -> Pos2,
+    entries: &[(&str, usize, f64)],
+) {
+    let ctx = editor::test_context();
+    let mut song = session(kind);
+    let initial = song.document().manifest().clone();
+    let draw = |song: &ProjectSession, events| frame(&ctx, song, events);
+    if let Some(label) = tab {
+        let at = editor::text_position(&draw(&song, vec![]).0.shapes, label);
+        draw(&song, click(at, PointerButton::Primary, Modifiers::NONE));
+    }
+    let at = at(plot(&draw(&song, vec![]).0));
+    let edits = draw(&song, click(at, PointerButton::Primary, Modifiers::ALT)).1;
+    assert!(edits.is_empty(), "kind {kind} {edits:?}");
+    for (i, &(text, index, expected)) in entries.iter().enumerate() {
+        draw(&song, vec![]);
+        assert!(ctx.wants_keyboard_input(), "kind {kind} {text}");
+        assert!(draw(&song, vec![Event::Text(text.into())]).1.is_empty());
+        let end = if i + 1 == entries.len() {
+            egui::Key::Enter
+        } else {
+            egui::Key::Tab
+        };
+        let edits = draw(&song, key(end, Modifiers::NONE)).1;
+        assert!(
+            matches!(&edits[..], [Command::SetDeviceParameter{index:i,value,..}] if *i==index && (*value-expected).abs()<1e-6),
+            "kind {kind} {text} {edits:?}"
+        );
+        song.apply(song.stamp(), &edits).unwrap();
+    }
+    let edited = song.document().manifest().clone();
+    for _ in entries {
+        song.undo(song.stamp()).unwrap();
+    }
+    assert_eq!(song.document().manifest(), &initial);
+    for _ in entries {
+        song.redo(song.stamp()).unwrap();
+    }
+    assert_eq!(song.document().manifest(), &edited);
+    assert_eq!(
+        reopen(&song).document().manifest()["tracks"],
+        edited["tracks"]
+    );
+}
+
+#[test]
+fn f2014_modulation_pads_edit_only_the_displayed_parameters() {
+    type_graph(
+        9,
+        None,
+        |r| r.center(),
+        &[("31%", 1, 0.31), ("90°", 4, 0.25)],
+    );
+    type_graph(
+        23,
+        None,
+        |r| r.center(),
+        &[("2 ms", 1, 20f64.log(80.)), ("-47.5%", 3, 0.25)],
+    );
+    type_graph(
+        24,
+        None,
+        |r| r.center(),
+        &[("500 Hz", 1, 0.5), ("47.5%", 3, 0.75)],
+    );
+    type_graph(25, None, |r| r.center(), &[("39%", 6, 0.39)]);
+    type_graph(
+        29,
+        None,
+        |r| r.center(),
+        &[("64%", 3, 0.64), ("31%", 2, 0.31)],
+    );
+    type_graph(8, None, |r| r.center(), &[("79%", 1, 0.79)]);
+    type_graph(
+        8,
+        Some("Wear"),
+        |r| r.center(),
+        &[("39%", 3, 0.39), ("0.2 Hz", 16, 2f64.log(40.))],
+    );
+    type_graph(
+        11,
+        Some("Slices"),
+        |r| r.left_center() + egui::vec2(4., 0.),
+        &[("5/16", 1, 0.3125), ("7/16", 5, 0.4375)],
+    );
+    type_graph(
+        11,
+        Some("Filter"),
+        |r| r.center(),
+        &[("1 kHz", 11, 20f64.log(360.)), ("2.75 oct", 12, 0.75)],
+    );
+}
