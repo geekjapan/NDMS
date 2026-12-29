@@ -1128,3 +1128,178 @@ fn f1706_dragging_a_reopened_plugin_preset_appends_to_the_target_without_enablin
     app.dispatch(Action::Redo, &ctx);
     assert_eq!(session(&app).document().manifest(), &after);
 }
+
+#[test]
+fn f1613_external_instrument_drag_layers_over_empty_and_populated_racks_without_approval() {
+    use ndms_session::{RackEdit, RackHostedAddress};
+    for (kind, initial, note) in [(3, None, -1), (3, Some(6), -1), (4, Some(6), 37)] {
+        let ctx = context();
+        let mut app = desktop(
+            &ctx,
+            json!({"formatVersion":39,"tracks":[{"type":1,"name":"Layers","instrument":{"kind":kind}}]}),
+            Tab::Instruments,
+        );
+        let plugin = PluginId::Vst3(*b"NDMSTESTNOTEV3T1");
+        app.device_editor.palette_catalog_fixture = vec![PluginDescriptor {
+            id: plugin,
+            name: "Layer fixture".into(),
+            vendor: None,
+            category: None,
+            version: 1,
+            instrument: true,
+        }];
+        let track = session(&app).track_id(0).unwrap();
+        let rack = session(&app)
+            .device_id(track, DeviceKind::Instrument, 0)
+            .unwrap();
+        if let Some(instrument) = initial {
+            let mut setup = vec![RackEdit::AddChain {
+                instrument_kind: Some(instrument),
+            }];
+            if kind == 4 {
+                setup.push(RackEdit::SetChainTrigger { chain: 0, note: 36 });
+            }
+            app.dispatch(
+                Action::Commands(
+                    setup
+                        .into_iter()
+                        .map(|edit| Command::EditRack { rack, edit })
+                        .collect(),
+                ),
+                &ctx,
+            );
+        }
+        let before = session(&app).rack_state(rack).unwrap();
+        let revision = session(&app).stamp().revision;
+        let output = search(&ctx, &mut app, "Layer fixt");
+        let source = text_position(&output, "Layer fixture").expect("plug-in browser row");
+        let to = bounds(&output, "Layers arrangement lane").center();
+        drop(&ctx, &mut app, source, to);
+        assert_eq!(session(&app).stamp().revision, revision + 1);
+        let after = session(&app).rack_state(rack).unwrap();
+        let chain = before.chains.len();
+        assert_eq!(after.chains.len(), chain + 1);
+        assert_eq!(after.chains[..chain], before.chains);
+        assert_eq!(after.chains[chain].instrument.plugin_id, plugin.to_string());
+        assert_eq!(after.chains[chain].trigger, note);
+        let address = RackHostedAddress {
+            drum: None,
+            chain,
+            slot: None,
+        };
+        assert!(session(&app).rack_hosted_id(rack, address).is_none());
+        #[cfg(any(
+            target_os = "macos",
+            all(
+                any(windows, target_os = "linux"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        ))]
+        assert!(app.playback.rack_hosted_approvals(session(&app)).is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("layers.nota");
+        ndms_storage::save_as(session(&app).document(), &path).unwrap();
+        let loaded = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+        let id = loaded
+            .device_id(loaded.track_id(0).unwrap(), DeviceKind::Instrument, 0)
+            .unwrap();
+        assert_eq!(loaded.rack_state(id).unwrap(), after);
+        assert!(loaded.rack_hosted_id(id, address).is_none());
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(session(&app).rack_state(rack).unwrap(), before);
+        app.dispatch(Action::Redo, &ctx);
+        assert_eq!(session(&app).rack_state(rack).unwrap(), after);
+    }
+}
+
+#[test]
+fn f1613_row_drop_layers_instruments_and_rechecks_approval_before_replacing_a_drum_pad() {
+    use device_drop::{RackPlacement, RackTarget, Request, Source, Target};
+    use ndms_racks::RackKind;
+    use ndms_session::RackEdit;
+    for kind in [RackKind::Instrument, RackKind::Drum] {
+        let ctx = context();
+        let code = if kind == RackKind::Instrument { 3 } else { 4 };
+        let mut app = desktop(
+            &ctx,
+            json!({"formatVersion":39,"tracks":[{"type":1,"instrument":{"kind":code}}]}),
+            Tab::Instruments,
+        );
+        let track = session(&app).track_id(0).unwrap();
+        let rack = session(&app)
+            .device_id(track, DeviceKind::Instrument, 0)
+            .unwrap();
+        let mut setup = vec![RackEdit::AddChain {
+            instrument_kind: Some(6),
+        }];
+        if kind == RackKind::Drum {
+            setup.push(RackEdit::SetChainTrigger { chain: 0, note: 46 });
+        }
+        app.dispatch(
+            Action::Commands(
+                setup
+                    .into_iter()
+                    .map(|edit| Command::EditRack { rack, edit })
+                    .collect(),
+            ),
+            &ctx,
+        );
+        let before = session(&app).rack_state(rack).unwrap();
+        let stamp = session(&app).stamp();
+        let plugin = PluginId::Vst2(12345);
+        let descriptor = PluginDescriptor {
+            id: plugin,
+            name: "Test".into(),
+            version: 1,
+            instrument: true,
+            vendor: None,
+            category: None,
+        };
+        let target = Target::Rack {
+            track,
+            rack: RackTarget {
+                device: rack,
+                outer_chain: None,
+                kind,
+                placement: RackPlacement::Chain(0),
+            },
+        };
+        Source::Plugin(DeviceKind::Instrument, plugin, descriptor.name.clone())
+            .queue(&ctx, stamp, target);
+        let request = Request::take(&ctx).unwrap();
+        app.browser_device_drop(&ctx, request.clone(), false);
+        assert_eq!(session(&app).stamp(), stamp);
+        app.device_editor.palette_catalog_fixture = vec![descriptor];
+        app.browser_device_drop(&ctx, request.clone(), false);
+        if kind == RackKind::Drum {
+            assert!(matches!(
+                app.modal.take(),
+                Some(crate::Modal::BrowserDeviceDrop { .. })
+            ));
+            assert_eq!(session(&app).stamp(), stamp);
+            let approved = std::mem::take(&mut app.device_editor.palette_catalog_fixture);
+            app.browser_device_drop(&ctx, request.clone(), true);
+            assert_eq!(session(&app).stamp(), stamp);
+            app.device_editor.palette_catalog_fixture = approved;
+            app.browser_device_drop(&ctx, request.clone(), true);
+        }
+        let after = session(&app).rack_state(rack).unwrap();
+        if kind == RackKind::Drum {
+            assert_eq!(after.chains.len(), 1);
+            assert_eq!(after.chains[0].trigger, 46);
+        } else {
+            assert_eq!(after.chains.len(), 2);
+            assert_eq!(after.chains[0], before.chains[0]);
+        }
+        assert_eq!(
+            after.chains.last().unwrap().instrument.plugin_id,
+            plugin.to_string()
+        );
+        app.browser_device_drop(&ctx, request, true);
+        assert_eq!(session(&app).stamp().revision, stamp.revision + 1);
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(session(&app).rack_state(rack).unwrap(), before);
+        app.dispatch(Action::Redo, &ctx);
+        assert_eq!(session(&app).rack_state(rack).unwrap(), after);
+    }
+}
