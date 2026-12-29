@@ -159,3 +159,161 @@ fn f2267_folder_grant_exposes_only_selected_indexed_metadata_over_loopback() {
     );
     assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), before);
 }
+
+#[test]
+fn f2267_revoking_removing_and_restarting_never_reuses_a_grant() {
+    use super::super::{Request, folders};
+    let ctx = Context::default();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let mut app = start(&ctx, &root);
+    let a = root.join("First");
+    let b = root.join("Second");
+    for folder in [&a, &b] {
+        fs::create_dir(folder).unwrap();
+        write(&folder.join("Hit.wav"), 4_800, 0.03);
+        app.browser.approve_folder(&ctx, folder).unwrap();
+    }
+    finish(&mut app.browser, &ctx);
+    toggle(&mut app, &ctx, "Share folder · First");
+    let search =
+        |app: &mut Desktop| read(app, &ctx, "search_samples", json!({}))["samples"].clone();
+    let first = search(&mut app)[0].clone();
+    toggle(&mut app, &ctx, "Share folder · First");
+    toggle(&mut app, &ctx, "Share folder · First");
+    assert_ne!(search(&mut app)[0]["path"], first["path"]);
+    assert_eq!(
+        call(
+            &mut app,
+            &ctx,
+            "get_sample_info",
+            json!({"path":first["path"]})
+        )["result"]["isError"],
+        true
+    );
+    toggle(&mut app, &ctx, "Share folder · Second");
+    let both = search(&mut app);
+    assert_eq!(both.as_array().unwrap().len(), 2);
+    assert_eq!(both[0]["name"], both[1]["name"]);
+    assert_ne!(both[0]["path"], both[1]["path"]);
+    app.browser
+        .requests
+        .push(Request::Folder(folders::Action::Remove(a.clone())));
+    app.browser
+        .requests
+        .push(Request::Folder(folders::Action::Add(vec![a.clone()])));
+    finish(&mut app.browser, &ctx);
+    assert_eq!(search(&mut app).as_array().unwrap().len(), 1);
+    assert_eq!(
+        call(
+            &mut app,
+            &ctx,
+            "get_sample_info",
+            json!({"path":a.join("Hit.wav")})
+        )["result"]["isError"],
+        true
+    );
+    let second = search(&mut app)[0].clone();
+    assert_eq!(
+        read(
+            &mut app,
+            &ctx,
+            "get_sample_info",
+            json!({"path":b.join("Hit.wav")})
+        ),
+        second
+    );
+    app.stop_mcp();
+    app.start_mcp(&ctx);
+    assert_eq!(
+        call(&mut app, &ctx, "search_samples", json!({}))["error"]["code"],
+        -32602
+    );
+    toggle(&mut app, &ctx, "Share folder · Second");
+    assert_ne!(search(&mut app)[0]["path"], second["path"]);
+    assert_eq!(
+        call(
+            &mut app,
+            &ctx,
+            "find_similar_samples",
+            json!({"path":second["path"]})
+        )["result"]["isError"],
+        true
+    );
+    app.stop_mcp();
+    let mut app = start(&ctx, &root);
+    finish(&mut app.browser, &ctx);
+    assert_eq!(
+        call(&mut app, &ctx, "search_samples", json!({}))["error"]["code"],
+        -32602
+    );
+    toggle(&mut app, &ctx, "Share folder · Second");
+    assert_eq!(search(&mut app)[0]["name"], "Hit.wav");
+}
+
+#[test]
+fn f2267_replaced_files_and_roots_are_invisible_even_before_refresh() {
+    use super::super::Request;
+    let ctx = Context::default();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let pack = root.join("Samples");
+    fs::create_dir(&pack).unwrap();
+    let file = pack.join("Hit.wav");
+    write(&file, 4_800, 0.07);
+    write(&pack.join("Other.wav"), 4_800, 0.03);
+    let mut app = start(&ctx, &root);
+    app.browser.approve_folder(&ctx, &pack).unwrap();
+    finish(&mut app.browser, &ctx);
+    toggle(&mut app, &ctx, "Share folder · Samples");
+    let search =
+        |app: &mut Desktop| read(app, &ctx, "search_samples", json!({}))["samples"].clone();
+    let old = search(&mut app);
+    assert_eq!(old.as_array().unwrap().len(), 2);
+    let replacement = root.join("new.wav");
+    write(&replacement, 4_800, 0.2);
+    File::options()
+        .write(true)
+        .open(&replacement)
+        .unwrap()
+        .set_modified(fs::metadata(&file).unwrap().modified().unwrap())
+        .unwrap();
+    fs::rename(replacement, &file).unwrap();
+    assert_eq!(search(&mut app), json!([old[1]]));
+    assert_eq!(
+        read(
+            &mut app,
+            &ctx,
+            "find_similar_samples",
+            json!({"path":old[1]["path"]})
+        ),
+        json!([])
+    );
+    for path in [old[0]["path"].clone(), json!(file)] {
+        assert_eq!(
+            call(&mut app, &ctx, "get_sample_info", json!({"path":path}))["result"]["isError"],
+            true
+        );
+    }
+    app.browser.requests.push(Request::Refresh);
+    finish(&mut app.browser, &ctx);
+    let refreshed = search(&mut app);
+    assert_eq!(refreshed.as_array().unwrap().len(), 2);
+    assert_ne!(refreshed[0]["path"], old[0]["path"]);
+    #[cfg(unix)]
+    {
+        fs::rename(&pack, root.join("old-pack")).unwrap();
+        fs::create_dir(&pack).unwrap();
+        write(&pack.join("NotApproved.wav"), 4_800, 0.08);
+        let stale = call(&mut app, &ctx, "search_samples", json!({}));
+        assert!(!stale.to_string().contains(".wav"));
+        app.browser.requests.push(Request::Refresh);
+        finish(&mut app.browser, &ctx);
+        assert_eq!(
+            call(&mut app, &ctx, "search_samples", json!({}))["error"]["code"],
+            -32602
+        );
+        toggle(&mut app, &ctx, "Share folder · Samples");
+        assert_eq!(search(&mut app)[0]["name"], "NotApproved.wav");
+    }
+}
