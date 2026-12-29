@@ -1199,3 +1199,46 @@ fn upper_part_from_a_saved_sound_keeps_the_destination_pattern_and_pad() {
     p.redo();
     assert_eq!(p.control("up.b.ldcut"), 0.123);
 }
+
+#[test]
+fn sound_tabs_address_the_selected_side_of_the_selected_part() {
+    let mut p = Panel::new(230.);
+    p.press("Single");
+    p.edit("Layer");
+    p.press("Upper");
+    p.press("B");
+    for (tab, label, suffix) in [
+        ("Osc", "Sync", "sync"),
+        ("Env", "Loop", "menvloop"),
+        ("LFO", "Retrigger", "lfo3retrig"),
+        ("FX", "Reverb", "revon"),
+    ] {
+        p.press(tab);
+        if tab == "Env" {
+            p.press("Mod env");
+        }
+        if tab == "LFO" {
+            p.press("LFO 3");
+        }
+        let name = format!("up.b.{suffix}");
+        let before = p.control(&name);
+        p.edit(label);
+        assert_eq!(p.control(&name), 1. - before);
+        for other in ["lo.a", "lo.b", "up.a"] {
+            assert_eq!(p.control(&format!("{other}.{suffix}")), before);
+        }
+        p.undo();
+        assert_eq!(p.control(&name), before);
+        p.redo();
+    }
+    p.press("Filter");
+    p.press("24 dB");
+    p.edit("12 dB");
+    assert_eq!(p.control("up.b.ldslope"), 0.);
+    assert_eq!(p.control("up.a.ldslope"), 1.);
+    p.press("Matrix");
+    p.pos("Macro 8");
+    p.edit("B → A");
+    assert_eq!(p.control("up.a.ldslope"), 0.);
+    assert_eq!(p.control("up.a.revon"), 1.);
+}

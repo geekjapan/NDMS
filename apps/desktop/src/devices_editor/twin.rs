@@ -15,6 +15,7 @@ mod motion;
 mod parts;
 mod record;
 mod sequencer;
+mod sound;
 
 #[derive(Default, Clone, Copy)]
 pub(super) struct Live<'a> {
@@ -28,7 +29,12 @@ mod tests;
 enum Tab {
     #[default]
     Pad,
+    Osc,
+    Filter,
+    Env,
+    Lfo,
     Matrix,
+    Fx,
     Seq,
     Voice,
 }
@@ -205,10 +211,19 @@ pub(super) fn show(
                 }
             }
             if !compact {
-                ui.selectable_value(&mut tab, Tab::Pad, "Pad");
-                ui.selectable_value(&mut tab, Tab::Matrix, "Matrix");
-                ui.selectable_value(&mut tab, Tab::Seq, "Seq");
-                ui.selectable_value(&mut tab, Tab::Voice, "Voice");
+                for (page, label) in [
+                    (Tab::Pad, "Pad"),
+                    (Tab::Osc, "Osc"),
+                    (Tab::Filter, "Filter"),
+                    (Tab::Env, "Env"),
+                    (Tab::Lfo, "LFO"),
+                    (Tab::Matrix, "Matrix"),
+                    (Tab::Fx, "FX"),
+                    (Tab::Seq, "Seq"),
+                    (Tab::Voice, "Voice"),
+                ] {
+                    ui.selectable_value(&mut tab, page, label);
+                }
             }
             if mode >= 0.25 {
                 ui.selectable_value(&mut part, TwinPart::Lower, "Lower");
@@ -252,7 +267,11 @@ pub(super) fn show(
                 }
             });
         }
-        if tab == Tab::Voice && !compact {
+        if matches!(tab, Tab::Osc | Tab::Filter | Tab::Env | Tab::Lfo | Tab::Fx) && !compact {
+            ui.push_id((tab as u8, side as u8, part as u8), |ui| {
+                sound::show(ui, &mut controls, tab, prefix, bank)
+            });
+        } else if tab == Tab::Voice && !compact {
             parts::voice(ui, &mut controls, key, prefix, bank, live.scope);
         } else if tab == Tab::Seq && !compact {
             ui.push_id((side as u8, part as u8, (mode * 2.).round() as u8), |ui| {
@@ -260,12 +279,10 @@ pub(super) fn show(
             });
         } else if tab == Tab::Matrix && !compact {
             match chain.session.twin_routes(chain.track, part) {
-                Ok(routes) => show_matrix(ui, stamp, side, part, &routes, |edit| {
-                    commands.push(Command::EditTwin {
-                        track: chain.track,
-                        edit,
-                    });
-                }),
+                Ok(routes) => {
+                    show_matrix(ui, stamp, side, part, &routes, |edit| controls.edit(edit));
+                    sound::macros(ui, &mut controls, prefix);
+                }
                 Err(error) => {
                     ui.label(
                         egui::RichText::new(error.to_string()).color(theme::color(theme::WARNING)),
