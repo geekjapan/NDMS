@@ -2772,6 +2772,7 @@ impl Playback {
         session: &ProjectSession,
         mut change: GraphChange,
     ) -> bool {
+        self.routed_midi.follow(session);
         if self.cancel_custom_replacement("The project changed before the device could switch.") {
             self.custom_permissions_changed(Some(session));
         }
