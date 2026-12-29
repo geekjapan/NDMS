@@ -256,7 +256,7 @@ impl Controls {
         if self.section == Section::Edit {
             self.commands(ui, has_selection, can_transform, None);
         } else {
-            self.show_section(ui, self.section, items, bounds, owner);
+            self.show_section(ui, self.section, items, bounds, owner, true);
         }
     }
 
@@ -267,17 +267,46 @@ impl Controls {
         items: &[Item],
         bounds: Bounds,
         owner: (ClipId, Stamp),
+        picked: bool,
     ) {
+        use super::side_panel::Section as Panel;
         let section = match section {
-            super::super::side_panel::Section::EnvelopeTransform => Section::Transform,
-            super::super::side_panel::Section::EnvelopeShapes => Section::Shapes,
-            super::super::side_panel::Section::EnvelopeCleanUp => Section::Clean,
+            Panel::EnvelopeTransform => Section::Transform,
+            Panel::EnvelopeShapes => {
+                let destination = if self.range.is_some() {
+                    "Into range"
+                } else if edits::selected_range(items, bounds).is_some() {
+                    "Into selection"
+                } else {
+                    "Into clip"
+                };
+                section.heading(ui, destination);
+                Section::Shapes
+            }
+            Panel::EnvelopeCleanUp => {
+                if items.len() > 2 && (self.clean.smooth > 0. || self.clean.simplify > 0.) {
+                    let count = self.clean.apply(items, self.range, bounds).len();
+                    section.heading(ui, &format!("{} → {count} points", items.len()));
+                } else {
+                    let detail = if self.clean.leave_selected
+                        || !items.iter().any(|i| i.selected) && self.range.is_none()
+                    {
+                        "Envelope"
+                    } else if self.range.is_some() {
+                        "Range"
+                    } else {
+                        "Selection"
+                    };
+                    section.heading(ui, detail);
+                }
+                Section::Clean
+            }
             _ => return,
         };
         egui::ScrollArea::vertical()
             .max_height(ui.available_height())
             .show(ui, |ui| {
-                self.show_section(ui, section, items, bounds, owner);
+                self.show_section(ui, section, items, bounds, owner, picked);
             });
     }
 
@@ -288,6 +317,7 @@ impl Controls {
         items: &[Item],
         bounds: Bounds,
         owner: (ClipId, Stamp),
+        picked: bool,
     ) {
         match section {
             Section::Transform => {
@@ -308,12 +338,16 @@ impl Controls {
                 }
             }
             Section::Shapes => {
-                self.view = Some(Preview::Shape);
+                if picked {
+                    self.view = Some(Preview::Shape);
+                }
                 self.shape_options(ui);
             }
             Section::Clean => {
                 if items.len() >= 3 {
-                    self.view = Some(Preview::Clean);
+                    if picked {
+                        self.view = Some(Preview::Clean);
+                    }
                     self.clean_options(ui, items, bounds);
                 } else {
                     ui.label("At least three points are needed.");
@@ -554,8 +588,10 @@ impl Controls {
             );
         });
         ui.checkbox(&mut self.clean.leave_selected, "Leave selected points");
-        let count = self.clean.apply(items, self.range, bounds).len();
-        ui.label(format!("{} → {count} points", items.len()));
+        if egui::containers::menu::is_in_menu(ui) {
+            let count = self.clean.apply(items, self.range, bounds).len();
+            ui.label(format!("{} → {count} points", items.len()));
+        }
         if ui
             .add_enabled(
                 self.clean.smooth > 0.0 || self.clean.simplify > 0.0,

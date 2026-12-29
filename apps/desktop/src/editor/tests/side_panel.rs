@@ -668,3 +668,55 @@ fn enabling_a_zero_start_loop_exposes_its_period_independently_of_clip_length() 
     view.session.redo(view.session.stamp()).unwrap();
     assert_eq!(view.session.document().manifest(), &after);
 }
+
+#[test]
+fn shapes_heading_tracks_the_inserted_span_and_leaving_envelope_restores_playback() {
+    let mut view = points_view();
+    let before = view.session.document().manifest().clone();
+    assert!(view.click("Sample").is_empty());
+    assert!(view.click("Playback").is_empty());
+    assert!(view.click("Envelope").is_empty());
+    assert!(view.click("Shapes").is_empty());
+    assert!(painted(&view.idle(), "Into clip"));
+    select_all_points(&mut view);
+    let selected = view.idle();
+    let label = |name| {
+        selected
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == name => Some(t.visual_bounding_rect()),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let title = label("Shapes");
+    let destination = label("Into selection");
+    assert!(destination.left() > title.right() && title.y_range().contains(destination.center().y));
+    assert_eq!(view.session.document().manifest(), &before);
+    let commands = view.click("Insert shape");
+    let points = apply_points(&mut view, commands);
+    assert!(points.iter().any(|p| p.beat == 0.75 && p.value == 0.2));
+    assert!(points.iter().any(|p| p.beat == 1.75 && p.value == 0.2));
+    let after = view.session.document().manifest().clone();
+    assert_eq!(
+        after["tracks"][0]["audioClips"][0]["volumeEnvelope"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["extra"],
+        33
+    );
+    view.session.undo(view.session.stamp()).unwrap();
+    assert_eq!(view.session.document().manifest(), &before);
+    view.session.redo(view.session.stamp()).unwrap();
+    assert_eq!(view.session.document().manifest(), &after);
+
+    let stored = serde_json::to_value(view.editor.clip_panel).unwrap();
+    assert_eq!(stored["audio"]["picked"], "Playback");
+    assert!(view.click("Sample").is_empty());
+    view.size.y = 235.;
+    let sample = view.idle();
+    assert!(painted(&sample, "Reverse"));
+    assert!(!painted(&sample, "Shapes"));
+}

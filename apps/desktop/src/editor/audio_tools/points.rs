@@ -262,8 +262,6 @@ pub(super) fn section(
     bounds: Bounds,
     range: Option<TimeRange>,
 ) -> Option<(Edit, bool)> {
-    let count = items.iter().filter(|i| i.selected).count();
-    ui.label(secondary(format!("{count} of {} selected", items.len())));
     let cut = range.map(|r| edits::cut(items, r, bounds));
     let items = cut.as_deref().unwrap_or(items);
     let Some((first, last, low, high)) = edits::span(items) else {

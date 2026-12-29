@@ -2650,3 +2650,54 @@ fn envelope_refits_after_reverse_until_the_user_zooms_manually() {
     assert!(edits.is_empty());
     assert!((view.editor.audio_tools.view.zoom() - 2.4).abs() < 1e-6);
 }
+
+#[test]
+fn shapes_command_targets_a_shift_drag_even_when_it_contains_no_points() {
+    let mut session = session(json!({
+        "sample": SAMPLE, "startBeat": 0, "lengthFrames": 96_000,
+        "volumeEnvelope": [{"beat":0., "value":0.25}, {"beat":4., "value":0.75}]
+    }));
+    let mut view = EnvelopeView::new();
+    let (output, _) = view.draw(&session, 0, 0., vec![]);
+    let (output, _) = view.click(&session, 0, 0., &output, "Envelope");
+    let line = envelope_path(&output);
+    let at = |t| line[0].lerp(*line.last().unwrap(), t) - vec2(0., 20.);
+    let (start, end) = (at(0.25), at(0.75));
+    for events in [
+        vec![
+            Event::PointerMoved(start),
+            envelope_click(start, Modifiers::SHIFT, true),
+        ],
+        vec![Event::PointerMoved(end)],
+        vec![envelope_click(end, Modifiers::SHIFT, false)],
+    ] {
+        assert!(view.draw(&session, 0, 0., events).1.is_empty());
+    }
+    let context = view.editor.envelope_context(session.stamp()).unwrap();
+    assert!(context.can(EnvelopeCommand::ResetRange));
+    view.editor
+        .queue_envelope_command(context.target, EnvelopeCommand::InsertShape);
+    assert!(view.draw(&session, 0, 0., vec![]).1.is_empty());
+    let (output, _) = view.draw(&session, 0, 0., vec![]);
+    assert!(output.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == "Into range" && s.clip_rect.contains(t.visual_bounding_rect().center()))));
+    assert!(!session.can_undo());
+    let (_, commands) = view.click(&session, 0, 0., &output, "Insert shape");
+    let [Command::SetClipEnvelope { points, .. }] = commands.as_slice() else {
+        panic!("{commands:?}")
+    };
+    assert_eq!(points[0].value, 0.25);
+    assert_eq!(points.last().unwrap().value, 0.75);
+    for beat in [1., 3.] {
+        assert!(
+            points
+                .iter()
+                .any(|p| (p.beat - beat).abs() < 1e-5 && p.value == 0.2)
+        );
+    }
+    session.apply(session.stamp(), &commands).unwrap();
+    let inserted = session.document().manifest().clone();
+    session.undo(session.stamp()).unwrap();
+    assert!(!session.can_undo());
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &inserted);
+}
