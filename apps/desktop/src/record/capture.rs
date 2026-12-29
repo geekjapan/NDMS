@@ -40,6 +40,7 @@ fn capture_midi_channels(
     route.channels_for(uid) & selected_channel
 }
 
+mod live_edit;
 mod live_tempo;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 mod midi;
@@ -488,6 +489,8 @@ pub(super) struct Capture {
     span: Range,
     parameter_tempo: Option<TempoMap>,
     parameter_writes: BTreeMap<usize, Vec<Write>>,
+    /// The undo and redo steps that are older than the automation written last.
+    automation_history: Option<(usize, usize)>,
     pub(super) parameter_lap: Option<ParameterPosition>,
     arrangement_beat: Option<f64>,
     count_in: Option<ArrangementCountIn>,
@@ -500,6 +503,7 @@ pub(super) struct Capture {
     session: Option<Session>,
     monitoring: bool,
     tempo: live_tempo::LiveTempo,
+    edits: live_edit::LiveEdits,
 }
 
 #[derive(Clone, Copy)]
@@ -564,6 +568,12 @@ struct BusInput {
 impl BusInput {
     fn end_frame(&self) -> u64 {
         self.next_frame + self.capture.available_frames() as u64
+    }
+
+    /// Where the recorded track was deleted. Only silence follows.
+    fn source_end(&self) -> Option<u64> {
+        let silent = self.capture.silent_frames();
+        (silent != 0).then(|| self.end_frame() - silent)
     }
 
     fn pump(&mut self, generation: u64) {
@@ -1102,6 +1112,7 @@ impl Capture {
                 span,
                 parameter_tempo,
                 parameter_writes: BTreeMap::new(),
+                automation_history: None,
                 parameter_lap: None,
                 arrangement_beat: (slot.is_none() && rolling.is_none()).then_some(beat),
                 rolling,
@@ -1119,6 +1130,7 @@ impl Capture {
                 session,
                 monitoring: false,
                 tempo: Default::default(),
+                edits: Default::default(),
             },
             output_monitor,
         ))
@@ -1174,6 +1186,7 @@ impl Capture {
             span,
             parameter_tempo: None,
             parameter_writes: BTreeMap::new(),
+            automation_history: None,
             parameter_lap: None,
             arrangement_beat: None,
             count_in: None,
@@ -1186,6 +1199,7 @@ impl Capture {
             session: Some(session),
             monitoring: false,
             tempo: Default::default(),
+            edits: Default::default(),
         })
     }
 
@@ -1245,6 +1259,7 @@ impl Capture {
                 span,
                 parameter_tempo: arrangement.then(|| session.playback_tempo().unwrap()),
                 parameter_writes: BTreeMap::new(),
+                automation_history: None,
                 parameter_lap: None,
                 arrangement_beat: arrangement.then_some(0.0),
                 count_in: None,
@@ -1256,6 +1271,7 @@ impl Capture {
                 session: session_capture,
                 monitoring: false,
                 tempo: Default::default(),
+                edits: Default::default(),
             },
             stream.midi,
         )
@@ -1344,6 +1360,7 @@ impl Capture {
             span,
             parameter_tempo: None,
             parameter_writes: BTreeMap::new(),
+            automation_history: None,
             parameter_lap: None,
             arrangement_beat: None,
             count_in: None,
@@ -1355,6 +1372,7 @@ impl Capture {
             session: None,
             monitoring: false,
             tempo: Default::default(),
+            edits: Default::default(),
         };
         Ok((capture, stream))
     }
@@ -1502,7 +1520,10 @@ impl Capture {
                         capture,
                     }),
             )
-            .filter_map(|slot| Some((project.track_id(slot.track)?, slot)))
+            .filter_map(|slot| {
+                let track = self.track_id(slot.track)?;
+                project.track_index(track).map(|_| (track, slot))
+            })
             .flat_map(|(track, slot)| {
                 let (launch, stop) = slot.frames;
                 let frames = launch.max(begin)..stop.min(end);
@@ -1579,7 +1600,12 @@ impl Capture {
         }
     }
 
-    pub(super) fn session_event(&mut self, event: SessionEvent) {
+    pub(super) fn session_event(&mut self, mut event: SessionEvent) {
+        match &mut event.kind {
+            SessionEventKind::TakeCarried { next, .. } => self.reach_edit(*next),
+            SessionEventKind::Transition(change) => change.track = self.take_track(change.track),
+            _ => {}
+        }
         let exclusive = self.performance_only();
         let Some(session) = &mut self.session else {
             return;
@@ -1704,6 +1730,7 @@ impl Capture {
             }
             SessionEventKind::SceneClip { .. }
             | SessionEventKind::QueuedClip { .. }
+            | SessionEventKind::TakeCarried { .. }
             | SessionEventKind::ActiveSlotSnapshot { .. } => {}
             SessionEventKind::PassStarted { clock, .. } => {
                 let frame = clock.frame;
@@ -1831,7 +1858,11 @@ impl Capture {
     }
 
     pub(super) fn loop_midi_replay(&self) -> Option<(ndms_recording::MidiReplay, u32)> {
-        Some((self.recorder.midi_replay(self.now)?, self.rate))
+        let mut replay = self.recorder.midi_replay(self.now)?;
+        if let Some(landing) = &self.origin.landing {
+            replay.follow_tracks(landing.clone());
+        }
+        Some((replay, self.rate))
     }
 
     pub(super) fn arrangement_midi_previews(
@@ -1868,7 +1899,16 @@ impl Capture {
             .into_iter()
             .filter_map(|preview| {
                 let beat = |frame| self.beat_at_sample(frame, tempo);
-                MidiTake::arrangement(session, &preview, self.span, now, self.rate, beat, replace)
+                let track = self.project_track(session, preview.track())?;
+                MidiTake::arrangement(
+                    (session, track),
+                    &preview,
+                    self.span,
+                    now,
+                    self.rate,
+                    beat,
+                    replace,
+                )
             })
             .collect()
     }
@@ -1884,7 +1924,10 @@ impl Capture {
         None
     }
 
-    pub(super) fn disarm_midi(&mut self, _track: usize) -> bool {
+    pub(super) fn disarm_midi(&mut self, track: ndms_session::TrackId) -> bool {
+        let Some(_track) = self.origin.tracks.iter().position(|&own| own == track) else {
+            return false;
+        };
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         if (self.arrangement_beat.is_some() || self.rolling())
             && let Some(midi) = &self.midi
@@ -2041,28 +2084,21 @@ impl Capture {
         }
     }
 
-    /// Whether a mixer step in the history leaves this take as it is. Recorded automation starts
-    /// from the values before the step.
-    pub(super) fn survives_mixer_history(&self) -> bool {
-        self.arrangement_beat.is_some() && !self.stopping() && self.parameter_writes.is_empty()
+    /// Automation was just written. The history below this depth is older than it.
+    pub(super) fn wrote_parameters(&mut self, history: (usize, usize)) {
+        self.automation_history = Some(history);
     }
 
-    /// Whether this take depends on the running graph, so that a new graph would end it.
-    pub(super) fn follows_playback(&self) -> bool {
-        self.rolling.is_some()
-            || self.count_in.is_some()
-            || self.bus.is_some()
-            || self.is_session()
-            || self.monitoring
-    }
-
-    pub(super) fn belongs_to(&self, stamp: Stamp) -> bool {
-        self.origin.stamp == stamp
-    }
-
-    /// Land this take in the project that a mixer step in the history produced.
-    pub(super) fn follow_history(&mut self, session: &ProjectSession) {
-        self.origin = Origin::from_session(session);
+    /// Whether the next undo or redo is newer than the automation of this take. An older one
+    /// would restore the project from before a move that is already recorded.
+    pub(super) fn keeps_automation(&self, history: (usize, usize), redo: bool) -> bool {
+        self.automation_history.is_none_or(|(undone, redone)| {
+            if redo {
+                history.1 > redone
+            } else {
+                history.0 > undone
+            }
+        })
     }
 
     pub(super) fn keep_parameters(&mut self) {
@@ -2151,7 +2187,9 @@ impl Capture {
             return;
         }
         let Some(plan) = &self.count_in else { return };
-        match playback.arrangement_count_in_playing(plan, self.origin.stamp) {
+        let playing =
+            playback.arrangement_count_in_playing(plan, self.origin.stamp, self.tempo.followed);
+        match playing {
             Some(false) => {}
             Some(true) => self.complete_arrangement_count_in(),
             None => {
@@ -2492,6 +2530,7 @@ impl Capture {
             origin: self.origin,
             recorder: self.recorder,
             end,
+            internal_end: self.bus.as_ref().and_then(BusInput::source_end),
             report: self.report,
         }
     }
@@ -2502,6 +2541,7 @@ pub(super) struct Finalize {
     origin: Origin,
     recorder: Recorder,
     end: u64,
+    internal_end: Option<u64>,
     report: CaptureReport,
 }
 
@@ -2511,11 +2551,12 @@ impl Finalize {
     }
 
     pub(super) fn finish(mut self) -> Finished {
-        if !self.origin.parameters.is_empty() {
+        let parameters = self.origin.landing_parameters();
+        if !parameters.is_empty() {
             let result = self
                 .origin
                 .parameter_snapshot
-                .checkpoint_parameters(&self.origin.parameters)
+                .checkpoint_parameters(&parameters)
                 .map_err(RecordingError::from)
                 .and_then(|checkpoint| self.recorder.checkpoint_parameters(&checkpoint));
             if let Err(error) = result {
@@ -2524,7 +2565,13 @@ impl Finalize {
                 ));
             }
         }
-        let recording = self.recorder.finish(self.end);
+        let mut recording = self.recorder.finish(self.end);
+        if let Ok(take) = &mut recording {
+            if let Some(end) = self.internal_end {
+                take.end_internal_audio(end);
+            }
+            self.origin.place_tracks(take);
+        }
         let prepared = recording
             .as_ref()
             .ok()
@@ -3920,6 +3967,7 @@ mod tests {
             span: range(&tempo, rate, 0.05, &settings, &Value::Null).unwrap(),
             parameter_tempo: Some(tempo),
             parameter_writes: BTreeMap::new(),
+            automation_history: None,
             parameter_lap: None,
             arrangement_beat: Some(0.05),
             count_in: None,
@@ -3932,6 +3980,7 @@ mod tests {
             session: None,
             monitoring: false,
             tempo: Default::default(),
+            edits: Default::default(),
         }));
         control.seek(start);
         control.play();
@@ -4423,6 +4472,7 @@ mod tests {
             span,
             parameter_tempo: None,
             parameter_writes: BTreeMap::new(),
+            automation_history: None,
             parameter_lap: None,
             arrangement_beat: Some(0.0),
             count_in: None,
@@ -4435,6 +4485,7 @@ mod tests {
             session: None,
             monitoring: false,
             tempo: Default::default(),
+            edits: Default::default(),
         }));
         app.dispatch(
             Action::Recording(super::super::RecordingAction::SetLoopMode { replace: true }),
@@ -4698,6 +4749,7 @@ mod tests {
             },
             parameter_tempo: None,
             parameter_writes: BTreeMap::new(),
+            automation_history: None,
             parameter_lap: None,
             arrangement_beat: Some(1.0),
             count_in: None,
@@ -4710,6 +4762,7 @@ mod tests {
             session: None,
             monitoring: false,
             tempo: Default::default(),
+            edits: Default::default(),
         }));
         app.recording.recovery_root = Some(root.path().to_owned());
         app.retry_take(None);

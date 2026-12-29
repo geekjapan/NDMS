@@ -942,9 +942,14 @@ impl Desktop {
         }) || !self.palette_available()
             || !ctx.input_for(self.palette_host, super::input_focused)
             || self.palette_host == egui::ViewportId::ROOT && (self.ime_active || self.ime_input)
-            || self.palette_edit_waits_for_recording()
-            || self.device_editing_blocked()
+            || self.palette_edit_waits_while(self.recording_locks_panels())
+            || self.panels_blocked()
         {
+            return;
+        }
+        // The samples of a kit load in the background and would miss the take's own edits.
+        let kit = matches!(insert.item.source, Source::Kit(_));
+        if self.palette_edit_waits_while(kit && self.recording.busy()) {
             return;
         }
         let workspace = self.workspace.as_ref().expect("palette needs a workspace");
@@ -999,6 +1004,13 @@ impl Desktop {
                 self.palette.as_mut().unwrap().device_notice = Some(error.to_string());
                 return;
             }
+        };
+        let commands = Action::Commands(commands);
+        if self.palette_edit_waits_while(self.recording.busy() && !self.take_follows(&commands)) {
+            return;
+        }
+        let Action::Commands(commands) = commands else {
+            unreachable!()
         };
         let mut failure = None;
         self.edit(ctx, |session| {
@@ -1081,7 +1093,10 @@ impl Desktop {
     }
 
     pub(crate) fn undo_palette_item(&mut self, stamp: Stamp, ctx: &Context) {
-        if !self.palette_available() || self.recording.busy() || self.device_editing_blocked() {
+        if !self.palette_available()
+            || self.recording.busy() && !self.take_follows(&Action::Undo)
+            || self.panels_blocked()
+        {
             return;
         }
         if self.workspace.as_ref().is_some_and(|workspace| {
@@ -1093,7 +1108,7 @@ impl Desktop {
     }
 
     pub(crate) fn show_palette_undo(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
-        if self.palette.is_some() || !self.palette_available() || self.device_editing_blocked() {
+        if self.palette.is_some() || !self.palette_available() || self.panels_blocked() {
             return;
         }
         UndoNotice::show(

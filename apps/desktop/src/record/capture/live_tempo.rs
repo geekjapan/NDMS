@@ -5,7 +5,6 @@ use ndms_recording::{ProjectTempo, SessionTempoAnchor};
 use ndms_session::ProjectSession;
 use ndms_transport::TempoMap;
 
-use super::super::Origin;
 use super::slot_tempo::SlotClock;
 use super::{Capture, GraphStamp};
 
@@ -84,6 +83,11 @@ impl Capture {
             || self.tempo.slot.is_some()
     }
 
+    /// Whether the take records what the project plays, and not an input.
+    pub(in crate::record) fn records_playback(&self) -> bool {
+        self.bus.is_some()
+    }
+
     /// Continue the take on the project's edited tempo. `before` is the map that led until now.
     pub(in crate::record) fn follow_tempo(
         &mut self,
@@ -91,14 +95,11 @@ impl Capture {
         before: TempoMap,
         loss: Option<u64>,
     ) {
-        let mut origin = Origin::from_session(project);
-        origin.parameters = std::mem::take(&mut self.origin.parameters);
-        self.origin = origin;
+        self.follow_edit(project);
         let stamp = stamp(project);
         let bpm = project.document().manifest()["transport"]["bpm"]
             .as_f64()
             .unwrap_or(120.0);
-        self.tempo.followed = true;
         self.tempo.edits.push(Edit {
             stamp,
             previous: (!before.has_tempo_lane()).then(|| before.bpm_at(0.0)),
@@ -244,6 +245,7 @@ impl Capture {
             bpm,
             previous: first.previous,
             held: last.held,
+            region: None,
         };
         if self.tempo.slot.is_some() {
             self.write_slot_tempo(change);

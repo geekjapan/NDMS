@@ -75,7 +75,7 @@ use ndms_engine::{
 };
 use ndms_engine::{
     HybridCounters, HybridObserver, MixerLevel, MixerMeterReader, Renderer, StereoMaster,
-    StereoMeasureGate, StereoReadback, StreamingObserver, StreamingPolicy,
+    StereoMeasureGate, StereoReadback, StreamingObserver, StreamingPolicy, TrackMap,
 };
 use ndms_io::{
     AudioDeviceInfo, ChannelPair, DeviceInventory, Output, OutputNegotiation, OutputSettings,
@@ -186,6 +186,7 @@ struct GraphRequest {
     mosaic: crate::song::MosaicPreparation,
     target: GraphStamp,
     destination: GraphDestination,
+    tracks: Vec<TrackId>,
     hosted_attach: Option<ndms_realtime::HostedAttachRequest>,
     _cancel: CancelPreparation,
 }
@@ -909,8 +910,6 @@ pub struct Playback {
     mixer_levels: Vec<Option<MixerLevel>>,
     mixer_master_level: Option<(GraphStamp, MixerLevel)>,
     unpublished_non_routing_edit: Option<GraphChange>,
-    /// Faders the running graph took over from a later revision, until a new graph replaces it.
-    held_mix: Vec<(ndms_session::AutomationTarget, f64)>,
     routing_release: Option<RoutingRelease>,
     route: OutputRoute,
     preferred: device_settings::Preference,
@@ -957,6 +956,10 @@ pub struct Playback {
     pub beat: f64,
     pub playing: bool,
     arrangement_bus_recording: bool,
+    /// The tracks of the last published graph, while a take continues on every later one.
+    take_tracks: Option<Vec<TrackId>>,
+    /// The track that the running take records inside the app.
+    take_source: Option<TrackId>,
     arrangement_play_anchor: f64,
     /// A manual tempo leads over the Tempo lane in the current revision.
     tempo_held: bool,
@@ -2727,7 +2730,6 @@ impl Playback {
         self.mixer_levels.clear();
         self.mixer_master_level = None;
         self.unpublished_non_routing_edit = None;
-        self.held_mix.clear();
         self.hosted_install = None;
         self.custom_audio_attach.clear();
         self.edit_after_custom_audio_attach = None;
@@ -3017,7 +3019,12 @@ impl Playback {
                 )
         {
             // A second edit may replace a tempo job before the callback sees it.
-            change = if matches!(
+            change = if self.take_tracks.is_some()
+                && (change == GraphChange::TakeTempo
+                    || self.unpublished_non_routing_edit == Some(GraphChange::TakeTempo))
+            {
+                GraphChange::TakeTempo
+            } else if matches!(
                 self.unpublished_non_routing_edit,
                 Some(GraphChange::ListenerTempo | GraphChange::TakeTempo)
             ) && matches!(
@@ -3159,7 +3166,6 @@ impl Playback {
     fn install_bindings(&mut self, mut bindings: GraphBindings) {
         let target = bindings.target;
         self.external_midi.playing(self.playing);
-        self.held_mix.clear();
         self.hosted_workers = bindings.workers;
         self.render_extent = Some((target, bindings.duration));
         self.disk_observer = bindings.disk_observer;
@@ -3303,6 +3309,7 @@ impl Playback {
         let GraphRequest {
             target,
             destination,
+            tracks,
             hosted_attach,
             ..
         } = self.pending.take().expect("polled prepared graph job");
@@ -3450,6 +3457,15 @@ impl Playback {
                             .and_then(|request| control.publish_hosted_attach(request, renderer))
                             .map(Some)
                     } else {
+                        if let Some(previous) = &self.take_tracks {
+                            control.carry_take(target, TrackMap::new(previous, &tracks));
+                            let source = (self.take_source).and_then(|source| {
+                                tracks.iter().position(|track| *track == source)
+                            });
+                            if let Some(source) = source {
+                                control.set_take_source(target, source);
+                            }
+                        }
                         match change {
                             GraphChange::Routing
                             | GraphChange::Presentation
@@ -3491,6 +3507,9 @@ impl Playback {
                     };
                     match result {
                         Ok(None) => {
+                            if let Some(published) = &mut self.take_tracks {
+                                *published = tracks;
+                            }
                             let next = match destination {
                                 GraphDestination::Listener { preview, .. } => {
                                     self.follow_listener_tempo(session, &preview);
@@ -3555,7 +3574,6 @@ impl Playback {
                         self.stereo = stereo;
                         self.stereo_master = Some(master);
                         self.unpublished_non_routing_edit = None;
-                        self.held_mix.clear();
                         if let Some(beat) = start_at {
                             self.start_playing(tempo, beat);
                         }
@@ -4715,6 +4733,7 @@ fn prepare_graph_document(
         mosaic,
         target,
         destination,
+        tracks: track_order(session),
         hosted_attach: None,
         _cancel: CancelPreparation(cancel),
     })
@@ -4951,6 +4970,10 @@ fn request_slot_state(
             break;
         }
     }
+}
+
+pub(crate) fn track_order(session: &ProjectSession) -> Vec<TrackId> {
+    (0..).map_while(|index| session.track_id(index)).collect()
 }
 
 fn stamp(session: &ProjectSession) -> GraphStamp {

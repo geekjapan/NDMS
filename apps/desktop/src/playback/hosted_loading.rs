@@ -1836,6 +1836,7 @@ pub(super) mod tests {
             result,
             mosaic: Default::default(),
             target,
+            tracks: Vec::new(),
             destination: GraphDestination::Publish {
                 beat: 0.0,
                 change: GraphChange::Routing,
@@ -2199,6 +2200,7 @@ pub(super) mod tests {
                 result,
                 mosaic: Default::default(),
                 target,
+                tracks: Vec::new(),
                 destination: GraphDestination::Publish {
                     beat: 0.0,
                     change: GraphChange::Routing,

@@ -474,25 +474,34 @@ impl LiveMidi {
         self.engaged
     }
 
-    pub(crate) fn continue_input_observation_from(&mut self, previous: &mut Self, track: usize) {
+    /// The pair names the track here and in the previous graph.
+    pub(crate) fn continue_input_observation_from(
+        &mut self,
+        previous: &mut Self,
+        (track, from): (usize, usize),
+    ) {
         self.pressed[track]
-            .continue_from(&mut previous.pressed[track], &self.receipts.pressed[track]);
+            .continue_from(&mut previous.pressed[from], &self.receipts.pressed[track]);
         for (slot, old) in self.receipts.values[track]
             .iter()
-            .zip(&previous.receipts.values[track])
+            .zip(&previous.receipts.values[from])
         {
             slot.store(old.load(Relaxed), Relaxed);
         }
     }
 
-    pub(crate) fn continue_observation_from(&mut self, previous: &mut Self, track: usize) {
-        self.continue_input_observation_from(previous, track);
+    pub(crate) fn continue_observation_from(
+        &mut self,
+        previous: &mut Self,
+        (track, from): (usize, usize),
+    ) {
+        self.continue_input_observation_from(previous, (track, from));
         let (Some(next), Some(old)) = (&mut self.instruments, &mut previous.instruments) else {
             return;
         };
-        std::mem::swap(&mut next.state[track], &mut old.state[track]);
+        std::mem::swap(&mut next.state[track], &mut old.state[from]);
         let next = &next.shared.tracks[track];
-        let old = &old.shared.tracks[track];
+        let old = &old.shared.tracks[from];
         for (slot, old) in next.sounding.iter().zip(&old.sounding) {
             slot.store(old.load(Relaxed), Relaxed);
         }
@@ -979,6 +988,21 @@ impl Renderer {
         }
     }
 
+    /// Keep the stopped preview clock and the input that no block has read yet.
+    pub(crate) fn continue_live_preview_with(
+        &mut self,
+        previous: &mut Self,
+        track_after: impl Fn(usize) -> Option<usize>,
+    ) {
+        if let Some(midi) = &mut previous.midi {
+            midi.live.pending.retain_mut(|queued| {
+                let next = track_after(queued.event.track);
+                next.map(|track| queued.event.track = track).is_some()
+            });
+        }
+        self.continue_live_preview(previous);
+    }
+
     pub(crate) fn continue_live_preview(&mut self, previous: &mut Self) {
         self.preview_frame = previous.preview_frame;
         let _ = self.inherit_pending_live_midi(previous);
@@ -989,7 +1013,7 @@ impl Renderer {
 
     fn has_audible_preview(&self) -> bool {
         self.effects.has_ringing_inserts()
-            || self.bypass_fade_track.is_some()
+            || self.bypass_fade_pending
             || self.modulation.is_some()
             || self.midi.as_ref().is_some_and(|midi| midi.live.engaged)
             || self.tracks.iter().any(|source| {

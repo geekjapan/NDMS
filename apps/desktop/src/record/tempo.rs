@@ -356,6 +356,7 @@ impl Desktop {
         } else {
             matches!(&self.recording.phase, super::Phase::Capturing(capture)
                 if capture.takes_tempo(&workspace.session))
+                && self.take_allows_edits()
         };
         takes
             && self.recording.joining_slot.is_none()
@@ -363,7 +364,6 @@ impl Desktop {
             && self.recording.retry.is_none()
             && !self.tempo_recording.write_armed()
             && self.pending_project_save.is_none()
-            && !self.strata_busy()
     }
 
     /// The take fails with its data kept if the edited graph cannot play.
@@ -453,20 +453,14 @@ impl Desktop {
         {
             Ok(after) => {
                 if after != stamp {
-                    let mut change = GraphChange::ListenerTempo;
-                    if follows && let Ok(before) = before {
-                        let loss = self.playback.recording_session_loss();
-                        if self.recording.slot_take_in_progress() {
-                            (self.recording).slots_follow_tempo(&workspace.session, &before, loss);
-                            change = GraphChange::TakeTempo;
-                        } else if let super::Phase::Capturing(capture) = &mut self.recording.phase {
-                            capture.follow_tempo(&workspace.session, before, loss);
-                            if capture.follows_graph() {
-                                change = GraphChange::TakeTempo;
-                            }
-                        }
-                    }
-                    self.revision_changed_for_graph(ctx, change);
+                    let change = before
+                        .ok()
+                        .filter(|_| follows)
+                        .and_then(|before| self.carry_take_tempo(before));
+                    self.revision_changed_for_graph(
+                        ctx,
+                        change.unwrap_or(GraphChange::ListenerTempo),
+                    );
                 }
                 true
             }

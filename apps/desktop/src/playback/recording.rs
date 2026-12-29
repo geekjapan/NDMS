@@ -3,10 +3,13 @@
 use std::borrow::Cow;
 
 use ndms_project::ProjectDocument;
-use ndms_session::Stamp;
 use serde_json::Value;
 
 use super::Playback;
+
+/// How much of an internal bus waits for a window that hangs. Nota ea4778c2 queues 2^17 frames,
+/// 2.7 s at 48 kHz (model/EngineTypes.h 102). Later frames are lost and read as silence.
+const BUS_QUEUE_FRAMES: usize = 1 << 17;
 
 #[derive(Clone, Copy)]
 pub(crate) struct SlotCountIn {
@@ -33,18 +36,6 @@ pub(crate) struct ArrangementRolling {
     retake_frame: Option<u64>,
     pub(crate) clock: ndms_io::RecordingClock,
     stamp: ndms_realtime::GraphStamp,
-}
-
-fn graph_stamp(
-    Stamp {
-        generation,
-        revision,
-    }: Stamp,
-) -> ndms_realtime::GraphStamp {
-    ndms_realtime::GraphStamp {
-        generation,
-        revision,
-    }
 }
 
 impl SlotCountIn {
@@ -254,7 +245,7 @@ impl Playback {
             return Err("Wait for playback to stop before recording an internal bus.".into());
         }
         let capture = control
-            .start_bus_capture(stamp, node, 32_768)
+            .start_bus_capture(stamp, node, BUS_QUEUE_FRAMES)
             .map_err(|error| error.to_string())?;
         Ok((output.sample_rate(), capture))
     }
@@ -302,7 +293,7 @@ impl Playback {
             .ok_or("The playback recording clock is unavailable.")?
             .arm_rolling_take(
                 plan.stamp,
-                bus.map(|node| (node, 32_768)),
+                bus.map(|node| (node, BUS_QUEUE_FRAMES)),
                 plan.clock.clone(),
                 plan.retake_frame,
                 follow_session,
@@ -314,21 +305,61 @@ impl Playback {
     }
 
     /// Whether the callback reports playback, or `None` once this take's transport is gone.
-    /// `take` is the project revision that the take belongs to. A take that has `followed` a
-    /// tempo edit plays on through the older graphs until that revision is ready.
+    /// `take` is the newest project revision that the take belongs to. A take that has `followed`
+    /// an edit plays on through the older graphs until that revision is ready.
     pub(crate) fn arrangement_rolling_playing(
         &mut self,
         plan: &ArrangementRolling,
-        take: Stamp,
+        take: ndms_session::Stamp,
         followed: bool,
     ) -> Option<bool> {
-        let take = graph_stamp(take);
-        let snapshot = if followed {
-            self.take_clock(plan.stamp.revision, take)
+        let snapshot = self.arrangement_take_snapshot(plan.stamp, take, followed)?;
+        self.playing.then_some(snapshot.playing)
+    }
+
+    /// The callback state while it plays a graph of the take that started on `first`.
+    fn arrangement_take_snapshot(
+        &mut self,
+        first: ndms_realtime::GraphStamp,
+        ndms_session::Stamp {
+            generation,
+            revision,
+        }: ndms_session::Stamp,
+        followed: bool,
+    ) -> Option<ndms_realtime::Snapshot> {
+        let take = ndms_realtime::GraphStamp {
+            generation,
+            revision,
+        };
+        if followed {
+            self.take_clock(first.revision, take)
         } else {
             self.arrangement_count_in_snapshot(take)
-        }?;
-        self.playing.then_some(snapshot.playing)
+        }
+    }
+
+    /// Carry the running take through every graph published from now on, starting from the graph
+    /// of this project.
+    pub(crate) fn follow_take(
+        &mut self,
+        session: &ndms_session::ProjectSession,
+        bus: Option<ndms_engine::NodeId>,
+    ) {
+        self.take_tracks = Some(super::track_order(session));
+        self.take_source = match bus {
+            Some(ndms_engine::NodeId::Track(track)) => session.track_id(track),
+            _ => None,
+        };
+    }
+
+    /// Let the next publication end the running take.
+    pub(crate) fn leave_take(&mut self) {
+        self.take_tracks = None;
+    }
+
+    /// Whether hosted plug-ins sound in the playing graph. An edit starts them again.
+    pub(crate) fn plays_hosted_plugins(&self) -> bool {
+        !self.hosted_workers.is_empty()
     }
 
     pub(crate) fn finish_arrangement_rolling(&mut self) {
@@ -503,10 +534,11 @@ impl Playback {
     pub(crate) fn arrangement_count_in_playing(
         &mut self,
         plan: &ArrangementCountIn,
-        take: Stamp,
+        take: ndms_session::Stamp,
+        followed: bool,
     ) -> Option<bool> {
         let pending = self.slot_count_pending();
-        let snapshot = self.arrangement_count_in_snapshot(graph_stamp(take))?;
+        let snapshot = self.arrangement_take_snapshot(plan.stamp, take, followed)?;
         if pending {
             return Some(false);
         }
@@ -585,6 +617,7 @@ impl Playback {
     }
 
     /// The clock of a take that continues from revision `first` while `expected` is prepared.
+    /// The outgoing graph keeps playing if that preparation fails.
     pub(super) fn take_clock(
         &mut self,
         first: u64,
@@ -592,8 +625,9 @@ impl Playback {
     ) -> Option<ndms_realtime::Snapshot> {
         let output = self.output.as_mut()?;
         let clock = output.control().snapshot();
-        (self.graph_target == Some(expected)
-            && clock.stamp.generation == expected.generation
+        (self.graph_target.is_some_and(|target| {
+            target.generation == expected.generation && target.revision <= expected.revision
+        }) && clock.stamp.generation == expected.generation
             && (first..=expected.revision).contains(&clock.stamp.revision)
             && !clock.closed
             && !clock.faulted

@@ -30,18 +30,18 @@ const SEED: u32 = 0x9E37_79B9;
 type SidechainResolver<'audio, 'callback> =
     dyn FnMut(&[(usize, usize)]) -> Option<Sidechain<'audio>> + 'callback;
 
-enum Source {
+pub(crate) enum Source {
     Instrument(Instrument),
     Drum(Box<InstrumentRack>),
     Hosted(Box<dyn HostedInstrument>),
 }
 
-struct Pad {
+pub(crate) struct Pad {
     trigger: u8,
     group: i32,
     tune: Level,
     fall: Level,
-    gain: f32,
+    pub(crate) gain: f32,
 }
 
 struct Part {
@@ -49,20 +49,20 @@ struct Part {
     post: Vec<Frame>,
 }
 
-struct Branch {
+pub(crate) struct Branch {
     sampler: bool,
-    source: Option<Source>,
-    loading: Option<Box<LoadingMidi>>,
-    effects: Vec<AudioChild>,
-    midi: Option<MidiChain>,
-    routed_pitches: u128,
+    pub(crate) source: Option<Source>,
+    pub(crate) loading: Option<Box<LoadingMidi>>,
+    pub(crate) effects: Vec<AudioChild>,
+    pub(crate) midi: Option<MidiChain>,
+    pub(crate) routed_pitches: u128,
     active: bool,
     key: [i32; 2],
     velocity: [i32; 2],
     gains: [f32; 2],
     gain: Level,
     pan: Level,
-    pad: Option<Pad>,
+    pub(crate) pad: Option<Pad>,
     part: Option<Part>,
 }
 
@@ -136,6 +136,17 @@ fn macro_target(
     }
 }
 
+/// The lowest tune that a drum pad or its macros can reach.
+pub(crate) fn lowest_tune(state: &RackState, chain: usize) -> i32 {
+    state
+        .mappings
+        .iter()
+        .filter(|m| m.chain == chain as i32 && m.device == -2 && m.parameter == 2)
+        .map(|m| m.min.min(m.max).round() as i32)
+        .fold(state.chains[chain].tune, i32::min)
+        .clamp(-48, 48)
+}
+
 fn glide_frames(glide: f32, sample_rate: f64) -> f32 {
     (f64::from(glide.clamp(0.0, 1.0)) * 0.5 * sample_rate).round() as f32
 }
@@ -150,6 +161,26 @@ fn pad_fall(decay: f32, sample_rate: f64) -> f32 {
 }
 
 impl Branch {
+    /// End the notes that a chain's MIDI effects started, without rendering a frame.
+    pub(crate) fn release_source(&mut self) {
+        let event = MidiEvent {
+            track: 0,
+            role: 0,
+            channel: 0,
+            frame_offset: 0,
+            kind: MidiEventKind::AllNotesOff,
+        };
+        match &mut self.source {
+            Some(Source::Instrument(leaf)) => leaf.process(&mut [], &[event]),
+            Some(Source::Drum(rack)) => {
+                for branch in &mut rack.branches {
+                    branch.release_source();
+                }
+            }
+            Some(Source::Hosted(_)) | None => {}
+        }
+    }
+
     fn is_builtin(&self) -> bool {
         let native = match &self.source {
             Some(Source::Hosted(_)) => false,
@@ -177,7 +208,7 @@ pub struct NoteTimelines<'a> {
 }
 
 pub struct InstrumentRack {
-    branches: Vec<Branch>,
+    pub(crate) branches: Vec<Branch>,
     scratch: Vec<Frame>,
     offline: Vec<offline::BranchBuffers>,
     pad_groups: [u128; 128],
@@ -185,10 +216,10 @@ pub struct InstrumentRack {
     volume: Level,
     macros: [Option<Vec<(MacroMapping, MacroTarget)>>; 8],
     knobs: [Level; 8],
-    rate: f64,
+    pub(crate) rate: f64,
     track: usize,
-    drum_time: Option<DrumTime>,
-    mono: Option<Mono>,
+    pub(crate) drum_time: Option<DrumTime>,
+    pub(crate) mono: Option<Mono>,
     timed_events: Vec<MidiEvent>,
     mono_events: Vec<MidiEvent>,
     drum_events: Vec<MidiEvent>,
@@ -201,19 +232,19 @@ pub struct InstrumentRack {
     readback: Option<RackReadback>,
 }
 
-struct DrumTime {
+pub(crate) struct DrumTime {
     swing: Level,
     humanize: Level,
-    rng: u32,
+    pub(crate) rng: u32,
 }
 
-struct Mono {
-    pressed: Vec<MidiEvent>,
+pub(crate) struct Mono {
+    pub(crate) pressed: Vec<MidiEvent>,
     glide: Level,
     /// Length of the bend in progress, fixed when its note started.
-    total: u64,
-    remaining: u64,
-    bend: f32,
+    pub(crate) total: u64,
+    pub(crate) remaining: u64,
+    pub(crate) bend: f32,
 }
 
 impl InstrumentRack {
@@ -619,13 +650,7 @@ impl InstrumentRack {
                 if chain.instrument.kind == 1
                     && let Some(Source::Instrument(leaf)) = &mut source
                 {
-                    let lowest_tune = state
-                        .mappings
-                        .iter()
-                        .filter(|m| m.chain == index as i32 && m.device == -2 && m.parameter == 2)
-                        .map(|m| m.min.min(m.max).round() as i32)
-                        .fold(chain.tune, i32::min)
-                        .clamp(-48, 48);
+                    let lowest_tune = lowest_tune(state, index);
                     leaf.enable_sampler_pad_at((chain.trigger + lowest_tune).clamp(0, 127) as u8);
                     leaf.set_samples_per_beat(*longest_beat.get_or_insert_with(|| {
                         let slowest = tempo

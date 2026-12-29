@@ -905,6 +905,14 @@ impl Rhythm {
         }
     }
 
+    pub(crate) fn adopt_observers_from(&mut self, prepared: &Self) {
+        for (running, prepared) in self.effects.iter_mut().zip(&prepared.effects) {
+            for (running, prepared) in running.iter_mut().zip(prepared) {
+                running.effect.adopt_observer_from(&prepared.effect);
+            }
+        }
+    }
+
     pub(crate) fn continue_pattern_from(&mut self, previous: &Self) {
         self.beat = previous.beat;
         self.play_bank = previous.play_bank;

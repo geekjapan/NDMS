@@ -2,7 +2,11 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 // Derived from the clip, controller, MPE and articulation schedulers in Nota ea4778c2.
 
-use std::{ops::Range, sync::Arc};
+use std::{
+    hash::{Hash, Hasher},
+    ops::Range,
+    sync::Arc,
+};
 
 use ndms_transport::TempoMap;
 
@@ -340,6 +344,29 @@ impl crate::Track {
 }
 
 impl Clip {
+    /// Hash what decides when each note ends and which ID ends it. Two graphs with the same value
+    /// can share the voices of this clip.
+    pub fn hash_voices(&self, hash: &mut impl Hasher) {
+        for value in [self.start, self.length, self.shift_ms] {
+            value.to_bits().hash(hash);
+        }
+        self.active.hash(hash);
+        self.loop_region
+            .map(|region| [region.begin, region.end, region.offset].map(f64::to_bits))
+            .hash(hash);
+        for point in &self.velocity_points {
+            (point.beat.to_bits(), point.value.to_bits()).hash(hash);
+        }
+        for note in &self.notes {
+            let shift = note.articulation.as_ref().map_or(0.0, |entry| entry.shift);
+            [note.start, note.length, note.probability, shift]
+                .map(f64::to_bits)
+                .hash(hash);
+            // A silent note has no release.
+            (note.id, note.pitch, note.channel, note.velocity == 0.0).hash(hash);
+        }
+    }
+
     pub fn end_resets(&self, dest: Destination) -> impl Iterator<Item = (f64, MidiEvent)> {
         self.controllers.iter().filter_map(move |controller| {
             Some((
@@ -400,6 +427,12 @@ impl Clip {
         let window = self.arrangement_occurrence(occurrence);
         let length = (note.start + note.length).min(window.end) - note.start.max(window.begin);
         (length > 0.0).then_some(length)
+    }
+
+    /// Where a note of the arrangement starts to sound, before any articulation or track shift.
+    pub fn onset_beat(&self, note: &Note, occurrence: u32) -> f64 {
+        let window = self.arrangement_occurrence(occurrence);
+        window.origin + note.start.max(window.begin)
     }
 
     pub fn expression_at(

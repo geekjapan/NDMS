@@ -532,6 +532,43 @@ impl Modulation {
         }))
     }
 
+    /// Keep envelopes and held notes by strip and modulator ID. The closure finds a strip of
+    /// this graph in the previous one, counting Master as the last.
+    /// Nota copies the same values (automation/Modulation.cpp 31-60).
+    pub(crate) fn continue_from(
+        &mut self,
+        previous: &mut Self,
+        strip_before: impl Fn(usize) -> Option<usize>,
+    ) {
+        self.timing = std::mem::take(&mut previous.timing);
+        self.interval = previous.interval;
+        self.beat = previous.beat;
+        self.seconds = previous.seconds;
+        for (&(strip, id), &index) in &self.indices {
+            if let Some(from) = strip_before(strip)
+                && let Some(&from) = previous.indices.get(&(from, id))
+            {
+                (self.program).continue_modulator(index, &previous.program, from);
+            }
+        }
+        for (strip, level) in self.level.iter_mut().enumerate() {
+            if let Some(level) = level
+                && let Some(from) = strip_before(strip)
+                && let Some(old) = previous.level[from]
+            {
+                *level = old;
+            }
+        }
+        for (track, signals) in self.midi.iter_mut().enumerate() {
+            if let Some(signals) = signals
+                && let Some(from) = strip_before(track)
+                && let Some(old) = &mut previous.midi[from]
+            {
+                *signals = std::mem::take(old);
+            }
+        }
+    }
+
     /// Frames left in the current CV control interval, when the graph has links.
     pub(crate) fn interval_left(&self) -> Option<usize> {
         self.interval.map(|(left, _)| left)

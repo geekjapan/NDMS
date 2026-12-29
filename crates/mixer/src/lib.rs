@@ -873,9 +873,18 @@ impl Mixer {
         self.graph.set_capture_active(false);
     }
 
-    /// Transfer buffered audio only between layouts that differ in their mute or solo gates.
-    pub fn continue_delays(&mut self, previous: &mut Self) {
-        self.graph.continue_delays(&mut previous.graph);
+    /// Take over the audio in flight from the graph this one replaces. The closures find
+    /// this graph's strips and inserts in the previous one.
+    pub fn continue_from(
+        &mut self,
+        previous: &mut Self,
+        node_before: impl Fn(NodeId) -> Option<NodeId>,
+        insert_before: impl Fn(EffectId) -> Option<EffectId>,
+    ) {
+        self.graph
+            .continue_from(&mut previous.graph, node_before, insert_before);
+        self.last_beat = previous.last_beat;
+        self.has_processed = previous.has_processed;
     }
 
     /// Clear routing delay history after a discontinuity. Reset the external

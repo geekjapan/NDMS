@@ -382,13 +382,32 @@ impl Waves {
 
     // Only called for sample-aligned edits that keep the insert layout.
     // The old graph keeps its mailboxes, including any reply still in flight.
-    pub(crate) fn continue_from(&mut self, old: &mut Self, effects: &Effects) {
-        std::mem::swap(&mut self.schedule, &mut old.schedule);
+    // `insert_before` finds an insert of this graph in the old one.
+    pub(crate) fn continue_from(
+        &mut self,
+        old: &mut Self,
+        effects: &Effects,
+        insert_before: impl Fn(EffectId) -> Option<EffectId>,
+    ) {
+        if self.dry.len() == old.dry.len() {
+            std::mem::swap(&mut self.schedule, &mut old.schedule);
+        }
         self.cooldown = old.cooldown;
-        for ((strip, previous), inserts) in
-            self.dry.iter_mut().zip(&mut old.dry).zip(&effects.tracks)
-        {
-            for ((dry, old), insert) in strip.iter_mut().zip(previous).zip(inserts) {
+        for (track, strip) in self.dry.iter_mut().enumerate() {
+            for (slot, dry) in strip.iter_mut().enumerate() {
+                let id = EffectId {
+                    node: NodeId::Track(track),
+                    slot: Some(slot),
+                };
+                let Some((old, insert)) = insert_before(id).and_then(|id| {
+                    let (NodeId::Track(track), Some(slot)) = (id.node, id.slot) else {
+                        return None;
+                    };
+                    let insert = effects.tracks.get(track)?.get(slot)?;
+                    Some((old.dry.get_mut(track)?.get_mut(slot)?, insert))
+                }) else {
+                    continue;
+                };
                 if dry.eligible && old.eligible && dry.ring.len() == old.ring.len() {
                     std::mem::swap(dry, old);
                     if matches!(insert, Some(Insert::OnWorker { .. })) {

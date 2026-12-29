@@ -216,7 +216,8 @@ impl Editor {
         workspace: &Workspace,
         playback: &mut Playback,
         settings: &mut crate::settings::Settings,
-        recording: Option<&mut crate::record::RecordingState>,
+        // The click itself stays open during a take that allows edits.
+        (click_blocked, recording): (bool, Option<&mut crate::record::RecordingState>),
         actions: &mut Vec<Action>,
     ) {
         let blocked = recording.is_none();
@@ -225,7 +226,13 @@ impl Editor {
         let preferences = &mut settings.current;
         let tr = |label| translation.text(label);
         let stamp = workspace.session.stamp();
-        let (click, options) = transport_buttons(ui, workspace, language, preferences, blocked);
+        let (click, options) = transport_buttons(
+            ui,
+            workspace,
+            language,
+            preferences,
+            (click_blocked, blocked),
+        );
         crate::connections::assistant_manual::outline(ui, &click, "ui:transport.metronome");
         if click.clicked() {
             actions.push(Action::ToggleMetronome);
@@ -575,14 +582,17 @@ pub(super) fn transport_buttons(
     workspace: &Workspace,
     language: Language,
     preferences: &Preferences,
-    blocked: bool,
+    (click_blocked, blocked): (bool, bool),
 ) -> (egui::Response, egui::Response) {
     let tr = |label| language.text(label);
     let enabled = workspace.session.document().manifest()["transport"]["metronomeOn"]
         .as_bool()
         .unwrap_or(false);
     let click = ui
-        .add_enabled(!blocked, egui::Button::new(tr("Click")).selected(enabled))
+        .add_enabled(
+            !click_blocked,
+            egui::Button::new(tr("Click")).selected(enabled),
+        )
         .on_hover_text(format!(
             "{}  ·  {}",
             tr("Right-click to edit the click pattern"),

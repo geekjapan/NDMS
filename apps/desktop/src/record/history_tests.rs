@@ -239,8 +239,7 @@ fn f2418_undo_and_redo_move_the_mixer_while_a_take_keeps_every_note() {
 #[test]
 fn f2418_a_take_refuses_history_that_would_move_or_reroute_it() {
     type Edit = fn(TrackId, TrackId) -> Command;
-    let edits: [(&str, Edit); 7] = [
-        ("tempo", |_, _| Command::SetTempo { bpm: 90. }),
+    let edits: [(&str, Edit); 4] = [
         ("loop", |_, _| Command::SetLoop {
             enabled: true,
             start_beat: 0.,
@@ -253,14 +252,6 @@ fn f2418_a_take_refuses_history_that_would_move_or_reroute_it() {
         ("monitoring", |track, _| Command::SetInputMonitor {
             track,
             value: true,
-        }),
-        ("track order", |_, track| Command::MoveTrack {
-            track,
-            index: 0,
-        }),
-        ("new track", |_, _| Command::CreateTrack {
-            kind: ndms_session::TrackKind::Audio,
-            name: "New".into(),
         }),
         ("MIDI input", |track, _| Command::SetTrackMidiInput {
             track,
@@ -286,19 +277,59 @@ fn f2418_a_take_refuses_history_that_would_move_or_reroute_it() {
         take.dispatch(Action::Redo);
         assert_eq!(take.track(index)["volume"], 0.25, "{name}");
         take.play(64, 1);
-        if name != "track order" {
-            let beats = if name == "tempo" { 0.75 } else { 1. };
-            assert_eq!(
-                take.land(),
-                [(60, 0., beats), (64, beats, beats), (40, 8., 1.)],
-                "{name}"
-            );
-        }
+        assert_eq!(
+            take.land(),
+            [(60, 0., 1.), (64, 1., 1.), (40, 8., 1.)],
+            "{name}"
+        );
+    }
+}
+
+/// Nota restores any step under a running take and places it on the restored tempo
+/// (EngineHistory.cpp 96-130 and 211). history_tests.rs of 9742ddaa expected a refusal at 290.
+#[test]
+fn f2418_a_take_follows_history_that_moves_its_track_or_its_tempo() {
+    type Edit = fn(TrackId, TrackId) -> Command;
+    let edits: [(&str, Edit); 3] = [
+        ("tempo", |_, _| Command::SetTempo { bpm: 90. }),
+        ("track order", |_, track| Command::MoveTrack {
+            track,
+            index: 0,
+        }),
+        ("new track", |_, _| Command::CreateTrack {
+            kind: ndms_session::TrackKind::Audio,
+            name: "New".into(),
+        }),
+    ];
+    for (name, edit) in edits {
+        let mut take = Take::after(|first, second| vec![edit(first, second)]);
+        let edited = take.session().document().manifest().clone();
+        let target = take.session().track_id(0).unwrap();
+        take.play(60, 0);
+        take.capture().preview_test_clock(36_000);
+        take.dispatch(Action::Undo);
+        assert!(!take.session().can_undo(), "{name}");
+        take.play(64, 2);
+        take.capture().preview_test_clock(84_000);
+        take.dispatch(Action::Redo);
+        assert_eq!(take.session().document().manifest(), &edited, "{name}");
+        take.play(67, 4);
+        // The playhead keeps its sample. A beat is 24000 frames at 120 BPM and 32000 at 90.
+        let recorded = if name == "tempo" {
+            [(60, 0., 0.75), (64, 2., 1.), (67, 3., 0.75), (40, 8., 1.)]
+        } else {
+            [(60, 0., 1.), (64, 2., 1.), (67, 4., 1.), (40, 8., 1.)]
+        };
+        // The clip of the song is on the other track once the recorded one has moved ahead.
+        let count = if target == take.first { 4 } else { 3 };
+        let index = take.session().track_index(target).unwrap();
+        take.land();
+        assert_eq!(notes(take.track(index)), recorded[..count], "{name}");
     }
 }
 
 #[test]
-fn f2418_a_take_refuses_to_redo_an_edit_that_would_move_it() {
+fn f2418_a_take_that_started_after_an_undo_follows_its_redo() {
     let mut take = Take::after(|_, _| vec![Command::SetTempo { bpm: 90. }]);
     take.app.recording.phase = Phase::Idle;
     take.dispatch(Action::Undo);
@@ -318,8 +349,16 @@ fn f2418_a_take_refuses_to_redo_an_edit_that_would_move_it() {
     take.app.recording.phase = Phase::Capturing(Box::new(capture));
     take.input = input;
     take.play(60, 0);
-    take.refused(Action::Redo);
-    assert_eq!(take.land(), [(60, 0., 1.), (40, 8., 1.)]);
+    take.capture().preview_test_clock(36_000);
+    take.dispatch(Action::Redo);
+    assert_eq!(
+        take.session().document().manifest()["transport"]["bpm"],
+        90.
+    );
+    take.play(64, 2);
+    // A beat was 24000 frames for the first note. It is 32000 at 90 BPM.
+    let recorded = [(60, 0., 1.), (64, 1.5, 0.75), (40, 8., 1.)];
+    assert_eq!(take.land(), recorded);
 }
 
 #[test]
@@ -352,9 +391,9 @@ fn f2418_a_take_keeps_its_automation_instead_of_undoing_an_older_fader() {
     }
 }
 
-/// The audio callback ends a take that follows playback when the project revision changes.
+/// Undo leaves the take to the next graph. Only a graph that does not carry the take ends it.
 #[test]
-fn f2418_a_take_that_follows_playback_refuses_undo_when_only_a_new_graph_could_apply_it() {
+fn f2418_a_take_that_follows_playback_accepts_undo_and_ends_on_a_graph_that_drops_it() {
     let mut take = Take::after(|_, track| vec![Command::SetVolume { track, value: 0.5 }]);
     let stamp = take.session().stamp();
     let graph = |revision| GraphStamp {
@@ -372,7 +411,9 @@ fn f2418_a_take_that_follows_playback_refuses_undo_when_only_a_new_graph_could_a
         take.capture().session_event(event);
     }
     take.play(60, 0);
-    take.refused(Action::Undo);
+    take.dispatch(Action::Undo);
+    assert_eq!(take.track(1)["volume"], 1.0);
+    assert!(!take.capture().stopping());
 
     let next = renderer(&take);
     control.publish(graph(stamp.revision + 1), next).unwrap();
@@ -559,6 +600,17 @@ impl LiveTake {
         self.run("the take", |app| Self::elapsed(app) >= end);
     }
 
+    /// Undo or redo, and wait for the graph that plays the result.
+    fn step(&mut self, action: Action) {
+        let before = self.session().stamp();
+        self.app.dispatch(action, &self.ctx);
+        let stamp = self.session().stamp();
+        assert_eq!(stamp.revision, before.revision + 1);
+        self.run("the edited graph", |app| {
+            app.playback.recording_test_snapshot().stamp.revision == stamp.revision
+        });
+    }
+
     fn session(&self) -> &ProjectSession {
         &self.app.workspace.as_ref().unwrap().session
     }
@@ -585,7 +637,7 @@ impl LiveTake {
         };
         assert_eq!(review.report.problem, None);
         let audio = &review.recording.takes()[0].audio[0];
-        assert_eq!(audio.missing_frames, 0);
+        assert_eq!((audio.missing_frames, review.report.bus_dropped), (0, 0));
         ndms_media::Audio::read(&audio.path).unwrap().frames
     }
 }
@@ -602,7 +654,7 @@ fn levels(audio: &[[f32; 2]]) -> Vec<[f32; 2]> {
 }
 
 /// Nota swaps the graph under a running take (EngineHistory.cpp:96-130, EngineLifecycle.cpp:462).
-/// Here the running graph takes the new value, so the take records it without a gap.
+/// The take continues on the new graph and records the change without a gap.
 #[test]
 fn f2418_a_take_that_follows_playback_records_the_fader_undo_moves() {
     for (playing, bars) in [(true, 0), (false, 0), (false, 1)] {
@@ -624,7 +676,7 @@ fn f2418_a_take_that_follows_playback_records_the_fader_undo_moves() {
             (Action::Redo, 0.5),
             (Action::Undo, 1.0),
         ] {
-            take.app.dispatch(action, &take.ctx);
+            take.step(action);
             assert_eq!(take.volume(), volume, "{context}");
             take.record_more();
             expected.push(take.level());
@@ -669,8 +721,10 @@ fn f2418_a_take_that_follows_playback_records_the_fader_undo_moves() {
     }
 }
 
+/// Nota publishes the restored graph under the take (EngineHistory.cpp 96-130).
+/// history_tests.rs of 9742ddaa expected a refusal at 694.
 #[test]
-fn f2418_a_take_that_follows_playback_refuses_steps_that_need_a_new_graph() {
+fn f2418_a_take_that_follows_playback_records_steps_that_need_a_new_graph() {
     type Edit = fn(TrackId) -> Vec<Command>;
     let edits: [(&str, Edit); 3] = [
         ("mute with a fader", |track| {
@@ -689,17 +743,16 @@ fn f2418_a_take_that_follows_playback_refuses_steps_that_need_a_new_graph() {
             vec![Action::Commands(edit(track))]
         });
         take.record_more();
-        let stamp = take.session().stamp();
-        take.app.dispatch(Action::Undo, &take.ctx);
-        assert_eq!(take.session().stamp(), stamp, "{name}");
-        assert_eq!(
-            take.app.notice.as_ref().unwrap().message,
-            "Finish recording before changing the project or transport."
-        );
+        let mut expected = vec![take.level()];
+        take.step(Action::Undo);
+        assert!(!take.session().can_undo(), "{name}");
         take.record_more();
+        expected.push(take.level());
+        expected.dedup();
         let audio = take.stop();
         assert!(audio.len() >= 9_600, "{name}");
-        assert_eq!(levels(&audio).len(), 1, "{name}");
+        assert_eq!(levels(&audio), expected, "{name}");
+        assert_eq!(expected.len(), 1 + usize::from(name == "mute with a fader"));
     }
 }
 
@@ -725,7 +778,7 @@ fn f2418_a_take_that_follows_playback_records_every_mixer_control_in_a_step() {
     take.record_more();
     expected.push(take.level());
     for action in [Action::Undo, Action::Redo, Action::Undo] {
-        take.app.dispatch(action, &take.ctx);
+        take.step(action);
         take.record_more();
         expected.push(take.level());
     }
@@ -753,7 +806,7 @@ fn f2418_a_take_that_follows_playback_leaves_an_automated_fader_to_its_lane() {
         });
         take.record_more();
         let mut expected = vec![take.level()];
-        take.app.dispatch(Action::Undo, &take.ctx);
+        take.step(Action::Undo);
         assert_eq!(take.volume(), 1.0);
         take.record_more();
         expected.push(take.level());

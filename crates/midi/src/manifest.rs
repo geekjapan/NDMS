@@ -120,6 +120,10 @@ pub(crate) fn parse(
             };
             slots.push(Slot {
                 scene,
+                voices: match &content {
+                    SlotContent::Midi(clip) => crate::voices([clip]),
+                    SlotContent::Audio(_) => 0,
+                },
                 content,
                 rules: SlotRules {
                     quant: number(slot, "quant", -1.0, -1.0, MAX_BEAT)?,
@@ -201,6 +205,7 @@ pub(crate) fn parse(
         tracks.push(Track {
             destination,
             kind,
+            arrangement_voices: crate::voices(&arrangements),
             arrangements,
             loop_resets,
             slots,

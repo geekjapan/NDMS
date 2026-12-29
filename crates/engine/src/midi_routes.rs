@@ -100,13 +100,43 @@ impl MidiRoutes {
         let (Some(next), Some(old)) = (&mut self.notes[track], &mut previous.notes[track]) else {
             return;
         };
-        // Retain the larger allocation, even when the prepared wire has grown.
-        if next.held.capacity() > old.held.capacity() {
-            next.held.clear();
-            next.held.append(&mut old.held);
-            std::mem::swap(&mut next.held, &mut old.held);
+        next.take(old);
+    }
+
+    /// Move the owners of a track's notes when its sources stayed connected in the same order.
+    /// The pair names the track here and in the previous graph.
+    pub(super) fn continue_moved_notes(
+        &mut self,
+        previous: &mut Self,
+        (track, from): (usize, usize),
+        after: impl Fn(usize) -> Option<usize>,
+    ) {
+        let (inputs, old_inputs) = (&self.inputs[track], &previous.inputs[from]);
+        if inputs.len() != old_inputs.len()
+            || (inputs.iter())
+                .zip(old_inputs)
+                .any(|(&next, &old)| after(old) != Some(next))
+        {
+            return;
         }
-        std::mem::swap(next, old);
+        let (Some(next), Some(old)) = (&mut self.notes[track], &mut previous.notes[from]) else {
+            return;
+        };
+        next.take(old);
+        // Every source is connected, or is the receiver itself, so each has a next index.
+        let moved = |source: &mut usize| *source = after(*source).unwrap_or(track);
+        for note in &mut next.held {
+            moved(&mut note.source);
+        }
+        for event in &mut next.opening {
+            moved(&mut event.track);
+        }
+        for (source, _) in &mut next.pedals {
+            moved(source);
+        }
+        for source in next.published.iter_mut().flatten().flatten() {
+            moved(source);
+        }
     }
 
     pub(super) fn continue_external_routes(
@@ -544,6 +574,16 @@ impl NoteOwners {
             external: false,
             wire_note_releases: false,
         })
+    }
+
+    fn take(&mut self, old: &mut Self) {
+        // Retain the larger allocation, even when the prepared wire has grown.
+        if self.held.capacity() > old.held.capacity() {
+            self.held.clear();
+            self.held.append(&mut old.held);
+            std::mem::swap(&mut self.held, &mut old.held);
+        }
+        std::mem::swap(self, old);
     }
 
     fn apply(

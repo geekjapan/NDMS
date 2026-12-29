@@ -5,6 +5,7 @@ use std::{borrow::Cow, fs::File, io::Read};
 use ndms_project::ProjectDocument;
 
 mod audio;
+mod continuity;
 mod grain;
 pub mod grouping;
 mod hosted;
@@ -17,6 +18,7 @@ mod preview;
 mod state;
 
 pub use audio::{AudioRack, MACRO_IDS, continue_builtin_effect};
+pub use continuity::{RackMap, RackSite};
 pub use hosted::{
     CustomEffect, HostedEffect, HostedEffectAddress, HostedEffects, HostedInstrument,
     HostedInstrumentAddress, HostedInstruments, HostedTelemetry, RackHosts,

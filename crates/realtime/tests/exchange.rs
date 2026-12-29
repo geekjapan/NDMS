@@ -23,6 +23,11 @@ mod count_in;
 #[path = "exchange/device_actions.rs"]
 mod device_actions;
 
+#[path = "exchange/edit_continuity.rs"]
+mod edit_continuity;
+
+#[path = "exchange/edit_device.rs"]
+mod edit_device;
 #[path = "exchange/effect_preview.rs"]
 mod effect_preview;
 
@@ -43,6 +48,9 @@ mod pan_law;
 
 #[path = "exchange/piano_midi_preview.rs"]
 mod piano_midi_preview;
+
+#[path = "exchange/take_edit.rs"]
+mod take_edit;
 
 #[path = "exchange/take_tempo.rs"]
 mod take_tempo;

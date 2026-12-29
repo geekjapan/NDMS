@@ -25,7 +25,9 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64};
 pub use ndms_engine::SessionMeter;
 #[cfg(unix)]
 use ndms_engine::workgroup::AudioUnitWorkgroups;
-use ndms_engine::{HardwareMonitorRoute, MonitorSource, NodeId, Renderer, SceneError};
+use ndms_engine::{
+    GraphMap, HardwareMonitorRoute, MonitorSource, NodeId, Renderer, SceneError, TrackMap,
+};
 use rtrb::{Consumer, Producer, RingBuffer};
 use session::{Command as SessionCommand, SessionAudio, SessionControl};
 
@@ -332,11 +334,18 @@ struct Graph {
     notes_from: Option<GraphStamp>,
     previews: Arc<mix::Previews>,
     effect_previews: Arc<effect_preview::Previews>,
+    // The new index of every outgoing track, when the running take continues here.
+    take_tracks: Option<TrackMap>,
+    // The track that a running take records, if it exists in this graph.
+    take_source: Option<usize>,
+    // What this graph takes over from the one published before it.
+    edit: Option<GraphMap>,
 }
 
 #[derive(Clone, Copy)]
 enum GraphPosition {
     Sample,
+    Edit,
     Beat,
     Tempo,
     ListenerTempo,
@@ -355,6 +364,17 @@ enum GraphPosition {
 }
 
 impl Graph {
+    /// Keep the slots, launches and scene clock of a running take. Its voices start again.
+    fn continue_take_slots(&mut self, previous: &mut Renderer) {
+        if let Some(tracks) = &self.take_tracks
+            && self.renderer.continue_session_tracks_from(previous, tracks)
+        {
+            for track in 0..self.renderer.session_track_count() {
+                self.renderer.chase_session_notes(track);
+            }
+        }
+    }
+
     fn snapshot(
         &self,
         peak: [f32; 2],
@@ -635,6 +655,8 @@ struct Intent {
     stamp: GraphStamp,
     // Presentation changes advance the document revision without replacing the renderer.
     render_revision: u64,
+    // Every graph published after this one continues a take that started on it.
+    take_revision: u64,
     seek_version: u64,
     stop_version: u64,
     count_in_version: u64,
@@ -657,7 +679,13 @@ impl Intent {
             && (self.render_revision..=self.stamp.revision).contains(&stamp.revision)
     }
 
-    fn words(self) -> [u64; 9] {
+    /// Whether a take armed on this renderer still belongs to the newest publication.
+    fn keeps_take(&self, stamp: GraphStamp) -> bool {
+        self.stamp.generation == stamp.generation
+            && (self.take_revision..=self.render_revision).contains(&stamp.revision)
+    }
+
+    fn words(self) -> [u64; 10] {
         let (position, by_beat) = match self.position {
             SeekPosition::Frame(frame) => (frame, false),
             SeekPosition::Beat(beat) => (beat.to_bits(), true),
@@ -666,6 +694,7 @@ impl Intent {
             self.stamp.generation,
             self.stamp.revision,
             self.render_revision,
+            self.take_revision,
             self.seek_version,
             self.stop_version,
             self.count_in_version,
@@ -682,13 +711,14 @@ impl Intent {
             generation,
             revision,
             render_revision,
+            take_revision,
             seek_version,
             stop_version,
             count_in_version,
             count_in_frames,
             position,
             flags,
-        ]: [u64; 9],
+        ]: [u64; 10],
     ) -> Self {
         Self {
             stamp: GraphStamp {
@@ -696,6 +726,7 @@ impl Intent {
                 revision,
             },
             render_revision,
+            take_revision,
             seek_version,
             stop_version,
             count_in_version,
@@ -713,7 +744,7 @@ impl Intent {
 
 struct Shared {
     workgroup: ndms_engine::workgroup::DeviceWorkgroup,
-    intent: Mailbox<9>,
+    intent: Mailbox<10>,
     snapshot: Mailbox<20>,
     scene_clock: Mailbox<5>,
     control_alive: AtomicBool,
@@ -750,6 +781,9 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
         notes_from: None,
         previews,
         effect_previews,
+        take_tracks: None,
+        take_source: None,
+        edit: None,
     };
     let snapshot = graph.snapshot([0.0; 2], false, false, 0);
     let (session_control, session_audio) = session::connect();
@@ -759,6 +793,7 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
     let intent = Intent {
         stamp,
         render_revision: stamp.revision,
+        take_revision: stamp.revision,
         seek_version: 0,
         stop_version: 0,
         count_in_version: 0,
@@ -798,6 +833,9 @@ pub fn connect(renderer: Renderer, stamp: GraphStamp) -> (Control, AudioEndpoint
             hosted_attach: None,
             pending_hosted_attach: None,
             listener_applied: None,
+            take_tracks: None,
+            take_source: None,
+            edit: None,
             rejected: 0,
             sample_rate: snapshot.sample_rate,
             cached: Cell::new(snapshot),
@@ -852,6 +890,10 @@ pub struct Control {
     hosted_attach: Option<Arc<()>>,
     pending_hosted_attach: Option<PendingHostedAttach>,
     listener_applied: Option<Arc<AtomicBool>>,
+    // The track order that the next publication gives a running take.
+    take_tracks: Option<(GraphStamp, TrackMap)>,
+    take_source: Option<(GraphStamp, usize)>,
+    edit: Option<GraphMap>,
     rejected: u64,
     sample_rate: f64,
     cached: Cell<Snapshot>,
@@ -1015,10 +1057,37 @@ impl Control {
         self.midi_preview.rejected()
     }
 
+    /// Keep the running take through the next publication, which must have this stamp.
+    /// `tracks` starts from the graph published before it.
+    pub fn carry_take(&mut self, stamp: GraphStamp, tracks: TrackMap) {
+        self.take_tracks = Some((stamp, tracks));
+    }
+
+    /// The index of the track that the running take records, in the publication with this stamp.
+    /// It lets a take continue on a source that was deleted and then restored.
+    pub fn set_take_source(&mut self, stamp: GraphStamp, track: usize) {
+        self.take_source = Some((stamp, track));
+    }
+
     /// Queue a prepared graph. A new generation resets the transport. Rejected graphs are
     /// dropped here, and the caller can retry the same stamp with a newly prepared renderer.
     pub fn publish(&mut self, stamp: GraphStamp, renderer: Renderer) -> Result<(), PublishError> {
         self.publish_graph(stamp, renderer, GraphPosition::Sample)
+    }
+
+    /// Queue the graph of an edited project. Everything that the edit leaves alone plays on.
+    /// `map` starts from the graph published before it. Use `publish` for another project, or
+    /// when nothing may continue.
+    pub fn publish_edit(
+        &mut self,
+        stamp: GraphStamp,
+        renderer: Renderer,
+        map: GraphMap,
+    ) -> Result<(), PublishError> {
+        self.edit = Some(map);
+        let result = self.publish_graph(stamp, renderer, GraphPosition::Edit);
+        self.edit = None;
+        result
     }
 
     /// Install a different tempo map at the next block without moving the musical playhead.
@@ -1337,6 +1406,15 @@ impl Control {
         hosted_attach: Option<HostedAttachReceipt>,
         listener_applied: Option<Arc<AtomicBool>>,
     ) -> Result<(), PublishError> {
+        let take_tracks = self
+            .take_tracks
+            .take()
+            .filter(|(carried, _)| *carried == stamp)
+            .map(|(_, tracks)| tracks);
+        let take_source = (self.take_source.take())
+            .filter(|(carried, _)| *carried == stamp)
+            .map(|(_, track)| track);
+        let carries_take = take_tracks.is_some() || matches!(position, GraphPosition::TakeTempo);
         let result = if !self.shared.accepting_graphs.load(Acquire) {
             Err(PublishError::Closed)
         } else if renderer.sample_rate() != self.sample_rate {
@@ -1379,6 +1457,9 @@ impl Control {
                 notes_from: None,
                 previews,
                 effect_previews,
+                take_tracks,
+                take_source,
+                edit: self.edit.take(),
             })]);
             if let Some(receipt) = hosted_attach {
                 self.pending_hosted_attach = Some(PendingHostedAttach {
@@ -1402,6 +1483,9 @@ impl Control {
                 let changed_generation = stamp.generation != self.intent.stamp.generation;
                 self.intent.stamp = stamp;
                 self.intent.render_revision = stamp.revision;
+                if changed_generation || !carries_take {
+                    self.intent.take_revision = stamp.revision;
+                }
                 if changed_generation {
                     self.stop();
                 } else {
@@ -2606,8 +2690,8 @@ impl AudioEndpoint {
                 self.playing = false;
                 0
             };
-            let carries_take =
-                same_generation && matches!(graph.position, GraphPosition::TakeTempo);
+            let takes_tempo = matches!(graph.position, GraphPosition::TakeTempo);
+            let carries_take = same_generation && (takes_tempo || graph.take_tracks.is_some());
             if !carries_take {
                 self.session.event(
                     current.stamp,
@@ -2726,20 +2810,52 @@ impl AudioEndpoint {
                                 .continue_instrument_parameter_from(&mut current.renderer, edit);
                         }),
                     )),
-                    _ => None,
+                    GraphPosition::Edit => Some(std::panic::catch_unwind(
+                        std::panic::AssertUnwindSafe(|| {
+                            let continued = graph.edit.as_ref().is_some_and(|map| {
+                                graph.renderer.continue_from(&mut current.renderer, map)
+                            });
+                            if !continued {
+                                graph.renderer.seek_for_graph_install(position);
+                                graph.continue_take_slots(&mut current.renderer);
+                            }
+                        }),
+                    )),
+                    GraphPosition::Sample | GraphPosition::Beat => Some(std::panic::catch_unwind(
+                        std::panic::AssertUnwindSafe(|| {
+                            graph.renderer.seek_for_graph_install(position);
+                            if matches!(graph.position, GraphPosition::Sample) {
+                                graph.continue_take_slots(&mut current.renderer);
+                            }
+                        }),
+                    )),
                 }
             } else {
                 None
             };
             if carries_take && matches!(continued_sound, Some(Ok(()))) {
-                self.session.carry_tempo(
+                self.session.carry_take(
                     current.stamp,
                     &current.renderer,
                     outgoing_position,
                     graph.stamp,
                     &graph.renderer,
+                    takes_tempo,
+                    graph.take_tracks.as_ref(),
                 );
-                self.bus.carry(current.render_stamp, graph.render_stamp);
+                self.bus.carry(
+                    current.render_stamp,
+                    graph.render_stamp,
+                    graph.take_tracks.as_ref(),
+                    graph.take_source,
+                );
+                if !takes_tempo && let Some(tracks) = &graph.take_tracks {
+                    self.count_in
+                        .carry(current.render_stamp, graph.render_stamp, tracks);
+                }
+            }
+            if same_generation {
+                graph.renderer.continue_loop_fade_from(&current.renderer);
             }
             graph
                 .renderer
@@ -2751,14 +2867,7 @@ impl AudioEndpoint {
                     self.renderer_panicked(payload);
                     return;
                 }
-                None if !self.run_renderer(|renderer, _, _, _| {
-                    if same_generation {
-                        renderer.seek_for_graph_install(position);
-                    } else {
-                        renderer.seek(position);
-                    }
-                }) =>
-                {
+                None if !self.run_renderer(|renderer, _, _, _| renderer.seek(position)) => {
                     return;
                 }
                 _ => {}

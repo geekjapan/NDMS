@@ -3,6 +3,7 @@
 
 mod capture;
 mod controllers;
+mod loop_clock;
 mod passes;
 mod performance;
 mod preview;
@@ -17,6 +18,7 @@ pub use capture::{
     open_with_manual_tempo, open_with_take_preview,
 };
 pub use controllers::{controller_value_at, replace_controller, slice_controller};
+pub use loop_clock::{LoopClock, LoopRegion};
 pub use passes::{ProjectLoop, TakeFrame};
 pub use performance::{EXPRESSION_FIELDS, SessionSpan, SessionWrap, repetitions, unroll_midi};
 pub use preview::{PreviewNote, TakePreview};

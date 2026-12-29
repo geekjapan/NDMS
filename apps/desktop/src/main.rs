@@ -975,7 +975,15 @@ impl Desktop {
 
     /// Says in the status line that a command does nothing until the take is finished.
     fn waits_for_recording(&mut self) -> bool {
-        let busy = self.recording.busy();
+        self.waits_while(self.recording.busy())
+    }
+
+    /// The same for a command whose edits a running take follows.
+    fn waits_for_locked_take(&mut self) -> bool {
+        self.waits_while(self.recording_locks_panels())
+    }
+
+    fn waits_while(&mut self, busy: bool) -> bool {
         if busy {
             self.status(self.settings.current.ui_language().text(FINISH_RECORDING));
         }
@@ -2226,22 +2234,31 @@ impl Desktop {
         if self.strata_busy() {
             return;
         }
+        let follows_tempo = self.take_follows_tempo();
         let Some(workspace) = &mut self.workspace else {
             return;
         };
         let previous = workspace.session.stamp();
+        let tempo = workspace.session.playback_tempo().ok();
         let routing = self
             .playback
             .has_graph()
             .then(|| RoutingEdit::before(&workspace.session));
         match edit(&mut workspace.session) {
             Ok(stamp) if stamp != previous => {
-                let change = Self::classify_edit(
+                let moved = workspace.session.playback_tempo().ok() != tempo;
+                let mut change = Self::classify_edit(
                     routing,
                     &workspace.session,
                     self.playback.playing,
                     route_while_stopped,
                 );
+                if follows_tempo
+                    && moved
+                    && let Some(before) = tempo
+                {
+                    change = self.carry_take_tempo(before).unwrap_or(change);
+                }
                 self.revision_changed_for_graph(ctx, change);
             }
             Ok(_) => {}
@@ -2279,6 +2296,7 @@ impl Desktop {
     }
 
     fn revision_changed_for_graph(&mut self, ctx: &Context, change: GraphChange) {
+        self.carry_take_edit();
         let Some(workspace) = &mut self.workspace else {
             return;
         };
@@ -3238,9 +3256,6 @@ impl Desktop {
             self.status("Finish the Strata recording before changing the project.");
             return;
         }
-        if self.mixer_history_during_take(&action, ctx) {
-            return;
-        }
         if let Action::PanelCommands(stamp, commands) = &action
             && self.stage_recording_arms(*stamp, commands, ctx)
         {
@@ -3249,6 +3264,7 @@ impl Desktop {
         if !recording_stop
             && self.recording.capturing()
             && !self.arrangement_parameter_action(&action)
+            && !self.take_follows(&action)
             && matches!(
                 action,
                 Action::Commands(_)
@@ -3601,7 +3617,7 @@ impl Desktop {
             }
             Action::ShowSelectionDetail(detail) => self.show_selection_detail(detail, ctx),
             Action::ClipEdit(stamp, edit) => {
-                if !self.arrangement_visible() || self.waits_for_recording() {
+                if !self.arrangement_visible() || self.waits_for_locked_take() {
                     return;
                 }
                 let Some(workspace) = &mut self.workspace else {
@@ -3829,7 +3845,7 @@ impl Desktop {
             Action::Grid(id, host) => self.step_grid(ctx, host, id),
             Action::WindowCommand(id) => self.window_command(id, ctx),
             Action::RollCommand(stamp, clip, id) => {
-                if self.view != View::Arrangement || self.waits_for_recording() {
+                if self.view != View::Arrangement || self.waits_for_locked_take() {
                     return;
                 }
                 let Some(ws) = &mut self.workspace else {
@@ -4222,7 +4238,8 @@ impl Desktop {
             }
             Action::Undo => {
                 self.assistant.cancel_turn();
-                if self.parameter_recording_pending() {
+                // A held control keeps writing into the take that is running.
+                if self.parameter_recording_pending() && !self.recording.capturing() {
                     let before = self.workspace.as_ref().map(|ws| ws.session.stamp());
                     if !self.finish_parameter_recording(ctx) {
                         return;
@@ -4241,7 +4258,7 @@ impl Desktop {
             }
             Action::Redo => {
                 self.assistant.cancel_turn();
-                if self.parameter_recording_pending() {
+                if self.parameter_recording_pending() && !self.recording.capturing() {
                     self.status("Finish the automation recording before redoing a project edit.");
                     return;
                 }
@@ -4326,7 +4343,7 @@ impl Desktop {
                 }
             }
             Action::ToggleMetronome => {
-                if !self.waits_for_recording() {
+                if !self.waits_for_locked_take() {
                     self.edit(ctx, |session| {
                         let enabled = session.document().manifest()["transport"]["metronomeOn"]
                             .as_bool()
@@ -6247,9 +6264,9 @@ impl WindowApp for Desktop {
         let last_check = self.settings.current.last_update_check;
         let automatic_checks = self.settings.current.automatic_update_checks;
         let showed_fps = self.settings.current.show_graphics_fps;
-        let count_in_bars = self.recording.count_in_bars();
         let kept_listeners = self.settings.current.kept_listeners();
         let remote_port = self.settings.current.remote_listener.last;
+        let count_in_bars = self.recording.count_in_bars();
         self.settings.sample_graphics_frame_rate(ctx);
         let mut deferred = Vec::new();
         let close_requested = ctx.input(|input| input.viewport().close_requested());

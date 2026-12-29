@@ -388,8 +388,6 @@ pub struct Instrument {
     // Initially authored values, then the last values applied by the timeline. A graph
     // arriving without a former lane must restore its authored value on the held voice.
     control_values: Box<[f32]>,
-    // Rack chains prepare their values only so that a released preview can return to them.
-    follows_control_edits: bool,
     previewed: Vec<usize>,
     actions: Option<ActionQueue>,
     pitch_wheel: Option<PitchWheel>,
@@ -426,7 +424,6 @@ impl Instrument {
             kind: None,
             device,
             control_values: Box::default(),
-            follows_control_edits: true,
             previewed: Vec::new(),
             actions: None,
             pitch_wheel: None,
@@ -548,10 +545,9 @@ impl Instrument {
         let sample_rate = sample_rate.into();
         validate_processing_rate(sample_rate)?;
         let grain = grain::Grain::prepare_sample(state, sample_rate, audio, root.clamp(0, 127))?;
-        let controls = Box::new(grain.params);
+        let controls = grain.params.to_vec();
         let mut instrument = Self::with_device(Some(Box::new(grain)));
-        instrument.previewed = Vec::with_capacity(controls.len());
-        instrument.control_values = controls;
+        instrument.prepare_previews(controls);
         Ok(instrument)
     }
 
@@ -612,16 +608,19 @@ impl Instrument {
         if registration.kind == grain::REGISTRATION.kind {
             instrument.control_values =
                 Box::new(grain::Grain::parameters(&node["sampler"], state)?);
-        } else if matches!(state_source, StateSource::Bundle)
-            && supports_control_edits(registration.kind)
+        } else if supports_control_edits(registration.kind)
             && registration.kind != rhythm::REGISTRATION.kind
         {
-            instrument.control_values = if registration.kind == sampler::REGISTRATION.kind {
+            let values = if registration.kind == sampler::REGISTRATION.kind {
                 sampler::read_parameter_values(&node["sampler"], state)?
             } else {
                 parameter_values(registration.kind, state)?
+            };
+            if matches!(state_source, StateSource::Inline(_)) {
+                instrument.prepare_previews(values);
+            } else {
+                instrument.control_values = values.into_boxed_slice();
             }
-            .into_boxed_slice();
         } else if matches!(state_source, StateSource::Inline(_))
             && registration.kind != rhythm::REGISTRATION.kind
         {
@@ -634,7 +633,6 @@ impl Instrument {
     fn prepare_previews(&mut self, values: Vec<f32>) {
         self.previewed = Vec::with_capacity(values.len());
         self.control_values = values.into_boxed_slice();
-        self.follows_control_edits = false;
     }
 
     /// Renders ordered events for a single track. An event at the end of the block
@@ -784,6 +782,25 @@ impl Instrument {
         std::mem::swap(&mut self.pedals, &mut previous.pedals);
     }
 
+    /// Move the voices of the same device after an edit of its live controls. Readers that
+    /// belong to a moved insert follow it. Call it on the audio thread.
+    pub fn continue_from(&mut self, previous: &mut Self) {
+        self.continue_midi_routing_from(previous);
+        if let (Some(running), Some(prepared)) = (
+            self.device.as_deref_mut().and_then(VoiceEngine::rhythm_mut),
+            (previous.device.as_deref_mut()).and_then(VoiceEngine::rhythm_mut),
+        ) {
+            running.adopt_observers_from(prepared);
+        }
+    }
+
+    /// Continue what a new program can take over from the running device: the voices of a
+    /// Sampler, or the pattern position of a Rhythm. Returns whether the voices play on.
+    pub fn continue_program_from(&mut self, previous: &mut Self) -> bool {
+        self.continue_rhythm_from(previous);
+        self.continue_sampler_from(previous)
+    }
+
     /// Whether the device has no observer writers that would follow its voice state.
     pub fn can_continue_midi_routing(&self) -> bool {
         self.device
@@ -807,9 +824,7 @@ impl Instrument {
                 .and_then(VoiceEngine::rhythm_mut),
         ) {
             old.restore_controls(next);
-        } else if self.follows_control_edits
-            && let Some(device) = &mut previous.device
-        {
+        } else if let Some(device) = &mut previous.device {
             for (index, (&next, &old)) in self
                 .control_values
                 .iter()
@@ -1328,14 +1343,27 @@ pub fn compatible_control_edit(
     }
     let old = load_state(before.0, before.1)?;
     let next = load_state(after.0, after.1)?;
+    compatible_state_edit(kind, (before.1, old.as_deref()), (after.1, next.as_deref()))
+}
+
+/// The same check for state bytes that the caller has read, such as those of a rack chain.
+pub fn compatible_state_edit(
+    kind: i32,
+    before: (&Value, Option<&[u8]>),
+    after: (&Value, Option<&[u8]>),
+) -> Result<bool, InstrumentError> {
+    if !supports_control_edits(kind) {
+        return Ok(false);
+    }
+    let (old, next) = (before.1, after.1);
     if kind == twin::REGISTRATION.kind {
-        return twin_authoring::same_patterns(old.as_deref(), next.as_deref());
+        return twin_authoring::same_patterns(old, next);
     }
     if kind == rhythm::REGISTRATION.kind {
-        if before.1["voiceSamples"] != after.1["voiceSamples"] {
+        if before.0["voiceSamples"] != after.0["voiceSamples"] {
             return Ok(false);
         }
-        return rhythm::compatible_control_edit(old.as_deref(), next.as_deref());
+        return rhythm::compatible_control_edit(old, next);
     }
     let (old, next) = if kind == sampler::REGISTRATION.kind {
         let sampler = |node: &Value, bytes: Option<&[u8]>| {
@@ -1346,25 +1374,22 @@ pub fn compatible_control_edit(
                 data["sample"].as_str().is_some_and(|path| !path.is_empty()),
             )
         };
-        let (program, values) = sampler(before.1, old.as_deref())?;
-        let (new_program, new_values) = sampler(after.1, next.as_deref())?;
+        let (program, values) = sampler(before.0, old)?;
+        let (new_program, new_values) = sampler(after.0, next)?;
         if program != new_program {
             return Ok(false);
         }
         (values.to_vec(), new_values.to_vec())
     } else if kind == grain::REGISTRATION.kind {
         (
-            grain_controls(&before.1["sampler"], old.as_deref())?,
-            grain_controls(&after.1["sampler"], next.as_deref())?,
+            grain_controls(&before.0["sampler"], old)?,
+            grain_controls(&after.0["sampler"], next)?,
         )
     } else {
-        if parameter_state(kind, old.as_deref())?.1 != parameter_state(kind, next.as_deref())?.1 {
+        if parameter_state(kind, old)?.1 != parameter_state(kind, next)?.1 {
             return Ok(false);
         }
-        (
-            parameter_values(kind, old.as_deref())?,
-            parameter_values(kind, next.as_deref())?,
-        )
+        (parameter_values(kind, old)?, parameter_values(kind, next)?)
     };
     Ok(old
         .iter()

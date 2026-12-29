@@ -141,7 +141,10 @@ impl Fit {
 pub(super) struct Bar<'a> {
     pub app: &'a mut Desktop,
     pub clock: transport_readouts::Clock,
+    /// Whether the project may not be edited.
     pub blocked: bool,
+    /// Whether the clock may not be moved. Every recording holds it.
+    pub transport_blocked: bool,
     /// A take that follows the project tempo leaves its field open.
     pub tempo_blocked: bool,
     pub collapsed: bool,
@@ -293,7 +296,7 @@ impl Bar<'_> {
             }
             Group::Secondary => {
                 app.transport_secondary(ui, &self.clock, true, &mut Vec::new());
-                metronome::transport_buttons(ui, workspace, language, preferences, true);
+                metronome::transport_buttons(ui, workspace, language, preferences, (true, true));
             }
             Group::Optional(Loop) => {
                 workspace.arrangement.loop_control(
@@ -384,7 +387,10 @@ impl Bar<'_> {
                     self.app.workspace.as_ref().unwrap(),
                     &mut self.app.playback,
                     &mut self.app.settings,
-                    (!self.blocked).then_some(&mut self.app.recording),
+                    (
+                        self.blocked,
+                        (!self.transport_blocked).then_some(&mut self.app.recording),
+                    ),
                     actions,
                 );
             }
@@ -420,7 +426,7 @@ impl Bar<'_> {
     }
 
     fn beat_control(&self, ui: &mut Ui, translation: &Translation) -> Option<f64> {
-        ui.add_enabled_ui(!self.blocked, |ui| {
+        ui.add_enabled_ui(!self.transport_blocked, |ui| {
             ui.horizontal(|ui| {
                 ui.label(translation.text("Beat"));
                 mixer::number(
@@ -615,7 +621,7 @@ impl Bar<'_> {
                     &workspace.session,
                     &workspace.song,
                     &self.app.settings.current,
-                    !self.blocked,
+                    !self.transport_blocked,
                 ) {
                     actions.push(Action::PanelCommands(stamp, vec![command]));
                     if menu_item {
@@ -824,9 +830,13 @@ impl Bar<'_> {
                 }
             }
             AutomationRecord => {
-                if let Some(action) =
-                    automation_record(ui, self.app, &translation, menu_item, !self.blocked)
-                {
+                if let Some(action) = automation_record(
+                    ui,
+                    self.app,
+                    &translation,
+                    menu_item,
+                    !self.transport_blocked,
+                ) {
                     actions.push(action);
                     if menu_item {
                         ui.close();
