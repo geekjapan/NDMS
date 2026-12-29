@@ -324,24 +324,32 @@ fn f2418_a_take_refuses_to_redo_an_edit_that_would_move_it() {
 
 #[test]
 fn f2418_a_take_keeps_its_automation_instead_of_undoing_an_older_fader() {
-    let mut take = Take::after(|_, track| vec![Command::SetVolume { track, value: 0.5 }]);
-    take.play(60, 0);
-    let track = take.first;
-    take.dispatch(Action::ControllerCommands(vec![Command::SetVolume {
-        track,
-        value: 0.25,
-    }]));
-    take.play(64, 1);
-    take.refused(Action::Undo);
-    assert_eq!(take.land(), [(60, 0., 1.), (64, 1., 1.), (40, 8., 1.)]);
-    assert_eq!(
-        take.track(0)["automation"][0]["points"],
-        json!([
-            {"beat": 1.0, "value": 1.0}, {"beat": 1.0, "value": 0.25},
-            {"beat": 2.0, "value": 0.25}
-        ])
-    );
-    assert_eq!(take.track(1)["volume"], 0.5);
+    // A controller holds its value until the take stops. A released fader has already written.
+    for released in [false, true] {
+        let mut take = Take::after(|_, track| vec![Command::SetVolume { track, value: 0.5 }]);
+        take.play(60, 0);
+        let volume = Command::SetVolume {
+            track: take.first,
+            value: 0.25,
+        };
+        if released {
+            let stamp = take.session().stamp();
+            take.dispatch(Action::PanelCommands(stamp, vec![volume]));
+        } else {
+            take.dispatch(Action::ControllerCommands(vec![volume]));
+        }
+        assert_eq!(take.app.parameter_recording_pending(), !released);
+        take.play(64, 1);
+        take.refused(Action::Undo);
+        assert_eq!(take.land(), [(60, 0., 1.), (64, 1., 1.), (40, 8., 1.)]);
+        let points = &take.track(0)["automation"][0]["points"];
+        assert_eq!(
+            points[1],
+            json!({"beat": 1.0, "value": 0.25}),
+            "released {released}"
+        );
+        assert_eq!(take.track(1)["volume"], 0.5);
+    }
 }
 
 /// The audio callback ends a take that follows playback when the project revision changes.
