@@ -77,6 +77,7 @@ fn parameter_control(
 
 #[derive(Default)]
 pub(super) struct Inspector {
+    pub(super) edit_script: Option<(Stamp, Device)>,
     request: Option<Action>,
     file_request: Option<(Stamp, Device, Asset)>,
     current: Option<Selection>,
@@ -125,6 +126,15 @@ struct Draft {
 }
 
 impl Inspector {
+    pub(super) fn can_edit_script(&self, device: Device) -> bool {
+        self.pending_replacement.is_none()
+            && self.proposal.is_none()
+            && self
+                .current
+                .as_ref()
+                .is_none_or(|s| s.device == device || s.draft.is_none() && s.save_name.is_none())
+    }
+
     pub(super) fn clear_stale_proposal(&mut self, stamp: Option<Stamp>) {
         self.proposal.take_if(|p| Some(p.draft.stamp) != stamp);
     }
@@ -381,7 +391,10 @@ impl Inspector {
             Ok(Some(Notice::FaultCleared)) => {
                 current.feedback = Some(Ok("Fault reset requested."));
             }
-            Err(error) => current.feedback = Some(Err(error)),
+            Err(error) => {
+                self.edit_script = None;
+                current.feedback = Some(Err(error));
+            }
             _ => {}
         }
     }
@@ -418,6 +431,7 @@ impl Inspector {
         }
         self.clear_stale_proposal(Some(stamp));
         let pending_replacement = self.replacement_pending(device);
+        let edit = self.edit_script.take() == Some((stamp, device));
         let selection = self.current.as_mut().expect("device selection");
         if selection.stamp != stamp {
             selection.stamp = stamp;
@@ -498,13 +512,18 @@ impl Inspector {
             let editable = !saved
                 || review.is_some()
                 || selection.feedback.as_ref().is_some_and(Result::is_err);
+            if edit && saved && review.is_none() && selection.draft.is_none() {
+                self.request = Some(Action::Inspect { stamp, device: device.into() });
+                self.edit_script=Some((stamp,device));
+                ui.ctx().request_repaint();
+            }
             let button = if saved { "Edit source" } else { "Write source" };
             if !pending_replacement
                 && selection.draft.is_none()
-                && ui
+                && (ui
                     .add_enabled(editable, egui::Button::new(button))
                     .on_disabled_hover_text("Inspect the saved source first.")
-                    .clicked()
+                    .clicked() || edit && (!saved || review.is_some()))
             {
                 selection.draft = Some(Draft {
                     stamp,

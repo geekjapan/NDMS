@@ -47,8 +47,29 @@ pub(super) struct ParameterCard {
     pub(super) info: Option<PluginInfo>,
     pub(super) values: HashMap<u32, Option<ParameterReading>>,
     held_midi: BTreeMap<u32, f32>,
-    watched: Vec<u32>,
+    watched: Watch,
+    phone: Watch,
+}
+
+/// Parameters a view shows, and when their values were last asked for.
+#[derive(Default)]
+struct Watch {
+    ids: Vec<u32>,
     last_read: Option<Instant>,
+}
+
+impl Watch {
+    fn read(&mut self, ids: Vec<u32>, request: &SyncSender<HostCommand>) {
+        let now = Instant::now();
+        if (self.ids != ids || self.last_read.is_none_or(|last| now - last >= POLL))
+            && request
+                .try_send(HostCommand::ReadParameters(ids.clone()))
+                .is_ok()
+        {
+            self.ids = ids;
+            self.last_read = Some(now);
+        }
+    }
 }
 
 pub(super) fn info(
@@ -124,6 +145,14 @@ impl ParameterCard {
                 false
             }
             Err(_) => unreachable!("sent only a MIDI parameter batch"),
+        }
+    }
+
+    pub(super) fn read_for_phone(&mut self, ids: Vec<u32>, request: &SyncSender<HostCommand>) {
+        if ids.is_empty() {
+            self.phone = Watch::default();
+        } else if !self.has_held_midi() {
+            self.phone.read(ids, request);
         }
     }
 
@@ -259,16 +288,9 @@ impl ParameterCard {
             view.scroll = 0.0;
         }
 
-        let now = Instant::now();
         let ids: Vec<_> = visible.iter().map(|parameter| parameter.id).collect();
-        if !self.has_held_midi()
-            && (self.watched != ids || self.last_read.is_none_or(|last| now - last >= POLL))
-            && request
-                .try_send(HostCommand::ReadParameters(ids.clone()))
-                .is_ok()
-        {
-            self.watched = ids;
-            self.last_read = Some(now);
+        if !self.has_held_midi() {
+            self.watched.read(ids, request);
         }
         touched
     }
