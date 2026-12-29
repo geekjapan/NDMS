@@ -124,3 +124,28 @@ fn audio_and_midi_mappings_follow_device_moves_and_are_removed_with_their_owner(
         assert_eq!(song.song_midi_mappings().last().unwrap().target, target);
     }
 }
+
+#[test]
+fn relearning_replaces_only_duplicate_rows_for_that_target_and_undo_restores_them() {
+    let mut doc = project().document().clone();
+    let other = json!({"Kind":3, "TrackIndex":0, "Channel":1, "Number":17});
+    doc.edit_midi_map().unwrap().extend([
+        json!({"Kind":4, "TrackIndex":0, "Number":50, "SourceKind":1}),
+        other.clone(),
+    ]);
+    let original = doc.midi_map_rows().to_vec();
+    let mut session = ProjectSession::new(doc);
+    let pan = SongMidiTarget::Mixer(ControllerTarget::Pan(session.track_id(0).unwrap()));
+    session
+        .apply_manual(session.stamp(), &[mapping(pan, 17)])
+        .unwrap();
+    let rows = session.document().midi_map_rows();
+    assert_eq!(rows.len(), original.len() - 1);
+    assert_eq!(rows[0]["Future"], original[0]["Future"]);
+    assert_eq!(rows.last().unwrap(), &other);
+    let learned = session.song_midi_mappings().collect::<Vec<_>>();
+    assert_eq!(learned.len(), 2);
+    assert_eq!(learned[0].mapping.source, learned[1].mapping.source);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().midi_map_rows(), original);
+}

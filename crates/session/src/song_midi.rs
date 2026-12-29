@@ -214,11 +214,23 @@ pub(crate) fn edit(
     if let Some(code) = builtin {
         update["NdmsBuiltin"] = json!(code);
     }
-    if let Some(existing) = rows.iter_mut().find(|r| matches(r)) {
-        let fields = existing.as_object_mut().unwrap();
+    // Keep extensions and the location of the first matching row. Old
+    // duplicates for this address must stop responding after a rebind.
+    let mut replaced = false;
+    rows.retain_mut(|row| {
+        if !matches(row) {
+            return true;
+        }
+        if replaced {
+            return false;
+        }
+        replaced = true;
+        let fields = row.as_object_mut().unwrap();
         fields.remove("NdmsCustom");
         fields.extend(update.as_object().unwrap().clone());
-    } else {
+        true
+    });
+    if !replaced {
         rows.push(update);
     }
     Ok(())
