@@ -8,7 +8,8 @@ use serde_json::{Value, json};
 use crate::edit::{Candidate, list, object, set_bool, set_number, validate_number};
 use crate::identity::DevicePosition;
 use crate::{
-    BuiltinDeviceEdit, Command, DeviceId, DeviceKind, SampleInstrumentKind, SessionError, TrackId,
+    BuiltinDeviceEdit, Command, DeviceId, DeviceKind, ProjectSession, SampleInstrumentKind,
+    SessionError, Stamp, TrackId,
 };
 
 pub(crate) mod auto_shift;
@@ -19,7 +20,7 @@ pub use instrument::replace_instrument_row;
 pub mod preset;
 pub(crate) mod rhythm;
 mod transfer;
-pub use transfer::effect_uses_sidechain;
+pub use transfer::{DeviceTransferResult, effect_uses_sidechain};
 
 const MIDI_RACK_BASE: i64 = -1000;
 const DRUM_RACK_BASE: i64 = -100_000;
@@ -128,7 +129,11 @@ pub(crate) fn apply(edit: &mut Candidate<'_>, command: &Command) -> Result<(), S
                 *track,
                 *index,
                 *copy,
-                matches!(command, TransferDeviceCard { .. }),
+                if matches!(command, TransferDeviceCard { .. }) {
+                    transfer::Policy::Card
+                } else {
+                    transfer::Policy::Strict
+                },
             )?;
         }
         RemoveDevice { device } => {
@@ -1071,6 +1076,52 @@ pub(crate) fn parameter_before_recording(
     value.ok_or(SessionError::InvalidEdit(
         "original device parameter value is unavailable",
     ))
+}
+
+impl ProjectSession {
+    /// Commit a measured gain to the same enabled Master Utility, including any CV bases.
+    pub fn set_master_utility_gain(
+        &mut self,
+        expected: Stamp,
+        device: DeviceId,
+        gain: ndms_effects::UtilityGain,
+    ) -> Result<Stamp, SessionError> {
+        self.check_stamp(expected)?;
+        let slot = self
+            .current
+            .ids
+            .master_audio_device_index(device)
+            .ok_or(SessionError::UnknownDevice(device))?;
+        let edit = self.build_preview(
+            expected,
+            |edit| {
+                let node = &mut edit.manifest["master"]["devices"][slot];
+                if code(node, DeviceKind::Audio)? != 4 || node["bypassed"] == true {
+                    return Err(SessionError::InvalidEdit(
+                        "expected an enabled Master Utility",
+                    ));
+                }
+                if node["params"][0].as_f64().unwrap_or_default() as f32 == gain.db() {
+                    return Ok(());
+                }
+                let params = list(node, "params")?;
+                if let Some(first) = params.first_mut() {
+                    *first = json!(gain.db());
+                } else {
+                    params.push(json!(gain.db()));
+                }
+                ndms_racks::links::CvTarget::Audio(slot).set_base(
+                    &mut edit.manifest,
+                    LinkOwner::Master,
+                    0,
+                    gain.db(),
+                );
+                Ok(())
+            },
+            false,
+        )?;
+        self.commit_preview(edit)
+    }
 }
 
 fn set_parameter(

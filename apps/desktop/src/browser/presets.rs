@@ -25,6 +25,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
 use super::{
+    BrowserTarget,
     library::{Preferences, normalize},
     results,
 };
@@ -928,7 +929,7 @@ pub(super) struct PresetState {
     target: Option<DeviceId>,
     active: Option<usize>,
     name: String,
-    query: String,
+    pub(super) query: String,
     apply: Option<PendingApply>,
     confirmed_replacement: Option<Box<EditPreview>>,
     applied_usage: Option<crate::palette::UserPresetId>,
@@ -964,10 +965,11 @@ impl PresetState {
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
-        browser: &super::BrowserTarget<'_>,
-        preferences: &Preferences,
+        browser: &BrowserTarget<'_>,
+        (presets, preset_trash): (&[Preset], &[Preset]),
         storage_available: bool,
         preview_rows: &mut super::audition::rows::Rows,
+        menu: impl FnOnce(&mut Ui),
     ) {
         let session = browser.session;
         let track = browser.selected_track;
@@ -975,7 +977,7 @@ impl PresetState {
             ui,
             egui::TextEdit::singleline(&mut self.query).id_salt("preset-search"),
             "Search presets",
-            0.0,
+            menu,
         );
         let available = track.map_or_else(Vec::new, |track| devices(session, track));
         if !available
@@ -1047,8 +1049,7 @@ impl PresetState {
         let query = normalize(&self.query);
         let query = query.trim();
         let mut tree = BTreeMap::<_, BTreeMap<_, Vec<_>>>::new();
-        let mut count = 0;
-        for (index, preset) in preferences.presets.iter().enumerate() {
+        for (index, preset) in presets.iter().enumerate() {
             let category = preset.category();
             let device = preset.device_label();
             if query.is_empty()
@@ -1061,17 +1062,16 @@ impl PresetState {
                     .entry(device)
                     .or_default()
                     .push((index, preset));
-                count += 1;
             }
         }
-        results::count(ui, count_rect, count, "Matching presets");
-        results::status(ui, count, "preset", "presets", "");
+        let mut status = results::reserve_status(ui);
+        let mut visible = 0;
 
         let mut list = egui::ScrollArea::vertical()
             .id_salt("preset-list")
             .min_scrolled_height(0.0)
             .max_height(results::height(ui));
-        if count == 0 || search.changed() {
+        if tree.is_empty() || search.changed() {
             list = list.vertical_scroll_offset(0.0);
         }
         let reveal = self.reveal.take().filter(|wanted| {
@@ -1082,7 +1082,7 @@ impl PresetState {
         });
         let mut revealed = false;
         list.show_viewport(ui, |ui, viewport| {
-            if count == 0 {
+            if tree.is_empty() {
                 let message = if query.is_empty() {
                     (
                         "No presets yet",
@@ -1317,17 +1317,20 @@ impl PresetState {
             ui.spacing_mut().item_spacing.y = 2.0;
             ui.spacing_mut().interact_size.y = 20.0;
             for (category, devices) in tree {
+                visible += 1;
                 let open = devices
                     .values()
                     .any(|rows| search_or_reveal(rows).is_some());
                 let category_row = show_branch(ui, category, (category, searching), open, |ui| {
                     for (device, rows) in devices {
+                        visible += 1;
                         let device_row = show_branch(
                             ui,
                             &device,
                             (category, &device, searching),
                             search_or_reveal(&rows).is_some(),
                             |ui| {
+                                visible += rows.len();
                                 for (index, preset) in rows {
                                     show_preset(ui, index, preset);
                                 }
@@ -1342,8 +1345,10 @@ impl PresetState {
                 self.storage_action = Some(StorageAction::RevealFolder);
             }
         });
+        results::count(ui, count_rect, visible, "Matching presets");
+        results::status(&mut status, visible, "preset", "presets", "");
         self.reveal = reveal.filter(|_| !revealed);
-        self.show_dialog(ui.ctx(), &preferences.preset_trash, storage_available);
+        self.show_dialog(ui.ctx(), preset_trash, storage_available);
     }
 
     fn confirm_trash(&mut self, preset: &Preset) {

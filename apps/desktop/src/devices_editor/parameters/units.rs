@@ -33,14 +33,16 @@ pub(in crate::devices_editor) enum Quantity {
     ChorusHpf,
     PhaserDepth,
     Square(f64, &'static str),
+    FilterHold,
+    FilterSmooth,
+    AboveRatio,
+    BelowRatio,
     SignedHz,
     GateFloor,
     DelayGain { dry: bool },
     DelayCut(f64, f64, bool),
     DelayHold,
     VelocityCurve,
-    AboveRatio,
-    BelowRatio,
     Choices(&'static [&'static str]),
     Sixteenths { wrap: bool },
 }
@@ -112,12 +114,6 @@ impl Quantity {
             (20, 32) => Log(20., 2000., "Hz", 0),
             (20, 33 | 34) => Linear(-18., 18., "dB", 1),
             (20, 35) => Log(1000., 20000., "Hz", 0),
-            (21, 3 | 4) => Log(20., 20000., "Hz", 0),
-            (21, 13 | 26 | 39) => Linear(-60., 0., "dB", 1),
-            (21, 14 | 27 | 40) => AboveRatio,
-            (21, 19 | 32 | 45) => Linear(-80., 0., "dB", 1),
-            (21, 20 | 33 | 46) => BelowRatio,
-            (17, 0) => Linear(0., 30., "dB", 1),
             (19, 0) => Linear(-70., 0., "dB", 1),
             (19, 1) => Linear(0., 24., "dB", 1),
             (19, 2) => Log(0.01, 100., "ms", 2),
@@ -126,12 +122,6 @@ impl Quantity {
             (19, 5) => GateFloor,
             (19, 8) => Log(20., 2000., "Hz", 0),
             (19, 9) => Log(200., 20000., "Hz", 0),
-            (7, 0) => Log(30., 18_000., "Hz", 0),
-            (7, 1 | 4 | 9 | 12..=14) => Linear(0., 100., "%", 0),
-            (7, 5) => Linear(-100., 100., "%", 0),
-            (7, 6) => Log(0.1, 500., "ms", 1),
-            (7, 7) => Log(1., 2000., "ms", 1),
-            (7, 24) => Linear(0., 360., "°", 0),
             (9, 1 | 3 | 5) | (29, 2 | 3) => Linear(0., 100., "%", 0),
             (8, 16) => Log(0.1, 4., "Hz", 2),
             (8, 17) => Log(2., 20., "Hz", 2),
@@ -162,6 +152,17 @@ impl Quantity {
             (6, 17) => Log(20., 300., "Hz", 0),
             (6, 18) => Log(2000., 20_000., "Hz", 0),
             (8, 19) => Log(20., 2000., "Hz", 0),
+            (7, 0) => Log(30., 18000., "Hz", 0),
+            (7, 1 | 4 | 9 | 12..=14) => Linear(0., 100., "%", 0),
+            (7, 5) => Linear(-100., 100., "%", 0),
+            (7, 6) => Log(0.1, 500., "ms", 2),
+            (7, 7) => Log(1., 2000., "ms", 1),
+            (7, 10) => Log(0.01, 40., "Hz", 2),
+            (7, 17) => Linear(-24., 24., "dB", 1),
+            (7, 20) => Linear(0., 180., "°", 0),
+            (7, 22) => FilterHold,
+            (7, 23) => FilterSmooth,
+            (7, 24) => Linear(0., 360., "°", 0),
             (10, 2 | 5 | 10 | 15) | (12, 3..=5 | 7) | (30, 23 | 32) => Linear(0., 100., "%", 0),
             (10, 3) => Log(2., 300., "ms", 1),
             (10, 4) => Linear(-12., 12., "st", 0),
@@ -182,6 +183,7 @@ impl Quantity {
             (12, 6) => Log(200., 20_000., "Hz", 0),
             (8, 9 | 11 | 12) | (12, 9) | (18, 3) => Linear(-12., 12., "dB", 1),
             (12, 10) => Linear(-12., 24., "dB", 1),
+            (17, 0) => Linear(0., 30., "dB", 1),
             (18, 0) => Linear(-36., 0., "LUFS", 1),
             (18, 1) => Choices(&["Momentary", "Short-term", "Integrated"]),
             (18, 4) => Choices(&["Fast", "Slow"]),
@@ -195,6 +197,19 @@ impl Quantity {
             (27, 8) => Linear(-24., 12., "dB", 1),
             (27, 23) => Linear(-80., 0., "dBFS", 1),
             (27, 29 | 30) => Linear(-100., 100., "ct", 2),
+            (21, 3 | 4) => Log(20., 20_000., "Hz", 0),
+            (21, 13..52) => match (index - 13) % 13 {
+                0 => Linear(-60., 0., "dB", 1),
+                1 => AboveRatio,
+                2 | 8 => Log(0.1, 300., "ms", 2),
+                3 | 9 => Log(5., 3000., "ms", 1),
+                4 => Linear(-24., 24., "dB", 1),
+                6 => Linear(-80., 0., "dB", 1),
+                7 => BelowRatio,
+                10 => Linear(0., 48., "dB", 1),
+                11 => Linear(0., 24., "dB", 1),
+                _ => return None,
+            },
             (30, 1) => Linear(-24., 24., "st", 0),
             (30, 3 | 29) => SignedHz,
             (30, 4) => Linear(-10., 10., "Hz", 2),
@@ -255,15 +270,6 @@ impl Quantity {
             Self::ChorusHpf => (20. * 100_f64.powf(raw), "Hz", 0),
             Self::Log(lo, hi, u, p) => (lo * (hi / lo).powf(raw), u, p),
             Self::Square(max, u) => (max * raw * raw, u, 2),
-            Self::AboveRatio if raw >= 0.999 => return "∞ : 1".into(),
-            Self::AboveRatio => return format!("{:.2} : 1", 1. / (1. - raw)),
-            Self::BelowRatio => {
-                return format!(
-                    "{}{:.2} : 1",
-                    if raw < 0.5 { "↑ " } else { "" },
-                    16f64.powf((raw - 0.5).abs())
-                );
-            }
             Self::VelocityCurve => {
                 let amount = ((raw - 0.5) * 200.).round_ties_even() as i32;
                 return match amount.cmp(&0) {
@@ -292,6 +298,29 @@ impl Quantity {
             }
             Self::GateFloor if raw <= 0.001 => return "−∞ dB".to_owned(),
             Self::GateFloor => (raw * 70. - 70., "dB", 1),
+            Self::FilterHold if raw as f32 >= 0.995 => return "∞".into(),
+            Self::FilterHold => (400. * raw * raw, "ms", 2),
+            Self::FilterSmooth if raw <= 0.001 => return "off".into(),
+            Self::FilterSmooth => (120. * raw * raw, "ms", 2),
+            Self::AboveRatio if raw >= 0.999 => return "∞:1".into(),
+            Self::AboveRatio => {
+                let ratio = 1. / (1. - raw);
+                return if ratio < 10. {
+                    format!("{ratio:.2}:1")
+                } else {
+                    format!("{ratio:.0}:1")
+                };
+            }
+            Self::BelowRatio => {
+                let ratio = 4f64.powf(2. * raw - 1.);
+                return if (ratio - 1.).abs() < 0.01 {
+                    "1:1".into()
+                } else if ratio < 1. {
+                    format!("↑ {:.2}:1", ratio.recip())
+                } else {
+                    format!("{ratio:.2}:1")
+                };
+            }
             Self::SignedHz => {
                 let signed = raw * 2. - 1.;
                 (10_000. * signed * signed.abs(), "Hz", 2)
@@ -351,23 +380,6 @@ impl Quantity {
                 let depth = parse_parameter_quantity(text.trim().trim_start_matches('±'), "oct")?;
                 return Some((depth / 3.).clamp(0., 1.));
             }
-            Self::AboveRatio | Self::BelowRatio => {
-                let text = text.split_whitespace().collect::<String>();
-                if matches!(self, Self::AboveRatio) && matches!(text.as_str(), "∞:1" | "∞") {
-                    return Some(1.);
-                }
-                let up = text.starts_with('↑');
-                let ratio = parse_parameter_quantity(text.trim_start_matches('↑'), "ratio")?;
-                if ratio <= 0. {
-                    return None;
-                }
-                let raw = match self {
-                    Self::AboveRatio if up => return None,
-                    Self::AboveRatio => 1. - 1. / ratio,
-                    _ => 0.5 + if up { -ratio.log(16.) } else { ratio.log(16.) },
-                };
-                return Some(raw.clamp(0., 1.));
-            }
             Self::VelocityCurve => {
                 let text = text.trim().to_ascii_lowercase();
                 let number = text
@@ -405,6 +417,10 @@ impl Quantity {
                 "dB"
             }
             Self::Operator(scale) => return scale.parse(text),
+            Self::FilterHold if matches!(text.trim(), "∞" | "inf") => return Some(1.),
+            Self::FilterSmooth if text.trim().eq_ignore_ascii_case("off") => return Some(0.),
+            Self::FilterHold | Self::FilterSmooth => "ms",
+            Self::AboveRatio | Self::BelowRatio => return self.parse_ratio(text),
             Self::SignedHz => "Hz",
             Self::Sixteenths { .. } => {
                 return Some((parse_parameter_quantity(text, "/16")?.round() / 16.).clamp(0., 1.));
@@ -434,6 +450,8 @@ impl Quantity {
             Self::Linear(lo, hi, _, _) | Self::Whole(lo, hi, _) => (value - lo) / (hi - lo),
             Self::Log(lo, hi, _, _) => (value.max(lo) / lo).ln() / (hi / lo).ln(),
             Self::Square(max, _) => (value.max(0.) / max).sqrt(),
+            Self::FilterHold => (value.max(0.) / 400.).sqrt(),
+            Self::FilterSmooth => (value.max(0.) / 120.).sqrt(),
             Self::SignedHz => 0.5 + 0.5 * value.signum() * (value.abs() / 10_000.).sqrt(),
             Self::Consort(_)
             | Self::Operator(_)
@@ -450,6 +468,32 @@ impl Quantity {
             | Self::Sixteenths { .. } => {
                 unreachable!()
             }
+        };
+        raw.is_finite().then(|| raw.clamp(0., 1.))
+    }
+    fn parse_ratio(self, text: &str) -> Option<f64> {
+        let text = text.trim();
+        let up = text.strip_prefix('↑');
+        let ratio = up.unwrap_or(text);
+        let (n, d) = ratio.split_once(':').unwrap_or((ratio, "1"));
+        let positive = |s: &str| {
+            s.trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v > 0.)
+        };
+        let denominator = positive(d)?;
+        if matches!(self, Self::AboveRatio) && up.is_none() && n.trim() == "∞" {
+            return Some(1.);
+        }
+        let ratio = positive(n)? / denominator;
+        let raw = match self {
+            Self::AboveRatio if up.is_none() && ratio >= 1. => 1. - ratio.recip(),
+            Self::BelowRatio => {
+                let ratio = if up.is_some() { ratio.recip() } else { ratio };
+                0.5 + 0.25 * ratio.log2()
+            }
+            _ => return None,
         };
         raw.is_finite().then(|| raw.clamp(0., 1.))
     }
@@ -476,6 +520,26 @@ impl Quantity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prism_ratio_fields_accept_upward_compression_and_limiting() {
+        for (index, input, expected) in [
+            (14, "∞ : 1", 1.),
+            (27, "4:1", 0.75),
+            (40, "2", 0.5),
+            (20, "↑ 2:1", 0.25),
+            (33, "1:4", 0.),
+            (46, "1:1", 0.5),
+            (46, "4:1", 1.),
+        ] {
+            let q = Quantity::effect(21, index, 48_000.).unwrap();
+            assert_eq!(q.parse(input), Some(expected));
+            assert_eq!(q.parse(&q.format(expected)), Some(expected));
+            for bad in ["NaN", "∞:0", "4:0", "0:1", "-2", "4:1:1", "2 dB", "inf"] {
+                assert_eq!(q.parse(bad), None);
+            }
+        }
+    }
 
     #[test]
     fn scaled_effect_inputs_accept_only_their_own_units_and_round_trip() {

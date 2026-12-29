@@ -469,7 +469,7 @@ enum Action {
     Studio(studio::StudioPlayback),
     Recording(record::RecordingAction),
     OpenScripts,
-    Grid(edit_grid::GridTarget, settings::Shortcut),
+    Grid(settings::Shortcut, egui::ViewportId),
     WindowCommand(settings::Shortcut),
     RollCommand(
         ndms_session::Stamp,
@@ -2539,10 +2539,25 @@ impl Desktop {
                                 );
                             }
                             let stamp = session.stamp();
-                            return edit.commit(
+                            return edit.commit_with_playback(
                                 session,
                                 writing.then_some(playback.beat),
                                 |target| parameter_recording.owns(stamp, target),
+                                |session, track| {
+                                    let sender = playback.device_meters(session).and_then(|m| {
+                                        m.instrument_actions(session, track).cloned()
+                                    });
+                                    let end = writing.then(|| {
+                                        let rate = playback
+                                            .active_render_sample_rate()
+                                            .unwrap_or(song::EXPORT_RATE);
+                                        tempo.beat_at_sample(
+                                            tempo.sample_at(playback.beat, rate) + 1.,
+                                            rate,
+                                        )
+                                    });
+                                    (sender, end)
+                                },
                             );
                         }
                     };
@@ -3371,8 +3386,9 @@ impl Desktop {
                 let recording = self.recording.capturing()
                     || self.parameter_recording_pending()
                     || (self.tempo_recording.write_armed() && self.playback.playing);
-                if let Some(workspace) = &mut self.workspace
-                    && self.assistant.poll_tool(
+                if let Some(workspace) = &mut self.workspace {
+                    let meters = self.playback.device_meters(&workspace.session);
+                    if self.assistant.poll_tool(
                         &mut workspace.session,
                         (&self.scripts, self.scripts_visible),
                         recording,
@@ -3382,9 +3398,10 @@ impl Desktop {
                             loop_record_replace: self.recording.loop_record_replace(),
                             session_selection: None,
                         },
-                    )
-                {
-                    self.revision_changed(ctx);
+                        meters.as_ref(),
+                    ) {
+                        self.revision_changed(ctx);
+                    }
                 }
             }
             Action::Assistant(action) => {
@@ -3686,7 +3703,7 @@ impl Desktop {
                     .sync_manual_search(self.recording.capturing());
             }
             Action::OpenScripts => self.scripts_visible = true,
-            Action::Grid(target, id) => self.settings.current.grid_mut(target).apply(id),
+            Action::Grid(id, host) => self.step_grid(ctx, host, id),
             Action::WindowCommand(id) => self.window_command(id, ctx),
             Action::RollCommand(stamp, clip, id) => {
                 if self.recording.busy() || self.view != View::Arrangement {
@@ -5577,7 +5594,6 @@ impl Desktop {
         self.app_menu_shortcut(ctx);
         use settings::Shortcut::*;
         let text_active = focused_text(ctx);
-        let grid_target = self.grid_target(ctx);
         let shortcuts = &self.settings.current;
         let can_toggle_fullscreen = self.can_toggle_fullscreen(ctx);
         let can_toggle_clip = self.can_toggle_clip_maximized(ctx);
@@ -5881,20 +5897,8 @@ impl Desktop {
                 actions.push(action);
             }
         }
-        if !popup_open
-            && !self.show_welcome
-            && text_active.is_none()
-            && let Some(target) = grid_target
-        {
-            ctx.input_mut(|input| {
-                if input.focused {
-                    for id in edit_grid::GRID_KEYS {
-                        if self.settings.current.consume(input, id) {
-                            self.settings.current.grid_mut(target).apply(id);
-                        }
-                    }
-                }
-            });
+        if !popup_open && !self.show_welcome && text_active.is_none() && self.workspace.is_some() {
+            edit_grid::shortcuts(ctx, shortcuts, actions);
         }
         if clip_focused {
             ctx.input_mut(|input| self.settings.current.discard_replaced_clip_keys(input));

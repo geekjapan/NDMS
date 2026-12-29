@@ -286,6 +286,13 @@ impl PluginPublication {
         Some(&plugin.name)
     }
 
+    pub(crate) fn permits_transfer(&self, plugin: PluginId, kind: DeviceKind) -> bool {
+        self.permissions.edit_project
+            && self.plugins.iter().any(|entry| {
+                entry.id == plugin && entry.instrument == (kind == DeviceKind::Instrument)
+            })
+    }
+
     fn entry(&self, args: &Value, instrument: bool) -> Option<&ApprovedPlugin> {
         let index = index(args, "catalogIndex").ok()?;
         self.plugins

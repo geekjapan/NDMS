@@ -242,6 +242,81 @@ fn arrangement_preview_replaces_cached_audio_until_cancelled() {
 }
 
 #[test]
+fn device_lane_previews_match_the_serial_graph_while_sources_run_ahead() {
+    use ndms_engine::{MidiPreview, NodeId};
+
+    let source = impulse();
+    let notes = json!([{"pitch":57,"velocity":1.0,"start":0,"length":4}]);
+    let instrument = |kind, effects: serde_json::Value, lane: serde_json::Value| {
+        json!({"type":1,"instrument":{"kind":kind},"midiEffects":effects,"automation":[lane],
+            "midiClips":[{"startBeat":0,"lengthBeats":4,"notes":notes}]})
+    };
+    let mut insert = source.manifest()["tracks"][0].clone();
+    insert["devices"] = json!([{"builtinKind":4}]);
+    insert["automation"] = json!([{"target":2,"deviceIndex":0,"paramIndex":7,
+        "points":[{"beat":0,"value":0}]}]);
+    let scale = instrument(
+        0,
+        json!([{"kind":2,"params":[0,0,0]}]),
+        json!({"target":4,"deviceIndex":0,"paramIndex":2,"points":[{"beat":0,"value":0}]}),
+    );
+    let named = instrument(
+        5,
+        json!([]),
+        json!({"target":3,"deviceIndex":-1,"pluginParamId":"bend","points":[{"beat":0,"value":0.5}]}),
+    );
+    for (row, parameter, value) in [(insert, 7, 1.), (scale, 2, 12.), (named, 144, 0.75)] {
+        let mut manifest = source.manifest().clone();
+        manifest["tracks"] = json!([row, source.manifest()["tracks"][0]]);
+        let doc = source.with_manifest(manifest.clone()).unwrap();
+        manifest["tracks"][0]["automation"][0]["points"][0]["value"] = json!(value);
+        let edited = source.with_manifest(manifest).unwrap();
+        let render = |hybrid: bool| {
+            let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+            let observer = hybrid.then(|| {
+                renderer
+                    .enable_device_hybrid(&doc, 0, Default::default())
+                    .unwrap()
+                    .expect("the clip track can run ahead")
+            });
+            let (mut control, mut audio) = connect(renderer, FIRST);
+            control.play();
+            let passes = [None, Some(()), None].map(|preview| {
+                if preview.is_some() {
+                    let edit = MidiPreview::prepare_device_automation(
+                        &edited,
+                        RATE.into(),
+                        NodeId::Track(0),
+                        0,
+                        parameter,
+                    )
+                    .unwrap();
+                    control.preview_midi(FIRST, edit).unwrap();
+                } else {
+                    control.cancel_midi_preview();
+                }
+                control.seek(0);
+                let mut pcm = vec![0.0; 16_384];
+                for block in pcm.chunks_mut(256) {
+                    audio.process_interleaved(block, 2);
+                }
+                assert!(!control.midi_preview_rejected());
+                pcm
+            });
+            assert!(observer.is_none_or(|observer| observer.stats(true).cache_hits > 0));
+            passes
+        };
+        let serial = render(false);
+        assert_ne!(serial[0], serial[1], "parameter {parameter}");
+        if parameter != 144 {
+            // Aurora's oscillators run on across a seek, so its passes never repeat.
+            assert_eq!(serial[0], serial[2], "parameter {parameter}");
+        }
+        assert_eq!(render(true), serial, "parameter {parameter}");
+    }
+}
+
+#[test]
 fn fractional_seeks_do_not_reuse_the_integer_grid() {
     let doc = impulse();
     let mut serial = Renderer::prepare(&doc, RATE).unwrap();

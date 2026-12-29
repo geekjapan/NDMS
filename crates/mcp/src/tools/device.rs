@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Raw device wire format adapted from Nota DAW, Copyright (c) 2026 Nota DAW Team and contributors.
 
-use ndms_instruments::REGISTRATIONS;
+use ndms_instruments::{PENDULUM_SCOPE_VALUES, PendulumSnapshot, REGISTRATIONS, TWIN_SCOPE_VALUES};
 use ndms_midi_effects::MidiEffectKind;
 use ndms_project::ProjectDocument;
 use ndms_racks::{Child, RackState};
@@ -21,13 +21,18 @@ mod eq3;
 mod eq8;
 mod eq_meters;
 mod hosted;
+mod instrument;
 mod keys;
 mod midi;
 pub use hosted::{PluginParameterHost, PluginParameterRequest, PreparedPluginParameters};
+mod mosaic;
+mod pendulum;
+mod physical;
 mod raw;
 mod sampler;
 mod text;
 pub use actions::{DeviceActionReadback, DeviceActionRequest, DeviceActionTarget};
+use instrument::Profile;
 
 const AUDIO_NAMES: [&str; 31] = [
     "EQ-8",
@@ -291,9 +296,13 @@ impl Resolved<'_> {
             identity["profileVersion"] = json!(1);
         } else if sampler::supports(self) {
             sampler::identify(&mut identity);
-        } else if keys::supports(self) {
-            identity["name"] = json!(keys::SLUG);
-            identity["profile"] = json!(keys::SLUG);
+        } else if let Some(profile) = self.instrument_profile() {
+            identity["name"] = json!(profile.slug());
+            identity["profile"] = json!(profile.slug());
+            identity["profileVersion"] = json!(1);
+        } else if mosaic::supports(self) {
+            identity["name"] = json!(mosaic::SLUG);
+            identity["profile"] = json!(mosaic::SLUG);
             identity["profileVersion"] = json!(1);
         } else if let Some(profile) = midi::profile(self) {
             profile.identify(&mut identity);
@@ -355,7 +364,7 @@ impl Resolved<'_> {
         let profiled = self.has_eq3_profile()
             || eq8::supports(self)
             || sampler::supports(self)
-            || keys::supports(self);
+            || self.instrument_profile().is_some();
         let parameters = (raw || profiled)
             .then(|| self.parameters(document))
             .transpose()?;
@@ -385,9 +394,41 @@ impl Resolved<'_> {
                     parameters,
                     sampler::sample(self, session, host),
                 );
-            } else if keys::supports(self) {
-                let scope = self.read_instrument_scope();
-                view["readouts"] = keys::readouts(parameters, scope.as_ref());
+            } else if let Some(profile) = self.instrument_profile() {
+                view["readouts"] = match profile {
+                    Profile::Keys => {
+                        keys::readouts(parameters, self.read_instrument_scope().as_ref())
+                    }
+                    Profile::Physical => physical::readouts(parameters, &[], 0.),
+                    Profile::Pendulum => {
+                        let scope = self.read_instrument_scope::<PENDULUM_SCOPE_VALUES>();
+                        let meter = ndms_transport::MeterMap::from_manifest(document.manifest())
+                            .map_err(|_| "Song meter could not be read")?;
+                        let snapshot = scope.and_then(|values| PendulumSnapshot::read(&values));
+                        pendulum::readouts(
+                            parameters,
+                            snapshot.as_ref().map(|snapshot| pendulum::Live {
+                                snapshot,
+                                meter: &meter,
+                                voices: snapshot.levels.iter().filter(|&&level| level > 0.).count(),
+                                playing: transport.playing,
+                            }),
+                        )
+                    }
+                    // A raw edit previews the staged lower part, including any changed routes.
+                    Profile::Twin => {
+                        use ndms_instruments::twin_authoring::{TwinPart, TwinProgram};
+                        let program = TwinProgram::from_instrument(document, self.node)
+                            .map_err(|_| "Twin program could not be read")?;
+                        let routes = program
+                            .routes(TwinPart::Lower)
+                            .map_err(|_| "Twin routes could not be read")?;
+                        let values = program
+                            .parameters()
+                            .map_err(|_| "Twin parameters could not be read")?;
+                        twin::readouts(ndms_session::twin::TwinPart::Lower, &values, &routes, None)?
+                    }
+                };
             }
             if let Some((_, observer)) = observed {
                 eq_meters::read(&mut view["readouts"], self.kind, observer);
@@ -939,8 +980,10 @@ pub(super) fn query(
                     eq8::profile()
                 } else if sampler::supports(&resolved) {
                     sampler::profile()
-                } else if keys::supports(&resolved) {
-                    keys::profile()
+                } else if let Some(profile) = resolved.instrument_profile() {
+                    profile.describe()
+                } else if mosaic::supports(&resolved) {
+                    mosaic::profile()
                 } else if let Some(profile) = midi::profile(&resolved) {
                     profile.describe()
                 } else {
@@ -952,8 +995,8 @@ pub(super) fn query(
             }
             let mut result = json!({"identity":identity,"profile":profile,"parameterCount":count,
                 "parameters":parameters,"skill":null,"notes":notes});
-            if keys::supports(&resolved) {
-                result["skill"] = json!(keys::SLUG);
+            if resolved.instrument_profile().is_some() || mosaic::supports(&resolved) {
+                result["skill"] = result["identity"]["profile"].clone();
                 result["notes"] = json!([]);
             }
             if !numbered.is_empty() {
@@ -974,6 +1017,17 @@ pub(super) fn query(
             {
                 return Err("text: text ids exist only on top-level built-in audio effects".into());
             }
+            if mosaic::supports(&resolved) {
+                return mosaic::state(
+                    &resolved,
+                    session,
+                    session.document(),
+                    raw,
+                    transport.playing,
+                    mosaic::include_zones(&args["options"])?,
+                    None,
+                );
+            }
             if resolved.address.chain == DeviceKind::Instrument && resolved.address.rack.is_none() {
                 if resolved.kind == 18 {
                     let track = resolved.address.track;
@@ -984,7 +1038,11 @@ pub(super) fn query(
                         .then(|| instrument_raw(resolved.kind, &values))
                         .transpose()?;
                     let mut view = state(resolved.identity(), parameters, transport.playing);
-                    view["readouts"] = twin::readouts(part, &values, &routes)?;
+                    // Slots 4 and 5 count the sounding voices of the lower and upper parts.
+                    let voices = resolved
+                        .read_instrument_scope::<TWIN_SCOPE_VALUES>()
+                        .map(|scope| (scope[4] + scope[5]) as usize);
+                    view["readouts"] = twin::readouts(part, &values, &routes, voices)?;
                     return Ok(view);
                 }
                 if resolved.kind == 12
@@ -1032,6 +1090,7 @@ pub(super) fn query(
 pub struct DeviceParameterEdit {
     commands: Vec<Command>,
     preview: EditPreview,
+    restart: Option<TrackId>,
 }
 
 impl DeviceParameterEdit {
@@ -1040,8 +1099,32 @@ impl DeviceParameterEdit {
         self,
         session: &mut ProjectSession,
         recording_beat: Option<f64>,
-        mut lane_owned: impl FnMut(AutomationTarget) -> bool,
+        lane_owned: impl FnMut(AutomationTarget) -> bool,
     ) -> Result<(), String> {
+        self.commit_with_playback(session, recording_beat, lane_owned, |_, _| (None, None))
+    }
+
+    /// Resolve the current Pendulum queue and pulse end at commit time. An idle
+    /// project has no running phases to restart, so it needs no pending action.
+    pub fn commit_with_playback(
+        self,
+        session: &mut ProjectSession,
+        recording_beat: Option<f64>,
+        mut lane_owned: impl FnMut(AutomationTarget) -> bool,
+        playback: impl FnOnce(
+            &ProjectSession,
+            TrackId,
+        ) -> (Option<ndms_effects::ActionSender>, Option<f64>),
+    ) -> Result<(), String> {
+        if self.preview.stamp() != session.stamp() {
+            return Err(
+                "Stale project generation or revision. Read get_overview and retry.".into(),
+            );
+        }
+        let (sender, reset_end) = self
+            .restart
+            .map(|track| playback(session, track))
+            .unwrap_or_default();
         let mut writes = Vec::new();
         for command in self.commands {
             let Some((target, value)) = session.recordable_parameter(&command) else {
@@ -1059,14 +1142,37 @@ impl DeviceParameterEdit {
                 );
             }
             if let Some(beat) = recording_beat {
-                writes.push((
-                    command,
-                    vec![AutomationBreakpoint {
-                        beat,
-                        value,
-                        curve: 0.0,
-                    }],
-                ));
+                let point = |beat, value| AutomationBreakpoint {
+                    beat,
+                    value,
+                    curve: 0.,
+                };
+                let samples = if self.restart.is_some()
+                    && matches!(
+                        target,
+                        AutomationTarget::Device {
+                            param: pendulum::RESET,
+                            ..
+                        }
+                    ) {
+                    let end = reset_end.ok_or("The Pendulum reset requires an Auto Rec clock.")?;
+                    vec![point(beat, 1.), point(end, 0.)]
+                } else {
+                    vec![point(beat, value)]
+                };
+                writes.push((command, samples));
+            }
+        }
+        if let Some(sender) = sender {
+            if recording_beat.is_some() {
+                // Validate the complete take before sending an irreversible audio action.
+                session
+                    .command_snapshot()
+                    .prepare_recorded_parameters(&writes)
+                    .map_err(session_error)?;
+            }
+            if !sender.enqueue(ndms_instruments::PENDULUM_RESET_PHASE, 0, 1.) {
+                return Err("Pendulum reset queue is busy.".into());
             }
         }
         if recording_beat.is_some() {
@@ -1110,40 +1216,47 @@ pub(crate) fn edit_parameters(
         .transpose()?
         .unwrap_or_default();
     let sample = sampler::sample(&target, session, host);
+    let mut restart = None;
     let commands = if let Some(profile) = midi::profile(&target) {
         profile.changes(&target, &parameters, args, transport)?
     } else if eq8::supports(&target) {
         eq8::changes(&target, &parameters, args)?
     } else if sampler::supports(&target) {
         sampler::changes(&target, &parameters, &args["values"], &args["raw"], sample)?
+    } else if mosaic::supports(&target) {
+        mosaic::changes(&target, &parameters, args)?
     } else {
-        if keys::supports(&target) && !args["values"].is_null() {
-            keys::changes(&parameters, &args["values"], &args["raw"])?
-        } else {
-            parameter_changes(
-                target.has_eq3_profile(),
-                &parameters,
-                &args["values"],
-                &args["raw"],
-            )?
+        let profile = target.instrument_profile();
+        let values = &args["values"];
+        let raw = &args["raw"];
+        let mut changes = match profile {
+            Some(Profile::Keys) if !values.is_null() => keys::changes(&parameters, values, raw)?,
+            Some(Profile::Pendulum) if !values.is_null() => {
+                pendulum::changes(&parameters, values, raw)?
+            }
+            _ => parameter_changes(target.has_eq3_profile(), &parameters, values, raw)?,
+        };
+        if profile == Some(Profile::Pendulum) && pendulum::take_restart(&mut changes) {
+            restart = Some(target.address.track);
         }
-        .into_iter()
-        .map(|(index, value)| match target.address.rack {
-            Some(address) => Command::SetRackDeviceParameter {
-                rack: target.id,
-                chain: address.chain,
-                kind: address.kind,
-                slot,
-                index,
-                value,
-            },
-            None => Command::SetDeviceParameter {
-                device: target.id,
-                index,
-                value,
-            },
-        })
-        .collect::<Vec<_>>()
+        changes
+            .into_iter()
+            .map(|(index, value)| match target.address.rack {
+                Some(address) => Command::SetRackDeviceParameter {
+                    rack: target.id,
+                    chain: address.chain,
+                    kind: address.kind,
+                    slot,
+                    index,
+                    value,
+                },
+                None => Command::SetDeviceParameter {
+                    device: target.id,
+                    index,
+                    value,
+                },
+            })
+            .collect::<Vec<_>>()
     };
     let preview = session.preview(stamp, &commands).map_err(session_error)?;
     if let Some(address) = target.address.rack {
@@ -1156,7 +1269,14 @@ pub(crate) fn edit_parameters(
             transport.playing,
         );
         if !commands.is_empty() {
-            apply(session, DeviceParameterEdit { commands, preview })?;
+            apply(
+                session,
+                DeviceParameterEdit {
+                    commands,
+                    preview,
+                    restart,
+                },
+            )?;
         }
         return Ok(state);
     }
@@ -1176,21 +1296,41 @@ pub(crate) fn edit_parameters(
         ..target
     };
     let raw = !staged.has_eq3_profile()
+        && (!mosaic::supports(&staged) || args["values"].is_null())
         && (!eq8::supports(&staged) || args["values"].is_null())
         && (midi::profile(&staged).is_none()
             || (args["values"].is_null() && args["part"].is_null()))
         && (!sampler::supports(&staged) || args["values"].is_null())
-        && (!keys::supports(&staged) || args["values"].is_null());
-    let state = staged.state(
-        raw,
-        transport,
-        &[],
-        (!commands.is_empty()).then_some(document),
-        session,
-        host,
-    )?;
+        && (staged.instrument_profile().is_none() || args["values"].is_null());
+    let state = if mosaic::supports(&staged) {
+        mosaic::state(
+            &staged,
+            session,
+            document,
+            raw,
+            transport.playing,
+            false,
+            None,
+        )?
+    } else {
+        staged.state(
+            raw,
+            transport,
+            &[],
+            (!commands.is_empty()).then_some(document),
+            session,
+            host,
+        )?
+    };
     if !commands.is_empty() {
-        apply(session, DeviceParameterEdit { commands, preview })?;
+        apply(
+            session,
+            DeviceParameterEdit {
+                commands,
+                preview,
+                restart,
+            },
+        )?;
     }
     Ok(state)
 }
@@ -1216,9 +1356,6 @@ pub(super) fn edit(
     }
     if name == "set_instrument_sidechain" {
         return instrument_sidechain_edit(args, session, stamp);
-    }
-    if name == "move_device_to_track" {
-        return transfer_device(args, session, stamp);
     }
     let track = super::track_id(args)?;
     if track == TrackId::MASTER
@@ -1388,12 +1525,13 @@ pub(crate) fn sidechain_read(
     }))
 }
 
-fn transfer_device(
+pub(crate) fn transfer_device(
     args: &Value,
     session: &mut ProjectSession,
     stamp: Stamp,
+    plugins: Option<&crate::plugin_tools::PluginPublication>,
 ) -> Result<Value, String> {
-    let (source, old_track) = track_at(session, args)?;
+    let source = super::track_id(args)?;
     let kind = match args["chain"].as_str() {
         Some("audio") => DeviceKind::Audio,
         Some("midi") => DeviceKind::Midi,
@@ -1407,47 +1545,37 @@ fn transfer_device(
         .ok_or("Unknown source device")?;
     let target: TrackId = serde_json::from_value(args["targetTrackId"].clone())
         .map_err(|_| "Invalid target track id")?;
-    let track = session.track_index(target).ok_or("Unknown target track")?;
-    let chain = chain(kind);
-    let destination = &session.document().manifest()["tracks"][track];
+    let destination = device_owner(session, session.document(), target)?;
     let insert = if instrument {
         0
-    } else if args["atIndex"].is_null() || args["atIndex"] == -1 {
-        items(&destination[chain]).len()
     } else {
-        index(args, "atIndex")?
+        let end = items(&destination[chain(kind)]).len();
+        let requested = args.get("atIndex").map_or(Ok(-1), |value| {
+            value
+                .as_i64()
+                .and_then(|n| i32::try_from(n).ok())
+                .ok_or("Invalid atIndex")
+        })?;
+        usize::try_from(requested).unwrap_or(end).min(end)
     };
-    let host = match kind {
-        DeviceKind::Audio => slot as i64,
-        DeviceKind::Midi => -1000 - slot as i64,
-        DeviceKind::Instrument => -1,
-    };
-    let selected = if instrument {
-        &old_track[chain]
-    } else {
-        &old_track[chain][slot]
-    };
-    let sidechain_cleared = selected["sidechainSource"].as_u64() == Some(track as u64)
-        || items(&old_track["nestedSidechains"]).iter().any(|row| {
-            (row["host"] == host
-                || instrument && row["host"].as_i64().is_some_and(|host| host <= -100_000))
-                && row["source"].as_u64() == Some(track as u64)
-        });
-    let links_dropped = session.arp_cc_transfer_target(device).is_some();
-    let copy = args["copy"] == true;
-    session
-        .apply(
+    let result = session
+        .transfer_device(
             stamp,
-            &[Command::MoveDeviceToTrack {
-                device,
-                track: target,
-                index: insert,
-                copy,
-            }],
+            device,
+            target,
+            insert,
+            args["copy"] == true,
+            |plugin, kind| {
+                plugins.is_some_and(|catalog| {
+                    catalog.generation == stamp.generation && catalog.permits_transfer(plugin, kind)
+                })
+            },
         )
         .map_err(session_error)?;
-    Ok(json!({"index":insert,"sidechainCleared":sidechain_cleared,
-        "linksDropped":links_dropped,"sourceTrackRemoved":instrument && !copy}))
+    Ok(
+        json!({"index":insert,"sidechainCleared":result.sidechain_cleared,
+        "linksDropped":result.links_dropped,"sourceTrackRemoved":result.source_track_removed}),
+    )
 }
 
 fn instrument_sidechain_edit(
@@ -1757,13 +1885,13 @@ fn arp_transfer_reports_only_actual_cc_detachments() {
     let before = session.document().manifest().clone();
     let call = |session: &mut ProjectSession, index, copy| {
         let stamp = session.stamp();
-        edit(
-            "move_device_to_track",
+        transfer_device(
             &json!({
                 "trackId":source,"targetTrackId":target,"chain":"midi","index":index,"copy":copy
             }),
             session,
             stamp,
+            None,
         )
     };
     assert!(call(&mut session, 1, true).is_err());

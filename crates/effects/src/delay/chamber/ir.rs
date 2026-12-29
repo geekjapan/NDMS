@@ -356,7 +356,16 @@ pub fn encode_user<const N: usize>(
     Ok(bytes)
 }
 
-pub(super) fn decode(bytes: Option<&[u8]>) -> Result<Option<Source>, EffectError> {
+struct StoredIr<'a> {
+    name: &'a [u8],
+    audio: &'a [u8],
+    rate: f64,
+    count: usize,
+    frames: usize,
+    pcm: &'a [u8],
+}
+
+fn stored(bytes: Option<&[u8]>) -> Result<Option<StoredIr<'_>>, EffectError> {
     let Some(mut bytes) = bytes.filter(|bytes| !bytes.is_empty()) else {
         return Ok(None);
     };
@@ -384,11 +393,7 @@ pub(super) fn decode(bytes: Option<&[u8]>) -> Result<Option<Source>, EffectError
     let name = bytes
         .split_off(..name_len)
         .ok_or_else(|| invalid_state("truncated file name"))?;
-    let name = String::from_utf8_lossy(name).into_owned();
-    // Compare decoded audio across prepared graphs without scanning PCM in the callback.
-    use std::hash::{DefaultHasher, Hasher};
-    let mut audio = DefaultHasher::new();
-    audio.write(bytes);
+    let audio = bytes;
     let rate = f64::from(f32::from_bits(word(&mut bytes)?));
     let count = word(&mut bytes)? as usize;
     let frames = word(&mut bytes)? as usize;
@@ -398,6 +403,75 @@ pub(super) fn decode(bytes: Option<&[u8]>) -> Result<Option<Source>, EffectError
     if frames.checked_mul(count).and_then(|len| len.checked_mul(4)) != Some(bytes.len()) {
         return Err(invalid_state("length does not match sample data"));
     }
+    Ok(Some(StoredIr {
+        name,
+        audio,
+        rate,
+        count,
+        frames,
+        pcm: bytes,
+    }))
+}
+
+/// Rack editors have the stored state but no live effect observer. Read the
+/// source envelope on the control thread without materializing the full IR.
+pub struct ChamberIrPreview {
+    pub name: String,
+    pub seconds: f64,
+    pub sample_rate: f64,
+    pub channels: usize,
+    pub peaks: [f32; 256],
+}
+
+impl ChamberIrPreview {
+    pub fn builtin(index: usize) -> Option<(&'static str, &'static str, f32)> {
+        SPECS.get(index).map(|s| (s.name, s.category, s.length))
+    }
+
+    pub fn from_state(state: &[u8]) -> Result<Option<Self>, EffectError> {
+        let Some(ir) = stored(Some(state))? else {
+            return Ok(None);
+        };
+        let mut peaks = [0f32; 256];
+        let mut max = 1e-9_f32;
+        for (i, frame) in ir.pcm.chunks_exact(ir.count * 4).enumerate() {
+            let bin = i * peaks.len() / ir.frames;
+            for bytes in frame.chunks_exact(4) {
+                let amplitude = f32::from_le_bytes(bytes.try_into().unwrap()).abs();
+                if !amplitude.is_finite() {
+                    return Err(invalid_state("non-finite sample"));
+                }
+                peaks[bin] = peaks[bin].max(amplitude);
+                max = max.max(amplitude);
+            }
+        }
+        Ok(Some(Self {
+            name: String::from_utf8_lossy(ir.name).into_owned(),
+            seconds: ir.frames as f64 / ir.rate,
+            sample_rate: ir.rate,
+            channels: ir.count,
+            peaks: peaks.map(|peak| peak / max),
+        }))
+    }
+}
+
+pub(super) fn decode(bytes: Option<&[u8]>) -> Result<Option<Source>, EffectError> {
+    let Some(StoredIr {
+        name,
+        audio: source,
+        rate,
+        count,
+        frames,
+        pcm: bytes,
+    }) = stored(bytes)?
+    else {
+        return Ok(None);
+    };
+    let name = String::from_utf8_lossy(name).into_owned();
+    // Compare decoded audio across prepared graphs without scanning PCM in the callback.
+    use std::hash::{DefaultHasher, Hasher};
+    let mut audio = DefaultHasher::new();
+    audio.write(source);
     let mut channels = (0..count)
         .map(|_| Vec::with_capacity(frames))
         .collect::<Vec<_>>();

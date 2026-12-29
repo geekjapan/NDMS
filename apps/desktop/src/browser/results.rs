@@ -15,13 +15,24 @@ pub(super) fn menu_header(ui: &mut Ui, name: &str, kind: &str) {
     ui.separator();
 }
 
+const MENU_WIDTH: f32 = 44.0;
+
 pub(super) fn search(
     ui: &mut Ui,
     edit: egui::TextEdit<'_>,
     hint: &str,
-    trailing_width: f32,
+    menu: impl FnOnce(&mut Ui),
 ) -> (Rect, egui::Response) {
-    let width = ui.available_width() - trailing_width;
+    ui.horizontal(|ui| {
+        let found = search_field(ui, edit, hint);
+        menu(ui);
+        found
+    })
+    .inner
+}
+
+fn search_field(ui: &mut Ui, edit: egui::TextEdit<'_>, hint: &str) -> (Rect, egui::Response) {
+    let width = ui.available_width() - MENU_WIDTH;
     let stroke = ui.visuals().widgets.inactive.bg_stroke;
     let mut field = egui::Frame::new()
         .fill(ui.visuals().extreme_bg_color)
@@ -65,6 +76,15 @@ pub(super) fn count(ui: &mut Ui, rect: Rect, count: usize, description: &str) {
         .on_hover_text(description);
     ui.ctx()
         .accesskit_node_builder(response.id, |node| node.set_description(description));
+}
+
+pub(super) fn reserve_status(ui: &mut Ui) -> Ui {
+    let size = vec2(
+        ui.available_width(),
+        ui.text_style_height(&egui::TextStyle::Body),
+    );
+    let (_, rect) = ui.allocate_space(size);
+    ui.new_child(egui::UiBuilder::new().max_rect(rect))
 }
 
 pub(super) fn status(ui: &mut Ui, count: usize, unit: &str, plural: &str, prefix: &str) {
