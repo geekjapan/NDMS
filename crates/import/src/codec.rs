@@ -2,6 +2,7 @@
 
 use std::fs::{self, File};
 use std::io::{self, Read, Seek};
+use std::ops::ControlFlow;
 use std::path::Path;
 
 use ndms_media::{Audio, WavEncoding, WavReader};
@@ -51,80 +52,90 @@ pub struct DecodedAudio {
 pub struct DecodedChamberIr {
     pub audio: Audio,
     pub right_input: Option<Audio>,
+    /// The channel and frame counts of the whole file.
     pub metadata: AudioMetadata,
 }
 
-/// Decode a bounded Chamber source while retaining its four convolution paths in file order.
+/// Decode and cut a Chamber source like Nota's `Chamber::loadFile`.
+///
+/// Keep the first four, two or one channels in file order, from eight frames before the first
+/// sound above -60 dB of the peak, for at most 20 seconds. Channels that are not kept still count
+/// toward the peak and the first sound. `max_frames` bounds the stereo frames in the result.
 pub fn decode_chamber_ir(
     file: File,
     max_frames: usize,
     cancelled: impl Fn() -> bool,
 ) -> Result<DecodedChamberIr, ImportError> {
-    let blocks = AudioBlocks::open_channels(file, true, true)?;
-    let mut metadata = blocks.metadata();
-    if metadata.channels != 4 {
-        let decoded = decode_blocks(blocks, max_frames, cancelled)?;
-        return Ok(DecodedChamberIr {
-            audio: decoded.audio,
-            right_input: None,
-            metadata: decoded.metadata,
-        });
-    }
-    // Four-channel PCM consumes twice as much memory as a stereo source.
-    let max_frames = max_frames / 2;
-    if metadata
-        .frames
-        .is_some_and(|frames| frames > max_frames as u64)
-    {
-        return Err(ImportError::TooLarge);
-    }
-    let mut left = Vec::new();
-    let mut right = Vec::new();
-    let mut append = |frames: &[[f32; 4]]| {
+    const LEAD_FRAMES: usize = 8;
+    let check = || {
         if cancelled() {
-            return Err(io::Error::from(io::ErrorKind::Interrupted).into());
-        }
-        if frames.len() > max_frames - left.len() {
-            return Err(ImportError::TooLarge);
-        }
-        left.try_reserve(frames.len())
-            .map_err(|_| ImportError::TooLarge)?;
-        right
-            .try_reserve(frames.len())
-            .map_err(|_| ImportError::TooLarge)?;
-        for &[ll, lr, rl, rr] in frames {
-            if ![ll, lr, rl, rr].iter().all(|sample| sample.is_finite()) {
-                return Err(ImportError::InvalidAudio("non-finite sample"));
-            }
-            left.push([ll, lr]);
-            right.push([rl, rr]);
+            return Err(ImportError::from(io::Error::from(
+                io::ErrorKind::Interrupted,
+            )));
         }
         Ok(())
     };
-    let count = match blocks.source {
-        BlockSource::Wav(mut reader) => {
-            let mut block = vec![[0.0; 4]; reader.len().min(8192)];
-            let mut offset = 0;
-            while offset < reader.len() {
-                let count = reader.read_quad_frames(offset, &mut block)?;
-                append(&block[..count])?;
-                offset += count;
+
+    // The first sound depends on the peak, so read the file once for each.
+    let blocks = AudioBlocks::open_channels(file.try_clone()?, true, true)?;
+    let mut metadata = blocks.metadata();
+    let mut peak = 0.0_f32;
+    metadata.frames = Some(blocks.read_interleaved(|samples| {
+        check()?;
+        for sample in samples {
+            if !sample.is_finite() {
+                return Err(ImportError::InvalidAudio("non-finite sample"));
             }
-            offset as u64
+            peak = peak.max(sample.abs());
         }
-        BlockSource::Compressed(stream) => {
-            stream.read_samples_up_to(u64::MAX, |samples| append(samples.as_chunks::<4>().0))?
+        Ok(ControlFlow::Continue(()))
+    })?);
+    if peak <= 1e-9 {
+        return Err(ImportError::InvalidAudio("silent impulse response"));
+    }
+
+    let channels = usize::from(metadata.channels);
+    let quad = channels >= 4;
+    // Four-channel PCM consumes twice as much memory as a stereo source.
+    let max_frames = if quad { max_frames / 2 } else { max_frames };
+    let length = 20 * metadata.sample_rate as usize;
+    let mut left = Vec::new();
+    let mut right = Vec::new();
+    let mut sounding = false;
+    AudioBlocks::open_channels(file, true, false)?.read_interleaved(|samples| {
+        check()?;
+        for frame in samples.chunks_exact(channels) {
+            if left.len() == length {
+                return Ok(ControlFlow::Break(()));
+            }
+            sounding |= frame.iter().any(|sample| sample.abs() > peak * 1e-3);
+            if !sounding && left.len() == LEAD_FRAMES {
+                left.remove(0);
+                right.drain(..usize::from(quad));
+            }
+            if left.len() == max_frames || left.try_reserve(1).is_err() {
+                return Err(ImportError::TooLarge);
+            }
+            left.push([frame[0], frame[1.min(channels - 1)]]);
+            if quad {
+                right.try_reserve(1).map_err(|_| ImportError::TooLarge)?;
+                right.push([frame[2], frame[3]]);
+            }
         }
-        BlockSource::Aiff(_) => unreachable!("AIFF sources currently have at most two channels"),
-    };
-    metadata.frames = Some(count);
+        Ok(ControlFlow::Continue(()))
+    })?;
+    if left.len() < LEAD_FRAMES {
+        return Err(ImportError::InvalidAudio(
+            "impulse response is shorter than eight frames",
+        ));
+    }
     let audio = |frames| Audio {
         sample_rate: metadata.sample_rate,
         frames,
     };
     Ok(DecodedChamberIr {
         audio: audio(left),
-        right_input: Some(audio(right)),
+        right_input: quad.then(|| audio(right)),
         metadata,
     })
 }
@@ -370,7 +381,7 @@ impl AudioBlocks {
                 return stream.read_samples_up_to(max_frames, |samples| {
                     block.frames.clear();
                     append_frames(samples, self.metadata.channels, &mut block.frames)?;
-                    emit(&block)
+                    emit(&block).map(ControlFlow::Continue)
                 });
             }
         };
@@ -380,6 +391,52 @@ impl AudioBlocks {
                 .frames
                 .is_some_and(|count| count.min(max_frames) != frames)
         {
+            return Err(ImportError::InvalidAudio(
+                "missing or incomplete audio frames",
+            ));
+        }
+        Ok(frames)
+    }
+}
+
+impl AudioBlocks {
+    /// Read every channel in file order until `emit` breaks. Returns the number of frames read.
+    fn read_interleaved(
+        self,
+        mut emit: impl FnMut(&[f32]) -> Result<ControlFlow<()>, ImportError>,
+    ) -> Result<u64, ImportError> {
+        const BLOCK_SAMPLES: usize = 32_768;
+        let channels = usize::from(self.metadata.channels);
+        let mut samples = vec![0.0; BLOCK_SAMPLES / channels * channels];
+        let mut pairs = Vec::new();
+        let mut read: Box<dyn FnMut(u64, &mut [f32]) -> Result<usize, ImportError>> = match self
+            .source
+        {
+            BlockSource::Compressed(stream) => return stream.read_samples_up_to(u64::MAX, emit),
+            BlockSource::Wav(mut reader) => {
+                Box::new(move |start, out| Ok(reader.read_interleaved(start as usize, out)?))
+            }
+            BlockSource::Aiff(mut reader) => Box::new(move |start, out| {
+                pairs.resize(out.len() / channels, [0.0; 2]);
+                let count = reader.read_frames(start, &mut pairs)?;
+                for (frame, pair) in out.chunks_exact_mut(channels).zip(&pairs[..count]) {
+                    frame.copy_from_slice(&pair[..channels]);
+                }
+                Ok(count)
+            }),
+        };
+        let mut frames = 0;
+        loop {
+            let count = read(frames, &mut samples)?;
+            if count == 0 {
+                break;
+            }
+            frames += count as u64;
+            if emit(&samples[..count * channels])?.is_break() {
+                return Ok(frames);
+            }
+        }
+        if frames == 0 || self.metadata.frames.is_some_and(|total| total != frames) {
             return Err(ImportError::InvalidAudio(
                 "missing or incomplete audio frames",
             ));
@@ -604,18 +661,16 @@ impl PacketStream {
             .sample_rate
             .filter(|&rate| rate != 0)
             .ok_or(ImportError::InvalidAudio("missing sample rate"))?;
-        let channels = match params.channels.map(|channels| channels.count()) {
-            Some(1) => 1,
-            Some(2) => 2,
-            Some(4) if chamber => 4,
-            _ => {
-                return Err(ImportError::Unsupported(if chamber {
-                    "expected mono, stereo, or four-channel audio"
-                } else {
-                    "expected mono or stereo"
-                }));
-            }
+        let (limit, expected) = if chamber {
+            (8, "expected 1 to 8 channels")
+        } else {
+            (2, "expected mono or stereo")
         };
+        let channels = params
+            .channels
+            .map(|channels| channels.count() as u16)
+            .filter(|channels| (1..=limit).contains(channels))
+            .ok_or(ImportError::Unsupported(expected))?;
         // Validate MP3 trim counts before subtracting them from the encoded length.
         let delay = u64::from(params.delay.unwrap_or(0));
         let padding = u64::from(params.padding.unwrap_or(0));
@@ -664,7 +719,7 @@ impl PacketStream {
     fn read_samples_up_to(
         mut self,
         max_frames: u64,
-        mut emit: impl FnMut(&[f32]) -> Result<(), ImportError>,
+        mut emit: impl FnMut(&[f32]) -> Result<ControlFlow<()>, ImportError>,
     ) -> Result<u64, ImportError> {
         let channels = usize::from(self.metadata.channels);
         let expected = self.metadata.frames;
@@ -682,9 +737,9 @@ impl PacketStream {
                 ));
             }
             let end = next.min(max_frames);
-            emit(&samples[..(end - frames) as usize * channels])?;
+            let flow = emit(&samples[..(end - frames) as usize * channels])?;
             frames = end;
-            if frames == max_frames && expected.is_none_or(|len| len > frames) {
+            if flow.is_break() || frames == max_frames && expected.is_none_or(|len| len > frames) {
                 return Ok(frames);
             }
         }

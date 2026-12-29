@@ -4,7 +4,9 @@
 
 mod algo;
 mod ir;
-pub use ir::{ChamberIrPreview, encode_user as encode_chamber_ir};
+pub use ir::{
+    ChamberIrPreview, encode_cut as encode_cut_chamber_ir, encode_user as encode_chamber_ir,
+};
 mod kernel;
 mod rebuild;
 

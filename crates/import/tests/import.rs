@@ -116,6 +116,111 @@ fn chamber_flac_retains_both_input_pairs_and_enforces_decode_limits() {
     );
 }
 
+/// Interleaved float32 WAV with any channel count.
+fn wav(channels: u16, sample_rate: u32, samples: &[f32]) -> fs::File {
+    let mut bytes = b"RIFF".to_vec();
+    let size = samples.len() as u32 * 4;
+    bytes.extend((size + 36).to_le_bytes());
+    bytes.extend(b"WAVEfmt \x10\0\0\0\x03\0");
+    bytes.extend(channels.to_le_bytes());
+    bytes.extend(sample_rate.to_le_bytes());
+    bytes.extend((sample_rate * u32::from(channels) * 4).to_le_bytes());
+    bytes.extend((channels * 4).to_le_bytes());
+    bytes.extend(b"\x20\0data");
+    bytes.extend(size.to_le_bytes());
+    bytes.extend(samples.iter().flat_map(|sample| sample.to_le_bytes()));
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(&bytes).unwrap();
+    file
+}
+
+#[test]
+fn chamber_ir_keeps_the_first_channels_and_cuts_silence_by_all_of_them() {
+    // Chamber::loadFile (Chamber.cpp:564-608 at ea4778c2).
+    for (channels, kept) in [(1, 1), (2, 2), (3, 2), (4, 4), (5, 4), (8, 4), (256, 4)] {
+        let count = usize::from(channels);
+        let mut samples = vec![0.0; 40 * count];
+        let sample = |frame: usize, channel: usize| frame * count + channel;
+        // -60 dB of the last channel's peak is not a sound yet, but anything louder is.
+        samples[sample(3, 0)] = 0.001;
+        samples[sample(20, count - 1)] = 0.001_01;
+        samples[sample(30, 0)] = 0.25;
+        samples[sample(39, count - 1)] = -1.0;
+        let ir = decode_chamber_ir(wav(channels, 1000, &samples), 1000, || false).unwrap();
+        assert_eq!(ir.metadata.channels, channels);
+        assert_eq!(ir.metadata.frames, Some(40));
+        assert_eq!(ir.right_input.is_some(), kept == 4);
+        let pair = |first: usize| -> Vec<[f32; 2]> {
+            samples[12 * count..]
+                .chunks_exact(count)
+                .map(|frame| [first, first + 1].map(|channel| frame[channel.min(count - 1)]))
+                .collect()
+        };
+        assert_eq!(ir.audio.frames, pair(0), "{channels} channels");
+        assert_eq!(ir.audio.sample_rate, 1000);
+        if let Some(right) = ir.right_input {
+            assert_eq!(right.frames, pair(2), "{channels} channels");
+        }
+    }
+    assert!(decode_chamber_ir(wav(257, 1000, &[0.5; 2570]), 1000, || false).is_err());
+}
+
+#[test]
+fn chamber_ir_stops_at_twenty_seconds_and_needs_eight_audible_frames() {
+    let open = |channels: u16, frames: usize| {
+        let mut samples = vec![0.0; frames * usize::from(channels)];
+        if let Some(last) = samples.last_mut() {
+            *last = 0.5;
+        }
+        samples[0] = 0.25;
+        wav(channels, 1000, &samples)
+    };
+    for channels in [1, 3, 5] {
+        let ir = decode_chamber_ir(open(channels, 25_000), 40_000, || false).unwrap();
+        assert_eq!(ir.audio.frames.len(), 20_000);
+        assert_eq!(ir.metadata.frames, Some(25_000));
+        assert_eq!(
+            decode_chamber_ir(open(channels, 8), 1000, || false)
+                .unwrap()
+                .audio
+                .frames
+                .len(),
+            8
+        );
+        assert!(decode_chamber_ir(open(channels, 7), 1000, || false).is_err());
+        let silent = wav(channels, 1000, &vec![1e-9; 40 * usize::from(channels)]);
+        assert!(decode_chamber_ir(silent, 1000, || false).is_err());
+    }
+    assert!(matches!(
+        decode_chamber_ir(open(5, 25_000), 39_999, || false),
+        Err(ImportError::TooLarge)
+    ));
+    // A lost channel still fails the whole file.
+    let mut samples = [0.5; 120];
+    samples[119] = f32::NAN;
+    assert!(decode_chamber_ir(wav(3, 1000, &samples), 1000, || false).is_err());
+}
+
+#[test]
+fn chamber_flac_with_six_channels_keeps_two_pairs_in_file_order() {
+    // 40 frames of 48 kHz PCM16. The fifth channel sounds first, at frame 10.
+    let mut fixture = tempfile::tempfile().unwrap();
+    fixture
+        .write_all(include_bytes!("fixtures/chamber-six.flac"))
+        .unwrap();
+    let ir = decode_chamber_ir(fixture.try_clone().unwrap(), 128, || false).unwrap();
+    assert_eq!(ir.metadata.channels, 6);
+    let mut left = vec![[0.0; 2]; 38];
+    let mut right = left.clone();
+    left[18][0] = 0.25;
+    left[19][1] = -0.5;
+    right[20][0] = 0.125;
+    right[21][1] = -0.25;
+    assert_eq!(ir.audio.frames, left);
+    assert_eq!(ir.right_input.unwrap().frames, right);
+    assert!(ndms_import::decode_file(fixture).is_err());
+}
+
 #[test]
 fn mono_wav_keeps_first_frames_and_rejects_a_prefix_over_budget() {
     let root = tempfile::tempdir().unwrap();

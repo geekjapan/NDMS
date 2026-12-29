@@ -158,6 +158,69 @@ fn rack_chamber_quad_replaces_only_the_addressed_ir_and_replays_after_reopen() {
 }
 
 #[test]
+fn rack_chamber_keeps_the_decoded_cut_of_a_source_with_other_channels() {
+    // The first sound of the kept pair is far behind the eight-frame lead, because a channel
+    // that is not stored sounded first.
+    let mut original = RackState::empty(RackKind::Audio);
+    original.chains.push(Chain {
+        effects: vec![chamber()],
+        ..Chain::default()
+    });
+    for (channels, kept) in [(3, 2), (5, 4), (8, 4)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut song = project(tmp.path(), &original);
+        let track = song.track_id(0).unwrap();
+        let rack = song.device_id(track, DeviceKind::Audio, 0).unwrap();
+        let first = Arc::new(pulse(128, [0.5, 0.25]));
+        let second = (kept == 4).then(|| Arc::new(pulse(256, [-0.25, 1.0])));
+        let missing = second.is_none().then(|| first.clone());
+        assert!(PreparedAudio::stage_chamber_ir(first.clone(), channels, missing).is_err());
+        let ir = PreparedAudio::stage_chamber_ir(first, channels, second).unwrap();
+        assert_eq!(ir.source_channels(), channels);
+        ir.verify().unwrap();
+        let stamp = song.stamp();
+        let sampler = PreparedSampleTarget::NewTrack {
+            kind: ndms_session::SampleInstrumentKind::Sampler,
+            name: "Sampler".into(),
+        };
+        assert!(
+            song.assign_prepared_sample(stamp, sampler, ir.clone(), 60, "Sample 3")
+                .is_err()
+        );
+        let target = PreparedSampleTarget::RackChamber {
+            rack,
+            outer_chain: None,
+            chain: 0,
+            slot: 0,
+        };
+        let (after, _) = song
+            .assign_prepared_sample(stamp, target, ir, 60, "Sample 3")
+            .unwrap();
+        let check = |song: &ProjectSession| {
+            let id = song.track_id(0).unwrap();
+            let id = song.device_id(id, DeviceKind::Audio, 0).unwrap();
+            let state = song.rack_state(id).unwrap();
+            let bytes = state.chains[0].effects[0].payload.bytes().unwrap();
+            let ir = ndms_effects::ChamberIrPreview::from_state(bytes);
+            let ir = ir.unwrap().unwrap();
+            assert_eq!((ir.channels, ir.seconds), (kept, 4096. / 48000.));
+            assert!(ir.peaks[128 * 256 / 4096] >= 0.5);
+            render(song.document())
+        };
+        let pcm = check(&song);
+        assert!(pcm.iter().flatten().any(|sample| sample.abs() > 0.001));
+        let saved = tmp.path().join("saved.nota");
+        ndms_storage::save_as(song.document(), &saved).unwrap();
+        let undone = song.undo(after).unwrap();
+        assert_eq!(song.rack_state(rack).unwrap(), original);
+        song.redo(undone).unwrap();
+        assert_eq!(check(&song), pcm);
+        let reopened = ProjectSession::new(ProjectDocument::open(&saved).unwrap());
+        assert_eq!(check(&reopened), pcm);
+    }
+}
+
+#[test]
 fn rack_chamber_nested_drum_keeps_bypass_and_short_parameter_list_defaults() {
     let tmp = tempfile::tempdir().unwrap();
     let mut drum = RackState::empty(RackKind::Drum);

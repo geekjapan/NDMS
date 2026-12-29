@@ -300,7 +300,48 @@ fn invalid_state(reason: &str) -> EffectError {
     EffectError::Invalid(format!("Chamber IR state: {reason}"))
 }
 
+/// Store a user IR from a source that has no other channels. Leading silence and anything after
+/// 20 seconds are cut here.
 pub fn encode_user<const N: usize>(
+    name: &str,
+    frames: &[[f32; N]],
+    sample_rate: u32,
+    channels: u16,
+) -> Result<Vec<u8>, EffectError> {
+    let samples = || {
+        frames
+            .iter()
+            .flat_map(|frame| frame.iter().take(usize::from(channels)))
+    };
+    if samples().any(|sample| !sample.is_finite()) {
+        return Err(invalid_state("non-finite sample"));
+    }
+    let peak = samples().map(|sample| sample.abs()).fold(0.0, f32::max);
+    if peak <= 1e-9 {
+        return Err(invalid_state("silent impulse response"));
+    }
+    let start = frames
+        .iter()
+        .position(|frame| {
+            frame
+                .iter()
+                .take(usize::from(channels))
+                .any(|sample| sample.abs() > peak * 1e-3)
+        })
+        .expect("a non-silent impulse response has a threshold crossing")
+        .saturating_sub(8);
+    let frames = &frames[start..];
+    let length = frames.len().min(max_user_frames(sample_rate));
+    encode_cut(name, &frames[..length], sample_rate, channels)
+}
+
+fn max_user_frames(sample_rate: u32) -> usize {
+    (u64::from(sample_rate) * 20) as usize
+}
+
+/// Store a user IR as it is. Use this when the decoder already cut the source, because channels
+/// that are not stored also decide where the response starts.
+pub fn encode_cut<const N: usize>(
     name: &str,
     frames: &[[f32; N]],
     sample_rate: u32,
@@ -313,30 +354,17 @@ pub fn encode_user<const N: usize>(
     {
         return Err(invalid_state("invalid sample rate, channel count, or name"));
     }
-    let frames_iter = || {
-        frames
-            .iter()
-            .flat_map(|frame| &frame[..usize::from(channels)])
-    };
-    if frames_iter().any(|sample| !sample.is_finite()) {
+    if frames
+        .iter()
+        .flat_map(|frame| &frame[..usize::from(channels)])
+        .any(|sample| !sample.is_finite())
+    {
         return Err(invalid_state("non-finite sample"));
     }
-    let peak = frames_iter().map(|sample| sample.abs()).fold(0.0, f32::max);
-    if peak <= 1e-9 {
-        return Err(invalid_state("silent impulse response"));
-    }
-    let start = frames
-        .iter()
-        .position(|frame| {
-            frame[..usize::from(channels)]
-                .iter()
-                .any(|sample| sample.abs() > peak * 1e-3)
-        })
-        .expect("a non-silent impulse response has a threshold crossing")
-        .saturating_sub(8);
-    let frames = &frames[start..];
-    let length = frames.len().min((u64::from(sample_rate) * 20) as usize);
-    if length < 8 || length.saturating_mul(usize::from(channels)) > 32_000_000 {
+    let length = frames.len();
+    if !(8..=max_user_frames(sample_rate)).contains(&length)
+        || length.saturating_mul(usize::from(channels)) > 32_000_000
+    {
         return Err(invalid_state(
             "impulse response length outside supported range",
         ));
@@ -348,7 +376,7 @@ pub fn encode_user<const N: usize>(
     bytes.extend(u32::from(channels).to_le_bytes());
     bytes.extend((length as u32).to_le_bytes());
     bytes.extend(
-        frames[..length]
+        frames
             .iter()
             .flat_map(|frame| &frame[..usize::from(channels)])
             .flat_map(|sample| sample.to_le_bytes()),

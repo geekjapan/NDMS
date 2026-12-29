@@ -327,4 +327,40 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn chamber_loaders_agree_on_multichannel_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("surround.wav");
+        for (channels, kept) in [(3_u16, 2_usize), (6, 4)] {
+            let count = usize::from(channels);
+            let mut samples = vec![0.0_f32; 64 * count];
+            samples[21 * count - 1] = 1.0;
+            for channel in 0..count - 1 {
+                samples[(40 + channel) * count + channel] = -0.5;
+            }
+            let size = samples.len() as u32 * 4;
+            let mut wav = b"RIFF".to_vec();
+            wav.extend((size + 36).to_le_bytes());
+            wav.extend(b"WAVEfmt \x10\0\0\0\x03\0");
+            wav.extend(channels.to_le_bytes());
+            wav.extend(48_000_u32.to_le_bytes());
+            wav.extend((48_000 * u32::from(channels) * 4).to_le_bytes());
+            wav.extend((channels * 4).to_le_bytes());
+            wav.extend(b"\x20\0data");
+            wav.extend(size.to_le_bytes());
+            wav.extend(samples.iter().flat_map(|sample| sample.to_le_bytes()));
+            std::fs::write(&path, wav).unwrap();
+            // The device, rack and Rhythm entry points store what this returns.
+            let state = crate::instruments::rhythm::source_chamber_ir(&path).unwrap();
+            assert_eq!(state[28..32], (kept as u32).to_le_bytes());
+            assert_eq!(state[32..36], 52_u32.to_le_bytes());
+            let expected = samples[12 * count..]
+                .chunks_exact(count)
+                .flat_map(|frame| &frame[..kept])
+                .flat_map(|sample| sample.to_le_bytes())
+                .collect::<Vec<_>>();
+            assert_eq!(state[36..], expected);
+        }
+    }
 }

@@ -365,14 +365,23 @@ fn read_preview(mut reader: Preview, job: &mut Job<'_>) -> Result<(Audio, u16), 
     ))
 }
 
-fn read_candidate(
-    path: &Path,
-    job: &mut Job<'_>,
-) -> Result<(Audio, u16, Option<Audio>), AnalysisError> {
+struct CandidateAudio {
+    audio: Audio,
+    channels: u16,
+    right_input: Option<Audio>,
+    duration_sec: f64,
+}
+
+fn read_candidate(path: &Path, job: &mut Job<'_>) -> Result<CandidateAudio, AnalysisError> {
     let path = audio_path(path, true)?;
     if let Ok(reader) = Preview::open(&path) {
         let (audio, channels) = read_preview(reader, job)?;
-        return Ok((audio, channels, None));
+        return Ok(CandidateAudio {
+            duration_sec: audio.frames.len() as f64 / f64::from(audio.sample_rate),
+            audio,
+            channels,
+            right_input: None,
+        });
     }
     let invalid = AnalysisError::Audio("cannot read the selected WAV, FLAC or MP3 audio");
     let file = fs::File::open(&path).map_err(|_| invalid)?;
@@ -389,20 +398,21 @@ fn read_candidate(
     });
     job.cancellation.check()?;
     let decoded = decoded.map_err(|_| AnalysisError::Audio("cannot decode the selected audio"))?;
-    let rate = decoded.metadata.sample_rate;
-    if decoded.right_input.is_none()
-        || !(8_000..=192_000).contains(&rate)
-        || decoded.audio.frames.len() as u64 > MAX_SECONDS * u64::from(rate)
-    {
-        return Err(AnalysisError::Audio(
-            "expected four-channel audio up to 30 seconds at 8–192 kHz",
-        ));
-    }
-    Ok((
-        decoded.audio,
-        decoded.metadata.channels,
-        decoded.right_input,
-    ))
+    let metadata = decoded.metadata;
+    let rate = metadata.sample_rate;
+    let frames = metadata
+        .frames
+        .filter(|&frames| frames <= MAX_SECONDS * u64::from(rate))
+        .filter(|_| metadata.channels > 2 && (8_000..=192_000).contains(&rate))
+        .ok_or(AnalysisError::Audio(
+            "expected multichannel audio up to 30 seconds at 8–192 kHz",
+        ))?;
+    Ok(CandidateAudio {
+        audio: decoded.audio,
+        channels: metadata.channels,
+        right_input: decoded.right_input,
+        duration_sec: frames as f64 / f64::from(rate),
+    })
 }
 
 pub(super) fn selected_samples(
@@ -502,8 +512,13 @@ fn find_similar(
         if let Ok(resolved) = path.canonicalize()
             && paths.insert(resolved)
         {
-            let profile = read_candidate(path, job).and_then(|(audio, channels, right_input)| {
-                let duration_sec = audio.frames.len() as f64 / f64::from(audio.sample_rate);
+            let profile = read_candidate(path, job).and_then(|candidate| {
+                let CandidateAudio {
+                    audio,
+                    channels,
+                    right_input,
+                    duration_sec,
+                } = candidate;
                 let timbre = timbre(&audio, job)?;
                 let name = file_label(path);
                 let bytes = audio
@@ -645,4 +660,55 @@ fn chamber_quad_candidate_keeps_four_channels_for_the_owner_grant() {
         asset.chamber_right_input().unwrap().frames[0],
         [0.75, -0.25]
     );
+}
+
+#[cfg(test)]
+#[test]
+fn chamber_multichannel_candidates_keep_the_file_limits_and_the_decoded_cut() {
+    let temp = tempfile::tempdir().unwrap();
+    let anchor = temp.path().join("anchor.wav");
+    Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.125; 2]; 64],
+    }
+    .write_wav(&anchor)
+    .unwrap();
+    let candidate = temp.path().join("candidate.wav");
+    let run = |channels: u16, frames: usize| {
+        // Only the last channel sounds, 100 frames in.
+        let mut samples = vec![0.0_f32; frames * usize::from(channels)];
+        samples[101 * usize::from(channels) - 1] = 0.5;
+        fs::write(
+            &candidate,
+            crate::card_actions::float_wav(channels, 8_000, &samples),
+        )
+        .unwrap();
+        run_with_samples(
+            Operation::Similarity,
+            &anchor,
+            std::slice::from_ref(&candidate),
+            None,
+            true,
+            &mut Job {
+                cancellation: &Cancellation::default(),
+                progress: &mut |_| {},
+            },
+        )
+    };
+    for (channels, quad) in [(3, false), (5, true), (6, true)] {
+        let Ok(Output::Matches {
+            profiles, skipped, ..
+        }) = run(channels, 200_000)
+        else {
+            panic!("expected a retained {channels}-channel candidate");
+        };
+        assert_eq!((skipped, profiles.len()), (0, 1));
+        assert_eq!(profiles[0].duration_sec, 25.0);
+        let asset = profiles[0].audio.as_ref().unwrap().prepare().unwrap();
+        assert_eq!(asset.source_channels(), channels);
+        assert_eq!(asset.chamber_right_input().is_some(), quad);
+        assert_eq!(asset.audio().frames.len(), 160_000);
+        // Thirty seconds of the file, not of the cut response, is the limit.
+        assert!(run(channels, 240_001).is_err());
+    }
 }
