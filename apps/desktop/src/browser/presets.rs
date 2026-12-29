@@ -21,6 +21,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
 use super::{
+    BrowserTarget,
     library::{Preferences, normalize},
     results,
 };
@@ -626,8 +627,11 @@ impl PresetState {
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
-        session: &ProjectSession,
-        track: Option<TrackId>,
+        &BrowserTarget {
+            session,
+            selected_track: track,
+            ..
+        }: &BrowserTarget<'_>,
         (presets, preset_trash): (&[Preset], &[Preset]),
         storage_available: bool,
         preview_rows: &mut super::audition::rows::Rows,

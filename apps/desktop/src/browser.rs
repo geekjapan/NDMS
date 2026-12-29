@@ -1174,8 +1174,7 @@ impl BrowserState {
                                 self.mcp_preset_store_available() && !target.blocked;
                             self.presets.show(
                                 ui,
-                                session,
-                                selected_track,
+                                &target,
                                 (&self.preferences.presets, &self.preferences.preset_trash),
                                 storage_available,
                                 &mut preview_rows,

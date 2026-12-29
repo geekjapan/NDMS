@@ -1304,15 +1304,15 @@ fn f1659_browser_confirms_rack_replacement_and_restores_exact_bytes() {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     let mut rows = crate::browser::audition::rows::Rows::new(None);
                     let stored = (&prefs.presets[..], &prefs.preset_trash[..]);
-                    browser.show(
-                        ui,
+                    let target = crate::browser::BrowserTarget {
                         session,
-                        Some(selected),
-                        stored,
-                        false,
-                        &mut rows,
-                        |_| {},
-                    );
+                        selected_track: Some(selected),
+                        plugins: &[],
+                        plugin_visibility: &Default::default(),
+                        master_selected: false,
+                        blocked: false,
+                    };
+                    browser.show(ui, &target, stored, false, &mut rows, |_| {});
                 });
             },
         )
