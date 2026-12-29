@@ -94,6 +94,21 @@ fn sustained_switches_survive_retargeting_and_irregular_blocks() {
     }
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn symmetric_mosaic_to_spectral_tracks_the_pinned_phase_through_retargeting() {
+    // Fourth stream of fusion_switch.cpp, built with the Linux reference FFT.
+    let audio = switches(true, 64, false);
+    for (frame, expected) in [
+        (66_560, [-0.026_738_258, -0.045_190_252]),
+        (68_608, [0.000_278_820_66, -0.005_136_845_6]),
+        (70_400, [-0.108_344_94, -0.000_873_672_95]),
+        (71_040, [0.100_037_69, -0.038_347_133]),
+    ] {
+        compare(&audio[frame..=frame], &[expected], 2.0e-3);
+    }
+}
+
 #[test]
 fn fusion_graph_edit_after_idle_preserves_the_hop_clock() {
     let prepare = |algorithm| {
