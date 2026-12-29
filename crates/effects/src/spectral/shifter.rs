@@ -5,7 +5,7 @@ mod pitch;
 
 use crate::color::oversample::Oversampler;
 use crate::{
-    DeviceState, DspPrepareSpec, EffectError, Frame, MidiKey, MidiNoteKey, ProcessContext,
+    DeviceState, DspPrepareSpec, EffectError, Frame, Fused, MidiKey, MidiNoteKey, ProcessContext,
     Processor,
 };
 use pitch::Pitch;
@@ -158,7 +158,7 @@ impl<const N: usize> Hilbert<N> {
                 .iter_mut()
                 .zip(coefficients[branch])
                 .fold(input, |x, (allpass, c)| {
-                    let y = c.mul_add(x + allpass.y[1], -allpass.x[1]);
+                    let y = c.fma(x + allpass.y[1], -allpass.x[1]);
                     let y = if y.abs() < 1.0e-30 { 0.0 } else { y };
                     allpass.x = [x, allpass.x[0]];
                     allpass.y = [y, allpass.y[0]];
@@ -179,8 +179,8 @@ impl LowPass {
     fn set(&mut self, frequency: f32, q: f32, rate: f64) {
         let x = (std::f32::consts::PI * frequency / rate as f32).clamp(0.0, 1.45);
         let x2 = x * x;
-        let g = f64::from(x * (15.0 - x2) / (15.0 - 6.0 * x2));
-        let a1 = 1.0 / (1.0 + g * (g + 1.0 / f64::from(q)));
+        let g = f64::from(x * (15.0 - x2) / (-6.0_f32).fma(x2, 15.0));
+        let a1 = 1.0 / g.fma(g + 1.0 / f64::from(q), 1.0);
         let a2 = g * a1;
         self.c = [a1, a2, g * a2];
     }
@@ -189,25 +189,35 @@ impl LowPass {
         let [a1, a2, a3] = self.c;
         let [s1, s2] = self.ic;
         let v3 = f64::from(input) - s2;
-        let v1 = a1 * s1 + a2 * v3;
-        let v2 = s2 + a2 * s1 + a3 * v3;
+        let v1 = a1.fma(s1, a2 * v3);
+        let v2 = a3.fma(v3, a2.fma(s1, s2));
         self.ic = [2.0 * v1 - s1, 2.0 * v2 - s2];
         v2 as f32
     }
 }
 
 fn dc_block(x: f32, prev_x: &mut f32, prev_y: &mut f32, coef: f32) -> f32 {
-    let y = x - *prev_x + coef * *prev_y;
+    let y = coef.fma(*prev_y, x - *prev_x);
     *prev_x = x;
     *prev_y = if y.abs() < 1.0e-20 { 0.0 } else { y };
     *prev_y
 }
 
+/// `std::lerp`, which stays within its ends near `t == 1`.
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
-    if a * b <= 0.0 {
-        t * b + (1.0 - t) * a
+    if (a <= 0.0 && b >= 0.0) || (a >= 0.0 && b <= 0.0) {
+        return t.fma(b, (1.0 - t) * a);
+    }
+    if t == 1.0 {
+        return b;
+    }
+    let x = t.fma(b - a, a);
+    if (t > 1.0) == (b > a) {
+        if b < x { x } else { b }
+    } else if b > x {
+        x
     } else {
-        (b - a).mul_add(t, a)
+        b
     }
 }
 
@@ -271,7 +281,7 @@ impl Lfo {
             } else {
                 0.0
             },
-            duty: 0.01 + 0.98 * f64::from(p[19]),
+            duty: 0.98.fma(f64::from(p[19]), 0.01),
             phase: f64::from(p[21]),
             offset: if p[14] >= 0.5 { f64::from(p[24]) } else { 0.0 },
             width: p[23],
@@ -297,7 +307,7 @@ impl Lfo {
         match self.shape {
             0 => (-(TAU * x).cos()) as f32,
             1 => triangle,
-            2 => triangle * (1.5 - 0.5 * triangle * triangle),
+            2 => triangle * (-0.5 * triangle).fma(triangle, 1.5),
             3 | 4 => {
                 let levels = if self.shape == 3 { 7.0 } else { 15.0 };
                 2.0 * (0.5 * (triangle + 1.0) * levels).round() / levels - 1.0
@@ -436,7 +446,7 @@ impl Echo {
         let a = at(integer);
         let b = at(integer + 1);
         if integer == 0 {
-            return std::array::from_fn(|ch| a[ch] + t * (b[ch] - a[ch]));
+            return std::array::from_fn(|ch| t.fma(b[ch] - a[ch], a[ch]));
         }
         let before = at(integer - 1);
         let after = at(integer + 2);
@@ -444,10 +454,9 @@ impl Echo {
             let (prev, a, b, next) = (before[ch], a[ch], b[ch], after[ch]);
             let t2 = t * t;
             let t3 = t2 * t;
-            0.5 * (2.0 * a
-                + (-prev + b) * t
-                + (2.0 * prev - 5.0 * a + 4.0 * b - next) * t2
-                + (-prev + 3.0 * a - 3.0 * b + next) * t3)
+            let square = 4.0.fma(b, (-5.0_f32).fma(a, 2.0 * prev)) - next;
+            let cube = (-3.0_f32).fma(b, 3.0.fma(a, -prev)) + next;
+            0.5 * cube.fma(t3, square.fma(t2, 2.0.fma(a, (b - prev) * t)))
         })
     }
 }
@@ -583,7 +592,7 @@ impl Processor for Shifter {
         let wide = p[5] >= 0.5;
         let drive_on = mode == Mode::Ring && p[30] >= 0.5;
         let drive = 10.0_f32.powf(1.5 * p[31]);
-        let drive_gain = (1.0 + 0.18 * (drive - 1.0).max(0.0).ln_1p()).recip();
+        let drive_gain = 0.18.fma((drive - 1.0).max(0.0).ln_1p(), 1.0).recip();
         let coarse = if pitch {
             (24.0 * bipolar(p[1])).round()
         } else {
@@ -643,7 +652,7 @@ impl Processor for Shifter {
             0.001 * rate * 2000.0_f32.powf(p[9])
         }
         .clamp(1.0, 12.0 * rate);
-        let target_window = rate * (0.01 + 0.1 * p[6]);
+        let target_window = rate * 0.1.fma(p[6], 0.01);
         let env_coefficient =
             |seconds: f32| (1.0 - (-1.0 / (f64::from(seconds) * self.rate)).exp()) as f32;
         let attack = env_coefficient(0.0001 * 10_000.0_f32.powf(p[26]));
@@ -746,7 +755,7 @@ impl Processor for Shifter {
             } else {
                 release
             };
-            self.envelope += follow_coef * (env_level - self.envelope);
+            self.envelope = follow_coef.fma(env_level - self.envelope, self.envelope);
             if self.envelope < 1.0e-20 {
                 self.envelope = 0.0;
             }
@@ -756,11 +765,11 @@ impl Processor for Shifter {
                 if first && index == 0 {
                     self.wheel = key.wheel;
                 } else {
-                    self.wheel += param_smooth * (key.wheel - self.wheel);
+                    self.wheel = param_smooth.fma(key.wheel - self.wheel, self.wheel);
                 }
                 self.coarse = if let Some(note) = self.note {
-                    self.glide_note += glide * (f32::from(note) - self.glide_note);
-                    let tuned = self.glide_note + self.wheel * bend;
+                    self.glide_note = glide.fma(f32::from(note) - self.glide_note, self.glide_note);
+                    let tuned = self.wheel.fma(bend, self.glide_note);
                     if pitch {
                         tuned - 60.0
                     } else {
@@ -772,19 +781,20 @@ impl Processor for Shifter {
             } else if snap {
                 self.coarse = coarse;
             } else {
-                self.coarse += param_smooth * (coarse - self.coarse);
+                self.coarse = param_smooth.fma(coarse - self.coarse, self.coarse);
             }
-            self.mix += param_smooth * (p[32] - self.mix);
-            self.feedback += param_smooth * (p[11] * 0.98 - self.feedback);
-            self.window += param_smooth * (target_window - self.window);
-            self.delay_samples += delay_smooth * (target_delay - self.delay_samples);
+            self.mix = param_smooth.fma(p[32] - self.mix, self.mix);
+            self.feedback = param_smooth.fma(p[11].fma(0.98, -self.feedback), self.feedback);
+            self.window = param_smooth.fma(target_window - self.window, self.window);
+            self.delay_samples =
+                delay_smooth.fma(target_delay - self.delay_samples, self.delay_samples);
             let mut shifts = [0.0; 2];
             let mut mix = [0.0; 2];
             for (ch, c) in self.channels.iter_mut().enumerate() {
                 if snap {
                     c.detune = detune[ch];
                 } else {
-                    c.detune += param_smooth * (detune[ch] - c.detune);
+                    c.detune = param_smooth.fma(detune[ch] - c.detune, c.detune);
                 }
                 let cycles = if ch == 1 && lfo.spin > 0.0 {
                     self.spin_cycles
@@ -797,7 +807,7 @@ impl Processor for Shifter {
                     0.0
                 };
                 if stepped {
-                    c.lfo += lfo_smooth * (raw - c.lfo);
+                    c.lfo = lfo_smooth.fma(raw - c.lfo, c.lfo);
                 } else {
                     c.lfo = raw;
                 }
@@ -817,7 +827,7 @@ impl Processor for Shifter {
                 mix[ch] = c.shifted_mix;
             }
             self.cycles += inc;
-            self.spin_cycles += inc * (1.0 + lfo.spin);
+            self.spin_cycles = inc.fma(1.0 + lfo.spin, self.spin_cycles);
 
             let active_mix = mix[0].max(mix[1]);
             if pitch {
@@ -826,7 +836,7 @@ impl Processor for Shifter {
                 } else {
                     0.0
                 };
-                self.compensation += delay_smooth * (target - self.compensation);
+                self.compensation = delay_smooth.fma(target - self.compensation, self.compensation);
             }
             let source = if delay {
                 let compensation = if pitch { self.compensation } else { 0.0 };
@@ -858,7 +868,7 @@ impl Processor for Shifter {
                         } else {
                             let (re, im) = c.hilbert.run(f64::from(samples[ch]), PRECISION);
                             let (sin, cos) = angle.sin_cos();
-                            (re * cos - im * sin) as f32
+                            re.fma(cos, -(im * sin)) as f32
                         }
                     })
                 })
@@ -870,7 +880,7 @@ impl Processor for Shifter {
                     let (x, y) = &mut c.feedback_dc;
                     let hp = dc_block(wet[ch], x, y, fb_dc);
                     let toned = if tone_bypass { hp } else { c.tone.run(hp) };
-                    input[ch] + self.feedback * toned.tanh()
+                    self.feedback.fma(toned.tanh(), input[ch])
                 });
                 self.echo.push(feedback);
             }

@@ -2,7 +2,7 @@
 // Adapted from Nota ShifterPitchEngine. Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 use super::{LowPass, dc_block};
-use crate::Frame;
+use crate::{Frame, Fused};
 use std::f32::consts::{FRAC_1_SQRT_2, TAU};
 
 const MARGIN: f64 = 4.0;
@@ -41,8 +41,8 @@ impl History {
         let mono = 0.5 * (dry[0] + dry[1]);
         let hp = dc_block(mono, &mut self.onset_x, &mut self.onset_y, self.onset_coef);
         let magnitude = hp.abs().max(0.5 * dry[0].abs().max(dry[1].abs()));
-        self.fast += self.fast_coef * (magnitude - self.fast);
-        self.slow += self.slow_coef * (magnitude - self.slow);
+        self.fast = self.fast_coef.fma(magnitude - self.fast, self.fast);
+        self.slow = self.slow_coef.fma(magnitude - self.slow, self.slow);
         self.onset_age = (self.onset_age + 1).min(self.frames.len() as i32);
         self.refractory = (self.refractory - 1).max(0);
         if self.refractory == 0 && self.fast > 0.02 && self.fast > 2.8 * self.slow {
@@ -64,18 +64,18 @@ impl History {
             a * b * c * d1 * f * (-1.0 / 24.0),
             a * b * c * d1 * e * (1.0 / 120.0),
         ];
-        coefficients
-            .iter()
-            .enumerate()
-            .map(|(i, gain)| gain * self.at(d + i as i32 - 2)[channel])
-            .sum()
+        let at = |i: usize| self.at(d + i as i32 - 2)[channel];
+        let ends = coefficients[0].fma(at(0), coefficients[1] * at(1));
+        (2..6).fold(ends, |sum, i| coefficients[i].fma(at(i), sum))
     }
 
     fn render(&self, channel: usize, taps: Taps) -> f32 {
         let first = 0.5 - 0.5 * (TAU * taps.phase as f32).cos();
         let second = 1.0 - first;
-        first.powf(taps.exponent) * self.interpolate(channel, taps.delay[0])
-            + second.powf(taps.exponent) * self.interpolate(channel, taps.delay[1])
+        first.powf(taps.exponent).fma(
+            self.interpolate(channel, taps.delay[0]),
+            second.powf(taps.exponent) * self.interpolate(channel, taps.delay[1]),
+        )
     }
 
     fn radius(&self, window: f32) -> f32 {
