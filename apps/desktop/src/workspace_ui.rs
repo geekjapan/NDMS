@@ -3037,7 +3037,7 @@ impl Desktop {
                             self.workspace.as_ref().map(|ws| ws.session.stamp()),
                         );
                     }
-                    self.analysis.mcp_sharing(ui, server);
+                    self.analysis.mcp_sharing(ui, server, &mut self.browser);
                     if server.has_toolset("instruments")
                         && let Some(workspace) = &self.workspace
                     {

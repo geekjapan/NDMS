@@ -160,7 +160,13 @@ fn device_only_sample_loading_needs_a_separate_owner_grant() {
                 ..Default::default()
             },
             |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| owner.panel.mcp_sharing(ui, server));
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    owner.panel.mcp_sharing(
+                        ui,
+                        server,
+                        &mut crate::browser::BrowserState::default(),
+                    )
+                });
             },
         )
     };

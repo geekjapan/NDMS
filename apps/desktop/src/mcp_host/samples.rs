@@ -275,7 +275,7 @@ mod tests {
                 |ctx| {
                     CentralPanel::default().show(ctx, |ui| {
                         let server = app.mcp.server.as_mut().unwrap();
-                        app.analysis.mcp_sharing(ui, server);
+                        app.analysis.mcp_sharing(ui, server, &mut app.browser);
                         app.mcp.host.sample_sharing(
                             ui,
                             server,

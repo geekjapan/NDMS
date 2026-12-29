@@ -345,6 +345,7 @@ impl Desktop {
         self.device_editor.revoke_mcp_device_draft();
         self.revoke_mcp_recording();
         self.revoke_mcp_scene_capture();
+        self.browser.clear_mcp_sample_folders();
         self.analysis.clear_mcp();
         self.mosaic_import.revoke();
         self.downloads.clear_mcp();
@@ -488,6 +489,7 @@ impl Desktop {
             return Ok(());
         };
         let session = &workspace.session;
+        self.browser.sync_mcp_sample_folders(server)?;
         self.analysis.sync_mcp(server)?;
         self.analysis
             .sync_analysis_requests(server, session.stamp());

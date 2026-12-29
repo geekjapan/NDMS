@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Adapted from Nota SampleIndex and SampleFilter, Copyright (c) 2026 Nota DAW Team and contributors.
 
-use std::collections::BTreeMap;
+mod sharing;
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -62,6 +64,8 @@ struct Record {
 
 #[derive(Clone, Copy)]
 struct Indexed {
+    duration: f64,
+    signature: Signature,
     facts: SampleFacts,
     timbre: Timbre,
 }
@@ -92,6 +96,8 @@ impl Record {
             tail_ratio: self.tail_ratio,
         };
         Some(Indexed {
+            duration: self.duration,
+            signature: self.signature,
             facts: stats.classify(path),
             timbre: Timbre::from_values(self.timbre).ok()?,
         })
@@ -184,7 +190,8 @@ pub(super) struct Index {
     worker: Option<Worker>,
     refresh: bool,
     priority: Vec<PathBuf>,
-    skipped: usize,
+    skipped: BTreeSet<PathBuf>,
+    sharing: sharing::Sharing,
     total: usize,
     error: Option<&'static str>,
     filter: Filter,
@@ -197,7 +204,7 @@ impl Index {
             entries: self.entries.clone(),
             filter: self.filter,
             similar: self.similar.clone(),
-            skipped: self.skipped,
+            skipped: self.skipped.clone(),
             error: self.error,
             ..Self::default()
         }
@@ -213,7 +220,8 @@ impl Index {
         self.entries.clear();
         self.similar = None;
         self.error = None;
-        self.skipped = 0;
+        self.skipped.clear();
+        self.sharing.invalidate();
     }
 
     pub(super) fn pump(&mut self, ctx: &Context, library: &[Entry], state: Option<&Path>) {
@@ -243,10 +251,14 @@ impl Index {
         let Some(worker) = &self.worker else { return };
         for _ in 0..256 {
             match worker.receive.try_recv() {
-                Ok(Update::File(path, Some(item))) => {
-                    self.entries.insert(path, item);
+                Ok(Update::File(path, result)) => {
+                    self.sharing.completed(&path, result);
+                    if let Some(item) = result {
+                        self.entries.insert(path, item);
+                    } else {
+                        self.skipped.insert(path);
+                    }
                 }
-                Ok(Update::File(_, None)) => self.skipped += 1,
                 Ok(Update::Finished(saved)) => {
                     if let Some((path, _)) = self.similar.take() {
                         self.find_similar(path);
@@ -254,10 +266,12 @@ impl Index {
                     if !saved {
                         self.error = Some("Sample index could not be saved.");
                     }
+                    self.sharing.progress(false);
                     self.worker = None;
                     return;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
+                    self.sharing.progress(false);
                     self.worker = None;
                     self.error = Some("Sample analysis stopped.");
                     return;
@@ -265,6 +279,7 @@ impl Index {
                 Err(mpsc::TryRecvError::Empty) => break,
             }
         }
+        self.sharing.progress(true);
         ctx.request_repaint_after(Duration::from_millis(30));
     }
 
@@ -275,13 +290,13 @@ impl Index {
         if self.worker.is_some() {
             ui.label(theme::secondary(format!(
                 "Analysing samples… {}/{}",
-                self.entries.len() + self.skipped,
+                self.entries.len() + self.skipped.len(),
                 self.total
             )));
-        } else if self.skipped > 0 {
+        } else if !self.skipped.is_empty() {
             ui.label(theme::secondary(format!(
                 "{} samples could not be analysed",
-                self.skipped
+                self.skipped.len()
             )));
         }
     }
@@ -539,7 +554,7 @@ mod tests {
     use ndms_session::ProjectSession;
     use std::time::Instant;
 
-    fn write(path: &Path, samples: usize, phase: f32) {
+    pub(super) fn write(path: &Path, samples: usize, phase: f32) {
         Audio {
             sample_rate: 48_000,
             frames: (0..samples)
@@ -550,7 +565,7 @@ mod tests {
         .unwrap();
     }
 
-    fn finish(browser: &mut BrowserState, ctx: &Context) {
+    pub(super) fn finish(browser: &mut BrowserState, ctx: &Context) {
         let mut session = ProjectSession::new(ProjectDocument::new());
         let limit = Instant::now() + Duration::from_secs(15);
         loop {
@@ -824,7 +839,7 @@ mod tests {
             assert!(Instant::now() < limit);
             std::thread::yield_now();
         }
-        assert_eq!(idx.skipped, entries.len() - 1);
+        assert_eq!(idx.skipped.len(), entries.len() - 1);
         assert_eq!(idx.entries.keys().collect::<Vec<_>>(), vec![&file]);
         assert_eq!(load(&cache).unwrap().len(), 1);
         idx.reset();
@@ -853,3 +868,6 @@ mod tests {
         assert!(filter.matches(facts));
     }
 }
+
+#[cfg(test)]
+mod mcp_tests;
