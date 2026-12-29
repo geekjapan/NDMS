@@ -574,7 +574,10 @@ impl Desktop {
             }
             HostAction::Appearance(_) | HostAction::Theme(_) => {
                 let scene = self.mcp.host.appearance.preview_scene(self, ctx, &request);
-                self.mcp.host.appearance.submit(request, stamp, scene)
+                self.mcp
+                    .host
+                    .appearance
+                    .submit(request, stamp, scene, &self.settings)
             }
             HostAction::Analysis(_) => self
                 .analysis

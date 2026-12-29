@@ -2623,10 +2623,18 @@ impl Settings {
         }
     }
 
-    pub(crate) fn apply_stored_appearance(&mut self, ctx: &Context) {
+    pub(crate) fn themes_root(&self) -> Option<&Path> {
+        self.themes_root.as_deref()
+    }
+
+    pub(crate) fn reload_user_themes(&mut self) {
         if let Some(path) = &self.themes_root {
             self.themes = theme::user::UserThemes::scan(path);
         }
+    }
+
+    pub(crate) fn apply_stored_appearance(&mut self, ctx: &Context) {
+        self.reload_user_themes();
         self.refresh_catalog_themes(ctx);
         self.render_appearance(ctx);
     }

@@ -709,7 +709,7 @@ static TOOLS: &[Tool] = &[
         HostChange,
         "Request owner approval to end a temporary desktop theme preview."
     ),
-    tool!("save_theme", ["settings"], HostDestroy, "Request owner review to save validated standalone theme JSON to a new file.", "theme":"string","overwrite":"boolean?" = false),
+    tool!("save_theme", ["settings"], HostDestroy, "Request owner review to save a new theme. With overwrite, request confirmation to replace the same ID in the last approved file or the shared Themes folder. Does not apply it.", "theme":"string","overwrite":"boolean?" = false),
     tool!("validate_theme", ["settings"], Reference, "Validate inline theme JSON syntax, formatting, font declarations, radii, contrast and colour distance.", "theme":"string"),
     tool!(
         "get_theme_catalogue",

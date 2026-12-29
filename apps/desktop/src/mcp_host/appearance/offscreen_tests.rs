@@ -60,7 +60,14 @@ fn check_sdk_preview(accent: theme::Accent, name: &str) {
             TransportView::default(),
             |_, _| unreachable!(),
             |_, _| unreachable!(),
-            |_, request| reviews.submit(request, stamp, settings.offscreen_appearance().into()),
+            |_, request| {
+                reviews.submit(
+                    request,
+                    stamp,
+                    settings.offscreen_appearance().into(),
+                    &settings,
+                )
+            },
         );
         std::thread::sleep(Duration::from_millis(8));
     };

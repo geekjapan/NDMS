@@ -111,6 +111,146 @@ fn no_review(app: &mut Desktop) {
     assert!(app.mcp.host.appearance.pending.is_none());
 }
 
+pub(in crate::mcp_host) fn click_review(app: &mut Desktop, ctx: &Context, button: &str) {
+    use egui::accesskit::{Action, ActionRequest};
+    ctx.enable_accesskit();
+    let mut frame = |events| {
+        ctx.run(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| app.mcp_reviews(ctx),
+        )
+    };
+    let update = frame(vec![]).platform_output.accesskit_update.unwrap();
+    let target = update
+        .nodes
+        .iter()
+        .find_map(|(id, node)| (node.label() == Some(button)).then_some(*id))
+        .unwrap_or_else(|| {
+            panic!(
+                "No review button {button:?}: {:?}",
+                update
+                    .nodes
+                    .iter()
+                    .filter_map(|(_, node)| node.label())
+                    .collect::<Vec<_>>()
+            )
+        });
+    frame(vec![egui::Event::AccessKitActionRequest(ActionRequest {
+        action: Action::Click,
+        target,
+        data: None,
+    })]);
+}
+
+#[test]
+fn f2220_save_and_update_reviewed_theme_without_wearing_or_exposing_paths() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let ctx = Context::default();
+    let mut app = start(&ctx, &root, "settings", ProjectDocument::new());
+    app.mcp.host.appearance.allow_save = true;
+    let stamp = app.workspace.as_ref().unwrap().session.stamp();
+    let mut theme = theme::templates().studio.data().clone();
+    theme["id"] = json!("my-skin");
+    let path = root.join("Themes/my-skin.json");
+    let save = |app: &mut Desktop, theme: &Value, overwrite, button| {
+        let args = json!({"theme": theme.to_string(), "overwrite":overwrite});
+        let reply = call(app, &ctx, "save_theme", args, |app| {
+            if app.mcp.host.appearance.pending.is_some() {
+                click_review(app, &ctx, button);
+            }
+        });
+        assert!(!reply.to_string().contains(root.to_str().unwrap()));
+        reply
+    };
+    assert_declined(&save(&mut app, &theme, false, "Decline"));
+    assert!(!path.exists());
+    let created = result(&save(&mut app, &theme, false, "Save in Themes"));
+    assert_eq!(created["file"], "my-skin.json");
+    let original = fs::read(&path).unwrap();
+    theme["name"] = json!("Second");
+    assert_declined(&save(&mut app, &theme, true, "Decline"));
+    assert_eq!(fs::read(&path).unwrap(), original);
+    let refused = result(&save(&mut app, &theme, false, "Save in Themes"));
+    assert_eq!(refused["saved"], false);
+    assert_eq!(fs::read(&path).unwrap(), original);
+    for name in ["Second", "Third"] {
+        theme["name"] = json!(name);
+        let updated = result(&save(&mut app, &theme, true, "Replace this theme"));
+        assert_eq!(updated["file"], "my-skin.json");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap(),
+            theme
+        );
+    }
+    assert_disabled(&call(&mut app, &ctx, "list_themes", json!({}), no_review));
+    app.mcp.host.appearance.share = true;
+    let listing = result(&call(&mut app, &ctx, "list_themes", json!({}), no_review));
+    assert_eq!(listing["worn"], "ndms-studio");
+    assert_eq!(listing["themes"][2]["name"], "Third");
+    assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+    assert!(!app.workspace.as_ref().unwrap().session.can_undo());
+}
+
+#[test]
+fn f2220_only_a_matching_shared_theme_can_be_replaced_after_restart() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let dir = root.join("Themes");
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("ocean.json");
+    let mut theme = theme::templates().studio.data().clone();
+    theme["id"] = json!("ocean");
+    let original = theme.to_string();
+    fs::write(&path, &original).unwrap();
+    let ctx = Context::default();
+    let mut app = start(&ctx, &root, "settings", ProjectDocument::new());
+    app.settings.apply_stored_appearance(&ctx);
+    app.mcp.host.appearance.allow_save = true;
+    theme["name"] = json!("Updated");
+    let args = json!({"theme": theme.to_string(), "overwrite":true});
+    let replace = |app: &mut Desktop| {
+        result(&call(app, &ctx, "save_theme", args.clone(), |app| {
+            if app.mcp.host.appearance.pending.is_some() {
+                let _ = ctx.run(Default::default(), |ctx| app.mcp_reviews(ctx));
+                if app.mcp.host.appearance.pending.is_some() {
+                    click_review(app, &ctx, "Replace this theme");
+                }
+            }
+        }))["saved"]
+            .clone()
+    };
+    assert_eq!(replace(&mut app), false);
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    app.mcp.host.appearance.share = true;
+    fs::write(&path, original.replace("ocean", "different-id")).unwrap();
+    assert_eq!(replace(&mut app), false);
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        original.replace("ocean", "different-id")
+    );
+    fs::write(&path, &original).unwrap();
+    assert_eq!(replace(&mut app), true);
+    let saved = fs::read(&path).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&saved).unwrap(), theme);
+    fs::write(&path, b"changed outside the app").unwrap();
+    assert_eq!(replace(&mut app), false);
+    assert_eq!(fs::read(&path).unwrap(), b"changed outside the app");
+    #[cfg(unix)]
+    {
+        let other = root.join("other.json");
+        fs::write(&other, &saved).unwrap();
+        fs::rename(&path, root.join("changed.json")).unwrap();
+        std::os::unix::fs::symlink(&other, &path).unwrap();
+        assert_eq!(replace(&mut app), false);
+        assert!(path.is_symlink());
+        assert_eq!(fs::read(&other).unwrap(), saved);
+    }
+}
+
 #[test]
 fn live_theme_images_require_a_separate_grant_for_each_project() {
     let fixture = tempfile::tempdir().unwrap();
@@ -203,9 +343,12 @@ fn desktop_appearance_http_grants_try_on_and_offscreen_preview() {
     let accept = |app: &mut Desktop, tool, args| {
         result(&call(app, &ctx, tool, args, |app| {
             if let Some(request) = app.mcp.host.appearance.pending.take() {
-                approve(&ctx, stamp, &mut app.settings, request, |_| {
-                    panic!("unexpected save dialog")
-                });
+                app.mcp
+                    .host
+                    .appearance
+                    .approve(&ctx, stamp, &mut app.settings, request, |_| {
+                        panic!("unexpected save dialog")
+                    });
             }
         }))
     };
@@ -355,10 +498,16 @@ fn desktop_theme_save_http_requires_grant_and_preserves_existing_file() {
     let save = |app: &mut Desktop, args: Value, destination: Option<PathBuf>| {
         call(app, &ctx, "save_theme", args, |app| {
             if let Some(request) = app.mcp.host.appearance.pending.take() {
-                approve(&ctx, stamp, &mut app.settings, request, |filename| {
-                    assert_eq!(filename, "synthetic.json");
-                    destination.clone()
-                });
+                app.mcp.host.appearance.approve(
+                    &ctx,
+                    stamp,
+                    &mut app.settings,
+                    request,
+                    |filename| {
+                        assert_eq!(filename, "synthetic.json");
+                        destination.clone()
+                    },
+                );
             }
         })
     };
@@ -381,6 +530,25 @@ fn desktop_theme_save_http_requires_grant_and_preserves_existing_file() {
     assert_eq!(collision["saved"], false);
     assert!(collision["file"].is_null());
     assert_eq!(fs::read(&path).unwrap(), original);
+    let update = json!({"theme":theme.to_string(), "overwrite":true});
+    let changed = result(&save(&mut app, update.clone(), None));
+    assert_eq!(changed["saved"], true);
+    let replaced = fs::read(&path).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&replaced).unwrap(), theme);
+    app.mcp.host.appearance.allow_save = false;
+    assert_disabled(&call(
+        &mut app,
+        &ctx,
+        "save_theme",
+        update.clone(),
+        no_review,
+    ));
+    app.mcp.host.appearance.allow_save = true;
+    let refused = call(&mut app, &ctx, "save_theme", update, |app| {
+        let _ = ctx.run(Default::default(), |ctx| app.mcp_reviews(ctx));
+    });
+    assert_eq!(result(&refused)["saved"], false);
+    assert_eq!(fs::read(&path).unwrap(), replaced);
 }
 
 #[test]
@@ -665,9 +833,12 @@ fn f2220_mcp_applies_only_approved_catalog_themes_in_single_mode() {
     let stamp = app.workspace.as_ref().unwrap().session.stamp();
     let list = |app: &mut Desktop| result(&call(app, &ctx, "list_themes", json!({}), no_review));
     let approve_request = |app: &mut Desktop, request| {
-        approve(&ctx, stamp, &mut app.settings, request, |_| {
-            panic!("theme selection must stay inside the catalog")
-        });
+        app.mcp
+            .host
+            .appearance
+            .approve(&ctx, stamp, &mut app.settings, request, |_| {
+                panic!("theme selection must stay inside the catalog")
+            });
     };
     let approve_tool = |app: &mut Desktop, tool, args| {
         result(&call(app, &ctx, tool, args, |app| {
