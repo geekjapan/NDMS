@@ -31,7 +31,10 @@ pub enum InputFormat {
 pub struct AudioMetadata {
     pub format: InputFormat,
     pub sample_rate: u32,
+    /// Decoded channels: 1 or 2, or every channel for Chamber.
     pub channels: u16,
+    /// Channels in the file. Only Chamber uses more than the first two (SampleBuffer.h:65).
+    pub source_channels: u16,
     /// Playable frames after trim. A preview may not know the exact length until decode.
     /// A damaged file being imported can end before this count.
     pub frames: Option<u64>,
@@ -333,12 +336,10 @@ impl AudioBlocks {
 
     fn open_channels(file: File, chamber: bool, reading: Reading) -> Result<Self, ImportError> {
         let (file, header) = probe_source(file, reading)?;
-        let (source, metadata) = match header {
+        let (source, mut metadata) = match header {
             SourceHeader::Wav => {
                 let reader = if reading == Reading::Import {
-                    WavReader::open_import(file, chamber)?
-                } else if chamber {
-                    WavReader::open_chamber(file)?
+                    WavReader::open_import(file)?
                 } else {
                     WavReader::open(file)?
                 };
@@ -349,6 +350,7 @@ impl AudioBlocks {
                     format: InputFormat::Wav,
                     sample_rate: reader.sample_rate(),
                     channels: reader.channels(),
+                    source_channels: reader.source_channels(),
                     frames: Some(reader.len() as u64),
                     delay_frames: None,
                     padding_frames: None,
@@ -361,11 +363,14 @@ impl AudioBlocks {
                 (BlockSource::Aiff(reader), metadata)
             }
             SourceHeader::Other => {
-                let stream = PacketStream::open(file, reading, chamber)?;
+                let stream = PacketStream::open(file, reading)?;
                 let metadata = stream.metadata;
                 (BlockSource::Compressed(stream), metadata)
             }
         };
+        if chamber {
+            metadata.channels = metadata.source_channels;
+        }
         Ok(Self { source, metadata })
     }
 
@@ -403,7 +408,7 @@ impl AudioBlocks {
             BlockSource::Compressed(stream) => {
                 return stream.read_samples_up_to(max_frames, |samples| {
                     block.frames.clear();
-                    append_frames(samples, self.metadata.channels, &mut block.frames)?;
+                    append_frames(samples, self.metadata.source_channels, &mut block.frames)?;
                     emit(&block).map(ControlFlow::Continue)
                 });
             }
@@ -431,21 +436,15 @@ impl AudioBlocks {
         const BLOCK_SAMPLES: usize = 32_768;
         let channels = usize::from(self.metadata.channels);
         let mut samples = vec![0.0; BLOCK_SAMPLES / channels * channels];
-        let mut pairs = Vec::new();
         type Read = Box<dyn FnMut(u64, &mut [f32]) -> Result<usize, ImportError>>;
         let mut read: Read = match self.source {
             BlockSource::Compressed(stream) => return stream.read_samples_up_to(u64::MAX, emit),
             BlockSource::Wav(mut reader) => {
                 Box::new(move |start, out| Ok(reader.read_interleaved(start as usize, out)?))
             }
-            BlockSource::Aiff(mut reader) => Box::new(move |start, out| {
-                pairs.resize(out.len() / channels, [0.0; 2]);
-                let count = reader.read_frames(start, &mut pairs)?;
-                for (frame, pair) in out.chunks_exact_mut(channels).zip(&pairs[..count]) {
-                    frame.copy_from_slice(&pair[..channels]);
-                }
-                Ok(count)
-            }),
+            BlockSource::Aiff(mut reader) => {
+                Box::new(move |start, out| reader.read_interleaved(start, out))
+            }
         };
         let mut frames = 0;
         loop {
@@ -614,7 +613,7 @@ impl Preview {
             result => result?,
         };
         stream.decoder.reset();
-        let channels = usize::from(metadata.channels);
+        let channels = usize::from(metadata.source_channels);
         let mut next = start;
         while let Some((timestamp, samples)) = stream.next_samples()? {
             let packet_frames = samples.len() / channels;
@@ -631,7 +630,7 @@ impl Preview {
             let take = (packet_frames - skip).min(count - frames.len());
             append_frames(
                 &samples[skip * channels..(skip + take) * channels],
-                metadata.channels,
+                metadata.source_channels,
                 &mut frames,
             )?;
             if frames.len() == count {
@@ -703,7 +702,7 @@ impl ImportReader {
                 frames
             }
             BlockSource::Compressed(stream) => {
-                let channels = stream.metadata.channels;
+                let channels = stream.metadata.source_channels;
                 while self.pending.len() < count {
                     let Some((_, samples)) = stream.next_samples()? else {
                         break;
@@ -735,7 +734,7 @@ struct PacketStream {
 }
 
 impl PacketStream {
-    fn open(file: File, reading: Reading, chamber: bool) -> Result<Self, ImportError> {
+    fn open(file: File, reading: Reading) -> Result<Self, ImportError> {
         let source = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
         let format = symphonia::default::get_probe()
             .format(
@@ -758,16 +757,11 @@ impl PacketStream {
             .sample_rate
             .filter(|&rate| rate != 0)
             .ok_or(ImportError::InvalidAudio("missing sample rate"))?;
-        let (limit, expected) = if chamber {
-            (8, "expected 1 to 8 channels")
-        } else {
-            (2, "expected mono or stereo")
-        };
         let channels = params
             .channels
             .map(|channels| channels.count() as u16)
-            .filter(|channels| (1..=limit).contains(channels))
-            .ok_or(ImportError::Unsupported(expected))?;
+            .filter(|channels| (1..=8).contains(channels))
+            .ok_or(ImportError::Unsupported("expected 1 to 8 channels"))?;
         // Validate MP3 trim counts before subtracting them from the encoded length.
         let delay = u64::from(params.delay.unwrap_or(0));
         let padding = u64::from(params.padding.unwrap_or(0));
@@ -794,7 +788,8 @@ impl PacketStream {
         let metadata = AudioMetadata {
             format: kind,
             sample_rate,
-            channels,
+            channels: channels.min(2),
+            source_channels: channels,
             frames,
             delay_frames: params.delay,
             padding_frames: params.padding,
@@ -820,7 +815,7 @@ impl PacketStream {
         max_frames: u64,
         mut emit: impl FnMut(&[f32]) -> Result<ControlFlow<()>, ImportError>,
     ) -> Result<u64, ImportError> {
-        let channels = usize::from(self.metadata.channels);
+        let channels = usize::from(self.metadata.source_channels);
         let expected = self.metadata.frames;
         let import = self.import;
         // An import that has everything it was promised has no use for the rest.
@@ -881,7 +876,7 @@ impl PacketStream {
                 Err(error) => return Err(error.into()),
             };
             let spec = *decoded.spec();
-            let channels = usize::from(self.metadata.channels);
+            let channels = usize::from(self.metadata.source_channels);
             if spec.rate != self.metadata.sample_rate || spec.channels.count() != channels {
                 return Err(ImportError::Unsupported(
                     "sample rate or channel count changes midstream",
@@ -970,7 +965,7 @@ fn append_frames(
         .map_err(|_| ImportError::TooLarge)?;
     for frame in samples.chunks_exact(channels) {
         let left = frame[0];
-        let right = frame[channels - 1];
+        let right = frame[1.min(channels - 1)];
         if !left.is_finite() || !right.is_finite() {
             return Err(ImportError::InvalidAudio("non-finite sample"));
         }

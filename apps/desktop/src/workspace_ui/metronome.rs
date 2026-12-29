@@ -641,7 +641,7 @@ fn read_sound(path: &Path) -> Result<Audio, String> {
     }
     let mut preview = ndms_import::Preview::open_import(path).map_err(|error| error.to_string())?;
     let info = preview.metadata();
-    if !(1..=384_000).contains(&info.sample_rate) || !(1..=8).contains(&info.channels) {
+    if !(1..=384_000).contains(&info.sample_rate) || !(1..=8).contains(&info.source_channels) {
         return Err("Invalid click sound format".into());
     }
     let max_frames = (2 * info.sample_rate) as usize;

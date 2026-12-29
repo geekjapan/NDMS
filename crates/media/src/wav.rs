@@ -56,7 +56,7 @@ impl WaveFormat {
         usize::from(self.encoding.bytes() * self.channels)
     }
 
-    fn read(input: &mut impl Read, size: u32, chamber: bool) -> Result<Self, MediaError> {
+    fn read(input: &mut impl Read, size: u32) -> Result<Self, MediaError> {
         if size < 16 || size == 17 {
             return Err(MediaError::InvalidWav("truncated fmt chunk"));
         }
@@ -68,13 +68,8 @@ impl WaveFormat {
         let block_align = le_u16(&fmt[12..14]);
         let bits = le_u16(&fmt[14..16]);
 
-        let (limit, expected) = if chamber {
-            (256, "expected 1 to 256 channels")
-        } else {
-            (2, "expected mono or stereo")
-        };
-        if !(1..=limit).contains(&channels) {
-            return Err(MediaError::UnsupportedWav(expected));
+        if !(1..=256).contains(&channels) {
+            return Err(MediaError::UnsupportedWav("expected 1 to 256 channels"));
         }
         if sample_rate == 0 {
             return Err(MediaError::InvalidSampleRate(sample_rate));
@@ -91,12 +86,7 @@ impl WaveFormat {
                 }
                 let extension = read_bytes::<22>(input)?;
                 let valid_bits = le_u16(&extension[0..2]);
-                let channel_mask = le_u32(&extension[2..6]);
-                // Speaker positions carry no meaning for an impulse response.
-                if !chamber && channel_mask != 0 && channel_mask.count_ones() != u32::from(channels)
-                {
-                    return Err(MediaError::InvalidWav("inconsistent channel mask"));
-                }
+                // The speaker mask in between is not used: the first two channels play.
                 let guid_tail = [0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71];
                 if extension[8..] != guid_tail {
                     return Err(MediaError::UnsupportedWav("unknown extensible subformat"));
@@ -166,11 +156,7 @@ impl Rf64 {
 }
 
 impl WaveLayout {
-    fn read(
-        input: &mut (impl Read + Seek),
-        file_size: u64,
-        chamber: bool,
-    ) -> Result<Self, MediaError> {
+    fn read(input: &mut (impl Read + Seek), file_size: u64) -> Result<Self, MediaError> {
         input.seek(SeekFrom::Start(0))?;
         let header = read_bytes::<12>(input)?;
         let declared = le_u32(&header[4..8]);
@@ -218,9 +204,7 @@ impl WaveLayout {
                 return Err(MediaError::InvalidWav("truncated chunk or padding"));
             }
             match &chunk[0..4] {
-                b"fmt " if format.is_none() => {
-                    format = Some(WaveFormat::read(input, declared, chamber)?)
-                }
+                b"fmt " if format.is_none() => format = Some(WaveFormat::read(input, declared)?),
                 b"data" if format.is_some() && data.is_none() => data = Some((payload, size)),
                 b"fmt " | b"data" => {
                     return Err(MediaError::InvalidWav("unexpected fmt or data chunk"));
@@ -249,11 +233,7 @@ impl WaveLayout {
 
     /// Find the audio in a file that may be cut short, the way Nota's importer does: skip the RIFF
     /// length, stop at the first data chunk and keep the whole frames that the file still holds.
-    fn read_import(
-        input: &mut (impl Read + Seek),
-        file_size: u64,
-        chamber: bool,
-    ) -> Result<Self, MediaError> {
+    fn read_import(input: &mut (impl Read + Seek), file_size: u64) -> Result<Self, MediaError> {
         input.seek(SeekFrom::Start(0))?;
         let header = read_bytes::<12>(input)?;
         let declared = le_u32(&header[4..8]);
@@ -294,7 +274,7 @@ impl WaveLayout {
                 });
             }
             if &chunk[..4] == b"fmt " && format.is_none() {
-                format = Some(WaveFormat::read(input, declared, chamber)?);
+                format = Some(WaveFormat::read(input, declared)?);
             }
             offset = payload + u64::from(declared) + u64::from(declared % 2);
             input.seek(SeekFrom::Start(offset))?;
@@ -365,30 +345,21 @@ impl WavReader {
     }
 
     pub fn open_bounded(file: File, max_bytes: u64) -> Result<Self, MediaError> {
-        Self::open_channels(file, max_bytes, false)
-    }
-
-    /// Open an impulse-response WAV with any channel count. Read it with `read_interleaved`.
-    pub fn open_chamber(file: File) -> Result<Self, MediaError> {
-        Self::open_channels(file, u64::MAX, true)
-    }
-
-    fn open_channels(file: File, max_bytes: u64, chamber: bool) -> Result<Self, MediaError> {
         let file_size = file.metadata()?.len();
         if file_size > max_bytes {
             return Err(MediaError::TooLarge);
         }
         let mut input = BufReader::new(file);
-        let layout = WaveLayout::read(&mut input, file_size, chamber)?;
+        let layout = WaveLayout::read(&mut input, file_size)?;
         Ok(Self { input, layout })
     }
 
     /// Open a file the user is importing. A cut or mislabelled file yields the whole frames before
     /// its end. Project assets require an exact extent, so they use the other constructors.
-    pub fn open_import(file: File, chamber: bool) -> Result<Self, MediaError> {
+    pub fn open_import(file: File) -> Result<Self, MediaError> {
         let file_size = file.metadata()?.len();
         let mut input = BufReader::new(file);
-        let layout = WaveLayout::read_import(&mut input, file_size, chamber)?;
+        let layout = WaveLayout::read_import(&mut input, file_size)?;
         Ok(Self { input, layout })
     }
 
@@ -401,7 +372,13 @@ impl WavReader {
         self.layout.format.sample_rate
     }
 
+    /// 1 or 2. Of a file with more channels the first two play (SampleBuffer.h:65).
     pub fn channels(&self) -> u16 {
+        self.source_channels().min(2)
+    }
+
+    /// Every channel in the file. [`Self::read_interleaved`] reads them all.
+    pub fn source_channels(&self) -> u16 {
         self.layout.format.channels
     }
 
@@ -425,9 +402,6 @@ impl WavReader {
 
     /// Decode at most `out.len()` frames, leaving any tail after EOF untouched.
     pub fn read_frames(&mut self, start: usize, out: &mut [[f32; 2]]) -> Result<usize, MediaError> {
-        if self.channels() > 2 {
-            return Err(MediaError::UnsupportedWav("expected mono or stereo"));
-        }
         let length = self.layout.frames.saturating_sub(start).min(out.len());
         if length != 0 {
             let mut frames = out.iter_mut();
@@ -547,8 +521,8 @@ impl Audio {
         size: u64,
         limit: Option<u64>,
     ) -> Result<(Self, u16), MediaError> {
-        let layout = WaveLayout::read(&mut input, size, false)?;
-        let channels = layout.format.channels;
+        let layout = WaveLayout::read(&mut input, size)?;
+        let channels = layout.format.channels.min(2);
         let decoded_bytes = (layout.frames as u64)
             .checked_mul(u64::from(channels) * size_of::<f32>() as u64)
             .ok_or(MediaError::TooLarge)?;

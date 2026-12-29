@@ -186,7 +186,7 @@ impl Job {
         if let Ok(file) = File::open(path)
             && let Ok(copy) = file.try_clone()
             && let Ok(wav) = WavReader::open(copy)
-            && decoded_bytes(wav.len(), wav.channels()) > DEFAULT_THRESHOLD as u64
+            && decoded_bytes(wav.len(), wav.source_channels()) > DEFAULT_THRESHOLD as u64
         {
             let total = wav.len();
             if total > MAX_FRAMES {
@@ -199,6 +199,7 @@ impl Job {
                 frames: Some(total as u64),
                 sample_rate: wav.sample_rate(),
                 channels: wav.channels(),
+                source_channels: wav.source_channels(),
             };
             return Some(Self {
                 source: None,

@@ -191,7 +191,7 @@ impl<'a> AudioLoader<'a> {
                 let file = File::open(&path).map_err(|error| decode(error.into()))?;
                 let metadata = file.try_clone().map_err(|error| decode(error.into()))?;
                 let reader = WavReader::open(metadata).map_err(decode)?;
-                let decoded_bytes = reader.len() as u64 * u64::from(reader.channels()) * 4;
+                let decoded_bytes = reader.len() as u64 * u64::from(reader.source_channels()) * 4;
                 let threshold = match policy {
                     StreamingPolicy::Auto { threshold_bytes } => {
                         (threshold_bytes > 0).then_some(threshold_bytes)
