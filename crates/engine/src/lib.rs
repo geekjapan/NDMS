@@ -1578,6 +1578,23 @@ impl Renderer {
         );
     }
 
+    /// Hand over the click of the next stopped frames, for a device that counts in or previews a
+    /// meter. It runs ahead of the Main devices and fader like Nota's (RenderBlockLoop.cpp
+    /// 644-649). Up to [`MIX_FRAMES`] frames take no allocation.
+    pub fn queue_stopped_click(&mut self, destination: ClickDestination, click: &[Frame]) {
+        match destination {
+            ClickDestination::Main => self.queue_stopped_buses(click, &[]),
+            ClickDestination::Cue => self.queue_stopped_buses(&[], click),
+            ClickDestination::Both => self.queue_stopped_buses(click, click),
+        }
+    }
+
+    /// Like [`Self::queue_stopped_click`], with the Main and Cue parts apart. The Cue part comes
+    /// before the Cue level.
+    pub fn queue_stopped_buses(&mut self, main: &[Frame], cue: &[Frame]) {
+        self.stopped_click.fill(main, cue);
+    }
+
     pub fn click_sounds(&self) -> &ClickSounds {
         &self.click_sounds
     }

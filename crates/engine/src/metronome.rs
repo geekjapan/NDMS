@@ -142,20 +142,17 @@ impl HostClick {
             .metronome
             .as_mut()
             .expect("the renderer returned the click");
-        self.stopped.destination = metronome.destination;
-        self.stopped.pcm.clear();
-        self.stopped.taken = 0;
+        self.stopped.clear();
         for _ in 0..frames {
             if let Some(accent) = pulse() {
                 metronome
                     .voice
                     .trigger(accent, metronome.rate, &self.sounds);
             }
-            self.stopped.pcm.push(metronome.voice.frame(
-                metronome.rate,
-                metronome.gain,
-                &self.sounds,
-            ));
+            let click = metronome
+                .voice
+                .frame(metronome.rate, metronome.gain, &self.sounds);
+            self.stopped.push(metronome.destination, click);
         }
     }
 
@@ -189,23 +186,65 @@ impl HostClick {
     }
 }
 
+/// The click of the next stopped frames, for Main and for Cue.
 #[derive(Default)]
 pub(crate) struct StoppedClick {
-    pcm: Vec<Frame>,
+    buses: [Vec<Frame>; 2],
     taken: usize,
-    destination: ClickDestination,
 }
 
 impl StoppedClick {
+    /// Room for the frames that a device hands over at once.
+    pub(crate) fn with_room() -> Self {
+        Self {
+            buses: std::array::from_fn(|_| Vec::with_capacity(MIX_FRAMES)),
+            taken: 0,
+        }
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
-        self.taken == self.pcm.len()
+        self.taken == self.buses[0].len()
+    }
+
+    fn clear(&mut self) {
+        self.buses.iter_mut().for_each(Vec::clear);
+        self.taken = 0;
+    }
+
+    pub(crate) fn push(&mut self, destination: ClickDestination, click: Frame) {
+        let [main, cue] = &mut self.buses;
+        main.push(if destination == ClickDestination::Cue {
+            [0.0; 2]
+        } else {
+            click
+        });
+        cue.push(if destination == ClickDestination::Main {
+            [0.0; 2]
+        } else {
+            click
+        });
+    }
+
+    /// Replace the frames. The shorter bus stays silent to the end of the longer one.
+    pub(crate) fn fill(&mut self, main: &[Frame], cue: &[Frame]) {
+        self.clear();
+        let frames = main.len().max(cue.len());
+        for (bus, click) in self.buses.iter_mut().zip([main, cue]) {
+            bus.extend_from_slice(click);
+            bus.resize(frames, [0.0; 2]);
+        }
     }
 
     pub(crate) fn take(&mut self, frames: usize) -> Option<AuxInput<'_>> {
-        let end = self.taken + frames;
-        let pcm = self.pcm.get(self.taken..end)?;
-        self.taken = end;
-        Some(aux(pcm, self.destination))
+        let range = self.taken..self.taken + frames;
+        let main = self.buses[0].get(range.clone())?;
+        let cue = self.buses[1].get(range.clone())?;
+        self.taken = range.end;
+        Some(AuxInput {
+            main: Some(main),
+            cue: Some(cue),
+            main_gain: None,
+        })
     }
 }
 

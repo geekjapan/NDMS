@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64};
 pub use ndms_engine::SessionMeter;
 #[cfg(unix)]
 use ndms_engine::workgroup::AudioUnitWorkgroups;
-use ndms_engine::{HardwareMonitorRoute, MonitorSource, NodeId, Renderer, SceneError};
+use ndms_engine::{HardwareMonitorRoute, MIX_FRAMES, MonitorSource, NodeId, Renderer, SceneError};
 use rtrb::{Consumer, Producer, RingBuffer};
 use session::{Command as SessionCommand, SessionAudio, SessionControl};
 
@@ -38,6 +38,16 @@ pub use session::{
 const GRAPH_QUEUE_CAPACITY: usize = 4;
 const GRAPH_PAGE_WAIT_BLOCKS: u8 = 32;
 const SCRATCH_FRAMES: usize = 128;
+
+/// The click that a stopped graph plays, handed over in the buffers of the callback.
+#[derive(Clone, Copy)]
+enum StoppedClick {
+    None,
+    /// The Main buffer holds it for this destination.
+    To(ndms_engine::ClickDestination),
+    /// Each buffer holds its own part.
+    Buses,
+}
 
 /// Project generation and revision, ordered by generation first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -2856,7 +2866,6 @@ impl AudioEndpoint {
     ) {
         let graph = self.active.as_ref().expect("active graph");
         let (stamp, position) = (graph.stamp, graph.renderer.position());
-        let has_track_monitor = source.is_some();
         let prefix_len = self.count_in.prefix_len(frames.len());
         if !frames.is_empty()
             && self.count_in.is_active()
@@ -2895,29 +2904,30 @@ impl AudioEndpoint {
                 }
                 return;
             }
-            if let Some((destination, gain)) = click_output {
-                use ndms_engine::ClickDestination;
-                let cue_gain = graph.renderer.cue_gain();
-                for (index, frame) in prefix.iter_mut().enumerate() {
-                    *frame = frame.map(|sample| sample * gain);
-                    if destination != ClickDestination::Main
-                        && let Some(cue) = &mut cue_prefix
-                    {
-                        cue[index] = frame.map(|sample| sample * cue_gain);
+            // The count-in replaces the metronome ahead of the Main devices, pan and fader, and
+            // the stopped tracks play on (RenderBlockLoop.cpp 621-649).
+            let click = match click_output {
+                Some((destination, gain)) => {
+                    for frame in prefix.iter_mut() {
+                        *frame = frame.map(|sample| sample * gain);
                     }
-                    if destination == ClickDestination::Cue {
-                        *frame = [0.0; 2];
-                    }
+                    StoppedClick::To(destination)
                 }
-            }
-            if has_track_monitor
-                || (boundary.is_some()
-                    && self
-                        .active
-                        .as_ref()
-                        .is_some_and(|graph| graph.renderer.has_live_preview()))
-            {
-                self.mix_count_in_preview(prefix, cue_prefix, source.as_deref_mut());
+                None => StoppedClick::Buses,
+            };
+            let clicked = self.render_stopped(
+                prefix,
+                cue_prefix.as_deref_mut(),
+                source.as_deref_mut(),
+                click,
+            );
+            if !clicked {
+                prefix.fill([0.0; 2]);
+                tail.fill([0.0; 2]);
+                for cue in cue_prefix.into_iter().chain(cue_tail) {
+                    cue.fill([0.0; 2]);
+                }
+                return;
             }
             sanitize_and_measure(prefix, peak);
             if let Some(hook) = monitor.as_deref_mut() {
@@ -2966,43 +2976,6 @@ impl AudioEndpoint {
         }
     }
 
-    fn mix_count_in_preview(
-        &mut self,
-        main: &mut [[f32; 2]],
-        mut cue: Option<&mut [[f32; 2]]>,
-        mut source: Option<&mut MonitorSource<'_>>,
-    ) {
-        let mut live = [[0.0; 2]; SCRATCH_FRAMES];
-        let mut live_cue = [[0.0; 2]; SCRATCH_FRAMES];
-        for (chunk, frames) in main.chunks_mut(SCRATCH_FRAMES).enumerate() {
-            let live = &mut live[..frames.len()];
-            let cue = cue.as_deref_mut().map(|cue| {
-                let start = chunk * SCRATCH_FRAMES;
-                &mut cue[start..start + frames.len()]
-            });
-            let live_cue = &mut live_cue[..frames.len()];
-            if !self.run_renderer(|renderer, _, _, _| {
-                renderer.process_live_preview_with_track_monitor(
-                    live,
-                    cue.as_ref().map(|_| &mut *live_cue),
-                    source.as_deref_mut(),
-                );
-            }) {
-                return;
-            }
-            for (output, live) in frames.iter_mut().zip(live) {
-                output[0] += live[0];
-                output[1] += live[1];
-            }
-            if let Some(cue) = cue {
-                for (output, live) in cue.iter_mut().zip(live_cue) {
-                    output[0] += live[0];
-                    output[1] += live[1];
-                }
-            }
-        }
-    }
-
     fn render_transport(
         &mut self,
         frames: &mut [[f32; 2]],
@@ -3010,75 +2983,126 @@ impl AudioEndpoint {
         peak: &mut [f32; 2],
         source: Option<&mut MonitorSource<'_>>,
     ) {
-        let playing = self.playing;
-        let render_stamp = self.active.as_ref().expect("active graph").render_stamp;
-        if self.faulted
-            || !self.shared.control_alive.load(Acquire)
-            || !self.run_renderer(|renderer, session, stamp, bus| {
-                let position = renderer.position();
-                let faulted = renderer.faulted();
-                if playing {
-                    let writer = if frames.is_empty() {
-                        None
-                    } else {
-                        bus.writer(render_stamp, position, faulted, |(stamp, id)| {
-                            session.capture_slots(renderer, stamp, Some(id));
-                        })
-                    };
-                    let emit = session.performance(stamp);
-                    if let Some(writer) = writer {
-                        if !writer.render(renderer, frames, cue.as_deref_mut(), emit, source) {
-                            frames.fill([0.0; 2]);
-                            if let Some(cue) = cue.as_deref_mut() {
-                                cue.fill([0.0; 2]);
-                            }
-                        }
-                    } else if cue.is_some() || source.is_some() {
-                        if renderer
-                            .process_device_with_track_monitor(
-                                frames,
-                                cue.as_deref_mut(),
-                                |_, _, _| {},
-                                emit,
-                                source,
-                            )
-                            .is_err()
-                        {
-                            frames.fill([0.0; 2]);
-                            if let Some(cue) = cue.as_deref_mut() {
-                                cue.fill([0.0; 2]);
-                            }
-                        }
-                    } else {
-                        renderer.process_with_session_observer(frames, emit);
-                    }
-                } else {
-                    renderer.process_live_preview_with_track_monitor(
-                        frames,
-                        cue.as_deref_mut(),
-                        source,
-                    );
-                }
-                if !faulted && renderer.faulted() {
-                    session.render_fault(stamp, position);
-                }
-            })
-        {
+        let rendered = if self.faulted || !self.shared.control_alive.load(Acquire) {
+            false
+        } else if self.playing {
+            self.render_playing(frames, cue.as_deref_mut(), source)
+        } else {
+            let graph = self.active.as_ref().expect("active graph");
+            let click = if self.count_in.is_active() || graph.renderer.faulted() {
+                None
+            } else {
+                self.click.render(&graph.renderer, frames)
+            };
+            let click = click.map_or(StoppedClick::None, StoppedClick::To);
+            self.render_stopped(frames, cue.as_deref_mut(), source, click)
+        };
+        if !rendered {
             frames.fill([0.0; 2]);
             if let Some(cue) = cue {
                 cue.fill([0.0; 2]);
             }
             return;
         }
-
-        if !playing
-            && !self.count_in.is_active()
-            && let Some(graph) = &self.active
-            && !graph.renderer.faulted()
-        {
-            self.click.render(&graph.renderer, frames, cue);
-        }
         sanitize_and_measure(frames, peak);
+    }
+
+    /// Run the stopped graph. `main`, and `cue` for [`StoppedClick::Buses`], bring the click in
+    /// and take the output.
+    fn render_stopped(
+        &mut self,
+        main: &mut [[f32; 2]],
+        mut cue: Option<&mut [[f32; 2]]>,
+        mut source: Option<&mut MonitorSource<'_>>,
+        click: StoppedClick,
+    ) -> bool {
+        // The graph has room for one mix block of the click.
+        let block = match click {
+            StoppedClick::None => main.len(),
+            _ => MIX_FRAMES,
+        };
+        let end = main.len();
+        let mut start = 0;
+        loop {
+            let range = start..end.min(start + block);
+            start = range.end;
+            let main = &mut main[range.clone()];
+            let mut cue = cue.as_deref_mut().map(|cue| &mut cue[range]);
+            let rendered = self.run_renderer(|renderer, session, stamp, _| {
+                match click {
+                    StoppedClick::None => {}
+                    StoppedClick::To(destination) => {
+                        renderer.queue_stopped_click(destination, main);
+                    }
+                    StoppedClick::Buses => {
+                        renderer.queue_stopped_buses(main, cue.as_deref().unwrap_or_default());
+                    }
+                }
+                let position = renderer.position();
+                let faulted = renderer.faulted();
+                renderer.process_live_preview_with_track_monitor(
+                    main,
+                    cue.as_deref_mut(),
+                    source.as_deref_mut(),
+                );
+                if !faulted && renderer.faulted() {
+                    session.render_fault(stamp, position);
+                }
+            });
+            if !rendered || start == end {
+                return rendered;
+            }
+        }
+    }
+
+    fn render_playing(
+        &mut self,
+        frames: &mut [[f32; 2]],
+        mut cue: Option<&mut [[f32; 2]]>,
+        source: Option<&mut MonitorSource<'_>>,
+    ) -> bool {
+        let render_stamp = self.active.as_ref().expect("active graph").render_stamp;
+        self.run_renderer(|renderer, session, stamp, bus| {
+            let position = renderer.position();
+            let faulted = renderer.faulted();
+            let writer = if frames.is_empty() {
+                None
+            } else {
+                bus.writer(render_stamp, position, faulted, |(stamp, id)| {
+                    session.capture_slots(renderer, stamp, Some(id));
+                })
+            };
+            let emit = session.performance(stamp);
+            if let Some(writer) = writer {
+                if !writer.render(renderer, frames, cue.as_deref_mut(), emit, source) {
+                    frames.fill([0.0; 2]);
+                    if let Some(cue) = cue.as_deref_mut() {
+                        cue.fill([0.0; 2]);
+                    }
+                }
+            } else if cue.is_some() || source.is_some() {
+                if renderer
+                    .process_device_with_track_monitor(
+                        frames,
+                        cue.as_deref_mut(),
+                        |_, _, _| {},
+                        emit,
+                        source,
+                    )
+                    .is_err()
+                {
+                    frames.fill([0.0; 2]);
+                    if let Some(cue) = cue.as_deref_mut() {
+                        cue.fill([0.0; 2]);
+                    }
+                }
+            } else {
+                renderer.process_with_session_observer(frames, emit);
+            }
+            if !faulted && renderer.faulted() {
+                session.render_fault(stamp, position);
+            }
+        })
     }
 
     fn run_renderer(

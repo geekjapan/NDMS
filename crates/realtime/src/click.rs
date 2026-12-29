@@ -205,21 +205,18 @@ impl Audio {
         }
     }
 
+    /// Write the next frames of a running preview over `frames`. Returns where they go.
     pub(super) fn render(
         &mut self,
         renderer: &Renderer,
-        main: &mut [[f32; 2]],
-        mut cue: Option<&mut [[f32; 2]]>,
-    ) {
-        let Some((_, pattern)) = self.pattern else {
-            return;
-        };
+        frames: &mut [[f32; 2]],
+    ) -> Option<ClickDestination> {
+        let (_, pattern) = self.pattern?;
         let rate = renderer.sample_rate();
         let (destination, gain) = self.output(renderer);
-        let cue_gain = renderer.cue_gain();
         let sounds = renderer.click_sounds();
         let phase_step = pattern.bpm / (60.0 * rate * pattern.beats_per_bar);
-        for (index, frame) in main.iter_mut().enumerate() {
+        for frame in frames.iter_mut() {
             let step =
                 ((self.phase * f64::from(pattern.pulses) + 1e-9) as u32).min(pattern.pulses - 1);
             if self.last != Some(step) {
@@ -227,22 +224,13 @@ impl Audio {
                 self.last = Some(step);
                 self.shared.step.store(step + 1, Release);
             }
-            let [left, right] = self.voice.frame(rate, gain, sounds);
-            if destination != ClickDestination::Cue {
-                frame[0] += left;
-                frame[1] += right;
-            }
-            if destination != ClickDestination::Main
-                && let Some(cue) = &mut cue
-            {
-                cue[index][0] += left * cue_gain;
-                cue[index][1] += right * cue_gain;
-            }
+            *frame = self.voice.frame(rate, gain, sounds);
             self.phase += phase_step;
             if self.phase >= 1.0 - 1e-10 {
                 self.phase = (self.phase - 1.0).max(0.0).fract();
                 self.last = None;
             }
         }
+        Some(destination)
     }
 }
