@@ -20,7 +20,7 @@ use super::{
 };
 
 mod grain;
-use grain::GrainInput;
+pub(crate) use grain::GrainInput;
 pub use grain::{GrainSample, GrainSource};
 mod rack;
 pub(super) use rack::apply as apply_rack;

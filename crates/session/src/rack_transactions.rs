@@ -200,6 +200,12 @@ pub enum RackEdit {
         source: crate::preset::GrainSource,
     },
     #[serde(skip)]
+    LoadGrainSample {
+        chain: usize,
+        sample: crate::preset::GrainSample,
+        source: Option<crate::preset::GrainSource>,
+    },
+    #[serde(skip)]
     LoadMosaicPreset {
         chain: usize,
         preset: crate::PreparedFactoryMosaicPreset,
@@ -539,7 +545,16 @@ pub(crate) fn apply(
             sampler::apply(rack, *chain, *root, program.as_ref(), values)?
         }
         RackEdit::LoadGrainSource { chain, source } => {
-            return grain::load(batch, position, rack, outer_chain, *chain, *source);
+            let input = crate::preset::GrainInput::Factory(*source);
+            return grain::load(batch, position, rack, outer_chain, *chain, input);
+        }
+        RackEdit::LoadGrainSample {
+            chain,
+            sample,
+            source,
+        } => {
+            let input = crate::preset::GrainInput::Embedded(sample, *source);
+            return grain::load(batch, position, rack, outer_chain, *chain, input);
         }
         RackEdit::LoadMosaicPreset { chain, preset } => {
             reset_slots = preset.install_in_rack(batch, position, rack, *chain)?;
