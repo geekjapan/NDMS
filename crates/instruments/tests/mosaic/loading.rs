@@ -12,6 +12,50 @@ use super::fixtures::{RATE, open, sample, track};
 use crate::{SOUNDFONT, state};
 
 #[test]
+fn waveform_uses_live_pcm_only_until_the_project_file_changes() {
+    use ndms_instruments::{MosaicWaveformSource, read_mosaic_zone_sample};
+    let bundle = tempfile::tempdir().unwrap();
+    let path = bundle.path().join("tone.wav");
+    sample(&path);
+    let doc = open(bundle.path(), &json!({"kind":17}), &[]);
+    let text = "file tone.wav\nzone f=0\n";
+    let waveform = || {
+        read_mosaic_zone_sample(&doc, text, &serde_json::Value::Null, 0)
+            .unwrap()
+            .unwrap()
+            .source
+    };
+    assert!(matches!(waveform(), MosaicWaveformSource::Wav(_)));
+    let live = read_mosaic_program(&doc, text).unwrap();
+    assert!(matches!(waveform(), MosaicWaveformSource::Audio(audio)
+        if Arc::ptr_eq(&audio, &live.zone(0).unwrap().audio)));
+    fs::write(path, b"changed").unwrap();
+    assert!(matches!(waveform(), MosaicWaveformSource::Wav(_)));
+}
+
+#[test]
+fn replacing_a_cache_hit_while_the_second_sample_loads_aborts_publication() {
+    let bundle = tempfile::tempdir().unwrap();
+    let path = bundle.path().join("tone.wav");
+    sample(&path);
+    sample(&bundle.path().join("second.wav"));
+    let instrument = json!({"kind":17,"state":"plugin-states/device.bin"});
+    let text = "file tone.wav\nfile second.wav\nzone f=0\nzone f=1\n";
+    let doc = open(bundle.path(), &instrument, &state(&[], text));
+    let live = read_mosaic_program(&doc, "file tone.wav\nzone f=0\n").unwrap();
+    let loader = ndms_instruments::MosaicLoader::new(Arc::default(), move |_, progress| {
+        if progress.files_done == 1 {
+            fs::write(&path, b"changed").unwrap();
+        }
+    });
+    assert!(matches!(
+        loader.prepare_track(&doc, &track(instrument), 0, RATE.into()),
+        Err(InstrumentError::Invalid(_))
+    ));
+    assert_eq!(live.zone(0).unwrap().audio.frames.len(), 2048);
+}
+
+#[test]
 fn cached_references_finish_first_and_cancelling_skips_the_unread_file() {
     use ndms_instruments::{MosaicAddress, MosaicLoader};
     use std::sync::{

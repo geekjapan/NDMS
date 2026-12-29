@@ -179,6 +179,7 @@ pub(super) fn read(
         error: None,
     };
     let mut granted = BTreeMap::new();
+    let mut versions = BTreeMap::new();
     let mut shares = BTreeMap::new();
     let mut sources = BTreeMap::<MosaicSourceKey, (Vec<usize>, Option<Pcm>)>::new();
     for (slot, source) in references.into_iter().enumerate() {
@@ -209,23 +210,19 @@ pub(super) fn read(
                 state.progress.files_done += 1;
                 continue;
             };
-            let metadata = match granted.get(&path) {
-                Some(file) if source.index >= 0 => file.metadata()?,
-                _ => std::fs::metadata(&path)?,
+            let metadata = match versions.entry(path.clone()) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(match granted.get(&path) {
+                        Some(file) if source.index >= 0 => file.metadata()?,
+                        _ => std::fs::metadata(&path)?,
+                    })
+                }
             };
-            let is_font = source.index >= 0;
-            if is_font {
+            if source.index >= 0 {
                 *shares.entry(path.clone()).or_insert(0_u64) += 1;
             }
-            MosaicSourceKey {
-                canonical_path: path,
-                font_sample: source.index.max(-1),
-                pre_frames: if is_font { source.pre } else { 0 },
-                post_frames: if is_font { source.post } else { 0 },
-                disk_bytes: metadata.len(),
-                modified: metadata.modified().ok(),
-                identity: cache::Identity::disk(&metadata),
-            }
+            source.disk_key(path, metadata)
         };
         sources
             .entry(key)
@@ -292,6 +289,16 @@ pub(super) fn read(
     let state = batch.state.into_inner().unwrap();
     if let Some(error) = state.error {
         return Err(error);
+    }
+    // A hit may have been replaced while a slower file was still decoding.
+    for asset in state.files.iter().flatten() {
+        if let Some((loader, _)) = loading {
+            loader.check()?;
+        }
+        let path = &asset.key.canonical_path;
+        if versions.remove(path).is_some() {
+            asset.key.verify(std::fs::metadata(path)?)?;
+        }
     }
     if let Some((loader, _)) = loading {
         loader.check()?;

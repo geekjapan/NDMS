@@ -234,6 +234,18 @@ struct Reference {
 }
 
 impl Reference {
+    fn disk_key(&self, path: PathBuf, metadata: &std::fs::Metadata) -> MosaicSourceKey {
+        MosaicSourceKey {
+            canonical_path: path,
+            font_sample: self.index.max(-1),
+            pre_frames: if self.index >= 0 { self.pre } else { 0 },
+            post_frames: if self.index >= 0 { self.post } else { 0 },
+            disk_bytes: metadata.len(),
+            modified: metadata.modified().ok(),
+            identity: cache::Identity::disk(metadata),
+        }
+    }
+
     fn name<'a>(&'a self, samples: &'a Value) -> Result<&'a str, InstrumentError> {
         if let Some(slot) = bundle_sample_index(&self.reference)? {
             samples
@@ -567,10 +579,15 @@ impl Program {
             }
             if let Some(asset) = doc.prepared_audio(Path::new(name)) {
                 Some(MosaicWaveformSource::Audio(Arc::clone(asset.audio())))
+            } else if let Some(path) = reference.resolve_path(doc, name, &mut BTreeMap::new())? {
+                let metadata = std::fs::metadata(&path)?;
+                let key = reference.disk_key(path, &metadata);
+                Some(match key.cached() {
+                    Some((audio, _)) => MosaicWaveformSource::Audio(audio),
+                    None => MosaicWaveformSource::Wav(key.canonical_path),
+                })
             } else {
-                reference
-                    .resolve_path(doc, name, &mut BTreeMap::new())?
-                    .map(MosaicWaveformSource::Wav)
+                None
             }
         } else {
             let selected = Self {
