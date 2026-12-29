@@ -858,11 +858,13 @@ fn edit_source(
                 ));
                 draft.submitted = true;
             }
+            // The replacement preview validates the draft against the current
+            // parameter slots and samples before offering approval.
             let review = matches!(kind, Kind::Audio | Kind::Instrument)
                 && ui
-                    .add_enabled(valid, egui::Button::new("Review and apply…"))
+                    .add_enabled(!reverted, egui::Button::new("Review and apply…"))
                     .on_hover_text(
-                        "Review the exact source and samples before approving them for this project. During playback, the current device must already be approved.",
+                        "Validate the draft, then review its source and samples before approving them for this project. During playback, the current device must already be approved.",
                     )
                     .clicked();
             (ui.button("Discard draft").clicked(), review)

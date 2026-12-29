@@ -782,7 +782,6 @@ fn f2356_desktop_live_replacement_review_shows_exact_draft_before_approval() {
     editor.click(super::EFFECT);
     let draft = "export default device({ process(l,r){return [l*0.5,r*0.5];} });";
     editor.replace_text(draft);
-    editor.click("Validate draft");
     editor.click("Review and apply…");
     let shapes = editor.frame(vec![]);
     let disclosure =
@@ -890,9 +889,18 @@ fn f2356_stopped_apply_reviews_before_changing_project_and_undo_drops_approval()
     editor.click("Inspect saved source");
     editor.click("Edit source");
     editor.click(super::EFFECT);
+    editor.replace_text(super::MIDI);
+    editor.click("Review and apply…");
+    let shapes = editor.frame(vec![]);
+    let error = "invalid edit: custom program kind differs from the device kind";
+    assert!(text_positions(&shapes, error).next().is_some());
+    assert!(text_positions(&shapes, "Approve and apply").next().is_none());
+    assert_eq!(editor.session().stamp(), before);
+    assert!(!editor.approved(stage, 0));
+    assert_eq!(editor.render()[0], dry);
+    editor.click(super::MIDI);
     let first = "export default device({process(l,r){return [l*0.25,r*0.25];}});";
     editor.replace_text(first);
-    editor.click("Validate draft");
     editor.click("Review and apply…");
     let shapes = editor.frame(vec![]);
     assert!(text_positions(&shapes, first).next().is_some());
@@ -903,7 +911,6 @@ fn f2356_stopped_apply_reviews_before_changing_project_and_undo_drops_approval()
     let second = "export default device({process(l,r){return [l*0.75,r*0.75];}});";
     editor.click(first);
     editor.replace_text(second);
-    editor.click("Validate draft");
     editor.click("Review and apply…");
     let shapes = editor.frame(vec![]);
     assert!(text_positions(&shapes, second).next().is_some());
@@ -943,7 +950,6 @@ fn f2392_stopped_apply_keeps_the_approved_instrument_if_sample_preparation_fails
     editor.click("Edit source");
     editor.click(super::INSTRUMENT);
     editor.replace_text("const s=sample(); export default device({kind:'instrument',voice:{process(){return s.read(0);}}});");
-    editor.click("Validate draft");
     editor.click("Review and apply…");
     let shapes = editor.frame(vec![]);
     let digest = ProgramDigest::of(&mono_wav());
