@@ -19,7 +19,20 @@ Melody と Harmony は検査済みの Basic Pitch とランタイムがある場
 
 ## モデルを用意する
 
-[固定版 Nota の配布情報](https://github.com/geekjapan/nota/blob/ea4778c2d0b1048340542d955fdaec28642636e7/src/managed/Nota.Infrastructure/ModelStore/ModelCatalog.cs) と各配布元の利用条件を確認する。使うモデルと該当 OS・CPU の ONNX Runtime 1.23.2 を同じフォルダーに置く。アプリは自動で取得しない。
+[固定版 Nota の配布情報](https://github.com/nota-daw/nota/blob/ea4778c2d0b1048340542d955fdaec28642636e7/src/managed/Nota.Infrastructure/ModelStore/ModelCatalog.cs) と各配布元の利用条件を確認する。
+
+### アプリからダウンロードする
+
+1. 「Downloads」から「AI models…」を開く。音声解析画面の「AI models」からも開ける。
+2. 採譜は Basic Pitch、ステム分離は HTDemucs、マニュアルの意味検索は multilingual-e5-small の「Download」を選ぶ。初回は OS と CPU に合う ONNX Runtime 1.23.2 とライセンス文書も含まれる。
+3. 取得先と容量を確認し、「Download and install」を選ぶ。ファイルは GitHub または Hugging Face から取得する。この操作でプロジェクトや音声を送信することはない。
+4. 「Installed · Verified」が表示されたら利用できる。確認中や取得中は「Cancel operation」で中止できる。ファイルが不足している場合や検査に失敗した場合、その組み合わせは導入されない。
+
+削除するには対象の「Remove」を選び、「Confirm removal」で確定する。最後のモデルを削除すると共有ランタイムも削除される。LILT のデコーダーは手元にあるファイルを使う。
+
+### 手元のファイルを使う
+
+必要なモデルと該当 OS・CPU の ONNX Runtime を同じフォルダーに置く。「AI models」の「Install」でそのフォルダーを選ぶ。初回にはランタイムと同じ配布元の `license.txt` と `third-party-notices.txt` も必要になる。NDMS は検査済みのコピーを管理し、元のファイルは変更しない。
 
 | 用途 | ファイル名 | バイト数 |
 |---|---|---:|
@@ -30,12 +43,14 @@ Melody と Harmony は検査済みの Basic Pitch とランタイムがある場
 | macOS | `libonnxruntime.1.23.2.dylib` | CPU ごとに異なる |
 | Windows | `onnxruntime.dll` | CPU ごとに異なる |
 | Linux | `libonnxruntime.so.1.23.2` | CPU ごとに異なる |
+| ランタイムのライセンス | `license.txt` | 1,094 |
+| ランタイムの付属文書 | `third-party-notices.txt` | 333,022 |
 
 サイズと SHA-256 は [検査に使う一覧](../crates/analysis/src/assets.rs) に固定した。実行するにはランタイムと選んだモデルの両方が検査に通る必要がある。別の版に同じファイル名を付けても使用できない。
 
 ## デスクトップで操作する
 
-「Tools」から「Audio analysis…」を開く。採譜またはステム分離では「Choose model folder…」で上記のフォルダーを選ぶ。「Choose source audio…」で入力を選び、解析後に新規の保存先を指定する。音色検索では「Choose candidate samples…」で比較する音を最大 32 件選ぶ。距離が小さいほど元の音に近い。
+「Tools」から「Audio analysis…」を開く。採譜またはステム分離には導入済みのモデルを使う。別のフォルダーを直接使う場合は「Choose model folder…」で指定する。「Choose source audio…」で入力を選び、解析後に新規の保存先を指定する。音色検索では「Choose candidate samples…」で比較する音を最大 32 件選ぶ。距離が小さいほど元の音に近い。
 
 画面から選べるのは WAV、FLAC、MP3 で、1 ファイル 30 秒以内、64 MiB 以内、8〜192 kHz。ファイル選択を取り消した場合、解析結果は自動保存されない。
 
@@ -79,6 +94,6 @@ target/release/ndms analyze --models "$MODELS_DIR" separate input.wav Stems.nota
 
 ## マニュアルを意味で検索する
 
-Assistant の Ask ではモデルを用意しなくても単語で検索できる。意味の近い項目も探すには、上表の検索用ファイル 2 点と ONNX Runtime を同じフォルダーに置き、`Load local search model…` でそのフォルダーを選ぶ。multilingual-e5-small が同梱マニュアルの 1,910 節を順に読み込み、単語と意味の両方で結果を並べる。質問や索引を外部に送る処理はない。
+Assistant の Ask ではモデルを用意しなくても単語で検索できる。意味の近い項目も探すには `Use installed search model` を選ぶ。手元のファイルを使う場合は、上表の検索用ファイル 2 点と ONNX Runtime を同じフォルダーに置き、`Load local search model…` で指定する。multilingual-e5-small が同梱マニュアルの 1,910 節を順に読み込み、単語と意味の両方で結果を並べる。質問や索引を外部に送る処理はない。
 
 索引はメモリにだけ保持する。検索しないまま 10 分経つとモデルを解放し、次の検索時に同じフォルダーから読み直す。この場合は索引を再利用する。読み込みが終わるまで単語で検索できる。`Cancel` で読み込みを中断し、`Unload` でモデルを解放できる。Act への切り替えや録音開始でも検索モデルを解放する。これらの操作では索引も破棄する。

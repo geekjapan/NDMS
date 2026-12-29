@@ -57,6 +57,7 @@ pub enum AnalysisError {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
+    Download,
     Verify,
     PrepareAudio,
     Inference,

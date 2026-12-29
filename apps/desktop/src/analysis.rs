@@ -453,6 +453,7 @@ impl AnalysisPanel {
             return (worker.task.label(), None);
         };
         let stage = match progress.stage {
+            Stage::Download => "Downloading model files",
             Stage::Verify => "Checking SHA-256",
             Stage::PrepareAudio => "Preparing audio",
             Stage::Inference => "Running the model",
