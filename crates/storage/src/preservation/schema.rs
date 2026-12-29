@@ -192,7 +192,7 @@ pub(super) fn field(record: &str, key: &str) -> Shape {
             _ => Opaque,
         },
         "RackGrainSample" => match key {
-            "deviceIndex" | "chain" | "sample" | "rootNote" => Leaf,
+            "deviceIndex" | "chain" | "sample" | "rootNote" | "loop" | "name" => Leaf,
             _ => Opaque,
         },
         "VoiceSampleDto" => match key {

@@ -52,6 +52,70 @@ fn session() -> ProjectSession {
 }
 
 #[test]
+fn grouping_and_ungrouping_a_grain_track_preserves_the_source_and_controls() {
+    let mut session = session();
+    apply(&mut session, "grain/Sub Grain");
+    let track = session.track_id(0).unwrap();
+    let original = &session.document().manifest()["tracks"][0]["instrument"];
+    let sampler = original["sampler"].clone();
+    let expected = audition(&session);
+    session
+        .group_devices(session.stamp(), Some(track), (-1, 0), true, (-1, 0))
+        .unwrap();
+    let grouped = &session.document().manifest()["tracks"][0]["instrument"];
+    assert_eq!(grouped["rackGrainSamples"][0]["deviceIndex"], -1);
+    assert_eq!(grouped["rackGrainSamples"][0]["chain"], 0);
+    assert_eq!(grouped["rackGrainSamples"][0]["sample"], sampler["sample"]);
+    assert_eq!(audition(&session), expected);
+    session
+        .ungroup_rack(
+            session.stamp(),
+            Some(track),
+            ndms_racks::grouping::Family::Instrument,
+            0,
+        )
+        .unwrap();
+    let restored = &session.document().manifest()["tracks"][0]["instrument"];
+    assert_eq!(restored["sampler"], sampler);
+    assert_eq!(audition(&session), expected);
+}
+
+#[test]
+fn grouping_moves_legacy_grain_controls_into_the_rack_state() {
+    let mut source = session();
+    apply(&mut source, "grain/Bit Rain");
+    let mut manifest = source.document().manifest().clone();
+    let legacy = json!([0.22, 0.8, 0.3, 0.72]);
+    manifest["tracks"][0]["instrument"]["sampler"]["params"] = legacy.clone();
+    let mut session = ProjectSession::new(source.document().with_manifest(manifest).unwrap());
+    let expected = audition(&session);
+    assert_ne!(expected, audition(&source));
+    let track = session.track_id(0).unwrap();
+    session
+        .group_devices(session.stamp(), Some(track), (-1, 0), true, (-1, 0))
+        .unwrap();
+    assert_eq!(audition(&session), expected);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(
+        session.document().manifest()["tracks"][0]["instrument"]["sampler"]["params"],
+        legacy
+    );
+    session.redo(session.stamp()).unwrap();
+    session
+        .ungroup_rack(
+            session.stamp(),
+            Some(track),
+            ndms_racks::grouping::Family::Instrument,
+            0,
+        )
+        .unwrap();
+    assert_eq!(audition(&session), expected);
+    assert!(
+        session.document().manifest()["tracks"][0]["instrument"]["sampler"]["params"].is_null()
+    );
+}
+
+#[test]
 fn saving_replaced_grain_presets_keeps_each_revision_playable() {
     let temp = tempfile::tempdir().unwrap();
     let mut session = session();

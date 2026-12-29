@@ -876,6 +876,11 @@ pub fn sampler_parameter_values(sampler: &Value) -> Result<Vec<f32>, InstrumentE
     sampler::read_parameter_values(sampler, None)
 }
 
+pub fn grain_parameter_state(sampler: &Value, state: &[u8]) -> Result<Vec<u8>, InstrumentError> {
+    let values = grain::Grain::parameters(sampler, Some(state))?;
+    Ok(values.into_iter().flat_map(f32::to_le_bytes).collect())
+}
+
 /// Capture the effective Sampler program and normalized controls.
 pub fn capture_sampler_state(
     doc: &ProjectDocument,

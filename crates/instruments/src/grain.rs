@@ -238,7 +238,7 @@ impl Grain {
         Self::from_audio(params, sample_rate, audio, root)
     }
 
-    fn parameters(
+    pub(super) fn parameters(
         sampler: &Value,
         state: Option<&[u8]>,
     ) -> Result<[f32; PARAMETERS.len()], InstrumentError> {

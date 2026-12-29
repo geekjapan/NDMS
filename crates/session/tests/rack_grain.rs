@@ -134,6 +134,47 @@ fn rack_grain_adopts_the_first_saved_copy_and_subsequent_pad_edits() {
 }
 
 #[test]
+fn grouping_and_ungrouping_a_drum_rack_keeps_every_grain_pad() {
+    let mut session = ProjectSession::new(grain_rack(false));
+    apply(&mut session, None, load(0, GrainSource::Bits));
+    apply(&mut session, None, load(1, GrainSource::Sub));
+    let expected = play(session.document());
+    let original = table(&session).clone();
+    let track = session.track_id(0).unwrap();
+    session
+        .group_devices(session.stamp(), Some(track), (-1, 0), true, (-1, 0))
+        .unwrap();
+    let grouped = vec![(DRUM_BASE, 0), (DRUM_BASE, 1)];
+    assert_eq!(addresses(&session), grouped);
+    assert_eq!(play(session.document()), expected);
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("grouped.nota");
+    let saved = ndms_storage::save_as(session.document(), &path).unwrap();
+    session.mark_saved_as(saved).unwrap();
+    assert_eq!(play(&ProjectDocument::open(&path).unwrap()), expected);
+    session
+        .ungroup_rack(
+            session.stamp(),
+            Some(track),
+            ndms_racks::grouping::Family::Instrument,
+            0,
+        )
+        .unwrap();
+    assert_eq!(addresses(&session), vec![(-1, 0), (-1, 1)]);
+    for index in [0, 1] {
+        assert_eq!(
+            table(&session)[index]["ndmsGrainSource"],
+            original[index]["ndmsGrainSource"]
+        );
+    }
+    assert_eq!(play(session.document()), expected);
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(addresses(&session), grouped);
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(play(session.document()), expected);
+}
+
+#[test]
 fn missing_nested_grain_sample_can_be_relinked_and_saved_again() {
     let temp = tempfile::tempdir().unwrap();
     let mut session = ProjectSession::new(grain_rack(true));

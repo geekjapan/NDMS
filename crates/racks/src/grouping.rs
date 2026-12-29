@@ -184,6 +184,13 @@ fn child(
         budget.charge((parameters.len() * size_of::<f32>()) as u64)?;
     }
     let mut blob = raw_state(document, &row["state"], budget.as_deref_mut())?;
+    if family == Family::Instrument && kind == 10 && has_saved_table(&row["sampler"]["params"]) {
+        let state = ndms_instruments::grain_parameter_state(&row["sampler"], &blob)?;
+        if let Some(budget) = budget.as_deref_mut() {
+            budget.charge(state.len().saturating_sub(blob.len()) as u64)?;
+        }
+        blob = state;
+    }
     if family == Family::Instrument && kind == 1 && !row["sampler"]["params"].is_null() {
         let settings = ndms_instruments::sampler_parameter_values(&row["sampler"])?;
         if !list(&row["sampler"], "params").is_empty() {
@@ -402,15 +409,9 @@ pub fn plan_group(
 }
 
 pub fn can_group_instrument(inst: &Value) -> bool {
-    !(matches!(read_i32(inst, "kind", 0), 3 | 19 | 20)
-        || read_i32(inst, "kind", 0) == 10
-            && (inst["sampler"]["sample"]
-                .as_str()
-                .is_some_and(|s| !s.is_empty())
-                || inst["sampler"]["rootNote"]
-                    .as_i64()
-                    .is_some_and(|root| root != 60)
-                || has_saved_table(&inst["sampler"]["params"]))
+    let kind = read_i32(inst, "kind", 0);
+    !(matches!(kind, 3 | 19 | 20)
+        || kind == 10 && !crate::grain::can_group(&inst["sampler"])
         || ["voiceSamples", "wavetables"]
             .iter()
             .any(|field| has_saved_table(&inst[*field])))
@@ -580,6 +581,7 @@ pub fn group_with_budget(
             list_mut(node, "midiEffects")?.drain(midi_run.first..midi_run.end());
         }
         let mut rack_row = json!({"kind":3,"state":reference});
+        crate::grain::group(&node["instrument"], &mut rack_row)?;
         if let Some(samples) = node["instrument"].get("mosaicSamples") {
             // The rack's Mosaic leaves resolve their bundleSample slots against this shared table.
             rack_row["mosaicSamples"] = samples.clone();
@@ -771,6 +773,7 @@ pub fn ungroup(
         .collect::<Result<Vec<_>, _>>()?;
     let mut instrument = if family == Family::Instrument {
         let mut row = flat_row(&mut document, &chain.instrument, Family::Instrument)?;
+        crate::grain::ungroup(&node["instrument"], &mut row)?;
         if let Some(samples) = node["instrument"].get("mosaicSamples") {
             row["mosaicSamples"] = samples.clone();
         }
