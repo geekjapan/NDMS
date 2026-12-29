@@ -29,6 +29,8 @@ pub(crate) mod saved;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+pub(crate) use files::Gate;
 use files::{Created, Draft, Found, Job, Load, Samples};
 pub(crate) use files::{is_audio, prepare_single};
 

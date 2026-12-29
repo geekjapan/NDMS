@@ -58,6 +58,10 @@ impl Progress {
     }
 }
 
+/// Work does not begin while a test holds this lock, so the test can draw frames beside it.
+#[cfg(test)]
+pub(crate) type Gate = Arc<std::sync::Mutex<()>>;
+
 pub(super) struct Job<T> {
     pub(super) progress: Arc<Progress>,
     result: mpsc::Receiver<Result<T, String>>,
@@ -71,9 +75,13 @@ impl<T: Send + 'static> Job<T> {
         let progress = Arc::new(Progress::default());
         let (send, result) = mpsc::channel();
         let (shared, repaint) = (Arc::clone(&progress), ctx.clone());
+        #[cfg(test)]
+        let gate = ctx.data(|data| data.get_temp::<Gate>(eframe::egui::Id::NULL));
         std::thread::Builder::new()
             .name("ndms-multisample".into())
             .spawn(move || {
+                #[cfg(test)]
+                drop(gate.as_ref().map(|gate| gate.lock()));
                 let _ = send.send(work(&shared));
                 repaint.request_repaint();
             })

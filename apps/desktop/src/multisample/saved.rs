@@ -10,7 +10,8 @@ use std::fs;
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 
-use ndms_mcp::{SfzSamples, mosaic_unescape};
+use ndms_instruments::{InstrumentError, map_mosaic_files, mosaic_program_with_samples};
+use ndms_mcp::SfzSamples;
 use ndms_session::preset::PresetPatch;
 use ndms_session::{DeviceKind, PreparedFactoryMosaicPreset};
 
@@ -132,6 +133,14 @@ pub(crate) fn list(sources: &Sources, cancelled: &dyn Fn() -> bool) -> Vec<Saved
         .collect()
 }
 
+struct Failure(String);
+
+impl From<InstrumentError> for Failure {
+    fn from(error: InstrumentError) -> Self {
+        Self(error.to_string())
+    }
+}
+
 impl Saved {
     /// Reads the preset again with its samples. The zones of a sample that is gone or damaged are
     /// left out.
@@ -146,26 +155,24 @@ impl Saved {
         let mut slots = Vec::new();
         let mut known = BTreeMap::new();
         let mut next = 0..;
-        for line in document.mosaic_program.lines() {
-            let mut fields = line.split_ascii_whitespace();
-            let (Some("file"), Some(reference)) = (fields.next(), fields.next()) else {
-                continue;
-            };
+        map_mosaic_files(&document.mosaic_program, |file| {
             if cancelled() {
-                return Err("Cancelled.".into());
+                return Err(Failure("Cancelled.".into()));
             }
-            // A second field is the number of a sample in a SoundFont, which this window never makes.
-            let path = match fields.next() {
-                None => sources.resolve(reference)?,
+            // The window makes no records of a SoundFont.
+            let path = match file.font {
+                None => sources.resolve(&file.reference).map_err(Failure)?,
                 Some(_) => None,
             };
-            slots.push(match path {
+            let slot = match path {
                 None => None,
                 Some(path) => match known.get(&path) {
                     Some(slot) => *slot,
                     None => {
                         let read = match open_sample(&path) {
-                            Ok(file) => samples.add(file, cancelled)?,
+                            Ok(file) => samples
+                                .add(file, cancelled)
+                                .map_err(|error| Failure(error.into()))?,
                             Err(_) => false,
                         };
                         let slot = read.then(|| next.next()).flatten();
@@ -173,13 +180,15 @@ impl Saved {
                         slot
                     }
                 },
-            });
-        }
+            };
+            slots.push(slot);
+            Ok(None)
+        })
+        .map_err(|Failure(error)| error)?;
         if !slots.iter().any(Option::is_some) {
             return Err("None of the samples could be read.".into());
         }
-        let program =
-            ndms_instruments::mosaic_program_with_samples(&document.mosaic_program, &slots);
+        let program = mosaic_program_with_samples(&document.mosaic_program, &slots);
         PreparedFactoryMosaicPreset::from_import(program, samples.into_files(), document.settings())
             .map_err(|error| error.to_string())
     }
@@ -189,16 +198,13 @@ impl Sources {
     /// The file that a reference names, or `None` when it is not there. A file outside the
     /// approved folders is an error (MosaicPaths.Resolve opens it).
     fn resolve(&self, reference: &str) -> Result<Option<PathBuf>, String> {
-        let Some(reference) = mosaic_unescape(reference) else {
-            return Ok(None);
-        };
         let path = match reference.strip_prefix("samples:") {
             Some(relative) => self
                 .samples
                 .as_ref()
                 .ok_or("Choose a sample folder in the browser first.")?
                 .join(relative.split('/').collect::<PathBuf>()),
-            None => PathBuf::from(&reference),
+            None => PathBuf::from(reference),
         };
         if !path.is_absolute() {
             return Ok(None);

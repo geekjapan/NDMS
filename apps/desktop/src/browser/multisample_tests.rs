@@ -481,40 +481,53 @@ fn f1273_a_very_large_folder_never_holds_up_the_window() {
         fs::copy(path(0), path(index)).unwrap();
     }
     let before = bank.fonts.manifest();
-    crate::multisample::Request {
+    let gate = crate::multisample::Gate::default();
+    let ctx = &bank.fonts.ctx;
+    ctx.data_mut(|data| data.insert_temp(egui::Id::NULL, gate.clone()));
+    // Every pass draws a frame. The work begins once the window has told ten times what it does,
+    // however fast the work is.
+    let deadline = Instant::now() + Duration::from_secs(100);
+    let frames = |bank: &mut Sampling,
+                  tells: &str,
+                  start: &dyn Fn(&mut Sampling),
+                  done: &dyn Fn(&mut Sampling, &[String]) -> bool| {
+        let mut held = Some(gate.lock().unwrap());
+        start(bank);
+        let mut told = 0;
+        loop {
+            let texts = bank.texts();
+            if done(bank, &texts) {
+                assert!(held.is_none(), "The work was done before it began: {texts:?}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "{texts:?}");
+            told += usize::from(texts.iter().any(|text| text.starts_with(tells)));
+            if told > 10 {
+                held = None;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let request = crate::multisample::Request {
         stamp: bank.fonts.session().stamp(),
         inputs: vec![folder.clone()],
         card: None,
         from_library: false,
-    }
-    .queue(&bank.fonts.ctx);
-    // Every pass draws a frame. The window tells what it does until the work is done.
-    let deadline = Instant::now() + Duration::from_secs(100);
-    let frames = |bank: &mut Sampling, done: &dyn Fn(&mut Sampling, &[String]) -> bool| {
-        let mut seen = Vec::new();
-        loop {
-            let texts = bank.texts();
-            if done(bank, &texts) {
-                return seen;
-            }
-            assert!(Instant::now() < deadline, "{texts:?}");
-            seen.push(texts);
-            std::thread::sleep(Duration::from_millis(1));
-        }
     };
-    let telling = |seen: &[Vec<String>], text: &str| {
-        let told = |texts: &&Vec<String>| texts.iter().any(|told| told.starts_with(text));
-        seen.iter().filter(told).count()
-    };
-    let read = frames(&mut bank, &|_, texts| {
-        texts.iter().any(|text| text == "Create 1 preset")
-    });
-    assert!(telling(&read, "Reading the files…") > 1);
+    frames(
+        &mut bank,
+        "Reading the files…",
+        &|bank| request.clone().queue(&bank.fonts.ctx),
+        &|_, texts| texts.iter().any(|text| text == "Create 1 preset"),
+    );
     assert!(bank.texts().iter().any(|text| text.starts_with("4096 files")));
     let stamp = bank.fonts.session().stamp();
-    bank.click("Create 1 preset");
-    let saved = frames(&mut bank, &|bank, _| bank.fonts.session().stamp() != stamp);
-    assert!(telling(&saved, "Saving the presets") > 10, "{}", saved.len());
+    frames(
+        &mut bank,
+        "Saving the presets",
+        &|bank| bank.click("Create 1 preset"),
+        &|bank, _| bank.fonts.session().stamp() != stamp,
+    );
     let track = bank.fonts.track(5);
     let zones = bank.fonts.session().mosaic_zone_layout(track).unwrap();
     assert_eq!(zones.len(), 4096);
