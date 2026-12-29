@@ -831,12 +831,16 @@ impl ProjectSession {
         &self,
         device: DeviceId,
     ) -> Result<Option<ndms_plugins::PluginId>, SessionError> {
+        let manifest = self.document().manifest();
+        if let Some(index) = self.current.ids.master_audio_device_index(device) {
+            return hosted::id(&manifest["master"]["devices"][index]);
+        }
         let pos = self
             .current
             .ids
             .device_position(device)
             .ok_or(SessionError::UnknownDevice(device))?;
-        hosted::id(device::node(self.document().manifest(), pos))
+        hosted::id(device::node(manifest, pos))
     }
 
     /// Stable IDs in the current clip's note order. A removed clip has no view.

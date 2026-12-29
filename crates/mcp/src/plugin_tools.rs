@@ -393,22 +393,31 @@ impl PluginPublication {
                     return Ok(json!(-1));
                 };
                 let track = track_id(args)?;
-                let Some(track_index) = session.track_index(track) else {
-                    return Ok(json!(-1));
+                let manifest = session.document().manifest();
+                let owner = if track == TrackId::MASTER {
+                    &manifest["master"]
+                } else {
+                    let Some(index) = session.track_index(track) else {
+                        return Ok(json!(-1));
+                    };
+                    &manifest["tracks"][index]
                 };
-                let index = session.document().manifest()["tracks"][track_index]["devices"]
-                    .as_array()
-                    .map_or(0, Vec::len);
+                let index = owner["devices"].as_array().map_or(0, Vec::len);
+                let command = if track == TrackId::MASTER {
+                    Command::AppendMasterHostedEffect {
+                        plugin_id: plugin.id,
+                        name: plugin.name.clone(),
+                    }
+                } else {
+                    Command::InsertNamedHostedPlugin {
+                        track,
+                        index: Some(index),
+                        plugin_id: plugin.id,
+                        name: plugin.name.clone(),
+                    }
+                };
                 session
-                    .apply(
-                        session.stamp(),
-                        &[Command::InsertNamedHostedPlugin {
-                            track,
-                            index: Some(index),
-                            plugin_id: plugin.id,
-                            name: plugin.name.clone(),
-                        }],
-                    )
+                    .apply(session.stamp(), &[command])
                     .map_err(crate::tools::session_error)?;
                 Ok(json!(index))
             }
