@@ -324,6 +324,11 @@ impl Playback {
         self.take_tracks = None;
     }
 
+    /// Whether hosted plug-ins sound in the playing graph. An edit starts them again.
+    pub(crate) fn plays_hosted_plugins(&self) -> bool {
+        !self.hosted_workers.is_empty()
+    }
+
     pub(crate) fn finish_arrangement_rolling(&mut self) {
         self.arrangement_bus_recording = false;
     }

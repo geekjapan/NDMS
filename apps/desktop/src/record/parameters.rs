@@ -473,8 +473,18 @@ impl Desktop {
                     Ok(())
                 })
         };
-        if let Err(error) = result {
-            self.error("Could not record automation", error);
+        match result {
+            Ok(()) => self.guard_take_automation(),
+            Err(error) => self.error("Could not record automation", error),
+        }
+    }
+
+    /// Undo and Redo may not go back past what the take has just written.
+    fn guard_take_automation(&mut self) {
+        if let (Phase::Capturing(capture), Some(workspace)) =
+            (&mut self.recording.phase, &self.workspace)
+        {
+            capture.wrote_parameters(workspace.session.history_depth());
         }
     }
 
@@ -951,6 +961,7 @@ impl Desktop {
             && let Some(position) = position
         {
             capture.write_parameters(position.index, writes);
+            self.guard_take_automation();
             if simplified {
                 self.status(AUTOMATION_POINTS_REDUCED);
             }

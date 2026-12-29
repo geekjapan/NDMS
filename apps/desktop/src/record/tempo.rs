@@ -324,14 +324,9 @@ impl Desktop {
         };
         matches!(&self.recording.phase, super::Phase::Capturing(capture)
             if capture.takes_tempo(&workspace.session))
-            && self.recording.active_slot.is_none()
-            && self.recording.joining_slot.is_none()
-            && self.recording.joined_slots.is_empty()
-            && self.recording.slot_landings.is_empty()
-            && self.recording.retry.is_none()
+            && self.take_allows_edits()
             && !self.tempo_recording.write_armed()
             && self.pending_project_save.is_none()
-            && !self.strata_busy()
     }
 
     /// The take fails with its data kept if the edited graph cannot play.
@@ -419,18 +414,14 @@ impl Desktop {
         {
             Ok(after) => {
                 if after != stamp {
-                    let mut change = GraphChange::ListenerTempo;
-                    if follows
-                        && let super::Phase::Capturing(capture) = &mut self.recording.phase
-                        && let Ok(before) = before
-                    {
-                        let loss = self.playback.recording_session_loss();
-                        capture.follow_tempo(&workspace.session, before, loss);
-                        if capture.follows_graph() {
-                            change = GraphChange::TakeTempo;
-                        }
-                    }
-                    self.revision_changed_for_graph(ctx, change);
+                    let change = before
+                        .ok()
+                        .filter(|_| follows)
+                        .and_then(|before| self.carry_take_tempo(before));
+                    self.revision_changed_for_graph(
+                        ctx,
+                        change.unwrap_or(GraphChange::ListenerTempo),
+                    );
                 }
                 true
             }

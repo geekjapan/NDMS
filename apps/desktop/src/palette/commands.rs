@@ -191,18 +191,19 @@ impl Desktop {
         let session = &workspace.session;
         let stamp = session.stamp();
         let arrangement = &workspace.arrangement;
-        if self.recording.busy()
-            && !matches!(
-                id,
-                Stop | Play
-                    | PlayPause
-                    | Record
-                    | Metronome
-                    | LoopRecordMode
-                    | RetryTake
-                    | TapTempo
-            )
-        {
+        let runs = match id {
+            Stop | Play | PlayPause | Record | Metronome | LoopRecordMode | RetryTake
+            | TapTempo => true,
+            Undo | Redo | EditCut | EditCopy | EditPaste | EditPasteLinked | EditDuplicate
+            | EditSplit | EditDuplicateTime | EditInsertSilence | EditCopyAcross
+            | EditSelectAll | EditDelete | EditToggleActive | NudgeLeft | NudgeRight
+            | NudgeFineLeft | NudgeFineRight | MoveToTrackUp | MoveToTrackDown | FadeSplits
+            | RollFold | RollFitNotes | RollQuantize | RollOctaveUp | RollOctaveDown
+            | RollRemoveOutOfScale | GridNarrower | GridWider | GridTriplets | GridSnap
+            | GridAdaptive => self.take_allows_edits(),
+            _ => false,
+        };
+        if self.recording.busy() && !runs {
             return Err("Finish recording before running this command.");
         }
         if self.after_export.is_some() {

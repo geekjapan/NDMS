@@ -484,6 +484,8 @@ pub(super) struct Capture {
     span: Range,
     parameter_tempo: Option<TempoMap>,
     parameter_writes: BTreeMap<usize, Vec<Write>>,
+    /// The undo and redo steps that are older than the automation written last.
+    automation_history: Option<(usize, usize)>,
     pub(super) parameter_lap: Option<ParameterPosition>,
     arrangement_beat: Option<f64>,
     count_in: Option<ArrangementCountIn>,
@@ -1105,6 +1107,7 @@ impl Capture {
                 span,
                 parameter_tempo,
                 parameter_writes: BTreeMap::new(),
+                automation_history: None,
                 parameter_lap: None,
                 arrangement_beat: (slot.is_none() && rolling.is_none()).then_some(beat),
                 rolling,
@@ -1178,6 +1181,7 @@ impl Capture {
             span,
             parameter_tempo: None,
             parameter_writes: BTreeMap::new(),
+            automation_history: None,
             parameter_lap: None,
             arrangement_beat: None,
             count_in: None,
@@ -1250,6 +1254,7 @@ impl Capture {
                 span,
                 parameter_tempo: arrangement.then(|| session.playback_tempo().unwrap()),
                 parameter_writes: BTreeMap::new(),
+                automation_history: None,
                 parameter_lap: None,
                 arrangement_beat: arrangement.then_some(0.0),
                 count_in: None,
@@ -1417,6 +1422,7 @@ impl Capture {
                 span,
                 parameter_tempo: None,
                 parameter_writes: BTreeMap::new(),
+                automation_history: None,
                 parameter_lap: None,
                 arrangement_beat: None,
                 count_in: None,
@@ -2053,23 +2059,21 @@ impl Capture {
         }
     }
 
-    /// Whether a mixer step in the history leaves this take as it is. Recorded automation starts
-    /// from the values before the step.
-    pub(super) fn survives_mixer_history(&self) -> bool {
-        self.arrangement_beat.is_some() && !self.stopping() && self.parameter_writes.is_empty()
+    /// Automation was just written. The history below this depth is older than it.
+    pub(super) fn wrote_parameters(&mut self, history: (usize, usize)) {
+        self.automation_history = Some(history);
     }
 
-    /// Whether this take depends on the running graph, so that a new graph would end it.
-    pub(super) fn follows_playback(&self) -> bool {
-        self.rolling.is_some()
-            || self.count_in.is_some()
-            || self.bus.is_some()
-            || self.is_session()
-            || self.monitoring
-    }
-
-    pub(super) fn belongs_to(&self, stamp: Stamp) -> bool {
-        self.origin.stamp == stamp
+    /// Whether the next undo or redo is newer than the automation of this take. An older one
+    /// would restore the project from before a move that is already recorded.
+    pub(super) fn keeps_automation(&self, history: (usize, usize), redo: bool) -> bool {
+        self.automation_history.is_none_or(|(undone, redone)| {
+            if redo {
+                history.1 > redone
+            } else {
+                history.0 > undone
+            }
+        })
     }
 
     pub(super) fn keep_parameters(&mut self) {
@@ -3933,6 +3937,7 @@ mod tests {
             span: range(&tempo, rate, 0.05, &settings, &Value::Null).unwrap(),
             parameter_tempo: Some(tempo),
             parameter_writes: BTreeMap::new(),
+            automation_history: None,
             parameter_lap: None,
             arrangement_beat: Some(0.05),
             count_in: None,
@@ -4437,6 +4442,7 @@ mod tests {
             span,
             parameter_tempo: None,
             parameter_writes: BTreeMap::new(),
+            automation_history: None,
             parameter_lap: None,
             arrangement_beat: Some(0.0),
             count_in: None,
@@ -4713,6 +4719,7 @@ mod tests {
             },
             parameter_tempo: None,
             parameter_writes: BTreeMap::new(),
+            automation_history: None,
             parameter_lap: None,
             arrangement_beat: Some(1.0),
             count_in: None,

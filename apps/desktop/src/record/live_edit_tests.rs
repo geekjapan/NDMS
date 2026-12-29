@@ -7,7 +7,7 @@ use super::live_midi::tests::event;
 use super::tapped_tempo_tests::{RATE, manifest, open, session, synthetic_midi};
 use super::*;
 use ndms_media::Audio;
-use ndms_session::{ClipId, ClipKind, SessionError};
+use ndms_session::{ClipId, ClipKind};
 use serde_json::{Value, json};
 use std::time::Instant;
 
@@ -78,25 +78,22 @@ fn play_to(app: &mut Desktop, ctx: &Context, beat: f64) {
     assert!(!capture(app).stopping(), "{:?}", app.recording.message);
 }
 
+/// Edit as a panel does, through the checks that a recording adds.
 fn edit(app: &mut Desktop, ctx: &Context, commands: Vec<Command>) {
     let stamp = session(app).stamp();
-    app.edit(ctx, |session| session.apply(stamp, &commands));
+    accepted(app, ctx, Action::PanelCommands(stamp, commands));
+}
+
+fn accepted(app: &mut Desktop, ctx: &Context, action: Action) {
+    let stamp = session(app).stamp();
+    app.notice = None;
+    app.dispatch(action, ctx);
     assert_ne!(
         session(app).stamp(),
         stamp,
         "{:?}",
         app.notice.as_ref().map(|n| &n.message)
     );
-}
-
-fn history(
-    app: &mut Desktop,
-    ctx: &Context,
-    step: fn(&mut ProjectSession, Stamp) -> Result<Stamp, SessionError>,
-) {
-    let stamp = session(app).stamp();
-    app.edit(ctx, |session| step(session, stamp));
-    assert_ne!(session(app).stamp(), stamp);
 }
 
 /// Stop and wait for the take to land.
@@ -154,6 +151,11 @@ fn bus_project(root: &Path, transport: Value) -> ProjectDocument {
 }
 
 fn start_rolling(app: &mut Desktop, ctx: &Context, beat: f64) {
+    start_playing(app, ctx, beat);
+    record_rolling(app, ctx);
+}
+
+fn start_playing(app: &mut Desktop, ctx: &Context, beat: f64) {
     app.playback
         .connect_recording_test_clock(&app.workspace.as_ref().unwrap().session);
     app.playback.seek(beat);
@@ -161,6 +163,9 @@ fn start_rolling(app: &mut Desktop, ctx: &Context, beat: f64) {
     until(app, ctx, "playback", |app| {
         app.playback.recording_test_snapshot().session_beat >= beat + 0.1
     });
+}
+
+fn record_rolling(app: &mut Desktop, ctx: &Context) {
     app.recording_action(RecordingAction::Start, ctx);
     until(app, ctx, "the take to start", |app| {
         !capture(app).rolling_waiting()
@@ -248,19 +253,15 @@ fn clip_and_note_edits_and_history_leave_a_running_audio_take_unchanged() {
         beat += 0.5;
         play_to(&mut app, &ctx, beat);
     }
-    for (step, state) in [
-        (ProjectSession::undo as fn(&mut _, _) -> _, 2),
-        (ProjectSession::undo, 1),
-        (ProjectSession::redo, 2),
-    ] {
-        history(&mut app, &ctx, step);
+    for (step, state) in [(Action::Undo, 2), (Action::Undo, 1), (Action::Redo, 2)] {
+        accepted(&mut app, &ctx, step);
         assert_eq!(manifest(&app), &states[state]);
         beat += 0.5;
         play_to(&mut app, &ctx, beat);
     }
     // Two edits before the callback can play either of them.
-    history(&mut app, &ctx, ProjectSession::redo);
-    history(&mut app, &ctx, ProjectSession::undo);
+    accepted(&mut app, &ctx, Action::Redo);
+    accepted(&mut app, &ctx, Action::Undo);
     play_to(&mut app, &ctx, 6.0);
     land(&mut app, &ctx);
 
@@ -282,12 +283,12 @@ fn clip_and_note_edits_and_history_leave_a_running_audio_take_unchanged() {
 
     // The take is one step above the edits that were made while it ran.
     for state in [2, 1, 0] {
-        history(&mut app, &ctx, ProjectSession::undo);
+        accepted(&mut app, &ctx, Action::Undo);
         assert_eq!(manifest(&app), &states[state], "state {state}");
     }
     assert!(!session(&app).can_undo());
     for _ in 0..3 {
-        history(&mut app, &ctx, ProjectSession::redo);
+        accepted(&mut app, &ctx, Action::Redo);
     }
     assert_eq!(manifest(&app), &landed);
 
@@ -412,10 +413,10 @@ fn tracks_move_around_a_running_take_without_changing_a_sample_of_it() {
         play_to(&mut app, &ctx, beat);
     }
     assert_eq!(names(&app), ["Take", "Source", "New"]);
-    history(&mut app, &ctx, ProjectSession::undo);
-    history(&mut app, &ctx, ProjectSession::undo);
+    accepted(&mut app, &ctx, Action::Undo);
+    accepted(&mut app, &ctx, Action::Undo);
     play_to(&mut app, &ctx, 5.0);
-    history(&mut app, &ctx, ProjectSession::redo);
+    accepted(&mut app, &ctx, Action::Redo);
     play_to(&mut app, &ctx, 6.0);
     let edited = manifest(&app)["tracks"].clone();
     let order = names(&app).join(",");
@@ -428,7 +429,7 @@ fn tracks_move_around_a_running_take_without_changing_a_sample_of_it() {
         clip(&app, "Take")["startBeat"].as_f64().unwrap(),
         take.0 as f64 / 24_000.0
     );
-    history(&mut app, &ctx, ProjectSession::undo);
+    accepted(&mut app, &ctx, Action::Undo);
     assert_eq!(manifest(&app)["tracks"], edited);
 }
 
@@ -448,7 +449,7 @@ fn a_take_lands_nothing_on_a_deleted_track_and_lands_as_usual_after_undo() {
         play_to(&mut app, &ctx, 2.5);
         let deleted = manifest(&app).clone();
         if restored {
-            history(&mut app, &ctx, ProjectSession::undo);
+            accepted(&mut app, &ctx, Action::Undo);
         }
         play_to(&mut app, &ctx, 4.0);
         app.recording_action(RecordingAction::Stop, &ctx);
@@ -491,7 +492,7 @@ fn deleting_the_recorded_source_ends_its_audio_and_the_take_goes_on() {
         play_to(&mut app, &ctx, 4.0);
         let undone = restored.then(|| {
             while_published(&mut app, &ctx, |app, ctx| {
-                history(app, ctx, ProjectSession::undo);
+                accepted(app, ctx, Action::Undo);
             })
         });
         play_to(&mut app, &ctx, 6.0);
@@ -754,7 +755,7 @@ fn recorded_automation_lands_without_the_controls_that_were_deleted() {
         assert_eq!(input.push(stamp.generation, 48_000, &keys(true)), 3);
         clock(&mut app, &ctx, 60_000);
         if restored {
-            history(&mut app, &ctx, ProjectSession::undo);
+            accepted(&mut app, &ctx, Action::Undo);
         }
         land(&mut app, &ctx);
         let journal = {
@@ -825,7 +826,7 @@ fn edits_and_history_during_the_count_in_leave_the_take_unchanged() {
             let order = |track| Command::MoveTrack { track, index: 3 };
             edit(&mut app, &ctx, vec![order(source)]);
             edit(&mut app, &ctx, vec![order(keys)]);
-            history(&mut app, &ctx, ProjectSession::undo);
+            accepted(&mut app, &ctx, Action::Undo);
             assert_eq!(names(&app), ["Take", "Keys", "Other", "Source"]);
             until(&mut app, &ctx, "the edited graph", |app| {
                 app.playback.recording_test_snapshot().stamp.revision
@@ -847,4 +848,388 @@ fn edits_and_history_during_the_count_in_leave_the_take_unchanged() {
     // Both begin on the downbeat.
     assert_eq!(actual.0, expected.0);
     assert_same_samples(&actual, &expected);
+}
+
+/// The kinds of edits that the running take lets through, with PCM equal to an unedited take.
+#[test]
+fn a_take_records_the_same_samples_through_every_accepted_edit() {
+    use crate::arrangement::{
+        ClipEdit, TrackEdit,
+        add_track::{AddTrack, NewTrack},
+    };
+    let ctx = Context::default();
+    let transport = json!({"bpm":240});
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = open(bus_project(tmp.path(), transport.clone()), &ctx, tmp.path());
+    app.view = crate::View::Arrangement;
+    start_rolling(&mut app, &ctx, 1.0);
+    play_to(&mut app, &ctx, 1.5);
+
+    let (keys, other) = (name(&app, "Keys"), name(&app, "Other"));
+    let audio = clip_id(&app, other, ClipKind::Audio);
+    let midi = clip_id(&app, keys, ClipKind::Midi);
+    type Edit<'a> = Box<dyn Fn(&Desktop) -> Action + 'a>;
+    let panel = |commands: Vec<Command>| -> Edit {
+        Box::new(move |app| Action::PanelCommands(session(app).stamp(), commands.clone()))
+    };
+    let edits: Vec<(&str, Edit)> = vec![
+        (
+            "mute",
+            panel(vec![Command::SetMute {
+                track: other,
+                value: true,
+            }]),
+        ),
+        (
+            "return track",
+            Box::new(|app| {
+                let add = AddTrack {
+                    kind: NewTrack::Return,
+                    after: None,
+                };
+                Action::AddTrack(session(app).stamp(), add)
+            }),
+        ),
+        (
+            "send",
+            panel(vec![Command::SetSend {
+                track: other,
+                bus: 0,
+                value: 0.5,
+            }]),
+        ),
+        (
+            "name",
+            panel(vec![Command::RenameTrack {
+                track: other,
+                name: "Noise".into(),
+            }]),
+        ),
+        (
+            "clip gain",
+            panel(vec![Command::SetClipGain {
+                clip: audio,
+                gain: 0.25,
+            }]),
+        ),
+        (
+            "clip copy",
+            panel(vec![Command::DuplicateClip {
+                clip: audio,
+                track: other,
+                start_beat: 6.0,
+                linked: false,
+            }]),
+        ),
+        (
+            "clip split",
+            panel(vec![Command::SplitAudioClip {
+                clip: audio,
+                split_frame: 9_600,
+            }]),
+        ),
+        (
+            "clip length",
+            panel(vec![Command::ResizeMidiClip {
+                clip: midi,
+                length_beats: 8.0,
+            }]),
+        ),
+        (
+            "device",
+            panel(vec![Command::InsertDevice {
+                track: other,
+                kind: ndms_session::DeviceKind::Audio,
+                builtin_kind: 4,
+                index: 0,
+            }]),
+        ),
+        (
+            "Session clip",
+            panel(vec![Command::CreateSessionMidiClip {
+                track: keys,
+                scene: 0,
+                length_beats: 4.0,
+            }]),
+        ),
+        (
+            "time signature",
+            panel(vec![Command::SetTimeSignature {
+                numerator: 3,
+                denominator: 4,
+            }]),
+        ),
+        (
+            "group",
+            panel(vec![Command::GroupTracks {
+                tracks: vec![keys, other],
+            }]),
+        ),
+        (
+            "added track",
+            Box::new(|app| {
+                let add = AddTrack {
+                    kind: NewTrack::Audio,
+                    after: None,
+                };
+                Action::AddTrack(session(app).stamp(), add)
+            }),
+        ),
+        (
+            "copied track",
+            Box::new(move |app| {
+                Action::TrackEdit(session(app).stamp(), TrackEdit::Duplicate, vec![other])
+            }),
+        ),
+        (
+            "deleted track",
+            Box::new(move |app| {
+                Action::TrackEdit(session(app).stamp(), TrackEdit::Delete, vec![other])
+            }),
+        ),
+        ("undo", Box::new(|_| Action::Undo)),
+        ("redo", Box::new(|_| Action::Redo)),
+        (
+            "selected clip",
+            Box::new(|app| Action::ClipEdit(session(app).stamp(), ClipEdit::Delete)),
+        ),
+    ];
+    for (name, action) in &edits {
+        if *name == "selected clip" {
+            app.workspace
+                .as_mut()
+                .unwrap()
+                .arrangement
+                .select_placed(std::iter::once((keys, 0, midi)), true);
+        }
+        let action = action(&app);
+        accepted(&mut app, &ctx, action);
+        let beat = app.playback.recording_test_snapshot().session_beat;
+        play_to(&mut app, &ctx, beat + 0.05);
+    }
+    let end = app.playback.recording_test_snapshot().session_beat + 0.5;
+    play_to(&mut app, &ctx, end);
+    land(&mut app, &ctx);
+    assert_same_samples(&recorded(&app), &unedited(&ctx, &transport, end));
+}
+
+/// The same for the actions behind menus, keys and panel buttons.
+#[test]
+fn a_take_records_the_same_samples_through_panel_actions() {
+    use crate::{arrangement::ClipClipboardAction, settings::Shortcut};
+    let ctx = Context::default();
+    let transport = json!({"bpm":240});
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = open(bus_project(tmp.path(), transport.clone()), &ctx, tmp.path());
+    app.view = crate::View::Arrangement;
+    let (keys, other) = (name(&app, "Keys"), name(&app, "Other"));
+    let midi = clip_id(&app, keys, ClipKind::Midi);
+    // A fader that was moved against its curve waits for "Re-enable automation".
+    let target = ndms_session::AutomationTarget::Volume { track: other };
+    let setup = vec![
+        Command::AddAutomationLane { target },
+        Command::SetAutomationPoint {
+            target,
+            beat: 0.0,
+            point: Some(ndms_session::AutomationPoint {
+                value: 0.25,
+                curve: 0.0,
+            }),
+        },
+        Command::CreateSessionMidiClip {
+            track: keys,
+            scene: 0,
+            length_beats: 4.0,
+        },
+    ];
+    edit(&mut app, &ctx, setup);
+    let value = 0.5;
+    edit(
+        &mut app,
+        &ctx,
+        vec![Command::SetVolume {
+            track: other,
+            value,
+        }],
+    );
+    assert_eq!(session(&app).automation_override_count(), 1);
+    start_rolling(&mut app, &ctx, 1.0);
+    play_to(&mut app, &ctx, 1.5);
+
+    let command = |id| {
+        let ctx = &ctx;
+        move |app: &mut Desktop| {
+            let host = eframe::egui::ViewportId::ROOT;
+            app.command_action(id, ctx, host).unwrap()
+        }
+    };
+    let select = |app: &mut Desktop| {
+        let clip = clip_id(app, keys, ClipKind::Midi);
+        let arrangement = &mut app.workspace.as_mut().unwrap().arrangement;
+        arrangement.select_placed(std::iter::once((keys, 0, clip)), true);
+    };
+    type Step<'a> = Box<dyn Fn(&mut Desktop) -> Action + 'a>;
+    let steps: Vec<Step> = vec![
+        Box::new(|_| Action::ReenableAutomation),
+        Box::new(command(Shortcut::Metronome)),
+        Box::new(|app| {
+            select(app);
+            command(Shortcut::RollOctaveUp)(app)
+        }),
+        Box::new(command(Shortcut::RollFold)),
+        Box::new(command(Shortcut::EditToggleActive)),
+        Box::new(command(Shortcut::NudgeRight)),
+        Box::new(command(Shortcut::EditDuplicate)),
+        Box::new(|app| {
+            select(app);
+            let copy = Action::ClipClipboard(ClipClipboardAction::Copy);
+            app.dispatch(copy, &ctx);
+            command(Shortcut::EditPaste)(app)
+        }),
+        Box::new(|app| {
+            select(app);
+            command(Shortcut::EditCut)(app)
+        }),
+        Box::new(command(Shortcut::Undo)),
+        Box::new(command(Shortcut::Redo)),
+        Box::new(|app| {
+            app.view = crate::View::Session;
+            let stamp = session(app).stamp();
+            app.studio.select_slot_for_test(stamp, keys, 0);
+            command(Shortcut::EditDelete)(app)
+        }),
+    ];
+    assert_eq!(clip_id(&app, keys, ClipKind::Midi), midi);
+    for step in &steps {
+        let action = step(&mut app);
+        accepted(&mut app, &ctx, action);
+        let beat = app.playback.recording_test_snapshot().session_beat;
+        play_to(&mut app, &ctx, beat + 0.05);
+    }
+    let end = app.playback.recording_test_snapshot().session_beat + 0.5;
+    play_to(&mut app, &ctx, end);
+    land(&mut app, &ctx);
+    assert_same_samples(&recorded(&app), &unedited(&ctx, &transport, end));
+}
+
+/// What the running take still refuses. The project and the take stay as they are.
+#[test]
+fn a_take_refuses_edits_of_its_clock_rows_and_inputs() {
+    let ctx = Context::default();
+    let transport = json!({"bpm":240, "loopOn":false, "loopStart":0, "loopEnd":4});
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = open(bus_project(tmp.path(), transport.clone()), &ctx, tmp.path());
+    start_rolling(&mut app, &ctx, 1.0);
+    play_to(&mut app, &ctx, 1.5);
+    let take = name(&app, "Take");
+    let stamp = session(&app).stamp();
+    let commands = |command| Action::Commands(vec![command]);
+    for action in [
+        commands(Command::SetLoop {
+            enabled: true,
+            start_beat: 0.0,
+            end_beat: 4.0,
+        }),
+        commands(Command::MoveSessionScene { from: 0, to: 1 }),
+        commands(Command::InsertSessionScene { scene: 0 }),
+        commands(Command::SetArmed {
+            track: take,
+            value: false,
+        }),
+        commands(Command::SetTrackRecordInput {
+            track: take,
+            input: ndms_session::RecordInput::Master,
+        }),
+        Action::Undo,
+        Action::Save,
+        Action::Export,
+        Action::ImportAudio,
+        Action::Seek(0.0),
+        Action::ConsolidateClips,
+    ] {
+        app.notice = None;
+        app.dispatch(action, &ctx);
+        assert_eq!(
+            app.notice.as_ref().map(|notice| notice.message.as_str()),
+            Some("Finish recording before changing the project or transport.")
+        );
+        assert_eq!(session(&app).stamp(), stamp);
+        assert!(!capture(&app).stopping());
+    }
+    play_to(&mut app, &ctx, 6.0);
+    land(&mut app, &ctx);
+    assert_same_samples(&recorded(&app), &unedited(&ctx, &transport, 6.0));
+}
+
+/// A new graph starts hosted plug-ins again. A take of what they play would get a hole.
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "requires the self-built VST2 gain fixture and sibling ndms-plugin-host"]
+fn a_take_of_hosted_plugins_refuses_every_new_graph() {
+    let ctx = Context::default();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = open(
+        bus_project(tmp.path(), json!({"bpm":240})),
+        &ctx,
+        tmp.path(),
+    );
+    let (source, other) = (name(&app, "Source"), name(&app, "Other"));
+    start_playing(&mut app, &ctx, 0.0);
+    let path = std::env::var_os("NDMS_TEST_VST2_FIXTURE").expect("self-built fixture path");
+    let binary = ndms_plugins::StagedBinary::stage(ndms_plugins::BinaryFormat::Vst2, path.as_ref())
+        .unwrap()
+        .approve();
+    let plugin_id = "vst2:4e444732".parse().unwrap();
+    edit(
+        &mut app,
+        &ctx,
+        vec![Command::InsertHostedPlugin {
+            track: source,
+            index: 0,
+            plugin_id,
+        }],
+    );
+    let session = &app.workspace.as_ref().unwrap().session;
+    let device = session
+        .device_id(source, ndms_session::DeviceKind::Audio, 0)
+        .unwrap();
+    let approval = crate::devices_editor::HostedApproval {
+        stamp: session.stamp(),
+        track: source,
+        device,
+        plugin_id,
+        binary: Some(binary),
+    };
+    app.playback.approve_hosted(session, approval).unwrap();
+    let bypassed = false;
+    edit(
+        &mut app,
+        &ctx,
+        vec![Command::SetDeviceBypass { device, bypassed }],
+    );
+    until(&mut app, &ctx, "the plug-in", |app| {
+        app.playback.plays_hosted_plugins()
+    });
+    record_rolling(&mut app, &ctx);
+    let stamp = self::session(&app).stamp();
+    let mute = Command::SetMute {
+        track: other,
+        value: true,
+    };
+    for action in [
+        Action::Commands(vec![mute]),
+        Action::Commands(vec![Command::SetTempo { bpm: 120.0 }]),
+        Action::Undo,
+    ] {
+        app.notice = None;
+        app.dispatch(action, &ctx);
+        assert_eq!(
+            app.notice.as_ref().map(|notice| notice.message.as_str()),
+            Some("Finish recording before changing the project or transport.")
+        );
+    }
+    assert_eq!(self::session(&app).stamp(), stamp);
+    let beat = app.playback.recording_test_snapshot().session_beat;
+    play_to(&mut app, &ctx, beat + 1.0);
+    land(&mut app, &ctx);
 }

@@ -296,6 +296,60 @@ fn f0140_tap_controls_keep_a_running_take_and_set_its_tempo_at_once() {
     assert_eq!(ui.bpm(), 138.0);
 }
 
+/// Nota ea4778c2 edits the project while it records (MainWindow.Commands.cs 52-74).
+#[test]
+fn a_running_take_opens_the_project_controls_and_keeps_the_clock_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let document = ProjectDocument::new()
+        .with_manifest(serde_json::json!({
+            "formatVersion":39, "transport":{"bpm":120},
+            "tracks":[{"type":0,"armed":true,"recordInput":-1}]
+        }))
+        .unwrap();
+    let mut ui = TransportUi::new(document);
+    ui.width = 1_800.0;
+    ui.app.recording = crate::record::RecordingState::with_recovery_root(Some(tmp.path()));
+    let session = &ui.app.workspace.as_ref().unwrap().session;
+    ui.app.playback.connect_recording_test_clock(session);
+    ui.app.dispatch(
+        Action::Recording(crate::record::RecordingAction::Start),
+        &ui.ctx,
+    );
+    assert!(ui.app.recording.capturing());
+    assert!(!ui.app.panels_blocked());
+    assert!(ui.app.device_editing_blocked());
+
+    ui.frame(0.0, vec![]);
+    let output = ui.frame(0.1, vec![]);
+    let nodes = output.platform_output.accesskit_update.unwrap().nodes;
+    let control = |label: &str| {
+        nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(label))
+            .unwrap_or_else(|| {
+                let labels = nodes.iter().filter_map(|(_, node)| node.label());
+                panic!("{label}: {:?}", labels.collect::<Vec<_>>())
+            })
+            .1
+            .clone()
+    };
+    assert!(!control("Click").is_disabled());
+    assert!(control("Metronome settings").is_disabled());
+    assert!(control("Playhead beat").is_disabled());
+
+    let rect = control("Click").bounds().unwrap();
+    let click = pos2(
+        (rect.x0 + rect.x1) as f32 / 2.0,
+        (rect.y0 + rect.y1) as f32 / 2.0,
+    );
+    ui.frame(0.2, vec![Event::PointerMoved(click), pointer(click, true)]);
+    ui.frame(0.3, vec![pointer(click, false)]);
+    let manifest = ui.app.workspace.as_ref().unwrap().session.document();
+    assert_eq!(manifest.manifest()["transport"]["metronomeOn"], true);
+    ui.app.recording_tick(&ui.ctx);
+    assert!(ui.app.recording.capturing());
+}
+
 #[test]
 fn the_tempo_field_changes_a_running_take_at_once_unless_the_take_holds_its_tempo() {
     for held in [false, true] {

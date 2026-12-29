@@ -84,6 +84,11 @@ impl Capture {
         self.is_session() || self.rolling() || self.owns_count_in_transport() || self.bus.is_some()
     }
 
+    /// Whether the take records what the project plays, and not an input.
+    pub(in crate::record) fn records_playback(&self) -> bool {
+        self.bus.is_some()
+    }
+
     /// Continue the take on the project's edited tempo. `before` is the map that led until now.
     pub(in crate::record) fn follow_tempo(
         &mut self,

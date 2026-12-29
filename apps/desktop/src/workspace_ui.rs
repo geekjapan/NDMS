@@ -410,7 +410,7 @@ impl Desktop {
             }
             self.floating_clip_editor(ctx, actions);
             self.floating_device_editor(ctx, actions);
-            let blocked = self.device_editing_blocked() || self.pending_project_save.is_some();
+            let blocked = self.panels_blocked() || self.pending_project_save.is_some();
             if let Some(workspace) = &self.workspace {
                 self.articulation.show(
                     ctx,
@@ -898,8 +898,9 @@ impl Desktop {
         let overrides = workspace.session.automation_override_count();
         let dialog =
             self.settings.is_open() || self.modal.is_some() || self.pending_project_save.is_some();
-        let blocked = self.recording.busy() || dialog;
-        let tempo_blocked = blocked && (dialog || !self.take_follows_tempo());
+        let transport_blocked = self.recording.busy() || dialog;
+        let blocked = self.recording_locks_panels() || dialog;
+        let tempo_blocked = transport_blocked && (dialog || !self.take_follows_tempo());
         let detail_docked = self.detail_docked();
         let available = ctx.available_rect();
         let frame = panel(worn_surface(BASE, self.settings.preview().classic), 15, 0);
@@ -912,6 +913,7 @@ impl Desktop {
             app: self,
             clock,
             blocked,
+            transport_blocked,
             tempo_blocked,
             collapsed,
             overrides,
@@ -1726,7 +1728,7 @@ impl Desktop {
         let can_toggle = self.can_toggle_clip_maximized(ctx);
         let show_toggle = self.can_maximize_clip();
         let maximized = self.clip_maximized;
-        let blocked = self.device_editing_blocked();
+        let blocked = self.panels_blocked();
         let toggle_shortcut = self.settings.current.label(ctx, Shortcut::MaximizeClip);
         let workspace = self
             .workspace
@@ -2181,11 +2183,11 @@ impl Desktop {
         let language = preview.ui_language();
         let translation = preview.translation();
         let can_toggle_devices = !self.settings.is_open();
-        let device_blocked = self.device_editing_blocked() || self.pending_project_save.is_some();
+        let device_blocked = self.panels_blocked() || self.pending_project_save.is_some();
         let shortcuts = self
             .detached_keys_available()
             .then_some(&self.settings.current);
-        let editing = !self.recording.capturing();
+        let editing = !self.recording.capturing() || self.take_allows_edits();
         let window_shortcuts = shortcuts.filter(|_| floating && !ime && !toggle_palette);
         let mut window_actions = Vec::new();
         if let Some(prefs) = window_shortcuts
@@ -2496,7 +2498,7 @@ impl Desktop {
                 let shortcuts =
                     (floating && !ime && !toggle_palette && self.detached_keys_available())
                         .then_some(&self.settings.current);
-                let editing = !self.recording.capturing();
+                let editing = !self.recording.capturing() || self.take_allows_edits();
                 let workspace = self
                     .workspace
                     .as_mut()
@@ -2663,10 +2665,15 @@ impl Desktop {
     }
 
     pub(super) fn device_editing_blocked(&self) -> bool {
+        self.panels_blocked() || self.recording.capturing()
+    }
+
+    /// Like `device_editing_blocked`, for panels whose edits a running take follows.
+    pub(super) fn panels_blocked(&self) -> bool {
         self.modal.is_some()
             || self.operation_modal_active()
             || self.settings.is_open()
-            || self.recording.capturing()
+            || self.recording.capturing() && !self.take_allows_edits()
             || self.after_export.is_some()
             || self.exit_approved
     }
@@ -2679,7 +2686,7 @@ impl Desktop {
         let Some(workspace) = &self.workspace else {
             return;
         };
-        let blocked = self.device_editing_blocked();
+        let blocked = self.panels_blocked();
         let shortcuts = self
             .detached_keys_available()
             .then_some(&self.settings.current);
@@ -2764,7 +2771,7 @@ impl Desktop {
     }
 
     fn inspect(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
-        let blocked = self.device_editing_blocked();
+        let blocked = self.panels_blocked();
         let language = self.settings.preview().ui_language();
         let translation = self.settings.preview().translation();
         let tr = |s: &'static str| translation.text(s);
