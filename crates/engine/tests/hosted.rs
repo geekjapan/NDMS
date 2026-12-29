@@ -1,38 +1,48 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "macos")]
 use ndms_custom::{Approval, Program, ProgramDigest};
+use ndms_engine::custom::CustomPrograms;
+#[cfg(target_os = "macos")]
+use ndms_engine::custom::CustomTelemetry;
 use ndms_engine::{
     HostedNode, HostedOfflineRenderer, PreparedHostedInsert, PreparedOfflineHostedInsert,
     RenderError, Renderer,
-    custom::{CustomPrograms, CustomTelemetry},
 };
+#[cfg(target_os = "macos")]
+use ndms_plugins::start_playback_for_callback;
 use ndms_plugins::{
     BLOCK_FRAMES, PlaybackConfig, PluginCommand, PluginControl, PluginEvent, PluginHost, PluginId,
-    PluginState, start_playback_for_callback,
+    PluginState,
 };
 use ndms_project::ProjectDocument;
 use serde_json::json;
 
 const RATE: u32 = 48_000;
 const TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(target_os = "macos")]
 const ID: PluginId = PluginId::AppleLowPass;
+#[cfg(target_os = "macos")]
 const FRAMES: usize = 4096;
 
 fn worker() -> PathBuf {
     std::env::var_os("NDMS_TEST_HOSTED_WORKER")
-        .expect("set NDMS_TEST_HOSTED_WORKER to the approved local stock AU host binary")
+        .expect("set NDMS_TEST_HOSTED_WORKER to the self-built plug-in host binary")
         .into()
 }
 
+#[cfg(target_os = "macos")]
 fn document() -> (ProjectDocument, ProjectDocument) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/reference/source.nota");
     let plain = ProjectDocument::open(&root).unwrap();
@@ -42,10 +52,12 @@ fn document() -> (ProjectDocument, ProjectDocument) {
     (plain, hosted)
 }
 
+#[cfg(target_os = "macos")]
 fn native(worker: &Path) -> PluginHost {
     PluginHost::open(worker, ID, RATE, TIMEOUT).unwrap()
 }
 
+#[cfg(target_os = "macos")]
 fn state(worker: &Path) -> PluginState {
     let mut host = native(worker);
     host.set_parameter(0, 350.0).unwrap();
@@ -65,17 +77,20 @@ fn event(control: &mut PluginControl) -> PluginEvent {
     panic!("timed out waiting for the approved plugin host");
 }
 
+#[cfg(target_os = "macos")]
 fn offline(worker: &Path, project: &ProjectDocument, state: &PluginState) -> HostedOfflineRenderer {
     let insert = offline_insert(worker, 0, state);
     HostedOfflineRenderer::prepare(project, RATE, vec![insert]).unwrap()
 }
 
+#[cfg(target_os = "macos")]
 fn offline_insert(worker: &Path, slot: usize, state: &PluginState) -> PreparedOfflineHostedInsert {
     let mut host = native(worker);
     host.restore_state(state).unwrap();
     PreparedOfflineHostedInsert::new(HostedNode::Track(0), slot, host).unwrap()
 }
 
+#[cfg(target_os = "macos")]
 fn realtime(
     worker: &Path,
     project: &ProjectDocument,
@@ -87,6 +102,7 @@ fn realtime(
     (renderer, control, delay)
 }
 
+#[cfg(target_os = "macos")]
 fn realtime_insert(
     worker: &Path,
     slot: usize,
@@ -126,6 +142,7 @@ fn close_pcm(actual: &[[f32; 2]], expected: &[[f32; 2]]) {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn same_tile(actual: &[[f32; 2]], expected: &[[f32; 2]]) -> bool {
     actual.iter().zip(expected).all(|(actual, expected)| {
         actual
@@ -135,6 +152,7 @@ fn same_tile(actual: &[[f32; 2]], expected: &[[f32; 2]]) -> bool {
     })
 }
 
+#[cfg(target_os = "macos")]
 fn paced_callbacks(
     renderer: &mut Renderer,
     callback_frames: usize,
@@ -150,6 +168,7 @@ fn paced_callbacks(
     actual
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 #[ignore = "uses the approved stock macOS AU worker specified by NDMS_TEST_HOSTED_WORKER"]
 fn synchronous_isolated_host_matches_native_wet_pcm() {
@@ -200,6 +219,7 @@ fn synchronous_isolated_host_matches_native_wet_pcm() {
     reference.close().unwrap();
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 #[ignore = "uses the approved stock macOS AU worker specified by NDMS_TEST_HOSTED_WORKER"]
 fn negotiated_pipeline_delivers_wet_audio_across_128_and_512_frame_callbacks() {
@@ -267,6 +287,7 @@ fn negotiated_pipeline_delivers_wet_audio_across_128_and_512_frame_callbacks() {
     }
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 #[ignore = "uses the approved stock macOS AU worker specified by NDMS_TEST_HOSTED_WORKER"]
 fn worker_failure_preserves_the_aligned_dry_path() {
@@ -295,6 +316,7 @@ fn worker_failure_preserves_the_aligned_dry_path() {
     );
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 #[ignore = "uses the approved stock macOS AU worker specified by NDMS_TEST_HOSTED_WORKER"]
 fn prepared_binding_rejects_wrong_document_slot_id_and_rate() {
@@ -378,6 +400,7 @@ unsafe impl GlobalAlloc for MeteredAllocator {
     }
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 #[ignore = "uses the approved stock macOS AU worker specified by NDMS_TEST_HOSTED_WORKER"]
 fn custom_and_hosted_inserts_require_independent_approval_and_render_in_one_graph() {
@@ -601,6 +624,7 @@ fn hosted_instrument_routes_notes_and_authored_automation_in_both_graphs() {
     assert_eq!(telemetry.minimum_pipeline_frames, 64);
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 #[ignore = "uses the approved self-built VST3 gain fixture and an independent host worker"]
 fn hosted_effect_automation_uses_the_stable_parameter_and_exact_breakpoint() {
@@ -946,7 +970,7 @@ fn hosted_tiles_keep_the_input_clock_across_callback_sizes_and_loop_wraps() {
         .unwrap()
         .approve();
     let id: PluginId = "vst2:4e444732".parse().unwrap();
-    let (plain, _) = document();
+    let plain = ProjectDocument::new();
     let mut manifest = plain.manifest().clone();
     manifest["master"]["devices"] = json!([{"builtinKind":-1, "pluginId":id.to_string()}]);
     manifest["master"]["automation"] = json!([{"target":6,"points":[
