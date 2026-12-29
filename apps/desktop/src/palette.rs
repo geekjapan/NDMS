@@ -34,6 +34,7 @@ pub(crate) struct Palette {
     modular: Option<ModularTarget>,
     device_target: devices::Target,
     device_notice: Option<String>,
+    replacement: Option<(String, Insert)>,
     focus_search: bool,
     form: Option<Form>,
 }
@@ -1245,6 +1246,9 @@ impl Contents<'_> {
         if workspace.session.stamp().generation != palette.generation {
             return Some(Action::TogglePalette);
         }
+        if !self.can_insert && palette.replacement.take().is_some() {
+            palette.focus_search = true;
+        }
         if !self.can_edit && palette.form.take().is_some() {
             palette.focus_search = true;
         }
@@ -1254,7 +1258,21 @@ impl Contents<'_> {
             ui.set_max_width(width);
             ui.spacing_mut().item_spacing.y = 5.0;
             ui.label(theme::strong(self.heading, 14.0));
-            if let Some(form) = &mut palette.form {
+            if let Some((question, _)) = &palette.replacement {
+                ui.label(question);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        palette.replacement = None;
+                        palette.focus_search = true;
+                    } else if ui.button("Replace").clicked() {
+                        let (_, insert) = palette.replacement.take()?;
+                        palette.focus_search = true;
+                        return Some(Action::InsertPaletteItem(insert));
+                    }
+                    None
+                })
+                .inner
+            } else if let Some(form) = &mut palette.form {
                 let current = self.tools.iter().find(|tool| **tool == form.tool);
                 let outcome = form.show(ui, current, workspace);
                 if matches!(outcome, FormOutcome::Cancel) {
@@ -1295,7 +1313,7 @@ impl Contents<'_> {
             return Some(Action::TogglePalette);
         }
         if modal.should_close() {
-            if palette.form.take().is_some() {
+            if palette.replacement.take().is_some() || palette.form.take().is_some() {
                 palette.focus_search = true;
                 ctx.request_repaint();
             } else {
@@ -1338,6 +1356,7 @@ impl Palette {
             modular,
             device_target,
             device_notice: None,
+            replacement: None,
             focus_search: true,
             form: None,
         }
@@ -1742,15 +1761,19 @@ impl Palette {
             )),
             ResultItem::Device(entry) => {
                 let workspace = workspace?;
-                self.device_target
+                let destination = self
+                    .device_target
                     .destination(entry, mode, workspace)
                     .ok()?;
-                Some(Action::InsertPaletteItem(Insert::new(
-                    workspace.session.stamp(),
-                    self.device_target,
-                    entry,
-                    mode,
-                )))
+                let insert =
+                    Insert::new(workspace.session.stamp(), self.device_target, entry, mode);
+                if let Some(question) = destination.confirmation(entry, workspace) {
+                    self.replacement = Some((question, insert));
+                    ui.ctx().request_repaint();
+                    None
+                } else {
+                    Some(Action::InsertPaletteItem(insert))
+                }
             }
             ResultItem::Transform {
                 name,
