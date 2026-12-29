@@ -14,6 +14,7 @@ type Permission = (u64, i32);
 
 #[derive(Default)]
 pub(super) struct Output {
+    clock: Arc<ExternalMidiClock>,
     mcp: Option<Permission>,
     local: BTreeSet<Permission>,
     sinks: BTreeMap<Permission, ExternalMidiSink>,
@@ -125,6 +126,12 @@ impl Output {
         }
     }
 
+    pub(super) fn inherit_clock(&self, renderer: &mut Renderer) {
+        if !self.sinks.is_empty() {
+            renderer.bind_external_midi_clock(self.clock.clone(), true);
+        }
+    }
+
     pub(super) fn attach(
         &mut self,
         session: &ProjectSession,
@@ -138,7 +145,7 @@ impl Output {
         if !self.enabled() {
             return Ok(());
         }
-        let clock = Arc::new(ExternalMidiClock::default());
+        self.clock = Arc::default();
         let mut approved = self.local.clone();
         approved.extend(self.mcp.filter(|(generation, _)| *generation == current));
         for key @ (_, id) in approved {
@@ -159,7 +166,7 @@ impl Output {
                     entry.insert(sink)
                 }
             };
-            sink.attach(renderer, clock.clone(), routes);
+            sink.attach(renderer, self.clock.clone(), routes);
         }
         Ok(())
     }

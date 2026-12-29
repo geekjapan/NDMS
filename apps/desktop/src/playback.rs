@@ -2907,9 +2907,9 @@ impl Playback {
             workers,
         } = graph;
         // A hosted attach inherits the live MIDI route at the callback boundary.
-        if hosted_attach.is_none()
-            && let Err(error) = self.external_midi.attach(session, &mut renderer)
-        {
+        if hosted_attach.is_some() {
+            self.external_midi.inherit_clock(&mut renderer);
+        } else if let Err(error) = self.external_midi.attach(session, &mut renderer) {
             self.setup_failed(format!("External MIDI output could not start: {error}"));
             return;
         }

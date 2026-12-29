@@ -310,3 +310,46 @@ fn muting_and_deleting_release_the_external_note_on_the_silent_clock() {
         assert_eq!(*log.lock().unwrap(), [(2, 0x2092_3c7f), (2, 0x2082_3c00)]);
     }
 }
+
+#[test]
+fn hosted_attachment_keeps_sending_after_the_previous_audio_span() {
+    let session = session();
+    let mut playback = Playback::default();
+    let log = playback.capture_external_midi();
+    playback.set_midi_output_enabled(&session, Some(&inventory()), 2, true);
+    let mut first = Renderer::prepare(session.document(), 48_000).unwrap();
+    playback.external_midi.attach(&session, &mut first).unwrap();
+    playback.external_midi.playing(true);
+    first.process(&mut [[0.; 2]; 128]);
+    until(|| !log.lock().unwrap().is_empty());
+
+    let mut next = Renderer::prepare(session.document(), 48_000).unwrap();
+    playback.external_midi.inherit_clock(&mut next);
+    assert!(next.continue_hosted_attach_from(&mut first, true));
+    next.process(&mut [[0.; 2]; 128]);
+    next.queue_live_midi(&[LiveMidiEvent::new(MidiWireEvent {
+        track: 0,
+        role: 0,
+        channel: 0,
+        frame_offset: 0,
+        kind: MidiEventKind::NoteOn {
+            note_id: 80,
+            pitch: 70,
+            velocity: 1.,
+        },
+    })])
+    .unwrap();
+    next.process(&mut [[0.; 2]; 128]);
+    until(|| log.lock().unwrap().contains(&(2, 0x2092_467f)));
+    playback.stop();
+    until(|| log.lock().unwrap().len() >= 4);
+    assert_eq!(
+        *log.lock().unwrap(),
+        [
+            (2, 0x2092_3c7f),
+            (2, 0x2092_467f),
+            (2, 0x2082_3c00),
+            (2, 0x2082_4600)
+        ]
+    );
+}
