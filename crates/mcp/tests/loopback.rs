@@ -1788,6 +1788,9 @@ fn local_library_requires_approval_and_never_resolves_paths() {
     );
 }
 
+#[path = "loopback/session_replacement.rs"]
+mod session_replacement;
+
 #[test]
 fn session_slot_edits_are_atomic_and_runtime_snapshot_is_opt_in() {
     use ndms_mcp::{SessionRuntimeView, SessionSlotState, SessionSlotView};
@@ -1831,9 +1834,10 @@ fn session_slot_edits_are_atomic_and_runtime_snapshot_is_opt_in() {
             true
         );
         assert_eq!(
-            client.tool("copy_session_slot", copy(1, true), None)["result"]["isError"],
+            result(&client.tool("copy_session_slot", copy(1, true), None)),
             true
         );
+        assert_eq!(result(&client.tool("undo", json!({}), None)), true);
         assert_eq!(
             result(&client.tool(
                 "clear_session_slot",

@@ -297,6 +297,29 @@ fn chance(value: &Value) -> Option<u8> {
         .or_else(|| value.as_u64().map(|_| 100))
 }
 
+// As in the launcher UI, clearing and filling a destination share a single
+// checked transaction. A failed conversion must leave the old clip in place.
+fn transfer(
+    session: &mut ProjectSession,
+    stamp: Stamp,
+    track: TrackId,
+    scene: usize,
+    command: Command,
+) -> Result<Value, String> {
+    let same_slot = matches!(&command, Command::CopySessionSlot { source_track, source_scene, .. }
+        if (*source_track, *source_scene) == (track, scene));
+    if !same_slot && session.session_clip_id(track, scene).is_some() {
+        session.apply(
+            stamp,
+            &[Command::ClearSessionSlot { track, scene }, command],
+        )
+    } else {
+        session.apply(stamp, &[command])
+    }
+    .map_err(session_error)?;
+    Ok(json!(true))
+}
+
 pub(super) fn edit(
     name: &str,
     args: &Value,
@@ -422,18 +445,20 @@ pub(super) fn edit(
             },
             Value::Null,
         ),
-        "copy_session_slot" => (
-            Command::CopySessionSlot {
+        "copy_session_slot" => {
+            let track = serde_json::from_value(args["dstTrackId"].clone())
+                .map_err(|_| "Invalid destination track id")?;
+            let scene = index(args, "dstScene")?;
+            let command = Command::CopySessionSlot {
                 source_track: serde_json::from_value(args["srcTrackId"].clone())
                     .map_err(|_| "Invalid source track id")?,
                 source_scene: index(args, "srcScene")?,
-                track: serde_json::from_value(args["dstTrackId"].clone())
-                    .map_err(|_| "Invalid destination track id")?,
-                scene: index(args, "dstScene")?,
+                track,
+                scene,
                 move_slot: args["move"] == true,
-            },
-            json!(true),
-        ),
+            };
+            return transfer(session, stamp, track, scene, command);
+        }
         _ => {
             let (track, node) = track_at(session, args)?;
             let scene = index(args, "scene")?;
@@ -530,10 +555,13 @@ pub(super) fn edit(
                 "arrangement_clip_to_session" => {
                     let (kind, index, _) = clip_at(node, args)?;
                     let clip = session.clip_id(track, kind, index).ok_or("Unknown clip")?;
-                    (
+                    return transfer(
+                        session,
+                        stamp,
+                        track,
+                        scene,
                         Command::ArrangementClipToSession { clip, scene },
-                        json!(true),
-                    )
+                    );
                 }
                 _ => return Err("Unknown Session clip edit".into()),
             }
