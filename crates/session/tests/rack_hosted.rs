@@ -392,3 +392,110 @@ fn f2237_hosted_instrument_rack_state_is_bound_to_the_activated_child() {
     );
     assert_eq!(session.rack_hosted_id(rack, address), Some(device));
 }
+
+#[test]
+fn a_plugin_in_a_master_rack_keeps_its_identity_state_and_automation_until_the_project_reopens() {
+    use ndms_session::{RackEdit, TrackId};
+    let plugin = PluginId::Vst3([7; 16]);
+    let mut state = RackState::empty(RackKind::Audio);
+    state.chains.push(Chain {
+        effects: vec![Child {
+            plugin_id: plugin.to_string(),
+            bypassed: true,
+            ..child(-1, b"insert")
+        }],
+        ..Chain::default()
+    });
+    let (doc, reference) = ProjectDocument::new()
+        .with_plugin_state(&state.encode().unwrap())
+        .unwrap();
+    let mut session = ProjectSession::new(
+        doc.with_manifest(json!({
+            "formatVersion":39,"tracks":[{"type":1}],
+            "master":{
+                "devices":[{"builtinKind":1},{"builtinKind":5,"state":reference}],
+                "automation":[{
+                    "target":3,"deviceIndex":1,"chain":0,"slot":0,"pluginParamId":"4",
+                    "points":[{"beat":0.0,"value":0.25}]
+                }]
+            }
+        }))
+        .unwrap(),
+    );
+    let rack = session
+        .device_id(TrackId::MASTER, DeviceKind::Audio, 1)
+        .unwrap();
+    assert_eq!(session.rack_effect_id(rack, 0, 0), None);
+    let before = session.rack_state(rack).unwrap();
+    let apply = |session: &mut ProjectSession, edit| {
+        let stamp = session.stamp();
+        session.apply(stamp, &[Command::EditRack { rack, edit }])
+    };
+    let activate = RackEdit::ActivateHostedEffect {
+        chain: 0,
+        slot: 0,
+        plugin_id: plugin,
+    };
+    apply(&mut session, activate.clone()).unwrap();
+    let device = session.rack_effect_id(rack, 0, 0).unwrap();
+    let leaf = session
+        .hosted_rack_effect(TrackId::MASTER, rack, device, plugin)
+        .unwrap();
+    assert_eq!((leaf.track, leaf.rack_slot), (None, 1));
+    assert!(!leaf.bypassed);
+    let lane = &session.document().manifest()["master"]["automation"][0];
+    assert_eq!(leaf.active_automation_parameter(lane, plugin), Some(4));
+    assert!(
+        session
+            .hosted_rack_effect(session.track_id(0).unwrap(), rack, device, plugin)
+            .is_none()
+    );
+
+    // Moving the chain inside the rack keeps the approved instance.
+    apply(
+        &mut session,
+        RackEdit::SetHostedEffectState {
+            device,
+            plugin_id: plugin,
+            expected_state: leaf.state,
+            bytes: b"edited".to_vec(),
+        },
+    )
+    .unwrap();
+    let edited = session.rack_state(rack).unwrap();
+    apply(
+        &mut session,
+        RackEdit::DuplicateChain { chain: 0, index: 0 },
+    )
+    .unwrap();
+    assert_eq!(session.rack_effect_id(rack, 0, 0), None);
+    assert_eq!(session.rack_effect_id(rack, 1, 0), Some(device));
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap(), edited);
+    assert_eq!(session.rack_effect_id(rack, 0, 0), Some(device));
+    session.undo(session.stamp()).unwrap();
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap(), before);
+    assert_eq!(session.rack_effect_id(rack, 0, 0), None);
+    session.redo(session.stamp()).unwrap();
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.rack_state(rack).unwrap(), edited);
+
+    let mut reopened = ProjectSession::new(session.document().clone());
+    let rack = reopened
+        .device_id(TrackId::MASTER, DeviceKind::Audio, 1)
+        .unwrap();
+    assert_eq!(reopened.rack_state(rack).unwrap(), edited);
+    assert_eq!(reopened.rack_effect_id(rack, 0, 0), None);
+    let stamp = reopened.stamp();
+    reopened
+        .apply(
+            stamp,
+            &[Command::EditRack {
+                rack,
+                edit: activate,
+            }],
+        )
+        .unwrap();
+    assert!(reopened.rack_effect_id(rack, 0, 0).is_some());
+}

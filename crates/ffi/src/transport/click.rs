@@ -336,9 +336,7 @@ impl Runtime {
         let rate = engine.sample_rate();
         let loop_range = loop_samples(engine).filter(|range| song_sample < range.end);
         let renderer = engine.cached_renderer();
-        let meter_lane = engine.document().manifest()["transport"]["meterMarkers"]
-            .as_array()
-            .is_some_and(|markers| !markers.is_empty());
+        let meter_lane = self.meter.as_ref().is_some_and(MeterMap::has_markers);
         for (index, frame) in output.iter_mut().enumerate() {
             if let Some(range) = &loop_range
                 && song_sample >= range.end - 0.5

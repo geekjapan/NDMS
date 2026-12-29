@@ -311,6 +311,52 @@ fn floating_mixer_updates_its_minimum_without_resizing_the_user_window() {
 }
 
 #[test]
+fn a_floating_mixer_shorter_than_its_minimum_scrolls_to_the_pan_law() {
+    let mut ui = DesktopWindows::new();
+    ui.idle(ROOT);
+    ui.click(ROOT, "Pop out");
+    let mixer = mixer_id();
+    ui.idle(mixer);
+    // Tiling window managers may give a window less than the size it asked for.
+    let short = Rect::from_min_size(egui::Pos2::ZERO, vec2(720., 252.));
+    let frame = |ui: &mut DesktopWindows, events| {
+        let mut input = raw(mixer, true, events);
+        input.screen_rect = Some(short);
+        ui.frame(input);
+    };
+    frame(&mut ui, vec![]);
+    let dock = ui.inspect(mixer, |out| control(out, "Dock mixer").1.bounds().unwrap());
+    let inside = egui::pos2(short.center().x, dock.y1 as f32 + 24.);
+    frame(
+        &mut ui,
+        vec![
+            Event::PointerMoved(inside),
+            Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0., -600.),
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    for _ in 0..10 {
+        frame(&mut ui, vec![]);
+    }
+    for label in ["Compact", "Stereo", "MIDI routes"] {
+        let painted = ui.inspect(mixer, |out| {
+            out.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(text)
+                    if text.galley.text() == label
+                        && shape.clip_rect.intersect(short)
+                            .contains_rect(text.visual_bounding_rect()))
+            })
+        });
+        assert!(painted, "{label} is out of reach at 252 px");
+    }
+    let header = ui.inspect(mixer, |out| control(out, "Dock mixer").1.bounds().unwrap());
+    assert_eq!(header, dock);
+}
+
+#[test]
 fn detached_mixer_and_clip_editor_edit_and_share_one_history() {
     let mut ui = DesktopWindows::new();
     ui.open_clip_and_mixer();
