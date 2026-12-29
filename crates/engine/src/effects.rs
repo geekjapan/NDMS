@@ -216,6 +216,8 @@ pub(crate) struct Effects {
     clock: EffectClock,
     tails: Vec<Vec<Tail>>,
     held_beat: Option<f64>,
+    /// The frame where the callback that holds the playhead begins.
+    held_from: u64,
     /// Where Nota would end the current render segment on the tracks and on Master.
     segment_end: [u64; 2],
     master_keyed: bool,
@@ -757,6 +759,7 @@ impl Effects {
             clock,
             tails,
             held_beat: None,
+            held_from: 0,
             segment_end: [0; 2],
             master_keyed,
             offline: false,
@@ -914,7 +917,13 @@ impl Effects {
             })
     }
 
-    pub(crate) fn set_render_mode(&mut self, preview_position: Option<u64>, offline: bool) {
+    pub(crate) fn set_render_mode(
+        &mut self,
+        position: u64,
+        preview_position: Option<u64>,
+        offline: bool,
+    ) {
+        self.held_from = position;
         self.held_beat = preview_position.map(|frame| {
             self.clock
                 .tempo
@@ -1441,6 +1450,11 @@ impl Effects {
             }
             let end = offset + span;
             let key = effect_sidechain(tracks, key, offset, end);
+            // Every callback of a stopped song begins at the playhead (RenderGraphExecutor.cpp:151).
+            let beat = self.held_beat.map_or(beat, |held| {
+                let passed = frame.saturating_sub(self.held_from) as f64;
+                held + passed * self.clock.tempo.bpm_at(held) / (60.0 * self.clock.sample_rate)
+            });
             let marker = crate::meter_at(&self.clock.meter, beat, meter);
             effect.set_bar_numerator(marker.numerator);
             let context = self
@@ -1568,7 +1582,7 @@ impl EffectClock {
         session_meter: Option<SessionMeter>,
         sidechain: Option<Sidechain<'a>>,
     ) -> ProcessContext<'a> {
-        let bpm = if self.tempo.has_tempo_lane() {
+        let bpm = if playing && self.tempo.has_tempo_lane() {
             let end = self
                 .tempo
                 .frame_to_beat(start_frame.saturating_add(span as u64), self.sample_rate);

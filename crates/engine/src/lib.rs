@@ -919,7 +919,8 @@ impl Renderer {
             self.mixer.hold_automation_at(None);
         }
         self.custom_fault = false;
-        self.effects.set_render_mode(preview_position, offline);
+        self.effects
+            .set_render_mode(self.position, preview_position, offline);
         if !output.is_empty()
             && let Some(track) = self.bypass_fade_track.take()
             && let TrackSource::Instrument(source) = &mut self.tracks[track]

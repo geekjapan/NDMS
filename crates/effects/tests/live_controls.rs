@@ -477,3 +477,208 @@ fn auto_filter_reports_a_hold_only_while_it_keeps_the_envelope() {
         assert_eq!(held(&mut [[0.0; 2]; 128]), expected, "silent");
     }
 }
+
+type Stopped = (&'static str, u32, &'static [(usize, f32)], [Frame; 6]);
+
+const STOPPED_FRAMES: [usize; 6] = [2_000, 6_000, 8_300, 16_000, 16_500, 24_000];
+
+/// Nota's output for a song that waits at frame 30,000, plays from frame 8,192 and stops at 16,384.
+#[rustfmt::skip]
+const STOPPED: [Stopped; 10] = [
+    (
+        "Orbit",
+        9,
+        &[(0, 0.6)],
+        [
+            [0.295_576_8, -0.269_005_7],
+            [0.568_271_6, 0.121_085_1],
+            [-0.322_87, -0.181_388_8],
+            [0.324_843_9, -0.084_433_1],
+            [0.644_217_9, 0.192_436],
+            [0.410_045_4, -0.090_025_2],
+        ],
+    ),
+    (
+        "Orbit in sync",
+        9,
+        &[(6, 1.0)],
+        [
+            [0.360_923_6, -0.180_640_2],
+            [0.387_321, 0.232_879_3],
+            [-0.379_619_7, -0.160_457_1],
+            [0.327_887_4, -0.082_516_4],
+            [0.667_501_9, 0.174_280_9],
+            [0.151_462_8, -0.211_704_4],
+        ],
+    ),
+    (
+        "Flanger",
+        23,
+        &[(6, 0.0)],
+        [
+            [0.369_805_2, -0.483_197_6],
+            [-0.246_037_4, 0.587_875_8],
+            [-0.772_123_6, -0.163_805_5],
+            [0.096_593_1, -0.203_468_7],
+            [0.343_683_2, 0.196_339_8],
+            [0.470_109_8, -0.163_273_6],
+        ],
+    ),
+    (
+        "Flanger in sync",
+        23,
+        &[(6, 1.0)],
+        [
+            [0.292_143_7, -0.197_17],
+            [0.358_287_5, 0.392_058_1],
+            [-0.329_007, -0.470_447_5],
+            [-0.133_687_5, -0.339_554_5],
+            [0.190_816, 0.401_427],
+            [0.163_656_6, 0.316_862_4],
+        ],
+    ),
+    (
+        "Phaser in sync",
+        24,
+        &[(6, 1.0)],
+        [
+            [0.513_680_1, -0.310_546_2],
+            [0.598_357, 0.099_760_6],
+            [-0.431_902_9, -0.202_353_9],
+            [-0.047_751_6, -0.366_038_9],
+            [0.456_203_2, 0.775_322_9],
+            [0.676_617, -0.293_527_2],
+        ],
+    ),
+    (
+        "Chorus in sync",
+        25,
+        &[(2, 1.0)],
+        [
+            [0.256_865_9, -0.406_256_4],
+            [0.362_070_2, 0.043_100_4],
+            [-0.168_240_1, -0.033_182_6],
+            [0.294_403_2, -0.269_510_1],
+            [0.449_624_5, 0.051_212_7],
+            [0.422_155_4, -0.344_064_5],
+        ],
+    ),
+    (
+        "Auto Filter",
+        7,
+        &[(16, 1.0), (9, 0.8), (10, 0.6)],
+        [
+            [0.067_312_3, -0.068_188_8],
+            [0.537_300_5, 0.024_152],
+            [0.024_114_8, -0.221_718_8],
+            [-0.475_545, 0.546_665_2],
+            [-0.052_907, -0.258_841_3],
+            [0.169_186_2, 0.247_698_2],
+        ],
+    ),
+    (
+        "Auto Filter in sync",
+        7,
+        &[(16, 1.0), (9, 0.8), (19, 1.0)],
+        [
+            [-0.349_998_8, -0.417_909_6],
+            [-0.008_785_4, 0.330_981],
+            [-0.846_931_5, -0.319_824],
+            [-0.038_406_6, -0.076_480_7],
+            [-0.008_105_4, -0.044_759_8],
+            [0.032_240_7, 0.042_625_7],
+        ],
+    ),
+    (
+        "Vintage in sync",
+        8,
+        &[(3, 0.8), (4, 0.5), (18, 1.0)],
+        [
+            [-0.423_093_3, -0.283_895_3],
+            [0.580_444_4, 0.190_343_2],
+            [-0.568_193_2, -0.084_449_6],
+            [0.833_534_5, 0.064_899_7],
+            [0.772_227_9, -0.324_067_6],
+            [-0.024_692_7, -0.111_206_3],
+        ],
+    ),
+    (
+        "Forge",
+        17,
+        &[(7, 0.8), (10, 0.0)],
+        [
+            [0.457_678_9, -0.457_678_9],
+            [0.408_006_8, 0.408_006_8],
+            [-0.349_782_4, -0.349_782_4],
+            [0.409_231_8, -0.409_231_8],
+            [0.414_715_5, 0.414_715_5],
+            [0.523_792_2, -0.518_666_1],
+        ],
+    ),
+];
+
+#[test]
+fn lfos_run_on_by_themselves_while_the_song_is_stopped_like_nota() {
+    for (name, kind, settings, samples) in &STOPPED {
+        let mut effect = Effect::prepare(&config(*kind, settings), 48_000, 128).unwrap();
+        let mut audio = noise(24_576);
+        let mut song = 30_000_u32;
+        for (block, frames) in audio.chunks_mut(128).enumerate() {
+            let playing = (8_192..16_384).contains(&(block * 128));
+            effect.process(
+                frames,
+                ProcessContext {
+                    start_frame: block as u64 * 128,
+                    beat: f64::from(song) / 24_000.0,
+                    bpm: 120.0,
+                    playing,
+                    beats_per_bar: 4.0,
+                    sidechain: None,
+                },
+            );
+            if playing {
+                song += 128;
+            }
+        }
+        // Vintage's saturation is rounded differently here; the wrong phase is off by more than 0.1.
+        let tolerance = if *kind == 8 { 5.0e-4 } else { 1.0e-5 };
+        for (at, expected) in STOPPED_FRAMES.into_iter().zip(samples) {
+            for (actual, expected) in audio[at].into_iter().zip(expected) {
+                assert!(
+                    (actual - expected).abs() <= tolerance,
+                    "{name}, frame {at}: {actual} instead of {expected}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn modulation_meters_say_whether_the_song_plays() {
+    // The slots that hold Nota's "playing" (AutoPan.cpp:218, Flanger.cpp:267, Phaser.cpp:269,
+    // Chorus.cpp:330).
+    for (kind, playing_slot) in [(9, 9), (23, 8), (24, 8), (25, 12)] {
+        let mut effect = Effect::prepare(&config(kind, &[]), 48_000, 128).unwrap();
+        let observer = effect.enable_observation().unwrap();
+        for playing in [false, true, false] {
+            effect.process(
+                &mut [[0.5; 2]; 128],
+                ProcessContext {
+                    start_frame: 0,
+                    beat: 1.0,
+                    bpm: 120.0,
+                    playing,
+                    beats_per_bar: 4.0,
+                    sidechain: None,
+                },
+            );
+            let mut scope = [0.0; 1024];
+            assert!(observer.read_scope(&mut scope) > playing_slot);
+            assert_eq!(
+                scope[playing_slot],
+                f32::from(u8::from(playing)),
+                "kind {kind}"
+            );
+        }
+    }
+}

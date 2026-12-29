@@ -317,6 +317,52 @@ fn stopped_chamber_finishes_at_the_parked_position_on_audio_tracks_and_master() 
 }
 
 #[test]
+fn a_stopped_song_holds_a_synced_filter_at_the_playhead() {
+    // Auto Filter reads the song's beat even while the song is stopped (AutoFilter.cpp:291, 383),
+    // and Nota passes the playhead then (RenderGraphExecutor.cpp:151).
+    let mut params: Vec<f64> = ndms_effects::builtin_parameters(7)
+        .unwrap()
+        .iter()
+        .map(|parameter| f64::from(parameter.default))
+        .collect();
+    for (index, value) in [(1, 0.6), (9, 0.8), (16, 1.0), (19, 1.0)] {
+        params[index] = value;
+    }
+    let filter = json!({"builtinKind":7,"params":params});
+    for on_master in [false, true] {
+        let strips = if on_master {
+            [json!([]), json!([filter])]
+        } else {
+            [json!([filter]), json!([])]
+        };
+        let [track, master] = strips.map(|devices| json!({"devices":devices}));
+        let mut track = track;
+        track["type"] = json!(1);
+        let (_dir, doc) = bundle(json!({"bpm":120,"tracks":[track],"master":master}), &[]);
+        let mut renderer = Renderer::prepare(&doc, RATE).unwrap();
+        renderer.process(&mut [[0.0; 2]; 6_144]);
+        renderer.stop_with_session_changes(6_144, |_| {});
+        let noise = noise();
+        let mut input = |_: usize, _: u64, frames: &mut [Frame]| {
+            frames.copy_from_slice(&noise[..frames.len()]);
+            true
+        };
+        let mut callback = || {
+            let mut block = [[0.0; 2]; 256];
+            renderer.process_live_preview_with_track_monitor(&mut block, None, Some(&mut input));
+            block
+        };
+        let first = (0..94).map(|_| callback()).last().unwrap();
+        // A quarter of a second later a moving LFO is half a cycle away.
+        let later = (0..47).map(|_| callback()).last().unwrap();
+        assert!(first.iter().flatten().any(|sample| sample.abs() > 0.05));
+        let moved = first.iter().flatten().zip(later.iter().flatten());
+        let moved = moved.map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert!(moved < 1.0e-5, "on Master: {on_master}, moved by {moved}");
+    }
+}
+
+#[test]
 fn silent_volt_with_inserts_advances_and_renders_a_scheduled_note() {
     let note_frame = 2_400;
     let document = ProjectDocument::new()

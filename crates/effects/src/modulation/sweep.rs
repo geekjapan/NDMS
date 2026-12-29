@@ -414,7 +414,7 @@ impl<const PHASER: bool> Processor for Sweep<PHASER> {
                 lfo.increment * self.sr
             };
             meter.tempo = context.bpm;
-            meter.playing = context.beat.is_finite();
+            meter.playing = context.playing;
             meter.locked = lfo.locked;
             meter.bar = context.beats_per_bar;
         }

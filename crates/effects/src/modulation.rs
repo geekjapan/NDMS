@@ -5,6 +5,7 @@
 
 use std::f64::consts::TAU;
 
+use crate::song_clock::{SongClock, rolls};
 use crate::{DeviceState, DspPrepareSpec, EffectError, Frame, ProcessContext, Processor};
 
 mod auto_filter;
@@ -87,21 +88,9 @@ fn silent(frames: &[Frame]) -> bool {
 
 #[derive(Clone, Copy, Default)]
 struct Clock {
-    next_beat: Option<f64>,
+    song: SongClock,
     phase: f64,
     restart_requested: bool,
-}
-
-impl Clock {
-    fn transport(&mut self, context: ProcessContext<'_>, count: usize, spb: f64) -> bool {
-        let playing = context.beat.is_finite() && context.bpm > 0.0 && context.bpm.is_finite();
-        let discontinuity = playing
-            && self
-                .next_beat
-                .is_none_or(|next| (context.beat - next).abs() * spb > 2.0);
-        self.next_beat = playing.then(|| context.beat + count as f64 / spb);
-        discontinuity
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -125,25 +114,19 @@ impl LfoBlock {
         sync: bool,
         division: f64,
     ) -> Self {
-        let playing = ctx.beat.is_finite() && ctx.bpm > 0.0 && ctx.bpm.is_finite();
-        let spb = if playing {
-            sr * 60.0 / ctx.bpm
-        } else {
-            sr * 0.5
-        };
+        let (spb, jump) = clock.song.update(ctx, sr, count);
+        let locked = sync && spb > 0.0 && rolls(ctx);
+        // 120 BPM until the song says otherwise.
+        let spb = if spb > 0.0 { spb } else { sr * 0.5 };
         let increment = if sync {
             1.0 / (spb * division)
         } else {
             free_hz / sr
         };
-        let locked = sync && playing;
-        let discontinuity = clock.transport(ctx, count, spb);
         let anchor = if std::mem::take(&mut clock.restart_requested) {
             Some(0.0)
-        } else if discontinuity && !locked {
-            Some(increment * (ctx.beat * spb))
         } else {
-            None
+            jump.filter(|_| !locked).map(|samples| increment * samples)
         };
         if let Some(anchor) = anchor {
             clock.phase = fraction(anchor);

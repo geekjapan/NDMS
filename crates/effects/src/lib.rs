@@ -28,6 +28,7 @@ mod modulation;
 pub use modulation::{auto_filter_lfo_value, auto_filter_sample_hold};
 mod observation;
 mod rhythmic;
+mod song_clock;
 pub use rhythmic::AutoShiftScale;
 mod spectral;
 pub use spectral::{ShifterReadback, shifter_lfo_preview};
@@ -251,6 +252,9 @@ pub trait Processor: Send + std::any::Any {
     /// Set the held pitch classes for the next processing span on the audio thread.
     /// None means no route; Some(0) means a routed but empty key.
     fn set_midi_key_mask(&mut self, _mask: Option<u16>) {}
+
+    /// Tell which track keys the device. Only its texts mention it.
+    fn set_key_source(&mut self, _track: Option<i64>) {}
 
     fn set_midi_key(&mut self, key: MidiKey) {
         if let MidiKey::PitchClasses(mask) = key {
@@ -975,6 +979,13 @@ impl Effect {
         self.processor
             .as_deref()
             .map_or(0, |processor| processor.read_layer_wave(layer, output))
+    }
+
+    /// Tell the texts of this device which track keys it.
+    pub fn set_key_source(&mut self, track: Option<i64>) {
+        if let Some(processor) = self.processor.as_deref_mut() {
+            processor.set_key_source(track);
+        }
     }
 
     /// Format a device-specific label or status on the control thread.

@@ -48,6 +48,7 @@ pub(super) fn prepare(state: &DeviceState<'_>, sr: f64) -> Result<Box<dyn Proces
         *v = v.clamp(0., max_param(i));
     }
     Ok(Box::new(AutoFilter {
+        key_source: None,
         params,
         sr,
         state: State::default(),
@@ -80,6 +81,8 @@ impl Svf {
 }
 
 struct AutoFilter {
+    /// The track that keys the device, for its text.
+    key_source: Option<i64>,
     params: [f32; 27],
     sr: f64,
     state: State,
@@ -288,11 +291,20 @@ impl Voice {
     }
 }
 
+/// Two digits of kHz, unlike the other effects (AutoFilter.cpp:100-106).
+fn frequency(hz: f64) -> String {
+    if hz >= 1000.0 {
+        format!("{:.2} kHz", hz / 1000.0)
+    } else {
+        format!("{hz:.0} Hz")
+    }
+}
+
 impl AutoFilter {
     fn settings(&self, ctx: ProcessContext<'_>) -> Settings {
         let p = self.params.map(f64::from);
         let on = |index: usize| self.params[index] >= 0.5;
-        let playing = ctx.beat.is_finite() && ctx.bpm > 0. && ctx.bpm.is_finite();
+        let tempo = ctx.bpm > 0. && ctx.bpm.is_finite();
         let target = selector(self.params[21], 2);
         let smooth_ms = 120. * p[23].powi(2);
         let ballistics = |ms: f64| (-1. / (f64::from(ms as f32) * 0.001 * self.sr)).exp() as f32;
@@ -313,12 +325,13 @@ impl AutoFilter {
                 },
                 step: 1. - (-(CONTROL_FRAMES as f64) / (0.02 * self.sr)).exp(),
                 retrig: on(25),
-                synced: on(19) && playing,
+                // A stopped song holds a synced LFO at the playhead.
+                synced: on(19) && tempo && ctx.beat.is_finite(),
                 division: DIVISION[selector(self.params[10], 7)],
                 to_freq: target != 1,
                 to_res: target != 0,
             },
-            spb: if playing { self.sr * 60. / ctx.bpm } else { 0. },
+            spb: if tempo { self.sr * 60. / ctx.bpm } else { 0. },
             phase_increment: exp_map(self.params[10], 0.01, 40.) / self.sr,
             attack: ballistics(exp_map(self.params[6], 0.1, 500.)),
             release: ballistics(exp_map(self.params[7], 1., 2000.)),
@@ -473,6 +486,10 @@ impl AutoFilter {
 }
 
 impl Processor for AutoFilter {
+    fn set_key_source(&mut self, track: Option<i64>) {
+        self.key_source = track;
+    }
+
     fn is_idle(&self) -> bool {
         self.state.gate.is_asleep()
     }
@@ -486,10 +503,10 @@ impl Processor for AutoFilter {
         let kind = ["LP", "BP", "HP", "Notch"][selector(p[2], 3)];
         let slope = if p[3] >= 0.5 { 24 } else { 12 };
         let circuit = if p[18] >= 0.5 { " analog" } else { "" };
-        let hz = crate::device_text::frequency(exp_map(p[0], 30.0, 18_000.0));
+        let hz = frequency(exp_map(p[0], 30.0, 18_000.0));
         let mut text = format!(
             "{kind} {slope} dB/oct{circuit} - {hz} - Q {:.2}",
-            0.5 + p[1] * 14.5
+            0.5 + f64::from(p[1]) * 14.5
         );
         let target = ["Freq", "Reso", "Freq+Reso"][selector(p[21], 2)];
         if p[15] >= 0.5 && (p[5] - 0.5).abs() > 0.004 {
@@ -527,6 +544,9 @@ impl Processor for AutoFilter {
             let _ = write!(text, " - drive {:.0} %", p[13] * 100.0);
         }
         let _ = write!(text, " - mix {:.0} %", p[14] * 100.0);
+        if self.key_source.is_some() {
+            text.push_str(" - sidechain key");
+        }
         Some(text)
     }
 
@@ -535,7 +555,7 @@ impl Processor for AutoFilter {
         id: i32,
         observer: Option<&crate::EffectObserver>,
     ) -> Option<String> {
-        use crate::device_text::{frequency, peak_db, scope};
+        use crate::device_text::{peak_db, scope};
         if id != 1 {
             return self.device_text(id);
         }
@@ -578,12 +598,12 @@ impl Processor for AutoFilter {
         if self.state.gate.call.starts() {
             voice.retrigger = std::mem::take(&mut voice.clock.restart_requested);
         }
-        if voice.clock.transport(ctx, frames.len(), settings.spb) {
+        if let (_, Some(samples)) = voice.clock.song.update(ctx, self.sr, frames.len()) {
             voice.control_left = 0;
             voice.epoch = 0;
             voice.retrigger |= settings.control.retrig;
             if !settings.control.retrig && !settings.control.synced {
-                voice.set_phase(settings.phase_increment * (ctx.beat * settings.spb));
+                voice.set_phase(settings.phase_increment * samples);
             }
         }
         if self.state.gate.call.starts() {
@@ -591,7 +611,7 @@ impl Processor for AutoFilter {
         }
         if let Some(meter) = &mut self.state.meter {
             meter.wave.begin();
-            if ctx.beat.is_finite() && ctx.bpm > 0. && ctx.bpm.is_finite() {
+            if settings.spb > 0. {
                 meter.bpm = ctx.bpm as f32;
             }
         }
@@ -620,9 +640,9 @@ impl Processor for AutoFilter {
             let slept = self.state.gate.wake();
             if slept > 0 {
                 let meter = self.state.meter.take();
-                let next_beat = self.state.voice.clock.next_beat;
+                let song = self.state.voice.clock.song;
                 self.state.voice = self.state.call_start;
-                self.state.voice.clock.next_beat = next_beat;
+                self.state.voice.clock.song = song;
                 replay(slept, remaining, ctx, |silence, context, left| {
                     let beat = ctx.beat - (left - remaining) as f64 / settings.spb;
                     self.run(silence, ProcessContext { beat, ..context }, &settings);
