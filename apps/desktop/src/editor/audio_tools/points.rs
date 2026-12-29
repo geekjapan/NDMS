@@ -343,25 +343,6 @@ pub(super) fn section(
         between(level(lane, low), level(lane, high)),
         true,
     ));
-    ui.add_enabled_ui(!segments.is_empty(), |ui| {
-        ui.horizontal_wrapped(|ui| {
-            for (line, name) in [
-                (Line::Straight, "Straight"),
-                (Line::Curve, "Curve"),
-                (Line::Steps, "Step"),
-            ] {
-                if ui
-                    .selectable_label(
-                        !segments.is_empty() && segments.iter().all(|s| s.line == line),
-                        name,
-                    )
-                    .clicked()
-                {
-                    edits = Some((Edit::Line(line), true));
-                }
-            }
-        });
-    });
     let mut bends = segments
         .iter()
         .filter(|s| s.line != Line::Steps)
@@ -372,7 +353,35 @@ pub(super) fn section(
         Some(n) if bends.all(|b| b == n) => format!("{n:+.0}%"),
         _ => "Mixed".into(),
     };
-    edits.or(row(ui, Reading::Curve, curve, first.is_some()))
+    let line_rows = if ui.available_width() < 165. { 2. } else { 1. };
+    let extra = |ui: &mut Ui| {
+        ui.add_enabled_ui(!segments.is_empty(), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for (line, name) in [
+                    (Line::Straight, "Straight"),
+                    (Line::Curve, "Curve"),
+                    (Line::Steps, "Step"),
+                ] {
+                    if ui
+                        .selectable_label(
+                            !segments.is_empty() && segments.iter().all(|s| s.line == line),
+                            name,
+                        )
+                        .clicked()
+                    {
+                        edits = Some((Edit::Line(line), true));
+                    }
+                }
+            });
+        });
+        edits = edits.or(row(ui, Reading::Curve, curve, first.is_some()));
+    };
+    if side_panel::fits(ui, line_rows + 1.) {
+        extra(ui);
+    } else {
+        side_panel::more_menu(ui, extra);
+    }
+    edits
 }
 
 fn drag(dy: f64, mods: Modifiers) -> (f64, bool) {

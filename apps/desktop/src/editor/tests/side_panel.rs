@@ -720,3 +720,100 @@ fn shapes_heading_tracks_the_inserted_span_and_leaving_envelope_restores_playbac
     assert!(painted(&sample, "Reverse"));
     assert!(!painted(&sample, "Shapes"));
 }
+
+#[test]
+fn short_shapes_panel_moves_optional_rows_to_more_and_keeps_their_values() {
+    let mut view = points_view();
+    assert!(view.click("Shapes").is_empty());
+    let tall = view.idle();
+    for name in ["Low / high", "Combine with envelope", "Insert shape"] {
+        assert!(painted(&tall, name), "{name}");
+    }
+    view.size = vec2(520., 180.);
+    let short = view.idle();
+    for name in ["Repeats", "Insert shape", "More…"] {
+        assert!(painted(&short, name), "{name}");
+    }
+    for name in ["Low / high", "Combine with envelope"] {
+        assert!(!painted(&short, name), "{name}");
+    }
+    assert!(view.click("More…").is_empty());
+    assert!(painted(&view.idle(), "Low / high"));
+    assert!(view.click("Combine with envelope").is_empty());
+    assert!(!view.session.can_undo());
+    view.size = vec2(940., 580.);
+    let tall = view.idle();
+    assert!(painted(&tall, "Low / high"));
+    assert!(
+        tall.platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|(_, n)| n.label() == Some("Combine with envelope")
+                && n.toggled() == Some(egui::accesskit::Toggled::True))
+    );
+    let edits = view.click("Insert shape");
+    let points = apply_points(&mut view, edits);
+    assert!(
+        points
+            .iter()
+            .any(|p| p.beat == 0.75 && (p.value - 0.1).abs() < 1e-6)
+    );
+    view.session.undo(view.session.stamp()).unwrap();
+    assert!(!view.session.can_undo());
+}
+
+#[test]
+fn short_points_panel_keeps_values_visible_and_applies_the_line_from_more() {
+    let mut view = points_view();
+    view.size = vec2(470., 168.);
+    let short = view.idle();
+    for label in ["Position", "Value (dB)", "More…"] {
+        assert!(painted(&short, label), "{label}");
+    }
+    assert!(!painted(&short, "Curve (%)"));
+    assert!(view.click("More…").is_empty());
+    let menu = view.idle();
+    assert!(painted(&menu, "Curve (%)"));
+    assert!(painted(&menu, "Step"));
+    let edits = view.click("Step");
+    let points = apply_points(&mut view, edits);
+    assert_eq!(points[1].beat, 1.75 - 1. / 1024.);
+    view.session.undo(view.session.stamp()).unwrap();
+    assert!(!view.session.can_undo());
+    view.session.redo(view.session.stamp()).unwrap();
+    view.size = vec2(880., 460.);
+    assert!(painted(&view.idle(), "Curve (%)"));
+}
+
+#[test]
+fn envelope_panels_prioritize_the_primary_rows_at_intermediate_heights() {
+    let mut view = points_view();
+    assert!(view.click("Shapes").is_empty());
+    view.size = vec2(800., 190.);
+    let one_hidden = (180..=245).step_by(4).any(|height| {
+        view.size.y = height as f32;
+        let frame = view.idle();
+        painted(&frame, "Combine with envelope")
+            && !painted(&frame, "Low / high")
+            && painted(&frame, "Insert shape")
+            && painted(&frame, "More…")
+    });
+    assert!(one_hidden);
+    view.size = vec2(510., 180.);
+    assert!(view.click("Transform").is_empty());
+    assert!(!painted(&view.idle(), "Scale in dB"));
+    assert!(view.click("More…").is_empty());
+    let edits = view.click("Reverse time");
+    let points = apply_points(&mut view, edits);
+    assert_eq!([points[0].value, points[1].value], [0.25, 0.5]);
+    view.session.undo(view.session.stamp()).unwrap();
+    assert!(view.click("Clean up").is_empty());
+    let short = view.idle();
+    assert!(painted(&short, "Apply clean up"));
+    assert!(!painted(&short, "Leave selected points"));
+    assert!(view.click("More…").is_empty());
+    assert!(painted(&view.idle(), "Leave selected points"));
+    assert!(!view.session.can_undo());
+}

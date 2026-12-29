@@ -172,23 +172,18 @@ impl AudioTools {
                 section.heading(ui, &detail);
                 let change = ui
                     .push_id(lane.field(), |ui| {
-                        egui::ScrollArea::vertical()
-                            .max_height(ui.available_height())
-                            .show(ui, |ui| {
-                                ui.add_enabled_ui(self.held.is_none(), |ui| {
-                                    points::section(
-                                        ui,
-                                        target,
-                                        material,
-                                        show_time,
-                                        &items,
-                                        bounds,
-                                        self.controls.range,
-                                    )
-                                })
-                                .inner
-                            })
-                            .inner
+                        ui.add_enabled_ui(self.held.is_none(), |ui| {
+                            points::section(
+                                ui,
+                                target,
+                                material,
+                                show_time,
+                                &items,
+                                bounds,
+                                self.controls.range,
+                            )
+                        })
+                        .inner
                     })
                     .inner;
                 self.controls
