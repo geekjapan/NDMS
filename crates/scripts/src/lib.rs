@@ -12,7 +12,7 @@ mod exchange;
 mod factory_kits;
 mod factory_presets;
 mod host_tools;
-pub use host_tools::HostContinuation;
+pub use host_tools::{HostContinuation, HostReview, HostStep};
 mod insert_macros;
 mod instrument_macros;
 mod library_directory;
@@ -1093,6 +1093,7 @@ impl ScriptHost {
                 request,
                 lease,
                 input,
+                receipts: Vec::new(),
             })
         } else {
             None
@@ -1980,7 +1981,8 @@ impl ScriptHost {
         staged: StagedRun,
         cancel: &Cancellation,
     ) -> Result<RunResult, ScriptError> {
-        self.commit_tool(session, staged, cancel, None, CommitKind::HostRequest)
+        self.authorize_with_continuation(session, staged, cancel)
+            .map(|(outcome, _)| outcome)
     }
 
     /// Apply the single theme request after explicit owner confirmation.
@@ -2103,7 +2105,7 @@ impl ScriptHost {
                 "confirm this run's MIDI controller request first",
             ));
         }
-        if staged.host_request.is_some() != matches!(kind, CommitKind::HostRequest) {
+        if staged.host_request.is_some() != matches!(kind, CommitKind::HostRequest(_)) {
             return Err(ScriptError::Input("confirm this run's host request first"));
         }
         if staged.theme_action.is_some() != matches!(kind, CommitKind::Theme(_)) {
@@ -2172,11 +2174,23 @@ impl ScriptHost {
         source_reads::check(staged.source_publication.as_deref())?;
         sample_info::publication::check(staged.sample_publication.as_deref())?;
         mosaic::import::check_multisample(staged.multisample_access.as_ref())?;
-        if let Some(host_tools::Pending { lease, .. }) = &staged.host_request {
-            if staged.stamp != session.stamp() || lease.strong_count() == 0 {
+        if let CommitKind::HostRequest(next) = kind {
+            let pending = staged.host_request.as_ref().expect("matched host request");
+            if staged.stamp != session.stamp() || pending.lease.strong_count() == 0 {
                 return Err(ScriptError::Input("host permission or project changed"));
             }
-            return Ok(staged.into_result(session.stamp()));
+            if pending.input.is_none() {
+                return Ok(staged.into_result(session.stamp()));
+            }
+            let outcome = RunResult {
+                stamp: staged.stamp,
+                fingerprint: staged.fingerprint,
+                result: Value::Null,
+                draft: None,
+                log: Vec::new(),
+            };
+            *next = Some(HostContinuation::new(self.clone(), staged));
+            return Ok(outcome);
         }
         if let CommitKind::Theme(apply) = kind {
             let (action, lease) = staged.theme_action.take().expect("confirmed theme request");
@@ -2322,7 +2336,7 @@ enum CommitKind<'a> {
     History,
     Transport(u64, &'a mut TransportOwner<'a>),
     MidiController(&'a mut MidiControllerOwner<'a, Option<Value>>),
-    HostRequest,
+    HostRequest(&'a mut Option<HostContinuation>),
     Theme(&'a mut ThemeActionOwner<'a>),
     Version(&'a mut VersionOwner<'a>),
     Controller(Option<Stamp>),

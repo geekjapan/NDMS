@@ -5,7 +5,7 @@ use std::sync::Weak;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{ScriptError, ScriptRun, ToolAccess, wire::RunMode};
+use crate::{ScriptError, ScriptHost, ScriptRun, StagedRun, ToolAccess, wire::RunMode};
 
 pub(crate) const MAX_REQUESTS: usize = 16;
 
@@ -119,6 +119,7 @@ pub(crate) struct Pending {
     pub request: Request,
     pub lease: Weak<()>,
     pub input: Option<Vec<u8>>,
+    pub receipts: Vec<Receipt>,
 }
 
 impl crate::wire::Output {
@@ -135,77 +136,146 @@ impl crate::wire::Output {
     }
 }
 
-/// Re-evaluate only the original sandbox input, with one matching host call answered by data.
-/// No dispatcher or project session is available during this pass.
+/// A single-use continuation for a confirmed host request. It has no dispatcher.
 pub struct HostContinuation {
-    input: Vec<u8>,
-    request: Request,
-    host: crate::ScriptHost,
-    fingerprint: crate::Fingerprint,
-    approval: std::sync::Arc<crate::Approval>,
-    lease: Weak<()>,
-    cancel: crate::Cancellation,
+    staged: Box<StagedRun>,
+    host: ScriptHost,
 }
 
-impl crate::ScriptHost {
-    /// Check the same approval and project as a standalone host request before dispatch.
+/// Only a new review or a script result can leave the sandbox.
+pub enum HostStep {
+    Review(HostReview),
+    Complete(Value, Vec<String>),
+}
+
+pub struct HostReview {
+    staged: Box<StagedRun>,
+    may_edit: bool,
+}
+
+impl HostReview {
+    /// Bind the next confirmation to the verified completion of the previous operation.
+    pub fn at_completion(
+        mut self,
+        completed: ndms_session::Stamp,
+    ) -> Result<StagedRun, ScriptError> {
+        let started = self.staged.stamp;
+        if started.generation != completed.generation || (started != completed && !self.may_edit) {
+            return Err(ScriptError::Input("project changed during host request"));
+        }
+        self.staged.stamp = completed;
+        Ok(*self.staged)
+    }
+}
+
+impl StagedRun {
+    /// Number of confirmed requests already completed in this invocation.
+    pub fn completed_host_requests(&self) -> usize {
+        self.host_request
+            .as_ref()
+            .map_or(0, |pending| pending.receipts.len())
+    }
+}
+
+impl ScriptHost {
+    /// Check the original approval, live grants and project at each confirmation.
     pub fn authorize_with_continuation(
         &self,
         session: &mut ndms_session::ProjectSession,
-        mut staged: crate::StagedRun,
+        staged: StagedRun,
         cancel: &crate::Cancellation,
     ) -> Result<(crate::RunResult, Option<HostContinuation>), ScriptError> {
-        let next = staged.host_request.as_mut().and_then(|pending| {
-            Some(HostContinuation {
-                input: pending.input.take()?,
-                request: pending.request.clone(),
-                host: self.clone(),
-                fingerprint: staged.fingerprint,
-                approval: staged.approval.clone(),
-                lease: pending.lease.clone(),
-                cancel: cancel.clone(),
-            })
-        });
-        let outcome = self.authorize_host_request(session, staged, cancel)?;
+        let mut next = None;
+        let outcome = self.commit_tool(
+            session,
+            staged,
+            cancel,
+            None,
+            crate::CommitKind::HostRequest(&mut next),
+        )?;
         Ok((outcome, next))
     }
 }
 
 impl HostContinuation {
-    /// Consume the actual owner receipt once. Only a value and console output can leave this pass.
+    pub(crate) fn new(host: ScriptHost, staged: StagedRun) -> Self {
+        Self {
+            host,
+            staged: Box::new(staged),
+        }
+    }
+
+    /// Consume a final receipt when the caller cannot present another confirmation.
     pub fn finish(self, value: Value) -> Result<(Value, Vec<String>), ScriptError> {
+        match self.resume(value)? {
+            HostStep::Complete(value, log) => Ok((value, log)),
+            HostStep::Review(_) => Err(ScriptError::Input("another host request needs approval")),
+        }
+    }
+
+    /// Replay the original snapshot with ordered receipts, stopping at the next unanswered call.
+    pub fn resume(self, value: Value) -> Result<HostStep, ScriptError> {
+        let Self { host, mut staged } = self;
+        let pending = staged.host_request.take().expect("confirmed host request");
         let check = || {
-            if self.cancel.is_cancelled() || self.lease.strong_count() == 0 {
+            if pending.lease.strong_count() == 0 {
                 return Err(ScriptError::Cancelled);
             }
-            crate::check_approval(
-                &self.host.approvals.lock().unwrap(),
-                self.fingerprint,
-                &self.approval,
-            )
+            host.verify_staged(&staged, &staged.cancel)?;
+            crate::live::check(staged.live_publication.as_deref(), false)?;
+            crate::source_reads::check(staged.source_publication.as_deref())?;
+            crate::project_history::check(staged.version_publication.as_deref())?;
+            crate::theme::check(staged.appearance_publication.as_deref())
         };
         check()?;
-        let mut input: crate::wire::Request = serde_json::from_slice(&self.input)?;
+        let may_edit = matches!(
+            pending.request.name.as_str(),
+            "controller_inject" | "convert_audio_to_midi" | "separate_stems"
+        );
+        let bytes = pending.input.expect("result-bearing request");
+        let mut input: crate::wire::Request = serde_json::from_slice(&bytes)?;
+        input.project.host_replies = pending.receipts;
         input.project.host_replies.push(Receipt {
-            request: self.request.clone(),
+            request: pending.request,
             value,
         });
         let output =
-            crate::process::evaluate(&self.host.executable, &input, check)?.map_err(|failure| {
+            crate::process::evaluate(&host.executable, &input, check)?.map_err(|failure| {
                 failure.into_error(crate::javascript_line_breaks(&input.source).count() + 1)
             })?;
-        if output.answered != [self.request.clone()]
-            || output.host_request.is_some()
+        let receipts = &input.project.host_replies;
+        if !output
+            .answered
+            .iter()
+            .eq(receipts.iter().map(|r| &r.request))
+            || output.declaration != staged.declaration
+            || !output.log.starts_with(&staged.log)
             || !output.standalone()
             || output.theme_action.is_some()
-            || !self.request.permitted(
+        {
+            return Err(ScriptError::Input("script changed during host review"));
+        }
+        let Some(request) = output.host_request else {
+            return Ok(HostStep::Complete(output.result, output.log));
+        };
+        if receipts.len() >= MAX_REQUESTS
+            || !output.result.is_null()
+            || !request.needs_result()
+            || !request.permitted(
                 &input.project.host_tools,
-                output.declaration.as_ref().map(|t| t.can),
+                staged.declaration.as_ref().map(|t| t.can),
             )
         {
-            return Err(ScriptError::Input("expected only the approved host call"));
+            return Err(ScriptError::Input("invalid follow-up host request"));
         }
-        Ok((output.result, output.log))
+        staged.log = output.log;
+        staged.host_request = Some(Pending {
+            request,
+            lease: pending.lease,
+            input: Some(bytes),
+            receipts: input.project.host_replies,
+        });
+        Ok(HostStep::Review(HostReview { staged, may_edit }))
     }
 }
 

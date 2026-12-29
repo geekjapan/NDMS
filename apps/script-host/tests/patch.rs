@@ -519,3 +519,57 @@ fn reviewed_host_result_flows_to_patch_print_only_after_confirmation() {
         assert_eq!(session.stamp(), stamp);
     }
 }
+
+#[test]
+fn a_reviewed_patch_uses_transcription_fields_to_request_a_new_export() {
+    use ndms_scripts::HostStep;
+    use std::sync::Arc;
+
+    let host = host();
+    let cancel = Cancellation::default();
+    let patch = json!({"format":"nota.patch","formatVersion":1,"kind":"tool",
+        "blocks":[{"id":"start","type":"event.run"},
+            {"id":"convert","type":"op.convert_audio_to_midi","params":{"trackId":1,"clipIndex":0}},
+            {"id":"count","type":"value.get","params":{"path":"notes"}},
+            {"id":"export","type":"op.export_stems","params":{"folder":"Test"}},
+            {"id":"print","type":"logic.print"}],
+        "wires":[{"from":"start.fired","to":"convert.run"},
+            {"from":"convert.result","to":"count.from"},
+            {"from":"convert.done","to":"export.run"},
+            {"from":"count.out","to":"export.totalBeats"},
+            {"from":"export.done","to":"print.run"},
+            {"from":"export.result","to":"print.value"}]});
+    let mut session = ProjectSession::new(ProjectDocument::new());
+    let review = put_patch(&mut session, patch.to_string());
+    host.approve(review.fingerprint());
+    let lease = Arc::new(());
+    let run = host
+        .prepare_bundle(&session, &review, json!({}))
+        .unwrap()
+        .with_host_tools(
+            &["convert_audio_to_midi", "export_stems"],
+            Arc::downgrade(&lease),
+        )
+        .unwrap();
+    let staged = host.execute(run, &cancel).unwrap();
+    assert_eq!(staged.host_request().unwrap().0, "convert_audio_to_midi");
+    let (_, next) = host
+        .authorize_with_continuation(&mut session, staged, &cancel)
+        .unwrap();
+    let HostStep::Review(review) = next
+        .unwrap()
+        .resume(json!({"trackId":2,"clipIndex":0,"notes":3}))
+        .unwrap()
+    else {
+        panic!("export was not submitted for review");
+    };
+    let staged = review.at_completion(session.stamp()).unwrap();
+    let (name, args) = staged.host_request().unwrap();
+    assert_eq!(name, "export_stems");
+    assert_eq!(args["totalBeats"], 3);
+    let (_, next) = host
+        .authorize_with_continuation(&mut session, staged, &cancel)
+        .unwrap();
+    let (_, log) = next.unwrap().finish(json!(5)).unwrap();
+    assert_eq!(log, ["5"]);
+}
