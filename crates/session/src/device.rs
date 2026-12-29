@@ -672,15 +672,14 @@ fn replace_builtin_instrument(
     let node = &edit.manifest["tracks"][track];
     if let Some(plugin) = crate::hosted::id(&node["instrument"])? {
         if node["type"] != 1
-            || !node["frozenState"].is_null() && node["frozenState"] != ""
             || !crate::hosted::supports(&node["instrument"], DeviceKind::Instrument, plugin)
         {
             return Err(SessionError::InvalidEdit(
                 "cannot replace hosted instrument",
             ));
         }
-    } else {
-        validate_builtin_instrument_replacement(edit, track)?;
+    } else if !has_known_instrument(node, true) {
+        return Err(NOT_REPLACEABLE);
     }
     if !edit.document.midi_map_rows().is_empty() {
         edit.sync_track_sidecars()?;
@@ -700,26 +699,36 @@ fn replace_builtin_instrument(
     Ok(())
 }
 
+const NOT_REPLACEABLE: SessionError =
+    SessionError::InvalidEdit("track has no replaceable built-in instrument");
+
+/// Whether an instrument track holds a device of this app, or none.
+fn has_known_instrument(track: &Value, custom: bool) -> bool {
+    let current = &track["instrument"];
+    track["type"].as_u64() == Some(1)
+        && (current.is_object() || current.is_null())
+        && current["pluginId"].is_null()
+        && current["kind"]
+            .as_i64()
+            .map_or(current["kind"].is_null(), |code| {
+                code == -2
+                    || custom && code == 20
+                    || u32::try_from(code).is_ok_and(DeviceKind::supports_builtin_instrument)
+            })
+}
+
 fn validate_builtin_instrument_replacement(
     edit: &Candidate<'_>,
     track: usize,
 ) -> Result<(), SessionError> {
     let node = &edit.manifest["tracks"][track];
     let current = &node["instrument"];
-    let current_kind = current["kind"].as_i64();
-    if node["type"].as_u64() != Some(1)
-        || !node["frozenState"].is_null() && node["frozenState"] != ""
-        || !(current.is_object() || current.is_null())
-        || !current["pluginId"].is_null()
-        || !current_kind.map_or(current["kind"].is_null(), |code| {
-            code == -2 || u32::try_from(code).is_ok_and(DeviceKind::supports_builtin_instrument)
-        })
+    if !node["frozenState"].is_null() && node["frozenState"] != ""
+        || !has_known_instrument(node, false)
     {
-        return Err(SessionError::InvalidEdit(
-            "track has no replaceable built-in instrument",
-        ));
+        return Err(NOT_REPLACEABLE);
     }
-    if matches!(current_kind, Some(3 | 4)) {
+    if matches!(current["kind"].as_i64(), Some(3 | 4)) {
         let position = DevicePosition {
             track,
             kind: DeviceKind::Instrument,

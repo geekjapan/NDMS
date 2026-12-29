@@ -485,3 +485,74 @@ fn f2248_meters_read_zero_without_levels_and_survive_an_edit() {
         );
     });
 }
+
+/// TrackLifecycle.cpp:158-188
+#[test]
+fn f2198_audio_clips_report_the_beats_they_play() {
+    let audio = ndms_media::Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.25; 2]; 96_000],
+    };
+    let asset = ndms_project::PreparedAudio::stage(std::sync::Arc::new(audio), 2).unwrap();
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion": 39, "transport": {"bpm":90}, "tracks": [{"type":0}]
+        }))
+        .unwrap();
+    let (document, _) = document.with_prepared_audio_clip(0, asset, 4.0).unwrap();
+    let mut manifest = document.manifest().clone();
+    let whole = manifest["tracks"][0]["audioClips"][0].clone();
+    let with = |fields: Value| {
+        let mut clip = whole.clone();
+        let fields = fields.as_object().unwrap().clone();
+        clip.as_object_mut().unwrap().extend(fields);
+        clip
+    };
+    manifest["tracks"][0]["audioClips"] = json!([
+        whole,
+        with(json!({"sourceOffsetFrames":24_000,"lengthFrames":48_000})),
+        with(json!({"pitchSemitones":12.0})),
+        with(json!({"warpEnabled":1,"warpBeats":4.0,"warpPlayStart":1.0,"warpPlayEnd":3.5})),
+        with(json!({"loop":{"begin":0.0,"end":1.0,"offset":0.0,"duration":7.0}})),
+        with(json!({"sample":"samples/missing.wav"})),
+    ]);
+    let mut session = ProjectSession::new(document.with_manifest(manifest).unwrap());
+    let mut server = McpServer::start(0).unwrap();
+    owner(&mut server, &mut session, |client| {
+        let clips = rows(client)[0]["clips"].clone();
+        let lengths: Vec<_> = clips
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|clip| clip["lengthBeats"].as_f64().unwrap())
+            .collect();
+        let expected = [3.0, 1.5, 1.5, 2.5, 7.0, 0.0];
+        assert_eq!(lengths.len(), expected.len());
+        for (length, expected) in lengths.iter().zip(expected) {
+            assert!((length - expected).abs() < 1e-9, "{lengths:?}");
+        }
+    });
+}
+
+/// EngineDevices.cpp:768 and 796
+#[test]
+fn f2204_a_builtin_replaces_a_custom_or_frozen_instrument() {
+    let mut session = project(json!([
+        {"type":1,"instrument":{"kind":20}},
+        {"type":1,"instrument":{"kind":0},"frozenState":"plugin-states/frozen.bin"},
+    ]));
+    let ids: Vec<_> = (0..2).map(|i| session.track_id(i).unwrap()).collect();
+    let mut server = McpServer::start(0).unwrap();
+    owner(&mut server, &mut session, |client| {
+        for (index, id) in ids.iter().enumerate() {
+            let args = json!({"trackId":id,"kind":6});
+            assert_eq!(
+                result(&client.tool("set_track_instrument", args, None)),
+                true
+            );
+            assert_eq!(rows(client)[index]["instrumentKind"], 6);
+        }
+    });
+    let tracks = &session.document().manifest()["tracks"];
+    assert_eq!(tracks[1]["frozenState"], "plugin-states/frozen.bin");
+}

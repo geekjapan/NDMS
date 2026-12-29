@@ -75,6 +75,16 @@ impl TempoSource {
 }
 
 impl Pass {
+    fn new(session: &ProjectSession, beat: f64) -> Self {
+        Self {
+            stamp: session.stamp(),
+            source: TempoSource::new(session),
+            values: Vec::new(),
+            playback_loop: LoopWrites::new(session, beat),
+            last_beat: beat,
+        }
+    }
+
     fn advance_loop(&mut self, beat: f64) {
         if let Some(laps) = &mut self.playback_loop
             && let Some(start) = laps.advance(beat, &mut self.values, std::convert::identity)
@@ -257,6 +267,20 @@ impl TempoRecording {
         self.cancel();
     }
 
+    /// Write one tempo at the playhead, or add it to the move in progress.
+    pub(crate) fn write_at(
+        &mut self,
+        session: &mut ProjectSession,
+        beat: f64,
+        bpm: f64,
+    ) -> Result<Stamp, SessionError> {
+        if let DragPass::Writing(pass) = &mut self.drag {
+            pass.sample(beat, bpm)?;
+            return Ok(session.stamp());
+        }
+        Pass::new(session, beat).commit(session, beat, bpm)
+    }
+
     pub(crate) fn transport_drag_pending(&self) -> bool {
         self.transport_armed && matches!(self.drag, DragPass::Writing(_))
     }
@@ -385,13 +409,7 @@ impl Desktop {
             }
             return false;
         }
-        let mut pass = pass.unwrap_or_else(|| Pass {
-            stamp,
-            source: TempoSource::new(&workspace.session),
-            values: Vec::new(),
-            playback_loop: LoopWrites::new(&workspace.session, beat),
-            last_beat: beat,
-        });
+        let mut pass = pass.unwrap_or_else(|| Pass::new(&workspace.session, beat));
         if pass.stamp != stamp {
             return false;
         }

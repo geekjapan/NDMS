@@ -3765,21 +3765,26 @@ fn twin_pattern_route_and_clip_use_the_same_atomic_session() {
         );
         assert_eq!(stale["result"]["isError"], true);
         assert_eq!(recent(&stale), recent(&route_stamp));
-        let invalid_morph = client.tool(
+        // The values that Nota understands stay (TwinTools.cs:109).
+        let partial_morph = client.tool(
             "set_twin_morph_side",
             json!({
                 "trackId":track,"side":"a","values":"ldcut=0.6, missing=1"
             }),
             Some(recent(&route_stamp)),
         );
-        assert_eq!(invalid_morph["result"]["isError"], true);
-        assert_eq!(recent(&invalid_morph), recent(&route_stamp));
+        assert_eq!(
+            result(&partial_morph),
+            "error: unknown or malformed: missing (set ldcut=60%)"
+        );
+        let undone = client.tool("undo", json!({}), Some(recent(&partial_morph)));
+        assert_eq!(result(&undone), true);
         let morph = client.tool(
             "set_twin_morph_side",
             json!({
                 "trackId":track,"side":"a","values":"ldcut=0.6"
             }),
-            Some(recent(&route_stamp)),
+            Some(recent(&undone)),
         );
         assert!(
             result(&morph)
@@ -4522,10 +4527,14 @@ fn project_key_is_a_library_tool_with_stamped_edits_and_undo() {
     );
 }
 
+#[path = "loopback/rack_tools.rs"]
+mod rack_tools;
 #[path = "loopback/take_controls.rs"]
 mod take_controls;
 #[path = "loopback/track_tools.rs"]
 mod track_tools;
+#[path = "loopback/twin_tools.rs"]
+mod twin_tools;
 
 #[cfg(feature = "local-models")]
 #[path = "loopback/audio_analysis.rs"]

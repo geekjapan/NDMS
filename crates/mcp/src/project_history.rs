@@ -170,7 +170,7 @@ impl ProjectHistoryView {
             return Err("History operation is unavailable".into());
         }
         let text = |name| match args[name].as_str() {
-            Some(value) if !safe_text(value) => Err(format!("Invalid {name} text")),
+            Some(value) if !plain_text(value) => Err(format!("Invalid {name} text")),
             value => Ok(value.map(str::to_owned)),
         };
         if tool == "save_version" {
@@ -213,12 +213,15 @@ fn is_id(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
 }
 
-fn safe_text(value: &str) -> bool {
+/// Text that the owner can read whole in the review.
+fn plain_text(value: &str) -> bool {
     value.len() <= 1024
-        && !value.contains(|ch: char| {
-            (ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
-                || matches!(ch, '/' | '\\' | ':' | '~')
-        })
+        && !value.contains(|ch: char| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+}
+
+/// Text to share with clients. A name or note that may hold a path stays private.
+fn safe_text(value: &str) -> bool {
+    plain_text(value) && !value.contains(['/', '\\', ':', '~'])
 }
 
 impl HostRequest {
@@ -305,6 +308,21 @@ mod tests {
         assert!(view.parse("annotate_version", &args).is_err());
         view.allow_annotation = true;
         assert!(view.parse("annotate_version", &args).is_ok());
+        // Nota keeps any text (ProjectHistory.cs:171), and reading it back still hides a path.
+        let text = "Verse 1/2: ~louder";
+        let args = json!({"versionId":"saved","label":text,"note":text});
+        assert_eq!(
+            view.parse("annotate_version", &args),
+            Ok(ProjectHistoryAction::Annotate {
+                version_id: "saved".into(),
+                label: Some(text.into()),
+                note: Some(text.into()),
+                starred: None,
+            })
+        );
+        assert!(!safe_text(text));
+        let args = json!({"versionId":"saved","label":"take\u{1b}[2J"});
+        assert!(view.parse("annotate_version", &args).is_err());
         view.allow_requests = false;
         assert!(view.parse("annotate_version", &args).is_err());
     }

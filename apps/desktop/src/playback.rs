@@ -2683,19 +2683,12 @@ impl Playback {
             .is_some_and(|job| matches!(job.destination, GraphDestination::Open { .. }))
     }
 
+    /// Stop returns to where playback started or the last seek went (Transport.h:41).
     pub fn stop(&mut self) {
-        self.stop_at(if self.playing {
-            self.arrangement_play_anchor
-        } else {
-            0.0
-        });
-    }
-
-    pub(crate) fn stop_at_launch(&mut self) {
         self.stop_at(self.arrangement_play_anchor);
     }
 
-    fn stop_at(&mut self, beat: f64) {
+    pub(crate) fn stop_at(&mut self, beat: f64) {
         self.transport_changed();
         self.cancel_mapped_session();
         self.routing_release = None;
@@ -2727,7 +2720,7 @@ impl Playback {
     }
 
     pub fn replace_project(&mut self) {
-        self.stop();
+        self.stop_at(0.0);
         let mapped_output = self.mapped_output.take();
         self.disconnect_output();
         self.mapped_output = mapped_output;

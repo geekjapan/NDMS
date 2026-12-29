@@ -384,6 +384,17 @@ impl ProjectSession {
         Ok(self.twin_program(source.into())?.pattern(pattern)?.into())
     }
 
+    /// Whether a clip would play the same notes on the same parts as this pattern.
+    pub fn twin_converts_pattern<'a>(
+        &self,
+        source: impl Into<TwinSource<'a>>,
+        pattern: u8,
+    ) -> Result<bool, SessionError> {
+        Ok(self
+            .twin_program(source.into())?
+            .can_convert_pattern(pattern))
+    }
+
     pub fn twin_routes<'a>(
         &self,
         source: impl Into<TwinSource<'a>>,

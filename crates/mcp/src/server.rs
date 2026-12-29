@@ -1336,6 +1336,7 @@ impl McpServer {
                 ProjectOwnerCommand::DeviceParameters(edit) => {
                     edit.commit(session, None, |_| false)
                 }
+                ProjectOwnerCommand::Tempo(bpm) => tools::set_tempo(session, bpm),
             },
             invoke,
             host,

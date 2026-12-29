@@ -4,6 +4,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors.
 
 use std::fs::File;
+use std::path::Path;
 
 use ndms_media::WavReader;
 use ndms_project::ProjectDocument;
@@ -642,21 +643,38 @@ pub(crate) fn audio_geometry(
         .ok_or(SessionError::MalformedField("sample"))?;
     let path = document.resolve_sample(sample)?;
     // Reuse an exact playback grant, otherwise validate the WAV without retaining its PCM.
-    let (frames, sample_rate) = if let Some((audio, _)) = document.resident_sample(&path) {
-        (audio.frames.len(), audio.sample_rate)
-    } else if let Some(audio) = document.streamed_sample(&path) {
-        (audio.frames, audio.sample_rate)
-    } else {
-        let mut reader = WavReader::open(File::open(path)?)?;
-        reader.validate_samples()?;
-        (reader.len(), reader.sample_rate())
+    let (frames, sample_rate) = match retained_extent(document, &path) {
+        Some(extent) => extent,
+        None => {
+            let mut reader = WavReader::open(File::open(path)?)?;
+            reader.validate_samples()?;
+            (reader.len() as u64, reader.sample_rate())
+        }
     };
     if frames == 0 {
         return Err(SessionError::InvalidEdit("audio file contains no frames"));
     }
     Ok(AudioGeometry {
-        frames: frames as u64,
+        frames,
         sample_rate,
+    })
+}
+
+/// The length and rate of a sample that the document holds for playback.
+pub(crate) fn retained_extent(document: &ProjectDocument, path: &Path) -> Option<(u64, u32)> {
+    if let Some((audio, _)) = document.resident_sample(path) {
+        return Some((audio.frames.len() as u64, audio.sample_rate));
+    }
+    let audio = document.streamed_sample(path)?;
+    Some((audio.frames as u64, audio.sample_rate))
+}
+
+/// The length and rate of a sample in the project, without checking its data.
+pub fn sample_extent(document: &ProjectDocument, sample: &str) -> Option<(u64, u32)> {
+    let path = document.resolve_sample(sample).ok()?;
+    retained_extent(document, &path).or_else(|| {
+        let reader = WavReader::open(File::open(path).ok()?).ok()?;
+        Some((reader.len() as u64, reader.sample_rate()))
     })
 }
 

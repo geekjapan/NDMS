@@ -701,7 +701,10 @@ fn rack_parameters(child: &Child, address: RackRef) -> Result<Vec<Value>, String
     })
 }
 
-fn rack_target(session: &ProjectSession, args: &Value) -> Result<Target, String> {
+fn find_rack(
+    session: &ProjectSession,
+    args: &Value,
+) -> Result<Option<(Target, RackState)>, String> {
     let track = super::track_id(args)?;
     let kind = if args.get("deviceIndex").is_some() {
         DeviceKind::Audio
@@ -710,7 +713,7 @@ fn rack_target(session: &ProjectSession, args: &Value) -> Result<Target, String>
     } else {
         DeviceKind::Instrument
     };
-    Target::resolve(session, track, kind, args)?.ok_or_else(|| "Unknown rack device".into())
+    Target::find(session, track, kind, args)
 }
 
 fn curve_name(curve: i32) -> &'static str {
@@ -722,10 +725,17 @@ fn curve_name(curve: i32) -> &'static str {
 }
 
 fn rack_controls(name: &str, args: &Value, session: &ProjectSession) -> Result<Value, String> {
-    let target = rack_target(session, args)?;
-    let root = session.rack_state(target.root).map_err(session_error)?;
-    let rack = target.select(&root)?;
-    if name.starts_with("list_") {
+    let list = name.starts_with("list_");
+    let Some((_, rack)) = find_rack(session, args)? else {
+        return Ok(if list {
+            json!([])
+        } else {
+            (0..8)
+                .map(|index| json!({"index":index,"name":"","value":0.,"curve":"none","targets":0}))
+                .collect()
+        });
+    };
+    if list {
         let midi = name == "list_midi_rack_mappings";
         return Ok(json!(rack.mappings.iter().enumerate().map(|(index, item)| {
             let mut dto = json!({"index":index,"macro":item.macro_index,"chain":item.chain,"curve":curve_name(item.curve)});
@@ -762,50 +772,21 @@ fn rack_controls(name: &str, args: &Value, session: &ProjectSession) -> Result<V
     ))
 }
 
-fn rack_edit(
-    name: &str,
-    args: &Value,
-    session: &mut ProjectSession,
-    stamp: Stamp,
-) -> Result<Value, String> {
-    let rack = rack_target(session, args)?;
-    let chain = index(args, "chain")?;
-    let (edit, result) = if name.starts_with("duplicate_") {
-        let next = chain.checked_add(1).ok_or("Invalid chain index")?;
-        (RackEdit::DuplicateChain { chain, index: next }, json!(next))
-    } else {
-        (
-            RackEdit::MoveChild {
-                chain,
-                kind: DeviceKind::Midi,
-                slot: index(args, "from")?,
-                index: index(args, "to")?,
-            },
-            json!(true),
-        )
-    };
-    session
-        .apply(stamp, &[rack.command(edit)])
-        .map_err(session_error)?;
-    Ok(result)
-}
-
 fn rack_queries(
     name: &str,
     args: &Value,
     session: &ProjectSession,
     host: &HostPublications,
 ) -> Result<Value, String> {
-    let target = rack_target(session, args)?;
-    let root = session.rack_state(target.root).map_err(session_error)?;
-    let rack = target.select(&root)?;
-    let layout = RackLayout::from(rack);
     let view = match name {
         "get_effect_rack" => RackLayoutView::Effect,
         "get_midi_rack" => RackLayoutView::Midi,
         _ => RackLayoutView::Instrument,
     };
-    let mut result = view.format(Some(&layout));
+    let Some((_, rack)) = find_rack(session, args)? else {
+        return Ok(view.format(None));
+    };
+    let mut result = view.format(Some(&RackLayout::from(&rack)));
     if matches!(view, RackLayoutView::Instrument)
         && let Some(catalog) = host.plugin_catalog(session)
     {
@@ -942,13 +923,13 @@ pub(super) fn query(
         | "list_midi_rack_mappings"
         | "list_macro_mappings" => rack_controls(name, args, session),
         "list_rack_chain_midi_fx" => {
-            let rack = session
-                .rack_state(rack_target(session, args)?.root)
-                .map_err(session_error)?;
-            let chain = rack
-                .chains
-                .get(index(args, "chain")?)
-                .ok_or("Unknown rack chain")?;
+            let rack = find_rack(session, args)?;
+            let chain = usize::try_from(super::integer(args, "chain")?)
+                .ok()
+                .and_then(|chain| rack.as_ref()?.1.chains.get(chain));
+            let Some(chain) = chain else {
+                return Ok(json!([]));
+            };
             Ok(json!(chain.midi.iter().enumerate().map(|(index, child)| json!({
                 "index":index,"kind":child.kind,"name":name_for(DeviceKind::Midi,child.kind).unwrap_or_default(),
                 "bypassed":child.bypassed
@@ -1364,16 +1345,6 @@ pub(super) fn edit(
     session: &mut ProjectSession,
     stamp: Stamp,
 ) -> Result<Value, String> {
-    if matches!(
-        name,
-        "duplicate_effect_rack_chain"
-            | "duplicate_midi_rack_chain"
-            | "duplicate_rack_chain"
-            | "move_midi_rack_chain_device"
-            | "move_rack_chain_midi_fx"
-    ) {
-        return rack_edit(name, args, session, stamp);
-    }
     if name == "set_device_sidechain" {
         return sidechain_edit(args, session, stamp, None);
     }
