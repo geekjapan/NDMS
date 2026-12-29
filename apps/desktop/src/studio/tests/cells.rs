@@ -232,6 +232,7 @@ fn cells_of_a_low_view_shrink_and_keep_their_content() {
             "Launch Keys on Bass in scene 1",
             "Edit slot on Bass in scene 1",
             "Launch Scene 1",
+            "Scene 1",
             "Edit scene 1",
         ] {
             assert_eq!(bounds(&tree, name).y_range(), cell.y_range(), "{name}");

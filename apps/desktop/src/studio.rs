@@ -48,6 +48,7 @@ pub(crate) struct StudioState {
     clip_detail: authoring::Editor,
     detail_preview: Option<ClipDetailPreview>,
     selection: Option<Selection>,
+    select_next_scene: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -318,6 +319,14 @@ impl StudioState {
         }
     }
 
+    /// Moves on to the row below, so Enter plays the scenes in turn (SessionView.cs:460-465).
+    fn scene_launched(&mut self, session: &ProjectSession, scene: usize) {
+        if self.select_next_scene {
+            let last = scene_count(session).saturating_sub(1);
+            self.select_target(session, authoring::Target::Scene((scene + 1).min(last)));
+        }
+    }
+
     pub(crate) fn launch_selection(
         &mut self,
         session: &ProjectSession,
@@ -327,7 +336,10 @@ impl StudioState {
         use crate::Action;
         use crate::record::RecordingAction;
         let action = match self.session_selection(session)? {
-            SessionSelection::Scene(scene) => StudioPlayback::LaunchScene(scene),
+            SessionSelection::Scene(scene) => {
+                self.scene_launched(session, scene);
+                StudioPlayback::LaunchScene(scene)
+            }
             SessionSelection::Slot { track, scene } => {
                 if recording
                     .slot_indicators()
@@ -520,7 +532,12 @@ impl StudioState {
                 grid.show(
                     ui,
                     runtime,
-                    (session, &mut self.held, &mut self.clipboard),
+                    (
+                        session,
+                        &mut self.held,
+                        &mut self.clipboard,
+                        &mut self.select_next_scene,
+                    ),
                     &mut edit,
                     track_menu,
                     (
@@ -538,6 +555,9 @@ impl StudioState {
             .filter(|target| !matches!(target, authoring::Target::Settings))
         {
             self.select_target(session, target);
+        }
+        if let Some(StudioPlayback::LaunchScene(scene)) = input.playback {
+            self.scene_launched(session, scene);
         }
         if let Some(target) = edit {
             self.authoring.open(session, target);
