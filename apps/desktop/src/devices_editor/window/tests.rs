@@ -2043,7 +2043,8 @@ fn child_window_edits_only_the_selected_rack_mosaic_and_rejects_a_removed_chain(
     );
     assert!(output.shapes.iter().any(|shape| matches!(
         &shape.shape,
-        egui::Shape::Rect(rect) if rect.fill == crate::theme::color(crate::theme::AMBER).gamma_multiply(0.9)
+        // MosaicViews.cs:275.
+        egui::Shape::Rect(rect) if rect.fill == crate::theme::role("Accent")
     )));
 
     let stamp = test.session().stamp();
@@ -2200,7 +2201,8 @@ zone f=0 root={root} klo=56 khi=70
         .find_map(|shape| match &shape.shape {
             egui::Shape::Rect(rect)
                 if rect.stroke.width == 1.5
-                    && rect.stroke.color == crate::theme::color(crate::theme::AMBER) =>
+                    && rect.stroke.color == crate::theme::role("AccentBright") =>
+            // MosaicViews.cs:238.
             {
                 Some(rect.rect)
             }

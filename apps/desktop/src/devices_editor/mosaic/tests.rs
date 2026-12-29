@@ -183,9 +183,10 @@ fn selected_tile(output: &FullOutput, plot: Rect) -> Rect {
         .shapes
         .iter()
         .find_map(|shape| match &shape.shape {
+            // MosaicViews.cs:238.
             Shape::Rect(shape)
                 if shape.stroke.width == 1.5
-                    && shape.stroke.color == theme::color(theme::AMBER)
+                    && shape.stroke.color == theme::role("AccentBright")
                     && plot.intersects(shape.rect) =>
             {
                 Some(shape.rect)
@@ -670,8 +671,9 @@ fn mosaic_map_numeric_edit_and_live_scope_reach_the_card() {
 
     let output = h.render();
     let map = plot(&output);
+    // MosaicViews.cs:275.
     assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
-        Shape::Rect(rect) if rect.fill == theme::color(theme::AMBER).gamma_multiply(0.9)
+        Shape::Rect(rect) if rect.fill == theme::role("Accent")
             && map.contains_rect(rect.rect))));
     assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
         Shape::Rect(rect) if rect.fill == theme::color(theme::AMBER)
@@ -695,7 +697,7 @@ fn mosaic_map_numeric_edit_and_live_scope_reach_the_card() {
     assert_eq!(edited[1..], initial[1..]);
     let stale = h.render();
     assert!(!stale.shapes.iter().any(|shape| matches!(&shape.shape,
-        Shape::Rect(rect) if rect.fill == theme::color(theme::AMBER).gamma_multiply(0.9)
+        Shape::Rect(rect) if rect.fill == theme::role("Accent")
             && map.contains_rect(rect.rect))));
 
     let view = ndms_instruments::REGISTRATIONS
