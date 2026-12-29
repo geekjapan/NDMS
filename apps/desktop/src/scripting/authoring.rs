@@ -12,6 +12,7 @@ use ndms_session::{Command, ProjectSession, ScriptAsset, ScriptAssetKind, Stamp}
 use serde_json::Value;
 
 use super::{Intent, ScriptPanel, entries, library};
+use crate::custom_devices::export::Confirmation;
 use crate::theme;
 
 mod line_diff;
@@ -78,6 +79,7 @@ pub(super) struct Draft {
     original: Option<BundleScript>,
     patch_graph: patch_graph::Editor,
     confirming_removal: bool,
+    export: Option<Confirmation<ScriptAsset>>,
     error_line: Option<usize>,
     library_twin: Option<(library::Entry, ImportedTool)>,
     copied_from_library: bool,
@@ -125,6 +127,7 @@ impl Draft {
             original: None,
             patch_graph: patch_graph::Editor::default(),
             confirming_removal: false,
+            export: None,
             error_line: None,
             library_twin: None,
             copied_from_library: false,
@@ -161,6 +164,7 @@ impl Draft {
             original: Some(original),
             patch_graph: patch_graph::Editor::default(),
             confirming_removal: false,
+            export: None,
             error_line: None,
             library_twin: None,
             copied_from_library: false,
@@ -368,7 +372,7 @@ impl Draft {
         intent
     }
 
-    fn show_sharing(&self, ui: &mut Ui, library_available: bool, intent: &mut Option<Intent>) {
+    fn show_sharing(&mut self, ui: &mut Ui, library_available: bool, intent: &mut Option<Intent>) {
         ui.horizontal_wrapped(|ui| {
             if library_available {
                 let (label, action) = if self.library_twin.is_some() || self.copied_from_library {
@@ -381,15 +385,23 @@ impl Draft {
                 }
             }
             if ui.add(theme::quiet_button("Export .notatool…")).clicked()
-                && let Some(path) = crate::chooser::FileDialog::new()
-                    .set_title("Export a Nota tool")
-                    .set_file_name(format!("{}.notatool", self.asset.id))
-                    .add_filter("Nota tool", &["notatool"])
-                    .save_file()
+                && let Some(path) = crate::files::choose_destination(
+                    "Export a Nota tool",
+                    &self.asset.id,
+                    "notatool",
+                    None,
+                )
+                && let Some((destination, _)) =
+                    Confirmation::select(&mut self.export, path, self.asset.clone())
             {
-                *intent = Some(Intent::ExportTool(path));
+                *intent = Some(Intent::ExportTool(destination));
             }
         });
+        if let Some((destination, original)) = Confirmation::show(&mut self.export, ui)
+            && original == self.asset
+        {
+            *intent = Some(Intent::ExportTool(destination));
+        }
         if let Some((_, tool)) = &self.library_twin
             && self.asset.source != tool.source()
         {

@@ -512,7 +512,11 @@ fn asset_metadata(asset: &ScriptAsset) -> Result<Value, String> {
     Ok(metadata)
 }
 
-pub(super) fn export(path: &Path, asset: &ScriptAsset) -> Result<(), String> {
+pub(super) fn export(
+    destination: &crate::custom_devices::export::Destination,
+    asset: &ScriptAsset,
+) -> Result<(), String> {
+    let path = destination.path();
     if !path.is_absolute()
         || !path
             .extension()
@@ -523,21 +527,10 @@ pub(super) fn export(path: &Path, asset: &ScriptAsset) -> Result<(), String> {
     let mut exchange = asset_metadata(asset)?;
     exchange["format"] = json!("nota.tool");
     exchange["formatVersion"] = json!(1);
-    publish_new(stage(path, &exchange.to_string())?, path)
-}
-
-fn stage(path: &Path, text: &str) -> Result<tempfile::NamedTempFile, String> {
-    let parent = path.parent().ok_or("Choose a destination folder.")?;
-    let mut file = tempfile::NamedTempFile::new_in(parent).map_err(io_message)?;
-    file.write_all(text.as_bytes()).map_err(io_message)?;
-    file.as_file().sync_all().map_err(io_message)?;
-    Ok(file)
-}
-
-fn publish_new(file: tempfile::NamedTempFile, path: &Path) -> Result<(), String> {
-    file.persist_noclobber(path)
-        .map(|_| ())
-        .map_err(|error| publish_error(error.error))
+    destination.write(|file| {
+        file.write_all(exchange.to_string().as_bytes())
+            .map_err(io_message)
+    })
 }
 
 fn publish_error(error: io::Error) -> String {

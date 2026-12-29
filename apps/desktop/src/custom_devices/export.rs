@@ -74,7 +74,7 @@ impl<T> Confirmation<T> {
             ui.label(request.destination.path.display().to_string());
             ui.horizontal(|ui| {
                 (
-                    ui.button("Cancel").clicked(),
+                    ui.button("Cancel export").clicked(),
                     ui.button("Replace").clicked(),
                 )
             })

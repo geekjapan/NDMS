@@ -153,7 +153,7 @@ enum Intent {
     SaveLibraryCopy,
     UpdateLibrary,
     UseLibraryVersion,
-    ExportTool(PathBuf),
+    ExportTool(crate::custom_devices::export::Destination),
     ReviewMcpDraft,
     DiscardMcpDraft,
     DiscardDraft,

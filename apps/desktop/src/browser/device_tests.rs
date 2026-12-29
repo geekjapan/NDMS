@@ -1572,7 +1572,7 @@ fn f2402_patch_rows_add_with_double_click_and_drop_on_matching_chain() {
 
     let output = root.join("Saved patch.notadevice");
     std::fs::write(&output, "before").unwrap();
-    for action in ["Cancel", "Replace"] {
+    for action in ["Cancel export", "Replace"] {
         crate::files::TEST_DESTINATION.with_borrow_mut(|path| *path = Some(output.clone()));
         let modal = open_confirmation(&mut frame, "Export…");
         assert_eq!(std::fs::read(&output).unwrap(), b"before");

@@ -537,7 +537,7 @@ fn f2402_card_replaces_only_the_confirmed_file_and_keeps_history_and_slots() {
     let path = root.join("音源 1.notadevice");
     fs::write(&path, b"old").unwrap();
 
-    for choice in ["Cancel", "Replace", "Replace"] {
+    for choice in ["Cancel export", "Replace", "Replace"] {
         editor.click("Export device…");
         editor.picked_file = Some(path.clone());
         editor.frame(vec![]);
@@ -555,7 +555,7 @@ fn f2402_card_replaces_only_the_confirmed_file_and_keeps_history_and_slots() {
         editor.frame(vec![]);
         assert_eq!(editor.session().stamp(), before);
         assert!(editor.approved(DeviceKind::Instrument, 0));
-        if choice == "Cancel" {
+        if choice == "Cancel export" {
             assert_eq!(fs::read(&path).unwrap(), b"old");
         } else if previous == b"old" {
             assert_eq!(fs::read(&path).unwrap(), b"changed elsewhere");
