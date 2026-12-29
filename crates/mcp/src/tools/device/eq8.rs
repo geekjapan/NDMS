@@ -10,8 +10,8 @@ use super::{
 };
 
 pub(super) const SLUG: &str = "nota-eq-8";
-const CHANNELS: &[&str] = &["Stereo", "Mid", "Side", "Left", "Right"];
-const TYPES: &[&str] = &[
+pub(super) const CHANNELS: &[&str] = &["Stereo", "Mid", "Side", "Left", "Right"];
+pub(super) const TYPES: &[&str] = &[
     "Low cut",
     "Low shelf",
     "Bell",
@@ -26,9 +26,9 @@ const TYPES: &[&str] = &[
 const PHASE: &[&str] = &["Zero", "Natural", "Linear"];
 const QUALITY: &[&str] = &["Low", "Med", "High", "Max"];
 const CHARACTER: &[&str] = &["Clean", "Warm"];
-const ANALYZER: &[&str] = &["Pre", "Post", "Off"];
-const RANGE: [i64; 3] = [60, 90, 120];
-const SLOPES: [i64; 8] = [12, 24, 48, 6, 18, 36, 72, 96];
+pub(super) const ANALYZER: &[&str] = &["Pre", "Post", "Off"];
+pub(super) const RANGE: [i64; 3] = [60, 90, 120];
+pub(super) const SLOPES: [i64; 8] = [12, 24, 48, 6, 18, 36, 72, 96];
 
 pub(super) fn supports(device: &Resolved<'_>) -> bool {
     device.address.rack.is_none() && device.address.chain == DeviceKind::Audio && device.kind == 0

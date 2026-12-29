@@ -368,6 +368,47 @@ impl AutoGain {
     }
 }
 
+/// The live line of the device for parameters and meters read together.
+pub(crate) fn live_text(params: &[f32; 11], t: &[f32; 21]) -> String {
+    use crate::device_text::level;
+    let scale = ["momentary 400 ms", "short-term 3 s", "integrated (gated)"]
+        [(params[1] * 2.0).round() as usize];
+    let state = if t[18] < 0.5 {
+        "waiting for signal"
+    } else if t[15] > 0.5 {
+        "input silent, holding"
+    } else if params[2] < 0.5 {
+        "manual"
+    } else if t[14] > 1.5 {
+        "held at -max gain"
+    } else if t[14] > 0.5 {
+        "held at +max gain"
+    } else if t[19].abs() < 1.0 {
+        "on target"
+    } else {
+        "tracking"
+    };
+    format!(
+        "{state} - in {} LUFS ({scale}), momentary {}, short {} - out {} LUFS, momentary {}, short {} - target {} - delta {:+.1} LU - correction {:+.1} dB, applied {:+.1} dB (wanted {:+.1}) - limiter {:.1} dB (held {:.1}) - true peak {} dBTP - correlation {:+.2} - latency {:.0} smp",
+        level(t[9]),
+        level(t[2]),
+        level(t[0]),
+        level(t[10]),
+        level(t[11]),
+        level(t[1]),
+        level(t[3]),
+        t[19],
+        t[12],
+        t[4],
+        t[8],
+        t[13].max(0.0),
+        t[20].max(0.0),
+        level(t[5]),
+        t[6],
+        t[16]
+    )
+}
+
 impl Processor for AutoGain {
     fn is_idle(&self) -> bool {
         self.gate.is_asleep()
@@ -416,47 +457,11 @@ impl Processor for AutoGain {
         id: i32,
         observer: Option<&crate::EffectObserver>,
     ) -> Option<String> {
-        use crate::device_text::{level, scope};
+        use crate::device_text::scope;
         if id != 1 {
             return self.device_text(id);
         }
-        let t = scope::<21>(observer)?;
-        let scale = ["momentary 400 ms", "short-term 3 s", "integrated (gated)"]
-            [(self.params[1] * 2.0).round() as usize];
-        let state = if t[18] < 0.5 {
-            "waiting for signal"
-        } else if t[15] > 0.5 {
-            "input silent, holding"
-        } else if self.params[2] < 0.5 {
-            "manual"
-        } else if t[14] > 1.5 {
-            "held at -max gain"
-        } else if t[14] > 0.5 {
-            "held at +max gain"
-        } else if t[19].abs() < 1.0 {
-            "on target"
-        } else {
-            "tracking"
-        };
-        Some(format!(
-            "{state} - in {} LUFS ({scale}), momentary {}, short {} - out {} LUFS, momentary {}, short {} - target {} - delta {:+.1} LU - correction {:+.1} dB, applied {:+.1} dB (wanted {:+.1}) - limiter {:.1} dB (held {:.1}) - true peak {} dBTP - correlation {:+.2} - latency {:.0} smp",
-            level(t[9]),
-            level(t[2]),
-            level(t[0]),
-            level(t[10]),
-            level(t[11]),
-            level(t[1]),
-            level(t[3]),
-            t[19],
-            t[12],
-            t[4],
-            t[8],
-            t[13].max(0.0),
-            t[20].max(0.0),
-            level(t[5]),
-            t[6],
-            t[16]
-        ))
+        scope::<21>(observer).map(|scope| live_text(&self.params, &scope))
     }
 
     fn set_ramp_frames(&mut self, frames: usize) {

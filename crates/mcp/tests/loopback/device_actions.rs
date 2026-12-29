@@ -153,7 +153,7 @@ fn device_actions_require_the_toolset_owner_grant_and_current_builtin_address() 
                         DeviceActionTarget::MatchLevel { track, slot } => {
                             BuiltinDeviceAction::MeasureLevel {
                                 effect: EffectId {
-                                    node: NodeId::Track(track),
+                                    node: track.map_or(NodeId::Master, NodeId::Track),
                                     slot: Some(slot),
                                 },
                             }
@@ -500,7 +500,10 @@ fn device_actions_match_level_from_real_measurement_as_one_undo() {
                     };
                     assert_eq!(
                         action.target(session).unwrap(),
-                        DeviceActionTarget::MatchLevel { track: 0, slot: 0 }
+                        DeviceActionTarget::MatchLevel {
+                            track: Some(0),
+                            slot: 0
+                        }
                     );
                     let result =
                         renderer.run_builtin_device_action(BuiltinDeviceAction::MeasureLevel {

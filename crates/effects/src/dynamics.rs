@@ -4,7 +4,7 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS.
 
 mod auto_gain;
-pub(crate) use auto_gain::WindowLoudness;
+pub(crate) use auto_gain::{WindowLoudness, live_text as level_text};
 pub(crate) mod ceiling;
 mod compressor;
 mod dynamic_eq;

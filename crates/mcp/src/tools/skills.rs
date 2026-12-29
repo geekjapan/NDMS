@@ -76,6 +76,17 @@ pub fn bundled_skills() -> impl Iterator<Item = BundledSkill> {
     })
 }
 
+/// The bundled guide for a built-in audio effect kind.
+pub(super) fn audio_device_skill(kind: i32) -> Option<&'static str> {
+    SKILLS
+        .iter()
+        .find(|skill| {
+            let target = skill.entry.targets.device.as_ref();
+            target.is_some_and(|target| target.family == "audio" && target.kind == kind)
+        })
+        .map(|skill| skill.entry.id)
+}
+
 #[derive(Clone, Serialize)]
 struct DeviceTarget<'a> {
     family: &'a str,

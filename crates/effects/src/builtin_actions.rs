@@ -83,4 +83,9 @@ impl LevelMeasurement {
             self.scope.map(f32::from_bits),
         )
     }
+
+    /// The device's live line for these parameters and meters.
+    pub fn live_text(params: &[f32; 11], scope: &[f32; 21]) -> String {
+        crate::dynamics::level_text(params, scope)
+    }
 }

@@ -34,17 +34,11 @@ pub(super) fn read(
     session: &ProjectSession,
     ids: &[i32],
     observed: Option<&(f64, EffectObserver)>,
-) {
+) -> Option<Effect> {
     let rate = observed.map_or(48_000., |(rate, _)| *rate);
     let mut effect = authored_effect(device.node, document, rate);
-    if device.kind == 10
-        && device.node["params"][9]
-            .as_f64()
-            .is_some_and(|v| v as f32 >= 0.5)
-        && let Some(effect) = &mut effect
-        && let Some(scale) = session
-            .auto_shift_scale_source(device.id)
-            .and_then(|s| s.scale)
+    if let Some(effect) = &mut effect
+        && let Some(scale) = followed_scale(device, session)
     {
         scale.copy_to(|index, value| effect.set_parameter(index as u32, value));
     }
@@ -70,6 +64,19 @@ pub(super) fn read(
         }
         view["texts"] = Value::Object(texts);
     }
+    effect
+}
+
+/// The scale an Auto Shift with Follow Scale on plays in place of its own.
+pub(super) fn followed_scale(
+    device: &Resolved<'_>,
+    session: &ProjectSession,
+) -> Option<ndms_effects::AutoShiftScale> {
+    let follows = device.kind == 10
+        && device.node["params"][9]
+            .as_f64()
+            .is_some_and(|value| value as f32 >= 0.5);
+    follows.then(|| session.auto_shift_scale_source(device.id)?.scale)?
 }
 
 pub(super) fn authored_effect(

@@ -32,6 +32,7 @@ pub use hosted::{PluginParameterHost, PluginParameterRequest, PreparedPluginPara
 mod mosaic;
 mod pendulum;
 mod physical;
+mod profiles;
 mod raw;
 mod sampler;
 mod text;
@@ -343,6 +344,8 @@ impl Resolved<'_> {
             identity["profileVersion"] = json!(1);
         } else if let Some(profile) = midi::profile(self) {
             profile.identify(&mut identity);
+        } else if let Some(profile) = profiles::of(self) {
+            profile.identify(&mut identity);
         }
         identity
     }
@@ -402,7 +405,8 @@ impl Resolved<'_> {
             || eq8::supports(self)
             || forge::supports(self)
             || sampler::supports(self)
-            || self.instrument_profile().is_some();
+            || self.instrument_profile().is_some()
+            || profiles::of(self).is_some();
         let parameters = (raw || profiled)
             .then(|| self.parameters(document))
             .transpose()?;
@@ -410,15 +414,11 @@ impl Resolved<'_> {
         if let Some(profile) = midi::profile(self) {
             view["readouts"] = profile.readouts(self, session, transport)?;
         }
-        let observed = host
-            .effect_readings
-            .as_ref()
-            .filter(|readings| {
-                transport.playing && preview.is_none() && readings.stamp == session.stamp()
-            })
-            .and_then(|readings| readings.effects.get(&self.id));
+        let observed =
+            profiles::observer(host, self, session, transport).filter(|_| preview.is_none());
+        let mut effect = None;
         if self.address.chain == DeviceKind::Audio {
-            text::read(&mut view, self, document, session, text_ids, observed);
+            effect = text::read(&mut view, self, document, session, text_ids, observed);
         }
         if let Some(parameters) = &parameters {
             if self.has_eq3_profile() {
@@ -434,6 +434,16 @@ impl Resolved<'_> {
                     parameters,
                     sampler::sample(self, session, host),
                 );
+            } else if let Some(profile) = profiles::of(self) {
+                let context = profiles::Context {
+                    device: self,
+                    document,
+                    session,
+                    observed,
+                    effect,
+                };
+                view["readouts"] =
+                    profile.readouts(parameters, &view["summary"], &view["reading"], context)?;
             } else if let Some(profile) = self.instrument_profile() {
                 view["readouts"] = match profile {
                     Profile::Keys => {
@@ -983,7 +993,7 @@ pub(super) fn query(
                 return Err("Parameter groups are unavailable for built-in devices".into());
             }
             let resolved = resolve_arg(args, session)?;
-            let (mut identity, parameters, notes) = if let Some(address) = resolved.address.rack {
+            let (identity, parameters, notes) = if let Some(address) = resolved.address.rack {
                 let rack = session.rack_state(resolved.id).map_err(session_error)?;
                 let child = rack_child(&rack, address)?;
                 (
@@ -1026,7 +1036,7 @@ pub(super) fn query(
                 } else if let Some(profile) = midi::profile(&resolved) {
                     profile.describe()
                 } else {
-                    actions::profile(&mut identity, resolved.address.chain, resolved.kind)
+                    profiles::of(&resolved).map_or(Value::Null, profiles::Profile::describe)
                 };
                 if resolved.address.chain == DeviceKind::Audio {
                     numbered = actions::numbered(resolved.kind);
@@ -1037,6 +1047,9 @@ pub(super) fn query(
             if resolved.instrument_profile().is_some() || mosaic::supports(&resolved) {
                 result["skill"] = result["identity"]["profile"].clone();
                 result["notes"] = json!([]);
+            } else if resolved.address.chain == DeviceKind::Audio {
+                let kind = result["identity"]["kind"].as_i64().unwrap_or(-1) as i32;
+                result["skill"] = json!(super::skills::audio_device_skill(kind));
             }
             if !numbered.is_empty() {
                 result["numberedActions"] = json!(numbered);
@@ -1228,6 +1241,7 @@ pub(crate) fn edit_parameters(
     if !eq8::supports(&target)
         && !forge::supports(&target)
         && midi::profile(&target).is_none()
+        && profiles::of(&target).is_none()
         && (!args["part"].is_null() || !args["partIndex"].is_null())
     {
         return Err("This device interface requires raw parameter edits".into());
@@ -1256,6 +1270,10 @@ pub(crate) fn edit_parameters(
         sampler::changes(&target, &parameters, &args["values"], &args["raw"], sample)?
     } else if mosaic::supports(&target) {
         mosaic::changes(&target, &parameters, args)?
+    } else if let Some(profile) = profiles::of(&target) {
+        let observed = profiles::observer(host, &target, session, transport);
+        let correction = profiles::level_correction(&target, observed, transport.playing);
+        profile.changes(&target, &parameters, args, correction)?
     } else {
         let profile = target.instrument_profile();
         let values = &args["values"];
@@ -1264,6 +1282,11 @@ pub(crate) fn edit_parameters(
             Some(Profile::Keys) if !values.is_null() => keys::changes(&parameters, values, raw)?,
             Some(Profile::Pendulum) if !values.is_null() => {
                 pendulum::changes(&parameters, values, raw)?
+            }
+            _ if !values.is_null() && !target.has_eq3_profile() => {
+                let identity = target.identity();
+                let name = identity["name"].as_str().unwrap_or_default();
+                return Err(format!("Nothing changed. {}", profiles::no_values(name)));
             }
             _ => parameter_changes(target.has_eq3_profile(), &parameters, values, raw)?,
         };
@@ -1333,6 +1356,8 @@ pub(crate) fn edit_parameters(
         && (midi::profile(&staged).is_none()
             || (args["values"].is_null() && args["part"].is_null()))
         && (!sampler::supports(&staged) || args["values"].is_null())
+        && (profiles::of(&staged).is_none()
+            || (args["values"].is_null() && args["part"].is_null()))
         && (staged.instrument_profile().is_none() || args["values"].is_null());
     let state = if mosaic::supports(&staged) {
         staged.mosaic_state(session, document, raw, transport.playing, false)?
