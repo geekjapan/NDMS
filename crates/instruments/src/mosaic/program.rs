@@ -282,18 +282,28 @@ impl Reference {
                 }
                 Ok(Some(canonical))
             }
+            (Err(ProjectError::MissingSample(_)), None)
+                if self.reference.starts_with("samples:")
+                    || (self.index >= 0 && !self.reference.starts_with(MOSAIC_SAMPLE_PREFIX)) =>
+            {
+                Ok(None)
+            }
             (Err(ProjectError::MissingSample(_) | ProjectError::UnsafeReference(_)), None)
-                if absolute.is_absolute()
-                    && !reference.contains(['\\', '\0'])
-                    && !absolute
-                        .components()
-                        .any(|part| part == std::path::Component::ParentDir) =>
+                if external_path(reference) =>
             {
                 Ok(None)
             }
             (Err(error), None) => Err(error.into()),
         }
     }
+}
+
+fn external_path(name: &str) -> bool {
+    let windows = matches!(name.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic())
+        || name.starts_with(r"\\");
+    (windows || name.starts_with('/'))
+        && !name.contains('\0')
+        && !name.split(['/', '\\']).any(|part| part == "..")
 }
 
 pub const MOSAIC_SAMPLE_PREFIX: &str = "bundleSample:";
