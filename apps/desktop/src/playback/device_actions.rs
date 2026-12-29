@@ -279,7 +279,7 @@ impl Playback {
             }
             DeviceActionTarget::MatchLevel { track, slot } => BuiltinDeviceAction::MeasureLevel {
                 effect: EffectId {
-                    node: NodeId::Track(track),
+                    node: track.map_or(NodeId::Master, NodeId::Track),
                     slot: Some(slot),
                 },
             },

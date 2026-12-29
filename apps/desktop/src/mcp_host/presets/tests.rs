@@ -944,7 +944,7 @@ fn f2254_the_owner_review_names_the_master_and_the_preset_applies_there() {
     session.apply(session.stamp(), &[value]).unwrap();
     app.mcp.host.presets.review = true;
     let args = |index: i32| json!({"trackId":0,"deviceIndex":index,"displayName":"Master sound"});
-    let mut review = |app: &mut crate::Desktop, index, decision: &str| {
+    let review = |app: &mut crate::Desktop, index, decision: &str| {
         let mut named = false;
         let reply = call(app, &ctx, "save_preset", args(index), |app| {
             if app.mcp.host.presets.pending.is_none() {
