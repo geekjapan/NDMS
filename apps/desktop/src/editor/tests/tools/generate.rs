@@ -335,3 +335,44 @@ fn applying_a_selection_uses_the_whole_clip_for_the_next_preview() {
     close(&roll.notes(0)[0]["length"], 1.0);
     assert!(!roll.session.can_undo());
 }
+
+#[test]
+fn whole_clip_replacement_matches_notas_winners_in_a_dense_chord() {
+    for tool in ["Connect", "Quantize", "Span", "Strum", "Velocity Shaper"] {
+        let mut roll = Roll::with_note_fixture(false, |notes| {
+            *notes = Value::Array(
+                (0..17)
+                    .map(|i| {
+                        json!({
+                            "pitch": 60 + i % 5, "start": 0.5, "length": 0.05 * (i + 1) as f64,
+                            "velocity": 0.3 + 0.01 * i as f64, "marker": i,
+                        })
+                    })
+                    .collect(),
+            );
+        });
+        let before = roll.notes(0).to_vec();
+        roll.generate(tool, true);
+        let (_, commands) = roll.control("Apply");
+        roll.apply(&commands);
+        let mut notes: Vec<_> = roll.notes(0).iter().collect();
+        notes.sort_by(|a, b| {
+            number(&a["start"], 0.)
+                .total_cmp(&number(&b["start"], 0.))
+                .then_with(|| a["pitch"].as_u64().cmp(&b["pitch"].as_u64()))
+        });
+        let expected: &[u64] = match tool {
+            "Connect" | "Quantize" => &[0, 11, 2, 3, 9],
+            "Span" | "Velocity Shaper" => &[0, 11, 7, 3, 14],
+            "Strum" => &[0, 10, 15, 5, 11, 6, 16, 1, 12, 7, 2, 3, 13, 8, 14, 9, 4],
+            _ => unreachable!(),
+        };
+        let markers: Vec<_> = notes
+            .iter()
+            .map(|n| n["marker"].as_u64().unwrap())
+            .collect();
+        assert_eq!(markers, expected, "{tool}");
+        roll.undo();
+        assert_eq!(roll.notes(0), before);
+    }
+}

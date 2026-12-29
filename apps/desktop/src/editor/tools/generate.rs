@@ -771,12 +771,12 @@ fn build_preview(
 
     // A later hit can shorten a retained note, including one outside the selection.
     // Nota sorts each tool's result before blending, except for Randomize.
-    if !keep.is_empty() {
-        match tool.name {
-            "Randomize" => {}
-            "Quantize" | "Span" | "Strum" | "Velocity Shaper" => tidy(&mut produced, context.len),
-            _ => produced = settle(produced, context.len),
-        }
+    match tool.name {
+        "Randomize" => {}
+        "Quantize" | "Span" | "Strum" | "Velocity Shaper" => tidy(&mut produced, context.len),
+        // For a whole-clip replacement the final settle already does this work.
+        _ if !keep.is_empty() => produced = settle(produced, context.len),
+        _ => {}
     }
     keep.extend(produced);
     let merged = settle(keep, context.len);
@@ -824,13 +824,19 @@ fn build_preview(
 // MidiToolUtil.Sorted uses List.Sort. Its ordering of equal keys determines
 // which velocity and duration survive a simultaneous same-pitch collision.
 fn sort(notes: &mut [Note]) {
-    fn compare(a: &Note, b: &Note) -> std::cmp::Ordering {
+    sort_by(notes, |a, b| {
         a.start
             .total_cmp(&b.start)
             .then_with(|| a.pitch.cmp(&b.pitch))
-    }
+    });
+}
 
-    fn sort_range(notes: &mut [Note], depth: u32) {
+fn sort_by(notes: &mut [Note], compare: impl Fn(&Note, &Note) -> std::cmp::Ordering + Copy) {
+    fn sort_range(
+        notes: &mut [Note],
+        depth: u32,
+        compare: impl Fn(&Note, &Note) -> std::cmp::Ordering + Copy,
+    ) {
         if (notes.len() <= 16 && notes.len() != 3) || depth == 0 {
             notes.sort_by(compare);
             return;
@@ -864,11 +870,15 @@ fn sort(notes: &mut [Note]) {
             notes.swap(left, right);
         }
         notes.swap(left, last - 1);
-        sort_range(&mut notes[..left], depth - 1);
-        sort_range(&mut notes[left + 1..], depth - 1);
+        sort_range(&mut notes[..left], depth - 1, compare);
+        sort_range(&mut notes[left + 1..], depth - 1, compare);
     }
 
-    sort_range(notes, 2 * (usize::BITS - notes.len().leading_zeros()));
+    sort_range(
+        notes,
+        2 * (usize::BITS - notes.len().leading_zeros()),
+        compare,
+    );
 }
 
 fn chords(mut input: Vec<Note>) -> Vec<Vec<Note>> {
@@ -884,7 +894,7 @@ fn chords(mut input: Vec<Note>) -> Vec<Vec<Note>> {
         }
     }
     for group in &mut groups {
-        group.sort_by_key(|note| note.pitch);
+        sort_by(group, |a, b| a.pitch.cmp(&b.pitch));
     }
     groups
 }

@@ -120,17 +120,24 @@ pub(super) fn connect(mut input: Vec<Note>, s: Settings<'_>, ctx: ToolContext) -
     let gate = s.value("gate");
     let velocity = s.value("velocity");
     let max_steps = s.int("maxsteps");
+    sort(&mut input);
     let top: Vec<_> = chords(input.clone())
         .into_iter()
-        .map(|group| *group.last().unwrap())
-        .collect();
-    let indices: BTreeMap<_, _> = input
-        .iter()
-        .enumerate()
-        .map(|(index, note)| (note.source, index))
+        .map(|group| {
+            let highest = group.last().unwrap();
+            // Connect uses the first matching source if this pitch is doubled.
+            let first = input.partition_point(|note| highest.start - note.start >= 1e-9);
+            first
+                + input[first..]
+                    .iter()
+                    .position(|note| {
+                        note.pitch == highest.pitch && (note.start - highest.start).abs() < 1e-9
+                    })
+                    .expect("highest note in the source chord")
+        })
         .collect();
     for pair in top.windows(2) {
-        let [a, b] = [pair[0], pair[1]];
+        let [a, b] = [input[pair[0]], input[pair[1]]];
         if a.pitch == b.pitch {
             continue;
         }
@@ -144,7 +151,7 @@ pub(super) fn connect(mut input: Vec<Note>, s: Settings<'_>, ctx: ToolContext) -
         }
         let run = b.start - f64::from(steps) * rate;
         if a.end() > run {
-            input[indices[&a.source]].length = (run - a.start).max(TOOL_MIN_LENGTH);
+            input[pair[0]].length = (run - a.start).max(TOOL_MIN_LENGTH);
         }
         for step in 0..steps {
             let f = f64::from(step + 1) / f64::from(steps + 1);
