@@ -10,7 +10,9 @@ use ndms_project::ProjectDocument;
 use ndms_session::{Command, DeviceId, DeviceKind, ProjectSession, RackEdit, TrackId};
 use serde_json::json;
 
-use crate::{Action, Desktop, Inspector, Modal, Transition, settings::Language};
+use crate::{
+    Action, Desktop, Inspector, Modal, Transition, control_automation::Request, settings::Language,
+};
 
 mod audition;
 mod grain;
@@ -173,7 +175,7 @@ impl DesktopTest {
 
     fn click_at(&mut self, point: egui::Pos2) -> Vec<Action> {
         for pressed in [true, false] {
-            let (_, actions) = self.frame(vec![
+            let (_, mut actions) = self.frame(vec![
                 Event::PointerMoved(point),
                 Event::PointerButton {
                     pos: point,
@@ -182,6 +184,10 @@ impl DesktopTest {
                     modifiers: Modifiers::NONE,
                 },
             ]);
+            // A press also asks the automation lane to follow the control.
+            actions.retain(|action| {
+                !matches!(action, Action::ControlAutomation(_, Request::Follow(_)))
+            });
             if !actions.is_empty() {
                 return actions;
             }

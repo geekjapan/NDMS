@@ -11,9 +11,9 @@ use super::{
 };
 use crate::devices_editor::{
     Card, is_plugin, kind,
-    parameters::{cv_control, focus::Scope, show_effect_automation, units::Quantity},
+    parameters::{cv_control, effect_lane, focus::Scope, show_effect_automation, units::Quantity},
 };
-use crate::mixer;
+use crate::{control_automation, mixer};
 
 type Draw = fn(&mut Ui, &mut Panel<'_>, &Controls);
 
@@ -146,6 +146,16 @@ impl Controls {
         Self {
             track: panel.owner(),
         }
+    }
+
+    /// The lane of a parameter, also of a device in a rack.
+    pub(super) fn lane<'a>(
+        &self,
+        ui: &Ui,
+        panel: &Panel<'a>,
+        index: usize,
+    ) -> Option<control_automation::Control<'a>> {
+        effect_lane(ui, panel.session, panel.card, index)
     }
 
     pub(super) fn automation(

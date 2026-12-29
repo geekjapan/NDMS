@@ -74,7 +74,8 @@ fn f0988_return_and_master_automation_are_independent_and_survive_save() {
     let master_gain = manifest["masterVolumeAutomation"][0]["value"]
         .as_f64()
         .unwrap();
-    assert!((master_gain - 3.0).abs() < 0.01);
+    // The lane shows 0 to 2 (ArrangementView.Automation.cs:56).
+    assert!((master_gain - 1.5).abs() < 0.01);
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("Audio.nota");
     ndms_storage::save_as(ui.session().document(), &root).unwrap();

@@ -71,7 +71,7 @@ impl RackChild {
         }
     }
 
-    fn control<'a>(
+    pub fn control<'a>(
         &self,
         session: &'a ProjectSession,
         index: usize,
