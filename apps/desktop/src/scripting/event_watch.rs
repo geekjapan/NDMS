@@ -222,10 +222,9 @@ impl EventWatch {
         beat: f64,
         session_clock: Option<&Snapshot>,
     ) {
-        if self.status.iter().all(ListenerStatus::disabled) {
-            return;
+        if !self.status.iter().all(ListenerStatus::disabled) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
-        ctx.request_repaint_after(std::time::Duration::from_millis(16));
         if self.playback.playing != playing {
             self.listener.clear_preview();
             // An accepted launch can start playback before its handler is dispatched.
@@ -516,6 +515,14 @@ impl ScriptPanel {
     pub(super) fn start_event_watch(&mut self, session: &ProjectSession) -> Result<(), String> {
         if self.busy() {
             return Err("A script or event watch is already running.".into());
+        }
+        if self
+            .review
+            .as_ref()
+            .and_then(|review| review.inspection.as_ref())
+            .is_some_and(|inspection| !inspection.retains_tool_grants(&self.script_calls))
+        {
+            return Err("A tool grant ended. Inspect the script again.".into());
         }
         let review = self.verified_review(session)?;
         let host = review

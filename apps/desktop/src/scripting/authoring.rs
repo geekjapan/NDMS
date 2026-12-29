@@ -1422,6 +1422,89 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires sibling ndms-script-host and its native sandbox"]
+    fn withdrawing_a_callable_tool_stops_the_watch_before_its_keep_edit_arrives() {
+        let mut session = ProjectSession::new(ProjectDocument::new());
+        let mut panel = ScriptPanel::default();
+        for (kind, name, source) in [
+            (
+                ScriptAssetKind::Tool,
+                "Set bpm",
+                "tool({name:'Set bpm',can:'change',run(){nota.set_tempo({bpm:144});}});",
+            ),
+            (
+                ScriptAssetKind::Script,
+                "Listen",
+                "on('beat',()=>nota.user_set_bpm(),{onStop:'keep'});",
+            ),
+        ] {
+            dispatch(&mut panel, &mut session, Intent::New);
+            let asset = &mut panel.draft.as_mut().unwrap().asset;
+            asset.name = name.into();
+            asset.kind = kind;
+            asset.source = source.into();
+            assert!(dispatch(&mut panel, &mut session, Intent::SaveDraft));
+        }
+        approve_and_inspect(&mut panel, &mut session, 0);
+        dispatch(&mut panel, &mut session, Intent::Publish);
+        dispatch(&mut panel, &mut session, Intent::KeepPublished);
+        let tool = panel.kept[0].clone();
+        dispatch(
+            &mut panel,
+            &mut session,
+            Intent::SetCallable(tool.clone(), true),
+        );
+        approve_and_inspect(&mut panel, &mut session, 1);
+        dispatch(&mut panel, &mut session, Intent::StartWatch);
+        assert!(panel.watch.is_some());
+        let ctx = Context::default();
+        let frame = |panel: &mut ScriptPanel, session: &mut ProjectSession, beat| {
+            panel.poll_with_transport(
+                session,
+                &ctx,
+                ScriptTransport {
+                    playing: true,
+                    position_beats: beat,
+                    ..Default::default()
+                },
+                None,
+                None,
+                &mut Default::default(),
+            );
+        };
+        let drain = |panel: &mut ScriptPanel, session: &mut ProjectSession, beat| {
+            let limit = Instant::now() + Duration::from_secs(5);
+            while panel.pending.is_some() {
+                assert!(Instant::now() < limit);
+                frame(panel, session, beat);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        frame(&mut panel, &mut session, 0.);
+        assert!(panel.pending.is_some());
+        drain(&mut panel, &mut session, 0.);
+        assert_eq!(session.document().manifest()["transport"]["bpm"], 144.);
+        let stamp = session
+            .apply(
+                session.stamp(),
+                &[ndms_session::Command::SetTempo { bpm: 130. }],
+            )
+            .unwrap();
+        frame(&mut panel, &mut session, 1.);
+        assert!(panel.pending.is_some());
+        let other_run = panel.script_calls[0].clone();
+        dispatch(&mut panel, &mut session, Intent::SetCallable(tool, false));
+        assert!(panel.script_calls.is_empty());
+        assert!(panel.watch.is_none());
+        drain(&mut panel, &mut session, 1.);
+        assert_eq!(session.stamp(), stamp);
+        assert_eq!(session.document().manifest()["transport"]["bpm"], 130.);
+        dispatch(&mut panel, &mut session, Intent::StartWatch);
+        assert!(panel.watch.is_none());
+        drop(other_run);
+    }
+
+    #[test]
     #[ignore = "requires sibling ndms-script-host"]
     fn recorder_revocation_withdraws_the_kept_publication_and_callable_grant() {
         let ctx = Context::default();

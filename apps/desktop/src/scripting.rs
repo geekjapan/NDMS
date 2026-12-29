@@ -1326,6 +1326,13 @@ impl ScriptPanel {
             && review.bundle.project_index().is_some()
         {
             review.validation_error = Review::patch_error(&review.bundle, &self.script_calls);
+            if review.inspection.as_ref().is_some_and(|inspection| {
+                !inspection.listeners.is_empty()
+                    && !inspection.retains_tool_grants(&self.script_calls)
+            }) {
+                review.inspection = None;
+                self.stop_event_watch();
+            }
         }
         if let Some(draft) = &mut self.draft {
             draft.tools_changed();

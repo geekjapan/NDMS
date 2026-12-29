@@ -101,6 +101,17 @@ pub struct ScriptInspection {
     pub(crate) tool_grants: crate::ToolGrants,
 }
 
+impl ScriptInspection {
+    /// A saved reference held by another caller must not keep a withdrawn grant usable.
+    pub fn retains_tool_grants(&self, current: &[Arc<crate::CallableTool>]) -> bool {
+        self.tool_grants.0.iter().all(|grant| {
+            current
+                .iter()
+                .any(|tool| grant.ptr_eq(&Arc::downgrade(tool)))
+        })
+    }
+}
+
 /// One explicitly started listener. Its Restore edits are a disposable session preview.
 pub struct ListenerSession {
     pub(crate) review: BundleScript,

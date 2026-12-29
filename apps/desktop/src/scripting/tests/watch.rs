@@ -128,6 +128,44 @@ fn approved_event_watch_disables_only_the_repeatedly_failing_listener() {
 
 #[test]
 #[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn stopped_transport_clears_a_preview_even_when_all_handlers_are_disabled() {
+    let (_root, _, mut session) = fixture(
+        br#"
+        on("beat", ({bar,beat}) => {
+            if (bar === 1 && beat === 1) nota.set_tempo({bpm:144});
+            else throw Error("stop");
+        });
+    "#,
+    );
+    let (mut panel, ctx) = start(&mut session);
+    poll(&mut panel, &mut session, &ctx, true, 0.).unwrap();
+    for beat in [1., 2., 3.] {
+        assert!(poll(&mut panel, &mut session, &ctx, true, beat).is_err());
+    }
+    assert!(
+        panel
+            .watch
+            .as_ref()
+            .unwrap()
+            .listener
+            .preview(&session)
+            .is_some()
+    );
+    poll(&mut panel, &mut session, &ctx, false, 3.).unwrap();
+    assert!(
+        panel
+            .watch
+            .as_ref()
+            .unwrap()
+            .listener
+            .preview(&session)
+            .is_none()
+    );
+    assert!(!session.can_undo());
+}
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
 fn tempo_watch_dispatches_in_the_edit_frame_without_triggering_itself() {
     let (_root, _, mut session) = fixture(
         br#"
