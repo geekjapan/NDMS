@@ -586,13 +586,9 @@ fn f0372_freeze_captures_approved_custom_dsp_and_unfreezes_in_place() {
         DesktopAction::TrackFreeze(stamp, Edit::Freeze, vec![track]),
         &ctx,
     );
-    assert!(app.freeze.is_some());
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while app.freeze.is_some() {
-        app.tick_freeze(&ctx);
-        assert!(Instant::now() < deadline, "custom track freeze timed out");
-        std::thread::sleep(Duration::from_millis(2));
-    }
+    app.freeze.as_mut().unwrap().wait_for_worker();
+    app.tick_freeze(&ctx);
+    assert!(app.freeze.is_none());
     let session = &app.workspace.as_ref().unwrap().session;
     let doc = session.document();
     let reference = doc.manifest()["tracks"][0]["frozenState"]

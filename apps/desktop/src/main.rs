@@ -6626,7 +6626,17 @@ mod tests {
                 assert_eq!(endpoint.port(), port);
             }
 
-            // Wait for the server to accept the request while withholding its body.
+            eframe::App::save(&mut app, &mut storage);
+            let restored = reopen();
+            assert!(restored.mcp.server.is_none());
+            assert!(!restored.mcp.allow_transport);
+            assert_eq!(
+                (restored.mcp.port, restored.mcp.toolsets.as_str()),
+                (port, toolsets)
+            );
+
+            // Wait for the server to accept the request while withholding its body. The server
+            // answers a body that is three seconds late, so stop it at once.
             let timeout = Duration::from_secs(3);
             let mut connection = TcpStream::connect_timeout(&endpoint, timeout)?;
             connection.set_read_timeout(Some(timeout))?;
@@ -6637,15 +6647,6 @@ mod tests {
             let mut continued = [0; b"HTTP/1.1 100 Continue\r\n\r\n".len()];
             connection.read_exact(&mut continued)?;
             assert_eq!(&continued, b"HTTP/1.1 100 Continue\r\n\r\n");
-
-            eframe::App::save(&mut app, &mut storage);
-            let restored = reopen();
-            assert!(restored.mcp.server.is_none());
-            assert!(!restored.mcp.allow_transport);
-            assert_eq!(
-                (restored.mcp.port, restored.mcp.toolsets.as_str()),
-                (port, toolsets)
-            );
 
             app.dispatch(Action::StopMcp, &ctx);
             assert!(app.mcp.server.is_none());

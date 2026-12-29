@@ -507,7 +507,7 @@ impl Desktop {
             .unwrap_or_else(|| std::env::temp_dir().join("ndms-recordings"));
         let clock = ndms_io::RecordingClock::default();
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-        clock.start(ndms_io::midi_host_time());
+        clock.start(super::capture::host_time());
         let monitor_busy = matches!(&self.recording.phase, Phase::Capturing(capture) if capture.monitoring())
             || self
                 .recording
@@ -750,7 +750,7 @@ impl Desktop {
         let input_clock = if clock.is_none() && (retry.is_some() || waits_for_quantum) {
             let shared = ndms_io::RecordingClock::default();
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-            shared.start(ndms_io::midi_host_time());
+            shared.start(super::capture::host_time());
             Some(shared)
         } else {
             clock.clone()
@@ -1415,7 +1415,7 @@ mod tests {
         });
         let mut clock = SteppedClock::connect(&mut app);
         app.playback.play_recording_test_clock();
-        clock.step(&mut app);
+        clock.step();
         app.start_slot_plan(stamp, plans[0], None, None, Capture::synthetic_slot)
             .unwrap();
         for &plan in &plans[1..] {
@@ -1630,7 +1630,7 @@ mod tests {
         });
         let mut clock = SteppedClock::connect(&mut app);
         app.playback.play_recording_test_clock();
-        clock.step(&mut app);
+        clock.step();
         app.start_slot_plan(stamp, plans[0], None, None, Capture::synthetic_slot)
             .unwrap();
         app.start_slot_join(plans[1], Capture::synthetic_slot)
@@ -1707,7 +1707,7 @@ mod tests {
             let late = app.playback.launch_empty_test_slots(&[(0, 0), (1, 0)]);
             let active = app.recording.active_slot.as_mut().unwrap();
             active.retry_boundary.as_mut().unwrap().request = late;
-            clock.step(app);
+            clock.step();
             app.playback.poll_recording_test_receipts();
             app.recording_tick_with(ctx, slow_slot, |_, _| panic!("no take has finished"));
             assert_eq!(self::journals(app), journals);
@@ -1755,7 +1755,7 @@ mod tests {
                 if playing {
                     app.playback.play_test_slots(&[(0, 1), (1, 1)]);
                 }
-                clock.step(&mut app);
+                clock.step();
 
                 // The first lane, then a second one that joins it.
                 let (plan, _) = app.plan_slot(tracks[0], 0).unwrap();
@@ -1951,7 +1951,7 @@ mod tests {
         let stamp = session.stamp();
         let mut clock = SteppedClock::connect(&mut app);
         app.playback.play_recording_test_clock();
-        clock.step(&mut app);
+        clock.step();
 
         let tick = |app: &mut Desktop| {
             let workspace = app.workspace.as_mut().unwrap();
@@ -1977,7 +1977,7 @@ mod tests {
         assert!(!app.recording.can_join_slot(tracks[0]));
         assert!(app.plan_slot_join(tracks[3], 0).is_err());
 
-        clock.step(&mut app);
+        clock.step();
         let second = app.plan_slot_join(tracks[1], 1).unwrap();
         assert!(second.start_frame > first.start_frame);
         app.start_slot_join(second, Capture::synthetic_slot)

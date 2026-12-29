@@ -44,12 +44,7 @@ fn frame(app: &mut Desktop, ctx: &Context, events: Vec<Event>) {
 
 fn finish(mut app: Desktop, ctx: &Context) -> Value {
     app.dispatch(Action::Recording(RecordingAction::Stop), ctx);
-    let until = Instant::now() + Duration::from_secs(5);
-    while app.recording.capturing() {
-        app.recording_tick(ctx);
-        assert!(Instant::now() < until);
-        std::thread::yield_now();
-    }
+    app.finish_take(ctx);
     let Phase::Review(review) = std::mem::take(&mut app.recording.phase) else {
         panic!("missing take: {:?}", app.recording.message);
     };

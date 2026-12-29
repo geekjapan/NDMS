@@ -331,14 +331,26 @@ impl Playback {
     pub(crate) fn connect_recording_test_clock(&mut self, session: &ndms_session::ProjectSession) {
         let stamp = super::stamp(session);
         let negotiation = ndms_io::Output::negotiate_silent();
-        let rate = negotiation.config().sample_rate;
+        let renderer = self.test_clock_renderer(session, negotiation.config().sample_rate);
+        self.output = Some(negotiation.open_prepared(renderer, stamp).unwrap());
+        self.graph_target = Some(stamp);
+    }
+
+    #[cfg(test)]
+    fn test_clock_renderer(
+        &mut self,
+        session: &ndms_session::ProjectSession,
+        rate: u32,
+    ) -> ndms_engine::Renderer {
         let doc = Self::live_recording_document(session).unwrap();
         let mut renderer = ndms_engine::Renderer::prepare(&doc, rate).unwrap();
         renderer.silence_master_monitor_inputs(Self::master_monitor_inputs(session));
         renderer.set_hardware_monitor_routes(Self::hardware_monitor_routes(session));
-        self.mixer_reader = Some((stamp, renderer.observe_mixer_levels().unwrap()));
-        self.output = Some(negotiation.open_prepared(renderer, stamp).unwrap());
-        self.graph_target = Some(stamp);
+        self.mixer_reader = Some((
+            super::stamp(session),
+            renderer.observe_mixer_levels().unwrap(),
+        ));
+        renderer
     }
 
     /// The transport moves only when the caller steps the returned clock.
@@ -348,16 +360,11 @@ impl Playback {
         session: &ndms_session::ProjectSession,
     ) -> ndms_io::StepClock {
         let stamp = super::stamp(session);
-        let renderer = ndms_engine::Renderer::prepare(session.document(), 48_000).unwrap();
+        let renderer = self.test_clock_renderer(session, 48_000);
         let (output, clock) = ndms_io::Output::open_stepped(renderer, stamp);
         self.output = Some(output);
         self.graph_target = Some(stamp);
         clock
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_clock_position(&mut self) -> u64 {
-        self.output.as_mut().unwrap().control().snapshot().position
     }
 
     /// Block until the graph being prepared is ready, and leave it for the next tick.

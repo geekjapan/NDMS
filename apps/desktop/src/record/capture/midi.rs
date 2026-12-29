@@ -14,13 +14,22 @@ use crate::settings::MpeInputPreferences;
 
 #[cfg(test)]
 thread_local! {
-    static INPUT_FRAME: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static HOST_TIME: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
-/// Put live input on a stepped transport's frame instead of the host clock.
+/// Put live input on a stepped transport's clock instead of the host clock.
 #[cfg(test)]
-pub(crate) fn set_input_frame(frame: Option<u64>) {
-    INPUT_FRAME.set(frame);
+pub(crate) fn set_host_time(time: Option<u64>) {
+    HOST_TIME.set(time);
+}
+
+/// The time that live input arrives at now.
+pub(crate) fn host_time() -> u64 {
+    #[cfg(test)]
+    if let Some(time) = HOST_TIME.get() {
+        return time;
+    }
+    ndms_io::midi_host_time()
 }
 
 pub(super) struct Plan {
@@ -247,7 +256,7 @@ impl Source {
     ) -> Result<Self, IoError> {
         let started = InputClock {
             frame: start_frame,
-            host_time: ndms_io::midi_host_time(),
+            host_time: host_time(),
         };
         let mut hardware = Vec::new();
         let mut unavailable = None;
@@ -430,12 +439,7 @@ impl Source {
         let Some(clock) = self.clock() else {
             return Ok(self.started.frame);
         };
-        #[cfg(test)]
-        if let Some(frame) = INPUT_FRAME.get() {
-            return Ok(frame);
-        }
-        let elapsed =
-            ndms_io::midi_host_delta_frames(clock.host_time, ndms_io::midi_host_time(), rate)?;
+        let elapsed = ndms_io::midi_host_delta_frames(clock.host_time, host_time(), rate)?;
         Ok(clock.frame.saturating_add_signed(
             elapsed
                 .saturating_sub(self.arrangement_lead_in.unwrap_or(0))
@@ -445,9 +449,7 @@ impl Source {
 
     pub(super) fn preview_sample(&self, rate: u32) -> Option<i128> {
         let clock = self.clock()?;
-        let elapsed =
-            ndms_io::midi_host_delta_frames(clock.host_time, ndms_io::midi_host_time(), rate)
-                .ok()?;
+        let elapsed = ndms_io::midi_host_delta_frames(clock.host_time, host_time(), rate).ok()?;
         Some(
             i128::from(clock.frame) + i128::from(elapsed.max(0))
                 - i128::from(self.arrangement_lead_in.unwrap_or(0)),

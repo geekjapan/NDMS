@@ -139,7 +139,9 @@ impl Harness {
     fn routed_mixer_frame(&mut self, channel: usize) -> egui::FullOutput {
         let frame = self.await_frame("the active scene and new return meter", |ui| {
             let (levels, main) = ui.app.playback.mixer_meters(ui.session());
+            // A poll between two tracks of one block leaves the later track without a reading.
             levels.len() == 3
+                && levels.iter().all(Option::is_some)
                 && levels[1 + channel].is_some_and(|level| level.peak[channel] > 0.01)
                 && main.is_some_and(|level| level.peak[channel] > 0.01)
                 && ui

@@ -73,12 +73,7 @@ fn f1022_transport_stops_input_clock_takes_and_preserves_the_last_gesture() {
             app.recording.active_take_journal().is_none(),
             "Stop left capture open"
         );
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while app.recording.capturing() {
-            app.recording_tick(&ctx);
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::yield_now();
-        }
+        app.finish_take(&ctx);
         let Phase::Review(review) = std::mem::take(&mut app.recording.phase) else {
             panic!("missing take: {:?}", app.recording.message);
         };

@@ -589,12 +589,9 @@ fn explicit_cancel_click_alongside_ime_shutdown_returns_to_the_search() {
 }
 
 fn wait_for_kit(app: &mut Desktop, ctx: &Context, previous: Stamp) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    while session(app).stamp() == previous {
-        app.poll_panels(ctx);
-        assert!(std::time::Instant::now() < deadline, "kit did not finish");
-        std::thread::sleep(std::time::Duration::from_millis(4));
-    }
+    app.poll_panels(ctx);
+    app.browser.wait_for_kit();
+    app.poll_panels(ctx);
     assert_eq!(session(app).stamp().revision, previous.revision + 1);
     assert!(app.palette_kit.is_none());
     assert_eq!(

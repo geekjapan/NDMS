@@ -407,6 +407,17 @@ impl Request {
         })
     }
 
+    /// Block until the worker has prepared the queued sound or failed.
+    #[cfg(test)]
+    pub(crate) fn wait_until_ready(ctx: &Context) {
+        let request = ctx.data(|data| data.get_temp::<Option<Self>>(REQUEST.into()).flatten());
+        match request.expect("a queued device").source {
+            Source::Rhythm(kit) => drop(kit.wait()),
+            Source::Mosaic(_, load) => drop(load.wait()),
+            _ => {}
+        }
+    }
+
     pub(crate) fn plugin(&self) -> Option<PluginId> {
         self.source.plugin()
     }
@@ -1104,14 +1115,8 @@ mod tests {
         session
             .apply_manual(session.stamp(), &[Command::SetTempo { bpm: 90. }])
             .unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-        let request = loop {
-            if let Some(request) = Request::take(&ctx) {
-                break request;
-            }
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        };
+        Request::wait_until_ready(&ctx);
+        let request = Request::take(&ctx).unwrap();
         assert!(request.plan(&session).is_err());
         assert!(session.track_id(0).is_none());
         assert!(Request::take(&ctx).is_none());

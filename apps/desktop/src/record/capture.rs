@@ -46,7 +46,7 @@ mod midi;
     test,
     any(target_os = "macos", target_os = "windows", target_os = "linux")
 ))]
-pub(super) use midi::set_input_frame;
+pub(super) use midi::{host_time, set_host_time};
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -1372,6 +1372,12 @@ impl Capture {
         }
     }
 
+    /// Block until everything that was captured so far has reached the journal.
+    #[cfg(test)]
+    pub(super) fn flush_writer(&self) {
+        let _ = self.recorder.flush();
+    }
+
     #[cfg(test)]
     fn wait_for_writer(&self) {
         // Each flush is one round of the writer, which places the take at the start of it.
@@ -2650,12 +2656,7 @@ mod tests {
         };
         capture.preview_test_clock(42_000);
         app.dispatch(Action::Recording(RecordingAction::Stop), &ctx);
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while app.recording.capturing() {
-            app.recording_tick(&ctx);
-            assert!(Instant::now() < deadline, "{:?}", app.recording.message);
-            std::thread::yield_now();
-        }
+        app.finish_take(&ctx);
 
         let Phase::Review(review) = &app.recording.phase else {
             panic!("expected take review: {:?}", app.recording.message);
@@ -2961,12 +2962,7 @@ mod tests {
                 &before
             );
             app.dispatch(Action::Recording(RecordingAction::Stop), &ctx);
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while app.recording.capturing() {
-                app.recording_tick(&ctx);
-                assert!(Instant::now() < deadline, "{:?}", app.recording.message);
-                std::thread::yield_now();
-            }
+            app.finish_take(&ctx);
             let target = tmp.path().join("joined-midi.nota");
             if discard {
                 app.dispatch(Action::Recording(RecordingAction::DiscardLatest), &ctx);
@@ -3139,12 +3135,7 @@ mod tests {
             }
         }
         app.dispatch(Action::Recording(RecordingAction::Stop), &ctx);
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while app.recording.capturing() {
-            app.recording_tick(&ctx);
-            assert!(Instant::now() < deadline, "{:?}", app.recording.message);
-            std::thread::yield_now();
-        }
+        app.finish_take(&ctx);
         let saved_points = |app: &Desktop, file: &str| {
             let Phase::Review(review) = &app.recording.phase else {
                 panic!("expected take review");
@@ -4183,7 +4174,7 @@ mod tests {
 
     #[test]
     fn f0901_output_loss_before_the_first_ui_tick_keeps_rendered_bus_frames() {
-        use crate::record::{Phase, RecordingAction};
+        use crate::record::{Phase, RecordingAction, stepped::SteppedClock};
         use crate::{Action, Desktop, Workspace};
         use eframe::egui::Context;
         use ndms_project::ProjectDocument;
@@ -4200,8 +4191,7 @@ mod tests {
         let mut app = Desktop::empty(None, Vec::new());
         app.workspace = Some(Workspace::new(document, &ctx, false));
         app.recording.recovery_root = Some(scratch.path().to_owned());
-        app.playback
-            .connect_recording_test_clock(&app.workspace.as_ref().unwrap().session);
+        let mut clock = SteppedClock::connect(&mut app);
         app.playback.beat = 1.0;
         app.dispatch(Action::Recording(RecordingAction::Toggle), &ctx);
         assert!(app.playback.playing, "{:?}", app.recording.message);
@@ -4210,13 +4200,11 @@ mod tests {
             .arrangement_parameter_position()
             .expect("a zero-bar start accepts controls before the first UI tick");
         assert!(first_beat >= 1.0);
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while app.playback.input_clock().unwrap().1 < 24_512 {
-            assert!(Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        clock.render(1);
+        assert!(app.playback.input_clock().unwrap().1 >= 24_512);
         app.playback.replace_project();
-        while app.recording.capturing() && Instant::now() < deadline {
+        drop(clock);
+        while app.recording.capturing() {
             app.recording_tick(&ctx);
             std::thread::yield_now();
         }
@@ -4989,7 +4977,7 @@ mod tests {
             let mut clock = SteppedClock::connect(&mut app);
             if !start_stopped {
                 app.playback.play_recording_test_clock();
-                clock.step(&mut app);
+                clock.step();
             }
             app.dispatch(Action::Recording(RecordingAction::Start), &ctx);
             assert!(
@@ -5124,7 +5112,10 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     #[test]
     fn f0876_regular_recording_lands_session_audio_midi_and_automation_in_one_undo() {
-        use crate::record::{Phase, RecordingAction, Saved};
+        use crate::record::{
+            Phase, RecordingAction, Saved,
+            stepped::{SteppedClock, host_time},
+        };
         use crate::studio::StudioPlayback;
         use crate::{Action, Desktop, Workspace};
         use eframe::egui::Context;
@@ -5169,35 +5160,23 @@ mod tests {
             let audio = session.track_id(0).unwrap();
             let midi = session.track_id(1).unwrap();
             let bus = session.track_id(2).unwrap();
-            app.playback.connect_recording_test_clock(session);
+            let mut clock = SteppedClock::connect(&mut app);
             app.playback.play_recording_test_clock();
-            let deadline = Instant::now() + Duration::from_secs(4);
-            let wait = || {
-                assert!(
-                    Instant::now() < deadline,
-                    "silent callback did not reach the boundary"
-                );
-                std::thread::sleep(Duration::from_millis(1));
-            };
-            while app.playback.slot_recording_clock(session).is_none() {
-                wait();
-            }
+            clock.step();
             app.playback
                 .studio_action(
-                    session,
+                    &app.workspace.as_ref().unwrap().session,
                     StudioPlayback::LaunchSlot {
                         track: audio,
                         scene: 0,
                     },
                 )
                 .unwrap();
-            while app
-                .playback
-                .slot_recording_clock(session)
-                .is_none_or(|clock| !clock.session_slots_active)
-            {
-                wait();
-            }
+            clock.run_until(&mut app, "the playing clip", |app| {
+                app.playback
+                    .slot_recording_clock(&app.workspace.as_ref().unwrap().session)
+                    .is_some_and(|clock| clock.session_slots_active)
+            });
             app.dispatch(Action::Recording(RecordingAction::Start), &ctx);
             assert!(!app.recording.settings.session_slots);
             assert!(
@@ -5212,19 +5191,21 @@ mod tests {
                 }),
                 &ctx,
             );
-            let first_end = loop {
+            let mut first_end = 0.0;
+            clock.run_until(&mut app, "both recorded clips", |app| {
                 app.recording_tick(&ctx);
                 let session = &app.workspace.as_ref().unwrap().session;
                 let clips = app.recording.session_clips(session);
                 if clips.iter().any(|clip| clip.track == midi)
                     && let Some(clip) = clips.iter().find(|clip| clip.track == audio)
                 {
-                    break clip.span.end_beat;
+                    first_end = clip.span.end_beat;
+                    return true;
                 }
-                wait();
-            };
+                false
+            });
             if armed {
-                let now = ndms_io::midi_host_time();
+                let now = host_time();
                 app.recording.record_gamepad_notes(
                     now,
                     vec![(
@@ -5245,22 +5226,17 @@ mod tests {
                     &ctx,
                 );
             }
-            loop {
+            clock.run_until(&mut app, "a longer audio clip", |app| {
                 app.recording_tick(&ctx);
                 let session = &app.workspace.as_ref().unwrap().session;
                 assert_eq!(session.stamp(), stamp);
-                if app
-                    .recording
+                app.recording
                     .session_clips(session)
                     .iter()
                     .any(|clip| clip.track == audio && clip.span.end_beat > first_end + 0.04)
-                {
-                    break;
-                }
-                wait();
-            }
+            });
             if armed {
-                let now = ndms_io::midi_host_time();
+                let now = host_time();
                 app.recording.record_gamepad_notes(
                     now,
                     vec![(
@@ -5314,16 +5290,15 @@ mod tests {
                 app.dispatch(Action::Recording(RecordingAction::Stop), &ctx);
             } else {
                 app.dispatch(Action::Stop, &ctx);
-                while app.playback.arrangement_callback_playing() {
-                    wait();
-                }
+                clock.step();
+                assert!(!app.playback.arrangement_callback_playing());
             }
-            while app.recording.capturing() {
+            clock.run_until(&mut app, "the finished take", |app| {
                 app.recording
-                    .record_gamepad_notes(ndms_io::midi_host_time(), Vec::new(), false);
+                    .record_gamepad_notes(host_time(), Vec::new(), false);
                 app.recording_tick(&ctx);
-                wait();
-            }
+                !app.recording.capturing()
+            });
             let Phase::Review(review) = std::mem::take(&mut app.recording.phase) else {
                 panic!("expected a take for review: {:?}", app.recording.message);
             };
