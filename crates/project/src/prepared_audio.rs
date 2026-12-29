@@ -141,6 +141,42 @@ impl StreamedAudio {
     }
 }
 
+/// A private staged WAV with neither PCM nor an open file, for instruments of many samples.
+#[derive(Clone, Debug)]
+pub struct StagedWav {
+    root: SearchRoot,
+    path: PathBuf,
+    frames: usize,
+    backing: Arc<StagedAudioBacking>,
+    _directory: Arc<tempfile::TempDir>,
+}
+
+impl From<StreamedAudio> for StagedWav {
+    fn from(audio: StreamedAudio) -> Self {
+        Self {
+            root: audio.root,
+            path: audio.path,
+            frames: audio.source.frames,
+            backing: audio.backing,
+            _directory: audio._directory,
+        }
+    }
+}
+
+impl StagedWav {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn frames(&self) -> usize {
+        self.frames
+    }
+
+    pub fn check_backing(&self) -> Result<(), ProjectError> {
+        self.backing.check_backing()
+    }
+}
+
 /// Content metadata with the PCM fingerprint used by v39 bundle sample names.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PreparedAudioInfo {
@@ -397,6 +433,29 @@ impl ProjectDocument {
                 import: Some(asset.backing),
                 private_directory: Some(asset._directory),
             });
+        }
+        document
+    }
+
+    /// Grant private staged WAVs, which are opened again for each use.
+    pub fn with_staged_wavs<'a>(&self, assets: impl IntoIterator<Item = &'a StagedWav>) -> Self {
+        let mut document = self.clone();
+        let mut known: std::collections::BTreeSet<PathBuf> = document
+            .sample_files
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect();
+        for asset in assets {
+            if known.insert(asset.path.clone()) {
+                document.sample_files.push(super::SampleFile {
+                    root: asset.root.clone(),
+                    path: asset.path.clone(),
+                    decoded: None,
+                    disk: None,
+                    import: Some(Arc::clone(&asset.backing)),
+                    private_directory: Some(Arc::clone(&asset._directory)),
+                });
+            }
         }
         document
     }

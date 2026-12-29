@@ -446,12 +446,6 @@ pub fn builtin_parameter_mappable(device: &Value, parameter: usize) -> bool {
     })
 }
 
-/// Whether a saved built-in address can be mapped in its default mode.
-pub fn builtin_parameter_mappable_in_default_mode(device: &Value, parameter: usize) -> bool {
-    authored_builtin_parameters(device)
-        .is_some_and(|(kind, _)| builtin_parameter_mappable_with(kind, parameter, |_| None))
-}
-
 fn authored_builtin_parameters(device: &Value) -> Option<(u32, &[Value])> {
     if !device["pluginId"].is_null()
         || !device["state"].is_null()

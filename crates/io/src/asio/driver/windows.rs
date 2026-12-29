@@ -171,6 +171,7 @@ pub(super) fn enumerate() -> Result<Vec<DriverInfo>, String> {
         .into_iter()
         .map(|entry| DriverInfo {
             id: entry.id,
+            key: entry.key_name,
             name: entry.name,
         })
         .collect())

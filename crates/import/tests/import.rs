@@ -117,7 +117,7 @@ fn chamber_flac_retains_both_input_pairs_and_enforces_decode_limits() {
 }
 
 /// Interleaved float32 WAV with any channel count.
-fn wav(channels: u16, sample_rate: u32, samples: &[f32]) -> fs::File {
+fn float_wav(channels: u16, sample_rate: u32, samples: &[f32]) -> fs::File {
     let mut bytes = b"RIFF".to_vec();
     let size = samples.len() as u32 * 4;
     bytes.extend((size + 36).to_le_bytes());
@@ -146,7 +146,7 @@ fn chamber_ir_keeps_the_first_channels_and_cuts_silence_by_all_of_them() {
         samples[sample(20, count - 1)] = 0.001_01;
         samples[sample(30, 0)] = 0.25;
         samples[sample(39, count - 1)] = -1.0;
-        let ir = decode_chamber_ir(wav(channels, 1000, &samples), 1000, || false).unwrap();
+        let ir = decode_chamber_ir(float_wav(channels, 1000, &samples), 1000, || false).unwrap();
         assert_eq!(ir.metadata.channels, channels);
         assert_eq!(ir.metadata.frames, Some(40));
         assert_eq!(ir.right_input.is_some(), kept == 4);
@@ -162,7 +162,7 @@ fn chamber_ir_keeps_the_first_channels_and_cuts_silence_by_all_of_them() {
             assert_eq!(right.frames, pair(2), "{channels} channels");
         }
     }
-    assert!(decode_chamber_ir(wav(257, 1000, &[0.5; 2570]), 1000, || false).is_err());
+    assert!(decode_chamber_ir(float_wav(257, 1000, &[0.5; 2570]), 1000, || false).is_err());
 }
 
 #[test]
@@ -173,7 +173,7 @@ fn chamber_ir_stops_at_twenty_seconds_and_needs_eight_audible_frames() {
             *last = 0.5;
         }
         samples[0] = 0.25;
-        wav(channels, 1000, &samples)
+        float_wav(channels, 1000, &samples)
     };
     for channels in [1, 3, 5] {
         let ir = decode_chamber_ir(open(channels, 25_000), 40_000, || false).unwrap();
@@ -188,7 +188,7 @@ fn chamber_ir_stops_at_twenty_seconds_and_needs_eight_audible_frames() {
             8
         );
         assert!(decode_chamber_ir(open(channels, 7), 1000, || false).is_err());
-        let silent = wav(channels, 1000, &vec![1e-9; 40 * usize::from(channels)]);
+        let silent = float_wav(channels, 1000, &vec![1e-9; 40 * usize::from(channels)]);
         assert!(decode_chamber_ir(silent, 1000, || false).is_err());
     }
     assert!(matches!(
@@ -198,7 +198,7 @@ fn chamber_ir_stops_at_twenty_seconds_and_needs_eight_audible_frames() {
     // A lost channel still fails the whole file.
     let mut samples = [0.5; 120];
     samples[119] = f32::NAN;
-    assert!(decode_chamber_ir(wav(3, 1000, &samples), 1000, || false).is_err());
+    assert!(decode_chamber_ir(float_wav(3, 1000, &samples), 1000, || false).is_err());
 }
 
 #[test]
@@ -439,6 +439,11 @@ fn rejects_empty_unsupported_and_truncated_inputs_without_staging_output() {
     ] {
         fs::write(&path, data).unwrap();
         assert!(decode(&path).is_err(), "decoded {} input bytes", data.len());
+        // Nota imports the MP3 frames before the cut (AudioImport.cpp 147-192). The cut FLAC has no
+        // complete frame left.
+        if data.len() == MP3.len() - 128 {
+            continue;
+        }
         assert!(stage_import(&path, &stage).is_err());
         assert_eq!(fs::read_dir(&stage).unwrap().count(), 0);
     }
@@ -819,4 +824,133 @@ fn lengthless_import_coalesces_mix_peaks_until_the_final_duration_is_known() {
     })
     .unwrap();
     assert_eq!(final_count, Some(audio.frames.len() as u64));
+}
+
+fn wav(declared_riff: u32, declared_data: u32, data: &[u8]) -> Vec<u8> {
+    let mut bytes = b"RIFF".to_vec();
+    bytes.extend(declared_riff.to_le_bytes());
+    bytes.extend(b"WAVEfmt \x10\0\0\0\x01\0\x02\0");
+    bytes.extend(48_000_u32.to_le_bytes());
+    bytes.extend(192_000_u32.to_le_bytes());
+    bytes.extend(b"\x04\0\x10\0data");
+    bytes.extend(declared_data.to_le_bytes());
+    bytes.extend(data);
+    bytes
+}
+
+// Nota keeps every whole frame that its WAV reader returns before the end of the file and does
+// not look at the RIFF length (AudioImport.cpp 147-192, WavCodec.cpp 39-83).
+#[test]
+fn cut_or_mislabelled_wav_imports_its_complete_frames() {
+    let root = tempfile::tempdir().unwrap();
+    let stage = root.path().join("staging");
+    fs::create_dir(&stage).unwrap();
+    let path = root.path().join("take.wav");
+    let data = (0..40_000_u16)
+        .flat_map(u16::to_le_bytes)
+        .collect::<Vec<_>>();
+    let size = data.len() as u32;
+    fs::write(&path, wav(size + 36, size, &data)).unwrap();
+    let whole = decode_with_metadata(&path).unwrap().audio.frames;
+    let mut trailing = data.clone();
+    trailing.extend(b"junk after the audio");
+    for (label, bytes, frames) in [
+        ("cut", wav(size + 36, size, &data[..60_003]), 15_000),
+        (
+            "one byte short",
+            wav(size + 36, size, &data[..79_999]),
+            19_999,
+        ),
+        ("recorder", wav(u32::MAX, u32::MAX, &data), 20_000),
+        ("trailing bytes", wav(size + 36, size, &trailing), 20_000),
+        ("partial frame", wav(size + 38, size + 2, &trailing), 20_000),
+    ] {
+        fs::write(&path, bytes).unwrap();
+        assert!(decode(&path).is_err(), "{label}: project audio stays exact");
+        let mut ticks = Vec::new();
+        let staged = stage_import_with_progress(&path, &stage, |source, decoded| {
+            ticks.push((source.frames, decoded));
+            Ok(())
+        })
+        .unwrap_or_else(|error| panic!("{label}: {error}"));
+        assert_eq!(staged.source.frames, Some(frames), "{label}");
+        assert_eq!(ticks.last(), Some(&(Some(frames), frames)), "{label}");
+        assert_eq!(staged.waveform.frame_count, frames, "{label}");
+        let staged = decode(&staged.wav_path).unwrap().0;
+        assert_eq!(staged.frames, whole[..frames as usize], "{label}");
+        let preview = ndms_import::decode_preview(&path, 20_000, || false).unwrap();
+        assert_eq!(preview.audio.frames, staged.frames, "{label}");
+        assert_eq!(preview.metadata.frames, Some(frames), "{label}");
+        let (summary, head) = ndms_import::inspect_sample(&path, || false).unwrap();
+        assert_eq!(summary.duration, frames as f64 / 48_000.0, "{label}");
+        assert_eq!(head.frames, staged.frames, "{label}");
+        let table = ndms_import::aurora::read_wavetable(&path);
+        assert!(table.is_ok(), "{label}");
+        let mut windows = Preview::open_import(&path).unwrap();
+        assert_eq!(
+            windows.read_frames(14_990, 6_000).unwrap(),
+            whole[14_990..frames as usize],
+            "{label}"
+        );
+    }
+    let before = fs::read_dir(&stage).unwrap().count();
+    for (label, bytes) in [
+        ("header only", wav(size + 36, size, &[])),
+        ("less than one frame", wav(size + 36, size, &data[..3])),
+        ("no data chunk", wav(size + 36, size, &[])[..36].to_vec()),
+        (
+            "no fmt chunk",
+            b"RIFF\xff\0\0\0WAVEdata\x04\0\0\0\0\0\0\0".to_vec(),
+        ),
+        ("tiny RIFF length", wav(0, size, &data)),
+    ] {
+        fs::write(&path, bytes).unwrap();
+        assert!(stage_import(&path, &stage).is_err(), "{label}");
+    }
+    assert_eq!(fs::read_dir(&stage).unwrap().count(), before);
+}
+
+#[test]
+fn cut_flac_and_mp3_import_the_frames_before_the_cut() {
+    let root = tempfile::tempdir().unwrap();
+    let stage = root.path().join("staging");
+    fs::create_dir(&stage).unwrap();
+    let path = root.path().join("take");
+    for (bytes, cut) in [(FLAC, 5), (MP3, 128), (MP3, 1400)] {
+        fs::write(&path, bytes).unwrap();
+        let whole = decode_with_metadata(&path).unwrap().audio.frames;
+        fs::write(&path, &bytes[..bytes.len() - cut]).unwrap();
+        let staged = stage_import(&path, &stage).unwrap();
+        let frames = staged.source.frames.unwrap();
+        assert!((1..whole.len() as u64).contains(&frames), "{frames}");
+        assert_eq!(staged.waveform.frame_count, frames);
+        let audio = decode(&staged.wav_path).unwrap().0;
+        assert_eq!(audio.frames, whole[..frames as usize]);
+        let head = ndms_import::decode_preview(&path, whole.len(), || false).unwrap();
+        assert_eq!(head.audio.frames, audio.frames);
+    }
+}
+
+#[test]
+fn converting_keeps_the_readable_frames_within_the_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("cut.flac");
+    fs::write(&source, &FLAC[..FLAC.len() - 5]).unwrap();
+    let convert = |max_frames, cancelled: bool| {
+        let path = dir.path().join("out.wav");
+        let mut out = File::create(&path).unwrap();
+        let source = File::open(&source).unwrap();
+        ndms_import::convert_to_wav(source, &mut out, max_frames, || cancelled)
+            .map(|metadata| (metadata, Audio::read(&path).unwrap()))
+    };
+    let (metadata, audio) = convert(4608, false).unwrap();
+    assert_eq!(metadata.frames, Some(4608));
+    assert_eq!(audio.frames.len(), 4608);
+    assert_eq!(audio.sample_rate, metadata.sample_rate);
+    let path = dir.path().join("whole.flac");
+    fs::write(&path, FLAC).unwrap();
+    let whole = decode(&path).unwrap().0;
+    assert_eq!(audio.frames, whole.frames[..4608]);
+    assert!(matches!(convert(4607, false), Err(ImportError::TooLarge)));
+    assert!(convert(4608, true).is_err());
 }

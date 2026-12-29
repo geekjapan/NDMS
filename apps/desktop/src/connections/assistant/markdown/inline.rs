@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Inline formatting from Nota MarkdownView.cs at ea4778c2. See AUTHORS.
 
+use std::borrow::Cow;
+
 use eframe::egui::{self, FontId, Stroke, TextFormat, Ui};
 
 use super::{link, reference_url};
@@ -22,7 +24,7 @@ fn code_span(text: &str) -> Option<(&str, &str)> {
     None
 }
 
-fn split_unescaped<'a>(text: &'a str, marker: &str) -> Option<(&'a str, &'a str)> {
+pub(super) fn split_unescaped<'a>(text: &'a str, marker: &str) -> Option<(&'a str, &'a str)> {
     let first = marker.chars().next()?;
     let mut rest = text;
     while let Some(i) = rest.find([first, '`', '\\']) {
@@ -46,7 +48,8 @@ fn split_unescaped<'a>(text: &'a str, marker: &str) -> Option<(&'a str, &'a str)
 }
 
 pub(super) fn cells(line: &str) -> impl Iterator<Item = &str> {
-    let mut line = line.trim().strip_prefix('|').unwrap_or(line);
+    let line = line.trim();
+    let mut line = line.strip_prefix('|').unwrap_or(line);
     std::iter::from_fn(move || {
         if line.is_empty() {
             return None;
@@ -57,8 +60,14 @@ pub(super) fn cells(line: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+/// The web address at the start of `text`, as written. `www.` stands for `https://www.`.
 fn bare_url(text: &str) -> Option<&str> {
-    text.strip_prefix("https://")?;
+    let scheme = if text.starts_with("www.") {
+        ""
+    } else {
+        "https://"
+    };
+    text.strip_prefix(scheme)?;
     let mut depth = 0;
     let end = text
         .find(|c: char| match c {
@@ -77,54 +86,278 @@ fn bare_url(text: &str) -> Option<&str> {
         })
         .unwrap_or(text.len());
     let url = text[..end].trim_end_matches(['.', ',', ':', ';', '!', '?']);
-    let host = url
-        .strip_prefix("https://")?
-        .split(['/', '?', '#'])
-        .next()?;
-    (!host.is_empty() && !host.contains(['@', '\\'])).then_some(url)
+    let host = url.strip_prefix(scheme)?.split(['/', '?', '#']).next()?;
+    let named = !scheme.is_empty() || host["www.".len().min(host.len())..].contains('.');
+    (named && !host.is_empty() && !host.contains(['@', '\\'])).then_some(url)
 }
 
-fn hyperlink<'a>(text: &'a str, before: &str, strike: bool) -> Option<(&'a str, &'a str, &'a str)> {
+/// `before` is the character in front of `text`, and `open` the marks still waiting for their
+/// pair, which a bare address must not swallow.
+fn hyperlink<'a>(
+    text: &'a str,
+    before: Option<char>,
+    open: &[Piece<'_>],
+) -> Option<(&'a str, Cow<'a, str>, &'a str)> {
     if let Some(start) = text.strip_prefix('[').or_else(|| text.strip_prefix("![")) {
         let end = start.find(['[', ']'])?;
         let dest = start[end..].strip_prefix("](")?;
         let (url, rest) = dest.split_once(')')?;
-        return Some((&start[..end], url, rest));
+        return Some((&start[..end], url.into(), rest));
     }
     if let Some(start) = text.strip_prefix("<https://") {
         let (_, rest) = start.split_once('>')?;
         let url = &text[1..text.len() - rest.len() - 1];
-        return (bare_url(url) == Some(url)).then_some((url, url, rest));
+        return (bare_url(url) == Some(url)).then_some((url, url.into(), rest));
     }
-    if !text.starts_with('h')
-        || before.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '/'))
+    if !text.starts_with(['h', 'w'])
+        || before.is_some_and(|c| c.is_alphanumeric() || matches!(c, '/' | '.' | '@'))
     {
         return None;
     }
-    let url = bare_url(text)?;
-    let url = if strike {
-        url.trim_end_matches("~~")
+    let mut url = bare_url(text)?;
+    for (symbol, mark) in [('~', "~~"), ('_', "_")] {
+        if open
+            .iter()
+            .any(|piece| matches!(piece, Piece::Mark(m) if m.symbol == symbol && m.opens))
+        {
+            url = url.trim_end_matches(mark);
+        }
+    }
+    let target = if url.starts_with("www.") {
+        format!("https://{url}").into()
     } else {
-        url
+        url.into()
     };
-    Some((url, url, &text[url.len()..]))
+    Some((url, target, &text[url.len()..]))
 }
 
-pub(super) fn inline(ui: &mut Ui, line: &str, mut bold: bool) -> Option<String> {
+#[derive(Clone, Copy, Default)]
+struct Style {
+    bold: bool,
+    italic: bool,
+    strike: bool,
+}
+
+/// A run of `*`, `_` or `~` that may start or end an emphasis.
+#[derive(Clone, Copy)]
+struct Mark {
+    symbol: char,
+    /// The marks not used by an emphasis. They read as plain text.
+    count: usize,
+    opens: bool,
+    closes: bool,
+}
+
+impl Mark {
+    fn new(symbol: char, count: usize, before: Option<char>, after: Option<char>) -> Self {
+        let space = |c: Option<char>| c.is_none_or(char::is_whitespace);
+        let mark = |c: Option<char>| c.is_some_and(is_punctuation);
+        let left = !space(after) && (!mark(after) || space(before) || mark(before));
+        let right = !space(before) && (!mark(before) || space(after) || mark(after));
+        // An underscore inside a word, as in `file_name`, is part of the word.
+        let word = symbol == '_';
+        Self {
+            symbol,
+            count,
+            opens: left && (!word || !right || mark(before)),
+            closes: right && (!word || !left || mark(after)),
+        }
+    }
+
+    /// How many marks on each side make one emphasis between `self` and `closer`.
+    fn pair(self, closer: Self) -> Option<usize> {
+        if !self.opens || !closer.closes || self.symbol != closer.symbol {
+            return None;
+        }
+        if self.symbol == '~' {
+            return (self.count >= 2 && closer.count >= 2).then_some(2);
+        }
+        let sum = self.count + closer.count;
+        if (self.closes || closer.opens)
+            && sum.is_multiple_of(3)
+            && !(self.count.is_multiple_of(3) && closer.count.is_multiple_of(3))
+        {
+            return None;
+        }
+        match self.count.min(closer.count) {
+            0 => None,
+            1 => Some(1),
+            _ => Some(2),
+        }
+    }
+}
+
+fn is_punctuation(c: char) -> bool {
+    c.is_ascii_punctuation()
+        || matches!(c, '\u{2010}'..='\u{2027}' | '\u{3001}'..='\u{3003}' | '\u{3008}'..='\u{3011}')
+        || matches!(
+            c,
+            '（' | '）' | '，' | '．' | '：' | '；' | '！' | '？' | '「' | '」'
+        )
+}
+
+enum Piece<'a> {
+    Text(&'a str),
+    Code(&'a str),
+    Link {
+        label: &'a str,
+        target: Cow<'a, str>,
+    },
+    Mark(Mark),
+}
+
+/// Longer runs of prose than any reply has. Past it, marks stay as they are written.
+const MAX_MARKS: usize = 512;
+
+fn pieces(line: &str) -> Vec<(Piece<'_>, Style)> {
+    let mut pieces = Vec::new();
+    let mut marks = 0;
+    let mut text = line;
+    while !text.is_empty() {
+        let before = line[..line.len() - text.len()].chars().next_back();
+        let first = text.chars().next().expect("text is not empty");
+        if let Some((literal, rest)) = code_span(text) {
+            pieces.push(Piece::Code(literal));
+            text = rest;
+        } else if first == '`' {
+            let rest = text.trim_start_matches('`');
+            pieces.push(Piece::Text(&text[..text.len() - rest.len()]));
+            text = rest;
+        } else if let Some(escaped) = text.strip_prefix('\\')
+            && escaped
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_punctuation)
+        {
+            pieces.push(Piece::Text(&escaped[..1]));
+            text = &escaped[1..];
+        } else if matches!(first, '*' | '_' | '~') {
+            let rest = text.trim_start_matches(first);
+            let count = text.len() - rest.len();
+            marks += 1;
+            pieces.push(if marks > MAX_MARKS || (first == '~' && count < 2) {
+                Piece::Text(&text[..count])
+            } else {
+                Piece::Mark(Mark::new(first, count, before, rest.chars().next()))
+            });
+            text = rest;
+        } else if let Some((label, target, rest)) = hyperlink(text, before, &pieces) {
+            pieces.push(if first == '!' || reference_url(&target).is_none() {
+                Piece::Text(label)
+            } else {
+                Piece::Link { label, target }
+            });
+            text = rest;
+        } else if let Some((tag, rest)) = text.strip_prefix('<').and_then(|s| s.split_once('>')) {
+            text = rest;
+            if tag.eq_ignore_ascii_case("kbd")
+                && let Some((key, rest)) = text.split_once("</kbd>")
+            {
+                pieces.push(Piece::Code(key));
+                text = rest;
+            } else if let Some((keys, _)) = tag
+                .strip_prefix("Kbd keys=\"")
+                .and_then(|s| s.split_once('"'))
+            {
+                pieces.push(Piece::Code(keys));
+            }
+        } else {
+            let len = text
+                .char_indices()
+                .skip(1)
+                .find(|&(i, c)| {
+                    matches!(c, '*' | '_' | '`' | '<' | '[' | '!' | '~' | '\\')
+                        || (c == 'h' && text[i..].starts_with("https://"))
+                        || (c == 'w' && text[i..].starts_with("www."))
+                })
+                .map_or(text.len(), |(i, _)| i);
+            pieces.push(Piece::Text(&text[..len]));
+            text = &text[len..];
+        }
+    }
+    emphasize(pieces)
+}
+
+/// Pairs the marks the way CommonMark does and styles the pieces between each pair.
+fn emphasize(pieces: Vec<Piece<'_>>) -> Vec<(Piece<'_>, Style)> {
+    let mut pieces: Vec<_> = pieces
+        .into_iter()
+        .map(|piece| (piece, Style::default()))
+        .collect();
+    let mut open: Vec<usize> = Vec::new();
+    for at in 0..pieces.len() {
+        let Piece::Mark(mut closer) = pieces[at].0 else {
+            continue;
+        };
+        while closer.count > 0
+            && let Some((depth, opener, used)) =
+                open.iter().enumerate().rev().find_map(|(depth, &from)| {
+                    let Piece::Mark(opener) = pieces[from].0 else {
+                        return None;
+                    };
+                    Some((depth, opener, opener.pair(closer)?))
+                })
+        {
+            let from = open[depth];
+            for (_, style) in &mut pieces[from + 1..at] {
+                match (closer.symbol, used) {
+                    ('~', _) => style.strike = true,
+                    (_, 2) => style.bold = true,
+                    _ => style.italic = true,
+                }
+            }
+            let left = opener.count - used;
+            pieces[from].0 = Piece::Mark(Mark {
+                count: left,
+                ..opener
+            });
+            open.truncate(depth + usize::from(left > 0));
+            closer.count -= used;
+        }
+        pieces[at].0 = Piece::Mark(closer);
+        if closer.opens && closer.count > 0 {
+            open.push(at);
+        }
+    }
+    pieces.retain(|(piece, _)| !matches!(piece, Piece::Mark(Mark { count: 0, .. })));
+    pieces
+}
+
+fn plain(text: &str) -> String {
+    pieces(text)
+        .into_iter()
+        .map(|(piece, _)| match piece {
+            Piece::Text(text) | Piece::Code(text) => text.into(),
+            Piece::Link { label, .. } => label.into(),
+            Piece::Mark(mark) => mark.symbol.to_string().repeat(mark.count),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+pub(super) fn targets(text: &str) -> Vec<String> {
+    pieces(text)
+        .into_iter()
+        .filter_map(|(piece, _)| match piece {
+            Piece::Link { target, .. } => Some(target.into_owned()),
+            _ => None,
+        })
+        .collect()
+}
+
+pub(super) fn inline(ui: &mut Ui, line: &str, strong: bool) -> Option<String> {
     let mut target = None;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         let mut job = egui::text::LayoutJob::default();
-        let mut italic = false;
-        let mut strike = false;
-        let mut text = line;
         let code = TextFormat {
             font_id: FontId::monospace(12.0),
             background: ui.visuals().widgets.inactive.bg_fill,
             color: ui.visuals().text_color(),
             ..Default::default()
         };
-        while !text.is_empty() {
+        for (piece, style) in pieces(line) {
+            let bold = strong || style.bold;
             let color = if bold {
                 ui.visuals().strong_text_color()
             } else {
@@ -133,86 +366,36 @@ pub(super) fn inline(ui: &mut Ui, line: &str, mut bold: bool) -> Option<String> 
             let format = TextFormat {
                 font_id: FontId::proportional(if bold { 14.0 } else { 13.0 }),
                 color,
-                italics: italic,
-                strikethrough: if strike {
+                italics: style.italic,
+                strikethrough: if style.strike {
                     Stroke::new(1.0, color)
                 } else {
                     Stroke::NONE
                 },
                 ..Default::default()
             };
-            if let Some((literal, rest)) = code_span(text) {
-                job.append(literal, 0.0, code.clone());
-                text = rest;
-            } else if text.starts_with('`') {
-                let rest = text.trim_start_matches('`');
-                job.append(&text[..text.len() - rest.len()], 0.0, format);
-                text = rest;
-            } else if let Some(escaped) = text.strip_prefix('\\')
-                && escaped
-                    .as_bytes()
-                    .first()
-                    .is_some_and(u8::is_ascii_punctuation)
-            {
-                job.append(&escaped[..1], 0.0, format);
-                text = &escaped[1..];
-            } else if let Some(rest) = text.strip_prefix("**") {
-                bold = !bold;
-                text = rest;
-            } else if let Some(rest) = text.strip_prefix('*') {
-                italic = !italic;
-                text = rest;
-            } else if let Some(rest) = text.strip_prefix("~~")
-                && (strike || split_unescaped(rest, "~~").is_some())
-            {
-                strike = !strike;
-                text = rest;
-            } else if let Some((label, url, rest)) =
-                hyperlink(text, &line[..line.len() - text.len()], strike)
-            {
-                if text.starts_with('!') || reference_url(url).is_none() {
-                    job.append(label, 0.0, format);
-                } else {
+            match piece {
+                Piece::Text(text) => job.append(text, 0.0, format),
+                Piece::Code(text) => job.append(text, 0.0, code.clone()),
+                Piece::Mark(mark) => {
+                    job.append(&mark.symbol.to_string().repeat(mark.count), 0.0, format);
+                }
+                Piece::Link {
+                    label,
+                    target: destination,
+                } => {
                     if !job.text.is_empty() {
                         ui.label(std::mem::take(&mut job));
                     }
-                    let plain;
-                    let label = if label == url {
-                        label
+                    let label = if destination.ends_with(label) {
+                        label.into()
                     } else {
-                        plain = label.replace("**", "").replace('`', "").replace("~~", "");
-                        &plain
+                        plain(label)
                     };
-                    if link(ui, label) {
-                        target = Some(url.to_owned());
+                    if link(ui, &label) {
+                        target = Some(destination.into_owned());
                     }
                 }
-                text = rest;
-            } else if let Some((tag, rest)) = text.strip_prefix('<').and_then(|s| s.split_once('>'))
-            {
-                text = rest;
-                if tag.eq_ignore_ascii_case("kbd")
-                    && let Some((key, rest)) = text.split_once("</kbd>")
-                {
-                    job.append(key, 0.0, code.clone());
-                    text = rest;
-                } else if let Some((keys, _)) = tag
-                    .strip_prefix("Kbd keys=\"")
-                    .and_then(|s| s.split_once('"'))
-                {
-                    job.append(keys, 0.0, code.clone());
-                }
-            } else {
-                let len = text
-                    .char_indices()
-                    .skip(1)
-                    .find(|&(i, c)| {
-                        matches!(c, '*' | '`' | '<' | '[' | '!' | '~' | '\\')
-                            || (c == 'h' && text[i..].starts_with("https://"))
-                    })
-                    .map_or(text.len(), |(i, _)| i);
-                job.append(&text[..len], 0.0, format);
-                text = &text[len..];
             }
         }
         if !job.text.is_empty() {

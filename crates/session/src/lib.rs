@@ -57,8 +57,8 @@ pub use mosaic_authoring::{
     factory_mosaic_presets,
 };
 pub use mosaic_authoring::{
-    MosaicEdit, MosaicGroupEdit, MosaicLoop, MosaicRoundRobin, MosaicSampleMarker, MosaicZoneEdit,
-    PreparedMosaicProgram,
+    MosaicEdit, MosaicGroupEdit, MosaicLoop, MosaicRoundRobin, MosaicSample, MosaicSampleMarker,
+    MosaicZoneEdit, PreparedMosaicProgram,
 };
 mod note_journal;
 mod prepared_sample;
@@ -110,14 +110,13 @@ pub use device::rhythm::{
     ScriptRhythmPattern, can_audition_rhythm,
 };
 pub use device::{
-    DeviceTransferResult, automation_targets_instrument_slot, effect_uses_sidechain, preset,
-    pristine_instrument, replace_instrument_row,
+    CutLinks, DeviceTransferResult, LinkEnd, ModulationLink, automation_targets_instrument_slot,
+    preset, pristine_instrument, replace_instrument_row,
 };
 pub use hosted::{
     read_hosted_plugin_preview, read_hosted_plugin_state, validate_hosted_automation,
 };
 pub use identity::{ClipId, DeviceId, NoteId, TrackId, TrackReservation};
-pub use ndms_effects::builtin_parameter_mappable_with as arp_cc_parameter_mappable;
 pub use ndms_plugins::PluginId;
 pub use ndms_project::{PatternRow, PatternRowEdit, PatternScale, PatternTrack};
 pub use ndms_racks::MacroMapping as RackMacroMapping;
@@ -134,7 +133,8 @@ pub use session_scenes::{
     SessionTimeSignature,
 };
 pub use studio::{
-    CvDevice, CvEdit, CvInput, CvLinkIdentity, CvOwner, CvParameter, CvRouteRef, CvRouteSource,
+    CvDevice, CvEdit, CvInput, CvLinkIdentity, CvOwner, CvParameter, CvParameterInfo, CvRouteRef,
+    CvRouteSource,
 };
 
 use std::collections::{HashMap, VecDeque};
@@ -305,6 +305,7 @@ pub struct ProjectSession {
     manual_automation: std::collections::HashSet<ManualTarget>,
     last_controller_edit: Option<Stamp>,
     kept_device_automation_at: Option<Stamp>,
+    device_transfer_at: Option<(Stamp, DeviceTransferResult)>,
     velocity_wheel: Option<(Stamp, Stamp)>,
     played: played::Played,
 }
@@ -427,6 +428,7 @@ pub struct EditPreview {
     piano_folds: HashMap<TrackId, bool>,
     record_history: bool,
     kept_device_automation: bool,
+    device_transfer: Option<Box<DeviceTransferResult>>,
     automation_resumes: std::collections::HashSet<ManualTarget>,
     prepared_samples: Vec<PreparedAudio>,
     local_audio_backing: Option<Arc<StagedAudioBacking>>,
@@ -594,6 +596,7 @@ impl ProjectSession {
             manual_automation: Default::default(),
             last_controller_edit: None,
             kept_device_automation_at: None,
+            device_transfer_at: None,
             velocity_wheel: None,
             played: Default::default(),
         }
@@ -1254,6 +1257,9 @@ impl ProjectSession {
         self.prune_manual_automation();
         self.stamp.revision = revision;
         self.kept_device_automation_at = preview.kept_device_automation.then_some(self.stamp);
+        self.device_transfer_at = preview
+            .device_transfer
+            .map(|transfer| (self.stamp, *transfer));
         Ok(self.stamp)
     }
 
@@ -1616,6 +1622,7 @@ impl Snapshot {
         let mut prepared_samples = Vec::new();
         let mut automation_resumes = std::collections::HashSet::new();
         let mut kept_device_automation = false;
+        let mut device_transfer = None;
         let snapshot = if empty {
             self.clone()
         } else {
@@ -1625,6 +1632,7 @@ impl Snapshot {
             prepared_samples = std::mem::take(&mut candidate.prepared_samples);
             automation_resumes = std::mem::take(&mut candidate.automation_resumes);
             kept_device_automation = candidate.kept_device_automation;
+            device_transfer = candidate.device_transfer.map(Box::new);
             let (base, manifest, ids) = candidate.finish()?;
             if &manifest == self.document.manifest()
                 && (Arc::ptr_eq(&ids, &self.ids) || ids == self.ids)
@@ -1650,6 +1658,7 @@ impl Snapshot {
             piano_folds: HashMap::new(),
             record_history: true,
             kept_device_automation,
+            device_transfer,
             automation_resumes,
             prepared_samples,
             local_audio_backing: None,

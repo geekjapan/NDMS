@@ -412,6 +412,69 @@ fn chord_previews_the_last_input_after_release_and_revoices_it_on_edit() {
 }
 
 #[test]
+fn chord_keys_strum_only_after_an_edit_or_during_playback() {
+    let effect = MidiEffectKind::Chord;
+    let mut session = project(effect);
+    let track = session.track_id(0).unwrap();
+    let device = session.device_id(track, DeviceKind::Midi, 0).unwrap();
+    let ctx = test_context();
+    let set = |session: &mut ProjectSession, index, value| {
+        session
+            .apply(
+                session.stamp(),
+                &[Command::SetDeviceParameter {
+                    device,
+                    index,
+                    value,
+                }],
+            )
+            .unwrap();
+    };
+    set(&mut session, 6, 80.0);
+    let accent = ctx.style().visuals.selection.stroke.color;
+    // How many keys show the played root, the added notes and the outlined root.
+    let keys = |session: &ProjectSession, time| {
+        let (shapes, _) = frame_at(&ctx, session, effect, None, vec![], Some(time));
+        let count = |keep: &dyn Fn(&egui::epaint::RectShape) -> bool| {
+            shapes
+                .iter()
+                .filter(|shape| matches!(&shape.shape, egui::Shape::Rect(rect) if keep(rect)))
+                .count()
+        };
+        (
+            count(&|rect| rect.fill == accent),
+            count(&|rect| rect.fill == accent.gamma_multiply(0.5)),
+            count(&|rect| rect.stroke.color == accent && rect.stroke.width > 0.0),
+        )
+    };
+    for time in [0.0, 0.05, 1.0] {
+        assert_eq!(keys(&session, time), (1, 3, 0), "stopped at {time}");
+    }
+    let (shapes, _) = frame_at(&ctx, &session, effect, None, vec![], Some(1.1));
+    for label in ["played", "added", "root off", "C3–B5"] {
+        text_position(&shapes, label);
+    }
+
+    set(&mut session, 6, 100.0);
+    assert_eq!(keys(&session, 2.0), (1, 0, 0));
+    assert_eq!(keys(&session, 2.15), (1, 1, 0));
+    for time in [2.65, 3.0, 9.0] {
+        assert_eq!(keys(&session, time), (1, 3, 0), "settled at {time}");
+    }
+
+    let beat_id = egui::Id::new(crate::workspace_ui::PLAYING_BEAT_ID);
+    ctx.data_mut(|data| data.insert_temp(beat_id, 4.3));
+    assert_eq!(keys(&session, 9.1), (1, 1, 0));
+    ctx.data_mut(|data| data.insert_temp(beat_id, 6.0));
+    assert_eq!(keys(&session, 9.2), (1, 3, 0));
+    ctx.data_mut(|data| data.remove::<f64>(beat_id));
+
+    set(&mut session, 7, 0.0);
+    keys(&session, 10.0);
+    assert_eq!(keys(&session, 11.0), (0, 3, 1));
+}
+
+#[test]
 fn random_readback_survives_midi_processor_handoff_and_stale_meter_is_hidden() {
     use crate::playback::DeviceMeters;
     use ndms_engine::Renderer;

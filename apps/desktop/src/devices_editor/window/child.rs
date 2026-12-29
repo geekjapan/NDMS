@@ -543,7 +543,10 @@ impl Page {
                                 },
                                 params,
                                 commands,
-                                scope,
+                                mosaic::Live {
+                                    scope,
+                                    loaded: rack.and_then(|(rack, i)| rack.mosaic(i)),
+                                },
                             );
                         }
                     }
