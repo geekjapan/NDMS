@@ -11,15 +11,16 @@ mod waveform;
 use std::{fmt, io};
 
 pub use codec::{
-    AudioMetadata, DecodedAudio, DecodedChamberIr, InputFormat, Preview, decode, decode_chamber_ir,
-    decode_file, decode_mono_wav_prefix, decode_preview, decode_with_metadata,
+    AudioMetadata, DecodedAudio, DecodedChamberIr, ImportReader, InputFormat, Preview, decode,
+    decode_chamber_ir, decode_file, decode_import, decode_mono_wav_prefix, decode_preview,
+    decode_with_metadata,
 };
 pub use facts::{SampleFactSource, SampleFacts, SampleKey, SampleKeyMode, SampleKind};
 pub use measure::{
     SampleMeasurements, SampleSummary, inspect_sample, measure_sample, sample_analysis_frames,
 };
 pub use stage::{
-    ImportJob, ImportProgress, StagedImport, stage_import, stage_import_with_peaks,
+    ImportJob, ImportProgress, StagedImport, convert_to_wav, stage_import, stage_import_with_peaks,
     stage_import_with_progress, stage_library_sample,
 };
 pub use tempo::{TempoDetector, beat_markers, detect_tempo, detect_warp};
