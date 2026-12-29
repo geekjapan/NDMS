@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use ndms_io::{InputClock, InputStatus, IoError, MidiInputPoll};
 use ndms_midi::{
@@ -31,6 +31,8 @@ pub(super) struct Plan {
     pub ports: Vec<(i32, Vec<(usize, u16)>)>,
     pub gamepad_tracks: Vec<(usize, u16)>,
     pub virtual_tracks: Vec<(usize, u16)>,
+    /// The controllers of each track that have an automation lane.
+    pub automated: BTreeSet<(usize, u8)>,
 }
 
 /// The take's side of the live inputs. Ports are read one after another, so their events
@@ -39,6 +41,7 @@ struct Lanes {
     sink: RecordingMidiInput,
     played: Vec<Played>,
     held: BTreeMap<usize, Held>,
+    automated: BTreeSet<(usize, u8)>,
 }
 
 /// Where an event lands in the take.
@@ -66,11 +69,12 @@ impl Played {
 }
 
 impl Lanes {
-    fn new(sink: RecordingMidiInput) -> Self {
+    fn new(sink: RecordingMidiInput, automated: BTreeSet<(usize, u8)>) -> Self {
         Self {
             sink,
             played: Vec::new(),
             held: BTreeMap::new(),
+            automated,
         }
     }
 
@@ -80,6 +84,15 @@ impl Lanes {
             let held = self.held.entry(event.track).or_default();
             let mut outside = None;
             held.play(event.input, event.kind, |channel, kind| {
+                // Only a move writes a lane, and the lane wins over the clip
+                // (recording/RecordingMidiFold.cpp:91-133, 157-167).
+                if event.at.held
+                    && let MidiEventKind::Controller { controller, .. } =
+                        kind.with_normalized_controller()
+                    && self.automated.contains(&(event.track, controller))
+                {
+                    return;
+                }
                 let events = [MidiEvent {
                     track: event.track,
                     frame_offset: 0,
@@ -373,7 +386,7 @@ impl Source {
             return Err(error);
         }
         Ok(Self {
-            lanes: Lanes::new(sink),
+            lanes: Lanes::new(sink, plan.automated),
             hardware,
             virtual_routes: plan
                 .virtual_tracks
@@ -1010,6 +1023,7 @@ mod tests {
                 ports: vec![(-35, vec![(0, u16::MAX)]), (71, vec![(0, u16::MAX)])],
                 gamepad_tracks: vec![],
                 virtual_tracks: vec![],
+                automated: BTreeSet::new(),
             },
             stream.midi,
             0,
@@ -1296,7 +1310,7 @@ mod tests {
                 },
             )
             .unwrap();
-            let mut lanes = Lanes::new(stream.midi);
+            let mut lanes = Lanes::new(stream.midi, BTreeSet::new());
             for (offset, kind) in [
                 (lead - 24_000, note_on(62)),
                 (lead - 18_000, note_on(60)),
@@ -1453,7 +1467,7 @@ mod tests {
                 },
             ),
         ];
-        let mut lanes = Lanes::new(stream.midi);
+        let mut lanes = Lanes::new(stream.midi, BTreeSet::new());
         for (frame, event) in pad {
             capture.forward(
                 &mut lanes,
@@ -1581,7 +1595,7 @@ mod tests {
                 bend_range: range,
             };
             let mut routes = Routes::new(vec![(0, 0b111)], Some(100), Some((8, mpe)));
-            let mut lanes = Lanes::new(stream.midi);
+            let mut lanes = Lanes::new(stream.midi, BTreeSet::new());
             for (frame, word) in [
                 (0, 0x20e1_0000),   // Member bend before the quantized start.
                 (20, 0x2091_3c64),  // Member note 60, held through the start.

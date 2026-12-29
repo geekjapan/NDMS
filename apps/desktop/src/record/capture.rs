@@ -321,6 +321,24 @@ fn input_channels(first: u16, width: u8, available: u16) -> Result<InputChannels
     })
 }
 
+/// The controllers that each track has an automation lane for.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+fn automated_controllers(tracks: &Value) -> std::collections::BTreeSet<(usize, u8)> {
+    crate::song::array(tracks)
+        .iter()
+        .enumerate()
+        .flat_map(|(index, track)| {
+            crate::song::array(&track["automation"])
+                .iter()
+                .filter(|lane| lane["target"].as_u64() == Some(7))
+                .filter_map(move |lane| {
+                    let controller = lane["paramIndex"].as_u64()?;
+                    Some((index, u8::try_from(controller).ok()?))
+                })
+        })
+        .collect()
+}
+
 fn range(
     tempo: &TempoMap,
     rate: u32,
@@ -921,6 +939,7 @@ impl Capture {
                 mpe: settings.midi_mpe,
                 gamepad_tracks: pad_masks,
                 virtual_tracks: virtual_masks,
+                automated: automated_controllers(&session.document().manifest()["tracks"]),
             })
         };
         let config = RecordingConfig {

@@ -697,6 +697,52 @@ fn f0863_a_take_starts_with_the_controllers_that_are_away_from_rest() {
     assert_eq!(first, expected, "{clip}");
 }
 
+/// A take writes the lane of a controller that moves (recording/RecordingMidiFold.cpp:91-133).
+/// One that was only held at Record reaches neither the lane nor the clip (:157-167).
+#[test]
+fn f0863_a_held_controller_leaves_its_automation_lane_until_it_moves() {
+    let written = json!([{"target":7, "paramIndex":1, "points":[
+        {"beat":0.0, "value":0.25, "curve":0.0},
+        {"beat":8.0, "value":0.25, "curve":0.0},
+    ]}]);
+    for moves in [false, true] {
+        let tracks = json!([track(json!({"automation": written}))]);
+        let mut studio = Studio::new(tracks, json!({}));
+        studio.send(PORT, [0xb0, 1, 80]);
+        studio.send(PORT, [0xb0, 64, 127]);
+        studio.run(5);
+        studio.record();
+        studio.run(100);
+        let moved = moves.then(|| studio.send(PORT, [0xb0, 1, 100]));
+        play_a_key(&mut studio, PORT);
+        studio.stop();
+        let start = studio.origin.unwrap().1;
+        let session = &studio.app.workspace.as_ref().unwrap().session;
+        let track = &session.document().manifest()["tracks"][0];
+        let curves = crate::song::array(&track["midiClips"][0]["controllers"]);
+        let recorded: Vec<_> = curves.iter().map(|curve| &curve["ctl"]).collect();
+        assert_eq!(recorded, [64], "{track}");
+        let Some(moved) = moved else {
+            assert_eq!(track["automation"], written);
+            continue;
+        };
+        let points = crate::song::array(&track["automation"][0]["points"]);
+        let moved = (moved - start) as f64 / BEAT as f64;
+        for point in points {
+            let beat = point["beat"].as_f64().unwrap();
+            let value = point["value"].as_f64().unwrap();
+            if beat < moved - 1e-3 {
+                assert_eq!(value, 0.25, "{points:?}");
+            }
+        }
+        let latched = points.iter().any(|point| {
+            let away = point["value"].as_f64().unwrap() - 100. / 127.;
+            away.abs() < 1e-6 && point["beat"].as_f64().unwrap() >= moved - 1e-3
+        });
+        assert!(latched, "{moved} {points:?}");
+    }
+}
+
 #[test]
 fn f0863_arming_and_a_new_input_keep_the_graph_and_every_other_note() {
     let tracks = json!([
