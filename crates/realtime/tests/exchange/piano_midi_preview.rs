@@ -333,3 +333,28 @@ fn a_future_note_preview_and_commit_play_the_new_pitch_without_interrupting_the_
         assert!(actual == expected, "voice changed in block {block}");
     }
 }
+
+#[test]
+fn moving_an_attack_from_the_next_sample_to_the_past_still_starts_the_note() {
+    let edited = document(Some(60), false);
+    let mut manifest = edited.manifest().clone();
+    // At 120 BPM, the first attack is due at frame 3000.
+    manifest["tracks"][0]["midiClips"][0]["notes"][0]["start"] = json!(0.125);
+    let base = edited.with_manifest(manifest).unwrap();
+    let (mut control, mut audio) = connect(Renderer::prepare(&base, RATE).unwrap(), FIRST);
+    control.play();
+    let mut output = [[0.0; 2]; 500];
+    for _ in 0..6 {
+        audio.process(&mut output);
+        assert_eq!(output, [[0.0; 2]; 500]);
+    }
+    assert_eq!(control.snapshot().position, 3000);
+    control
+        .preview_midi(
+            FIRST,
+            MidiPreview::prepare(&edited, f64::from(RATE)).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(memory_operations(|| audio.process(&mut output)), (0, 0));
+    assert!(output.iter().flatten().any(|sample| sample.abs() > 1e-3));
+}
