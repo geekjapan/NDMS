@@ -38,6 +38,7 @@ fn wait_for_pitch(app: &mut Desktop, ctx: &Context, track: TrackId, slot: usize,
         if let Some(meters) = app.playback.device_meters(&workspace.session)
             && let Some((_, observer)) = meters.effect(&workspace.session, track, slot)
             && observer.read_scope(&mut scope) == scope.len()
+            && app.playback.beat >= 0.5
             && scope[6] > 0.5
             && (scope[5] - hz).abs() < 1.
         {
@@ -72,13 +73,16 @@ fn auto_shift_mcp_reads_the_current_insert_through_replacement_undo_and_stop() {
     let manifest = json!({"formatVersion":39,"tracks":[
         {"type":0,"audioClips":[{"sample":"a.wav"}],"devices":[
             {"builtinKind":10,"params":[0,0.25,1,0.15,0.5,0,0.36,0,0.5,1]},
-            {"builtinKind":10,"params":[0,0.25,1,0.15,0.5,0,0.36,0,1]},
+            {"builtinKind":10,"sidechainSource":2,"params":[0,0.25,1,0.15,0.5,0,0.36,0,1]},
             {"builtinKind":4,"params":[-6]},
             {"builtinKind":16},
             {"builtinKind":10,"bypassed":true}
         ]},
         {"type":0,"audioClips":[{"sample":"e.wav"}],"devices":[{"builtinKind":10}]},
-        {"type":1,"instrument":{"kind":0},"midiEffects":[{"kind":2,"params":[5,1]}]}
+        {"type":1,"instrument":{"kind":0},"midiEffects":[{"kind":2,"params":[5,1]}],
+         "midiClips":[{"startBeat":0,"lengthBeats":20,"notes":[
+             {"pitch":65,"start":0,"length":20,"velocity":1}
+         ]}]}
     ]});
     std::fs::write(root.join("project.json"), manifest.to_string()).unwrap();
     let ctx = Context::default();
@@ -108,11 +112,14 @@ fn auto_shift_mcp_reads_the_current_insert_through_replacement_undo_and_stop() {
     );
     assert!(!pitch.contains("MIDI"));
     assert_eq!(voiced["parameters"], before["parameters"]);
+    let midi = read(&mut app, &ctx, a, 1);
     assert!(
-        read(&mut app, &ctx, a, 1)["reading"]
+        midi["reading"]
             .as_str()
             .unwrap()
-            .contains("MIDI none held")
+            .contains("MIDI F4 vel 127 (1 held)"),
+        "{}",
+        midi["reading"]
     );
     assert!(
         read(&mut app, &ctx, e, 0)["reading"]
@@ -151,11 +158,14 @@ fn auto_shift_mcp_reads_the_current_insert_through_replacement_undo_and_stop() {
     );
     app.revision_changed(&ctx);
     wait_for_pitch(&mut app, &ctx, a, 0, 440.);
+    let moved = read(&mut app, &ctx, a, 0);
     assert!(
-        read(&mut app, &ctx, a, 0)["reading"]
+        moved["reading"]
             .as_str()
             .unwrap()
-            .contains("MIDI none held")
+            .contains("MIDI F4 vel 127 (1 held)"),
+        "{}",
+        moved["reading"]
     );
     let session = &mut app.workspace.as_mut().unwrap().session;
     session.undo(session.stamp()).unwrap();

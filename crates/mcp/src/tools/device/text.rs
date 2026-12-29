@@ -4,7 +4,7 @@
 use std::fs::File;
 use std::io::Read;
 
-use ndms_effects::{Effect, builtin_is_supported};
+use ndms_effects::{Effect, EffectObserver, builtin_is_supported};
 use ndms_project::ProjectDocument;
 use ndms_session::ProjectSession;
 use serde_json::{Value, json};
@@ -33,8 +33,10 @@ pub(super) fn read(
     document: &ProjectDocument,
     session: &ProjectSession,
     ids: &[i32],
+    observed: Option<&(f64, EffectObserver)>,
 ) {
-    let mut effect = authored_effect(device.node, document);
+    let rate = observed.map_or(48_000., |(rate, _)| *rate);
+    let mut effect = authored_effect(device.node, document, rate);
     if device.kind == 10
         && device.node["params"][9]
             .as_f64()
@@ -49,7 +51,9 @@ pub(super) fn read(
     let text = |id| {
         effect
             .as_ref()
-            .and_then(|effect| effect.device_text(id))
+            .and_then(|effect| {
+                effect.device_text_observed(id, observed.map(|(_, observer)| observer))
+            })
             .unwrap_or_default()
     };
     view["summary"] = json!(text(0));
@@ -58,13 +62,17 @@ pub(super) fn read(
         let mut texts = serde_json::Map::new();
         for id in ids {
             let key = id.to_string();
-            texts.entry(key).or_insert_with(|| json!(text(*id)));
+            texts.entry(key).or_insert_with(|| match *id {
+                0 => view["summary"].clone(),
+                1 => view["reading"].clone(),
+                id => json!(text(id)),
+            });
         }
         view["texts"] = Value::Object(texts);
     }
 }
 
-fn authored_effect(node: &Value, document: &ProjectDocument) -> Option<Effect> {
+fn authored_effect(node: &Value, document: &ProjectDocument, rate: f64) -> Option<Effect> {
     const MAX_STATE_BYTES: u64 = 128 * 1024 * 1024;
     let kind = u32::try_from(node["builtinKind"].as_u64()?).ok()?;
     if !builtin_is_supported(kind) {
@@ -91,6 +99,5 @@ fn authored_effect(node: &Value, document: &ProjectDocument) -> Option<Effect> {
     };
     let mut node = node.clone();
     node["bypassed"] = Value::Bool(false);
-    // A control-thread snapshot has authored values but no live observer.
-    Effect::prepare_with_state(&node, state.as_deref(), 48_000, 128).ok()
+    Effect::prepare_with_state(&node, state.as_deref(), rate, 128).ok()
 }

@@ -141,6 +141,11 @@ struct Resolved<'a> {
     kind: i32,
 }
 
+pub(crate) struct EffectReadings {
+    pub stamp: Stamp,
+    pub effects: std::collections::HashMap<DeviceId, (f64, ndms_effects::EffectObserver)>,
+}
+
 fn chain(kind: DeviceKind) -> &'static str {
     match kind {
         DeviceKind::Audio => "devices",
@@ -277,17 +282,23 @@ impl Resolved<'_> {
         raw: bool,
         live: bool,
         text_ids: &[i32],
-        document: &ProjectDocument,
+        preview: Option<&ProjectDocument>,
         session: &ProjectSession,
-        sample: Option<crate::sample_load::SharedSample<'_>>,
+        host: &HostPublications,
     ) -> Result<Value, String> {
+        let document = preview.unwrap_or_else(|| session.document());
         let profiled = self.has_eq3_profile() || eq8::supports(self) || sampler::supports(self);
         let parameters = (raw || profiled)
             .then(|| self.parameters(document))
             .transpose()?;
         let mut view = state(self.identity(), None, live);
         if self.address.chain == DeviceKind::Audio {
-            text::read(&mut view, self, document, session, text_ids);
+            let observed = host
+                .effect_readings
+                .as_ref()
+                .filter(|readings| live && preview.is_none() && readings.stamp == session.stamp())
+                .and_then(|readings| readings.effects.get(&self.id));
+            text::read(&mut view, self, document, session, text_ids, observed);
         }
         if let Some(parameters) = &parameters {
             if self.has_eq3_profile() {
@@ -295,7 +306,12 @@ impl Resolved<'_> {
             } else if eq8::supports(self) {
                 eq8::state(&mut view, parameters, self.node, document, session)?;
             } else if sampler::supports(self) {
-                sampler::state(&mut view, self, parameters, sample);
+                sampler::state(
+                    &mut view,
+                    self,
+                    parameters,
+                    sampler::sample(self, session, host),
+                );
             }
         }
         if raw {
@@ -890,14 +906,7 @@ pub(super) fn query(
                     transport.playing,
                 ));
             }
-            resolved.state(
-                raw,
-                transport.playing,
-                &text_ids,
-                session.document(),
-                session,
-                sampler::sample(&resolved, session, host),
-            )
+            resolved.state(raw, transport.playing, &text_ids, None, session, host)
         }
         _ => Err("Unsupported device query".into()),
     }
@@ -1040,7 +1049,14 @@ pub(crate) fn edit_parameters(
     let raw = !staged.has_eq3_profile()
         && (!eq8::supports(&staged) || args["values"].is_null())
         && (!sampler::supports(&staged) || args["values"].is_null());
-    let state = staged.state(raw, transport.playing, &[], document, session, sample)?;
+    let state = staged.state(
+        raw,
+        transport.playing,
+        &[],
+        (!commands.is_empty()).then_some(document),
+        session,
+        host,
+    )?;
     if !commands.is_empty() {
         apply(session, DeviceParameterEdit { commands, preview })?;
     }

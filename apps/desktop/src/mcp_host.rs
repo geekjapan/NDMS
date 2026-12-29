@@ -63,6 +63,7 @@ pub(super) struct Grants {
     mixer: mixer::Grants,
     allow_export: bool,
     device_actions: bool,
+    effect_meters: Option<crate::playback::DeviceMeters>,
     allow_recorder: bool,
     controls_project: Option<u64>,
     reenable_automation: bool,
@@ -284,6 +285,7 @@ impl Grants {
             self.hosted_automation = false;
         }
         server.set_device_actions_generation(self.device_actions.then_some(stamp.generation));
+        playback.sync_mcp_effects(server, session, &mut self.effect_meters);
         self.sync_automation_tools(server, playback, Some(session));
         server.set_session_actions(if self.launch { SESSION_ACTIONS } else { &[] });
         server.set_export_requests_enabled(self.allow_export);
