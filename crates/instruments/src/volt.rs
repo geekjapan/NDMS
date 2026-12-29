@@ -28,6 +28,8 @@ pub(crate) const REGISTRATION: Registration = Registration {
     parameters: &PARAMETERS,
 };
 
+type Values = [f32; PARAMETERS.len()];
+
 const STACK: usize = 7;
 const OSCILLATORS: usize = 2;
 const RNG_SEED: u32 = 0x9e37_79b9;
@@ -43,6 +45,43 @@ struct Oscillator {
 }
 
 impl Oscillator {
+    fn new(params: &Values, index: usize, extra: f64) -> Self {
+        use P::*;
+        let [
+            wave,
+            octave,
+            semi,
+            detune,
+            level,
+            route,
+            start,
+            shape,
+            pulse,
+        ] = [
+            [
+                Osc1Wave, Osc1Octave, Osc1Semi, Osc1Detune, Osc1Level, Osc1Route, Osc1Phase,
+                Osc1Shape, Osc1Pw,
+            ],
+            [
+                Osc2Wave, Osc2Octave, Osc2Semi, Osc2Detune, Osc2Level, Osc2Route, Osc2Phase,
+                Osc2Shape, Osc2Pw,
+            ],
+        ][index]
+            .map(|p| params[p as usize]);
+        let octaves = f64::from(((octave - 0.5) * 6.0).round());
+        let semitones = f64::from(((semi - 0.5) * 24.0).round());
+        let cents = f64::from(detune - 0.5) * 100.0;
+        Self {
+            wave: steps(wave, 3.0),
+            level: (f64::from(level) + extra).clamp(0.0, 2.0) as f32,
+            route: route.into(),
+            ratio: (octaves + semitones / 12.0 + cents / 1200.0).exp2(),
+            start: if start > 0.001 { start.into() } else { 0.0 },
+            shape: shape.into(),
+            pulse: 0.05 + 0.9 * f64::from(pulse),
+        }
+    }
+
     fn phase(&self, index: usize) -> f64 {
         phase_wrap(self.start + index as f64 * 0.13)
     }
@@ -141,6 +180,33 @@ struct Lfo {
 }
 
 impl Lfo {
+    fn new(params: &Values, index: usize, sample_rate: f64, macro_rate: f64) -> Self {
+        use P::*;
+        const BEATS: [f64; 8] = [0.0, 4.0, 2.0, 1.0, 0.5, 0.25, 0.125, 0.0625];
+        let [speed, sync, shape, depth, fade] = [
+            [Lfo1Rate, Lfo1Sync, Lfo1Shape, Lfo1Depth, Lfo1Fade],
+            [Lfo2Rate, Lfo2Sync, Lfo2Shape, Lfo2Depth, Lfo2Fade],
+        ][index]
+            .map(|p| params[p as usize]);
+        Self {
+            free_step: exp_map(speed, 0.05, 20.0) / sample_rate,
+            sync_beats: BEATS[steps(sync, 7.0)],
+            scaling: exp2_fast((macro_rate * 2.0) as f32).into(),
+            shape: [
+                LfoShape::Sine,
+                LfoShape::Triangle,
+                LfoShape::Square,
+                LfoShape::Hold,
+            ][steps(shape, 3.0)],
+            depth: depth.into(),
+            fade: if fade > 0.001 {
+                rate(fade, 0.01, 5.0, sample_rate)
+            } else {
+                1.0
+            },
+        }
+    }
+
     fn step(&self, spb: f64) -> f64 {
         let step = if self.sync_beats > 0.0 && spb > 0.0 {
             (self.sync_beats * spb).recip()
@@ -244,6 +310,46 @@ struct StackVoice {
     pan: [f64; 2],
 }
 
+struct UnisonStack {
+    stack: [StackVoice; STACK],
+    count: usize,
+    normalization: f64,
+    stereo: bool,
+    partner_ratio: f64,
+    partner_level: f64,
+}
+
+impl UnisonStack {
+    fn new(params: &Values) -> Self {
+        use P::*;
+        let get = |param: P| params[param as usize];
+        let count = [1, 2, 4, 7][steps(get(UniVoices), 3.0)];
+        let spread = f64::from(get(UniSpread));
+        let unison = f64::from(get(Unison));
+        let mut stack = [StackVoice::default(); STACK];
+        for (index, voice) in stack[..count].iter_mut().enumerate() {
+            let position = if count == 1 {
+                0.0
+            } else {
+                2.0 * index as f64 / (count - 1) as f64 - 1.0
+            };
+            let pan = position * spread;
+            *voice = StackVoice {
+                detune: (unison * 50.0 * position / 1200.0).exp2(),
+                pan: [(1.0 - pan).sqrt(), (1.0 + pan).sqrt()],
+            };
+        }
+        Self {
+            stack,
+            count,
+            normalization: (count as f64).sqrt().recip(),
+            stereo: count > 1 && spread > 0.001,
+            partner_ratio: (unison * 25.0 / 1200.0).exp2(),
+            partner_level: f64::from((unison * 0.9) as f32),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct Voice {
     note: Key,
@@ -254,7 +360,8 @@ struct Voice {
     amp: Envelope,
     filter: Envelope,
     expression: Expression,
-    phases: [[f64; STACK]; OSCILLATORS],
+    stack_phases: [[f64; STACK]; OSCILLATORS],
+    phases: [f64; OSCILLATORS],
     partner_phases: [f64; OSCILLATORS],
     filter_states: [[[FilterState; 2]; 2]; 2],
     filter_coefficients: [VoiceFilterCoefficients; 2],
@@ -277,6 +384,7 @@ fn pan(value: f32) -> [f32; 2] {
 }
 
 pub(crate) struct Volt {
+    params: Values,
     rate: f64,
     amp: Adsr,
     filter_envelope: Adsr,
@@ -309,18 +417,13 @@ pub(crate) struct Volt {
     expression_coeff: f32,
     global: [f32; 3],
     mod_wheel: f32,
-    preset_wheel: f32,
+    pitch_wheel: f32,
     glide: f64,
     mono: bool,
     legato: bool,
     velocity_amp: f32,
     velocity_filter: f32,
-    stack: [StackVoice; STACK],
-    stack_size: usize,
-    stack_normalization: f64,
-    stereo: bool,
-    partner_ratio: f64,
-    partner_level: f64,
+    unison: UnisonStack,
     last_pitch: f64,
     macro_patch: [f64; 6],
     macro_destinations: [f64; 6],
@@ -340,6 +443,26 @@ pub(crate) struct Volt {
 }
 
 impl Volt {
+    fn amp_envelope(params: &Values, sample_rate: f64) -> Adsr {
+        use P::*;
+        let get = |p: P| params[p as usize];
+        subtractive_env(
+            [Attack, Decay, Sustain, Release].map(get),
+            [DCurve, RCurve, EnvExp].map(get),
+            sample_rate,
+        )
+    }
+
+    fn filter_envelope(params: &Values, sample_rate: f64) -> Adsr {
+        use P::*;
+        let get = |p: P| params[p as usize];
+        subtractive_env(
+            [FAttack, FDecay, FSustain, FRelease].map(get),
+            [FDCurve, FRCurve, FEnvExp].map(get),
+            sample_rate,
+        )
+    }
+
     pub(crate) fn prepare(
         _: &ProjectDocument,
         _: &Value,
@@ -376,32 +499,6 @@ impl Volt {
                 _ => macro_destinations[5] += amount,
             }
         }
-        let oscillator = |[
-            wave,
-            octave,
-            semi,
-            detune,
-            level,
-            route,
-            start,
-            shape,
-            pulse,
-        ]: [P; 9],
-                          extra: f64| {
-            let octaves = f64::from(((get(octave) - 0.5) * 6.0).round());
-            let semitones = f64::from(((get(semi) - 0.5) * 24.0).round());
-            let cents = f64::from((get(detune) - 0.5) * 100.0);
-            let start = f64::from(get(start));
-            Oscillator {
-                wave: steps(get(wave), 3.0),
-                level: (f64::from(get(level)) + extra).clamp(0.0_f64, 2.0_f64) as f32,
-                route: f64::from(get(route)),
-                ratio: (octaves + semitones / 12.0 + cents / 1200.0).exp2(),
-                start: if start > 0.001 { start } else { 0.0 },
-                shape: f64::from(get(shape)),
-                pulse: 0.05 + 0.9 * f64::from(get(pulse)),
-            }
-        };
         let filter = |[mode, slope, freq, reso, env, lfo, key]: [P; 7], cut: f64| Filter {
             mode: steps(get(mode), 3.0) + 1,
             slope24: get(slope) > 0.5,
@@ -411,43 +508,6 @@ impl Volt {
             lfo: bipolar(lfo),
             key: f64::from(get(key)),
         };
-        let lfo = |[lfo_rate, sync, shape, depth, fade]: [P; 5], macro_rate: f64| {
-            const BEATS: [f64; 8] = [0.0, 4.0, 2.0, 1.0, 0.5, 0.25, 0.125, 0.0625];
-            let shape = [
-                LfoShape::Sine,
-                LfoShape::Triangle,
-                LfoShape::Square,
-                LfoShape::Hold,
-            ][steps(get(shape), 3.0)];
-            Lfo {
-                free_step: exp_map(get(lfo_rate), 0.05, 20.0) / sample_rate,
-                sync_beats: BEATS[steps(get(sync), 7.0)],
-                scaling: exp2_fast((macro_rate * 2.0) as f32).into(),
-                shape,
-                depth: get(depth).into(),
-                fade: if get(fade) > 0.001 {
-                    rate(get(fade), 0.01, 5.0, sample_rate)
-                } else {
-                    1.0
-                },
-            }
-        };
-        let stack_size = [1, 2, 4, 7][steps(get(UniVoices), 3.0)];
-        let spread = f64::from(get(UniSpread));
-        let unison = f64::from(get(Unison));
-        let mut stack = [StackVoice::default(); STACK];
-        for (index, voice) in stack[..stack_size].iter_mut().enumerate() {
-            let position = if stack_size == 1 {
-                0.0
-            } else {
-                2.0 * index as f64 / (stack_size - 1) as f64 - 1.0
-            };
-            let pan = position * spread;
-            *voice = StackVoice {
-                detune: (unison * 50.0 * position / 1200.0).exp2(),
-                pan: [(1.0 - pan).sqrt(), (1.0 + pan).sqrt()],
-            };
-        }
         let modulation = params[64..106]
             .iter()
             .enumerate()
@@ -469,32 +529,10 @@ impl Volt {
         let bend_range = (1.0 + f64::from(get(BendRange)) * 11.0).round() as f32;
         Ok(Self {
             rate: sample_rate,
-            amp: subtractive_env(
-                [get(Attack), get(Decay), get(Sustain), get(Release)],
-                [get(DCurve), get(RCurve), get(EnvExp)],
-                sample_rate,
-            ),
-            filter_envelope: subtractive_env(
-                [get(FAttack), get(FDecay), get(FSustain), get(FRelease)],
-                [get(FDCurve), get(FRCurve), get(FEnvExp)],
-                sample_rate,
-            ),
-            oscillators: [
-                oscillator(
-                    [
-                        Osc1Wave, Osc1Octave, Osc1Semi, Osc1Detune, Osc1Level, Osc1Route,
-                        Osc1Phase, Osc1Shape, Osc1Pw,
-                    ],
-                    macro_patch[0],
-                ),
-                oscillator(
-                    [
-                        Osc2Wave, Osc2Octave, Osc2Semi, Osc2Detune, Osc2Level, Osc2Route,
-                        Osc2Phase, Osc2Shape, Osc2Pw,
-                    ],
-                    macro_patch[1],
-                ),
-            ],
+            params,
+            amp: Self::amp_envelope(&params, sample_rate),
+            filter_envelope: Self::filter_envelope(&params, sample_rate),
+            oscillators: std::array::from_fn(|i| Oscillator::new(&params, i, macro_patch[i])),
             filters: [
                 filter(
                     [
@@ -510,16 +548,7 @@ impl Volt {
                 ),
             ],
             to_filter_two: get(Fil1ToF2).into(),
-            lfos: [
-                lfo(
-                    [Lfo1Rate, Lfo1Sync, Lfo1Shape, Lfo1Depth, Lfo1Fade],
-                    macro_patch[4],
-                ),
-                lfo(
-                    [Lfo2Rate, Lfo2Sync, Lfo2Shape, Lfo2Depth, Lfo2Fade],
-                    macro_patch[5],
-                ),
-            ],
+            lfos: std::array::from_fn(|i| Lfo::new(&params, i, sample_rate, macro_patch[4 + i])),
             lfo_states: [Phase::default(); 2],
             locked_lfo: [macro_patch[4] == 0.0, macro_patch[5] == 0.0],
             matrix_lfo: modulation.iter().any(|entry| matches!(entry.source, 2 | 3)),
@@ -545,18 +574,13 @@ impl Volt {
             expression_coeff: expression_coeff(sample_rate),
             global: [0.0; 3],
             mod_wheel: get(ModWheel),
-            preset_wheel: get(ModWheel),
+            pitch_wheel: 0.0,
             glide: glide(get(Glide), sample_rate),
             mono: get(MonoMode) > 0.5,
             legato: get(Legato) >= 0.5,
             velocity_amp: get(VelAmp),
             velocity_filter: get(VelFilter),
-            stack,
-            stack_size,
-            stack_normalization: (stack_size as f64).sqrt().recip(),
-            stereo: stack_size > 1 && spread > 0.001,
-            partner_ratio: (unison * 25.0 / 1200.0).exp2(),
-            partner_level: f64::from((unison * 0.9) as f32),
+            unison: UnisonStack::new(&params),
             last_pitch: 0.0,
             macro_patch,
             macro_destinations,
@@ -602,7 +626,8 @@ impl Volt {
             *voice = Voice {
                 pitch,
                 velocity: vel,
-                phases: std::array::from_fn(|osc| {
+                phases: self.oscillators.each_ref().map(|osc| osc.start),
+                stack_phases: std::array::from_fn(|osc| {
                     std::array::from_fn(|copy| self.oscillators[osc].phase(copy))
                 }),
                 partner_phases: self
@@ -615,11 +640,6 @@ impl Volt {
                     .map(|lfo| if lfo.fade == 1.0 { 1.0 } else { 0.0 }),
                 ..Voice::default()
             };
-            for (phases, oscillator) in voice.phases.iter_mut().zip(&self.oscillators) {
-                if self.stack_size == 1 {
-                    phases[0] = oscillator.start;
-                }
-            }
             self.last_voice = Some(index);
             voice.amp.start();
             voice.filter.start();
@@ -637,6 +657,12 @@ impl Volt {
 
     fn note_off(&mut self, key: Key) {
         if self.held.remove(key) && self.mono {
+            // Poly voices started before the switch still own their note-offs.
+            for voice in &mut self.voices[1..] {
+                if voice.note == key && voice.amp.playing() {
+                    voice.release();
+                }
+            }
             let voice = &mut self.voices[0];
             if let Some(top) = self.held.last() {
                 if top.pitch != voice.note.pitch {
@@ -664,6 +690,7 @@ impl Volt {
         self.held = Held::default();
         self.sustain = Sustain::default();
         self.global = [0.0; 3];
+        self.pitch_wheel = 0.0;
     }
 
     fn advance_noise(&mut self, coefficient: f32) -> f32 {
@@ -674,7 +701,7 @@ impl Volt {
 }
 
 pub(super) fn automatable(index: usize) -> bool {
-    matches!(index, 4 | 5 | 10..=14 | 16..=21 | 23..=44 | 46..=48 | 51 | 55 | 61 | 63 | 130 | 133..=138 | 142 | 144 | 145 | 147 | 148)
+    matches!(index, 0..=63 | 130..=142 | 144..=149)
 }
 
 impl VoiceEngine for Volt {
@@ -687,9 +714,21 @@ impl VoiceEngine for Volt {
     }
 
     fn set_automated_parameter(&mut self, index: usize, value: f32) {
+        if !automatable(index) {
+            return;
+        }
+        let previous = std::mem::replace(&mut self.params[index], value);
+        if previous == value && index != P::ModWheel as usize {
+            return;
+        }
         let v = f64::from(value);
         let bipolar = f64::from(value - 0.5) * 2.0;
         match index {
+            0 | 6 => self.oscillators[index / 6].wave = steps(value, 3.0),
+            1..=3 | 7..=9 => {
+                let osc = index / 6;
+                self.oscillators[osc] = Oscillator::new(&self.params, osc, self.macro_patch[osc]);
+            }
             4 | 10 => {
                 let osc = index / 6;
                 self.oscillators[osc].level = (v + self.macro_patch[osc]).clamp(0.0, 2.0) as f32;
@@ -698,6 +737,7 @@ impl VoiceEngine for Volt {
             12 => self.noise_level = (v + self.macro_patch[2]).clamp(0.0, 2.0) as f32,
             13 => self.noise_color = v,
             14 => self.noise_route = v,
+            15 | 22 => self.filters[usize::from(index == 22)].mode = steps(value, 3.0) + 1,
             16 => self.filters[0].cutoff = exp_map(value, 20.0, 18_000.0),
             23 => {
                 self.filters[1].cutoff =
@@ -720,27 +760,44 @@ impl VoiceEngine for Volt {
             42 => self.volume = value,
             43 => self.vibrato_step = exp_map(value, 0.1, 12.0) / self.rate,
             44 => self.vibrato_depth = v * 50.0,
+            45 | 139 | 140 => self.unison = UnisonStack::new(&self.params),
             46 => self.glide = glide(value, self.rate),
             47 => self.velocity_amp = value,
             48 => self.velocity_filter = value,
+            49 | 50 => self.oscillators[index - 49].start = if value > 0.001 { v } else { 0.0 },
             51 | 55 => self.lfos[usize::from(index == 55)].depth = v,
-            61 => {
-                self.mod_wheel = value;
-                self.preset_wheel = value;
+            52..=54 | 56..=58 => {
+                let lfo = usize::from(index >= 56);
+                self.lfos[lfo] = Lfo::new(&self.params, lfo, self.rate, self.macro_patch[4 + lfo]);
             }
+            59 | 60 => self.filters[index - 59].slope24 = value > 0.5,
+            61 => self.mod_wheel = value,
+            62 => self.mono = value > 0.5,
             63 => self.out_pan = pan(value),
             130 => self.bend_ratio = pitch_ratio(bipolar * f64::from(self.bend_range)),
+            131 => {
+                self.bend_range = (1.0 + v * 11.0).round() as f32;
+                self.global[0] = self.pitch_wheel * self.bend_range;
+                let bend = f64::from(self.params[P::Bend as usize] - 0.5) * 2.0;
+                self.bend_ratio = pitch_ratio(bend * f64::from(self.bend_range));
+            }
+            132 => self.vibrato_wheel = value > 0.5,
             133 | 134 => self.oscillators[index - 133].shape = v,
             135 | 136 => self.oscillators[index - 135].pulse = 0.05 + 0.9 * v,
             137 => self.filter_drive = Saturation::new(value, 12.0),
             138 => self.out_drive = Saturation::new(value, 8.0),
-            142 => {
-                self.wheel_lfo = value;
-            }
+            141 => self.legato = value >= 0.5,
+            142 => self.wheel_lfo = value,
             144 | 145 => self.amp.set_subtractive(index - 144 + 4, value, self.rate),
+            146 if (previous >= 0.5) != (value >= 0.5) => {
+                self.amp = Self::amp_envelope(&self.params, self.rate);
+            }
             147 | 148 => self
                 .filter_envelope
                 .set_subtractive(index - 147 + 4, value, self.rate),
+            149 if (previous >= 0.5) != (value >= 0.5) => {
+                self.filter_envelope = Self::filter_envelope(&self.params, self.rate);
+            }
             _ => {}
         }
     }
@@ -765,13 +822,8 @@ impl VoiceEngine for Volt {
             }
             | MidiEventKind::NoteOff { note_id, pitch, .. } => {
                 let key = key(note_id, pitch);
-                let sounding = if self.mono {
-                    self.held.contains(key)
-                } else {
-                    self.voices
-                        .iter()
-                        .any(|voice| voice.note == key && voice.amp.playing())
-                };
+                let sounding = self.held.contains(key)
+                    || self.voices.iter().any(|v| v.note == key && v.amp.playing());
                 if sounding && !self.sustain.defer(key) {
                     self.note_off(key);
                 }
@@ -798,7 +850,10 @@ impl VoiceEngine for Volt {
                 controller: 74,
                 value,
             } => self.global[2] = velocity(value) - 0.5,
-            MidiEventKind::PitchBend { value } => self.global[0] = wheel(value) * self.bend_range,
+            MidiEventKind::PitchBend { value } => {
+                self.pitch_wheel = wheel(value);
+                self.global[0] = self.pitch_wheel * self.bend_range;
+            }
             MidiEventKind::ChannelPressure { value } => self.global[1] = velocity(value),
             MidiEventKind::PolyPressure { pitch, value } => {
                 for voice in &mut self.voices {
@@ -838,7 +893,7 @@ impl VoiceEngine for Volt {
     fn reset(&mut self) {
         self.clear_notes();
         self.last_pitch = 0.0;
-        self.mod_wheel = self.preset_wheel;
+        self.mod_wheel = self.params[P::ModWheel as usize];
         self.lfo_states = [Phase::default(); 2];
         self.vibrato_phase = 0.0;
         self.rng = RNG_SEED;
@@ -933,7 +988,7 @@ impl VoiceEngine for Volt {
         let oscillator_levels = self
             .oscillators
             .each_ref()
-            .map(|oscillator| f64::from(oscillator.level) / (1.0 + self.partner_level));
+            .map(|oscillator| f64::from(oscillator.level) / (1.0 + self.unison.partner_level));
 
         for output in output {
             let lfo = [
@@ -1003,21 +1058,18 @@ impl VoiceEngine for Volt {
                     signal.iter_mut().zip(&self.oscillators).enumerate()
                 {
                     let advance = base * ratio[index];
-                    if self.stack_size == 1 {
+                    if self.unison.count == 1 {
                         let [main, detuned] = oscillator.sample(
-                            [
-                                &mut voice.phases[index][0],
-                                &mut voice.partner_phases[index],
-                            ],
-                            [advance, advance * self.partner_ratio],
+                            [&mut voice.phases[index], &mut voice.partner_phases[index]],
+                            [advance, advance * self.unison.partner_ratio],
                         );
                         signal[0] =
-                            (main + detuned * self.partner_level) * oscillator_levels[index];
+                            (main + detuned * self.unison.partner_level) * oscillator_levels[index];
                         signal[1] = signal[0];
                     } else {
-                        for (phase, copy) in voice.phases[index]
+                        for (phase, copy) in voice.stack_phases[index]
                             .iter_mut()
-                            .zip(&self.stack[..self.stack_size])
+                            .zip(&self.unison.stack[..self.unison.count])
                         {
                             let [sample] = oscillator.sample([phase], [advance * copy.detune]);
                             signal[0] += sample * copy.pan[0];
@@ -1025,7 +1077,7 @@ impl VoiceEngine for Volt {
                         }
                         for sample in signal {
                             *sample =
-                                *sample * self.stack_normalization * f64::from(oscillator.level);
+                                *sample * self.unison.normalization * f64::from(oscillator.level);
                         }
                     }
                 }
@@ -1053,7 +1105,7 @@ impl VoiceEngine for Volt {
                 }
                 voice.control_count -= 1;
 
-                let channels = if self.stereo { 2 } else { 1 };
+                let channels = if self.unison.stereo { 2 } else { 1 };
                 let r1 = self.oscillators[0].route;
                 let r2 = self.oscillators[1].route;
                 let rn = self.noise_route;
@@ -1079,7 +1131,7 @@ impl VoiceEngine for Volt {
                         input_2 + filtered[0] * self.to_filter_two,
                     );
                 }
-                if !self.stereo {
+                if !self.unison.stereo {
                     routed[1] = routed[0];
                 }
 

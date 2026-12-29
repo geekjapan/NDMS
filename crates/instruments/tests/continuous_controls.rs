@@ -25,7 +25,7 @@ fn prepared(kind: i32, values: &[f32]) -> Instrument {
 fn stable_controls_match_a_saved_patch_and_leave_structural_choices_alone() {
     for (kind, control, configuration) in [
         (0, "cutoff", "wave"),
-        (6, "fil2freq", "osc1wave"),
+        (6, "fil2freq", "view"),
         (7, "filfreq", ""),
         (9, "drel", "algo"),
         (13, "cutoff", "priority"),

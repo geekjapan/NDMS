@@ -129,3 +129,98 @@ fn bass_changes_tuning_filter_and_envelope_during_a_note() {
         -0.111_482_7,
     );
 }
+
+#[test]
+fn volt_switches_oscillators_filters_and_stacks_without_restarting_the_note() {
+    let mut volt = synth(6);
+    volt.set_transport(1.375, 24_000., true);
+    let mut pcm = vec![[0.; 2]; 11000];
+    let mut slice = |n, controls: &[(&str, f32)], events: &[_], expected: [f32; 2]| {
+        no_allocations(|| {
+            set(&mut volt, 6, controls);
+            volt.process(&mut pcm[..n], events);
+        });
+        for (v, reference) in pcm[n - 1].into_iter().zip(expected) {
+            assert!(
+                (v - reference).abs() < 2e-6,
+                "expected {reference}, got {v}"
+            );
+        }
+    };
+    slice(173, &[], &[note(0, 57, 127)], [0.1165263; 2]);
+    slice(
+        89,
+        &[
+            ("osc1wave", 0.333333),
+            ("osc1octave", 0.667),
+            ("osc1semi", 0.625),
+            ("osc1detune", 0.125),
+            ("osc2wave", 1.),
+            ("osc2semi", 0.75),
+            ("osc2octave", 0.33),
+            ("osc2detune", 0.35),
+        ],
+        &[],
+        [-0.1119765; 2],
+    );
+    slice(
+        157,
+        &[
+            ("fil1type", 1.),
+            ("fil2type", 0.33),
+            ("fil1slope", 1.),
+            ("fil2slope", 1.),
+            ("amp2level", 0.75),
+            ("fil1tof2", 0.47),
+        ],
+        &[],
+        [0.08397897; 2],
+    );
+    slice(
+        101,
+        &[
+            ("lfo1shape", 1.),
+            ("lfo1sync", 1.),
+            ("lfo2sync", 0.6),
+            ("lfo2shape", 0.333333),
+            ("fil1lfo", 0.68),
+            ("fil2lfo", 0.28),
+        ],
+        &[],
+        [0.03189377; 2],
+    );
+    slice(
+        113,
+        &[
+            ("univoices", 1.),
+            ("unispread", 0.75),
+            ("unison", 0.2),
+            ("osc1phase", 0.25),
+            ("osc2phase", 0.75),
+        ],
+        &[],
+        [0.05431387, -0.05667013],
+    );
+    slice(93, &[("univoices", 0.)], &[], [0.1875024; 2]);
+    slice(
+        162,
+        &[
+            ("bend", 0.9),
+            ("bendrange", 0.72),
+            ("vibwheel", 1.),
+            ("modwheel", 0.51),
+            ("vibamt", 0.65),
+            ("envexp", 1.),
+            ("fenvexp", 1.),
+        ],
+        &[note(0, 65, 127)],
+        [-0.1245339; 2],
+    );
+    slice(
+        137,
+        &[("mono", 1.)],
+        &[note(0, 65, 0), note(0, 57, 0)],
+        [-0.04531221; 2],
+    );
+    slice(11000, &[], &[], [0.; 2]);
+}
