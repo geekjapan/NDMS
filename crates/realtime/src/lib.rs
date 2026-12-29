@@ -2448,7 +2448,7 @@ impl AudioEndpoint {
                 && (matches!(graph.position, GraphPosition::ListenerTempo)
                     || matches!(graph.position, GraphPosition::StrataTempo { source_renderer, effect }
                     if source_renderer == current.render_stamp
-                        && current.renderer.has_strata(effect)))
+                        && current.renderer.may_hold_strata(effect)))
                 && !graph
                     .renderer
                     .strata_tempo_session_pages_ready(&current.renderer);

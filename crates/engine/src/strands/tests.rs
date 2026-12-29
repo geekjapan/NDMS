@@ -434,7 +434,16 @@ fn tracks_that_key_each_other_match_the_serial_render_bit_for_bit() {
         let blocks = 16_384 / block;
         let expected = render(&mut serial, blocks, block);
         render(&mut parallel, blocks, block).check(&expected, &format!("block {block}"));
-        assert!(parallel.waves.as_ref().unwrap().stats.completed.load(Relaxed) > 0);
+        assert!(
+            parallel
+                .waves
+                .as_ref()
+                .unwrap()
+                .stats
+                .completed
+                .load(Relaxed)
+                > 0
+        );
         let plain = render(&mut Renderer::prepare(&plain, RATE).unwrap(), blocks, block);
         for strip in 2..6 {
             assert_ne!(expected.0[&strip], plain.0[&strip], "strip {strip}");

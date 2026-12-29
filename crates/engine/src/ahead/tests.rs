@@ -600,6 +600,25 @@ fn a_pad_inserts_action_reaches_a_kit_that_renders_ahead_at_once() {
 }
 
 #[test]
+fn a_strata_on_a_lent_track_is_not_taken_for_missing() {
+    let doc = song(|manifest| {
+        manifest["tracks"][2]["devices"] = json!([{"builtinKind":15}]);
+    });
+    let (mut renderer, _) = ahead(&doc);
+    let strata = |track, slot| EffectId {
+        node: NodeId::Track(track),
+        slot: Some(slot),
+    };
+    assert!(renderer.may_hold_strata(strata(2, 0)));
+    assert!(!renderer.may_hold_strata(strata(1, 0)));
+    play(&mut renderer, 4, 128);
+    assert!(away(&renderer).contains(&2));
+    assert!(renderer.may_hold_strata(strata(2, 0)));
+    // Track 4 has a key, so it stays with the callback.
+    assert!(!renderer.may_hold_strata(strata(4, 0)));
+}
+
+#[test]
 fn a_key_before_the_loop_ends_leaves_the_next_pass_complete() {
     let doc = song(looped);
     let keys = |mut renderer: Renderer| {
