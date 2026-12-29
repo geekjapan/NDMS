@@ -587,5 +587,86 @@ fn observed_rhythm_pad_insert_requires_routing_fallback() {
     allocator::assert_no_heap(|| assert!(!rhythm.can_continue_midi_routing()));
 }
 
+#[test]
+fn pad_insert_readback_and_actions_stay_with_the_graph_that_plays_the_pads() {
+    // Chorus on the kick and Compressor on the snare.
+    let base = STATE.windows(4).position(|bytes| bytes == b"RFX1").unwrap();
+    let mut state = STATE[..base].to_vec();
+    state.extend(b"RFX1");
+    for (kind, change) in [(25_u32, (0, 0.6)), (1, (0, -40.))] {
+        let mut params: Vec<f32> = ndms_effects::builtin_parameters(kind)
+            .unwrap()
+            .iter()
+            .map(|parameter| parameter.default)
+            .collect();
+        params[change.0] = change.1;
+        state.push(1);
+        state.extend(kind.to_le_bytes());
+        state.push(0);
+        state.extend((params.len() as u32).to_le_bytes());
+        state.extend(params.into_iter().flat_map(f32::to_le_bytes));
+    }
+    state.extend([0; 6 + 4]);
+
+    let prepare = || {
+        let mut rhythm = new(Some(&state), Value::Null, 48000).unwrap();
+        let mut effects = Vec::new();
+        rhythm.enable_rhythm_effects(|voice, slot, observer, actions| {
+            effects.push((voice, slot, observer, actions));
+        });
+        assert_eq!(effects.len(), 2);
+        assert_eq!((effects[0].0, effects[0].1), (0, 0));
+        assert_eq!((effects[1].0, effects[1].1), (1, 0));
+        (rhythm, effects)
+    };
+    let scope = |observer: &ndms_effects::EffectObserver| {
+        let mut values = [0.0; 25];
+        assert_eq!(observer.read_scope(&mut values), 25);
+        values
+    };
+    for edited in [None, Some(7 * 5)] {
+        let (mut old, old_effects) = prepare();
+        let (mut next, next_effects) = prepare();
+        let mut reference = new(Some(&state), Value::Null, 48000).unwrap();
+        let silent = scope(&next_effects[0].2);
+
+        let mut audio = [[0.0; 2]; 256];
+        let mut expected = audio;
+        for hit in [&[note(0, PADS[0])][..], &[]] {
+            old.process(&mut audio, hit);
+            reference.process(&mut expected, hit);
+            assert!(audio == expected);
+        }
+        assert_ne!(scope(&old_effects[0].2), silent);
+        assert_eq!(scope(&next_effects[0].2), silent);
+
+        allocator::assert_no_heap(|| {
+            assert!(old.can_continue_midi_routing() && next.can_continue_midi_routing());
+            if let Some(index) = edited {
+                // A pad that is not playing, so that only the hand-over can change the sound.
+                assert!(next.continue_parameter_from(&mut old, index, 0.5));
+            } else {
+                next.continue_midi_routing_from(&mut old);
+            }
+        });
+        let before = scope(&old_effects[0].2);
+        // An action for the retired graph must not reach the running pads.
+        assert!(old_effects[0].3.as_ref().unwrap().enqueue(1, 0, 0.0));
+        allocator::assert_no_heap(|| next.process(&mut audio, &[]));
+        reference.process(&mut expected, &[]);
+        assert!(expected.iter().flatten().any(|sample| sample.abs() > 0.01));
+        assert!(audio == expected, "the edit changed the playing pad");
+        assert_ne!(scope(&next_effects[0].2), silent);
+        assert_eq!(scope(&old_effects[0].2), before);
+
+        assert!(next_effects[0].3.as_ref().unwrap().enqueue(1, 0, 0.0));
+        allocator::assert_no_heap(|| next.process(&mut audio, &[note(0, PADS[1])]));
+        reference.process(&mut expected, &[note(0, PADS[1])]);
+        assert!(audio != expected, "clearing the delay lines is audible");
+        assert!(next_effects[1].2.gain_reduction_db() > 1.0);
+        assert_eq!(old_effects[1].2.gain_reduction_db(), 0.0);
+    }
+}
+
 #[path = "rhythm/automation.rs"]
 mod automation;

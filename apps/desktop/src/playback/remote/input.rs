@@ -19,8 +19,16 @@ pub(crate) struct Input {
 }
 
 impl Input {
-    pub(in crate::playback) fn presses(&self) -> impl Iterator<Item = Press> + '_ {
-        self.held.values().copied()
+    /// The last press of each key, however many phones hold it.
+    pub(in crate::playback) fn presses(&self) -> impl Iterator<Item = Press> + use<> {
+        let mut keys = BTreeMap::new();
+        for (&(_, track, pitch), &press) in &self.held {
+            let last = keys.entry((track, pitch)).or_insert(press);
+            if press.at > last.at {
+                *last = press;
+            }
+        }
+        keys.into_values()
     }
 }
 
@@ -41,7 +49,6 @@ pub(super) fn route(
         input.held.clear();
         input.generation = graph.generation;
     }
-    // Keep 101 for remote voices separate from live controllers and scheduled keyswitches.
     let player = |channel| held_input::Input::remote(event.connection, channel);
     let note_id = |pitch| player(0).note_id(pitch);
     let (track, channel, kind) = match event.action {
@@ -140,7 +147,7 @@ pub(super) fn route(
         let press = Press {
             at: host_time,
             track: Some(index),
-            input: input_id,
+            input: input_id.player(),
             kind,
         };
         input.held.insert(key, press);
@@ -163,7 +170,7 @@ fn play(
         channel: input.channel,
         kind,
     };
-    record(input, event);
+    record(input.player(), event);
     live.map_or(Ok(()), |mut live| {
         live.play(graph, std::iter::once(track), input, &[kind])
     })

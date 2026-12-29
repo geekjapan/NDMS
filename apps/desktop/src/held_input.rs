@@ -7,6 +7,7 @@ use ndms_midi::MidiEventKind;
 
 pub(crate) const PEDALS: [u8; 3] = [64, 66, 67];
 const OWNERS: usize = 4;
+const PHONES: u64 = 0xa000_0000_0000_0000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Input {
@@ -34,11 +35,22 @@ impl Input {
         }
     }
 
-    /// Remote connections are numbered below 2^54.
+    /// The IDs of phone notes start with 101, apart from live controllers and scheduled
+    /// keyswitches. Remote connections are numbered below 2^54.
     pub(crate) fn remote(connection: u64, channel: u8) -> Self {
         Self {
-            device: 0xa000_0000_0000_0000 | (connection << 7),
+            device: PHONES | (connection << 7),
             channel,
+        }
+    }
+
+    /// Who plays this input. Phones address a track, so all of them are one player
+    /// (render/RenderLiveMidi.cpp:610).
+    pub(crate) fn player(self) -> Self {
+        let phone = self.device >> 61 == PHONES >> 61;
+        Self {
+            device: if phone { PHONES } else { self.device },
+            ..self
         }
     }
 
@@ -254,8 +266,9 @@ impl Held {
                     }
                     key.owners.push(input);
                 }
-                // The only input that holds a key strikes it again.
-                if !sounding || key.owners.len() == 1 {
+                // The only player that holds a key strikes it again.
+                let player = input.player();
+                if !sounding || key.owners.iter().all(|owner| owner.player() == player) {
                     emit(
                         key.channel,
                         MidiEventKind::NoteOn {

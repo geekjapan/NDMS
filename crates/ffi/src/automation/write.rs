@@ -13,7 +13,7 @@ use crate::{
     NotaEngine, NotaResult, access,
     gestures::Key,
     state::{Engine, MASTER_TRACK_ID},
-    transport::{clock, tempo},
+    transport::tempo,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -174,9 +174,7 @@ impl TempoWrite {
     /// sample by a fraction of a frame, so a playhead still on the last point stays on it.
     fn playhead(&self, engine: &Engine) -> f64 {
         let on = |beat: &f64| {
-            let frame = engine
-                .tempo()
-                .playback_sample_at(*beat, engine.sample_rate());
+            let frame = engine.tempo().sample_at(*beat, engine.sample_rate());
             (frame - engine.song_sample()).abs() < 0.5
         };
         let last = self.points.last().map(beat_of).filter(on);
@@ -184,9 +182,10 @@ impl TempoWrite {
     }
 
     /// Whether the replacement leaves the played part, up to `beat`, at the same time.
+    /// A cut curve gets table nodes of its own. Nota divides each interval until its halves
+    /// last within 1 us of each other (TempoMap.h:233), so either table is within 0.5 us here.
     fn keeps_time(&self, engine: &Engine, map: &TempoMap, beat: f64) -> bool {
-        let rate = engine.sample_rate();
-        (map.sample_at(beat, rate) - engine.tempo().sample_at(beat, rate)).abs() <= 1e-5
+        (map.seconds_at(beat) - engine.tempo().seconds_at(beat)).abs() <= 1e-6
     }
 
     fn apply(&self, manifest: &mut Value, end: Option<f64>) -> Result<TempoMap, NotaResult> {
@@ -215,7 +214,7 @@ impl TempoWrite {
             lane["points"] = Value::Array(points);
             lanes.push(lane);
         }
-        let map = clock::tempo_of(manifest).map_err(|_| NotaResult::InvalidArg)?;
+        let map = TempoMap::from_manifest(manifest).map_err(|_| NotaResult::InvalidArg)?;
         tempo::reproject_audio(manifest, &self.before, &map)?;
         Ok(map)
     }
@@ -652,7 +651,7 @@ fn begin(
             return Ok(());
         }
         let manifest = engine.document().manifest();
-        let before = clock::tempo_of(manifest).map_err(|_| NotaResult::InvalidArg)?;
+        let before = TempoMap::from_manifest(manifest).map_err(|_| NotaResult::InvalidArg)?;
         let mut original = tempo::tempo_points(manifest)
             .and_then(Value::as_array)
             .cloned()

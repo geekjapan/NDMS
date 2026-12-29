@@ -65,8 +65,12 @@ impl VoiceReadback {
         f32::from_bits(self.sampler_position.load(Relaxed))
     }
 
-    pub(super) fn sampler_lfo(&self) -> Option<ndms_instruments::LfoPlayback> {
-        self.synth_scope.as_ref()?.sampler_lfo()
+    pub(super) fn lfo_playback(
+        &self,
+        part: usize,
+        lfo: usize,
+    ) -> Option<ndms_instruments::LfoPlayback> {
+        self.synth_scope.as_ref()?.lfo_playback(part, lfo)
     }
 
     pub(super) fn mosaic(&self) -> Option<&MosaicReadback> {

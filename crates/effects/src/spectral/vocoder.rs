@@ -148,7 +148,6 @@ pub(super) fn prepare(
     state: &DeviceState<'_>,
     spec: DspPrepareSpec,
 ) -> Result<Box<dyn Processor>, EffectError> {
-    state.reject_bytes()?;
     Ok(Box::new(Vocoder::new(
         state
             .parameters(DEFAULTS)?

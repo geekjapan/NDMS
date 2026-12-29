@@ -233,6 +233,27 @@ pub(crate) fn insert_id(session: &ProjectSession, device: DeviceId) -> Option<Ef
     })
 }
 
+/// Where the macros of a rack on a track or the Master are heard while one is held.
+pub(crate) fn rack_macros(session: &ProjectSession, rack: DeviceId) -> Option<EffectTarget> {
+    let (node, address) = if let Some(id) = insert_id(session, rack) {
+        (id.node, RackAddress::Audio(id.slot?))
+    } else {
+        let (track, stage, _) = session.song_midi_device(rack)?;
+        let address = if stage == DeviceKind::Instrument {
+            RackAddress::Instrument
+        } else {
+            let mut devices = (0..).map_while(|slot| session.device_id(track, stage, slot));
+            RackAddress::Midi(devices.position(|id| id == rack)?)
+        };
+        (node_id(session, track)?, address)
+    };
+    Some(EffectTarget::RackControl {
+        node,
+        rack: address,
+        control: RackControl::Macro,
+    })
+}
+
 impl Panel<'_> {
     pub(super) fn number_touch(&self, index: usize, value: f64, released: bool) {
         self.audition

@@ -110,7 +110,6 @@ pub(super) fn prepare(
     state: &DeviceState<'_>,
     spec: DspPrepareSpec,
 ) -> Result<Box<dyn Processor>, EffectError> {
-    state.reject_bytes()?;
     let mut lens = Lens {
         params: DEFAULTS,
         rate: spec.sample_rate,
@@ -881,6 +880,18 @@ impl Processor for Lens {
 
     fn needs_stopped_idle_render(&self) -> bool {
         self.capture.is_some()
+    }
+
+    fn swap_prepared_observation(&mut self, previous: &mut dyn Processor) -> bool {
+        let Some(previous) = crate::swap_meter(self, previous, |effect| &mut effect.capture) else {
+            return false;
+        };
+        if let Some(capture) = &previous.capture {
+            for (slot, value) in capture.view.config.iter().zip(previous.params) {
+                slot.store(value.to_bits(), Ordering::Relaxed);
+            }
+        }
+        true
     }
 
     fn enable_scope_sampling(&mut self) {

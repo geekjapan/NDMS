@@ -195,32 +195,35 @@ impl Studio {
                 self.pad = Some(down);
                 self.window(vec![]);
             }
-            Player::Remote => {
-                let host_time = Some(self.host_time());
-                let app = &mut self.app;
-                let session = &app.workspace.as_ref().unwrap().session;
-                let track = session.track_id(0).unwrap();
-                let event = ndms_remote::RemoteEvent {
-                    host_time,
-                    connection: 7,
-                    generation: session.stamp().generation,
-                    action: if down {
-                        ndms_remote::HostAction::NoteOn {
-                            track,
-                            pitch: 60,
-                            velocity: 100. / 127.,
-                        }
-                    } else {
-                        ndms_remote::HostAction::NoteOff { track, pitch: 60 }
-                    },
-                };
-                app.playback
-                    .remote_input(session, &event, &mut app.recording);
-                assert_eq!(app.playback.error, None);
-                self.window(vec![]);
-            }
+            Player::Remote => self.phone(7, down),
         }
         now
+    }
+
+    /// Press or let go of middle C on one of the phones.
+    fn phone(&mut self, connection: u64, down: bool) {
+        let host_time = Some(self.host_time());
+        let app = &mut self.app;
+        let session = &app.workspace.as_ref().unwrap().session;
+        let track = session.track_id(0).unwrap();
+        let event = ndms_remote::RemoteEvent {
+            host_time,
+            connection,
+            generation: session.stamp().generation,
+            action: if down {
+                ndms_remote::HostAction::NoteOn {
+                    track,
+                    pitch: 60,
+                    velocity: 100. / 127.,
+                }
+            } else {
+                ndms_remote::HostAction::NoteOff { track, pitch: 60 }
+            },
+        };
+        app.playback
+            .remote_input(session, &event, &mut app.recording);
+        assert_eq!(app.playback.error, None);
+        self.window(vec![]);
     }
 
     /// Send a message now, between two blocks.
@@ -533,6 +536,64 @@ fn f0863_players_on_a_key_record_the_note_they_play() {
         assert_eq!(studio.notes(0), [studio.landed(key, 0)], "{last:?}");
         assert_silent(&mut studio);
     }
+}
+
+/// Phones address a track, so they are one player (RenderLiveMidi.cpp:610): the second phone
+/// strikes the held key again, as one phone that repeats it would.
+#[test]
+fn f0772_two_phones_on_one_key_sound_and_record_both_strikes() {
+    let play = |phones: [u64; 2], recording: bool| {
+        let mut studio = Studio::new(json!([track(json!({}))]), json!({}));
+        if recording {
+            studio.record();
+        }
+        studio.run(10);
+        let at = phones.map(|phone| {
+            let at = studio.clock.heard().len();
+            studio.phone(phone, true);
+            studio.run(8);
+            at
+        });
+        let end = studio.clock.heard().len();
+        for phone in phones {
+            studio.phone(phone, false);
+        }
+        studio.run(20);
+        (studio, at, end)
+    };
+    let (alone, [from, _], _) = play([1, 1], false);
+    for recording in [false, true] {
+        let (mut studio, [first, second], end) = play([1, 2], recording);
+        let expected = &alone.clock.heard()[from..];
+        let heard = &studio.clock.heard()[first..];
+        assert_eq!(difference(heard, expected), (0., 0), "{recording}");
+        if recording {
+            studio.stop();
+            let strikes = [(first, second), (second, end)].map(|key| studio.landed(key, 0));
+            assert_eq!(studio.notes(0), strikes);
+        }
+        assert_silent(&mut studio);
+    }
+}
+
+/// Two phones that hold one key are one key to a take that starts now.
+#[test]
+fn f0772_a_key_that_two_phones_hold_starts_the_take_once() {
+    let mut studio = Studio::new(json!([track(json!({}))]), json!({}));
+    studio.phone(1, true);
+    studio.run(3);
+    studio.phone(2, true);
+    studio.run(3);
+    studio.record();
+    studio.run(20);
+    let until = studio.clock.heard().len();
+    studio.phone(1, false);
+    studio.phone(2, false);
+    studio.run(5);
+    studio.stop();
+    let from = studio.origin.unwrap().1;
+    assert_eq!(studio.notes(0), [studio.landed((from, until), 0)]);
+    assert_silent(&mut studio);
 }
 
 #[test]
