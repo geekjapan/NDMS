@@ -1343,9 +1343,18 @@ fn device_row(
         });
         if let Some(tag) = tag {
             if marks.text.is_empty() {
-                button = button.right_text(theme::secondary(tag).size(11.0));
+                // NotaTheme.axaml:1505.
+                button = button.right_text(
+                    theme::secondary(tag)
+                        .size(11.0)
+                        .color(theme::role("TextTertiary")),
+                );
             } else {
-                marks.append(tag, 4.0, egui::TextFormat::simple(font, theme::MUTED));
+                marks.append(
+                    tag,
+                    4.0,
+                    egui::TextFormat::simple(font, theme::role("TextTertiary")),
+                );
             }
         }
     }

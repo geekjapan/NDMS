@@ -396,7 +396,7 @@ impl Editor {
                     }
                 });
                 if let Some(error) = draft.error {
-                    ui.label(RichText::new(error).color(theme::WARNING));
+                    ui.label(RichText::new(error).color(theme::role("Warning")));
                 }
                 let mut finish = false;
                 ui.horizontal_wrapped(|ui| {
