@@ -187,7 +187,10 @@ fn out_of_range_imported_band_settings_stay_on_the_log_axis() {
 
 #[test]
 fn f1547_carrier_picker_routes_audio_and_switches_mode_in_one_undo() {
-    use crate::devices_editor::{DeviceEditor, tests::frame_at_height};
+    use crate::{
+        Action, Desktop, Workspace,
+        devices_editor::{DeviceEditor, tests::frame_at_height},
+    };
     use ndms_project::ProjectDocument;
     use ndms_session::{DeviceKind, ProjectSession};
     use serde_json::json;
@@ -220,10 +223,16 @@ fn f1547_carrier_picker_routes_audio_and_switches_mode_in_one_undo() {
         .to_string(),
     )
     .unwrap();
-    let mut song = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    let ctx = test_context();
+    let mut app = Desktop::empty(None, vec![]);
+    app.workspace = Some(Workspace::new(
+        ProjectDocument::open(&path).unwrap(),
+        &ctx,
+        false,
+    ));
+    let song = &app.workspace.as_ref().unwrap().session;
     let track = song.track_id(0).unwrap();
     let device = song.device_id(track, DeviceKind::Audio, 0).unwrap();
-    let ctx = test_context();
     let mut editor = DeviceEditor::default();
     editor.select_one(Some(device));
     let mut click = |song: &ProjectSession, name| {
@@ -250,24 +259,27 @@ fn f1547_carrier_picker_routes_audio_and_switches_mode_in_one_undo() {
     let state =
         |song: &ProjectSession| song.document().manifest()["tracks"][0]["devices"][0].clone();
     let before = song.document().manifest().clone();
-    let saw = render(&song);
-    click(&song, "None");
-    let edits = click(&song, "Timbre");
-    song.apply(song.stamp(), &edits).unwrap();
-    assert_eq!(state(&song)["sidechainSource"], 1);
-    assert_eq!(state(&song)["params"][8], 1.);
-    let routed = render(&song);
+    let saw = render(song);
+    click(song, "None");
+    let edits = click(song, "Timbre");
+    app.dispatch(Action::PanelCommands(song.stamp(), edits), &ctx);
+    let song = &app.workspace.as_ref().unwrap().session;
+    assert_eq!(state(song)["sidechainSource"], 1);
+    assert_eq!(state(song)["params"][8], 1.);
+    let routed = render(song);
     assert_ne!(saw, routed);
     assert!(routed[4096..].iter().any(|frame| frame[0].abs() > 0.001));
     let saved = tmp.path().join("routed.nota");
     ndms_storage::save_as(song.document(), &saved).unwrap();
     let loaded = ProjectSession::new(ProjectDocument::open(&saved).unwrap());
-    assert_eq!(state(&loaded), state(&song));
+    assert_eq!(state(&loaded), state(song));
     assert_eq!(render(&loaded), routed);
-    song.undo(song.stamp()).unwrap();
+    app.dispatch(Action::Undo, &ctx);
+    let song = &app.workspace.as_ref().unwrap().session;
     assert_eq!(song.document().manifest(), &before);
-    assert_eq!(render(&song), saw);
-    song.redo(song.stamp()).unwrap();
+    assert_eq!(render(song), saw);
+    app.dispatch(Action::Redo, &ctx);
+    let mut song = app.workspace.take().unwrap().session;
     assert_eq!(render(&song), routed);
     let noise = Command::SetDeviceParameter {
         device,
