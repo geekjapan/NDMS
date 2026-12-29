@@ -486,15 +486,14 @@ fn f0641_the_roll_of_a_repeated_clip_reaches_its_end() {
     roll.editor.note = Some(ids[1]);
     assert!(roll.frame(Vec::new()).1.is_empty());
     for expected in [3.5, 4.0] {
-        let commands = roll
-            .frame(vec![Event::Key {
-                key: Key::D,
-                physical_key: None,
-                pressed: true,
-                repeat: false,
-                modifiers: Modifiers::COMMAND,
-            }])
-            .1;
+        let key = |pressed| Event::Key {
+            key: Key::D,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        };
+        let commands = roll.frame(vec![key(true), key(false)]).1;
         roll.apply(&commands);
         assert!(roll.frame(Vec::new()).1.is_empty());
         assert_eq!(roll.notes(0).last().unwrap()["start"], expected);

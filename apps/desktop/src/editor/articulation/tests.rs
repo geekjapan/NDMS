@@ -257,6 +257,25 @@ fn label(output: &FullOutput, text: &str) -> egui::Pos2 {
         })
 }
 
+/// The first such text inside the manager. The panel behind it can show the same map name.
+fn manager_label(ui: &UiHarness, output: &FullOutput, text: &str) -> egui::Pos2 {
+    let window = egui::Id::new("Articulation maps");
+    let area = ui.ctx.memory(|memory| memory.area_rect(window)).unwrap();
+    output
+        .shapes
+        .iter()
+        .filter_map(|entry| match &entry.shape {
+            Shape::Text(label) if label.galley.text() == text => {
+                Some((entry.clip_rect, label.visual_bounding_rect().center()))
+            }
+            _ => None,
+        })
+        .find_map(|(clip, center)| {
+            (area.contains(center) && clip.contains(center)).then_some(center)
+        })
+        .unwrap_or_else(|| panic!("missing {text:?} in the manager"))
+}
+
 #[test]
 fn track_inspector_drop_previews_before_assigning_and_keeps_the_library_copy() {
     let mut ui = UiHarness::new(None);
@@ -595,7 +614,8 @@ fn leaving_unsaved_map_changes_asks_before_it_discards_them() {
 
     // The open map is no other map, so nothing is asked.
     let manager = ui.frame(vec![], vec![]);
-    ui.click(label(&manager, "Winds"));
+    let winds = manager_label(&ui, &manager, "Winds");
+    ui.click(winds);
     assert_eq!(draft(&ui).as_ref(), Some(&edited));
     let asked = ui.click(label(&manager, "Brass"));
     ui.click(label(&asked, "Discard"));
@@ -606,7 +626,8 @@ fn leaving_unsaved_map_changes_asks_before_it_discards_them() {
     assert_eq!(draft(&ui).unwrap()["name"], "New articulation map");
     assert_eq!(ui.app.articulation.library.len(), library.len() + 1);
     let manager = ui.frame(vec![], vec![]);
-    ui.click(label(&manager, "Winds"));
+    let winds = manager_label(&ui, &manager, "Winds");
+    ui.click(winds);
     let open = ui.app.articulation.draft.as_ref().unwrap();
     assert_eq!(open.opened, shared_map());
     assert!(!open.dirty());

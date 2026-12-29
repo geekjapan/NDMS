@@ -161,8 +161,8 @@ fn a_moved_chord_keeps_its_shape() {
         .position(|(name, _)| *name == "Major")
         .unwrap();
     roll.editor.tools.options.chord = major;
-    let at = roll.at(2.25, 50);
-    let to = roll.at(1.25, 52);
+    let at = roll.at(2.25, 55);
+    let to = roll.at(1.25, 57);
     let button = |pos, pressed| Event::PointerButton {
         pos,
         button: PointerButton::Primary,
@@ -183,7 +183,7 @@ fn a_moved_chord_keeps_its_shape() {
         .collect();
     assert_eq!(
         drawn,
-        [(52, Some(1.25)), (56, Some(1.25)), (59, Some(1.25))]
+        [(57, Some(1.25)), (61, Some(1.25)), (64, Some(1.25))]
     );
 }
 

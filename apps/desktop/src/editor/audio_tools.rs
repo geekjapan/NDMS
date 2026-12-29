@@ -1326,7 +1326,9 @@ fn paint_value(painter: &egui::Painter, frame: Frame<'_>, lane: Lane, point: Poi
     let pin = frame.position(lane, point);
     let font = numeric(11.0);
     let value = match lane {
-        Lane::Volume if point.value > 0.0 => format!("{:.1} dB", 20.0 * point.value.log10()),
+        Lane::Volume if point.value > 0.0 => {
+            format!("{:.1} dB", 20.0 * point.value.log10()).replace('-', "−")
+        }
         Lane::Volume => "−∞ dB".into(),
         Lane::Pan => format!("{:+.0}%", 100.0 * point.value),
         Lane::Velocity => format!("{:.0}%", 100.0 * point.value),

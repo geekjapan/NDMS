@@ -213,7 +213,7 @@ fn the_volume_of_a_midi_clip_reads_in_decibels_and_each_envelope_resets_alone() 
     let edits = press_release(&mut view, at);
     apply(&mut view, &edits);
     select_all_points(&mut view);
-    assert!(painted(&view.idle(), "Value (%)") && painted(&view.idle(), "50.0%"));
+    assert!(painted(&view.idle(), "Value (%)") && painted(&view.idle(), "50%"));
 
     pick(&mut view, "Velocity", "Volume");
     let at = place(&mut view, 0., 3., 0.5);
@@ -221,6 +221,7 @@ fn the_volume_of_a_midi_clip_reads_in_decibels_and_each_envelope_resets_alone() 
     near(&written(&edits, Volume), &[(3., 0.5)]);
     apply(&mut view, &edits);
     select_all_points(&mut view);
+    // NotaNum.cs:49-56 writes a true minus.
     assert!(painted(&view.idle(), "Value (dB)") && painted(&view.idle(), "−6.0 dB"));
 
     view.click("Reset");

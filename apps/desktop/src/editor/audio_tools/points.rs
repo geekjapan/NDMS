@@ -212,8 +212,9 @@ fn amount(text: &str, unit: &str) -> Option<f64> {
 fn level(lane: Lane, value: f64) -> String {
     match lane {
         Lane::Volume if value == 0. => "−∞ dB".into(),
-        Lane::Volume => format!("{:.1} dB", 20. * value.log10()),
-        Lane::Pan | Lane::Velocity => format!("{:.1}%", value * 100.),
+        Lane::Volume => format!("{:.1} dB", 20. * value.log10()).replace('-', "−"),
+        Lane::Pan => format!("{:.1}%", value * 100.),
+        Lane::Velocity => format!("{:.0}%", value * 100.),
     }
 }
 
