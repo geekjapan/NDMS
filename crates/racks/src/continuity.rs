@@ -389,7 +389,8 @@ impl InstrumentRack {
         }
         if let (Some(next), Some(old)) = (&mut self.mono, &mut previous.mono) {
             swap(&mut next.pressed, &mut old.pressed);
-            (next.total, next.remaining) = (old.total, old.remaining);
+            next.total = old.total;
+            next.remaining = old.remaining;
             next.bend = old.bend;
         }
         for (index, next) in self.branches.iter_mut().enumerate() {
@@ -404,7 +405,7 @@ impl InstrumentRack {
                 (Some(Source::Instrument(next)), Some(Source::Instrument(old))) => {
                     match link.source {
                         None | Some(SourceLink::Kept) => {
-                            next.continue_from(old);
+                            next.continue_midi_routing_from(old);
                             true
                         }
                         Some(SourceLink::Rebuilt) => next.continue_program_from(old),

@@ -798,12 +798,6 @@ impl Instrument {
         std::mem::swap(&mut self.pedals, &mut previous.pedals);
     }
 
-    /// Move the voices of the same device after an edit of its live controls. Readers that
-    /// belong to a moved insert follow it. Call it on the audio thread.
-    pub fn continue_from(&mut self, previous: &mut Self) {
-        self.continue_midi_routing_from(previous);
-    }
-
     /// Continue what a new program can take over from the running device: the voices of a
     /// Sampler, or the pattern position of a Rhythm. Returns whether the voices play on.
     pub fn continue_program_from(&mut self, previous: &mut Self) -> bool {

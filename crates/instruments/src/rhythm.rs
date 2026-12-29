@@ -914,7 +914,7 @@ impl Rhythm {
         }
         let next = self.effects.iter_mut().flatten();
         for (next, old) in next.zip(running.effects.iter_mut().flatten()) {
-            next.effect.continue_observed_runtime_from(&mut old.effect);
+            (next.effect).continue_with_prepared_observation_from(&mut old.effect);
             std::mem::swap(&mut next.effect, &mut old.effect);
         }
     }
