@@ -666,10 +666,13 @@ impl Request {
                     .all(|chain| chain.trigger != i32::from(*note))
             };
             match pad {
-                Some(note) => (36..100).contains(&note).then_some(note).filter(free),
-                None => (36..100).find(free),
+                Some(note) => (36..100)
+                    .contains(&note)
+                    .then_some(note)
+                    .filter(free)
+                    .ok_or("No free drum pad is available at the drop position."),
+                None => (36..52).find(free).ok_or("All 16 drum pads are used."),
             }
-            .ok_or("No free drum pad is available at the drop position.")
         };
         if let Source::Plugin(stage, plugin_id, _) = self.source {
             if let RackPlacement::Chain(index) = target.placement

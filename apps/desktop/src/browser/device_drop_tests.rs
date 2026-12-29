@@ -1769,3 +1769,84 @@ fn f1613_row_drop_layers_instruments_and_rechecks_approval_before_replacing_a_dr
         assert_eq!(session(&app).rack_state(rack).unwrap(), after);
     }
 }
+
+#[test]
+fn f1613_drops_fill_the_first_sixteen_drum_pads_then_need_a_named_pad() {
+    use device_drop::{RackPlacement, RackTarget, Request, Source, Target};
+    use ndms_racks::RackKind;
+    use ndms_session::RackEdit;
+    let plugin = PluginId::Vst2(12345);
+    let descriptor = PluginDescriptor {
+        id: plugin,
+        name: "Test".into(),
+        sidechain: None,
+        version: 1,
+        instrument: true,
+        vendor: None,
+        category: None,
+    };
+    for source in [
+        Source::Builtin(DeviceKind::Instrument, 6),
+        Source::Plugin(DeviceKind::Instrument, plugin, descriptor.name.clone()),
+    ] {
+        let ctx = context();
+        let mut app = desktop(
+            &ctx,
+            json!({"formatVersion":39,"tracks":[{"type":1,"instrument":{"kind":4}}]}),
+            Tab::Instruments,
+        );
+        app.device_editor.palette_catalog_fixture = vec![descriptor.clone()];
+        let track = session(&app).track_id(0).unwrap();
+        let rack = session(&app)
+            .device_id(track, DeviceKind::Instrument, 0)
+            .unwrap();
+        let setup: Vec<_> = (36..51)
+            .enumerate()
+            .flat_map(|(chain, note)| {
+                [
+                    RackEdit::AddChain {
+                        instrument_kind: Some(6),
+                    },
+                    RackEdit::SetChainTrigger { chain, note },
+                ]
+            })
+            .map(|edit| Command::EditRack { rack, edit })
+            .collect();
+        app.dispatch(Action::Commands(setup), &ctx);
+        let drop = |app: &mut Desktop, pad| {
+            source.clone().queue(
+                &ctx,
+                session(app).stamp(),
+                Target::Rack {
+                    track,
+                    rack: RackTarget {
+                        device: rack,
+                        outer_chain: None,
+                        kind: RackKind::Drum,
+                        placement: RackPlacement::NewChain { pad },
+                    },
+                },
+            );
+            app.browser_device_drop(&ctx, Request::take(&ctx).unwrap(), false);
+        };
+        let pads = |app: &Desktop| -> Vec<_> {
+            let state = session(app).rack_state(rack).unwrap();
+            state.chains.iter().map(|chain| chain.trigger).collect()
+        };
+
+        drop(&mut app, None);
+        assert_eq!(pads(&app), (36..52).collect::<Vec<_>>());
+        let full = session(&app).stamp();
+        drop(&mut app, None);
+        assert_eq!(pads(&app), (36..52).collect::<Vec<_>>());
+        assert_eq!(session(&app).stamp(), full);
+        assert_eq!(
+            app.notice.as_ref().unwrap().message,
+            "All 16 drum pads are used."
+        );
+        drop(&mut app, Some(52));
+        assert_eq!(pads(&app), (36..53).collect::<Vec<_>>());
+        app.dispatch(Action::Undo, &ctx);
+        assert_eq!(pads(&app), (36..52).collect::<Vec<_>>());
+    }
+}
