@@ -639,10 +639,7 @@ impl HistoryBrowser {
             saved.push_str(&format!(" · {nota}{}", version.app_version));
         }
         if version.added_bytes > 0 {
-            saved.push_str(&format!(
-                " · +{}",
-                crate::browser::format_size(version.added_bytes)
-            ));
+            saved.push_str(&format!(" · +{}", added_size(version.added_bytes)));
         }
         ui.label(secondary(saved));
         if let Some(draft) = &mut self.draft {
@@ -1207,5 +1204,18 @@ impl Desktop {
             Choice::Close => return false,
         }
         true
+    }
+}
+
+/// Bytes in NotaNum.cs:84-90, which rounds halves to even below a megabyte.
+fn added_size(bytes: u64) -> String {
+    const K: f64 = 1024.0;
+    let size = bytes as f64;
+    if size < K * K {
+        format!("{}\u{2009}KB", (size / K).round_ties_even().max(1.0))
+    } else if size < K * K * K {
+        format!("{:.1}\u{2009}MB", size / (K * K))
+    } else {
+        format!("{:.2}\u{2009}GB", size / (K * K * K))
     }
 }

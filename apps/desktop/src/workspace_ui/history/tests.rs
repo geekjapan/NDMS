@@ -1102,3 +1102,17 @@ fn f0100_noted_versions_keep_retimed_repeated_samples_through_undo_and_checkout(
     let output = history_dialog(&mut app, &ctx, vec![]);
     assert!(has(&output, "Repeat  ·  Current version"));
 }
+
+#[test]
+fn a_version_shows_the_space_it_added_as_nota_does() {
+    const K: u64 = 1024;
+    for (bytes, shown) in [
+        (1, "1\u{2009}KB"),
+        (K + K / 2, "2\u{2009}KB"),
+        (820 * K + 300, "820\u{2009}KB"),
+        (12 * K * K + 410 * K, "12.4\u{2009}MB"),
+        (2 * K * K * K + 256 * K * K, "2.25\u{2009}GB"),
+    ] {
+        assert_eq!(super::added_size(bytes), shown);
+    }
+}

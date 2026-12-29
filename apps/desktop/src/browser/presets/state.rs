@@ -98,6 +98,8 @@ struct CustomFile {
     scripts: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     samples: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    controls: BTreeMap<String, f32>,
 }
 
 impl Serialize for PortableCustom {
@@ -109,6 +111,7 @@ impl Serialize for PortableCustom {
             samples: samples
                 .map(|(name, wav)| (name.clone(), STANDARD.encode(wav)))
                 .collect(),
+            controls: self.0.controls.clone(),
         }
         .serialize(serializer)
     }
@@ -127,6 +130,7 @@ impl<'de> Deserialize<'de> for PortableCustom {
             state,
             scripts: file.scripts,
             samples,
+            controls: file.controls,
         })))
     }
 }
