@@ -36,7 +36,7 @@ mod scope;
 pub mod soundfont;
 mod volt;
 
-pub use scope::{InstrumentScope, TWIN_SCOPE_VALUES};
+pub use scope::{InstrumentScope, MOSAIC_SCOPE_VALUES, TWIN_SCOPE_VALUES};
 use scope::{ScopeTiming, SynthScope};
 
 pub use aurora::{AURORA_BEND_FRAMES, aurora_table_hash, authoring as aurora_authoring};
@@ -225,6 +225,9 @@ pub(crate) trait VoiceEngine: Send {
     fn rhythm_mut(&mut self) -> Option<&mut rhythm::Rhythm> {
         None
     }
+    fn rhythm(&self) -> Option<&rhythm::Rhythm> {
+        None
+    }
     fn can_continue_midi_routing(&self) -> bool {
         true
     }
@@ -383,6 +386,9 @@ pub struct Instrument {
     // Initially authored values, then the last values applied by the timeline. A graph
     // arriving without a former lane must restore its authored value on the held voice.
     control_values: Box<[f32]>,
+    // Rack chains prepare their values only so that a released preview can return to them.
+    follows_control_edits: bool,
+    previewed: Vec<usize>,
     actions: Option<ActionQueue>,
     pitch_wheel: Option<PitchWheel>,
     sleep_inhibition: Option<Arc<AtomicBool>>,
@@ -418,6 +424,8 @@ impl Instrument {
             kind: None,
             device,
             control_values: Box::default(),
+            follows_control_edits: true,
+            previewed: Vec::new(),
             actions: None,
             pitch_wheel: None,
             sleep_inhibition: None,
@@ -520,9 +528,12 @@ impl Instrument {
             }
         }
         let manifest = serde_json::json!({"rootNote": root, "loop": loop_enabled});
+        let (_, values) = sampler::read_program(&manifest, state, true)?;
         let sampler =
             sampler::Sampler::with_sample(&manifest, Some(Arc::new(audio)), state, sample_rate)?;
-        Ok(Self::with_device(Some(Box::new(sampler))))
+        let mut instrument = Self::with_device(Some(Box::new(sampler)));
+        instrument.prepare_previews(values.to_vec());
+        Ok(instrument)
     }
 
     /// Prepares a Grain leaf against an owned sample sourced by the control thread.
@@ -537,6 +548,7 @@ impl Instrument {
         let grain = grain::Grain::prepare_sample(state, sample_rate, audio, root.clamp(0, 127))?;
         let controls = Box::new(grain.params);
         let mut instrument = Self::with_device(Some(Box::new(grain)));
+        instrument.previewed = Vec::with_capacity(controls.len());
         instrument.control_values = controls;
         Ok(instrument)
     }
@@ -608,8 +620,19 @@ impl Instrument {
                 parameter_values(registration.kind, state)?
             }
             .into_boxed_slice();
+        } else if matches!(state_source, StateSource::Inline(_))
+            && registration.kind != rhythm::REGISTRATION.kind
+        {
+            instrument
+                .prepare_previews(parameter_values(registration.kind, state).unwrap_or_default());
         }
         Ok(instrument)
+    }
+
+    fn prepare_previews(&mut self, values: Vec<f32>) {
+        self.previewed = Vec::with_capacity(values.len());
+        self.control_values = values.into_boxed_slice();
+        self.follows_control_edits = false;
     }
 
     /// Renders ordered events for a single track. An event at the end of the block
@@ -782,7 +805,9 @@ impl Instrument {
                 .and_then(VoiceEngine::rhythm_mut),
         ) {
             old.restore_controls(next);
-        } else if let Some(device) = &mut previous.device {
+        } else if self.follows_control_edits
+            && let Some(device) = &mut previous.device
+        {
             for (index, (&next, &old)) in self
                 .control_values
                 .iter()
@@ -812,7 +837,70 @@ impl Instrument {
             if let Some(current) = self.control_values.get_mut(index) {
                 *current = value;
             }
-            device.set_automated_parameter(index, value);
+            if !self.previewed.contains(&index) {
+                device.set_automated_parameter(index, value);
+            }
+        }
+    }
+
+    /// Enumerate the normalized controls that a gesture can hold on playing voices.
+    pub fn preview_controls(&self) -> impl Iterator<Item = usize> + '_ {
+        let (kind, count) = match self.device.as_deref().and_then(VoiceEngine::rhythm) {
+            Some(_) => (
+                Some(rhythm::REGISTRATION.kind),
+                rhythm::REGISTRATION.parameters.len(),
+            ),
+            None => (self.kind, self.control_values.len()),
+        };
+        (0..count)
+            .filter(move |&index| kind.is_none_or(|kind| supports_live_parameter(kind, index)))
+    }
+
+    /// Hold a control over playback, or return it to the latest played value.
+    pub fn preview_parameter(&mut self, index: usize, value: Option<f32>) {
+        let Some(device) = &mut self.device else {
+            return;
+        };
+        let value = value.map(|value| value.clamp(0., 1.));
+        if let Some(rhythm) = device.rhythm_mut() {
+            rhythm.preview_parameter(index, value);
+            return;
+        }
+        let Some(&playing) = self.control_values.get(index) else {
+            return;
+        };
+        let held = self.previewed.iter().position(|&held| held == index);
+        match (value, held) {
+            (Some(value), held) => {
+                if held.is_none() {
+                    self.previewed.push(index);
+                }
+                device.set_live_parameter(index, value);
+            }
+            (None, Some(held)) => {
+                self.previewed.swap_remove(held);
+                device.set_live_parameter(index, playing);
+            }
+            (None, None) => {}
+        }
+    }
+
+    pub fn visit_rhythm_effects(&self, visit: impl FnMut(usize, usize, &ndms_effects::Effect)) {
+        if let Some(rhythm) = self.device.as_deref().and_then(VoiceEngine::rhythm) {
+            rhythm.visit_effects(visit);
+        }
+    }
+
+    /// Hold a Rhythm voice insert parameter, or return it to the latest played value.
+    pub fn preview_rhythm_effect(
+        &mut self,
+        voice: usize,
+        slot: usize,
+        parameter: u32,
+        value: Option<f32>,
+    ) {
+        if let Some(rhythm) = self.device.as_deref_mut().and_then(VoiceEngine::rhythm_mut) {
+            rhythm.preview_effect(voice, slot, parameter, value);
         }
     }
 

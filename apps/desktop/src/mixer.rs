@@ -654,12 +654,18 @@ fn strip(
             );
         }
     };
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    let banked = crate::midi_monitor::marks::banked(ui.ctx(), track.id);
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    let banked = false;
+    let border = match (selected, banked) {
+        (true, _) => color(SUBTLE),
+        (false, true) => role_color("AccentEdge", color(AMBER)),
+        (false, false) => color(LINE),
+    };
     let frame = egui::Frame::new()
         .fill(color(if selected { SELECTED } else { PANEL }))
-        .stroke(Stroke::new(
-            1.0,
-            color(if selected { SUBTLE } else { LINE }),
-        ))
+        .stroke(Stroke::new(1.0, border))
         .corner_radius(radius(RadiusStep::Group, 5))
         .inner_margin(if compact {
             egui::Margin::symmetric(4, 4)
@@ -1027,6 +1033,12 @@ fn sends(
                                 &format!("{} to {} send gain", track.title, target.title),
                                 stamp,
                             );
+                            #[cfg(any(
+                                target_os = "macos",
+                                target_os = "linux",
+                                target_os = "windows"
+                            ))]
+                            crate::midi_monitor::marks::send(ui, &field, track.id, bus);
                             let mut tap = routing["sendPre"][bus].as_bool().unwrap_or(false);
                             if ui.checkbox(&mut tap, "Pre-fader").changed() {
                                 input.commands.push(Command::SetSendPre {

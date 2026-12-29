@@ -3,7 +3,10 @@
 // Copyright (c) 2026 Nota DAW Team and contributors. See AUTHORS and LICENSES/.
 
 use super::*;
-use crate::devices_editor::{fields::dimmed, parameters::instrument_control};
+use crate::devices_editor::{
+    fields::dimmed,
+    parameters::{child_touch, instrument_control},
+};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum Step {
@@ -206,6 +209,11 @@ pub(super) fn show(
             &mut set,
         );
     }
+    for (param, step) in steps.iter().zip(state.interaction.paint.iter().flatten()) {
+        if down && let Some(step) = step {
+            child_touch(ui, card, chain, param.index, step.normalized());
+        }
+    }
     if !down
         && let Some(stroke) = state.interaction.paint.take()
         && released
@@ -310,10 +318,13 @@ impl Lane<'_> {
                     drag.semitones = ((center - p.y) * 0.5).round().clamp(-24.0, 24.0) as i32;
                 }
                 pitch = drag.semitones;
-                if !down {
+                let value = 0.5 + f64::from(pitch) / 48.0;
+                if down {
+                    child_touch(ui, card, chain, param.index, value);
+                } else {
                     interaction.pitch = None;
                     if released {
-                        set(param, 0.5 + f64::from(pitch) / 48.0);
+                        set(param, value);
                     }
                 }
             }

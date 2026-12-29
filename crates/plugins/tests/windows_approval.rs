@@ -91,6 +91,33 @@ fn approved_bundle_names_a_bounded_windows_module() {
 }
 
 #[test]
+fn single_file_vst3_gets_the_checks_of_a_vst2_dll() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("synth.vst3");
+    fs::write(&source, b"abc").unwrap();
+    let staged = StagedBinary::stage(BinaryFormat::Vst3, &source).unwrap();
+    assert_eq!(
+        staged.digest().map(|byte| format!("{byte:02x}")).concat(),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    let approved = staged.approve();
+    let snapshot = approved.validate_for_launch().unwrap().to_owned();
+    assert_eq!(snapshot.extension().unwrap(), "vst3");
+    assert_eq!(fs::read(&snapshot).unwrap(), b"abc");
+    // A bundle cannot take the place of an approved file.
+    fs::remove_file(&source).unwrap();
+    fs::create_dir(&source).unwrap();
+    assert!(approved.validate_for_launch().is_err());
+    fs::remove_dir(&source).unwrap();
+
+    let alias = root.path().join("alias.vst3");
+    fs::write(&source, b"abc").unwrap();
+    fs::hard_link(&source, &alias).unwrap();
+    assert!(StagedBinary::stage(BinaryFormat::Vst3, &source).is_err());
+    assert!(StagedBinary::stage(BinaryFormat::Vst3, &alias).is_err());
+}
+
+#[test]
 fn external_reparse_ancestor_is_rejected_if_the_platform_supports_fixtures() {
     let root = tempfile::tempdir().unwrap();
     let existing = root.path().join("original");

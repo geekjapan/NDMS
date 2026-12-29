@@ -5,8 +5,8 @@
 use std::sync::{
     Arc,
     atomic::{
-        AtomicU32,
-        Ordering::{Relaxed, SeqCst},
+        AtomicBool, AtomicU32,
+        Ordering::{Acquire, Relaxed, Release},
         fence,
     },
 };
@@ -19,8 +19,10 @@ const SCALAR_SCOPE_VALUES: usize = 9;
 pub const TWIN_SCOPE_VALUES: usize = 38;
 pub(crate) const RHYTHM_SCOPE_VALUES: usize = 21;
 pub(crate) const AURORA_SCOPE_VALUES: usize = 10;
-pub(crate) const MOSAIC_SCOPE_VALUES: usize = 138;
+pub const MOSAIC_SCOPE_VALUES: usize = 138;
 const MOSAIC_PEAK: usize = 6;
+/// Each retry means a whole block was published during a copy that takes under a microsecond.
+const READ_TRIES: usize = 16;
 pub(crate) const IDLE_ENVELOPE_PAIR: [f32; 4] = [4.0, 0.0, 4.0, 0.0];
 
 pub(crate) enum SynthScope {
@@ -118,11 +120,30 @@ enum SnapshotFormat {
     Physical,
 }
 
+/// Whether a reader consumes the peak held since the last read, or leaves it for its owner.
+#[derive(Clone, Copy)]
+enum HeldPeak {
+    Take,
+    Keep,
+}
+
+impl HeldPeak {
+    fn read(self, slot: &AtomicU32) -> f32 {
+        f32::from_bits(match self {
+            Self::Take => slot.swap(0, Relaxed),
+            Self::Keep => slot.load(Relaxed),
+        })
+    }
+}
+
+/// The callback fills the bank readers are not using, then makes it current. A reader always has
+/// a whole block to copy, even while the callback is held up partway through the next one.
 struct SnapshotScope {
     format: SnapshotFormat,
-    revision: AtomicU32,
+    /// Completed publications. The low bit selects the current bank.
+    published: AtomicU32,
+    banks: [Box<[AtomicU32]>; 2],
     peak: AtomicU32,
-    values: Box<[AtomicU32]>,
     peak_index: Option<usize>,
 }
 
@@ -130,30 +151,40 @@ impl SnapshotScope {
     fn new(length: usize, peak_index: Option<usize>) -> Self {
         Self {
             format: SnapshotFormat::Direct,
-            revision: AtomicU32::new(0),
+            published: AtomicU32::new(0),
+            banks: [(); 2].map(|()| (0..length).map(|_| AtomicU32::new(0)).collect()),
             peak: AtomicU32::new(0),
-            values: (0..length).map(|_| AtomicU32::new(0)).collect(),
             peak_index,
         }
     }
 
     fn publish(&self, values: &[f32], peak: f32) {
-        self.revision.fetch_add(1, SeqCst);
-        for (slot, value) in self.values.iter().zip(values) {
-            slot.store(value.to_bits(), Relaxed);
-        }
+        let next = self.published.load(Relaxed).wrapping_add(1);
+        self.fill(next, values);
         if self.peak_index.is_some() {
             self.peak.fetch_max(peak.to_bits(), Relaxed);
         }
-        self.revision.fetch_add(1, SeqCst);
+        self.published.store(next, Release);
     }
 
-    fn read(&self, output: &mut [f32]) -> usize {
+    fn fill(&self, publication: u32, values: &[f32]) {
+        // A reader that sees any of these values also sees that its bank is no longer current.
+        fence(Release);
+        for (slot, value) in self.bank(publication).iter().zip(values) {
+            slot.store(value.to_bits(), Relaxed);
+        }
+    }
+
+    fn bank(&self, publication: u32) -> &[AtomicU32] {
+        &self.banks[(publication & 1) as usize]
+    }
+
+    fn read(&self, output: &mut [f32], held: HeldPeak) -> usize {
         match self.format {
-            SnapshotFormat::Direct => self.read_values(output),
+            SnapshotFormat::Direct => self.read_values(output, held),
             SnapshotFormat::Physical => {
                 let mut values = [0.; 22];
-                if self.read_values(&mut values) != values.len() {
+                if self.read_values(&mut values, held) != values.len() {
                     return 0;
                 }
                 crate::physical::read_scope(values, output)
@@ -161,20 +192,17 @@ impl SnapshotScope {
         }
     }
 
-    fn read_values(&self, output: &mut [f32]) -> usize {
-        let count = output.len().min(self.values.len());
-        for _ in 0..3 {
-            let before = self.revision.load(SeqCst);
-            if before & 1 != 0 {
-                continue;
-            }
-            for (slot, value) in output[..count].iter_mut().zip(&self.values) {
+    fn read_values(&self, output: &mut [f32], held: HeldPeak) -> usize {
+        let count = output.len().min(self.banks[0].len());
+        for _ in 0..READ_TRIES {
+            let current = self.published.load(Acquire);
+            for (slot, value) in output[..count].iter_mut().zip(self.bank(current)) {
                 *slot = f32::from_bits(value.load(Relaxed));
             }
-            fence(SeqCst);
-            if self.revision.load(Relaxed) == before {
+            fence(Acquire);
+            if self.published.load(Relaxed) == current {
                 if let Some(peak) = self.peak_index.and_then(|index| output.get_mut(index)) {
-                    *peak = f32::from_bits(self.peak.swap(0, Relaxed));
+                    *peak = held.read(&self.peak);
                 }
                 return count;
             }
@@ -185,6 +213,7 @@ impl SnapshotScope {
 
 struct ScopeState {
     kind: Option<i32>,
+    rendered: AtomicBool,
     operator: Option<Box<crate::operator::Readback>>,
     cpu: Option<(usize, CpuReadback)>,
     length: usize,
@@ -203,11 +232,20 @@ impl InstrumentScope {
         self.0.kind
     }
 
+    /// Whether this instrument has published a rendered block, rather than its prepared state.
+    pub fn has_rendered(&self) -> bool {
+        self.0.rendered.load(Acquire)
+    }
+
     /// The Sampler's phase and held value belong to the same voice and block.
     /// Reading them separately keeps the ten-value scope and its peak latch intact.
     pub fn sampler_lfo(&self) -> Option<LfoPlayback> {
         let mut values = [0.; 3];
-        let count = self.0.sampler_lfo.as_ref()?.read(&mut values);
+        let count = self
+            .0
+            .sampler_lfo
+            .as_ref()?
+            .read(&mut values, HeldPeak::Keep);
         let [phase, value, hold] = values;
         (count == 3).then_some(LfoPlayback {
             phase,
@@ -223,24 +261,40 @@ impl InstrumentScope {
         }
     }
 
+    /// Read for the device's own display. Clears the peak it held since the previous read
+    /// and keeps the CPU meter measuring.
     pub fn read(&self, output: &mut [f32]) -> usize {
+        let count = self.read_scope(output, HeldPeak::Take);
+        if let Some((index, cpu)) = &self.0.cpu
+            && *index < count
+        {
+            cpu.observe();
+        }
+        count
+    }
+
+    /// Read the same values for any other observer, without changing what the display shows next.
+    pub fn peek(&self, output: &mut [f32]) -> usize {
+        self.read_scope(output, HeldPeak::Keep)
+    }
+
+    fn read_scope(&self, output: &mut [f32], held: HeldPeak) -> usize {
         if let Some(readback) = &self.0.operator {
             return readback.read(output);
         }
         if let Some(snapshot) = &self.0.snapshot {
-            return snapshot.read(output);
+            return snapshot.read(output, held);
         }
         let count = output.len().min(self.0.length);
         for (out, value) in output[..count].iter_mut().zip(&self.0.values) {
             *out = f32::from_bits(value.load(Relaxed));
         }
         if self.0.sampler_lfo.is_some() && count > 6 {
-            output[6] = f32::from_bits(self.0.values[6].swap(0, Relaxed));
+            output[6] = held.read(&self.0.values[6]);
         }
         if let Some((index, cpu)) = &self.0.cpu
             && *index < count
         {
-            cpu.observe();
             output[*index] = cpu.read();
         }
         count
@@ -271,6 +325,7 @@ impl ScopeTiming {
         };
         let readback = InstrumentScope(Arc::new(ScopeState {
             kind,
+            rendered: AtomicBool::new(false),
             operator: match scope {
                 SynthScope::Operator(rate) => Some(Box::new(crate::operator::Readback::new(rate))),
                 _ => None,
@@ -325,6 +380,7 @@ impl ScopeTiming {
                 [0.0; 2]
             };
             scope.publish(&self.readback.0, device, active, peaks);
+            self.readback.0.rendered.store(true, Release);
         }
     }
 
@@ -346,6 +402,22 @@ impl ScopeTiming {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_reader_keeps_the_last_whole_block_while_the_next_one_is_unfinished() {
+        let scope = super::SnapshotScope::new(3, Some(2));
+        let read = || {
+            let mut values = [0.; 3];
+            (scope.read(&mut values, super::HeldPeak::Keep), values)
+        };
+        for block in 1..4 {
+            let value = block as f32;
+            scope.publish(&[value; 3], value);
+            // The callback is held up after writing part of the next block.
+            scope.fill(block + 1, &[-1.; 2]);
+            assert_eq!(read(), (3, [value; 3]));
+        }
+    }
+
     use std::hint::black_box;
 
     use ndms_effects::DeviceTelemetryMode;

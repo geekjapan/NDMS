@@ -16,7 +16,8 @@ use serde::{Deserialize, Serialize};
 use crate::{
     Cancellation, Catalog, Error, Key, Kind, Package, Source,
     catalog::{MAX_SKILL_BYTES, parse_version, valid_hash, valid_id, valid_license, valid_version},
-    payload, source,
+    payload::{self, plugin::Skipped},
+    source,
 };
 
 const REGISTRY: &str = "installed.json";
@@ -24,7 +25,7 @@ const DIRECTORY_PREFIX: &str = ".package-";
 const MAX_RECEIPTS: usize = 256;
 const MAX_RECEIPT_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_SELECTION: usize = 16;
-const MAX_TRANSFER_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_TRANSFER_BYTES: u64 = 4 * crate::catalog::MAX_PACK_BYTES;
 
 #[derive(Clone, Debug)]
 pub struct Store {
@@ -59,6 +60,8 @@ pub struct Installed {
     bundle_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     other_bundles: Vec<PluginBundle>,
+    #[serde(default, skip_serializing_if = "Skipped::is_empty")]
+    pub skipped: Skipped,
     primary_sha256: Option<String>,
 }
 
@@ -235,7 +238,14 @@ impl Store {
             Some(&other.sha256)
         };
         let bundle = self.data_path(item).join(name);
-        let module = bundle.join(payload::plugin_module(name).ok_or(Error::Unavailable)?);
+        // Installation accepts a single-file VST3 only where it can load.
+        let single_file = expected.is_some()
+            && fs::symlink_metadata(&bundle).is_ok_and(|metadata| metadata.is_file());
+        let module = if single_file {
+            bundle.clone()
+        } else {
+            bundle.join(payload::plugin_module(name).ok_or(Error::Unavailable)?)
+        };
         if !module
             .ancestors()
             .skip(1)
@@ -553,9 +563,11 @@ impl Store {
                             progress(status.clone());
                         })?;
                     let mut bundles = Vec::new();
+                    let mut skipped = Skipped::default();
                     let primary_sha256 = match primary {
                         Some(payload::Primary::DataSha256(hash)) => Some(hash),
-                        Some(payload::Primary::PluginBundles(names)) => {
+                        Some(payload::Primary::PluginBundles(names, items)) => {
+                            skipped = items;
                             for name in names {
                                 let path = directory.path().join(&name);
                                 let sha256 = payload::bundle_sha256(&path, cancel)?;
@@ -592,6 +604,7 @@ impl Store {
                         vst3_names: package.vst3_names,
                         bundle_sha256,
                         other_bundles: other_bundles.collect(),
+                        skipped,
                         sha256: asset.sha256.clone(),
                         size: asset.size,
                         installed_at: SystemTime::now()

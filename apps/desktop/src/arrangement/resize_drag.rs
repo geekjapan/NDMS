@@ -14,7 +14,7 @@ impl Arrangement {
         free: bool,
     ) -> f64 {
         let step = if self.grid_settings.snap && !free {
-            self.edit_grid(song).step(clip.start)
+            self.edit_grid(song).step()
         } else {
             0.
         };

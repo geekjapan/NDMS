@@ -3,8 +3,8 @@
 use std::time::{Duration, Instant};
 
 use eframe::egui::Context;
-use ndms_project::ProjectDocument;
-use ndms_session::TrackId;
+use ndms_project::{PreparedAudio, ProjectDocument};
+use ndms_session::{ProjectSession, TrackId};
 use serde_json::{Value, json};
 
 use super::appearance::http_tests::{call, result, start};
@@ -202,5 +202,185 @@ fn keys_activity_stays_across_edits_and_stop_and_is_withheld_across_projects() {
     wait_for(&mut app, &ctx, keys, released);
     app.playback.replace_project();
     assert_eq!(activity(&state(&mut app, &ctx, keys)), idle());
+    app.stop_mcp();
+}
+
+/// Keys, Mosaic, Pendulum and Twin each hold the same two notes, with Mosaic's pedal down.
+fn held_instruments() -> ProjectDocument {
+    let chord = json!([
+        {"pitch":61,"start":0,"length":64,"velocity":0.8},
+        {"pitch":65,"start":0,"length":64,"velocity":0.8}
+    ]);
+    let mut tracks = [16, 17, 8, 18].map(|kind| track(kind, chord.clone()));
+    tracks[1]["midiClips"][0]["controllers"] = json!([{"ctl":64,"beats":[0],"values":[1]}]);
+    let mut session = ProjectSession::new(project(json!(tracks)));
+    let audio = ndms_media::Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.25; 2]; 4_800],
+    };
+    let (preview, _) = session
+        .preview_mosaic_program(
+            session.stamp(),
+            session.track_id(1),
+            "Mosaic",
+            "mosaic 1\nfile bundleSample:0\ngroup name=Held\nzone f=0 g=0 lm=1\n",
+            vec![PreparedAudio::stage(std::sync::Arc::new(audio), 1).unwrap()],
+            &[],
+        )
+        .unwrap();
+    session.commit_preview(preview).unwrap();
+    session.document().clone()
+}
+
+#[test]
+fn an_edit_answers_with_the_notes_still_sounding_on_every_live_instrument() {
+    let temp = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let mut app = start(
+        &ctx,
+        temp.path(),
+        "instruments,settings",
+        held_instruments(),
+    );
+    let session = &app.workspace.as_ref().unwrap().session;
+    let tracks = [0, 1, 2, 3].map(|index| session.track_id(index).unwrap());
+    app.mcp.host.diagnostics = true;
+    play(&mut app, &ctx);
+
+    // A Pendulum's balls strike and release on their own, so only its held chord is steady.
+    let held = |state: &Value| {
+        let r = &state["readouts"];
+        if r["heldChord"].is_null() {
+            json!([r["activeVoices"], r["pedalDown"]])
+        } else {
+            json!([r["live"], r["heldChord"]])
+        }
+    };
+    let edits = [
+        (json!({"values":{"hardnessPercent":77}}), json!([2, false])),
+        (json!({"values":{"volumeDb":-6}}), json!([2, true])),
+        (
+            json!({"values":{"spreadPercent":20}}),
+            json!([true, ["C#4", "F4"]]),
+        ),
+        (json!({"raw":[{"index":4,"value":0.8}]}), json!([2, null])),
+    ];
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for (&track, (_, expected)) in tracks.iter().zip(&edits) {
+        while held(&state(&mut app, &ctx, track)) != *expected {
+            assert!(Instant::now() < deadline, "{:?}", app.playback.error);
+            tick(&mut app, &ctx);
+        }
+    }
+    for (&track, (edit, expected)) in tracks.iter().zip(&edits) {
+        let mut args = edit.clone();
+        args["device"] = json!({"track":track,"chain":"instrument"});
+        let edited = tool(&mut app, &ctx, "set_device_params", args);
+        assert_eq!(held(&edited), *expected);
+        // Read through the wait for the edited graph and for a while after it takes over.
+        let mut after = 0;
+        while after < 20 {
+            assert!(Instant::now() < deadline, "{:?}", app.playback.error);
+            assert_eq!(held(&state(&mut app, &ctx, track)), *expected);
+            tick(&mut app, &ctx);
+            let session = &app.workspace.as_ref().unwrap().session;
+            after += usize::from(app.playback.studio_ready(session));
+        }
+    }
+    app.stop_mcp();
+}
+
+#[test]
+fn a_replaced_instrument_never_reports_the_notes_of_the_one_before() {
+    let temp = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    // Only the pedal holds these notes, so the new instrument has none of its own to play.
+    let notes = json!([
+        {"pitch":48,"start":0,"length":0.05,"velocity":0.8},
+        {"pitch":52,"start":0.1,"length":0.05,"velocity":0.8}
+    ]);
+    let document = project(json!([track(16, notes)]));
+    let mut app = start(&ctx, temp.path(), "devices,instruments,settings", document);
+    let session = &app.workspace.as_ref().unwrap().session;
+    let keys = session.track_id(0).unwrap();
+    let device = json!({"track":keys,"chain":"instrument"});
+    tool(
+        &mut app,
+        &ctx,
+        "set_device_params",
+        json!({"device":device,"values":{"pedal":true,"decayPercent":400}}),
+    );
+    app.mcp.host.diagnostics = true;
+    play(&mut app, &ctx);
+    wait_for(&mut app, &ctx, keys, json!([2, 0, 2, true, "E3", true]));
+
+    let args = json!({"trackId":keys,"kind":16});
+    tool(&mut app, &ctx, "set_track_instrument", args);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut after = 0;
+    while after < 20 {
+        assert!(Instant::now() < deadline, "{:?}", app.playback.error);
+        assert_eq!(activity(&state(&mut app, &ctx, keys)), idle());
+        tick(&mut app, &ctx);
+        let session = &app.workspace.as_ref().unwrap().session;
+        after += usize::from(app.playback.studio_ready(session));
+    }
+    app.stop_mcp();
+}
+
+#[test]
+fn a_mosaic_reports_its_files_while_they_load() {
+    let temp = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let document = project(json!([track(17, json!([]))]));
+    let mut app = start(&ctx, temp.path(), "instruments,settings", document);
+    app.mcp.host.diagnostics = true;
+    play(&mut app, &ctx);
+    let samples = [0.25, 0.5, 0.75].map(|level| {
+        let audio = ndms_media::Audio {
+            sample_rate: 48_000,
+            frames: vec![[level; 2]; 480],
+        };
+        PreparedAudio::stage(std::sync::Arc::new(audio), 2).unwrap()
+    });
+    let session = &mut app.workspace.as_mut().unwrap().session;
+    let mosaic = session.track_id(0).unwrap();
+    let (preview, _) = session
+        .preview_mosaic_program(
+            session.stamp(),
+            Some(mosaic),
+            "Mosaic",
+            "mosaic 1\nfile bundleSample:0\nfile bundleSample:1\nfile bundleSample:2\n\
+                group name=Map\nzone f=0 g=0\nzone f=1 g=0\nzone f=2 g=0\n",
+            samples.into(),
+            &[],
+        )
+        .unwrap();
+    session.commit_preview(preview).unwrap();
+    app.revision_changed_for_graph(&ctx, crate::GraphChange::Replace);
+
+    // Samples already in memory report nothing, so stand in for a graph at its first file.
+    let latest = std::sync::Arc::clone(&app.playback.pending_mosaic().latest);
+    let progress = ndms_instruments::MosaicProgress {
+        files_total: 3,
+        files_done: 1,
+        ..Default::default()
+    };
+    *latest.lock().unwrap() = Some((ndms_instruments::MosaicAddress::Track(0), progress));
+    let loading = |app: &mut Desktop| state(app, &ctx, mosaic)["readouts"]["loading"].take();
+    assert_eq!(loading(&mut app), "loading 1/3");
+    app.mcp.host.diagnostics = false;
+    assert_eq!(loading(&mut app), "ready");
+    app.mcp.host.diagnostics = true;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        tick(&mut app, &ctx);
+        let session = &app.workspace.as_ref().unwrap().session;
+        if app.playback.studio_ready(session) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{:?}", app.playback.error);
+    }
+    assert_eq!(loading(&mut app), "ready");
     app.stop_mcp();
 }

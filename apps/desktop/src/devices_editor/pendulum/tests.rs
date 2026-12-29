@@ -469,7 +469,7 @@ fn pendulum_sums_up_the_open_tab() {
         .session
         .device_id(ui.track, DeviceKind::Instrument, 0)
         .unwrap();
-    let mut set = |ui: &mut Harness, values: &[(usize, f64)]| {
+    let set = |ui: &mut Harness, values: &[(usize, f64)]| {
         let edits: Vec<_> = values
             .iter()
             .map(|&(index, value)| Command::SetDeviceParameter {

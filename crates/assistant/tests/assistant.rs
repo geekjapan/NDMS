@@ -8,8 +8,8 @@ use std::{
 };
 
 use ndms_assistant::{
-    AssistantError, Cancellation, Decision, LocalModel, LocalModelProtocol, Mode, act_prompt,
-    preview_model_act, propose_act, search_manual,
+    AssistantError, Cancellation, ChatModel, Decision, Mode, ModelAddress, ModelInfo,
+    ModelProtocol, ModelServer, act_prompt, preview_model_act, propose_act, search_manual,
 };
 use ndms_project::ProjectDocument;
 use ndms_session::{Command, ProjectSession, SessionError};
@@ -170,6 +170,33 @@ fn act_rejects_disallowed_unbounded_cancelled_and_stale_proposals() {
     assert!(!format!("{error:?}: {error}").contains(private));
 }
 
+fn server(protocol: ModelProtocol, address: SocketAddr) -> Result<ModelServer, AssistantError> {
+    let address = ModelAddress::parse(&address.to_string(), protocol)?;
+    ModelServer::new(protocol, address, None, false)
+}
+
+fn model(protocol: ModelProtocol, address: SocketAddr) -> ChatModel {
+    server(protocol, address).unwrap().model("fixture").unwrap()
+}
+
+fn names(
+    protocol: ModelProtocol,
+    address: SocketAddr,
+    cancel: &Cancellation,
+) -> Result<Vec<String>, AssistantError> {
+    let models = server(protocol, address)?.discover(cancel)?;
+    Ok(models.into_iter().map(|model| model.name).collect())
+}
+
+fn describe(
+    protocol: ModelProtocol,
+    address: SocketAddr,
+    name: &str,
+    cancel: &Cancellation,
+) -> Result<ModelInfo, AssistantError> {
+    server(protocol, address)?.describe(name, cancel)
+}
+
 fn read_request(stream: &mut TcpStream) -> Value {
     read_request_at(stream, "/api/chat")
 }
@@ -204,13 +231,16 @@ fn discovers_bounded_local_models_without_chat_data() {
     let cancelled = Cancellation::default();
     cancelled.cancel();
     assert!(matches!(
-        LocalModelProtocol::Ollama.discover(address, &cancelled),
+        names(ModelProtocol::Ollama, address, &cancelled),
         Err(AssistantError::Cancelled)
     ));
     assert!(matches!(
-        LocalModelProtocol::OpenAi
-            .discover("192.0.2.1:1".parse().unwrap(), &Cancellation::default()),
-        Err(AssistantError::InvalidModel)
+        names(
+            ModelProtocol::OpenAi,
+            "192.0.2.1:1".parse().unwrap(),
+            &Cancellation::default()
+        ),
+        Err(AssistantError::NotAllowed)
     ));
     listener.set_nonblocking(true).unwrap();
     assert_eq!(
@@ -224,7 +254,7 @@ fn discovers_bounded_local_models_without_chat_data() {
         json!({"id": "demo"}),
         json!({"id": "bad name"}),
     ];
-    entries.extend((0..70).map(|n| json!({"id": format!("model-{n}")})));
+    entries.extend((0..1100).map(|n| json!({"id": format!("model-{n}")})));
     let mock = thread::spawn(move || {
         for (path, body) in [
             ("/v1/models", json!({"data": entries}).to_string()),
@@ -233,7 +263,7 @@ fn discovers_bounded_local_models_without_chat_data() {
                 json!({"models": [{"name": "demo:4b"}, {"model": "other"}]}).to_string(),
             ),
             ("/api/tags", json!({"models": []}).to_string()),
-            ("/v1/models", " ".repeat(64 * 1024 + 1)),
+            ("/v1/models", " ".repeat(2 * 1024 * 1024 + 1)),
         ] {
             let (mut stream, _) = listener.accept().unwrap();
             read_discovery_request(&mut stream, path);
@@ -241,26 +271,21 @@ fn discovers_bounded_local_models_without_chat_data() {
         }
     });
     let cancel = Cancellation::default();
-    let names = LocalModelProtocol::OpenAi
-        .discover(address, &cancel)
-        .unwrap();
-    assert_eq!(names.len(), 64);
-    assert_eq!(names[0], "demo");
-    assert_eq!(names[63], "model-62");
+    let listed = names(ModelProtocol::OpenAi, address, &cancel).unwrap();
+    assert_eq!(listed.len(), 1024);
+    assert_eq!(listed[0], "demo");
+    assert_eq!(listed[1023], "model-1022");
     assert_eq!(
-        LocalModelProtocol::Ollama
-            .discover(address, &cancel)
-            .unwrap(),
+        names(ModelProtocol::Ollama, address, &cancel).unwrap(),
         ["demo:4b", "other"]
     );
     assert!(
-        LocalModelProtocol::Ollama
-            .discover(address, &cancel)
+        names(ModelProtocol::Ollama, address, &cancel)
             .unwrap()
             .is_empty()
     );
     assert!(matches!(
-        LocalModelProtocol::OpenAi.discover(address, &cancel),
+        names(ModelProtocol::OpenAi, address, &cancel),
         Err(AssistantError::Limit(_))
     ));
     mock.join().unwrap();
@@ -270,24 +295,36 @@ fn discovers_bounded_local_models_without_chat_data() {
 fn explicit_ollama_details_send_only_the_model_name_and_bound_the_response() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
-    let protocol = LocalModelProtocol::Ollama;
+    let protocol = ModelProtocol::Ollama;
     let cancelled = Cancellation::default();
     cancelled.cancel();
     assert!(matches!(
-        protocol.describe_info(address, "org/demo:4b", &cancelled),
+        describe(protocol, address, "org/demo:4b", &cancelled),
         Err(AssistantError::Cancelled)
     ));
     let cancel = Cancellation::default();
-    for (invalid, name) in [
-        ("192.0.2.1:1".parse().unwrap(), "org/demo:4b"),
-        (SocketAddr::from(([127, 0, 0, 1], 0)), "org/demo:4b"),
-        (address, "invalid model"),
-    ] {
-        assert!(matches!(
-            protocol.describe_info(invalid, name, &cancel),
-            Err(AssistantError::InvalidModel)
-        ));
-    }
+    assert!(matches!(
+        describe(
+            protocol,
+            "192.0.2.1:1".parse().unwrap(),
+            "org/demo:4b",
+            &cancel
+        ),
+        Err(AssistantError::NotAllowed)
+    ));
+    assert!(matches!(
+        describe(
+            protocol,
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            "org/demo:4b",
+            &cancel
+        ),
+        Err(AssistantError::InvalidAddress)
+    ));
+    assert!(matches!(
+        describe(protocol, address, "invalid model", &cancel),
+        Err(AssistantError::InvalidModel)
+    ));
     listener.set_nonblocking(true).unwrap();
     assert_eq!(
         listener.accept().unwrap_err().kind(),
@@ -304,7 +341,7 @@ fn explicit_ollama_details_send_only_the_model_name_and_bound_the_response() {
                 "template": "SYNTHETIC_MODEL_TEMPLATE"
             })
             .to_string(),
-            " ".repeat(64 * 1024 + 1),
+            " ".repeat(2 * 1024 * 1024 + 1),
         ] {
             let (mut stream, _) = listener.accept().unwrap();
             stream
@@ -322,15 +359,13 @@ fn explicit_ollama_details_send_only_the_model_name_and_bound_the_response() {
             std::io::ErrorKind::WouldBlock
         );
     });
-    let info = protocol
-        .describe_info(address, "org/demo:4b", &cancel)
-        .unwrap();
+    let info = describe(protocol, address, "org/demo:4b", &cancel).unwrap();
     assert_eq!(info.name, "org/demo:4b");
     assert_eq!(info.context_tokens, Some(131_072));
     assert_eq!(info.quantization.as_deref(), Some("Q4_K_M"));
     assert!(info.size_bytes.is_none());
     assert!(matches!(
-        protocol.describe_info(address, "org/demo:4b", &cancel),
+        describe(protocol, address, "org/demo:4b", &cancel),
         Err(AssistantError::Limit(_))
     ));
     fixture.join().unwrap();
@@ -351,12 +386,17 @@ fn model_discovery_does_not_follow_redirects() {
         }
     });
     assert!(matches!(
-        LocalModelProtocol::OpenAi.discover(address, &Cancellation::default()),
+        names(ModelProtocol::OpenAi, address, &Cancellation::default()),
         Err(AssistantError::ModelUnavailable)
     ));
 
     assert!(matches!(
-        LocalModelProtocol::OpenAi.describe_info(address, "fixture", &Cancellation::default()),
+        describe(
+            ModelProtocol::OpenAi,
+            address,
+            "fixture",
+            &Cancellation::default()
+        ),
         Err(AssistantError::ModelUnavailable)
     ));
     redirect.join().unwrap();
@@ -390,8 +430,8 @@ fn read_discovery_request(stream: &mut TcpStream, path: &str) {
 #[test]
 fn opt_in_model_sends_only_the_explicit_prompt_to_a_loopback_mock() {
     assert!(matches!(
-        LocalModel::ollama("192.0.2.1:11434".parse().unwrap(), "fixture"),
-        Err(AssistantError::InvalidModel)
+        server(ModelProtocol::Ollama, "192.0.2.1:11434".parse().unwrap()),
+        Err(AssistantError::NotAllowed)
     ));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -414,7 +454,7 @@ fn opt_in_model_sends_only_the_explicit_prompt_to_a_loopback_mock() {
         )
         .unwrap();
     });
-    let model = LocalModel::ollama(address, "fixture").unwrap();
+    let model = model(ModelProtocol::Ollama, address);
     let cancel = Cancellation::default();
     assert!(matches!(
         model.reply(&"z".repeat(4097), &cancel),
@@ -435,7 +475,7 @@ fn opt_in_model_sends_only_the_explicit_prompt_to_a_loopback_mock() {
 #[test]
 fn cancelled_model_call_returns_before_the_loopback_service_replies() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let model = LocalModel::ollama(listener.local_addr().unwrap(), "fixture").unwrap();
+    let model = model(ModelProtocol::Ollama, listener.local_addr().unwrap());
     let cancel = Cancellation::default();
     let (contacted, until_contacted) = mpsc::channel();
     let (release, hold) = mpsc::channel();
@@ -466,7 +506,7 @@ fn rejects_redirect_to_another_loopback_listener() {
     receiver.set_nonblocking(true).unwrap();
     let redirected: SocketAddr = receiver.local_addr().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let model = LocalModel::ollama(listener.local_addr().unwrap(), "fixture").unwrap();
+    let model = model(ModelProtocol::Ollama, listener.local_addr().unwrap());
     let service = thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         read_request(&mut stream);
@@ -554,7 +594,7 @@ fn model_mix_request_discloses_only_selected_metadata_and_applies_as_one_edit() 
     let request = "Unsolo and unmute the selected track. Pan it halfway left.";
     let prompt = act_prompt(request, &session, track).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let model = LocalModel::openai_compatible(listener.local_addr().unwrap(), "fixture").unwrap();
+    let model = model(ModelProtocol::OpenAi, listener.local_addr().unwrap());
 
     let disclosed = prompt.clone();
     let server = thread::spawn(move || {
@@ -624,12 +664,12 @@ fn model_mix_request_discloses_only_selected_metadata_and_applies_as_one_edit() 
 #[test]
 fn openai_compatible_only_sends_text_to_the_approved_loopback_address() {
     assert!(matches!(
-        LocalModel::openai_compatible("192.0.2.1:1".parse().unwrap(), "fixture"),
-        Err(AssistantError::InvalidModel)
+        server(ModelProtocol::OpenAi, "192.0.2.1:1".parse().unwrap()),
+        Err(AssistantError::NotAllowed)
     ));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
-    let route = LocalModel::openai_compatible(address, "fixture").unwrap();
+    let route = model(ModelProtocol::OpenAi, address);
     let cancelled = Cancellation::default();
     cancelled.cancel();
     assert!(matches!(
@@ -638,7 +678,7 @@ fn openai_compatible_only_sends_text_to_the_approved_loopback_address() {
     ));
     let oversized = "あ".repeat(1_367);
     assert!(matches!(
-        LocalModel::validate_prompt(&oversized),
+        ChatModel::validate_prompt(&oversized),
         Err(AssistantError::Limit(_))
     ));
     assert!(matches!(
@@ -710,14 +750,12 @@ fn explicit_tool_requests_accept_only_one_offered_function_with_object_arguments
         schema: json!({"type":"object","properties":{"query":{"type":"string"}}}),
         read_only: true,
     };
-    for protocol in [LocalModelProtocol::OpenAi, LocalModelProtocol::Ollama] {
+    for protocol in [ModelProtocol::OpenAi, ModelProtocol::Ollama] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let model = protocol
-            .model(listener.local_addr().unwrap(), "fixture")
-            .unwrap();
+        let model = model(protocol, listener.local_addr().unwrap());
         let expected = tool.function();
         let server = thread::spawn(move || {
-            let openai = protocol == LocalModelProtocol::OpenAi;
+            let openai = protocol == ModelProtocol::OpenAi;
             let args = json!({"query":"filter"});
             let call = json!({"type":"function","function":{"name":"search_skills","arguments":if openai {json!(args.to_string())} else {args}}});
             for calls in [
@@ -738,28 +776,36 @@ fn explicit_tool_requests_accept_only_one_offered_function_with_object_arguments
                 assert_eq!(request["tools"], json!([expected]));
                 assert_eq!(
                     request["messages"],
-                    json!([{"role":"user","content":"Find a filter"}])
+                    json!([
+                        {"role":"system","content":"Rules"},
+                        {"role":"user","content":"Find a filter"}
+                    ])
                 );
                 let message = json!({"content":null,"tool_calls":calls});
                 let response = if openai {
                     json!({"choices":[{"message":message}]})
                 } else {
-                    json!({"message":message})
+                    json!({"message":message,"done":true})
                 };
                 write_model_reply(&mut stream, &response.to_string());
             }
         });
         let send = || {
-            model.reply_with_tools(
-                "Find a filter",
-                std::slice::from_ref(&tool),
-                &Cancellation::default(),
-            )
+            model
+                .conversation("Rules", vec![], "Find a filter", None)
+                .unwrap()
+                .reply(
+                    std::slice::from_ref(&tool),
+                    &Cancellation::default(),
+                    &mut |_| (),
+                )
         };
-        assert!(
-            matches!(send(),Ok(ModelReply::ToolCall{name,arguments,..}) if name=="search_skills" && arguments==json!({"query":"filter"}))
-        );
-        for _ in 0..3 {
+        for _ in 0..2 {
+            assert!(
+                matches!(send(),Ok(ModelReply::ToolCall{name,arguments,..}) if name=="search_skills" && arguments==json!({"query":"filter"}))
+            );
+        }
+        for _ in 0..2 {
             assert!(matches!(send(), Err(AssistantError::InvalidModelResponse)));
         }
         server.join().unwrap();
@@ -777,14 +823,14 @@ fn local_conversation_sends_reviewed_pairs_in_the_selected_protocol_only() {
         schema: json!({"type":"object"}),
         read_only: true,
     };
-    for protocol in [LocalModelProtocol::OpenAi, LocalModelProtocol::Ollama] {
+    for protocol in [ModelProtocol::OpenAi, ModelProtocol::Ollama] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let model = protocol
-            .model(listener.local_addr().unwrap(), "fixture")
+        let model = model(protocol, listener.local_addr().unwrap());
+        let mut chat = model
+            .conversation("Rules", vec![], "Check tempo", None)
             .unwrap();
-        let mut chat = model.conversation("Check tempo").unwrap();
         let server = thread::spawn(move || {
-            let openai = protocol == LocalModelProtocol::OpenAi;
+            let openai = protocol == ModelProtocol::OpenAi;
             let mut requests = vec![];
             for message in [
                 json!({"tool_calls":[{"id":"call_xyz","type":"function","function":{"name":"get_transport","arguments":{}}}]}),
@@ -803,7 +849,7 @@ fn local_conversation_sends_reviewed_pairs_in_the_selected_protocol_only() {
                 let reply = if openai {
                     json!({"choices":[{"message":message}]})
                 } else {
-                    json!({"message":message})
+                    json!({"message":message,"done":true})
                 };
                 write_model_reply(&mut stream, &reply.to_string());
             }
@@ -815,7 +861,7 @@ fn local_conversation_sends_reviewed_pairs_in_the_selected_protocol_only() {
             id,
             name,
             arguments,
-        } = chat.reply(tools, &cancel).unwrap()
+        } = chat.reply(tools, &cancel, &mut |_| ()).unwrap()
         else {
             panic!()
         };
@@ -824,11 +870,11 @@ fn local_conversation_sends_reviewed_pairs_in_the_selected_protocol_only() {
         let cancelled = Cancellation::default();
         cancelled.cancel();
         assert!(matches!(
-            chat.reply(tools, &cancelled),
+            chat.reply(tools, &cancelled, &mut |_| ()),
             Err(AssistantError::Cancelled)
         ));
         assert!(
-            matches!(chat.reply(tools, &cancel).unwrap(), ModelReply::Text(t) if t == "Tempo confirmed")
+            matches!(chat.reply(tools, &cancel, &mut |_| ()).unwrap(), ModelReply::Text(t) if t == "Tempo confirmed")
         );
         assert_eq!(
             model.reply("Fresh request", &cancel).unwrap(),
@@ -837,7 +883,10 @@ fn local_conversation_sends_reviewed_pairs_in_the_selected_protocol_only() {
         let requests = server.join().unwrap();
         assert_eq!(
             requests[0]["messages"],
-            json!([{"role":"user","content":"Check tempo"}])
+            json!([
+                {"role":"system","content":"Rules"},
+                {"role":"user","content":"Check tempo"}
+            ])
         );
         assert_eq!(
             requests[2]["messages"],
@@ -846,26 +895,29 @@ fn local_conversation_sends_reviewed_pairs_in_the_selected_protocol_only() {
         let sent = &requests[1]["messages"];
         assert_eq!(sent, &json!(chat.messages()));
         assert_eq!(sent[0], requests[0]["messages"][0]);
-        assert_eq!(sent[1]["role"], "assistant");
-        let call = &sent[1]["tool_calls"][0];
+        assert_eq!(sent[1], requests[0]["messages"][1]);
+        assert_eq!(sent[2]["role"], "assistant");
+        let call = &sent[2]["tool_calls"][0];
         assert_eq!(call["function"]["name"], "get_transport");
-        assert_eq!(sent[2]["role"], "tool");
-        assert_eq!(sent[2]["content"], r#"{"bpm":123}"#);
-        if protocol == LocalModelProtocol::OpenAi {
+        assert_eq!(sent[3]["role"], "tool");
+        assert_eq!(sent[3]["content"], r#"{"bpm":123}"#);
+        if protocol == ModelProtocol::OpenAi {
             assert_eq!(call["function"]["arguments"], "{}");
             assert_eq!(call["id"], "call_xyz");
-            assert_eq!(sent[2]["tool_call_id"], "call_xyz");
+            assert_eq!(sent[3]["tool_call_id"], "call_xyz");
         } else {
             assert_eq!(call["function"]["arguments"], json!({}));
-            assert_eq!(sent[2]["tool_name"], "get_transport");
+            assert_eq!(sent[3]["tool_name"], "get_transport");
         }
     }
 }
 
 #[test]
 fn bounded_conversation_keeps_whole_pairs_and_never_resets_the_step_limit() {
-    let model = LocalModel::openai_compatible("127.0.0.1:1".parse().unwrap(), "fixture").unwrap();
-    let mut chat = model.conversation("Read state").unwrap();
+    let model = model(ModelProtocol::OpenAi, "127.0.0.1:1".parse().unwrap());
+    let mut chat = model
+        .conversation("Rules", vec![], "Read state", None)
+        .unwrap();
     for index in 0..25 {
         chat.push_result(
             None,
@@ -881,11 +933,12 @@ fn bounded_conversation_keeps_whole_pairs_and_never_resets_the_step_limit() {
         Err(AssistantError::Limit(_))
     ));
     assert!(serde_json::to_vec(chat.messages()).unwrap().len() <= 64 * 1024);
-    assert_eq!(chat.messages()[0]["content"], "Read state");
+    assert_eq!(chat.messages()[0]["content"], "Rules");
+    assert_eq!(chat.messages()[1]["content"], "Read state");
     let last = chat.messages().last().unwrap();
     assert_eq!(last["tool_call_id"], "call_25");
     assert!(last["content"].as_str().unwrap().ends_with("… (cut)"));
-    for pair in chat.messages()[1..].chunks(2) {
+    for pair in chat.messages()[2..].chunks(2) {
         assert_eq!(pair[0]["tool_calls"][0]["id"], pair[1]["tool_call_id"]);
     }
 }
