@@ -13,6 +13,7 @@ use super::{SelectedClip, array, numeric_edit};
 use crate::theme::*;
 
 pub(super) mod controller;
+mod expression;
 mod range_move;
 pub(super) mod rows;
 mod segment;

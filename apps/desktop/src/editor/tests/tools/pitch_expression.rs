@@ -478,3 +478,87 @@ fn notes_lilt_discards_a_pending_result_after_a_note_edit() {
     roll.undo();
     assert_eq!(roll.notes(0)[0], before);
 }
+
+#[test]
+fn mpe_bend_and_pressure_are_drawn_in_note_time_and_semitones() {
+    let mut roll = Roll::with_note_fixture(false, |notes| {
+        notes[0]["mpe"]["bend"] = json!([0.25, -1., 0.75, 2.]);
+    });
+    let note = roll.reference;
+    let expected = [
+        roll.at(0.5, 59),
+        roll.at(0.75, 59),
+        roll.at(1.25, 62),
+        roll.at(1.5, 62),
+    ];
+    for selected in [false, true] {
+        if selected {
+            roll.click(note.center(), Modifiers::NONE);
+            roll.click(roll.at(3., 62), Modifiers::SHIFT);
+        }
+        let frame = roll.frame(Vec::new()).0;
+        for color in if selected {
+            vec![AMBER, BASE]
+        } else {
+            vec![INK]
+        } {
+            assert!(frame.shapes.iter().any(|shape| matches!(&shape.shape,
+                Shape::Path(path) if path.stroke.color == egui::epaint::ColorMode::Solid(color)
+                    && path.points.len() == expected.len()
+                    && path.points.iter().zip(expected).all(|(actual, point)| actual.distance(point) < 0.1)
+                    && (color != BASE || shape.clip_rect == note)
+            )), "missing bend over note, selected = {selected}");
+        }
+        let shade = frame
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                Shape::Mesh(mesh) if mesh.calc_bounds().intersects(note) => Some(mesh),
+                _ => None,
+            })
+            .expect("pressure shade");
+        for (beat, value) in [(0.5, 0.4), (0.75, 0.4), (1.25, 0.6), (1.5, 0.6)] {
+            let top = pos2(
+                roll.at(beat, 60).x,
+                note.bottom() - value * (note.height() - 1.),
+            );
+            assert!(shade.vertices.iter().any(|v| v.pos.distance(top) < 0.1));
+        }
+    }
+}
+
+#[test]
+fn mpe_short_notes_hold_a_single_value_across_the_visible_note_width_under_load() {
+    let mut roll = Roll::with_note_fixture(false, |notes| {
+        *notes = Value::Array(
+            (0..10_000)
+                .map(|i| {
+                    json!({
+                        "pitch": 60 - i % 6, "start": (i / 6) as f64 * 0.002, "length": 0.001,
+                        "velocity": 0.7, "mpe": {"bend": [0.0005, 0.25], "pressure": [0., 0.6]}
+                    })
+                })
+                .collect(),
+        );
+    });
+    let (frame, edits) = roll.frame(vec![]);
+    assert!(edits.is_empty());
+    let bends = frame
+        .shapes
+        .iter()
+        .filter(|shape| {
+            matches!(&shape.shape,
+                Shape::Path(line) if line.stroke.color == egui::epaint::ColorMode::Solid(INK)
+                    && (line.points.last().unwrap().x - line.points[0].x - 3.).abs() < 0.01
+                    && line.points.iter().all(|point| point.y == line.points[0].y)
+            )
+        })
+        .count();
+    assert_eq!(bends, 10_000);
+    let primitives = roll.ctx.tessellate(frame.shapes, frame.pixels_per_point);
+    assert!(primitives.iter().all(|p| match &p.primitive {
+        egui::epaint::Primitive::Mesh(mesh) =>
+            mesh.is_valid() && mesh.vertices.iter().all(|v| v.pos.is_finite()),
+        _ => true,
+    }));
+}

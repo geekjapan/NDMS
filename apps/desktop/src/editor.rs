@@ -1955,6 +1955,14 @@ impl Editor {
                     color
                 },
             );
+            if let Some(note) = clips.active.note(index) {
+                clip_set::VisibleNote {
+                    note,
+                    offset: 0.,
+                    rect,
+                }
+                .paint_expression(&body, grid, selected);
+            }
             if art_id != 0 && articulation.is_none() {
                 body.circle_filled(rect.left_center() + vec2(5.0, 0.0), 2.5, DANGER);
             }

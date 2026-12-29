@@ -1851,6 +1851,7 @@ impl Editor {
                     tone
                 },
             );
+            shown.paint_expression(painter, grid, selected);
             if !clip.locked && art_id != 0 && entry.is_none() {
                 painter.circle_filled(shown.rect.left_center() + vec2(5.0, 0.0), 2.5, DANGER);
             }
