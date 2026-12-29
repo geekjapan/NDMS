@@ -79,7 +79,7 @@ fn f0035_saved_exclusive_output_reopens_at_launch_with_a_new_project_and_on_play
     let launches = with_saved_exclusive(Some(DEVICE));
     let mut app = launches.start();
     let settings = request(Some(DEVICE));
-    assert_eq!(exclusive(), [settings.clone()]);
+    assert_eq!(exclusive(), std::slice::from_ref(&settings));
     assert!(is_exclusive(&app) && app.playback.output.is_some());
     assert!(!app.playback.playing && app.playback.mapped_output.is_none());
     assert_eq!(notice(&app), "");
@@ -187,7 +187,7 @@ fn f0035_missing_exclusive_device_plays_shared_on_the_default_and_then_silently(
         });
         let app = launches.start();
         let settings = request(Some(DEVICE));
-        assert_eq!(exclusive(), [settings.clone()]);
+        assert_eq!(exclusive(), std::slice::from_ref(&settings));
         assert_eq!(shared(), [settings, OutputSettings::default()]);
         assert!(app.playback.output.is_some());
         assert_eq!(
