@@ -111,8 +111,49 @@ pub(super) const FUNCTIONS: &[Function] = &[
     button("transport.metronome", "Metronome", "Transport", Metronome),
     button("file.save", "Save project", "File", Save),
     button("transport.tapTempo", "Tap tempo", "Transport", TapTempo),
+    button(
+        "view.arrangement",
+        "Show Arrangement",
+        "View",
+        ShowView(crate::View::Arrangement),
+    ),
+    button(
+        "view.session",
+        "Show Session",
+        "View",
+        ShowView(crate::View::Session),
+    ),
+    button(
+        "view.modular",
+        "Show Modular",
+        "View",
+        ShowView(crate::View::Modular),
+    ),
+    button("view.showPlayhead", "Show playhead", "View", ShowPlayhead),
+    button("prefs.audio", "Audio settings", "Settings", AudioSettings),
+    button(
+        "prefs.shortcuts",
+        "Shortcut settings",
+        "Settings",
+        ShortcutSettings,
+    ),
     button("jog", "Jog wheel", "Navigation", Jog(0)),
 ];
+
+impl Action {
+    pub(in crate::midi_monitor) fn palette_command(
+        self,
+    ) -> Option<crate::palette::StandardCommand> {
+        use crate::palette::StandardCommand;
+        match self {
+            ShowView(view) => Some(StandardCommand::ShowView(view)),
+            ShowPlayhead => Some(StandardCommand::ShowPlayhead),
+            AudioSettings => Some(StandardCommand::AudioSettings),
+            ShortcutSettings => Some(StandardCommand::ShortcutSettings),
+            _ => None,
+        }
+    }
+}
 
 pub(super) fn function(role: Role) -> Option<Function> {
     FUNCTIONS.iter().find(|f| f.role == role).copied()
@@ -203,6 +244,35 @@ mod tests {
         profiles::{Catalog, Runtime, parse},
     };
     use serde_json::json;
+
+    #[test]
+    fn f1055_controller_palette_views_obey_desktop_focus_and_leave_history_untouched() {
+        let (mut app, ctx) = keylab_for_test(json!({"formatVersion":39,"tracks":[{"type":0}]}));
+        let stamp = app.workspace.as_ref().unwrap().session.stamp();
+        for (id, expected) in [
+            ("view.session", crate::View::Session),
+            ("view.arrangement", crate::View::Arrangement),
+        ] {
+            let entry = json!({"role":"command", "command":id});
+            let Some(Role::Action(action)) = read(&entry) else {
+                panic!("missing {id}")
+            };
+            let before = app.view;
+            for focused in [false, true] {
+                let _ = ctx.run(
+                    eframe::egui::RawInput {
+                        focused,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        app.dispatch_profile_action(ctx, action);
+                    },
+                );
+                assert_eq!(app.view, if focused { expected } else { before });
+                assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), stamp);
+            }
+        }
+    }
 
     #[test]
     fn f1055_paired_encoder_handles_deltas_limits_and_untrusted_profiles() {

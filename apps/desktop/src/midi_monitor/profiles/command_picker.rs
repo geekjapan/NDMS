@@ -128,7 +128,15 @@ mod tests {
                     .iter()
                     .any(|f| f.role == Role::Action(ProfileAction::ToggleSlot))
             );
-            assert!(commands.iter().all(|f| f.category == "Session"));
+            if query == "session" {
+                assert!(
+                    commands
+                        .iter()
+                        .any(|f| f.category == "View" && f.id == "view.session")
+                );
+            } else {
+                assert!(commands.iter().all(|f| f.category == "Session"));
+            }
         }
     }
 }

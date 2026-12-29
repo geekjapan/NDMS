@@ -1020,6 +1020,10 @@ impl crate::Desktop {
         let Some(workspace) = &self.workspace else {
             return;
         };
+        if let Some(command) = action.palette_command() {
+            self.run_palette_command(command, workspace.session.stamp(), self.palette_host, ctx);
+            return;
+        }
         if self.view == View::Session {
             self.studio.follow_clip_revision(&workspace.session);
         }

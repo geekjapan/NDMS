@@ -90,6 +90,10 @@ pub(crate) enum ProfileAction {
     StopTrack,
     StopAll,
     Save,
+    ShowView(crate::View),
+    ShowPlayhead,
+    AudioSettings,
+    ShortcutSettings,
     Steps(functions::Pair, i8),
 }
 
