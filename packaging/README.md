@@ -156,6 +156,47 @@ python3 -B tools/package/check_rollup.py --check-builds "$tag" \
 - `--check-builds` は 6 件の `--check-local` の成功、同一の書庫、現在のコミット、ロック、対象別のビルド引数、5 本の実行ファイルの記録、候補タグと埋め込み文書を照合する。Linux は両 CPU で GLIBC の判定も求める。`--all-targets` で依存を解決しただけの構成は未提出のまま。
 - 終了コードは全対象の合格で 0、不一致で 1、未提出だけなら 2。実際の配布形式、実機、告知のレビューと公開可否は別に確認する。`publication_status` は `UNRESOLVED` のまま。
 
+## 6 対象をまとめて組み立て、リリースの下書きを作る
+
+`release.py` は、書庫の作成、各対象の `package.py build`、`check_distribution.py --check-local`、6 件の集計を続けて行う。どこにも送信せず、Git のタグも作らない。変更をコミットしたチェックアウトで実行する。
+
+```sh
+python3 -B tools/package/release.py v0.1.0 "$out" \
+  --sysroot x86_64-unknown-linux-gnu "$SYSROOT" \
+  --appimage-runtime x86_64-unknown-linux-gnu /path/to/runtime-x86_64
+```
+
+DMG は macOS、MSVC のビルドは Windows が要るので、**1 台で 6 件はそろわない。** 作れない対象は、足りないものを示して `NOT RUN` にする。残りは次の順で足す。
+
+1. 最初の環境で上のコマンドを実行する。
+2. `$out/source` を次の環境の新しい出力先へ写し、同じコミットで同じコマンドを実行する。全環境が同じ書庫からビルドする。
+3. 各環境の `<対象>` フォルダーを 1 つの出力先に集め、もう一度実行する。完成した対象は作り直さず、記録と照合する。
+
+終了コードは、6 件の合格で 0、失敗か不一致で 1、未実行が残れば 2。結果は `$out/report.json`、各ビルドの出力は `$out/<対象>.log` に残る。失敗した対象のフォルダーは調べるために残すので、直した後に自分で消す。
+
+6 件が合格したときだけ、`$out/draft` に次を書く。
+
+| ファイル | 内容 |
+| --- | --- |
+| `body.md` | `docs/release-notes/<版>.en.md` の本文。リポジトリ内のファイルへの相対リンクだけを、タグの GitHub の URL に直す |
+| `release.json` | タグ、コミット、題名、下書きの指定、添付ファイルの名前、大きさ、SHA-256 |
+| 配布物と `SHA256SUMS` | 配布物 6 件と、macOS の 2 件の署名記録。署名記録は `NDMS-<版>-<対象>.artifact.json` とし、アプリ内の更新も対象ごとの名前で探す |
+
+写したフォルダーの記録は、その環境で控えた SHA-256 と比べてから使う。
+
+### GitHub Actions で動かす前に決めること
+
+[release.yml](../tools/package/release.yml) は、同じ道具を 4 種類の環境で動かす雛形。`tools/perf/ci.yml` と同じく、このリポジトリではまだ有効にしていない。GitHub で実行したこともない。使うときは `.github/workflows/release.yml` にコピーし、手で開始する。タグで始める設定と、下書きを Releases へ送る手順は入れていない。
+
+次は公開と課金に関わるため、利用者が決める。
+
+- macOS、Windows、Arm64 の実行環境を使うか。非公開のリポジトリでは、実行時間と保存容量に課金される場合がある。
+- `vX.Y.Z` のタグで始めるか、手で始めるままにするか。
+- 下書きを誰がどう送るか。自動にするなら、その 1 ジョブだけに `contents: write` を与える。公開は人が行う。
+- Developer ID の署名と公証、Windows のコード署名を行うか。証明書の置き場所と費用も決める。
+- 使う `appimagetool` と AppImage ランタイム。告知を確認したものの URL と SHA-256 を、リポジトリ変数 `APPIMAGE_TOOLS` に CPU ごとの `tool_url`、`tool_sha256`、`runtime_url`、`runtime_sha256` として入れる。
+- Linux Arm64 の glibc 2.28 以前の sysroot。用意するスクリプトは x86_64 用だけなので、雛形のままでは Arm64 が glibc の検査で止まる見込み。
+
 ## ソースを同梱するビルド
 
 配布物に対応するプロジェクトのソースを残す場合は、ビルド対象を Git にコミットし、実行ファイルのディレクトリを省いて `--from-source` を指定する。次は Mac の例。
@@ -211,13 +252,38 @@ python3 -B tools/package/package.py verify aarch64-apple-darwin "$mounted_app" \
 
 以下の `check_project.py` と `check_distribution.py` も、署名済みアプリを指定するときは末尾に同じ `--signed-artifact "$receipt" "$receipt_sha256"` を加える。両ツールは `package.json` の SHA-256 も照合する。ローカル更新用の `update.py` は署名前の配置に限る。
 
-Windows の例は PowerShell で実行する。新規ユーザー向けのセットアップを組み立て、7-Zip で一時フォルダーに展開して内容を確認する。セットアップは現在のユーザーのローカルアプリ領域にインストールし、既存ファイルがあると中止する。インストール動作は実機で確認する。[7-Zip の対応形式](https://www.7-zip.org/)
+Windows の例は PowerShell で実行する。セットアップを組み立て、7-Zip で一時フォルダーに展開して内容を確認する。導入、版の更新、削除の動作は[実機で確認する](#windows-のセットアップを実機で確認する)。[7-Zip の対応形式](https://www.7-zip.org/)
 
 ```powershell
 $packageDir = Join-Path ([System.IO.Path]::GetTempPath()) ("ndms-" + [guid]::NewGuid())
 python tools/package/package.py build x86_64-pc-windows-msvc target/x86_64-pc-windows-msvc/release $packageDir
 python tools/package/package.py verify x86_64-pc-windows-msvc (Join-Path $packageDir NDMS) --smoke
 ```
+
+### Windows のセットアップが扱うファイル
+
+セットアップは現在のユーザーの `%LOCALAPPDATA%\Programs\NDMS` に導入する。`package.py` はステージの全ファイル名を `windows_setup.py` で一覧にし、`ndms.nsi` がその一覧で導入と削除の両方を行う。フォルダーの中をまとめて消す命令は使わない。
+
+- **更新**では、前の版の `Uninstall.exe` が自分の置いたファイルを消し、その後に新しい版を置く。NDMS が動いていれば、何も変えずに中止する。途中で止まったときは、同じセットアップをもう一度実行する。
+- **削除**は Windows の設定にある「インストールされているアプリ」から行う。消すのは導入したファイル、セットアップが作ったショートカット、登録情報だけ。空でないフォルダーは残す。
+- 曲、設定、自動保存、録音の復旧用の記録には、更新でも削除でも触れない。導入先に利用者が置いたファイルも残す。新しい版が同じ名前のファイルを置く場合は、利用者のファイルの末尾に `.ndms-kept` を付けて残す。
+- `Uninstall.exe` がない導入先は、どのファイルが NDMS のものか分からないため、何も変えずに中止する。この変更より前のセットアップで導入した版が当たる。必要なファイルを移してから、フォルダーを手で消す。
+- アプリ内の更新は、新しい版の `Uninstall.exe` も一緒に入れ替える。`.ndms-update-*\previous` に残る旧版は、セットアップでは消えない。
+
+`tools/package/test_windows_setup.py` は `ndms.nsi` を読み、一時フォルダーの中で導入、更新、削除の流れをたどる。使っている NSIS の命令だけを真似た模型なので、`makensis` での組み立てと実機の確認を置き換えるものではない。Linux に wine64、`makensis`、X11 の画面があれば、`packaging/windows/test_setup.py` と `test_update.py` が実際のセットアップを動かす。
+
+### Windows のセットアップを実機で確認する
+
+x64 と Arm64 のそれぞれで、試験用の Windows ユーザーを使う。古い版と新しい版のセットアップを 1 つずつ用意する。
+
+1. 古い版を導入する。スタートメニューから起動し、曲を保存する。設定を 1 つ変え、短い録音をする。
+2. `%LOCALAPPDATA%\Programs\NDMS\licenses` に `my-note.txt` を置く。曲、設定、録音の各フォルダーと `my-note.txt` の SHA-256 を控える。場所は設定の「Where NDMS keeps its files」で分かる。
+3. NDMS を起動したまま、新しい版のセットアップを実行する。動作中と表示して中止し、古い版がそのまま使えることを確かめる。
+4. NDMS を終了し、新しい版を導入する。`ndms.exe --version` が新しい版を返すこと、古い版だけにあったファイルがないこと、手順 2 の値が変わらないことを確かめる。曲を開き、設定と録音が残っていることも見る。
+5. アプリ内の更新でさらに新しい版へ切り替え、もう一度起動する。`Uninstall.exe` があることを確かめる。
+6. NDMS を起動したまま「インストールされているアプリ」から削除する。中止することを確かめる。終了してから、もう一度削除する。
+7. 導入先に `licenses\my-note.txt` だけが残り、ショートカットと「インストールされているアプリ」の行が消えたことを確かめる。手順 2 の値をもう一度比べる。
+8. 新しい版を導入し直し、前の曲と設定で起動することを確かめる。
 
 Linux は利用するディストリビューションのランタイムを前提とする。`package.json` で ELF のリンク先と要求される最大の GLIBC、GLIBCXX、CXXABI シンボル版を確認する。GUI の EGL/OpenGL、X11/Wayland、xdg-desktop-portal、音声の ALSA など、実機で必要になる構成は各環境で確認する。AppImage には対象 CPU の type-2 ランタイムを指定する。埋め込んだ SquashFS を展開して内容を確認し、ランタイムの SHA-256 を記録する。[AppDir 仕様](https://docs.appimage.org/reference/appdir.html)・[appimagetool の引数](https://github.com/AppImage/appimagetool#usage)
 
