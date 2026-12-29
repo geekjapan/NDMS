@@ -7,6 +7,10 @@ use serde_json::Value;
 
 use super::Playback;
 
+/// How much of an internal bus waits for a window that hangs. Nota ea4778c2 queues 2^17 frames,
+/// 2.7 s at 48 kHz (model/EngineTypes.h 102). Later frames are lost and read as silence.
+const BUS_QUEUE_FRAMES: usize = 1 << 17;
+
 #[derive(Clone, Copy)]
 pub(crate) struct SlotCountIn {
     meter: ndms_transport::MeterMarker,
@@ -241,7 +245,7 @@ impl Playback {
             return Err("Wait for playback to stop before recording an internal bus.".into());
         }
         let capture = control
-            .start_bus_capture(stamp, node, 32_768)
+            .start_bus_capture(stamp, node, BUS_QUEUE_FRAMES)
             .map_err(|error| error.to_string())?;
         Ok((output.sample_rate(), capture))
     }
@@ -289,7 +293,7 @@ impl Playback {
             .ok_or("The playback recording clock is unavailable.")?
             .arm_rolling_take(
                 plan.stamp,
-                bus.map(|node| (node, 32_768)),
+                bus.map(|node| (node, BUS_QUEUE_FRAMES)),
                 plan.clock.clone(),
                 plan.retake_frame,
                 follow_session,

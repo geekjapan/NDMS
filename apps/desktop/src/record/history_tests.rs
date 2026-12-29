@@ -637,7 +637,7 @@ impl LiveTake {
         };
         assert_eq!(review.report.problem, None);
         let audio = &review.recording.takes()[0].audio[0];
-        assert_eq!(audio.missing_frames, 0);
+        assert_eq!((audio.missing_frames, review.report.bus_dropped), (0, 0));
         ndms_media::Audio::read(&audio.path).unwrap().frames
     }
 }

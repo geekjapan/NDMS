@@ -4,6 +4,7 @@
 // the edited project.
 
 use super::live_midi::tests::event;
+use super::stepped::SteppedClock;
 use super::tapped_tempo_tests::{RATE, manifest, open, session, synthetic_midi};
 use super::*;
 use ndms_media::Audio;
@@ -1232,4 +1233,44 @@ fn a_take_of_hosted_plugins_refuses_every_new_graph() {
     let beat = app.playback.recording_test_snapshot().session_beat;
     play_to(&mut app, &ctx, beat + 1.0);
     land(&mut app, &ctx);
+}
+
+/// Nota ea4778c2 queues 2^17 frames of an internal bus, which is 2.7 s at 48 kHz, so that a
+/// window may hang for that long (model/EngineTypes.h 102, render/RenderMainAudio.cpp 597).
+#[test]
+fn a_take_of_a_bus_keeps_every_frame_while_the_window_hangs() {
+    let ctx = Context::default();
+    let blocks = 5 * RATE as usize / 2 / 512;
+    let record = |blocks_per_tick: usize| {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = open(
+            bus_project(tmp.path(), json!({"bpm":120})),
+            &ctx,
+            tmp.path(),
+        );
+        let mut clock = SteppedClock::connect(&mut app);
+        app.playback.play_recording_test_clock();
+        clock.run_until(&mut app, "playback", |app| {
+            tick(app, &ctx);
+            app.playback.recording_test_snapshot().position > 0
+        });
+        app.recording_action(RecordingAction::Start, &ctx);
+        clock.run_until(&mut app, "the take", |app| {
+            tick(app, &ctx);
+            !capture(app).rolling_waiting()
+        });
+        for _ in 0..blocks / blocks_per_tick {
+            clock.render(blocks_per_tick);
+            tick(&mut app, &ctx);
+        }
+        app.recording_action(RecordingAction::Stop, &ctx);
+        clock.run_until(&mut app, "the landed take", |app| {
+            tick(app, &ctx);
+            !app.recording.capturing()
+        });
+        recorded(&app)
+    };
+    let hung = record(blocks);
+    assert!(hung.1.len() >= blocks * 512);
+    assert_same_samples(&hung, &record(1));
 }
