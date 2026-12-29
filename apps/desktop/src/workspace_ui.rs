@@ -4301,7 +4301,7 @@ fn inspect_issues(ui: &mut Ui, workspace: &Workspace, hosted_ready: bool, langua
         }
         Some(Ok(_)) => {}
     }
-    for warning in &workspace.song.warnings {
+    for warning in (workspace.song.warnings.iter()).chain(&workspace.assets.damaged.notices) {
         ui.label(
             RichText::new(language.text(warning))
                 .size(12.0)

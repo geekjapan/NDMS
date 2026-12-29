@@ -119,6 +119,11 @@ impl ParallelOfflineRenderer {
         self.renderer.duration_frames()
     }
 
+    /// See [`Renderer::damaged_devices`].
+    pub fn damaged_devices(&self) -> &[String] {
+        self.renderer.damaged_devices()
+    }
+
     pub fn seek(&mut self, frame: u64) {
         self.renderer.seek(frame);
     }

@@ -24,10 +24,9 @@ use crate::{
 };
 
 use super::{
-    code, field, get, instrument::install_instrument, node, position, read_effect_state, read_instrument_state,
-    read_native_state_with_limit,
-    remap, validate_builtin_instrument_replacement, validate_sidechain_capacity,
-    validate_sidechain_part,
+    code, field, get, instrument::install_instrument, node, position, read_effect_state,
+    read_instrument_state, read_native_state_with_limit, remap,
+    validate_builtin_instrument_replacement, validate_sidechain_capacity, validate_sidechain_part,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

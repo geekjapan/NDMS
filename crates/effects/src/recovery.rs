@@ -116,11 +116,9 @@ fn strata(bytes: &[u8]) -> Option<Vec<u8>> {
     let (table, pcm) = input.split_at(layers * LAYER);
     let whole = |frames: usize| layers * frames * FRAME;
     let layer_is_valid = |layer: &[u8]| {
-        let [muted, status] = [&layer[4..8], &layer[8..]]
-            .map(|bytes| i32::from_le_bytes(bytes.try_into().unwrap()));
-        sample(&layer[..4]).is_finite()
-            && (0..=1).contains(&muted)
-            && (0..=2).contains(&status)
+        let [muted, status] =
+            [&layer[4..8], &layer[8..]].map(|bytes| i32::from_le_bytes(bytes.try_into().unwrap()));
+        sample(&layer[..4]).is_finite() && (0..=1).contains(&muted) && (0..=2).contains(&status)
     };
     if version == 1
         && rate > 0

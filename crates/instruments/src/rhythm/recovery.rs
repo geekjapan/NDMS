@@ -198,7 +198,9 @@ impl Extras {
                 .map_or(0, Vec::len) as i32
         };
         (0..8).contains(&knob)
-            && [4, 5].iter().all(|&i| f32::from_le_bytes(word(i)).is_finite())
+            && [4, 5]
+                .iter()
+                .all(|&i| f32::from_le_bytes(word(i)).is_finite())
             && if device < 0 {
                 (0..MACRO as i32).contains(&parameter)
             } else {
@@ -224,7 +226,13 @@ impl Extras {
         for name in &self.names {
             put_text(&mut bytes, name);
         }
-        if states && self.chains.iter().flatten().any(|effect| !effect.state.is_empty()) {
+        if states
+            && self
+                .chains
+                .iter()
+                .flatten()
+                .any(|effect| !effect.state.is_empty())
+        {
             bytes.extend(b"RDS1");
             for effect in self.chains.iter().flatten() {
                 put_text(&mut bytes, &effect.state);

@@ -83,6 +83,46 @@ fn unreadable_meter_markers_warn_and_use_the_base_signature() {
 }
 
 #[test]
+fn a_render_names_the_devices_with_damaged_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("song.nota");
+    fs::create_dir_all(source.join("plugin-states")).unwrap();
+    fs::write(source.join("plugin-states/a.bin"), [0xa5; 7]).unwrap();
+    fs::create_dir(source.join("samples")).unwrap();
+    let pcm = [0x10_u8; 9600];
+    let mut wav = b"RIFF\x00\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00".to_vec();
+    wav[4..8].copy_from_slice(&(36 + pcm.len() as u32).to_le_bytes());
+    wav.extend(48_000_u32.to_le_bytes());
+    wav.extend(96_000_u32.to_le_bytes());
+    wav.extend(b"\x02\x00\x10\x00data");
+    wav.extend((pcm.len() as u32).to_le_bytes());
+    wav.extend(pcm);
+    fs::write(source.join("samples/a.wav"), wav).unwrap();
+    let clips = json!([{"sample":"samples/a.wav","startBeat":0}]);
+    let project = json!({"formatVersion":39,"tracks":[
+        {"type":0,"name":"Lead","audioClips":clips,
+            "devices":[{"builtinKind":15,"state":"plugin-states/a.bin"}]},
+        {"type":0,"audioClips":clips}]});
+    fs::write(source.join("project.json"), project.to_string()).unwrap();
+    for workers in [None, Some("2")] {
+        let output = dir.path().join(format!("{}.wav", workers.is_some()));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ndms"));
+        command.arg("render").arg(&source).arg(&output);
+        command.args(["--rate", "48000", "--frames", "4800"]);
+        command.args(
+            workers
+                .map(|count| ["--workers", count])
+                .into_iter()
+                .flatten(),
+        );
+        let warnings = success(&mut command)["warnings"].clone();
+        assert_eq!(warnings.as_array().unwrap().len(), 1, "{warnings}");
+        let warning = warnings[0].as_str().unwrap();
+        assert!(warning.starts_with("Track 1 \"Lead\": part of the recorded sound in Strata"));
+    }
+}
+
+#[test]
 fn three_block_sizes_match_all_reference_samples() {
     let dir = tempfile::tempdir().unwrap();
     let expected = include_bytes!("../../../tests/reference/offline128.f32le");

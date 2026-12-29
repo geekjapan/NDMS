@@ -3,6 +3,7 @@
 mod analysis;
 mod edit;
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
@@ -310,9 +311,12 @@ fn main() -> Result<()> {
             } else {
                 StreamingPolicy::Memory
             };
+            let damaged = std::cell::RefCell::new(BTreeSet::new());
+            let note = |notices: &[String]| damaged.borrow_mut().extend(notices.iter().cloned());
             let prepare = |doc: &ProjectDocument, rate| {
-                Renderer::prepare_with_streaming(doc, rate, policy)
-                    .map_err(ndms_export::ExportError::from)
+                let renderer = Renderer::prepare_with_streaming(doc, rate, policy)?;
+                note(renderer.damaged_devices());
+                Ok::<_, ndms_export::ExportError>(renderer)
             };
             let range = match frames {
                 Some(count) => {
@@ -353,11 +357,10 @@ fn main() -> Result<()> {
             let cancel = AtomicBool::new(false);
             let report = if let Some(count) = workers {
                 export_mix_with_renderer(&doc, &output, &options, &cancel, |doc, rate| {
-                    Ok(ParallelOfflineRenderer::prepare(
-                        doc,
-                        rate,
-                        usize::from(count),
-                    )?)
+                    let count = usize::from(count);
+                    let renderer = ParallelOfflineRenderer::prepare(doc, rate, count)?;
+                    note(renderer.damaged_devices());
+                    Ok(renderer)
                 })
             } else if stems {
                 export_stems_with_renderer(&doc, &output, &options, &cancel, prepare)
@@ -365,9 +368,11 @@ fn main() -> Result<()> {
                 export_mix_with_renderer(&doc, &output, &options, &cancel, prepare)
             }
             .with_context(|| format!("could not create {}", output.display()))?;
+            let mut warnings = warnings(&doc);
+            warnings.extend(damaged.into_inner());
             json!({
                 "frames":report.frames, "start_frame":start_frame, "sample_rate":rate,
-                "channels":2, "block_size":block_size, "warnings":warnings(&doc),
+                "channels":2, "block_size":block_size, "warnings":warnings,
                 "gain":report.gain, "files":report.files,
             })
         }

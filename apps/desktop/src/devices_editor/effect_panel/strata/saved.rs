@@ -127,7 +127,10 @@ pub(super) fn prepare_mix(panel: &Panel<'_>, source: Source<'_>) -> Option<Prepa
     }
 }
 
-fn open(panel: &Panel<'_>, reference: &str) -> Option<LoopFile<BufReader<File>>> {
+trait Recording: Read + Seek + Send {}
+impl<T: Read + Seek + Send> Recording for T {}
+
+fn open(panel: &Panel<'_>, reference: &str) -> Option<LoopFile<Box<dyn Recording>>> {
     if !reference.replace('\\', "/").starts_with("plugin-states/") {
         return None;
     }
@@ -136,9 +139,16 @@ fn open(panel: &Panel<'_>, reference: &str) -> Option<LoopFile<BufReader<File>>>
         .document()
         .resolve_bundle_file(reference)
         .ok()?;
-    let file = File::open(path).ok()?;
+    let file = File::open(&path).ok()?;
     let size = file.metadata().ok()?.len();
-    LoopFile::new(BufReader::new(file), size)
+    LoopFile::new(Box::new(BufReader::new(file)) as Box<dyn Recording>, size).or_else(|| {
+        // A damaged loop shows the part that plays.
+        let limit = ndms_project::MAX_STATE_BYTES as u64;
+        let bytes = (size <= limit).then(|| std::fs::read(path).ok())??;
+        let readable = ndms_effects::recover_state(15, &bytes)?;
+        let size = readable.len() as u64;
+        LoopFile::new(Box::new(Cursor::new(readable)), size)
+    })
 }
 
 struct LoopFile<R> {

@@ -277,7 +277,8 @@ fn mosaic_cases() -> Vec<Case> {
     wrong_tag[0] = b'X';
     let mut trailing = whole.clone();
     trailing.extend(b"tail");
-    let mut path = b"mosaic 1\nfile samples:tone.wav\nfile samples:%FF.wav\nzone f=0 lm=1\n".to_vec();
+    let mut path =
+        b"mosaic 1\nfile samples:tone.wav\nfile samples:%FF.wav\nzone f=0 lm=1\n".to_vec();
     let damaged_path = mosaic(1, count, &values, path.len() as u32, &path);
     path.splice(31..52, []);
     vec![
@@ -382,8 +383,16 @@ fn chamber_cases() -> Vec<Case> {
         ("unknown tag", vec![0xa5; 64], Vec::new()),
         ("seven bytes", vec![0xa5; 7], Vec::new()),
         ("cut sound", whole[..whole.len() - 9].to_vec(), Vec::new()),
-        ("newer version", chamber(2, 1, 600, &response), whole.clone()),
-        ("presence flag", chamber(1, 9, 600, &response), whole.clone()),
+        (
+            "newer version",
+            chamber(2, 1, 600, &response),
+            whole.clone(),
+        ),
+        (
+            "presence flag",
+            chamber(1, 9, 600, &response),
+            whole.clone(),
+        ),
         ("bytes at the end", trailing, whole),
         (
             "not a number",
@@ -407,7 +416,9 @@ fn strata(header: [i32; 5], layers: &[(f32, i32, i32)], samples: &[f32]) -> Vec<
 /// Strata.cpp 371-423.
 fn strata_cases() -> Vec<Case> {
     let rate = RATE as i32;
-    let sound: Vec<f32> = (0..1_600).map(|i| ((i / 2) as f32 * 0.05).sin() * 0.3).collect();
+    let sound: Vec<f32> = (0..1_600)
+        .map(|i| ((i / 2) as f32 * 0.05).sin() * 0.3)
+        .collect();
     let layer = [(0.0, 0, 1)];
     let whole = strata([1, rate, 800, 1, 1], &layer, &sound);
     let mut half = sound.clone();
@@ -559,9 +570,7 @@ impl Bench {
             Place::Instrument => notes(json!({"kind":kind,"state":reference})),
             Place::Track => audio(json!([{"builtinKind":kind,"state":reference}])),
             Place::Master => audio(json!([])),
-            Place::InstrumentRack | Place::RackEffect => {
-                notes(json!({"kind":3,"state":reference}))
-            }
+            Place::InstrumentRack | Place::RackEffect => notes(json!({"kind":3,"state":reference})),
             Place::DrumRack => notes(json!({"kind":4,"state":reference})),
             Place::EffectRack => audio(json!([{"builtinKind":5,"state":reference}])),
         };
@@ -578,7 +587,13 @@ impl Bench {
     }
 
     /// Whether both songs sound the same, and what the damaged one says about its devices.
-    fn check(&self, place: Place, kind: i32, damaged: &[u8], readable: &[u8]) -> Result<(), String> {
+    fn check(
+        &self,
+        place: Place,
+        kind: i32,
+        damaged: &[u8],
+        readable: &[u8],
+    ) -> Result<(), String> {
         let render = |state| -> Result<_, String> {
             let doc = self.song(place, kind, state);
             let mut engine = Renderer::prepare(&doc, RATE).map_err(|error| error.to_string())?;

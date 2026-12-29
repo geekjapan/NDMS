@@ -103,5 +103,5 @@ pub(super) fn authored_effect(
     };
     let mut node = node.clone();
     node["bypassed"] = Value::Bool(false);
-    Effect::prepare_with_state(&node, state.as_deref(), rate, 128).ok()
+    Effect::prepare_saved(&node, state.as_deref(), rate, 128).ok()
 }

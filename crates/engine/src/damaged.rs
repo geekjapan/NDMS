@@ -49,17 +49,17 @@ pub(crate) fn notices(
                 _ => {}
             }
         }
-        strip(doc, effects, NodeId::Track(index), &owner, row, &mut notices);
+        strip(
+            doc,
+            effects,
+            NodeId::Track(index),
+            &owner,
+            row,
+            &mut notices,
+        );
     }
     let master = &manifest["master"];
-    strip(
-        doc,
-        effects,
-        NodeId::Master,
-        "Master",
-        master,
-        &mut notices,
-    );
+    strip(doc, effects, NodeId::Master, "Master", master, &mut notices);
     notices
 }
 
@@ -96,7 +96,10 @@ fn lacks_file(doc: &ProjectDocument, device: &Value) -> bool {
 
 /// The same labels as the project's own load warnings.
 fn track_label(track: &Value, index: usize) -> String {
-    match track["name"].as_str().filter(|name| !name.trim().is_empty()) {
+    match track["name"]
+        .as_str()
+        .filter(|name| !name.trim().is_empty())
+    {
         Some(name) => format!("Track {} {name:?}", index + 1),
         None => format!("Track {}", index + 1),
     }

@@ -962,6 +962,7 @@ pub struct Playback {
     slot_recording_started_transport: bool,
     pub peak: [f32; 2],
     pub error: Option<String>,
+    pub(crate) damaged: crate::song::DamagedDevices,
     pub preparing: bool,
     snapshot: Option<Snapshot>,
     graph_target: Option<GraphStamp>,
@@ -3211,6 +3212,7 @@ impl Playback {
             mut renderer,
             workers,
         } = graph;
+        self.damaged.update(renderer.damaged_devices());
         // A hosted attach inherits the live MIDI route at the callback boundary.
         if hosted_attach.is_some() {
             self.external_midi.inherit_clock(&mut renderer);

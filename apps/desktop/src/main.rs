@@ -219,6 +219,7 @@ impl Workspace {
 
     fn issue_count(&self) -> usize {
         self.song.warnings.len()
+            + self.assets.damaged.notices.len()
             + self.asset_issues()
             + usize::from(matches!(self.assets.validation, Some(Err(_))))
     }
@@ -5361,6 +5362,15 @@ impl Desktop {
             if let Some(result) = replacement {
                 self.device_editor.finish_custom_replacement(result);
             }
+        }
+        let damaged = self
+            .workspace
+            .as_mut()
+            .and_then(|workspace| workspace.assets.damaged.take_message());
+        if let Some(message) = damaged.or(self.playback.damaged.take_message())
+            && !self.notice.as_ref().is_some_and(|notice| notice.error)
+        {
+            self.status(message);
         }
         self.keep_scene_clock(ctx);
         if was_playing && !self.playback.playing {
