@@ -71,6 +71,8 @@ impl Target {
     }
 }
 
+pub(crate) type SampleSlots = Arc<[(u8, Vec<u8>)]>;
+
 pub(crate) enum Action {
     Inspect {
         stamp: Stamp,
@@ -107,7 +109,7 @@ pub(crate) enum Action {
         stamp: Stamp,
         device: Device,
         source: String,
-        samples: Arc<[(u8, Vec<u8>)]>,
+        samples: Option<SampleSlots>,
     },
     ReplaceLive(Box<ReplacementReview>),
     Revoke {
@@ -488,7 +490,7 @@ impl Approvals {
                 samples,
                 ..
             } => {
-                let review = self.review_replacement(session, device, &source, &samples)?;
+                let review = self.review_replacement(session, device, &source, samples)?;
                 Ok(Notice::ReplacementReviewed(Box::new(review)))
             }
             Action::ReplaceLive(..) => unreachable!("handled before dispatch"),

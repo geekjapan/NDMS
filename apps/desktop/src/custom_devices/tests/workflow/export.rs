@@ -126,9 +126,12 @@ fn f2402_custom_card_writes_saved_device_packages_that_import_as_untrusted_draft
             use base64::{Engine, engine::general_purpose::STANDARD};
             expected["samples"] = json!([fingerprint, "", fingerprint]);
             expected["sampleData"] = json!({ (&fingerprint): STANDARD.encode(&wav) });
-            assert_eq!(package.samples, [(0, wav.clone()), (2, wav.clone())]);
+            assert_eq!(
+                package.samples.unwrap(),
+                [(0, wav.clone()), (2, wav.clone())]
+            );
         } else {
-            assert!(package.samples.is_empty());
+            assert!(package.samples.is_none());
         }
         assert_eq!(json, expected);
         imported.click(label);
@@ -334,4 +337,65 @@ fn f2402_device_export_refuses_stale_missing_mismatched_and_occupied_inputs() {
     assert_eq!(session.stamp(), stamp);
     assert!(session.can_undo());
     assert!(!approvals.has_remembered());
+}
+
+#[test]
+fn f2402_package_replaces_all_sample_slots_but_source_edits_keep_them() {
+    use crate::custom_devices::Review;
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("Instrument.nota");
+    project(&path);
+    let file = temp.path().join("Import.notadevice");
+    let js = temp.path().join("Source.js");
+    let source = "const a = sample(); const b = sample(); export default device({kind:'instrument',voice:{process(){return [a.read(0), b.read(0)];}}});";
+    fs::write(&js, source).unwrap();
+    let wav = mono_wav();
+    let digest = ProgramDigest::of(&wav);
+    let original = *digest.as_bytes();
+    let mut package = json!({
+        "format":"nota.device","formatVersion":1,"id":"00000000-0000-4000-8000-000000000001",
+        "kind":"instrument","source":source,
+    });
+    for (input, expected) in [
+        (&js, [original, [0; 32]]),
+        (&file, [[0; 32]; 2]),
+        (&file, [[0; 32], original]),
+    ] {
+        let mut editor = Editor::open(&path);
+        let stage = DeviceKind::Instrument;
+        let target = device(editor.session(), stage);
+        let read = |editor: &Editor| Review::read(editor.session(), target).unwrap();
+        if expected[1] == original {
+            package["samples"] = json!(["", digest.to_string()]);
+            package["sampleData"] = json!({(digest.to_string()): STANDARD.encode(&wav)});
+        }
+        fs::write(&file, package.to_string()).unwrap();
+        editor.click("Custom Instrument");
+        editor.click("Inspect saved source");
+        editor.click("Edit source");
+        editor.click("Load DSP file into draft…");
+        editor.picked_file = Some(input.clone());
+        editor.frame(vec![]);
+        editor.click("Validate draft");
+        let before = editor.session().stamp();
+        editor.click("Save source");
+        assert_eq!(editor.session().stamp().revision, before.revision + 1);
+        assert_eq!(read(&editor).samples[..2], expected);
+        assert!(!editor.approved(stage, 0));
+        editor.frame(vec![]);
+        editor.frame(vec![]);
+        editor.click("Approve this version");
+        editor.frame(vec![]);
+        let output = editor.render()[0];
+        assert_eq!(output[0] > 0.0, expected[0] == original);
+        assert_eq!(output[1] > 0.0, expected[1] == original);
+        editor.app.dispatch(crate::Action::Undo, &editor.ctx);
+        assert_eq!(read(&editor).samples[0], original);
+        assert_eq!(read(&editor).source, super::super::INSTRUMENT);
+        editor.app.dispatch(crate::Action::Redo, &editor.ctx);
+        assert_eq!(read(&editor).samples[..2], expected);
+        assert!(!editor.approved(stage, 0));
+    }
 }

@@ -237,25 +237,12 @@ impl Library {
                 .filter(|entry| differs(entry, review))
                 .ok_or("There is no different saved copy to use.")?;
             let draft = self.draft(entry)?;
-            let mut commands = vec![Command::SetCustomDeviceSource {
-                device: device.id,
-                source: draft.source,
-            }];
-            for (slot, digest) in review.samples.iter().enumerate() {
-                if *digest != [0; 32] {
-                    commands.push(Command::SetCustomDeviceSample {
-                        device: device.id,
-                        slot: slot as u8,
-                        wav: None,
-                    });
-                }
-            }
-            if !draft.samples.is_empty() {
-                commands.push(Command::SetCustomDeviceSamples {
-                    device: device.id,
-                    samples: draft.samples.into(),
-                });
-            }
+            let commands = super::source_edit(
+                device,
+                &draft.source,
+                draft.samples.map(Arc::from),
+                Some(review),
+            );
             return session
                 .preview(stamp, &commands)
                 .map(Some)
@@ -382,7 +369,7 @@ impl Library {
             kind: entry.stage(),
             index,
             source,
-            samples,
+            samples: samples.unwrap_or_default(),
         })
     }
 

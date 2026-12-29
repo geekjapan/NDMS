@@ -48,17 +48,32 @@ impl ApprovedReplacement {
 pub(crate) fn source_edit(
     device: Device,
     source: &str,
-    samples: &Arc<[(u8, Vec<u8>)]>,
+    samples: Option<SampleSlots>,
+    current: Option<&Review>,
 ) -> Vec<Command> {
     let mut commands = vec![Command::SetCustomDeviceSource {
         device: device.id,
         source: source.to_owned(),
     }];
-    if !samples.is_empty() {
-        commands.push(Command::SetCustomDeviceSamples {
-            device: device.id,
-            samples: Arc::clone(samples),
-        });
+    if let Some(samples) = samples {
+        // SetCustomDeviceSamples replaces only the slots it receives.
+        if let Some(current) = current {
+            for (slot, digest) in current.samples.iter().enumerate() {
+                if *digest != [0; 32] && !samples.iter().any(|(i, _)| usize::from(*i) == slot) {
+                    commands.push(Command::SetCustomDeviceSample {
+                        device: device.id,
+                        slot: slot as u8,
+                        wav: None,
+                    });
+                }
+            }
+        }
+        if !samples.is_empty() {
+            commands.push(Command::SetCustomDeviceSamples {
+                device: device.id,
+                samples,
+            });
+        }
     }
     commands
 }
@@ -97,13 +112,16 @@ impl Approvals {
         session: &ProjectSession,
         device: Device,
         source: &str,
-        samples: &Arc<[(u8, Vec<u8>)]>,
+        samples: Option<SampleSlots>,
     ) -> Result<ReplacementReview, String> {
         let target = device.into();
         let outgoing = self.replacement_outgoing(session, target)?;
         let (row, _) = resolve(session, target).ok_or("This custom device was replaced.")?;
         let preview = session
-            .preview(session.stamp(), &source_edit(device, source, samples))
+            .preview(
+                session.stamp(),
+                &source_edit(device, source, samples, Some(&outgoing.review)),
+            )
             .map_err(|error| error.to_string())?;
         let document = preview.document();
         let value = row.get(document.manifest());

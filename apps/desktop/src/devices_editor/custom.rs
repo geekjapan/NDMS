@@ -10,7 +10,7 @@ use ndms_engine::custom::CustomTelemetry;
 use ndms_session::{Command, ProjectSession, Stamp};
 
 use crate::custom_devices::{
-    Action, Device, Notice, ReplacementReview, Review, Target,
+    Action, Device, Notice, ReplacementReview, Review, SampleSlots, Target,
     library::{Card, CardLibrary},
     source_edit,
 };
@@ -62,7 +62,7 @@ struct Selection {
 struct Draft {
     stamp: Stamp,
     source: String,
-    samples: Arc<[(u8, Vec<u8>)]>,
+    samples: Option<SampleSlots>,
     patch_editor: patch::Editor,
     validation: Option<Result<(), String>>,
     submitted: bool,
@@ -109,7 +109,7 @@ impl Inspector {
             draft: Draft {
                 stamp,
                 source: source.to_owned(),
-                samples: Arc::default(),
+                samples: None,
                 patch_editor: patch::Editor::default(),
                 validation: None,
                 submitted: false,
@@ -171,7 +171,7 @@ impl Inspector {
                         selection.draft = Some(Draft {
                             stamp,
                             source: file.source,
-                            samples: file.samples.into(),
+                            samples: file.samples.map(Arc::from),
                             patch_editor: patch::Editor::default(),
                             validation: None,
                             submitted: false,
@@ -422,7 +422,7 @@ impl Inspector {
                     stamp,
                     source: review
                         .map_or_else(|| starter(kind).to_owned(), |review| review.source.clone()),
-                    samples: Arc::default(),
+                    samples: None,
                     patch_editor: patch::Editor::default(),
                     validation: None,
                     submitted: false,
@@ -818,8 +818,11 @@ fn edit_source(
         draft.validation = None;
         draft.submitted = false;
     }
-    if !draft.samples.is_empty() {
-        ui.label(format!("Imported sample slots: {}", draft.samples.len()));
+    if let Some(samples) = &draft.samples {
+        ui.label(format!(
+            "Replace all sample slots with this package ({} loaded).",
+            samples.len()
+        ));
     }
     if let Some(result) = &draft.validation {
         match result {
@@ -839,7 +842,12 @@ fn edit_source(
                 .add_enabled(valid, egui::Button::new("Save source"))
                 .clicked()
             {
-                commands.extend(source_edit(selection.device, &draft.source, &draft.samples));
+                commands.extend(source_edit(
+                    selection.device,
+                    &draft.source,
+                    draft.samples.clone(),
+                    selection.review.as_deref(),
+                ));
                 draft.submitted = true;
             }
             let review = matches!(kind, Kind::Audio | Kind::Instrument)

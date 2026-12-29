@@ -138,7 +138,7 @@ impl Player {
                     stamp,
                     device: self.device,
                     source: source.into(),
-                    samples: Arc::default(),
+                    samples: None,
                 },
                 &self.ctx,
             )

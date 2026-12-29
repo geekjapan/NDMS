@@ -288,7 +288,7 @@ fn roundtrip_large_sample(rate: u32, pcm_bytes: u32, first_save: Card) {
         .unwrap()
         .join(key.strip_prefix("patch:").unwrap());
     let portable = crate::custom_devices::import::draft(&file, Kind::Instrument).unwrap();
-    assert_eq!(portable.samples[0].1, wav);
+    assert_eq!(portable.samples.as_ref().unwrap()[0].1, wav);
     drop(portable);
     assert!(!library.path().unwrap().join(".samples").exists());
     wav[44..48].copy_from_slice(&0.75_f32.to_le_bytes());

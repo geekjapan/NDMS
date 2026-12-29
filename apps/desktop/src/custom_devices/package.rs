@@ -22,7 +22,8 @@ pub(super) const PACKAGE_LIMIT: usize =
 
 pub(crate) struct DraftFile {
     pub(crate) source: String,
-    pub(crate) samples: Vec<(u8, Vec<u8>)>,
+    // An instrument package defines every slot, including the empty ones.
+    pub(crate) samples: Option<Vec<(u8, Vec<u8>)>>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -138,7 +139,7 @@ impl Package {
         }
         Ok(DraftFile {
             source: source.clone(),
-            samples: loaded,
+            samples: (expected == Kind::Instrument).then_some(loaded),
         })
     }
 }
