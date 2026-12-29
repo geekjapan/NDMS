@@ -82,7 +82,8 @@ impl Pads {
         test
     }
 
-    /// Wait until the control rests. A heading with the same text is not a control.
+    /// Wait until the control rests. A heading with the same text, or the text inside it, is
+    /// not a control.
     fn until(&mut self, label: &str) -> (NodeId, egui::Pos2) {
         let deadline = Instant::now() + Duration::from_secs(20);
         let mut last = None;
@@ -91,7 +92,8 @@ impl Pads {
             let found = self.ui.inspect(self.viewport, |output| {
                 let tree = output.platform_output.accesskit_update.as_ref()?;
                 let (id, node) = tree.nodes.iter().find(|(_, node)| {
-                    node.role() != egui::accesskit::Role::Label
+                    use egui::accesskit::Role::{Label, TextRun};
+                    !matches!(node.role(), Label | TextRun)
                         && node.label().or(node.value()).map(str::trim_end) == Some(label)
                 })?;
                 let bounds = node.bounds()?;
