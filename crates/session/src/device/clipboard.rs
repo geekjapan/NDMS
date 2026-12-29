@@ -20,8 +20,8 @@ use crate::{
 };
 
 use super::{
-    code, field, get, node, position, read_native_state_with_limit, remap, replace_instrument_row,
-    replaceable_rack, validate_builtin_instrument_replacement, validate_sidechain_capacity,
+    code, field, get, instrument::install_instrument, node, position, read_native_state_with_limit,
+    remap, replaceable_rack, validate_builtin_instrument_replacement, validate_sidechain_capacity,
     validate_sidechain_part,
 };
 
@@ -153,13 +153,17 @@ impl DeviceSnapshot {
     }
 
     pub fn supports_track_device(kind: DeviceKind, row: &Value) -> bool {
-        code(row, kind).is_ok_and(|builtin| supported(kind, builtin))
+        clipboard_code(kind, row).is_ok()
     }
 
     pub fn can_paste_in_rack(&self) -> bool {
         match self.0.kind {
-            DeviceKind::Midi => true,
-            DeviceKind::Audio => self.0.child.payload.bytes() == Some(&[]),
+            DeviceKind::Midi => (0..=5).contains(&self.0.child.kind),
+            DeviceKind::Audio => {
+                self.0.child.plugin_id.is_empty()
+                    && self.0.child.kind != 28
+                    && self.0.child.payload.bytes() == Some(&[])
+            }
             DeviceKind::Instrument => false,
         }
     }
@@ -224,13 +228,21 @@ impl ProjectSession {
                     .device_position(id)
                     .ok_or(SessionError::UnknownDevice(id))?;
                 let row = node(manifest, pos);
-                let builtin = code(row, pos.kind)?;
-                if !supported(pos.kind, builtin) {
-                    return Err(unsupported());
+                let builtin = clipboard_code(pos.kind, row)?;
+                if builtin == -1 || custom(pos.kind, builtin) {
+                    for field in ["state", "preview"] {
+                        if row[field].as_str().is_some_and(|path| {
+                            !path.is_empty() && !path.starts_with("plugin-states/")
+                        }) {
+                            return Err(SessionError::InvalidEdit(
+                                "invalid device state reference",
+                            ));
+                        }
+                    }
                 }
                 serde_json::to_writer(&mut *budget, row)
                     .map_err(|_| SessionError::InvalidEdit("device clipboard is too large"))?;
-                let params = if pos.kind == DeviceKind::Midi {
+                let params = if pos.kind == DeviceKind::Midi && builtin <= 5 {
                     ndms_midi_effects::parameter_values(row)?
                 } else {
                     match row.get("params").filter(|v| !v.is_null()) {
@@ -272,6 +284,7 @@ impl ProjectSession {
                 }
                 let child = Child {
                     kind: builtin,
+                    plugin_id: row["pluginId"].as_str().unwrap_or_default().to_owned(),
                     bypassed: row["bypassed"].as_bool().unwrap_or(false),
                     params,
                     payload: Payload::Bytes(state),
@@ -452,6 +465,32 @@ fn track_id(session: &ProjectSession, index: &Value) -> Option<TrackId> {
         .and_then(|index| session.track_id(index as usize))
 }
 
+fn clipboard_code(kind: DeviceKind, row: &Value) -> Result<i32, SessionError> {
+    if row["pluginId"].as_str().is_some_and(|id| !id.is_empty())
+        && match kind {
+            DeviceKind::Audio => row["builtinKind"] == -1,
+            DeviceKind::Instrument => row["kind"] == -1,
+            DeviceKind::Midi => false,
+        }
+    {
+        // Preserve even an unavailable plug-in without opening it or granting consent.
+        return Ok(-1);
+    }
+    let builtin = code(row, kind)?;
+    if custom(kind, builtin) || supported(kind, builtin) {
+        Ok(builtin)
+    } else {
+        Err(unsupported())
+    }
+}
+
+fn custom(kind: DeviceKind, builtin: i32) -> bool {
+    matches!(
+        (kind, builtin),
+        (DeviceKind::Audio, 28) | (DeviceKind::Midi, 7) | (DeviceKind::Instrument, 20)
+    )
+}
+
 fn supported(kind: DeviceKind, builtin: i32) -> bool {
     match kind {
         DeviceKind::Audio => !matches!(builtin, 5 | 28) && kind.supports_builtin_effect(builtin),
@@ -544,6 +583,8 @@ fn paste_track(
     for field in [
         "state",
         "preview",
+        "ndmsCustomInstance",
+        "ndmsCustomProgram",
         "sidechainSource",
         "sidechainPart",
         "ccDestDevice",
@@ -573,7 +614,7 @@ fn paste_track(
             row["sidechainGain"] = json!(gain);
         }
     }
-    if clip.kind == DeviceKind::Midi {
+    if clip.kind == DeviceKind::Midi && child.kind <= 5 {
         row["params"] = json!(child.params);
     }
     for (field, bytes) in [
@@ -653,7 +694,7 @@ fn replace_instrument(
             index: 0,
         },
     )?;
-    replace_instrument_row(&mut edit.manifest, track, row)?;
+    install_instrument(&mut edit.manifest, track, row)?;
     let bus = &mut edit.manifest["tracks"][track];
     if !keys.is_empty() || !bus["nestedSidechains"].is_null() {
         let routes = list(bus, "nestedSidechains")?;

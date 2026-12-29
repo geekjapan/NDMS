@@ -11,11 +11,27 @@ pub fn replace_instrument_row(
     source: usize,
     instrument: Value,
 ) -> Result<(), SessionError> {
+    if instrument["kind"] == -1 {
+        return Err(SessionError::InvalidEdit(
+            "invalid built-in instrument replacement",
+        ));
+    }
+    install_instrument(manifest, source, instrument)
+}
+
+pub(super) fn install_instrument(
+    manifest: &mut Value,
+    source: usize,
+    instrument: Value,
+) -> Result<(), SessionError> {
     let track = &manifest["tracks"][source];
     let kind = instrument["kind"]
         .as_i64()
         .ok_or(SessionError::MalformedField("kind"))?;
-    if track["type"] != 1 || !(-2..=20).contains(&kind) || kind == -1 {
+    if track["type"] != 1
+        || !(-2..=20).contains(&kind)
+        || kind == -1 && instrument["pluginId"].as_str().is_none_or(str::is_empty)
+    {
         return Err(SessionError::InvalidEdit(
             "invalid built-in instrument replacement",
         ));
