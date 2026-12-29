@@ -7,7 +7,7 @@ use serde_json::json;
 fn arrangement(ctx: &Context) -> Desktop {
     let document = ProjectDocument::new()
         .with_manifest(json!({
-            "formatVersion":39,"transport":{"bpm":120},
+            "formatVersion":39, "uid":"cb424d19-d54b-4b2a-b8eb-b37214635cf1", "transport":{"bpm":120},
             "tracks":[{"type":1,"armed":true,"volume":1.0}]
         }))
         .unwrap();

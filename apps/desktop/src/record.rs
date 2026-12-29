@@ -364,9 +364,13 @@ impl RecordingState {
         matches!(&self.phase, Phase::Capturing(capture) if capture.owns_count_in_transport())
     }
 
-    pub(crate) fn arrangement_rolling_transport(&self) -> bool {
-        matches!(&self.phase, Phase::Capturing(capture) if capture.rolling())
-            || matches!(self.phase, Phase::Authorizing(.., Intent::Rolling))
+    // Finishing and saving still block edits but no longer accept input.
+    pub(crate) fn can_stop(&self) -> bool {
+        matches!(self.phase, Phase::Authorizing(..))
+            || matches!(&self.phase, Phase::Capturing(capture) if !capture.stopping())
+            || self.joining_slot.is_some()
+            || self.slot_indicator().is_some()
+            || self.retry.as_ref().is_some_and(|retry| !retry.cancelled())
     }
 
     pub(crate) fn session_clips(&self, session: &ProjectSession) -> Vec<SessionClipPreview> {
@@ -391,8 +395,7 @@ impl RecordingState {
         actions: &mut Vec<Action>,
     ) {
         let preferences = &settings.current;
-        let live = self.slot_indicator().is_some()
-            || matches!(&self.phase, Phase::Capturing(capture) if !capture.stopping());
+        let live = self.can_stop();
         let caption = if live {
             "Stop recording"
         } else {
@@ -471,6 +474,10 @@ impl RecordingState {
 }
 
 impl Desktop {
+    pub(crate) fn record_button_active(&self) -> bool {
+        self.tempo_recording.transport_armed || self.recording.can_stop()
+    }
+
     pub(crate) fn recording_action(&mut self, action: RecordingAction, ctx: &Context) {
         let action = match action {
             RecordingAction::Toggle => {
@@ -484,11 +491,12 @@ impl Desktop {
                     return;
                 }
                 self.recording.reveal();
-                match self.recording.phase {
-                    _ if !self.recording.joined_slots.is_empty() => RecordingAction::Stop,
-                    Phase::Idle => RecordingAction::Start,
-                    Phase::Authorizing(..) | Phase::Capturing(_) => RecordingAction::Stop,
-                    _ => return,
+                if self.recording.can_stop() {
+                    RecordingAction::Stop
+                } else if !self.recording.busy() {
+                    RecordingAction::Start
+                } else {
+                    return;
                 }
             }
             action => action,

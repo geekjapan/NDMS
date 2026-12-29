@@ -31,7 +31,7 @@ impl Retry {
         matches!(self.target, Destination::LiveSlot(_))
     }
 
-    fn cancelled(&self) -> bool {
+    pub(super) fn cancelled(&self) -> bool {
         self.cancelled
             || self
                 .request

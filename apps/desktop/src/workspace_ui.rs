@@ -848,7 +848,7 @@ impl Desktop {
         let tr = |s: &'static str| translation.text(s);
         let workspace = self.workspace.as_ref().unwrap();
         let stamp = workspace.session.stamp();
-        let active = self.recording.capturing() || self.tempo_recording.transport_armed;
+        let active = self.record_button_active();
         let record = ui
             .add_sized([28.0, 34.0], quiet_button("●").selected(active))
             .on_hover_text(format!(

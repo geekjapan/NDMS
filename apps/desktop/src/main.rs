@@ -2858,16 +2858,13 @@ impl Desktop {
             }
             return;
         }
-        if self.recording.arrangement_count_in_transport() && stops_transport {
-            self.recording_action(record::RecordingAction::Stop, ctx);
-            return;
-        }
-        let recording_stop = self.recording.arrangement_rolling_transport()
-            && self.playback.playing
-            && stops_transport
-            || self.recording.session_capture() && matches!(action, Action::Stop);
+        let recording_stop = stops_transport && self.recording.can_stop();
         if recording_stop {
+            let owns_transport = self.recording.arrangement_count_in_transport();
             self.recording_action(record::RecordingAction::Stop, ctx);
+            if owns_transport || !self.playback.playing {
+                return;
+            }
         }
         // The running processor owns the take until its complete loop has been copied.
         if self.strata_busy()
