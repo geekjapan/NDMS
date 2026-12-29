@@ -1185,6 +1185,32 @@ impl ScriptPanel {
         }
     }
 
+    pub(crate) fn assistant_tools(
+        &self,
+        ui: &mut Ui,
+        session: &ProjectSession,
+    ) -> Option<PaletteTool> {
+        if self.kept.is_empty() && self.review.as_ref()?.inspection.as_ref()?.tool.is_none() {
+            return None;
+        }
+        ui.collapsing("Project tools", |ui| {
+            ui.label("Review and run a tool locally. No tool data goes to the model.");
+            let mut selected = None;
+            for tool in self.palette_tools(session) {
+                if ui
+                    .button(&tool.title)
+                    .on_hover_text(&tool.declaration.description)
+                    .clicked()
+                {
+                    selected = Some(tool);
+                }
+            }
+            selected
+        })
+        .body_returned
+        .flatten()
+    }
+
     pub(crate) fn palette_tools(&self, session: &ProjectSession) -> Vec<PaletteTool> {
         if self.busy() || self.has_manual_editor() {
             return Vec::new();
@@ -3388,6 +3414,6 @@ mod mcp_tests;
 #[cfg(test)]
 pub(crate) use mcp_tests::http as mcp_test_http;
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 #[path = "palette/retained_tests.rs"]
 mod retained_palette_tests;

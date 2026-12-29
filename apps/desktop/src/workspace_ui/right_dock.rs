@@ -316,6 +316,7 @@ impl Desktop {
             &mut self.settings.current.dock_sizes.right_dock,
             area.width() * 0.48,
         );
+        let mut selected_tool = None;
         let (close_scripts, close_assistant) = egui::SidePanel::right("scripts-assistant-dock")
             .exact_width(width)
             .resizable(false)
@@ -412,6 +413,9 @@ impl Desktop {
                         tr("Assistant"),
                         tr("Close Assistant"),
                         |ui| {
+                            if let Some(ws) = workspace.filter(|_| !self.recording.busy()) {
+                                selected_tool = self.scripts.assistant_tools(ui, &ws.session);
+                            }
                             if let Some(action) = self.assistant.show(
                                 ui,
                                 workspace.map(|workspace| &workspace.session),
@@ -426,6 +430,9 @@ impl Desktop {
                 (close_scripts, close_assistant)
             })
             .inner;
+        if let Some(tool) = selected_tool {
+            self.review_assistant_tool(ctx, tool);
+        }
         if close_scripts {
             self.close_scripts_dock(ctx);
             ctx.request_repaint();
