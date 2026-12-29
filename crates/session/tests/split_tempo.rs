@@ -404,6 +404,61 @@ fn a_cut_ends_the_kept_timing_of_the_loop_half_that_moved() {
 }
 
 #[test]
+fn time_inserted_before_or_inside_a_kept_clip_puts_it_on_the_project_clock() {
+    // insertTimeInto cuts and moves a clip as any edit does, which ends its kept timing
+    // (ClipRangeOps.cpp:354, Track.h:142).
+    let insert = |session: &mut ProjectSession, at_beat, length_beats| {
+        let command = Command::InsertArrangementTime {
+            at_beat,
+            length_beats,
+            duplicate: false,
+        };
+        session.apply(session.stamp(), &[command]).unwrap();
+    };
+    let held = retained(0.25, [1. / 6., 1. / 6. + 2.]);
+    let clip = with(json!({"startBeat":0.25}), held);
+    let (root, mut session) = project(clip.clone(), &remapped());
+    let (before, sound) = (
+        session.document().manifest().clone(),
+        render(session.document()),
+    );
+    insert(&mut session, 1.7, 1.);
+    let [left, right] = &clips(&session)[..] else {
+        panic!("expected two clips");
+    };
+    near(&left["startBeat"], 0.25);
+    assert_eq!(left["lengthFrames"], 42_092);
+    near(&right["startBeat"], 2.7);
+    near(&right["sourceOffsetFrames"], 42_092.);
+    assert_eq!(right["lengthFrames"], 53_908);
+    assert!(left["retainedTiming"].is_null() && right["retainedTiming"].is_null());
+    assert_reproducible(&mut session, root.path(), &before, &sound);
+
+    let (_root, mut session) = project(clip, &remapped());
+    insert(&mut session, 0.1, 0.5);
+    let [moved] = &clips(&session)[..] else {
+        panic!("expected one clip");
+    };
+    near(&moved["startBeat"], 0.75);
+    assert!(moved["retainedTiming"].is_null());
+}
+
+#[test]
+fn a_length_past_the_file_plays_and_cuts_to_the_end() {
+    // Nota stores the length a trim asked for and plays what the file has (Track.cpp:73).
+    let (_root, mut session) = project(
+        json!({"startBeat":0.25, "lengthFrames":500_000}),
+        &json!([]),
+    );
+    split(&mut session, &[1.25], false);
+    let [left, right] = &clips(&session)[..] else {
+        panic!("expected two clips");
+    };
+    assert_eq!(left["lengthFrames"], 24_000);
+    assert_eq!(right["lengthFrames"], 72_000);
+}
+
+#[test]
 fn unfaded_cuts_play_like_the_uncut_clip_and_survive_undo_and_saving() {
     let held = retained(0.25, [1. / 6., 3.376_031_700_982_149_4]);
     let cases = [

@@ -13,19 +13,24 @@ mod takes;
 #[cfg(test)]
 pub(crate) mod tempo_table_tests;
 mod warp;
+#[cfg(test)]
+mod warp_edit_tests;
 
 pub(crate) use arrangement::{reshape_midi_time, slice_clip as slice_arrangement};
 pub(crate) use clipboard::Clipboard;
 pub(crate) use levels::nota_clip_get_peaks;
 pub(crate) use takes::comp_take;
 
+use std::borrow::Cow;
 use std::ffi::{CStr, c_char};
 use std::mem::size_of;
 use std::ptr;
 
+use ndms_transport::TempoMap;
 use serde_json::{Value, json};
 
 use crate::state::Engine;
+use crate::transport::placement::warped;
 use crate::{NotaClipInfo, NotaEngine, NotaResult, access, change};
 
 const INVALID: NotaResult = NotaResult::InvalidArg;
@@ -159,6 +164,17 @@ impl ClipAddress {
         } else {
             Err(INVALID)
         }
+    }
+
+    /// The clock that counts this audio clip's source frames. A Session slot and a warped clip
+    /// count the tempo at the playhead, not the lane (ClipHelpers.h:28).
+    fn source_clock(self, engine: &Engine) -> Result<Cow<'_, TempoMap>, NotaResult> {
+        if self.slot || warped(self.get(engine)) {
+            return TempoMap::constant(engine.bpm())
+                .map(Cow::Owned)
+                .map_err(|_| INVALID);
+        }
+        Ok(Cow::Borrowed(engine.tempo()))
     }
 
     pub(crate) fn get(self, engine: &Engine) -> &Value {

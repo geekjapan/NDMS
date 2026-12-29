@@ -9,7 +9,7 @@ use ndms_transport::TempoMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::clip_edit::{audio_geometry, check_region};
+use crate::clip_edit::{audio_geometry, played_frames};
 use crate::edit::{
     Candidate, list, object, set_number, validate_note_expression_length, validate_number,
     validate_span,
@@ -770,21 +770,16 @@ fn audio_duration(
             .ok_or(SessionError::MalformedField("lengthFrames"))?,
         None => 0,
     };
-    check_region(offset, frames, available)?;
+    let frames = played_frames(offset, frames, available)?;
     if integer(clip, "warpEnabled", 0)? != 0 {
         return Ok(SessionAudioDuration::Beats(warped_audio_length(
             clip,
             Some(available),
         )?));
     }
-    let frames = if frames == 0 {
-        available as f64 - offset
-    } else {
-        frames as f64
-    };
     let pitch = (number(clip, "pitchSemitones", 0.)? / 12.).exp2();
     Ok(SessionAudioDuration::Seconds(
-        frames / (f64::from(sample_rate) * pitch),
+        frames as f64 / (f64::from(sample_rate) * pitch),
     ))
 }
 
@@ -818,7 +813,8 @@ pub(crate) fn warped_audio_window(
         let (last_frame, last_beat) = anchors[anchors.len() - 1];
         if first_frame < 0.
             || first_beat < 0.
-            || source_frames.is_some_and(|frames| last_frame > frames as f64)
+            // A region that starts inside a frame ends less than one past the file.
+            || source_frames.is_some_and(|frames| last_frame >= frames as f64 + 1.0)
             || !anchors
                 .windows(2)
                 .all(|pair| pair[0].0 < pair[1].0 && pair[0].1 < pair[1].1)

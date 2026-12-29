@@ -40,12 +40,12 @@ use crate::{
 const RATE: f64 = 48_000.0;
 /// A curved ramp down after a curved ramp up.
 pub(crate) const CURVED: [[f32; 3]; 3] = [[0., 40., 0.9], [3., 290., -0.8], [7., 45., 0.]];
-const RISING: [[f32; 3]; 3] = [[0., 90., 0.], [1., 90., -0.4], [5., 163., 0.]];
+pub(super) const RISING: [[f32; 3]; 3] = [[0., 90., 0.], [1., 90., -0.4], [5., 163., 0.]];
 
 pub(crate) struct Rig {
     root: tempfile::TempDir,
     pub(crate) engine: *mut NotaEngine,
-    track: i32,
+    pub(super) track: i32,
     lane: i32,
 }
 
@@ -58,12 +58,15 @@ impl Drop for Rig {
 impl Rig {
     /// 120 BPM under a tempo lane, with two seconds of synthetic audio on disk.
     fn new(points: [[f32; 3]; 3]) -> Self {
+        let tone = |frame| (frame as f32 * 0.01).sin() * 0.25;
+        Self::with_audio(points, (0..96_000).map(tone))
+    }
+
+    pub(super) fn with_audio(points: [[f32; 3]; 3], mono: impl Iterator<Item = f32>) -> Self {
         let root = tempfile::tempdir().unwrap();
         ndms_media::Audio {
             sample_rate: 48_000,
-            frames: (0..96_000)
-                .map(|frame| [(frame as f32 * 0.01).sin() * 0.25; 2])
-                .collect(),
+            frames: mono.map(|sample| [sample; 2]).collect(),
         }
         .write_wav(&root.path().join("tone.wav"))
         .unwrap();
@@ -82,20 +85,24 @@ impl Rig {
 
     pub(crate) fn with_clip(points: [[f32; 3]; 3]) -> Self {
         let rig = Self::new(points);
-        let path = rig.wav();
-        assert_eq!(
-            unsafe { nota_track_add_audio_clip(rig.engine, rig.track, path.as_ptr(), 0.25) },
-            0
-        );
+        rig.add_clip();
         rig
     }
 
-    fn wav(&self) -> CString {
+    pub(super) fn add_clip(&self) {
+        let path = self.wav();
+        assert_eq!(
+            unsafe { nota_track_add_audio_clip(self.engine, self.track, path.as_ptr(), 0.25) },
+            0
+        );
+    }
+
+    pub(super) fn wav(&self) -> CString {
         let path = self.root.path().join("tone.wav");
         CString::new(path.as_os_str().as_encoded_bytes()).unwrap()
     }
 
-    fn spin(&self) {
+    pub(super) fn spin(&self) {
         let mut out = [[0.0_f32; 2]; 64];
         let out = out.as_mut_ptr().cast();
         assert_eq!(
@@ -130,14 +137,14 @@ impl Rig {
         self.spin();
     }
 
-    fn reverse(&self, on: bool) {
+    pub(super) fn reverse(&self, on: bool) {
         assert_eq!(
             nota_clip_set_reverse(self.engine, self.track, 0, i32::from(on)),
             NotaResult::Ok
         );
     }
 
-    fn warp(&self) {
+    pub(super) fn warp(&self) {
         assert_eq!(
             nota_clip_set_warp(self.engine, self.track, 0, 1, 5),
             NotaResult::Ok
@@ -179,7 +186,7 @@ impl Rig {
     }
 
     /// Start beat, length in beats, source offset and frame count of every clip in beat order.
-    fn clips(&self) -> Vec<[f64; 4]> {
+    pub(super) fn clips(&self) -> Vec<[f64; 4]> {
         let mut rows: Vec<_> = self.track()["audioClips"]
             .as_array()
             .unwrap()
@@ -209,7 +216,7 @@ pub(crate) fn near(got: f64, want: f64, tolerance: f64) {
 }
 
 #[track_caller]
-fn clips_near(got: &[[f64; 4]], want: &[[f64; 4]]) {
+pub(super) fn clips_near(got: &[[f64; 4]], want: &[[f64; 4]]) {
     assert_eq!(got.len(), want.len(), "{got:?}");
     for (got, want) in got.iter().zip(want) {
         near(got[0], want[0], 1e-10);
@@ -496,7 +503,7 @@ fn time_inserted_under_a_held_tempo_cuts_on_that_tempo() {
 }
 
 /// Move beat 3 to 90 % of its time. The clip keeps the timing it had before.
-fn keep_timing(rig: &Rig) {
+pub(super) fn keep_timing(rig: &Rig) {
     let edit = nota_tempo_mapping_begin(rig.engine, 3.0);
     let target = nota_tempo_beat_to_seconds(rig.engine, 3.0) * 0.9;
     let mut preview = std::mem::MaybeUninit::uninit();
@@ -619,10 +626,14 @@ fn a_cut_ends_the_kept_timing_of_the_loop_half_that_moved() {
 
 #[test]
 fn a_clip_trimmed_from_the_left_plays_to_the_last_source_frame() {
-    // Nota counts what is left from the whole frame under a fractional offset.
-    for edit in [
-        nota_clip_resize_audio as extern "C" fn(_, _, _, _, _) -> _,
-        nota_clip_trim,
+    // Nota counts what is left from the whole frame under a fractional offset. A trim stores the
+    // length it was asked for (ClipArrangementOps.cpp:430) and a resize what is left.
+    for (edit, frames) in [
+        (
+            nota_clip_resize_audio as extern "C" fn(_, _, _, _, _) -> _,
+            71_689,
+        ),
+        (nota_clip_trim, 82_286),
     ] {
         let rig = Rig::with_clip(RISING);
         rig.hold(77.0);
@@ -633,7 +644,7 @@ fn a_clip_trimmed_from_the_left_plays_to_the_last_source_frame() {
             24_311.688_311_688,
             1e-6,
         );
-        assert_eq!(clip["lengthFrames"], 71_689);
+        assert_eq!(clip["lengthFrames"], frames);
         near(rig.clips()[0][1], 1.916_685_069_444_4, 1e-10);
 
         // The last frame starts inside the file, so the clip still warps, stretches and plays.
@@ -642,8 +653,9 @@ fn a_clip_trimmed_from_the_left_plays_to_the_last_source_frame() {
             |rig| nota_clip_stretch_audio(rig.engine, rig.track, 0, 0.9, 3.0),
         ] {
             assert_eq!(prepare(&rig), NotaResult::Ok);
+            // The region's own end, a fraction of a frame past the file (ClipWarpOps.cpp:176).
             let last = &rig.track()["audioClips"][0]["warpMarkers"][1]["src"];
-            assert_eq!(*last, 96_000.0);
+            near(last.as_f64().unwrap(), 96_000.688_311_688, 1e-6);
             rig.spin();
             assert_eq!(crate::history::nota_engine_undo(rig.engine), NotaResult::Ok);
         }

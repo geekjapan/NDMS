@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use super::{END, EPSILON, Region, Remap, array, lanes, number};
 use crate::audio_clock::whole_frames;
-use crate::clip_edit::{AudioGeometry, audio_geometry, check_region};
+use crate::clip_edit::{AudioGeometry, audio_geometry, played_frames};
 use crate::edit::{Candidate, object, set_number, validate_position, validate_span};
 use crate::identity::ClipIdentity;
 use crate::{ClipId, ClipKind, SessionError};
@@ -131,11 +131,6 @@ pub(super) fn apply(
                     let mut row = clip.clone();
                     let mut notes = None;
                     if let Some(audio) = &placement {
-                        if audio.retained && (piece.trim.is_some() || piece.shift != 0.) {
-                            return Err(SessionError::InvalidEdit(
-                                "section content cannot remap retained audio timing",
-                            ));
-                        }
                         if let Some((from, to)) = piece.trim {
                             slice_audio(
                                 &mut row,
@@ -164,6 +159,9 @@ pub(super) fn apply(
                             ));
                         }
                         set_number(&mut row, "startBeat", position, 0.)?;
+                        // Kept timing says when the whole clip plays, so a moved or cut piece
+                        // follows the project from here on (Track.h:142).
+                        object(&mut row, field)?.remove("retainedTiming");
                     }
                     if piece.copied {
                         object(&mut row, field)?.remove("clipSourceId");
@@ -601,13 +599,7 @@ pub(crate) fn audio_placement(
             .ok_or(SessionError::MalformedField("lengthFrames"))?
             .max(0) as u64
     };
-    // Playback keeps the fractional phase but counts frames from the integer index.
-    check_region(offset.floor(), frames, geometry.frames)?;
-    let frames = if frames == 0 {
-        geometry.frames - offset as u64
-    } else {
-        frames
-    };
+    let frames = played_frames(offset, frames, geometry.frames)?;
     let ratio = (number(clip, "pitchSemitones", Some(0.))? / 12.).exp2();
     let rate = f64::from(geometry.sample_rate) * ratio;
     if !rate.is_finite() || rate <= 0. {

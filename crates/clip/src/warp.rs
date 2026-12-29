@@ -806,15 +806,16 @@ fn markers(
         ];
     }
     anchors.sort_by(|a, b| a.source_frame.total_cmp(&b.source_frame));
+    // The last marker may sit past the file, which plays as silence: a region that starts inside
+    // a frame ends up to one frame late (seedAutoWarp, ClipWarpOps.cpp:176).
     if anchors[0].position < 0.0
         || anchors[0].source_frame < 0.0
-        || anchors.last().unwrap().source_frame > source_frames as f64
         || anchors.windows(2).any(|pair| {
             pair[0].position >= pair[1].position || pair[0].source_frame >= pair[1].source_frame
         })
     {
         return Err(invalid(
-            "warp marker beats and source frames must increase within the clip and source",
+            "warp marker beats and source frames must increase within the clip",
         ));
     }
     Ok(anchors)

@@ -532,13 +532,7 @@ pub(crate) fn source_region(clip: &Value, available: u64) -> Result<(f64, u64), 
             .ok_or(SessionError::MalformedField("lengthFrames"))?
             .max(0) as u64,
     };
-    check_region(offset.floor(), length, available)?;
-    let length = if length == 0 {
-        available - offset as u64
-    } else {
-        length
-    };
-    Ok((offset, length))
+    Ok((offset, played_frames(offset, length, available)?))
 }
 
 fn beat(value: &Value, field: &'static str, default: f64) -> Result<f64, SessionError> {
@@ -687,6 +681,14 @@ pub(crate) fn check_region(offset: f64, length: u64, available: u64) -> Result<(
     Ok(())
 }
 
+/// The source frames a saved region plays. They count from the integer source index, even for a
+/// fractional start; no length, or one past the file, plays to its end (Track.cpp:73).
+pub(crate) fn played_frames(offset: f64, length: u64, available: u64) -> Result<u64, SessionError> {
+    check_region(offset.floor(), 0, available)?;
+    let rest = available - offset as u64;
+    Ok(if length == 0 { rest } else { length.min(rest) })
+}
+
 fn set_source_region(
     clip: &mut Value,
     offset: f64,
@@ -827,13 +829,7 @@ fn split(
     let geometry = audio_geometry(&edit.document, edit.clip(pos))?;
     let offset = original["sourceOffsetFrames"].as_f64().unwrap_or(0.);
     let length = original["lengthFrames"].as_u64().unwrap_or(0);
-    // Playback counts frames from the integer source index, even for a fractional start.
-    check_region(offset.floor(), length, geometry.frames)?;
-    let length = if length == 0 {
-        geometry.frames - offset as u64
-    } else {
-        length
-    };
+    let length = played_frames(offset, length, geometry.frames)?;
     if split_frame == 0 || split_frame >= length {
         return Err(SessionError::InvalidEdit("split must be inside the clip"));
     }
@@ -1195,7 +1191,8 @@ pub(super) fn set_warp(
             || warp.markers.iter().any(|mark| {
                 !mark.source_frame.is_finite()
                     || mark.source_frame < 0.
-                    || mark.source_frame > maximum
+                    // A region that starts inside a frame ends less than one past the file.
+                    || mark.source_frame >= maximum + 1.0
             }))
     {
         return Err(SessionError::InvalidEdit(
