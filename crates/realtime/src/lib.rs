@@ -1959,6 +1959,19 @@ impl Control {
         self.submit_session(stamp, SessionCommand::ReadSlot(track))
     }
 
+    /// Read a slot for display. When the callback is late, frames of the interface would fill the
+    /// queue, so half of it stays free for the musician's requests.
+    pub fn observe_slot(
+        &mut self,
+        stamp: GraphStamp,
+        track: usize,
+    ) -> Result<SessionRequestId, SessionSubmitError> {
+        if self.session.half_full() {
+            return Err(SessionSubmitError::Full);
+        }
+        self.read_slot(stamp, track)
+    }
+
     /// Run one built-in action at the next graph boundary. Poll its Session receipt for the result.
     pub fn submit_device_action(
         &mut self,

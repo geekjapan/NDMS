@@ -487,6 +487,10 @@ impl SessionControl {
         Ok(id)
     }
 
+    pub fn half_full(&self) -> bool {
+        self.outstanding.len() >= REQUEST_CAPACITY / 2
+    }
+
     pub fn take_launch_start(&mut self) -> Option<(GraphStamp, u64)> {
         if self.outstanding.is_empty() {
             self.launch_start

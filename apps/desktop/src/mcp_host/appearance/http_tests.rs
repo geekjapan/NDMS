@@ -90,16 +90,19 @@ pub(in crate::mcp_host) fn publishes(app: &mut Desktop, name: &str) -> bool {
         .any(|tool| tool["name"] == name)
 }
 
+#[track_caller]
 pub(in crate::mcp_host) fn result(reply: &Value) -> Value {
     assert_eq!(reply["result"]["isError"], false, "{reply}");
     serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
 }
 
+#[track_caller]
 pub(in crate::mcp_host) fn assert_disabled(reply: &Value) {
     assert_eq!(reply["error"]["code"], -32602, "{reply}");
     assert_eq!(reply["error"]["message"], "Unknown or disabled tool");
 }
 
+#[track_caller]
 pub(in crate::mcp_host) fn assert_declined(reply: &Value) {
     assert_eq!(reply["result"]["isError"], true, "{reply}");
     assert_eq!(
