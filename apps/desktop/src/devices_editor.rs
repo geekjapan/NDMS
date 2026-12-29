@@ -2724,9 +2724,25 @@ fn instrument_picker(
 ) -> Option<device_drop::Source> {
     let mut selected = None;
     ui.menu_button(label, |ui| {
-        ScrollArea::vertical().max_height(270.0).show(ui, |ui| {
-            for (kind, slug) in devices {
-                if ui.button(device_name(slug)).clicked() {
+        // The order of ReplaceInstrumentMenu in Nota's DeviceChainView.Move.cs: instruments by
+        // name, then the racks. Only External MIDI and Custom have no "Nota" in their name there.
+        let rack = |kind| matches!(kind, 3 | 4);
+        let mut devices: Vec<_> = devices
+            .into_iter()
+            .map(|(kind, slug)| (kind, device_name(slug)))
+            .collect();
+        devices.sort_by_cached_key(|(kind, name)| {
+            let plain = matches!(*kind, EXTERNAL_MIDI_KIND | 20);
+            (rack(*kind), !plain, name.clone())
+        });
+        let first_rack = devices.iter().position(|(kind, _)| rack(*kind));
+        let height = ui.ctx().screen_rect().height() * 0.8;
+        ScrollArea::vertical().max_height(height).show(ui, |ui| {
+            for (index, (kind, name)) in devices.into_iter().enumerate() {
+                if first_rack == Some(index) {
+                    ui.separator();
+                }
+                if ui.button(name).clicked() {
                     selected = Some(device_drop::Source::Builtin(DeviceKind::Instrument, kind));
                     ui.close();
                 }

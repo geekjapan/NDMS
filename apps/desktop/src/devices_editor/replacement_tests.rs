@@ -286,6 +286,41 @@ fn instrument_menu_lists_enabled_plugins_and_swaps_a_plugin_in_one_undo() {
     }
 }
 
+// Nota DeviceChainView.Move.cs, ReplaceInstrumentMenu.
+#[test]
+fn instrument_menu_lists_instruments_by_name_then_racks_then_plugins() {
+    let ctx = test_context();
+    let mut editor = DeviceEditor {
+        palette_catalog_fixture: vec![plugin(1, "Zither")],
+        ..Default::default()
+    };
+    let session = ProjectSession::new(
+        ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39,"tracks":[{"type":1,"instrument":{"kind":-2}}]
+            }))
+            .unwrap(),
+    );
+    let track = session.track_id(0).unwrap();
+    let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+    let picker = text_position(&shapes, "Choose instrument");
+    frame(&ctx, &mut editor, &session, track, Some(picker));
+    let (shapes, _) = frame(&ctx, &mut editor, &session, track, None);
+    let order = [
+        "Custom Instrument",
+        "External MIDI",
+        "Aurora",
+        "Consort",
+        "Mosaic",
+        "Rhythm",
+        "Volt",
+        "Drum Rack",
+        "Instrument Rack",
+    ]
+    .map(|name| text_position(&shapes, name).y);
+    assert!(order.is_sorted(), "{order:?}");
+}
+
 #[test]
 fn swapping_a_plugin_asks_before_it_clears_automation() {
     let ctx = test_context();

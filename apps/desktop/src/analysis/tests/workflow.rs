@@ -354,7 +354,12 @@ fn a_model_source_opens_only_when_pressed_and_its_card_is_translated() {
         ui.panel
             .show(ctx, &mut open, crate::settings::Language::Japanese);
     });
-    for label in ["配布元", "MIDI に変換", "Basic Pitch をインストール…"] {
+    for label in [
+        "配布元",
+        "MIDI に変換",
+        "Basic Pitch をインストール…",
+        "モデルをダウンロードするか、ローカルフォルダーからインストールします。NDMS はインストールの前にファイルサイズと SHA-256 を確認します。解析はこのコンピューターで行います。",
+    ] {
         node(&japanese, label);
     }
 }

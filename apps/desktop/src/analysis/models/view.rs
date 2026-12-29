@@ -107,6 +107,22 @@ fn text(language: Language, english: &'static str) -> &'static str {
         "Confirm removal" => "削除する",
         "Keep model" => "モデルを残す",
         "Choose a local folder" => "ローカルフォルダーを選択",
+        "Download a model or install it from a local folder. NDMS checks file sizes and SHA-256 before installation. Analysis runs on this computer." => {
+            "モデルをダウンロードするか、ローカルフォルダーからインストールします。NDMS はインストールの前にファイルサイズと SHA-256 を確認します。解析はこのコンピューターで行います。"
+        }
+        "This build or platform does not support the pinned ONNX Runtime." => {
+            "このビルドまたは環境では、指定の ONNX Runtime を使えません。"
+        }
+        "Installation requires an NDMS storage folder." => {
+            "インストールには NDMS の保存フォルダーが必要です。"
+        }
+        "Verify and use installed models" => "インストール済みのモデルを確認して使う",
+        "Download and install" => "ダウンロードしてインストール",
+        "Cancel download" => "ダウンロードを中止",
+        "Bytes" => "バイト数",
+        "I checked both values with the provider and have permission to use these models." => {
+            "両方の値を提供元で確認しました。これらのモデルを使う許可を得ています。"
+        }
         _ => english,
     }
 }
@@ -133,19 +149,23 @@ impl AnalysisPanel {
         ctx: &Context,
         language: Language,
     ) {
-        ui.label("Download a model or install it from a local folder. NDMS checks file sizes and SHA-256 before installation. Analysis runs on this computer.");
+        let text = |english| text(language, english);
+        ui.label(text("Download a model or install it from a local folder. NDMS checks file sizes and SHA-256 before installation. Analysis runs on this computer."));
         if !ONNX_ENABLED || runtime_pin().is_none() {
-            ui.label("This build or platform does not support the pinned ONNX Runtime.");
+            ui.label(text(
+                "This build or platform does not support the pinned ONNX Runtime.",
+            ));
         } else if self.models.store.is_none() {
-            ui.label("Installation requires an NDMS storage folder.");
+            ui.label(text("Installation requires an NDMS storage folder."));
         } else if let Some(runtime) = runtime_pin() {
             if self.models.installed.status.is_empty() {
-                ui.label(format!(
-                    "For a local installation, include {}, license.txt and third-party-notices.txt with the first model.",
-                    runtime.library.name
-                ));
+                let library = &runtime.library.name;
+                ui.label(match language {
+                    Language::English => format!("For a local installation, include {library}, license.txt and third-party-notices.txt with the first model."),
+                    Language::Japanese => format!("ローカルからインストールするときは、最初のモデルと一緒に {library}、license.txt、third-party-notices.txt を入れてください。"),
+                });
             }
-            if ui.button("Verify and use installed models").clicked() {
+            if ui.button(text("Verify and use installed models")).clicked() {
                 self.check_installed(ctx);
                 return;
             }
@@ -193,7 +213,7 @@ impl AnalysisPanel {
             package == Package::Lilt && installed.is_none() && DecoderPair::configured().is_none();
         if needs_pair {
             ui.collapsing(text("Provider verification for LILT"), |ui| {
-                self.models.verify_pair(ui)
+                self.models.verify_pair(ui, language)
             });
         }
         let pair = self.models.pair();
@@ -264,7 +284,7 @@ impl AnalysisPanel {
                 && (!needs_pair || self.models.confirmed && pair.is_some())
                 && self.models.pending.is_none();
             if self.models.pending == Some(Change::Download(package)) {
-                self.confirm_download(ui, ctx, package, info.name);
+                self.confirm_download(ui, ctx, package, info.name, language);
                 return;
             }
             let mut local = false;
@@ -296,7 +316,12 @@ impl AnalysisPanel {
             if local {
                 self.open_dialog(ctx, async move {
                     crate::chooser::AsyncFileDialog::new()
-                        .set_title(format!("Choose a local folder for {}", info.name))
+                        .set_title(match language {
+                            Language::English => format!("Choose a local folder for {}", info.name),
+                            Language::Japanese => {
+                                format!("{} のローカルフォルダーを選択", info.name)
+                            }
+                        })
                         .pick_folder()
                         .await
                         .map(|folder| {
@@ -311,18 +336,31 @@ impl AnalysisPanel {
         }
     }
 
-    fn confirm_download(&mut self, ui: &mut Ui, ctx: &Context, package: Package, name: &str) {
+    fn confirm_download(
+        &mut self,
+        ui: &mut Ui,
+        ctx: &Context,
+        package: Package,
+        name: &str,
+        language: Language,
+    ) {
         let mut files = package.files(None).unwrap_or_default();
         let first = self.models.installed.status.is_empty();
         if first {
             files.extend(Package::Runtime.files(None).unwrap_or_default());
         }
         let size = files.iter().map(|pin| pin.bytes).sum::<u64>();
-        let requirements = if first { " and ONNX Runtime" } else { "" };
-        ui.label(format!(
-            "Download {name}{requirements} ({:.2} MB)?",
-            size as f64 / 1e6
-        ));
+        let size = size as f64 / 1e6;
+        ui.label(match language {
+            Language::English => {
+                let requirements = if first { " and ONNX Runtime" } else { "" };
+                format!("Download {name}{requirements} ({size:.2} MB)?")
+            }
+            Language::Japanese => {
+                let requirements = if first { "と ONNX Runtime " } else { "" };
+                format!("{name} {requirements}をダウンロードしますか？（{size:.2} MB）")
+            }
+        });
         if first {
             let runtime = Package::Runtime.info();
             ui.small(format!("{} · {}", runtime.name, runtime.credit));
@@ -338,10 +376,10 @@ impl AnalysisPanel {
             }
         }
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Download and install").clicked() {
+            if ui.button(text(language, "Download and install")).clicked() {
                 self.download_model(ctx, package, download::open);
             }
-            if ui.button("Cancel download").clicked() {
+            if ui.button(text(language, "Cancel download")).clicked() {
                 self.models.pending = None;
             }
         });
@@ -349,14 +387,19 @@ impl AnalysisPanel {
 }
 
 impl Manager {
-    fn verify_pair(&mut self, ui: &mut Ui) {
-        ui.label(format!("Use independently published values from the trusted provider. Each decoder must be a standalone ONNX file, up to {} MiB.", MAX_DECODER_BYTES / (1024 * 1024)));
+    fn verify_pair(&mut self, ui: &mut Ui, language: Language) {
+        let limit = MAX_DECODER_BYTES / (1024 * 1024);
+        ui.label(match language {
+            Language::English => format!("Use independently published values from the trusted provider. Each decoder must be a standalone ONNX file, up to {limit} MiB."),
+            Language::Japanese => format!("信頼できる提供元が別に公開した値を使ってください。デコーダーはそれぞれ単独の ONNX ファイルで、{limit} MiB までです。"),
+        });
         for (filename, (bytes, digest)) in DECODER_NAMES.into_iter().zip(&mut self.identities) {
             ui.label(filename);
             ui.horizontal_wrapped(|ui| {
-                for (value, hint, length, width) in
-                    [(bytes, "Bytes", 10, 86.0), (digest, "SHA-256", 65, 345.0)]
-                {
+                for (value, hint, length, width) in [
+                    (bytes, text(language, "Bytes"), 10, 86.0),
+                    (digest, "SHA-256", 65, 345.0),
+                ] {
                     if ui
                         .add(
                             egui::TextEdit::singleline(value)
@@ -374,7 +417,10 @@ impl Manager {
         ui.add_enabled_ui(self.pair().is_some(), |ui| {
             ui.checkbox(
                 &mut self.confirmed,
-                "I checked both values with the provider and have permission to use these models.",
+                text(
+                    language,
+                    "I checked both values with the provider and have permission to use these models.",
+                ),
             );
         });
     }
