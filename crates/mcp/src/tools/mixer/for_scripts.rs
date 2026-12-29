@@ -489,11 +489,12 @@ mod tests {
             Some(MidiRouteView {
                 generation,
                 selected_inputs: Vec::new(),
-                selected_output: Some(SelectedMidiOutput {
+                selected_outputs: vec![SelectedMidiOutput {
                     handle,
                     project_uid: "private-hardware-key".into(),
-                }),
-                allow_output_edit,
+                    name: String::new(),
+                    allow_edit: allow_output_edit,
+                }],
                 allow_input_edit: false,
                 allow_role_edit: false,
                 allow_role_delete: false,

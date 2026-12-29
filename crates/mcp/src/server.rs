@@ -830,12 +830,22 @@ impl McpServer {
             {
                 return None;
             }
-            let access = if routing.allow_output_edit || access == ScriptMidiAccess::Suspended {
+            // The script grant identifies one output only. Never pick a sibling implicitly.
+            let [port] = routing.selected_outputs.as_slice() else {
+                return None;
+            };
+            let access = if port.allow_edit || access == ScriptMidiAccess::Suspended {
                 access
             } else {
                 ScriptMidiAccess::List
             };
-            Some((routing.generation, routing.selected_output.clone()?, access))
+            let scoped = crate::SelectedMidiOutput {
+                project_uid: port.project_uid.clone(),
+                handle: port.handle,
+                name: String::new(),
+                allow_edit: false,
+            };
+            Some((routing.generation, scoped, access))
         });
         let mut state = self.catalogs.lock().expect("MCP catalog lock");
         if state.host.script_output != output {

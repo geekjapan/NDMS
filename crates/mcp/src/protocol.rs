@@ -110,11 +110,11 @@ pub(crate) fn dispatch(
             Access::MidiOutputRead => catalogs
                 .midi_routes
                 .as_ref()
-                .is_some_and(|view| view.selected_output.is_some()),
+                .is_some_and(|view| !view.selected_outputs.is_empty()),
             Access::MidiOutputEdit => catalogs
                 .midi_routes
                 .as_ref()
-                .is_some_and(|view| view.selected_output.is_some() && view.allow_output_edit),
+                .is_some_and(|view| view.selected_outputs.iter().any(|port| port.allow_edit)),
             Access::MidiInputEdit => catalogs
                 .midi_routes
                 .as_ref()
@@ -925,16 +925,17 @@ mod tests {
                 crate::SelectedMidiInput {
                     project_uid: "private-source-a".into(),
                     handle: 7,
-                    available: true,
+                    name: "Twin".into(),
+                    availability: crate::MidiInputAvailability::Available,
                 },
                 crate::SelectedMidiInput {
                     project_uid: "private-source-b".into(),
                     handle: 9,
-                    available: true,
+                    name: "Twin".into(),
+                    availability: crate::MidiInputAvailability::OverLimit,
                 },
             ],
-            selected_output: None,
-            allow_output_edit: false,
+            selected_outputs: Vec::new(),
             allow_input_edit: true,
             allow_role_edit: false,
             allow_role_delete: false,
@@ -996,6 +997,9 @@ mod tests {
         assert_eq!(no_input["connected"], false);
         assert_eq!(no_input["selectedInput"]["uid"], "midi-input-7");
         assert_eq!(no_input["selectedInputs"][1]["uid"], "midi-input-9");
+        assert_eq!(no_input["selectedInputs"][1]["name"], "Twin");
+        assert_eq!(no_input["selectedInputs"][1]["availability"], "over-limit");
+        assert_eq!(no_input["selectedInputs"][1]["available"], false);
         denied(call(&mut session, &catalogs, set, edit.clone(), true));
         for invalid in [
             json!({"trackId":track,"uid":"midi-input-7","inputs":edit["inputs"]}),
@@ -1026,6 +1030,9 @@ mod tests {
         let input = result(call(&mut session, &catalogs, get, arguments.clone(), false));
         assert_eq!(input["uid"], "midi-input-9");
         assert_eq!(input["inputs"][0]["channels"], json!([4, 15]));
+        assert_eq!(input["inputs"][0]["availability"], "over-limit");
+        assert_eq!(input["inputs"][1]["availability"], "available");
+        assert_eq!(input["inputs"][1]["name"], "Twin");
         assert_eq!(input["inputs"][1]["uid"], "midi-input-7");
         assert_eq!(input["inputs"][1]["channels"], json!([5, 16]));
         assert!(!input.to_string().contains("private-"));
@@ -1106,10 +1113,10 @@ mod tests {
                 selected_inputs: vec![crate::SelectedMidiInput {
                     project_uid: "synthetic-port".into(),
                     handle: 7,
-                    available: true,
+                    name: String::new(),
+                    availability: crate::MidiInputAvailability::Available,
                 }],
-                selected_output: None,
-                allow_output_edit: false,
+                selected_outputs: Vec::new(),
                 allow_input_edit: false,
                 allow_role_edit: false,
                 allow_role_delete: false,

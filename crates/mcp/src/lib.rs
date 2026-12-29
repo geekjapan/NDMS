@@ -85,7 +85,7 @@ pub use tools::device::{
     RackLayoutView, ScriptDeviceParameters, name_for as builtin_device_name,
 };
 pub use tools::midi_routes::{
-    MidiRouteView, ScriptMidiAccess, SelectedMidiInput, SelectedMidiOutput,
+    MidiInputAvailability, MidiRouteView, ScriptMidiAccess, SelectedMidiInput, SelectedMidiOutput,
 };
 pub use tools::rhythm::{
     ScriptRhythmControlQuery, bind_script_rhythm_pattern, parse_script_rhythm_audition,

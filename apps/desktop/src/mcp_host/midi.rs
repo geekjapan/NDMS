@@ -227,17 +227,28 @@ impl Grants {
                     .input_handles
                     .entry(id)
                     .or_insert_with(|| NEXT_HANDLE.fetch_add(1, Ordering::Relaxed)),
-                available,
+                name: String::new(),
+                availability: if available {
+                    ndms_mcp::MidiInputAvailability::Available
+                } else {
+                    ndms_mcp::MidiInputAvailability::Missing
+                },
             })
             .collect();
         Some(MidiRouteView {
             generation,
             selected_inputs,
-            selected_output: self.output.selected.map(|(id, handle)| SelectedMidiOutput {
-                project_uid: id.to_string(),
-                handle,
-            }),
-            allow_output_edit: self.output.edit && idle,
+            selected_outputs: self
+                .output
+                .selected
+                .into_iter()
+                .map(|(id, handle)| SelectedMidiOutput {
+                    project_uid: id.to_string(),
+                    handle,
+                    name: String::new(),
+                    allow_edit: self.output.edit && idle,
+                })
+                .collect(),
             allow_input_edit: self.editing && idle,
             allow_role_edit: self.editing_roles && idle,
             allow_role_delete: self.deleting_roles && idle,
@@ -311,12 +322,7 @@ mod tests {
             [20]
         );
         grants.output.select(Some(20));
-        let original = grants
-            .view(1, &[], true)
-            .unwrap()
-            .selected_output
-            .unwrap()
-            .handle;
+        let original = grants.view(1, &[], true).unwrap().selected_outputs[0].handle;
         assert_eq!(grants.output_permission(1, true, false, false), None);
         assert_eq!(grants.script_access(true), ScriptMidiAccess::None);
         grants.output.scripts = ScriptMidiAccess::Edit;
@@ -331,18 +337,25 @@ mod tests {
         assert_eq!(grants.script_access(false), ScriptMidiAccess::Suspended);
         assert_eq!(grants.output_permission(2, true, false, false), None);
         assert_eq!(grants.script_access(true), ScriptMidiAccess::None);
-        assert!(grants.view(2, &[], true).unwrap().selected_output.is_none());
+        assert!(
+            grants
+                .view(2, &[], true)
+                .unwrap()
+                .selected_outputs
+                .is_empty()
+        );
         grants.output.select(Some(20));
-        let replacement = grants
-            .view(2, &[], true)
-            .unwrap()
-            .selected_output
-            .unwrap()
-            .handle;
+        let replacement = grants.view(2, &[], true).unwrap().selected_outputs[0].handle;
         assert_ne!(original, replacement);
         grants.output.send = true;
         assert_eq!(grants.output_permission(2, true, true, true), None);
-        assert!(grants.view(2, &[], true).unwrap().selected_output.is_none());
+        assert!(
+            grants
+                .view(2, &[], true)
+                .unwrap()
+                .selected_outputs
+                .is_empty()
+        );
     }
 
     #[test]
@@ -357,7 +370,11 @@ mod tests {
         let right = original.selected_inputs[1].handle;
         assert_ne!(left, right);
         let suspended = grants.view(1, &[(11, false), (12, true)], false).unwrap();
-        assert!(!suspended.allow_input_edit && !suspended.selected_inputs[0].available);
+        assert!(
+            !suspended.allow_input_edit
+                && suspended.selected_inputs[0].availability
+                    == ndms_mcp::MidiInputAvailability::Missing
+        );
         assert_eq!(suspended.selected_inputs[0].handle, left);
 
         let changed = grants.view(1, &[(12, true)], true).unwrap();
