@@ -666,7 +666,7 @@ impl BrowserState {
                 packs.push(pack.clone());
             }
         }
-        let default = self.configured_samples_folder().cloned();
+        let default = self.sample_pack_folder().cloned();
         self.files.rebuild(
             roots,
             self.scanned_directories.values().flatten(),
@@ -1446,8 +1446,12 @@ impl BrowserState {
             } else {
                 self.matching_samples()
             };
+            let single = match self.preferences.roots.as_slice() {
+                [root] if !self.folders.unavailable.contains(root) => Some(root.as_path()),
+                _ => None,
+            };
             self.files
-                .tree_rows(&self.library, &matches, query, |path| {
+                .tree_rows(&self.library, &matches, query, single, |path| {
                     folders::matches(&self.preferences, path, query)
                 })
         };
@@ -1715,6 +1719,10 @@ impl BrowserState {
                         let source =
                             row.file.is_some() && self.clip_source.as_deref() == Some(row.path);
                         let child = row.depth > 0
+                            || (tree
+                                && !self.files.roots.is_empty()
+                                && !self.files.roots.iter().any(|p| p == row.path)
+                                && row.path.is_absolute())
                             || (self.files.mode == Mode::Browse
                                 && row.file.is_some_and(|file| file.bytes.is_some()));
                         let mut name = if child {
@@ -2882,10 +2890,6 @@ impl BrowserState {
                     {
                         user_dirs::create_default_folder(&folder)
                             .and_then(|()| self.approve_folder(ctx, &folder))
-                            .map(|()| {
-                                self.preferences.default_folder =
-                                    self.preferences.roots.first().cloned()
-                            })
                     } else {
                         Ok(())
                     }
@@ -4313,7 +4317,7 @@ mod tests {
         assert!(
             browser
                 .files
-                .tree_rows(&browser.library, &[], "", |_| false)
+                .tree_rows(&browser.library, &[], "", None, |_| false)
                 .iter()
                 .any(|row| row.path == latest)
         );

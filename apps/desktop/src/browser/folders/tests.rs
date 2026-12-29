@@ -147,7 +147,7 @@ fn child_names_and_browse_files_use_secondary_ink_except_for_the_located_source(
     let mut browser = Browser::open(&root.join("state"), Tab::Files);
     browser.drop_folders(&[&samples]);
     browser.wait_for_scans();
-    browser.state.files.expanded.insert(samples);
+
     let ink = |frame: &FullOutput, name: &str| {
         frame
             .shapes
@@ -169,7 +169,7 @@ fn child_names_and_browse_files_use_secondary_ink_except_for_the_located_source(
             .unwrap_or_else(|| panic!("missing {name}"))
     };
     let tree = browser.frame(vec![]);
-    assert_eq!(ink(&tree, "SamplesRoot"), theme::color(theme::INK));
+    assert!(!has_label(&tree, "SamplesRoot"));
     assert_eq!(ink(&tree, "Subfolder"), theme::color(theme::MUTED));
     assert_eq!(ink(&tree, "Signal.wav"), theme::color(theme::MUTED));
     browser.click(&tree, "Browse", 0);
@@ -375,7 +375,7 @@ fn f1775_folder_labels_defaults_and_removal_persist_through_browser_controls() {
 }
 
 #[test]
-fn f1775_implicit_home_does_not_choose_a_pack_destination_and_disconnect_keeps_the_choice() {
+fn f1775_legacy_home_is_the_pack_destination_even_when_temporarily_unavailable() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let first = folder(&root, "First");
@@ -389,14 +389,9 @@ fn f1775_implicit_home_does_not_choose_a_pack_destination_and_disconnect_keeps_t
     let frame = browser.frame(vec![]);
     assert_eq!(browser.state.default_folder(), Some(&first));
     assert_eq!(browser.state.preferences.default_folder, None);
-    browser.click(&frame, "Use for packs", 0);
-    assert_eq!(
-        Preferences::load(&settings)
-            .unwrap()
-            .default_folder
-            .as_ref(),
-        Some(&first)
-    );
+    assert_eq!(browser.state.sample_pack_folder(), Some(&first));
+    assert!(has_label(&frame, "Default · New packs in Downloaded"));
+    assert!(!first.join("Downloaded").exists());
 
     let offline = root.join("offline");
     fs::rename(&first, &offline).unwrap();
@@ -404,10 +399,7 @@ fn f1775_implicit_home_does_not_choose_a_pack_destination_and_disconnect_keeps_t
     reopened.wait_for_scans();
     let frame = reopened.frame(vec![]);
     assert!(has_label(&frame, "First (Unavailable)"));
-    assert_eq!(
-        reopened.state.preferences.default_folder.as_ref(),
-        Some(&first)
-    );
+    assert_eq!(reopened.state.sample_pack_folder(), Some(&first));
     assert!(!first.exists() && !second.join("Downloaded").exists());
     reopened.click(&frame, "Set as default", 0);
     assert_eq!(
@@ -419,7 +411,10 @@ fn f1775_implicit_home_does_not_choose_a_pack_destination_and_disconnect_keeps_t
     );
     let frame = reopened.frame(vec![]);
     reopened.click(&frame, "Remove from browser", 1);
-    assert_eq!(Preferences::load(&settings).unwrap().default_folder, None);
+    assert_eq!(
+        Preferences::load(&settings).unwrap().default_folder,
+        Some(first)
+    );
     assert!(!reopened.session.can_undo());
 }
 
@@ -802,4 +797,42 @@ fn reject_invalid_library_target(target_exists: bool) {
         reopened.state.project_picker_directory(),
         Some(valid.as_path())
     );
+}
+
+#[test]
+fn f1775_normal_add_sets_pack_home_and_removing_the_default_promotes_its_neighbor() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let first = folder(&root, "First");
+    let middle = folder(&root, "Middle");
+    let last = folder(&root, "Last");
+    let state = root.join("state");
+    let mut browser = Browser::open(&state, Tab::Files);
+    browser.drop_folders(&[&first]);
+    browser.wait_for_scans();
+    assert_eq!(browser.state.sample_pack_folder(), Some(&first));
+    assert_eq!(
+        Preferences::load(&state.join("browser/settings.json"))
+            .unwrap()
+            .default_folder
+            .as_ref(),
+        Some(&first)
+    );
+    browser.drop_folders(&[&middle, &last]);
+    browser.wait_for_scans();
+    assert_eq!(browser.state.sample_pack_folder(), Some(&first));
+    let mut reopened = Browser::open(&state, Tab::Settings);
+    reopened.wait_for_scans();
+    let frame = reopened.frame(vec![]);
+    reopened.click(&frame, "Set as default", 0);
+    assert_eq!(reopened.state.sample_pack_folder(), Some(&middle));
+    let frame = reopened.frame(vec![]);
+    reopened.click(&frame, "Remove from browser", 1);
+    let restored = Browser::open(&state, Tab::Files);
+    assert_eq!(restored.state.sample_pack_folder(), Some(&last));
+    assert_eq!(restored.state.default_folder(), Some(&last));
+    for path in [first, middle, last] {
+        assert!(path.is_dir() && !path.join("Downloaded").exists());
+    }
+    assert!(!reopened.session.can_undo() && !reopened.session.can_redo());
 }

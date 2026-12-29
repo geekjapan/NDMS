@@ -393,6 +393,7 @@ impl Files {
         library: &'a [Entry],
         matches: &[&'a Entry],
         query: &str,
+        single_root: Option<&Path>,
         folder_matches: impl Fn(&Path) -> bool,
     ) -> Vec<Row<'a>> {
         let mut rows = Vec::new();
@@ -423,7 +424,9 @@ impl Files {
             if searching && !visible.contains(row.path) {
                 continue;
             }
-            if row.file.is_none() && (searching || self.expanded.contains(row.path)) {
+            let hide = Some(row.path) == single_root;
+            if row.file.is_none() && (hide || searching || self.expanded.contains(row.path)) {
+                let child_depth = if hide { 0 } else { row.depth + 1 };
                 if let Some(files) = self.files.get(row.path) {
                     stack.extend(
                         files
@@ -431,7 +434,7 @@ impl Files {
                             .rev()
                             .map(|&index| &library[index])
                             .filter(|entry| entry.playable())
-                            .map(|entry| Row::file(entry, row.depth + 1)),
+                            .map(|entry| Row::file(entry, child_depth)),
                     );
                 }
                 if let Some(children) = self.directories.get(row.path) {
@@ -440,11 +443,13 @@ impl Files {
                             .iter()
                             .rev()
                             .filter(|p| self.display_parent(p) == Some(row.path))
-                            .map(|p| Row::folder(p, row.depth + 1)),
+                            .map(|p| Row::folder(p, child_depth)),
                     );
                 }
             }
-            rows.push(row);
+            if !hide {
+                rows.push(row);
+            }
         }
         rows
     }

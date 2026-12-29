@@ -253,7 +253,7 @@ fn large_file_search_previews_only_the_current_visible_selection() {
     assert_count(
         &results,
         "ＦＩＥＬＤ９９９",
-        "11",
+        "10",
         "Matching files and folders",
         "10 files",
     );
@@ -318,6 +318,11 @@ fn files_count_visible_tree_rows_and_keep_keyboard_and_pointer_results_reachable
     ui.app.browser.preferences.roots.push(root.clone());
     ui.app
         .browser
+        .preferences
+        .roots
+        .push(temp.path().join("Second"));
+    ui.app
+        .browser
         .scanned_directories
         .insert(root.clone(), vec![empty]);
     ui.app.browser.preferences.sample_player.auto = false;
@@ -332,7 +337,7 @@ fn files_count_visible_tree_rows_and_keep_keyboard_and_pointer_results_reachable
     assert_count(
         &output,
         "Search files and tags",
-        "2",
+        "3",
         "Matching files and folders",
         "0 files",
     );
