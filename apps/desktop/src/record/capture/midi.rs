@@ -454,6 +454,21 @@ impl Source {
         )
     }
 
+    /// Move the start of a Session take that waited for playback to launch its slot.
+    pub(super) fn start_at(&mut self, frame: u64) {
+        for routes in self
+            .hardware
+            .iter_mut()
+            .map(|(_, routes)| routes)
+            .chain(self.virtual_routes.values_mut())
+            .chain([&mut self.gamepad])
+        {
+            if let Some(gate) = &mut routes.gate {
+                gate.frame = frame;
+            }
+        }
+    }
+
     fn fold_keys_before_start(&mut self, start: u64) {
         if !self
             .virtual_events

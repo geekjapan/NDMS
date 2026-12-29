@@ -50,7 +50,7 @@ pub(super) use midi::set_input_frame;
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use ndms_engine::{HardwareMonitorRoute, NodeId};
@@ -402,6 +402,35 @@ fn open(
         .map_err(|error| error.to_string())
 }
 
+/// Open the journal of a Session take that `Capture::place_slot` places later.
+fn open_slot_take(
+    root: &Path,
+    config: RecordingConfig,
+    manual_bpm: Option<f64>,
+) -> Result<(ndms_recording::CaptureStream, Recorder, Placement), String> {
+    create_journal_root(root)?;
+    let span = Arc::new(OnceLock::new());
+    let placed = Arc::clone(&span);
+    let (stream, recorder) = ndms_recording::open_held_take(
+        root,
+        RecordingConfig {
+            start_frame: 0,
+            punch_in: None,
+            punch_out: None,
+            ..config
+        },
+        manual_bpm,
+        move || placed.get().copied().map(Ok),
+    )
+    .map_err(|error| error.to_string())?;
+    let placement = Placement {
+        span,
+        #[cfg(test)]
+        synthetic: None,
+    };
+    Ok((stream, recorder, placement))
+}
+
 fn create_journal_root(root: &Path) -> Result<(), String> {
     let mut directory = std::fs::DirBuilder::new();
     #[cfg(unix)]
@@ -493,6 +522,91 @@ pub(super) struct Capture {
     report: CaptureReport,
     session: Option<Session>,
     monitoring: bool,
+    placement: Option<Placement>,
+}
+
+/// Where a Session take starts. Its inputs open first. Playback then picks the launch frame,
+/// so an input that opens slowly moves the take to a later quantum.
+struct Placement {
+    span: Arc<OnceLock<Range>>,
+    #[cfg(test)]
+    synthetic: Option<SyntheticSlot>,
+}
+
+/// Input that a test plays into a Session take once it is placed.
+#[cfg(test)]
+struct SyntheticSlot {
+    stream: ndms_recording::CaptureStream,
+    track: usize,
+    /// The first hardware channel of an audio take.
+    audio: Option<u16>,
+}
+
+#[cfg(test)]
+impl SyntheticSlot {
+    /// Play one frame from before the start and then the take. Returns the frame after it.
+    fn play(&mut self, generation: u64, span: Range) -> u64 {
+        let start = span.punch_in.expect("a Session take has a start");
+        let early = (span.start < start).then(|| start - 1);
+        if let Some(first) = self.audio {
+            let input = &mut self.stream.audio[0];
+            if let Some(early) = early {
+                input.push(generation, early, &[[0.9; 2]]);
+            }
+            let sample = if first == 0 { 0.25 } else { -0.5 };
+            let frames = [[sample; 2]; 2_048];
+            assert_eq!(input.push(generation, start, &frames), frames.len());
+            return start + frames.len() as u64;
+        }
+        let pitch = if start == 0 { 61 } else { 73 };
+        let event = ndms_midi::MidiEvent {
+            track: self.track,
+            role: 0,
+            channel: 0,
+            frame_offset: 0,
+            kind: ndms_midi::MidiEventKind::NoteOn {
+                note_id: 1,
+                pitch,
+                velocity: ndms_midi::normalized_velocity(90),
+            },
+        };
+        let input = &mut self.stream.midi;
+        if let Some(early) = early {
+            input.push(generation, early, &[event]);
+        }
+        let after_retry = start != 0;
+        let cc = |controller| ndms_midi::MidiEvent {
+            frame_offset: 240,
+            kind: ndms_midi::MidiEventKind::ControlChange {
+                controller,
+                value: if after_retry { 127 } else { 32 },
+            },
+            ..event
+        };
+        let pressure = ndms_midi::MidiEvent {
+            frame_offset: 120,
+            kind: ndms_midi::MidiEventKind::Expression {
+                note_id: 1,
+                pitch,
+                dimension: ndms_midi::ExpressionDimension::Pressure,
+                value: if after_retry { 0.75 } else { 0.25 },
+            },
+            ..event
+        };
+        let events = [event, pressure, cc(11), cc(1)];
+        assert_eq!(input.push(generation, start + 120, &events), events.len());
+        start + 1_024
+    }
+}
+
+fn slot_span(plan: &SessionTakePlan) -> Range {
+    Range {
+        start: plan.capture_frame,
+        punch_in: Some(plan.start_frame + plan.count_in_frames),
+        punch_out: plan.stop_frame.map(|end| end + plan.count_in_frames),
+        loop_frames: None,
+        project_loop: None,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -890,14 +1004,8 @@ impl Capture {
                 loop_frames: None,
                 project_loop: None,
             }
-        } else if let Some(plan) = slot {
-            Range {
-                start: plan.capture_frame,
-                punch_in: Some(plan.start_frame + plan.count_in_frames),
-                punch_out: plan.stop_frame.map(|end| end + plan.count_in_frames),
-                loop_frames: None,
-                project_loop: None,
-            }
+        } else if let Some(plan) = &slot {
+            slot_span(plan)
         } else {
             range(
                 &tempo,
@@ -950,6 +1058,7 @@ impl Capture {
         };
         let armed_audio = config.audio.iter().map(|route| route.track).collect();
         let parameter_tempo = (slot.is_none() && !performance).then(|| tempo.clone());
+        let mut placement = None;
         let (mut stream, recorder, mut rolling) = if let Some(plan) = rolling {
             let timing = Arc::new(RollingTiming {
                 plan,
@@ -986,9 +1095,9 @@ impl Capture {
             )
         } else {
             let (stream, recorder) = if slot.is_some() {
-                create_journal_root(root)?;
-                ndms_recording::open_with_take_preview(root, config, origin.manual_bpm)
-                    .map_err(|error| error.to_string())?
+                let (stream, recorder, held) = open_slot_take(root, config, origin.manual_bpm)?;
+                placement = Some(held);
+                (stream, recorder)
             } else {
                 create_journal_root(root)?;
                 ndms_recording::open_arrangement_with_midi_previews(
@@ -1107,6 +1216,7 @@ impl Capture {
                 },
                 session,
                 monitoring: false,
+                placement,
             },
             output_monitor,
         ))
@@ -1173,6 +1283,7 @@ impl Capture {
             report: CaptureReport::default(),
             session: Some(session),
             monitoring: false,
+            placement: None,
         })
     }
 
@@ -1242,6 +1353,7 @@ impl Capture {
                 report: CaptureReport::default(),
                 session: session_capture,
                 monitoring: false,
+                placement: None,
             },
             stream.midi,
         )
@@ -1253,10 +1365,18 @@ impl Capture {
         if let Some(rolling) = &self.rolling
             && rolling.timing.plan.clock.rolling_anchor().is_some()
         {
-            // Each flush is one round of the writer, which places the take at the start of it.
-            while !self.recorder.rolling_ready() && !self.recorder.writer_failed() {
-                let _ = self.recorder.flush();
-            }
+            self.wait_for_writer();
+        }
+        if self.placement.is_some() && !self.unplaced() {
+            self.wait_for_writer();
+        }
+    }
+
+    #[cfg(test)]
+    fn wait_for_writer(&self) {
+        // Each flush is one round of the writer, which places the take at the start of it.
+        while !self.recorder.rolling_ready() && !self.recorder.writer_failed() {
+            let _ = self.recorder.flush();
         }
     }
 
@@ -1277,20 +1397,12 @@ impl Capture {
         let Target::Slot(plan, _) = target else {
             unreachable!("synthetic Session slot");
         };
-        let span = Range {
-            start: plan.capture_frame,
-            punch_in: Some(plan.start_frame),
-            punch_out: plan.stop_frame,
-            loop_frames: None,
-            project_loop: None,
-        };
+        let span = slot_span(&plan);
         let audio = plan.kind == ndms_session::SessionTakeKind::Audio;
         let source = audio
             .then(|| hardware_channels(&session.document().manifest()["tracks"][plan.track_index]))
             .transpose()?;
-        let frame_count = if audio { 2_048 } else { 1_024 };
-        let end = plan.start_frame + frame_count;
-        let (mut stream, recorder) = open(
+        let (stream, recorder, mut placement) = open_slot_take(
             root,
             RecordingConfig {
                 generation: origin.stamp.generation,
@@ -1319,71 +1431,11 @@ impl Capture {
             },
             origin.manual_bpm,
         )?;
-        if let Some((first, _)) = source {
-            if plan.capture_frame < plan.start_frame {
-                assert_eq!(
-                    stream.audio[0].push(
-                        origin.stamp.generation,
-                        plan.start_frame - 1,
-                        &[[0.9; 2]]
-                    ),
-                    0
-                );
-            }
-            let sample = if first == 0 { 0.25 } else { -0.5 };
-            let frames = vec![[sample; 2]; frame_count as usize];
-            assert_eq!(
-                stream.audio[0].push(origin.stamp.generation, plan.start_frame, &frames),
-                frames.len()
-            );
-        } else {
-            let pitch = if plan.start_frame == 0 { 61 } else { 73 };
-            let event = ndms_midi::MidiEvent {
-                track: plan.track_index,
-                role: 0,
-                channel: 0,
-                frame_offset: 0,
-                kind: ndms_midi::MidiEventKind::NoteOn {
-                    note_id: 1,
-                    pitch,
-                    velocity: ndms_midi::normalized_velocity(90),
-                },
-            };
-            if plan.capture_frame < plan.start_frame {
-                assert_eq!(
-                    stream
-                        .midi
-                        .push(origin.stamp.generation, plan.start_frame - 1, &[event]),
-                    0
-                );
-            }
-            let after_retry = plan.start_frame != 0;
-            let cc = |controller| ndms_midi::MidiEvent {
-                frame_offset: 240,
-                kind: ndms_midi::MidiEventKind::ControlChange {
-                    controller,
-                    value: if after_retry { 127 } else { 32 },
-                },
-                ..event
-            };
-            let pressure = ndms_midi::MidiEvent {
-                frame_offset: 120,
-                kind: ndms_midi::MidiEventKind::Expression {
-                    note_id: 1,
-                    pitch,
-                    dimension: ndms_midi::ExpressionDimension::Pressure,
-                    value: if after_retry { 0.75 } else { 0.25 },
-                },
-                ..event
-            };
-            let events = [event, pressure, cc(11), cc(1)];
-            assert_eq!(
-                stream
-                    .midi
-                    .push(origin.stamp.generation, plan.start_frame + 120, &events),
-                events.len()
-            );
-        }
+        placement.synthetic = Some(SyntheticSlot {
+            stream,
+            track: plan.track_index,
+            audio: source.map(|(first, _)| first),
+        });
         Ok((
             Self {
                 origin,
@@ -1393,7 +1445,7 @@ impl Capture {
                 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
                 midi: None,
                 rate: plan.rate,
-                now: end,
+                now: plan.capture_frame,
                 span,
                 parameter_tempo: None,
                 parameter_writes: BTreeMap::new(),
@@ -1407,6 +1459,7 @@ impl Capture {
                 report: CaptureReport::default(),
                 session: None,
                 monitoring: false,
+                placement: Some(placement),
             },
             None,
         ))
@@ -1702,7 +1755,40 @@ impl Capture {
         self.monitoring
     }
 
+    /// Start the open inputs of a Session take on the frame where playback launches its slot.
+    pub(super) fn place_slot(&mut self, plan: &SessionTakePlan) {
+        if !self.unplaced() {
+            return;
+        }
+        self.span = slot_span(plan);
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        if let Some(midi) = &mut self.midi {
+            midi.start_at(plan.start_frame + plan.count_in_frames);
+        }
+        self.set_placement();
+    }
+
+    fn set_placement(&mut self) {
+        if let Some(placement) = &mut self.placement
+            && placement.span.set(self.span).is_ok()
+        {
+            #[cfg(test)]
+            if let Some(input) = &mut placement.synthetic {
+                self.now = input.play(self.origin.stamp.generation, self.span);
+            }
+        }
+    }
+
+    pub(super) fn unplaced(&self) -> bool {
+        self.placement
+            .as_ref()
+            .is_some_and(|placement| placement.span.get().is_none())
+    }
+
     pub(super) fn before_start(&self) -> bool {
+        if self.unplaced() {
+            return true;
+        }
         let frame = self
             .input
             .as_ref()
@@ -1874,7 +1960,7 @@ impl Capture {
     }
 
     pub(super) fn awaiting_punch(&self) -> bool {
-        self.span.punch_in.is_some_and(|frame| self.now < frame)
+        self.unplaced() || self.span.punch_in.is_some_and(|frame| self.now < frame)
     }
 
     fn current_frame(&self) -> u64 {
@@ -2181,6 +2267,8 @@ impl Capture {
     }
 
     pub(super) fn request_stop(&mut self) {
+        // A take that never launched ends before its planned start and keeps no input.
+        self.set_placement();
         if let Some(rolling) = &self.rolling {
             rolling.timing.plan.clock.cancel_rolling();
             self.accept_rolling_boundary();
@@ -2239,6 +2327,7 @@ impl Capture {
         if let Some(status) = status {
             self.observe_input(status);
         }
+        let unplaced = self.unplaced();
 
         if let Some(bus) = &mut self.bus {
             bus.pump(self.origin.stamp.generation);
@@ -2262,14 +2351,16 @@ impl Capture {
                     }
                 }
             }
-            if let Err(error) = midi.poll(
-                status,
-                self.rate,
-                self.origin.stamp.generation,
-                self.stop.map(|(frame, _)| frame),
-                self.span.punch_in,
-                self.span.punch_out,
-            ) {
+            if !unplaced
+                && let Err(error) = midi.poll(
+                    status,
+                    self.rate,
+                    self.origin.stamp.generation,
+                    self.stop.map(|(frame, _)| frame),
+                    self.span.punch_in,
+                    self.span.punch_out,
+                )
+            {
                 self.report.problem.get_or_insert(error);
             }
         }
@@ -2287,6 +2378,7 @@ impl Capture {
         }
         if let Some(end) = self.span.punch_out
             && self.now >= end
+            && !unplaced
         {
             self.stop_at(end);
         }
@@ -3815,6 +3907,7 @@ mod tests {
             report: CaptureReport::default(),
             session: None,
             monitoring: false,
+            placement: None,
         }));
         control.seek(start);
         control.play();
@@ -4317,6 +4410,7 @@ mod tests {
             report: CaptureReport::default(),
             session: None,
             monitoring: false,
+            placement: None,
         }));
         app.dispatch(
             Action::Recording(super::super::RecordingAction::SetLoopMode { replace: true }),
@@ -4591,6 +4685,7 @@ mod tests {
             report: CaptureReport::default(),
             session: None,
             monitoring: false,
+            placement: None,
         }));
         app.recording.recovery_root = Some(root.path().to_owned());
         app.retry_take(None);

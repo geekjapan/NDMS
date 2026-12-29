@@ -416,7 +416,7 @@ fn f0691_session_slot_receives_a_held_key_through_count_in_on_its_own_track() {
         SessionTakePlan::from_stop(session, session.track_id(1).unwrap(), 0, 48000, 100, 240)
             .unwrap();
     let clock = ndms_io::RecordingClock::default();
-    let (capture, _) = Capture::start(
+    let (mut capture, _) = Capture::start(
         root.path(),
         Origin::from_session(session),
         session,
@@ -425,6 +425,7 @@ fn f0691_session_slot_receives_a_held_key_through_count_in_on_its_own_track() {
         Target::Slot(plan, Some(clock.clone())),
     )
     .unwrap();
+    capture.place_slot(&plan);
     clock.start(ndms_io::midi_host_time());
     app.recording.phase = Phase::Capturing(Box::new(capture));
     frame(&mut app, &ctx, vec![]);
