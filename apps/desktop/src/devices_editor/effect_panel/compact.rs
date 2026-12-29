@@ -264,6 +264,15 @@ impl Controls {
     }
 }
 
+/// Keep the inputs aligned even when their labels wrap to different heights.
+pub(super) fn number_row(ui: &mut Ui, show: impl FnOnce(&mut Ui)) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), 0.),
+        egui::Layout::left_to_right(egui::Align::Min).with_main_wrap(true),
+        show,
+    );
+}
+
 pub(super) fn cell<R>(ui: &mut Ui, show: impl FnOnce(&mut Ui) -> R) -> R {
     let width = ((ui.max_rect().width() - ui.spacing().item_spacing.x) * 0.5).clamp(0.0, 100.0);
     ui.allocate_ui_with_layout(

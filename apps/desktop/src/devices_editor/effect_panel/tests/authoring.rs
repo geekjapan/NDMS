@@ -199,6 +199,12 @@ fn auto_filter_wave_sync_division_retrigger_and_stereo_use_the_lfo() {
 #[test]
 fn forge_stage_controls_bind_to_each_algorithm_drive_feedback_and_shape() {
     let mut ui = Editor::new(17);
+    let initial = ui.frame(vec![]).0;
+    for name in ["Tube · Serial", "Diode · Serial", "Digital · Serial"] {
+        editor::text_position(&initial.shapes, name);
+    }
+    // The wide card exposes all three tiles, even with the chain curve selected.
+    ui.apply(ui.set_value("S3 trim dB", -3.), 23, 0.375);
     for stage in 0..3 {
         ui.tab(&format!("Stage {}", stage + 1));
         let base = 11 + stage * 5;
@@ -215,9 +221,10 @@ fn forge_stage_controls_bind_to_each_algorithm_drive_feedback_and_shape() {
         ] {
             ui.click(label, base, raw);
         }
-        ui.apply(ui.set_value("Drive %", 67.), base + 1, 0.67);
-        ui.apply(ui.set_value("Feedback %", 18.), base + 3, 0.18);
-        ui.apply(ui.set_value("Trim dB", 3.), base + 2, 0.625);
+        let name = |label| format!("S{} {label}", stage + 1);
+        ui.apply(ui.set_value(&name("drive %"), 67.), base + 1, 0.67);
+        ui.apply(ui.set_value(&name("feedback %"), 18.), base + 3, 0.18);
+        ui.apply(ui.set_value(&name("trim dB"), 3.), base + 2, 0.625);
         ui.apply(ui.set_value("Bias %", -50.), 27 + stage * 3, 0.25);
         ui.apply(ui.set_value("Tone dB", -6.), 28 + stage * 3, 0.25);
         ui.apply(ui.set_value("Width %", 150.), 29 + stage * 3, 0.75);

@@ -5,7 +5,7 @@
 use eframe::egui::{self, Align2, Pos2, Rect, Shape, Stroke, Ui};
 use ndms_effects::{LfoReadback, auto_filter_lfo_value, auto_filter_sample_hold};
 
-use super::compact::{Controls, LFO_DIVISIONS, PERCENT, Scale};
+use super::compact::{Controls, LFO_DIVISIONS, PERCENT, Scale, number_row};
 use super::{Panel, physical::Dial, tabs};
 use crate::devices_editor::filter_graph::{SPECTRUM_SAMPLES, spectrum_bands};
 use crate::theme::{AMBER, GRID, LINE, MUTED, SOLO, numeric};
@@ -21,7 +21,7 @@ const TARGETS: [&str; 3] = ["Cutoff", "Resonance", "Both"];
 
 pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
     response_graph(ui, panel, 120.0);
-    ui.horizontal_wrapped(|ui| {
+    number_row(ui, |ui| {
         controls.number(
             ui,
             panel,

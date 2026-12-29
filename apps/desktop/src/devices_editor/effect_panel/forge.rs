@@ -7,7 +7,7 @@ use std::sync::Arc;
 use eframe::egui::{self, Align2, FontId, Rect, RichText, Shape, Stroke, StrokeKind, Ui};
 use ndms_effects::{Effect, ProcessContext};
 
-use super::compact::{Controls, LFO_DIVISIONS, PERCENT, Scale};
+use super::compact::{Controls, LFO_DIVISIONS, PERCENT, Scale, number_row};
 use super::{Panel, oversampling};
 use crate::theme::{AMBER, GRID, LINE, MUTED, SOLO, WELL};
 
@@ -37,7 +37,7 @@ pub(super) fn small(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
 }
 
 fn output(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
-    ui.horizontal_wrapped(|ui| {
+    number_row(ui, |ui| {
         controls.number(
             ui,
             panel,
@@ -53,6 +53,46 @@ fn output(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
 
 fn active_stages(panel: &Panel<'_>) -> [bool; 3] {
     [0, 1, 2].map(|stage| panel.value(STAGE_ON + stage * STAGE_STRIDE) >= 0.5)
+}
+
+fn role(route: usize, stage: usize) -> &'static str {
+    [
+        ["Serial"; 3],
+        ["Parallel"; 3],
+        ["Mid", "Side", "Mid + Side"],
+        ["Low < 180 Hz", "Mid", "High > 2.4 kHz"],
+    ][route][stage]
+}
+
+fn stage_levels(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, stage: usize) {
+    let base = STAGE_TYPE + stage * STAGE_STRIDE;
+    let prefix = format!("S{}", stage + 1);
+    number_row(ui, |ui| {
+        controls.number(
+            ui,
+            panel,
+            base + 1,
+            (&format!("{prefix} drive %"), "%"),
+            PERCENT,
+            0,
+        );
+        controls.number(
+            ui,
+            panel,
+            base + 3,
+            (&format!("{prefix} feedback %"), "%"),
+            PERCENT,
+            0,
+        );
+        controls.number(
+            ui,
+            panel,
+            base + 2,
+            (&format!("{prefix} trim dB"), "db"),
+            TRIM,
+            1,
+        );
+    });
 }
 
 pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
@@ -73,36 +113,71 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
         .data(|d| d.get_temp::<(usize, bool)>(id))
         .unwrap_or((0, true));
     let split = route >= 2;
-    ui.horizontal_wrapped(|ui| {
-        if !split && ui.selectable_label(chain, "Chain").clicked() {
-            chain = true;
-        }
-        for (i, name) in ["Stage 1", "Stage 2", "Stage 3"].into_iter().enumerate() {
-            let model = MODELS[choice(panel.value(STAGE_TYPE + i * STAGE_STRIDE), 5)];
-            if ui
-                .selectable_label((split || !chain) && i == stage, name)
-                .on_hover_text(model)
-                .clicked()
-            {
-                stage = i;
-                chain = false;
+    let wide = ui.available_width() >= 600.;
+    if !split && ui.selectable_label(chain, "Chain").clicked() {
+        chain = true;
+    }
+    if wide {
+        ui.columns(3, |columns| {
+            for (i, ui) in columns.iter_mut().enumerate() {
+                let tile = ui.group(|ui| {
+                    let model = MODELS[choice(panel.value(STAGE_TYPE + i * STAGE_STRIDE), 5)];
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .selectable_label(stage == i, format!("Stage {}", i + 1))
+                            .clicked()
+                        {
+                            stage = i;
+                            chain = false;
+                        }
+                        controls.toggle(
+                            ui,
+                            panel,
+                            STAGE_ON + i * STAGE_STRIDE,
+                            &format!("S{} on", i + 1),
+                        );
+                    });
+                    ui.label(format!("{model} · {}", role(route, i)));
+                    stage_levels(ui, panel, &controls, i);
+                });
+                if tile.response.contains_pointer()
+                    && ui.input(|input| input.pointer.primary_pressed())
+                {
+                    stage = i;
+                    chain = false;
+                }
             }
-        }
-    });
+        });
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            for (i, name) in ["Stage 1", "Stage 2", "Stage 3"].into_iter().enumerate() {
+                let model = MODELS[choice(panel.value(STAGE_TYPE + i * STAGE_STRIDE), 5)];
+                if ui
+                    .selectable_label((split || !chain) && i == stage, name)
+                    .on_hover_text(model)
+                    .clicked()
+                {
+                    stage = i;
+                    chain = false;
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            for (i, label) in ["S1 on", "S2 on", "S3 on"].into_iter().enumerate() {
+                controls.toggle(ui, panel, STAGE_ON + i * STAGE_STRIDE, label);
+            }
+        });
+    }
     ui.data_mut(|d| d.insert_temp(id, (stage, chain)));
-    ui.horizontal_wrapped(|ui| {
-        for (i, label) in ["S1 on", "S2 on", "S3 on"].into_iter().enumerate() {
-            controls.toggle(ui, panel, STAGE_ON + i * STAGE_STRIDE, label);
-        }
-    });
     let view = if split || !chain { stage + 1 } else { 0 };
-    if ui.available_width() >= 600. {
+    if wide {
         ui.columns(2, |columns| {
             graph_and_output(&mut columns[0], panel, &controls, view, route);
             stage_controls(&mut columns[1], panel, &controls, stage);
         });
     } else {
         graph_and_output(ui, panel, &controls, view, route);
+        stage_levels(ui, panel, &controls, stage);
         stage_controls(ui, panel, &controls, stage);
     }
 }
@@ -115,12 +190,7 @@ fn graph_and_output(
     route: usize,
 ) {
     if let Some(stage) = view.checked_sub(1) {
-        let role = [
-            ["Serial"; 3],
-            ["Parallel"; 3],
-            ["Mid", "Side", "Mid + Side"],
-            ["Low < 180 Hz", "Mid", "High > 2.4 kHz"],
-        ][route][stage];
+        let role = role(route, stage);
         let model = MODELS[choice(panel.value(STAGE_TYPE + stage * STAGE_STRIDE), 5)];
         ui.label(format!(
             "{role} · {model}{}",
@@ -134,7 +204,7 @@ fn graph_and_output(
     graph(ui, panel, view);
     output(ui, panel, controls);
     ui.collapsing("Global shape", |ui| {
-        ui.horizontal_wrapped(|ui| {
+        number_row(ui, |ui| {
             controls.number(ui, panel, 4, ("Master bias %", "%"), BIPOLAR, 0);
             controls.number(ui, panel, 1, ("Master tone %", "%"), BIPOLAR, 0);
             controls.number(ui, panel, 5, ("Master width %", "%"), WIDTH, 0);
@@ -158,12 +228,7 @@ fn stage_controls(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, stage
                 }
             }
         });
-        ui.horizontal_wrapped(|ui| {
-            controls.number(ui, panel, base + 1, ("Drive %", "%"), PERCENT, 0);
-            controls.number(ui, panel, base + 3, ("Feedback %", "%"), PERCENT, 0);
-            controls.number(ui, panel, base + 2, ("Trim dB", "db"), TRIM, 1);
-        });
-        ui.horizontal_wrapped(|ui| {
+        number_row(ui, |ui| {
             controls.number(ui, panel, shape, ("Bias %", "%"), BIPOLAR, 0);
             controls.number(ui, panel, shape + 1, ("Tone dB", "db"), TRIM, 1);
             controls.number(ui, panel, shape + 2, ("Width %", "%"), WIDTH, 0);
@@ -175,7 +240,7 @@ fn stage_controls(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls, stage
     if synced {
         controls.segments(ui, panel, 9, "Rate", &LFO_DIVISIONS);
     }
-    ui.horizontal_wrapped(|ui| {
+    number_row(ui, |ui| {
         if !synced {
             controls.number(ui, panel, 9, ("Rate Hz", "hz"), Scale::Log(0.05, 20.), 2);
         }

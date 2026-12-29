@@ -4,7 +4,7 @@
 
 use eframe::egui::{self, Color32, Pos2, Rect, Shape, Stroke, Ui, epaint::Mesh};
 
-use super::compact::{Controls, PERCENT, Scale};
+use super::compact::{Controls, PERCENT, Scale, number_row};
 use super::{Panel, fraction, frequency, physical::Dial, tabs};
 use crate::devices_editor::filter_graph::{SPECTRUM_SAMPLES, spectrum_bands};
 use crate::devices_editor::parameters::graph_entry::option_clicked;
@@ -26,7 +26,7 @@ struct SpectrumHistory {
 }
 
 fn output(ui: &mut Ui, panel: &mut Panel<'_>, controls: &Controls) {
-    ui.horizontal_wrapped(|ui| {
+    number_row(ui, |ui| {
         controls.number(ui, panel, 0, ("Amount %", "%"), PERCENT, 0);
         controls.number(ui, panel, 12, ("Dry/wet %", "%"), PERCENT, 0);
         controls.number(
@@ -168,7 +168,7 @@ fn settings(
             let name = NAMES[band];
             let base = base(band);
             ui.separator();
-            ui.horizontal_wrapped(|ui| {
+            number_row(ui, |ui| {
                 controls.number(
                     ui,
                     panel,
@@ -224,7 +224,7 @@ fn settings(
         }
     } else {
         controls.segments(ui, panel, 5, "Detector", &["Peak", "RMS"]);
-        ui.horizontal_wrapped(|ui| {
+        number_row(ui, |ui| {
             controls.number(
                 ui,
                 panel,
