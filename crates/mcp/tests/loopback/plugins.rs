@@ -786,6 +786,7 @@ fn f1659_master_plugins_share_parameters_mappings_and_state_like_track_plugins()
     let mut server =
         McpServer::start_with_toolsets(0, Toolsets::parse("plugins,devices").unwrap()).unwrap();
     server.set_plugin_catalog(session.stamp().generation, Some(catalog(1)), permissions());
+    server.poll(&mut session);
     owner(&mut server, &mut session, |client| {
         assert_eq!(
             result(&client.tool(
@@ -830,6 +831,8 @@ fn f1659_master_plugins_share_parameters_mappings_and_state_like_track_plugins()
     let mut run =
         |server: &mut McpServer, session: &mut ProjectSession, tool: &str, args: Value| {
             let client = Client(server.local_addr());
+            // A request is refused if the last published revision is older than the session.
+            server.poll(session);
             thread::scope(|scope| {
                 let caller = scope.spawn(|| client.tool(tool, args, None));
                 let deadline = Instant::now() + TIMEOUT;
@@ -943,6 +946,7 @@ fn f1659_master_plugins_can_be_moved_bypassed_and_removed_by_index() {
     let before = session.document().manifest().clone();
     let hosted = session.master_audio_device_id(1).unwrap();
     let mut server = McpServer::start(0).unwrap();
+    server.poll(&mut session);
     owner(&mut server, &mut session, |client| {
         for (tool, args) in [
             (
