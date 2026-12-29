@@ -26,10 +26,6 @@ pub(super) struct Pending {
 }
 
 impl Pending {
-    pub(super) fn matches(&self, ui: &Ui, stamp: Stamp) -> bool {
-        self.stamp == stamp && self.owner == ui.id()
-    }
-
     fn start(
         ui: &Ui,
         stamp: Stamp,
@@ -98,6 +94,15 @@ fn committed(response: &egui::Response) -> bool {
 }
 
 impl Settings {
+    fn load(ui: &Ui, program: &SamplerProgram) -> Self {
+        ui.data(|data| data.get_temp(ui.id().with("slice-tools")))
+            .unwrap_or_else(|| Self::new(program))
+    }
+
+    fn store(self, ui: &Ui) {
+        ui.data_mut(|data| data.insert_temp(ui.id().with("slice-tools"), self));
+    }
+
     fn new(program: &SamplerProgram) -> Self {
         let manual = program.sliced
             && !program.cuts().is_empty()
@@ -228,13 +233,53 @@ pub(super) fn preview_grid(
     program: &SamplerProgram,
     bounds: Bounds,
 ) -> Option<SamplerProgram> {
-    let mut settings = ui.data(|data| data.get_temp::<Settings>(ui.id().with("slice-tools")))?;
+    let mut settings = Settings::load(ui, program);
     if !matches!(settings.method, Method::Regions | Method::Beats) {
         return None;
     }
     let mut preview = program.clone();
     settings.generate(&mut preview, sample, bounds);
     Some(preview)
+}
+
+pub(super) fn update(
+    ui: &mut Ui,
+    stamp: Stamp,
+    sample: &mut Sample,
+    program: &mut SamplerProgram,
+    mut bounds: Bounds,
+) -> Bounds {
+    let Some(job) = sample
+        .pending
+        .take()
+        .filter(|job| job.stamp == stamp && job.owner == ui.id())
+    else {
+        return bounds;
+    };
+    ui.disable();
+    let mut settings = Settings::load(ui, program);
+    match job.result.try_recv() {
+        Ok(Analysis::Cuts(window, cuts)) => {
+            program.sliced = true;
+            bounds = window;
+            generate_cuts(program, bounds, cuts);
+        }
+        Ok(Analysis::Tempo(Some(bpm))) => {
+            program.source_bpm = bpm;
+            if program.sliced && settings.method == Method::Beats {
+                settings.generate(program, sample, bounds);
+            }
+        }
+        Ok(Analysis::Tempo(None)) => settings.message = "Tempo not found",
+        Err(mpsc::TryRecvError::Empty) => {
+            sample.pending = Some(job);
+            return bounds;
+        }
+        Err(mpsc::TryRecvError::Disconnected) => settings.message = "Analysis stopped",
+    }
+    settings.store(ui);
+    ui.ctx().request_repaint();
+    bounds
 }
 
 pub(super) fn show(
@@ -246,27 +291,8 @@ pub(super) fn show(
     mut bounds: Bounds,
 ) -> Bounds {
     let range_changed = bounds.0[..2] != original.0[..2];
-    let id = ui.id().with("slice-tools");
-    let mut settings = ui
-        .data(|data| data.get_temp::<Settings>(id))
-        .unwrap_or_else(|| Settings::new(program));
+    let mut settings = Settings::load(ui, program);
     let old_bpm = program.source_bpm;
-    if let Some(job) = sample.pending.take() {
-        match job.result.try_recv() {
-            Ok(Analysis::Cuts(window, cuts)) => {
-                program.sliced = true;
-                bounds = window;
-                generate_cuts(program, bounds, cuts);
-            }
-            Ok(Analysis::Tempo(Some(bpm))) => program.source_bpm = bpm,
-            Ok(Analysis::Tempo(None)) => settings.message = "Tempo not found",
-            Err(mpsc::TryRecvError::Empty) => sample.pending = Some(job),
-            Err(mpsc::TryRecvError::Disconnected) => settings.message = "Analysis stopped",
-        }
-        if sample.pending.is_none() {
-            ui.ctx().request_repaint();
-        }
-    }
     let mut playback = program.playback as usize;
     if choose(
         ui,
@@ -362,6 +388,6 @@ pub(super) fn show(
     } else if !settings.message.is_empty() {
         ui.small(settings.message);
     }
-    ui.data_mut(|data| data.insert_temp(id, settings));
+    settings.store(ui);
     bounds
 }
