@@ -284,7 +284,7 @@ impl Pendulum {
             6 => controls.grid_beats = [0.0, 0.25, 0.5][steps(value, 2.0)],
             7 => controls.descending = on,
             8 => controls.spread = normalized,
-            9 => controls.gate_frames = ((exp_map(value, 0.05, 1.5) * self.rate) as u64).max(1),
+            9 => controls.gate_frames = gate_frames(value, self.rate),
             10 => controls.filter = 1.0 - (-TAU * exp_map(value, 300.0, 12000.0) / self.rate).exp(),
             11 => controls.attack = rate(value, 0.001, 1.0, self.rate),
             12 => controls.release = rate(value, 0.02, 3.0, self.rate),
@@ -406,15 +406,11 @@ impl Pendulum {
     }
 }
 
-pub(super) fn supports_live_parameter(index: usize) -> bool {
-    index < PARAMETERS.len()
+pub(super) fn gate_frames(value: f32, sample_rate: f64) -> u64 {
+    ((exp_map(value, 0.05, 1.5) * sample_rate) as u64).max(1)
 }
 
 impl VoiceEngine for Pendulum {
-    fn set_live_parameter(&mut self, index: usize, value: f32) {
-        self.set_parameter(index, value);
-    }
-
     fn set_automated_parameter(&mut self, index: usize, value: f32) {
         self.set_parameter(index, value);
     }
@@ -637,10 +633,18 @@ impl VoiceEngine for Pendulum {
     }
 
     fn tail_frames(&self) -> u64 {
-        let minimum_step = f64::from(self.controls.release) - f64::from(f32::EPSILON) * 0.25;
-        self.controls
-            .gate_frames
-            .saturating_add(((1.0 / minimum_step.max(0.0)).ceil() as u64).saturating_add(1))
+        self.tail_frames_with_automation(&crate::AutomationBounds::new())
+    }
+
+    fn tail_frames_with_automation(&self, bounds: &crate::AutomationBounds) -> u64 {
+        // A strike keeps its gate even if the release lane peaks later.
+        let gate = bounds
+            .get(&9)
+            .map_or(self.controls.gate_frames, |v| gate_frames(v[1], self.rate));
+        let release = bounds
+            .get(&12)
+            .map_or(self.controls.release, |v| rate(v[1], 0.02, 3., self.rate));
+        gate.saturating_add(crate::dsp::release_frames(release))
     }
 
     fn set_transport(&mut self, beat: f64, samples_per_beat: f64, playing: bool) {

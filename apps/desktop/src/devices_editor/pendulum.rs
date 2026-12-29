@@ -11,7 +11,10 @@ use ndms_instruments::{PENDULUM_RESET_PHASE, PendulumSnapshot, PendulumWall};
 use ndms_session::Command;
 use ndms_transport::MeterMap;
 
-use super::{Card, Chain, parameters::Parameter};
+use super::{
+    Card, Chain,
+    parameters::{Parameter, instrument_control},
+};
 use crate::{mixer, theme};
 
 pub(super) const KIND: i32 = 8;
@@ -42,6 +45,8 @@ pub(super) fn show(
     actions: Option<&ActionSender>,
 ) {
     let stamp = chain.session.stamp();
+    let recording = crate::record::parameters::graph_recording(ui.ctx(), stamp)
+        && chain.session.device_id(chain.track, card.stage, card.slot) == Some(card.id);
     ui.push_id(("pendulum", card.id, stamp.generation), |ui| {
         let tab_id = ui.id().with("tab");
         let mut tab = ui
@@ -114,10 +119,10 @@ pub(super) fn show(
                     ui.label(format!("Ball count · {count}"));
                     for (button, delta) in [("−", -1), ("+", 1)] {
                         let next = count as i32 + delta;
-                        if ui
-                            .add_enabled((2..=6).contains(&next), egui::Button::new(button))
-                            .clicked()
-                        {
+                        let response =
+                            ui.add_enabled((2..=6).contains(&next), egui::Button::new(button));
+                        instrument_control(ui, &response, card, chain, 0);
+                        if response.clicked() {
                             controls.set(0, f64::from(next - 2) / 4.0);
                         }
                     }
@@ -127,12 +132,20 @@ pub(super) fn show(
                 ui.horizontal_wrapped(|ui| {
                     controls.toggle(ui, 21, "Hold");
                     controls.toggle(ui, 22, "Restart on first note");
-                    let reset = ui.add_enabled(actions.is_some(), egui::Button::new("Reset phase"));
-                    if reset.clicked()
-                        && let Some(actions) = actions
-                        && !actions.enqueue(PENDULUM_RESET_PHASE, 0, 1.0)
-                    {
-                        ui.colored_label(theme::AMBER, "Reset queue is busy");
+                    let reset = ui.add_enabled(
+                        actions.is_some() || recording,
+                        egui::Button::new("Reset phase"),
+                    );
+                    instrument_control(ui, &reset, card, chain, 25);
+                    if reset.clicked() {
+                        if recording {
+                            crate::record::parameters::trigger(ui.ctx(), stamp, card.id, 25);
+                        }
+                        if let Some(actions) = actions
+                            && !actions.enqueue(PENDULUM_RESET_PHASE, 0, 1.0)
+                        {
+                            ui.colored_label(theme::AMBER, "Reset queue is busy");
+                        }
                     }
                 });
             }
@@ -145,9 +158,9 @@ pub(super) fn show(
                     let selected = (controls.value(15) * 4.0).round() as usize;
                     for (index, wave) in ["Keys", "Glass", "Saw", "Sqr", "Bell"].iter().enumerate()
                     {
-                        if ui.selectable_label(index == selected, *wave).clicked()
-                            && index != selected
-                        {
+                        let response = ui.selectable_label(index == selected, *wave);
+                        instrument_control(ui, &response, card, chain, 15);
+                        if response.clicked() && (recording || index != selected) {
                             controls.set(15, index as f64 / 4.0);
                         }
                     }
@@ -189,7 +202,9 @@ pub(super) fn show(
                 let key = ui.id().with("last-humanize");
                 let human = controls.value(20);
                 ui.horizontal_wrapped(|ui| {
-                    if ui.selectable_label(human > 0.005, "Humanize").clicked() {
+                    let response = ui.selectable_label(human > 0.005, "Humanize");
+                    instrument_control(ui, &response, card, chain, 20);
+                    if response.clicked() {
                         let value = if human > 0.005 {
                             ui.data_mut(|data| data.insert_temp(key, human));
                             0.0
@@ -199,7 +214,7 @@ pub(super) fn show(
                         controls.set(20, value);
                     }
                     if ui.button("Reset spread and scale").clicked() {
-                        controls.reset(&[8, 13, 19, 20, 23, 24]);
+                        controls.reset(&[8, 13, 19, 20, 23, 24], recording);
                     }
                 });
             }
@@ -227,14 +242,15 @@ impl Controls<'_, '_> {
         });
     }
 
-    fn reset(&mut self, indices: &[usize]) {
+    fn reset(&mut self, indices: &[usize], recording: bool) {
         let registration = ndms_instruments::REGISTRATIONS
             .iter()
             .find(|entry| entry.kind == KIND)
             .expect("registered Pendulum");
         for &index in indices {
             let value = f64::from(registration.parameters[index].default);
-            if self.value(index) != value {
+            // The lane may be moving even if the saved control is already at its default.
+            if recording || self.value(index) != value {
                 self.set(index, value);
             }
         }
@@ -242,7 +258,9 @@ impl Controls<'_, '_> {
 
     fn toggle(&mut self, ui: &mut Ui, index: usize, label: &str) {
         let mut value = self.value(index) >= 0.5;
-        if ui.checkbox(&mut value, label).changed() {
+        let response = ui.checkbox(&mut value, label);
+        instrument_control(ui, &response, self.card, self.chain, index);
+        if response.changed() {
             self.set(index, f64::from(u8::from(value)));
         }
     }
@@ -258,6 +276,7 @@ impl Controls<'_, '_> {
                 .truncate()
                 .show_index(ui, &mut value, options.len(), |index| options[index])
                 .labelled_by(label.id);
+            instrument_control(ui, &response, self.card, self.chain, index);
             if index == 24 && response.hovered() {
                 let delta = ui.input(|input| input.raw_scroll_delta.y);
                 if delta != 0.0 {
@@ -281,7 +300,7 @@ impl Controls<'_, '_> {
             let (edit, response, touch) =
                 mixer::number_response_with_touch(ui, value, min..=max, width / 250.0, 1, label);
             let normalize = |value: f64| ((value - min) / width).clamp(0., 1.);
-            super::parameters::instrument_control(ui, &response, self.card, self.chain, index);
+            instrument_control(ui, &response, self.card, self.chain, index);
             super::parameters::record_touch(
                 ui,
                 self.card,
@@ -303,7 +322,7 @@ impl Controls<'_, '_> {
             let (edit, response, touch) =
                 mixer::number_response_with_touch(ui, value, min..=max, 0.01 * value, 3, label);
             let normalize = |value: f64| ((value / min).ln() / ratio.ln()).clamp(0., 1.);
-            super::parameters::instrument_control(ui, &response, self.card, self.chain, index);
+            instrument_control(ui, &response, self.card, self.chain, index);
             super::parameters::record_touch(
                 ui,
                 self.card,

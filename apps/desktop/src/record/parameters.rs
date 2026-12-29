@@ -105,6 +105,22 @@ impl Pass {
     }
 }
 
+const TRIGGER: &str = "ndms-automation-record-trigger";
+
+/// The live action fires separately. Only the return value becomes a saved control.
+pub(crate) fn trigger(ctx: &Context, stamp: Stamp, device: ndms_session::DeviceId, index: usize) {
+    let command = Command::SetDeviceParameter {
+        device,
+        index,
+        value: 0.,
+    };
+    ctx.data_mut(|data| data.insert_temp(Id::new(TRIGGER), Some((stamp, command))));
+}
+
+fn trigger_return(tempo: &ndms_transport::TempoMap, beat: f64, rate: u32) -> f64 {
+    tempo.beat_at_sample(tempo.sample_at(beat, rate) + 1., rate)
+}
+
 const TOUCHES: &str = "ndms-automation-record-touches";
 const LATCHES: &str = "ndms-automation-record-latches";
 
@@ -431,6 +447,10 @@ impl Desktop {
     }
 
     pub(crate) fn record_parameter_drags(&mut self, ctx: &Context) {
+        let trigger = ctx.data_mut(|data| {
+            data.remove_temp::<Option<(Stamp, Command)>>(Id::new(TRIGGER))
+                .flatten()
+        });
         let touches =
             ctx.data_mut(|data| data.remove_temp::<Vec<(Stamp, Command, bool)>>(Id::new(TOUCHES)));
         if self.draining_take_parameters() {
@@ -497,7 +517,58 @@ impl Desktop {
                     pass.released = true;
                 }
             }
+            if let Some((stamp, command)) = trigger
+                && stamp == current
+                && let Some(beat) = beat
+            {
+                self.record_trigger(ctx, stamp, command, beat);
+            }
         }
+    }
+
+    fn record_trigger(&mut self, ctx: &Context, stamp: Stamp, command: Command, beat: f64) {
+        let workspace = self.workspace.as_ref().unwrap();
+        let session = &workspace.session;
+        let Some((target, _)) = session.recordable_parameter(&command) else {
+            return;
+        };
+        if self.parameter_recording.cancelled.contains(&target)
+            || self.parameter_recording.owns(stamp, target)
+        {
+            return;
+        }
+        if let Err(error) = session.check_parameter_recording_start(target, beat, false) {
+            self.error("Could not record automation", error);
+            return;
+        }
+        let position = match &self.recording.phase {
+            Phase::Capturing(capture) => capture.parameter_lap,
+            _ => None,
+        };
+        let next = if let Some(position) = position {
+            // The exclusive end belongs to this take, even at the last frame of a loop.
+            position.next_beat.min(position.end_beat)
+        } else {
+            let tempo = &workspace.song.tempo;
+            let rate = self
+                .playback
+                .active_render_sample_rate()
+                .unwrap_or(crate::song::EXPORT_RATE);
+            trigger_return(tempo, beat, rate)
+        };
+        let samples = vec![
+            Point {
+                beat,
+                value: 1.,
+                curve: 0.,
+            },
+            Point {
+                beat: next,
+                value: 0.,
+                curve: 0.,
+            },
+        ];
+        self.commit_parameter_writes(stamp, position, vec![(command, samples)], false, ctx);
     }
 
     pub(crate) fn record_parameter_release(
@@ -803,6 +874,17 @@ impl Desktop {
                 return false;
             }
         };
+        self.commit_parameter_writes(stamp, position, writes, simplified, ctx)
+    }
+
+    fn commit_parameter_writes(
+        &mut self,
+        stamp: Stamp,
+        position: Option<ParameterPosition>,
+        writes: Vec<Write>,
+        mut simplified: bool,
+        ctx: &Context,
+    ) -> bool {
         if let Phase::Capturing(capture) = &mut self.recording.phase
             && let Some(position) = position
         {
@@ -1296,5 +1378,171 @@ mod tests {
             stopped["tracks"][0]["automation"],
             manifest["tracks"][0]["automation"]
         );
+    }
+
+    #[test]
+    fn pendulum_reset_returns_inside_its_own_take_at_loop_and_stop_boundaries() {
+        use crate::record::{Capture, Phase, RecordingAction, live_midi::tests::event};
+        use ndms_recording::RecordingSpan;
+        use std::time::{Duration, Instant};
+
+        let ctx = Context::default();
+        let temp = tempfile::tempdir().unwrap();
+        let doc = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39, "transport":{"bpm":120},
+                "tracks":[{"type":1, "armed":true, "instrument":{"kind":8}}]
+            }))
+            .unwrap();
+        let mut app = Desktop::empty(None, vec![]);
+        app.workspace = Some(Workspace::new(doc, &ctx, false));
+        let song = session(&app);
+        let stamp = song.stamp();
+        let device = song
+            .device_id_at_track_index(0, DeviceKind::Instrument, 0)
+            .unwrap();
+        let (capture, mut input) = Capture::synthetic_midi_preview(
+            temp.path(),
+            song,
+            RecordingSpan {
+                start: 0,
+                punch_in: None,
+                punch_out: None,
+                loop_frames: Some(24000),
+                project_loop: None,
+            },
+            &[0],
+            true,
+        );
+        app.recording.phase = Phase::Capturing(Box::new(capture));
+        for frame in [0, 24000] {
+            assert_eq!(
+                input.push(stamp.generation, frame + 1, &[event(0, false)]),
+                1
+            );
+            assert_eq!(
+                input.push(stamp.generation, frame + 6000, &[event(0, true)]),
+                1
+            );
+        }
+        for frame in [23999, 24000, 35999, 36000] {
+            let Phase::Capturing(capture) = &mut app.recording.phase else {
+                panic!("missing take");
+            };
+            capture.preview_test_clock(frame);
+            let _ = ctx.run(Default::default(), |ctx| {
+                if matches!(frame, 23999 | 35999) {
+                    super::trigger(ctx, stamp, device, 25);
+                }
+                app.record_parameter_drags(ctx);
+            });
+        }
+        app.dispatch(Action::Recording(RecordingAction::Stop), &ctx);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while app.recording.capturing() {
+            app.recording_tick(&ctx);
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        for (take, end) in [(1, 0.5), (0, 1.)] {
+            app.recording_action(RecordingAction::SelectTake(take), &ctx);
+            let Phase::Review(review) = &app.recording.phase else {
+                panic!("missing review");
+            };
+            let (doc, _) = review
+                .save_to(&temp.path().join(format!("take{take}.nota")), false)
+                .unwrap();
+            let lane = &doc.manifest()["tracks"][0]["automation"][0];
+            assert_eq!(lane["pluginParamId"], "reset");
+            let points = lane["points"].as_array().unwrap();
+            assert_eq!(points.len(), 3);
+            assert_eq!(points[0]["value"], 0.);
+            assert_eq!(points[1]["value"], 1.);
+            assert!((points[1]["beat"].as_f64().unwrap() - end + 1. / 24000.).abs() < 1e-12);
+            assert_eq!(points[2]["beat"], end);
+            assert_eq!(points[2]["value"], 0.);
+        }
+        assert_eq!(session(&app).stamp(), stamp);
+    }
+
+    #[test]
+    fn pendulum_reset_spans_one_frame_at_the_render_rate() {
+        use ndms_transport::{TempoMap, TempoPoint};
+
+        let tempo = TempoMap::from_points(&[
+            TempoPoint {
+                beat: 0.,
+                bpm: 72.,
+                curve: 0.2,
+            },
+            TempoPoint {
+                beat: 4.,
+                bpm: 172.,
+                curve: 0.,
+            },
+        ])
+        .unwrap();
+        for rate in [44_100, 48_000, 96_000] {
+            for beat in [0., 1.456, 3.9999999, 8.] {
+                let end = super::trigger_return(&tempo, beat, rate);
+                let span = tempo.sample_at(end, rate) - tempo.sample_at(beat, rate);
+                assert!(
+                    (span - 1.).abs() < 1e-6,
+                    "{beat} at {rate} Hz, {span} frames"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pendulum_trigger_ignores_stale_panels_and_preserves_other_numeric_controls() {
+        let ctx = Context::default();
+        let doc = ProjectDocument::new()
+            .with_manifest(json!({
+                "formatVersion":39, "tracks":[
+                    {"type":1,"instrument":{"kind":8}},
+                    {"type":1,"instrument":{"kind":15}}
+                ]
+            }))
+            .unwrap();
+        let mut app = Desktop::empty(None, vec![]);
+        app.workspace = Some(Workspace::new(doc, &ctx, false));
+        app.dispatch(Action::ToggleTempoRecording, &ctx);
+        app.playback.playing = true;
+        app.playback.beat = 1.;
+        let stamp = session(&app).stamp();
+        let device = |i| {
+            session(&app)
+                .device_id_at_track_index(i, DeviceKind::Instrument, 0)
+                .unwrap()
+        };
+        let pendulum = device(0);
+        let consort = device(1);
+        super::trigger(&ctx, stamp, pendulum, 25);
+        app.dispatch(
+            Action::PanelCommands(
+                stamp,
+                vec![Command::SetDeviceParameter {
+                    device: consort,
+                    index: 25,
+                    value: 0.625,
+                }],
+            ),
+            &ctx,
+        );
+        assert_ne!(session(&app).stamp(), stamp);
+        let before = session(&app).document().manifest().clone();
+        app.record_parameter_drags(&ctx);
+        assert_eq!(session(&app).document().manifest(), &before);
+        assert!(before["tracks"][0]["automation"].is_null());
+        let lane = &before["tracks"][1]["automation"][0];
+        assert_ne!(lane["pluginParamId"], "reset");
+        let points = lane["points"].as_array().unwrap();
+        assert_eq!(points.last().unwrap()["value"], 0.625);
+        assert!(points.iter().all(|p| p["beat"] == 1.));
+        app.playback.playing = false;
+        super::trigger(&ctx, session(&app).stamp(), pendulum, 25);
+        app.record_parameter_drags(&ctx);
+        assert_eq!(session(&app).document().manifest(), &before);
     }
 }

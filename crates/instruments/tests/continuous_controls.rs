@@ -40,12 +40,14 @@ fn stable_controls_match_a_saved_patch_and_leave_structural_choices_alone() {
         let row = REGISTRATIONS.iter().find(|r| r.kind == kind).unwrap();
         let init: Vec<_> = row.parameters.iter().map(|p| p.default).collect();
         let index = |id| row.parameters.iter().position(|p| p.id == id).unwrap();
-        let unsupported = if configuration.is_empty() {
-            row.parameters.len()
-        } else {
-            index(configuration)
-        };
-        assert_eq!(named_automation_parameter(kind, unsupported), None);
+        if !configuration.is_empty() {
+            let expected = matches!(kind, 8 | 15).then_some(configuration);
+            assert_eq!(
+                named_automation_parameter(kind, index(configuration)),
+                expected
+            );
+        }
+        assert_eq!(named_automation_parameter(kind, init.len()), None);
         assert_eq!(
             named_automation_parameter(kind, index(control)),
             Some(control)
@@ -112,7 +114,11 @@ fn consort_keeps_cable_slots_across_gaps_and_modulates_a_held_note() {
     let mut a = [[0.; 2]; 1024];
     let mut b = a;
     let depth = index("c12amt");
-    assert_eq!(named_automation_parameter(15, index("c12dst")), None);
+    assert_eq!(
+        named_automation_parameter(15, index("c12dst")),
+        Some("c12dst")
+    );
+    assert_eq!(named_automation_parameter(15, row.parameters.len()), None);
     assert_eq!(named_automation_parameter(15, depth), Some("c12amt"));
     no_allocations(|| {
         for device in [&mut active, &mut reference] {

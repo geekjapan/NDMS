@@ -338,7 +338,10 @@ fn halfband(
     for (i, &coefficient) in coefficients.iter().enumerate() {
         let sample = &mut samples[i & 1];
         let next = std::array::from_fn(|channel| {
-            (sample[channel] - memory[i + 2][channel]) * coefficient + memory[i][channel]
+            let value =
+                (sample[channel] - memory[i + 2][channel]) * coefficient + memory[i][channel];
+            // The native render runs with flush-to-zero enabled.
+            if value.is_subnormal() { 0. } else { value }
         });
         memory[i] = *sample;
         *sample = next;

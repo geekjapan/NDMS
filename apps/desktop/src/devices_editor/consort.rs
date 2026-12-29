@@ -344,9 +344,33 @@ struct Interaction {
     origin: Option<Jack>,
     wire_drag: bool,
     depth_drag: Option<DepthDrag>,
+    last_depth_click: Option<(Depth, f64)>,
     entry: Option<Entry>,
     paint: Option<[Option<sequence::Step>; 16]>,
     pitch: Option<sequence::PitchDrag>,
+}
+
+impl Interaction {
+    fn double_click(&mut self, ui: &Ui, response: &Response, target: Depth) -> bool {
+        if !response.clicked() {
+            return false;
+        }
+        // egui counts clicks across controls. Never reset or remove a different cable.
+        let previous = self.last_depth_click.take();
+        if ui.input(|input| input.modifiers.alt) {
+            return false;
+        }
+        let now = ui.input(|input| input.time);
+        let delay = ui
+            .ctx()
+            .options(|opts| opts.input_options.max_double_click_delay);
+        if previous.is_some_and(|(last, time)| last == target && now - time < delay) {
+            self.entry = None;
+            return true;
+        }
+        self.last_depth_click = Some((target, now));
+        false
+    }
 }
 
 #[derive(Clone)]
@@ -693,10 +717,11 @@ fn matrix(ui: &mut Ui, patch: &Patch, state: &mut State, edit: &mut Option<Edit>
                             Some(width),
                             edit,
                         );
-                        if response.double_clicked()
-                            && let Some(cable) = cable
+                        if let Some(cable) = cable
+                            && state
+                                .interaction
+                                .double_click(ui, &response, Depth::Cell(route))
                         {
-                            state.interaction.entry = None;
                             *edit = Some(Edit::Remove(Remove::Slot(cable.slot)));
                         } else if response.clicked()
                             && cable.is_none()
@@ -743,7 +768,7 @@ fn cable_list(ui: &mut Ui, patch: &Patch, interaction: &mut Interaction, edit: &
             ui.horizontal_wrapped(|ui| {
                 let label = cable.route.name();
                 ui.colored_label(cable.route.color(), &label);
-                depth_button(
+                let response = depth_button(
                     ui,
                     interaction,
                     (Depth::Cable(cable.slot), &label),
@@ -752,6 +777,9 @@ fn cable_list(ui: &mut Ui, patch: &Patch, interaction: &mut Interaction, edit: &
                     None,
                     edit,
                 );
+                if interaction.double_click(ui, &response, Depth::Cable(cable.slot)) {
+                    *edit = Some(Edit::Depth(cable.slot, DEFAULT_DEPTH));
+                }
                 if ui
                     .button("Remove")
                     .on_hover_text(format!("Remove {label}"))

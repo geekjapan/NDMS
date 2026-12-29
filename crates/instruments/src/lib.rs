@@ -117,7 +117,6 @@ impl Default for LfoPlayback {
 pub fn supports_live_parameter(kind: i32, index: usize) -> bool {
     match kind {
         1 => index < sampler::PARAMETERS.len(),
-        8 => pendulum::supports_live_parameter(index),
         12 => rhythm::supports_live_parameter(index),
         14 => pentad::supports_live_parameter(index),
         18 => twin::supports_live_parameter(index),
@@ -140,11 +139,10 @@ pub fn named_automation_parameter(kind: i32, index: usize) -> Option<&'static st
         (11, _) if matches!(index, 0..=2 | 4 | 5 | 7..=12) => Some(id),
         (6, _) if volt::automatable(index) => Some(id),
         (7, _) if bass::automatable(index) => Some(id),
-        (8, _) if matches!(index, 1 | 4 | 8 | 10 | 11 | 13 | 14 | 16..=20) => Some(id),
+        (8 | 15, _) => Some(id),
         (9, _) if operator::automatable(index) => Some(id),
         (13, _) if monolith::automatable(index) => Some(id),
         (14, _) if pentad::automatable(index) => Some(id),
-        (15, _) if consort::automatable(index) => Some(id),
         (
             5,
             "gain" | "outpan" | "bend" | "cutoff" | "resonance" | "fil1env" | "fil1lfo" | "fil1key"
@@ -164,7 +162,11 @@ pub fn named_automation_parameter(kind: i32, index: usize) -> Option<&'static st
     }
 }
 
-/// Upper bound for the part of a voice release controlled by a normalized lane.
+/// Inclusive normalized extrema by parameter index. Missing controls retain their prepared values.
+pub type AutomationBounds = std::collections::BTreeMap<usize, [f32; 2]>;
+
+/// Upper bound when only a single lane is known. For controls that interact,
+/// use the prepared instrument's `tail_frames_with_automation` instead.
 pub fn automation_release_frames(kind: i32, index: usize, peak: f32, sample_rate: f64) -> u64 {
     let (min, max) = match (kind, named_automation_parameter(kind, index)) {
         (0, Some("release")) => (0.002, 3.0),
@@ -177,9 +179,24 @@ pub fn automation_release_frames(kind: i32, index: usize, peak: f32, sample_rate
                 .saturating_add((3. * sample_rate).ceil() as u64);
         }
         (6 | 7, Some("release")) => (0.002, 5.0),
+        (8, Some(id @ ("notelen" | "release"))) => {
+            // Curves are bounded independently. Either part can outlive the other lane.
+            let peak = peak.clamp(0., 1.);
+            let (length, release) = if id == "notelen" {
+                (peak, 1.)
+            } else {
+                (1., peak)
+            };
+            return pendulum::gate_frames(length, sample_rate).saturating_add(dsp::release_frames(
+                dsp::rate(release, 0.02, 3., sample_rate),
+            ));
+        }
         (13, Some("adecay")) => (0.004, 20.),
         (14, Some("arelease")) => {
             return pentad::automation_release(peak.clamp(0., 1.), sample_rate);
+        }
+        (15, Some(_)) => {
+            return consort::automation_release(index, peak.clamp(0., 1.), sample_rate);
         }
         (9, Some("arel" | "brel" | "crel" | "drel")) => (0.002, 8.0),
         _ => return 0,
@@ -244,6 +261,9 @@ pub(crate) trait VoiceEngine: Send {
         self.reset();
     }
     fn tail_frames(&self) -> u64;
+    fn tail_frames_with_automation(&self, _: &AutomationBounds) -> u64 {
+        self.tail_frames()
+    }
     fn action_filter(&self) -> Option<fn(u32, i32) -> bool> {
         None
     }
@@ -916,6 +936,13 @@ impl Instrument {
         self.device
             .as_ref()
             .is_some_and(|device| device.plays_one_shot())
+    }
+
+    /// Evaluate interacting controls together, without changing the prepared voice.
+    pub fn tail_frames_with_automation(&self, bounds: &AutomationBounds) -> u64 {
+        self.device
+            .as_ref()
+            .map_or(0, |device| device.tail_frames_with_automation(bounds))
     }
 
     /// Upper bound at the prepared sample rate for a released voice.
