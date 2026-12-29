@@ -443,3 +443,145 @@ fn desktop_mixer_mcp_publishes_current_engine_levels_with_the_mixer_hidden() {
     app.sync_mcp_grants().unwrap();
     assert_tools(&mut app, false, false);
 }
+
+#[test]
+fn f2248_monitor_control_requires_separate_local_and_mcp_grants_and_follows_undo() {
+    use crate::{Action, record::RecordingAction};
+    use http_tests::{assert_disabled, call, publishes, result};
+    use std::time::{Duration, Instant};
+
+    let fixture = tempfile::tempdir().unwrap();
+    let ctx = Context::default();
+    let document = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39, "tracks":[
+                {"type":0, "inputFirst":1, "inputWidth":1},
+                {"type":0, "inputFirst":2, "inputWidth":2},
+                {"type":0, "recordInput":-1},
+                {"type":0, "inputFirst":4, "inputWidth":1}
+            ]
+        }))
+        .unwrap();
+    let mut app = http_tests::start(&ctx, fixture.path(), "core,mixer", document.clone());
+    let mut writer = app.recording.use_synthetic_audio("local", 3);
+    app.settings
+        .current
+        .audio_input_setups
+        .entry("local".into())
+        .or_default()
+        .disabled
+        .insert(2);
+    let session = &app.workspace.as_ref().unwrap().session;
+    let ids: Vec<_> = (0..4).map(|i| session.track_id(i).unwrap()).collect();
+    app.playback.connect_recording_test_clock(session);
+    let inputs = "Share selected audio input channels";
+    let control = "Allow MCP to switch input monitoring on shared channels";
+    let set = "set_track_monitor";
+    let enable = json!({"trackId":ids[0], "on":true});
+    let read = |app: &mut crate::Desktop| {
+        result(&call(
+            app,
+            &ctx,
+            "get_track_monitor",
+            json!({"trackId":ids[0]}),
+            |_| {},
+        ))
+    };
+    let local = |app: &mut crate::Desktop, enabled| {
+        app.dispatch(
+            Action::Recording(RecordingAction::SetMonitoring(enabled)),
+            &ctx,
+        );
+        app.recording_tick(&ctx);
+    };
+    assert!(!publishes(&mut app, set));
+    toggle(&mut app, &ctx, inputs);
+    assert!(!publishes(&mut app, set));
+    assert_disabled(&call(&mut app, &ctx, set, enable.clone(), |_| {}));
+    local(&mut app, true);
+    assert!(!publishes(&mut app, set));
+    toggle(&mut app, &ctx, control);
+    assert!(publishes(&mut app, set));
+    assert_eq!(read(&mut app), false);
+    let before = app.workspace.as_ref().unwrap().session.stamp();
+    for track in &ids[1..] {
+        let denied = call(
+            &mut app,
+            &ctx,
+            set,
+            json!({"trackId":track,"on":true}),
+            |_| {},
+        );
+        assert_eq!(denied["result"]["isError"], true, "{denied}");
+    }
+    assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), before);
+    assert!(result(&call(&mut app, &ctx, set, enable.clone(), |_| {})).is_null());
+    assert_eq!(read(&mut app), true);
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let signal = [0.25, -0.5, 0.125].repeat(512);
+    let mut position = 0;
+    loop {
+        app.recording_tick(&ctx);
+        let workspace = app.workspace.as_mut().unwrap();
+        let end = workspace.end_beat();
+        app.playback.tick(
+            &ctx,
+            &mut workspace.session,
+            &workspace.song.tempo,
+            end,
+            Default::default(),
+            |_| {},
+        );
+        writer.push(position, ndms_io::midi_host_time(), &signal);
+        position += 512;
+        let peak = app
+            .playback
+            .recording_preview_control()
+            .unwrap()
+            .snapshot()
+            .peak;
+        if peak[0] > 0.0 && peak[0] == peak[1] {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no mono input after MCP edit, {peak:?}, {:?}",
+            app.playback.error
+        );
+        std::thread::sleep(Duration::from_millis(6));
+    }
+    for (name, expected) in [("undo", false), ("redo", true)] {
+        assert_eq!(result(&call(&mut app, &ctx, name, json!({}), |_| {})), true);
+        app.recording_tick(&ctx);
+        assert_eq!(read(&mut app), expected);
+    }
+    assert!(
+        result(&call(
+            &mut app,
+            &ctx,
+            set,
+            json!({"trackId":ids[0],"on":false}),
+            |_| {}
+        ))
+        .is_null()
+    );
+    app.recording_tick(&ctx);
+    assert_eq!(read(&mut app), false);
+
+    // A new local approval must not inherit an older remote one, even between two server polls.
+    local(&mut app, false);
+    local(&mut app, true);
+    assert!(!publishes(&mut app, set));
+    toggle(&mut app, &ctx, control);
+    assert!(publishes(&mut app, set));
+    toggle(&mut app, &ctx, inputs);
+    assert_disabled(&call(&mut app, &ctx, set, enable, |_| {}));
+    toggle(&mut app, &ctx, inputs);
+    assert!(!publishes(&mut app, set));
+    toggle(&mut app, &ctx, control);
+    assert!(publishes(&mut app, set));
+    app.workspace = Some(crate::Workspace::new(document, &ctx, false));
+    assert!(!publishes(&mut app, set));
+    app.stop_mcp();
+}

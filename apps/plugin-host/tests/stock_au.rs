@@ -40,7 +40,11 @@ fn scanner_enumerates_and_probes_the_explicit_stock_component() {
             .iter()
             .any(|parameter| parameter.id == CUTOFF)
     );
-    assert!("au:aufx:xxxx:appl".parse::<PluginId>().is_err());
+    let external = "au:aufx:xxxx:appl".parse::<PluginId>().unwrap();
+    assert!(matches!(
+        probe(worker, external, TIMEOUT),
+        Err(PluginError::InvalidRequest(_))
+    ));
 }
 
 #[test]

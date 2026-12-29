@@ -22,6 +22,7 @@ pub(crate) struct ParameterRecording {
     pointer: Vec<Pass>,
     latched: Vec<Pass>,
     cancelled: Vec<AutomationTarget>,
+    custom_drag: Option<(Stamp, Command)>,
 }
 
 struct Pass {
@@ -344,7 +345,7 @@ impl ParameterRecording {
 }
 
 impl Desktop {
-    fn parameter_write_available(&self) -> bool {
+    pub(crate) fn parameter_write_available(&self) -> bool {
         self.modal.is_none()
             && self.pending_project_save.is_none()
             && !self.settings.is_open()
@@ -403,6 +404,7 @@ impl Desktop {
     }
 
     pub(crate) fn publish_graph_recording(&self, ctx: &Context) {
+        self.playback.publish_custom_readbacks(ctx);
         let stamp = self
             .workspace
             .as_ref()
@@ -495,6 +497,17 @@ impl Desktop {
         let beat = take_beat.or_else(|| self.parameter_write_position());
         let clock_available = beat.is_some();
         let can_touch = self.parameter_write_available() && !cancelled;
+        self.parameter_recording.custom_drag = touches
+            .as_ref()
+            .filter(|_| self.playback.playing && !clock_available && !cancelled)
+            .and_then(|rows| {
+                rows.iter().find(|(_, command, released)| {
+                    !released
+                        && (matches!(command, Command::SetCustomDeviceParameter { .. })
+                            || command.custom_rack_parameter().is_some())
+                })
+            })
+            .map(|(stamp, command, _)| (*stamp, command.clone()));
         if !cancelled && clock_available && !can_touch {
             self.parameter_recording.cancel_pointer();
         }
@@ -791,6 +804,23 @@ impl Desktop {
 
     pub(crate) fn hold_parameter_latches(&mut self) {
         let take_beat = self.advance_parameter_lap();
+        if let Some(workspace) = &self.workspace {
+            let stamp = workspace.session.stamp();
+            let recording = &self.parameter_recording;
+            let active = recording
+                .latched
+                .iter()
+                .chain(&recording.pointer)
+                .filter(|pass| pass.stamp == stamp)
+                .map(|pass| &pass.command);
+            let drag = recording
+                .custom_drag
+                .as_ref()
+                .filter(|(start, _)| *start == stamp && self.playback.playing)
+                .map(|(_, command)| command);
+            self.playback
+                .preview_custom_parameters(stamp, active.chain(drag));
+        }
         let Some(beat) = take_beat.or_else(|| self.parameter_write_position()) else {
             return;
         };
@@ -1482,8 +1512,14 @@ mod tests {
             assert!((points[1]["beat"].as_f64().unwrap() - end + 1. / 24000.).abs() < 1e-12);
             assert_eq!(points[2]["beat"], end);
             assert_eq!(points[2]["value"], 0.);
+            assert_eq!(
+                session(&app).document().manifest()["tracks"][0]["automation"][0],
+                *lane
+            );
         }
-        assert_eq!(session(&app).stamp(), stamp);
+        app.dispatch(Action::Undo, &ctx);
+        assert!(!session(&app).can_undo());
+        assert!(session(&app).document().manifest()["tracks"][0]["automation"].is_null());
     }
 
     #[test]

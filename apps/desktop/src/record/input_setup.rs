@@ -174,7 +174,64 @@ pub(super) fn device_picker<'a>(
         .labelled_by(label.id);
 }
 
+const INPUT_KEY: &str = "audio_input_device";
+
 impl RecordingState {
+    pub(crate) fn load_input_device(&mut self, storage: Option<&dyn eframe::Storage>) {
+        self.pending_input = storage
+            .and_then(|storage| eframe::get_value(storage, INPUT_KEY))
+            .flatten();
+    }
+
+    pub(crate) fn restore_input_inventory(
+        &mut self,
+        enumerate: impl FnOnce() -> Option<Vec<AudioDeviceInfo>>,
+    ) {
+        if self
+            .pending_input
+            .as_deref()
+            .is_some_and(|id| !id.starts_with("asio:"))
+        {
+            self.set_audio_inventory(enumerate());
+        }
+    }
+
+    pub(crate) fn save_input_device(&self, storage: &mut dyn eframe::Storage) {
+        let selected = self
+            .settings
+            .audio_device
+            .as_deref()
+            .or(self.pending_input.as_deref())
+            .map(InputSetup::key);
+        eframe::set_value(storage, INPUT_KEY, &selected);
+    }
+
+    pub(super) fn set_audio_inventory(&mut self, inventory: Option<Vec<AudioDeviceInfo>>) {
+        self.devices = inventory;
+        let Some(selected) = self
+            .settings
+            .audio_device
+            .as_ref()
+            .or(self.pending_input.as_ref())
+        else {
+            return;
+        };
+        if selected.starts_with("asio:") {
+            return;
+        }
+        let available = devices(self.devices.as_deref(), None)
+            .filter(|item| item.id == selected)
+            .count()
+            == 1;
+        if available {
+            if self.settings.audio_device.is_none() {
+                self.settings.audio_device = self.pending_input.take();
+            }
+        } else if self.settings.audio_device.is_some() {
+            self.pending_input = self.settings.audio_device.take();
+        }
+    }
+
     pub(crate) fn input_layout<'a>(
         &'a self,
         asio: Option<AsioInput<'a>>,
@@ -215,6 +272,15 @@ impl RecordingState {
                 &mut self.settings.audio_device,
                 lang,
             );
+            if self.settings.audio_device.is_none() && self.pending_input.is_some() {
+                ui.label(secondary(tr("Selected device unavailable")));
+            }
+            if (self.settings.audio_device.is_some() || self.pending_input.is_some())
+                && ui.add(quiet_button(tr("Clear input"))).clicked()
+            {
+                self.settings.audio_device = None;
+                self.pending_input = None;
+            }
             if ui.add(quiet_button(tr("Refresh input devices"))).clicked() {
                 actions.push(Action::Recording(RecordingAction::Refresh));
             }
@@ -357,6 +423,31 @@ mod tests {
             .nodes
             .iter()
             .any(|(_, node)| node.label() == Some(label) || node.value() == Some(label))
+    }
+
+    #[test]
+    fn f2068_input_returns_only_with_the_same_unambiguous_device() {
+        let mut original = RecordingState::default();
+        original.set_test_audio_inputs(Some("test:A"), &[("test:A", 4)]);
+        let mut store = Store::default();
+        original.save_input_device(&mut store);
+        let mut reopened = RecordingState::default();
+        reopened.load_input_device(Some(&store));
+        assert!(reopened.settings.audio_device.is_none());
+        let mut source = RecordingState::default();
+        source.set_test_audio_inputs(None, &[("test:B", 4)]);
+        reopened.set_audio_inventory(source.devices.take());
+        assert!(reopened.settings.audio_device.is_none());
+        source.set_test_audio_inputs(None, &[("test:A", 2), ("test:A", 4)]);
+        reopened.set_audio_inventory(source.devices.take());
+        assert!(reopened.settings.audio_device.is_none());
+        reopened.save_input_device(&mut store);
+        reopened.load_input_device(Some(&store));
+        reopened.restore_input_inventory(|| original.devices.take());
+        assert_eq!(reopened.settings.audio_device.as_deref(), Some("test:A"));
+        reopened.set_audio_inventory(Some(vec![]));
+        assert!(reopened.settings.audio_device.is_none());
+        assert!(!reopened.busy());
     }
 
     #[test]
@@ -557,8 +648,32 @@ mod tests {
         };
         let names = ["Mic 1", "Mic 2", "Mic 3", "Mic 4", "Mic 5"].map(str::to_owned);
         let lanes = [false, false, true, true, true];
+        let mut store = Store::default();
+        recording.set_test_audio_inputs(Some(&config.device_id), &[]);
+        recording.save_input_device(&mut store);
         let mut check = |config: &ndms_io::InputConfig| {
-            recording.set_test_audio_inputs(Some(&config.device_id), &[]);
+            recording = RecordingState::default();
+            recording.load_input_device(Some(&store));
+            recording.restore_input_inventory(|| {
+                panic!("ASIO must wait for an explicit driver connection")
+            });
+            let mut other = config.clone();
+            other.device_id = "asio:other:1".into();
+            for device in [&other, config] {
+                recording.sync_asio_input(Some(AsioInput {
+                    config: device,
+                    active_channels: &lanes,
+                    names: &names,
+                }));
+                assert_eq!(
+                    recording.settings.audio_device.is_some(),
+                    device.device_id == config.device_id
+                );
+            }
+            assert_eq!(
+                recording.settings.audio_device.as_ref(),
+                Some(&config.device_id)
+            );
             let layout = recording
                 .input_layout(
                     Some(AsioInput {

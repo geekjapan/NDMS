@@ -329,8 +329,8 @@ fn automation_override_master_tempo_picker_resumes_only_tempo() {
     let wide = 1100.;
     let before = harness.frame(wide, vec![]).0;
     assert!(node(&before, "Master automation lane · 2 overridden").is_some());
-    assert!(marker(&before, 3.5, AMBER.gamma_multiply(0.4)));
-    assert!(!marker(&before, 3.5, AMBER));
+    assert!(marker(&before, 3.5, color(AMBER).gamma_multiply(0.4)));
+    assert!(!marker(&before, 3.5, color(AMBER)));
     let popup = harness
         .frame(
             wide,
@@ -341,8 +341,8 @@ fn automation_override_master_tempo_picker_resumes_only_tempo() {
     let (_, actions) = harness.frame(wide, click(release));
     harness.dispatch_release(actions);
     let resumed = harness.frame(wide, vec![]).0;
-    assert!(marker(&resumed, 3.5, AMBER));
-    assert!(!marker(&resumed, 3.5, AMBER.gamma_multiply(0.4)));
+    assert!(marker(&resumed, 3.5, color(AMBER)));
+    assert!(!marker(&resumed, 3.5, color(AMBER).gamma_multiply(0.4)));
     assert!(harness.session().tempo_automated());
     assert_eq!(
         harness.session().playback_tempo().unwrap().bpm_at(0.0),

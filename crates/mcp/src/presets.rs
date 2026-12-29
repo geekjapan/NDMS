@@ -8,13 +8,15 @@ use ndms_session::preset::{
     self, PresetPatch, PresetTarget, RackPreset, factory_catalog, read_address,
     valid_preset_name as valid_name,
 };
-use ndms_session::{Command, DeviceKind, ProjectSession, Stamp, TrackId};
+use ndms_session::{Command, DeviceKind, PluginId, ProjectSession, Stamp, TrackId, TrackKind};
 use serde_json::{Value, json};
 
-use crate::tools;
+use crate::{plugin_tools::PluginPublication, tools};
 
 const UNKNOWN: &str = "Unknown factory preset.";
 const UNKNOWN_USER: &str = "Unknown approved preset reference.";
+const UNAPPROVED_PLUGIN: &str =
+    "The owner has not shared this plug-in for inserting and restoring its saved state.";
 pub const USER_PRESET_LIMIT: usize = 512;
 
 pub(crate) fn factory_listing() -> Value {
@@ -76,7 +78,11 @@ pub(crate) fn apply_factory(
 }
 
 fn apply(session: &mut ProjectSession, stamp: Stamp, command: Command) -> Value {
-    match session.apply(stamp, &[command]) {
+    apply_all(session, stamp, &[command])
+}
+
+fn apply_all(session: &mut ProjectSession, stamp: Stamp, commands: &[Command]) -> Value {
+    match session.apply(stamp, commands) {
         Ok(_) => json!(""),
         Err(error) => json!(tools::session_error(error)),
     }
@@ -110,6 +116,14 @@ enum Sound {
     Controls(PresetPatch),
     Instrument(PresetPatch),
     Rack(Rack),
+    Plugin(Plugin),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Plugin {
+    kind: DeviceKind,
+    id: PluginId,
+    state: Arc<[u8]>,
 }
 
 #[derive(Clone, Debug)]
@@ -165,6 +179,21 @@ impl UserPreset {
         })
     }
 
+    pub fn plugin(
+        display_name: String,
+        kind: DeviceKind,
+        id: PluginId,
+        state: Arc<[u8]>,
+    ) -> Option<Self> {
+        (valid_name(&display_name)
+            && kind != DeviceKind::Midi
+            && id.supports_role(kind == DeviceKind::Instrument))
+        .then_some(Self {
+            display_name,
+            sound: Sound::Plugin(Plugin { kind, id, state }),
+        })
+    }
+
     fn controls(&self) -> Option<&PresetPatch> {
         match &self.sound {
             Sound::Controls(patch) => Some(patch),
@@ -176,6 +205,17 @@ impl UserPreset {
         match &self.sound {
             Sound::Controls(patch) | Sound::Instrument(patch) => patch.kind,
             Sound::Rack(rack) => rack.kind,
+            Sound::Plugin(plugin) => plugin.kind,
+        }
+    }
+
+    fn wire_type(&self) -> &'static str {
+        match (&self.sound, self.kind()) {
+            (Sound::Plugin(_), DeviceKind::Instrument) => "plugin-instrument",
+            (Sound::Plugin(_), _) => "plugin-effect",
+            (_, DeviceKind::Instrument) => "builtin-instrument",
+            (_, DeviceKind::Audio) => "builtin-effect",
+            (_, DeviceKind::Midi) => "builtin-midi-effect",
         }
     }
 }
@@ -216,11 +256,7 @@ impl UserPresets {
                 .map(|(index, preset)| json!({
                     "path": self.reference(index),
                     "displayName": preset.display_name,
-                    "type": match preset.kind() {
-                        DeviceKind::Instrument => "builtin-instrument",
-                        DeviceKind::Audio => "builtin-effect",
-                        DeviceKind::Midi => "builtin-midi-effect",
-                    },
+                    "type": preset.wire_type(),
                 }))
                 .collect::<Vec<_>>()
         )
@@ -249,7 +285,13 @@ impl UserPresets {
         (path == self.reference(index)).then_some(preset)
     }
 
-    pub fn apply(&self, args: &Value, session: &mut ProjectSession, stamp: Stamp) -> Value {
+    pub fn apply(
+        &self,
+        args: &Value,
+        session: &mut ProjectSession,
+        stamp: Stamp,
+        plugins: Option<&PluginPublication>,
+    ) -> Value {
         let Some(preset) = args["path"].as_str().and_then(|path| self.resolve(path)) else {
             return json!(UNKNOWN_USER);
         };
@@ -268,6 +310,40 @@ impl UserPresets {
                 builtin_kind: rack.builtin_kind,
                 preset: rack.preset.clone(),
             },
+            Sound::Plugin(plugin) => {
+                let instrument = plugin.kind == DeviceKind::Instrument;
+                let Some(name) = plugins.and_then(|shared| {
+                    shared.preset_plugin(plugin.id, instrument, stamp.generation)
+                }) else {
+                    return json!(UNAPPROVED_PLUGIN);
+                };
+                let mut commands = vec![];
+                let (track, index) = if let PresetTarget::Append(track) = target {
+                    let Some(at) = session.track_index(track) else {
+                        return json!("Select a track first.");
+                    };
+                    let devices = &session.document().manifest()["tracks"][at]["devices"];
+                    (track, Some(devices.as_array().map_or(0, Vec::len)))
+                } else {
+                    let reservation = session.reserve_track();
+                    commands.push(Command::CreateReservedTrack {
+                        reservation,
+                        kind: TrackKind::Instrument,
+                        name: name.to_owned(),
+                    });
+                    (reservation.id(), None)
+                };
+                commands.push(Command::ApplyHostedPreset {
+                    track,
+                    index,
+                    existing: None,
+                    plugin_id: plugin.id,
+                    plugin_name: name.to_owned(),
+                    preset_name: preset.display_name.clone(),
+                    bytes: plugin.state.to_vec(),
+                });
+                return apply_all(session, stamp, &commands);
+            }
         };
         apply(session, stamp, command)
     }

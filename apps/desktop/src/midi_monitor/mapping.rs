@@ -69,7 +69,7 @@ impl Control {
         let (kind, channel, number) = match source {
             LaunchSource::Cc { channel, number } => (Kind::Cc, channel, number),
             LaunchSource::Note { channel, number } => (Kind::Note, channel, number),
-            LaunchSource::Gamepad(_) => return None,
+            LaunchSource::Gamepad(_) | LaunchSource::Phone { .. } => return None,
         };
         Some(Self {
             kind,
@@ -1198,6 +1198,32 @@ impl Binding {
 pub(super) type SongRoutes = BTreeMap<Control, Vec<(LearnTarget, MappingRange)>>;
 
 impl LearnTarget {
+    // A phone sends absolute positions, including returns to the original value
+    // while a recording is latched and the song itself has not changed yet.
+    pub(super) fn phone_command(&self, session: &ProjectSession, value: f64) -> Option<Command> {
+        Some(match *self {
+            Self::Fixed(track, param) => param.command(track, value)?,
+            Self::Master => Command::SetMasterVolume {
+                volume: value * 1.5,
+            },
+            Self::CueLevel => Command::SetCueVolume {
+                value: value * MIDI_CUE_LEVEL_MAX,
+            },
+            Self::Device(target) => {
+                let param = target.parameter(session)?;
+                let value = param.value(value);
+                target
+                    .child_edit(value)
+                    .unwrap_or(Command::SetDeviceParameter {
+                        device: param.id,
+                        index: param.index,
+                        value,
+                    })
+            }
+            _ => return None,
+        })
+    }
+
     fn song_destination(&self) -> Option<Destination<'static>> {
         Some(match *self {
             Self::Fixed(t, p) => Destination::Track(t, p),

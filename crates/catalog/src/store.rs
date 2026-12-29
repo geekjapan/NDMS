@@ -236,17 +236,49 @@ impl Store {
         Ok(bundled.map(|(_, text)| Cow::Borrowed(text)))
     }
 
-    /// Read the published themes without locking out an install or collecting its staged files.
-    pub fn theme_snapshot(&self) -> Result<Vec<(Installed, String)>, Error> {
+    /// Only the main document has a digest in the installation receipt.
+    pub fn official_skill_snapshot(&self) -> Result<Vec<(Installed, String)>, Error> {
+        let before = self.published_receipts()?;
+        let registry = Source::nota(Kind::Skill);
+        let skills = before
+            .installed
+            .iter()
+            .filter(|item| {
+                item.key.kind == Kind::Skill
+                    && item.catalog_source == source::index_url(Kind::Skill)
+                    && registry.asset(&item.asset_source).is_ok()
+                    && (1..=crate::catalog::MAX_SKILL_ZIP_BYTES).contains(&item.size)
+                    && !item.author.is_empty()
+                    && !item.publisher_source.is_empty()
+                    && self.has_directory(item)
+            })
+            .filter_map(|item| {
+                self.read_data(item, "SKILL.md", payload::MAX_SKILL_FILE_BYTES)
+                    .ok()
+                    .map(|text| (item.clone(), text))
+            })
+            .collect();
+        if self.receipts()? != before {
+            return Err(Error::Busy);
+        }
+        Ok(skills)
+    }
+
+    fn published_receipts(&self) -> Result<Snapshot, Error> {
         match fs::symlink_metadata(&self.root) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Snapshot::default()),
             Err(error) => return Err(error.into()),
             Ok(meta) if !meta.is_dir() => {
                 return Err(Error::Invalid("Catalog storage must be a directory"));
             }
             _ => (),
         }
-        self.read_themes(&self.receipts()?)
+        self.receipts()
+    }
+
+    /// Read the published themes without locking out an install or collecting its staged files.
+    pub fn theme_snapshot(&self) -> Result<Vec<(Installed, String)>, Error> {
+        self.read_themes(&self.published_receipts()?)
     }
 
     fn read_themes(&self, before: &Snapshot) -> Result<Vec<(Installed, String)>, Error> {

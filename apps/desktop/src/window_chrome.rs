@@ -35,6 +35,31 @@ impl Chrome {
         }
     }
 
+    pub(super) fn secondary<T>(
+        self,
+        ctx: &Context,
+        id: ViewportId,
+        mut builder: ViewportBuilder,
+        language: Language,
+        mut content: impl FnMut(&Context, egui::ViewportClass) -> T,
+    ) -> T {
+        let title = builder.title.clone().unwrap_or_default();
+        if self != Self::Native {
+            for size in [&mut builder.inner_size, &mut builder.min_inner_size]
+                .into_iter()
+                .flatten()
+            {
+                size.y += title_height(ctx);
+            }
+        }
+        ctx.show_viewport_immediate(id, self.viewport(builder), |ctx, class| {
+            if class == egui::ViewportClass::Immediate {
+                self.show(ctx, &title, &title, language, || mac_zoom(ctx));
+            }
+            content(ctx, class)
+        })
+    }
+
     pub(super) fn show(
         self,
         ctx: &Context,
@@ -45,19 +70,21 @@ impl Chrome {
     ) {
         let (fullscreen, maximized) =
             ctx.input(|input| (input.viewport().fullscreen, input.viewport().maximized));
-        if self == Self::Native || fullscreen == Some(true) || ctx.viewport_id() != ViewportId::ROOT
-        {
+        if self == Self::Native || fullscreen == Some(true) {
             return;
         }
 
         let scale = ctx.zoom_factor();
-        let height = 32.0_f32.max(32.0 / scale);
+        let height = title_height(ctx);
         let caption_width = 46.0 / scale;
         let text_color = ctx.style().visuals.text_color();
         let fill = ctx.style().visuals.panel_fill;
         // Window chrome must stay interactive above egui's foreground modal backdrops.
-        let windows_layer = LayerId::new(Order::Tooltip, Id::new("main-window-chrome"));
-        egui::TopBottomPanel::top("main-window-title")
+        let windows_layer = LayerId::new(
+            Order::Tooltip,
+            Id::new(("window-chrome", ctx.viewport_id())),
+        );
+        egui::TopBottomPanel::top(Id::new(("window-title", ctx.viewport_id())))
             .exact_height(height)
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
@@ -83,7 +110,7 @@ impl Chrome {
                 );
                 let response = ui.interact(
                     header,
-                    Id::new("main-window-drag"),
+                    Id::new(("window-drag", ctx.viewport_id())),
                     Sense::CLICK | Sense::DRAG,
                 );
                 if response.double_clicked_by(PointerButton::Primary) {
@@ -172,6 +199,10 @@ impl Chrome {
     }
 }
 
+fn title_height(ctx: &Context) -> f32 {
+    32.0_f32.max(32.0 / ctx.zoom_factor())
+}
+
 fn draw_caption_icon(
     ui: &egui::Ui,
     response: &egui::Response,
@@ -249,7 +280,7 @@ fn resize_edges(ctx: &Context, width: f32, chrome_layer: LayerId) {
             SouthEast,
         ),
     ] {
-        let area = egui::Area::new(Id::new(("main-window-resize", name)))
+        let area = egui::Area::new(Id::new(("window-resize", ctx.viewport_id(), name)))
             .order(chrome_layer.order)
             .fixed_pos(origin)
             .constrain(false)

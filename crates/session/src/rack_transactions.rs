@@ -7,6 +7,7 @@ mod grain;
 mod mapping;
 pub(crate) mod midi_learn;
 mod sampler;
+pub(crate) use sampler::install_pad_sampler;
 
 use ndms_racks::{Payload, RackKind, RackState, grouping::DRUM_BASE, links::LinkOwner};
 use serde::{Deserialize, Serialize};
@@ -112,6 +113,20 @@ pub enum RackEdit {
         builtin_kind: i32,
     },
     #[serde(skip)]
+    SetCustomSource {
+        chain: usize,
+        slot: usize,
+        expected: Option<[u8; 32]>,
+        source: String,
+    },
+    #[serde(skip)]
+    SetCustomParameter {
+        chain: usize,
+        slot: usize,
+        parameter: u8,
+        normalized: f32,
+    },
+    #[serde(skip)]
     AddHostedEffect {
         chain: usize,
         plugin_id: crate::PluginId,
@@ -199,6 +214,11 @@ pub enum RackEdit {
         values: Vec<(usize, f32)>,
     },
     #[serde(skip)]
+    LoadSamplerPreset {
+        chain: usize,
+        preset: crate::preset::SamplerPreset,
+    },
+    #[serde(skip)]
     LoadGrainSource {
         chain: usize,
         source: crate::preset::GrainSource,
@@ -260,14 +280,20 @@ pub(crate) fn apply(
     outer_chain: Option<usize>,
     edit: &RackEdit,
 ) -> Result<(), SessionError> {
-    let position = device::position(batch, id)?;
-    let mut root = rack_edit::read_at(&batch.document, device::get(batch, position), position)?;
+    let position = device::Location::resolve(&batch.ids, id)?;
+    if matches!(
+        edit,
+        RackEdit::ActivateHostedEffect { .. } | RackEdit::ActivateHostedChild { .. }
+    ) {
+        position.track()?;
+    }
+    let mut root = rack_edit::read_at(&batch.document, position.node(&batch.manifest), position)?;
     let (rack, host) = if let Some(index) = outer_chain {
         (nested_drum(&mut root, index)?, DRUM_BASE - index as i32)
     } else {
         (&mut root, rack_edit::host(position)?)
     };
-    let owner = LinkOwner::Track(position.track);
+    let owner = position.owner();
     if let RackEdit::SetChainMidiMapping {
         chain,
         solo,
@@ -280,7 +306,7 @@ pub(crate) fn apply(
         batch.sync_track_sidecars()?;
         return midi_learn::edit(
             batch.document.to_mut(),
-            position.track,
+            position.track()?.track,
             host,
             chain,
             solo,
@@ -289,7 +315,83 @@ pub(crate) fn apply(
     }
     let mut chain_remap = None;
     let mut reset_slots = None;
+    if let RackEdit::SetChildBypass {
+        chain,
+        slot,
+        kind: DeviceKind::Audio,
+        bypassed: false,
+    } = *edit
+        && let Some(child) = rack.chains.get(chain).and_then(|row| row.effects.get(slot))
+        && child.kind == 28
+    {
+        crate::program_authoring::CustomControls::rack(&batch.document, &batch.manifest, child)?;
+    }
     let changed = match edit {
+        RackEdit::AddChild {
+            chain,
+            kind: DeviceKind::Audio,
+            builtin_kind: 28,
+        } if rack.kind != RackKind::Midi => {
+            let effects = &mut chain::at_mut(rack, *chain)?.effects;
+            if effects.len() >= 1024 {
+                return Err(SessionError::InvalidEdit("rack child capacity reached"));
+            }
+            let mut child = ndms_racks::Child {
+                kind: 28,
+                ..Default::default()
+            };
+            crate::program_authoring::rack_source(
+                batch,
+                &mut child,
+                "export default device({\n  params: { gain: percent(100) },\n  process(l, r) { return [l * gain, r * gain]; }\n});",
+                None,
+            )?;
+            effects.push(child);
+            true
+        }
+        RackEdit::SetCustomSource {
+            chain,
+            slot,
+            expected,
+            source,
+        } => {
+            let child = chain::at_mut(rack, *chain)?
+                .effects
+                .get_mut(*slot)
+                .ok_or(SessionError::InvalidEdit("unknown rack effect"))?;
+            crate::program_authoring::rack_source(batch, child, source, *expected)?
+        }
+        RackEdit::SetCustomParameter {
+            chain,
+            slot,
+            parameter,
+            normalized,
+        } => {
+            let child = chain::at_mut(rack, *chain)?
+                .effects
+                .get_mut(*slot)
+                .ok_or(SessionError::InvalidEdit("unknown rack effect"))?;
+            let controls = crate::program_authoring::CustomControls::rack(
+                &batch.document,
+                &batch.manifest,
+                child,
+            )?;
+            let changed = controls.set_rack_value(child, *parameter, *normalized)?;
+            if changed {
+                ndms_racks::links::CvTarget::Child {
+                    host,
+                    chain: *chain,
+                    slot: *slot as i32,
+                }
+                .set_base(
+                    &mut batch.manifest,
+                    owner,
+                    usize::from(*parameter),
+                    *normalized,
+                );
+            }
+            changed
+        }
         RackEdit::SetChainMidiMapping { .. } => unreachable!(),
         RackEdit::ActivateHostedEffect {
             chain,
@@ -330,10 +432,9 @@ pub(crate) fn apply(
             expected_state,
             bytes,
         } => {
-            if outer_chain.is_some() || rack.kind != RackKind::Audio {
-                return Err(SessionError::InvalidEdit(
-                    "expected a direct audio effect rack",
-                ));
+            // The activated child's identity already includes its full path from the root.
+            if outer_chain.is_some() {
+                return Err(SessionError::InvalidEdit("expected the root rack"));
             }
             rack_edit::hosted::set_state(
                 batch,
@@ -369,17 +470,25 @@ pub(crate) fn apply(
                 .get(*chain)
                 .and_then(|chain| chain.effects.get(*slot))
                 .ok_or(SessionError::InvalidEdit("unknown rack sidechain effect"))?;
-            if !leaf.plugin_id.is_empty()
-                || !DeviceKind::builtin_sidechain_part(leaf.kind, |index| {
+            let accepts = if leaf.plugin_id.is_empty() {
+                DeviceKind::builtin_sidechain_part(leaf.kind, |index| {
                     leaf.params.get(index).copied()
                 })
-            {
+            } else {
+                use ndms_plugins::PluginId;
+                leaf.is_hosted_effect()
+                    && matches!(
+                        leaf.plugin_id.parse(),
+                        Ok(PluginId::Vst2(_) | PluginId::Vst3(_))
+                    )
+            };
+            if !accepts {
                 return Err(SessionError::InvalidEdit(
                     "rack child has no audio sidechain",
                 ));
             }
             let source = source.map(|id| batch.track_index(id)).transpose()?;
-            if source == Some(position.track) {
+            if source.map(LinkOwner::Track) == Some(owner) {
                 return Err(SessionError::InvalidEdit(
                     "sidechain needs a different track",
                 ));
@@ -387,7 +496,7 @@ pub(crate) fn apply(
             if let Some(part) = part {
                 device::validate_sidechain_part(batch, source, *part)?;
             }
-            let bus = &mut batch.manifest["tracks"][position.track];
+            let bus = device::bus_mut(&mut batch.manifest, owner);
             let rows = crate::edit::list(bus, "nestedSidechains")?;
             let mut existing = rows.iter_mut().filter(|row| {
                 row["host"].as_i64().unwrap_or(0) == i64::from(host)
@@ -516,7 +625,7 @@ pub(crate) fn apply(
         RackEdit::EditAuroraWavetable { chain, osc, edit } => {
             use ndms_instruments::aurora_authoring::{KIND, edit_embedded_wavetable};
 
-            let node = device::get(batch, position);
+            let node = position.node(&batch.manifest);
             let child = rack
                 .chains
                 .get_mut(*chain)
@@ -549,7 +658,7 @@ pub(crate) fn apply(
             program,
             values,
         } => {
-            let node = device::get(batch, position);
+            let node = position.node(&batch.manifest);
             if !node["pluginId"].is_null() && node["pluginId"] != "" {
                 return Err(SessionError::InvalidEdit(
                     "expected a native instrument rack",
@@ -557,9 +666,20 @@ pub(crate) fn apply(
             }
             sampler::apply(rack, *chain, *root, program.as_ref(), values)?
         }
+        RackEdit::LoadSamplerPreset { chain, preset } => {
+            let position = position.track()?;
+            if position.kind != DeviceKind::Instrument
+                || !device::get(batch, position)["pluginId"].is_null()
+            {
+                return Err(SessionError::InvalidEdit(
+                    "expected a native instrument rack",
+                ));
+            }
+            sampler::load(rack, *chain, preset)?
+        }
         RackEdit::LoadGrainSource { chain, source } => {
             let input = crate::preset::GrainInput::Factory(*source);
-            return grain::load(batch, position, rack, outer_chain, *chain, input);
+            return grain::load(batch, position.track()?, rack, outer_chain, *chain, input);
         }
         RackEdit::LoadGrainSample {
             chain,
@@ -567,14 +687,14 @@ pub(crate) fn apply(
             source,
         } => {
             let input = crate::preset::GrainInput::Embedded(sample, *source);
-            return grain::load(batch, position, rack, outer_chain, *chain, input);
+            return grain::load(batch, position.track()?, rack, outer_chain, *chain, input);
         }
         RackEdit::LoadMosaicPreset { chain, preset } => {
-            reset_slots = preset.install_in_rack(batch, position, rack, *chain)?;
+            reset_slots = preset.install_in_rack(batch, position.track()?, rack, *chain)?;
             true
         }
         RackEdit::EditMosaic { chain, edit } => {
-            let node = device::get(batch, position);
+            let node = position.node(&batch.manifest);
             if !node["pluginId"].is_null() && node["pluginId"] != "" {
                 return Err(SessionError::InvalidEdit(
                     "expected a native instrument rack",
@@ -590,17 +710,20 @@ pub(crate) fn apply(
         | RackEdit::RemoveMapping { .. }
         | RackEdit::SetMapping { .. } => mapping::apply(rack, edit)?,
     };
-    grain::remap(batch, position, host, edit, chain_remap.as_deref())?;
+    if let device::Location::Track(pos) = position {
+        grain::remap(batch, pos, host, edit, chain_remap.as_deref())?;
+    }
     if changed {
         if let Some(slots) = reset_slots {
-            crate::mosaic_authoring::prune_reset_slots(batch, position, &mut root, slots)?;
+            crate::mosaic_authoring::prune_reset_slots(batch, position.track()?, &mut root, slots)?;
             batch.state_prune_candidates.extend(
-                device::get(batch, position)["state"]
+                position.node(&batch.manifest)["state"]
                     .as_str()
                     .map(str::to_owned),
             );
         }
         if outer_chain.is_none()
+            && let device::Location::Track(position) = position
             && let Some(remap) = chain_remap
         {
             batch.sync_track_sidecars()?;

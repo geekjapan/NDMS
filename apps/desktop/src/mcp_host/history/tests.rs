@@ -281,6 +281,39 @@ fn f2198_reviewed_working_copy_save_switch_and_branch_preserve_media() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn f2198_working_copy_note_is_saved_with_the_version_and_appended_on_repeat() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root, _, second) = fixture(temp.path());
+    let ctx = Context::default();
+    let mut app = open(&ctx, &root);
+    app.update_save_location(false);
+    app.dispatch(
+        crate::Action::Commands(vec![Command::SetTempo { bpm: 155. }]),
+        &ctx,
+    );
+    let mut head = None;
+    for (note, expected) in [("  first  ", "first"), ("次のメモ", "first\n次のメモ")] {
+        start(&mut app, &ctx, true, true);
+        let saved = http_tests::result(&confirm(
+            &mut app,
+            &ctx,
+            "save_version",
+            json!({"note":note}),
+            "Save in this project",
+        ));
+        let index = ndms_history::read_history(&root).unwrap();
+        assert_eq!(app.path(), Some(root.as_path()));
+        assert_eq!(index.versions.len(), 3);
+        assert_eq!(saved["parent"], second);
+        assert_eq!(saved["note"], expected);
+        assert_eq!(index.versions[2].note.as_deref(), Some(expected));
+        assert_eq!(head.get_or_insert_with(|| index.head.clone()), &index.head);
+        assert_media(&root, SAMPLE_B);
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn f2198_recording_disabled_and_changed_working_copy_keep_both_edits() {
     let temp = tempfile::tempdir().unwrap();
     let (root, first, _) = fixture(temp.path());

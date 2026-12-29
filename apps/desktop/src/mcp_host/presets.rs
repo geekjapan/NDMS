@@ -21,10 +21,10 @@ impl PresetGrants {
         if self.share {
             ui.checkbox(
                 &mut self.include_data,
-                "Include racks, Grain samples and Aurora tables",
+                "Include racks, samples, tables, patterns and plug-ins",
             )
             .on_hover_text(
-                "Racks can contain samples, Custom source and plug-in state. External plug-ins inside a rack still need your approval.",
+                "Racks can contain samples, Custom source and plug-in state. External plug-ins still need your approval before a preset can load them.",
             );
         } else {
             self.include_data = false;

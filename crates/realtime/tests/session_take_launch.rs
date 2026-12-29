@@ -143,6 +143,109 @@ fn retake_boundary_stops_only_at_the_reserved_quantum() {
 }
 
 #[test]
+fn f0152_armed_audio_tracks_can_retry_before_the_first_clip_is_recorded() {
+    let project = ProjectDocument::new().with_manifest(json!({
+        "formatVersion":39, "sceneCount":2, "transport":{"bpm":120}, "session":{"launchQuant":1},
+        "tracks":[{"type":0,"armed":true},{"type":0,"armed":true}]
+    })).unwrap();
+    let stamp = GraphStamp {
+        generation: 1,
+        revision: 0,
+    };
+    let (mut control, mut callback) = connect(Renderer::prepare(&project, 48_000).unwrap(), stamp);
+    control.play();
+    callback.process(&mut [[0.; 2]; 128]);
+    let request = control
+        .queue_recording_boundaries(stamp, &[(0, 0), (1, 1)], Some(24_000))
+        .unwrap();
+    callback.process(&mut [[0.; 2]; 128]);
+    assert_eq!(control.poll_session_receipt().unwrap().id, request);
+    assert_eq!(
+        control.recording_boundary_outcome(request),
+        Some(SessionOutcome::SlotGroupQueued { frame: 24_000 })
+    );
+}
+
+#[test]
+fn f0152_recording_lanes_share_one_receipt_and_never_stop_a_partial_group() {
+    let project = ProjectDocument::new()
+        .with_manifest(json!({
+            "formatVersion":39,"sceneCount":3,"transport":{"bpm":120},"session":{"launchQuant":1},
+            "tracks":vec![json!({"type":1,"instrument":{"kind":0},
+                "sessionSlots":[{"scene":0,"lengthBeats":4,"notes":[]}]} ); 17]
+        }))
+        .unwrap();
+    let stamp = GraphStamp {
+        generation: 1,
+        revision: 0,
+    };
+    for mode in ["quantized", "immediate", "invalid", "late", "cancel"] {
+        let (mut control, mut callback) =
+            connect(Renderer::prepare(&project, 48_000).unwrap(), stamp);
+        control.seek(23_984);
+        control.play();
+        control.queue_scene(stamp, 0).unwrap();
+        callback.process(&mut [[0.; 2]; 24]);
+        assert!(control.snapshot().session_slots_active);
+        while control.poll_session_receipt().is_some() {}
+        while control.poll_session_event().is_some() {}
+        let mut slots: Vec<_> = (0..16).map(|i| (i, 1 + i % 2)).collect();
+        if mode == "invalid" {
+            slots[15].1 = 3;
+        }
+        let frame = match mode {
+            "immediate" => None,
+            "late" => Some(24_000),
+            _ => Some(48_000),
+        };
+        let request = control
+            .queue_recording_boundaries(stamp, &slots, frame)
+            .unwrap();
+        if mode == "cancel" {
+            control.cancel_recording_boundaries(stamp, &slots).unwrap();
+        }
+        while control.snapshot().position < 48_008 {
+            callback.process(&mut [[0.; 2]; 128]);
+        }
+        assert_eq!(control.poll_session_receipt().unwrap().id, request);
+        let outcome = control.recording_boundary_outcome(request).unwrap();
+        let mut stops: Vec<_> = std::iter::from_fn(|| control.poll_session_event())
+            .filter_map(|event| match event.kind {
+                SessionEventKind::Transition(change) if !change.started => {
+                    Some((change.track, change.frame))
+                }
+                _ => None,
+            })
+            .collect();
+        stops.sort_unstable();
+        if matches!(mode, "invalid" | "late") {
+            assert!(
+                matches!(outcome, SessionOutcome::Rejected(_)),
+                "{mode}: {outcome:?}"
+            );
+        } else {
+            assert_eq!(
+                outcome,
+                SessionOutcome::SlotGroupQueued {
+                    frame: frame.unwrap_or(24_008)
+                }
+            );
+        }
+        if matches!(mode, "immediate" | "quantized") {
+            assert_eq!(
+                stops,
+                (0..16)
+                    .map(|i| (i, frame.unwrap_or(24_008)))
+                    .collect::<Vec<_>>()
+            );
+        } else {
+            assert!(stops.is_empty(), "{mode}: {stops:?}");
+        }
+        assert!(control.snapshot().session_slots_active);
+    }
+}
+
+#[test]
 fn hosted_attach_resumes_after_a_recording_boundary_receipt() {
     let project = ProjectDocument::new()
         .with_manifest(json!({

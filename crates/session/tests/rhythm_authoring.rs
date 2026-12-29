@@ -279,6 +279,91 @@ fn root_edit_keeps_sample_settings_and_checks_instrument_family() {
     assert!(session.is_dirty());
 }
 
+fn synthetic_hit(level: f32) -> ndms_project::PreparedAudio {
+    ndms_project::PreparedAudio::stage(
+        std::sync::Arc::new(ndms_media::Audio {
+            sample_rate: 48_000,
+            frames: vec![[level; 2]; 128],
+        }),
+        1,
+    )
+    .unwrap()
+}
+
+#[test]
+fn replaced_rhythm_audio_stays_available_to_other_pads_and_undo_only() {
+    let document = ProjectDocument::new()
+        .with_manifest(json!({"formatVersion":39,"tracks":[{"type":1,"instrument":{"kind":12}}]}))
+        .unwrap();
+    let mut session = ProjectSession::new(document);
+    let track = session.track_id(0).unwrap();
+    let a = synthetic_hit(0.25);
+    let b = synthetic_hit(-0.5);
+    for (voice, asset, grants) in [(0, &a, 1), (1, &a, 1), (0, &b, 2), (1, &b, 1)] {
+        session
+            .assign_prepared_sample(
+                session.stamp(),
+                ndms_session::PreparedSampleTarget::RhythmVoice { track, voice },
+                asset.clone(),
+                60,
+                "Sample 1",
+            )
+            .unwrap();
+        assert_eq!(session.document().sample_files().count(), grants);
+    }
+    assert!(session.document().prepared_audio(a.path()).is_none());
+    session.undo(session.stamp()).unwrap();
+    assert!(session.document().prepared_audio(a.path()).is_some());
+    assert!(session.document().prepared_audio(b.path()).is_some());
+    session.redo(session.stamp()).unwrap();
+    assert!(session.document().prepared_audio(a.path()).is_none());
+    assert!(session.document().prepared_audio(b.path()).is_some());
+}
+
+#[test]
+fn replacing_a_missing_rhythm_sample_keeps_voice_metadata_and_undo_restores_the_reference() {
+    let document = ProjectDocument::new()
+        .with_manifest(json!({"formatVersion":39,"tracks":[{"type":1,"instrument":{
+            "kind":12,"voiceSamples":[
+                {"voice":2,"sample":"samples/missing.wav","synth":true,"name":"Old",
+                 "source":"obsolete.wav","extra":{"color":17}},
+                {"voice":2,"sample":"","future":42}
+            ]
+        }}]}))
+        .unwrap();
+    let before = document.manifest().clone();
+    let mut session = ProjectSession::new(document);
+    let track = session.track_id(0).unwrap();
+    let asset = synthetic_hit(0.25);
+    session
+        .assign_prepared_sample(
+            session.stamp(),
+            ndms_session::PreparedSampleTarget::RhythmVoice { track, voice: 2 },
+            asset,
+            60,
+            "Sample 3",
+        )
+        .unwrap();
+    let check = |document: &ProjectDocument| {
+        assert!(document.warnings().is_empty(), "{:?}", document.warnings());
+        let rows = &document.manifest()["tracks"][0]["instrument"]["voiceSamples"];
+        assert_eq!(rows[0]["extra"], json!({"color":17}));
+        assert_eq!(rows[0]["name"], "Sample 3");
+        assert_eq!(rows[0]["synth"], false);
+        assert!(rows[0].get("source").is_none());
+        assert_eq!(rows[1], json!({"voice":2,"sample":"","future":42}));
+    };
+    check(session.document());
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(session.document().manifest(), &before);
+    assert!(!session.document().warnings().is_empty());
+    session.redo(session.stamp()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = dir.path().join("restored.nota");
+    ndms_storage::save_as(session.document(), &bundle).unwrap();
+    check(&ProjectDocument::open(&bundle).unwrap());
+}
+
 #[test]
 fn rhythm_save_keeps_blank_voice_rows_and_refuses_a_missing_asset() {
     for (sample, can_save) in [

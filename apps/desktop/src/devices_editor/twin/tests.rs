@@ -15,7 +15,7 @@ fn project() -> ProjectSession {
         ProjectDocument::new()
             .with_manifest(json!({
                 "formatVersion": 39,
-                "tracks": [{"type": 1, "name": "Twin", "instrument": {"kind": 18}}]
+                "tracks": [{"type": 1, "name": "Test track", "instrument": {"kind": 18}}]
             }))
             .unwrap(),
     )
@@ -27,6 +27,17 @@ fn frame(
     width: f32,
     time: f64,
     events: Vec<Event>,
+) -> (Vec<ClippedShape>, Vec<Command>) {
+    live_frame(ctx, session, width, time, events, Live::default())
+}
+
+fn live_frame(
+    ctx: &Context,
+    session: &ProjectSession,
+    width: f32,
+    time: f64,
+    events: Vec<Event>,
+    live: Live<'_>,
 ) -> (Vec<ClippedShape>, Vec<Command>) {
     let track = session.track_id(0).unwrap();
     let tracks = session.document().manifest()["tracks"].as_array().unwrap();
@@ -78,10 +89,10 @@ fn frame(
             commands.clear();
             CentralPanel::default().show(ctx, |ui| {
                 let right = ui.max_rect().right();
-                show(ui, card, chain, &params, &mut commands, None);
+                show(ui, card, chain, &params, &mut commands, live);
                 assert!(
                     ui.min_rect().right() <= right + 1.0,
-                    "{} exceeds {right} at {width}",
+                    "{} exceeds {right} at {width} time={time}",
                     ui.min_rect().right()
                 );
             });
@@ -659,4 +670,691 @@ fn matrix_keyboard_typing_and_double_click_clear_keep_existing_focus_controls() 
     );
     matrix.session.undo(matrix.session.stamp()).unwrap();
     assert_eq!(matrix.routes(), initial);
+}
+
+#[test]
+fn twin_lane_picker_distinguishes_selectors_from_matrix_endpoints_and_omits_view() {
+    let s = project();
+    let doc = s.document();
+    let node = &doc.manifest()["tracks"][0]["instrument"];
+    let parameters =
+        crate::devices_editor::parameters::automation_parameters(doc, DeviceKind::Instrument, node)
+            .collect::<Vec<_>>();
+    assert_eq!(parameters.len(), 1000);
+    assert!(!parameters.iter().any(|(index, ..)| *index == 20));
+    for (id, levels) in [
+        ("mode", 3),
+        ("splitkey", 128),
+        ("arp.mode", 6),
+        ("seq.pattern", 8),
+        ("up.octave", 5),
+        ("lo.a.o1coarse", 49),
+        ("up.b.lfo3div", 14),
+        ("up.b.menvexp", 2),
+        ("lo.m64.src", 0),
+        ("up.m64.dst", 0),
+        ("up.b.m64amt", 0),
+    ] {
+        let index = ndms_session::builtin_instrument_parameter_index(KIND, id).unwrap();
+        let (_, name, _, steps) = parameters.iter().find(|(i, ..)| *i == index).unwrap();
+        assert_eq!(name, id);
+        assert_eq!(*steps, levels, "{id}");
+    }
+}
+
+#[test]
+fn show_automation_on_compact_release_selects_the_displayed_side() {
+    use crate::control_automation::{Request, take};
+    let ctx = editor_tests::test_context();
+    let mut s = project();
+    let track = s.track_id(0).unwrap();
+    let device = s.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let (large, _) = frame(&ctx, &s, 600., 0., vec![]);
+    let small = editor_tests::text_position(&large, "S");
+    let (_, commands) = frame(&ctx, &s, 600., 0.1, click(small));
+    s.apply(s.stamp(), &commands).unwrap();
+    let draw = |time, events| frame(&ctx, &s, 600., time, events).0;
+    let bank = editor_tests::text_position(&draw(0.2, vec![]), "B");
+    draw(0.3, click(bank));
+    let pos = editor_tests::text_position(&draw(0.4, vec![]), "0.250");
+    let secondary = |pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Secondary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    draw(
+        0.5,
+        vec![Event::PointerMoved(pos), secondary(true), secondary(false)],
+    );
+    let show = editor_tests::text_position(&draw(0.6, vec![]), "Show automation");
+    draw(0.7, click(show));
+    let release = ndms_session::builtin_instrument_parameter_index(KIND, "lo.b.aenvr").unwrap();
+    assert!(
+        matches!(take(&ctx),Some((stamp,Request::Show(Some(t),ndms_session::AutomationTarget::Device{device:id,param}))) if stamp == s.stamp() && t == track && id == device && param == release)
+    );
+}
+
+struct Panel {
+    session: ProjectSession,
+    ctx: Context,
+    width: f32,
+    time: f64,
+}
+
+impl Panel {
+    fn new(width: f32) -> Self {
+        Self {
+            session: project(),
+            ctx: editor_tests::test_context(),
+            width,
+            time: 0.,
+        }
+    }
+    fn draw(&mut self, events: Vec<Event>) -> (Vec<ClippedShape>, Vec<Command>) {
+        self.time += 0.3;
+        frame(&self.ctx, &self.session, self.width, self.time, events)
+    }
+    fn pos(&mut self, text: &str) -> Pos2 {
+        editor_tests::text_position(&self.draw(vec![]).0, text)
+    }
+    #[track_caller]
+    fn press(&mut self, text: &str) -> Vec<Command> {
+        let pos = self.pos(text);
+        self.draw(vec![Event::PointerMoved(pos)]);
+        let press = self.draw(vec![pointer(pos, true)]).1;
+        assert!(press.is_empty(), "{text}: {press:?}");
+        self.draw(vec![pointer(pos, false)]).1
+    }
+    #[track_caller]
+    fn edit(&mut self, text: &str) {
+        let commands = self.press(text);
+        assert_eq!(commands.len(), 1, "{text}: {commands:?}");
+        self.session.apply(self.session.stamp(), &commands).unwrap();
+    }
+    fn pattern(&self, pattern: u8) -> ndms_session::twin::TwinPattern {
+        self.session
+            .twin_pattern(self.session.track_id(0).unwrap(), pattern)
+            .unwrap()
+    }
+    fn undo(&mut self) {
+        self.session.undo(self.session.stamp()).unwrap();
+    }
+    fn redo(&mut self) {
+        self.session.redo(self.session.stamp()).unwrap();
+    }
+}
+
+#[test]
+fn seq_panel_pages_and_edits_the_last_step_with_one_undo_per_gesture() {
+    let mut panel = Panel::new(230.);
+    assert!(panel.press("Seq").is_empty());
+    panel.edit("On");
+    assert!(panel.pattern(0).sequencer_on);
+    panel.press("Pattern 1");
+    panel.edit("Pattern 8");
+    panel.press("16 steps");
+    panel.edit("64 steps");
+    panel.press("49–64");
+    panel.width = 680.;
+    let target = panel.pos("64");
+    assert!(panel.draw(click(target)).1.is_empty());
+    panel.edit("Add C4");
+    assert_eq!(panel.pattern(7).steps[63].notes, [60]);
+    assert!(panel.pattern(0).steps.iter().all(|s| s.notes.is_empty()));
+    let cell = panel.pos("C4");
+    let start = cell + egui::vec2(0., 10.);
+    let end = cell + egui::vec2(0., 45.);
+    assert!(
+        panel
+            .draw(vec![Event::PointerMoved(start), pointer(start, true)])
+            .1
+            .is_empty()
+    );
+    assert!(panel.draw(vec![Event::PointerMoved(end)]).1.is_empty());
+    let changes = panel.draw(vec![pointer(end, false)]).1;
+    assert_eq!(changes.len(), 1);
+    panel
+        .session
+        .apply(panel.session.stamp(), &changes)
+        .unwrap();
+    let edited = panel.pattern(7).steps[63].velocity;
+    assert!((38..=50).contains(&edited), "{edited}");
+    panel.undo();
+    assert_eq!(panel.pattern(7).steps[63].velocity, 100);
+    panel.redo();
+    assert_eq!(panel.pattern(7).steps[63].velocity, edited);
+    panel.edit("Tie");
+    assert_eq!(panel.pattern(7).steps[63].gate, 101);
+    panel.edit("Rest");
+    assert!(panel.pattern(7).steps[63].notes.is_empty());
+    panel.undo();
+    panel.edit("C4 ×");
+    assert!(panel.pattern(7).steps[63].notes.is_empty());
+    panel.press("Sequence");
+    panel.edit("Arp");
+    assert!(panel.pattern(7).arpeggiator);
+    panel.pos("Octaves");
+}
+
+#[test]
+fn step_record_uses_live_chords_until_last_release_and_disarms_off_tab() {
+    use ndms_engine::{LiveMidiEvent, LiveMidiKind, MidiWireEvent, Renderer};
+    let mut session = project();
+    let ctx = editor_tests::test_context();
+    let mut renderer = Renderer::prepare(session.document(), 48000).unwrap();
+    let observation = renderer.observe_instruments().unwrap().unwrap();
+    let mut time = 0.;
+    let mut draw = |session: &ProjectSession, events| {
+        time += 0.3;
+        live_frame(
+            &ctx,
+            session,
+            540.,
+            time,
+            events,
+            Live {
+                scope: &[],
+                reader: Some((0, &observation)),
+            },
+        )
+    };
+    let seq = editor_tests::text_position(&draw(&session, vec![]).0, "Seq");
+    draw(&session, click(seq));
+    let record = editor_tests::text_position(&draw(&session, vec![]).0, "Record");
+    draw(&session, click(record));
+    let mut send = |keys: &[(u8, u8)]| {
+        let events = keys
+            .iter()
+            .map(|&(pitch, v)| {
+                LiveMidiEvent::new(MidiWireEvent {
+                    frame_offset: 0,
+                    track: 0,
+                    role: 0,
+                    channel: 0,
+                    kind: if v > 0 {
+                        LiveMidiKind::NoteOn {
+                            pitch,
+                            velocity: f32::from(v) / 127.,
+                            note_id: u64::from(pitch),
+                        }
+                    } else {
+                        LiveMidiKind::NoteOff {
+                            pitch,
+                            velocity: 0,
+                            note_id: u64::from(pitch),
+                        }
+                    },
+                })
+            })
+            .collect::<Vec<_>>();
+        renderer.queue_live_midi(&events).unwrap();
+        renderer.process_live_preview(&mut [[0.; 2]; 128], None);
+        renderer.process_live_preview(&mut [[0.; 2]; 128], None);
+    };
+    send(&[(22, 50), (23, 112), (22, 0)]);
+    assert!(draw(&session, vec![]).1.is_empty());
+    send(&[(23, 0), (0, 71), (0, 0)]);
+    let changes = draw(&session, vec![]).1;
+    assert_eq!(changes.len(), 1);
+    session.apply(session.stamp(), &changes).unwrap();
+    let track = session.track_id(0).unwrap();
+    let recorded = session.twin_pattern(track, 0).unwrap();
+    assert_eq!(recorded.steps[0].notes, [22, 23]);
+    assert_eq!(recorded.steps[0].velocity, 112);
+    assert_eq!(recorded.steps[1].notes, [0]);
+    assert_eq!(recorded.steps[1].velocity, 71);
+    let active = draw(&session, vec![]).0;
+    editor_tests::text_position(&active, "Rec 3");
+    draw(&session, click(editor_tests::text_position(&active, "Pad")));
+    send(&[(1, 43), (1, 0)]);
+    assert!(draw(&session, vec![]).1.is_empty());
+    assert!(draw(&session, click(seq)).1.is_empty());
+    let off = draw(&session, vec![]);
+    assert!(off.1.is_empty());
+    assert!(editor_tests::find_text_position(&off.0, "Rec 3").is_none());
+    session.undo(session.stamp()).unwrap();
+    assert!(
+        session.twin_pattern(track, 0).unwrap().steps[0]
+            .notes
+            .is_empty()
+    );
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(session.twin_pattern(track, 0).unwrap(), recorded);
+}
+
+#[test]
+fn motion_lane_four_edits_bake_at_the_current_bar_and_undo_together() {
+    let mut p = Panel::new(236.);
+    p.press("Seq");
+    p.edit("On");
+    p.edit("Add C4");
+    p.press("M4");
+    p.press("No target");
+    p.edit("padx");
+    p.edit("Smooth");
+    p.edit("Write step");
+    let track = p.session.track_id(0).unwrap();
+    let lanes = p.session.twin_motion_lanes(track, 0).unwrap();
+    assert!(lanes[..3].iter().all(|lane| lane.target.is_none()));
+    assert_eq!(lanes[3].values[0], Some(0.5));
+    assert!(lanes[3].smooth);
+    p.edit("Erase step");
+    assert_eq!(
+        p.session.twin_motion_lanes(track, 0).unwrap()[3].values[0],
+        None
+    );
+    p.undo();
+    p.edit("Clear lane");
+    assert_eq!(
+        p.session.twin_motion_lanes(track, 0).unwrap()[3].target,
+        None
+    );
+    p.undo();
+    crate::devices_editor::DeviceEditor::default().prepare_twin(&p.ctx, 11.75, Vec::new);
+    p.edit("To clip");
+    let node = &p.session.document().manifest()["tracks"][0];
+    assert_eq!(node["midiClips"][0]["startBeat"], 8.);
+    assert_eq!(node["midiClips"][0]["notes"][0]["pitch"], 60);
+    assert_eq!(node["automation"][0]["pluginParamId"], "padx");
+    assert!(!p.pattern(0).sequencer_on);
+    p.undo();
+    assert!(p.pattern(0).sequencer_on);
+    assert!(
+        p.session.document().manifest()["tracks"][0]["midiClips"]
+            .get(0)
+            .is_none()
+    );
+    p.redo();
+    assert_eq!(
+        p.session.document().manifest()["tracks"][0]["midiClips"][0]["startBeat"],
+        8.
+    );
+}
+
+#[test]
+fn motion_record_samples_playback_steps_once_and_moves_with_the_selected_lane() {
+    use ndms_session::twin::TwinSequenceEdit::*;
+    let mut s = project();
+    let track = s.track_id(0).unwrap();
+    let device = s.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    let param = ndms_instruments::twin_authoring::twin_parameter_index;
+    let lane = |lane, id| Command::EditTwin {
+        track,
+        edit: TwinEdit::Sequence {
+            pattern: 0,
+            change: MotionTarget {
+                lane,
+                target: param(id),
+            },
+        },
+    };
+    s.apply(
+        s.stamp(),
+        &[
+            lane(0, "padx"),
+            lane(1, "pady"),
+            Command::SetDeviceParameter {
+                device,
+                index: param("seq.on").unwrap(),
+                value: 1.,
+            },
+        ],
+    )
+    .unwrap();
+    let mut renderer = ndms_engine::Renderer::prepare(s.document(), 48000).unwrap();
+    let reader = renderer.observe_instruments().unwrap().unwrap();
+    let ctx = editor_tests::test_context();
+    let mut time = 0.;
+    let mut draw = |events| {
+        time += 0.1;
+        motion::begin_frame(&ctx);
+        let mut values = [0.; 38];
+        let n = reader.scope(0, &mut values);
+        live_frame(
+            &ctx,
+            &s,
+            620.,
+            time,
+            events,
+            Live {
+                scope: &values[..n],
+                reader: Some((0, &reader)),
+            },
+        )
+    };
+    let tab = editor_tests::text_position(&draw(vec![]).0, "Seq");
+    draw(click(tab));
+    let rec = editor_tests::text_position(&draw(vec![]).0, "Rec motion");
+    assert!(draw(click(rec)).1.is_empty());
+    renderer.process(&mut [[0.; 2]; 512]);
+    let first = draw(vec![]).1;
+    assert!(
+        matches!(
+            first.as_slice(),
+            [Command::EditTwin {
+                edit: TwinEdit::Sequence {
+                    change: MotionValue {
+                        lane: 0,
+                        step: 0,
+                        value: Some(0.5)
+                    },
+                    ..
+                },
+                ..
+            }]
+        ),
+        "{first:?}"
+    );
+    assert!(draw(vec![]).1.is_empty());
+    let next = editor_tests::text_position(&draw(vec![]).0, "M2");
+    assert!(draw(click(next)).1.is_empty());
+    for _ in 0..12 {
+        renderer.process(&mut [[0.; 2]; 512]);
+    }
+    let second = draw(vec![]).1;
+    assert!(
+        matches!(
+            second.as_slice(),
+            [Command::EditTwin {
+                edit: TwinEdit::Sequence {
+                    change: MotionValue {
+                        lane: 1,
+                        step: 1,
+                        value: Some(0.5)
+                    },
+                    ..
+                },
+                ..
+            }]
+        ),
+        "{second:?}"
+    );
+    let pad = editor_tests::text_position(&draw(vec![]).0, "Pad");
+    draw(click(pad));
+    draw(vec![]);
+    draw(click(tab));
+    for _ in 0..12 {
+        renderer.process(&mut [[0.; 2]; 512]);
+    }
+    assert!(draw(vec![]).1.is_empty());
+    s.apply(s.stamp(), &[first, second].concat()).unwrap();
+    let lanes = s.twin_motion_lanes(track, 0).unwrap();
+    assert_eq!(&lanes[0].values[..2], &[Some(0.5), None]);
+    assert_eq!(&lanes[1].values[..2], &[None, Some(0.5)]);
+}
+
+impl Panel {
+    fn control(&self, id: &str) -> f32 {
+        let values = self
+            .session
+            .twin_parameters(self.session.track_id(0).unwrap())
+            .unwrap();
+        values[ndms_instruments::twin_authoring::twin_parameter_index(id).unwrap()]
+    }
+}
+
+#[test]
+fn voice_menu_loads_only_the_donor_lower_and_copies_both_sides() {
+    let mut p = Panel::new(535.);
+    p.press("Seq");
+    p.edit("Add C4");
+    let before = p.pattern(0);
+    let cutoff = p.control("lo.a.ldcut");
+    p.press("Voice");
+    p.press("Load Upper");
+    p.edit("Warm Two-Filter Pad");
+    assert_eq!(p.control("mode"), 0.5);
+    assert_eq!(p.control("lo.a.ldcut"), cutoff);
+    assert_eq!(p.control("up.a.ldcut"), 0.593);
+    assert_eq!(p.pattern(0), before);
+    p.undo();
+    assert_eq!(p.control("mode"), 0.);
+    p.redo();
+    p.press("Upper");
+    p.edit("Upper → Lower");
+    assert_eq!(p.control("lo.a.ldcut"), 0.593);
+    p.undo();
+    assert_eq!(p.control("lo.a.ldcut"), cutoff);
+    let b = p.control("up.b.ldcut");
+    assert_ne!(b, 0.593);
+    p.edit("Swap sides");
+    assert_eq!(p.control("up.b.ldcut"), 0.593);
+    p.edit("B → A");
+    assert_eq!(p.control("up.a.ldcut"), 0.593);
+    p.undo();
+    assert_eq!(p.control("up.a.ldcut"), b);
+    p.edit("Swap parts");
+    assert_eq!(p.control("lo.b.ldcut"), 0.593);
+    assert_eq!(p.control("up.a.ldcut"), cutoff);
+    p.edit("Lower → Upper");
+    assert_eq!(p.control("up.a.ldcut"), b);
+    assert_eq!(p.control("up.b.ldcut"), 0.593);
+    p.undo();
+    p.redo();
+    assert_eq!(p.pattern(0), before);
+}
+
+#[test]
+fn split_learn_ignores_stale_key_and_stops_after_one_new_key() {
+    let mut p = Panel::new(232.);
+    p.press("Voice");
+    p.press("Single");
+    p.edit("Split");
+    assert!(p.press("Learn").is_empty());
+    let read = |p: &mut Panel, pitch: f32| {
+        let mut scope = [0.; 26];
+        scope[25] = pitch;
+        p.time += 0.1;
+        live_frame(
+            &p.ctx,
+            &p.session,
+            p.width,
+            p.time,
+            vec![],
+            Live {
+                scope: &scope,
+                reader: None,
+            },
+        )
+        .1
+    };
+    assert!(read(&mut p, 40.).is_empty());
+    assert!(read(&mut p, 40.).is_empty());
+    assert!(read(&mut p, -1.).is_empty());
+    let cmds = read(&mut p, 0.);
+    assert_eq!(cmds.len(), 1);
+    p.session.apply(p.session.stamp(), &cmds).unwrap();
+    assert_eq!(p.control("splitkey"), 0.);
+    assert!(read(&mut p, 1.).is_empty());
+    p.undo();
+    assert_eq!(p.control("splitkey"), 60. / 127.);
+    p.redo();
+    assert_eq!(p.control("splitkey"), 0.);
+}
+
+#[test]
+fn upper_part_from_a_saved_sound_keeps_the_destination_pattern_and_pad() {
+    use ndms_instruments::twin_authoring::TwinProgram;
+    use ndms_session::preset::PresetPatch;
+    let mut p = Panel::new(290.);
+    p.press("Seq");
+    p.edit("Add C4");
+    let before = p.pattern(0);
+    p.press("Voice");
+    p.press("Load Upper");
+    let source = PresetPatch::factory(
+        DeviceKind::Instrument,
+        18,
+        &[("lo.b.ldcut".into(), 0.123), ("padz".into(), 0.81)].into(),
+        true,
+    )
+    .unwrap()
+    .with_twin_patterns(TwinProgram::read(None).unwrap().preset_patterns().unwrap())
+    .unwrap();
+    parts::prepare(&p.ctx, || vec![("User test".into(), source)]);
+    p.edit("User test");
+    assert_eq!(p.control("up.b.ldcut"), 0.123);
+    assert_eq!(p.control("padz"), 0.);
+    assert_eq!(p.pattern(0), before);
+    p.undo();
+    assert_ne!(p.control("up.b.ldcut"), 0.123);
+    assert_eq!(p.pattern(0), before);
+    p.redo();
+    assert_eq!(p.control("up.b.ldcut"), 0.123);
+}
+
+#[test]
+fn sound_tabs_address_the_selected_side_of_the_selected_part() {
+    let mut p = Panel::new(230.);
+    p.press("Single");
+    p.edit("Layer");
+    p.press("Upper");
+    p.press("B");
+    for (tab, label, suffix) in [
+        ("Osc", "Sync", "sync"),
+        ("Env", "Loop", "menvloop"),
+        ("LFO", "Retrigger", "lfo3retrig"),
+        ("FX", "Reverb", "revon"),
+    ] {
+        p.press(tab);
+        if tab == "Env" {
+            p.press("Mod env");
+        }
+        if tab == "LFO" {
+            p.press("LFO 3");
+        }
+        let name = format!("up.b.{suffix}");
+        let before = p.control(&name);
+        p.edit(label);
+        assert_eq!(p.control(&name), 1. - before);
+        for other in ["lo.a", "lo.b", "up.a"] {
+            assert_eq!(p.control(&format!("{other}.{suffix}")), before);
+        }
+        p.undo();
+        assert_eq!(p.control(&name), before);
+        p.redo();
+    }
+    p.press("Filter");
+    p.press("24 dB");
+    p.edit("12 dB");
+    assert_eq!(p.control("up.b.ldslope"), 0.);
+    assert_eq!(p.control("up.a.ldslope"), 1.);
+    p.press("Matrix");
+    p.pos("Macro 8");
+    p.edit("B → A");
+    assert_eq!(p.control("up.a.ldslope"), 0.);
+    assert_eq!(p.control("up.a.revon"), 1.);
+}
+
+#[test]
+fn docked_twin_learns_a_rendered_key_and_exports_an_edit_at_the_workspace_beat() {
+    use crate::{devices_editor::DeviceEditor, playback::DeviceMeters};
+    use ndms_engine::{LiveMidiEvent, LiveMidiKind, MidiWireEvent, Renderer};
+    use ndms_realtime::GraphStamp;
+    let mut s = project();
+    let track = s.track_id(0).unwrap();
+    let param = ndms_instruments::twin_authoring::twin_parameter_index;
+    s.apply(
+        s.stamp(),
+        &[Command::SetDeviceParameter {
+            device: s.device_id(track, DeviceKind::Instrument, 0).unwrap(),
+            index: param("mode").unwrap(),
+            value: 1.,
+        }],
+    )
+    .unwrap();
+    let stamp = s.stamp();
+    let mut renderer = Renderer::prepare(s.document(), 48000).unwrap();
+    let mut editor = DeviceEditor {
+        device_meters: DeviceMeters::observe(
+            &mut renderer,
+            GraphStamp {
+                generation: stamp.generation,
+                revision: stamp.revision,
+            },
+        )
+        .unwrap(),
+        ..Default::default()
+    };
+    let ctx = editor_tests::test_context();
+    let mut frame = |s: &ProjectSession, click| {
+        editor.prepare_twin(&ctx, 17.25, Vec::new);
+        editor_tests::frame_at_height(&ctx, &mut editor, s, track, click, 1080.)
+    };
+    renderer.process_live_preview(&mut [[0.; 2]; 128], None);
+    let title = editor_tests::text_position(
+        &frame(&s, None).0,
+        &crate::devices_editor::device_name("twin"),
+    );
+    frame(&s, Some(title));
+    frame(&s, None);
+    for label in ["Voice", "Learn"] {
+        let pos = editor_tests::text_position(&frame(&s, None).0, label);
+        assert!(frame(&s, Some(pos)).1.is_empty());
+    }
+    editor_tests::text_position(&frame(&s, None).0, "Play a key");
+    renderer
+        .queue_live_midi(&[LiveMidiEvent::new(MidiWireEvent {
+            frame_offset: 0,
+            track: 0,
+            role: 0,
+            channel: 0,
+            kind: LiveMidiKind::NoteOn {
+                pitch: 72,
+                velocity: 0.5,
+                note_id: 1,
+            },
+        })])
+        .unwrap();
+    renderer.process_live_preview(&mut [[0.; 2]; 128], None);
+    let learned = frame(&s, None).1;
+    assert_eq!(learned.len(), 1);
+    s.apply(s.stamp(), &learned).unwrap();
+    assert_eq!(
+        s.twin_parameters(track).unwrap()[param("splitkey").unwrap()],
+        72. / 127.
+    );
+    for label in ["Seq", "Add C4", "To clip"] {
+        let pos = editor_tests::text_position(&frame(&s, None).0, label);
+        let commands = frame(&s, Some(pos)).1;
+        if label != "Seq" {
+            assert_eq!(commands.len(), 1, "{label}");
+            s.apply(s.stamp(), &commands).unwrap();
+        }
+    }
+    let start = |s: &ProjectSession| {
+        s.document().manifest()["tracks"][0]["midiClips"][0]["startBeat"].as_f64()
+    };
+    assert_eq!(start(&s), Some(16.));
+    s.undo(s.stamp()).unwrap();
+    assert_eq!(start(&s), None);
+    s.redo(s.stamp()).unwrap();
+    assert_eq!(start(&s), Some(16.));
+}
+
+#[test]
+fn arpeggiator_mode_hold_and_octaves_keep_sequence_notes() {
+    let mut p = Panel::new(232.);
+    p.press("Seq");
+    p.edit("Add C4");
+    let notes = p.pattern(0).steps;
+    p.press("Sequence");
+    p.edit("Arp");
+    assert_eq!(p.control("seq.kind"), 1.);
+    p.press("Up");
+    p.edit("As played");
+    assert_eq!(p.control("arp.mode"), 0.8);
+    p.press("1");
+    p.edit("4");
+    assert_eq!(p.control("arp.oct"), 1.);
+    p.edit("Hold");
+    assert_eq!(p.control("arp.hold"), 1.);
+    p.undo();
+    assert_eq!(p.control("arp.hold"), 0.);
+    p.redo();
+    assert_eq!(p.control("arp.hold"), 1.);
+    p.press("Arp");
+    p.edit("Sequence");
+    assert_eq!(p.pattern(0).steps, notes);
 }

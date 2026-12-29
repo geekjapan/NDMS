@@ -55,6 +55,13 @@ impl AnalysisAction {
 }
 
 impl HostRequest {
+    /// Call once when the owner has approved this analysis and its worker is ready to start.
+    pub fn begin_audio_analysis(&self) -> bool {
+        matches!(self.action, HostAction::Analysis(_))
+            && !self.is_cancelled()
+            && self.analysis.approve()
+    }
+
     /// Publish the reviewed analysis edit and its receipt against the same owner revision.
     pub fn commit_audio_analysis(
         self,

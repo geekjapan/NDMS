@@ -90,8 +90,9 @@ pub(super) struct Capture {
     device_start: Option<i64>,
     output_clock: Option<(super::RecordingClock, u32)>,
     routes: Vec<InputRoute>,
-    monitor: Option<InputMonitor>,
+    pub(super) monitors: Vec<super::monitor::Feed>,
     blocks: Option<BlockProducer>,
+    writer: Option<super::InputWriter>,
 }
 
 impl Capture {
@@ -102,7 +103,7 @@ impl Capture {
         routes: Vec<InputRoute>,
         monitor: Option<InputMonitor>,
     ) -> Result<Self, IoError> {
-        if !(1..=256).contains(&routes.len()) {
+        if routes.len() > 256 || routes.is_empty() && monitor.is_none() {
             return Err(IoError::InvalidInputRoutes);
         }
         for route in &routes {
@@ -119,8 +120,9 @@ impl Capture {
             device_start: None,
             output_clock: None,
             routes,
-            monitor,
+            monitors: monitor.into_iter().map(Into::into).collect(),
             blocks: None,
+            writer: None,
         })
     }
 
@@ -130,6 +132,36 @@ impl Capture {
 
     pub(super) fn with_blocks(channels: u16, blocks: BlockProducer) -> Self {
         Self {
+            blocks: Some(blocks),
+            ..Self::empty(channels)
+        }
+    }
+
+    pub(super) fn with_writer(channels: u16, writer: super::InputWriter) -> Self {
+        Self {
+            writer: Some(writer),
+            ..Self::empty(channels)
+        }
+    }
+
+    pub(super) fn with_monitors(
+        channels: u16,
+        generation: u64,
+        monitors: Vec<super::monitor::Feed>,
+    ) -> Self {
+        Self {
+            generation,
+            monitors,
+            ..Self::empty(channels)
+        }
+    }
+
+    pub(super) fn monitor_only(&self) -> bool {
+        !self.monitors.is_empty() && self.routes.is_empty()
+    }
+
+    fn empty(channels: u16) -> Self {
+        Self {
             state: Arc::new(State::new(0)),
             channels: usize::from(channels),
             generation: 0,
@@ -137,12 +169,13 @@ impl Capture {
             device_start: None,
             output_clock: None,
             routes: Vec::new(),
-            monitor: None,
-            blocks: Some(blocks),
+            monitors: Vec::new(),
+            blocks: None,
+            writer: None,
         }
     }
 
-    #[cfg(any(target_os = "macos", target_os = "windows", test))]
+    #[cfg(any(target_os = "macos", test))]
     pub(super) fn process(
         &mut self,
         device_frame: Option<i64>,
@@ -159,7 +192,7 @@ impl Capture {
         host_time: Option<u64>,
         frames: usize,
         samples: Result<&[T], i32>,
-        convert: impl Fn(T) -> f32,
+        convert: impl Fn(T) -> f32 + Copy,
     ) {
         if self.state.failed() || frames == 0 {
             return;
@@ -172,7 +205,12 @@ impl Capture {
         if let Ok(data) = samples
             && data.len() == frames.saturating_mul(self.channels)
         {
-            self.publish_monitor(data, &convert);
+            if let Some(writer) = &mut self.writer {
+                writer
+                    .0
+                    .process(Some(device_frame), host_time, data, convert);
+            }
+            self.publish_monitor(data, convert);
         }
         self.process_record_samples(device_frame, host_time, frames, samples, convert);
     }
@@ -320,18 +358,12 @@ impl Capture {
     }
 
     fn publish_monitor<T: Copy>(&mut self, data: &[T], convert: impl Fn(T) -> f32) {
-        if let Some(monitor) = &mut self.monitor {
-            let channels = self.channels;
-            let mut stereo = [[0.0; 2]; 128];
-            for data in data.chunks(channels * stereo.len()) {
-                let count = data.len() / channels;
-                for (dst, src) in stereo.iter_mut().zip(data.chunks_exact(channels)) {
-                    *dst = monitor.channels.frame(src, &convert);
-                }
-                let accepted = monitor.sink.push(self.generation, &stereo[..count]);
+        for monitor in &mut self.monitors {
+            let dropped = monitor.publish(self.generation, self.channels, data, &convert);
+            if dropped != 0 {
                 self.state
                     .monitor_dropped_frames
-                    .fetch_add((count - accepted) as u64, Relaxed);
+                    .fetch_add(dropped, Relaxed);
             }
         }
     }

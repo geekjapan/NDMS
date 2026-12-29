@@ -1483,3 +1483,103 @@ fn f1933_device_menu_groups_clipboard_actions_and_leaves_remove_last() {
     session.redo(session.stamp()).unwrap();
     assert_eq!(session.document().manifest(), &after);
 }
+
+#[test]
+fn f1647_ungroup_reports_only_discarded_settings_and_restores_the_rack_on_undo() {
+    use ndms_session::{RackEdit, RackMappingTarget};
+    for (mapping, mix, notice) in [
+        (false, false, "Ungrouped 2 devices."),
+        (true, false, "Ungrouped 2 devices. Removed macro mappings."),
+        (false, true, "Ungrouped 2 devices. Removed chain settings."),
+        (
+            true,
+            true,
+            "Ungrouped 2 devices. Removed macro mappings and chain settings.",
+        ),
+    ] {
+        let mut session = fixture();
+        let track = session.track_id(1).unwrap();
+        session
+            .apply(
+                session.stamp(),
+                &[Command::GroupDeviceCards {
+                    track,
+                    midi: (0, 0),
+                    instrument: false,
+                    effects: (0, 2),
+                }],
+            )
+            .unwrap();
+        let rack = session.device_id(track, DeviceKind::Audio, 0).unwrap();
+        let mut edits = Vec::new();
+        if mix {
+            edits.push(Command::EditRack {
+                rack,
+                edit: RackEdit::SetChainMix {
+                    chain: 0,
+                    volume: Some(0.25),
+                    pan: None,
+                    mute: None,
+                    solo: None,
+                    transpose: None,
+                },
+            });
+        }
+        if mapping {
+            edits.push(Command::EditRack {
+                rack,
+                edit: RackEdit::AddMapping {
+                    macro_index: 1,
+                    target: RackMappingTarget::Selector,
+                    min: 0.0,
+                    max: 1.0,
+                },
+            });
+        }
+        session.apply(session.stamp(), &edits).unwrap();
+        let before = session.rack_state(rack).unwrap();
+        let mut ui = Inspector::new();
+        ui.click(
+            &session,
+            track,
+            "Audio Effect Rack",
+            PointerButton::Secondary,
+            Modifiers::NONE,
+        );
+        let commands = ui.click(
+            &session,
+            track,
+            "Ungroup rack",
+            PointerButton::Primary,
+            Modifiers::NONE,
+        );
+        assert_eq!(commands.len(), 1, "{notice}");
+        let revision = session.stamp().revision;
+        session.apply_manual(session.stamp(), &commands).unwrap();
+        assert_eq!(session.stamp().revision, revision + 1);
+        let (shapes, _) = ui.frame(&session, track, None);
+        assert!(find_text_position(&shapes, notice).is_some(), "{notice}");
+        let after = session.document().manifest().clone();
+        for (slot, kind) in [4, 16].into_iter().enumerate() {
+            assert_eq!(after["tracks"][1]["devices"][slot]["builtinKind"], kind);
+            assert!(
+                ui.editor
+                    .is_selected(session.device_id(track, DeviceKind::Audio, slot).unwrap())
+            );
+        }
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.rack_state(rack).unwrap(), before);
+        let (shapes, _) = ui.frame(&session, track, None);
+        assert!(find_text_position(&shapes, notice).is_none());
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &after);
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("ungroup.nota");
+        ndms_storage::save_as(session.document(), &path).unwrap();
+        let saved = ProjectDocument::open(&path).unwrap();
+        assert_eq!(
+            saved.manifest()["tracks"][1]["devices"],
+            after["tracks"][1]["devices"]
+        );
+    }
+}

@@ -87,6 +87,198 @@ fn painted(output: &egui::FullOutput, label: &str) -> bool {
         .any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == label))
 }
 
+fn drop_audio_files(ctx: &Context, app: &mut Desktop, point: egui::Pos2, paths: &[PathBuf]) {
+    timeline_frame(ctx, app, Default::default());
+    timeline_frame(
+        ctx,
+        app,
+        egui::RawInput {
+            events: vec![egui::Event::PointerMoved(point)],
+            dropped_files: paths
+                .iter()
+                .map(|path| egui::DroppedFile {
+                    path: Some(path.clone()),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        },
+    );
+    app.poll_panels(ctx);
+}
+
+#[test]
+fn f0903_external_audio_drop_places_each_format_at_the_same_beat_and_restores_pcm() {
+    let ctx = Context::default();
+    let mut app = Desktop::initialize(&ctx, vec![], None, None, Default::default());
+    let document = ndms_project::ProjectDocument::new()
+        .with_manifest(serde_json::json!({
+            "formatVersion":39, "tracks":[{"type":0,"name":"Drop here"},{"type":0,"name":"Keep"}]
+        }))
+        .unwrap();
+    app.workspace = Some(crate::Workspace::new(document, &ctx, false));
+    let scratch = tempfile::tempdir().unwrap();
+    let files =
+        ["Pulse.wav", "Left.AIFF", "Two.flac", "Last.mp3"].map(|name| scratch.path().join(name));
+    Audio {
+        sample_rate: 48_000,
+        frames: vec![[0.25, -0.125]; 1000],
+    }
+    .write_wav(&files[0])
+    .unwrap();
+    // A single stereo PCM16 frame at 44.1 kHz.
+    fs::write(&files[1], b"FORM\0\0\0\x32AIFFCOMM\0\0\0\x12\0\x02\0\0\0\x01\0\x10\x40\x0e\xac\x44\0\0\0\0\0\0SSND\0\0\0\x0c\0\0\0\0\0\0\0\0\x40\0\xc0\0").unwrap();
+    fs::write(
+        &files[2],
+        include_bytes!("../../../../crates/import/tests/fixtures/impulses.flac"),
+    )
+    .unwrap();
+    fs::write(
+        &files[3],
+        include_bytes!("../../../../crates/import/tests/fixtures/impulses.mp3"),
+    )
+    .unwrap();
+    let before = app
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .document()
+        .manifest()
+        .clone();
+    let frame = timeline_frame(&ctx, &mut app, Default::default());
+    let header = frame
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Drop here" => {
+                Some(t.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+        .unwrap();
+    drop_audio_files(&ctx, &mut app, header, &files);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .document()
+        .manifest()
+        == &before
+    {
+        assert!(
+            Instant::now() < deadline,
+            "first header drop did not finish"
+        );
+        app.poll_panels(&ctx);
+        thread::sleep(Duration::from_millis(2));
+    }
+    app.browser.cancel_audio_import();
+    app.poll_panels(&ctx);
+    let s = &mut app.workspace.as_mut().unwrap().session;
+    let tracks = &s.document().manifest()["tracks"];
+    assert_eq!(tracks.as_array().unwrap().len(), 2);
+    assert_eq!(tracks[0]["audioClips"][0]["startBeat"], 0.);
+    s.undo(s.stamp()).unwrap();
+    assert_eq!(s.document().manifest(), &before);
+    drop_audio_files(&ctx, &mut app, egui::pos2(318., header.y), &files);
+    assert!(app.browser.importing_audio());
+    let pending = timeline_frame(&ctx, &mut app, Default::default());
+    for path in &files {
+        assert!(painted(
+            &pending,
+            path.file_name().unwrap().to_str().unwrap()
+        ));
+    }
+    wait_for_audio_import(&ctx, &mut app);
+    let s = &mut app.workspace.as_mut().unwrap().session;
+    let placed = s.document().manifest().clone();
+    assert_eq!(placed["tracks"].as_array().unwrap().len(), 5);
+    assert_eq!(placed["tracks"][1], before["tracks"][1]);
+    for _ in 0..4 {
+        s.undo(s.stamp()).unwrap();
+    }
+    assert_eq!(s.document().manifest(), &before);
+    for _ in 0..4 {
+        s.redo(s.stamp()).unwrap();
+    }
+    assert_eq!(s.document().manifest(), &placed);
+    let saved = scratch.path().join("Imported.nota");
+    ndms_storage::save_as(s.document(), &saved).unwrap();
+    let reopened = ndms_project::ProjectDocument::open(&saved).unwrap();
+    for (index, path) in [0, 2, 3, 4].into_iter().zip(&files) {
+        let clips = reopened.manifest()["tracks"][index]["audioClips"]
+            .as_array()
+            .unwrap();
+        assert_eq!(clips.len(), 1);
+        assert_eq!(
+            clips[0]["name"],
+            path.file_stem().unwrap().to_str().unwrap()
+        );
+        assert_eq!(clips[0]["startBeat"], 4.);
+        let wav = reopened
+            .resolve_sample(clips[0]["sample"].as_str().unwrap())
+            .unwrap();
+        let audio = Audio::read(&wav).unwrap();
+        match index {
+            0 => assert_eq!(audio.frames[0], [0.25, -0.125]),
+            2 => assert_eq!(audio.frames, [[0.5, -0.5]]),
+            3 => assert_eq!(audio.frames[600], [0.75; 2]),
+            _ => assert!(audio.frames[600][0] > 0.45 && audio.frames[4200][0] < -0.2),
+        }
+    }
+}
+
+#[test]
+fn f0903_cancel_or_stale_drop_discards_queued_files_and_skips_broken_audio() {
+    let ctx = Context::default();
+    let mut app = Desktop::initialize(&ctx, vec![], None, None, Default::default());
+    app.workspace = Some(crate::Workspace::new(
+        ndms_project::ProjectDocument::new(),
+        &ctx,
+        false,
+    ));
+    let scratch = tempfile::tempdir().unwrap();
+    let paths = ["First.wav", "Broken.wav", "Last.wav"].map(|name| scratch.path().join(name));
+    for path in [&paths[0], &paths[2]] {
+        Audio {
+            sample_rate: 48_000,
+            frames: vec![[0.25, 0.]; 1000],
+        }
+        .write_wav(path)
+        .unwrap();
+    }
+    fs::write(&paths[1], b"invalid").unwrap();
+    let point = egui::pos2(318., 254.);
+    let before = app.workspace.as_ref().unwrap().session.stamp();
+    drop_audio_files(&ctx, &mut app, point, &paths);
+    assert!(app.browser.importing_audio());
+    app.browser.cancel_audio_import();
+    app.poll_panels(&ctx);
+    assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), before);
+    assert!(!app.browser.importing_audio());
+    drop_audio_files(&ctx, &mut app, point, &paths);
+    let s = &mut app.workspace.as_mut().unwrap().session;
+    let changed = s.apply(before, &[Command::SetTempo { bpm: 103. }]).unwrap();
+    app.poll_panels(&ctx);
+    assert_eq!(app.workspace.as_ref().unwrap().session.stamp(), changed);
+    assert!(!app.browser.importing_audio());
+    drop_audio_files(&ctx, &mut app, point, &paths);
+    wait_for_audio_import(&ctx, &mut app);
+    let tracks = &app
+        .workspace
+        .as_ref()
+        .unwrap()
+        .session
+        .document()
+        .manifest()["tracks"];
+    assert_eq!(tracks.as_array().unwrap().len(), 2);
+    assert_eq!(tracks[0]["audioClips"][0]["name"], "First");
+    assert_eq!(tracks[1]["audioClips"][0]["name"], "Last");
+}
+
 #[test]
 fn f0945_existing_lane_preview_and_cancel_do_not_replace_audio_or_consume_redo() {
     let ctx = Context::default();

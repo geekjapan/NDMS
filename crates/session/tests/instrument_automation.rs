@@ -294,6 +294,34 @@ fn editor_parameters_and_hidden_or_ambiguous_lanes_are_not_written() {
 }
 
 #[test]
+fn a_display_only_instrument_lane_can_be_removed_but_never_created() {
+    let param = builtin_instrument_parameter_index(18, "view").unwrap();
+    let legacy = json!([{"target":2,"deviceIndex":-1,"paramIndex":param,"points":[]}]);
+    let mut s = instrument_session(18, legacy.clone());
+    let track = s.track_id(0).unwrap();
+    let device = s.device_id(track, DeviceKind::Instrument, 0).unwrap();
+    s.apply(
+        s.stamp(),
+        &[Command::RemoveAutomationLane {
+            track: Some(track),
+            index: 0,
+        }],
+    )
+    .unwrap();
+    assert_eq!(lanes(&s), &json!([]));
+    let stamp = s.stamp();
+    let target = AutomationTarget::Device { device, param };
+    assert!(
+        s.apply(stamp, &[Command::AddAutomationLane { target }])
+            .is_err()
+    );
+    assert_eq!(s.stamp(), stamp);
+    assert_eq!(lanes(&s), &json!([]));
+    s.undo(stamp).unwrap();
+    assert_eq!(lanes(&s), &legacy);
+}
+
+#[test]
 fn analog_instrument_lanes_record_undo_redo_and_reopen_by_name() {
     let dir = tempfile::tempdir().unwrap();
     for kind in [0, 11, 9, 13, 14] {

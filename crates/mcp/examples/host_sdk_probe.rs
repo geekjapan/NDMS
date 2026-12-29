@@ -281,6 +281,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     | HostAction::Controller(_)
                     | HostAction::ScriptDraft(_)
                     | HostAction::PluginEditor(_)
+                    | HostAction::PluginParameters(_)
                     | HostAction::FilePreview(_) => Err(HostRequestError::Denied),
                 };
                 request.finish(outcome, session.stamp());

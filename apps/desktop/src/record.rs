@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod arming;
 pub(crate) mod automation_loop;
 mod capture;
 pub(crate) mod input_setup;
 pub(crate) mod live_midi;
 mod mcp;
+mod monitor;
 pub(crate) use mcp::{ScriptRecorderRequest, ScriptRecorderSnapshot};
 mod retry;
 pub(crate) use capture::{hardware_channels, midi_source_uid};
@@ -32,12 +34,14 @@ use ndms_session::{Command, ProjectSession, Stamp, TrackId};
 
 use self::capture::{AudioSource, Capture, CaptureReport, Settings};
 use self::input_setup::{InputLayout, device_picker, devices, physical_label};
-use crate::playback::{AsioInput, Playback};
+use crate::playback::{AsioInput, GraphReadiness, Playback};
 use crate::settings::input_setup::InputSetup;
 use crate::settings::{Language, Preferences, Settings as AppSettings, Shortcut};
 use crate::theme::{DANGER, GREEN, WARNING, primary_button, quiet_button, secondary, strong};
 use crate::{Action, Desktop, Workspace, files};
 
+#[cfg(test)]
+mod arrangement_tests;
 #[cfg(test)]
 mod loop_mode_tests;
 #[cfg(test)]
@@ -51,8 +55,12 @@ const RECORDING_STOP_GRACE: Duration = Duration::from_millis(500);
 pub(crate) struct RecordingState {
     open: bool,
     devices: Option<Vec<AudioDeviceInfo>>,
+    pending_input: Option<String>,
     settings: Settings,
+    monitor: monitor::Monitoring,
     phase: Phase,
+    loop_preview: live_midi::LoopPreview,
+    pending_arms: Option<arming::PendingArms>,
     message: Option<String>,
     recovery_root: Option<PathBuf>,
     active_slot: Option<slot::Active>,
@@ -72,6 +80,7 @@ pub(crate) struct RecordingState {
 enum Phase {
     #[default]
     Idle,
+    Preparing(Stamp, Intent),
     Authorizing(mpsc::Receiver<Result<(), ndms_io::IoError>>, Stamp, Intent),
     Capturing(Box<Capture>),
     Finishing(mpsc::Receiver<Finished>, PathBuf),
@@ -97,12 +106,44 @@ impl Origin {
             parameters: Default::default(),
         }
     }
+
+    fn prepare(
+        &self,
+        recording: &Recording,
+    ) -> Result<(ProjectDocument, ndms_session::RecordedPass), String> {
+        let writes = recording
+            .selected_take()
+            .and_then(|index| self.parameters.get(&index));
+        let candidate = if let Some(writes) = writes {
+            let (parameters, _) = self
+                .parameter_snapshot
+                .prepare_recorded_parameters(writes)
+                .map_err(|error| error.to_string())?;
+            recording.prepare_with_parameters(&parameters)
+        } else {
+            let snapshot = ProjectSession::new(self.document.clone());
+            recording.prepare_for_adoption(&snapshot, snapshot.stamp())
+        };
+        candidate.map_err(|error| error.to_string())
+    }
+
+    fn prepare_edit(&self, recording: &Recording) -> Result<PreparedTake, String> {
+        let (document, pass) = self.prepare(recording)?;
+        let preview = self
+            .parameter_snapshot
+            .preview_recording(&document, &pass, recording.directory())
+            .map_err(|error| error.to_string())?;
+        Ok((preview, pass))
+    }
 }
+
+type PreparedTake = (ndms_session::EditPreview, ndms_session::RecordedPass);
 
 struct Review {
     origin: Origin,
     recording: Recording,
     report: CaptureReport,
+    applied: Option<Stamp>,
 }
 
 impl Review {
@@ -111,23 +152,7 @@ impl Review {
         destination: &Path,
         record_version: bool,
     ) -> Result<(ProjectDocument, ndms_session::RecordedPass), String> {
-        let writes = self
-            .recording
-            .selected_take()
-            .and_then(|index| self.origin.parameters.get(&index));
-        let candidate = if let Some(writes) = writes {
-            let (parameters, _) = self
-                .origin
-                .parameter_snapshot
-                .prepare_recorded_parameters(writes)
-                .map_err(|error| error.to_string())?;
-            self.recording.prepare_with_parameters(&parameters)
-        } else {
-            let snapshot = ProjectSession::new(self.origin.document.clone());
-            self.recording
-                .prepare_for_adoption(&snapshot, snapshot.stamp())
-        };
-        let (project, pass) = candidate.map_err(|error| error.to_string())?;
+        let (project, pass) = self.origin.prepare(&self.recording)?;
         Ok((
             crate::files::save_copy(&project, destination, record_version)?,
             pass,
@@ -136,6 +161,7 @@ impl Review {
 }
 
 struct Finished {
+    prepared: Option<Result<PreparedTake, String>>,
     origin: Origin,
     recording: Result<Recording, RecordingError>,
     report: CaptureReport,
@@ -158,6 +184,7 @@ pub(crate) enum RecordingAction {
     RecordSlot { track: TrackId, scene: usize },
     Refresh,
     OpenMidiSettings,
+    SetMonitoring(bool),
     Start,
     Stop,
     StopSlot(TrackId),
@@ -176,7 +203,19 @@ impl RecordingState {
         if self.settings.audio_device.as_deref().is_some_and(|id| {
             id.starts_with("asio:") && active.is_none_or(|active| active.config.device_id != id)
         }) {
-            self.settings.audio_device = None;
+            self.pending_input = self
+                .settings
+                .audio_device
+                .take()
+                .map(|id| InputSetup::key(&id).to_owned());
+            return;
+        }
+        if self.settings.audio_device.is_none()
+            && let Some(input) = active
+            && self.pending_input.as_deref() == Some(InputSetup::key(&input.config.device_id))
+        {
+            self.settings.audio_device = Some(input.config.device_id.clone());
+            self.pending_input = None;
         }
     }
 
@@ -206,27 +245,38 @@ impl RecordingState {
             })
     }
 
+    fn captures_mut(&mut self) -> impl Iterator<Item = &mut Capture> {
+        let primary = match &mut self.phase {
+            Phase::Capturing(capture) => Some(capture.as_mut()),
+            _ => None,
+        };
+        primary.into_iter().chain(
+            self.joined_slots
+                .iter_mut()
+                .filter_map(slot::Joined::capture_mut),
+        )
+    }
+
+    pub(crate) fn record_virtual_midi(&mut self, host_time: u64, event: ndms_midi::MidiEvent) {
+        for capture in self.captures_mut() {
+            capture.virtual_midi(host_time, event);
+        }
+    }
+
     pub(crate) fn record_gamepad_notes(
         &mut self,
         sampled_at: u64,
         notes: Vec<(u64, ndms_midi::MidiEventKind)>,
         overrun: bool,
     ) {
-        let primary = match &mut self.phase {
-            Phase::Capturing(capture) => Some(capture.as_mut()),
-            _ => None,
-        };
-        for capture in primary.into_iter().chain(
-            self.joined_slots
-                .iter_mut()
-                .filter_map(slot::Joined::capture_mut),
-        ) {
+        for capture in self.captures_mut() {
             capture.gamepad_notes(sampled_at, &notes, overrun);
         }
     }
 
     fn input_settings(&self, preferences: &Preferences) -> Settings {
         Settings {
+            input_port: self.monitor.port(),
             // Headless recording tests can feed synthetic notes without a platform gamepad driver.
             gamepad: preferences.gamepad_input_enabled() || (cfg!(test) && self.settings.gamepad),
             disabled_inputs: self
@@ -267,13 +317,7 @@ impl RecordingState {
         Some((selected, channels))
     }
 
-    #[cfg(all(
-        test,
-        any(
-            target_os = "macos",
-            all(target_os = "linux", target_pointer_width = "64")
-        )
-    ))]
+    #[cfg(test)]
     pub(crate) fn set_test_count_in(&mut self, bars: u8) {
         self.settings.count_in_bars = bars;
     }
@@ -324,28 +368,37 @@ impl RecordingState {
     }
 
     pub(crate) fn busy(&self) -> bool {
-        !matches!(self.phase, Phase::Idle)
-            || !self.joined_slots.is_empty()
-            || self.joining_slot.is_some()
+        let pending = match &self.phase {
+            Phase::Idle => false,
+            Phase::Review(review) => review.applied.is_none(),
+            _ => true,
+        };
+        pending || !self.joined_slots.is_empty() || self.joining_slot.is_some()
     }
 
     pub(crate) fn capturing(&self) -> bool {
         !self.joined_slots.is_empty()
             || matches!(
                 self.phase,
-                Phase::Authorizing(..)
+                Phase::Preparing(..)
+                    | Phase::Authorizing(..)
                     | Phase::Capturing(_)
                     | Phase::Finishing(..)
                     | Phase::Saving(..)
             )
     }
 
-    pub(crate) fn can_retry_take(&self) -> bool {
-        self.joined_slots.is_empty()
-            && self.joining_slot.is_none()
-            && matches!(&self.phase, Phase::Capturing(capture) if !capture.stopping()
-            && (self.active_slot.as_ref().is_some_and(|active| active.retry_boundary.is_none())
-                || capture.arrangement_beat().is_some()))
+    pub(crate) fn preparing_arm(&self) -> bool {
+        matches!(self.phase, Phase::Preparing(..))
+    }
+
+    pub(crate) fn accepts_live_input(&self) -> bool {
+        matches!(&self.phase, Phase::Capturing(capture) if !capture.stopping())
+            || self
+                .joined_slots
+                .iter()
+                .filter_map(slot::Joined::capture)
+                .any(|capture| !capture.stopping())
     }
 
     pub(crate) fn arrangement_captures_parameters(&self) -> bool {
@@ -367,7 +420,7 @@ impl RecordingState {
 
     // Finishing and saving still block edits but no longer accept input.
     pub(crate) fn can_stop(&self) -> bool {
-        matches!(self.phase, Phase::Authorizing(..))
+        matches!(self.phase, Phase::Preparing(..) | Phase::Authorizing(..))
             || matches!(&self.phase, Phase::Capturing(capture) if !capture.stopping())
             || self.joining_slot.is_some()
             || self.slot_indicator().is_some()
@@ -482,6 +535,43 @@ impl RecordingState {
     }
 }
 
+enum RecordTarget {
+    Current,
+    Arm(TrackId),
+    Automation,
+}
+
+impl RecordingState {
+    fn arrangement_target(&self, workspace: &Workspace) -> RecordTarget {
+        let session = &workspace.session;
+        let tracks = crate::song::array(&session.document().manifest()["tracks"]);
+        if tracks.iter().any(|row| row["armed"] == true) {
+            return RecordTarget::Current;
+        }
+        let recordable =
+            |index: usize| matches!(tracks[index]["type"].as_u64().unwrap_or(0), 0 | 1);
+        let selected = workspace
+            .selected_track()
+            .and_then(|id| session.track_index(id));
+        let Some(index) = selected
+            .filter(|&i| recordable(i))
+            .or_else(|| (0..tracks.len()).rev().find(|&i| recordable(i)))
+        else {
+            return RecordTarget::Automation;
+        };
+        let row = &tracks[index];
+        if row["type"] != 1
+            && self.settings.audio_device.is_none()
+            && (row["recordInput"].is_null() || row["recordInput"] == 0)
+        {
+            return RecordTarget::Automation;
+        }
+        session
+            .track_id(index)
+            .map_or(RecordTarget::Automation, RecordTarget::Arm)
+    }
+}
+
 impl Desktop {
     pub(crate) fn record_button_active(&self) -> bool {
         self.tempo_recording.transport_armed || self.recording.can_stop()
@@ -494,7 +584,9 @@ impl Desktop {
                     self.finish_transport_automation(ctx);
                     return;
                 }
-                if !self.recording.busy() && self.transport_automation_only() {
+                if !self.recording.busy()
+                    && matches!(self.record_target(), RecordTarget::Automation)
+                {
                     self.tempo_recording.transport_armed = true;
                     ctx.request_repaint();
                     return;
@@ -530,13 +622,17 @@ impl Desktop {
                 );
             }
             RecordingAction::OpenMidiSettings => self.settings.open_midi(),
+            RecordingAction::SetMonitoring(enable) => {
+                self.recording.message = self.set_monitoring(enable, ctx).err();
+                ctx.request_repaint();
+            }
             RecordingAction::RecordSlot { track, scene } => {
                 self.recording.open = true;
                 self.recording.message = self.authorize_slot(ctx, track, scene).err();
                 ctx.request_repaint();
             }
             RecordingAction::Start if !self.recording.busy() => {
-                self.recording.message = self.authorize_recording(ctx, Intent::Existing).err();
+                self.recording.message = self.start_from_transport(ctx).err();
                 ctx.request_repaint();
             }
             RecordingAction::StopSlot(track) => {
@@ -549,7 +645,10 @@ impl Desktop {
                 }
                 self.end_slot_captures(None, false);
                 self.cancel_retry();
-                if matches!(self.recording.phase, Phase::Authorizing(..)) {
+                if matches!(
+                    self.recording.phase,
+                    Phase::Preparing(..) | Phase::Authorizing(..)
+                ) {
                     self.finish_mcp_authorization(Err(ndms_mcp::HostRequestError::Denied));
                     self.recording.phase = Phase::Idle;
                     self.recording.message = Some("Recording canceled.".into());
@@ -569,27 +668,8 @@ impl Desktop {
             RecordingAction::RetryTake => {
                 self.retry_take(None);
             }
-            RecordingAction::SelectTake(index) => {
-                if let Phase::Review(review) = &mut self.recording.phase {
-                    self.recording.message = review
-                        .recording
-                        .select_take(index)
-                        .err()
-                        .map(|e| e.to_string());
-                }
-            }
-            RecordingAction::DiscardLatest => {
-                if let Phase::Review(review) = &mut self.recording.phase
-                    && review.recording.discard_latest_take()
-                {
-                    review
-                        .origin
-                        .parameters
-                        .remove(&review.recording.takes().len());
-                    self.recording.message =
-                        Some("Latest take excluded. Its recovery files are retained.".into());
-                }
-            }
+            RecordingAction::SelectTake(index) => self.change_take(ctx, Some(index)),
+            RecordingAction::DiscardLatest => self.change_take(ctx, None),
             RecordingAction::Save => self.save_recording(ctx),
             RecordingAction::KeepJournal => {
                 if let Phase::Review(review) = &self.recording.phase {
@@ -615,38 +695,53 @@ impl Desktop {
         midi: Result<ndms_io::MidiInventory, String>,
     ) {
         self.recording.message = audio.as_ref().err().cloned();
-        if let Ok(devices) = &audio
-            && self
-                .recording
-                .settings
-                .audio_device
-                .as_ref()
-                .is_some_and(|id| {
-                    !id.starts_with("asio:")
-                        && !devices.iter().any(|device| {
-                            &device.id == id && device.input_channels.unwrap_or(0) > 0
-                        })
-                })
-        {
-            self.recording.settings.audio_device = None;
-        }
-        self.recording.devices = audio.ok();
+        self.recording.set_audio_inventory(audio.ok());
         self.settings.set_midi_inventory(midi);
     }
 
-    fn transport_automation_only(&mut self) -> bool {
+    fn record_target(&mut self) -> RecordTarget {
         let Some(workspace) = &self.workspace else {
-            return false;
+            return RecordTarget::Current;
         };
-        !(self.recording.settings.session_slots
-            || crate::song::array(&workspace.session.document().manifest()["tracks"])
-                .iter()
-                .any(|track| track["armed"] == true)
+        if self.recording.settings.session_slots
+            || self.playback.listener_session_clock().is_some()
             || self.playback.playing
                 && self
                     .playback
                     .slot_start_clock(&workspace.session)
-                    .is_some_and(|clock| clock.session_slots_active))
+                    .is_some_and(|clock| clock.session_slots_active)
+        {
+            return RecordTarget::Current;
+        }
+        self.recording.arrangement_target(workspace)
+    }
+
+    fn start_from_transport(&mut self, ctx: &Context) -> Result<(), String> {
+        if self.playback.connecting_output() {
+            return Err("Wait for the audio output connection before recording.".into());
+        }
+        if let RecordTarget::Arm(track) = self.record_target() {
+            let workspace = self
+                .workspace
+                .as_mut()
+                .expect("record target has a project");
+            let session = &mut workspace.session;
+            let connected = self.playback.studio_ready(session);
+            let intent = if self.playback.playing {
+                Intent::Rolling
+            } else {
+                Intent::Existing
+            };
+            let stamp = session
+                .apply(session.stamp(), &[Command::SetArmed { track, value: true }])
+                .map_err(|error| error.to_string())?;
+            self.revision_changed(ctx);
+            if connected {
+                self.recording.phase = Phase::Preparing(stamp, intent);
+                return Ok(());
+            }
+        }
+        self.authorize_recording(ctx, Intent::Existing)
     }
 
     fn authorize_recording(&mut self, ctx: &Context, intent: Intent) -> Result<(), String> {
@@ -717,15 +812,29 @@ impl Desktop {
         &mut self,
         ctx: &Context,
     ) -> Result<mpsc::Receiver<Result<(), ndms_io::IoError>>, String> {
-        let id = self
-            .recording
-            .settings
-            .audio_device
-            .as_deref()
-            .ok_or("Select an audio input device.")?;
-        ndms_io::InputDevice::select(id).map_err(|error| error.to_string())?;
+        if self.recording.monitor.pending() {
+            return Err(
+                "Wait for input monitoring permission or cancel it before recording.".into(),
+            );
+        }
+        let receive = self.request_input_permission(ctx)?;
         self.recording.permission_attempt = self.recording.permission_attempt.wrapping_add(1);
+        Ok(receive)
+    }
+
+    fn request_input_permission(
+        &self,
+        ctx: &Context,
+    ) -> Result<mpsc::Receiver<Result<(), ndms_io::IoError>>, String> {
+        self.recording
+            .input_settings(&self.settings.current)
+            .input_device()?;
         let (send, receive) = mpsc::channel();
+        #[cfg(test)]
+        if self.recording.settings.test_device.is_some() {
+            let _ = send.send(Ok(()));
+            return Ok(receive);
+        }
         let ctx = ctx.clone();
         ndms_io::InputDevice::request_permission(move |result| {
             let _ = send.send(result);
@@ -770,49 +879,50 @@ impl Desktop {
         let performance_only = self.recording.settings.session_slots
             || session_clock.as_ref().is_some_and(|clock| {
                 self.playback.playing
-                    && clock.session_slots_active
+                    && (clock.session_slots_active
+                        || self.playback.listener_session_clock().is_some())
                     && !crate::song::array(&workspace.session.document().manifest()["tracks"])
                         .iter()
                         .any(|track| track["armed"] == true)
             });
-        let follow_session = session_clock.is_some();
-        let capture = if performance_only {
+        // A performance take opens a Session pass even while no slot can sound yet.
+        // EngineRecording.cpp starts one without asking for a Session clock.
+        let follow_session = performance_only || session_clock.is_some();
+        if performance_only {
             if !self.playback.playing {
                 return Err("Start playback before recording Session launches.".into());
             }
-            // Make room for the callback's pass boundary and active slots.
+            // Leave room for the pass boundary and every slot already playing at that sample.
             for _ in 0..1024 {
-                if self.playback.recording_session_event().is_none() {
+                let Some(event) = self.playback.recording_session_event() else {
                     break;
-                }
+                };
+                self.playback.accept_scene_snapshot_event(event);
             }
-            let (rate, frame) = self
-                .playback
-                .input_clock()
-                .ok_or("The playback recording clock is unavailable.")?;
-            let start = if origin.document.manifest()["transport"]["loopOn"] == true {
-                0
-            } else {
-                frame
-            };
-            let mut capture = Capture::start_session(&root, origin, rate, start, 0)?;
-            capture.follow_session(&mut self.playback, frame)?;
-            capture
-        } else if self.playback.playing {
+        }
+        let capture = if self.playback.playing {
             let plan = self
                 .playback
                 .plan_arrangement_rolling(&workspace.session, rolling_retake.then_some(beat))?;
-            let bus = capture::arrangement_bus(&workspace.session, &self.recording.settings, beat)?;
+            let (target, bus) = if performance_only {
+                (capture::Target::Performance(plan), None)
+            } else {
+                let bus = capture::arrangement_bus(&workspace.session, &input_settings, beat)?;
+                (
+                    capture::Target::Rolling {
+                        plan,
+                        bus: bus.is_some(),
+                    },
+                    bus,
+                )
+            };
             let (mut capture, monitor) = Capture::start(
                 &root,
                 origin,
                 &workspace.session,
                 &input_settings,
                 self.playback.record_monitor_rate(),
-                capture::Target::Rolling {
-                    plan,
-                    bus: bus.is_some(),
-                },
+                target,
             )?;
             self.start_monitored_arrangement(
                 &mut capture,
@@ -869,7 +979,7 @@ impl Desktop {
     fn start_monitored_arrangement(
         &mut self,
         capture: &mut Capture,
-        monitor: Option<ndms_io::OutputMonitor>,
+        monitor: Option<Vec<ndms_io::OutputMonitor>>,
         has_bus: bool,
         start: impl FnOnce(&mut Capture, &mut Playback) -> Result<(), String>,
     ) -> Result<(), String> {
@@ -924,6 +1034,7 @@ impl Desktop {
     }
 
     pub(crate) fn recording_tick(&mut self, ctx: &Context) {
+        self.sync_live_monitor(ctx);
         self.recording_tick_with(ctx, Capture::start, |finalize, ctx| {
             let (send, receive) = mpsc::channel();
             let ctx = ctx.clone();
@@ -933,6 +1044,8 @@ impl Desktop {
             });
             receive
         });
+        self.update_loop_preview(ctx);
+        self.commit_recording_arms(ctx, None);
     }
 
     fn recording_tick_with(
@@ -946,6 +1059,25 @@ impl Desktop {
         self.check_mcp_recording_authorization();
         self.poll_slot_join_authorization();
         self.tick_joined_slots(ctx, &mut finalize);
+        if let Phase::Preparing(expected, intent) = self.recording.phase {
+            let readiness = self
+                .workspace
+                .as_ref()
+                .filter(|w| w.session.stamp() == expected)
+                .map(|w| self.playback.graph_readiness(&w.session));
+            if readiness == Some(GraphReadiness::Preparing) {
+                ctx.request_repaint_after(Duration::from_millis(12));
+                return;
+            }
+            self.recording.phase = Phase::Idle;
+            self.recording.message = if readiness != Some(GraphReadiness::Ready)
+                || matches!(intent, Intent::Rolling) != self.playback.playing
+            {
+                Some("Playback changed before recording started. Press Record again.".into())
+            } else {
+                self.authorize_recording(ctx, intent).err()
+            };
+        }
         if let Phase::Authorizing(receiver, expected, intent) = &self.recording.phase {
             if self.playback.listener_restore_pending() {
                 if !self.playback.preparing
@@ -985,13 +1117,26 @@ impl Desktop {
         }
         self.poll_session_capture();
         self.poll_slot_recording();
+        let awaiting_slot_retry = self.recording.awaiting_slot_retry();
         if let Phase::Capturing(capture) = &mut self.recording.phase {
             capture.poll_arrangement_count_in(&mut self.playback);
             capture.poll_rolling(&mut self.playback);
             if !self.playback.playing {
                 capture.arrangement_output_stopped(self.playback.error.as_deref());
             }
-            if capture.tick() {
+            if capture.tick()
+                && !awaiting_slot_retry
+                && !(self
+                    .recording
+                    .retry
+                    .as_ref()
+                    .is_some_and(retry::Retry::live_slot)
+                    && self
+                        .recording
+                        .joined_slots
+                        .iter()
+                        .any(|slot| slot.capture().is_some()))
+            {
                 if let Some(active) = &mut self.recording.active_slot
                     && active.count_in_clock.is_some()
                 {
@@ -1030,7 +1175,13 @@ impl Desktop {
                         }
                     }
                 }
-                let receive = finalize(capture.stop_streams(), ctx);
+                let mut stopped = capture.stop_streams();
+                if self.recording.retry.is_none()
+                    && let Some(origin) = stopped.arrangement_origin_mut()
+                {
+                    self.commit_recording_arms(ctx, Some(origin));
+                }
+                let receive = finalize(stopped, ctx);
                 if self
                     .recording
                     .retry
@@ -1058,6 +1209,13 @@ impl Desktop {
         }
 
         match &self.recording.phase {
+            // Committing the take would invalidate the stamp of its own stop request.
+            Phase::Finishing(..)
+                if self.recording.active_slot.is_some()
+                    && self.playback.pending_mcp_slot_stop() =>
+            {
+                ctx.request_repaint_after(Duration::from_millis(12));
+            }
             Phase::Finishing(receiver, journal) => match receiver.try_recv() {
                 Ok(finished) => {
                     self.recording.open = true;
@@ -1098,12 +1256,21 @@ impl Desktop {
                             Phase::Idle
                         }
                         Ok(recording) => {
-                            self.recording.message = finished.report.problem.clone();
-                            Phase::Review(Box::new(Review {
+                            self.recording.message = finished.report.problem.clone().or_else(|| {
+                                finished.prepared.is_none().then(|| {
+                                    "The project is unchanged. Review the recording before saving it separately.".into()
+                                })
+                            });
+                            let mut review = Box::new(Review {
                                 origin: finished.origin,
                                 recording,
                                 report: finished.report,
-                            }))
+                                applied: None,
+                            });
+                            if let Some(prepared) = finished.prepared {
+                                self.apply_take(ctx, &mut review, prepared);
+                            }
+                            Phase::Review(review)
                         }
                         Err(error) => {
                             self.recording.message = Some(format!(
@@ -1141,6 +1308,88 @@ impl Desktop {
             },
             _ => {}
         }
+    }
+
+    fn change_take(&mut self, ctx: &Context, selection: Option<usize>) {
+        let Phase::Review(review) = &mut self.recording.phase else {
+            return;
+        };
+        if let Some(index) = selection {
+            if let Err(error) = review.recording.select_take(index) {
+                self.recording.message = Some(error.to_string());
+                return;
+            }
+        } else if review.recording.discard_latest_take() {
+            review
+                .origin
+                .parameters
+                .remove(&review.recording.takes().len());
+            self.recording.message =
+                Some("Latest take excluded. Its recovery files are retained.".into());
+        } else {
+            return;
+        }
+        let Some(stamp) = review.applied else { return };
+        let Some(workspace) = &mut self.workspace else {
+            return;
+        };
+        if workspace.session.stamp() != stamp {
+            self.recording.message =
+                Some("Project changed. This selection can only be saved separately.".into());
+            return;
+        }
+        if review.recording.takes().is_empty() {
+            if let Err(error) = workspace.session.undo(stamp) {
+                self.recording.message = Some(error.to_string());
+                return;
+            }
+            workspace.assets.refresh(workspace.session.document(), ctx);
+            workspace.refresh();
+            self.playback.update_graph(ctx, &workspace.session);
+            return;
+        }
+        let Phase::Review(mut review) = std::mem::take(&mut self.recording.phase) else {
+            unreachable!()
+        };
+        let prepared = review.origin.prepare_edit(&review.recording);
+        self.apply_take(ctx, &mut review, prepared);
+        self.recording.phase = Phase::Review(review);
+    }
+
+    fn apply_take(
+        &mut self,
+        ctx: &Context,
+        review: &mut Review,
+        prepared: Result<PreparedTake, String>,
+    ) {
+        let result = prepared.and_then(|(edit, pass)| {
+            let workspace = self
+                .workspace
+                .as_mut()
+                .ok_or("The original project is no longer open.")?;
+            let stamp = review
+                .origin
+                .parameter_snapshot
+                .commit_recording(&mut workspace.session, edit, review.applied)
+                .map_err(|error| error.to_string())?;
+            workspace.assets.refresh(workspace.session.document(), ctx);
+            workspace.refresh();
+            workspace
+                .arrangement
+                .select_recorded(&workspace.session, &workspace.song, &pass);
+            self.playback.update_graph(ctx, &workspace.session);
+            Ok(stamp)
+        });
+        self.recording.message = Some(match result {
+            Ok(stamp) => {
+                review.applied = Some(stamp);
+                "Recording added to this project. Undo removes the take.".into()
+            }
+            Err(error) => format!(
+                "Recording could not be applied. {error} Recovery journal: {}",
+                review.recording.directory().display()
+            ),
+        });
     }
 
     fn save_recording(&mut self, ctx: &Context) {
@@ -1186,9 +1435,17 @@ impl Desktop {
         };
         let path = document.root().to_owned();
         let adopted = if let Some(workspace) = &mut self.workspace {
-            workspace
-                .session
-                .adopt_recorded_pass(saved.review.origin.stamp, document, &pass)
+            let adopted = match saved.review.applied {
+                Some(stamp) if stamp == workspace.session.stamp() => {
+                    workspace.session.mark_saved_as(document)
+                }
+                Some(_) => Err(ndms_session::SessionError::SavedDocumentMismatch),
+                None => workspace
+                    .session
+                    .adopt_recorded_pass(saved.review.origin.stamp, document, &pass)
+                    .map(|_| ()),
+            };
+            adopted
                 .map(|_| {
                     workspace.assets.refresh(workspace.session.document(), ctx);
                     workspace.refresh();
@@ -1228,6 +1485,7 @@ impl RecordingState {
             ui.label(message);
             ui.separator();
         }
+        self.draw_monitoring(ui, workspace, playback, &settings.current, actions);
         match &self.phase {
             Phase::Idle | Phase::Finishing(..) if !self.joined_slots.is_empty() => {
                 if self.slot_indicator().is_some() {
@@ -1243,8 +1501,12 @@ impl RecordingState {
                     self.draw_setup(ui, workspace, playback, settings, actions);
                 }
             }
-            Phase::Authorizing(..) => {
-                ui.label("Preparing recording…");
+            Phase::Preparing(..) | Phase::Authorizing(..) => {
+                ui.label(if matches!(self.phase, Phase::Preparing(..)) {
+                    "Preparing the armed track…"
+                } else {
+                    "Preparing recording…"
+                });
                 if ui.add(quiet_button("Cancel recording")).clicked() {
                     actions.push(Action::Recording(RecordingAction::Stop));
                 }
@@ -1372,6 +1634,7 @@ impl RecordingState {
         let mut physical_armed = false;
         let mut disabled_armed = false;
         let mut midi_armed = false;
+        let mut virtual_input = false;
         let mut error = None;
         for track in &workspace.song.tracks {
             if !matches!(track.kind, "Audio" | "MIDI") {
@@ -1389,10 +1652,10 @@ impl RecordingState {
                         .checkbox(&mut changed, format!("Arm {}", track.title))
                         .changed()
                     {
-                        actions.push(Action::Commands(vec![Command::SetArmed {
-                            track: track.id,
-                            value: changed,
-                        }]));
+                        let session = &workspace.session;
+                        let commands = crate::mixer::group_link::GroupLinks::read(session)
+                            .arm_click(ui,track.id);
+                        actions.push(Action::PanelCommands(session.stamp(), commands));
                     }
                     ui.label(secondary(track.kind));
                     if track.kind == "Audio" {
@@ -1402,9 +1665,9 @@ impl RecordingState {
                         if physical || matches!(source, Some(AudioSource::Bus(ndms_engine::NodeId::Track(_)))) {
                             let mut monitor = data["monitor"].as_bool().unwrap_or(false);
                             if ui
-                                .checkbox(&mut monitor, "Monitor on record")
+                                .checkbox(&mut monitor, "Input monitoring")
                                 .on_hover_text(if physical {
-                                    "Monitor this input through the connected output while recording"
+                                    "Listen while recording, or allow live input monitoring to listen at any time."
                                 } else {
                                     "Monitor the source through this track during playback"
                                 })
@@ -1416,14 +1679,18 @@ impl RecordingState {
                                 }]));
                             }
                         }
+                        if armed && physical && data["monitor"] != true {
+                            self.draw_armed_input_level(ui, index, workspace.session.stamp());
+                        }
                         if armed && !selection.includes(index, data) {
                             ui.label(secondary("Skipped for this take"))
                                 .on_hover_text("The first armed audio track chooses the input mode.");
                         } else if armed {
                             if let (Some(AudioSource::Physical(first, width)), Some(layout)) =
                                 (source, available)
-                                && !layout.enabled(first, width)
+                                && !layout.allows(first, width)
                             {
+                                ui.label(secondary("Skipped for this take"));
                                 disabled_armed = true;
                             } else {
                                 audio_armed = true;
@@ -1433,6 +1700,7 @@ impl RecordingState {
                         }
                     } else if armed {
                         midi_armed = true;
+                        virtual_input |= ndms_session::MidiInputRouting::from_track(data).channels_for(None) & 1 != 0;
                     }
                 });
                 draw_saved_takes(ui, track.id, data, actions);
@@ -1440,12 +1708,15 @@ impl RecordingState {
         }
 
         ui.separator();
-        if midi_armed {
+        if virtual_input {
             ui.label(secondary(if gamepad {
-                "Gamepad notes are recorded on armed MIDI tracks with All inputs and channel 1 enabled."
+                "Computer keyboard and gamepad notes record on armed MIDI tracks with All inputs and channel 1 enabled."
             } else {
-                "With audio connected, play armed MIDI tracks from the computer keyboard before recording. See Settings for the note keys."
+                "Play the computer keyboard to record on armed MIDI tracks with All inputs and channel 1 enabled. See Settings for the note keys."
             }));
+            ui.label(secondary(
+                "Paired Remote players use the MIDI input of their target track.",
+            ));
         }
         if physical_armed {
             ui.collapsing("Physical latency correction", |ui| {
@@ -1495,9 +1766,11 @@ impl RecordingState {
         });
 
         let playing_session = playback.listener_session_clock().is_some();
-        let blocked = if !audio_armed && !midi_armed && !playing_session {
+        let auto_arm =
+            !playing_session && matches!(self.arrangement_target(workspace), RecordTarget::Arm(_));
+        let blocked = if !audio_armed && !midi_armed && !playing_session && !auto_arm {
             Some(if disabled_armed {
-                "All armed audio inputs are switched off."
+                "All armed audio inputs are unavailable or switched off."
             } else {
                 "Arm an audio or MIDI track."
             })
@@ -1511,7 +1784,8 @@ impl RecordingState {
             ))
         {
             Some("Native MIDI recording is unavailable on this platform.")
-        } else if midi_armed && preferences.approved_midi_ports().next().is_none() && !gamepad {
+        } else if midi_armed && preferences.approved_midi_ports().next().is_none() && !virtual_input
+        {
             Some("Select a MIDI source.")
         } else {
             error.or_else(|| {
@@ -1535,9 +1809,11 @@ impl RecordingState {
             {
                 actions.push(Action::Recording(RecordingAction::Start));
             }
-            ui.label(secondary(
-                blocked.unwrap_or("Record opens the selected inputs."),
-            ));
+            ui.label(secondary(blocked.unwrap_or(if auto_arm {
+                "Record arms the selected track or the last recordable track."
+            } else {
+                "Record opens the selected inputs."
+            })));
         });
     }
 
@@ -1611,8 +1887,8 @@ impl RecordingState {
         if preferences.gamepad_input_enabled() {
             ui.label(tr("Gamepad input enabled"));
         }
-        if has_physical_midi || preferences.gamepad_input_enabled() {
-            ui.horizontal_wrapped(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            if has_physical_midi {
                 egui::ComboBox::from_id_salt("record_midi_channel")
                     .selected_text(if self.settings.midi_channel == 0 {
                         "All MIDI channels".into()
@@ -1633,18 +1909,18 @@ impl RecordingState {
                             );
                         }
                     });
-                egui::ComboBox::from_id_salt("record_midi_mode")
-                    .selected_text(if self.settings.midi_replace {
-                        "Replace"
-                    } else {
-                        "Overdub"
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.settings.midi_replace, false, "Overdub");
-                        ui.selectable_value(&mut self.settings.midi_replace, true, "Replace");
-                    });
-            });
-        }
+            }
+            egui::ComboBox::from_id_salt("record_midi_mode")
+                .selected_text(if self.settings.midi_replace {
+                    "Replace"
+                } else {
+                    "Overdub"
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.settings.midi_replace, false, "Overdub");
+                    ui.selectable_value(&mut self.settings.midi_replace, true, "Replace");
+                });
+        });
     }
 
     fn draw_review(ui: &mut Ui, review: &Review, actions: &mut Vec<Action>) {
@@ -1763,6 +2039,15 @@ fn draw_monitor_status(ui: &mut Ui, report: &CaptureReport, live: bool) {
             RichText::new(format!(
                 "Skipped {} armed tracks with switched-off inputs.",
                 report.disabled_tracks,
+            ))
+            .color(WARNING),
+        );
+    }
+    if report.unavailable_tracks != 0 {
+        ui.label(
+            RichText::new(format!(
+                "Skipped {} armed tracks unavailable on this device.",
+                report.unavailable_tracks
             ))
             .color(WARNING),
         );
@@ -2113,10 +2398,10 @@ fn f2269_recording_refresh_updates_selected_sources_without_forgetting_choices()
         error: None,
     };
     app.settings.set_midi_inventory(Ok(inventory(&[2, 17])));
-    let expected: Vec<_> = (2..=17).collect();
+    let selected: Vec<_> = (2..=17).chain([1]).collect();
     assert_eq!(
         app.settings.selected_midi_sources(),
-        expected
+        selected
             .iter()
             .map(|&id| (id, id == 2 || id == 17))
             .collect::<Vec<_>>()
@@ -2128,13 +2413,13 @@ fn f2269_recording_refresh_updates_selected_sources_without_forgetting_choices()
     );
     assert_eq!(
         app.settings.selected_midi_sources(),
-        expected
+        selected
             .iter()
-            .map(|&id| (id, id == 17))
+            .map(|&id| (id, id == 17 || id == 1))
             .collect::<Vec<_>>()
     );
     let take = app.recording.input_settings(&app.settings.current);
-    assert_eq!(take.midi_ports, expected);
+    assert_eq!(take.midi_ports, [17, 1]);
     assert_eq!(
         app.settings
             .current
@@ -2151,7 +2436,7 @@ fn f2269_recording_refresh_updates_selected_sources_without_forgetting_choices()
     app.settings.set_midi_inventory(Ok(inventory(&[1, 2, 3])));
     assert_eq!(
         app.settings.selected_midi_sources(),
-        expected.iter().map(|&id| (id, id <= 3)).collect::<Vec<_>>()
+        selected.iter().map(|&id| (id, id <= 3)).collect::<Vec<_>>()
     );
 }
 
@@ -2229,3 +2514,6 @@ fn f2269_recording_lists_physical_midi_alongside_gamepad_and_opens_shared_settin
             && node.toggled() == Some(egui::accesskit::Toggled::True)
     }));
 }
+
+#[cfg(test)]
+mod hardware_tests;

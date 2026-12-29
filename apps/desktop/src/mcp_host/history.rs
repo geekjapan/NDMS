@@ -280,7 +280,7 @@ impl Desktop {
         };
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         let in_place = workspace.working_copy.as_ref().and_then(|_| match action {
-            ProjectHistoryAction::Save { note: None } => Some("Save in this project"),
+            ProjectHistoryAction::Save { .. } => Some("Save in this project"),
             ProjectHistoryAction::Switch { .. } if workspace.session.is_dirty() => {
                 Some("Discard edits and switch here")
             }
@@ -532,6 +532,9 @@ impl Desktop {
                     match action {
                         ProjectHistoryAction::Save { note: None } => {
                             copy.save(workspace.session.document())
+                        }
+                        ProjectHistoryAction::Save { note: Some(note) } => {
+                            copy.save_with_note(workspace.session.document(), &note)
                         }
                         ProjectHistoryAction::Switch { version_id, .. } => {
                             copy.switch_version(expected, &version_id)

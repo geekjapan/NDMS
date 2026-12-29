@@ -11,6 +11,7 @@ const LEGACY: &str = "VST3-Test-Gain-1a2b-4dbb50c4";
 
 fn descriptor() -> PluginDescriptor {
     PluginDescriptor {
+        sidechain: None,
         id: ID,
         name: "Test-Gain".into(),
         instrument: false,

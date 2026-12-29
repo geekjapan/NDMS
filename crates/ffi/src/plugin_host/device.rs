@@ -1264,6 +1264,11 @@ fn put_parameter(
     let device = target
         .read(document.manifest())
         .ok_or(NotaResult::InvalidArg)?;
+    if let Target::Instrument(index_track) = target
+        && target.kind(device) == Some(12)
+    {
+        return crate::instruments::rhythm::write_param(document, index_track, track, index, value);
+    }
     if matches!(target, Target::Instrument(_))
         && let Some(registration) = target.registration(device)
         && registration.kind == 18
@@ -1303,11 +1308,6 @@ fn put_parameter(
         .parameters
         .get(index)
         .ok_or(NotaResult::InvalidArg)?;
-    if registration.kind == 12
-        && let Target::Instrument(index_track) = target
-    {
-        return crate::instruments::rhythm::write_param(document, index_track, track, index, value);
-    }
     let bytes = read_blob(document, device, "state", BLOB_MAX).ok_or(NotaResult::Unknown)?;
     if (registration.kind == 1 && bytes.is_empty())
         || (registration.kind == 10 && (bytes.is_empty() || device["sampler"]["params"].is_array()))

@@ -88,6 +88,10 @@ pub struct HostedInstrumentAddress {
 }
 
 pub trait HostedInstrument: Send + std::any::Any {
+    fn bind_macro_parameter(&mut self, _index: u32) -> bool {
+        false
+    }
+    fn set_macro_parameter(&mut self, _index: u32, _value: f32) {}
     fn identifier(&self) -> &str;
     fn process(
         &mut self,
@@ -95,6 +99,15 @@ pub trait HostedInstrument: Send + std::any::Any {
         events: &[ndms_midi::MidiEvent],
         context: ProcessContext<'_>,
     );
+    fn process_with_routes(
+        &mut self,
+        frames: &mut [Frame],
+        events: &[ndms_midi::MidiEvent],
+        context: ProcessContext<'_>,
+        _timeline: Option<&ndms_midi::MidiTimeline>,
+    ) {
+        self.process(frames, events, context);
+    }
     fn latency_frames(&self) -> usize;
     fn reset(&mut self);
     fn can_continue_from(&self, _previous: &dyn HostedInstrument) -> bool {
@@ -111,8 +124,15 @@ pub trait HostedInstrument: Send + std::any::Any {
 
 pub type HostedInstruments = BTreeMap<HostedInstrumentAddress, Box<dyn HostedInstrument>>;
 
+/// In-process DSP supplied only for an individually approved rack insert.
+pub trait CustomEffect: ndms_effects::Processor {
+    fn same_grant(&self, previous: &dyn CustomEffect) -> bool;
+    fn faulted(&self) -> bool;
+}
+
 #[derive(Default)]
 pub struct RackHosts {
+    pub custom: BTreeMap<HostedEffectAddress, Box<dyn CustomEffect>>,
     pub allow_unavailable: bool,
     pub mosaic: Option<ndms_instruments::MosaicLoader>,
     pub effects: HostedEffects,

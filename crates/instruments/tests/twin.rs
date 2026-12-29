@@ -577,3 +577,521 @@ fn twin_first_step_edit_keeps_the_empty_block_suffix_and_removes_all_matching_pi
     assert_eq!(restored.pattern(0).unwrap().steps[0].notes, [62]);
     assert!(program.edited_state().unwrap().ends_with(b"suffix"));
 }
+
+fn automate(device: &mut Instrument, id: &str, value: f32) {
+    let index = ndms_instruments::twin_authoring::twin_parameter_index(id).unwrap();
+    device.set_automated_parameter(index, value);
+}
+
+#[test]
+fn held_voice_follows_new_macro_routes_and_ignores_unassigned_slots() {
+    let play = |edits: &[(&str, f32)]| {
+        let mut device = new(None, 48000).unwrap();
+        let mut output = [[0.; 2]; 512];
+        device.process(&mut output, &[on(0, 69)]);
+        allocator::assert_no_heap(|| {
+            for &(id, value) in edits {
+                automate(&mut device, id, value);
+            }
+            device.process(&mut output, &[]);
+        });
+        assert_eq!(device.active_voices(), Some(1));
+        output
+    };
+    let plain = play(&[]);
+    for id in [
+        "lo.vol",
+        "lo.a.o1wave",
+        "lo.a.o1coarse",
+        "lo.octave",
+        "lo.a.drive",
+    ] {
+        assert_ne!(plain, play(&[(id, 0.25)]), "{id}");
+    }
+    let mut route = vec![
+        ("lo.m64.src", 26. / 63.),
+        ("lo.m64.dst", 2. / 255.),
+        ("lo.macro8", 0.5),
+        ("lo.a.m64amt", 1.),
+    ];
+    let shifted = play(&route);
+    assert_ne!(plain, shifted);
+    for (id, value) in [
+        ("lo.m64.src", 1.),
+        ("lo.m64.dst", 1.),
+        ("lo.macro8", 0.),
+        ("lo.a.m64amt", 0.5),
+    ] {
+        route.push((id, value));
+        assert_eq!(plain, play(&route), "{id}");
+        route.pop();
+    }
+    route.extend([("lo.morph", 1.), ("lo.b.m64amt", 1.)]);
+    assert_eq!(shifted, play(&route));
+    route.push(("lo.b.m64amt", 0.5));
+    assert_eq!(plain, play(&route));
+}
+
+#[test]
+fn all_matrix_rows_can_be_reconnected_during_playback_without_allocating() {
+    let mut device = new(None, 48000).unwrap();
+    let mut output = [[0.; 2]; 512];
+    device.process(&mut output, &[on(0, 69)]);
+    let rows = (1..=64)
+        .map(|slot| {
+            [
+                format!("lo.m{slot}.src"),
+                format!("lo.m{slot}.dst"),
+                format!("lo.a.m{slot}amt"),
+            ]
+        })
+        .collect::<Vec<_>>();
+    allocator::assert_no_heap(|| {
+        for depth in [0.501, 0.5, 0.499] {
+            for [src, dst, amt] in &rows {
+                automate(&mut device, src, 7. / 63.);
+                automate(&mut device, dst, 2. / 255.);
+                automate(&mut device, amt, depth);
+            }
+            device.process(&mut output, &[]);
+            assert!(output.iter().flatten().all(|v| v.is_finite()));
+            assert!(output.iter().flatten().any(|v| v.abs() > 0.01));
+        }
+    });
+}
+
+#[test]
+fn inserts_can_be_enabled_on_a_dry_voice_and_reset_without_heap_operations() {
+    let play = |edits: &[(&str, f32)]| {
+        let mut synth = new(None, 48000).unwrap();
+        let mut run = || {
+            let mut frames = [[0.; 2]; 4096];
+            allocator::assert_no_heap(|| {
+                synth.process(&mut frames[..512], &[on(0, 69)]);
+                for &(id, value) in edits {
+                    automate(&mut synth, id, value);
+                }
+                synth.process(&mut frames[512..], &[]);
+                assert_eq!(synth.active_voices(), Some(1));
+                synth.reset();
+                for id in ["lo.a.dlyon", "lo.a.revon", "lo.a.modfxon"] {
+                    automate(&mut synth, id, 0.);
+                }
+            });
+            frames
+        };
+        let first = run();
+        assert_eq!(first, run());
+        first
+    };
+    let dry = play(&[]);
+    for edits in [
+        [
+            ("lo.a.dlyon", 1.),
+            ("lo.a.dlysync", 0.),
+            ("lo.a.dlytime", 0.01),
+        ],
+        [
+            ("lo.a.revon", 1.),
+            ("lo.a.revsize", 0.2),
+            ("lo.a.revmix", 0.7),
+        ],
+        [
+            ("lo.a.modfxon", 1.),
+            ("lo.a.modfxtype", 0.),
+            ("lo.a.modfxmix", 0.7),
+        ],
+        [
+            ("lo.a.modfxon", 1.),
+            ("lo.a.modfxtype", 1. / 3.),
+            ("lo.a.modfxmix", 0.7),
+        ],
+        [
+            ("lo.a.modfxon", 1.),
+            ("lo.a.modfxtype", 2. / 3.),
+            ("lo.a.modfxmix", 0.7),
+        ],
+        [
+            ("lo.a.modfxon", 1.),
+            ("lo.a.modfxtype", 1.),
+            ("lo.a.modfxmix", 0.7),
+        ],
+    ] {
+        let wet = play(&edits);
+        assert_eq!(&wet[..512], &dry[..512]);
+        assert!(wet.iter().flatten().all(|v| v.is_finite()));
+        assert!(wet[1024..].iter().flatten().any(|v| v.abs() > 0.01));
+        assert!(
+            wet.iter()
+                .zip(dry)
+                .any(|(a, b)| (a[0] - b[0]).abs() > 0.001),
+            "{edits:?}"
+        );
+        let mut bypassed = edits.to_vec();
+        bypassed.push(("lo.fxon", 0.));
+        assert_eq!(dry, play(&bypassed));
+    }
+}
+
+#[test]
+fn tail_budget_includes_automated_inserts_only_when_reachable() {
+    use ndms_instruments::twin_authoring::twin_parameter_index;
+    let device = new(None, 48000).unwrap();
+    let dry = device.tail_frames();
+    assert_eq!(dry, 24 * 48000);
+    let tail = |id, max| {
+        device.tail_frames_with_automation(&[(twin_parameter_index(id).unwrap(), [0., max])].into())
+    };
+    for id in ["lo.a.dlyon", "lo.b.revon", "up.b.modfxon"] {
+        assert_eq!(tail(id, 0.49), dry);
+        assert!(tail(id, 0.5) > dry, "{id}");
+    }
+}
+
+#[test]
+fn structural_changes_release_all_old_slots_even_above_the_new_cap() {
+    let state = layout_state(&[("lo.a.aenvr", 0.), ("up.a.aenvr", 0.)]);
+    for (id, value) in [
+        ("mode", 0.5),
+        ("share", 0.),
+        ("voices", 0.),
+        ("lo.voicemode", 1.),
+    ] {
+        let mut synth = new(Some(&state), 48000).unwrap();
+        let mut block = [[0.; 2]; 1024];
+        let notes = std::array::from_fn::<_, 12, _>(|i| on(0, 48 + i as u8));
+        allocator::assert_no_heap(|| {
+            synth.process(&mut block, &notes);
+            assert_eq!(synth.active_voices(), Some(12));
+            synth.process(&mut block[..8], &[on(0, 69)]);
+            automate(&mut synth, id, value);
+            synth.process(&mut block[..64], &[]);
+            assert!(
+                block[..64].iter().flatten().any(|v| v.abs() > 0.001),
+                "{id}"
+            );
+            synth.process(&mut block, &[]);
+            assert_eq!(synth.active_voices(), Some(0), "{id}");
+            synth.process(&mut block, &[on(0, 71)]);
+            let count = match id {
+                "mode" => 2,
+                "lo.voicemode" => 12,
+                _ => 1,
+            };
+            assert_eq!(synth.active_voices(), Some(count), "{id}");
+            automate(&mut synth, id, value + 0.01);
+            synth.process(&mut block, &[]);
+            assert_eq!(synth.active_voices(), Some(count), "{id}");
+            synth.process(&mut block, &[off(0, 71)]);
+            assert_eq!(synth.active_voices(), Some(0), "{id}");
+        });
+    }
+}
+
+#[test]
+fn mode_change_is_local_and_voice_shares_recover_after_a_cap_increase() {
+    let state = layout_state(&[("mode", 0.5), ("lo.a.aenvr", 0.), ("up.a.aenvr", 0.)]);
+    let mut synth = new(Some(&state), 48000).unwrap();
+    let mut block = [[0.; 2]; 1024];
+    allocator::assert_no_heap(|| {
+        synth.process(&mut block, &[on(0, 69)]);
+        automate(&mut synth, "lo.voicemode", 1.);
+        synth.process(&mut block, &[]);
+        assert_eq!(synth.active_voices(), Some(1));
+        synth.process(&mut block, &[off(0, 69)]);
+        assert_eq!(synth.active_voices(), Some(0));
+        automate(&mut synth, "mode", 1.);
+        automate(&mut synth, "voices", 0.);
+        automate(&mut synth, "share", 1.);
+        synth.process(&mut block, &[on(0, 48)]);
+        assert_eq!(synth.active_voices(), Some(2));
+        automate(&mut synth, "voices", 1.);
+        synth.process(&mut block, &[]);
+        assert_eq!(synth.active_voices(), Some(0));
+        synth.process(&mut block, &[on(0, 48)]);
+        assert_eq!(synth.active_voices(), Some(10));
+        automate(&mut synth, "splitkey", 0.);
+        synth.process(&mut block, &[on(0, 49)]);
+        assert_eq!(synth.active_voices(), Some(11));
+        synth.process(&mut block, &[off(0, 48), off(0, 49)]);
+        assert_eq!(synth.active_voices(), Some(0));
+    });
+}
+
+// Last stereo frame of each 512-frame interval from Nota ea4778c2 at 48 kHz.
+#[test]
+fn live_matrix_inserts_and_unison_match_native_intervals() {
+    let mut synth = new(None, 48000).unwrap();
+    let mut block = [[0.; 2]; 512];
+    let mut interval = |edits: &[(&str, f32)], notes: &[MidiEvent], expected: [f32; 2]| {
+        allocator::assert_no_heap(|| {
+            for &(id, value) in edits {
+                automate(&mut synth, id, value);
+            }
+            synth.process(&mut block, notes);
+        });
+        for (actual, reference) in block[511].into_iter().zip(expected) {
+            assert!(
+                (actual - reference).abs() < 2e-6,
+                "{edits:?} expected {reference}, got {actual}"
+            );
+        }
+    };
+    interval(&[], &[on(0, 69)], [0.11538154, 0.07070591]);
+    interval(
+        &[
+            ("lo.m64.src", 26. / 63.),
+            ("lo.m64.dst", 2. / 255.),
+            ("lo.macro8", 0.5),
+            ("lo.a.m64amt", 1.),
+        ],
+        &[],
+        [-0.1388323, -0.08507655],
+    );
+    interval(&[("lo.a.o1wave", 0.1)], &[], [0.095841706, 0.058731865]);
+    interval(&[("lo.a.m64amt", 0.5)], &[], [0.025972044, 0.015915688]);
+    interval(&[("lo.vol", 0.3)], &[], [-0.024490517, -0.015007808]);
+    interval(
+        &[("lo.a.modfxon", 1.), ("lo.a.modfxmix", 0.7)],
+        &[],
+        [-0.004018944, -0.0017241945],
+    );
+    interval(
+        &[("lo.a.modfxtype", 1. / 3.)],
+        &[],
+        [-0.006797234, 0.00021497],
+    );
+    interval(
+        &[("lo.a.modfxtype", 2. / 3.)],
+        &[],
+        [-0.000289631, -0.003496948],
+    );
+    interval(
+        &[("lo.fxon", 0.), ("lo.voicemode", 1.)],
+        &[],
+        [0.000007635, 0.000004679],
+    );
+    interval(&[], &[on(0, 57)], [0.014340586, 0.021334687]);
+    interval(&[("voices", 0.)], &[], [-0.00002594, -0.0001722]);
+}
+
+#[test]
+fn twin_lane_ids_include_every_audio_control_and_exclude_view() {
+    use ndms_instruments::{named_automation_parameter, supports_live_parameter};
+    let row = REGISTRATIONS.iter().find(|r| r.kind == 18).unwrap();
+    for (index, param) in row.parameters.iter().enumerate() {
+        let playable = param.id != "view";
+        assert_eq!(
+            named_automation_parameter(18, index),
+            playable.then_some(param.id),
+            "{}",
+            param.id
+        );
+        assert_eq!(supports_live_parameter(18, index), playable, "{}", param.id);
+    }
+    assert_eq!(named_automation_parameter(18, 1001), None);
+    assert!(!supports_live_parameter(18, usize::MAX));
+}
+
+#[test]
+fn arpeggiator_controls_match_prepared_state_and_stop_after_kind_and_hold_changes() {
+    let arp = [
+        ("seq.on", 1.),
+        ("seq.kind", 1.),
+        ("seq.rate", 1.),
+        ("seq.swing", 0.6),
+        ("seq.target", 0.5),
+        ("arp.mode", 1.),
+        ("arp.oct", 1.),
+        ("arp.gate", 0.35),
+        ("arp.hold", 1.),
+    ];
+    let base = [
+        ("mode", 0.5),
+        ("up.pan", 1.),
+        ("up.a.spread", 0.),
+        ("up.a.aenvr", 0.),
+    ];
+    let run = |state: &[u8], edits: &[(&str, f32)]| {
+        let mut synth = new(Some(state), 48000).unwrap();
+        let mut frames = vec![[0.; 2]; 12000];
+        synth.set_transport(0., 8000., true);
+        allocator::assert_no_heap(|| {
+            for &(id, value) in edits {
+                automate(&mut synth, id, value);
+            }
+            synth.process(&mut frames[..2000], &[on(0, 57), on(0, 63)]);
+            automate(&mut synth, "seq.kind", 0.);
+            synth.process(&mut frames[2000..2400], &[off(0, 57), off(0, 63)]);
+            automate(&mut synth, "seq.kind", 1.);
+            synth.process(&mut frames[2400..6000], &[]);
+            automate(&mut synth, "arp.hold", 0.);
+            synth.process(&mut frames[6000..], &[]);
+        });
+        assert!(frames[2500..6000].iter().any(|v| v[1].abs() > 0.01));
+        assert!(frames.iter().all(|v| v[0].abs() < 1e-6));
+        assert_eq!(synth.active_voices(), Some(0));
+        assert!(frames[9000..].iter().flatten().all(|v| v.abs() < 1e-6));
+        frames
+    };
+    let mut patch = base.to_vec();
+    patch.extend(arp);
+    let expected = run(&layout_state(&patch), &[]);
+    assert_eq!(expected, run(&layout_state(&base), &arp));
+}
+
+#[test]
+fn seq_transpose_keeps_matching_key_releases_after_switching_to_arp() {
+    let mut synth = new(
+        Some(&layout_state(&[("seq.on", 1.), ("lo.a.aenvr", 0.)])),
+        48000,
+    )
+    .unwrap();
+    let mut frames = [[0.; 2]; 1024];
+    synth.set_transport(0., 8000., true);
+    let mut other = on(0, 60);
+    if let MidiEventKind::NoteOn { note_id, .. } = &mut other.kind {
+        *note_id = 1000;
+    }
+    let mut other_off = off(0, 60);
+    if let MidiEventKind::NoteOff { note_id, .. } = &mut other_off.kind {
+        *note_id = 1000;
+    }
+    allocator::assert_no_heap(|| {
+        automate(&mut synth, "seq.transpose", 0.);
+        synth.process(&mut frames, &[on(0, 60)]);
+        assert_eq!(synth.active_voices(), Some(1));
+        automate(&mut synth, "seq.transpose", 1.);
+        synth.process(&mut frames, &[other]);
+        automate(&mut synth, "seq.kind", 1.);
+        synth.process(&mut frames, &[off(0, 60)]);
+        assert_eq!(synth.active_voices(), Some(0));
+        automate(&mut synth, "seq.on", 0.);
+        synth.process(&mut frames, &[other_off]);
+        assert_eq!(synth.held_notes(&mut [0; 128]), 0);
+    });
+}
+
+#[test]
+fn delay_feedback_and_reverb_size_extend_the_prepared_tail_on_both_sides() {
+    use ndms_instruments::twin_authoring::twin_parameter_index;
+    let index = |id| twin_parameter_index(id).unwrap();
+    let synth = new(None, 48000).unwrap();
+    for (enable, decay) in [("lo.a.dlyon", "lo.a.dlyfb"), ("up.b.revon", "up.b.revsize")] {
+        let mut bounds = ndms_instruments::AutomationBounds::from([(index(enable), [0., 1.])]);
+        let normal = synth.tail_frames_with_automation(&bounds);
+        bounds.insert(index(decay), [0., 0.9]);
+        let extended = synth.tail_frames_with_automation(&bounds);
+        assert!(extended > normal, "{decay}");
+        let preset = new(Some(&layout_state(&[(enable, 1.), (decay, 0.9)])), 48000).unwrap();
+        assert_eq!(extended, preset.tail_frames());
+        bounds.insert(index(decay), [0., 1.]);
+        assert!(synth.tail_frames_with_automation(&bounds) > extended);
+    }
+}
+
+#[test]
+fn split_point_routes_only_new_keys_and_bend_range_tracks_a_held_wheel() {
+    let state = layout_state(&[
+        ("mode", 1.),
+        ("lo.pan", 0.),
+        ("up.pan", 1.),
+        ("lo.a.spread", 0.),
+        ("up.b.spread", 0.),
+        ("up.morph", 1.),
+    ]);
+    let play = |changes: &[(&str, f32)]| {
+        let mut synth = new(Some(&state), 48000).unwrap();
+        let mut output = vec![[0.; 2]; 4096];
+        allocator::assert_no_heap(|| {
+            synth.process(
+                &mut output[..1024],
+                &[
+                    on(0, 64),
+                    event(1, MidiEventKind::PitchBend { value: 12000 }),
+                ],
+            );
+            for &(id, value) in changes {
+                automate(&mut synth, id, value);
+            }
+            synth.process(&mut output[1024..2048], &[]);
+            assert_eq!(synth.active_voices(), Some(1));
+            synth.process(&mut output[2048..], &[on(0, 67)]);
+            assert_eq!(synth.active_voices(), Some(2));
+        });
+        output
+    };
+    let upper = play(&[]);
+    assert!(upper.iter().all(|v| v[0].abs() < 1e-6));
+    let split = play(&[("splitkey", 0.75)]);
+    assert_eq!(upper[..2048], split[..2048]);
+    assert!(split[2048..].iter().any(|v| v[0].abs() > 0.01));
+    for id in ["bendrange", "up.b.o1wave", "up.vol"] {
+        let changed = play(&[(id, 1.)]);
+        assert_eq!(upper[..1024], changed[..1024]);
+        assert_ne!(upper[1024..2048], changed[1024..2048], "{id}");
+    }
+    for id in ["lo.a.o1wave", "up.a.o1wave", "lo.vol"] {
+        assert_eq!(upper, play(&[(id, 1.)]), "{id}");
+    }
+}
+
+#[test]
+fn decay_bound_follows_matrix_destinations_and_pattern_motion() {
+    use ndms_instruments::twin_authoring::{TWIN_ROUTE_DESTINATIONS, twin_parameter_index};
+    let index = |id| twin_parameter_index(id).unwrap();
+    let synth = new(None, 48000).unwrap();
+    let mut bounds = ndms_instruments::AutomationBounds::from([(index("lo.a.dlyon"), [0., 1.])]);
+    let normal = synth.tail_frames_with_automation(&bounds);
+    let destination = TWIN_ROUTE_DESTINATIONS
+        .iter()
+        .position(|&id| id == "Delay Feedback")
+        .unwrap() as f32
+        / 255.;
+    bounds.insert(index("lo.m64.src"), [0., 7. / 63.]);
+    bounds.insert(
+        index("lo.m64.dst"),
+        [destination - 0.01, destination + 0.01],
+    );
+    assert_eq!(synth.tail_frames_with_automation(&bounds), normal);
+    bounds.insert(index("lo.b.m64amt"), [0.5, 1.]);
+    let routed = synth.tail_frames_with_automation(&bounds);
+    assert!(routed > normal);
+    let mut state = INIT.to_vec();
+    let motion = 8 + 1001 * 4 + 4 + 4 + 1 + 64 * 9;
+    state[motion..motion + 2].copy_from_slice(&(index("lo.a.dlyfb") as i16).to_le_bytes());
+    state[motion + 3..motion + 5].copy_from_slice(&65534_u16.to_le_bytes());
+    let motion = new(Some(&state), 48000).unwrap();
+    let enables = ndms_instruments::AutomationBounds::from([
+        (index("lo.a.dlyon"), [0., 1.]),
+        (index("seq.on"), [0., 1.]),
+    ]);
+    assert_eq!(motion.tail_frames_with_automation(&enables), routed);
+}
+
+#[test]
+fn live_pattern_selection_before_a_swung_note_is_still_immediate() {
+    use ndms_instruments::twin_authoring::{TwinProgram, TwinStep, twin_parameter_index};
+    let mut patch = TwinProgram::read(Some(INIT)).unwrap();
+    let step = |notes| TwinStep {
+        notes,
+        velocity: 100,
+        gate: 75,
+    };
+    patch.replace_pattern(0, &[step(vec![])], true).unwrap();
+    patch.replace_pattern(1, &[step(vec![69])], false).unwrap();
+    let mut old = new(patch.edited_state(), 48000).unwrap();
+    let mut next = new(patch.edited_state(), 48000).unwrap();
+    let mut pcm = vec![[0.; 2]; 5400];
+    allocator::assert_no_heap(|| {
+        old.set_transport(0., 24000., true);
+        automate(&mut old, "seq.rate", 1.);
+        automate(&mut old, "seq.swing", 1.);
+        old.process(&mut pcm[..3300], &[]);
+        let index = twin_parameter_index("seq.pattern").unwrap();
+        assert!(next.continue_parameter_from(&mut old, index, 1. / 7.));
+        next.process(&mut pcm[3300..], &[]);
+    });
+    assert_eq!(pcm.iter().position(|v| v[0].abs() > 1e-6), Some(4502));
+    assert!(pcm[4500..].iter().flatten().any(|v| v.abs() > 0.01));
+}

@@ -5,6 +5,11 @@
 pub struct PedalRoutes(u32);
 
 impl PedalRoutes {
+    /// Includes both the default route and explicitly addressed channel 1.
+    pub fn held(self, channel: u8) -> bool {
+        channel < 16 && self.0 & ((1 << channel) | (u32::from(channel == 0) << 16)) != 0
+    }
+
     /// Return whether the combined pedal changed, and whether the physical wire should send.
     pub fn apply(&mut self, channel: u8, addressed: bool, down: bool) -> (bool, bool) {
         if channel >= 16 {
@@ -23,10 +28,6 @@ impl PedalRoutes {
         } else {
             self.0 &= !bit;
         }
-        let physical_channel = channel_bit | if channel == 0 { alias_bit } else { 0 };
-        (
-            before != (self.0 != 0),
-            down || self.0 & physical_channel == 0,
-        )
+        (before != (self.0 != 0), down || !self.held(channel))
     }
 }

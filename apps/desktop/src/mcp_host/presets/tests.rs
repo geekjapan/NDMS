@@ -566,3 +566,175 @@ fn f2254_withdrawn_reviews_and_damaged_racks_change_neither_library_nor_project(
         |_| {},
     ));
 }
+
+#[test]
+fn f2254_hosted_presets_save_the_project_state_and_wait_for_plugin_approval() {
+    use ndms_session::{PluginId, TrackKind};
+
+    let synth = PluginId::Vst3(*b"NDMSTESTNOTEV3T1");
+    for (kind, index, plugin_id, label) in [
+        (
+            DeviceKind::Audio,
+            Some(0),
+            PluginId::Vst2(0x4e44_4732),
+            "plugin-effect",
+        ),
+        (DeviceKind::Instrument, None, synth, "plugin-instrument"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut app = start(&ctx, root.path(), "library,plugins", ProjectDocument::new());
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        let reservation = session.reserve_track();
+        let track = reservation.id();
+        let instrument = kind == DeviceKind::Instrument;
+        let create = Command::CreateReservedTrack {
+            reservation,
+            kind: if instrument {
+                TrackKind::Instrument
+            } else {
+                TrackKind::Audio
+            },
+            name: "Hosted".into(),
+        };
+        let insert = Command::ApplyHostedPreset {
+            track,
+            index,
+            existing: None,
+            plugin_id,
+            plugin_name: "Fixture".into(),
+            preset_name: "Loaded".into(),
+            bytes: vec![0, 128, 254],
+        };
+        session.apply(session.stamp(), &[create, insert]).unwrap();
+        let (stamp, manifest) = (session.stamp(), session.document().manifest().clone());
+        let file = root.path().join("browser/settings.json");
+        let address = if instrument { -1 } else { 0 };
+        app.mcp.host.presets.review = true;
+        assert_declined(&save(&mut app, &ctx, address, "Hosted sound", "Deny"));
+        assert!(!file.exists());
+        let saved = save(&mut app, &ctx, address, "Hosted sound", "Save preset");
+        assert_eq!(result(&saved), true);
+        reopen(&mut app, root.path());
+        let (name, state) = app.browser.plugin_presets(plugin_id, kind).next().unwrap();
+        assert_eq!(
+            (name, state.as_bytes()),
+            ("Hosted sound", &[0, 128, 254][..])
+        );
+        app.mcp.host.presets.share = true;
+        assert_eq!(list(&mut app, &ctx), json!([]));
+        app.mcp.host.presets.include_data = true;
+        let listed = list(&mut app, &ctx);
+        let path = &listed[0]["path"];
+        assert_eq!(
+            listed,
+            json!([{"path":path,"displayName":"Hosted sound","type":label}])
+        );
+        let refused = apply(&mut app, &ctx, path, json!(track));
+        assert!(
+            refused.as_str().unwrap().contains("has not shared"),
+            "{refused}"
+        );
+        let session = &app.workspace.as_ref().unwrap().session;
+        assert_eq!(session.stamp(), stamp);
+        assert_eq!(session.document().manifest(), &manifest);
+    }
+}
+
+#[test]
+fn f2254_sampler_and_twin_presets_restore_the_source_and_patterns() {
+    use ndms_project::PreparedAudio;
+    use ndms_session::twin::{TwinEdit, TwinStep};
+
+    for kind in [1, 18] {
+        let root = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut app = start(&ctx, root.path(), "library", ProjectDocument::new());
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        let create = Command::CreateInstrumentTrack { kind };
+        session.apply(session.stamp(), &[create]).unwrap();
+        let track = session.track_id(0).unwrap();
+        let edit = if kind == 1 {
+            let audio = ndms_media::Audio {
+                sample_rate: 44_100,
+                frames: (0..4096)
+                    .map(|i| [((i % 73) as f32 - 36.) / 50., -0.25])
+                    .collect(),
+            };
+            let asset = PreparedAudio::stage(Arc::new(audio), 2).unwrap();
+            let sampler = SampleInstrumentKind::Sampler;
+            Command::load_instrument_sample(track, sampler, asset, 43, "Sample 8".into())
+        } else {
+            Command::EditTwin {
+                track,
+                edit: TwinEdit::ReplacePattern {
+                    pattern: 7,
+                    steps: vec![TwinStep {
+                        notes: vec![1],
+                        velocity: 12,
+                        gate: 20,
+                    }],
+                    play: true,
+                },
+            }
+        };
+        session.apply(session.stamp(), &[edit]).unwrap();
+        let original = session.document().manifest().clone();
+        app.mcp.host.presets.review = true;
+        let saved = save(&mut app, &ctx, -1, "Own sound", "Save preset");
+        assert_eq!(result(&saved), true, "{kind}");
+        reopen(&mut app, root.path());
+        app.mcp.host.presets.share = true;
+        assert_eq!(list(&mut app, &ctx), json!([]));
+        app.mcp.host.presets.include_data = true;
+        let listed = list(&mut app, &ctx);
+        assert_eq!(listed[0]["type"], "builtin-instrument");
+        assert_eq!(apply(&mut app, &ctx, &listed[0]["path"], json!(0)), "");
+        let session = &mut app.workspace.as_mut().unwrap().session;
+        let check = |session: &ProjectSession| {
+            let [from, to] = [0, 1].map(|index| session.track_id(index).unwrap());
+            if kind == 1 {
+                let read = |track| {
+                    let info = session
+                        .sample_instrument_info(track, SampleInstrumentKind::Sampler)
+                        .unwrap()
+                        .unwrap();
+                    (
+                        info.name.clone(),
+                        info.frames,
+                        info.channels,
+                        info.sample_rate,
+                    )
+                };
+                assert_eq!(read(to), read(from));
+                assert_eq!(
+                    session.sampler_editor_program(to).unwrap(),
+                    session.sampler_editor_program(from).unwrap()
+                );
+                let tracks = &session.document().manifest()["tracks"];
+                assert_eq!(tracks[1]["instrument"]["sampler"]["rootNote"], 43);
+                let digest = |index: usize| {
+                    let sampler = &tracks[index]["instrument"]["sampler"];
+                    sampler["ndmsPreparedSample"]["digest"].clone()
+                };
+                assert!(digest(0).is_array());
+                assert_eq!(digest(1), digest(0));
+            } else {
+                let pattern = session.twin_pattern(from, 7).unwrap();
+                assert_eq!(session.twin_pattern(to, 7).unwrap(), pattern);
+                assert_ne!(session.twin_pattern(to, 6).unwrap(), pattern);
+            }
+        };
+        check(session);
+        let after = session.document().manifest().clone();
+        session.undo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &original);
+        session.redo(session.stamp()).unwrap();
+        assert_eq!(session.document().manifest(), &after);
+        let bundle = root.path().join("reloaded.nota");
+        ndms_storage::save_as(session.document(), &bundle).unwrap();
+        check(&ProjectSession::new(
+            ProjectDocument::open(&bundle).unwrap(),
+        ));
+    }
+}

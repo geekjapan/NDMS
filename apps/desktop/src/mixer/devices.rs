@@ -8,24 +8,6 @@ use super::*;
 use crate::devices_editor::chain_rows;
 use crate::workspace_ui::pointer_double_click;
 
-#[derive(Clone, Copy, Default, Eq, PartialEq)]
-pub(super) enum Visibility {
-    #[default]
-    Auto,
-    Hidden,
-    Pinned,
-}
-
-impl Visibility {
-    pub(super) fn shown(self, layout: StripLayout, height: f32) -> bool {
-        match self {
-            Self::Auto => height >= layout.devices_height(),
-            Self::Hidden => false,
-            Self::Pinned => true,
-        }
-    }
-}
-
 pub(super) fn show(
     ui: &mut Ui,
     layout: StripLayout,
@@ -58,7 +40,14 @@ pub(super) fn show(
                 rect.left_bottom(),
                 rect.left_top(),
             ],
-            Stroke::new(1.0, if response.hovered() { SUBTLE } else { LINE }),
+            Stroke::new(
+                1.0,
+                if response.hovered() {
+                    color(SUBTLE)
+                } else {
+                    color(LINE)
+                },
+            ),
             3.0,
             2.5,
         ));
@@ -111,7 +100,8 @@ pub(super) fn show(
                     });
                     name_width -= 20.0;
                 }
-                let text = secondary(caption).color(if bypassed { MUTED } else { INK });
+                let text =
+                    secondary(caption).color(if bypassed { color(MUTED) } else { color(INK) });
                 let response = ui
                     .add_sized([name_width, height], egui::Button::new(text).truncate())
                     .on_hover_text(format!("{help}\nDouble-click to open"));

@@ -21,6 +21,7 @@ impl Rows {
         metadata: &mut PatternTrack,
         pads: Option<&[(u8, String)]>,
         hits: &BTreeMap<u8, Vec<Hit>>,
+        seeds: &mut BTreeMap<TrackId, std::ops::RangeInclusive<u8>>,
     ) -> Self {
         let seeded = metadata.rows.is_none() && pads.is_none();
         let all = if let Some(pads) = pads {
@@ -32,13 +33,17 @@ impl Rows {
                 .collect()
         } else {
             metadata.rows.take().unwrap_or_else(|| {
-                let low = hits
-                    .first_key_value()
-                    .map_or(36, |(&pitch, _)| pitch / 12 * 12);
-                let high = hits
-                    .last_key_value()
-                    .map_or(47, |(&pitch, _)| (pitch / 12 * 12 + 11).min(127));
-                (low..=high)
+                let range = seeds.entry(track).or_insert_with(|| {
+                    let low = hits
+                        .first_key_value()
+                        .map_or(36, |(&pitch, _)| pitch / 12 * 12);
+                    let high = hits
+                        .last_key_value()
+                        .map_or(47, |(&pitch, _)| (pitch / 12 * 12 + 11).min(127));
+                    low..=high
+                });
+                range
+                    .clone()
                     .map(|pitch| PatternRow { pitch, name: None })
                     .collect()
             })
@@ -101,7 +106,13 @@ impl Rows {
         );
     }
 
-    pub fn header(&self, ui: &mut Ui, hits: &BTreeMap<u8, Vec<Hit>>, out: &mut Vec<Command>) {
+    pub fn header(
+        &self,
+        ui: &mut Ui,
+        hits: &BTreeMap<u8, Vec<Hit>>,
+        last_scale: &mut Option<PatternScale>,
+        out: &mut Vec<Command>,
+    ) {
         let unmapped: Vec<_> = hits.keys().copied().filter(|&p| !self.used(p)).collect();
         if !self.pads {
             let start = self.all.last().map_or(36, |row| (row.pitch + 1) % 128);
@@ -119,7 +130,10 @@ impl Rows {
                 );
             }
             let mut enabled = self.scale.is_some();
-            let mut scale = self.scale.unwrap_or(PatternScale { root: 0, mode: 0 });
+            let mut scale = self
+                .scale
+                .or(*last_scale)
+                .unwrap_or(PatternScale { root: 0, mode: 0 });
             ui.toggle_value(&mut enabled, "Scale");
             if enabled {
                 let mut root = usize::from(scale.root);
@@ -139,6 +153,9 @@ impl Rows {
                 };
             }
             if enabled.then_some(scale) != self.scale {
+                if enabled {
+                    *last_scale = Some(scale);
+                }
                 self.edit(PatternRowEdit::SetScale(enabled.then_some(scale)), out);
             }
         }
@@ -162,14 +179,16 @@ impl Rows {
         }
     }
 
+    /// Returns a step size when the user asks to apply it to the entire track.
     pub fn menu(
         &self,
         ui: &mut Ui,
         menu: &mut RowMenu,
         row: &PatternRow,
         hits: &[Hit],
+        (length, current_step): (f64, Resolution),
         out: &mut Vec<Command>,
-    ) {
+    ) -> Option<Resolution> {
         let pitch = row.pitch;
         let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
         let label = ui.label(format!("Row name · {}", note_name(pitch)));
@@ -204,7 +223,15 @@ impl Rows {
                 );
             }
             ui.close();
-            return;
+            return None;
+        }
+        if ui.button("Detect from notes").clicked() {
+            self.set_step(pitch, choose(hits, length, None, Some(current_step)), out);
+            ui.close();
+        }
+        if ui.button("Apply step size to all rows").clicked() {
+            ui.close();
+            return Some(current_step);
         }
         if !self.pads {
             ui.separator();
@@ -240,6 +267,7 @@ impl Rows {
                 ui.close();
             }
         }
+        None
     }
 }
 

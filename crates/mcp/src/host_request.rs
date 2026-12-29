@@ -366,6 +366,7 @@ pub enum HostAction {
     MosaicPack(crate::MosaicPackAction),
     ScriptDraft(crate::ScriptDraft),
     PluginEditor(crate::PluginEditorAction),
+    PluginParameters(Box<crate::PluginParameterRequest>),
     Controller(crate::ControllerAction),
 }
 
@@ -428,8 +429,32 @@ impl HostRequestError {
     }
 }
 
+type MidiEffectReader = dyn Fn(
+        &ndms_session::ProjectSession,
+        TrackId,
+        usize,
+    ) -> Option<ndms_midi_effects::MidiEffectObserver>
+    + Send
+    + Sync;
+
+pub(crate) type MidiEffectView = (Stamp, Arc<MidiEffectReader>);
+
+type InstrumentReader = dyn Fn(&ndms_session::ProjectSession, TrackId) -> Option<ndms_instruments::InstrumentScope>
+    + Send
+    + Sync;
+
+/// Scopes of the top-level instruments in the running graph.
+#[derive(Clone)]
+pub(crate) struct InstrumentView {
+    pub stamp: Stamp,
+    pub playing: bool,
+    pub read: Arc<InstrumentReader>,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct HostPublications {
+    pub midi_effects: Option<MidiEffectView>,
+    pub instruments: Option<InstrumentView>,
     pub version: u64,
     pub live_lease: Arc<()>,
     pub midi_edit_lease: Arc<()>,
@@ -440,6 +465,7 @@ pub(crate) struct HostPublications {
     pub script_controllers: Option<u64>,
     pub script_output: Option<(u64, crate::SelectedMidiOutput, crate::ScriptMidiAccess)>,
     pub controllers: crate::ControllerGrants,
+    pub effect_readings: Option<Arc<crate::tools::device::EffectReadings>>,
     pub device_actions_generation: Option<u64>,
     pub session: BTreeSet<SessionActionKind>,
     pub analysis_generation: Option<u64>,
@@ -613,6 +639,7 @@ impl HostPublications {
 }
 
 pub struct HostRequest {
+    pub(crate) analysis: crate::server::AnalysisStart,
     pub(crate) rpc_id: Value,
     pub(crate) tool: &'static str,
     pub(crate) action: HostAction,

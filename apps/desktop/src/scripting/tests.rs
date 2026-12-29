@@ -1277,12 +1277,13 @@ fn f2327_midi_runs_use_defaults_declaration_order_and_one_undo_per_movement() {
     server.set_midi_route_view_and_scripts(
         Some(ndms_mcp::MidiRouteView {
             generation: session.stamp().generation,
-            selected_output: Some(ndms_mcp::SelectedMidiOutput {
+            selected_outputs: vec![ndms_mcp::SelectedMidiOutput {
                 handle: 29,
                 project_uid: "synthetic-id".into(),
-            }),
+                name: String::new(),
+                allow_edit: false,
+            }],
             selected_inputs: Vec::new(),
-            allow_output_edit: false,
             allow_input_edit: false,
             allow_role_edit: false,
             allow_role_delete: false,
@@ -1572,11 +1573,12 @@ fn script_live_reads_require_current_desktop_grants_through_commit() {
             Some(ndms_mcp::MidiRouteView {
                 generation: stamp.generation,
                 selected_inputs: Vec::new(),
-                selected_output: Some(ndms_mcp::SelectedMidiOutput {
+                selected_outputs: vec![ndms_mcp::SelectedMidiOutput {
                     handle: 37,
                     project_uid: "synthetic-output".into(),
-                }),
-                allow_output_edit: true,
+                    name: String::new(),
+                    allow_edit: true,
+                }],
                 allow_input_edit: false,
                 allow_role_edit: false,
                 allow_role_delete: false,
@@ -1764,6 +1766,7 @@ fn f2310_review_reveals_the_reported_line_and_discards_stale_results() {
                 line: 141.try_into().unwrap(),
                 column: None,
                 message: "synthetic".into(),
+                log: Vec::new(),
             })))
             .unwrap();
         Pending {

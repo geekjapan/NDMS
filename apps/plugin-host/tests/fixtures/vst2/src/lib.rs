@@ -29,6 +29,13 @@ mod transport;
 
 const INSTRUMENT: bool = cfg!(feature = "instrument");
 const ID: i32 = i32::from_be_bytes(if INSTRUMENT { *b"NDN2" } else { *b"NDG2" });
+const KEY_CHANNELS: usize = if cfg!(feature = "mono") {
+    1
+} else if cfg!(feature = "sidechain") {
+    2
+} else {
+    0
+};
 const FRAMES: i32 = 64;
 const BLOCK_SIZE: isize = 64;
 const NO_CHUNK_GAIN: f32 = 0.3125;
@@ -92,7 +99,11 @@ pub extern "C" fn VSTPluginMain(host: HostCallbackProc) -> *mut AEffect {
         getParameter: parameter,
         numPrograms: 2,
         numParams: if PROBE { 2 } else { 1 },
-        numInputs: if INSTRUMENT { 0 } else { 2 },
+        numInputs: if INSTRUMENT {
+            0
+        } else {
+            2 + KEY_CHANNELS as i32
+        },
         numOutputs: 2,
         flags: (PluginFlags::CAN_REPLACING
             | if INSTRUMENT {
@@ -371,8 +382,13 @@ extern "C" fn process(
     for channel in 0..2 {
         let source = unsafe { slice::from_raw_parts(*inputs.add(channel), frames as usize) };
         let target = unsafe { slice::from_raw_parts_mut(*outputs.add(channel), frames as usize) };
-        for (target, source) in target.iter_mut().zip(source) {
-            *target = source * volume;
+        for (index, (target, source)) in target.iter_mut().zip(source).enumerate() {
+            let key = if KEY_CHANNELS == 0 {
+                0.0
+            } else {
+                unsafe { *(*inputs.add(2 + channel.min(KEY_CHANNELS - 1))).add(index) }
+            };
+            *target = source * volume + key;
         }
     }
 }

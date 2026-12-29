@@ -30,9 +30,9 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use session::{Command as SessionCommand, SessionAudio, SessionControl};
 
 pub use session::{
-    DeviceActionPermit, SESSION_EVENT_CAPACITY, SessionEvent, SessionEventKind, SessionOutcome,
-    SessionPass, SessionPlayback, SessionReceipt, SessionRequestId, SessionSubmitError,
-    SessionTempo,
+    DeviceActionPermit, MAX_RECORDING_SLOTS, SESSION_EVENT_CAPACITY, SessionEvent,
+    SessionEventKind, SessionOutcome, SessionPass, SessionPlayback, SessionReceipt,
+    SessionRequestId, SessionSubmitError, SessionTempo,
 };
 
 const GRAPH_QUEUE_CAPACITY: usize = 4;
@@ -46,21 +46,57 @@ pub struct GraphStamp {
     pub revision: u64,
 }
 
+struct DeviceRoutes {
+    main: [usize; 2],
+    cue: Option<[usize; 2]>,
+}
+
 /// An interleaved callback after it has consumed the published transport commands.
 pub struct DeviceCallback<'a, T> {
     endpoint: &'a mut AudioEndpoint,
     output: &'a mut [T],
     channels: usize,
-    routes: Option<[usize; 4]>,
+    routes: DeviceRoutes,
     valid: bool,
 }
 
 impl<T: Copy> DeviceCallback<'_, T> {
+    /// Resolve the authorized route against the graph pinned for this callback.
+    pub fn monitor_track(&self, generation: u64, route: HardwareMonitorRoute) -> Option<usize> {
+        let graph = self.endpoint.active.as_ref()?;
+        if !self.valid || generation != graph.stamp.generation {
+            return None;
+        }
+        graph.renderer.hardware_monitor_track(route)
+    }
+
     pub fn render(
+        self,
+        convert: impl FnMut(f32) -> T,
+        monitor: Option<&mut MonitorHook<'_>>,
+        track_monitor: Option<DeviceTrackMonitor<'_>>,
+    ) {
+        let mut input = track_monitor.and_then(|monitor| {
+            Some((
+                self.monitor_track(monitor.generation, monitor.route)?,
+                monitor.read,
+            ))
+        });
+        let active = input.is_some();
+        let mut source = |track, _, frames: &mut [[f32; 2]]| {
+            input
+                .as_mut()
+                .is_some_and(|(index, read)| *index == track && read(frames))
+        };
+        self.render_with_sources(convert, monitor, active.then_some(&mut source));
+    }
+
+    /// Render the tracks resolved by monitor_track before applying the device mix.
+    pub fn render_with_sources(
         self,
         mut convert: impl FnMut(f32) -> T,
         monitor: Option<&mut MonitorHook<'_>>,
-        track_monitor: Option<DeviceTrackMonitor<'_>>,
+        track_monitor: Option<&mut MonitorSource<'_>>,
     ) {
         if !self.valid {
             self.output.fill(convert(0.0));
@@ -1561,16 +1597,38 @@ impl Control {
         scene: usize,
         frame: Option<u64>,
     ) -> Result<SessionRequestId, SessionSubmitError> {
+        self.queue_recording_boundaries(stamp, &[(track, scene)], frame)
+    }
+
+    pub fn queue_recording_boundaries(
+        &mut self,
+        stamp: GraphStamp,
+        slots: &[(usize, usize)],
+        frame: Option<u64>,
+    ) -> Result<SessionRequestId, SessionSubmitError> {
         let id = self.submit_session(
             stamp,
             SessionCommand::QueueRecordingBoundary {
-                track,
-                scene,
+                slots: session::RecordingSlots::new(slots)?,
                 frame,
             },
         )?;
         self.recording_boundary = Some((id, None));
         Ok(id)
+    }
+
+    pub fn cancel_recording_boundaries(
+        &mut self,
+        stamp: GraphStamp,
+        slots: &[(usize, usize)],
+    ) -> Result<SessionRequestId, SessionSubmitError> {
+        if let &[(track, scene)] = slots {
+            return self.cancel_slot_if_pending(stamp, track, scene);
+        }
+        self.submit_session(
+            stamp,
+            SessionCommand::CancelRecordingBoundaries(session::RecordingSlots::new(slots)?),
+        )
     }
 
     pub fn recording_boundary_outcome(&self, id: SessionRequestId) -> Option<SessionOutcome> {
@@ -1582,7 +1640,7 @@ impl Control {
         &mut self,
         stamp: GraphStamp,
     ) -> Result<SessionRequestId, SessionSubmitError> {
-        self.submit_session(stamp, SessionCommand::CancelScene)
+        self.submit_session(stamp, SessionCommand::CancelScene(None))
     }
 
     /// Cancel only if this scene is still pending when the callback dispatches the request.
@@ -1591,14 +1649,7 @@ impl Control {
         stamp: GraphStamp,
         scene: usize,
     ) -> Result<SessionRequestId, SessionSubmitError> {
-        self.request_session_playback(
-            stamp,
-            SessionPlayback::CancelSceneIfPending {
-                scene,
-                revision: None,
-            },
-            None,
-        )
+        self.submit_session(stamp, SessionCommand::CancelScene(Some(scene)))
     }
 
     pub fn return_to_arrangement(
@@ -2060,7 +2111,7 @@ impl AudioEndpoint {
         self.process_device(output, channels, None, convert, Some(&mut monitor), None);
     }
 
-    /// Render Main L/R and Cue L/R to four distinct device channels in one pass.
+    /// Render disjoint Main and Cue buses. A repeated channel folds that bus to mono.
     /// Input monitoring and browser previews use Main. The metronome keeps its own route.
     pub fn process_interleaved_with_cue<T: Copy>(
         &mut self,
@@ -2123,12 +2174,26 @@ impl AudioEndpoint {
         channels: usize,
         routes: Option<[usize; 4]>,
     ) -> DeviceCallback<'a, T> {
-        let valid = routes.is_none_or(|routes| {
-            routes
-                .iter()
-                .enumerate()
-                .all(|(i, channel)| *channel < channels && !routes[..i].contains(channel))
-        });
+        let (main, cue) = match routes {
+            Some([l, r, cl, cr]) => ([l, r], Some([cl, cr])),
+            None => ([0, usize::from(channels > 1)], None),
+        };
+        self.begin_routed_device_callback(output, channels, main, cue)
+    }
+
+    /// Route before sample conversion so a mono bus averages both sides in floating point.
+    pub fn begin_routed_device_callback<'a, T>(
+        &'a mut self,
+        output: &'a mut [T],
+        channels: usize,
+        main: [usize; 2],
+        cue: Option<[usize; 2]>,
+    ) -> DeviceCallback<'a, T> {
+        let valid = main.iter().all(|&index| index < channels)
+            && cue.is_none_or(|pair| {
+                pair.iter()
+                    .all(|index| *index < channels && !main.contains(index))
+            });
         if valid {
             self.begin_block(output.len().checked_div(channels).unwrap_or(0));
         }
@@ -2136,7 +2201,7 @@ impl AudioEndpoint {
             endpoint: self,
             output,
             channels,
-            routes,
+            routes: DeviceRoutes { main, cue },
             valid,
         }
     }
@@ -2145,10 +2210,10 @@ impl AudioEndpoint {
         &mut self,
         output: &mut [T],
         channels: usize,
-        routes: Option<[usize; 4]>,
+        routes: DeviceRoutes,
         mut convert: impl FnMut(f32) -> T,
         mut monitor: Option<&mut MonitorHook<'_>>,
-        mut track_monitor: Option<DeviceTrackMonitor<'_>>,
+        mut track_monitor: Option<&mut MonitorSource<'_>>,
     ) {
         let callback_frames = output.len().checked_div(channels).unwrap_or(0);
         let hybrid_began = self.begin_hybrid_callback(callback_frames);
@@ -2179,10 +2244,10 @@ impl AudioEndpoint {
                 let frames = &mut scratch[..chunk.len() / channels];
                 self.render_frames(
                     frames,
-                    routes.map(|_| &mut cue[..frames.len()]),
+                    routes.cue.map(|_| &mut cue[..frames.len()]),
                     &mut peak,
                     &mut monitor,
-                    track_monitor.as_mut(),
+                    track_monitor.as_deref_mut(),
                 );
                 if self.faulted {
                     output.fill(silence);
@@ -2193,18 +2258,18 @@ impl AudioEndpoint {
                 for (i, ([left, right], device_frame)) in
                     frames.iter().zip(&mut interleaved).enumerate()
                 {
-                    if let Some([main_l, main_r, cue_l, cue_r]) = routes {
-                        device_frame.fill(silence);
-                        device_frame[main_l] = convert(*left);
-                        device_frame[main_r] = convert(*right);
-                        device_frame[cue_l] = convert(cue[i][0]);
-                        device_frame[cue_r] = convert(cue[i][1]);
-                    } else if channels == 1 {
-                        device_frame[0] = convert(0.5 * left + 0.5 * right);
-                    } else {
-                        device_frame[0] = convert(*left);
-                        device_frame[1] = convert(*right);
-                        device_frame[2..].fill(silence);
+                    device_frame.fill(silence);
+                    let mut place = |[l, r]: [usize; 2], [a, b]: [f32; 2]| {
+                        if l == r {
+                            device_frame[l] = convert(0.5 * a + 0.5 * b);
+                        } else {
+                            device_frame[l] = convert(a);
+                            device_frame[r] = convert(b);
+                        }
+                    };
+                    place(routes.main, [*left, *right]);
+                    if let Some(pair) = routes.cue {
+                        place(pair, cue[i]);
                     }
                 }
                 interleaved.into_remainder().fill(silence);
@@ -2676,25 +2741,11 @@ impl AudioEndpoint {
         mut cue: Option<&mut [[f32; 2]]>,
         peak: &mut [f32; 2],
         monitor: &mut Option<&mut MonitorHook<'_>>,
-        track_monitor: Option<&mut DeviceTrackMonitor<'_>>,
+        mut source: Option<&mut MonitorSource<'_>>,
     ) {
         let graph = self.active.as_ref().expect("active graph");
         let (stamp, position) = (graph.stamp, graph.renderer.position());
-        let mut track_monitor = track_monitor
-            .filter(|monitor| monitor.generation == stamp.generation)
-            .and_then(|monitor| {
-                let track = graph.renderer.hardware_monitor_track(monitor.route)?;
-                Some((track, &mut *monitor.read))
-            });
-        let has_track_monitor = track_monitor.is_some();
-        let mut source = |track, _, frames: &mut [[f32; 2]]| {
-            let Some((_, read)) = track_monitor.as_mut().filter(|(index, _)| *index == track)
-            else {
-                return false;
-            };
-            read(frames)
-        };
-        let mut source: Option<&mut MonitorSource<'_>> = has_track_monitor.then_some(&mut source);
+        let has_track_monitor = source.is_some();
         let prefix_len = self.count_in.prefix_len(frames.len());
         if !frames.is_empty()
             && self.count_in.is_active()

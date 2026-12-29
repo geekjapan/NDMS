@@ -387,29 +387,32 @@ impl ProjectSession {
             let tempo = TempoMap::from_manifest(manifest)?;
             let start = number(&row, "startBeat", 0.)?;
             let placement = audio_placement(&row, &geometry, &tempo, start, true)?;
-            if let Some((device, index)) = sampler {
-                let clock = ClipTempo::prepare(&tempo).map_err(playback_error)?;
-                let warp = input.validate_sample_timing(&row, &clock)?;
-                let reversed = row["reversed"] == true;
-                let root = if warp.is_some() && !reversed && row["warpMode"] != 5 {
-                    sampler_clip_root(&document, index, &row)?
-                } else {
-                    Some(60)
-                };
-                if let Some(root) = root
-                    && let Some(material) = sampler_material(&row, geometry, warp.as_ref())?
-                {
-                    assignment.root = root;
-                    let (mut audio, channels) = input.read_regions(&material.regions)?;
-                    if reversed {
-                        audio.frames.reverse();
-                    }
-                    let asset = PreparedAudio::stage(Arc::new(audio), channels)?;
-                    let program = material.program.map(|program| (device, program));
-                    return assignment
-                        .prepare_with_sampler_program(asset, program)
-                        .map(|(preview, _)| preview);
-                }
+            let clock = ClipTempo::prepare(&tempo).map_err(playback_error)?;
+            let warp = input.validate_sample_timing(&row, &clock)?;
+            let reversed = row["reversed"] == true;
+            let Some((device, index)) = sampler else {
+                let region = sampler_source_region(
+                    &row,
+                    geometry,
+                    warp.as_ref().map(WarpRequest::total_beats),
+                )?;
+                let asset = input.clip_sample(&[SampleRegion::Pcm(region)], reversed)?;
+                return assignment.prepare(asset).map(|(preview, _)| preview);
+            };
+            let root = if warp.is_some() && !reversed && row["warpMode"] != 5 {
+                sampler_clip_root(&document, index, &row)?
+            } else {
+                Some(60)
+            };
+            if let Some(root) = root
+                && let Some(material) = sampler_material(&row, geometry, warp.as_ref())?
+            {
+                assignment.root = root;
+                let asset = input.clip_sample(&material.regions, reversed)?;
+                let program = material.program.map(|program| (device, program));
+                return assignment
+                    .prepare_with_sampler_program(asset, program)
+                    .map(|(preview, _)| preview);
             }
             let mut bounce = AudioConsolidation::new(
                 manifest,
@@ -422,22 +425,14 @@ impl ProjectSession {
                 Input::Disk(audio) => audio.channels,
             };
             // A bounced warp already contains its final timing. Do not stretch it a second time.
-            let fallback = if let Some((device, index)) = sampler {
-                let instrument = &manifest["tracks"][index]["instrument"];
-                let state =
-                    crate::device::read_native_state_with_limit(&document, instrument, 4096)?;
-                let mut program = ndms_instruments::sampler_editor_program(
-                    &instrument["sampler"],
-                    state.as_deref(),
-                )?;
-                program.playback = SamplerPlayback::Repitch;
-                program.set_cuts(Vec::new());
-                program.set_warp_markers(Vec::new());
-                program.source_bpm = 0.;
-                Some((device, program))
-            } else {
-                None
-            };
+            let instrument = &manifest["tracks"][index]["instrument"];
+            let state = crate::device::read_native_state_with_limit(&document, instrument, 4096)?;
+            let mut program =
+                ndms_instruments::sampler_editor_program(&instrument["sampler"], state.as_deref())?;
+            program.playback = SamplerPlayback::Repitch;
+            program.set_cuts(Vec::new());
+            program.set_warp_markers(Vec::new());
+            program.source_bpm = 0.;
             let asset = bounce.render(
                 &[Source {
                     row: &row,
@@ -447,7 +442,7 @@ impl ProjectSession {
                 channels,
             )?;
             assignment
-                .prepare_with_sampler_program(asset, fallback)
+                .prepare_with_sampler_program(asset, Some((device, program)))
                 .map(|(preview, _)| preview)
         })
     }
@@ -853,6 +848,18 @@ impl Input {
         };
         let (audio, channels) = self.read_regions(&[SampleRegion::Pcm(0..disk.frames)])?;
         Ok((Arc::new(audio), channels))
+    }
+
+    fn clip_sample(
+        &self,
+        regions: &[SampleRegion],
+        reversed: bool,
+    ) -> Result<PreparedAudio, SessionError> {
+        let (mut audio, channels) = self.read_regions(regions)?;
+        if reversed {
+            audio.frames.reverse();
+        }
+        Ok(PreparedAudio::stage(Arc::new(audio), channels)?)
     }
 
     fn read_regions(&self, regions: &[SampleRegion]) -> Result<(Audio, u16), SessionError> {

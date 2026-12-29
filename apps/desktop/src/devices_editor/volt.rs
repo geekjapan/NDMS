@@ -493,14 +493,7 @@ impl Controls<'_> {
     }
 
     fn envelopes(&mut self, ui: &mut Ui, scope: &[f32]) {
-        envelope::show(
-            ui,
-            self.card,
-            self.chain.session.stamp(),
-            self.params,
-            self.commands,
-            scope,
-        );
+        envelope::show(ui, self.card, self.chain, self.params, self.commands, scope);
         for (prefix, title) in [("", "Amp"), ("f", "Filter")] {
             ui.horizontal_wrapped(|ui| {
                 ui.label(theme::strong(title, 12.0));
@@ -520,7 +513,6 @@ impl Controls<'_> {
                         scale,
                     );
                 }
-                self.choice(ui, &format!("{prefix}envexp"), "Curve", &["Lin", "Exp"]);
             });
         }
     }

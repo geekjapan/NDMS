@@ -191,3 +191,78 @@ fn f2254_every_built_in_device_the_browser_saves_is_offered_to_mcp() {
     assert_eq!(missed, []);
     assert!(offered.iter().all(|&count| count > 0), "{offered:?}");
 }
+
+#[test]
+fn f2254_plugin_presets_share_the_save_limit_and_names_and_stay_out_of_the_controls_catalog() {
+    let plugin_id = ndms_session::PluginId::Vst2(0x4e44_4732);
+    let mut session = session();
+    let track = session.track_id(0).unwrap();
+    let hosted = |index, bytes: Vec<u8>| Command::ApplyHostedPreset {
+        track,
+        index: Some(index),
+        existing: None,
+        plugin_id,
+        plugin_name: "Fixture".into(),
+        preset_name: "Loaded".into(),
+        bytes,
+    };
+    let unsaved = Command::InsertNamedHostedPlugin {
+        track,
+        index: Some(1),
+        plugin_id,
+        name: "Fixture".into(),
+    };
+    let edits = [hosted(0, vec![1, 2, 3]), unsaved];
+    session.apply(session.stamp(), &edits).unwrap();
+    let effect = |index, name: &str| PresetSave {
+        kind: DeviceKind::Audio,
+        index,
+        ..request(&session, 0, name.into())
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let mut browser = open(temp.path());
+    // A hosted device without saved settings has nothing to store.
+    let empty = effect(1, "No settings");
+    assert_eq!(browser.mcp_save_preset(&session, &empty), Ok(false));
+    for index in 0..USER_PRESET_LIMIT - 1 {
+        let saved = preset(&session, 0, format!("Controls {index}"));
+        browser.preferences.presets.push(saved);
+    }
+    let last = effect(0, "Hosted");
+    let taken = effect(0, "controls 7");
+    assert_eq!(
+        browser.mcp_save_preset(&session, &taken),
+        Err(HostRequestError::Denied)
+    );
+    assert_eq!(browser.mcp_save_preset(&session, &last), Ok(true));
+    let path = browser.settings_path().unwrap();
+    let saved = std::fs::read(&path).unwrap();
+    for extra in [effect(0, "Over"), request(&session, 0, "Over".into())] {
+        assert_eq!(
+            browser.mcp_save_preset(&session, &extra),
+            Err(HostRequestError::PresetLibraryFull)
+        );
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), saved);
+    let browser = open(temp.path());
+    assert_eq!(browser.mcp_user_presets().len(), USER_PRESET_LIMIT - 1);
+    assert_eq!(browser.mcp_complete_presets().len(), USER_PRESET_LIMIT);
+
+    let good = serde_json::to_value(browser.preferences.presets.last().unwrap()).unwrap();
+    for (field, value) in [
+        ("params", json!([0.5])),
+        ("grain", json!("bits")),
+        ("kind", json!(4)),
+        ("family", json!("Midi")),
+        ("name", json!("../outside")),
+    ] {
+        let mut case = good.clone();
+        case[field] = value;
+        let mut browser = BrowserState::default();
+        let Ok(preset) = serde_json::from_value(case.clone()) else {
+            continue;
+        };
+        browser.preferences.presets.push(preset);
+        assert_eq!(browser.mcp_complete_presets(), [], "{case}");
+    }
+}

@@ -116,6 +116,14 @@ Linux AArch64 では `triple=aarch64-unknown-linux-gnu` とし、sysroot も切�
 
 macOS と Windows は表のターゲットに切り替え、`--sysroot` を省く。ステージはそれぞれ `NDMS.app`、`NDMS`。目録は `Contents/Resources/package.json`、`licenses/package.json` にある。SHA-256 は macOS の `shasum -a 256` または PowerShell の `(Get-FileHash -Algorithm SHA256 $path).Hash.ToLowerInvariant()` でも取得できる。
 
+### Windows 版をアプリから更新する
+
+この手順は、セットアップで現在のユーザーの `%LOCALAPPDATA%\Programs\NDMS` に導入した版が対象です。配布ファイルの名前は `NDMS-<版>-<対象>-Setup.exe` です。版は先頭の `v` を除き、対象には `x86_64-pc-windows-msvc` または `aarch64-pc-windows-msvc` を使います。
+
+1. 更新画面で候補の版と対象を確認します。配布ファイルとは別の、信頼できる経路で入手したインストーラーの SHA-256 を入力します。
+2. **Download and update on quit** を選びます。NDMS は候補を一時フォルダーに展開し、ファイル一覧やハッシュを確認します。編集を保存して正常に終了すると切り替わります。すぐに再起動する場合は **Restart to update** を選びます。
+3. 旧版は `%LOCALAPPDATA%\Programs\.ndms-update-*\previous` に残ります。切替後の検査や再起動プロセスの作成に失敗した場合は旧版を戻します。新しいプロセスが起動後に異常終了した場合や、移動中に電源が切れた場合は、インストール先と退避先の両方を確認してください。復元処理は既存のフォルダーを上書きしません。
+
 ### Linux の実行ファイルを判定する
 
 ```sh

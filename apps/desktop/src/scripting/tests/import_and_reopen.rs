@@ -78,6 +78,16 @@ fn press(app: &mut Desktop, ctx: &Context, label: &str) {
     frame(app, ctx, Some(target));
 }
 
+fn run_and_wait_for_worker(app: &mut Desktop, ctx: &Context) {
+    press(app, ctx, "Run script");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.scripts.pending.is_some() {
+        assert!(Instant::now() < deadline, "script worker did not finish");
+        app.poll_panels(ctx);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 fn finish(app: &mut Desktop, ctx: &Context) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while app.scripts.busy() {
@@ -382,16 +392,7 @@ fn f2315_script_panel_grants_one_virtual_operation_and_shows_the_owner_receipt()
     app.tick_mcp(&ctx);
     press(&mut app, &ctx, header);
     press(&mut app, &ctx, "Send MIDI to a virtual test port");
-    let run = |app: &mut Desktop| {
-        press(app, &ctx, "Run script");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while app.scripts.pending.is_some() {
-            assert!(Instant::now() < deadline);
-            app.poll_panels(&ctx);
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    };
-    run(&mut app);
+    run_and_wait_for_worker(&mut app, &ctx);
     assert!(!app.midi_monitor.has_test_port("test:Demo"));
     press(&mut app, &ctx, "Send to test port");
     assert!(app.midi_monitor.has_test_port("test:Demo"));
@@ -403,7 +404,7 @@ fn f2315_script_panel_grants_one_virtual_operation_and_shows_the_owner_receipt()
             .any(|(_, node)| { node.value().is_some_and(|text| text.contains("test:Demo")) })
     );
     press(&mut app, &ctx, "Read and clear virtual test port feedback");
-    run(&mut app);
+    run_and_wait_for_worker(&mut app, &ctx);
     press(&mut app, &ctx, "Send to test port");
     let deadline = Instant::now() + Duration::from_secs(5);
     while app.scripts.host_job.is_some() {
@@ -422,7 +423,71 @@ fn f2315_script_panel_grants_one_virtual_operation_and_shows_the_owner_receipt()
     finish(&mut app, &ctx);
     assert_eq!(outcome(&app).result, "confirmed test:Demo string");
     app.scripts.suspend_interaction();
-    run(&mut app);
+    run_and_wait_for_worker(&mut app, &ctx);
     assert!(app.scripts.confirmation.is_none());
     assert!(app.scripts.feedback.as_ref().unwrap().is_err());
+}
+
+#[test]
+#[ignore = "requires sibling ndms-script-host and its native sandbox"]
+fn bulk_note_and_curve_edits_wait_for_review_and_survive_reopen() {
+    let (root, _, project) = fixture(
+        br#"
+        tool({can:"destroy",run(){
+            const trackId = nota.add_instrument_track({kind:6});
+            const clipIndex = nota.add_midi_clip({trackId,startBeat:0,lengthBeats:256});
+            const notes = Array.from({length:1024},(_,i)=>({
+                pitch:60,start:i/8,length:0.125,velocity:0.5
+            }));
+            nota.set_clip_notes({trackId,clipIndex,notes});
+            const points = notes.map(({start:beat},i)=>({beat,value:(i%4)/4}));
+            nota.set_clip_controller({trackId,clipIndex,ctl:'mod',points});
+            return [nota.get_clip_notes({trackId,clipIndex}).length,
+                nota.get_clip_controllers({trackId,clipIndex})[0].points.length];
+        }});
+    "#,
+    );
+    let (mut app, ctx) = desktop();
+    open(&mut app, &ctx, project.document().root());
+    let initial = session(&app).document().manifest().clone();
+    press(&mut app, &ctx, "Review Synthetic");
+    press(&mut app, &ctx, "Approve these bytes");
+    finish(&mut app, &ctx);
+    for confirm in [false, true] {
+        run_and_wait_for_worker(&mut app, &ctx);
+        assert_eq!(session(&app).document().manifest(), &initial);
+        assert_eq!(
+            app.scripts
+                .confirmation
+                .as_ref()
+                .unwrap()
+                .staged
+                .destructive_operations(),
+            ["set_clip_notes"]
+        );
+        if confirm {
+            press(&mut app, &ctx, "Confirm destructive edits");
+        } else {
+            press(&mut app, &ctx, "Cancel destructive run");
+            assert_eq!(session(&app).document().manifest(), &initial);
+            assert!(!session(&app).can_undo());
+        }
+    }
+    assert_eq!(outcome(&app).result, json!([1024, 1024]));
+    let after = session(&app).document().manifest().clone();
+    let edit = &mut app.workspace.as_mut().unwrap().session;
+    edit.undo(edit.stamp()).unwrap();
+    assert!(!edit.can_undo());
+    assert_eq!(edit.document().manifest(), &initial);
+    edit.redo(edit.stamp()).unwrap();
+    assert_eq!(edit.document().manifest(), &after);
+    let copy = root.path().join("Bulk.nota");
+    assert!(app.save_to(&ctx, &copy, false));
+    let (mut reopened, ctx) = desktop();
+    open(&mut reopened, &ctx, &copy);
+    let clip = &session(&reopened).document().manifest()["tracks"][0]["midiClips"][0];
+    assert_eq!(clip["notes"].as_array().unwrap().len(), 1024);
+    assert_eq!(clip["notes"][1023]["start"], 127.875);
+    assert_eq!(clip["controllers"][0]["beats"][1023], 127.875);
+    assert_eq!(clip["controllers"][0]["values"][1023], 0.75);
 }

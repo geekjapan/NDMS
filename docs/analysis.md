@@ -19,7 +19,20 @@ Melody と Harmony は検査済みの Basic Pitch とランタイムがある場
 
 ## モデルを用意する
 
-[固定版 Nota の配布情報](https://github.com/geekjapan/nota/blob/ea4778c2d0b1048340542d955fdaec28642636e7/src/managed/Nota.Infrastructure/ModelStore/ModelCatalog.cs) と各配布元の利用条件を確認する。使うモデルと該当 OS・CPU の ONNX Runtime 1.23.2 を同じフォルダーに置く。アプリは自動で取得しない。
+[固定版 Nota の配布情報](https://github.com/nota-daw/nota/blob/ea4778c2d0b1048340542d955fdaec28642636e7/src/managed/Nota.Infrastructure/ModelStore/ModelCatalog.cs) と各配布元の利用条件を確認する。
+
+### アプリからダウンロードする
+
+1. 「Downloads」から「AI models…」を開く。音声解析画面の「AI models」からも開ける。
+2. 採譜は Basic Pitch、ステム分離は HTDemucs、マニュアルの意味検索は multilingual-e5-small の「Download」を選ぶ。初回は OS と CPU に合う ONNX Runtime 1.23.2 とライセンス文書も含まれる。
+3. 取得先と容量を確認し、「Download and install」を選ぶ。ファイルは GitHub または Hugging Face から取得する。この操作でプロジェクトや音声を送信することはない。
+4. 「Installed · Verified」が表示されたら利用できる。確認中や取得中は「Cancel operation」で中止できる。ファイルが不足している場合や検査に失敗した場合、その組み合わせは導入されない。
+
+削除するには対象の「Remove」を選び、「Confirm removal」で確定する。最後のモデルを削除すると共有ランタイムも削除される。LILT のデコーダーは手元にあるファイルを使う。
+
+### 手元のファイルを使う
+
+必要なモデルと該当 OS・CPU の ONNX Runtime を同じフォルダーに置く。「AI models」の「Install」でそのフォルダーを選ぶ。初回にはランタイムと同じ配布元の `license.txt` と `third-party-notices.txt` も必要になる。NDMS は検査済みのコピーを管理し、元のファイルは変更しない。
 
 | 用途 | ファイル名 | バイト数 |
 |---|---|---:|
@@ -30,14 +43,21 @@ Melody と Harmony は検査済みの Basic Pitch とランタイムがある場
 | macOS | `libonnxruntime.1.23.2.dylib` | CPU ごとに異なる |
 | Windows | `onnxruntime.dll` | CPU ごとに異なる |
 | Linux | `libonnxruntime.so.1.23.2` | CPU ごとに異なる |
+| ランタイムのライセンス | `license.txt` | 1,094 |
+| ランタイムの付属文書 | `third-party-notices.txt` | 333,022 |
 
 サイズと SHA-256 は [検査に使う一覧](../crates/analysis/src/assets.rs) に固定した。実行するにはランタイムと選んだモデルの両方が検査に通る必要がある。別の版に同じファイル名を付けても使用できない。
 
 ## デスクトップで操作する
 
-「Tools」から「Audio analysis…」を開く。採譜またはステム分離では「Choose model folder…」で上記のフォルダーを選ぶ。「Choose source audio…」で入力を選び、解析後に新規の保存先を指定する。音色検索では「Choose candidate samples…」で比較する音を最大 32 件選ぶ。距離が小さいほど元の音に近い。
+「Tools」から「Audio analysis…」を開く。採譜またはステム分離には導入済みのモデルを使う。別のフォルダーを直接使う場合は「Choose model folder…」で指定する。「Choose source audio…」で入力を選び、解析後に新規の保存先を指定する。音色検索では「Choose candidate samples…」で比較する音を最大 32 件選ぶ。距離が小さいほど元の音に近い。
 
-画面から選べるのは WAV、FLAC、MP3 で、1 ファイル 30 秒以内、64 MiB 以内、8〜192 kHz。ファイル選択を取り消した場合、解析結果は自動保存されない。
+「Audio analysis…」で選べるのは 8〜192 kHz の WAV、FLAC、MP3。ファイル選択を取り消した場合、解析結果は自動保存されない。
+
+| 操作 | 入力の条件 |
+|---|---|
+| 採譜・音色検索 | 1 ファイル 30 秒以内かつ 64 MiB 以内 |
+| ステム分離 | ファイル全体で 0.1 秒以上 10 分以内。64 MiB を超えるファイルも処理できる |
 
 ## 開いている曲のクリップを分離する
 
@@ -45,7 +65,16 @@ Melody と Harmony は検査済みの Basic Pitch とランタイムがある場
 
 分離が終わると Drums、Bass、Other、Vocals の 4 トラックをグループにまとめ、元のクリップを無効にする。元の音声ファイルは保持する。1 回の取り消しで分離前の状態に戻せる。途中で中止した場合や、解析中に曲の内容が変わった場合は結果を反映しない。
 
-クリップの素材範囲は最長 30 秒。解析には前後最大 1 秒ずつを含める。ワープが有効な場合は素材全体を分離してワープ位置を引き継ぐ。モデルに渡す音声は 0.1 秒以上、32 秒以内に限る。
+分離できる範囲は 0.1 秒以上 10 分以内。ワープの設定によって、長さを判定する範囲が変わる。
+
+- ワープが無効なら、クリップの前後に元音声から最大 1 秒ずつを加える。この余白を含めて 10 分以内なら、10 分を超えるファイルの一部も分離できる。分離後の各ステムは元音声と同じ長さのステレオ WAV になるため、元の長さが RIFF のサイズ上限に収まる必要がある。
+- ワープが有効なら、元音声全体を分離してワープ位置を引き継ぐ。クリップの見かけの長さを変えても、判定に使う長さは変わらない。
+
+## ローカルの MCP クライアントから使う
+
+「Share audio analysis with local MCP clients」で共有する内容を確認する。サンプルを直接指定するには「Choose samples for MCP…」を選ぶ。WAV、AIFF、FLAC、MP3 を最大 128 ファイル、合計 1,600 万フレームまで選べる。選んだ内容を確認してから共有する。
+
+`separate_stems` はアレンジのメニューからの分離と同じ範囲を使う。`convert_audio_to_midi` はトリム後の素材の先頭から最大 3,000 万フレームを順方向に読み、ノートの位置をクリップの拍数に合わせる。48 kHz で 625 秒を超える場合も、先頭の 625 秒を解析できる。
 
 ## MIDI ノートのピッチ表現を作る
 
@@ -79,6 +108,6 @@ target/release/ndms analyze --models "$MODELS_DIR" separate input.wav Stems.nota
 
 ## マニュアルを意味で検索する
 
-Assistant の Ask ではモデルを用意しなくても単語で検索できる。意味の近い項目も探すには、上表の検索用ファイル 2 点と ONNX Runtime を同じフォルダーに置き、`Load local search model…` でそのフォルダーを選ぶ。multilingual-e5-small が同梱マニュアルの 1,910 節を順に読み込み、単語と意味の両方で結果を並べる。質問や索引を外部に送る処理はない。
+Assistant の Ask ではモデルを用意しなくても単語で検索できる。意味の近い項目も探すには `Use installed search model` を選ぶ。手元のファイルを使う場合は、上表の検索用ファイル 2 点と ONNX Runtime を同じフォルダーに置き、`Load local search model…` で指定する。multilingual-e5-small が同梱マニュアルの 1,910 節を順に読み込み、単語と意味の両方で結果を並べる。質問や索引を外部に送る処理はない。
 
 索引はメモリにだけ保持する。検索しないまま 10 分経つとモデルを解放し、次の検索時に同じフォルダーから読み直す。この場合は索引を再利用する。読み込みが終わるまで単語で検索できる。`Cancel` で読み込みを中断し、`Unload` でモデルを解放できる。Act への切り替えや録音開始でも検索モデルを解放する。これらの操作では索引も破棄する。
