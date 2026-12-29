@@ -88,6 +88,8 @@ struct Gesture {
     owner: (ClipId, Stamp),
     from: Pos2,
     last: Pos2,
+    travel: egui::Vec2,
+    moved: bool,
     kind: Grab,
     draft: Vec<Point>,
     before: (BTreeSet<usize>, Option<TimeRange>),
@@ -506,11 +508,9 @@ impl AudioTools {
                         let mut start = at;
                         if let Some(beat) = frame.fade_edge(pointer.x) {
                             start.beat = beat;
-                        }
-                        if lane == Lane::Volume
-                            && (start.beat == 0.0 || start.beat == frame.material.length)
-                        {
-                            start.value = 0.0;
+                            if lane == Lane::Volume {
+                                start.value = 0.0;
+                            }
                         }
                         Grab::Line(start, authored.to_vec())
                     }
@@ -563,6 +563,8 @@ impl AudioTools {
                     owner,
                     from: pointer,
                     last: pointer,
+                    travel: egui::Vec2::ZERO,
+                    moved: false,
                     kind,
                     draft,
                     before,
@@ -571,6 +573,7 @@ impl AudioTools {
         }
 
         let release = primary_release(response);
+        let select = self.active_tool() == Tool::Select;
         if let Some(held) = &mut self.held {
             if let Some((pointer, modifiers)) = release.or_else(|| {
                 down.then(|| {
@@ -581,17 +584,23 @@ impl AudioTools {
                 .flatten()
             }) {
                 let at = frame.point(lane, pointer, modifiers.alt);
+                let fine = modifiers.command || modifiers.ctrl;
+                held.travel += (pointer - held.last) * if fine { 0.25 } else { 1.0 };
+                let displacement = (pointer - held.from).abs();
+                held.moved |= displacement.x > 3.0 || displacement.y > 3.0;
+                let adjusted = held.from + held.travel;
+                let free = fine || modifiers.alt;
                 match &held.kind {
-                    Grab::Move(index, base, selected) if held.from.distance(pointer) > 3.0 => {
+                    Grab::Move(index, base, selected) if held.moved => {
                         let origin = frame.point(lane, held.from, true);
-                        let cursor = frame.point(lane, pointer, true);
-                        let delta = pointer - held.from;
+                        let cursor = frame.point(lane, adjusted, true);
+                        let delta = held.travel;
                         let horizontal = !modifiers.shift || delta.x.abs() >= delta.y.abs();
                         let vertical = !modifiers.shift || delta.y.abs() > delta.x.abs();
                         let mut beats = 0.0;
-                        if horizontal && delta.x.abs() > 3.0 {
+                        if horizontal && (free || delta.x.abs() > 3.0) {
                             beats = cursor.beat - origin.beat;
-                            if !modifiers.alt {
+                            if !free {
                                 let beat = base[*index].beat;
                                 beats = frame.grid.snap(beat + beats) - beat;
                             }
@@ -606,9 +615,9 @@ impl AudioTools {
                     Grab::Move(_, base, _) => held.draft.clone_from(base),
                     Grab::Point(index, base) => {
                         held.draft.clone_from(base);
-                        held.draft[*index] = at;
+                        held.draft[*index] = frame.point(lane, adjusted, free);
                     }
-                    Grab::Bend(index) if held.from.distance(pointer) > 3.0 => {
+                    Grab::Bend(index) if held.moved => {
                         let a = authored[*index];
                         let b = authored[*index + 1];
                         let curve = curve_for_midpoint(a.value, b.value, at.value);
@@ -624,7 +633,7 @@ impl AudioTools {
                     }
                     Grab::Bend(_) => held.draft.clone_from(authored),
                     Grab::Time(before) => {
-                        self.controls.range = if held.from.distance(pointer) > 3.0 {
+                        self.controls.range = if held.moved {
                             TimeRange::between(
                                 frame.beat(held.from.x, modifiers.alt),
                                 at.beat,
@@ -639,12 +648,12 @@ impl AudioTools {
                                 .enumerate()
                                 .filter_map(|(i, point)| range.holds(point.beat).then_some(i))
                                 .collect();
-                        } else if held.from.distance(pointer) > 3.0 {
+                        } else if held.moved {
                             self.selected.clear();
                         }
                     }
                     Grab::Range(base) => {
-                        if held.from.distance(pointer) > 3.0 {
+                        if held.moved {
                             let origin = frame.point(lane, held.from, true);
                             let start = controls::points(base);
                             let picked = base
@@ -660,7 +669,7 @@ impl AudioTools {
                                 frame,
                                 lane,
                                 0.0,
-                                at.value - origin.value,
+                                frame.point(lane, adjusted, true).value - origin.value,
                             );
                             if held.draft == start {
                                 held.draft.clone_from(authored);
@@ -670,12 +679,12 @@ impl AudioTools {
                         }
                     }
                     Grab::Handle(handle, base) => {
-                        if held.from.distance(pointer) > 3.0
+                        if held.moved
                             && let Some(transform) = handle.transform(
                                 base,
                                 frame,
-                                [pointer, held.from],
-                                modifiers.alt,
+                                [adjusted, held.from],
+                                free || held.travel.x.abs() <= 3.0,
                                 lane,
                                 self.controls.db,
                             )
@@ -715,6 +724,38 @@ impl AudioTools {
                                     .then_some(i)
                             })
                             .collect();
+                    }
+                }
+                if select
+                    && !held.moved
+                    && response.clicked_by(PointerButton::Primary)
+                    && !modifiers.shift
+                    && !fine
+                {
+                    let double = crate::workspace_ui::pointer_double_click(response);
+                    match &held.kind {
+                        Grab::Frame(before, false)
+                            if before.is_empty() && held.before.1.is_none() =>
+                        {
+                            let point = frame.point(lane, held.from, modifiers.alt);
+                            let index = held.draft.partition_point(|p| p.beat <= point.beat);
+                            held.draft.insert(index, point);
+                        }
+                        Grab::Move(index, ..) if double => {
+                            held.draft.remove(*index);
+                            self.selected.clear();
+                        }
+                        Grab::Move(index, ..) => self.selected = BTreeSet::from([*index]),
+                        Grab::Bend(index) if double => held.draft[*index].curve = 0.0,
+                        Grab::Range(_) => {
+                            self.controls.range = None;
+                            self.selected = frame
+                                .hits(authored, bounds, pointer)
+                                .0
+                                .into_iter()
+                                .collect();
+                        }
+                        _ => {}
                     }
                 }
                 if matches!(held.kind, Grab::Line(..) | Grab::Erase) {
@@ -765,6 +806,33 @@ impl AudioTools {
             if response.secondary_clicked()
                 && let Some(pointer) = response.interact_pointer_pos()
             {
+                if rect.contains(pointer)
+                    && !self
+                        .controls
+                        .range
+                        .is_some_and(|r| r.holds(frame.raw_beat(pointer.x)))
+                {
+                    let (point, segment) = frame.hits(authored, bounds, pointer);
+                    let mut next = authored.clone();
+                    match (point, segment) {
+                        (Some(i), _) if self.selected.len() <= 1 || !self.selected.contains(&i) => {
+                            next.remove(i);
+                        }
+                        (None, Some(i))
+                            if !self.selected.contains(&i) || !self.selected.contains(&(i + 1)) =>
+                        {
+                            next[i].curve = 0.;
+                        }
+                        _ => {}
+                    }
+                    if next != *authored {
+                        self.selected = carry_selection(authored, &self.selected, &next);
+                        self.selection_points.clone_from(&next);
+                        self.preview = None;
+                        out.push(command(target.id, lane, next));
+                        return None;
+                    }
+                }
                 self.menu_beat = frame.beat(pointer.x, mods.alt);
             }
             self.controls

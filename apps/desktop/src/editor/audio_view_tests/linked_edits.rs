@@ -370,3 +370,94 @@ fn f0961_secondary_tools_follow_tab_and_keep_the_gesture_until_release() {
     );
     assert!(!session.can_undo());
 }
+
+#[test]
+fn f0961_select_click_adds_a_point_and_right_click_removes_or_straightens() {
+    let mut session = session(json!({"sample":SAMPLE,"lengthFrames":96000,"startBeat":0,
+        "volumeEnvelope":[{"beat":0.5,"value":0.25,"curve":0.35},{"beat":3.5,"value":0.75}]}));
+    let before = session.document().manifest().clone();
+    let mut view = EnvelopeView::new();
+    let (out, _) = view.draw(&session, 0, 0., vec![]);
+    let (out, _) = view.click(&session, 0, 0., &out, "Envelope");
+    let line = envelope_path(&out);
+    let center = line[line.len() / 2];
+    let extra = center + vec2(0., 60.);
+    let mut click = |s: &ProjectSession, at, button| {
+        let event = |pressed| Event::PointerButton {
+            pos: at,
+            button,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        view.draw(s, 0, 0., vec![Event::PointerMoved(at), event(true)]);
+        view.draw(s, 0, 0., vec![event(false)]).1
+    };
+    let edits = click(&session, extra, PointerButton::Primary);
+    assert!(matches!(edits.as_slice(), [Command::SetClipEnvelope{points,..}] if points.len()==3));
+    session.apply(session.stamp(), &edits).unwrap();
+    let edits = click(&session, extra, PointerButton::Secondary);
+    assert!(matches!(edits.as_slice(), [Command::SetClipEnvelope{points,..}] if points.len()==2));
+    session.apply(session.stamp(), &edits).unwrap();
+    let edits = click(&session, center, PointerButton::Secondary);
+    assert!(
+        matches!(edits.as_slice(), [Command::SetClipEnvelope{points,..}] if points.len()==2 && points[0].curve==0.)
+    );
+    session.apply(session.stamp(), &edits).unwrap();
+    for _ in 0..3 {
+        session.undo(session.stamp()).unwrap();
+    }
+    assert_eq!(session.document().manifest(), &before);
+    let point = line[1];
+    assert!(click(&session, point, PointerButton::Primary).is_empty());
+    let edits = click(&session, point, PointerButton::Primary);
+    assert!(matches!(edits.as_slice(), [Command::SetClipEnvelope{points,..}] if points.len()==1));
+}
+
+#[test]
+fn f0961_ctrl_after_press_moves_at_quarter_speed_and_escapes_the_grid() {
+    let mut session = session(
+        json!({"sample":SAMPLE, "startBeat":0, "lengthFrames":96_000,
+        "volumeEnvelope":[{"beat":2., "value":0.5}]}),
+    );
+    let before = session.document().manifest().clone();
+    let mut view = EnvelopeView::new();
+    view.editor.grid_settings.snap = true;
+    let (out, _) = view.draw(&session, 0, 0., vec![]);
+    let (out, _) = view.click(&session, 0, 0., &out, "Envelope");
+    let line = envelope_path(&out);
+    let from = line[1];
+    let rect = wave_rect(&out);
+    let to = from
+        + vec2(
+            rect.width() * 0.30,
+            -(rect.height() - TIME_HEADER - 10.) * 0.4,
+        );
+    view.draw(
+        &session,
+        0,
+        0.,
+        vec![Event::PointerMoved(from), button(from, true)],
+    );
+    let (_, edits) = view.draw(
+        &session,
+        0,
+        0.,
+        vec![
+            Event::PointerMoved(to),
+            envelope_click(to, Modifiers::CTRL, false),
+        ],
+    );
+    let [Command::SetClipEnvelope { points, .. }] = edits.as_slice() else {
+        panic!("{edits:?}")
+    };
+    assert!(
+        (points[0].beat - 2.3).abs() < 1e-4 && (points[0].value - 0.6).abs() < 1e-4,
+        "{points:?}"
+    );
+    session.apply(session.stamp(), &edits).unwrap();
+    let moved = session.document().manifest().clone();
+    session.undo(session.stamp()).unwrap();
+    assert_eq!(&before, session.document().manifest());
+    session.redo(session.stamp()).unwrap();
+    assert_eq!(&moved, session.document().manifest());
+}
