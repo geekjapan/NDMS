@@ -960,7 +960,8 @@ impl Control {
         self.mix.replace(&[]);
     }
 
-    /// Replace the built-in insert touches on this exact playing graph.
+    /// Replace the held device controls on this exact graph. A stopped transport still
+    /// sounds live notes and monitored inputs, so it takes them too.
     /// Unknown controls and out-of-range values are ignored.
     pub fn preview_effect_parameters(
         &mut self,
@@ -968,10 +969,7 @@ impl Control {
         values: &[ndms_engine::EffectTouch],
     ) -> bool {
         self.finish_hosted_attach();
-        if stamp != self.intent.stamp
-            || !self.intent.playing
-            || !self.shared.accepting_graphs.load(Acquire)
-        {
+        if stamp != self.intent.stamp || !self.shared.accepting_graphs.load(Acquire) {
             return false;
         }
         self.effect_preview.replace(values);
