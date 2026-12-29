@@ -19,6 +19,7 @@ pub(crate) mod input_setup;
 pub(crate) mod plugin_scan;
 pub(crate) mod plugin_visibility;
 mod shortcuts;
+pub(crate) mod storage;
 mod translations;
 pub(crate) mod updates;
 pub(crate) use translations::Translation;
@@ -1914,7 +1915,20 @@ impl Language {
             "Piano roll, arrangement, Session and the detail panel" => {
                 "ピアノロール、アレンジ、セッション、詳細パネル"
             }
-            "Project version history" => "プロジェクトの版履歴",
+            "Project version history and where files are kept" => {
+                "プロジェクトの版履歴とファイルの保存先"
+            }
+            "Where NDMS keeps its files" => "NDMS のファイルの保存先",
+            "No folder is available, so nothing is kept between launches." => {
+                "使えるフォルダーがないため、次の起動まで何も残りません。"
+            }
+            "Logs" => "ログ",
+            "Autosaves and crash recovery" => "自動保存と復旧",
+            "Unfinished recordings" => "途中で終わった録音",
+            "Show in {manager}" => "{manager} で表示",
+            "To keep all of these elsewhere, start NDMS with {variable} set to that folder." => {
+                "別の場所にまとめて移すには、{variable} にそのフォルダーを指定して NDMS を起動します。"
+            }
             "Customize keyboard shortcuts" => "キーボードショートカットの設定",
             "Output format, CPU check and audio playback" => {
                 "出力形式、CPU チェックとオーディオ再生"
@@ -2872,7 +2886,11 @@ impl Page {
                 "Piano roll, arrangement, Session and the detail panel",
                 '✏',
             ),
-            Self::Library => ("Library", "Project version history", '☰'),
+            Self::Library => (
+                "Library",
+                "Project version history and where files are kept",
+                '☰',
+            ),
             Self::Updates => ("Updates", "Check for new versions of NDMS", '↻'),
             Self::Connections => ("Connections", "GitHub for public theme submissions", '↗'),
             Self::Shortcuts => ("Shortcuts", "Customize keyboard shortcuts", '⌨'),
@@ -3223,6 +3241,7 @@ pub struct Settings {
     user_skin: Option<theme::SkinPreview>,
     system_theme: Option<egui::Theme>,
     themes_root: Option<PathBuf>,
+    storage_error: Option<String>,
     themes: theme::user::UserThemes,
     catalog_themes: theme::user::CatalogThemes,
 }
@@ -3997,7 +4016,7 @@ impl Settings {
                                         session,
                                         lang,
                                         || self.current.plugin_scan_paths.roots(self.plugin_scan_root.as_deref()),
-                                        self.plugin_scan_root.as_ref().map(|root| root.join("logs")),
+                                        self.plugin_scan_root.as_ref().map(|root| root.join(storage::LOGS)),
                                     ) {
                                         self.plugin_scan_editor.search(roots, lang, true);
                                     }
@@ -4038,6 +4057,15 @@ impl Settings {
                                     can_change_storage,
                                     &mut connection_panel,
                                 );
+                                if self.page == Page::Library {
+                                    ui.separator();
+                                    storage::show(
+                                        ui,
+                                        &translation,
+                                        self.plugin_scan_root.as_deref(),
+                                        &mut self.storage_error,
+                                    );
+                                }
                                 if self.page == Page::Midi {
                                     refresh_midi = midi_input_choices(
                                         ui,

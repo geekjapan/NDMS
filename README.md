@@ -18,7 +18,9 @@ cargo run --locked --release -p ndms-desktop -- tests/reference/source.nota
 
 **空き容量に注意してください。** 同じ複製を更新するたびに、直前のバンドル全体を隣の `.ndms-previous-*/project.nota` に残します。自動削除はありません。30 秒ごとの復旧用スナップショットは別に管理し、異常終了後に新しい場所へ復元できます。
 
-macOS で確認した [ミキサーの表示](docs/verification/p08-gain.png) と [音量変更後の終了確認とキャンセルの動画](docs/verification/p08-quit-cancel.mp4) は合成信号の試験です。実験用の最近使った曲や復旧情報は `NDMS_DESKTOP_STATE_DIR` で隔離できます。
+macOS で確認した [ミキサーの表示](docs/verification/p08-gain.png) と [音量変更後の終了確認とキャンセルの動画](docs/verification/p08-quit-cancel.mp4) は合成信号の試験です。
+
+設定、ログ、自動保存、復旧情報の場所は「Settings」の「Library」に表示します。`NDMS_DESKTOP_STATE_DIR` にフォルダーを指定して起動すると、まとめてそこへ移ります。Music と Documents に作る既定のフォルダーは移らないので、実験では `HOME` も分けてください。
 
 Arrangement、Session、Modular は同じ曲を共有します。「Tools」から [音声解析](docs/analysis.md) を開くと、ローカルモデルで MIDI やステムを作れます。MCP や Remote の待受、添付スクリプトの実行には個別の操作が必要です。
 

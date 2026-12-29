@@ -89,7 +89,7 @@ fn main() -> eframe::Result {
             std::process::exit(2);
         }
     };
-    let state_root = std::env::var_os("NDMS_DESKTOP_STATE_DIR").map(PathBuf::from);
+    let state_root = settings::storage::override_root();
     let graphics_root = state_root.clone().or_else(|| eframe::storage_dir(APP_ID));
     let safe_graphics = cli_safe_graphics
         || std::env::var_os("NDMS_SAFE_GRAPHICS").is_some_and(|value| value == "1")
@@ -836,7 +836,7 @@ impl Desktop {
                 Ok(_) => {}
                 Err(error) => self.error("Plug-in load recovery unavailable", error),
             }
-            let store = RecoveryStore::new(&root.join("recovery"));
+            let store = RecoveryStore::new(&root.join(settings::storage::RECOVERY));
             let initialized = store
                 .discover()
                 .and_then(|offer| store.begin_session().map(|session| (offer, session)));
