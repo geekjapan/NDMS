@@ -136,6 +136,24 @@ pub(super) fn show(
                         voice: index as u8,
                     },
                 );
+                response.context_menu(|ui| {
+                    let voice = index as u8;
+                    let loaded = voice_sample(card, voice).is_some();
+                    let sample = loaded && state.sample_sources[index];
+                    let action = if sample { "Play synth" } else { "Play sample" };
+                    if ui.add_enabled(loaded, egui::Button::new(action)).clicked() {
+                        edit(RhythmEdit::SetVoiceSource {
+                            voice,
+                            sample: !sample,
+                        });
+                        ui.close();
+                    }
+                    let bank = BANK_NAMES[usize::from(state.current_bank)];
+                    if ui.button(format!("Clear steps in {bank}")).clicked() {
+                        edit(RhythmEdit::ClearVoice { voice });
+                        ui.close();
+                    }
+                });
                 if response.clicked() {
                     if let Some(actions) = audition
                         && !actions.enqueue(8, index as i32, 0.8)
@@ -278,17 +296,8 @@ fn normalized_number_with_touch(
     .inner
 }
 
-fn sound(
-    ui: &mut Ui,
-    card: Card<'_>,
-    state: &RhythmState,
-    stamp: Stamp,
-    scope: Option<&[f32]>,
-    parameter: impl Fn(&str) -> Option<(usize, f64)>,
-    edit: &mut impl FnMut(RhythmEdit),
-) {
-    let voice = state.selected_voice;
-    let asset = super::array(&card.value["voiceSamples"])
+fn voice_sample(card: Card<'_>, voice: u8) -> Option<(&str, &str)> {
+    super::array(&card.value["voiceSamples"])
         .iter()
         .filter(|row| row["voice"].as_u64() == Some(u64::from(voice)))
         .find_map(|row| {
@@ -302,7 +311,20 @@ fn sound(
                 })
                 .unwrap_or_else(|| path.rsplit(['/', '\\']).next().unwrap_or(path));
             Some((name, path))
-        });
+        })
+}
+
+fn sound(
+    ui: &mut Ui,
+    card: Card<'_>,
+    state: &RhythmState,
+    stamp: Stamp,
+    scope: Option<&[f32]>,
+    parameter: impl Fn(&str) -> Option<(usize, f64)>,
+    edit: &mut impl FnMut(RhythmEdit),
+) {
+    let voice = state.selected_voice;
+    let asset = voice_sample(card, voice);
     let sample = asset.is_some() && state.sample_sources[usize::from(voice)];
     ui.horizontal_wrapped(|ui| {
         for (label, next) in [("Synth", false), ("Sample", true)] {
