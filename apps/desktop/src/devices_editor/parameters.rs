@@ -13,6 +13,8 @@ use serde_json::Value;
 use super::{Card, Chain, array, builtin_kind, midi_kind};
 use crate::{mixer, theme};
 
+pub(super) mod graph_entry;
+
 type CvControl = (usize, egui::Rect);
 
 pub(super) fn capture_cv_control(ui: &mut Ui, draw: impl FnOnce(&mut Ui)) -> Option<CvControl> {

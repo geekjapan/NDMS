@@ -253,7 +253,7 @@ pub(super) fn show(ui: &mut Ui, panel: &mut Panel<'_>) {
         ui.label(if isolated { "Isolator" } else { "Classic" });
         ui.colored_label(INK, format!("Output {output_db:+.1} dB"));
     });
-    fields.show(ui, panel, &plot, typing);
+    fields.show(ui, panel, &plot);
 }
 
 fn shade(mesh: &mut Mesh, points: &[Pos2], base: f32, color: egui::Color32) {

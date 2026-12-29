@@ -85,6 +85,100 @@ fn circles(output: &FullOutput, radius: f32) -> Vec<Pos2> {
 }
 
 #[test]
+fn f2014_envelope_types_point_and_segment_values_and_walks_stages() {
+    use egui::Key;
+    let ctx = crate::devices_editor::tests::test_context();
+    let mut song = session(6);
+    let before = song.document().clone();
+    let render = |song: &ProjectSession, events| frame(&ctx, song, events, &[]);
+    let option = |pos| {
+        vec![
+            Event::PointerMoved(pos),
+            primary(pos, true),
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::ALT,
+            },
+        ]
+    };
+    let key = |key, modifiers| {
+        [true, false]
+            .map(|pressed| Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            })
+            .to_vec()
+    };
+    let handles = circles(&render(&song, vec![]).0, 3.5);
+    assert!(render(&song, option(handles[0])).1.is_empty());
+    let type_field = |song: &mut ProjectSession, text: &str, id: &str, expected: f64, end, mods| {
+        render(song, vec![]);
+        assert!(ctx.wants_keyboard_input(), "{id}");
+        assert!(
+            render(song, vec![Event::Text(text.to_owned())])
+                .1
+                .is_empty()
+        );
+        let commands = render(song, key(end, mods)).1;
+        assert!(
+            matches!(&commands[..], [Command::SetDeviceParameter { index, value, .. }]
+            if *index == parameter_index(6, id) && (*value - expected).abs() < 1e-6),
+            "{id}: {commands:?}"
+        );
+        song.apply(song.stamp(), &commands).unwrap();
+    };
+    for (text, id, expected, key) in [
+        ("250 ms", "attack", 250f64.ln() / 2000f64.ln(), Key::Tab),
+        ("1 s", "decay", 500f64.ln() / 2000f64.ln(), Key::Tab),
+        ("37%", "sustain", 0.37, Key::Tab),
+        ("500 ms", "release", 250f64.ln() / 2500f64.ln(), Key::Enter),
+    ] {
+        type_field(&mut song, text, id, expected, key, Modifiers::NONE);
+    }
+    let handles = circles(&render(&song, vec![]).0, 3.5);
+    let segment = handles[1] + egui::vec2(15.0, 0.0);
+    assert!(render(&song, option(segment)).1.is_empty());
+    type_field(
+        &mut song,
+        "63 %",
+        "sustain",
+        0.63,
+        Key::Tab,
+        Modifiers::SHIFT,
+    );
+    type_field(
+        &mut song,
+        "0.2 s",
+        "decay",
+        100f64.ln() / 2000f64.ln(),
+        Key::Enter,
+        Modifiers::NONE,
+    );
+    let after = song.document().clone();
+    for _ in 0..6 {
+        song.undo(song.stamp()).unwrap();
+    }
+    assert_eq!(song.document().manifest(), before.manifest());
+    for _ in 0..6 {
+        song.redo(song.stamp()).unwrap();
+    }
+    assert_eq!(song.document().manifest(), after.manifest());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("envelope.nota");
+    ndms_storage::save_as(song.document(), &path).unwrap();
+    let reopened = ProjectSession::new(ProjectDocument::open(&path).unwrap());
+    let values = |session: &ProjectSession| {
+        ndms_instruments::read_parameter_values(session.document(), instrument(session)).unwrap()
+    };
+    assert_eq!(values(&reopened), values(&song));
+}
+
+#[test]
 fn all_pinned_instruments_draw_envelope_handles() {
     for (kind, handles) in [
         (0, 3),
