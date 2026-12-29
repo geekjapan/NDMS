@@ -302,6 +302,29 @@ fn monolith_switches_mix_sources_and_contours_on_an_existing_note() {
 }
 
 #[test]
+fn monolith_preserves_the_unison_mix_at_full_resonance() {
+    // Monolith ea4778c2, 48 kHz. Four voices feed one resonant ladder.
+    let mut synth = prepared(
+        13,
+        &[
+            ("cutoff", 0.75),
+            ("unison", 0.48),
+            ("feedback", 0.81),
+            ("emph", 1.),
+        ],
+    );
+    let mut pcm = [[0.; 2]; 128];
+    no_allocations(|| synth.process(&mut pcm, &[note(0, 69, 127)]));
+    for (frame, expected) in [(64, 0.16171362), (120, -0.2727259), (126, -0.33108005)] {
+        assert!(
+            (pcm[frame][0] - expected).abs() < 2e-6,
+            "frame {frame}: {:?} vs {expected}",
+            pcm[frame]
+        );
+    }
+}
+
+#[test]
 fn monolith_latches_resonance_and_cutoff_together_every_fifteen_samples() {
     let render = |change: usize| {
         let mut synth = prepared(13, &[]);
