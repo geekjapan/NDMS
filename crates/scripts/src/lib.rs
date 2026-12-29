@@ -32,6 +32,9 @@ pub use patch::{
     validate_tool_patch,
 };
 mod process;
+#[cfg(feature = "worker")]
+#[doc(hidden)]
+pub use process::LISTENER_WORKER;
 #[cfg(all(windows, feature = "worker"))]
 #[doc(hidden)]
 pub use process::windows::serve_windows_worker;
@@ -80,7 +83,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use ndms_session::{
     Command, CommandSnapshot, EditPreview, ProjectSession, SessionError, Stamp, TrackId,
@@ -588,6 +591,7 @@ impl ScriptHost {
             listeners: inspection.listeners.clone(),
             approval: inspection.approval.clone(),
             in_flight: Arc::default(),
+            worker: Arc::default(),
         })
     }
 
@@ -941,6 +945,7 @@ impl ScriptHost {
             reserved,
             review,
             event_permit: None,
+            listener_worker: None,
             version_publication: None,
             midi_controller_lease: None,
             theme_action_lease: None,
@@ -1046,7 +1051,13 @@ impl ScriptHost {
                 "hosted automation is not shared for this revision",
             ));
         }
-        let outcome = process::evaluate(&self.executable, &run.request, check)?;
+        let outcome = match &run.listener_worker {
+            Some(worker) => worker
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .evaluate(&self.executable, &run.request, check)?,
+            None => process::evaluate(&self.executable, &run.request, check)?,
+        };
         let output = outcome.map_err(|failure| {
             failure.into_error(javascript_line_breaks(&run.request.source).count() + 1)
         })?;
@@ -2539,6 +2550,7 @@ pub struct ScriptRun {
     reserved: Vec<(u32, TrackReservation)>,
     review: Option<BundleScript>,
     event_permit: Option<EventPermit>,
+    listener_worker: Option<Arc<Mutex<process::ListenerWorker>>>,
     midi_controller_lease: Option<Weak<()>>,
     theme_action_lease: Option<Weak<()>>,
     host_lease: Option<Weak<()>>,

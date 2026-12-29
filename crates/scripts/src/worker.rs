@@ -7,14 +7,15 @@ use std::time::{Duration, Instant};
 
 use ndms_session::TrackKind;
 use rquickjs::{
-    Context, Ctx, Error, Exception, Function, IntoJs, Object, Runtime, Value, context::EvalOptions,
+    Context, Ctx, Error, Exception, Function, IntoJs, Object, Persistent, Runtime, Value,
+    context::EvalOptions,
 };
 use serde::Deserialize;
 
 use crate::arrangement::Arrangement;
 use crate::listeners::MAX_LISTENERS;
 use crate::playback::{SESSION_OPERATIONS, session_action};
-use crate::process::read_bounded;
+use crate::process::{read_bounded, read_frame, write_frame};
 use crate::project_view::ProjectView;
 use crate::sample_info::{library as project_samples, publication as sample_publication};
 use crate::track_inputs::{self, InputChange};
@@ -22,7 +23,7 @@ use crate::track_order::TrackOrder;
 use crate::wire::{
     DESTROY_OPERATIONS, DeviceAddress, EDIT_OPERATIONS, Edit, Failure, GrantedEdit, MAX_ARGUMENTS,
     MAX_EDITS, MAX_REQUEST, MAX_RESPONSE, MAX_TRACKS, Outcome, Output, READ_OPERATIONS, Request,
-    RunMode,
+    RunMode, UserTool,
 };
 use crate::{Fingerprint, ListenerSpec, PlaybackAction, StopMode, ToolAccess, ToolDeclaration};
 
@@ -78,17 +79,67 @@ fn batch_limit(operation: &str) -> Option<BatchLimit> {
 pub fn serve(input: impl Read, mut output: impl Write) -> io::Result<()> {
     let input = read_bounded(input, MAX_REQUEST)?;
     let request: Request = serde_json::from_slice(&input).map_err(io::Error::other)?;
-    let outcome = evaluate(request);
-    let mut response = serde_json::to_vec(&outcome).map_err(io::Error::other)?;
-    if response.len() > MAX_RESPONSE {
-        response = serde_json::to_vec(&Outcome::<Failure>::Err(
-            "response size limit reached".into(),
-        ))?;
-    }
-    output.write_all(&response)
+    output.write_all(&reply(evaluate(request))?)
 }
 
-fn evaluate(mut request: Request) -> Outcome<Failure> {
+/// Answer one listening script's events until the host closes the pipe. The interpreter lasts, so
+/// top-level variables keep their values between events (Nota ScriptHost.Listeners.cs 151-176).
+/// `deadline` starts a watchdog before each event and stops it after the reply.
+pub fn serve_listener(
+    mut input: impl Read,
+    mut output: impl Write,
+    mut deadline: impl FnMut(bool) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut engine: Option<Engine> = None;
+    while let Some(frame) = read_frame(&mut input, MAX_REQUEST)? {
+        deadline(true)?;
+        let request: Request = serde_json::from_slice(&frame).map_err(io::Error::other)?;
+        drop(frame);
+        let outcome = check_request(&request).and_then(|()| {
+            if !matches!(request.mode, RunMode::Event { .. }) {
+                return Err("invalid worker request".into());
+            }
+            if engine
+                .as_ref()
+                .is_none_or(|engine| !engine.serves(&request))
+            {
+                // Release the previous heap before the next interpreter takes its own.
+                engine = None;
+                engine = Some(Engine::new(&request)?);
+            }
+            engine.as_mut().expect("listening engine").run(request)
+        });
+        // Start over when the script did not load, or left a job that would run in a later event.
+        engine.take_if(|engine| engine.finish.is_none() || engine.runtime.is_job_pending());
+        write_frame(&mut output, &reply(outcome)?)?;
+        deadline(false)?;
+    }
+    Ok(())
+}
+
+fn reply(outcome: Outcome<Failure>) -> io::Result<Vec<u8>> {
+    let response = serde_json::to_vec(&outcome).map_err(io::Error::other)?;
+    if response.len() > MAX_RESPONSE {
+        return Ok(serde_json::to_vec(&Outcome::<Failure>::Err(
+            "response size limit reached".into(),
+        ))?);
+    }
+    Ok(response)
+}
+
+fn evaluate(request: Request) -> Outcome<Failure> {
+    check_request(&request)?;
+    if matches!(request.mode, RunMode::CheckSyntax) {
+        let engine = Engine::new(&request)?;
+        engine
+            .context
+            .with(|ctx| syntax::compile(&ctx, &request.source))?;
+        return Ok(Output::default());
+    }
+    Engine::new(&request)?.run(request)
+}
+
+fn check_request(request: &Request) -> Result<(), Failure> {
     Fingerprint::of(&request.source).map_err(|err| err.to_string())?;
     if request.project.host_replies.len() > crate::MAX_HOST_REQUESTS
         || !request.arguments.is_object()
@@ -156,8 +207,7 @@ fn evaluate(mut request: Request) -> Outcome<Failure> {
     {
         return Err("invalid worker request".into());
     }
-    let arguments = request.arguments.to_string();
-    if arguments.len() > MAX_ARGUMENTS {
+    if request.arguments.to_string().len() > MAX_ARGUMENTS {
         return Err("tool arguments exceeded their size limit".into());
     }
     if request.project.can_annotate_versions
@@ -167,52 +217,110 @@ fn evaluate(mut request: Request) -> Outcome<Failure> {
     {
         return Err("invalid worker request".into());
     }
-    let listener = matches!(request.mode, RunMode::Event { .. });
-    let budget = Rc::new(ExecutionBudget {
-        started: Instant::now(),
-        timeout: request.mode.execution_limit(),
-        max_polls: if listener { 50 } else { 1000 },
-        polls: Cell::new(0),
-        exceeded: Cell::new(None),
-        heap: LimitedHeap::new((if listener { 16 } else { 64 }) * 1024 * 1024),
-    });
-    let user_tools = user_tools::Catalog::from_request(
-        std::mem::take(&mut request.user_tools),
-        &request.mode,
-        budget.clone(),
-    )?;
-    let runtime = budget.runtime().map_err(|error| error.to_string())?;
-    let context = Context::full(&runtime).map_err(|error| error.to_string())?;
-    if matches!(request.mode, RunMode::CheckSyntax) {
-        context.with(|ctx| syntax::compile(&ctx, &request.source))?;
-        return Ok(Output::default());
-    }
-    let state = Rc::new(RefCell::new(Staging {
-        allow_edits: matches!(request.mode, RunMode::Run),
-        local_run: matches!(request.mode, RunMode::Run),
-        accepting_declarations: true,
-        listener,
-        user_tools,
-        ..Staging::default()
-    }));
-    let max_line = syntax::source_line_limit(&request.source);
-    let result = context.with(|ctx| {
-        let reader = syntax::error_reader(&ctx).map_err(|error| error.to_string())?;
-        execute(&ctx, request, state.clone()).map_err(|error| {
-            syntax::diagnostic(&ctx, &reader, error, max_line, 512, "JavaScript exception")
+    Ok(())
+}
+
+/// One interpreter and the script it has loaded.
+struct Engine {
+    // Values are released before the context and runtime that own them.
+    finish: Option<Persistent<Function<'static>>>,
+    context: Context,
+    runtime: Runtime,
+    state: Rc<RefCell<Staging>>,
+    budget: Rc<ExecutionBudget>,
+    source: String,
+    tools: Vec<UserTool>,
+    samples: bool,
+}
+
+impl Engine {
+    fn new(request: &Request) -> Result<Self, String> {
+        let listener = matches!(request.mode, RunMode::Event { .. });
+        let budget = Rc::new(ExecutionBudget {
+            started: Cell::new(Instant::now()),
+            timeout: request.mode.execution_limit(),
+            max_polls: if listener { 50 } else { 1000 },
+            polls: Cell::new(0),
+            exceeded: Cell::new(None),
+            heap: LimitedHeap::new((if listener { 16 } else { 64 }) * 1024 * 1024),
+        });
+        let runtime = budget.runtime().map_err(|error| error.to_string())?;
+        let context = Context::full(&runtime).map_err(|error| error.to_string())?;
+        Ok(Self {
+            finish: None,
+            context,
+            runtime,
+            state: Rc::default(),
+            budget,
+            source: request.source.clone(),
+            tools: request.user_tools.clone(),
+            samples: request.project.shared_samples.is_some(),
         })
-    });
+    }
+
+    /// Whether the loaded script and the operations it was given still match.
+    fn serves(&self, request: &Request) -> bool {
+        self.source == request.source
+            && self.tools == request.user_tools
+            && self.samples == request.project.shared_samples.is_some()
+    }
+
+    fn run(&mut self, mut request: Request) -> Outcome<Failure> {
+        let listener = matches!(request.mode, RunMode::Event { .. });
+        self.budget.restart();
+        let user_tools = user_tools::Catalog::from_request(
+            std::mem::take(&mut request.user_tools),
+            &request.mode,
+            self.budget.clone(),
+        )?;
+        let (declaration, listeners) = {
+            let mut loaded = self.state.borrow_mut();
+            (
+                loaded.declaration.take(),
+                std::mem::take(&mut loaded.listeners),
+            )
+        };
+        self.state.replace(Staging {
+            allow_edits: matches!(request.mode, RunMode::Run),
+            local_run: matches!(request.mode, RunMode::Run),
+            accepting_declarations: self.finish.is_none(),
+            listener,
+            user_tools,
+            declaration,
+            listeners,
+            ..Staging::default()
+        });
+        let max_line = syntax::source_line_limit(&request.source);
+        let Self {
+            finish,
+            context,
+            runtime,
+            state,
+            budget,
+            ..
+        } = self;
+        let result = context.with(|ctx| {
+            let reader = syntax::error_reader(&ctx).map_err(|error| error.to_string())?;
+            execute(&ctx, request, state, finish, budget).map_err(|error| {
+                syntax::diagnostic(&ctx, &reader, error, max_line, 512, "JavaScript exception")
+            })
+        });
+        collect(runtime, budget, state, listener, result)
+    }
+}
+
+fn collect(
+    runtime: &Runtime,
+    budget: &ExecutionBudget,
+    state: &RefCell<Staging>,
+    listener: bool,
+    result: Result<serde_json::Value, Failure>,
+) -> Outcome<Failure> {
     if runtime.is_job_pending() {
         return Err("asynchronous jobs are unsupported".into());
     }
-    if budget.heap.exceeded.get() {
-        return Err("memory limit reached".into());
-    }
-    if let Some(reason) = budget.exceeded.get() {
+    if let Some(reason) = budget.failure() {
         return Err(reason.into());
-    }
-    if budget.started.elapsed() >= budget.timeout {
-        return Err("time limit reached".into());
     }
     let mut state = state.borrow_mut();
     if let Some(reason) = state.rejected {
@@ -304,14 +412,23 @@ fn evaluate(mut request: Request) -> Outcome<Failure> {
             .map(|used| used.into_iter().collect()),
         result,
         log: std::mem::take(&mut state.log),
-        declaration: state.declaration.take(),
-        listeners: std::mem::take(&mut state.listeners),
+        // A listening script registers once and reports the same handlers with every event.
+        declaration: if listener {
+            state.declaration.clone()
+        } else {
+            state.declaration.take()
+        },
+        listeners: if listener {
+            state.listeners.clone()
+        } else {
+            std::mem::take(&mut state.listeners)
+        },
         stop_mode: state.stop_mode,
     })
 }
 
 struct ExecutionBudget {
-    started: Instant,
+    started: Cell<Instant>,
     timeout: Duration,
     max_polls: usize,
     polls: Cell<usize>,
@@ -320,10 +437,28 @@ struct ExecutionBudget {
 }
 
 impl ExecutionBudget {
+    /// Each part of a listening session gets its own time and work.
+    fn restart(&self) {
+        self.started.set(Instant::now());
+        self.polls.set(0);
+        self.exceeded.set(None);
+        self.heap.exceeded.set(false);
+    }
+
+    fn failure(&self) -> Option<&'static str> {
+        if self.heap.exceeded.get() {
+            Some("memory limit reached")
+        } else {
+            self.exceeded.get().or_else(|| {
+                (self.started.get().elapsed() >= self.timeout).then_some("time limit reached")
+            })
+        }
+    }
+
     fn charge_poll(&self) -> bool {
         let polls = self.polls.get() + 1;
         self.polls.set(polls);
-        if self.started.elapsed() >= self.timeout {
+        if self.started.get().elapsed() >= self.timeout {
             self.exceeded.set(Some("time limit reached"));
         } else if polls >= self.max_polls {
             self.exceeded.set(Some("interpreter work limit reached"));
@@ -364,6 +499,8 @@ struct Staging {
     allow_edits: bool,
     staged_kit_pads: usize,
     sample_frames: usize,
+    samples_shared: bool,
+    sample_catalog: Option<Rc<ndms_mcp::ApprovedSampleCatalog>>,
     staged_mosaic_programs: usize,
     local_run: bool,
     accepting_declarations: bool,
@@ -1798,25 +1935,13 @@ fn install_bridge<'js>(
             .then_some(state.project.session_selection)
             .flatten()
     };
-    let (history_shared, samples_shared, sample_catalog) = {
-        let mut state = state.borrow_mut();
-        let snapshot = state.project.shared_samples.take();
-        let sample_catalog = if let Some(snapshot) = &snapshot {
-            Some(
-                ndms_mcp::ApprovedSampleCatalog::decode_script_snapshot(snapshot)
-                    .map_err(|reason| Exception::throw_type(ctx, reason))?,
-            )
-        } else {
-            state
-                .local_run
-                .then(|| project_samples::capture(&state.project))
-                .transpose()
-                .map_err(|_| Exception::throw_type(ctx, "Invalid project sample metadata"))?
-        };
+    // A user tool called by the script has no sample access of its own.
+    let (history_shared, samples_shared, samples_available) = {
+        let state = state.borrow();
         (
             state.local_run && state.project.shared_versions.is_some(),
-            snapshot.is_some(),
-            sample_catalog,
+            tool_id.is_none() && state.samples_shared,
+            tool_id.is_none() && state.sample_catalog.is_some(),
         )
     };
     let user_preset_edits = if tool_id.is_none() && state.borrow().local_run {
@@ -1853,7 +1978,6 @@ fn install_bridge<'js>(
                 .as_ref()
                 .is_some_and(|view| view.provides(name))
         });
-    let samples_available = sample_catalog.is_some();
     let sample_operations = if samples_available {
         project_samples::READ_OPERATIONS
     } else {
@@ -2520,6 +2644,9 @@ fn install_bridge<'js>(
         let state = state.clone();
         move |ctx: Ctx<'js>, name: String, value: Value<'js>| {
             let encoded = encoded_json(&ctx, value)?;
+            let sample_catalog = samples_available
+                .then(|| state.borrow().sample_catalog.clone())
+                .flatten();
             if let Some(catalog) = &sample_catalog
                 && (project_samples::description(&name).is_some()
                     || (samples_shared && name == project_samples::SIMILAR.0))
@@ -2983,7 +3110,9 @@ fn script_definition(catalog: &ndms_mcp::Toolsets, name: &str) -> Option<serde_j
 fn execute<'js>(
     ctx: &Ctx<'js>,
     request: Request,
-    state: Rc<RefCell<Staging>>,
+    state: &Rc<RefCell<Staging>>,
+    loaded: &mut Option<Persistent<Function<'static>>>,
+    budget: &ExecutionBudget,
 ) -> rquickjs::Result<serde_json::Value> {
     {
         let mut state = state.borrow_mut();
@@ -2993,11 +3122,28 @@ fn execute<'js>(
         state.arrangement = request.arrangement;
         state.project = request.project;
         state.new_track_ids = request.new_track_ids.map(Vec::into_iter);
+        state.sample_catalog = sample_catalog(ctx, &mut state)?;
     }
-    let finish = install_bridge(ctx, &state, matches!(request.mode, RunMode::Inspect), None)?;
-    let mut options = EvalOptions::default();
-    options.filename = Some(syntax::SOURCE_FILE.into());
-    let _: Value = ctx.eval_with_options(strip_export(&request.source).as_ref(), options)?;
+    let finish = if let Some(finish) = loaded {
+        finish.clone().restore(ctx)?
+    } else {
+        let finish = install_bridge(ctx, state, matches!(request.mode, RunMode::Inspect), None)?;
+        if state.borrow().listener {
+            budget.restart();
+        }
+        let mut options = EvalOptions::default();
+        options.filename = Some(syntax::SOURCE_FILE.into());
+        let _: Value = ctx.eval_with_options(strip_export(&request.source).as_ref(), options)?;
+        if state.borrow().listener {
+            // The handler gets its own budget (Nota ScriptHost.Listeners.cs 145 and 206).
+            if let Some(reason) = budget.failure() {
+                return Err(state.borrow_mut().reject(ctx, reason));
+            }
+            budget.restart();
+            *loaded = Some(Persistent::save(ctx, finish.clone()));
+        }
+        finish
+    };
     let given = request.arguments.as_object().ok_or(Error::Unknown)?;
     let handlers = {
         let mut state = state.borrow_mut();
@@ -3080,6 +3226,28 @@ fn execute<'js>(
     };
     let value: Value = finish.call((ctx.json_parse(arguments)?, handlers))?;
     result_json(ctx, value)
+}
+
+/// The samples this run may read. A listening script gets the current ones with each event.
+fn sample_catalog(
+    ctx: &Ctx<'_>,
+    state: &mut Staging,
+) -> rquickjs::Result<Option<Rc<ndms_mcp::ApprovedSampleCatalog>>> {
+    let snapshot = state.project.shared_samples.take();
+    state.samples_shared = snapshot.is_some();
+    Ok(if let Some(snapshot) = &snapshot {
+        Some(
+            ndms_mcp::ApprovedSampleCatalog::decode_script_snapshot(snapshot)
+                .map_err(|reason| Exception::throw_type(ctx, reason))?,
+        )
+    } else {
+        state
+            .local_run
+            .then(|| project_samples::capture(&state.project))
+            .transpose()
+            .map_err(|_| Exception::throw_type(ctx, "Invalid project sample metadata"))?
+    }
+    .map(Rc::new))
 }
 
 fn result_json<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> rquickjs::Result<serde_json::Value> {

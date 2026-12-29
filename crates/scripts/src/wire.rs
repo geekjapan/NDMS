@@ -71,7 +71,7 @@ pub(crate) struct Request {
     pub user_tools: Vec<UserTool>,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct UserTool {
     pub id: [u8; 16],

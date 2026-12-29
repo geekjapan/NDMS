@@ -2,7 +2,7 @@
 // Listener names, filters and stop modes adapted from Nota DAW Team and contributors (2026).
 
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
 
@@ -123,6 +123,8 @@ pub struct ListenerSession {
     pub(crate) listeners: Vec<ListenerSpec>,
     pub(crate) approval: Arc<crate::Approval>,
     pub(crate) in_flight: Arc<AtomicBool>,
+    /// Keeps the script's top-level variables between events.
+    pub(crate) worker: Arc<Mutex<crate::process::ListenerWorker>>,
 }
 
 pub(crate) struct EventPermit(Arc<AtomicBool>);
@@ -238,6 +240,7 @@ impl ListenerSession {
             return Err(ScriptError::Revoked(self.review.fingerprint()));
         }
         run.event_permit = Some(permit);
+        run.listener_worker = Some(self.worker.clone());
         Ok(Some(run))
     }
 
