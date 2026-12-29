@@ -319,3 +319,41 @@ fn f1136_sampler_palette_creates_a_playable_track_with_default_controls() {
         Some(info)
     );
 }
+
+#[test]
+fn f1136_sampler_audition_triggers_the_saved_slice_and_uses_its_embedded_pcm() {
+    use crate::browser::audition::{Audition, Demo, Plan, Worker, rows::Item};
+    use std::time::{Duration, Instant};
+
+    let folder = tempfile::tempdir().unwrap();
+    let worker = Worker::new().unwrap();
+    let ctx = egui::Context::default();
+    let render = |level| {
+        let mut original = session();
+        source(&mut original, level, 64);
+        program(&mut original, true);
+        let saved = capture(&mut original, &folder.path().join("settings.json")).unwrap();
+        drop(original);
+        let preview = Item::Saved(0).preview(&[saved]).unwrap();
+        let mut task = Audition::prepare(&worker, &ctx, Plan::new(preview, Demo::Auto, None), 0);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(audio) = task.render_prepared().unwrap() {
+                assert!(audio.frames.iter().flatten().any(|v| v.abs() > 1e-5));
+                break audio.frames;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    let positive = render(1.);
+    let negative = render(-1.);
+    assert_eq!(positive.len(), negative.len());
+    assert!(
+        positive
+            .iter()
+            .flatten()
+            .zip(negative.iter().flatten())
+            .all(|(a, b)| (a + b).abs() < 1e-5)
+    );
+}
