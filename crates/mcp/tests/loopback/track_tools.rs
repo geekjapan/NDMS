@@ -25,6 +25,7 @@ fn f2203_f2195_f2248_live_controls_are_not_undo_steps() {
     let edits = [
         ("set_send", json!({"returnBus":0,"level":0.5})),
         ("set_track_mute", json!({"mute":true})),
+        ("set_track_arm", json!({"armed":true})),
         ("set_track_solo", json!({"solo":true})),
         ("set_record_input", json!({"source":-1})),
         ("set_input_channels", json!({"channels":2})),

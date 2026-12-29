@@ -108,7 +108,7 @@ impl LiveMix {
 
     /// A control the original keeps on the transport or the live track, outside its undo
     /// history (EngineTransport.cpp:191-208, TrackLifecycle.cpp:48-53 and 96-115,
-    /// EngineRecordingInputs.cpp:95-124).
+    /// EngineRecordingInputs.cpp:36-41 and 95-124).
     fn outside_history(command: &Command) -> Option<Self> {
         match *command {
             Command::SetMute { .. }
@@ -116,6 +116,7 @@ impl LiveMix {
             | Command::SetSend { .. }
             | Command::SetLoop { .. } => Self::listener(command),
             Command::SetMetronome { .. } => Some(Self::Metronome),
+            Command::SetArmed { track, .. } => Some(Self::Armed(track)),
             Command::SetTrackRecordInput { track, .. } => Some(Self::Input(track)),
             _ => None,
         }
