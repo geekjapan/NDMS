@@ -319,7 +319,9 @@ impl Devices {
                             channel(ui, "Left", &mut draft.pair.left, channels);
                             channel(ui, "Right", &mut draft.pair.right, channels);
                         });
-                        if let Some(cue) = &mut draft.cue_pair {
+                        if let Some(cue) = &mut draft.cue_pair
+                            && !output_routing::too_narrow_for_cue(channels)
+                        {
                             ui.horizontal(|ui| {
                                 channel(ui, "Cue left", &mut cue.left, channels);
                                 channel(ui, "Cue right", &mut cue.right, channels);

@@ -4881,7 +4881,9 @@ fn cue_channels(ui: &mut Ui, draft: &mut OutputSettings, channels: u16, names: &
     {
         draft.cue_pair = available.filter(|_| enabled);
     }
-    if let Some(cue) = &mut draft.cue_pair {
+    if output_routing::too_narrow_for_cue(channels) {
+        output_routing::narrow_cue_label(ui, channels);
+    } else if let Some(cue) = &mut draft.cue_pair {
         output_routing::pair_picker(ui, "Cue", cue, Some(draft.pair), channels, names);
     }
 }
