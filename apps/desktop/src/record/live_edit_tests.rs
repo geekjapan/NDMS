@@ -4,8 +4,9 @@
 // the edited project.
 
 use super::live_midi::tests::event;
+use super::live_tempo_tests::tap;
 use super::stepped::SteppedClock;
-use super::tapped_tempo_tests::{RATE, manifest, open, session, synthetic_midi};
+use super::tapped_tempo_tests::{RATE, bpm, manifest, open, session, synthetic_midi};
 use super::*;
 use ndms_media::Audio;
 use ndms_session::{ClipId, ClipKind};
@@ -849,6 +850,87 @@ fn edits_and_history_during_the_count_in_leave_the_take_unchanged() {
     // Both begin on the downbeat.
     assert_eq!(actual.0, expected.0);
     assert_same_samples(&actual, &expected);
+}
+
+#[test]
+fn edits_around_tempo_changes_in_one_count_in_leave_the_take_unchanged() {
+    // Nota ea4778c2 publishes an edit without the take (EngineLifecycle.cpp:462), and a tempo
+    // keeps the beats that are left (RenderSessionAndMonitor.cpp:636-664).
+    let ctx = Context::default();
+    let run = |edited: bool| {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = bus_project(tmp.path(), json!({"bpm":120}));
+        let mut app = open(project, &ctx, tmp.path());
+        let mut clock = SteppedClock::connect(&mut app);
+        app.playback.seek(4.0);
+        clock.step(&mut app);
+        app.recording.settings.count_in_bars = 1;
+        app.recording_action(RecordingAction::Start, &ctx);
+        assert!(capture(&app).count_in_waiting());
+
+        let remaining = |app: &mut Desktop| {
+            app.playback
+                .recording_preview_control()
+                .unwrap()
+                .count_in_remaining()
+        };
+        let mut left = Vec::new();
+        for (step, beats) in [3.5, 3.0, 2.5, 2.0, 1.5].into_iter().enumerate() {
+            clock.run_until(&mut app, "the count-in", |app| {
+                tick(app, &ctx);
+                remaining(app) as f64 * bpm(app) / 60.0 / f64::from(RATE) <= beats
+            });
+            match step {
+                1 => tap(&mut app, &ctx, 240.0),
+                3 => tap(&mut app, &ctx, 90.0),
+                _ if !edited => {}
+                0 => {
+                    let track = name(&app, "Source");
+                    edit(&mut app, &ctx, vec![Command::MoveTrack { track, index: 3 }]);
+                }
+                2 => {
+                    let track = name(&app, "Other");
+                    edit(
+                        &mut app,
+                        &ctx,
+                        vec![Command::SetVolume { track, value: 0.5 }],
+                    );
+                    accepted(&mut app, &ctx, Action::Undo);
+                }
+                _ => {
+                    let track = name(&app, "Take");
+                    edit(&mut app, &ctx, vec![Command::MoveTrack { track, index: 3 }]);
+                }
+            }
+            app.playback.wait_for_prepared_graph();
+            tick(&mut app, &ctx);
+            clock.step(&mut app);
+            assert!(capture(&app).count_in_waiting());
+            left.push(remaining(&mut app));
+        }
+        if edited {
+            assert_eq!(names(&app), ["Keys", "Other", "Source", "Take"]);
+        }
+        clock.run_until(&mut app, "the take", |app| {
+            tick(app, &ctx);
+            !capture(app).count_in_waiting()
+        });
+        for _ in 0..120 {
+            clock.step(&mut app);
+            tick(&mut app, &ctx);
+        }
+        assert!(!capture(&app).stopping(), "{:?}", app.recording.message);
+        land(&mut app, &ctx);
+        let start = clip(&app, "Take")["startBeat"].as_f64().unwrap();
+        (left, start, recorded(&app))
+    };
+    let expected = run(false);
+    let actual = run(true);
+    assert_eq!(actual.0, expected.0, "the clicks that were left");
+    // The playhead kept frame 96,000, which is beat 3 at 90 BPM.
+    assert_eq!((actual.1, expected.1), (3.0, 3.0));
+    assert_eq!(actual.2.0, expected.2.0);
+    assert_same_samples(&actual.2, &expected.2);
 }
 
 /// The kinds of edits that the running take lets through, with PCM equal to an unedited take.
