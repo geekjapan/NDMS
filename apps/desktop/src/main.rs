@@ -633,6 +633,7 @@ impl Desktop {
             .apply_startup_language_override(std::env::var_os("NOTA_UI_LANGUAGE").as_deref());
         app.settings.initialize_graphics(graphics, creation);
         app.midi_monitor = midi_monitor::Monitor::load(creation.storage, state_root.as_deref());
+        browser::kit_samples::start(&creation.egui_ctx, state_root.as_deref());
         app.startup = Some(startup::Launch::start(
             &creation.egui_ctx,
             recent,

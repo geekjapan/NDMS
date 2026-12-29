@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
 use eframe::egui;
-use ndms_instruments::factory_kits::{Kit, factory_kits};
+use ndms_instruments::factory_kits::{Kit, KitLibrary, factory_kits};
 use ndms_media::Audio;
 use ndms_project::PreparedAudio;
 use ndms_session::{AudioImportTarget, PreparedSampleTarget, Stamp};
@@ -12,6 +12,35 @@ use ndms_session::{AudioImportTarget, PreparedSampleTarget, Stamp};
 use super::{Entry, Files, Mode, Row};
 
 const ROOT: &str = "Nota Kits";
+
+pub(crate) fn start(ctx: &egui::Context, state: Option<&Path>) {
+    let Some(state) = state.map(Path::to_owned) else {
+        return;
+    };
+    let ctx = ctx.clone();
+    let worker = std::thread::Builder::new()
+        .name("ndms-factory-kits".into())
+        .spawn(move || {
+            let library = match KitLibrary::install(&state) {
+                Ok(library) => library,
+                Err(error) => {
+                    eprintln!("Factory kit storage unavailable: {error}");
+                    return;
+                }
+            };
+            for files in library.kits() {
+                match files.ensure() {
+                    Ok(_) => ctx.request_repaint(),
+                    Err(error) => {
+                        eprintln!("Cannot prepare {}: {error}", files.directory().display())
+                    }
+                }
+            }
+        });
+    if let Err(error) = worker {
+        eprintln!("Cannot start factory kit generation: {error}");
+    }
+}
 
 struct Folder {
     path: PathBuf,
@@ -224,3 +253,6 @@ mod tests {
         assert_eq!(paths.len(), 400);
     }
 }
+
+#[cfg(test)]
+mod file_tests;

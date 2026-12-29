@@ -289,12 +289,9 @@ fn render_samples(
         if cancelled() {
             return Err(SessionError::InvalidEdit("factory kit request cancelled"));
         }
-        let (mut audio, channels) = kit.render_pad(index).ok_or(SessionError::InvalidEdit(
+        let (audio, channels) = kit.load_pcm24_pad(index).ok_or(SessionError::InvalidEdit(
             "factory kit pad could not be rendered",
         ))?;
-        for sample in audio.frames.iter_mut().flatten() {
-            *sample = (*sample * 8_388_607.0).round_ties_even() / 8_388_608.0;
-        }
         pads.push(PreparedAudio::stage(Arc::new(audio), channels)?);
     }
     if cancelled() {

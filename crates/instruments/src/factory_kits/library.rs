@@ -15,6 +15,8 @@ use super::{Kit, factory_kits};
 const RENDERER_VERSION: u32 = 2;
 const MAX_WAV: u64 = 8 * 1024 * 1024;
 
+static ACTIVE: OnceLock<KitLibrary> = OnceLock::new();
+
 /// Factory one-shots in the application's data directory. Construction does no I/O.
 pub struct KitLibrary {
     root: PathBuf,
@@ -31,6 +33,24 @@ impl KitLibrary {
         Self { root, kits }
     }
 
+    /// Share one data directory with this process's preview and session workers.
+    pub fn install(state: &Path) -> io::Result<&'static Self> {
+        if state.as_os_str().is_empty() {
+            return Err(invalid());
+        }
+        fs::create_dir_all(state)?;
+        let state = state.canonicalize()?;
+        let library = ACTIVE.get_or_init(|| Self::new(&state));
+        if library.root != state.join("kits") {
+            return Err(io::Error::other("factory library already configured"));
+        }
+        Ok(library)
+    }
+
+    pub fn active() -> Option<&'static Self> {
+        ACTIVE.get()
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -41,6 +61,27 @@ impl KitLibrary {
 
     pub fn kits(&self) -> &[KitFiles<'static>] {
         &self.kits
+    }
+}
+
+impl Kit {
+    /// Only catalog recipes can take audio from the active library.
+    pub fn files(&self) -> Option<&'static KitFiles<'static>> {
+        KitLibrary::active()?
+            .kit(&self.id)
+            .filter(|files| std::ptr::eq(files.kit, self))
+    }
+
+    /// Load a Drum Rack or Rhythm pad on a worker, preserving PCM24 when synthesizing.
+    pub fn load_pcm24_pad(&self, index: usize) -> Option<(Audio, u16)> {
+        if let Some(pad) = self.files().and_then(|files| files.read(index)) {
+            return Some(pad);
+        }
+        let (mut audio, channels) = self.render_pad(index)?;
+        for sample in audio.frames.iter_mut().flatten() {
+            *sample = pcm24(*sample) as f32 / 8_388_608.;
+        }
+        Some((audio, channels))
     }
 }
 
